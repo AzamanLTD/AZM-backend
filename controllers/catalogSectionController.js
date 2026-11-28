@@ -16,8 +16,14 @@ async function _resolveTargetProfile(prisma, req) {
     if (req.user.role === 'ADMIN' && req.body.businessProfileId) {
         return prisma.businessProfile.findUnique({ where: { id: req.body.businessProfileId } });
     }
-    return prisma.businessProfile.findFirst({ where: { userId: req.user.id } });
+    const { actorProfile } = require('../services/businessActor');
+    return actorProfile(prisma, req.user, SECTION_WORK);
 }
+// The business the caller acts for (services/businessActor): menu or retail
+// rights, as for products.
+const SECTION_READ = ['restaurant.menu.view', 'restaurant.menu.manage', 'retail.view', 'retail.manage'];
+const SECTION_WORK = ['restaurant.menu.manage', 'retail.manage'];
+const _actorProfile = (prisma, req, anyOf) => require('../services/businessActor').actorProfile(prisma, req.user, anyOf);
 
 exports.createSection = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -52,7 +58,7 @@ exports.createSection = async (req, res) => {
 exports.listMySections = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const profile = await prisma.businessProfile.findFirst({ where: { userId: req.user.id } });
+        const profile = await _actorProfile(prisma, req, SECTION_READ);
         if (!profile) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
         const sections = await prisma.catalogSection.findMany({
@@ -76,7 +82,7 @@ exports.listMySections = async (req, res) => {
 exports.updateSection = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const profile = await prisma.businessProfile.findFirst({ where: { userId: req.user.id } });
+        const profile = await _actorProfile(prisma, req, SECTION_WORK);
         if (!profile) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
         const { sectionId } = req.params;
@@ -103,7 +109,7 @@ exports.updateSection = async (req, res) => {
 exports.deleteSection = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const profile = await prisma.businessProfile.findFirst({ where: { userId: req.user.id } });
+        const profile = await _actorProfile(prisma, req, SECTION_WORK);
         if (!profile) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
         const { sectionId } = req.params;
