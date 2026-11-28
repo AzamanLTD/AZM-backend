@@ -22,21 +22,52 @@ const { businessRegisterSchema, businessUpdateSchema } = require('../services/va
 const ctrl        = require('../controllers/businessController');
 const productCtrl = require('../controllers/businessProductController');
 
-// Resolves businessProfileId from DB and attaches to req.user.
-// The JWT doesn't include businessProfileId, so we look it up per-request.
-async function resolveBizProfile(req, res, next) {
-    if (req.businessProfileId) return next(); // admin scope already set
-    if (req.user?.businessProfileId) return next(); // already on JWT
-    try {
-        const prisma = req.app.get('prisma');
-        const bp = await prisma.businessProfile.findFirst({
-            where: { userId: req.user.id },
-            select: { id: true },
-        });
-        if (bp) req.user.businessProfileId = bp.id;
-    } catch (e) { /* swallow — endpoints handle null bpId */ }
-    next();
-}
+const { requirePermission } = require('../middleware/requirePermission');
+const { resolveBusinessActor } = require('../services/businessActor');
+
+// Whose business a request reads, set on req.businessProfileId:
+//   • the owner's own business;
+//   • the employer of staff who hold one of `anyOf` (services/businessActor);
+//   • the business an admin is scoped to (x-admin-business-id). That header is
+//     validated by adminBusinessScope, and the admin is then checked by
+//     requirePermission exactly as on the Business OS routes.
+// Anyone else is refused with `refusal`. These routes used to find the
+// business by who owns it and answer zeros (or an empty list) to everyone
+// else, and a failed lookup was swallowed into the same zeros: staff and
+// scoped admins read "nothing booked" when there were bookings.
+const actingFor = (anyOf, refusal) => {
+    const adminScoped = requirePermission(anyOf);
+    return async (req, res, next) => {
+        if (req.adminBusinessScope) return adminScoped(req, res, next);
+        try {
+            const actor = await resolveBusinessActor(req.app.get('prisma'), req.user, { anyOf });
+            if (!actor) return res.status(403).json({ success: false, message: refusal });
+            req.businessProfileId = actor.businessProfileId;
+            return next();
+        } catch (err) {
+            logger.error({ err }, '[businessRoutes] could not resolve who is acting for the business');
+            return res.status(500).json({ success: false, message: 'We could not check your access. Try again.' });
+        }
+    };
+};
+
+// The rights are the ones that already guard the same rows elsewhere.
+// Reservations, checked-in ones included: the business's reservation list
+// (reservationController RESERVATION_READ). Both check-in rights
+// (reservations.manage, hotel.front_desk.manage) are in it.
+const RESERVATION_READ = ['reservations.view', 'reservations.manage', 'hotel.front_desk.manage', 'hotel.guests.view'];
+// Reviews: the business's own review list (GET /api/business-os/marketing/reviews).
+const REVIEW_READ = ['marketing.view', 'reviews.view', 'reviews.respond'];
+// Order counts and revenue: GET /orders/stats (businessOrderController ORDER_READ).
+const ORDER_READ = ['orders.view', 'orders.manage'];
+// Trips: the business's trip list (marketplaceController listMyTransitTrips).
+const TRIP_READ = ['transit.trips.view', 'transit.trips.manage'];
+
+const forReservations = actingFor(RESERVATION_READ, 'You do not have permission to see this business\'s reservations.');
+const forCheckIns     = actingFor(RESERVATION_READ, 'You do not have permission to see this business\'s check-ins.');
+const forReviews      = actingFor(REVIEW_READ, 'You do not have permission to see this business\'s reviews.');
+const forOrders       = actingFor(ORDER_READ, 'You do not have permission to see this business\'s orders.');
+const forTrips        = actingFor(TRIP_READ, 'You do not have permission to see this business\'s trips.');
 
 const orderCtrl   = require('../controllers/businessOrderController');
 const kybCtrl     = require('../controllers/businessKybController');
@@ -131,13 +162,14 @@ router.delete('/vehicles/:vehicleId',          protect, protectActive, ctrl.dele
 
 // ── MISSING ROUTES (found by route-checker) ─────────────────────────────────
 // These endpoints are called by the frontend but had no backend route.
+// Each answers the owner, staff holding a right for that data, or an admin
+// scoped to the business (actingFor above); anyone else gets a 403.
 
 // GET /api/business/reservations/stats
-router.get('/reservations/stats', protect, resolveBizProfile, async (req, res) => {
+router.get('/reservations/stats', protect, forReservations, async (req, res) => {
     try {
         const prisma = req.app.get('prisma');
-        const bpId = req.user.businessProfileId;
-        if (!bpId) return res.json({ total: 0, pending: 0, confirmed: 0, cancelled: 0, checkedIn: 0, completed: 0, noShow: 0 });
+        const bpId = req.businessProfileId;
 
         const [total, pending, confirmed, cancelled, checkedIn, completed, noShow] = await Promise.all([
             prisma.reservation.count({ where: { businessProfileId: bpId } }),
@@ -154,11 +186,10 @@ router.get('/reservations/stats', protect, resolveBizProfile, async (req, res) =
 });
 
 // GET /api/business/checkin/stats
-router.get('/checkin/stats', protect, resolveBizProfile, async (req, res) => {
+router.get('/checkin/stats', protect, forCheckIns, async (req, res) => {
     try {
         const prisma = req.app.get('prisma');
-        const bpId = req.user.businessProfileId;
-        if (!bpId) return res.json({ today: 0, week: 0, month: 0 });
+        const bpId = req.businessProfileId;
 
         const today = new Date();
         today.setHours(0, 0, 0, 0);
@@ -174,11 +205,10 @@ router.get('/checkin/stats', protect, resolveBizProfile, async (req, res) => {
 });
 
 // GET /api/business/checkin/recent
-router.get('/checkin/recent', protect, resolveBizProfile, async (req, res) => {
+router.get('/checkin/recent', protect, forCheckIns, async (req, res) => {
     try {
         const prisma = req.app.get('prisma');
-        const bpId = req.user.businessProfileId;
-        if (!bpId) return res.json([]);
+        const bpId = req.businessProfileId;
 
         const limit = parseInt(req.query.limit) || 20;
         const skip = parseInt(req.query.skip) || 0;
@@ -196,11 +226,10 @@ router.get('/checkin/recent', protect, resolveBizProfile, async (req, res) => {
 });
 
 // GET /api/business/reviews/stats
-router.get('/reviews/stats', protect, resolveBizProfile, async (req, res) => {
+router.get('/reviews/stats', protect, forReviews, async (req, res) => {
     try {
         const prisma = req.app.get('prisma');
-        const bpId = req.user.businessProfileId;
-        if (!bpId) return res.json({ total: 0, average: 0, distribution: { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 } });
+        const bpId = req.businessProfileId;
 
         const reviews = await prisma.businessReview.findMany({
             where: { businessProfileId: bpId },
@@ -217,11 +246,10 @@ router.get('/reviews/stats', protect, resolveBizProfile, async (req, res) => {
 });
 
 // GET /api/business/marketplace/stats
-router.get('/marketplace/stats', protect, resolveBizProfile, async (req, res) => {
+router.get('/marketplace/stats', protect, forOrders, async (req, res) => {
     try {
         const prisma = req.app.get('prisma');
-        const bpId = req.user.businessProfileId;
-        if (!bpId) return res.json({ totalOrders: 0, totalProducts: 0, totalReviews: 0, totalRevenueUsdc: '0' });
+        const bpId = req.businessProfileId;
 
         const [orders, products, reviews, revenue] = await Promise.all([
             prisma.businessOrder.count({ where: { businessProfileId: bpId } }),
@@ -235,11 +263,10 @@ router.get('/marketplace/stats', protect, resolveBizProfile, async (req, res) =>
 });
 
 // GET /api/business/transit/trips
-router.get('/transit/trips', protect, resolveBizProfile, async (req, res) => {
+router.get('/transit/trips', protect, forTrips, async (req, res) => {
     try {
         const prisma = req.app.get('prisma');
-        const bpId = req.user.businessProfileId;
-        if (!bpId) return res.json([]);
+        const bpId = req.businessProfileId;
 
         const trips = await prisma.transitTrip.findMany({
             where: { businessProfileId: bpId },
