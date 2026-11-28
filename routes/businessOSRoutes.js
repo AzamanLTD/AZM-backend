@@ -4489,7 +4489,8 @@ router.get("/messaging-stats", wrap(async (req, res) => {
 
     // Use real message logs for accurate stats
     const logs = await prisma.businessMessageLog.findMany({
-        where: { businessProfileId, createdAt: { gte: monthStartISO } },
+        // (It read an undefined `businessProfileId`, so the route always threw.)
+        where: { businessProfileId: bizProfileId, createdAt: { gte: monthStartISO } },
         select: { channel: true, costGhs: true, status: true },
     });
 

@@ -636,14 +636,32 @@ exports.transitBoarding = async (req, res) => {
 exports.getCustomerTrustScore = async (req, res) => {
     try {
         const { azamanId } = req.params;
-        const customer = await req.prisma.user.findFirst({
+        const prisma = req.prisma || req.app.get('prisma');
+        const customer = await prisma.user.findFirst({
             where: { azamanId },
             select: { id: true }
         });
         if (!customer) return res.status(404).json({ success: false, message: 'Customer not found.' });
+        // Who may see it: the customer, an admin, or a business the customer
+        // has dealt with (a reservation, a trip, an order). Anyone else reads
+        // it as not found, so an AZM-ID cannot be probed. (Any signed-in user
+        // could read any customer's score.)
+        const isSelf = customer.id === req.user.id;
+        const isAdmin = req.user.role === 'ADMIN' || req.user.role === 'SUPER_ADMIN';
+        if (!isSelf && !isAdmin) {
+            const { resolveBusinessActor } = require('../services/businessActor');
+            const actor = await resolveBusinessActor(prisma, req.user);
+            const where = actor ? { businessProfileId: actor.businessProfileId, customerId: customer.id } : null;
+            const dealt = where ? (await Promise.all([
+                prisma.reservation.count({ where }),
+                prisma.transitBooking.count({ where }),
+                prisma.businessOrder.count({ where }),
+            ])).some((n) => n > 0) : false;
+            if (!dealt) return res.status(404).json({ success: false, message: 'Customer not found.' });
+        }
 
         const { getTrustScore } = require('../services/customerTrustScoreService');
-        const score = await getTrustScore(req.prisma, customer.id);
+        const score = await getTrustScore(prisma, customer.id);
         res.json({ success: true, ...score });
     } catch (err) {
         logger.error({ err: err }, '[getCustomerTrustScore]');
