@@ -12,7 +12,11 @@
 // figures. Anyone else gets a 403. The three bodies the portal reads are
 // unchanged.
 // Real router, real protect, businessActor and requirePermission; Prisma is
-// stubbed.
+// stubbed. The stub refuses a reservation status the database does not have,
+// as Prisma does: the reservation figures once counted 'CANCELLED', which is
+// not a stored status, and failed for everyone on the real database while a
+// stub that accepted anything passed. business-counts-by-right.pg.test.js
+// runs the same routes on real PostgreSQL.
 // =============================================================================
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-only-secret-for-business-counts';
@@ -21,6 +25,7 @@ jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), err
 const express = require('express');
 const request = require('supertest');
 const jwt = require('jsonwebtoken');
+const { ReservationStatus } = require('@prisma/client');
 
 const OWNER = 1;        // owns biz-A
 const STAFF = 2;        // works at biz-A; rights set per test
@@ -37,8 +42,10 @@ const DAY = 864e5;
 const ago = (days) => new Date(Date.now() - days * DAY);
 
 // What biz-A holds, and what its owner is answered.
-const A_RESERVATIONS = { total: 13, pending: 2, confirmed: 3, cancelled: 1, checkedIn: 4, completed: 2, noShow: 1 };
-const A_CHECK_INS = { today: 1, week: 2, month: 3 };
+// Cancelled is by the guest or by the business; completed is checked out.
+const A_RESERVATIONS = { total: 14, pending: 2, confirmed: 3, cancelled: 2, checkedIn: 3, completed: 3, noShow: 1 };
+// By when the guest arrived, whatever happened to the booking since.
+const A_CHECK_INS = { today: 2, week: 3, month: 4 };
 const A_REVIEWS = { total: 5, average: 3.4, distribution: { 5: 2, 4: 1, 3: 0, 2: 1, 1: 1 } };
 const B_RESERVATIONS = { total: 6, pending: 4, confirmed: 0, cancelled: 0, checkedIn: 2, completed: 0, noShow: 0 };
 
@@ -48,25 +55,31 @@ const NO_REVIEWS = "You do not have permission to see this business's reviews.";
 
 function buildPrisma({ rights = null, employment = 'ACTIVE', adminAccountRole = 'ADMIN' } = {}) {
     let n = 0;
-    const booked = (businessProfileId, status, createdAt = ago(2)) => ({
-        id: `res-${++n}`, reservationRef: `RSV-${n}`, businessProfileId, status, createdAt, updatedAt: createdAt,
+    const booked = (businessProfileId, status, { createdAt = ago(2), checkedInAt = null } = {}) => ({
+        id: `res-${++n}`, reservationRef: `RSV-${n}`, businessProfileId, status, createdAt, updatedAt: createdAt, checkedInAt,
         customerId: 40 + n, startDatetime: createdAt, partySize: 2, amountUsdc: '10',
     });
+    // "Now" is read when it is compared, so the suite cannot straddle midnight.
+    const now = (row, field) => Object.defineProperty(row, field, { get: () => new Date(), enumerable: true });
     const reservations = [
         booked('biz-A', 'PENDING'), booked('biz-A', 'PENDING'),
-        booked('biz-A', 'CONFIRMED'), booked('biz-A', 'CONFIRMED'), booked('biz-A', 'CONFIRMED'),
-        booked('biz-A', 'CANCELLED'),
-        booked('biz-A', 'COMPLETED'), booked('biz-A', 'COMPLETED'),
+        // One booked today that has not arrived: never a check-in.
+        booked('biz-A', 'CONFIRMED'), booked('biz-A', 'CONFIRMED'), now(booked('biz-A', 'CONFIRMED'), 'createdAt'),
+        booked('biz-A', 'CANCELLED_CUSTOMER'), booked('biz-A', 'CANCELLED_BUSINESS'),
         booked('biz-A', 'NO_SHOW'),
-        // Checked in: one booked today, one this week, one this month, one long ago.
-        // "Today" is read when it is compared, so the suite cannot straddle midnight.
-        Object.defineProperty(booked('biz-A', 'CHECKED_IN'), 'createdAt', { get: () => new Date(), enumerable: true }),
-        booked('biz-A', 'CHECKED_IN', ago(3)),
-        booked('biz-A', 'CHECKED_IN', ago(20)),
-        booked('biz-A', 'CHECKED_IN', ago(60)),
+        // Arrivals. Booked ten days ago, arrived today:
+        now(booked('biz-A', 'CHECKED_IN', { createdAt: ago(10) }), 'checkedInAt'),
+        // arrived this week and has checked out; arrived this month; arrived long ago:
+        booked('biz-A', 'CHECKED_OUT', { createdAt: ago(20), checkedInAt: ago(3) }),
+        booked('biz-A', 'CHECKED_IN', { createdAt: ago(40), checkedInAt: ago(20) }),
+        booked('biz-A', 'CHECKED_OUT', { createdAt: ago(90), checkedInAt: ago(60) }),
+        // An older front-desk walk-in: no arrival time, made on arrival (today).
+        now(booked('biz-A', 'CHECKED_IN'), 'createdAt'),
+        // An older finished stay with no arrival time.
+        booked('biz-A', 'COMPLETED', { createdAt: ago(45) }),
         // Another business's bookings must never be counted for biz-A.
         booked('biz-B', 'PENDING'), booked('biz-B', 'PENDING'), booked('biz-B', 'PENDING'), booked('biz-B', 'PENDING'),
-        booked('biz-B', 'CHECKED_IN'), booked('biz-B', 'CHECKED_IN'),
+        booked('biz-B', 'CHECKED_IN', { checkedInAt: ago(1) }), booked('biz-B', 'CHECKED_IN', { checkedInAt: ago(1) }),
     ];
     const reviews = [
         ...[5, 5, 4, 2, 1].map((rating) => ({ businessProfileId: 'biz-A', rating })),
@@ -88,9 +101,21 @@ function buildPrisma({ rights = null, employment = 'ACTIVE', adminAccountRole = 
         : {};
 
     const match = (row, where = {}) => Object.entries(where).every(([k, v]) => {
-        if (v && typeof v === 'object' && v.gte !== undefined) return row[k] >= v.gte;
+        if (k === 'OR') return v.some((either) => match(row, either));
+        if (v && typeof v === 'object' && v.gte !== undefined) return row[k] != null && row[k] >= v.gte;
+        if (v && typeof v === 'object' && v.in !== undefined) return v.in.includes(row[k]);
         return row[k] === v;
     });
+    // As Prisma does: a status the database does not have is refused, not matched against nothing.
+    const stored = Object.values(ReservationStatus);
+    const realStatuses = (where = {}) => {
+        (where.OR || []).forEach(realStatuses);
+        const asked = where.status === undefined ? [] : [].concat(where.status.in || where.status);
+        const unknown = asked.find((s) => !stored.includes(s));
+        if (unknown) throw new Error('Invalid value for argument `status`. Expected ReservationStatus. Got ' + unknown);
+        return where;
+    };
+    const onReservations = (read) => jest.fn(async (args = {}) => read({ ...args, where: realStatuses(args.where) }));
     const count = (rows) => jest.fn(async ({ where } = {}) => rows.filter((r) => match(r, where)).length);
     const findMany = (rows) => jest.fn(async ({ where, select } = {}) => rows.filter((r) => match(r, where))
         .map((r) => (select ? Object.fromEntries(Object.keys(select).map((k) => [k, r[k]])) : r)));
@@ -117,7 +142,15 @@ function buildPrisma({ rights = null, employment = 'ACTIVE', adminAccountRole = 
                 return e && e.businessProfileId === where.businessProfileId_userId.businessProfileId ? e : null;
             }),
         },
-        reservation: { count: count(reservations), findMany: findMany(reservations) },
+        reservation: {
+            count: onReservations(count(reservations)),
+            findMany: onReservations(findMany(reservations)),
+            groupBy: onReservations(async ({ where }) => {
+                const perStatus = {};
+                reservations.filter((r) => match(r, where)).forEach((r) => { perStatus[r.status] = (perStatus[r.status] || 0) + 1; });
+                return Object.entries(perStatus).map(([status, rows]) => ({ status, _count: { _all: rows } }));
+            }),
+        },
         businessReview: { count: count(reviews), findMany: findMany(reviews) },
         businessOrder: {
             count: count(orders),
@@ -145,6 +178,11 @@ const get = (prisma, path, id, { role, scope } = {}) => {
 const refused = (res, message) => {
     expect(res.status).toBe(403);
     expect(res.body).toEqual({ success: false, message });
+};
+const noReservationRead = (prisma) => {
+    expect(prisma.reservation.groupBy).not.toHaveBeenCalled();
+    expect(prisma.reservation.count).not.toHaveBeenCalled();
+    expect(prisma.reservation.findMany).not.toHaveBeenCalled();
 };
 
 describe('the owner', () => {
@@ -195,7 +233,7 @@ describe('staff', () => {
         refused(await get(prisma, '/reservations/stats', STAFF), NO_RESERVATIONS);
         refused(await get(prisma, '/checkin/stats', STAFF), NO_CHECK_INS);
         refused(await get(prisma, '/reviews/stats', STAFF), NO_REVIEWS);
-        expect(prisma.reservation.count).not.toHaveBeenCalled();
+        noReservationRead(prisma);
         expect(prisma.businessReview.findMany).not.toHaveBeenCalled();
     });
 
@@ -222,7 +260,7 @@ test('someone with no business is refused, never answered with zeros', async () 
     refused(await get(prisma, '/reservations/stats', STRANGER), NO_RESERVATIONS);
     refused(await get(prisma, '/checkin/stats', STRANGER), NO_CHECK_INS);
     refused(await get(prisma, '/reviews/stats', STRANGER), NO_REVIEWS);
-    expect(prisma.reservation.count).not.toHaveBeenCalled();
+    noReservationRead(prisma);
 });
 
 describe('an admin', () => {
@@ -245,7 +283,7 @@ describe('an admin', () => {
         const prisma = buildPrisma({ adminAccountRole: 'USER' });
         const res = await get(prisma, '/reservations/stats', ADMIN, { role: 'ADMIN', scope: 'biz-A' });
         expect(res.status).toBe(403);
-        expect(prisma.reservation.count).not.toHaveBeenCalled();
+        noReservationRead(prisma);
     });
 });
 
@@ -262,15 +300,17 @@ test('a lookup that fails is an error, not zeros', async () => {
     const res = await get(prisma, '/reservations/stats', OWNER);
     expect(res.status).toBe(500);
     expect(res.body).toEqual({ success: false, message: 'We could not check your access. Try again.' });
-    expect(prisma.reservation.count).not.toHaveBeenCalled();
+    noReservationRead(prisma);
 });
 
 describe('the other reads beside them, which had the same fault', () => {
     test('recent check-ins: staff with a reservation right read their business\'s; others are refused', async () => {
         const allowed = await get(buildPrisma({ rights: ['reservations.manage'] }), '/checkin/recent', STAFF);
         expect(allowed.status).toBe(200);
-        expect(allowed.body).toHaveLength(4);
-        expect(allowed.body[0]).toEqual(expect.objectContaining({ reservationRef: expect.any(String), partySize: 2 }));
+        // The three guests in house, each with the date and time they arrived (none recorded for the old walk-in).
+        expect(allowed.body).toHaveLength(3);
+        expect(allowed.body[0]).toEqual(expect.objectContaining({ reservationRef: expect.any(String), partySize: 2, checkedInAt: expect.any(String) }));
+        expect(allowed.body.map((r) => r.checkedInAt === null)).toEqual([false, false, true]);
         refused(await get(buildPrisma({ rights: ['orders.view'] }), '/checkin/recent', STAFF), NO_CHECK_INS);
     });
 

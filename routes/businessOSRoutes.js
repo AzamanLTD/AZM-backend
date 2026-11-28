@@ -2888,10 +2888,13 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
     // own address (its route list: src/App.jsx in AZM-businessPortal). An
     // address the portal does not have sends the reader back to its home page.
 
-    // 1. Overdue housekeeping tasks (>4h, not done)
+    // 1. Overdue housekeeping tasks (>4h, not done). Done is COMPLETED, or
+    // INSPECTED once checked. This asked for "not 'DONE'", a status
+    // HousekeepingStatus does not have; Prisma refused it, the catch below
+    // swallowed that, and the alert never appeared.
     try {
         const overdueHousekeeping = await prisma.hotelHousekeepingTask.findMany({
-            where: { businessProfileId: bpId, status: { not: 'DONE' }, createdAt: { lt: fourHoursAgo } },
+            where: { businessProfileId: bpId, status: { notIn: ['COMPLETED', 'INSPECTED'] }, createdAt: { lt: fourHoursAgo } },
             select: { id: true, taskType: true, priority: true, createdAt: true, roomId: true },
             take: 5,
         });

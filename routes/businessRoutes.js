@@ -171,18 +171,43 @@ router.get('/reservations/stats', protect, forReservations, async (req, res) => 
         const prisma = req.app.get('prisma');
         const bpId = req.businessProfileId;
 
-        const [total, pending, confirmed, cancelled, checkedIn, completed, noShow] = await Promise.all([
-            prisma.reservation.count({ where: { businessProfileId: bpId } }),
-            prisma.reservation.count({ where: { businessProfileId: bpId, status: 'PENDING' } }),
-            prisma.reservation.count({ where: { businessProfileId: bpId, status: 'CONFIRMED' } }),
-            prisma.reservation.count({ where: { businessProfileId: bpId, status: 'CANCELLED' } }),
-            prisma.reservation.count({ where: { businessProfileId: bpId, status: 'CHECKED_IN' } }),
-            prisma.reservation.count({ where: { businessProfileId: bpId, status: 'COMPLETED' } }),
-            prisma.reservation.count({ where: { businessProfileId: bpId, status: 'NO_SHOW' } }),
-        ]);
+        // One row per stored status (ReservationStatus). A cancellation is
+        // stored as CANCELLED_CUSTOMER or CANCELLED_BUSINESS and a finished
+        // stay as CHECKED_OUT (COMPLETED on older rows). This used to count a
+        // status 'CANCELLED' that does not exist; Prisma refuses that, so the
+        // route answered 500 to everyone it served.
+        const rows = await prisma.reservation.groupBy({
+            by: ['status'],
+            where: { businessProfileId: bpId },
+            _count: { _all: true },
+        });
+        const held = Object.fromEntries(rows.map((r) => [r.status, r._count._all]));
+        const of = (...statuses) => statuses.reduce((sum, s) => sum + (held[s] || 0), 0);
 
-        res.json({ total, pending, confirmed, cancelled, checkedIn, completed, noShow });
+        res.json({
+            total: rows.reduce((sum, r) => sum + r._count._all, 0),
+            pending: of('PENDING'),
+            confirmed: of('CONFIRMED'),
+            cancelled: of('CANCELLED_CUSTOMER', 'CANCELLED_BUSINESS'),
+            checkedIn: of('CHECKED_IN'),
+            completed: of('CHECKED_OUT', 'COMPLETED'),
+            noShow: of('NO_SHOW'),
+        });
     } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+});
+
+// When a guest arrived: checkedInAt, the date and time the check-in was
+// recorded. A check-in counts from that moment, not from when the booking
+// was made, and still counts after the guest has checked out. Front-desk
+// walk-ins made before they recorded checkedInAt have none; a walk-in is
+// created on arrival, so it arrived when it was created.
+const ARRIVED = ['CHECKED_IN', 'CHECKED_OUT', 'COMPLETED'];
+const arrivedSince = (businessProfileId, since) => ({
+    businessProfileId,
+    OR: [
+        { checkedInAt: { gte: since } },
+        { checkedInAt: null, status: { in: ARRIVED }, createdAt: { gte: since } },
+    ],
 });
 
 // GET /api/business/checkin/stats
@@ -195,9 +220,9 @@ router.get('/checkin/stats', protect, forCheckIns, async (req, res) => {
         today.setHours(0, 0, 0, 0);
 
         const [todayCount, weekCount, monthCount] = await Promise.all([
-            prisma.reservation.count({ where: { businessProfileId: bpId, status: 'CHECKED_IN', createdAt: { gte: today } } }),
-            prisma.reservation.count({ where: { businessProfileId: bpId, status: 'CHECKED_IN', createdAt: { gte: new Date(Date.now() - 7 * 864e5) } } }),
-            prisma.reservation.count({ where: { businessProfileId: bpId, status: 'CHECKED_IN', createdAt: { gte: new Date(Date.now() - 30 * 864e5) } } }),
+            prisma.reservation.count({ where: arrivedSince(bpId, today) }),
+            prisma.reservation.count({ where: arrivedSince(bpId, new Date(Date.now() - 7 * 864e5)) }),
+            prisma.reservation.count({ where: arrivedSince(bpId, new Date(Date.now() - 30 * 864e5)) }),
         ]);
 
         res.json({ today: todayCount, week: weekCount, month: monthCount });
@@ -215,10 +240,12 @@ router.get('/checkin/recent', protect, forCheckIns, async (req, res) => {
 
         const recent = await prisma.reservation.findMany({
             where: { businessProfileId: bpId, status: 'CHECKED_IN' },
-            orderBy: { updatedAt: 'desc' },
+            // Latest arrival first. updatedAt moves on any later edit, so it
+            // only breaks ties and orders rows with no arrival time recorded.
+            orderBy: [{ checkedInAt: { sort: 'desc', nulls: 'last' } }, { updatedAt: 'desc' }],
             take: limit,
             skip,
-            select: { id: true, reservationRef: true, customerId: true, startDatetime: true, partySize: true, amountUsdc: true, updatedAt: true },
+            select: { id: true, reservationRef: true, customerId: true, startDatetime: true, partySize: true, amountUsdc: true, checkedInAt: true, updatedAt: true },
         });
 
         res.json(recent);
