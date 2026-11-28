@@ -74,6 +74,28 @@ const assertWithinCeiling = (granted, actor, contextLabel) => {
     }
 };
 
+// Who a manager may act ON. Suspending, terminating, editing someone and
+// resetting their kiosk PIN act on a person, and the actor's own right was
+// the only check: a manager could suspend another manager, or reset a
+// superior's PIN and clock in as them. Now, unless the actor is the owner or
+// a full-access admin: never yourself, and only someone whose every right
+// the actor also holds (the same ceiling as granting rights).
+const assertMayManage = (target, actor, contextLabel) => {
+    const actorPerms = Array.isArray(actor && actor.permissions) ? actor.permissions : [];
+    if (actorPerms.includes('*')) return;
+    if (target.userId != null && actor && target.userId === actor.id) {
+        throw Object.assign(new Error(`${contextLabel}: you can't do this to yourself. Ask the owner.`),
+            { statusCode: 403, code: 'SELF_ACTION_FORBIDDEN' });
+    }
+    const targetPerms = Array.isArray(target.permissions) ? target.permissions : [];
+    const ceiling = new Set(normalizePermissions(actorPerms));
+    const above = targetPerms.includes('*') ? ['*'] : normalizePermissions(targetPerms).filter((p) => !ceiling.has(p));
+    if (above.length > 0) {
+        throw Object.assign(new Error(`${contextLabel}: this person holds rights you don't (${above.join(', ')}). Ask the owner.`),
+            { statusCode: 403, code: 'ABOVE_YOUR_AUTHORITY' });
+    }
+};
+
 // r26/P0-A — the actor context is REQUIRED for any authority-bearing
 // mutation (creation, role change, permission change). Fail closed when absent.
 const requireActor = (actor, contextLabel) => {
@@ -284,9 +306,14 @@ class EmployeeService {
 
         const existing = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
-            select: { id: true, userId: true },
+            select: { id: true, userId: true, permissions: true },
         });
         if (!existing) throw new Error('Employee not found.');
+        // Editing someone else: only within your own rights. Your own record
+        // you may edit (pay excepted, below).
+        if (actor && !(existing.userId != null && existing.userId === actor.id)) {
+            assertMayManage(existing, actor, 'Editing this employee');
+        }
 
         const touchesPay = EMPLOYEE_PAY_FIELDS.some((k) => k in data);
         if (touchesPay && actor) {
@@ -310,13 +337,14 @@ class EmployeeService {
     }
 
     // ── Remove / Terminate Employee ────────────────────────────────────────
-    async terminateEmployee(employeeId, businessProfileId, reason) {
+    async terminateEmployee(employeeId, businessProfileId, reason, { actor = null } = {}) {
         if (!businessProfileId) throw new Error('Business context required.');
         const existing = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
-            select: { id: true },
+            select: { id: true, userId: true, permissions: true },
         });
         if (!existing) throw new Error('Employee not found.');
+        if (actor) assertMayManage(existing, actor, 'Terminating this employee');
 
         return this.prisma.businessEmployee.update({
             where: { id: existing.id },
@@ -329,8 +357,8 @@ class EmployeeService {
     }
 
     // Route-compatible alias used by the Business OS API.
-    async removeEmployee(employeeId, businessProfileId, reason) {
-        return this.terminateEmployee(employeeId, businessProfileId, reason);
+    async removeEmployee(employeeId, businessProfileId, reason, opts = {}) {
+        return this.terminateEmployee(employeeId, businessProfileId, reason, opts);
     }
 
     // ── Re-activate Employee ───────────────────────────────────────────────
@@ -493,16 +521,17 @@ class EmployeeService {
     // ACTIVE <-> SUSPENDED transitions live behind the termination authority;
     // TERMINATED itself goes through terminateEmployee (the DELETE route).
     // This is the ONLY path (besides termination) that may write `status`.
-    async updateStatus(employeeId, businessProfileId, status) {
+    async updateStatus(employeeId, businessProfileId, status, { actor = null } = {}) {
         if (!businessProfileId) throw new Error('Business context required.');
         if (status !== 'ACTIVE' && status !== 'SUSPENDED') {
             throw new Error('Status must be ACTIVE or SUSPENDED (termination uses the dedicated terminate authority).');
         }
         const existing = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
-            select: { id: true },
+            select: { id: true, userId: true, permissions: true },
         });
         if (!existing) throw new Error('Employee not found.');
+        if (actor) assertMayManage(existing, actor, status === 'SUSPENDED' ? 'Suspending this employee' : 'Reactivating this employee');
         return this.prisma.businessEmployee.update({
             where: { id: existing.id },
             data: { status },
@@ -764,4 +793,4 @@ class EmployeeService {
     }
 }
 
-module.exports = { EmployeeService, ROLE_PERMISSIONS };
+module.exports = { EmployeeService, ROLE_PERMISSIONS, assertMayManage };

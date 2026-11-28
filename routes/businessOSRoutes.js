@@ -442,7 +442,9 @@ router.delete('/employees/:id', requirePermission('employees.terminate'), wrap(a
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const { logBusinessAudit } = require('../utils/businessAudit');
-    await svc.employeeService.removeEmployee(req.params.id, bpId);
+    // The actor acts only on people within their own rights (never themselves).
+    const actor = { id: req.user.id, permissions: req.resolvedPermissions || [] };
+    await svc.employeeService.removeEmployee(req.params.id, bpId, undefined, { actor });
     await logBusinessAudit(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'EMPLOYEE_TERMINATED', targetType: 'Employee', targetId: req.params.id, metadata: {}, ipAddress: req.ip });
     res.status(200).json({ success: true });
 }));
@@ -456,7 +458,8 @@ router.delete('/employees/:id', requirePermission('employees.terminate'), wrap(a
 router.patch('/employees/:id/status', requirePermission('employees.terminate'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const employee = await svc.employeeService.updateStatus(req.params.id, bpId, req.body.status);
+    const actor = { id: req.user.id, permissions: req.resolvedPermissions || [] };
+    const employee = await svc.employeeService.updateStatus(req.params.id, bpId, req.body.status, { actor });
     const { logBusinessAudit } = require('../utils/businessAudit');
     await logBusinessAudit(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'EMPLOYEE_STATUS_CHANGED', targetType: 'Employee', targetId: req.params.id, metadata: { status: req.body.status }, ipAddress: req.ip });
     res.status(200).json({ success: true, employee });
@@ -3563,6 +3566,11 @@ router.post('/employees/:id/set-pin', protect, protectActive, requirePermission(
         where: { id: req.params.id, businessProfileId: bpId },
     });
     if (!emp) return res.status(404).json({ success: false, message: 'Employee not found' });
+    // A PIN clocks you in as that person: set one only for people within
+    // your own rights (your own PIN is fine).
+    if (emp.userId !== req.user.id) {
+        require('../services/businessOS/employeeService').assertMayManage(emp, { id: req.user.id, permissions: req.resolvedPermissions || [] }, 'Setting this PIN');
+    }
 
     const bcrypt = require('bcryptjs');
     const hashedPin = await bcrypt.hash(pinCode, 10);
@@ -3584,6 +3592,9 @@ router.delete('/employees/:id/pin', protect, protectActive, requirePermission('e
         where: { id: req.params.id, businessProfileId: bpId },
     });
     if (!emp) return res.status(404).json({ success: false, message: 'Employee not found' });
+    if (emp.userId !== req.user.id) {
+        require('../services/businessOS/employeeService').assertMayManage(emp, { id: req.user.id, permissions: req.resolvedPermissions || [] }, 'Removing this PIN');
+    }
 
     await prisma.businessEmployee.update({
         where: { id: emp.id },
