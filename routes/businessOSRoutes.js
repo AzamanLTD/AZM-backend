@@ -3981,6 +3981,59 @@ router.delete('/marketing/promotions/:id', requirePermission(['marketing.publish
     res.json({ ok: true });
 }));
 
+// ── Reviews: the business's own list ───────────────────────────────────────────
+// GET /api/business-os/marketing/reviews?rating=1..5&source=order|invoice|reservation|transit&cursor=
+// The portal's Reviews page. Anyone who reads or answers reviews for the
+// business: marketing.view, reviews.view or reviews.respond.
+const REVIEW_SOURCES = { order: 'ORDER', invoice: 'INVOICE', reservation: 'RESERVATION', transit: 'TRANSIT' };
+router.get('/marketing/reviews', requirePermission(['marketing.view', 'reviews.view', 'reviews.respond']), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = req.businessProfileId;
+    const where = { businessProfileId: bpId };
+    if (req.query.rating !== undefined && req.query.rating !== 'all') {
+        const rating = Number(req.query.rating);
+        if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+            return res.status(400).json({ success: false, message: 'Rating must be 1 to 5.' });
+        }
+        where.rating = rating;
+    }
+    if (req.query.source !== undefined && req.query.source !== 'all') {
+        const sourceType = REVIEW_SOURCES[String(req.query.source).toLowerCase()];
+        if (!sourceType) return res.status(400).json({ success: false, message: 'Unknown review source.' });
+        where.sourceType = sourceType;
+    }
+    const take = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
+    const cursor = typeof req.query.cursor === 'string' && req.query.cursor ? req.query.cursor : null;
+    const rows = await prisma.businessReview.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: take + 1,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        include: {
+            reviewer: { select: { username: true, displayName: true, azamanId: true } },
+            location: { select: { label: true } },
+        },
+    });
+    const hasMore = rows.length > take;
+    const reviews = rows.slice(0, take).map((r) => ({
+        id: r.id,
+        rating: r.rating,
+        comment: r.comment,
+        photoUrls: r.photoUrls || [],
+        createdAt: r.createdAt,
+        source: r.sourceType ? String(r.sourceType).toLowerCase() : null,
+        // Every review is tied to a completed order, paid invoice, stay or trip.
+        verified: Boolean(r.orderId || r.invoiceId || r.reservationId || r.transitBookingId),
+        hasOrderRef: Boolean(r.orderId || r.invoiceId),
+        customerName: (r.reviewer && (r.reviewer.displayName || r.reviewer.username)) || null,
+        customerAzamanId: (r.reviewer && r.reviewer.azamanId) || null,
+        location: (r.location && r.location.label) || null,
+        ownerResponse: r.businessResponse || null,
+        ownerResponseAt: r.businessResponseAt || null,
+    }));
+    res.json({ success: true, reviews, hasMore, nextCursor: hasMore ? reviews[reviews.length - 1].id : null });
+}));
+
 // ── Reviews: owner respond ─────────────────────────────────────────────────────
 router.post('/marketing/reviews/:id/respond', requirePermission(['marketing.publish', 'reviews.respond']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
