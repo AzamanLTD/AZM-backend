@@ -11,11 +11,13 @@ const setSocketIO = (io) => { _socketIo = io || null; };
 const VALID_TYPES = new Set([
     'NEW_ORDER', 'ORDER_FUNDED', 'ORDER_SATISFIED', 'ORDER_DISPUTED',
     'ORDER_SETTLED', 'ORDER_CANCELLED', 'ORDER_REFUNDED', 'KYB_STATUS_CHANGED',
-    'DINE_IN_TAB_OPENED', 'DINE_IN_TAB_FINALIZED', 'DINE_IN_TAB_PAID'
+    'DINE_IN_TAB_OPENED', 'DINE_IN_TAB_FINALIZED', 'DINE_IN_TAB_PAID',
+    'DINE_IN_BILL_REQUESTED',
 ]);
 
 const DINE_IN_TYPES = new Set([
-    'DINE_IN_TAB_OPENED', 'DINE_IN_TAB_FINALIZED', 'DINE_IN_TAB_PAID'
+    'DINE_IN_TAB_OPENED', 'DINE_IN_TAB_FINALIZED', 'DINE_IN_TAB_PAID',
+    'DINE_IN_BILL_REQUESTED',
 ]);
 
 const _clip = (value, max) => {
@@ -49,6 +51,7 @@ const _dineInCopy = (type, { tabId, totalAmount } = {}) => {
         case 'DINE_IN_TAB_OPENED': return { title: 'Dine-in Tab Opened', body: `${ref} was opened.` };
         case 'DINE_IN_TAB_FINALIZED': return { title: 'Dine-in Tab Finalized', body: `${ref} is awaiting customer payment${totalAmount != null ? ` · ${Number(totalAmount)} USDC` : ''}.` };
         case 'DINE_IN_TAB_PAID': return { title: 'Dine-in Tab Paid', body: `${ref} has been paid and closed.` };
+        case 'DINE_IN_BILL_REQUESTED': return { title: 'A table asks for the bill', body: `${ref}: the customer would like the bill.` };
         default: return { title: 'Dine-in Update', body: `${ref} was updated.` };
     }
 };

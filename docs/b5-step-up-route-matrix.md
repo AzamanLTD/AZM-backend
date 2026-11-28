@@ -10,7 +10,7 @@ every mutation route (POST/PUT/PATCH/DELETE) in `routes/*.js` whose path
 matches a money term, plus an explicit list of value-moving routes whose paths
 carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 
-**Measured population: 136 in-scope routes.**
+**Measured population: 137 in-scope routes.**
 
 | class | count | meaning |
 |---|---|---|
@@ -19,7 +19,7 @@ carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 | CUSTOMER_EXEMPT | 3 | moves value; step-up not required, economic reason recorded |
 | BUSINESS | 11 | KYB-scoped business operator on their own business |
 | OPERATOR | 21 | admin/operator action — separate operator authorisation, never customer step-up |
-| NON_VALUE | 60 | matches a money term, moves no value |
+| NON_VALUE | 61 | matches a money term, moves no value |
 | WEBHOOK | 4 | provider callback; never customer-gated |
 
 `whenStepUpEnforced(...)` is a no-op unless `STEP_UP_ENFORCEMENT=on`.
@@ -138,7 +138,7 @@ separate operator authorisation.
 | `admin POST /withdrawals/:id/reject` | operator/admin action — needs separate operator authorisation, never customer step-up |
 | `admin POST /withdrawals/:id/resolve-review` | operator/admin action — needs separate operator authorisation, never customer step-up |
 
-## 6. Non-value matches (60)
+## 6. Non-value matches (61)
 
 | route | reason |
 |---|---|
@@ -170,6 +170,7 @@ separate operator authorisation.
 | `conversation POST /:conversationId/messages/:messageId/dispute-escrow` | flags a dispute; no balance change |
 | `deposit POST /fiat/initiate/moolre/otp` | OTP confirmation for the initiate above |
 | `deposit POST /validate-name` | name validation |
+| `dineIn POST /tabs/:tabId/request-bill` | asks the restaurant for the bill (a notification); no value moves |
 | `friend POST /request` | does not move value |
 | `friend PUT /request/:id/accept` | does not move value |
 | `friend PUT /request/:id/reject` | does not move value |

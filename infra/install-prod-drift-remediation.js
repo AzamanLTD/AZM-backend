@@ -106,6 +106,10 @@ async function stage1(db) {
   ok &= await run(db, 'TransactionType.OVERPAYMENT_FREEZE enum value',
     'ALTER TYPE "TransactionType" ADD VALUE IF NOT EXISTS \'OVERPAYMENT_FREEZE\'');
 
+  // A customer at an open dine-in tab asks for the bill (services/dineInBillRequestService).
+  ok &= await run(db, 'BizNotifType.DINE_IN_BILL_REQUESTED enum value',
+    'ALTER TYPE "BizNotifType" ADD VALUE IF NOT EXISTS \'DINE_IN_BILL_REQUESTED\'');
+
   ok &= await run(db, 'BusinessProfile.stakeBalance column',
     'ALTER TABLE "BusinessProfile" ADD COLUMN IF NOT EXISTS "stakeBalance" DECIMAL(20,8) NOT NULL DEFAULT 0');
 

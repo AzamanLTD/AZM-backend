@@ -30,6 +30,7 @@ router.get('/guests/search',          protect, kybGate, dineInManage, ctrl.searc
 router.get('/my-tabs',                     protect, ctrl.getMyTabs);
 router.post('/tabs/:tabId/customer-items', protect, ctrl.addCustomerItem);
 router.get('/tabs/:tabId',                 protect, ctrl.getTab);
+router.post('/tabs/:tabId/request-bill',   protect, ctrl.requestBill);
 router.post('/tabs/:tabId/pay',            protect, requireKyc('pay'), require2FA(), ctrl.confirmAndPay);
 
 module.exports = router;
