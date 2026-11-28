@@ -221,7 +221,8 @@ exports.cancelReservation = async (req, res) => {
 // reservations or front-desk right. The lifecycle is called with the
 // business's owner id (what it compares), so staff act for the business.
 const RESERVATION_WORK = ['reservations.manage', 'hotel.front_desk.manage'];
-const RESERVATION_READ = ['reservations.view', 'reservations.manage', 'hotel.front_desk.manage'];
+// hotel.guests.view: concierge and guest-relations staff read who is booked and staying.
+const RESERVATION_READ = ['reservations.view', 'reservations.manage', 'hotel.front_desk.manage', 'hotel.guests.view'];
 const _reservationActor = async (prisma, req, anyOf) => {
     const { resolveBusinessActor } = require('../services/businessActor');
     return resolveBusinessActor(prisma, req.user, { anyOf });

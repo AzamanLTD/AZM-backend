@@ -138,8 +138,18 @@ async function resolvePermissions(prisma, userId, businessProfileId) {
 /**
  * Express middleware factory: requirePermission(key)
  * Usage: router.post('/...', requirePermission('...'), wrap(...))
+ *
+ * `key` may be a list: requirePermission(['marketing.publish', 'reviews.respond'])
+ * lets through anyone holding ANY of the keys. A broad key and the precise
+ * key for one job sit side by side this way, so the owner can hand out just
+ * that job (reply to reviews) without the broad right (publish anything).
  */
 function requirePermission(key) {
+    const keys = Array.isArray(key) ? key : [key];
+    if (!keys.length || keys.some((k) => typeof k !== 'string' || !k)) {
+        throw new Error('requirePermission needs a permission key or a non-empty list of keys.');
+    }
+    const required = keys.length === 1 ? keys[0] : keys;
     return async (req, res, next) => {
         try {
             if (!req.user?.id) {
@@ -239,7 +249,7 @@ function requirePermission(key) {
                         businessProfileId,
                         method: req.method,
                         path: req.originalUrl,
-                        permission: key,
+                        permission: required,
                     }, '[requirePermission] admin impersonation mutation');
                 }
                 req.resolvedPermissions = fullAccess ? ['*'] : [];
@@ -253,11 +263,11 @@ function requirePermission(key) {
                 return runAuthorized();
             }
 
-            if (!perms.includes(key)) {
+            if (!keys.some((k) => perms.includes(k))) {
                 return res.status(403).json({
                     success: false,
-                    message: `You do not have permission to perform this action. Required: ${key}`,
-                    requiredPermission: key,
+                    message: `You do not have permission to perform this action. Required: ${keys.join(' or ')}`,
+                    requiredPermission: required,
                 });
             }
 

@@ -515,7 +515,7 @@ router.post('/shifts', requirePermission('shifts.create'), wrap(async (req, res)
 }));
 
 // POST /api/business-os/shifts/rotation
-router.post('/shifts/rotation', requirePermission('shifts.create'), wrap(async (req, res) => {
+router.post('/shifts/rotation', requirePermission(['shifts.create', 'shifts.publish']), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const shifts = await svc.shiftService.createShiftRotation({ ...req.body, businessProfileId: bpId });
@@ -885,7 +885,7 @@ router.post('/hotel/housekeeping/:id/inspect', requirePermission('hotel.housekee
 }));
 
 // Front Desk
-router.get('/hotel/front-desk', requirePermission('hotel.front_desk.manage'), wrap(async (req, res) => {
+router.get('/hotel/front-desk', requirePermission(['hotel.front_desk.manage', 'hotel.guests.view']), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const overview = await svc.hotelOpsService.getFrontDeskOverview(bpId, req.query.date);
@@ -3912,7 +3912,7 @@ router.get('/finance/payroll-position', requirePermission('finance.view'), wrap(
 // ═══════════════════════════════════════════════════════════════════════════════
 
 // ── Promotions CRUD ───────────────────────────────────────────────────────────
-router.get('/marketing/promotions', requirePermission('marketing.view'), wrap(async (req, res) => {
+router.get('/marketing/promotions', requirePermission(['marketing.view', 'marketing.promotions.manage']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
     const promos = await svc.prisma.businessPromotion.findMany({
@@ -3922,7 +3922,7 @@ router.get('/marketing/promotions', requirePermission('marketing.view'), wrap(as
     res.json({ data: promos });
 }));
 
-router.post('/marketing/promotions', requirePermission('marketing.publish'), wrap(async (req, res) => {
+router.post('/marketing/promotions', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
     const promo = await svc.prisma.businessPromotion.create({
@@ -3931,7 +3931,7 @@ router.post('/marketing/promotions', requirePermission('marketing.publish'), wra
     res.json({ data: promo });
 }));
 
-router.patch('/marketing/promotions/:id', requirePermission('marketing.publish'), wrap(async (req, res) => {
+router.patch('/marketing/promotions/:id', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     // r34/B — the permission proves the caller may manage promotions in their
     // effective business; the RESOURCE boundary must still hold. The update
@@ -3967,7 +3967,7 @@ router.patch('/marketing/promotions/:id', requirePermission('marketing.publish')
     res.json({ data: promo });
 }));
 
-router.delete('/marketing/promotions/:id', requirePermission('marketing.publish'), wrap(async (req, res) => {
+router.delete('/marketing/promotions/:id', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     // Soft-delete: deactivate instead of hard delete to preserve audit trail.
     // r34/B — the deactivation itself carries the tenant predicate; a
@@ -3982,7 +3982,7 @@ router.delete('/marketing/promotions/:id', requirePermission('marketing.publish'
 }));
 
 // ── Reviews: owner respond ─────────────────────────────────────────────────────
-router.post('/marketing/reviews/:id/respond', requirePermission('marketing.publish'), wrap(async (req, res) => {
+router.post('/marketing/reviews/:id/respond', requirePermission(['marketing.publish', 'reviews.respond']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     // r34/B — the response write is a conditional mutation on
     // { id, businessProfileId }: a business can only ever answer reviews OF
@@ -4002,7 +4002,7 @@ router.post('/marketing/reviews/:id/respond', requirePermission('marketing.publi
 }));
 
 // ── Reviews: flag/dispute ──────────────────────────────────────────────────────
-router.post('/marketing/reviews/:id/flag', requirePermission('marketing.publish'), wrap(async (req, res) => {
+router.post('/marketing/reviews/:id/flag', requirePermission(['marketing.publish', 'reviews.respond']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const { reason } = req.body;
     const bpId = req.businessProfileId;
@@ -4022,7 +4022,7 @@ router.post('/marketing/reviews/:id/flag', requirePermission('marketing.publish'
 
 // ── Followers broadcast ────────────────────────────────────────────────────────
 // GET /api/business-os/marketing/broadcast/history — list past broadcasts
-router.get('/marketing/broadcast/history', requirePermission('marketing.view'), wrap(async (req, res) => {
+router.get('/marketing/broadcast/history', requirePermission(['marketing.view', 'followers.broadcast']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
     const page = parseInt(req.query.page) || 1;
@@ -4063,7 +4063,7 @@ router.get('/marketing/broadcast/history', requirePermission('marketing.view'), 
     });
 }));
 
-router.post('/marketing/broadcast', requirePermission('marketing.publish'), wrap(async (req, res) => {
+router.post('/marketing/broadcast', requirePermission(['marketing.publish', 'followers.broadcast']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
     const { message, title } = req.body;
@@ -4103,7 +4103,7 @@ router.post('/marketing/broadcast', requirePermission('marketing.publish'), wrap
 }));
 
 // ── Follower stats ─────────────────────────────────────────────────────────────
-router.get('/marketing/followers', requirePermission('marketing.view'), wrap(async (req, res) => {
+router.get('/marketing/followers', requirePermission(['marketing.view', 'followers.broadcast']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
     const [total, recent] = await Promise.all([
@@ -4517,8 +4517,27 @@ router.get("/group-stats", wrap(async (req, res) => {
     res.json({ success: true, ...stats });
 }));
 
+// The employee columns an export may carry (see GET /export).
+const EXPORT_EMPLOYEE_BASE = [
+    'id', 'userId', 'role', 'status', 'title', 'department', 'hireDate', 'terminationDate',
+    'totalShifts', 'totalHours', 'lateCount', 'noShowCount', 'rating', 'ratingCount', 'createdAt',
+];
+const EXPORT_EMPLOYEE_PAY = [
+    'payrollType', 'salaryAmount', 'hourlyRate', 'paymentPreference', 'accruedWages', 'withdrawnEarly', 'ewaEligible',
+];
+const EXPORT_PAY_RIGHTS = ['payroll.view', 'payroll.process'];
+function exportEmployeeSelect(permissions) {
+    const perms = permissions || [];
+    const pay = perms.includes('*') || EXPORT_PAY_RIGHTS.some((k) => perms.includes(k));
+    const cols = pay ? EXPORT_EMPLOYEE_BASE.concat(EXPORT_EMPLOYEE_PAY) : EXPORT_EMPLOYEE_BASE;
+    return Object.fromEntries(cols.map((c) => [c, true]));
+}
+
 // GET /api/business-os/export — export business data as zip (orders, invoices, reviews, employees)
-router.get('/export', requirePermission('settings.manage'), wrap(async (req, res) => {
+// settings.manage, or finance.export. Employee pay columns go only to the owner
+// or payroll staff; kiosk PINs (hashes), emergency contacts and private notes
+// are never exported.
+router.get('/export', requirePermission(['settings.manage', 'finance.export']), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = req.businessProfileId;
     const { buildZipStream } = require('../utils/exportZip');
@@ -4540,6 +4559,7 @@ router.get('/export', requirePermission('settings.manage'), wrap(async (req, res
         prisma.businessEmployee.findMany({
             where: { businessProfileId: bpId },
             orderBy: { createdAt: 'desc' },
+            select: exportEmployeeSelect(req.resolvedPermissions),
         }),
         prisma.businessProduct.findMany({
             where: { businessProfileId: bpId },
@@ -4608,7 +4628,7 @@ router.get('/export', requirePermission('settings.manage'), wrap(async (req, res
 // the audit log, and the response says exactly what happened: a request was
 // recorded. No balance, ledger, settlement, or external transfer is mutated
 // merely because the endpoint was called.
-router.post('/finance/payout', requirePermission('settings.manage'), wrap(async (req, res) => {
+router.post('/finance/payout', requirePermission(['settings.manage', 'finance.payouts.manage']), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req); // r36: the helper is async — getBizProfileId never existed
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
@@ -5145,3 +5165,4 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
 }));
 
 module.exports = router;
+module.exports._exportEmployeeSelect = exportEmployeeSelect;
