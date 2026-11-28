@@ -116,6 +116,12 @@ const PERMISSION_KEYS = {
     { key: 'retail.view',           label: 'View retail (suppliers, POs, stock)', module: 'Retail' },
     { key: 'retail.manage',         label: 'Manage retail (suppliers, POs, stock)', module: 'Retail' },
   ],
+  // Product photos are a job of their own: the person who shoots and edits
+  // the catalogue's pictures need not be able to change a price or a name.
+  // This right covers product pictures and nothing else.
+  catalogue: [
+    { key: 'products.photos.manage', label: 'Take and edit product photos', module: 'Catalogue' },
+  ],
 };
 
 // Flatten for quick lookups

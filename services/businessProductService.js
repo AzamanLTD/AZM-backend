@@ -18,6 +18,8 @@
 // ever happens here — a null priceGhs means "no authoritative merchant GHS
 // price exists", and consumers must render their truthful fallback state.
 const priceService = require('./businessPriceService');
+const { Prisma } = require('@prisma/client');
+const { cleanImageUrls, cleanProductMedia } = require('./productMedia');
 
 const VALID_CATEGORIES = new Set([
     'FREELANCE_SERVICES', 'RETAIL', 'FOOD_BEVERAGE', 'TECHNOLOGY', 'REAL_ESTATE',
@@ -28,7 +30,8 @@ const VALID_CATEGORIES = new Set([
 const UPDATABLE_FIELDS = new Set([
     'name', 'description', 'priceUsdc', 'imageUrls', 'category', 'isActive',
     'catalogSectionId', 'tags', 'calorieCount', 'preparationMins', 'variants',
-    'modifierGroups', 'locationId', 'deliveryTerms', 'estimatedDelivery', 'isAvailable'
+    'modifierGroups', 'locationId', 'deliveryTerms', 'estimatedDelivery', 'isAvailable',
+    'media',
 ]);
 
 const _cleanOptionRows = (value, label, max) => {
@@ -93,9 +96,11 @@ const _cleanModifierGroups = (value) => {
 const _validateFields = ({
     name, description, priceUsdc, imageUrls, category, catalogSectionId, tags,
     calorieCount, preparationMins, variants, modifierGroups, locationId,
-    deliveryTerms, estimatedDelivery, isAvailable,
+    deliveryTerms, estimatedDelivery, isAvailable, media,
 }, { partial }) => {
     const data = {};
+
+    if (media !== undefined) data.media = cleanProductMedia(media);
 
     if (name !== undefined || !partial) {
         const clean = String(name || '').trim();
@@ -109,13 +114,7 @@ const _validateFields = ({
         data.priceUsdc = price;
     }
 
-    if (imageUrls !== undefined) {
-        if (!Array.isArray(imageUrls) || !imageUrls.every((u) => typeof u === 'string')) {
-            throw new Error('imageUrls must be an array of strings.');
-        }
-        if (imageUrls.length > 10) throw new Error('imageUrls max 10 items.');
-        data.imageUrls = imageUrls;
-    }
+    if (imageUrls !== undefined) data.imageUrls = cleanImageUrls(imageUrls);
 
     if (description !== undefined) {
         if (description != null && String(description).length > 1000) throw new Error('description must be max 1000 chars.');
@@ -208,6 +207,7 @@ const createProduct = async (prisma, {
     businessProfileId, name, description, priceUsdc, imageUrls, category,
     catalogSectionId, tags, calorieCount, preparationMins, variants,
     modifierGroups, locationId, deliveryTerms, estimatedDelivery, isAvailable,
+    media,
 }) => {
     if (!businessProfileId) throw new Error('businessProfileId is required.');
 
@@ -221,7 +221,7 @@ const createProduct = async (prisma, {
         {
             name, description, priceUsdc, imageUrls, category, catalogSectionId,
             tags, calorieCount, preparationMins, variants, modifierGroups,
-            locationId, deliveryTerms, estimatedDelivery, isAvailable,
+            locationId, deliveryTerms, estimatedDelivery, isAvailable, media,
         },
         { partial: false },
     );
@@ -237,6 +237,7 @@ const createProduct = async (prisma, {
             description: data.description ?? null,
             priceUsdc: data.priceUsdc,
             imageUrls: data.imageUrls ?? [],
+            ...(data.media ? { media: data.media } : {}),
             category: data.category ?? null,
             slug,
             catalogSectionId: resolvedSectionId,
@@ -269,6 +270,7 @@ const updateProduct = async (prisma, { productId, businessProfileId, updates }) 
     }
 
     const data = _validateFields(filtered, { partial: true });
+    if (data.media === null) data.media = Prisma.DbNull;
 
     if ('catalogSectionId' in data) data.catalogSectionId = await _resolveSection(prisma, businessProfileId, data.catalogSectionId);
     if ('locationId' in data) data.locationId = await _resolveLocation(prisma, businessProfileId, data.locationId);
@@ -355,4 +357,28 @@ const deleteProduct = async (prisma, { productId, businessProfileId }) => {
     return prisma.businessProduct.update({ where: { id: productId }, data: { isActive: false } });
 };
 
-module.exports = { createProduct, updateProduct, listProducts, getProduct, deleteProduct };
+// A product's pictures, and only its pictures: what someone holding just
+// the product-photos right may change. Name, price, options and stock are
+// untouched whatever else the request carries.
+const updateProductPhotos = async (prisma, { productId, businessProfileId, imageUrls, media }) => {
+    if (!productId) throw new Error('productId is required.');
+    const product = await prisma.businessProduct.findUnique({
+        where: { id: productId },
+        select: { id: true, businessProfileId: true },
+    });
+    if (!product) throw new Error('Product not found.');
+    if (product.businessProfileId !== businessProfileId) throw new Error('You do not own this product.');
+
+    const data = {};
+    if (imageUrls !== undefined) data.imageUrls = cleanImageUrls(imageUrls);
+    if (media !== undefined) {
+        const clean = cleanProductMedia(media);
+        data.media = clean === null ? Prisma.DbNull : clean;
+    }
+    if (Object.keys(data).length === 0) throw new Error('Send imageUrls, media, or both.');
+    return prisma.businessProduct.update({ where: { id: productId }, data });
+};
+
+module.exports = {
+    createProduct, updateProduct, updateProductPhotos, listProducts, getProduct, deleteProduct,
+};

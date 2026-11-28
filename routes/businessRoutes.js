@@ -61,6 +61,7 @@ router.get('/kyb/status',   protect, kybCtrl.getKybStatus);
 router.get('/products',               protect, productCtrl.listMyProducts);
 router.post('/products',              protect, productCtrl.createProduct);
 router.get('/products/:productId',             productCtrl.getProduct);   // PUBLIC
+router.patch('/products/:productId/photos', protect, productCtrl.updateProductPhotos);
 router.patch('/products/:productId',  protect, productCtrl.updateProduct);
 router.delete('/products/:productId', protect, productCtrl.deleteProduct);
 
