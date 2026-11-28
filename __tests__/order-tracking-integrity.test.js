@@ -19,8 +19,10 @@ describe('Order tracking controller boundaries', () => {
                 }),
             },
             businessProfile: {
-                findUnique: jest.fn().mockResolvedValue({ ownerId: 'owner-1' }),
+                findUnique: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 'owner-1' }),
+                findFirst: jest.fn(async ({ where } = {}) => (where && where.userId === 'owner-1' ? { id: 'biz-1', userId: 'owner-1' } : null)),
             },
+            businessEmployee: { findFirst: jest.fn().mockResolvedValue(null) },
         };
         const req = {
             params: { orderId: 'order-1' },
@@ -73,8 +75,10 @@ describe('Order tracking controller boundaries', () => {
                 findUnique: jest.fn().mockResolvedValue({ businessProfileId: 'biz-1' }),
             },
             businessProfile: {
-                findUnique: jest.fn().mockResolvedValue({ ownerId: 'owner-1' }),
+                findUnique: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 'owner-1' }),
+                findFirst: jest.fn(async ({ where } = {}) => (where && where.userId === 'owner-1' ? { id: 'biz-1', userId: 'owner-1' } : null)),
             },
+            businessEmployee: { findFirst: jest.fn().mockResolvedValue(null) },
             orderTracking: {
                 upsert: jest.fn().mockResolvedValue(tracking),
                 update: jest.fn().mockResolvedValue(tracking),
@@ -154,8 +158,10 @@ describe('Order tracking controller boundaries', () => {
                 findUnique: jest.fn().mockResolvedValue({ businessProfileId: 'biz-1' }),
             },
             businessProfile: {
-                findUnique: jest.fn().mockResolvedValue({ ownerId: 'owner-1' }),
+                findUnique: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 'owner-1' }),
+                findFirst: jest.fn(async ({ where } = {}) => (where && where.userId === 'owner-1' ? { id: 'biz-1', userId: 'owner-1' } : null)),
             },
+            businessEmployee: { findFirst: jest.fn().mockResolvedValue(null) },
             orderTracking: {
                 upsert: jest.fn().mockResolvedValue(tracking),
                 update: jest.fn().mockResolvedValue({ ...tracking, estimatedArrival: new Date('2026-09-05T04:00:00.000Z') }),
@@ -224,7 +230,8 @@ describe('Order tracking controller boundaries', () => {
                     orderRef: 'ORD-1',
                 }),
             },
-            businessProfile: { findUnique: jest.fn().mockResolvedValue({ ownerId: 'owner-1' }) },
+            businessProfile: { findUnique: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 'owner-1' }), findFirst: jest.fn(async ({ where } = {}) => (where && where.userId === 'owner-1' ? { id: 'biz-1', userId: 'owner-1' } : null)), },
+            businessEmployee: { findFirst: jest.fn().mockResolvedValue(null) },
             orderTracking,
         };
         const req = {
@@ -257,7 +264,8 @@ describe('Order tracking controller boundaries', () => {
             businessOrder: {
                 findUnique: jest.fn().mockResolvedValue({ businessProfileId: 'biz-1' }),
             },
-            businessProfile: { findUnique: jest.fn().mockResolvedValue({ ownerId: 'owner-1' }) },
+            businessProfile: { findUnique: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 'owner-1' }), findFirst: jest.fn(async ({ where } = {}) => (where && where.userId === 'owner-1' ? { id: 'biz-1', userId: 'owner-1' } : null)), },
+            businessEmployee: { findFirst: jest.fn().mockResolvedValue(null) },
             orderTracking: { upsert: jest.fn(), update: jest.fn() },
         };
         const req = {

@@ -132,7 +132,8 @@ exports.listBookings = async (req, res) => {
 
         const where = {};
         if (role === 'business') {
-            const profile = await prisma.businessProfile.findFirst({ where: { userId }, select: { id: true } });
+            // The owner, or staff with a trips or manifest right.
+            const profile = await require('../services/businessActor').actorProfile(prisma, req.user, ['transit.trips.view', 'transit.trips.manage', 'transit.manifests.view', 'transit.manifests.manage'], { id: true });
             if (profile) where.businessProfileId = profile.id;
             else return res.status(200).json({ success: true, bookings: [], hasMore: false });
         } else {
@@ -646,7 +647,9 @@ exports.getBoardingPolicy = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const { getTransitBoardingPolicy } = require('../services/transitBoardingService');
-        const policy = await getTransitBoardingPolicy(prisma, { businessUserId: req.user.id });
+        // Anyone acting for the business reads it (staff need to know how to board).
+        const actor = await require('../services/businessActor').resolveBusinessActor(prisma, req.user);
+        const policy = await getTransitBoardingPolicy(prisma, { businessUserId: actor ? actor.ownerUserId : req.user.id });
         return res.status(200).json({ success: true, policy });
     } catch (err) {
         return _boardingFail(res, err, '[transit.getBoardingPolicy] error');
@@ -658,6 +661,9 @@ exports.setBoardingPolicy = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const { setTransitBoardingPolicy } = require('../services/transitBoardingService');
+        // The owner, or a manager with settings.manage.
+        const actor = await require('../services/businessActor').resolveBusinessActor(prisma, req.user, { anyOf: ['settings.manage'] });
+        if (!actor) return res.status(403).json({ success: false, code: 'NOT_PERMITTED', message: 'Only the owner or a manager with settings rights can change this.' });
         const policy = await setTransitBoardingPolicy(prisma, {
             businessUserId: req.user.id,
             allowIdCheck: req.body && req.body.allowIdCheck,

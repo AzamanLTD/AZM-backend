@@ -17,12 +17,14 @@ const businessOrderService = require('../services/businessOrderService');
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-/** Load the BusinessProfile owned by the calling user (null if none). */
-async function _ownedProfile(prisma, userId) {
-    return prisma.businessProfile.findFirst({
-        where: { userId },
-        select: { id: true, businessName: true, kybStatus: true }
-    });
+// The business the caller acts for: the owner, or staff holding the right
+// (services/businessActor). Reading orders needs orders.view or
+// orders.manage; handing an order over needs orders.manage.
+const ORDER_READ = ['orders.view', 'orders.manage'];
+const ORDER_WORK = ['orders.manage'];
+async function _ownedProfile(prisma, user, anyOf) {
+    const { actorProfile } = require('../services/businessActor');
+    return actorProfile(prisma, user, anyOf, { id: true, businessName: true, kybStatus: true });
 }
 
 // =============================================================================
@@ -33,9 +35,9 @@ exports.getBusinessStats = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const userId = req.user.id;
-        const profile = await _ownedProfile(prisma, userId);
+        const profile = await _ownedProfile(prisma, req.user, ORDER_READ);
         if (!profile) {
-            return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
+            return res.status(403).json({ success: false, message: 'You do not have permission for this business\'s orders.' });
         }
 
         const stats = await businessOrderService.getBusinessStats(prisma, {
@@ -55,9 +57,9 @@ exports.listBusinessOrders = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const userId = req.user.id;
-        const profile = await _ownedProfile(prisma, userId);
+        const profile = await _ownedProfile(prisma, req.user, ORDER_READ);
         if (!profile) {
-            return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
+            return res.status(403).json({ success: false, message: 'You do not have permission for this business\'s orders.' });
         }
 
         const { status, customerId, productId, dateFrom, dateTo, limit, cursor } = req.query;
@@ -93,7 +95,7 @@ exports.getOrder = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Order not found.' });
         }
 
-        const profile = await _ownedProfile(prisma, userId);
+        const profile = await _ownedProfile(prisma, req.user, ORDER_READ);
         const isOwner = profile && profile.id === order.businessProfileId;
         const isCustomer = userId === order.customerId;
         if (!isOwner && !isCustomer) {
@@ -117,9 +119,9 @@ exports.markDelivered = async (req, res) => {
         const { orderId } = req.params;
         const { deliveryNotes } = req.body;
 
-        const profile = await _ownedProfile(prisma, userId);
+        const profile = await _ownedProfile(prisma, req.user, ORDER_WORK);
         if (!profile) {
-            return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
+            return res.status(403).json({ success: false, message: 'You do not have permission for this business\'s orders.' });
         }
 
         const order = await businessOrderService.markDelivered(prisma, {

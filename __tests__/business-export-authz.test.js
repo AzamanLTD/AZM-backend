@@ -3,7 +3,8 @@
 // Route-level proof for the AUTHORIZATION boundary on GET /api/business-os/export.
 //
 // business-export-route.test.js mocks requirePermission and authMiddleware, so it
-// proves the handler and the archive but not that `settings.manage` is enforced,
+// proves the handler and the archive but not that `settings.manage` (or
+// `finance.export`) is enforced,
 // nor that the tenant is derived from the user's own relationships.
 //
 // This file mounts the REAL router with the REAL middleware: real `protect`
@@ -30,6 +31,8 @@ const EMPLOYEE_ALLOWED = { id: 2, tokenVersion: 0, banStatus: 'ACTIVE', isDelete
 const EMPLOYEE_DENIED = { id: 3, tokenVersion: 0, banStatus: 'ACTIVE', isDeleted: false };
 const NO_BUSINESS = { id: 4, tokenVersion: 0, banStatus: 'ACTIVE', isDeleted: false };
 const ATTACKER = { id: 5, tokenVersion: 0, banStatus: 'ACTIVE', isDeleted: false };
+const FINANCE_CLERK = { id: 6, tokenVersion: 0, banStatus: 'ACTIVE', isDeleted: false };
+const PAYROLL_MANAGER = { id: 7, tokenVersion: 0, banStatus: 'ACTIVE', isDeleted: false };
 
 const BIZ_A = { id: 'biz-A', userId: 1, name: 'Alpha Traders' };
 const BIZ_B = { id: 'biz-B', userId: 99, name: 'Beta Holdings' };
@@ -39,9 +42,11 @@ const EMPLOYMENTS = {
     'biz-B:2': null,
     'biz-A:3': { businessProfileId: 'biz-A', userId: 3, status: 'ACTIVE', role: 'STAFF', permissions: ['orders.read'] },
     'biz-A:5': { businessProfileId: 'biz-A', userId: 5, status: 'ACTIVE', role: 'STAFF', permissions: ['settings.manage'] },
+    'biz-A:6': { businessProfileId: 'biz-A', userId: 6, status: 'ACTIVE', role: 'ACCOUNTANT', permissions: ['finance.view', 'finance.export'] },
+    'biz-A:7': { businessProfileId: 'biz-A', userId: 7, status: 'ACTIVE', role: 'MANAGER', permissions: ['settings.manage', 'payroll.view'] },
 };
 
-const USERS = { 1: OWNER, 2: EMPLOYEE_ALLOWED, 3: EMPLOYEE_DENIED, 4: NO_BUSINESS, 5: ATTACKER };
+const USERS = { 1: OWNER, 2: EMPLOYEE_ALLOWED, 3: EMPLOYEE_DENIED, 4: NO_BUSINESS, 5: ATTACKER, 6: FINANCE_CLERK, 7: PAYROLL_MANAGER };
 
 function buildPrisma() {
     const calls = { findMany: [] };
@@ -75,8 +80,9 @@ function buildPrisma() {
                 const w = where.businessProfileId_userId || {};
                 return EMPLOYMENTS[`${w.businessProfileId}:${w.userId}`] || null;
             }),
-            findMany: jest.fn(async ({ where }) => {
+            findMany: jest.fn(async ({ where, select }) => {
                 calls.findMany.push(['businessEmployee', where]);
+                calls.employeeSelect = select;
                 return [{ id: 'emp-1', businessProfileId: where.businessProfileId }];
             }),
         },
@@ -133,14 +139,14 @@ describe('export authorization — real middleware', () => {
         expect(prisma.businessOrder.findMany).not.toHaveBeenCalled();
     });
 
-    test('an employee WITHOUT settings.manage is refused with the exact contract', async () => {
+    test('an employee with neither settings.manage nor finance.export is refused with the exact contract', async () => {
         const { prisma } = buildPrisma();
         const res = await request(buildApp(prisma))
             .get('/api/business-os/export')
             .set('Authorization', `Bearer ${tokenFor(EMPLOYEE_DENIED)}`);
         expect(res.status).toBe(403);
-        expect(res.body.message).toBe('You do not have permission to perform this action. Required: settings.manage');
-        expect(res.body.requiredPermission).toBe('settings.manage');
+        expect(res.body.message).toBe('You do not have permission to perform this action. Required: settings.manage or finance.export');
+        expect(res.body.requiredPermission).toEqual(['settings.manage', 'finance.export']);
         expect(prisma.businessOrder.findMany).not.toHaveBeenCalled();
     });
 
@@ -153,6 +159,37 @@ describe('export authorization — real middleware', () => {
         expect(res.status).toBe(200);
         expect(res.headers['content-type']).toBe('application/zip');
         expect(Buffer.from(res.body).slice(0, 2).toString()).toBe('PK');
+    });
+
+    test('an employee holding only finance.export gets a zip', async () => {
+        const { prisma } = buildPrisma();
+        const res = await request(buildApp(prisma))
+            .get('/api/business-os/export')
+            .set('Authorization', `Bearer ${tokenFor(FINANCE_CLERK)}`);
+        expect(res.status).toBe(200);
+        expect(res.headers['content-type']).toBe('application/zip');
+    });
+
+    test('the employee sheet never carries kiosk PINs, emergency contacts or notes; pay only for payroll rights', async () => {
+        const secret = ['pinCode', 'emergencyContact', 'notes', 'permissions', 'smartRouteId'];
+        const pay = ['salaryAmount', 'hourlyRate', 'accruedWages', 'payrollType'];
+        const selectFor = async (user) => {
+            const { prisma, calls } = buildPrisma();
+            const res = await request(buildApp(prisma)).get('/api/business-os/export').set('Authorization', `Bearer ${tokenFor(user)}`);
+            expect(res.status).toBe(200);
+            return Object.keys(calls.employeeSelect || {});
+        };
+        const manager = await selectFor(EMPLOYEE_ALLOWED); // settings.manage, no payroll right
+        expect(manager).toEqual(expect.arrayContaining(['id', 'role', 'status', 'hireDate']));
+        for (const k of [...secret, ...pay]) expect(manager).not.toContain(k);
+
+        const payroll = await selectFor(PAYROLL_MANAGER); // settings.manage + payroll.view
+        expect(payroll).toEqual(expect.arrayContaining(pay));
+        for (const k of secret) expect(payroll).not.toContain(k);
+
+        const owner = await selectFor(OWNER);
+        expect(owner).toEqual(expect.arrayContaining(pay));
+        for (const k of secret) expect(owner).not.toContain(k);
     });
 
     test('the owner gets a zip', async () => {

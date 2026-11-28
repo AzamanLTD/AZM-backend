@@ -11,9 +11,15 @@ const logger = require('../src/config/logger');
 const locationSvc = require('../services/businessLocationService');
 
 // Shared ownership check — load the BusinessProfile owned by the caller.
-const _ownedProfile = async (prisma, userId) => {
-  const profile = await prisma.businessProfile.findFirst({ where: { userId } });
-  if (!profile) throw Object.assign(new Error('No business profile found.'), { status: 404 });
+// The business the caller acts for (services/businessActor): the owner, or
+// staff with locations.manage (branches) or restaurant.tables.manage (tables).
+const _ownedProfile = async (prisma, user, anyOf = ['locations.manage']) => {
+  const { resolveBusinessActor, actorProfile } = require('../services/businessActor');
+  if (!(await resolveBusinessActor(prisma, user))) {
+    throw Object.assign(new Error('No business profile found.'), { status: 404 });
+  }
+  const profile = await actorProfile(prisma, user, anyOf);
+  if (!profile) throw Object.assign(new Error('You do not have permission for this.'), { status: 403 });
   if (profile.isSuspended) {
     throw Object.assign(
       new Error('Your business account is suspended. Contact support.'),
@@ -32,7 +38,7 @@ const _err = (res, err) => {
 exports.createLocation = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    const profile = await _ownedProfile(prisma, req.user.id);
+    const profile = await _ownedProfile(prisma, req.user, ['locations.manage']);
     const location = await locationSvc.createLocation(prisma, { businessProfileId: profile.id, ...req.body });
     return res.status(201).json({ success: true, location });
   } catch (err) { return _err(res, err); }
@@ -42,7 +48,7 @@ exports.createLocation = async (req, res) => {
 exports.listMyLocations = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    const profile = await _ownedProfile(prisma, req.user.id);
+    const profile = await _ownedProfile(prisma, req.user, ['locations.manage', 'restaurant.tables.manage', 'reservations.view', 'reservations.manage']);
     const locations = await locationSvc.listMyLocations(prisma, { businessProfileId: profile.id });
     return res.json({ success: true, locations });
   } catch (err) { return _err(res, err); }
@@ -63,7 +69,7 @@ exports.getPublicLocations = async (req, res) => {
 exports.updateLocation = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    const profile = await _ownedProfile(prisma, req.user.id);
+    const profile = await _ownedProfile(prisma, req.user, ['locations.manage']);
     const location = await locationSvc.updateLocation(prisma, {
       businessProfileId: profile.id, locationId: req.params.locationId, updates: req.body,
     });
@@ -75,7 +81,7 @@ exports.updateLocation = async (req, res) => {
 exports.deleteLocation = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    const profile = await _ownedProfile(prisma, req.user.id);
+    const profile = await _ownedProfile(prisma, req.user, ['locations.manage']);
     await locationSvc.deleteLocation(prisma, { businessProfileId: profile.id, locationId: req.params.locationId });
     return res.json({ success: true });
   } catch (err) { return _err(res, err); }
@@ -102,7 +108,7 @@ exports.searchNearby = async (req, res) => {
 exports.createTable = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    const profile = await _ownedProfile(prisma, req.user.id);
+    const profile = await _ownedProfile(prisma, req.user, ['restaurant.tables.manage', 'locations.manage']);
     const table = await locationSvc.createTable(prisma, {
       businessProfileId: profile.id, locationId: req.params.locationId, label: req.body.label,
     });
@@ -117,7 +123,7 @@ exports.createTable = async (req, res) => {
 exports.listTables = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    const profile = await _ownedProfile(prisma, req.user.id);
+    const profile = await _ownedProfile(prisma, req.user, ['restaurant.tables.manage', 'restaurant.dinein.manage', 'locations.manage']);
     const tables = await locationSvc.listTables(prisma, { businessProfileId: profile.id, locationId: req.params.locationId });
     return res.json({ success: true, tables });
   } catch (err) { return _err(res, err); }
@@ -127,7 +133,7 @@ exports.listTables = async (req, res) => {
 exports.deleteTable = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    const profile = await _ownedProfile(prisma, req.user.id);
+    const profile = await _ownedProfile(prisma, req.user, ['restaurant.tables.manage', 'locations.manage']);
     await locationSvc.deleteTable(prisma, { businessProfileId: profile.id, tableId: req.params.tableId });
     return res.json({ success: true });
   } catch (err) { return _err(res, err); }

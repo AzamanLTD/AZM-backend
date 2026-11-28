@@ -221,7 +221,8 @@ exports.cancelReservation = async (req, res) => {
 // reservations or front-desk right. The lifecycle is called with the
 // business's owner id (what it compares), so staff act for the business.
 const RESERVATION_WORK = ['reservations.manage', 'hotel.front_desk.manage'];
-const RESERVATION_READ = ['reservations.view', 'reservations.manage', 'hotel.front_desk.manage'];
+// hotel.guests.view: concierge and guest-relations staff read who is booked and staying.
+const RESERVATION_READ = ['reservations.view', 'reservations.manage', 'hotel.front_desk.manage', 'hotel.guests.view'];
 const _reservationActor = async (prisma, req, anyOf) => {
     const { resolveBusinessActor } = require('../services/businessActor');
     return resolveBusinessActor(prisma, req.user, { anyOf });
@@ -553,7 +554,9 @@ exports.getReservation = async (req, res) => {
             },
         });
         if (!r) return res.status(404).json({ success: false, message: 'Reservation not found.' });
-        const profile = await prisma.businessProfile.findFirst({ where: { userId }, select: { id: true } });
+        // The business's side: the owner, or staff with a reservations right.
+        const profile = r.customerId === userId ? null
+            : await require('../services/businessActor').actorProfile(prisma, req.user, RESERVATION_READ, { id: true });
         const isOwner = profile?.id === r.businessProfileId;
         if (r.customerId !== userId && !isOwner)
             return res.status(403).json({ success: false, message: 'Forbidden.' });
@@ -617,7 +620,9 @@ exports.counterProposeReservation = async (req, res) => {
             include: { businessProfile: { select: { userId: true, businessName: true } } }
         });
         if (!reservation) return res.status(404).json({ success: false, message: 'Reservation not found.' });
-        if (reservation.businessProfile.userId !== req.user.id) {
+        // The owner, or staff with reservations.manage / hotel.front_desk.manage.
+        const actor = await _reservationActor(req.prisma || req.app.get('prisma'), req, RESERVATION_WORK);
+        if (!actor || actor.businessProfileId !== reservation.businessProfileId) {
             return res.status(403).json({ success: false, message: 'Not authorized.' });
         }
         if (reservation.status !== 'PENDING') {

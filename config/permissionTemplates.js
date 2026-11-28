@@ -158,6 +158,9 @@ const ROLE_TEMPLATES = {
       'marketing.view', 'marketing.publish', 'marketing.promotions.manage',
       'reviews.view', 'reviews.respond', 'showcase.manage', 'followers.broadcast', 'storefront.manage',
       'notifications.view', 'analytics.view',
+      // A manager of a shop runs its stock too (the template had no retail
+      // rights at all).
+      'retail.view', 'retail.manage',
     ],
     system: true,
   },
@@ -354,7 +357,9 @@ const EMPLOYEE_ROLE_TEMPLATES = {
   WAITER: {
     label: 'Waiter',
     description: 'Restaurant floor: tables, menu, order entry.',
-    permissions: ['shifts.view', 'restaurant.menu.view', 'orders.view', 'orders.manage', 'feedback.give', 'feedback.view'],
+    // A waiter opens and runs table tabs (dine-in) and seats guests (tables);
+    // without these a default waiter could not take a table's order.
+    permissions: ['shifts.view', 'restaurant.menu.view', 'orders.view', 'orders.manage', 'restaurant.dinein.manage', 'restaurant.tables.manage', 'feedback.give', 'feedback.view'],
     system: true,
   },
   CHEF: {

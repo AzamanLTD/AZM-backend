@@ -69,7 +69,7 @@ describe('front desk staff', () => {
         const r = res();
         await ctrl.listBusinessReservations(req, r);
         expect(r.status).toHaveBeenCalledWith(200);
-        expect(resolveBusinessActor.mock.calls[0][2].anyOf).toEqual(['reservations.view', 'reservations.manage', 'hotel.front_desk.manage']);
+        expect(resolveBusinessActor.mock.calls[0][2].anyOf).toEqual(['reservations.view', 'reservations.manage', 'hotel.front_desk.manage', 'hotel.guests.view']);
         const prisma = req.app.get('prisma');
         expect(prisma.reservation.findMany.mock.calls[0][0].where).toEqual({ businessProfileId: 'bp-h' });
     });

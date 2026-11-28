@@ -43,4 +43,19 @@ const resolveBusinessActor = async (prisma, user, { anyOf = [] } = {}) => {
     };
 };
 
-module.exports = { resolveBusinessActor, hasPermission: has };
+/**
+ * The business profile the caller acts for, when they hold one of `anyOf`
+ * (the owner always does). null when they are not the owner or an ACTIVE
+ * employee, or lack the right. `select` as for prisma.businessProfile.
+ */
+const actorProfile = async (prisma, user, anyOf = [], select = undefined) => {
+    const actor = await resolveBusinessActor(prisma, user, { anyOf });
+    if (!actor) return null;
+    const profile = await prisma.businessProfile.findUnique({
+        where: { id: actor.businessProfileId },
+        ...(select ? { select } : {}),
+    });
+    return profile ? Object.assign(profile, { _actor: actor }) : null;
+};
+
+module.exports = { resolveBusinessActor, actorProfile, hasPermission: has };

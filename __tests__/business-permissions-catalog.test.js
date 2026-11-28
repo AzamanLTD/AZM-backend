@@ -118,18 +118,25 @@ describe('Module 01 — permissions catalog', () => {
             const files = fs.readdirSync(routesDir).filter((f) => f.endsWith('.js'));
             expect(files.length).toBeGreaterThan(0);
 
-            const keyRe = /requirePermission\('([^']+)'\)/g;
+            // requirePermission('key') or requirePermission(['key', 'other']):
+            // every key in the list must be in the catalog.
+            const callRe = /requirePermission\((\[[^\]]*\]|'[^']+')\)/g;
             const unknown = [];
+            let lists = 0;
             for (const file of files) {
                 const src = fs.readFileSync(path.join(routesDir, file), 'utf8');
                 let match;
-                while ((match = keyRe.exec(src)) !== null) {
-                    if (!ALL_KEYS.includes(match[1])) {
-                        unknown.push(`${file}: ${match[1]}`);
+                while ((match = callRe.exec(src)) !== null) {
+                    const keys = [...match[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+                    if (match[1].startsWith('[')) lists += 1;
+                    if (!keys.length) unknown.push(`${file}: empty list`);
+                    for (const k of keys) {
+                        if (!ALL_KEYS.includes(k)) unknown.push(`${file}: ${k}`);
                     }
                 }
             }
             expect(unknown).toEqual([]);
+            expect(lists).toBeGreaterThan(0); // the list form is parsed, not skipped
         });
     });
 });
