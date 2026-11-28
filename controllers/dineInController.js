@@ -1,4 +1,5 @@
 const dineInTabService = require('../services/dineInTabService');
+const billRequests = require('../services/dineInBillRequestService');
 const { resolvePermissions, resolveBusinessContext } = require('../middleware/requirePermission');
 
 const serviceOptions = (req, extra = {}) => ({
@@ -126,7 +127,7 @@ exports.getMyTabs = async (req, res) => {
             set: req.query.set || 'active',
             limit: req.query.limit,
         });
-        return res.json({ success: true, tabs });
+        return res.json({ success: true, tabs: await billRequests.withBillRequests(prisma, tabs) });
     } catch (err) {
         return res.status(err.httpStatus || 500).json({ success: false, message: err.httpStatus ? err.message : 'Your tabs could not load.' });
     }
@@ -164,7 +165,8 @@ exports.getTab = async (req, res) => {
                 select: { id: true, bizId: true, businessName: true, logoUrl: true },
             })
             : tab?.businessProfile;
-        res.json({ success: true, tab: tab ? { ...tab, table, businessProfile: business } : tab });
+        const [marked] = tab ? await billRequests.withBillRequests(prisma, [{ ...tab, businessProfileId: tab.businessProfileId || business?.id }]) : [tab];
+        res.json({ success: true, tab: tab ? { ...tab, table, businessProfile: business, billRequestedAt: marked ? marked.billRequestedAt || null : null } : tab });
     } catch (err) { res.status(400).json({ success: false, message: err.message }); }
 };
 
@@ -178,8 +180,25 @@ exports.getOpenTabs = async (req, res) => {
             userId: req.user.id,
             status: req.query.status,
         }));
-        res.json({ success: true, tabs });
+        // Which tables asked for the bill (the waiter's screen shows them).
+        res.json({ success: true, tabs: await billRequests.withBillRequests(prisma, (tabs || []).map((t) => ({ ...t, businessProfileId: t.businessProfileId || businessProfileId }))) });
     } catch (err) { res.status(400).json({ success: false, message: err.message });
+    }
+};
+
+// POST /api/dine-in/tabs/:tabId/request-bill — the customer asks for the bill.
+exports.requestBill = async (req, res) => {
+    try {
+        const prisma = req.prisma || req.app.get('prisma');
+        const out = await billRequests.requestBill(prisma, {
+            tabId: req.params.tabId,
+            customerId: req.user.id,
+            io: req.app.get('io') || null,
+        });
+        return res.json(out);
+    } catch (err) {
+        if (err.httpStatus) return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+        return res.status(500).json({ success: false, message: 'We could not ask for the bill just now. Please ask your waiter.' });
     }
 };
 

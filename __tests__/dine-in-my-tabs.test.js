@@ -15,7 +15,8 @@ describe('my tabs', () => {
     test('active: only the caller\'s open and bill-ready tabs, bounded', async () => {
         const { status, payload, findMany } = await call({});
         expect(status).toBe(200);
-        expect(payload).toEqual({ success: true, tabs: [{ id: 't1' }] });
+        // billRequestedAt: when the table asked for the bill (null: not asked).
+        expect(payload).toEqual({ success: true, tabs: [{ id: 't1', billRequestedAt: null }] });
         const args = findMany.mock.calls[0][0];
         expect(args.where).toEqual({ customerId: 10, status: { in: ['OPEN', 'FINALIZED'] } });
         expect(args.take).toBe(30);

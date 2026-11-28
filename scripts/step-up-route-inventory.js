@@ -250,6 +250,7 @@ const REGISTRY = {
     'businessRoutes.js|POST|/invoices/:invoiceId/pay': R(CLASS.CUSTOMER_GAP, 'customer pays a business invoice; KYC(pay) gated, no action-bound step-up'),
     'storefrontRoutes.js|POST|/:businessProfileId/order': R(CLASS.CUSTOMER_GAP, 'storefront checkout; no action-bound step-up'),
     'storefrontCheckoutIntegrityRoutes.js|POST|/:businessProfileId/order': R(CLASS.CUSTOMER_GAP, 'storefront checkout (integrity variant); no action-bound step-up'),
+    'dineInRoutes.js|POST|/tabs/:tabId/request-bill': R(CLASS.NON_VALUE, 'asks the restaurant for the bill (a notification); no value moves'),
     'dineInRoutes.js|POST|/tabs/:tabId/pay': R(CLASS.CUSTOMER_GAP, 'customer pays a dine-in tab; KYC(pay) + 2FA, no action-bound step-up'),
 };
 
