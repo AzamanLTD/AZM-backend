@@ -69,9 +69,9 @@ const FEE_POINTS = Object.freeze([
     {
         id: 'escrow.refundRules',
         flow: 'MARKETPLACE',
-        name: 'When the booking fee is given back',
+        name: 'When the Azaman fee is given back',
         status: 'LIVE',
-        summary: 'Applies to stays and seats paid in the app when the booking is refunded.',
+        summary: 'Applies when a payment held in Azaman (a stay, a seat, a store order, any escrow) is refunded. A transaction that did not take place gives the fee back.',
         when: 'At the refund.',
         payer: '—',
         refunds: [],
@@ -79,6 +79,8 @@ const FEE_POINTS = Object.freeze([
             { key: 'feeRefund.BUSINESS_CANCELLED', label: 'The business cancels', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.BUSINESS_CANCELLED', cause: 'BUSINESS_CANCELLED' } },
             { key: 'feeRefund.CUSTOMER_CANCELLED', label: 'The customer cancels', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.CUSTOMER_CANCELLED', cause: 'CUSTOMER_CANCELLED' } },
             { key: 'feeRefund.NO_SHOW', label: 'The customer does not show', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.NO_SHOW', cause: 'NO_SHOW' }, caveat: 'Applies to a no-show refunded in full. When the business charges a no-show penalty, the fee is kept.' },
+            { key: 'feeRefund.EXPIRED', label: 'Nobody acted in time (expired)', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.EXPIRED', cause: 'EXPIRED' }, caveat: 'A request the business never answered, or a held payment that expired with nothing done.' },
+            { key: 'feeRefund.DISPUTE_REFUNDED', label: 'A dispute is ruled for the payer', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.DISPUTE_REFUNDED', cause: 'DISPUTE_REFUNDED' } },
         ],
         revenueSources: [],
         volume: null,
@@ -201,14 +203,14 @@ const FEE_POINTS = Object.freeze([
         flow: 'WALLET',
         name: 'Wallet withdrawal platform fee',
         status: 'LIVE',
-        summary: 'A percentage on POST /api/wallet/withdraw. It is set to 0% today.',
+        summary: 'A percentage on every wallet withdrawal (MoMo, Binance ID or an external wallet), taken out of the amount.',
         when: 'At the request, taken out of the amount.',
         payer: 'Customer',
-        refunds: ['An admin rejection returns the full amount; the fee bookkeeping on that path is unclear.'],
-        params: [pct('fee.walletPlatform.pct', 'Fee on the amount', none('Turning this above 0% would break these withdrawals today: the profit log has no source for it (CRYPTO_WITHDRAWAL_FEE is not in the enum). Fix that first.'), { modelDefault: 0 })],
-        revenueSources: [],
-        volume: null,
-        caveats: ['Do not raise this from the old Fee Engine either until the profit-source bug is fixed.'],
+        refunds: ['An admin rejection returns the full amount, fee included; the fee comes back out of revenue.'],
+        params: [pct('fee.walletPlatform.pct', 'Fee on the amount', gs('cryptoPlatformFeePct'), { modelDefault: 0 })],
+        revenueSources: ['WITHDRAWAL_FEE'],
+        volume: 'walletWithdrawals',
+        caveats: ['Network gas on external wallets is a separate fee (above).'],
     },
 
     // ── P2P ─────────────────────────────────────────────────────────────────
@@ -394,6 +396,12 @@ const VOLUME_SOURCES = Object.freeze({
     peerTransfers: { sql: (from, to) => Prisma.sql`
         SELECT "amount" AS amt FROM "PeerTransfer"
         WHERE "status" = 'COMPLETED' AND "createdAt" >= ${from} AND "createdAt" < ${to}` },
+    // Wallet withdrawals requested (the platform fee is taken at the request);
+    // rejected and failed ones are left out.
+    walletWithdrawals: { sql: (from, to) => Prisma.sql`
+        SELECT "amount" AS amt FROM "Withdrawal"
+        WHERE "status" NOT IN ('REJECTED', 'FAILED')
+          AND "createdAt" >= ${from} AND "createdAt" < ${to}` },
     cryptoWithdrawals: { sql: (from, to) => Prisma.sql`
         SELECT ABS("amountUsdc") AS amt FROM "TransactionHistory"
         WHERE "type" = 'WITHDRAWAL_CRYPTO' AND "status" = 'COMPLETED'

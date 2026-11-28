@@ -38,6 +38,34 @@ exports.generateCheckInQR = async (req, res) => {
     }
 };
 
+/**
+ * Whose business the caller checks guests in for: the owner themselves, or an
+ * ACTIVE employee whose role grants reservations.manage (front-desk staff).
+ * Returns the business owner's user id, which the check-in authority
+ * compares with the reservation's business: a QR from another business is
+ * still refused. Without a business or the permission, the caller's own id
+ * (the authority then refuses).
+ */
+// { ownerId, transit }: transit — the actor may also see the passenger's
+// transit bookings in an AZM-ID search (owner, or staff with a transit
+// manifest permission); front-desk staff with only reservations.manage see
+// the reservations.
+const _checkInActor = async (prisma, user) => {
+    const { resolveBusinessContext, resolvePermissions } = require('../middleware/requirePermission');
+    const context = await resolveBusinessContext(prisma, user);
+    if (!context || context.isBusinessOwner) return { ownerId: user.id, transit: true };
+    const permissions = await resolvePermissions(prisma, user.id, context.businessProfileId);
+    const all = permissions.includes('*');
+    if (!all && !permissions.includes('reservations.manage')) return { ownerId: user.id, transit: true };
+    const business = await prisma.businessProfile.findUnique({ where: { id: context.businessProfileId }, select: { userId: true } });
+    if (!business || !business.userId) return { ownerId: user.id, transit: true };
+    const transit = all || permissions.includes('transit.manifests.view') || permissions.includes('transit.manifests.manage');
+    return { ownerId: business.userId, transit };
+};
+const _checkInActorOwnerId = async (prisma, user) => (await _checkInActor(prisma, user)).ownerId;
+exports._checkInActorOwnerId = _checkInActorOwnerId;
+exports._checkInActor = _checkInActor;
+
 // POST /api/marketplace/business/checkin — business scans QR or searches by AZM-ID
 exports.businessCheckIn = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -46,19 +74,23 @@ exports.businessCheckIn = async (req, res) => {
         const { token, azamanId, reservationId } = req.body;
 
         if (token) {
-            // QR scan path
+            // QR scan path: the owner, or front-desk staff with
+            // reservations.manage for that business.
             const result = await qrSvc.verifyAndCheckIn(prisma, {
-                token, businessUserId: req.user.id,
+                token, businessUserId: await _checkInActorOwnerId(prisma, req.user),
             });
             return res.status(200).json(result);
         } else if (azamanId) {
             // Manual AZM-ID search path: reservations, and the passenger's
             // transit bookings with what staff need for an ID check.
             const boarding = require('../services/transitBoardingService');
+            const actor = await _checkInActor(prisma, req.user);
             const found = await qrSvc.searchByAzamanId(prisma, {
-                azamanId: boarding.normalizeAzamanId(azamanId), businessUserId: req.user.id,
+                azamanId: boarding.normalizeAzamanId(azamanId), businessUserId: actor.ownerId,
             });
-            const result = await boarding.enrichAzamanIdSearch(prisma, { businessUserId: req.user.id, result: found });
+            const result = actor.transit
+                ? await boarding.enrichAzamanIdSearch(prisma, { businessUserId: actor.ownerId, result: found })
+                : found;
             return res.status(200).json({ success: true, ...result });
         } else if (reservationId) {
             // A stay paid in the app checks in only by the guest's QR.
@@ -84,7 +116,7 @@ exports.businessCheckIn = async (req, res) => {
         }
         // A refused one-use token, or a paid stay scanned before its check-in
         // opens, is a client conflict, not a bad request body.
-        const status = err && (err.code === 'QR_TOKEN_ALREADY_USED' || err.code === 'QR_CHECKIN_NOT_OPEN') ? 409 : 400;
+        const status = err && (err.code === 'QR_TOKEN_ALREADY_USED' || err.code === 'QR_CHECKIN_NOT_OPEN' || err.code === 'QR_CHECKIN_REQUIRED') ? 409 : 400;
         return res.status(status).json({ success: false, code: err.code, message: err.message });
     }
 };
@@ -349,9 +381,10 @@ exports.createTransitTrip = async (req, res) => {
         if (!vehicle || vehicle.businessProfileId !== profile.id)
             return res.status(403).json({ success: false, message: 'Vehicle not found for this business.' });
 
-        // Get seat count from seat map
+        // Seat count from the seat map: real seats only, never walkways or
+        // empty cells (transitSeatLayout).
         const seatMap = await prisma.transitSeatMap.findUnique({ where: { vehicleId } });
-        const availableSeats = seatMap ? seatMap.layout.length : vehicle.capacity;
+        const availableSeats = seatMap ? require('../services/transitSeatLayout').bookableSeats(seatMap.layout).length : vehicle.capacity;
 
         const trip = await prisma.transitTrip.create({
             data: {
@@ -539,14 +572,14 @@ exports.setSeatMap = async (req, res) => {
         if (!vehicle || vehicle.businessProfileId !== profile.id)
             return res.status(403).json({ success: false, message: 'Vehicle not found for this business.' });
 
-        const seatMap = await prisma.transitSeatMap.upsert({
-            where: { vehicleId },
-            update: { layout, rows, cols },
-            create: { vehicleId, layout, rows, cols },
-        });
-
+        // Same save as PUT /api/marketplace-seat-map/:tripId.
+        const { saveVehicleSeatMap } = require('../services/transitSeatLayout');
+        const { seatMap } = await saveVehicleSeatMap(prisma, { vehicleId, layout, rows, cols });
         return res.status(200).json({ success: true, seatMap });
     } catch (err) {
+        if (err && (err.code === 'SEAT_MAP_INVALID' || err.code === 'SEAT_MAP_BOOKED_SEATS')) {
+            return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message, ...(err.detail || {}) });
+        }
         return res.status(500).json({ success: false, message: err.message });
     }
 };
@@ -579,9 +612,14 @@ exports.transitBoarding = async (req, res) => {
     const prisma = req.prisma || req.app.get('prisma');
     try {
         const token = req.body.token || req.body.code;
+        // The owner, or staff with transit.manifests.manage (drivers,
+        // conductors), board for the business.
+        const { resolveBusinessActor } = require('../services/businessActor');
+        const boardingActor = await resolveBusinessActor(prisma, req.user, { anyOf: ['transit.manifests.manage'] });
+        const boardAs = boardingActor ? boardingActor.ownerUserId : req.user.id;
         const { verifyTransitTokenAndBoard } = require('../services/qrCheckInService');
         const result = await verifyTransitTokenAndBoard(prisma, {
-            token, businessUserId: req.user.id
+            token, businessUserId: boardAs
         });
         res.json(result);
     } catch (err) {
