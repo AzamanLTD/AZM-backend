@@ -16,7 +16,6 @@ const PERMISSION_KEYS = {
   governance: [
     { key: 'settings.manage',        label: 'Manage business settings',  module: 'Governance' },
     { key: 'locations.manage',        label: 'Manage locations',          module: 'Governance' },
-    { key: 'team_access.manage',      label: 'Manage portal access',       module: 'Governance' },
     { key: 'audit.view',              label: 'View activity log',         module: 'Governance' },
   ],
   employees: [
@@ -292,6 +291,11 @@ const ROLE_TEMPLATES = {
 // preserved as-is (harmless — they simply never match a route key).
 const LEGACY_ALIASES = {
   '*': ['*'],
+  // Retired 28 Nov 2026: 'Manage portal access' duplicated 'Change
+  // permissions' (employees.permissions) and no route ever checked it. A
+  // stored copy normalizes to nothing, so it grants nothing and does not
+  // block later edits to that person's permissions.
+  'team_access.manage': [],
   manage_employees: ['employees.view', 'employees.create', 'employees.update', 'employees.terminate'],
   view_finance: ['finance.view'],
   process_payroll: ['payroll.process'],
