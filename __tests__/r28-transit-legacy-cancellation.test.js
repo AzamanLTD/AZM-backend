@@ -362,9 +362,13 @@ describeOrSkip('r28 P0-C: legacy transit booking cancellation is canonical, tran
         expect((await prisma.transitBooking.findUnique({ where: { id: booking.id } })).status).toBe('CANCELLED');
         expect(await refundLedgerCount(escrowId)).toBe(1);
         expect(await historyCount(customer.id, 'TICKET_ESCROW_REFUND')).toBe(1);
+        // The price always comes back. The 0.5% fee depends on who won: the
+        // owner cancelling refunds it (the business cancelled), the customer
+        // cancelling keeps it (feeRefundPolicy). Either way, exactly once.
+        const ownerWon = outcomes[1].alreadyCancelled === false;
         const payer = await snap(customer.id);
         expect(payer.locked).toBeCloseTo(0, 6);
-        expect(payer.available).toBeCloseTo(500 - 40.2 + 40, 6);
+        expect(payer.available).toBeCloseTo(ownerWon ? 500 : 500 - 40.2 + 40, 6);
         // Capacity restored exactly once (no double increment).
         expect(await tripCapacity(ctx.trip.id)).toBe(30);
         expect(await seatRows(booking.id)).toBe(0);
