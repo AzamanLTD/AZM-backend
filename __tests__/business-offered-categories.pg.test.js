@@ -698,9 +698,12 @@ run('Business offered-categories contract (real PostgreSQL)', () => {
         };
         // An infrastructure-level failure the service cannot classify as
         // validation — must surface as 500, never swallowed into a 400.
-        const brokenPrisma = {
-            $transaction: () => Promise.reject(new Error('connection terminated'))
-        };
+        // Every database call fails (the controller first resolves who acts
+        // for the business, then writes in a transaction).
+        const fail = () => Promise.reject(new Error('connection terminated'));
+        const brokenPrisma = new Proxy({}, {
+            get: (_t, prop) => (prop === '$transaction' ? fail : new Proxy({}, { get: () => fail })),
+        });
         await ctrl.updateBusinessProfile(
             { app: { get: () => brokenPrisma }, user: { id: 'does-not-matter' }, body: { businessName: 'OffCat Biz Renamed' } },
             res
