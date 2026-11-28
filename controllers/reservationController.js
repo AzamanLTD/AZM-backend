@@ -440,8 +440,6 @@ exports.reportIdCheckIn = async (req, res) => {
     }
 };
 
-// GET/PUT /api/reservations/policy/checkin — may staff check guests in by ID?
-// Read: anyone acting for the business. Change: the owner or settings.manage.
 // GET /api/reservations/policy/penalties — the hotel's cancellation and
 // no-show terms for paid stays, and Azaman's limits (anyone acting for the
 // business reads them). PUT changes them (owner or settings.manage).
@@ -483,6 +481,8 @@ exports.setStayPenaltyTerms = async (req, res) => {
     }
 };
 
+// GET/PUT /api/reservations/policy/checkin — may staff check guests in by ID?
+// Read: anyone acting for the business. Change: the owner or settings.manage.
 exports.getCheckInPolicy = async (req, res) => {
     try {
         const prisma = req.app.get('prisma');

@@ -55,6 +55,32 @@ describe('the terms a paying guest gets', () => {
         expect(terms.isLateCancellation(null, start, Date.now())).toBe(false);
     });
 
+    test('from the check-in day, cancelling costs the larger of the late and no-show shares', () => {
+        const t = { lateCancelHours: 48, lateCancelBps: 1000, noShowBps: 2500 };
+        const start = new Date('2026-12-10T00:00:00Z');
+        expect(terms.cancellationShareBps(t, start, new Date('2026-12-07T12:00:00Z').getTime())).toBe(0);
+        expect(terms.cancellationShareBps(t, start, new Date('2026-12-09T12:00:00Z').getTime())).toBe(1000);
+        expect(terms.cancellationShareBps(t, start, new Date('2026-12-10T11:00:00Z').getTime())).toBe(2500);
+        // No late window, but a no-show share: free before the day, the no-show share on it.
+        const noWindow = { lateCancelHours: 0, lateCancelBps: 0, noShowBps: 1000 };
+        expect(terms.cancellationShareBps(noWindow, start, new Date('2026-12-09T23:00:00Z').getTime())).toBe(0);
+        expect(terms.cancellationShareBps(noWindow, start, new Date('2026-12-10T09:00:00Z').getTime())).toBe(1000);
+    });
+
+    test('the terms carry the exact moment a cancellation becomes late', async () => {
+        const hotelRow = { businessMeta: { stayPenalties: { lateCancelHours: 24, lateCancelBps: 1000, noShowBps: 0 } } };
+        const t = await terms.termsForBooking(revisions([]), hotelRow, new Date('2026-12-01T10:00:00Z'), { startDatetime: new Date('2026-12-10T00:00:00Z') });
+        expect(t.lateFrom).toBe('2026-12-09T00:00:00.000Z');
+    });
+
+    test('the terms the app showed must match the terms in force', () => {
+        const live = { lateCancelHours: 24, lateCancelBps: 1000, noShowBps: 500 };
+        expect(terms.termsMatch({ lateCancelHours: 24, lateCancelBps: 1000, noShowBps: 500 }, live)).toBe(true);
+        expect(terms.termsMatch({ lateCancelHours: 24, lateCancelBps: 0, noShowBps: 500 }, live)).toBe(false);
+        expect(terms.termsMatch(null, live)).toBe(false);
+        expect(terms.chargesNothing({ lateCancelHours: 24, lateCancelBps: 0, noShowBps: 0 })).toBe(true);
+    });
+
     test('a booking made before the terms existed carries none', () => {
         expect(terms.bookingTerms({ metadata: { paidStay: true } })).toBeNull();
         expect(terms.bookingTerms({ metadata: { stayTerms: { lateCancelHours: 24, lateCancelBps: 1500, noShowBps: 800 } } }))
@@ -65,19 +91,23 @@ describe('the terms a paying guest gets', () => {
 describe('the hotel saves its terms', () => {
     const prismaFor = () => {
         const business = { id: 'bp-1', businessMeta: { stayCheckIn: { allowIdCheck: true } } };
-        return {
+        const db = {
             business,
             ...revisions([{ key: 'stayPenalty.maxNoShowBps', kind: 'bps', valueInt: 1500, effectiveAt: new Date(), createdAt: new Date() }]),
+            $executeRaw: jest.fn(async () => 1),
             businessProfile: {
                 findUnique: jest.fn(async () => business),
                 update: jest.fn(async ({ data }) => Object.assign(business, data)),
             },
         };
+        db.$transaction = jest.fn(async (fn) => fn(db));
+        return db;
     };
 
-    test('within the limits: saved beside the other settings', async () => {
+    test('within the limits: saved beside the other settings, with the row locked', async () => {
         const prisma = prismaFor();
         const out = await terms.setHotelTerms(prisma, { businessProfileId: 'bp-1', lateCancelHours: 24, lateCancelBps: 1000, noShowBps: 1500 });
+        expect(prisma.$executeRaw).toHaveBeenCalledTimes(1);
         expect(out.terms).toEqual({ lateCancelHours: 24, lateCancelBps: 1000, noShowBps: 1500 });
         expect(prisma.business.businessMeta.stayCheckIn).toEqual({ allowIdCheck: true });
         expect(prisma.business.businessMeta.stayPenalties).toEqual(expect.objectContaining({ lateCancelHours: 24, noShowBps: 1500 }));
@@ -125,6 +155,13 @@ describe('cancelling a paid stay', () => {
     };
 
     beforeEach(() => jest.clearAllMocks());
+
+    test('on the check-in day: the larger share, so a no-show cannot be dodged', async () => {
+        const started = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+        const prisma = prismaWith(stay(started, { lateCancelHours: 0, lateCancelBps: 0, noShowBps: 1500 }));
+        await lifecycle.cancelReservation(prisma, { reservationId: 'r-1', customerId: 10 });
+        expect(escrowMock._splitReleaseFundedEscrowTx.mock.calls[0][1]).toEqual(expect.objectContaining({ penaltyPct: 0.15, reason: 'Cancelled on the check-in day' }));
+    });
 
     test('inside the late window: the hotel keeps its share, the rest comes back', async () => {
         const soon = new Date(Date.now() + 12 * 3600 * 1000).toISOString();

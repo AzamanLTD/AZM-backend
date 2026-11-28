@@ -635,7 +635,12 @@ const _splitReleaseFundedEscrowTx = async (tx, {
                 where: { ...reservationClaimWhere, id: bookingId, status: 'CONFIRMED' },
                 data: { status: 'NO_SHOW', penaltyChargedAt: new Date(), penaltyAmountUsdc: penaltyAmount }
             });
-        if (bookingClaim.count === 0) throw new Error(lateCancel ? 'BOOKING_NO_LONGER_CANCELLABLE' : 'BOOKING_NO_LONGER_CONFIRMED');
+        if (bookingClaim.count === 0) {
+            // A late cancellation that lost a race (a check-in, a no-show) answers
+            // as the full-refund path does: a state conflict, not a server fault.
+            if (lateCancel) throw Object.assign(new Error('BOOKING_NO_LONGER_CANCELLABLE'), { code: 'RESERVATION_STATE_CONFLICT' });
+            throw new Error('BOOKING_NO_LONGER_CONFIRMED');
+        }
     } else if (bookingType === 'TRANSIT' && bookingId) {
         // r28 / P0-B race hardening: this used to be an unguarded
         // updateMany on the booking id — a racing cancellation that won

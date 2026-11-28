@@ -106,7 +106,7 @@ const priceStay = async (prisma, { bizId, roomId, checkInDate, checkOutDate, par
     const amountUsdc = _round6(Number(total));
     const feeUsdc = bookingEscrowFee(settings, amountUsdc).feeUsdc;
     // The hotel's cancellation and no-show terms, within Azaman's limits.
-    const terms = await require('./stayPenaltyTerms').termsForBooking(prisma, business, new Date(now));
+    const terms = await require('./stayPenaltyTerms').termsForBooking(prisma, business, new Date(now), { startDatetime: checkInDay });
     return {
         business, room, checkInDay, checkOutDay, guests, nightly, settings,
         amountUsdc, feeUsdc, totalUsdc: _round6(amountUsdc + feeUsdc), terms,
@@ -125,6 +125,7 @@ const _paymentOf = (escrow) => ({
 const bookPaidStay = async (prisma, {
     bizId, roomId, customerId, checkInDate, checkOutDate, partySize, customerNotes,
     expectedTotalUsdc, clientRequestKey, financialOperation = null, now = Date.now(),
+    expectedTerms = null,
 }) => {
     if (!customerId) throw _err('BAD_REQUEST', 'customerId is required.');
     if (!clientRequestKey || typeof clientRequestKey !== 'string' || clientRequestKey.length > 128) {
@@ -181,6 +182,14 @@ const bookPaidStay = async (prisma, {
     if (p.business.userId === customerId) throw _err('SELF_PAYMENT', 'You cannot pay for a stay at your own hotel.', 409);
     if (approved !== _micros(p.totalUsdc)) {
         throw _err('PRICE_CHANGED', `The price changed: the total is now ${p.totalUsdc.toFixed(6)} USDC. Nothing was charged.`, 409);
+    }
+    // The guest pays under the cancellation and no-show terms they were shown.
+    const stayTerms = require('./stayPenaltyTerms');
+    if (!stayTerms.chargesNothing(p.terms) && !stayTerms.termsMatch(expectedTerms, p.terms)) {
+        throw Object.assign(_err(
+            expectedTerms ? 'STAY_TERMS_CHANGED' : 'STAY_TERMS_NOT_SHOWN',
+            "The hotel's cancellation terms changed. Review them before paying. Nothing was charged.", 409,
+        ), { terms: p.terms });
     }
     const identity = { businessProfileId: p.business.id, fingerprint: fingerprintFor(p.business.id) };
 

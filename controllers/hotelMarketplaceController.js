@@ -258,7 +258,7 @@ exports.getStayQuote = async (req, res) => {
             heldUntil: 'CHECK_IN',
             // The hotel's cancellation and no-show terms a stay paid now
             // carries (basis points of the stay price; the fee is separate).
-            terms: await require('../services/stayPenaltyTerms').termsForBooking(prisma, business),
+            terms: await require('../services/stayPenaltyTerms').termsForBooking(prisma, business, new Date(), { startDatetime: checkInDay }),
             rooms: quoted,
         });
     } catch (err) {
@@ -269,7 +269,7 @@ exports.getStayQuote = async (req, res) => {
 exports.createHotelReservation = async (req, res) => {
     const prisma = req.app.get('prisma');
     const { bizId } = req.params;
-    const { checkInDate, checkOutDate, roomId, productId, partySize, customerNotes, payWith, expectedTotalUsdc } = req.body || {};
+    const { checkInDate, checkOutDate, roomId, productId, partySize, customerNotes, payWith, expectedTotalUsdc, expectedTerms } = req.body || {};
     const selectedRoomId = roomId || productId;
 
     // Paid from the wallet, held until check-in (stayPaymentService): one
@@ -290,6 +290,8 @@ exports.createHotelReservation = async (req, res) => {
                 partySize,
                 customerNotes,
                 expectedTotalUsdc: expectedTotalUsdc ?? null,
+                // The cancellation terms the app showed (stay-quote terms).
+                expectedTerms: expectedTerms ?? null,
                 clientRequestKey: req.get('idempotency-key'),
                 financialOperation: res.locals?.financialOperation || null,
             });
@@ -322,7 +324,8 @@ exports.createHotelReservation = async (req, res) => {
             }
             // Our own refusals carry a code and an HTTP status.
             if (code && !/^P\d{4}$/.test(code) && Number.isInteger(err.httpStatus) && err.httpStatus >= 400 && err.httpStatus < 500) {
-                return res.status(err.httpStatus).json({ success: false, code, message: err.message });
+                // STAY_TERMS_CHANGED / _NOT_SHOWN carry the terms in force, to show.
+                return res.status(err.httpStatus).json({ success: false, code, message: err.message, ...(err.terms ? { terms: err.terms } : {}) });
             }
             // Anything else: never a raw database message, and no claim that
             // nothing was charged (the outcome is not proven). A retry with

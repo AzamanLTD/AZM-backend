@@ -18,6 +18,14 @@
 // (reservation.metadata.stayTerms, and noShowPenaltyPct for the no-show
 // path). Later changes, by the hotel or by Azaman, never touch a stay already
 // paid for. Shares apply to the stay price, never the Azaman fee.
+//
+// The guest must have seen them: the payment carries the terms the app showed
+// and is refused when they differ (as a changed price is). The window counts
+// back from the start of the check-in day (00:00 UTC, Ghana time), and the
+// terms carry that exact moment (lateFrom) so the guest sees the real cutoff.
+// From the check-in day itself, cancelling costs the larger of the late and
+// no-show shares: a guest who will not arrive cannot avoid the no-show share
+// by cancelling on the day.
 // =============================================================================
 
 const LIMIT_KEYS = Object.freeze({
@@ -75,10 +83,30 @@ function effectiveTerms(terms, limits) {
     };
 }
 
-/** What a stay paid now carries (copied onto the reservation). */
-async function termsForBooking(db, businessProfile, now = new Date()) {
+/**
+ * What a stay paid now carries (copied onto the reservation). With the stay's
+ * start, lateFrom is the exact moment a cancellation becomes late.
+ */
+async function termsForBooking(db, businessProfile, now = new Date(), { startDatetime = null } = {}) {
     const limits = await readLimits(db, now);
-    return { ...effectiveTerms(hotelTerms(businessProfile), limits), capturedAt: new Date(now).toISOString() };
+    const t = effectiveTerms(hotelTerms(businessProfile), limits);
+    const start = startDatetime ? new Date(startDatetime).getTime() : NaN;
+    return {
+        ...t,
+        ...(Number.isFinite(start) && t.lateCancelBps > 0
+            ? { lateFrom: new Date(start - t.lateCancelHours * 3600 * 1000).toISOString() } : {}),
+        capturedAt: new Date(now).toISOString(),
+    };
+}
+
+/** True when the terms charge nothing at all (nothing to show or agree to). */
+const chargesNothing = (t) => !t || ((t.lateCancelBps || 0) === 0 && (t.noShowBps || 0) === 0);
+
+/** The terms the app showed are the terms in force (the three numbers). */
+function termsMatch(expected, terms) {
+    if (!expected || typeof expected !== 'object') return false;
+    return ['lateCancelHours', 'lateCancelBps', 'noShowBps']
+        .every((k) => _int(expected[k]) === (terms[k] || 0));
 }
 
 /** The terms copied onto a paid stay, or null for a booking made before. */
@@ -99,6 +127,19 @@ function isLateCancellation(terms, startDatetime, now = Date.now()) {
     return Number.isFinite(start) && now >= start - terms.lateCancelHours * 3600 * 1000;
 }
 
+/**
+ * The share (basis points) the hotel keeps if the guest cancels now: 0 before
+ * the late window; the late share inside it; from the check-in day, the larger
+ * of the late and no-show shares.
+ */
+function cancellationShareBps(terms, startDatetime, now = Date.now()) {
+    if (!terms || !startDatetime) return 0;
+    const start = new Date(startDatetime).getTime();
+    if (!Number.isFinite(start)) return 0;
+    if (now >= start) return Math.max(terms.lateCancelBps || 0, terms.noShowBps || 0);
+    return isLateCancellation(terms, startDatetime, now) ? terms.lateCancelBps : 0;
+}
+
 /** The hotel saves its terms; each share must be within the platform limit. */
 async function setHotelTerms(prisma, { businessProfileId, lateCancelHours, lateCancelBps, noShowBps, now = new Date() }) {
     const hours = _int(lateCancelHours);
@@ -117,12 +158,17 @@ async function setHotelTerms(prisma, { businessProfileId, lateCancelHours, lateC
     if (noShow > limits.maxNoShowBps) {
         throw fail(422, 'ABOVE_LIMIT', `A hotel can keep at most ${limits.maxNoShowBps / 100}% on a no-show.`, { max: limits.maxNoShowBps });
     }
-    const business = await prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { businessMeta: true } });
-    if (!business) throw fail(404, 'NOT_FOUND', 'Business not found.');
     const terms = { lateCancelHours: hours, lateCancelBps: late, noShowBps: noShow };
-    await prisma.businessProfile.update({
-        where: { id: businessProfileId },
-        data: { businessMeta: { ..._obj(business.businessMeta), stayPenalties: { ...terms, updatedAt: new Date(now).toISOString() } } },
+    // Lock and re-read the row: other settings live in the same JSON, and an
+    // unlocked read-merge-write would silently undo a concurrent change.
+    await prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT id FROM "BusinessProfile" WHERE "id" = ${businessProfileId} FOR UPDATE`;
+        const business = await tx.businessProfile.findUnique({ where: { id: businessProfileId }, select: { businessMeta: true } });
+        if (!business) throw fail(404, 'NOT_FOUND', 'Business not found.');
+        await tx.businessProfile.update({
+            where: { id: businessProfileId },
+            data: { businessMeta: { ..._obj(business.businessMeta), stayPenalties: { ...terms, updatedAt: new Date(now).toISOString() } } },
+        });
     });
     return { terms, limits };
 }
@@ -130,4 +176,5 @@ async function setHotelTerms(prisma, { businessProfileId, lateCancelHours, lateC
 module.exports = {
     LIMIT_KEYS, DEFAULT_LIMITS, MAX_LATE_CANCEL_HOURS,
     readLimits, hotelTerms, effectiveTerms, termsForBooking, bookingTerms, isLateCancellation, setHotelTerms,
+    cancellationShareBps, termsMatch, chargesNothing,
 };

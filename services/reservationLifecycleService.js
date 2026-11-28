@@ -10,7 +10,7 @@
 
 const { REFUND_CAUSE, refundsFeeNow } = require('./feeRefundPolicy');
 const { isPaidStay, noShowCutoff } = require('./paidStayPolicy');
-const { bookingTerms, isLateCancellation } = require('./stayPenaltyTerms');
+const { bookingTerms, cancellationShareBps } = require('./stayPenaltyTerms');
 const { randomUUID } = require('crypto');
 const {
     _refundBookingEscrowTx,
@@ -119,15 +119,19 @@ const cancelReservation = async (prisma, { reservationId, customerId }) =>
         if (escrow && CUSTODY_STATES.has(escrow.status)) {
             throw fail('ESCROW_IN_DISPUTE', 'Reservation funds are in dispute custody.');
         }
-        // A paid stay cancelled inside the hotel's late window: the hotel keeps
-        // the share the guest agreed to when they paid; the rest comes back.
+        // A paid stay cancelled late (inside the hotel's window, or from the
+        // check-in day): the hotel keeps the share the guest agreed to when
+        // they paid; the rest comes back.
         const terms = bookingTerms(reservation);
-        if (escrow && REFUND_CLAIMABLE.includes(escrow.status) && isLateCancellation(terms, reservation.startDatetime)) {
+        const shareBps = cancellationShareBps(terms, reservation.startDatetime);
+        if (escrow && REFUND_CLAIMABLE.includes(escrow.status) && shareBps > 0) {
             await _splitReleaseFundedEscrowTx(tx, {
                 escrowId: escrow.id,
-                penaltyPct: terms.lateCancelBps / 10000,
+                penaltyPct: shareBps / 10000,
                 maxPct: 1,
-                reason: `Late cancellation (within ${terms.lateCancelHours} hours of check-in)`,
+                reason: Date.now() >= new Date(reservation.startDatetime).getTime()
+                    ? 'Cancelled on the check-in day'
+                    : `Late cancellation (within ${terms.lateCancelHours} hours of the check-in day)`,
                 bookingType: 'RESERVATION',
                 bookingId: reservation.id,
                 releaseRef: randomUUID(),

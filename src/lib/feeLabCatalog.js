@@ -79,7 +79,7 @@ const FEE_POINTS = Object.freeze([
         refunds: [],
         params: [
             { key: 'feeRefund.BUSINESS_CANCELLED', label: 'The business cancels', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.BUSINESS_CANCELLED', cause: 'BUSINESS_CANCELLED' } },
-            { key: 'feeRefund.CUSTOMER_CANCELLED', label: 'The customer cancels', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.CUSTOMER_CANCELLED', cause: 'CUSTOMER_CANCELLED' } },
+            { key: 'feeRefund.CUSTOMER_CANCELLED', label: 'The customer cancels', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.CUSTOMER_CANCELLED', cause: 'CUSTOMER_CANCELLED' }, caveat: "Applies to a cancellation refunded in full. A late cancellation under the hotel's terms keeps the fee." },
             { key: 'feeRefund.NO_SHOW', label: 'The customer does not show', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.NO_SHOW', cause: 'NO_SHOW' }, caveat: 'Applies to a no-show refunded in full. When the business charges a no-show penalty, the fee is kept.' },
             { key: 'feeRefund.EXPIRED', label: 'Nobody acted in time (expired)', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.EXPIRED', cause: 'EXPIRED' }, caveat: 'A request the business never answered, or a held payment that expired with nothing done.' },
             { key: 'feeRefund.DISPUTE_REFUNDED', label: 'A dispute is ruled for the payer', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.DISPUTE_REFUNDED', cause: 'DISPUTE_REFUNDED' } },
