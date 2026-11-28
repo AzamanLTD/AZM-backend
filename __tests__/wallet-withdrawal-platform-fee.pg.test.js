@@ -73,6 +73,27 @@ run('wallet withdrawal platform fee (PostgreSQL)', () => {
         ledger = require('../services/ledgerService');
     });
 
+    // Withdrawal ids restart when another suite truncates Withdrawal, and the
+    // ledger keys (ledger:wallet:withdrawal:{id}, ledger:admin:reject-withdrawal:{id})
+    // and the reserve reference (withdrawal:wallet:{id}) are derived from the
+    // id: leftovers of withdrawals that no longer exist would refuse this
+    // suite's first withdrawal. Clear only those orphans, never a live row.
+    beforeEach(async () => {
+        await prisma.$executeRawUnsafe(`DELETE FROM "JournalEntry" WHERE "ledgerTransactionId" IN (
+            SELECT lt.id FROM "LedgerTransaction" lt
+            WHERE (lt."idempotencyKey" LIKE 'ledger:wallet:withdrawal:%' OR lt."idempotencyKey" LIKE 'ledger:admin:reject-withdrawal:%')
+              AND NOT EXISTS (SELECT 1 FROM "Withdrawal" w
+                  WHERE lt."idempotencyKey" IN ('ledger:wallet:withdrawal:' || w.id, 'ledger:admin:reject-withdrawal:' || w.id)))`);
+        await prisma.$executeRawUnsafe(`DELETE FROM "LedgerTransaction" lt
+            WHERE (lt."idempotencyKey" LIKE 'ledger:wallet:withdrawal:%' OR lt."idempotencyKey" LIKE 'ledger:admin:reject-withdrawal:%')
+              AND NOT EXISTS (SELECT 1 FROM "Withdrawal" w
+                  WHERE lt."idempotencyKey" IN ('ledger:wallet:withdrawal:' || w.id, 'ledger:admin:reject-withdrawal:' || w.id))
+              AND NOT EXISTS (SELECT 1 FROM "JournalEntry" je WHERE je."ledgerTransactionId" = lt.id)`);
+        await prisma.$executeRawUnsafe(`DELETE FROM "RestrictedObligation" ro
+            WHERE ro.reference LIKE 'withdrawal:wallet:%'
+              AND NOT EXISTS (SELECT 1 FROM "Withdrawal" w WHERE ro.reference = 'withdrawal:wallet:' || w.id)`);
+    });
+
     afterAll(async () => {
         if (prisma) {
             await setFee('0');
@@ -89,7 +110,7 @@ run('wallet withdrawal platform fee (PostgreSQL)', () => {
         const treasury0 = await acct('equity:treasury');
 
         const out = await withdraw(customer, '50');
-        expect(out.status).toBe(200);
+        expect({ status: out.status, body: out.status === 200 ? 'ok' : out.body }).toEqual({ status: 200, body: 'ok' });
         const id = out.body.withdrawal.id;
 
         // F1
@@ -131,7 +152,7 @@ run('wallet withdrawal platform fee (PostgreSQL)', () => {
         const reserves0 = await acct('restricted:reserves');
 
         const out = await withdraw(customer, '10');
-        expect(out.status).toBe(200);
+        expect({ status: out.status, body: out.status === 200 ? 'ok' : out.body }).toEqual({ status: 200, body: 'ok' });
         const id = out.body.withdrawal.id;
         expect(await prisma.adminProfitLog.count({ where: { relatedTxId: { startsWith: `wallet_wd_fee_` }, AND: [{ relatedTxId: { endsWith: `_${id}` } }] } })).toBe(0);
 
