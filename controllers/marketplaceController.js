@@ -102,22 +102,18 @@ exports.businessCheckIn = async (req, res) => {
             // Direct compatibility path delegates to the exact same atomic
             // authority as QR and /api/reservations/:id/checkin.
             const { checkInReservation } = require('../services/reservationLifecycleService');
+            // The owner, or front-desk staff with reservations.manage.
             const reservation = await checkInReservation(prisma, {
                 reservationId,
-                businessUserId: req.user.id,
+                businessUserId: await _checkInActorOwnerId(prisma, req.user),
             });
             return res.status(200).json({ success: true, reservation });
         }
         return res.status(400).json({ success: false, message: 'Provide token, azamanId, or reservationId.' });
     } catch (err) {
-        if (err && err.code && String(err.code).startsWith('QR_SIGNING_KEY')) {
-            logger.error({ code: err.code }, '[businessCheckIn] signing key unavailable');
-            return res.status(503).json({ success: false, code: err.code, message: 'QR check-in is temporarily unavailable.' });
-        }
-        // A refused one-use token, or a paid stay scanned before its check-in
-        // opens, is a client conflict, not a bad request body.
-        const status = err && (err.code === 'QR_TOKEN_ALREADY_USED' || err.code === 'QR_CHECKIN_NOT_OPEN' || err.code === 'QR_CHECKIN_REQUIRED') ? 409 : 400;
-        return res.status(status).json({ success: false, code: err.code, message: err.message });
+        // 503 signing key, 409 booking-state refusals, 500 our faults, else 400.
+        const { status, body } = require('../utils/checkInErrors').checkInErrorResponse(err, logger, 'businessCheckIn');
+        return res.status(status).json(body);
     }
 };
 

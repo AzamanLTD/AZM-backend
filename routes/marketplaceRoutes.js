@@ -130,11 +130,8 @@ router.post('/checkin/verify', protect, async (req, res) => {
         });
         res.json(result);
     } catch (e) {
-        if (e && e.code && String(e.code).startsWith('QR_SIGNING_KEY')) {
-            return res.status(503).json({ success: false, code: e.code, message: 'QR check-in is temporarily unavailable.' });
-        }
-        const status = e && e.code === 'QR_TOKEN_ALREADY_USED' ? 409 : 400;
-        res.status(status).json({ success: false, code: e.code, message: e.message });
+        const { status, body } = require('../utils/checkInErrors').checkInErrorResponse(e, logger, 'checkin/verify');
+        res.status(status).json(body);
     }
 });
 
@@ -156,7 +153,10 @@ router.get('/checkin/search', protect, async (req, res) => {
         res.json(actor.transit
             ? await boarding.enrichAzamanIdSearch(prisma, { businessUserId: actor.ownerId, result: found })
             : found);
-    } catch (e) { res.status(400).json({ success: false, message: e.message }); }
+    } catch (e) {
+        const { status, body } = require('../utils/checkInErrors').checkInErrorResponse(e, logger, 'checkin/search');
+        res.status(status).json(body);
+    }
 });
 
 // POST /api/marketplace/checkin/direct — compatibility alias for the canonical
