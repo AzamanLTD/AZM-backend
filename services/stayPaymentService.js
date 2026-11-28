@@ -86,7 +86,7 @@ const priceStay = async (prisma, { bizId, roomId, checkInDate, checkOutDate, par
     }
     const business = await prisma.businessProfile.findUnique({
         where: { bizId },
-        select: { id: true, bizId: true, userId: true, businessName: true, category: true, isSuspended: true, isPausedByOwner: true },
+        select: { id: true, bizId: true, userId: true, businessName: true, category: true, isSuspended: true, isPausedByOwner: true, businessMeta: true },
     });
     if (!business || business.isSuspended) throw _err('NOT_FOUND', 'Business not found.', 404);
     if (business.isPausedByOwner) throw _err('HOTEL_PAUSED', 'This hotel is temporarily unavailable for new bookings.', 409);
@@ -105,9 +105,11 @@ const priceStay = async (prisma, { bizId, roomId, checkInDate, checkOutDate, par
     const settings = await prisma.globalSettings.findUnique({ where: { id: 1 } });
     const amountUsdc = _round6(Number(total));
     const feeUsdc = bookingEscrowFee(settings, amountUsdc).feeUsdc;
+    // The hotel's cancellation and no-show terms, within Azaman's limits.
+    const terms = await require('./stayPenaltyTerms').termsForBooking(prisma, business, new Date(now));
     return {
         business, room, checkInDay, checkOutDay, guests, nightly, settings,
-        amountUsdc, feeUsdc, totalUsdc: _round6(amountUsdc + feeUsdc),
+        amountUsdc, feeUsdc, totalUsdc: _round6(amountUsdc + feeUsdc), terms,
     };
 };
 
@@ -239,8 +241,11 @@ const bookPaidStay = async (prisma, {
                     depositUsdc: 0,
                     customerNotes: notes,
                     status: 'PENDING',
-                    // Check-in window and no-show timing (paidStayPolicy).
-                    metadata: { paidStay: true, channel: 'APP' },
+                    // Check-in window and no-show timing (paidStayPolicy), and
+                    // the cancellation and no-show terms the guest paid under
+                    // (stayPenaltyTerms): later changes never touch this stay.
+                    metadata: { paidStay: true, channel: 'APP', stayTerms: p.terms },
+                    ...(p.terms && p.terms.noShowBps > 0 ? { noShowPenaltyPct: p.terms.noShowBps / 10000 } : {}),
                 },
             });
 

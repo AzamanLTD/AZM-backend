@@ -442,6 +442,47 @@ exports.reportIdCheckIn = async (req, res) => {
 
 // GET/PUT /api/reservations/policy/checkin — may staff check guests in by ID?
 // Read: anyone acting for the business. Change: the owner or settings.manage.
+// GET /api/reservations/policy/penalties — the hotel's cancellation and
+// no-show terms for paid stays, and Azaman's limits (anyone acting for the
+// business reads them). PUT changes them (owner or settings.manage).
+exports.getStayPenaltyTerms = async (req, res) => {
+    try {
+        const prisma = req.app.get('prisma');
+        const { resolveBusinessActor } = require('../services/businessActor');
+        const actor = await resolveBusinessActor(prisma, req.user);
+        if (!actor) return res.status(404).json({ success: false, message: 'Business profile not found.' });
+        const profile = await prisma.businessProfile.findUnique({ where: { id: actor.businessProfileId } });
+        const terms = require('../services/stayPenaltyTerms');
+        return res.status(200).json({
+            success: true,
+            terms: terms.hotelTerms(profile),
+            limits: await terms.readLimits(prisma),
+            maxLateCancelHours: terms.MAX_LATE_CANCEL_HOURS,
+        });
+    } catch (err) {
+        return _stayFail(res, err, '[reservation.getStayPenaltyTerms] error');
+    }
+};
+exports.setStayPenaltyTerms = async (req, res) => {
+    try {
+        const prisma = req.app.get('prisma');
+        const { resolveBusinessActor } = require('../services/businessActor');
+        const actor = await resolveBusinessActor(prisma, req.user, { anyOf: ['settings.manage'] });
+        if (!actor) return res.status(403).json({ success: false, code: 'NOT_PERMITTED', message: 'Only the owner or a manager with settings rights can change this.' });
+        const { setHotelTerms } = require('../services/stayPenaltyTerms');
+        const body = req.body || {};
+        const out = await setHotelTerms(prisma, {
+            businessProfileId: actor.businessProfileId,
+            lateCancelHours: body.lateCancelHours,
+            lateCancelBps: body.lateCancelBps,
+            noShowBps: body.noShowBps,
+        });
+        return res.status(200).json({ success: true, ...out });
+    } catch (err) {
+        return _stayFail(res, err, '[reservation.setStayPenaltyTerms] error');
+    }
+};
+
 exports.getCheckInPolicy = async (req, res) => {
     try {
         const prisma = req.app.get('prisma');

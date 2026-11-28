@@ -68,6 +68,9 @@ const _json = (v) => {
 
 // ── live values ──────────────────────────────────────────────────────────────
 
+// Parameters stored as AdminMoneySettingRevision rows (newest in effect wins).
+const REVISION_KINDS = new Set(['feePolicy', 'feeLimit']);
+
 async function _latestPolicyRows(db, keys, now) {
     if (!keys.length || !db.adminMoneySettingRevision) return new Map();
     const rows = await db.adminMoneySettingRevision.findMany({
@@ -102,6 +105,11 @@ function _liveFor(param, settings, policyRows) {
         if (row && (row.valueEnum === 'REFUND' || row.valueEnum === 'KEEP')) return row.valueEnum;
         return DEFAULT_FEE_REFUND[t.cause] ? 'REFUND' : 'KEEP';
     }
+    if (t.kind === 'feeLimit') {
+        const row = policyRows.get(t.key);
+        if (row && row.kind === 'bps' && Number.isInteger(row.valueInt)) return row.valueInt;
+        return t.default ?? null;
+    }
     // Modelled only: the catalog's starting value for the model, if any.
     return param.modelDefault ?? null;
 }
@@ -118,7 +126,7 @@ function _liveSource(param, settings) {
 async function readCatalog(db, { now = new Date() } = {}) {
     const settings = await db.globalSettings.findUnique({ where: { id: 1 } });
     const policyKeys = [];
-    for (const p of catalogLib.FEE_POINTS) for (const x of p.params) if (x.target && x.target.kind === 'feePolicy') policyKeys.push(x.target.key);
+    for (const p of catalogLib.FEE_POINTS) for (const x of p.params) if (x.target && REVISION_KINDS.has(x.target.kind)) policyKeys.push(x.target.key);
     const policyRows = await _latestPolicyRows(db, policyKeys, now);
     return catalogLib.FEE_POINTS.map((point) => ({
         ...catalogLib.publicPoint(point),
@@ -319,7 +327,7 @@ async function publish(prisma, { changes, reason, adminId, adminName = null, ipA
         at = now || new Date();
         const settings = await tx.globalSettings.findUnique({ where: { id: 1 } });
         if (!settings) throw new FeeLabError('FEE_LAB_SETTINGS_MISSING', 'Platform settings are not initialised.', 409);
-        const policyRows = await _latestPolicyRows(tx, planned.filter((p) => p.param.target.kind === 'feePolicy').map((p) => p.param.target.key), at);
+        const policyRows = await _latestPolicyRows(tx, planned.filter((p) => REVISION_KINDS.has(p.param.target.kind)).map((p) => p.param.target.key), at);
 
         // Nobody changed these since the admin loaded them.
         const stale = [];
@@ -350,6 +358,14 @@ async function publish(prisma, { changes, reason, adminId, adminName = null, ipA
             await tx.adminMoneySettingRevision.create({
                 data: {
                     key: p.param.target.key, kind: 'enum', valueEnum: p.to,
+                    effectiveAt: at, adminId, adminName, reason: why,
+                },
+            });
+        }
+        for (const p of planned.filter((x) => x.param.target.kind === 'feeLimit')) {
+            await tx.adminMoneySettingRevision.create({
+                data: {
+                    key: p.param.target.key, kind: 'bps', valueInt: Number(p.to),
                     effectiveAt: at, adminId, adminName, reason: why,
                 },
             });

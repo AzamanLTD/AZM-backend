@@ -185,7 +185,7 @@ exports.getStayQuote = async (req, res) => {
 
         const business = await prisma.businessProfile.findUnique({
             where: { bizId },
-            select: { id: true, category: true, isSuspended: true, isPausedByOwner: true },
+            select: { id: true, category: true, isSuspended: true, isPausedByOwner: true, businessMeta: true },
         });
         if (!business || business.isSuspended) {
             return res.status(404).json({ success: false, message: 'Business not found.' });
@@ -256,6 +256,9 @@ exports.getStayQuote = async (req, res) => {
             // in with their QR (POST .../reservations with payWith WALLET).
             payAt: 'APP',
             heldUntil: 'CHECK_IN',
+            // The hotel's cancellation and no-show terms a stay paid now
+            // carries (basis points of the stay price; the fee is separate).
+            terms: await require('../services/stayPenaltyTerms').termsForBooking(prisma, business),
             rooms: quoted,
         });
     } catch (err) {
