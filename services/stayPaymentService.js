@@ -86,7 +86,7 @@ const priceStay = async (prisma, { bizId, roomId, checkInDate, checkOutDate, par
     }
     const business = await prisma.businessProfile.findUnique({
         where: { bizId },
-        select: { id: true, bizId: true, userId: true, businessName: true, category: true, isSuspended: true, isPausedByOwner: true },
+        select: { id: true, bizId: true, userId: true, businessName: true, category: true, isSuspended: true, isPausedByOwner: true, businessMeta: true },
     });
     if (!business || business.isSuspended) throw _err('NOT_FOUND', 'Business not found.', 404);
     if (business.isPausedByOwner) throw _err('HOTEL_PAUSED', 'This hotel is temporarily unavailable for new bookings.', 409);
@@ -105,9 +105,11 @@ const priceStay = async (prisma, { bizId, roomId, checkInDate, checkOutDate, par
     const settings = await prisma.globalSettings.findUnique({ where: { id: 1 } });
     const amountUsdc = _round6(Number(total));
     const feeUsdc = bookingEscrowFee(settings, amountUsdc).feeUsdc;
+    // The hotel's cancellation and no-show terms, within Azaman's limits.
+    const terms = await require('./stayPenaltyTerms').termsForBooking(prisma, business, new Date(now), { startDatetime: checkInDay });
     return {
         business, room, checkInDay, checkOutDay, guests, nightly, settings,
-        amountUsdc, feeUsdc, totalUsdc: _round6(amountUsdc + feeUsdc),
+        amountUsdc, feeUsdc, totalUsdc: _round6(amountUsdc + feeUsdc), terms,
     };
 };
 
@@ -123,6 +125,7 @@ const _paymentOf = (escrow) => ({
 const bookPaidStay = async (prisma, {
     bizId, roomId, customerId, checkInDate, checkOutDate, partySize, customerNotes,
     expectedTotalUsdc, clientRequestKey, financialOperation = null, now = Date.now(),
+    expectedTerms = null,
 }) => {
     if (!customerId) throw _err('BAD_REQUEST', 'customerId is required.');
     if (!clientRequestKey || typeof clientRequestKey !== 'string' || clientRequestKey.length > 128) {
@@ -179,6 +182,14 @@ const bookPaidStay = async (prisma, {
     if (p.business.userId === customerId) throw _err('SELF_PAYMENT', 'You cannot pay for a stay at your own hotel.', 409);
     if (approved !== _micros(p.totalUsdc)) {
         throw _err('PRICE_CHANGED', `The price changed: the total is now ${p.totalUsdc.toFixed(6)} USDC. Nothing was charged.`, 409);
+    }
+    // The guest pays under the cancellation and no-show terms they were shown.
+    const stayTerms = require('./stayPenaltyTerms');
+    if (!stayTerms.chargesNothing(p.terms) && !stayTerms.termsMatch(expectedTerms, p.terms)) {
+        throw Object.assign(_err(
+            expectedTerms ? 'STAY_TERMS_CHANGED' : 'STAY_TERMS_NOT_SHOWN',
+            "The hotel's cancellation terms changed. Review them before paying. Nothing was charged.", 409,
+        ), { terms: p.terms });
     }
     const identity = { businessProfileId: p.business.id, fingerprint: fingerprintFor(p.business.id) };
 
@@ -239,8 +250,11 @@ const bookPaidStay = async (prisma, {
                     depositUsdc: 0,
                     customerNotes: notes,
                     status: 'PENDING',
-                    // Check-in window and no-show timing (paidStayPolicy).
-                    metadata: { paidStay: true, channel: 'APP' },
+                    // Check-in window and no-show timing (paidStayPolicy), and
+                    // the cancellation and no-show terms the guest paid under
+                    // (stayPenaltyTerms): later changes never touch this stay.
+                    metadata: { paidStay: true, channel: 'APP', stayTerms: p.terms },
+                    ...(p.terms && p.terms.noShowBps > 0 ? { noShowPenaltyPct: p.terms.noShowBps / 10000 } : {}),
                 },
             });
 

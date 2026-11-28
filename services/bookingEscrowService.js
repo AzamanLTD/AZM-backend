@@ -539,10 +539,16 @@ const refundBookingEscrow = async (prisma, { escrowId, refundFee = false }) => {
 };
 
 // 5. SPLIT-RELEASE FUNDED ESCROW — The no-show penalty primitive.
+// bookingOutcome: 'NO_SHOW' (default) or 'CANCELLED_CUSTOMER' (a guest's late
+// cancellation under the hotel's terms). maxPct caps a percentage penalty: the
+// historical 50% (MAX_PENALTY_PCT) unless the caller passes the share the
+// guest agreed to (services/stayPenaltyTerms, already within the platform limit).
 const _splitReleaseFundedEscrowTx = async (tx, {
     escrowId, penaltyPct, penaltyFlatUsdc, reason, bookingType, bookingId,
-    releaseRef, refundRef, reservationClaimWhere = {}
+    releaseRef, refundRef, reservationClaimWhere = {},
+    maxPct = MAX_PENALTY_PCT, bookingOutcome = 'NO_SHOW',
 }) => {
+    const lateCancel = bookingOutcome === 'CANCELLED_CUSTOMER';
     const claimable = ['FUNDED', 'IN_PROGRESS', 'PENDING_SETTLEMENT'];
 
     const penaltyConfig = () => {
@@ -550,7 +556,7 @@ const _splitReleaseFundedEscrowTx = async (tx, {
         const source = penaltyFlatUsdc != null && penaltyFlatUsdc > 0 ? 'flat' : 'pct';
         if (source === 'flat') return { source, value: Number(penaltyFlatUsdc) };
         if (penaltyPct != null && penaltyPct > 0) {
-            return { source, value: Math.min(Number(penaltyPct), MAX_PENALTY_PCT) };
+            return { source, value: Math.min(Number(penaltyPct), Math.min(Math.max(Number(maxPct) || 0, 0), 1)) };
         }
         throw new Error('Either penaltyPct or penaltyFlatUsdc must be a positive value.');
     };
@@ -594,7 +600,7 @@ const _splitReleaseFundedEscrowTx = async (tx, {
     await ledger.post(tx, {
         idempotencyKey: `ledger:escrow:split-release:${escrowId}`,
         entryType: 'ESCROW_RELEASE',
-        description: `No-show penalty split — ${_exact(penaltyAmount)} penalty to payee, ${_exact(refundAmount)} refunded to payer`,
+        description: `${lateCancel ? 'Late cancellation' : 'No-show penalty'} split — ${_exact(penaltyAmount)} penalty to payee, ${_exact(refundAmount)} refunded to payer`,
         reference: releaseRef,
         userId: escrow.payerId,
         relatedEntity: 'smartEscrow',
@@ -620,11 +626,21 @@ const _splitReleaseFundedEscrowTx = async (tx, {
         // r29: reservation lifecycle is a single authoritative claim. A
         // cancellation or check-in that wins CONFIRMED first makes this CAS
         // fail, rolling back escrow, balances, ledger and history together.
-        const bookingClaim = await tx.reservation.updateMany({
-            where: { ...reservationClaimWhere, id: bookingId, status: 'CONFIRMED' },
-            data: { status: 'NO_SHOW', penaltyChargedAt: new Date(), penaltyAmountUsdc: penaltyAmount }
-        });
-        if (bookingClaim.count === 0) throw new Error('BOOKING_NO_LONGER_CONFIRMED');
+        const bookingClaim = lateCancel
+            ? await tx.reservation.updateMany({
+                where: { ...reservationClaimWhere, id: bookingId, status: { in: ['PENDING', 'CONFIRMED'] } },
+                data: { status: 'CANCELLED_CUSTOMER', cancelledAt: new Date(), penaltyChargedAt: new Date(), penaltyAmountUsdc: penaltyAmount },
+            })
+            : await tx.reservation.updateMany({
+                where: { ...reservationClaimWhere, id: bookingId, status: 'CONFIRMED' },
+                data: { status: 'NO_SHOW', penaltyChargedAt: new Date(), penaltyAmountUsdc: penaltyAmount }
+            });
+        if (bookingClaim.count === 0) {
+            // A late cancellation that lost a race (a check-in, a no-show) answers
+            // as the full-refund path does: a state conflict, not a server fault.
+            if (lateCancel) throw Object.assign(new Error('BOOKING_NO_LONGER_CANCELLABLE'), { code: 'RESERVATION_STATE_CONFLICT' });
+            throw new Error('BOOKING_NO_LONGER_CONFIRMED');
+        }
     } else if (bookingType === 'TRANSIT' && bookingId) {
         // r28 / P0-B race hardening: this used to be an unguarded
         // updateMany on the booking id — a racing cancellation that won

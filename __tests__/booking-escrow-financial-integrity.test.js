@@ -226,4 +226,47 @@ describe('booking escrow financial integrity', () => {
         });
         expect(tx.transactionHistory.create).toHaveBeenCalledTimes(2);
     });
+
+    // Hotel terms (services/stayPenaltyTerms): a late cancellation records the
+    // guest's cancellation, and the share the guest agreed to is honoured
+    // above the historical 50% cap only when the caller passes it as the cap.
+    const fundedTx = () => makeTx({
+        smartEscrow: {
+            findUnique: jest.fn()
+                .mockResolvedValueOnce(baseEscrow({ status: 'FUNDED' }))
+                .mockResolvedValueOnce(baseEscrow({ status: 'RELEASED' })),
+            updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+    });
+
+    test('a late cancellation split records CANCELLED_CUSTOMER with the penalty', async () => {
+        const tx = fundedTx();
+        const result = await splitReleaseFundedEscrow(makePrisma(tx), {
+            escrowId: 'escrow-1', penaltyPct: 0.2, maxPct: 1, bookingOutcome: 'CANCELLED_CUSTOMER',
+            bookingType: 'RESERVATION', bookingId: 'booking-1', reason: 'late cancellation',
+        });
+        expect(result.penaltyAmount).toBe(20);
+        expect(result.refundAmount).toBe(80);
+        expect(tx.reservation.updateMany).toHaveBeenCalledWith({
+            where: { id: 'booking-1', status: { in: ['PENDING', 'CONFIRMED'] } },
+            data: expect.objectContaining({ status: 'CANCELLED_CUSTOMER', penaltyAmountUsdc: 20 }),
+        });
+    });
+
+    test('without a cap from the caller, a penalty stays at the historical 50%', async () => {
+        const tx = fundedTx();
+        const result = await splitReleaseFundedEscrow(makePrisma(tx), {
+            escrowId: 'escrow-1', penaltyPct: 0.6, bookingType: 'RESERVATION', bookingId: 'booking-1',
+        });
+        expect(result.penaltyAmount).toBe(50);
+    });
+
+    test('with the agreed share passed as the cap, 60% is kept', async () => {
+        const tx = fundedTx();
+        const result = await splitReleaseFundedEscrow(makePrisma(tx), {
+            escrowId: 'escrow-1', penaltyPct: 0.6, maxPct: 1, bookingType: 'RESERVATION', bookingId: 'booking-1',
+        });
+        expect(result.penaltyAmount).toBe(60);
+        expect(result.refundAmount).toBe(40);
+    });
 });

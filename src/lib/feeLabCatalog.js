@@ -8,6 +8,7 @@
 //   { kind: 'globalSettings', field, scale: 'fraction' | 'usdc' }
 //   { kind: 'globalSettingsJson', field, path }      (one entry of a JSON map)
 //   { kind: 'feePolicy', key, cause }                (services/feeRefundPolicy)
+//   { kind: 'feeLimit', key, default }               (a limit in basis points, e.g. services/stayPenaltyTerms)
 //   { kind: 'none', reason }                         (modelled only)
 // Only parameters with a real target can be published; publishing writes the
 // target, so the app uses the new value at once (services/feeLabService).
@@ -36,6 +37,7 @@ const FLOWS = Object.freeze([
     { id: 'EXCHANGE', label: 'Exchange & currencies' },
 ]);
 
+const STAY_LIMIT_DEFAULTS = require('../../services/stayPenaltyTerms').DEFAULT_LIMITS;
 const pct = (key, label, target, extra = {}) => ({ key, label, unit: 'bps', role: 'pct', min: 0, max: 1000, target, ...extra });
 const usdc = (key, label, role, target, extra = {}) => ({ key, label, unit: 'usdc', role, min: '0', max: '100', target, ...extra });
 const gs = (field) => ({ kind: 'globalSettings', field, scale: 'fraction' });
@@ -77,13 +79,32 @@ const FEE_POINTS = Object.freeze([
         refunds: [],
         params: [
             { key: 'feeRefund.BUSINESS_CANCELLED', label: 'The business cancels', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.BUSINESS_CANCELLED', cause: 'BUSINESS_CANCELLED' } },
-            { key: 'feeRefund.CUSTOMER_CANCELLED', label: 'The customer cancels', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.CUSTOMER_CANCELLED', cause: 'CUSTOMER_CANCELLED' } },
+            { key: 'feeRefund.CUSTOMER_CANCELLED', label: 'The customer cancels', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.CUSTOMER_CANCELLED', cause: 'CUSTOMER_CANCELLED' }, caveat: "Applies to a cancellation refunded in full. A late cancellation under the hotel's terms keeps the fee." },
             { key: 'feeRefund.NO_SHOW', label: 'The customer does not show', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.NO_SHOW', cause: 'NO_SHOW' }, caveat: 'Applies to a no-show refunded in full. When the business charges a no-show penalty, the fee is kept.' },
             { key: 'feeRefund.EXPIRED', label: 'Nobody acted in time (expired)', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.EXPIRED', cause: 'EXPIRED' }, caveat: 'A request the business never answered, or a held payment that expired with nothing done.' },
             { key: 'feeRefund.DISPUTE_REFUNDED', label: 'A dispute is ruled for the payer', unit: 'policy', role: 'policy', target: { kind: 'feePolicy', key: 'feeRefund.DISPUTE_REFUNDED', cause: 'DISPUTE_REFUNDED' } },
         ],
         revenueSources: [],
         volume: null,
+    },
+    {
+        id: 'stays.hotelPenalties',
+        flow: 'MARKETPLACE',
+        name: "Hotels' cancellation and no-show shares (limits)",
+        status: 'LIVE',
+        summary: 'Each hotel sets its own late-cancellation window and the share of a paid stay it keeps when the guest cancels late or does not show. These are the most any hotel may set; they change with the country and the market.',
+        when: "When the guest pays: the hotel's terms, within these limits, are fixed for that stay.",
+        payer: 'Guest, to the hotel',
+        refunds: ['The share goes to the hotel, not to Azaman; the rest of the stay price comes back to the guest. The Azaman fee is kept.'],
+        params: [
+            pct('stayPenalty.maxLateCancelBps', 'Most a hotel may keep on a late cancellation',
+                { kind: 'feeLimit', key: 'stayPenalty.maxLateCancelBps', default: STAY_LIMIT_DEFAULTS.maxLateCancelBps }, { max: 10000 }),
+            pct('stayPenalty.maxNoShowBps', 'Most a hotel may keep when the guest does not show',
+                { kind: 'feeLimit', key: 'stayPenalty.maxNoShowBps', default: STAY_LIMIT_DEFAULTS.maxNoShowBps }, { max: 10000 }),
+        ],
+        revenueSources: [],
+        volume: null,
+        caveats: ['Stays already paid keep the terms they were paid under. A hotel above a lowered limit is held to the new limit for stays paid after the change.'],
     },
     {
         id: 'invoice.fee',
@@ -436,7 +457,7 @@ const VOLUME_SOURCES = Object.freeze({
 const _byKey = new Map();
 for (const p of FEE_POINTS) for (const x of p.params) _byKey.set(x.key, x);
 
-const PUBLISHABLE_KINDS = new Set(['globalSettings', 'globalSettingsJson', 'feePolicy']);
+const PUBLISHABLE_KINDS = new Set(['globalSettings', 'globalSettingsJson', 'feePolicy', 'feeLimit']);
 const isPublishable = (param) => Boolean(param && param.target && PUBLISHABLE_KINDS.has(param.target.kind));
 const paramByKey = (key) => _byKey.get(key) || null;
 
@@ -445,6 +466,7 @@ const _targetLabel = (t) => {
     if (t.kind === 'globalSettings') return `GlobalSettings.${t.field}`;
     if (t.kind === 'globalSettingsJson') return `GlobalSettings.${t.field}.${t.path}`;
     if (t.kind === 'feePolicy') return `Fee policy ${t.key}`;
+    if (t.kind === 'feeLimit') return `Fee limit ${t.key}`;
     return null;
 };
 

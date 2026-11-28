@@ -16,6 +16,8 @@ router.get('/me',                       protect,       ctrl.listMyReservations);
 // Before '/:reservationId' and '/business/:bizId', which would match it.
 router.get('/policy/checkin',          protect,       ctrl.getCheckInPolicy);
 router.put('/policy/checkin',          protectActive, ctrl.setCheckInPolicy);
+router.get('/policy/penalties',        protect,       ctrl.getStayPenaltyTerms);
+router.put('/policy/penalties',        protectActive, ctrl.setStayPenaltyTerms);
 router.get('/:reservationId',           protect,       ctrl.getReservation);
 router.patch('/:reservationId/cancel',  protectActive, ctrl.cancelReservation);
 
