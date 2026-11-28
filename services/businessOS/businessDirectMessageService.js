@@ -26,7 +26,11 @@
 
 'use strict';
 
-const { resolveBusinessContext } = require('../../middleware/requirePermission');
+const { resolveBusinessContext, resolvePermissions } = require('../../middleware/requirePermission');
+
+// Customer chats are private. The owner and full-access admins read them;
+// an employee needs this right (every active employee could read every chat).
+const MESSAGES_RIGHT = 'customers.messages';
 
 const fail = (status, code, message) => {
     const err = new Error(message);
@@ -73,7 +77,17 @@ class BusinessDirectMessageService {
         if (advisoryBusinessId && advisoryBusinessId !== context.businessProfileId) {
             throw fail(403, 'FORBIDDEN', 'Caller is not authorized for this business.');
         }
+        if (!(await this._mayReadCustomerChats(context, user))) {
+            throw fail(403, 'MESSAGES_PERMISSION_REQUIRED', 'Reading customer messages needs the "Read and answer customer messages" permission. Ask the owner.');
+        }
         return context;
+    }
+
+    // The owner, a scoped admin, or an employee holding customers.messages.
+    async _mayReadCustomerChats(context, user) {
+        if (context.isBusinessOwner || context.isAdminImpersonation) return true;
+        const perms = await resolvePermissions(this.prisma, user.id, context.businessProfileId);
+        return perms.includes('*') || perms.includes(MESSAGES_RIGHT);
     }
 
     // Is the caller a business-side actor (owner / active employee / scoped
@@ -83,7 +97,10 @@ class BusinessDirectMessageService {
             adminScoped: Boolean(adminScope),
             adminScopedBusinessId: adminScope?.businessProfileId ?? null,
         });
-        return Boolean(context && context.businessProfileId === businessProfileId);
+        if (!context || context.businessProfileId !== businessProfileId) return false;
+        // Staff of this business without the messages right are not
+        // business-side for chats (they keep their own participant slots).
+        return this._mayReadCustomerChats(context, user);
     }
 
     _conversationSummary(conv, viewerId) {

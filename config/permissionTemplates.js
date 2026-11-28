@@ -102,6 +102,8 @@ const PERMISSION_KEYS = {
     { key: 'reviews.respond',        label: 'Respond to reviews',       module: 'Marketing' },
     { key: 'showcase.manage',        label: 'Manage showcase',           module: 'Marketing' },
     { key: 'followers.broadcast',   label: 'Broadcast to followers',     module: 'Marketing' },
+    // Customer chats are private: every active employee could read them.
+    { key: 'customers.messages',     label: 'Read and answer customer messages', module: 'Marketing' },
     { key: 'storefront.manage',      label: 'Manage storefront',         module: 'Marketing' },
   ],
   notifications: [
@@ -157,6 +159,7 @@ const ROLE_TEMPLATES = {
       'finance.view', 'finance.export', 'finance.ledger.manage',
       'marketing.view', 'marketing.publish', 'marketing.promotions.manage',
       'reviews.view', 'reviews.respond', 'showcase.manage', 'followers.broadcast', 'storefront.manage',
+      'customers.messages',
       'notifications.view', 'analytics.view',
       // A manager of a shop runs its stock too (the template had no retail
       // rights at all).
@@ -185,6 +188,7 @@ const ROLE_TEMPLATES = {
       'invoices.view', 'invoices.manage',
       'finance.view',
       'marketing.view', 'reviews.view', 'reviews.respond', 'storefront.manage',
+      'customers.messages',
       'notifications.view', 'analytics.view',
     ],
     system: true,
@@ -200,6 +204,7 @@ const ROLE_TEMPLATES = {
       'hotel.guests.view',
       'orders.view', 'orders.manage',
       'invoices.view',
+      'customers.messages',
       'notifications.view',
     ],
     system: true,
@@ -271,6 +276,7 @@ const ROLE_TEMPLATES = {
       'marketing.view', 'marketing.publish', 'marketing.promotions.manage',
       'reviews.view', 'reviews.respond',
       'showcase.manage', 'followers.broadcast', 'storefront.manage',
+      'customers.messages',
       'notifications.view',
     ],
     system: true,
@@ -371,13 +377,13 @@ const EMPLOYEE_ROLE_TEMPLATES = {
   RECEPTIONIST: {
     label: 'Receptionist',
     description: 'Front desk: reservations, check-in, guest view.',
-    permissions: ['shifts.view', 'reservations.view', 'reservations.manage', 'hotel.front_desk.manage', 'hotel.guests.view', 'feedback.give', 'feedback.view'],
+    permissions: ['shifts.view', 'reservations.view', 'reservations.manage', 'hotel.front_desk.manage', 'hotel.guests.view', 'customers.messages', 'feedback.give', 'feedback.view'],
     system: true,
   },
   CONCIERGE: {
     label: 'Concierge',
     description: 'Guest assistance surface.',
-    permissions: ['shifts.view', 'hotel.guests.view', 'hotel.front_desk.manage', 'feedback.give', 'feedback.view'],
+    permissions: ['shifts.view', 'hotel.guests.view', 'hotel.front_desk.manage', 'customers.messages', 'feedback.give', 'feedback.view'],
     system: true,
   },
   SECURITY: {
