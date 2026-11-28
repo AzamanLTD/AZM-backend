@@ -118,9 +118,14 @@ describeDB('#380 dust settlement — real PostgreSQL refusal', () => {
 
         const result = await worker._processBatch(SETTINGS, { isManualTrigger: true });
 
-        expect(result.processed).toBe(0);
+        // The batch takes every PENDING payout in the database, and suites that
+        // share this database can leave their own behind (a stray 650 GHS
+        // payout made this flaky). What this test owns is the dust row: it is
+        // flagged, and nothing is ever sent for it.
+        const ownExternalId = `auto_payout_${dustWithdrawalId}`;
+        expect(initiateTransfer.mock.calls.filter(([arg]) => arg && arg.externalId === ownExternalId)).toHaveLength(0);
+        expect(result.details.processed.find((r) => r.id === dustWithdrawalId)).toBeUndefined();
         expect(result.flagged).toBeGreaterThanOrEqual(1);
-        expect(initiateTransfer).not.toHaveBeenCalled();
         const flagged = result.details.flaggedManualReview.find((r) => r.id === dustWithdrawalId);
         // Regime-dependent gate, regime-INDEPENDENT outcome: on an authority
         // database a row without a reservation is refused earlier as
