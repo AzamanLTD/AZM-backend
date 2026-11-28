@@ -356,17 +356,24 @@ const searchByAzamanId = async (prisma, { azamanId, businessUserId }) => {
     });
     if (!customer) throw new Error(`No customer found with AZM-ID: ${azamanId}`);
 
-    const reservations = await prisma.reservation.findMany({
+    const rows = await prisma.reservation.findMany({
         where: {
             customerId: customer.id,
             businessProfileId: profile.id,
             status: { in: ['CONFIRMED', 'CHECKED_IN'] }
         },
         orderBy: { startDatetime: 'asc' },
-        include: {}
+        include: { escrow: { select: { status: true } } },
     });
+    // Front desk needs to know which stays were paid in the app (they check in
+    // by the guest's QR, or by an ID check where the business allows it).
+    const reservations = rows.map(({ escrow, ...r }) => ({
+        ...r,
+        paid: !!escrow && PAID_ESCROW_STATUSES.includes(escrow.status),
+    }));
+    const { stayCheckInPolicy } = require('./stayCheckInService');
 
-    return { customer, reservations };
+    return { customer, reservations, idCheckAllowed: stayCheckInPolicy(profile).allowIdCheck };
 };
 
 // How a transit booking was boarded, recorded on TransitBooking.metadata.
