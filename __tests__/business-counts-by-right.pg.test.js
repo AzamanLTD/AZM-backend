@@ -198,6 +198,22 @@ describeDb('home page figures by right (real PostgreSQL)', () => {
         expect(res.body[2].checkedInAt).toBeNull();
     });
 
+    test('recent check-ins: a page is bounded, and a negative skip is not an error', async () => {
+        const inHouse = [who.arrivedNow.id, who.arrivedLongAgo.id, who.walkIn.id];
+        const page = async (query) => {
+            const res = await get(`/api/business/checkin/recent${query}`, who.frontDesk);
+            expect(res.status).toBe(200);
+            return res.body.map((r) => r.id);
+        };
+        expect(await page('?limit=100000')).toEqual(inHouse);
+        expect(await page('?limit=1')).toEqual(inHouse.slice(0, 1));
+        expect(await page('?limit=2&skip=1')).toEqual(inHouse.slice(1));
+        // Prisma reads a negative take as "the last rows" and refuses a negative
+        // skip, which the route answered with 500. Both now mean the first page.
+        expect(await page('?limit=-2')).toEqual(inHouse.slice(0, 1));
+        expect(await page('?skip=-1')).toEqual(inHouse);
+    });
+
     test('the other reads beside them run on the real schema', async () => {
         const stats = await get('/api/business/marketplace/stats', who.owner);
         expect(stats.status).toBe(200);

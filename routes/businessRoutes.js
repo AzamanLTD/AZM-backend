@@ -198,9 +198,12 @@ router.get('/reservations/stats', protect, forReservations, async (req, res) => 
 
 // When a guest arrived: checkedInAt, the date and time the check-in was
 // recorded. A check-in counts from that moment, not from when the booking
-// was made, and still counts after the guest has checked out. Front-desk
-// walk-ins made before they recorded checkedInAt have none; a walk-in is
-// created on arrival, so it arrived when it was created.
+// was made, and still counts after the guest has checked out.
+// Any row that is or was checked in (checked in, checked out, completed)
+// with no checkedInAt counts from when it was created instead. For a
+// front-desk walk-in made before walk-ins recorded checkedInAt that is right:
+// it was created on arrival. For any other old row it is the booking date,
+// the only date the row has; that can place it in the wrong week or month.
 const ARRIVED = ['CHECKED_IN', 'CHECKED_OUT', 'COMPLETED'];
 const arrivedSince = (businessProfileId, since) => ({
     businessProfileId,
@@ -235,13 +238,17 @@ router.get('/checkin/recent', protect, forCheckIns, async (req, res) => {
         const prisma = req.app.get('prisma');
         const bpId = req.businessProfileId;
 
-        const limit = parseInt(req.query.limit) || 20;
-        const skip = parseInt(req.query.skip) || 0;
+        // A page is 1 to 100 rows (20 unless asked), from row 0 or later.
+        // Unbounded, one call could pull every guest in house, and a negative
+        // skip made Prisma throw, which answered 500.
+        const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
+        const skip = Math.max(parseInt(req.query.skip, 10) || 0, 0);
 
         const recent = await prisma.reservation.findMany({
             where: { businessProfileId: bpId, status: 'CHECKED_IN' },
-            // Latest arrival first. updatedAt moves on any later edit, so it
-            // only breaks ties and orders rows with no arrival time recorded.
+            // Latest arrival first. Guests with no arrival time recorded come
+            // after all the others. updatedAt moves on any later edit, so it
+            // only breaks ties and orders those guests among themselves.
             orderBy: [{ checkedInAt: { sort: 'desc', nulls: 'last' } }, { updatedAt: 'desc' }],
             take: limit,
             skip,

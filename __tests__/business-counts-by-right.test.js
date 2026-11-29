@@ -314,6 +314,25 @@ describe('the other reads beside them, which had the same fault', () => {
         refused(await get(buildPrisma({ rights: ['orders.view'] }), '/checkin/recent', STAFF), NO_CHECK_INS);
     });
 
+    test('recent check-ins: a page is 1 to 100 rows (20 unless asked), from row 0 or later', async () => {
+        // Unbounded, staff could pull every guest in house in one call.
+        const page = async (query) => {
+            const prisma = buildPrisma({ rights: ['reservations.manage'] });
+            const res = await get(prisma, `/checkin/recent${query}`, STAFF);
+            expect(res.status).toBe(200);
+            const { take, skip } = prisma.reservation.findMany.mock.calls[0][0];
+            return { take, skip };
+        };
+        expect(await page('')).toEqual({ take: 20, skip: 0 });
+        expect(await page('?limit=5&skip=2')).toEqual({ take: 5, skip: 2 });
+        expect(await page('?limit=100')).toEqual({ take: 100, skip: 0 });
+        expect(await page('?limit=100000')).toEqual({ take: 100, skip: 0 });
+        expect(await page('?limit=-5')).toEqual({ take: 1, skip: 0 });
+        expect(await page('?limit=0')).toEqual({ take: 20, skip: 0 });
+        expect(await page('?skip=-3')).toEqual({ take: 20, skip: 0 });
+        expect(await page('?limit=lots&skip=far')).toEqual({ take: 20, skip: 0 });
+    });
+
     test('marketplace figures: an order right, as for the order figures', async () => {
         const allowed = await get(buildPrisma({ rights: ['orders.view'] }), '/marketplace/stats', STAFF);
         expect(allowed.status).toBe(200);
