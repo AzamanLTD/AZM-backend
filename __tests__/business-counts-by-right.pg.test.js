@@ -51,13 +51,25 @@ describeDb('home page figures by right (real PostgreSQL)', () => {
         made.businesses.push(row.id);
         return row;
     };
+    // What can exist. The database refuses two active bookings (PENDING,
+    // CONFIRMED, CHECKED_IN) of one business that overlap in time unless they
+    // are for different rooms: the reservation-capacity trigger
+    // (infra/install-reservation-capacity-overlay.js), which answers as a
+    // unique violation. So every active booking here has a room of its own,
+    // as a lodge's guests do. A booking that is over holds no room.
+    const HOLDS_A_ROOM = ['PENDING', 'CONFIRMED', 'CHECKED_IN'];
+    let roomNo = 100;
+    const room = (businessProfileId) => prisma.hotelRoom.create({
+        data: { businessProfileId, roomNumber: String(++roomNo), roomType: 'STANDARD', basePriceUsdc: '40' },
+    });
     let ref = 0;
-    const booked = (businessProfileId, status, over = {}) => prisma.reservation.create({
+    const booked = async (businessProfileId, status, over = {}) => prisma.reservation.create({
         data: {
             reservationRef: `CNT-${Date.now()}-${ref++}`,
             businessProfileId,
             customerId: who.guest.id,
             status,
+            serviceItemId: HOLDS_A_ROOM.includes(status) ? (await room(businessProfileId)).id : null,
             startDatetime: ago(1),
             endDatetime: ago(-1),
             amountUsdc: '10',
