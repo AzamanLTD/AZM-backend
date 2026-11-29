@@ -3711,6 +3711,12 @@ model BusinessOrder {
   // reuse of a key fails closed with 409.
   idempotencyKey         String? // client-supplied durable key (scoped by the storefront boundary)
   idempotencyRequestHash String?   @db.VarChar(64) // sha256 of the canonical economic request
+  // Cash tendered and change given back, IN THE ORDER'S OWN CURRENCY. These two
+  // columns carry no currency of their own: on a `currency: 'GHS'` order they
+  // are cedis, exact to the pesewa (the till refuses sub-pesewa cash before the
+  // write, so the 8dp scale holds a 2dp value); on a legacy or USDC order they
+  // keep their historical meaning. Read them through readOrderCash
+  // (src/lib/businessOrderCurrency.js), which returns the currency with them.
   cashReceived           Decimal?  @db.Decimal(20, 8) // for CASH payments — actual cash tendered
   cashChange             Decimal?  @db.Decimal(20, 8) // change given back
   // r36/P1: durable marker that recipe inventory was deducted for this order.
@@ -3756,15 +3762,27 @@ model BusinessOrder {
 // orders placed via the legacy single-item endpoint keep productId on the
 // BusinessOrder itself and have zero BusinessOrderItem rows.
 // =============================================================================
+//
+// Line money follows the order's currency (BusinessOrder.currency) and is held
+// in exactly one of two representations, enforced by
+// prisma/sql/2026-11-28-business-order-item-currency-contract.sql:
+//   • a USDC or legacy order's line: unitPrice + lineTotal (USDC), cedi columns NULL;
+//   • a GHS order's line: unitPriceGhs + lineTotalGhs (exact pesewas), USDC columns NULL.
+// Read a line through readOrderLineAmount (src/lib/businessOrderCurrency.js),
+// never by guessing from which column is filled.
 model BusinessOrderItem {
-  id        String  @id @default(uuid())
-  orderId   String
-  productId String
-  name      String  @db.VarChar(200)
-  unitPrice Decimal @db.Decimal(20, 8)
-  quantity  Int     @default(1)
-  notes     String? @db.VarChar(500)
-  lineTotal Decimal @db.Decimal(20, 8)
+  id           String   @id @default(uuid())
+  orderId      String
+  productId    String
+  name         String   @db.VarChar(200)
+  unitPrice    Decimal? @db.Decimal(20, 8) // USDC. NULL on a native-GHS line
+  quantity     Int      @default(1)
+  notes        String?  @db.VarChar(500)
+  lineTotal    Decimal? @db.Decimal(20, 8) // USDC. NULL on a native-GHS line
+  /// Exact native GHS, 2dp pesewas: the merchant's confirmed cedi price for one unit.
+  unitPriceGhs Decimal? @db.Decimal(20, 2)
+  /// Exact native GHS, 2dp pesewas: unitPriceGhs x quantity.
+  lineTotalGhs Decimal? @db.Decimal(20, 2)
 
   order   BusinessOrder   @relation(fields: [orderId], references: [id], onDelete: Cascade)
   product BusinessProduct @relation(fields: [productId], references: [id])

@@ -98,6 +98,21 @@ run('money installers on a clean disposable database (the release path)', () => 
         await psql(`INSERT INTO "BusinessOrder" ("id","businessProfileId","customerId","orderRef","title","amountUsdc","status")
             VALUES ('legacy-1','biz-1','cust-1','REF-1','Jollof',12.50000000,'PAID')`);
 
+        // Its lines, in the shape infra/install-prod-drift-remediation.js gives
+        // production: USDC unit price and line total, both NOT NULL, and no cedi
+        // columns at all.
+        await psql(`CREATE TABLE "BusinessOrderItem" (
+            "id" TEXT PRIMARY KEY,
+            "orderId" TEXT NOT NULL,
+            "productId" TEXT NOT NULL,
+            "name" VARCHAR(200) NOT NULL,
+            "unitPrice" DECIMAL(20,8) NOT NULL,
+            "quantity" INTEGER NOT NULL DEFAULT 1,
+            "lineTotal" DECIMAL(20,8) NOT NULL
+        )`);
+        await psql(`INSERT INTO "BusinessOrderItem" ("id","orderId","productId","name","unitPrice","quantity","lineTotal")
+            VALUES ('line-legacy-1','legacy-1','prod-1','Jollof',6.25000000,2,12.50000000)`);
+
         // AdminMoneySettingRevision is deliberately NOT created: the #404 gap was a
         // Prisma model with nothing in production to back it.
 
@@ -130,6 +145,16 @@ run('money installers on a clean disposable database (the release path)', () => 
             expect(byName.currency).toBeUndefined();
             expect(byName.amountGhs).toBeUndefined();
             expect(byName.amountUsdc).toBe('NO');
+        });
+
+        test('the legacy order-line table has no cedi columns and NOT NULL USDC money', async () => {
+            const cols = await db.$queryRawUnsafe(
+                `SELECT column_name, is_nullable FROM information_schema.columns
+                 WHERE table_name = 'BusinessOrderItem'
+                   AND column_name IN ('unitPrice','lineTotal','unitPriceGhs','lineTotalGhs')`
+            );
+            const byName = Object.fromEntries(cols.map((c) => [c.column_name, c.is_nullable]));
+            expect(byName).toEqual({ unitPrice: 'NO', lineTotal: 'NO' });
         });
 
         test('the money-settings revision table does not exist at all', async () => {
@@ -226,6 +251,89 @@ run('money installers on a clean disposable database (the release path)', () => 
         });
     });
 
+    // The same installer carries the order's LINES into the contract
+    // (prisma/sql/2026-11-28-business-order-item-currency-contract.sql).
+    describe('the order-line currency contract the same installer adds', () => {
+        const insertLine = (id, columns, values) => psql(
+            `INSERT INTO "BusinessOrderItem" ("id","orderId","productId","name","quantity",${columns})
+             VALUES ('${id}','ghs-1','prod-1','Waakye',2,${values})`
+        );
+
+        test('the cedi line columns are added at exact pesewa precision and the USDC ones admit NULL', async () => {
+            const cols = await db.$queryRawUnsafe(
+                `SELECT column_name, numeric_precision, numeric_scale, is_nullable
+                 FROM information_schema.columns
+                 WHERE table_name = 'BusinessOrderItem'
+                   AND column_name IN ('unitPrice','lineTotal','unitPriceGhs','lineTotalGhs')`
+            );
+            const byName = Object.fromEntries(cols.map((c) => [c.column_name, c]));
+            for (const name of ['unitPriceGhs', 'lineTotalGhs']) {
+                expect(byName[name].numeric_precision).toBe(20);
+                expect(byName[name].numeric_scale).toBe(2);
+                expect(byName[name].is_nullable).toBe('YES');
+            }
+            // A cedi line carries no USDC price, so these can no longer be NOT NULL.
+            expect(byName.unitPrice.is_nullable).toBe('YES');
+            expect(byName.lineTotal.is_nullable).toBe('YES');
+        });
+
+        test('exactly the two line CHECKs are installed by the shared SQL file', async () => {
+            expect(await constraintNames('BusinessOrderItem')).toEqual([
+                'ck_businessorderitem_currency_shape',
+                'ck_businessorderitem_ghs_line_exact',
+            ]);
+        });
+
+        test('the legacy line survives untouched and is not relabelled as cedis', async () => {
+            const [row] = await db.$queryRawUnsafe(
+                `SELECT "unitPrice", "lineTotal", "unitPriceGhs", "lineTotalGhs" FROM "BusinessOrderItem" WHERE id = 'line-legacy-1'`
+            );
+            expect(new Prisma.Decimal(row.unitPrice).equals(6.25)).toBe(true);
+            expect(new Prisma.Decimal(row.lineTotal).equals(12.5)).toBe(true);
+            expect(row.unitPriceGhs).toBeNull();
+            expect(row.lineTotalGhs).toBeNull();
+        });
+
+        test('a cedi line needs no USDC price at all', async () => {
+            await insertLine('line-ghs-1', '"unitPriceGhs","lineTotalGhs"', '12.35, 24.70');
+            const [row] = await db.$queryRawUnsafe(
+                `SELECT "unitPrice", "lineTotal", "unitPriceGhs"::text AS unit, "lineTotalGhs"::text AS total
+                 FROM "BusinessOrderItem" WHERE id = 'line-ghs-1'`
+            );
+            expect(row).toEqual({ unitPrice: null, lineTotal: null, unit: '12.35', total: '24.70' });
+        });
+
+        test('a line can never carry both currencies, neither, or half of one', async () => {
+            // Cedi numbers in the USDC columns as well as the cedi ones.
+            await expect(insertLine('line-bad-1', '"unitPrice","lineTotal","unitPriceGhs","lineTotalGhs"', '12.35, 24.70, 12.35, 24.70'))
+                .rejects.toThrow(/ck_businessorderitem_currency_shape/);
+            // No money at all.
+            await expect(psql(`INSERT INTO "BusinessOrderItem" ("id","orderId","productId","name","quantity")
+                VALUES ('line-bad-2','ghs-1','prod-1','x',1)`)).rejects.toThrow(/ck_businessorderitem_currency_shape/);
+            // Half a cedi line.
+            await expect(insertLine('line-bad-3', '"unitPriceGhs"', '12.35'))
+                .rejects.toThrow(/ck_businessorderitem_currency_shape/);
+            // Half a USDC line.
+            await expect(insertLine('line-bad-4', '"unitPrice"', '12.35'))
+                .rejects.toThrow(/ck_businessorderitem_currency_shape/);
+        });
+
+        test('a cedi line must multiply out and cost something', async () => {
+            await expect(insertLine('line-bad-5', '"unitPriceGhs","lineTotalGhs"', '12.35, 24.00'))
+                .rejects.toThrow(/ck_businessorderitem_ghs_line_exact/);
+            await expect(insertLine('line-bad-6', '"unitPriceGhs","lineTotalGhs"', '0, 0'))
+                .rejects.toThrow(/ck_businessorderitem_ghs_line_exact/);
+        });
+
+        test('a USDC line is still expressible exactly as before', async () => {
+            await insertLine('line-usdc-1', '"unitPrice","lineTotal"', '5.00000000, 10.00000000');
+            const [row] = await db.$queryRawUnsafe(
+                `SELECT "unitPriceGhs", "lineTotalGhs" FROM "BusinessOrderItem" WHERE id = 'line-usdc-1'`
+            );
+            expect(row).toEqual({ unitPriceGhs: null, lineTotalGhs: null });
+        });
+    });
+
     describe('the money-settings revision log the installer creates', () => {
         test('the table, both indexes and the append-only trigger exist', async () => {
             const [t] = await db.$queryRawUnsafe(
@@ -293,6 +401,13 @@ run('money installers on a clean disposable database (the release path)', () => 
                 'ck_businessorder_currency_allowed',
                 'ck_businessorder_currency_shape',
             ]);
+            expect(await constraintNames('BusinessOrderItem')).toEqual([
+                'ck_businessorderitem_currency_shape',
+                'ck_businessorderitem_ghs_line_exact',
+            ]);
+            // The rows written between the two runs are all still there.
+            const [lines] = await db.$queryRawUnsafe(`SELECT count(*)::int AS n FROM "BusinessOrderItem"`);
+            expect(lines.n).toBe(3);
             const [row] = await db.$queryRawUnsafe(
                 `SELECT count(*)::int AS n FROM "AdminMoneySettingRevision"`
             );
