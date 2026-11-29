@@ -540,6 +540,11 @@ HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { cus
                 customerId,
                 customerNotes: `Phone: ${phone || 'N/A'}. ${notes || ''}`.trim(),
                 status: 'CHECKED_IN',
+                // The guest is at the desk: they arrive now. A walk-in used to
+                // be checked in with no arrival time recorded, so anything
+                // reading when a guest arrived had to guess it from when the
+                // booking was made.
+                checkedInAt: startDatetime,
                 startDatetime,
                 endDatetime,
                 depositUsdc: depositUsdc ? new Prisma.Decimal(depositUsdc) : new Prisma.Decimal(0),

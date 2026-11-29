@@ -2884,10 +2884,17 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
 
     const items = [];
 
-    // 1. Overdue housekeeping tasks (>4h, not done)
+    // Each alert's `link` is a page of the business portal, by the portal's
+    // own address (its route list: src/App.jsx in AZM-businessPortal). An
+    // address the portal does not have sends the reader back to its home page.
+
+    // 1. Overdue housekeeping tasks (>4h, not done). Done is COMPLETED, or
+    // INSPECTED once checked. This asked for "not 'DONE'", a status
+    // HousekeepingStatus does not have; Prisma refused it, the catch below
+    // swallowed that, and the alert never appeared.
     try {
         const overdueHousekeeping = await prisma.hotelHousekeepingTask.findMany({
-            where: { businessProfileId: bpId, status: { not: 'DONE' }, createdAt: { lt: fourHoursAgo } },
+            where: { businessProfileId: bpId, status: { notIn: ['COMPLETED', 'INSPECTED'] }, createdAt: { lt: fourHoursAgo } },
             select: { id: true, taskType: true, priority: true, createdAt: true, roomId: true },
             take: 5,
         });
@@ -2897,7 +2904,7 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 severity: t.priority <= 2 ? 'urgent' : 'warning',
                 title: `Overdue housekeeping: ${t.taskType}`,
                 subtitle: `Room ${t.roomId?.slice(-6) || 'N/A'} — pending ${Math.round((now - t.createdAt) / 60000)}min`,
-                link: '/hotel/housekeeping',
+                link: '/hotel-housekeeping',
                 createdAt: t.createdAt,
             });
         }
@@ -2916,7 +2923,7 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 severity: 'urgent',
                 title: `Kitchen ticket #${t.ticketNumber} aging`,
                 subtitle: `${t.tableNumber || 'Takeout'} — ${Math.round((now - t.sentAt) / 60000)}min in kitchen`,
-                link: '/restaurant/kitchen',
+                link: '/restaurant-kitchen',
                 createdAt: t.sentAt,
             });
         }
@@ -2935,7 +2942,7 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 severity: 'warning',
                 title: `Vehicle maintenance overdue`,
                 subtitle: `${m.type}: ${m.description?.slice(0, 60) || 'Scheduled service'}`,
-                link: '/transit/fleet',
+                link: '/transit-fleet',
                 createdAt: m.scheduledDate,
             });
         }
@@ -2954,7 +2961,7 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 severity: 'warning',
                 title: 'Pending shift swap request',
                 subtitle: s.reason?.slice(0, 60) || 'Awaiting response',
-                link: '/employees',
+                link: '/scheduling',
                 createdAt: s.requestedAt,
             });
         }
@@ -2973,7 +2980,7 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 severity: t.isEmergency ? 'urgent' : 'warning',
                 title: `${t.isEmergency ? 'Emergency ' : ''}Time-off request: ${t.type}`,
                 subtitle: t.reason?.slice(0, 60) || `Starting ${t.startDate.toLocaleDateString()}`,
-                link: '/employees',
+                link: '/time-off',
                 createdAt: t.startDate,
             });
         }
@@ -3030,7 +3037,7 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 severity: i.currentStock <= 0 ? 'urgent' : 'warning',
                 title: `Low stock: ${i.name}`,
                 subtitle: `${i.currentStock} ${i.unit} left (min: ${i.minimumStock})`,
-                link: '/restaurant/inventory',
+                link: '/restaurant-inventory',
                 createdAt: now,
             });
         }
