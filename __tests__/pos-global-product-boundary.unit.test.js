@@ -1,22 +1,31 @@
 'use strict';
 
+const { Prisma } = require('@prisma/client');
 const { PosOrderService } = require('../services/businessOS/posOrderService');
+
+// The merchant's confirmed, current cedi price: what the till charges.
+const ghsPrice = (businessProductId, amount) => ({
+  id: `price-${businessProductId}`, businessProductId, currency: 'GHS', amountExact: new Prisma.Decimal(amount),
+  scope: 'DEFAULT', locationId: null, status: 'ACTIVE', confirmedByType: 'BUSINESS',
+  confirmedAt: new Date('2026-11-01T00:00:00Z'), effectiveFrom: new Date('2026-11-01T00:00:00Z'), effectiveTo: null,
+});
 
 describe('POS global/branch product boundary', () => {
   test('locationless POS pricing only queries global products', async () => {
     const tx = {
       businessProduct: {
-        findFirst: jest.fn().mockResolvedValue({ id: 'global-1', name: 'Global Item', priceUsdc: 12, stockQty: null }),
+        findFirst: jest.fn().mockResolvedValue({ id: 'global-1', name: 'Global Item', stockQty: null }),
       },
+      businessPrice: { findMany: jest.fn().mockResolvedValue([ghsPrice('global-1', '12.00')]) },
     };
     const service = new PosOrderService({});
 
     const priced = await service._priceItems(tx, 'biz-1', [{ productId: 'global-1', quantity: 2 }], null);
 
-    // r39/P0: _priceItems now returns an exact Prisma.Decimal subtotal
-    // (no float path); the priced line total is exact at 8dp too.
-    expect(priced.subtotal.toFixed(8)).toBe('24.00000000');
-    expect(priced.items[0].lineTotal.toFixed(8)).toBe('24.00000000');
+    // _priceItems returns an exact Prisma.Decimal subtotal (no float path),
+    // in cedis: the priced line total is exact to the pesewa.
+    expect(priced.subtotal.toFixed(2)).toBe('24.00');
+    expect(priced.items[0].lineTotalGhs.toFixed(2)).toBe('24.00');
     expect(tx.businessProduct.findFirst).toHaveBeenCalledWith({
       where: {
         id: 'global-1',
@@ -25,15 +34,16 @@ describe('POS global/branch product boundary', () => {
         isAvailable: true,
         locationId: null,
       },
-      select: { id: true, name: true, priceUsdc: true, stockQty: true },
+      select: { id: true, name: true, stockQty: true },
     });
   });
 
   test('location-scoped POS pricing still permits global and exact-location products', async () => {
     const tx = {
       businessProduct: {
-        findFirst: jest.fn().mockResolvedValue({ id: 'branch-1', name: 'Branch Item', priceUsdc: 15, stockQty: null }),
+        findFirst: jest.fn().mockResolvedValue({ id: 'branch-1', name: 'Branch Item', stockQty: null }),
       },
+      businessPrice: { findMany: jest.fn().mockResolvedValue([ghsPrice('branch-1', '15.00')]) },
     };
     const service = new PosOrderService({});
 

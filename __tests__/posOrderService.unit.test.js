@@ -1,27 +1,52 @@
 // =============================================================================
-// WP-POS-C0 — these suites were written when a POS sale could still be created.
-// It cannot: `PosOrderService.createOrder` now refuses every NEW order because
-// there is no truthful order-currency contract (see POS_SETTLEMENT_CONTRACT).
-//
-// The coverage is NOT deleted. It is re-pointed at the settlement methods that
-// still exist and still have to be correct on the day a currency contract
-// re-opens settlement:
-//   • _priceItems      — catalog scoping, exact-decimal line totals
+// The till's settlement internals, driven directly:
+//   • _priceItems      — catalog scoping and cedi pricing from the merchant's
+//                        confirmed price (never the product's USDC price)
 //   • _computeTax      — the business tax authority
 //   • _consumeInventory— tracked stock and recipe ingredients
-// and the containment gate itself is asserted to run BEFORE any of them.
+// and the two request-level rules that decide whether a sale may start at all:
+// the settlement gate (contract + installed schema) and the things a cedi cash
+// sale cannot carry (a tip, a variant or add-on, sub-pesewa cash).
+//
+// These run against a stubbed transaction, so they prove what the service ASKS
+// for and what it does with the answer. That the database accepts the rows is
+// proved on real PostgreSQL in pos-ghs-cash-sale.pg.test.js.
 // =============================================================================
 const { Prisma } = require('@prisma/client');
-const { PosOrderService, POS_SETTLEMENT_REFUSAL_CODE } = require('../services/businessOS/posOrderService');
+const {
+    PosOrderService,
+    POS_SETTLEMENT_CONTRACT,
+    POS_SETTLEMENT_METHODS,
+    POS_SETTLEMENT_REFUSAL_CODE,
+} = require('../services/businessOS/posOrderService');
 
 const decimal = (v) => new Prisma.Decimal(v);
+
+/** A confirmed, current, eligible cedi price row, as the resolver expects it. */
+const ghsPrice = (businessProductId, amount) => ({
+    id: `price-${businessProductId}`,
+    businessProductId,
+    currency: 'GHS',
+    amountExact: decimal(amount),
+    scope: 'DEFAULT',
+    locationId: null,
+    status: 'ACTIVE',
+    confirmedByType: 'BUSINESS',
+    confirmedAt: new Date('2026-11-01T00:00:00Z'),
+    effectiveFrom: new Date('2026-11-01T00:00:00Z'),
+    effectiveTo: null,
+});
+
+/** The installed-schema answer: both cedi line columns, both USDC ones nullable. */
+const schemaInstalled = () => jest.fn().mockResolvedValue([{ n: 4 }]);
 
 function baseTx(overrides = {}) {
     return {
         businessProduct: {
-            findFirst: jest.fn().mockResolvedValue({ id: 'prod-1', name: 'Meal', priceUsdc: 20, stockQty: null }),
+            findFirst: jest.fn().mockResolvedValue({ id: 'prod-1', name: 'Meal', stockQty: null }),
             updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         },
+        businessPrice: { findMany: jest.fn().mockResolvedValue([ghsPrice('prod-1', '20.00')]) },
         businessTaxPreset: { findFirst: jest.fn().mockResolvedValue(null) },
         recipeIngredient: { findMany: jest.fn().mockResolvedValue([]) },
         inventoryItem: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
@@ -32,20 +57,39 @@ function baseTx(overrides = {}) {
     };
 }
 
-describe('PosOrderService — containment precedes every economic step', () => {
-    test('a new order is refused before the transaction, pricing, stock or ledger', async () => {
+describe('PosOrderService — the settlement contract', () => {
+    test('the contract is open for cedis, in code, and cannot be changed at runtime', () => {
+        expect(POS_SETTLEMENT_CONTRACT).toEqual({ enabled: true, orderCurrency: 'GHS' });
+        expect(Object.isFrozen(POS_SETTLEMENT_CONTRACT)).toBe(true);
+        expect(POS_SETTLEMENT_METHODS).toEqual(['CASH']);
+        expect(Object.isFrozen(POS_SETTLEMENT_METHODS)).toBe(true);
+    });
+
+    test('getSettlement offers cedis and cash once the cedi line columns exist', async () => {
+        const prisma = { $queryRawUnsafe: schemaInstalled() };
+        await expect(new PosOrderService(prisma).getSettlement())
+            .resolves.toEqual({ available: true, currency: 'GHS', methods: ['CASH'] });
+    });
+
+    test('without the cedi line columns the till is unavailable and a sale is refused before any write', async () => {
+        // A fresh copy of the module: the positive schema answer is remembered
+        // per process, and this test needs a process that has not seen one.
+        let isolated;
+        jest.isolateModules(() => { isolated = require('../services/businessOS/posOrderService'); });
         const tx = baseTx();
         const prisma = {
+            // Columns added but the USDC line columns still NOT NULL: 2, not 4.
+            $queryRawUnsafe: jest.fn().mockResolvedValue([{ n: 2 }]),
             businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
-            businessProduct: { findFirst: jest.fn() },
-            businessLedgerEntry: { create: jest.fn() },
             $transaction: jest.fn(async (fn) => fn(tx)),
         };
+        const service = new isolated.PosOrderService(prisma);
 
-        await expect(new PosOrderService(prisma).createOrder({
+        await expect(service.getSettlement()).resolves.toEqual({ available: false, currency: null, methods: [] });
+        await expect(service.createOrder({
             businessProfileId: 'biz-1', actorId: 7,
             items: [{ productId: 'prod-1', quantity: 2 }],
-            paymentMethod: 'CASH', cashGiven: 100, idempotencyKey: 'c0-1',
+            paymentMethod: 'CASH', cashGiven: '100.00', idempotencyKey: 'no-schema-1',
         })).rejects.toMatchObject({ code: POS_SETTLEMENT_REFUSAL_CODE, statusCode: 422 });
 
         // Nothing economic was touched, and no transaction was even opened.
@@ -53,43 +97,266 @@ describe('PosOrderService — containment precedes every economic step', () => {
         expect(tx.businessProduct.findFirst).not.toHaveBeenCalled();
         expect(tx.businessProduct.updateMany).not.toHaveBeenCalled();
         expect(tx.businessOrder.create).not.toHaveBeenCalled();
+        expect(tx.businessOrderItem.createMany).not.toHaveBeenCalled();
         expect(tx.businessLedgerEntry.create).not.toHaveBeenCalled();
-        expect(tx.recipeIngredient.findMany).not.toHaveBeenCalled();
-        expect(tx.inventoryItem.updateMany).not.toHaveBeenCalled();
+    });
+
+    test('a client that cannot be asked about the schema is treated as not installed', async () => {
+        let isolated;
+        jest.isolateModules(() => { isolated = require('../services/businessOS/posOrderService'); });
+        await expect(new isolated.PosOrderService({}).getSettlement())
+            .resolves.toEqual({ available: false, currency: null, methods: [] });
     });
 });
 
-describe('PosOrderService settlement internals (retained for a future currency contract)', () => {
-    test('_priceItems re-derives exact-decimal line totals from transaction-time catalog state', async () => {
-        const tx = baseTx();
-        const priced = await new PosOrderService({})._priceItems(tx, 'biz-1', [{ productId: 'prod-1', quantity: 3 }], undefined);
-
-        expect(String(priced.subtotal)).toBe('60');
-        expect(priced.subtotal instanceof Prisma.Decimal).toBe(true);
-        expect(tx.businessProduct.findFirst).toHaveBeenCalledWith({
-            where: { id: 'prod-1', businessProfileId: 'biz-1', isActive: true, isAvailable: true, locationId: null },
-            select: { id: true, name: true, priceUsdc: true, stockQty: true },
-        });
+describe('PosOrderService — what a cedi cash sale cannot carry', () => {
+    const openTill = (tx) => ({
+        $queryRawUnsafe: schemaInstalled(),
+        businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+        $transaction: jest.fn(async (fn) => fn(tx)),
+    });
+    const sale = (extra = {}) => ({
+        businessProfileId: 'biz-1', actorId: 7,
+        items: [{ productId: 'prod-1', quantity: 1 }],
+        paymentMethod: 'CASH', cashGiven: '50.00',
+        ...extra,
     });
 
-    test('_priceItems keeps prices whose decimal form is exact and rejects sub-pesewa noise', async () => {
+    test('a tip is refused, not folded into the sale total', async () => {
+        const tx = baseTx();
+        const prisma = openTill(tx);
+        await expect(new PosOrderService(prisma).createOrder(sale({ tipAmount: '2.00' })))
+            .rejects.toMatchObject({ code: 'POS_TIP_UNSUPPORTED', statusCode: 422 });
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    test.each([
+        ['variants', { variants: { Size: 'Large' } }],
+        ['a variant', { variant: 'Large' }],
+        ['a selection', { selection: { Size: 'Large' } }],
+        ['modifiers', { modifiers: ['Extra Sauce'] }],
+        ['options', { options: [{ name: 'Extra Sauce' }] }],
+    ])('a line that selects %s is refused and names the product', async (_label, option) => {
+        const tx = baseTx();
+        const prisma = openTill(tx);
+        await expect(new PosOrderService(prisma).createOrder(sale({ items: [{ productId: 'prod-1', quantity: 1, ...option }] })))
+            .rejects.toMatchObject({
+                code: 'GHS_OPTION_PRICE_UNAVAILABLE',
+                statusCode: 422,
+                details: { currency: 'GHS', productIds: ['prod-1'] },
+            });
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    test('an empty option field is not a selection', async () => {
+        const tx = baseTx({
+            businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
+        });
+        const prisma = openTill(tx);
+        const result = await new PosOrderService(prisma).createOrder(sale({
+            items: [{ productId: 'prod-1', quantity: 1, variants: {}, modifiers: [], selection: null }],
+        }));
+        expect(result.computedGrand).toBe('20.00');
+    });
+
+    test('cash with more than two decimals is refused: there is no sub-pesewa coin', async () => {
+        const tx = baseTx();
+        const prisma = openTill(tx);
+        await expect(new PosOrderService(prisma).createOrder(sale({ cashGiven: '50.005' })))
+            .rejects.toMatchObject({ code: 'POS_VALIDATION_ERROR', statusCode: 400 });
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+});
+
+describe('PosOrderService — a cedi sale, as written', () => {
+    test('order, lines and ledger row are written in cedis inside one transaction, with exact strings out', async () => {
         const tx = baseTx({
             businessProduct: {
                 findFirst: jest.fn()
-                    .mockResolvedValueOnce({ id: 'prod-1', name: 'Meal', priceUsdc: '0.1', stockQty: null })
-                    .mockResolvedValueOnce({ id: 'prod-2', name: 'Noise', priceUsdc: '0.000000001', stockQty: null }),
+                    .mockResolvedValueOnce({ id: 'prod-1', name: 'Kelewele', stockQty: 10 })
+                    .mockResolvedValueOnce({ id: 'prod-2', name: 'Waakye', stockQty: null }),
+                updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+            },
+            businessPrice: { findMany: jest.fn().mockResolvedValue([ghsPrice('prod-1', '0.10'), ghsPrice('prod-2', '12.35')]) },
+            businessTaxPreset: { findFirst: jest.fn().mockResolvedValue({ name: 'VAT', type: 'PERCENTAGE', value: 15 }) },
+            businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
+        });
+        const prisma = {
+            $queryRawUnsafe: schemaInstalled(),
+            businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+            $transaction: jest.fn(async (fn) => fn(tx)),
+        };
+
+        const result = await new PosOrderService(prisma).createOrder({
+            businessProfileId: 'biz-1', actorId: 7,
+            // 3 x 0.10 is the classic float trap: 0.30000000000000004.
+            items: [{ productId: 'prod-1', quantity: 3 }, { productId: 'prod-2', qty: 1 }],
+            paymentMethod: 'CASH', cashGiven: 20, idempotencyKey: 'sale-1', source: 'POS',
+        });
+
+        // 0.30 + 12.35 = 12.65; 15% = 1.8975 -> 1.90 (HALF_UP); total 14.55; change 5.45.
+        expect(result).toEqual({
+            order: { id: 'order-1' },
+            duplicate: false,
+            currency: 'GHS',
+            computedSubtotal: '12.65',
+            computedTax: '1.90',
+            computedGrand: '14.55',
+            change: '5.45',
+            lines: [
+                { productId: 'prod-1', name: 'Kelewele', quantity: 3, unitPrice: '0.10', lineTotal: '0.30' },
+                { productId: 'prod-2', name: 'Waakye', quantity: 1, unitPrice: '12.35', lineTotal: '12.35' },
+            ],
+        });
+        expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: 'Serializable' });
+
+        // The order: cedis in the cedi column, no USDC amount at all.
+        const order = tx.businessOrder.create.mock.calls[0][0].data;
+        expect(order).toMatchObject({
+            businessProfileId: 'biz-1', customerId: 7, status: 'COMPLETED',
+            title: 'POS Sale (CASH)', currency: 'GHS', amountUsdc: null,
+            paymentMethod: 'CASH', idempotencyKey: 'sale-1',
+        });
+        expect(order.amountGhs.toFixed(2)).toBe('14.55');
+        expect(order.cashReceived.toFixed(2)).toBe('20.00');
+        expect(order.cashChange.toFixed(2)).toBe('5.45');
+
+        // The lines: cedi columns filled, USDC columns explicitly empty.
+        const lines = tx.businessOrderItem.createMany.mock.calls[0][0].data;
+        expect(lines.map((l) => ({ ...l, unitPriceGhs: l.unitPriceGhs.toFixed(2), lineTotalGhs: l.lineTotalGhs.toFixed(2) }))).toEqual([
+            { orderId: 'order-1', productId: 'prod-1', name: 'Kelewele', quantity: 3, unitPrice: null, lineTotal: null, unitPriceGhs: '0.10', lineTotalGhs: '0.30' },
+            { orderId: 'order-1', productId: 'prod-2', name: 'Waakye', quantity: 1, unitPrice: null, lineTotal: null, unitPriceGhs: '12.35', lineTotalGhs: '12.35' },
+        ]);
+
+        // The ledger row: native cedi income, no USDC amount, the whole total.
+        const entry = tx.businessLedgerEntry.create.mock.calls[0][0].data;
+        expect(entry).toMatchObject({
+            businessProfileId: 'biz-1', type: 'INCOME', category: 'SALES',
+            currency: 'GHS', amount: null, sourceType: 'POS_SALE', sourceId: 'order-1',
+        });
+        expect(entry.amountGhs.toFixed(2)).toBe('14.55');
+        expect(entry.metadata).toMatchObject({
+            paymentMethod: 'CASH', currency: 'GHS', source: 'POS',
+            subtotal: '12.65', tax: '1.90', cashReceived: '20.00', cashChange: '5.45', items: 2,
+        });
+        expect(entry.metadata.posIdempotencyFingerprint).toMatch(/^[0-9a-f]{64}$/);
+
+        // Tracked stock went down for the tracked product only.
+        expect(tx.businessProduct.updateMany).toHaveBeenCalledTimes(1);
+        expect(tx.businessProduct.updateMany).toHaveBeenCalledWith({
+            where: { id: 'prod-1', businessProfileId: 'biz-1', isActive: true, isAvailable: true, stockQty: { gte: 3 } },
+            data: { stockQty: { decrement: 3 } },
+        });
+    });
+
+    test('cash one pesewa short is refused with the exact shortfall; exact cash gives zero change', async () => {
+        const build = () => {
+            const tx = baseTx({
+                businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
+            });
+            return {
+                tx,
+                prisma: {
+                    $queryRawUnsafe: schemaInstalled(),
+                    businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+                    $transaction: jest.fn(async (fn) => fn(tx)),
+                },
+            };
+        };
+        const intent = (cashGiven) => ({
+            businessProfileId: 'biz-1', actorId: 7, items: [{ productId: 'prod-1', quantity: 1 }],
+            paymentMethod: 'CASH', cashGiven,
+        });
+
+        const short = build();
+        await expect(new PosOrderService(short.prisma).createOrder(intent('19.99'))).rejects.toMatchObject({
+            code: 'POS_INSUFFICIENT_CASH',
+            statusCode: 400,
+            message: 'Insufficient cash received.',
+            details: { currency: 'GHS', required: '20.00', received: '19.99', shortBy: '0.01' },
+        });
+        expect(short.tx.businessProduct.updateMany).not.toHaveBeenCalled();
+        expect(short.tx.businessOrder.create).not.toHaveBeenCalled();
+        expect(short.tx.businessLedgerEntry.create).not.toHaveBeenCalled();
+
+        const exact = build();
+        const result = await new PosOrderService(exact.prisma).createOrder(intent('20.00'));
+        expect(result.change).toBe('0.00');
+        // Zero change is recorded as zero, not left empty.
+        expect(exact.tx.businessOrder.create.mock.calls[0][0].data.cashChange.toFixed(2)).toBe('0.00');
+    });
+});
+
+describe('PosOrderService settlement internals', () => {
+    test('_priceItems prices from the confirmed cedi price and never selects the USDC price', async () => {
+        const tx = baseTx();
+        const priced = await new PosOrderService({})._priceItems(tx, 'biz-1', [{ productId: 'prod-1', quantity: 3 }], undefined);
+
+        expect(priced.currency).toBe('GHS');
+        expect(priced.subtotal instanceof Prisma.Decimal).toBe(true);
+        expect(priced.subtotal.toFixed(2)).toBe('60.00');
+        expect(priced.items[0].unitPriceGhs.toFixed(2)).toBe('20.00');
+        expect(priced.items[0].lineTotalGhs.toFixed(2)).toBe('60.00');
+        expect(tx.businessProduct.findFirst).toHaveBeenCalledWith({
+            where: { id: 'prod-1', businessProfileId: 'biz-1', isActive: true, isAvailable: true, locationId: null },
+            select: { id: true, name: true, stockQty: true },
+        });
+        // The cedi price is asked of the resolver's eligibility rule, once, for
+        // the whole cart.
+        expect(tx.businessPrice.findMany).toHaveBeenCalledTimes(1);
+        expect(tx.businessPrice.findMany.mock.calls[0][0].where).toMatchObject({
+            businessProductId: { in: ['prod-1'] },
+            currency: 'GHS', scope: 'DEFAULT', locationId: null, status: 'ACTIVE', effectiveTo: null,
+            confirmedByType: { in: ['BUSINESS', 'ADMIN'] },
+        });
+    });
+
+    test('_priceItems keeps cedi arithmetic exact: 3 x 0.10 is 0.30', async () => {
+        const tx = baseTx({ businessPrice: { findMany: jest.fn().mockResolvedValue([ghsPrice('prod-1', '0.10')]) } });
+        const exact = await new PosOrderService({})._priceItems(tx, 'biz-1', [{ productId: 'prod-1', quantity: 3 }], undefined);
+        expect(String(exact.subtotal)).toBe('0.3');
+        expect(exact.subtotal.toFixed(2)).toBe('0.30');
+    });
+
+    test('_priceItems refuses the whole cart when one line has no cedi price, and names it', async () => {
+        const tx = baseTx({
+            businessProduct: {
+                findFirst: jest.fn()
+                    .mockResolvedValueOnce({ id: 'prod-1', name: 'Meal', stockQty: null })
+                    .mockResolvedValueOnce({ id: 'prod-2', name: 'Unpriced Drink', stockQty: null }),
                 updateMany: jest.fn(),
             },
+            // Only prod-1 has an eligible cedi price.
+            businessPrice: { findMany: jest.fn().mockResolvedValue([ghsPrice('prod-1', '20.00')]) },
         });
-        const service = new PosOrderService({});
+        await expect(new PosOrderService({})._priceItems(tx, 'biz-1', [
+            { productId: 'prod-1', quantity: 1 }, { productId: 'prod-2', quantity: 2 },
+        ], undefined)).rejects.toMatchObject({
+            code: 'GHS_PRICE_UNAVAILABLE',
+            statusCode: 422,
+            details: { currency: 'GHS', products: [{ productId: 'prod-2', name: 'Unpriced Drink' }] },
+        });
+    });
 
-        // 0.1 must stay exactly 0.1 — never 0.10000000000000001.
-        const exact = await service._priceItems(tx, 'biz-1', [{ productId: 'prod-1', quantity: 3 }], undefined);
-        expect(String(exact.subtotal)).toBe('0.3');
+    test('_priceItems does not treat an unconfirmed, migrated or future-dated price as a price', async () => {
+        const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+        const rows = [
+            { ...ghsPrice('prod-1', '20.00'), confirmedAt: null },
+            { ...ghsPrice('prod-1', '20.00'), confirmedByType: 'MIGRATION' },
+            { ...ghsPrice('prod-1', '20.00'), effectiveFrom: tomorrow },
+        ];
+        for (const row of rows) {
+            const tx = baseTx({ businessPrice: { findMany: jest.fn().mockResolvedValue([row]) } });
+            // eslint-disable-next-line no-await-in-loop
+            await expect(new PosOrderService({})._priceItems(tx, 'biz-1', [{ productId: 'prod-1', quantity: 1 }], undefined))
+                .rejects.toMatchObject({ code: 'GHS_PRICE_UNAVAILABLE' });
+        }
+    });
 
-        // 9 decimal places is beyond the 8dp money contract.
-        await expect(service._priceItems(tx, 'biz-1', [{ productId: 'prod-2', quantity: 1 }], undefined))
-            .rejects.toThrow('Invalid catalog price for product: Noise');
+    test('_priceItems refuses a client with no price model rather than inventing a price', async () => {
+        const tx = baseTx({ businessPrice: undefined });
+        await expect(new PosOrderService({})._priceItems(tx, 'biz-1', [{ productId: 'prod-1', quantity: 1 }], undefined))
+            .rejects.toMatchObject({ code: 'GHS_PRICE_UNAVAILABLE' });
     });
 
     test('_computeTax uses the business default preset through the exact tax authority', async () => {
@@ -134,11 +401,16 @@ describe('PosOrderService settlement internals (retained for a future currency c
         });
     });
 
-    test('_consumeInventory refuses a sale whose tracked stock cannot cover it', async () => {
+    test('_consumeInventory refuses a sale whose tracked stock cannot cover it, with a typed answer', async () => {
         const tx = baseTx({ businessProduct: { findFirst: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 0 }) } });
-        await expect(new PosOrderService({})._consumeInventory(tx, 'biz-1', [
+        const attempt = new PosOrderService({})._consumeInventory(tx, 'biz-1', [
             { productId: 'prod-1', quantity: 99, name: 'Meal', trackedStockQty: 1 },
-        ])).rejects.toThrow('Insufficient stock for product: Meal');
+        ]);
+        await expect(attempt).rejects.toThrow('Insufficient stock for product: Meal');
+        // The cashier is told which item, not "could not be processed".
+        await expect(attempt).rejects.toMatchObject({
+            code: 'POS_INSUFFICIENT_STOCK', statusCode: 409, details: { productId: 'prod-1', name: 'Meal' },
+        });
         // The order must not be created after a failed deduction.
         expect(tx.businessOrder.create).not.toHaveBeenCalled();
     });

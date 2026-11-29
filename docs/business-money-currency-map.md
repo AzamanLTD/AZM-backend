@@ -1,7 +1,67 @@
 # Business money: currency map and the order-currency contract
 
-Status: design record for review. No gate has been lifted, no POS settlement has been
-enabled, and no production change is proposed by this document.
+Status: design record, kept current. Written 2026-11-15, when the backend refused every
+till sale. Updated 2026-11-28: the order-currency contract it proposed now exists for
+orders, order lines, dine-in tabs and the business ledger, and the till records cash
+sales in cedis. Sections that describe the earlier state say so. The schema changes
+arrive through the release overlay installers; this document changes nothing in
+production by itself.
+
+## Where things stand (2026-11-28)
+
+| Surface | State |
+|---|---|
+| `BusinessOrder` | `currency` (`GHS` / `USDC` / NULL for legacy), `amountGhs` `Decimal(20,2)`, nullable `amountUsdc`. Pairing enforced by CHECKs in `prisma/sql/2026-11-15-business-order-currency-contract.sql`. |
+| `BusinessOrderItem` | `unitPriceGhs` / `lineTotalGhs` `Decimal(20,2)` for a cedi line; `unitPrice` / `lineTotal` (USDC) are nullable and empty on a cedi line. Exactly one pair per line, enforced by CHECKs in `prisma/sql/2026-11-28-business-order-item-currency-contract.sql`. |
+| `DineInTab`, `DineInTabItem`, `BusinessInvoice`, `BusinessLedgerEntry` | Native-GHS carriers and CHECKs in `prisma/sql/2026-11-16-dine-in-currency-contract.sql`. A cedi ledger row has `currency: 'GHS'`, `amount` NULL and the cedis in `amountGhs`. |
+| Till (POS) sale | **Open, for cash, in cedis.** `POS_SETTLEMENT_CONTRACT = { enabled: true, orderCurrency: 'GHS' }` in `services/businessOS/posOrderService.js`. |
+| `AZM`, `SPLIT` at the till | Refused permanently (`POS_PAYMENT_METHOD_UNSUPPORTED`). |
+
+### What a till cash sale records
+
+`POST /api/business-os/pos/order` (and its alias `POST /pos/cash-sale`), in one
+serializable transaction:
+
+1. **Order**: `currency: 'GHS'`, `amountGhs` = subtotal + tax to the pesewa,
+   `amountUsdc: null`, `paymentMethod: 'CASH'`, `status: 'COMPLETED'`.
+2. **Lines**: `unitPriceGhs` and `lineTotalGhs` from the merchant's confirmed cedi price
+   (`BusinessPrice`, resolved by `businessPriceService.resolveEffectiveGhsPrices`).
+   `unitPrice` and `lineTotal` stay NULL.
+3. **Ledger**: one `INCOME` / `SALES` row, `currency: 'GHS'`, `amount: null`,
+   `amountGhs` = the order total, `sourceType: 'POS_SALE'`.
+4. **Stock**: tracked product stock and recipe ingredients are decremented.
+
+Rules the service holds to:
+
+- **No USDC fallback and no conversion.** `BusinessProduct.priceUsdc` is not read. If any
+  line has no eligible cedi price the whole sale is refused with `GHS_PRICE_UNAVAILABLE`
+  (422), naming the products, and nothing is written.
+- **Tax** is the business's default tax preset on the cedi subtotal, rounded HALF_UP to
+  the pesewa: the same rule as the dine-in cash close.
+- **Cash received and change** are stored in `BusinessOrder.cashReceived` /
+  `cashChange`. Those columns carry no currency of their own: they are in the order's
+  currency, so on a GHS order they are cedis, exact to the pesewa. Cash with more than
+  two decimals is refused. Read them through `readOrderCash`
+  (`src/lib/businessOrderCurrency.js`).
+- **No platform fee.** The cash goes from the customer to the merchant's drawer; Azaman
+  never holds it. No fee, escrow, wallet movement or profit-log row is written, the same
+  as the dine-in cash close.
+- **No tip.** `BusinessOrder` has no tip column, so a tip could only be folded into the
+  sale total and booked as sales income. A tip is refused (`POS_TIP_UNSUPPORTED`).
+- **No variants or add-ons.** Option price deltas are USDC numbers with no confirmed cedi
+  counterpart. A line that selects one is refused (`GHS_OPTION_PRICE_UNAVAILABLE`).
+- **The contract is code, plus an installed schema.** There is no runtime flag. The till
+  also checks that the cedi line columns exist; until the release overlay has run, a new
+  sale is refused with `POS_SETTLEMENT_NOT_ENABLED` and nothing is written.
+  `GET /api/business-os/pos/settlement` reports the same answer, so a client asks
+  instead of assuming.
+
+### Release step
+
+`infra/install-business-currency-overlay.js` (already in `npm run release`) applies both
+order-currency SQL files: the order contract and the order-line contract. It must run
+before this code serves traffic. Prisma selects every declared column, so until
+`unitPriceGhs` / `lineTotalGhs` exist every order-line read fails, not only a till sale.
 
 ## Positioning this document is written against (owner-stated, 2026-11-15)
 
@@ -32,10 +92,13 @@ is a secondary, optional rail recorded separately. Therefore:
 4. A report that sums USDC amounts while claiming to report a business's takings is wrong
    for a GHS-first product, not merely imprecise.
 
-## The finding this document exists to record
+## The finding this document was written to record (state on 2026-11-15)
 
-The backend has exactly **one** native-GHS primitive and **zero** GHS transactional
-records. Verified against `prisma/schema.prisma`:
+This section is history: it is what made the contract necessary. The table above is the
+current state.
+
+On 2026-11-15 the backend had exactly **one** native-GHS primitive and **zero** GHS
+transactional records. Verified against `prisma/schema.prisma` as it was then:
 
 | Model | Money field | Type | What it actually means |
 |---|---|---|---|
@@ -57,54 +120,74 @@ GHS sale records what a customer actually owes and paid in cedis. Writing a dire
 GHS sale into `amountGhs` would be a category error: the row would carry no proof that
 cedis ever moved, and an 8-decimal valuation column is the wrong precision for pesewas.
 
-This is why `posOrderService` refuses new POS settlement with
-`POS_SETTLEMENT_NOT_ENABLED`. Its own contract already names the missing piece:
+This is why `posOrderService` refused every new POS settlement with
+`POS_SETTLEMENT_NOT_ENABLED` until 2026-11-28. Its contract named the missing piece
+(`enabled: false, orderCurrency: null`). With the currency contract in place for orders,
+lines and the ledger, it now reads:
 
 ```js
 const POS_SETTLEMENT_CONTRACT = Object.freeze({
-    enabled: false,
-    orderCurrency: null,   // ← the absent currency contract
+    enabled: true,
+    orderCurrency: 'GHS',
 });
 ```
 
-The gate is deliberately two conditions, so `enabled: true` alone cannot lift the
-refusal. That is correct and must stay.
+The gate is still deliberately two conditions, so `enabled: true` alone could not have
+lifted the refusal. That is correct and stays. `POS_SETTLEMENT_NOT_ENABLED` is still the
+answer on a deployment whose order-line columns have not been installed.
+
+The cedi ledger row a till sale writes does **not** use `amountGhs` as a valuation. Since
+the 2026-11-16 ledger contract a row tagged `currency: 'GHS'` carries native cedis in
+`amountGhs` and NULL in `amount`; the valuation meaning applies only to untagged legacy
+rows.
 
 ## Feature classification
 
-Classified from the schema and the two `businessOrder.create` call sites
-(`services/businessOrderService.js:116`, `services/businessOS/posOrderService.js:258`).
+Classified from the schema and the `businessOrder.create` call sites
+(`createOrder` / `createGhsOrder` in `services/businessOrderService.js`, the storefront
+routes, and `createOrder` in `services/businessOS/posOrderService.js`).
 
 | Feature | Priced in | Settled how | Azaman liability? |
 |---|---|---|---|
-| Marketplace / storefront checkout | USDC (`BusinessProduct.priceUsdc`) | Azaman balance → escrow | Yes, escrow-held |
-| Dine-in tab + tab pay | USDC (`DineInTab.subtotalUsdc`) | Azaman balance | Yes |
-| Business invoices | USDC (`billTotalUsdc`) | Azaman balance | Yes |
-| POS sale (gated off) | USDC (`priceUsdc`) — **wrong for Ghana** | Refused today | Undefined |
-| POS direct cash (proposed) | GHS (`BusinessPrice.amountExact`) | Cash to merchant | **No** — never held by Azaman |
-| Business ledger entry | entry unit, plus GHS *valuation* | Bookkeeping | Records only |
+| Marketplace / storefront checkout | USDC (`BusinessProduct.priceUsdc`), or GHS from `BusinessPrice` when the request states `currency: 'GHS'` | Azaman balance → escrow | Yes, escrow-held |
+| Dine-in tab, cash close | GHS on a cedi tab (`DineInTabItem.unitPriceGhs`); USDC on a legacy tab | Cash to merchant | **No** |
+| Dine-in tab, in-app pay | USDC (`DineInTab.subtotalUsdc`) | Azaman balance | Yes |
+| Business invoices | USDC (`billTotalUsdc`), or GHS carriers on a cedi invoice | Azaman balance | Yes |
+| Till (POS) cash sale | GHS (`BusinessPrice.amountExact`) | Cash to merchant | **No** — never held by Azaman |
+| Till sale by AZM or SPLIT | — | Refused permanently | — |
+| Business ledger entry | entry currency: native GHS (`currency: 'GHS'`, `amountGhs`), or USDC (`amount`) | Bookkeeping | Records only |
 | Susu / P2P / vault / transfers | USDC | Azaman balance | Yes |
 
 Two conclusions follow. First, a business sale is not automatically an Azaman-held
 liability: direct cash is a completed external payment that Azaman merely records.
-Second, the POS pricing path reading `priceUsdc` is the specific defect that makes a
-truthful Ghana POS impossible, because no confirmed GHS price is consulted.
+Second, the POS pricing path reading `priceUsdc` was the specific defect that made a
+truthful Ghana POS impossible; the till now prices from the confirmed GHS price and
+never selects `priceUsdc`.
 
 ## The contract
 
-Additive, preserving legacy meaning:
+Additive, preserving legacy meaning. Items 1, 2, 4 and 5 are implemented; item 3 is not.
 
 1. `BusinessOrder.currency` — explicit discriminator (`GHS` | `USDC`), nullable for
    legacy rows so historical orders keep their USDC meaning without a guess.
 2. `BusinessOrder.amountGhs` — `Decimal(20,2)`, exact pesewas, populated **only** for
    GHS orders.
 3. `BusinessOrder.settlementChannel` — `DIRECT_CASH` | `AZAMAN_BALANCE` | `ESCROW` etc.,
-   so a reader never has to infer who holds the money.
+   so a reader never has to infer who holds the money. **Not implemented.** Today
+   `paymentMethod: 'CASH'` on a completed order with no escrow is what marks a sale as
+   cash to the merchant.
 4. `amountUsdc` becomes nullable **only** so a GHS row can leave it empty rather than
    write a fake `0` USDC. Legacy rows retain their values and their meaning.
 5. A database CHECK enforces the relationship: a `GHS` order has a non-null
    `amountGhs` and a null `amountUsdc`; a `USDC` order has the inverse; a legacy null
    currency may only carry `amountUsdc`.
+6. Order lines follow the same rule (added 2026-11-28): a line of a GHS order carries
+   `unitPriceGhs` + `lineTotalGhs` and no USDC values; any other line carries
+   `unitPrice` + `lineTotal` and no cedi values. A cedi line must also multiply out
+   (`lineTotalGhs = unitPriceGhs × quantity`, unit price above zero). A line has no
+   currency column of its own: its currency is its order's, and
+   `readOrderLineAmount` (`src/lib/businessOrderCurrency.js`) refuses a line whose
+   filled columns disagree with its order.
 
 ### Operational caveat that must not be glossed over
 
@@ -122,9 +205,22 @@ revenue will be silently summed into USDC totals (or dropped). 79 non-test files
 reference `amountUsdc`; the report and revenue paths are the ones that change
 behaviour, and they need per-currency grouping rather than a total.
 
+Done, and reading till sales correctly: `getBusinessStats` and its daily series
+(`services/businessOrderService.js`, through `sumOrdersByCurrency`) report GHS and USDC
+side by side and never merge them; the business ledger reports
+(`services/businessOS/businessLedgerService.js`) keep native GHS in their own
+`nativeGhs` totals and leave cedi rows out of every USDC figure.
+
+Still USDC-only, so a cedi sale is absent from them rather than mislabelled:
+`GET /api/business/marketplace/stats` and `GET /api/business-os/booking/dashboard`
+(`_sum: { amountUsdc }`), the storefront order value in `services/storefrontService.js`,
+order amounts in `services/bizNotificationService.js`, and the average order value of
+`GET /api/business-os/analytics/customer`, which also counts cedi orders in its
+divisor. None of them adds cedis to a USDC figure; each needs the per-currency
+treatment above before it can speak for a merchant who takes cedis.
+
 ## Explicitly out of scope
 
-- Setting `POS_SETTLEMENT_CONTRACT.enabled = true`.
 - Using `priceUsdc` for a GHS sale.
 - Treating AZM as cash, or routing customer cash through a cashier's `azmBalance`.
 - In-app GHS payment from a customer native-GHS balance: that needs a corresponding
