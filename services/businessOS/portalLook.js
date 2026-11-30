@@ -52,7 +52,10 @@ function parsePortalLook(body) {
         throw new PortalLookError('A look is an object.');
     }
     const extra = Object.keys(body).filter((k) => !FIELDS.includes(k));
-    if (extra.length) throw new PortalLookError(`Unknown field: ${extra.join(', ')}.`);
+    if (extra.length) {
+        const named = extra.slice(0, 3).map((k) => String(k).slice(0, 40)).join(', ');
+        throw new PortalLookError(`Unknown field: ${named}${extra.length > 3 ? ` and ${extra.length - 3} more` : ''}.`);
+    }
     const missing = FIELDS.filter((k) => !(k in body));
     if (missing.length) throw new PortalLookError(`Missing: ${missing.join(', ')}.`);
 
@@ -84,10 +87,10 @@ async function savePortalLook(prisma, businessProfileId, look) {
     const json = JSON.stringify(look);
     const changed = await prisma.$executeRaw(Prisma.sql`
         UPDATE "BusinessProfile"
-           SET "businessMeta" = COALESCE("businessMeta", '{}'::jsonb) || jsonb_build_object('portalLook', ${json}::jsonb),
+           SET "businessMeta" = COALESCE(NULLIF("businessMeta", 'null'::jsonb), '{}'::jsonb) || jsonb_build_object('portalLook', ${json}::jsonb),
                "updatedAt" = NOW()
          WHERE "id" = ${businessProfileId}
-           AND ("businessMeta" IS NULL OR jsonb_typeof("businessMeta") = 'object')`);
+           AND ("businessMeta" IS NULL OR jsonb_typeof("businessMeta") IN ('object', 'null'))`);
     if (changed !== 1) await explainMiss(prisma, businessProfileId);
     return look;
 }

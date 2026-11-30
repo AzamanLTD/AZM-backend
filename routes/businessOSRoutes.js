@@ -2087,19 +2087,25 @@ router.post('/permission-templates', requirePermission('settings.manage'), wrap(
     if (!name || !Array.isArray(permissions)) {
         return res.status(400).json({ success: false, message: 'name and permissions[] are required.' });
     }
-    const bp = await prisma.businessProfile.findFirst({ where: { id: bpId }, select: { businessMeta: true } });
-    const meta = bp.businessMeta || {};
-    const customTemplates = meta.customPermissionTemplates || [];
-    const existing = customTemplates.findIndex(t => t.name === name);
     const template = { name, permissions, description: description || '', system: false, createdAt: new Date().toISOString() };
-    if (existing >= 0) {
-        customTemplates[existing] = { ...customTemplates[existing], ...template };
-    } else {
-        customTemplates.push(template);
-    }
-    await prisma.businessProfile.update({
-        where: { id: bpId },
-        data: { businessMeta: { ...meta, customPermissionTemplates: customTemplates } },
+    // Read, change and write the templates with the row locked, so another
+    // writer of businessMeta (the portal look, the experience blueprint) at
+    // the same moment is neither lost nor loses this.
+    await prisma.$transaction(async (tx) => {
+        const locked = await tx.$queryRaw`SELECT "businessMeta" FROM "BusinessProfile" WHERE "id" = ${bpId} FOR UPDATE`;
+        const raw = locked[0]?.businessMeta;
+        const meta = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+        const customTemplates = Array.isArray(meta.customPermissionTemplates) ? [...meta.customPermissionTemplates] : [];
+        const existing = customTemplates.findIndex(t => t.name === name);
+        if (existing >= 0) {
+            customTemplates[existing] = { ...customTemplates[existing], ...template };
+        } else {
+            customTemplates.push(template);
+        }
+        await tx.businessProfile.update({
+            where: { id: bpId },
+            data: { businessMeta: { ...meta, customPermissionTemplates: customTemplates } },
+        });
     });
     res.json({ success: true, template });
 }));

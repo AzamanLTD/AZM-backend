@@ -37,6 +37,14 @@ describe('parsePortalLook', () => {
         expect(() => parsePortalLook({ ...LOOK, css: 'body{}' })).toThrow('Unknown field: css.');
     });
 
+    test('names a few unknown fields, not every key sent', () => {
+        const many = { ...LOOK };
+        for (let i = 0; i < 500; i += 1) many[`k${i}`] = i;
+        let message = '';
+        try { parsePortalLook(many); } catch (err) { message = err.message; }
+        expect(message).toBe('Unknown field: k0, k1, k2 and 497 more.');
+    });
+
     test.each([
         ['accent', 'red'],
         ['accent', '#12345'],
@@ -53,6 +61,7 @@ describe('parsePortalLook', () => {
     });
 
     test('a refusal is a 400', () => {
+        expect.assertions(2);
         try { parsePortalLook({ ...LOOK, paper: 'neon' }); } catch (err) {
             expect(err.status).toBe(400);
             expect(err.code).toBe('PORTAL_LOOK_INVALID');
@@ -78,8 +87,8 @@ describe('savePortalLook', () => {
         expect(prisma.ran).toHaveLength(1);
         // Prisma.sql: `sql` is the text with ? for each value (`text` numbers them $1, $2).
         const { sql, values } = prisma.ran[0];
-        expect(sql).toMatch(/COALESCE\("businessMeta", '\{\}'::jsonb\) \|\| jsonb_build_object\('portalLook', \?::jsonb\)/);
-        expect(sql).toMatch(/jsonb_typeof\("businessMeta"\) = 'object'/);
+        expect(sql).toMatch(/COALESCE\(NULLIF\("businessMeta", 'null'::jsonb\), '\{\}'::jsonb\) \|\| jsonb_build_object\('portalLook', \?::jsonb\)/);
+        expect(sql).toMatch(/jsonb_typeof\("businessMeta"\) IN \('object', 'null'\)/);
         expect(values).toEqual([JSON.stringify(look), 'biz-1']);
     });
 

@@ -71,6 +71,9 @@ run('portal look (PostgreSQL)', () => {
         await prisma.$transaction(async (tx) => {
             await tx.$executeRaw`UPDATE "BusinessProfile" SET "businessMeta" = "businessMeta" || '{"b": 2}'::jsonb WHERE "id" = ${biz.id}`;
             saving = svc.savePortalLook(prisma, biz.id, svc.parsePortalLook(LOOK));
+            // Held, so an early failure is reported by the await below and not
+            // as an unhandled rejection while the loop polls.
+            saving.catch(() => {});
             for (let i = 0; i < 200; i += 1) {
                 const rows = await prisma.$queryRaw`
                     SELECT count(*)::int AS n FROM pg_stat_activity
@@ -92,6 +95,13 @@ run('portal look (PostgreSQL)', () => {
         expect(await metaOf(biz.id)).toEqual({ keep: true });
         // Again, with no look: still fine.
         await expect(svc.clearPortalLook(prisma, biz.id)).resolves.toBe(null);
+    });
+
+    test('a JSON null in the column is no settings: the look is kept', async () => {
+        const { biz } = await seedBusiness(prisma);
+        await prisma.$executeRaw`UPDATE "BusinessProfile" SET "businessMeta" = 'null'::jsonb WHERE "id" = ${biz.id}`;
+        await svc.savePortalLook(prisma, biz.id, svc.parsePortalLook(LOOK));
+        expect(await metaOf(biz.id)).toEqual({ portalLook: LOOK });
     });
 
     test('settings that are not an object are refused and left as they are', async () => {
