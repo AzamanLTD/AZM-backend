@@ -288,7 +288,8 @@ describe('PayoutBatchWorker provider outcome classification', () => {
         const update = jest.fn();
         const updateMany = jest.fn().mockResolvedValue({ count: 1 });
         const prisma = buildPrisma({ withdrawal: baseWithdrawal, update, updateMany });
-        const io = { emit: jest.fn() };
+        const adminEmit = jest.fn();
+        const io = { emit: jest.fn(), to: jest.fn(() => ({ emit: adminEmit })) };
 
         const worker = new PayoutBatchWorker(withTransactions(prisma), io, { initiateTransfer }, null);
         const result = await worker._processBatch(settings, { isManualTrigger: true });
@@ -304,8 +305,10 @@ describe('PayoutBatchWorker provider outcome classification', () => {
             id: 101, amount: 50, reason: 'DISBURSEMENT_OUTCOME_UNKNOWN',
             providerOutcome: 'UNKNOWN_OUTCOME', error: 'socket hang up',
         }]);
-        // observability alert for ambiguous dispatches
-        expect(io.emit).toHaveBeenCalledWith('admin_alert', expect.objectContaining({
+        // observability alert for ambiguous dispatches, to the admin room only
+        expect(io.to).toHaveBeenCalledWith('admin_spy_room');
+        expect(io.emit).not.toHaveBeenCalledWith('admin_alert', expect.anything());
+        expect(adminEmit).toHaveBeenCalledWith('admin_alert', expect.objectContaining({
             type: 'PAYOUTS_PENDING_PROVIDER_RECONCILIATION', count: 1,
         }));
     });
@@ -316,7 +319,7 @@ describe('PayoutBatchWorker provider outcome classification', () => {
         const updateMany = jest.fn().mockResolvedValue({ count: 1 });
         const prisma = buildPrisma({ withdrawal: baseWithdrawal, update, updateMany });
 
-        const worker = new PayoutBatchWorker(withTransactions(prisma), { emit: jest.fn() }, { initiateTransfer }, null);
+        const worker = new PayoutBatchWorker(withTransactions(prisma), { emit: jest.fn(), to: jest.fn(() => ({ emit: jest.fn() })) }, { initiateTransfer }, null);
         const result = await worker._processBatch(settings, { isManualTrigger: true });
 
         expect(update).not.toHaveBeenCalled();
@@ -333,7 +336,7 @@ describe('PayoutBatchWorker provider outcome classification', () => {
         const updateMany = jest.fn().mockResolvedValue({ count: 1 });
         const prisma = buildPrisma({ withdrawal: baseWithdrawal, update, updateMany });
 
-        const worker = new PayoutBatchWorker(withTransactions(prisma), { emit: jest.fn() }, { initiateTransfer }, null);
+        const worker = new PayoutBatchWorker(withTransactions(prisma), { emit: jest.fn(), to: jest.fn(() => ({ emit: jest.fn() })) }, { initiateTransfer }, null);
         const result = await worker._processBatch(settings, { isManualTrigger: true });
 
         // §r41: post-dispatch exception parking is a CONDITIONAL
@@ -354,7 +357,7 @@ describe('PayoutBatchWorker provider outcome classification', () => {
         const updateMany = jest.fn().mockResolvedValue({ count: 1 });
         const prisma = buildPrisma({ withdrawal: baseWithdrawal, update, updateMany });
 
-        const worker = new PayoutBatchWorker(withTransactions(prisma), { emit: jest.fn() }, { initiateTransfer }, null);
+        const worker = new PayoutBatchWorker(withTransactions(prisma), { emit: jest.fn(), to: jest.fn(() => ({ emit: jest.fn() })) }, { initiateTransfer }, null);
         const result = await worker._processBatch(settings, { isManualTrigger: true });
 
         expect(updateMany).toHaveBeenCalledWith({

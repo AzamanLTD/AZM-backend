@@ -92,7 +92,7 @@ exports.liquidateProfits = async (req, res) => {
         const data = await financeService.liquidateProfits(prisma, parseFloat(amountUsdc), req.user.id);
 
         try {
-            io.emit('admin_alert', {
+            io.to('admin_spy_room').emit('admin_alert', {
                 type:             'PROFIT_LIQUIDATION',
                 amountLiquidated: data.amountLiquidated,
                 newProfitFees:    data.newProfitFees,

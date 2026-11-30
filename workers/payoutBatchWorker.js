@@ -1081,7 +1081,7 @@ class PayoutBatchWorker {
         };
 
         if (results.flaggedManualReview.length > 0 && this.io) {
-            this.io.emit('admin_alert', {
+            this.io.to('admin_spy_room').emit('admin_alert', {
                 type: 'PAYOUTS_NEED_MANUAL_REVIEW',
                 count: results.flaggedManualReview.length,
                 items: results.flaggedManualReview,
@@ -1094,7 +1094,7 @@ class PayoutBatchWorker {
         // owns the outcome — this alert only tells admins a payout is being
         // reconciled, it does NOT request manual state changes.
         if (results.unknownOutcome.length > 0 && this.io) {
-            this.io.emit('admin_alert', {
+            this.io.to('admin_spy_room').emit('admin_alert', {
                 type: 'PAYOUTS_PENDING_PROVIDER_RECONCILIATION',
                 count: results.unknownOutcome.length,
                 items: results.unknownOutcome,

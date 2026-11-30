@@ -41,8 +41,9 @@ describeOrSkip('withdrawal reconciliation terminal claim (real PostgreSQL)', () 
         const emitted = [];
         return {
             emitted,
-            to: jest.fn(() => ({
-                emit: jest.fn((event, payload) => emitted.push({ scope: 'user', event, payload }))
+            // admin_alert goes to admin_spy_room, never to every socket.
+            to: jest.fn((room) => ({
+                emit: jest.fn((event, payload) => emitted.push({ scope: room === 'admin_spy_room' ? 'admin' : 'user', event, payload }))
             })),
             emit: jest.fn((event, payload) => emitted.push({ scope: 'global', event, payload }))
         };
@@ -180,7 +181,7 @@ describeOrSkip('withdrawal reconciliation terminal claim (real PostgreSQL)', () 
             reference: tx.txHash
         });
 
-        const adminAlerts = all.filter((entry) => entry.scope === 'global' && entry.event === 'admin_alert');
+        const adminAlerts = all.filter((entry) => entry.scope === 'admin' && entry.event === 'admin_alert');
         expect(adminAlerts).toHaveLength(1);
     });
 });

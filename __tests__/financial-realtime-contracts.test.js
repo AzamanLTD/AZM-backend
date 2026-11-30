@@ -284,7 +284,8 @@ describe('financial realtime event contracts', () => {
 
         await moolreDisbursementWebhook(req, res);
 
-        const progressEmit = io.to.mock.results[0].value.emit;
+        // Admin alerts go to admin_spy_room through io.to as well; read the user's room.
+        const progressEmit = io.to.mock.results[io.to.mock.calls.findIndex(([room]) => room === 'user_303')].value.emit;
         expect(io.to).toHaveBeenCalledWith('user_303');
         expect(progressEmit).toHaveBeenCalledWith('withdrawal_progress', expect.any(Object));
         const payload = progressEmit.mock.calls[0][1];
@@ -327,7 +328,7 @@ describe('financial realtime event contracts', () => {
         const adminEmit = jest.fn();
         const io = {
             to: jest.fn((room) => ({
-                emit: room === 'admin_spy' ? adminEmit : userEmit,
+                emit: room === 'admin_spy_room' ? adminEmit : userEmit,
             })),
         };
         const emitBalanceUpdate = jest.fn().mockResolvedValue(undefined);
@@ -346,7 +347,7 @@ describe('financial realtime event contracts', () => {
 
         expect(io.to).toHaveBeenNthCalledWith(1, 'user_404');
         expect(io.to).toHaveBeenNthCalledWith(2, 'user_404');
-        expect(io.to).toHaveBeenNthCalledWith(3, 'admin_spy');
+        expect(io.to).toHaveBeenNthCalledWith(3, 'admin_spy_room');
 
         expect(userEmit).toHaveBeenNthCalledWith(1, 'withdrawal_progress', expect.objectContaining({
             reference: 'withdrawal-contract-2',

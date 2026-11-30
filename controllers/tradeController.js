@@ -1002,7 +1002,7 @@ exports.disputeTrade = async (req, res) => {
             count:   1,
         });
 
-        io.emit('admin_alert', { type: 'DISPUTE', tradeId: id, reason });
+        io.to('admin_spy_room').emit('admin_alert', { type: 'DISPUTE', tradeId: id, reason });
 
         // B-11: structured alert to the admin spy room + email (fire-and-forget).
         // This is the shape the admin portal's AlertBanner / Notification Center

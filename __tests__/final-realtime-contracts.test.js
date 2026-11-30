@@ -195,7 +195,7 @@ describe('final realtime event contracts', () => {
             const userEmit = jest.fn();
             const adminEmit = jest.fn();
             const io = {
-                to: jest.fn((room) => ({ emit: room === 'admin_spy' ? adminEmit : userEmit })),
+                to: jest.fn((room) => ({ emit: room === 'admin_spy_room' ? adminEmit : userEmit })),
             };
             await moolreDisbursementWebhook({
                 headers: { 'x-moolre-webhook-secret': 'contract-secret' },
@@ -205,7 +205,7 @@ describe('final realtime event contracts', () => {
 
             expect(io.to).toHaveBeenNthCalledWith(1, 'user_505');
             expect(io.to).toHaveBeenNthCalledWith(2, 'user_505');
-            expect(io.to).toHaveBeenNthCalledWith(3, 'admin_spy');
+            expect(io.to).toHaveBeenNthCalledWith(3, 'admin_spy_room');
 
             expect(exactKeys(adminEmit.mock.calls[0][1])).toEqual([
                 'changed', 'providerTxId', 'reference', 'status', 'timestamp', 'type',

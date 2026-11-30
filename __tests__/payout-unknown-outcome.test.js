@@ -259,7 +259,8 @@ describeOrSkip('payout provider unknown-outcome (real PostgreSQL)', () => {
         expect(summary.details.unknownOutcome[0]).toMatchObject({
             id: withdrawal.id, reason: 'DISBURSEMENT_OUTCOME_UNKNOWN', providerOutcome: 'UNKNOWN_OUTCOME'
         });
-        // observability alert emitted; the user is NOT told "under review"
+        // observability alert emitted to the admin room; the user is NOT told "under review"
+        expect(io.to).toHaveBeenCalledWith('admin_spy_room');
         expect(io.emit).toHaveBeenCalledWith('admin_alert', expect.objectContaining({
             type: 'PAYOUTS_PENDING_PROVIDER_RECONCILIATION', count: 1
         }));
