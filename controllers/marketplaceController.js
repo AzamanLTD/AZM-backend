@@ -301,7 +301,7 @@ exports.setPenaltyPolicy = async (req, res) => {
         }
 
         // The owner, or staff holding the right (services/businessActor).
-        const profile = await require('../services/businessActor').actorProfile(prisma, req.user, ['settings.manage']);
+        const profile = await require('../services/businessActor').actorProfile(prisma, req, ['settings.manage']);
         if (!profile) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
         if (reservationId) {
@@ -367,7 +367,7 @@ exports.createTransitTrip = async (req, res) => {
     try {
         const userId = req.user.id;
         // The owner, or staff holding the right (services/businessActor).
-        const profile = await require('../services/businessActor').actorProfile(prisma, req.user, ['transit.trips.manage']);
+        const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.trips.manage']);
         if (!profile) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
         const { vehicleId, routeName, origin, destination, departureAt, arrivalAt, fareUsdc } = req.body;
@@ -409,7 +409,7 @@ exports.listMyTransitTrips = async (req, res) => {
     try {
         const userId = req.user.id;
         // The owner, or staff holding the right (services/businessActor).
-        const profile = await require('../services/businessActor').actorProfile(prisma, req.user, ['transit.trips.view', 'transit.trips.manage']);
+        const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.trips.view', 'transit.trips.manage']);
         if (!profile) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
         const { status } = req.query;
@@ -444,7 +444,7 @@ exports.updateTransitTrip = async (req, res) => {
         const userId = req.user.id;
         const { id } = req.params;
         // The owner, or staff holding the right (services/businessActor).
-        const profile = await require('../services/businessActor').actorProfile(prisma, req.user, ['transit.trips.manage']);
+        const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.trips.manage']);
         if (!profile) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
         const trip = await prisma.transitTrip.findUnique({ where: { id } });
@@ -535,7 +535,7 @@ exports.deleteTransitTrip = async (req, res) => {
         const userId = req.user.id;
         const { id } = req.params;
         // The owner, or staff holding the right (services/businessActor).
-        const profile = await require('../services/businessActor').actorProfile(prisma, req.user, ['transit.trips.manage']);
+        const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.trips.manage']);
         if (!profile) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
         const trip = await prisma.transitTrip.findUnique({
@@ -562,7 +562,7 @@ exports.setSeatMap = async (req, res) => {
     try {
         const userId = req.user.id;
         // The owner, or staff holding the right (services/businessActor).
-        const profile = await require('../services/businessActor').actorProfile(prisma, req.user, ['transit.fleet.manage']);
+        const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.fleet.manage']);
         if (!profile) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
         const { vehicleId, layout, rows, cols } = req.body;
@@ -617,7 +617,7 @@ exports.transitBoarding = async (req, res) => {
         // The owner, or staff with transit.manifests.manage (drivers,
         // conductors), board for the business.
         const { resolveBusinessActor } = require('../services/businessActor');
-        const boardingActor = await resolveBusinessActor(prisma, req.user, { anyOf: ['transit.manifests.manage'] });
+        const boardingActor = await resolveBusinessActor(prisma, req, { anyOf: ['transit.manifests.manage'] });
         const boardAs = boardingActor ? boardingActor.ownerUserId : req.user.id;
         const { verifyTransitTokenAndBoard } = require('../services/qrCheckInService');
         const result = await verifyTransitTokenAndBoard(prisma, {
@@ -652,7 +652,7 @@ exports.getCustomerTrustScore = async (req, res) => {
         const isAdmin = req.user.role === 'ADMIN' || req.user.role === 'SUPER_ADMIN';
         if (!isSelf && !isAdmin) {
             const { resolveBusinessActor } = require('../services/businessActor');
-            const actor = await resolveBusinessActor(prisma, req.user);
+            const actor = await resolveBusinessActor(prisma, req);
             const where = actor ? { businessProfileId: actor.businessProfileId, customerId: customer.id } : null;
             const dealt = where ? (await Promise.all([
                 prisma.reservation.count({ where }),

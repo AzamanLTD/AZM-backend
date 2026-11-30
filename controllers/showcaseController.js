@@ -30,7 +30,7 @@ const isHttpUrl = (v) => typeof v === 'string' && v.length <= MAX_URL && /^https
 // The business whose showcase the caller manages, or null after answering.
 // When the route names a business, it must be the caller's own.
 async function _business(req, res, namedBusinessId = null) {
-    const actor = await resolveBusinessActor(prismaOf(req), req.user, { anyOf: SHOWCASE_WORK });
+    const actor = await resolveBusinessActor(prismaOf(req), req, { anyOf: SHOWCASE_WORK });
     if (!actor) {
         fail(res, 403, 'NOT_PERMITTED', 'You do not have permission to change this showcase.');
         return null;

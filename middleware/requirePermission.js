@@ -136,6 +136,53 @@ async function resolvePermissions(prisma, userId, businessProfileId) {
 }
 
 /**
+ * May an admin scoped to a business (x-admin-business-id, validated by
+ * adminBusinessScope) act for it with this request method?
+ *
+ * An ADMIN-role JWT is not enough to act AS a business. The acting admin's
+ * effective role is resolved from database state (the same authority as
+ * requireEffectivePermission):
+ *   • SUPER_ADMIN, or a legacy ADMIN with no specialised assignment, keeps
+ *     full access (documented legacy policy);
+ *   • a specialised role (finance, support, compliance, read-only) may READ
+ *     a business but never mutate it — payroll, EWA, ledger, refunds and
+ *     payouts included;
+ *   • no resolvable role is refused.
+ *
+ * Returns { ok: true, effectiveRole, fullAccess, isRead, permissions } —
+ * permissions ['*'] for full access, [] for a read-only role — or
+ * { ok: false, status, body } with the refusal to send. requirePermission
+ * and services/businessActor both decide with this one rule.
+ */
+async function authorizeAdminImpersonation(prisma, user, method) {
+    const rbac = require('../controllers/adminRbacController');
+    let effectiveRole;
+    try {
+        effectiveRole = await rbac.resolveEffectiveAdminRole(prisma, user.id);
+    } catch (err) {
+        logger.error({ err }, '[requirePermission] admin effective-role resolution failed');
+        return { ok: false, status: 503, body: { success: false, message: 'Admin authorization unavailable. Nothing was changed.' } };
+    }
+    const roleDef = effectiveRole ? rbac.ADMIN_ROLES[effectiveRole] : null;
+    const fullAccess = effectiveRole === 'ADMIN' || Boolean(roleDef && roleDef.permissions.includes('*'));
+    const isRead = method === 'GET' || method === 'HEAD';
+    if (!effectiveRole || (!fullAccess && !isRead)) {
+        return {
+            ok: false,
+            status: 403,
+            body: {
+                success: false,
+                code: 'ADMIN_IMPERSONATION_FORBIDDEN',
+                message: effectiveRole
+                    ? 'Your admin role can view this business but not change it. Nothing was changed.'
+                    : 'Not authorized to act for this business.',
+            },
+        };
+    }
+    return { ok: true, effectiveRole, fullAccess, isRead, permissions: fullAccess ? ['*'] : [] };
+}
+
+/**
  * Express middleware factory: requirePermission(key)
  * Usage: router.post('/...', requirePermission('...'), wrap(...))
  *
@@ -212,47 +259,19 @@ function requirePermission(key) {
             // EVERY branch, so a handler never has to guess whether the
             // caller is an owner/admin.
             if (context.isAdminImpersonation) {
-                // An ADMIN-role JWT is not enough to act AS a business. The
-                // acting admin's effective role is resolved from database state
-                // (the same authority as requireEffectivePermission):
-                //   • SUPER_ADMIN, or a legacy ADMIN with no specialised
-                //     assignment, keeps full access (documented legacy policy);
-                //   • a specialised role (finance, support, compliance,
-                //     read-only) may READ a business but never mutate it —
-                //     payroll, EWA, ledger, refunds and payouts included;
-                //   • no resolvable role is refused.
-                // Every impersonated mutation is logged with the acting admin.
-                const rbac = require('../controllers/adminRbacController');
-                let effectiveRole;
-                try {
-                    effectiveRole = await rbac.resolveEffectiveAdminRole(prisma, req.user.id);
-                } catch (err) {
-                    logger.error({ err }, '[requirePermission] admin effective-role resolution failed');
-                    return res.status(503).json({ success: false, message: 'Admin authorization unavailable. Nothing was changed.' });
-                }
-                const roleDef = effectiveRole ? rbac.ADMIN_ROLES[effectiveRole] : null;
-                const fullAccess = effectiveRole === 'ADMIN' || Boolean(roleDef && roleDef.permissions.includes('*'));
-                const isRead = req.method === 'GET' || req.method === 'HEAD';
-                if (!effectiveRole || (!fullAccess && !isRead)) {
-                    return res.status(403).json({
-                        success: false,
-                        code: 'ADMIN_IMPERSONATION_FORBIDDEN',
-                        message: effectiveRole
-                            ? 'Your admin role can view this business but not change it. Nothing was changed.'
-                            : 'Not authorized to act for this business.',
-                    });
-                }
-                if (!isRead) {
+                const decision = await authorizeAdminImpersonation(prisma, req.user, req.method);
+                if (!decision.ok) return res.status(decision.status).json(decision.body);
+                if (!decision.isRead) {
                     logger.warn({
                         adminUserId: req.user.id,
-                        effectiveRole,
+                        effectiveRole: decision.effectiveRole,
                         businessProfileId,
                         method: req.method,
                         path: req.originalUrl,
                         permission: required,
                     }, '[requirePermission] admin impersonation mutation');
                 }
-                req.resolvedPermissions = fullAccess ? ['*'] : [];
+                req.resolvedPermissions = decision.permissions;
                 return runAuthorized();
             }
 
@@ -281,4 +300,4 @@ function requirePermission(key) {
     };
 }
 
-module.exports = { requirePermission, resolvePermissions, resolveBusinessContext };
+module.exports = { requirePermission, resolvePermissions, resolveBusinessContext, authorizeAdminImpersonation };
