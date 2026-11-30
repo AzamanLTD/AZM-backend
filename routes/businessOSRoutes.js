@@ -3171,28 +3171,39 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
 router.get('/dashboard/employee-stats', requirePermission('analytics.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    if (!bpId) return res.json({ success: true, stats: { totalEmployees: 0, activeShifts: 0, pendingTimeOff: 0, monthlyPayroll: 0 } });
+    // No business: say so, never zeros that read as "no staff, no payroll".
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business found for this account.' });
 
     const now = new Date();
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    // A payroll period is its month, "YYYY-MM" (PayrollRecord.period).
+    const thisPeriod = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
+    // These used to ask for BusinessEmployee.isActive, PayrollRecord
+    // .netAmountUsdc / .periodStart and payroll status PAID, none of which
+    // exist, and each .catch turned the failure into 0, so the dashboard
+    // showed no staff and no payroll. Now they use the real fields, and a
+    // failing count fails the route (500 with a message) instead of a zero.
     const [totalEmployees, activeShifts, pendingTimeOff, payrollRecords] = await Promise.all([
-        prisma.businessEmployee.count({ where: { businessProfileId: bpId, isActive: true } }).catch(() => 0),
+        prisma.businessEmployee.count({ where: { businessProfileId: bpId, status: 'ACTIVE' } }),
+        // On duty now: clocked in (on time or late), as the team-on-duty list counts.
         prisma.shift.findMany({
-            where: { businessProfileId: bpId, status: 'SCHEDULED', startTime: { lte: now }, endTime: { gte: now } },
+            where: { businessProfileId: bpId, status: { in: ['CLOCKED_IN', 'LATE'] } },
             select: { id: true },
-        }).catch(() => []),
-        prisma.timeOffRequest.count({ where: { businessProfileId: bpId, status: 'PENDING' } }).catch(() => 0),
+        }),
+        prisma.timeOffRequest.count({ where: { businessProfileId: bpId, status: 'PENDING' } }),
+        // This month's payroll that has been paid (PROCESSED).
         prisma.payrollRecord.findMany({
-            where: { businessProfileId: bpId, status: 'PAID', periodStart: { gte: monthStart } },
-            select: { netAmountUsdc: true },
-        }).catch(() => []),
-    ]);
+            where: { businessProfileId: bpId, status: 'PROCESSED', period: thisPeriod },
+            select: { netAmount: true },
+        }),
+    ]).catch((err) => {
+        throw Object.assign(new Error(`The staff figures could not be counted: ${err.message}`), { statusCode: 500 });
+    });
 
     // r39/P1 — exact Decimal aggregation (no float accumulate), with a
     // Number() display mirror for the toFixed(2) report string only.
     const monthlyPayroll = payrollRecords.reduce(
-        (sum, r) => sum.plus(new Prisma.Decimal(r.netAmountUsdc ?? 0)),
+        (sum, r) => sum.plus(new Prisma.Decimal(r.netAmount ?? 0)),
         new Prisma.Decimal(0)
     );
 
