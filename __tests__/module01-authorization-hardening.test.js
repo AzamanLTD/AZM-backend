@@ -348,13 +348,17 @@ describeIf('P0-4 — permission delegation ceiling', () => {
         expect(updated.permissions.length).toBe(ALL_PERMISSION_KEYS.length);
     });
 
-    test('preserving an existing grant outside the actor ceiling is allowed; minting it is not', async () => {
+    test('a target holding a grant outside the actor ceiling is not theirs to change; minting it is refused too', async () => {
         // Owner grants the target finance.view (above the manager's ceiling).
         await service.updatePermissions(target.id, businessA.id, ['finance.view'], { actor: { id: ownerUser.id, permissions: ['*'] } });
-        // The manager (no finance.view) resubmits WITH the existing grant
-        // preserved — allowed, nothing new is minted:
-        const kept = await service.updatePermissions(target.id, businessA.id, ['finance.view', 'employees.view'], { actor: managerActor });
-        expect(kept.permissions).toEqual(expect.arrayContaining(['finance.view', 'employees.view']));
+        // The manager (no finance.view) may not manage someone who holds a
+        // right they lack (assertMayManage, as for editing or suspending),
+        // so even resubmitting with the grant preserved is refused, and the
+        // target keeps exactly what the owner set:
+        await expect(service.updatePermissions(target.id, businessA.id, ['finance.view', 'employees.view'], { actor: managerActor }))
+            .rejects.toMatchObject({ code: 'ABOVE_YOUR_AUTHORITY' });
+        const unchanged = await prisma.businessEmployee.findUnique({ where: { id: target.id }, select: { permissions: true } });
+        expect(unchanged.permissions).toEqual(['finance.view']);
         // But ADDING finance.view to a target that lacks it is refused:
         const fresh = await prisma.businessEmployee.create({
             data: { businessProfileId: businessA.id, userId: otherEmployee.id, role: 'STAFF', permissions: [] },

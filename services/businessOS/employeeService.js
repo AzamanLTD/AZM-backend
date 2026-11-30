@@ -457,9 +457,14 @@ class EmployeeService {
 
         const existing = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
-            select: { id: true },
+            select: { id: true, userId: true, permissions: true },
         });
         if (!existing) throw new Error('Employee not found.');
+        // Whose role: only someone the actor may manage (never themselves,
+        // never someone holding a right the actor lacks), as for editing,
+        // suspending or terminating. Without it a manager could reseed a
+        // superior's rights down to a template, or change their own role.
+        assertMayManage(existing, actor, 'Changing this employee\'s role');
 
         // Single atomic write: exactly the intended role + reseeded set.
         return this.prisma.businessEmployee.update({
@@ -517,6 +522,13 @@ class EmployeeService {
             const actorPerms = Array.isArray(actor.permissions) ? actor.permissions : [];
             const actorIsUnlimited = actorPerms.includes('*');
             if (!actorIsUnlimited) {
+                // Whose rights: only someone the actor may manage, as for
+                // editing (assertMayManage): never someone who holds a right
+                // the actor lacks, whose grants they could otherwise strip.
+                // Their own record stays theirs to narrow (below).
+                if (existing.userId !== actor.id) {
+                    assertMayManage(existing, actor, 'Changing this employee\'s permissions');
+                }
                 // Delegation ceiling: NEW grants must be permissions the actor
                 // holds. PRESERVING a permission the target already holds is
                 // allowed (the actor may keep or drop an existing grant, but
