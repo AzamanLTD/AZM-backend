@@ -31,7 +31,14 @@ const ORDER_INCLUDE = {
     customer: { select: { id: true, username: true, profilePictureUrl: true, azamanId: true } },
     product: { select: { id: true, name: true, slug: true, imageUrls: true } },
     escrow: { select: { id: true, status: true, amountUsdc: true, feeUsdc: true, fundedAt: true, settledAt: true, payerSatisfied: true, payeeSatisfied: true } },
-    ticket: { select: { id: true, name: true, status: true } }
+    ticket: { select: { id: true, name: true, status: true } },
+    // The order's lines (cart checkout writes one BusinessOrderItem per
+    // product). Order reads left them out, so a multi-item order showed no
+    // items. A legacy single-product order has none and keeps `product`.
+    items: {
+        select: { id: true, productId: true, name: true, unitPrice: true, quantity: true, notes: true, lineTotal: true },
+        orderBy: { createdAt: 'asc' },
+    },
 };
 
 const _ESCROW_TO_ORDER = {
@@ -549,7 +556,10 @@ const getBusinessStats = async (prisma, { businessProfileId }) => {
         headline,
         revenueBasis: 'PER_CURRENCY',
         avgOrderValueByCurrency: averageOrderValue(revenue),
-        avgOrderValue: completedOrders > 0 ? totalRevenue / completedOrders : 0,
+        // Legacy USDC scalar: USDC revenue over the completed USDC orders.
+        // It divided by every completed order, cedi ones included, so a
+        // merchant taking cedis saw their USDC average shrink.
+        avgOrderValue: revenue.counts.USDC > 0 ? totalRevenue / revenue.counts.USDC : 0,
         recentOrders,
         revenueByDay,
         revenueByDayBasis: 'PER_CURRENCY',
