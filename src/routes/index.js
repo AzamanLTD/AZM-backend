@@ -3,6 +3,7 @@
  */
 function mountRoutes(app, {
     authLimiter,
+    sessionLimiter,
     financialLimiter,
     generalLimiter,
     webhookLimiter,
@@ -36,7 +37,7 @@ function mountRoutes(app, {
     // Admin dine-in lifecycle projection: server-computed from the canonical
     // DineInTab/Invoice models; mounted before the legacy admin router.
     app.use('/api/admin', generalLimiter, require('../../routes/adminDineInRoutes'));
-    app.use('/api/auth', authLimiter, require('../../routes/authRoutes'));
+    mountAuth(app, { authLimiter, sessionLimiter, generalLimiter });
     app.use('/api/trades', financialLimiter, require('../../routes/tradeRoutes'));
     app.use('/api/ads', generalLimiter, require('../../routes/adRoutes'));
     app.use('/api/chat', generalLimiter, require('../../routes/chatRoutes'));
@@ -232,6 +233,49 @@ function limitRoutes(limiter, routes) {
 }
 
 /**
+ * /api/auth requests that are password attempts: the login limiter (5 a
+ * minute per address) is for these only.
+ */
+const AUTH_CREDENTIAL_ROUTES = Object.freeze([
+    ['post', '/login'],
+    ['post', '/register'],
+    ['post', '/sso'],
+    ['post', '/business-session/login'],
+    ['post', '/admin-session/login'],
+]);
+
+/**
+ * /api/auth requests that carry a session, not a password: restoring a
+ * portal session (each page load), refreshing the app's token, signing out.
+ * The refresh token is the credential; they have their own limiter.
+ */
+const AUTH_SESSION_ROUTES = Object.freeze([
+    ['post', '/refresh'],
+    ['post', '/logout'],
+    ['post', '/business-session'],
+    ['post', '/business-session/logout'],
+    ['post', '/admin-session'],
+    ['post', '/admin-session/logout'],
+]);
+
+/**
+ * /api/auth — one limiter per request, by what the request is: password
+ * attempts the login limiter, session requests the session limiter, and the
+ * rest (the account read, rates, platform config, push token) the general
+ * limiter. Everything under /api/auth used to share the login limiter, so
+ * the admin portal, which restores its session on every page load, signed
+ * the admin out on the sixth load in a minute.
+ */
+function mountAuth(app, { authLimiter, sessionLimiter, generalLimiter }) {
+    const tiers = require('express').Router();
+    const done = (req, res, next) => next('router');
+    for (const [method, path] of AUTH_CREDENTIAL_ROUTES) tiers[method](path, authLimiter, done);
+    for (const [method, path] of AUTH_SESSION_ROUTES) tiers[method](path, sessionLimiter, done);
+    tiers.use(generalLimiter);
+    app.use('/api/auth', tiers, require('../../routes/authRoutes'));
+}
+
+/**
  * /api/business-os — the Business OS routers.
  *
  * The general limiter and the readiness gate run once, ahead of every router.
@@ -258,4 +302,13 @@ function mountBusinessOS(app, { financialLimiter, generalLimiter }) {
     app.use('/api/business-os', require('../../routes/businessOSRoutes'));
 }
 
-module.exports = { mountRoutes, mountBusinessOS, BUSINESS_OS_MONEY_ROUTES, BUSINESS_MONEY_ROUTES, limitRoutes };
+module.exports = {
+    mountRoutes,
+    mountAuth,
+    mountBusinessOS,
+    AUTH_CREDENTIAL_ROUTES,
+    AUTH_SESSION_ROUTES,
+    BUSINESS_OS_MONEY_ROUTES,
+    BUSINESS_MONEY_ROUTES,
+    limitRoutes,
+};

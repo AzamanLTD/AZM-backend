@@ -175,11 +175,27 @@ const _opts = ({ windowMs, max, message, keyGenerator, prefix }) => ({
 });
 
 // ── AUTH: 5 requests per minute per IP (brute-force protection) ───────────────
+// Password attempts only (login, the portals' session logins, register, SSO):
+// see src/routes/index.js mountAuth.
 const authLimiter = _countOnce('auth', _failOpen(rateLimit(_opts({
     windowMs: 60_000,
     max: 5,
     prefix: 'rl:auth:',
     message: 'Too many login attempts. Please wait 60 seconds before trying again.',
+}))));
+
+// ── SESSION: 60 requests per minute per IP (restore, refresh, sign out) ──────
+// Restoring a portal session (each page load), refreshing the app's token and
+// signing out are not password attempts: the credential is the refresh token
+// itself, a random value no one can guess. They shared the 5-a-minute login
+// limiter, so the sixth page load in a minute was refused and the admin
+// signed out. They have their own bucket, at the general API rate; the login
+// limiter is kept for password attempts.
+const sessionLimiter = _countOnce('session', _failOpen(rateLimit(_opts({
+    windowMs: 60_000,
+    max: 60,
+    prefix: 'rl:session:',
+    message: 'Too many session requests. Please wait a moment and try again.',
 }))));
 
 // ── FINANCIAL: 10 requests per minute per USER (trade/withdraw/deposit) ───────
@@ -306,6 +322,7 @@ const __setRedisErroringForTest = (v) => { _redisErroring = v === true; };
 module.exports = {
     __setRedisErroringForTest,
     authLimiter,
+    sessionLimiter,
     financialLimiter,
     generalLimiter,
     webhookLimiter,
