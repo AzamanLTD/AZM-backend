@@ -35,10 +35,14 @@ const respond = () => {
 };
 
 describe('GET /api/chat/:tradeId', () => {
-    const prisma = () => schemaCheckedPrisma({
+    // storedRole: User.role in the database; assigned: the specialized admin
+    // role in AdminRoleAssignment (null = legacy full admin).
+    const prisma = ({ storedRole = 'USER', assigned = null } = {}) => schemaCheckedPrisma({
         trade: { findUnique: async () => ({ userId: BUYER, vendorId: VENDOR }) },
         conversation: { findUnique: async () => ({ id: 'conv-7' }) },
         message: { findMany: async () => [{ id: 'm1', content: 'Paid to 0244 111 222', messageType: 'IMAGE' }] },
+        user: { findUnique: async () => ({ role: storedRole, isDeleted: false, banStatus: 'ACTIVE', createdAt: new Date('2026-01-01') }) },
+        adminRoleAssignment: { findUnique: async ({ where }) => (assigned ? { userId: where.userId, role: assigned, assignedAt: new Date('2026-02-01') } : null) },
     });
 
     test('a user who is not on the trade gets 404 and no message is read', async () => {
@@ -50,12 +54,41 @@ describe('GET /api/chat/:tradeId', () => {
         expect(JSON.stringify(out.body)).not.toContain('0244');
     });
 
-    test.each([['buyer', BUYER, 'USER'], ['vendor', VENDOR, 'VENDOR'], ['admin', 1, 'ADMIN']])('the %s reads the chat', async (_w, id, role) => {
+    test.each([['buyer', BUYER, 'USER'], ['vendor', VENDOR, 'VENDOR']])('the %s reads the chat', async (_w, id, role) => {
         const db = prisma();
         const out = respond();
         await chat.getChatHistory({ app: { get: () => db }, params: { tradeId: '7' }, query: {}, user: { id, role } }, out.res);
         expect(out.status).toBe(200);
         expect(out.body.messages).toHaveLength(1);
+    });
+
+    // Every specialized admin's token says ADMIN, so the admin exception is
+    // decided from the role resolved from the database: it must hold
+    // messages.view or disputes.view.
+    test.each([['SUPPORT_ADMIN'], ['READ_ONLY_ADMIN'], ['SUPER_ADMIN'], [null]])('an admin whose role is %s (null = legacy full admin) reads the chat', async (assigned) => {
+        const db = prisma({ storedRole: 'ADMIN', assigned });
+        const out = respond();
+        await chat.getChatHistory({ app: { get: () => db }, params: { tradeId: '7' }, query: {}, user: { id: 1, role: 'ADMIN' } }, out.res);
+        expect(out.status).toBe(200);
+        expect(out.body.messages).toHaveLength(1);
+    });
+
+    test.each([['FINANCE_ADMIN'], ['COMPLIANCE_ADMIN']])('a %s (token says ADMIN) gets 404 and no message is read', async (assigned) => {
+        const db = prisma({ storedRole: 'ADMIN', assigned });
+        const out = respond();
+        await chat.getChatHistory({ app: { get: () => db }, params: { tradeId: '7' }, query: {}, user: { id: 1, role: 'ADMIN' } }, out.res);
+        expect(out.status).toBe(404);
+        expect(db.calls.some((c) => c.model === 'message')).toBe(false);
+    });
+
+    test('a token claiming ADMIN or SUPER_ADMIN for an account that is not an admin gets 404', async () => {
+        for (const role of ['ADMIN', 'SUPER_ADMIN']) {
+            const db = prisma({ storedRole: 'USER' });
+            const out = respond();
+            await chat.getChatHistory({ app: { get: () => db }, params: { tradeId: '7' }, query: {}, user: { id: STRANGER, role } }, out.res);
+            expect(out.status).toBe(404);
+            expect(db.calls.some((c) => c.model === 'message')).toBe(false);
+        }
     });
 });
 

@@ -35,6 +35,23 @@ const _getOrCreateTradeConversation = async (client, trade) => {
     });
 };
 
+/**
+ * Whether a caller who is not on the trade may read its chat as an admin.
+ * Decided from the admin role resolved from the database (as
+ * requireEffectivePermission does), never the token's role claim: every
+ * specialized admin's token says ADMIN. The role must hold messages.view or
+ * disputes.view (support, read-only, super and legacy full admins); a
+ * finance or compliance admin, or anyone who is not an admin, may not.
+ */
+const canAdminReadTradeChat = async (prisma, userId) => {
+    if (userId == null) return false;
+    const rbac = require('./adminRbacController');
+    const role = await rbac.resolveEffectiveAdminRole(prisma, userId);
+    if (!role) return false;
+    const actor = { id: userId, role };
+    return rbac.checkAdminPermission(actor, 'messages.view') || rbac.checkAdminPermission(actor, 'disputes.view');
+};
+
 // =============================================================================
 // 1. SEND TEXT MESSAGE
 // =============================================================================
@@ -181,16 +198,17 @@ exports.getChatHistory = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid tradeId.' });
         }
 
-        // Only the trade's buyer, its vendor or an admin may read its chat
-        // (it carries payment details and payment-proof screenshots). Trade
-        // ids are sequential; anyone else is answered as if it did not exist.
+        // Only the trade's buyer, its vendor or an admin allowed to read
+        // trade chats may read its chat (it carries payment details and
+        // payment-proof screenshots). Trade ids are sequential; anyone else is
+        // answered as if it did not exist.
         const parties = await prisma.trade.findUnique({
             where:  { id: tradeIdInt },
             select: { userId: true, vendorId: true }
         });
         const me = req.user || {};
-        const isAdmin = me.role === 'ADMIN' || me.role === 'SUPER_ADMIN';
-        if (!parties || (!isAdmin && parties.userId !== me.id && parties.vendorId !== me.id)) {
+        const isParty = !!parties && me.id != null && (parties.userId === me.id || parties.vendorId === me.id);
+        if (!parties || (!isParty && !(await canAdminReadTradeChat(prisma, me.id)))) {
             return res.status(404).json({ success: false, message: 'Trade not found.' });
         }
 
