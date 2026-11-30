@@ -2282,6 +2282,76 @@ router.patch('/pause', requirePermission('settings.manage'), wrap(async (req, re
     res.json({ success: true, isPausedByOwner: bp.isPausedByOwner });
 }));
 
+// ── The business's look in its portals ─────────────────────────────────────
+// PUT /api/business-os/portal-look — keep the look (businessMeta.portalLook);
+// DELETE goes back to the starting look. Anyone who may manage the business's
+// settings may change it; every device of everyone who works there then sees
+// it (GET /api/business/me carries businessMeta). An Azaman admin looking in
+// is refused: a business's look is its own to choose.
+function refuseAdminLook(req, res) {
+    if (req.businessContext?.isAdminImpersonation) {
+        res.status(403).json({ success: false, code: 'PORTAL_LOOK_ADMIN_SCOPE', message: "A business's look is its own to choose." });
+        return true;
+    }
+    return false;
+}
+
+router.put('/portal-look', requirePermission('settings.manage'), wrap(async (req, res) => {
+    if (refuseAdminLook(req, res)) return;
+    const { parsePortalLook, savePortalLook, PortalLookError } = require('../services/businessOS/portalLook');
+    const prisma = getPrisma(req);
+    const bpId = req.businessProfileId;
+    let look;
+    try {
+        look = parsePortalLook(req.body?.look);
+        await savePortalLook(prisma, bpId, look);
+    } catch (err) {
+        if (err instanceof PortalLookError) {
+            return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        }
+        throw err;
+    }
+    const { logBusinessAudit } = require('../utils/businessAudit');
+    await logBusinessAudit(prisma, {
+        businessProfileId: bpId,
+        actorId: req.user.id,
+        actorName: req.user.username,
+        action: 'PORTAL_LOOK_CHANGED',
+        targetType: 'BUSINESS_PROFILE',
+        targetId: bpId,
+        metadata: { look },
+        ipAddress: req.ip,
+    });
+    res.json({ success: true, look });
+}));
+
+router.delete('/portal-look', requirePermission('settings.manage'), wrap(async (req, res) => {
+    if (refuseAdminLook(req, res)) return;
+    const { clearPortalLook, PortalLookError } = require('../services/businessOS/portalLook');
+    const prisma = getPrisma(req);
+    const bpId = req.businessProfileId;
+    try {
+        await clearPortalLook(prisma, bpId);
+    } catch (err) {
+        if (err instanceof PortalLookError) {
+            return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        }
+        throw err;
+    }
+    const { logBusinessAudit } = require('../utils/businessAudit');
+    await logBusinessAudit(prisma, {
+        businessProfileId: bpId,
+        actorId: req.user.id,
+        actorName: req.user.username,
+        action: 'PORTAL_LOOK_RESET',
+        targetType: 'BUSINESS_PROFILE',
+        targetId: bpId,
+        metadata: {},
+        ipAddress: req.ip,
+    });
+    res.json({ success: true, look: null });
+}));
+
 
 // ── MODULE 06: UNIVERSAL BOOKING, ORDERS & INVOICING ────────────────────────
 
