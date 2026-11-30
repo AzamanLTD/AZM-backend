@@ -181,6 +181,19 @@ exports.getChatHistory = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid tradeId.' });
         }
 
+        // Only the trade's buyer, its vendor or an admin may read its chat
+        // (it carries payment details and payment-proof screenshots). Trade
+        // ids are sequential; anyone else is answered as if it did not exist.
+        const parties = await prisma.trade.findUnique({
+            where:  { id: tradeIdInt },
+            select: { userId: true, vendorId: true }
+        });
+        const me = req.user || {};
+        const isAdmin = me.role === 'ADMIN' || me.role === 'SUPER_ADMIN';
+        if (!parties || (!isAdmin && parties.userId !== me.id && parties.vendorId !== me.id)) {
+            return res.status(404).json({ success: false, message: 'Trade not found.' });
+        }
+
         const optedIn = ('cursor' in req.query) || ('limit' in req.query) || ('page' in req.query);
         const { take, cursor, mode, page } = parsePagination({
             ...req.query,
