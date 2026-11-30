@@ -47,6 +47,40 @@ test('--apply --yes rotates every secret, without printing the new ones', async 
     }
 });
 
+describe('the rotation transaction', () => {
+    // Prisma's defaults (maxWait 2 s, timeout 5 s) end a long rotation over a
+    // remote link part-way, rolling it all back. The limits are now explicit.
+    async function runCapturing(argv, count) {
+        const many = Array.from({ length: count }, (_, i) => ({ ...HOOKS[0], id: `wh-${i}` }));
+        const stub = schemaCheckedPrisma({
+            businessWebhook: { findMany: async () => many.map(({ secret, ...h }) => h), update: async () => ({}) },
+        });
+        const calls = [];
+        const prisma = {
+            businessWebhook: stub.businessWebhook,
+            $transaction: async (fn, options) => { calls.push(options); return fn(stub); },
+        };
+        await main(argv, { prisma, log: () => {} });
+        return calls;
+    }
+
+    test('is one transaction with explicit, generous limits', async () => {
+        const calls = await runCapturing(['--apply', '--yes'], 3);
+        expect(calls).toHaveLength(1);
+        expect(calls[0].maxWait).toBeGreaterThanOrEqual(30_000);
+        expect(calls[0].timeout).toBeGreaterThanOrEqual(120_000);
+    });
+
+    test('grows with the number of webhooks', async () => {
+        const [options] = await runCapturing(['--apply', '--yes'], 500);
+        expect(options.timeout).toBeGreaterThanOrEqual(500 * 1_000);
+    });
+
+    test('the dry run opens no transaction', async () => {
+        expect(await runCapturing([], 3)).toEqual([]);
+    });
+});
+
 test('--deactivate turns off the listed webhooks only, and refuses unknown ids', async () => {
     const { result, updates } = await run(['--deactivate', 'wh-2', '--yes']);
     expect(result).toEqual({ rotated: [], deactivated: ['wh-2'] });

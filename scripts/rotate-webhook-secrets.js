@@ -43,6 +43,13 @@ function parseArgs(argv) {
     return args;
 }
 
+// The transaction's limits for `writes` updates: up to 60 s to get a
+// connection (maxWait), and a run time (timeout) of at least 2 minutes,
+// plus a second per write, far above a remote round trip per update.
+function transactionLimits(writes) {
+    return { maxWait: 60_000, timeout: Math.max(120_000, writes * 1_000) };
+}
+
 function databaseHost(url) {
     try { return new URL(url).host || '(unknown host)'; } catch { return '(unparseable DATABASE_URL)'; }
 }
@@ -84,6 +91,10 @@ async function main(argv = process.argv.slice(2), { prisma: injected = null, log
             return { rotated: [], deactivated: [] };
         }
 
+        // One transaction, so either every secret rotates or none does. Its
+        // limits are set explicitly: Prisma's defaults (2 s to get a
+        // connection, 5 s for the whole transaction) end a rotation of many
+        // webhooks over a remote database link part-way, and it rolls back.
         const result = await prisma.$transaction(async (tx) => {
             const rotated = [];
             const deactivated = [];
@@ -98,7 +109,7 @@ async function main(argv = process.argv.slice(2), { prisma: injected = null, log
                 deactivated.push(id);
             }
             return { rotated, deactivated };
-        });
+        }, transactionLimits((args.apply ? hooks.length : 0) + args.deactivate.length));
         log(`Rotated: ${result.rotated.length}${result.rotated.length ? ` (${result.rotated.join(', ')})` : ''}`);
         log(`Deactivated: ${result.deactivated.length}${result.deactivated.length ? ` (${result.deactivated.join(', ')})` : ''}`);
         if (result.rotated.length) log('Each business must now press "rotate secret" to see a secret it can configure.');
@@ -108,7 +119,7 @@ async function main(argv = process.argv.slice(2), { prisma: injected = null, log
     }
 }
 
-module.exports = { main, parseArgs };
+module.exports = { main, parseArgs, transactionLimits };
 
 if (require.main === module) {
     main().catch((err) => { console.error(err.message); process.exit(1); });
