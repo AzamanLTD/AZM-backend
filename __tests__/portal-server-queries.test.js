@@ -207,7 +207,8 @@ describe('shift swaps', () => {
         expect(out.status).toBe('APPROVED');
     });
 
-    test('GET /employees/shifts/open lists pending swaps', async () => {
+    test('GET /employees/shifts/open lists pending swaps nobody has claimed', async () => {
+        // A claimed swap stays PENDING until a manager decides; it is not open.
         const prisma = schemaCheckedPrisma({
             businessEmployee: { findFirst: async () => ({ id: 'e1', businessProfileId: BIZ }) },
             shiftSwap: { findMany: async () => [{ id: 'sw' }] },
@@ -215,7 +216,49 @@ describe('shift swaps', () => {
         const out = await call('get', '/employees/shifts/open', prisma);
         expect(out.status).toBe(200);
         expect(out.json.swaps).toHaveLength(1);
-        expect(prisma.calls.find((c) => c.model === 'shiftSwap').args.where).toEqual({ businessProfileId: BIZ, status: 'PENDING' });
+        expect(prisma.calls.find((c) => c.model === 'shiftSwap').args.where).toEqual({ businessProfileId: BIZ, status: 'PENDING', claimingEmployeeId: null });
+    });
+
+    describe('claiming a swap', () => {
+        const claimCtx = { businessProfileId: BIZ, userId: 6, isBusinessOwner: false, isAdmin: false };
+        function db(swap) {
+            const row = { id: 'sw', businessProfileId: BIZ, status: 'PENDING', claimingEmployeeId: null, ...swap };
+            return schemaCheckedPrisma({
+                shiftSwap: {
+                    findFirst: async () => ({ ...row }),
+                    updateMany: async ({ where, data }) => {
+                        if (row.status !== where.status || (where.claimingEmployeeId === null && row.claimingEmployeeId !== null)) return { count: 0 };
+                        Object.assign(row, data);
+                        return { count: 1 };
+                    },
+                    findUnique: async () => ({ ...row }),
+                },
+                businessEmployee: { findFirst: async ({ where }) => ({ id: where.id, userId: 6, businessProfileId: BIZ }) },
+            }, { row });
+        }
+        const claim = (prisma, employeeId) => runWithBusinessRequestContext(claimCtx, () => new ShiftService(prisma).claimShiftSwap({ swapId: 'sw', claimingEmployeeId: employeeId }));
+
+        test('a swap someone has claimed is refused, and the first claimer stays', async () => {
+            const prisma = db({ claimingEmployeeId: 'e2', claimingUserId: 5 });
+            await expect(claim(prisma, 'e3')).rejects.toThrow('already been claimed');
+            expect(prisma.row.claimingEmployeeId).toBe('e2');
+            expect(prisma.calls.some((c) => c.method === 'updateMany')).toBe(false);
+        });
+
+        test('the claim is a write conditional on nobody having claimed it', async () => {
+            const prisma = db();
+            await claim(prisma, 'e3');
+            expect(prisma.calls.find((c) => c.method === 'updateMany').args.where).toEqual({ id: 'sw', businessProfileId: BIZ, status: 'PENDING', claimingEmployeeId: null });
+            expect(prisma.row.claimingEmployeeId).toBe('e3');
+        });
+
+        test('of two claims at once, the second is refused', async () => {
+            const prisma = db();
+            const results = await Promise.allSettled([claim(prisma, 'e3'), claim(prisma, 'e4')]);
+            expect(results.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+            expect(['e3', 'e4']).toContain(prisma.row.claimingEmployeeId);
+            expect(results.find((r) => r.status === 'rejected').reason.message).toMatch(/already been claimed/);
+        });
     });
 });
 

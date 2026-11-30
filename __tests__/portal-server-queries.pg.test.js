@@ -150,14 +150,21 @@ run('business portal queries (PostgreSQL)', () => {
         const shift = await prisma.shift.create({ data: { businessProfileId: biz.id, employeeId: e1.id, userId: u1.id, shiftDate: day, startTime: day, endTime: new Date(day.getTime() + 8 * 36e5) } });
         const mk = () => prisma.shiftSwap.create({ data: { businessProfileId: biz.id, requestingShiftId: shift.id, requestingEmployeeId: e1.id, requestingUserId: u1.id, claimingEmployeeId: e2.id, claimingUserId: u2.id } });
         const toReject = await mk();
+        // A swap nobody has claimed yet is the only open one: a claimed swap
+        // stays PENDING until a manager decides.
+        const unclaimed = await prisma.shiftSwap.create({ data: { businessProfileId: biz.id, requestingShiftId: shift.id, requestingEmployeeId: e1.id, requestingUserId: u1.id } });
 
         const open = await call('get', '/employees/shifts/open', u1, biz);
         expect(open.status).toBe(200);
-        expect(open.json.swaps.map((s) => s.id)).toEqual([toReject.id]);
+        expect(open.json.swaps.map((s) => s.id)).toEqual([unclaimed.id]);
 
         const { ShiftService } = require('../services/businessOS/shiftService');
         const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
         const ctx = { businessProfileId: biz.id, userId: owner.id, isBusinessOwner: true };
+        // Claiming a swap someone has claimed is refused; the first claimer stays.
+        await expect(runWithBusinessRequestContext(ctx, () => new ShiftService(prisma).claimShiftSwap({ swapId: toReject.id, claimingEmployeeId: e1.id })))
+            .rejects.toThrow(/already been claimed/);
+        expect((await prisma.shiftSwap.findUnique({ where: { id: toReject.id } })).claimingEmployeeId).toBe(e2.id);
         const rejected = await runWithBusinessRequestContext(ctx, () => new ShiftService(prisma).rejectShiftSwap(toReject.id, 'no'));
         expect(rejected.status).toBe('REJECTED');
         const toApprove = await mk();

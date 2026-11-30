@@ -322,8 +322,9 @@ router.get('/employees/shifts/open', wrap(async (req, res) => {
     if (!employee) return res.json({ success: true, swaps: [] });
     const svc = getServices(req);
     // A swap waiting to be taken is PENDING (ShiftSwapStatus has no OPEN;
-    // asking for OPEN made this answer 400).
-    const swaps = await svc.shiftService.getShiftSwaps(employee.businessProfileId, { status: 'PENDING' });
+    // asking for OPEN made this answer 400) and not yet claimed: a claimed
+    // swap stays PENDING until a manager decides, and is not open.
+    const swaps = await svc.shiftService.getShiftSwaps(employee.businessProfileId, { status: 'PENDING', unclaimed: true });
     res.json({ success: true, swaps });
 }));
 

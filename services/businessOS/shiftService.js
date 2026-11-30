@@ -453,6 +453,9 @@ class ShiftService {
             });
             if (!swap) throw new Error('Swap request not found.');
             if (swap.status !== 'PENDING') throw new Error('Swap is no longer pending.');
+            // A swap stays PENDING once claimed (until a manager decides), so
+            // PENDING alone let a second worker silently replace the first.
+            if (swap.claimingEmployeeId) throw new Error('Swap has already been claimed.');
 
             const employee = await tx.businessEmployee.findFirst({
                 where: { id: claimingEmployeeId, businessProfileId: context.businessProfileId },
@@ -472,15 +475,18 @@ class ShiftService {
                 if (!claimingShift) throw new Error('Claiming shift not found in this business.');
             }
 
+            // Conditional on still being pending AND unclaimed: of two
+            // workers claiming at once, one wins and the other is refused.
             const claimed = await tx.shiftSwap.updateMany({
                 where: {
                     id: swapId,
                     businessProfileId: context.businessProfileId,
                     status: 'PENDING',
+                    claimingEmployeeId: null,
                 },
                 data: { claimingEmployeeId, claimingUserId: employee.userId, claimingShiftId },
             });
-            if (claimed.count !== 1) throw new Error('Swap is no longer pending.');
+            if (claimed.count !== 1) throw new Error('Swap is no longer pending or has already been claimed.');
             return tx.shiftSwap.findUnique({ where: { id: swapId } });
         });
     }
@@ -578,9 +584,12 @@ class ShiftService {
         return this.prisma.shiftSwap.findUnique({ where: { id: swapId } });
     }
 
-    async getShiftSwaps(businessProfileId, { status } = {}) {
+    // unclaimed: only swaps nobody has claimed yet (claimingEmployeeId null),
+    // the ones a worker can still take.
+    async getShiftSwaps(businessProfileId, { status, unclaimed = false } = {}) {
         const where = { businessProfileId };
         if (status) where.status = status;
+        if (unclaimed) where.claimingEmployeeId = null;
         return this.prisma.shiftSwap.findMany({
             where,
             include: {
