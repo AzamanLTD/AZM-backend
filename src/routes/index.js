@@ -79,7 +79,9 @@ function mountRoutes(app, {
     // financialLimiter) because creation moves no money — the requests that
     // DO move money (the P2P pay side of this flow) do not exist yet.
     app.use('/api/payment-requests', generalLimiter, require('../../routes/paymentRequestRoutes'));
-    app.use('/api/business', generalLimiter, require('../../routes/businessRoutes'));
+    // Paying an invoice debits the payer: that one route also carries the
+    // money limiter, as the other payment routes do.
+    app.use('/api/business', generalLimiter, limitRoutes(financialLimiter, BUSINESS_MONEY_ROUTES), require('../../routes/businessRoutes'));
     // MARKETPLACE MIX P1 (§3.1): public cross-business item discovery feed.
     // Read-only, public by contract (pre-login browsing), feature-flagged
     // via AZM_MARKETPLACE_DISCOVERY_ENABLED (404 until enabled).
@@ -138,18 +140,7 @@ function mountRoutes(app, {
     app.use('/api/admin/control-plane', generalLimiter, require('../../routes/adminReconciliationRoutes'));
 
     app.use('/api/marketplace', generalLimiter, require('../../routes/marketplaceRoutes'));
-    // Canonical scoped Business OS financial/operational mutation handlers are
-    // mounted before the legacy monolithic router during the cleanup migration.
-    // r39/P1 — BOOT READINESS GATE: in production the whole money-bearing
-    // /api/business-os surface fails closed (retryable 503) until the boot
-    // overlay convergence flips businessOSReady. Never serve a request
-    // against an unverified schema; the rest of the platform keeps serving.
-    const { businessOSReadiness } = require('../../src/boot/businessOS');
-    app.use('/api/business-os', financialLimiter, businessOSReadiness, require('../../routes/businessOSFinanceRoutes'));
-    app.use('/api/business-os', generalLimiter, businessOSReadiness, require('../../routes/businessOSInventoryRoutes'));
-    app.use('/api/business-os', financialLimiter, businessOSReadiness, require('../../routes/businessOSPosRoutes'));
-    app.use('/api/business-os', generalLimiter, businessOSReadiness, require('../../routes/businessOSKioskRoutes'));
-    app.use('/api/business-os', generalLimiter, businessOSReadiness, require('../../routes/businessOSRoutes'));
+    mountBusinessOS(app, { financialLimiter, generalLimiter });
     // routes/developerRoutes.js (/api/developer: API keys and webhooks) is not
     // mounted. It checked only that the caller was signed in, never whose
     // business a key or webhook belonged to: any user could read every
@@ -204,4 +195,64 @@ function mountRoutes(app, {
     });
 }
 
-module.exports = { mountRoutes };
+/**
+ * The Business OS requests that move money: they, and only they, carry the
+ * money limiter (10 a minute per person). [method, path] as the routers
+ * declare them.
+ */
+const BUSINESS_OS_MONEY_ROUTES = Object.freeze([
+    ['post', '/pos/order'],                // POS sale (routes/businessOSPosRoutes)
+    ['post', '/pos/cash-sale'],            // POS sale, legacy cash alias
+    ['post', '/pos/cash-close-tab'],       // dine-in tab paid in cash at the till
+    ['post', '/payroll/disburse'],         // pays staff from the owner's balance
+    ['post', '/ewa/withdraw'],             // earned wage access, paid by the operator
+    ['post', '/employees/my-ewa-request'], // earned wage access, asked by the worker
+    ['post', '/orders/:id/refund'],        // refund through the order's escrow
+    ['post', '/finance/payout'],           // payout request
+    ['post', '/transit/trips/:id/cancel'], // refunds every paid booking on the trip
+]);
+
+/** The same for /api/business: paying an invoice debits the payer. */
+const BUSINESS_MONEY_ROUTES = Object.freeze([
+    ['post', '/invoices/:invoiceId/pay'],
+]);
+
+/**
+ * A router that applies `limiter` to the listed routes and passes every
+ * request on to the routers mounted after it. Express matches the paths the
+ * same way it matches them in the routers that serve them.
+ */
+function limitRoutes(limiter, routes) {
+    const router = require('express').Router();
+    for (const [method, path] of routes) router[method](path, limiter);
+    return router;
+}
+
+/**
+ * /api/business-os — the Business OS routers.
+ *
+ * The general limiter and the readiness gate run once, ahead of every router.
+ * They used to be mounted beside each router, so they ran again for every
+ * router a request fell through; and the money limiter sat on the whole
+ * prefix, twice, so every portal read used two of a person's 10 money
+ * requests a minute. The money limiter now applies to the routes that move
+ * money (BUSINESS_OS_MONEY_ROUTES) and no others.
+ *
+ * Canonical scoped Business OS financial/operational mutation handlers are
+ * mounted before the legacy monolithic router during the cleanup migration.
+ * r39/P1 — BOOT READINESS GATE: in production the whole money-bearing
+ * /api/business-os surface fails closed (retryable 503) until the boot
+ * overlay convergence flips businessOSReady. Never serve a request against
+ * an unverified schema; the rest of the platform keeps serving.
+ */
+function mountBusinessOS(app, { financialLimiter, generalLimiter }) {
+    const { businessOSReadiness } = require('../../src/boot/businessOS');
+    app.use('/api/business-os', generalLimiter, businessOSReadiness, limitRoutes(financialLimiter, BUSINESS_OS_MONEY_ROUTES));
+    app.use('/api/business-os', require('../../routes/businessOSFinanceRoutes'));
+    app.use('/api/business-os', require('../../routes/businessOSInventoryRoutes'));
+    app.use('/api/business-os', require('../../routes/businessOSPosRoutes'));
+    app.use('/api/business-os', require('../../routes/businessOSKioskRoutes'));
+    app.use('/api/business-os', require('../../routes/businessOSRoutes'));
+}
+
+module.exports = { mountRoutes, mountBusinessOS, BUSINESS_OS_MONEY_ROUTES, BUSINESS_MONEY_ROUTES, limitRoutes };

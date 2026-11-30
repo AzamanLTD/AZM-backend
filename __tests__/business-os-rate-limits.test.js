@@ -1,0 +1,213 @@
+// =============================================================================
+// Business OS rate limits: each limiter counts a request once, and the money
+// limiter is on the routes that move money, not on every portal read.
+//
+// The route registry mounted the money limiter (10 a minute per person) on
+// the whole /api/business-os prefix, twice, and the general limiter (60 a
+// minute per address) three times. A request served by the last router
+// passed all five, so a person had about 5 Business OS requests a minute
+// before every page answered 429, and an office behind one address had about
+// 20 general requests a minute between everyone in it.
+//
+// These tests mount the registry's own Business OS block (mountBusinessOS)
+// with the real limiters and the real routers; only Prisma is a stand-in.
+// Each app is built in a fresh module registry, so its limiters start empty.
+// =============================================================================
+
+jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
+
+const fs = require('fs');
+const path = require('path');
+const express = require('express');
+const jwt = require('jsonwebtoken');
+const request = require('supertest');
+
+const OWNER = 501;
+const COLLEAGUE = 502;
+const BIZ = 'biz-rate-limits';
+
+function fakePrisma() {
+    const business = { id: BIZ, userId: OWNER };
+    const matches = (where = {}) => (where.id === undefined || where.id === BIZ)
+        && (where.userId === undefined || where.userId === OWNER);
+    return {
+        user: { findUnique: jest.fn(async () => ({ tokenVersion: 0, banStatus: 'ACTIVE', banUntil: null, isDeleted: false })) },
+        businessProfile: {
+            findFirst: jest.fn(async ({ where } = {}) => (matches(where) ? business : null)),
+            findUnique: jest.fn(async ({ where } = {}) => (matches(where) ? business : null)),
+        },
+        businessEmployee: {
+            findFirst: jest.fn(async () => null),
+            findUnique: jest.fn(async () => null),
+        },
+    };
+}
+
+function build() {
+    let built;
+    jest.isolateModules(() => {
+        const limiters = require('../middleware/rateLimitMiddleware');
+        const registry = require('../src/routes/index');
+        const app = express();
+        app.set('prisma', fakePrisma());
+        app.use(express.json());
+        registry.mountBusinessOS(app, { financialLimiter: limiters.financialLimiter, generalLimiter: limiters.generalLimiter });
+        built = { app, limiters, registry };
+    });
+    return built;
+}
+
+const token = (id) => `Bearer ${jwt.sign({ id, tokenVersion: 0 }, process.env.JWT_SECRET)}`;
+const read = (app, id) => request(app).get('/api/business-os/employees/me').set('Authorization', token(id));
+const payout = (app, id) => request(app).post('/api/business-os/finance/payout').set('Authorization', token(id)).send({});
+
+describe('ordinary Business OS reads', () => {
+    test('a burst of reads by one person is not refused', async () => {
+        const { app } = build();
+        const statuses = [];
+        for (let i = 0; i < 30; i += 1) statuses.push((await read(app, OWNER)).status);
+        expect(statuses).toEqual(Array(30).fill(200));
+    });
+
+    test('an office behind one address gets the full 60 a minute between its people, then 429', async () => {
+        const { app } = build();
+        const statuses = [];
+        for (let i = 0; i < 60; i += 1) statuses.push((await read(app, i % 2 ? COLLEAGUE : OWNER)).status);
+        expect(statuses).toEqual(Array(60).fill(200));
+        expect((await read(app, OWNER)).status).toBe(429);
+    });
+
+    test('a read is counted once, by the general limiter only', async () => {
+        const { app } = build();
+        const res = await read(app, OWNER);
+        expect(res.status).toBe(200);
+        expect(res.headers['ratelimit-limit']).toBe('60');
+        expect(res.headers['ratelimit-remaining']).toBe('59');
+    });
+});
+
+describe('routes that move money', () => {
+    test('are still limited to 10 a minute per person: the 11th is refused', async () => {
+        const { app } = build();
+        const statuses = [];
+        for (let i = 0; i < 10; i += 1) statuses.push((await payout(app, OWNER)).status);
+        // Reached the handler every time (no amount sent), never refused by a limiter.
+        expect(statuses).toEqual(Array(10).fill(400));
+        expect((await payout(app, OWNER)).status).toBe(429);
+        // Someone else at the same address keeps their own money allowance.
+        expect((await payout(app, COLLEAGUE)).status).not.toBe(429);
+    });
+
+    test('a money request is counted once by each limiter', async () => {
+        const { app } = build();
+        const res = await payout(app, OWNER);
+        expect(res.status).toBe(400);
+        // The money limiter ran last and once: 9 of 10 left.
+        expect(res.headers['ratelimit-limit']).toBe('10');
+        expect(res.headers['ratelimit-remaining']).toBe('9');
+        // The general limiter counted it once: a read now sees 58 of 60 left.
+        expect((await read(app, OWNER)).headers['ratelimit-remaining']).toBe('58');
+    });
+
+    test('the money routes are POS sales, payroll, EWA, refunds, payouts and trip refunds', () => {
+        const { registry } = build();
+        expect(registry.BUSINESS_OS_MONEY_ROUTES.map(([m, p]) => `${m.toUpperCase()} ${p}`).sort()).toEqual([
+            'POST /employees/my-ewa-request',
+            'POST /ewa/withdraw',
+            'POST /finance/payout',
+            'POST /orders/:id/refund',
+            'POST /payroll/disburse',
+            'POST /pos/cash-close-tab',
+            'POST /pos/cash-sale',
+            'POST /pos/order',
+            'POST /transit/trips/:id/cancel',
+        ]);
+        expect(registry.BUSINESS_MONEY_ROUTES.map(([m, p]) => `${m.toUpperCase()} ${p}`)).toEqual(['POST /invoices/:invoiceId/pay']);
+    });
+
+    test('every listed money route is a route the routers really serve', () => {
+        const { registry } = build();
+        const served = (routers) => {
+            const out = new Set();
+            for (const router of routers) {
+                for (const layer of router.stack) {
+                    if (!layer.route) continue;
+                    for (const m of Object.keys(layer.route.methods)) out.add(`${m} ${layer.route.path}`);
+                }
+            }
+            return out;
+        };
+        const businessOS = served(['businessOSFinanceRoutes', 'businessOSInventoryRoutes', 'businessOSPosRoutes', 'businessOSKioskRoutes', 'businessOSRoutes']
+            .map((name) => require(`../routes/${name}`)));
+        for (const [m, p] of registry.BUSINESS_OS_MONEY_ROUTES) expect([m, p, businessOS.has(`${m} ${p}`)]).toEqual([m, p, true]);
+        const business = served([require('../routes/businessRoutes')]);
+        for (const [m, p] of registry.BUSINESS_MONEY_ROUTES) expect([m, p, business.has(`${m} ${p}`)]).toEqual([m, p, true]);
+    });
+
+    test('the money limiter runs on each money route as mounted, and not on other writes', async () => {
+        const { app } = build();
+        // No credentials: the limiters run before sign-in is checked, so the
+        // limit headers show which ones counted the request.
+        const limitOf = async (method, url) => (await request(app)[method](url)).headers['ratelimit-limit'];
+        const money = [
+            ['post', '/api/business-os/pos/order'],
+            ['post', '/api/business-os/pos/cash-sale'],
+            ['post', '/api/business-os/pos/cash-close-tab'],
+            ['post', '/api/business-os/payroll/disburse'],
+            ['post', '/api/business-os/ewa/withdraw'],
+            ['post', '/api/business-os/employees/my-ewa-request'],
+            ['post', '/api/business-os/orders/ord-1/refund'],
+            ['post', '/api/business-os/finance/payout'],
+            ['post', '/api/business-os/transit/trips/trip-1/cancel'],
+        ];
+        for (const [m, url] of money) expect([url, await limitOf(m, url)]).toEqual([url, '10']);
+        const other = [
+            ['get', '/api/business-os/finance/dashboard'],
+            ['get', '/api/business-os/orders/ord-1'],
+            ['post', '/api/business-os/payroll/process'],
+            ['post', '/api/business-os/ledger'],
+            ['post', '/api/business-os/restaurant/inventory/item-1/restock'],
+            ['post', '/api/business-os/orders/bulk-status'],
+            ['get', '/api/business-os/transit/trips/trip-1/cancel'],
+        ];
+        for (const [m, url] of other) expect([url, await limitOf(m, url)]).toEqual([url, '60']);
+    });
+
+    test('the registry puts the invoice payment behind the money limiter', async () => {
+        let limiters;
+        let registry;
+        jest.isolateModules(() => {
+            limiters = require('../middleware/rateLimitMiddleware');
+            registry = require('../src/routes/index');
+        });
+        const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'index.js'), 'utf8');
+        expect(source).toMatch(/app\.use\('\/api\/business', generalLimiter, limitRoutes\(financialLimiter, BUSINESS_MONEY_ROUTES\), require\('\.\.\/\.\.\/routes\/businessRoutes'\)\);/);
+        const app = express();
+        app.use('/api/business', limiters.generalLimiter, registry.limitRoutes(limiters.financialLimiter, registry.BUSINESS_MONEY_ROUTES), (req, res) => res.json({ ok: true }));
+        const pay = () => request(app).post('/api/business/invoices/inv-1/pay').set('Authorization', token(OWNER));
+        for (let i = 0; i < 10; i += 1) expect((await pay()).status).toBe(200);
+        expect((await pay()).status).toBe(429);
+        // Reading invoices is not a payment.
+        expect((await request(app).get('/api/business/invoices').set('Authorization', token(OWNER))).status).toBe(200);
+    });
+});
+
+describe('a limiter met on several mounts of one prefix', () => {
+    test('counts the request once', async () => {
+        let limiters;
+        jest.isolateModules(() => { limiters = require('../middleware/rateLimitMiddleware'); });
+        const app = express();
+        const pass = (req, res, next) => next();
+        // As /api/storefront and /api/admin are mounted: one limiter per router.
+        for (let i = 0; i < 4; i += 1) app.use('/api/x', limiters.generalLimiter, pass);
+        app.use('/api/x', limiters.financialLimiter, pass);
+        app.use('/api/x', limiters.financialLimiter, (req, res) => res.json({ ok: true }));
+        const res = await request(app).get('/api/x');
+        expect(res.status).toBe(200);
+        expect(res.headers['ratelimit-remaining']).toBe('9');
+        const statuses = [];
+        for (let i = 0; i < 9; i += 1) statuses.push((await request(app).get('/api/x')).status);
+        expect(statuses).toEqual(Array(9).fill(200));
+        expect((await request(app).get('/api/x')).status).toBe(429);
+    });
+});
