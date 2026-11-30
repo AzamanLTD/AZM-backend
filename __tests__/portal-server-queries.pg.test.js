@@ -49,7 +49,13 @@ run('business portal queries (PostgreSQL)', () => {
     const ref = (p) => `${p}-${Date.now()}-${++seq}`;
 
     async function escrowFor(payer, payee, status, amountUsdc) {
-        const friendship = await prisma.friendship.create({ data: { requesterId: payer.id, addresseeId: payee.id, status: 'ACCEPTED' } });
+        // One friendship per pair (@@unique requesterId, addresseeId): reused for
+        // each escrow between the same two people.
+        const friendship = await prisma.friendship.upsert({
+            where: { requesterId_addresseeId: { requesterId: payer.id, addresseeId: payee.id } },
+            update: {},
+            create: { requesterId: payer.id, addresseeId: payee.id, status: 'ACCEPTED' },
+        });
         const ticket = await prisma.ticket.create({ data: {
             friendshipId: friendship.id, creatorId: payer.id, counterpartyId: payee.id, name: 'Order', type: 'ESCROW',
             targetAmount: amountUsdc, targetCurrency: 'USDC', status: 'OPEN', lastActivityAt: new Date(),
