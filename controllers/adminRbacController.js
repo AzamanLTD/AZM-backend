@@ -121,6 +121,17 @@ function checkAdminPermission(user, permission) {
   return roleDef.permissions.includes('*') || roleDef.permissions.includes(permission);
 }
 
+// The permission list a resolved admin role holds, exactly as
+// checkAdminPermission grants it: the legacy full ADMIN and SUPER_ADMIN hold
+// every permission ('*'); a specialized role holds its catalog entry; anything
+// else holds none.
+function permissionsForAdminRole(role) {
+  const normalized = String(role || '').trim().toUpperCase();
+  if (normalized === 'ADMIN') return ['*'];
+  const roleDef = ADMIN_ROLES[normalized];
+  return roleDef ? [...roleDef.permissions] : [];
+}
+
 // ── Action-type → permission mapping ─────────────────────────────────────────
 // Single authority for which role may initiate/approve/reject each action
 // type. VENDOR_TIER_CHANGE has no permission in the current catalog, so it
@@ -918,6 +929,7 @@ module.exports = {
   getApprovalTier,
   getApprovalRequirement,
   withdrawalApprovalValue,
+  permissionsForAdminRole,
   hasApprovalActionPermission,
   isApprovalRoleEligible,
 };
