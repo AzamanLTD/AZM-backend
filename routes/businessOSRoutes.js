@@ -628,7 +628,9 @@ router.get('/shifts/swaps', requirePermission('shifts.view'), wrap(async (req, r
 router.get('/time-off', requirePermission('shifts.view'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const requests = await svc.timeOffService.getTimeOffRequests(bpId, req.query);
+    const requests = await svc.timeOffService.getTimeOffRequests(bpId, req.query, {
+        viewer: { userId: req.user.id, permissions: req.resolvedPermissions || [] },
+    });
     res.json({ success: true, requests });
 }));
 
