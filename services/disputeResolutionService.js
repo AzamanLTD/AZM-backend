@@ -11,13 +11,44 @@
 const logger = require('../src/config/logger');
 const { Prisma } = require('@prisma/client');
 const ledger = require('./ledgerService');
-const _exact = (n) => (n instanceof Prisma.Decimal ? n.toFixed(8) : Number(n).toFixed(8));
 // Escrow math (the amount is this trade's frozen dispute amount, never the
-// holder's whole disputeEscrowBalance):
+// holder's whole disputeEscrowBalance), all in exact Prisma.Decimal at the
+// balance columns' 8 decimal places:
 //   - BUYER_WINS: the trade's amount → buyer's availableBalance
 //   - VENDOR_WINS: the trade's amount → vendor's availableBalance
-//   - SPLIT: buyerAmount → buyer, vendorAmount → vendor (must sum to it)
+//   - SPLIT: buyerAmount = amount × buyerPercent / 100, rounded DOWN to 8
+//     places; vendorAmount = amount − buyerAmount. Any indivisible remainder
+//     (at most 0.00000001) therefore goes to the VENDOR, whose funds were
+//     frozen, and the two credits always sum exactly to the frozen amount.
 // =============================================================================
+
+const SCALE = 8;
+const ZERO = new Prisma.Decimal(0);
+
+// The amounts of a ruling, exact. Exported for tests.
+function rulingAmounts(totalEscrow, ruling, buyerPercent) {
+    const total = new Prisma.Decimal(totalEscrow);
+    switch (ruling) {
+        case 'BUYER_WINS':
+            return { buyerAmount: total, vendorAmount: ZERO };
+        case 'VENDOR_WINS':
+            return { buyerAmount: ZERO, vendorAmount: total };
+        case 'SPLIT': {
+            const buyerAmount = total.times(new Prisma.Decimal(buyerPercent)).div(100)
+                .toDecimalPlaces(SCALE, Prisma.Decimal.ROUND_DOWN);
+            return { buyerAmount, vendorAmount: total.minus(buyerAmount) };
+        }
+        default:
+            throw new Error('Invalid ruling. Must be BUYER_WINS, VENDOR_WINS, or SPLIT');
+    }
+}
+
+// An amount for a notification: at least two decimals, and every further
+// decimal that is not zero (5.00000001 stays 5.00000001; 18 shows 18.00).
+function displayUsdc(amount) {
+    const [whole, frac = ''] = new Prisma.Decimal(amount).toFixed(SCALE).replace(/0+$/, '').split('.');
+    return `${whole}.${frac.padEnd(2, '0')}`;
+}
 
 class DisputeResolutionService {
     constructor(prisma, notificationService) {
@@ -41,8 +72,16 @@ class DisputeResolutionService {
             throw new Error('Invalid ruling. Must be BUYER_WINS, VENDOR_WINS, or SPLIT');
         }
 
-        if (ruling === 'SPLIT' && (buyerPercent == null || buyerPercent < 0 || buyerPercent > 100)) {
-            throw new Error('SPLIT ruling requires buyerPercent between 0 and 100');
+        if (ruling === 'SPLIT') {
+            let pct = null;
+            try {
+                pct = buyerPercent == null || buyerPercent === '' ? null : new Prisma.Decimal(buyerPercent);
+            } catch (_) {
+                pct = null;
+            }
+            if (!pct || !pct.isFinite() || pct.lessThan(0) || pct.greaterThan(100)) {
+                throw new Error('SPLIT ruling requires buyerPercent between 0 and 100');
+            }
         }
 
         if (!reason || reason.trim().length < 10) {
@@ -91,58 +130,48 @@ class DisputeResolutionService {
             select: { amountUsdc: true },
         });
         const escrowHolderId = trade.vendorId;
-        const totalEscrow = freeze ? Number(freeze.amountUsdc) : 0;
-        if (!(totalEscrow > 0)) {
+        const totalEscrow = freeze && freeze.amountUsdc != null
+            ? new Prisma.Decimal(freeze.amountUsdc).toDecimalPlaces(SCALE, Prisma.Decimal.ROUND_DOWN)
+            : ZERO;
+        if (!totalEscrow.greaterThan(0)) {
             throw new Error('No escrow funds found for this trade. Cannot resolve.');
         }
 
-        // Calculate split amounts
-        let buyerAmount = 0;
-        let vendorAmount = 0;
-
-        switch (ruling) {
-            case 'BUYER_WINS':
-                buyerAmount = totalEscrow;
-                vendorAmount = 0;
-                break;
-            case 'VENDOR_WINS':
-                buyerAmount = 0;
-                vendorAmount = totalEscrow;
-                break;
-            case 'SPLIT':
-                buyerAmount = totalEscrow * (buyerPercent / 100);
-                vendorAmount = totalEscrow - buyerAmount;
-                break;
+        // Split amounts, exact: the two shares sum to totalEscrow.
+        const { buyerAmount, vendorAmount } = rulingAmounts(totalEscrow, ruling, buyerPercent);
+        if (!buyerAmount.plus(vendorAmount).equals(totalEscrow) || buyerAmount.isNegative() || vendorAmount.isNegative()) {
+            throw new Error('Dispute shares do not add up to the frozen amount. Cannot resolve.');
         }
 
         // Execute atomically
         const resolution = await this.prisma.$transaction(async (tx) => {
+            // 0. Claim the trade first: a conditional write that only one
+            //    ruling can win. A second ruling (run twice, or two admins at
+            //    once) finds the trade no longer DISPUTED and pays nothing;
+            //    on PostgreSQL the second waits on the row lock and then
+            //    matches no row. The disputeResolution UNIQUE(tradeId) below
+            //    and the ledger idempotency key are further backstops.
+            const claimed = await tx.trade.updateMany({
+                where: { id: tradeId, status: 'DISPUTED' },
+                data: { status: 'COMPLETED', completedAt: new Date() },
+            });
+            if (claimed.count !== 1) {
+                throw new Error('This dispute has already been resolved');
+            }
+
             // §P.4 AUTHORITATIVE LEDGER — dispute escrow settlement, same
-            // transaction, idempotent on the trade's resolution identity (the
-            // disputeResolution UNIQUE(tradeId) row below enforces a single
-            // resolution; a concurrent duplicate collides on the ledger
-            // idempotency key and the whole losing transaction rolls back):
+            // transaction:
             //   D user:{holder}:dispute — dispute restriction released
             //   C user:{buyer}:liability  — buyer share
             //   C user:{vendor}:liability  — vendor share
-            // Any float-rounding residual between the drained restriction and
-            // the credited shares is absorbed by revenue:fees so the posting
-            // balances EXACTLY without minting or destroying value.
+            // The shares are exact and sum to the released amount, so the
+            // posting balances with no residual line.
             {
                 const lines = [
-                    { account: `user:${escrowHolderId}:dispute`, debit: _exact(totalEscrow) },
+                    { account: `user:${escrowHolderId}:dispute`, debit: totalEscrow.toFixed(SCALE) },
                 ];
-                if (buyerAmount > 0) lines.push({ account: `user:${trade.userId}:liability`, credit: _exact(buyerAmount) });
-                if (vendorAmount > 0) lines.push({ account: `user:${trade.vendorId}:liability`, credit: _exact(vendorAmount) });
-                const residual = ledger.exactResidual(
-                    _exact(totalEscrow),
-                    [buyerAmount > 0 ? _exact(buyerAmount) : '0', vendorAmount > 0 ? _exact(vendorAmount) : '0'],
-                );
-                if (!residual.isZero()) {
-                    const residualStr = residual.abs().toFixed(8);
-                    if (residual.isPositive()) lines.push({ account: 'revenue:fees', credit: residualStr });
-                    else lines.push({ account: 'revenue:fees', debit: residualStr });
-                }
+                if (buyerAmount.greaterThan(0)) lines.push({ account: `user:${trade.userId}:liability`, credit: buyerAmount.toFixed(SCALE) });
+                if (vendorAmount.greaterThan(0)) lines.push({ account: `user:${trade.vendorId}:liability`, credit: vendorAmount.toFixed(SCALE) });
                 await ledger.post(tx, {
                     idempotencyKey: `ledger:p2p:dispute-resolve:${tradeId}`,
                     entryType: 'ESCROW_RELEASE',
@@ -150,7 +179,7 @@ class DisputeResolutionService {
                     userId: escrowHolderId,
                     relatedEntity: 'trade',
                     relatedEntityId: tradeId,
-                    metadata: { ruling, buyerAmount, vendorAmount, residual: residual.toFixed(8) },
+                    metadata: { ruling, buyerAmount: buyerAmount.toFixed(SCALE), vendorAmount: vendorAmount.toFixed(SCALE), remainderTo: 'VENDOR' },
                     lines,
                 });
             }
@@ -166,7 +195,7 @@ class DisputeResolutionService {
             }
 
             // 2. Credit buyer
-            if (buyerAmount > 0) {
+            if (buyerAmount.greaterThan(0)) {
                 await tx.user.update({
                     where: { id: trade.userId },
                     data: { availableBalance: { increment: buyerAmount } },
@@ -174,20 +203,14 @@ class DisputeResolutionService {
             }
 
             // 3. Credit vendor
-            if (vendorAmount > 0) {
+            if (vendorAmount.greaterThan(0)) {
                 await tx.user.update({
                     where: { id: trade.vendorId },
                     data: { availableBalance: { increment: vendorAmount } },
                 });
             }
 
-            // 4. Update trade status
-            await tx.trade.update({
-                where: { id: tradeId },
-                data: { status: 'COMPLETED', completedAt: new Date() },
-            });
-
-            // 5. Create resolution record
+            // 4. Create resolution record
             const res = await tx.disputeResolution.create({
                 data: {
                     tradeId,
@@ -216,7 +239,7 @@ class DisputeResolutionService {
                 await this.notificationService.sendNotification({
                     userId: trade.userId,
                     title: 'Dispute Resolved',
-                    body: `Trade #${tradeId} dispute resolved ${ruling === 'BUYER_WINS' ? 'in your favor' : ruling === 'VENDOR_WINS' ? 'in the vendor\'s favor' : 'with a split'}. ${buyerAmount > 0 ? `$${buyerAmount.toFixed(2)} credited.` : ''}`,
+                    body: `Trade #${tradeId} dispute resolved ${ruling === 'BUYER_WINS' ? 'in your favor' : ruling === 'VENDOR_WINS' ? 'in the vendor\'s favor' : 'with a split'}. ${buyerAmount.greaterThan(0) ? `$${displayUsdc(buyerAmount)} credited.` : ''}`,
                     category: 'TRADE',
                     actionPayload: { action: 'OPEN_TRADE', tradeId: String(tradeId) },
                 });
@@ -225,7 +248,7 @@ class DisputeResolutionService {
                 await this.notificationService.sendNotification({
                     userId: trade.vendorId,
                     title: 'Dispute Resolved',
-                    body: `Trade #${tradeId} dispute resolved ${ruling === 'VENDOR_WINS' ? 'in your favor' : ruling === 'BUYER_WINS' ? 'in the buyer\'s favor' : 'with a split'}. ${vendorAmount > 0 ? `$${vendorAmount.toFixed(2)} credited.` : ''}`,
+                    body: `Trade #${tradeId} dispute resolved ${ruling === 'VENDOR_WINS' ? 'in your favor' : ruling === 'BUYER_WINS' ? 'in the buyer\'s favor' : 'with a split'}. ${vendorAmount.greaterThan(0) ? `$${displayUsdc(vendorAmount)} credited.` : ''}`,
                     category: 'TRADE',
                     actionPayload: { action: 'OPEN_TRADE', tradeId: String(tradeId) },
                 });
@@ -263,3 +286,4 @@ class DisputeResolutionService {
 }
 
 module.exports = DisputeResolutionService;
+module.exports.rulingAmounts = rulingAmounts;
