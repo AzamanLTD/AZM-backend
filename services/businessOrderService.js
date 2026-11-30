@@ -93,8 +93,13 @@ const _getRevenueByDay = async (prisma, businessProfileId) => {
     //    skipped. The per-order reader refuses such a row outright, and this
     //    series refuses with it: two different answers to "what is this row
     //    worth" is how a chart quietly disagrees with a total.
+    //  - a sale counts on the day it COMPLETED (completedAt, written with the
+    //    COMPLETED status), not the day it was placed: an order placed on the
+    //    1st and completed on the 5th is the 5th's revenue. A completed row
+    //    with no completedAt (written before it was recorded) counts on the
+    //    day it was placed, the only date it has.
     const rows = await prisma.$queryRaw`
-        SELECT DATE_TRUNC('day', "createdAt") AS date,
+        SELECT DATE_TRUNC('day', COALESCE("completedAt", "createdAt")) AS date,
                COALESCE(SUM(CASE WHEN "currency" = 'GHS' THEN "amountGhs" ELSE 0 END), 0)::text AS ghs,
                COUNT(*) FILTER (WHERE "currency" = 'GHS') AS ghs_count,
                COALESCE(SUM(CASE WHEN ("currency" IS NULL OR "currency" = 'USDC') THEN "amountUsdc" ELSE 0 END), 0)::text AS usdc,
@@ -107,7 +112,7 @@ const _getRevenueByDay = async (prisma, businessProfileId) => {
         FROM "BusinessOrder"
         WHERE "businessProfileId" = ${businessProfileId}
           AND status = 'COMPLETED'
-          AND "createdAt" >= ${from}
+          AND COALESCE("completedAt", "createdAt") >= ${from}
         GROUP BY 1
         ORDER BY 1 ASC
     `;
