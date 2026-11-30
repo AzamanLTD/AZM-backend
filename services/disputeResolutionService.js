@@ -12,10 +12,11 @@ const logger = require('../src/config/logger');
 const { Prisma } = require('@prisma/client');
 const ledger = require('./ledgerService');
 const _exact = (n) => (n instanceof Prisma.Decimal ? n.toFixed(8) : Number(n).toFixed(8));
-// Escrow math:
-//   - BUYER_WINS: full disputeEscrowBalance → buyer's availableBalance
-//   - VENDOR_WINS: full disputeEscrowBalance → vendor's availableBalance
-//   - SPLIT: buyerAmount → buyer, vendorAmount → vendor (must sum to escrow)
+// Escrow math (the amount is this trade's frozen dispute amount, never the
+// holder's whole disputeEscrowBalance):
+//   - BUYER_WINS: the trade's amount → buyer's availableBalance
+//   - VENDOR_WINS: the trade's amount → vendor's availableBalance
+//   - SPLIT: buyerAmount → buyer, vendorAmount → vendor (must sum to it)
 // =============================================================================
 
 class DisputeResolutionService {
@@ -75,17 +76,23 @@ class DisputeResolutionService {
             throw new Error('This dispute has already been resolved');
         }
 
-        // Determine escrow holder based on trade type
-        // SELL ad: vendor escrowed → disputeEscrowBalance is on vendor
-        // BUY ad: user escrowed → disputeEscrowBalance is on user
-        const escrowHolderId = trade.type === 'BUY' ? trade.userId : trade.vendorId;
-        const escrowHolder = await this.prisma.user.findUnique({
-            where: { id: escrowHolderId },
-            select: { disputeEscrowBalance: true },
+        // What this trade has in dispute escrow, and on whom. A user's
+        // disputeEscrowBalance is one bucket shared by every dispute they are
+        // part of (other trades' frozen overpayments, SmartEscrow disputes),
+        // so the ruling used to pay out the WHOLE bucket: with two open
+        // disputes on the same holder, one ruling paid out both. The only
+        // move of a trade's money into the bucket is the overpayment freeze
+        // (p2p.service flagOverpayment), which freezes the vendor's funds and
+        // records the exact amount as TransactionHistory
+        // OVERPAYMENT_FREEZE_<tradeId> (ledger credit user:{vendor}:dispute).
+        // That amount, on the vendor, is what this ruling settles.
+        const freeze = await this.prisma.transactionHistory.findUnique({
+            where: { txHash: `OVERPAYMENT_FREEZE_${tradeId}` },
+            select: { amountUsdc: true },
         });
-
-        const totalEscrow = Number(escrowHolder.disputeEscrowBalance);
-        if (totalEscrow <= 0) {
+        const escrowHolderId = trade.vendorId;
+        const totalEscrow = freeze ? Number(freeze.amountUsdc) : 0;
+        if (!(totalEscrow > 0)) {
             throw new Error('No escrow funds found for this trade. Cannot resolve.');
         }
 
@@ -148,11 +155,15 @@ class DisputeResolutionService {
                 });
             }
 
-            // 1. Release escrow from holder
-            await tx.user.update({
-                where: { id: escrowHolderId },
+            // 1. Release this trade's amount from the holder's dispute bucket.
+            //    Guarded: the bucket must still hold it, or nothing moves.
+            const released = await tx.user.updateMany({
+                where: { id: escrowHolderId, disputeEscrowBalance: { gte: totalEscrow } },
                 data: { disputeEscrowBalance: { decrement: totalEscrow } },
             });
+            if (released.count !== 1) {
+                throw new Error('The dispute escrow no longer holds this trade\'s amount. Cannot resolve.');
+            }
 
             // 2. Credit buyer
             if (buyerAmount > 0) {
