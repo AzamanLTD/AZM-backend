@@ -203,6 +203,21 @@ function getApprovalRequirement(type, amount) {
   };
 }
 
+// The value that sizes a withdrawal's approval tier, in the tiers' USD terms.
+// A native cedi payout (settlementCurrency GHS_NATIVE) is stored with amount 0
+// and its real value in amountGhs, so sizing it from `amount` put every cedi
+// payout, however large, in the no-approval tier. It is valued at the
+// platform's transaction rate (GlobalSettings.liveRetailRate, cedis per
+// USDC; a GHS-only payout itself uses no rate). With no usable rate it is
+// sized as the top tier: fail closed.
+async function withdrawalApprovalValue(db, withdrawal) {
+  if (String(withdrawal.settlementCurrency || '') !== 'GHS_NATIVE') return Number(withdrawal.amount);
+  const settings = await db.globalSettings.findUnique({ where: { id: 1 }, select: { liveRetailRate: true } });
+  const rate = settings && settings.liveRetailRate != null ? new Prisma.Decimal(settings.liveRetailRate) : null;
+  if (!rate || !rate.greaterThan(0)) return Number.POSITIVE_INFINITY;
+  return Number(new Prisma.Decimal(withdrawal.amountGhs ?? 0).div(rate));
+}
+
 // Role eligibility for a tier's requiredRoles set. Legacy ADMIN always
 // qualifies; an empty requiredRoles list means any admin role may approve.
 function isApprovalRoleEligible(role, requiredRoles) {
@@ -358,6 +373,7 @@ async function createApprovalRequest(req, res) {
     // The recorded amount is kept in exact Decimal form — the stored
     // evidence equals the authoritative amount to the stored scale.
     let authoritativeAmount;
+    let tierValue;
     if (type === 'WITHDRAWAL') {
         const withdrawalId = parseInt(entityId, 10);
         if (!withdrawalId || isNaN(withdrawalId)) {
@@ -368,7 +384,7 @@ async function createApprovalRequest(req, res) {
         }
         const withdrawal = await prisma.withdrawal.findUnique({
             where: { id: withdrawalId },
-            select: { id: true, amount: true, status: true }
+            select: { id: true, amount: true, amountGhs: true, settlementCurrency: true, status: true }
         });
         if (!withdrawal) {
             return res.status(404).json({
@@ -390,11 +406,14 @@ async function createApprovalRequest(req, res) {
             });
         }
         authoritativeAmount = persistedAmount;
+        // The tier is sized from the payout's real value (a cedi payout's
+        // amount column is 0).
+        tierValue = await withdrawalApprovalValue(prisma, withdrawal);
     }
 
     const requirement = getApprovalRequirement(
         type,
-        authoritativeAmount ? Number(authoritativeAmount) : amt
+        tierValue !== undefined ? tierValue : (authoritativeAmount ? Number(authoritativeAmount) : amt)
     );
 
     const request = await prisma.adminApprovalRequest.create({
@@ -898,6 +917,7 @@ module.exports = {
   getAdminRoles,
   getApprovalTier,
   getApprovalRequirement,
+  withdrawalApprovalValue,
   hasApprovalActionPermission,
   isApprovalRoleEligible,
 };
