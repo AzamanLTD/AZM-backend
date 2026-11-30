@@ -47,10 +47,16 @@ const employeeOmit = (permissions) => ({
     ...(holdsPayRight(permissions) ? {} : Object.fromEntries(EMPLOYEE_PAY_FIELDS.map((f) => [f, true]))),
 });
 
+// The answer to a change: for a person, what their rights let them see; for
+// a trusted server-side caller (no person acting), the row as the service
+// keeps it, still without the PIN hash. Every route passes the person.
+const answerOmit = (actor) => (actor ? employeeOmit(actor.permissions) : OWN_EMPLOYEE_OMIT);
+
 module.exports = {
     EMPLOYEE_PEER_SELECT,
     EMPLOYEE_PAY_FIELDS,
     OWN_EMPLOYEE_OMIT,
     holdsPayRight,
     employeeOmit,
+    answerOmit,
 };

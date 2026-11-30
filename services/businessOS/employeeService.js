@@ -13,7 +13,7 @@ const logger = require('../../src/config/logger');
 const { PrismaClient } = require('@prisma/client');
 const { EwaService } = require('./ewaService');
 const { EMPLOYEE_ROLE_TEMPLATES, normalizePermissions, ASSIGNABLE_EMPLOYEE_ROLES, ALL_PERMISSION_KEYS } = require('../../config/permissionTemplates');
-const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT, employeeOmit, holdsPayRight } = require('./employeeFields');
+const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT, employeeOmit, holdsPayRight, answerOmit } = require('./employeeFields');
 
 // r26/P0-2 — OWNER is never assignable through the employee service. The
 // business owner's authority derives from BusinessProfile ownership
@@ -338,7 +338,7 @@ class EmployeeService {
         return this.prisma.businessEmployee.update({
             where: { id: existing.id },
             data,
-            omit: employeeOmit(actor && actor.permissions),
+            omit: answerOmit(actor),
             include: {
                 user: { select: { id: true, username: true, email: true } },
             },
@@ -362,7 +362,7 @@ class EmployeeService {
                 terminationDate: new Date(),
                 notes: reason ? `Terminated: ${reason}` : undefined,
             },
-            omit: employeeOmit(actor && actor.permissions),
+            omit: answerOmit(actor),
         });
     }
 
@@ -386,7 +386,7 @@ class EmployeeService {
                 status: 'ACTIVE',
                 terminationDate: null,
             },
-            omit: employeeOmit(actor && actor.permissions),
+            omit: answerOmit(actor),
         });
     }
 
@@ -548,7 +548,7 @@ class EmployeeService {
         return this.prisma.businessEmployee.update({
             where: { id: existing.id },
             data: { status },
-            omit: employeeOmit(actor && actor.permissions),
+            omit: answerOmit(actor),
             include: { user: { select: { id: true, username: true, email: true } } },
         });
     }

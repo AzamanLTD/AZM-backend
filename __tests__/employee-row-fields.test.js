@@ -241,3 +241,17 @@ describe('GET /api/business-os/shifts/swaps', () => {
         expect(layer.route.stack.length).toBeGreaterThan(1);
     });
 });
+
+describe('the answer to a change', () => {
+    const { answerOmit } = require('../services/businessOS/employeeFields');
+
+    test('for a person, pay only with a payroll right, and never the PIN hash', () => {
+        expect(answerOmit({ permissions: ['employees.update'] })).toMatchObject({ pinCode: true, salaryAmount: true, hourlyRate: true });
+        expect(answerOmit({ permissions: ['employees.update', 'payroll.view'] })).toEqual({ pinCode: true });
+    });
+
+    test('for a trusted server-side caller (no person acting), the row without the PIN hash', () => {
+        expect(answerOmit(null)).toEqual({ pinCode: true });
+        expect(answerOmit(undefined)).toEqual({ pinCode: true });
+    });
+});
