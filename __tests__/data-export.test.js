@@ -78,6 +78,26 @@ describe('GDPR Data Export: exportUserData', () => {
     expect(res.body.data.exportedAt).toBeDefined();
   });
 
+  test('never asks for or sends the 2FA seed, the PIN hash or the stored ID number', async () => {
+    // As Prisma does: only the columns the select names come back.
+    const row = { id: 1, username: 'testuser', twoFactorSecret: 'JBSWY3DPEHPK3PXP', pinHash: '$2a$10$pin', idNumber: 'enc:v1:abc' };
+    mockPrisma.user.findUnique.mockImplementation(async ({ select }) =>
+      Object.fromEntries(Object.entries(row).filter(([k]) => select[k])));
+    for (const model of Object.keys(mockPrisma).filter((m) => m !== 'user')) {
+      mockPrisma[model].findMany.mockResolvedValue([]);
+    }
+    const res = mockRes();
+    await dataExportController.exportUserData(mockReq(), res);
+
+    const { select } = mockPrisma.user.findUnique.mock.calls[0][0];
+    expect(select.twoFactorSecret).toBeUndefined();
+    expect(select.pinHash).toBeUndefined();
+    expect(select.idNumber).toBeUndefined();
+    expect(res.statusCode).toBe(200);
+    const sent = JSON.stringify(res.body);
+    expect(sent).not.toMatch(/twoFactorSecret|pinHash|idNumber|JBSWY3DPEHPK3PXP/);
+  });
+
   test('returns 404 when user not found', async () => {
     mockPrisma.user.findUnique.mockResolvedValue(null);
     const res = mockRes();
