@@ -25,6 +25,7 @@ const { RestaurantOpsService } = require('../services/businessOS/restaurantOpsSe
 const { TransitOpsService } = require('../services/businessOS/transitOpsService');
 const { EmployeeFeedbackService } = require('../services/businessOS/employeeFeedbackService');
 const { BusinessGroupService } = require("../services/businessOS/businessGroupService");
+const { OWN_EMPLOYEE_OMIT } = require('../services/businessOS/employeeFields');
 
 // Auth middleware — the existing backend exports { protect, adminOnly }
 const { protect } = require('../middleware/authMiddleware');
@@ -138,6 +139,8 @@ router.get('/employees/me', wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const employee = await prisma.businessEmployee.findFirst({
         where: { userId: req.user.id, status: 'ACTIVE' },
+        // The caller's own record, all but the kiosk PIN hash.
+        omit: OWN_EMPLOYEE_OMIT,
         include: {
             businessProfile: {
                 select: { id: true, businessName: true, category: true, logoUrl: true },
@@ -401,7 +404,7 @@ router.get('/employees', requirePermission('employees.view'), wrap(async (req, r
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const { role, status, search } = req.query;
-    const employees = await svc.employeeService.listEmployees(bpId, { role, status });
+    const employees = await svc.employeeService.listEmployees(bpId, { role, status }, { viewerPermissions: req.resolvedPermissions });
     res.json({ success: true, employees });
 }));
 
@@ -423,7 +426,7 @@ router.post('/employees', requirePermission('employees.create'), wrap(async (req
 router.get('/employees/:id', requirePermission('employees.view'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const employee = await svc.employeeService.getEmployee(req.params.id, bpId);
+    const employee = await svc.employeeService.getEmployee(req.params.id, bpId, { viewerPermissions: req.resolvedPermissions });
     res.json({ success: true, employee });
 }));
 
@@ -609,7 +612,9 @@ router.post('/shifts/swaps/:id/reject', requirePermission('shifts.approve_swap')
     res.json({ success: true, swap });
 }));
 
-router.get('/shifts/swaps', wrap(async (req, res) => {
+// Read like the other shift lists (GET /shifts, /shifts/team/*): it had no
+// permission check, so anyone at the business could list every swap.
+router.get('/shifts/swaps', requirePermission('shifts.view'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const swaps = await svc.shiftService.getShiftSwaps(bpId, req.query);

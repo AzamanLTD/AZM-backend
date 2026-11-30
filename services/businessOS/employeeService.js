@@ -13,6 +13,7 @@ const logger = require('../../src/config/logger');
 const { PrismaClient } = require('@prisma/client');
 const { EwaService } = require('./ewaService');
 const { EMPLOYEE_ROLE_TEMPLATES, normalizePermissions, ASSIGNABLE_EMPLOYEE_ROLES, ALL_PERMISSION_KEYS } = require('../../config/permissionTemplates');
+const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT, employeeOmit, holdsPayRight } = require('./employeeFields');
 
 // r26/P0-2 — OWNER is never assignable through the employee service. The
 // business owner's authority derives from BusinessProfile ownership
@@ -220,6 +221,7 @@ class EmployeeService {
                 emergencyContact,
                 notes,
             },
+            omit: employeeOmit(actor.permissions),
             include: {
                 user: { select: { id: true, username: true, email: true } },
             },
@@ -231,14 +233,19 @@ class EmployeeService {
     // ── Get Employee by ID ─────────────────────────────────────────────────
     // Business profile is part of the authorization boundary; callers must
     // provide the server-derived tenant ID instead of relying on employee ID.
-    async getEmployee(employeeId, businessProfileId) {
+    // viewerPermissions: the caller's resolved rights. Pay columns and payroll
+    // records go only to payroll staff (employeeFields.js).
+    async getEmployee(employeeId, businessProfileId, { viewerPermissions = [] } = {}) {
         if (!businessProfileId) throw new Error('Business context required.');
         return this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
+            omit: employeeOmit(viewerPermissions),
             include: {
                 user: { select: { id: true, username: true, email: true } },
                 shifts: { orderBy: { shiftDate: 'desc' }, take: 10 },
-                payrollRecords: { orderBy: { period: 'desc' }, take: 5 },
+                ...(holdsPayRight(viewerPermissions)
+                    ? { payrollRecords: { orderBy: { period: 'desc' }, take: 5 } }
+                    : {}),
             },
         });
     }
@@ -251,7 +258,7 @@ class EmployeeService {
     }
 
     // ── List Employees for a Business ──────────────────────────────────────
-    async listEmployees(businessProfileId, { status, role, department } = {}) {
+    async listEmployees(businessProfileId, { status, role, department } = {}, { viewerPermissions = [] } = {}) {
         const where = { businessProfileId };
         if (status) where.status = status;
         if (role) where.role = role;
@@ -259,6 +266,7 @@ class EmployeeService {
 
         return this.prisma.businessEmployee.findMany({
             where,
+            omit: employeeOmit(viewerPermissions),
             include: {
                 user: { select: { id: true, username: true, email: true } },
             },
@@ -330,6 +338,7 @@ class EmployeeService {
         return this.prisma.businessEmployee.update({
             where: { id: existing.id },
             data,
+            omit: employeeOmit(actor && actor.permissions),
             include: {
                 user: { select: { id: true, username: true, email: true } },
             },
@@ -353,6 +362,7 @@ class EmployeeService {
                 terminationDate: new Date(),
                 notes: reason ? `Terminated: ${reason}` : undefined,
             },
+            omit: employeeOmit(actor && actor.permissions),
         });
     }
 
@@ -362,7 +372,7 @@ class EmployeeService {
     }
 
     // ── Re-activate Employee ───────────────────────────────────────────────
-    async reactivateEmployee(employeeId, businessProfileId) {
+    async reactivateEmployee(employeeId, businessProfileId, { actor = null } = {}) {
         if (!businessProfileId) throw new Error('Business context required.');
         const existing = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
@@ -376,6 +386,7 @@ class EmployeeService {
                 status: 'ACTIVE',
                 terminationDate: null,
             },
+            omit: employeeOmit(actor && actor.permissions),
         });
     }
 
@@ -428,6 +439,7 @@ class EmployeeService {
         return this.prisma.businessEmployee.update({
             where: { id: existing.id },
             data: { role, permissions: resultingPermissions },
+            omit: employeeOmit(actor.permissions),
             include: {
                 user: { select: { id: true, username: true, email: true } },
             },
@@ -511,6 +523,7 @@ class EmployeeService {
         return this.prisma.businessEmployee.update({
             where: { id: existing.id },
             data: { permissions: normalized },
+            omit: employeeOmit(actor.permissions),
             include: {
                 user: { select: { id: true, username: true, email: true } },
             },
@@ -535,6 +548,7 @@ class EmployeeService {
         return this.prisma.businessEmployee.update({
             where: { id: existing.id },
             data: { status },
+            omit: employeeOmit(actor && actor.permissions),
             include: { user: { select: { id: true, username: true, email: true } } },
         });
     }
@@ -548,9 +562,10 @@ class EmployeeService {
     }
 
     // ── Get Employees by Role ──────────────────────────────────────────────
-    async getEmployeesByRole(businessProfileId, role) {
+    async getEmployeesByRole(businessProfileId, role, { viewerPermissions = [] } = {}) {
         return this.prisma.businessEmployee.findMany({
             where: { businessProfileId, role, status: 'ACTIVE' },
+            omit: employeeOmit(viewerPermissions),
             include: {
                 user: { select: { id: true, username: true, email: true } },
             },
@@ -658,6 +673,7 @@ class EmployeeService {
     async getWorkerDashboard(userId) {
         const employee = await this.prisma.businessEmployee.findFirst({
             where: { userId, status: 'ACTIVE' },
+            omit: OWN_EMPLOYEE_OMIT,
             include: {
                 businessProfile: {
                     select: { id: true, businessName: true, category: true, logoUrl: true },
@@ -729,9 +745,7 @@ class EmployeeService {
             orderBy: { createdAt: 'desc' },
             take: 3,
             include: {
-                giverEmployee: {
-                    include: { user: { select: { username: true } } },
-                },
+                giverEmployee: { select: EMPLOYEE_PEER_SELECT },
             },
         });
 

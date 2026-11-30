@@ -4,6 +4,8 @@
 // Time-Off Request Service — sick, vacation, personal, emergency, unpaid.
 // =============================================================================
 
+const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT } = require('./employeeFields');
+
 class TimeOffService {
     constructor(prisma) {
         this.prisma = prisma;
@@ -127,9 +129,7 @@ class TimeOffService {
         return this.prisma.timeOffRequest.findMany({
             where,
             include: {
-                employee: {
-                    include: { user: { select: { username: true } } },
-                },
+                employee: { select: EMPLOYEE_PEER_SELECT },
             },
             orderBy: { createdAt: 'desc' },
         });
@@ -145,7 +145,9 @@ class TimeOffService {
         return this.prisma.timeOffRequest.findMany({
             where: { employeeId: { in: employeeIds } },
             include: {
+                // The caller's own employee record: all but the PIN hash.
                 employee: {
+                    omit: OWN_EMPLOYEE_OMIT,
                     include: {
                         businessProfile: { select: { businessName: true } },
                     },

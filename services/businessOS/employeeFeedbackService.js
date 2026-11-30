@@ -5,6 +5,9 @@
 // and 360-degree review system.
 // =============================================================================
 
+// The other employee beside feedback: never the PIN hash, pay or contacts.
+const { EMPLOYEE_PEER_SELECT } = require('./employeeFields');
+
 const SERIALIZABLE_RETRY_LIMIT = 3;
 const SERIALIZABLE_BACKOFF_MS = 10;
 
@@ -105,9 +108,7 @@ class EmployeeFeedbackService {
         return this.prisma.employeeFeedback.findMany({
             where: { receiverEmployeeId: employeeId, businessProfileId },
             include: {
-                giverEmployee: {
-                    include: { user: { select: { username: true } } },
-                },
+                giverEmployee: { select: EMPLOYEE_PEER_SELECT },
             },
             orderBy: { createdAt: 'desc' },
         });
@@ -123,9 +124,7 @@ class EmployeeFeedbackService {
         return this.prisma.employeeFeedback.findMany({
             where: { giverEmployeeId: employeeId, businessProfileId },
             include: {
-                receiverEmployee: {
-                    include: { user: { select: { username: true } } },
-                },
+                receiverEmployee: { select: EMPLOYEE_PEER_SELECT },
             },
             orderBy: { createdAt: 'desc' },
         });
