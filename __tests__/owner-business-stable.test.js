@@ -34,7 +34,7 @@ const { getBusinessRequestContext } = require('../src/lib/businessRequestContext
 const { runWithRequestContext } = require('../utils/requestContext');
 const { PayrollService } = require('../services/businessOS/payrollService');
 const businessService = require('../services/businessService');
-const { getTransitBoardingPolicy } = require('../services/transitBoardingService');
+const transitController = require('../controllers/transitController');
 const { kybGate } = require('../middleware/kybGateMiddleware');
 const legacyKybGate = require('../middleware/kybGate');
 const bizNotificationController = require('../controllers/bizNotificationController');
@@ -182,7 +182,12 @@ const LOOKUPS = {
     'payroll caller business': async (w) => runWithRequestContext({ user: { id: OWNER } }, () => new PayrollService(w.prisma)._resolveCallerBusinessProfileId()),
     'businessService.getBusinessProfile by owner': async (w) => (await businessService.getBusinessProfile(w.prisma, { userId: OWNER })).id,
     'businessService.registerBusiness, already registered': async (w) => (await businessService.registerBusiness(w.prisma, { userId: OWNER, businessName: 'Again', category: 'RETAIL' })).businessProfile.id,
-    'transit boarding policy': async (w) => ((await getTransitBoardingPolicy(w.prisma, { businessUserId: OWNER })).allowIdCheck === false ? A : 'not A'),
+    // The policy is read for the business the owner acts for (businessActor).
+    'transit boarding policy': async (w) => {
+        const res = resOf();
+        await transitController.getBoardingPolicy(reqOf(w.prisma, { method: 'GET' }), res);
+        return res.body && res.body.policy && res.body.policy.allowIdCheck === false ? A : `not A (${res.statusCode})`;
+    },
     'KYB gate': async (w) => {
         const req = reqOf(w.prisma);
         const res = resOf();

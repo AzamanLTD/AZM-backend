@@ -129,9 +129,12 @@ router.post('/checkin/verify', protect, async (req, res) => {
         if (!token) return res.status(400).json({ success: false, message: 'Token required' });
 
         // The owner, or front-desk staff with reservations.manage, act for
-        // the business (marketplaceController._checkInActor).
+        // the business (marketplaceController._checkInActor), and only its
+        // own reservations check in (compared by business, not by owner).
+        const actor = await ctrl._checkInActor(prisma, req);
+        if (!actor) return ctrl._notCheckingIn(res);
         const result = await qrSvc.verifyAndCheckIn(prisma, {
-            token, businessUserId: await ctrl._checkInActorOwnerId(prisma, req.user),
+            token, businessProfileId: actor.businessProfileId,
         });
         res.json(result);
     } catch (e) {
@@ -149,14 +152,15 @@ router.get('/checkin/search', protect, async (req, res) => {
         if (!azamanId) return res.status(400).json({ success: false, message: 'azamanId required' });
 
         const boarding = require('../services/transitBoardingService');
-        const actor = await ctrl._checkInActor(prisma, req.user);
+        const actor = await ctrl._checkInActor(prisma, req);
+        if (!actor) return ctrl._notCheckingIn(res);
         const found = await qrSvc.searchByAzamanId(prisma, {
-            azamanId: boarding.normalizeAzamanId(String(azamanId)), businessUserId: actor.ownerId,
+            azamanId: boarding.normalizeAzamanId(String(azamanId)), businessProfileId: actor.businessProfileId,
         });
         // Transit bookings and ID details only for the owner or staff with a
         // transit manifest right.
         res.json(actor.transit
-            ? await boarding.enrichAzamanIdSearch(prisma, { businessUserId: actor.ownerId, result: found })
+            ? await boarding.enrichAzamanIdSearch(prisma, { businessProfileId: actor.businessProfileId, result: found })
             : found);
     } catch (e) {
         const { status, body } = require('../utils/checkInErrors').checkInErrorResponse(e, logger, 'checkin/search');

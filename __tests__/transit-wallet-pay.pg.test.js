@@ -249,10 +249,10 @@ run('transit wallet pay (PostgreSQL)', () => {
     });
 
     test('W8: a paid booking boards only by the passenger QR', async () => {
-        const { owner, customer, trip } = await seedTrip();
+        const { owner, biz, customer, trip } = await seedTrip();
         const res = await pay(trip.id, customer.id, ['1A']);
         const qr = require('../services/qrCheckInService');
-        await expect(qr.transitCheckIn(prisma, { bookingId: res.booking.id, businessUserId: owner.id }))
+        await expect(qr.transitCheckIn(prisma, { bookingId: res.booking.id, businessProfileId: biz.id }))
             .rejects.toMatchObject({ code: 'QR_BOARDING_REQUIRED' });
         // Forced into IN_PROGRESS without the QR, it still never releases.
         await prisma.transitBooking.update({ where: { id: res.booking.id }, data: { status: 'IN_PROGRESS' } });
@@ -270,7 +270,7 @@ run('transit wallet pay (PostgreSQL)', () => {
         const boarding = require('../services/transitBoardingService');
         // The trip leaves in an hour: boarding is open.
         await boarding.boardByIdCheck(prisma, {
-            bookingId: res.booking.id, businessUserId: ctx.owner.id, azamanId: 'azm 4242',
+            bookingId: res.booking.id, businessProfileId: ctx.biz.id, actorUserId: ctx.owner.id, azamanId: 'azm 4242',
         });
         await depart(ctx.trip.id);
         await prisma.transitBooking.update({

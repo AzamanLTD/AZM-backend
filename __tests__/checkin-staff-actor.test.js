@@ -1,9 +1,13 @@
 // =============================================================================
 // Front-desk staff can check guests in (QR and AZM-ID search) for their own
 // business: the owner, or an ACTIVE employee whose role grants
-// reservations.manage, acts as that business; anyone else acts as themselves,
-// so the check-in authority (which compares the reservation's business owner)
-// refuses them.
+// reservations.manage, acts for that business, and the check-in authority
+// compares the reservation's business with it, by id. Anyone else acts for
+// no business and is refused before anything is checked in.
+//
+// It used to answer with the business owner's user id, which the authority
+// compared with the reservation's business owner: staff of one of an owner's
+// businesses could check in guests of the owner's other businesses.
 // =============================================================================
 
 jest.mock('../src/config/logger', () => ({ error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() }));
@@ -14,31 +18,32 @@ jest.mock('../middleware/requirePermission', () => ({
 }));
 
 const perm = require('../middleware/requirePermission');
-const { _checkInActorOwnerId, _checkInActor } = require('../controllers/marketplaceController');
+const { _checkInActor } = require('../controllers/marketplaceController');
 
-const db = { businessProfile: { findUnique: jest.fn(async () => ({ userId: 20 })) } };
+const db = { businessProfile: { findUnique: jest.fn(async ({ where }) => ({ id: where.id, userId: 20 })) } };
+const req = (id) => ({ method: 'POST', user: { id } });
 
 describe('who checks guests in', () => {
     beforeEach(() => { perm.resolveBusinessContext.mockReset(); perm.resolvePermissions.mockReset(); });
 
-    test('the owner acts as themselves', async () => {
+    test('the owner acts for their business', async () => {
         perm.resolveBusinessContext.mockResolvedValue({ businessProfileId: 'bp-h', isBusinessOwner: true, isEmployee: false });
-        expect(await _checkInActorOwnerId(db, { id: 20 })).toBe(20);
+        expect(await _checkInActor(db, req(20))).toEqual({ businessProfileId: 'bp-h', transit: true });
     });
 
-    test('front-desk staff with reservations.manage act as the business', async () => {
+    test('front-desk staff with reservations.manage act for their employer', async () => {
         perm.resolveBusinessContext.mockResolvedValue({ businessProfileId: 'bp-h', isBusinessOwner: false, isEmployee: true });
         perm.resolvePermissions.mockResolvedValue(['reservations.view', 'reservations.manage']);
-        expect(await _checkInActorOwnerId(db, { id: 31 })).toBe(20);
+        expect(await _checkInActor(db, req(31))).toEqual({ businessProfileId: 'bp-h', transit: false });
         expect(perm.resolvePermissions).toHaveBeenCalledWith(db, 31, 'bp-h');
     });
 
-    test('staff without it, and people with no business, act as themselves', async () => {
+    test('staff without it, and people with no business, act for none', async () => {
         perm.resolveBusinessContext.mockResolvedValue({ businessProfileId: 'bp-h', isBusinessOwner: false, isEmployee: true });
         perm.resolvePermissions.mockResolvedValue(['reservations.view']);
-        expect(await _checkInActorOwnerId(db, { id: 32 })).toBe(32);
+        expect(await _checkInActor(db, req(32))).toBeNull();
         perm.resolveBusinessContext.mockResolvedValue(null);
-        expect(await _checkInActorOwnerId(db, { id: 33 })).toBe(33);
+        expect(await _checkInActor(db, req(33))).toBeNull();
     });
 
     // An AZM-ID search adds the passenger's transit bookings, ID name and ID
@@ -46,10 +51,8 @@ describe('who checks guests in', () => {
     test('front-desk staff see reservations, not the passenger transit details', async () => {
         perm.resolveBusinessContext.mockResolvedValue({ businessProfileId: 'bp-h', isBusinessOwner: false, isEmployee: true });
         perm.resolvePermissions.mockResolvedValue(['reservations.manage']);
-        expect(await _checkInActor(db, { id: 31 })).toEqual({ ownerId: 20, transit: false });
+        expect(await _checkInActor(db, req(31))).toEqual({ businessProfileId: 'bp-h', transit: false });
         perm.resolvePermissions.mockResolvedValue(['reservations.manage', 'transit.manifests.view']);
-        expect(await _checkInActor(db, { id: 31 })).toEqual({ ownerId: 20, transit: true });
-        perm.resolveBusinessContext.mockResolvedValue({ businessProfileId: 'bp-h', isBusinessOwner: true, isEmployee: false });
-        expect(await _checkInActor(db, { id: 20 })).toEqual({ ownerId: 20, transit: true });
+        expect(await _checkInActor(db, req(31))).toEqual({ businessProfileId: 'bp-h', transit: true });
     });
 });

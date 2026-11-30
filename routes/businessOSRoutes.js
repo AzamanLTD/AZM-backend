@@ -1465,6 +1465,7 @@ router.post('/transit/manifests/board', requirePermission('transit.manifests.man
     const result = await svc.transitOpsService.boardPassenger({
         bookingId: req.body && req.body.bookingId,
         azamanId: req.body && req.body.azamanId,
+        actorUserId: req.user.id,
     }, bpId);
     // The passenger hears at once (best effort): a boarding that was not them
     // is reported before the held fare is released.

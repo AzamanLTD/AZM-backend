@@ -18,8 +18,14 @@
 //             and the hourly sweep releases it, unless they reported it (the
 //             escrow is then DISPUTED and goes to dispute review).
 //
-// Authority is the business that owns the trip: its owner, exactly like QR
-// boarding (staff roles through Business OS are a follow-up).
+// Authority is the business that owns the trip. Every function here takes
+// businessProfileId, the business the caller acts for (services/businessActor
+// or requirePermission: the owner, staff with the right, an admin looking
+// in), and the trip or booking must be that business's own. It took the
+// owner's user id and compared it with the trip's business owner (and read
+// the policy from "the owner's business"), so staff of one of an owner's
+// businesses read and boarded the owner's other businesses' passengers, and
+// the policy read or set was always the owner's oldest business.
 //
 // The boarding window is the QR's: one hour either side of departure.
 // =============================================================================
@@ -27,7 +33,6 @@
 const { TRANSIT_WINDOW_MS, BOARDING_METHOD, _withBoarding } = require('./qrCheckInService');
 const { RELEASE_CLAIMABLE } = require('./bookingEscrowService');
 const { ID_CHECK_PAYOUT_HOLD_MS, _releaseHeldPayoutTx } = require('./transitBookingService');
-const { findOwnedBusiness } = require('./ownedBusiness');
 
 const BOARDABLE = ['CONFIRMED', 'IN_PROGRESS'];
 const MANIFEST_STATUSES = ['CONFIRMED', 'IN_PROGRESS', 'COMPLETED', 'NO_SHOW'];
@@ -152,11 +157,17 @@ const _views = async (prisma, bookings, { policy, now, trip: knownTrip = null })
 
 const _seatOrder = (a, b) => a.seatId.localeCompare(b.seatId, undefined, { numeric: true });
 
-const _ownedProfile = async (prisma, businessProfileId, businessUserId) => {
+// The business that holds a trip or booking, when it is the one acted for.
+const _ownedProfile = async (prisma, heldBy, businessProfileId) => {
+    if (!heldBy || !businessProfileId || heldBy !== businessProfileId) return null;
+    return prisma.businessProfile.findUnique({ where: { id: businessProfileId } });
+};
+
+const _actedFor = async (prisma, businessProfileId) => {
     const profile = businessProfileId
         ? await prisma.businessProfile.findUnique({ where: { id: businessProfileId } })
         : null;
-    if (!profile || profile.userId !== businessUserId) return null;
+    if (!profile) throw _err('NOT_FOUND', 'Business profile not found.', 404);
     return profile;
 };
 
@@ -164,10 +175,10 @@ const _ownedProfile = async (prisma, businessProfileId, businessUserId) => {
 // 1. MANIFEST — every passenger on a trip, by seat, with what staff need to
 //    check them: photo, AZM-ID, names, payment, boarding.
 // =============================================================================
-const buildTripManifest = async (prisma, { tripId, businessUserId, now = Date.now() }) => {
+const buildTripManifest = async (prisma, { tripId, businessProfileId, now = Date.now() }) => {
     if (!tripId) throw _err('BAD_REQUEST', 'tripId is required.');
     const trip = await prisma.transitTrip.findUnique({ where: { id: tripId } });
-    const profile = trip ? await _ownedProfile(prisma, trip.businessProfileId, businessUserId) : null;
+    const profile = trip ? await _ownedProfile(prisma, trip.businessProfileId, businessProfileId) : null;
     if (!profile) throw _err('NOT_FOUND', 'Trip not found.', 404);
     const policy = transitBoardingPolicy(profile);
 
@@ -217,10 +228,10 @@ const buildTripManifest = async (prisma, { tripId, businessUserId, now = Date.no
 // 2. AZM-ID SEARCH — the passenger's upcoming bookings with this business,
 //    added to the check-in search (qrCheckInService.searchByAzamanId).
 // =============================================================================
-const enrichAzamanIdSearch = async (prisma, { businessUserId, result, now = Date.now() }) => {
+const enrichAzamanIdSearch = async (prisma, { businessProfileId, result, now = Date.now() }) => {
     const customer = result && result.customer;
-    if (!customer) return result;
-    const profile = await findOwnedBusiness(prisma, businessUserId);
+    if (!customer || !businessProfileId) return result;
+    const profile = await prisma.businessProfile.findUnique({ where: { id: businessProfileId } });
     if (!profile) return result;
     const policy = transitBoardingPolicy(profile);
     const bookings = await prisma.transitBooking.findMany({
@@ -254,9 +265,10 @@ const enrichAzamanIdSearch = async (prisma, { businessUserId, result, now = Date
 // =============================================================================
 const UNBOARDABLE_TRIP_STATUSES = ['CANCELLED', 'COMPLETED'];
 
-const boardByIdCheck = async (prisma, { bookingId, businessUserId, azamanId, now = Date.now() }) => {
+// actorUserId is who boarded them (recorded on the boarding).
+const boardByIdCheck = async (prisma, { bookingId, businessProfileId, actorUserId = null, azamanId, now = Date.now() }) => {
     if (!bookingId) throw _err('BAD_REQUEST', 'bookingId is required.');
-    if (!businessUserId) throw _err('BAD_REQUEST', 'businessUserId is required.');
+    if (!businessProfileId) throw _err('BAD_REQUEST', 'A business is required.');
     const given = normalizeAzamanId(azamanId);
     if (!given) throw _err('AZAMAN_ID_REQUIRED', "Enter the passenger's AZM-ID.");
 
@@ -266,14 +278,14 @@ const boardByIdCheck = async (prisma, { bookingId, businessUserId, azamanId, now
     });
     // Another business's booking reads as missing: no probing of booking ids.
     const notFound = () => _err('NOT_FOUND', 'Booking not found.', 404);
-    if (!pre || !(await _ownedProfile(prisma, pre.businessProfileId, businessUserId))) throw notFound();
+    if (!pre || !(await _ownedProfile(prisma, pre.businessProfileId, businessProfileId))) throw notFound();
 
     const out = await prisma.$transaction(async (tx) => {
         if (pre.escrowId) {
             await tx.$executeRaw`SELECT id FROM "SmartEscrow" WHERE "id" = ${pre.escrowId} FOR UPDATE`;
         }
         const booking = await tx.transitBooking.findUnique({ where: { id: bookingId } });
-        const profile = booking ? await _ownedProfile(tx, booking.businessProfileId, businessUserId) : null;
+        const profile = booking ? await _ownedProfile(tx, booking.businessProfileId, businessProfileId) : null;
         if (!profile) throw notFound();
         if (!transitBoardingPolicy(profile).allowIdCheck) {
             throw _err('ID_CHECK_DISABLED', 'Your business boards by QR code only. You can change this in boarding settings.', 409);
@@ -301,7 +313,7 @@ const boardByIdCheck = async (prisma, { bookingId, businessUserId, azamanId, now
         const metadata = _withBoarding(booking.metadata, {
             method: BOARDING_METHOD.ID_CHECK,
             at: at.toISOString(),
-            by: businessUserId,
+            by: actorUserId,
             azamanId: given,
             holdUntil: holdUntil.toISOString(),
         });
@@ -444,16 +456,14 @@ const _operatorUserId = async (prisma, businessProfileId) => {
 // =============================================================================
 // 6. POLICY — the owner chooses whether staff may board by ID check.
 // =============================================================================
-const getTransitBoardingPolicy = async (prisma, { businessUserId }) => {
-    const profile = await findOwnedBusiness(prisma, businessUserId);
-    if (!profile) throw _err('NOT_FOUND', 'Business profile not found.', 404);
+const getTransitBoardingPolicy = async (prisma, { businessProfileId }) => {
+    const profile = await _actedFor(prisma, businessProfileId);
     return transitBoardingPolicy(profile);
 };
 
-const setTransitBoardingPolicy = async (prisma, { businessUserId, allowIdCheck }) => {
+const setTransitBoardingPolicy = async (prisma, { businessProfileId, allowIdCheck }) => {
     if (typeof allowIdCheck !== 'boolean') throw _err('BAD_REQUEST', 'allowIdCheck must be true or false.');
-    const profile = await findOwnedBusiness(prisma, businessUserId);
-    if (!profile) throw _err('NOT_FOUND', 'Business profile not found.', 404);
+    const profile = await _actedFor(prisma, businessProfileId);
     return prisma.$transaction(async (tx) => {
         // businessMeta holds other settings too: lock, re-read, merge.
         await tx.$executeRaw`SELECT id FROM "BusinessProfile" WHERE "id" = ${profile.id} FOR UPDATE`;

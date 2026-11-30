@@ -525,7 +525,7 @@ exports.checkInReservation = async (req, res) => {
         }
         const reservation = await reservationLifecycle.checkInReservation(prisma, {
             reservationId: req.params.reservationId,
-            businessUserId: actor.ownerUserId,
+            businessProfileId: actor.businessProfileId,
         });
         return res.status(200).json({ success: true, reservation });
     } catch (err) {
@@ -548,7 +548,7 @@ exports.markNoShowReservation = async (req, res) => {
         if (!actor) return _notPermitted(res);
         const reservation = await reservationLifecycle.markNoShowReservation(prisma, {
             reservationId: req.params.reservationId,
-            businessUserId: actor.ownerUserId,
+            businessProfileId: actor.businessProfileId,
         });
         return res.status(200).json({ success: true, reservation });
     } catch (err) {
@@ -568,7 +568,7 @@ exports.checkOutReservation = async (req, res) => {
         if (!actor) return _notPermitted(res);
         const updated = await reservationLifecycle.checkOutReservation(prisma, {
             reservationId: req.params.reservationId,
-            businessUserId: actor.ownerUserId,
+            businessProfileId: actor.businessProfileId,
         });
         return res.status(200).json({ success: true, reservation: updated });
     } catch (err) {
