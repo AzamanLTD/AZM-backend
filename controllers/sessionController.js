@@ -120,11 +120,15 @@ exports.revokeSession = async (req, res) => {
     const handle = String(req.params.id || '');
 
     try {
-        // The caller's own session whose handle matches (only their tokens
-        // are looked at, so another user's session can never match).
+        // The caller's own live session whose handle matches. Only their
+        // tokens are looked at, so another user's session can never match,
+        // and only the live ones (unrevoked, unexpired), the same set the
+        // list shows: reading every refresh token the account ever had
+        // grew without bound, one row per sign-in and refresh.
+        const now = new Date();
         const mine = await prisma.refreshToken.findMany({
-            where: { userId },
-            select: { id: true, revokedAt: true },
+            where: { userId, revokedAt: null, expiresAt: { gt: now } },
+            select: { id: true },
         });
         const token = mine.find((t) => sessionHandle(t.id) === handle);
         const id = token && token.id;
@@ -136,17 +140,17 @@ exports.revokeSession = async (req, res) => {
             });
         }
 
-        if (token.revokedAt) {
+        // Guarded: a revoke that lands at the same moment wins once.
+        const revoked = await prisma.refreshToken.updateMany({
+            where: { id, userId, revokedAt: null },
+            data: { revokedAt: now },
+        });
+        if (revoked.count === 0) {
             return res.json({
                 success: true,
                 message: 'Session was already revoked.',
             });
         }
-
-        await prisma.refreshToken.update({
-            where: { id },
-            data: { revokedAt: new Date() },
-        });
 
         logger.info({ userId, session: handle }, '[sessions] revoked single session');
         return res.json({
