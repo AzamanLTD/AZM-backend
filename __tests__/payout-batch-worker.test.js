@@ -368,3 +368,25 @@ describe('PayoutBatchWorker provider outcome classification', () => {
     });
 });
 
+
+describe('PayoutBatchWorker admin alerts', () => {
+    const alert = { type: 'PAYOUTS_NEED_MANUAL_REVIEW', count: 1, items: [], timestamp: 't' };
+
+    test('go only to the admin room, never to every connected socket', () => {
+        const roomEmit = jest.fn();
+        const io = { emit: jest.fn(), to: jest.fn(() => ({ emit: roomEmit })) };
+        new PayoutBatchWorker({}, io, { initiateTransfer: jest.fn() }, null)._alertAdmins(alert);
+        expect(io.to).toHaveBeenCalledWith('admin_ops_room');
+        expect(roomEmit).toHaveBeenCalledWith('admin_alert', alert);
+        expect(io.emit).not.toHaveBeenCalled();
+    });
+
+    test('never fail the run: no socket server, one without rooms, or one that throws', () => {
+        const make = (io) => new PayoutBatchWorker({}, io, { initiateTransfer: jest.fn() }, null);
+        expect(() => make(null)._alertAdmins(alert)).not.toThrow();
+        const roomless = { emit: jest.fn() };
+        expect(() => make(roomless)._alertAdmins(alert)).not.toThrow();
+        expect(roomless.emit).not.toHaveBeenCalled();
+        expect(() => make({ to: () => { throw new Error('socket down'); } })._alertAdmins(alert)).not.toThrow();
+    });
+});
