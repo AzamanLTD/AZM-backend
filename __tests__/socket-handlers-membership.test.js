@@ -18,8 +18,9 @@
 //     notice goes to the other party.
 //  g. join_admin_spy admits only an admin whose database-resolved role holds
 //     messages.view.
-//  Also: send_personal_message used an undeclared disappearAfterSeconds, so
-//  every send failed.
+//  Also: send_personal_message (dead: it used an undeclared variable) is
+//  removed rather than revived: it let any user message any user id with no
+//  friendship, block or rate check, and no client sends it.
 // =============================================================================
 
 jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
@@ -269,15 +270,19 @@ describe('g. join_admin_spy', () => {
 });
 
 describe('send_personal_message', () => {
-    test('a personal message is saved and delivered (it always failed)', async () => {
+    // It let any user message any user id (no friendship or block check, no
+    // rate limit) with a push and an admin-room copy. No client sends it;
+    // personal messages go through the REST routes, which check both.
+    test('is not handled: nothing is saved, sent or pushed', async () => {
         const prisma = fakePrisma({
-            conversation: { findFirst: jest.fn(async () => ({ id: 'pc', participants: [{ id: BUYER, username: 'b' }, { id: VENDOR, username: 'v' }] })), create: jest.fn() },
-            message: { create: jest.fn(async ({ data }) => ({ id: 'pm1', ...data, createdAt: new Date(), sender: { id: BUYER, username: 'b' } })) },
+            conversation: { findFirst: jest.fn(async () => ({ id: 'pc', participants: [{ id: BUYER, username: 'b' }, { id: STRANGER, username: 's' }] })), create: jest.fn() },
+            message: { create: jest.fn(async ({ data }) => ({ id: 'pm1', ...data, createdAt: new Date(), sender: { id: STRANGER, username: 's' } })) },
         });
-        const w = wire({ id: BUYER }, { prisma });
-        await w.fire('send_personal_message', { otherUserId: VENDOR, content: 'hello' });
-        expect(w.sent.find((e) => e.event === 'message_error')).toBeUndefined();
-        expect(prisma.message.create).toHaveBeenCalled();
-        expect(w.io.emitted.some((e) => e.event === 'new_personal_message')).toBe(true);
+        const w = wire({ id: STRANGER }, { prisma });
+        expect(w.handlers.send_personal_message).toBeUndefined();
+        await w.fire('send_personal_message', { otherUserId: BUYER, content: 'hello' });
+        expect(prisma.message.create).not.toHaveBeenCalled();
+        expect(prisma.conversation.create).not.toHaveBeenCalled();
+        expect(w.io.emitted).toEqual([]);
     });
 });

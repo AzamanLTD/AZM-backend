@@ -213,65 +213,11 @@ class ChatSocketService {
       }
     });
 
-    // ── SEND PERSONAL MESSAGE (premium) ────────────────────────────────
-    socket.on('send_personal_message', async (data) => {
-      try {
-        // disappearAfterSeconds was used below but never declared, so every
-        // send threw and answered message_error.
-        const { content, otherUserId, messageType, localId,
-                replyToId, replyToText, replyToSenderName, disappearAfterSeconds } = data;
-        const senderId = authedId;
-        if (!senderId || !otherUserId || !content) return;
-        const { conversation, roomHash } =
-          await this.getOrCreatePersonalConversation(senderId, otherUserId);
-
-        const expiresAt = disappearAfterSeconds
-          ? new Date(Date.now() + disappearAfterSeconds * 1000)
-          : null;
-
-        const message = await this.prisma.message.create({
-          data: {
-            conversationId: conversation.id,
-            senderId: parseInt(senderId),
-            messageType: messageType || 'TEXT',
-            content,
-            localId: localId || crypto.randomUUID(),
-            status: 'sent',
-            replyToId: replyToId || null,
-            replyToText: replyToText || null,
-            replyToSenderName: replyToSenderName || null,
-            disappearAfterSeconds: disappearAfterSeconds || null,
-            expiresAt,
-          },
-          include: { sender: { select: { id: true, username: true } } }
-        });
-
-        this._ackMessage(socket, localId, message.id, `personal_${roomHash}`, message.createdAt);
-        const payload = {
-          id: message.id, localId: message.localId, conversationId: conversation.id,
-          sender: message.sender, messageType: message.messageType,
-          content: message.content, createdAt: message.createdAt,
-          status: 'sent', replyToId, replyToText, replyToSenderName,
-          disappearAfterSeconds: disappearAfterSeconds || null,
-          expiresAt,
-        };
-        this.emitToRoomAndSpy(`personal_${roomHash}`, 'new_personal_message', payload);
-        const other = await this.prisma.user.findUnique({
-          where: { id: parseInt(otherUserId) }, select: { fcmToken: true }
-        });
-        const recipientSockets = await this.io.in(`user_${otherUserId}`).allSockets();
-        if (recipientSockets.size > 0) {
-          await this._emitDelivery(parseInt(senderId), message.id, 'personal');
-        } else if (other?.fcmToken) {
-          await this._sendFcmIfOffline(parseInt(otherUserId), {
-            title: 'New Message', body: content.substring(0, 100),
-            data: { type: 'PERSONAL_CHAT', conversationId: conversation.id }
-          });
-        }
-      } catch (e) {
-        socket.emit('message_error', { reason: 'server_error', localId: data.localId });
-      }
-    });
+    // ── SEND PERSONAL MESSAGE ──────────────────────────────────────────
+    // There is no send_personal_message handler. It let any user message
+    // any user id with no friendship or block check and no rate limit,
+    // with a push and an admin-room copy, and no client sends it: the app
+    // sends personal messages through the REST routes, which check both.
 
     // ── MARK MESSAGES AS READ (multi-context) ──────────────────────────
     // emit: mark_messages_read { context, contextId, userId, upToMessageId }

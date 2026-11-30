@@ -14,7 +14,7 @@
 //
 // Event mapping (Android → Backend):
 //   authenticate         → (auth already done via query param)
-//   message:send        → send_personal_message / send_group_message
+//   message:send        → persisted here, in a conversation the sender is in
 //   message:read        → mark_messages_read
 //   typing:start        → typing_personal { isTyping: true }
 //   typing:stop         → typing_personal { isTyping: false }
