@@ -2774,8 +2774,9 @@ router.post('/orders/:id/refund', requirePermission('orders.refund'), wrap(async
 router.get('/invoices/stats', requirePermission('invoices.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    if (!bpId) return res.json({ success: true, stats: { draft: 0, sent: 0, paid: 0, voided: 0, totalRevenueUsdc: '0' } });
-    const [draft, sent, paid, voided, totalRevenue] = await Promise.all([
+    // No business: say so, never zeros that read as "no invoices".
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business found for this account.' });
+    const [draft, sent, paid, voided, totalRevenue, totalRevenueGhs] = await Promise.all([
         prisma.businessInvoice.count({ where: { businessProfileId: bpId, status: 'DRAFT' } }),
         prisma.businessInvoice.count({ where: { businessProfileId: bpId, status: 'SENT' } }),
         prisma.businessInvoice.count({ where: { businessProfileId: bpId, status: 'PAID' } }),
@@ -2787,12 +2788,20 @@ router.get('/invoices/stats', requirePermission('invoices.view'), wrap(async (re
             where: { businessProfileId: bpId, status: 'PAID' },
             _sum: { billTotalUsdc: true },
         }),
+        // A cedi invoice (currency 'GHS') keeps its money in the *Ghs
+        // columns with the *Usdc columns at zero, so the USDC total never
+        // counted it and there was no cedi figure at all.
+        prisma.businessInvoice.aggregate({
+            where: { businessProfileId: bpId, status: 'PAID', currency: 'GHS' },
+            _sum: { billTotalGhs: true },
+        }),
     ]);
     res.json({
         success: true,
         stats: {
             draft, sent, paid, voided,
             totalRevenueUsdc: totalRevenue._sum.billTotalUsdc?.toString() || '0',
+            totalRevenueGhs: totalRevenueGhs._sum.billTotalGhs != null ? new Prisma.Decimal(totalRevenueGhs._sum.billTotalGhs).toFixed(2) : '0.00',
         },
     });
 }));
