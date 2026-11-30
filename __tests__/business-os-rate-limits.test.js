@@ -192,6 +192,50 @@ describe('routes that move money', () => {
     });
 });
 
+describe('admin requests', () => {
+    // The registry mounts many routers under /api/admin, each behind the
+    // general limiter: a withdrawals request passed it 3 times, an rbac,
+    // war-room or susu request 4 times (about 15 to 20 admin requests a
+    // minute). Replay the registry's own general-limiter mounts, in its
+    // order, with routers that pass every request on (the worst case: a
+    // request that falls through every router on its way).
+    const registry = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'index.js'), 'utf8');
+    const generalMounts = [...registry.matchAll(/app\.use\('([^']+)',\s*generalLimiter\b/g)].map((m) => m[1]);
+
+    const replay = () => {
+        let limiters;
+        jest.isolateModules(() => { limiters = require('../middleware/rateLimitMiddleware'); });
+        const app = express();
+        for (const prefix of generalMounts) app.use(prefix, limiters.generalLimiter, (req, res, next) => next());
+        app.use((req, res) => res.json({ ok: true }));
+        return app;
+    };
+    const passes = (url) => generalMounts.filter((p) => url === p || url.startsWith(`${p}/`)).length;
+
+    test.each([
+        '/api/admin/withdrawals',
+        '/api/admin/rbac/roles',
+        '/api/admin/war-room/overview',
+        '/api/admin/susu/groups',
+        '/api/admin/control-plane/summary',
+        '/api/storefront/me/draft',
+    ])('%s is counted once by the general limiter', async (url) => {
+        expect(passes(url)).toBeGreaterThanOrEqual(2);
+        const app = replay();
+        const res = await request(app).get(url);
+        expect(res.status).toBe(200);
+        expect([url, res.headers['ratelimit-remaining']]).toEqual([url, '59']);
+    });
+
+    test('an admin gets the full 60 a minute', async () => {
+        const app = replay();
+        const statuses = [];
+        for (let i = 0; i < 60; i += 1) statuses.push((await request(app).get('/api/admin/rbac/roles')).status);
+        expect(statuses).toEqual(Array(60).fill(200));
+        expect((await request(app).get('/api/admin/rbac/roles')).status).toBe(429);
+    });
+});
+
 describe('a limiter met on several mounts of one prefix', () => {
     test('counts the request once', async () => {
         let limiters;
