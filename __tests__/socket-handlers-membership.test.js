@@ -221,6 +221,58 @@ describe('f. calls', () => {
         await s.fire('webrtc_call_end', { callId: 'call-1', to: STRANGER });
         expect(io.emitted).toEqual([{ room: `user_${BUYER}`, event: 'webrtc_call_ended', payload: { callId: 'call-1' } }]);
     });
+
+    // Offer, answer, ICE candidates and media state went to any `to` the
+    // client named, with or without a call.
+    const relays = [
+        ['webrtc_call_offer', { sdp: { type: 'offer', sdp: 'v=0' } }],
+        ['webrtc_call_answer', { sdp: { type: 'answer', sdp: 'v=0' } }],
+        ['webrtc_ice_candidate', { candidate: { candidate: 'candidate:1 1 udp 1 203.0.113.9 5000 typ host' } }],
+        ['webrtc_media_state', { audioEnabled: false, videoEnabled: false }],
+    ];
+
+    test.each(relays)('%s from someone outside the call reaches nobody', async (event, body) => {
+        const { io, svc } = call();
+        const s = fakeSocket({ id: STRANGER });
+        svc.register(s.socket, STRANGER);
+        await s.fire(event, { callId: 'call-1', to: BUYER, ...body });
+        await s.fire(event, { to: BUYER, ...body });
+        expect(io.emitted).toEqual([]);
+    });
+
+    test.each(relays)('%s from a party goes to the other party, whatever `to` says', async (event, body) => {
+        const { io, svc } = call();
+        const s = fakeSocket({ id: BUYER });
+        svc.register(s.socket, BUYER);
+        await s.fire(event, { callId: 'call-1', to: STRANGER, ...body });
+        expect(io.emitted).toHaveLength(1);
+        expect(io.emitted[0]).toEqual(expect.objectContaining({ room: `user_${VENDOR}`, event, payload: expect.objectContaining({ callId: 'call-1', from: BUYER }) }));
+    });
+
+    test('only the callee\'s answer accepts a ringing call', async () => {
+        const { svc } = call();
+        svc.activeCalls.get('call-1').status = 'RINGING';
+        const caller = fakeSocket({ id: BUYER });
+        svc.register(caller.socket, BUYER);
+        await caller.fire('webrtc_call_answer', { callId: 'call-1', sdp: { type: 'answer' } });
+        expect(svc.activeCalls.get('call-1').status).toBe('RINGING');
+        const callee = fakeSocket({ id: VENDOR });
+        svc.register(callee.socket, VENDOR);
+        await callee.fire('webrtc_call_answer', { callId: 'call-1', sdp: { type: 'answer' } });
+        expect(svc.activeCalls.get('call-1').status).toBe('ACCEPTED');
+    });
+
+    test('call metrics are written only to a call the sender was in', async () => {
+        const io = fakeIo();
+        const updateMany = jest.fn(async () => ({ count: 0 }));
+        const svc = new WebRTCSocketService(io, { callLog: { updateMany, update: jest.fn(async () => ({})) } });
+        const s = fakeSocket({ id: STRANGER });
+        svc.register(s.socket, STRANGER);
+        await s.fire('webrtc_call_metrics', { callId: 'call-1', packetsLost: 99 });
+        expect(updateMany).toHaveBeenCalledWith(expect.objectContaining({
+            where: { id: 'call-1', OR: [{ callerId: STRANGER }, { calleeId: STRANGER }] },
+        }));
+    });
 });
 
 describe('g. join_admin_spy', () => {
