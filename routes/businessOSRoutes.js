@@ -638,10 +638,43 @@ router.get('/time-off', requirePermission('shifts.view'), wrap(async (req, res) 
     res.json({ success: true, requests });
 }));
 
-router.post('/time-off', wrap(async (req, res) => {
+// Who a time-off request is for. It had no permission check and took the
+// employee from the body, so any member of staff could file leave for any
+// colleague. A member of staff files for themselves (their own active staff
+// record here); filing for someone else needs the right to decide time off
+// (shifts.approve_timeoff, checked by requirePermission, so the owner and a
+// full-access admin looking in may too).
+const timeOffFor = async (req, res, next) => {
+    try {
+        const bpId = await getBusinessProfileId(req);
+        const own = bpId
+            ? await getPrisma(req).businessEmployee.findFirst({
+                where: { businessProfileId: bpId, userId: req.user.id, status: 'ACTIVE' },
+                select: { id: true },
+            })
+            : null;
+        const named = req.body && req.body.employeeId ? String(req.body.employeeId) : null;
+        if (own && (!named || named === own.id)) {
+            req.timeOffEmployeeId = own.id;
+            return next();
+        }
+        if (!named) {
+            return res.status(403).json({ success: false, code: 'TIME_OFF_NOT_STAFF', message: 'You can request time off only as a member of staff of this business.' });
+        }
+        return requirePermission('shifts.approve_timeoff')(req, res, () => {
+            req.timeOffEmployeeId = named;
+            next();
+        });
+    } catch (err) {
+        logger.error({ err }, '[BusinessOS] time-off filer');
+        return res.status(500).json({ success: false, message: 'We could not check who this request is for. Try again.' });
+    }
+};
+
+router.post('/time-off', timeOffFor, wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const request = await svc.timeOffService.requestTimeOff({ ...req.body, businessProfileId: bpId });
+    const request = await svc.timeOffService.requestTimeOff({ ...req.body, employeeId: req.timeOffEmployeeId, businessProfileId: bpId });
     res.status(201).json({ success: true, request });
 }));
 
