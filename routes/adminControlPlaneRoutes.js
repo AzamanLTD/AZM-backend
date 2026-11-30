@@ -649,8 +649,11 @@ router.get('/activity', async (req, res) => {
     const offset = (pageValue - 1) * limitValue;
     const limitParam = addParam(limitValue + 1);
     const offsetParam = addParam(offset);
+    // StaffActivityEvent.id is a BIGSERIAL: raw queries return it as a
+    // BigInt, which res.json cannot serialise, so the feed answered 500
+    // whenever there were events. The id is sent as a string.
     const rows = await p.$queryRawUnsafe(`
-      SELECT ae.id, ae."staffProfileId", ae."actorUserId", ae."eventType", ae."targetType", ae."targetId", ae.metadata, ae."createdAt",
+      SELECT ae.id::text AS id, ae."staffProfileId", ae."actorUserId", ae."eventType", ae."targetType", ae."targetId", ae.metadata, ae."createdAt",
              actor.username AS "actorUsername", actor.email AS "actorEmail",
              subject.username AS "staffUsername", subject.email AS "staffEmail"
       FROM "StaffActivityEvent" ae
@@ -685,7 +688,8 @@ router.get('/activity', async (req, res) => {
 
 router.get('/staff/:id/activity', async (req, res) => {
   if (!(await authorize(req, 'staff.activity.view'))) return deny(res, 'staff.activity.view');
-  const rows = await prisma(req).$queryRawUnsafe(`SELECT id, "eventType", "targetType", "targetId", metadata, "createdAt" FROM "StaffActivityEvent" WHERE "staffProfileId" = $1 ORDER BY "createdAt" DESC LIMIT 200`, Number(req.params.id));
+  // The BIGSERIAL id is sent as a string (see the activity feed above).
+  const rows = await prisma(req).$queryRawUnsafe(`SELECT id::text AS id, "eventType", "targetType", "targetId", metadata, "createdAt" FROM "StaffActivityEvent" WHERE "staffProfileId" = $1 ORDER BY "createdAt" DESC LIMIT 200`, Number(req.params.id));
   return res.json({ success: true, events: rows.map((row) => ({ ...row, metadata: sanitizeActivityMetadata(row.metadata) })) });
 });
 
