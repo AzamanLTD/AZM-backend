@@ -25,9 +25,11 @@ exports.listEndpoints = async (req, res) => {
             return res.status(403).json({ success: false, message: 'No business profile' });
         }
 
+        // The signing secret is shown once, when it is made (create, rotate).
         const endpoints = await prisma.businessWebhook.findMany({
             where: { businessProfileId: profile.id },
             orderBy: { createdAt: 'desc' },
+            omit: { secret: true },
             include: {
                 deliveries: {
                     orderBy: { createdAt: 'desc' },
@@ -115,6 +117,7 @@ exports.updateEndpoint = async (req, res) => {
         const updated = await prisma.businessWebhook.update({
             where: { id },
             data,
+            omit: { secret: true },
         });
 
         return res.json({ success: true, data: updated });
