@@ -122,10 +122,11 @@ class TimeOffService {
 
     // viewer ({ userId, permissions }, server-resolved): the list is open to
     // shifts.view, which every default role holds, so coworkers read each
-    // other's leave reasons (often medical or family). The reason is kept
-    // only for the person who asked, the owner (or a full-access admin) and
-    // those who decide time off (shifts.approve_timeoff); for anyone else it
-    // is left out. Without a viewer (internal callers) rows are unchanged.
+    // other's leave reasons (often medical or family) and the manager's note
+    // on the decision. The reason and the manager's note are kept only for
+    // the person who asked, the owner (or a full-access admin) and those who
+    // decide time off (shifts.approve_timeoff); for anyone else both are left
+    // out. Without a viewer (internal callers) rows are unchanged.
     async getTimeOffRequests(businessProfileId, { employeeId, status, type } = {}, { viewer = null } = {}) {
         const where = { businessProfileId };
         if (employeeId) where.employeeId = employeeId;
@@ -144,7 +145,7 @@ class TimeOffService {
         if (perms.includes('*') || perms.includes('shifts.approve_timeoff')) return rows;
         return rows.map((row) => {
             if (row.userId != null && row.userId === viewer.userId) return row;
-            const { reason: _reason, ...rest } = row;
+            const { reason: _reason, managerNote: _managerNote, ...rest } = row;
             return rest;
         });
     }

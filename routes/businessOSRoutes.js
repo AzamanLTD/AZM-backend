@@ -3050,11 +3050,16 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
         }
     } catch (e) { /* model may not exist */ }
 
-    // 5. Pending time-off requests
+    // 5. Pending time-off requests. This list is open to analytics.view, so a
+    // request's reason (often medical or family) is shown only to someone who
+    // decides time off (shifts.approve_timeoff, or the owner / full access);
+    // anyone else sees the start date instead and the reason is not read.
     try {
+        const perms = Array.isArray(req.resolvedPermissions) ? req.resolvedPermissions : [];
+        const mayReadReason = perms.includes('*') || perms.includes('shifts.approve_timeoff');
         const pendingTimeOff = await prisma.timeOffRequest.findMany({
             where: { businessProfileId: bpId, status: 'PENDING' },
-            select: { id: true, type: true, startDate: true, isEmergency: true, reason: true },
+            select: { id: true, type: true, startDate: true, isEmergency: true, ...(mayReadReason ? { reason: true } : {}) },
             take: 5,
         });
         for (const t of pendingTimeOff) {
@@ -3062,7 +3067,7 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 type: 'TIME_OFF_PENDING',
                 severity: t.isEmergency ? 'urgent' : 'warning',
                 title: `${t.isEmergency ? 'Emergency ' : ''}Time-off request: ${t.type}`,
-                subtitle: t.reason?.slice(0, 60) || `Starting ${t.startDate.toLocaleDateString()}`,
+                subtitle: (mayReadReason && t.reason?.slice(0, 60)) || `Starting ${t.startDate.toLocaleDateString()}`,
                 link: '/time-off',
                 createdAt: t.startDate,
             });
