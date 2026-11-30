@@ -4233,6 +4233,13 @@ router.post('/marketing/reviews/:id/flag', requirePermission(['marketing.publish
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const { reason } = req.body;
     const bpId = req.businessProfileId;
+    // A business reports only reviews of itself. Any review id was accepted,
+    // so a business could file reports against other businesses' reviews.
+    const ownReview = await svc.prisma.businessReview.findFirst({
+        where: { id: req.params.id, businessProfileId: bpId },
+        select: { id: true },
+    });
+    if (!ownReview) return res.status(404).json({ success: false, message: 'Review not found.' });
     // Write an audit log entry for admin review
     const { audit } = require('../utils/audit');
     await audit(svc.prisma, {
@@ -5003,9 +5010,20 @@ router.patch('/retail/suppliers/:id', requirePermission('retail.manage'), wrap(a
     const bpId = await getBusinessProfileId(req);
     const { id } = req.params;
 
+    // Only a supplier's own details are editable. The body used to be written
+    // as it came, so it could move the supplier to another business
+    // (businessProfileId) or attach products and purchase orders through
+    // nested writes.
+    const EDITABLE = ['name', 'contactName', 'email', 'phone', 'address', 'notes', 'isActive'];
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const data = Object.fromEntries(EDITABLE.filter((k) => body[k] !== undefined).map((k) => [k, body[k]]));
+    if (data.name !== undefined && !String(data.name).trim()) {
+        return res.status(400).json({ success: false, message: 'Supplier name is required.' });
+    }
+
     const supplier = await prisma.supplier.update({
         where: { id, businessProfileId: bpId },
-        data: req.body,
+        data,
     });
     res.json({ success: true, supplier });
 }));
