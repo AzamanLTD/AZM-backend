@@ -2087,19 +2087,25 @@ router.post('/permission-templates', requirePermission('settings.manage'), wrap(
     if (!name || !Array.isArray(permissions)) {
         return res.status(400).json({ success: false, message: 'name and permissions[] are required.' });
     }
-    const bp = await prisma.businessProfile.findFirst({ where: { id: bpId }, select: { businessMeta: true } });
-    const meta = bp.businessMeta || {};
-    const customTemplates = meta.customPermissionTemplates || [];
-    const existing = customTemplates.findIndex(t => t.name === name);
     const template = { name, permissions, description: description || '', system: false, createdAt: new Date().toISOString() };
-    if (existing >= 0) {
-        customTemplates[existing] = { ...customTemplates[existing], ...template };
-    } else {
-        customTemplates.push(template);
-    }
-    await prisma.businessProfile.update({
-        where: { id: bpId },
-        data: { businessMeta: { ...meta, customPermissionTemplates: customTemplates } },
+    // Read, change and write the templates with the row locked, so another
+    // writer of businessMeta (the portal look, the experience blueprint) at
+    // the same moment is neither lost nor loses this.
+    await prisma.$transaction(async (tx) => {
+        const locked = await tx.$queryRaw`SELECT "businessMeta" FROM "BusinessProfile" WHERE "id" = ${bpId} FOR UPDATE`;
+        const raw = locked[0]?.businessMeta;
+        const meta = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+        const customTemplates = Array.isArray(meta.customPermissionTemplates) ? [...meta.customPermissionTemplates] : [];
+        const existing = customTemplates.findIndex(t => t.name === name);
+        if (existing >= 0) {
+            customTemplates[existing] = { ...customTemplates[existing], ...template };
+        } else {
+            customTemplates.push(template);
+        }
+        await tx.businessProfile.update({
+            where: { id: bpId },
+            data: { businessMeta: { ...meta, customPermissionTemplates: customTemplates } },
+        });
     });
     res.json({ success: true, template });
 }));
@@ -2280,6 +2286,76 @@ router.patch('/pause', requirePermission('settings.manage'), wrap(async (req, re
         ipAddress: req.ip,
     });
     res.json({ success: true, isPausedByOwner: bp.isPausedByOwner });
+}));
+
+// ── The business's look in its portals ─────────────────────────────────────
+// PUT /api/business-os/portal-look — keep the look (businessMeta.portalLook);
+// DELETE goes back to the starting look. Anyone who may manage the business's
+// settings may change it; every device of everyone who works there then sees
+// it (GET /api/business/me carries businessMeta). An Azaman admin looking in
+// is refused: a business's look is its own to choose.
+function refuseAdminLook(req, res) {
+    if (req.businessContext?.isAdminImpersonation) {
+        res.status(403).json({ success: false, code: 'PORTAL_LOOK_ADMIN_SCOPE', message: "A business's look is its own to choose." });
+        return true;
+    }
+    return false;
+}
+
+router.put('/portal-look', requirePermission('settings.manage'), wrap(async (req, res) => {
+    if (refuseAdminLook(req, res)) return;
+    const { parsePortalLook, savePortalLook, PortalLookError } = require('../services/businessOS/portalLook');
+    const prisma = getPrisma(req);
+    const bpId = req.businessProfileId;
+    let look;
+    try {
+        look = parsePortalLook(req.body?.look);
+        await savePortalLook(prisma, bpId, look);
+    } catch (err) {
+        if (err instanceof PortalLookError) {
+            return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        }
+        throw err;
+    }
+    const { logBusinessAudit } = require('../utils/businessAudit');
+    await logBusinessAudit(prisma, {
+        businessProfileId: bpId,
+        actorId: req.user.id,
+        actorName: req.user.username,
+        action: 'PORTAL_LOOK_CHANGED',
+        targetType: 'BUSINESS_PROFILE',
+        targetId: bpId,
+        metadata: { look },
+        ipAddress: req.ip,
+    });
+    res.json({ success: true, look });
+}));
+
+router.delete('/portal-look', requirePermission('settings.manage'), wrap(async (req, res) => {
+    if (refuseAdminLook(req, res)) return;
+    const { clearPortalLook, PortalLookError } = require('../services/businessOS/portalLook');
+    const prisma = getPrisma(req);
+    const bpId = req.businessProfileId;
+    try {
+        await clearPortalLook(prisma, bpId);
+    } catch (err) {
+        if (err instanceof PortalLookError) {
+            return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        }
+        throw err;
+    }
+    const { logBusinessAudit } = require('../utils/businessAudit');
+    await logBusinessAudit(prisma, {
+        businessProfileId: bpId,
+        actorId: req.user.id,
+        actorName: req.user.username,
+        action: 'PORTAL_LOOK_RESET',
+        targetType: 'BUSINESS_PROFILE',
+        targetId: bpId,
+        metadata: {},
+        ipAddress: req.ip,
+    });
+    res.json({ success: true, look: null });
 }));
 
 
