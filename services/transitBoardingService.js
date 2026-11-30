@@ -27,6 +27,7 @@
 const { TRANSIT_WINDOW_MS, BOARDING_METHOD, _withBoarding } = require('./qrCheckInService');
 const { RELEASE_CLAIMABLE } = require('./bookingEscrowService');
 const { ID_CHECK_PAYOUT_HOLD_MS, _releaseHeldPayoutTx } = require('./transitBookingService');
+const { findOwnedBusiness } = require('./ownedBusiness');
 
 const BOARDABLE = ['CONFIRMED', 'IN_PROGRESS'];
 const MANIFEST_STATUSES = ['CONFIRMED', 'IN_PROGRESS', 'COMPLETED', 'NO_SHOW'];
@@ -219,7 +220,7 @@ const buildTripManifest = async (prisma, { tripId, businessUserId, now = Date.no
 const enrichAzamanIdSearch = async (prisma, { businessUserId, result, now = Date.now() }) => {
     const customer = result && result.customer;
     if (!customer) return result;
-    const profile = await prisma.businessProfile.findFirst({ where: { userId: businessUserId } });
+    const profile = await findOwnedBusiness(prisma, businessUserId);
     if (!profile) return result;
     const policy = transitBoardingPolicy(profile);
     const bookings = await prisma.transitBooking.findMany({
@@ -444,14 +445,14 @@ const _operatorUserId = async (prisma, businessProfileId) => {
 // 6. POLICY — the owner chooses whether staff may board by ID check.
 // =============================================================================
 const getTransitBoardingPolicy = async (prisma, { businessUserId }) => {
-    const profile = await prisma.businessProfile.findFirst({ where: { userId: businessUserId } });
+    const profile = await findOwnedBusiness(prisma, businessUserId);
     if (!profile) throw _err('NOT_FOUND', 'Business profile not found.', 404);
     return transitBoardingPolicy(profile);
 };
 
 const setTransitBoardingPolicy = async (prisma, { businessUserId, allowIdCheck }) => {
     if (typeof allowIdCheck !== 'boolean') throw _err('BAD_REQUEST', 'allowIdCheck must be true or false.');
-    const profile = await prisma.businessProfile.findFirst({ where: { userId: businessUserId } });
+    const profile = await findOwnedBusiness(prisma, businessUserId);
     if (!profile) throw _err('NOT_FOUND', 'Business profile not found.', 404);
     return prisma.$transaction(async (tx) => {
         // businessMeta holds other settings too: lock, re-read, merge.

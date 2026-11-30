@@ -448,8 +448,7 @@ exports.processRetries = async (prisma) => {
 // ── Helper: get owned business profile ───────────────────────────────────────
 
 async function _ownedProfile(prisma, userId) {
-    return prisma.businessProfile.findFirst({
-        where: { userId },
+    return require('../services/ownedBusiness').findOwnedBusiness(prisma, userId, {
         select: { id: true, bizId: true, businessName: true },
     });
 }

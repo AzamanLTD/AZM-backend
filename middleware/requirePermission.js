@@ -24,6 +24,7 @@ const logger = require('../src/config/logger');
 const { ROLE_TEMPLATES, EMPLOYEE_ROLE_TEMPLATES, normalizePermissions } = require('../config/permissionTemplates');
 const { runWithRequestContext } = require('../utils/requestContext');
 const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
+const { findOwnedBusiness } = require('../services/ownedBusiness');
 
 /**
  * r26/P0-1 — AUTHORITATIVE BUSINESS CONTEXT RESOLUTION.
@@ -36,7 +37,8 @@ const { runWithBusinessRequestContext } = require('../src/lib/businessRequestCon
  *      the user as ADMIN and resolved a real business from the
  *      x-admin-business-id header (req.adminBusinessScope is set ONLY there).
  *      An ordinary user sending the header gets NOTHING from it.
- *   2. OWNER — the user owns the BusinessProfile (bp.userId === user.id).
+ *   2. OWNER — the user owns the BusinessProfile (bp.userId === user.id);
+ *      an owner of several acts for the oldest (services/ownedBusiness).
  *   3. ACTIVE EMPLOYEE — the user has an ACTIVE BusinessEmployee row; the
  *      employment's businessProfileId is the authoritative context. A
  *      suspended/terminated employment resolves to NO context (no
@@ -68,11 +70,9 @@ async function resolveBusinessContext(prisma, user, { adminScopedBusinessId = nu
         return null;
     }
 
-    // 2. Owner — the user's own business.
-    const owned = await prisma.businessProfile.findFirst({
-        where: { userId: user.id },
-        select: { id: true, userId: true },
-    });
+    // 2. Owner — the user's own business (the oldest, when they own several:
+    // services/ownedBusiness, the same choice everywhere).
+    const owned = await findOwnedBusiness(prisma, user.id, { select: { id: true, userId: true } });
     if (owned) {
         return { businessProfileId: owned.id, isBusinessOwner: true, isEmployee: false, isAdminImpersonation: false };
     }

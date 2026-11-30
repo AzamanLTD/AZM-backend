@@ -11,16 +11,14 @@ const {
     updateTaxPreset,
     deleteTaxPreset,
 } = require('../services/businessTaxPresetService');
+const { findOwnedBusiness } = require('../services/ownedBusiness');
 
 async function getBusinessProfileId(req) {
     if (!req.user?.id) return null;
     if (req.businessProfileId) return req.businessProfileId;
     if (req.user.businessProfileId) return req.user.businessProfileId;
 
-    const profile = await req.app.get('prisma').businessProfile.findFirst({
-        where: { userId: req.user.id },
-        select: { id: true },
-    });
+    const profile = await findOwnedBusiness(req.app.get('prisma'), req.user.id, { select: { id: true } });
     return profile?.id || null;
 }
 

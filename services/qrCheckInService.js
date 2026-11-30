@@ -347,7 +347,7 @@ const searchByAzamanId = async (prisma, { azamanId, businessUserId }) => {
     if (!azamanId) throw new Error('azamanId is required.');
     if (!businessUserId) throw new Error('businessUserId is required.');
 
-    const profile = await prisma.businessProfile.findFirst({ where: { userId: businessUserId } });
+    const profile = await require('./ownedBusiness').findOwnedBusiness(prisma, businessUserId);
     if (!profile) throw new Error('Business profile not found.');
 
     const customer = await prisma.user.findFirst({

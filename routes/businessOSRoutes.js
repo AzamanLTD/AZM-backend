@@ -49,6 +49,7 @@ function getPrisma(req) {
 // adminBusinessScope validated it (req.adminBusinessScope is set there ONLY
 // for a genuine ADMIN + a real business id).
 const { resolveBusinessContext } = require('../middleware/requirePermission');
+const { findOwnedBusiness } = require('../services/ownedBusiness');
 const { nextDocumentNumber } = require('../services/businessOS/documentNumberService');
 const { audit } = require('../utils/audit');
 async function getBusinessProfileId(req) {
@@ -4579,9 +4580,7 @@ router.get("/messaging-config", requirePermission("settings.manage"), wrap(async
 // POST /api/business-os/messaging-config/whatsapp — connect/disconnect WhatsApp
 router.post("/messaging-config/whatsapp", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
     const { action, phoneNumber, apiKey } = req.body; // action: 'connect' | 'disconnect'
@@ -4614,9 +4613,7 @@ router.post("/messaging-config/whatsapp", requirePermission("settings.manage"), 
 // POST /api/business-os/messaging-config/sms — connect/disconnect SMS
 router.post("/messaging-config/sms", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
     const { action, apiKey, senderId, provider } = req.body;
@@ -4647,9 +4644,7 @@ router.post("/messaging-config/sms", requirePermission("settings.manage"), wrap(
 // POST /api/business-os/messaging-config/test — send a test message
 router.post("/messaging-config/test", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
     const { phoneNumber, channel } = req.body; // channel: 'whatsapp' | 'sms'
@@ -4705,9 +4700,7 @@ router.post("/messaging-config/test", requirePermission("settings.manage"), wrap
 // PATCH /api/business-os/messaging-config/preferences — update notification routing
 router.patch("/messaging-config/preferences", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
     const { preferences } = req.body; // { order_ready: { whatsapp: true, sms: false }, ... }

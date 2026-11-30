@@ -8,6 +8,8 @@
 // BusinessProfile record, so a user can be both a regular user and an owner.
 // =============================================================================
 
+const { findOwnedBusiness } = require('./ownedBusiness');
+
 const VALID_CATEGORIES = new Set([
     'FREELANCE_SERVICES', 'RETAIL', 'FOOD_BEVERAGE', 'TECHNOLOGY', 'REAL_ESTATE',
     'EDUCATION', 'HEALTH_WELLNESS', 'ENTERTAINMENT', 'LOGISTICS',
@@ -108,7 +110,7 @@ const registerBusiness = async (prisma, {
     if (!userId) throw new Error('userId is required.');
 
     // 1. If the user already owns a business profile, return it (idempotent).
-    const existing = await prisma.businessProfile.findFirst({ where: { userId } });
+    const existing = await findOwnedBusiness(prisma, userId);
     if (existing) {
         return { businessProfile: _withEscrowProtectionCapability(existing), bizId: existing.bizId, alreadyRegistered: true };
     }
@@ -160,17 +162,18 @@ const registerBusiness = async (prisma, {
 // =============================================================================
 const getBusinessProfile = async (prisma, { bizId, userId, businessProfileId }) => {
     if (!bizId && !userId && !businessProfileId) throw new Error('Either bizId, userId or businessProfileId is required.');
-    const profile = await prisma.businessProfile.findFirst({
-        where: businessProfileId ? { id: businessProfileId } : (bizId ? { bizId } : { userId }),
-        include: {
-            user: {
-                select: {
-                    id: true, username: true, profilePictureUrl: true,
-                    azamanId: true, kycStatus: true
-                }
+    const include = {
+        user: {
+            select: {
+                id: true, username: true, profilePictureUrl: true,
+                azamanId: true, kycStatus: true
             }
         }
-    });
+    };
+    // By owner: the same business every other owner lookup answers with.
+    const profile = (businessProfileId || bizId)
+        ? await prisma.businessProfile.findFirst({ where: businessProfileId ? { id: businessProfileId } : { bizId }, include })
+        : await findOwnedBusiness(prisma, userId, { include });
     return _withEscrowProtectionCapability(profile);
 };
 
