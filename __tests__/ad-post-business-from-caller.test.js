@@ -28,10 +28,10 @@ const ADMIN = 304;
 const ATTACKERS_BIZ = 'biz-attacker';
 const VICTIMS_BIZ = 'biz-victim';
 
-function app({ staffPermissions = ['marketing.publish'] } = {}) {
+function app({ staffPermissions = ['marketing.publish'], victim = {} } = {}) {
     const businesses = [
         { id: ATTACKERS_BIZ, userId: ATTACKER, businessName: 'Attacker Ltd', kybStatus: 'VERIFIED', isSuspended: false, logoUrl: null, createdAt: new Date('2026-01-01') },
-        { id: VICTIMS_BIZ, userId: VICTIM, businessName: 'Victim Ltd', kybStatus: 'VERIFIED', isSuspended: false, logoUrl: null, createdAt: new Date('2026-01-01') },
+        { id: VICTIMS_BIZ, userId: VICTIM, businessName: 'Victim Ltd', kybStatus: 'VERIFIED', isSuspended: false, logoUrl: null, createdAt: new Date('2026-01-01'), ...victim },
     ];
     const created = [];
     const pick = (row, select) => (row && select ? Object.fromEntries(Object.keys(select).map((k) => [k, row[k]])) : row || null);
@@ -119,5 +119,31 @@ describe('POST /api/ad-posts', () => {
         const { a, created } = app();
         expect((await post(a, ADMIN, {}, VICTIMS_BIZ)).status).toBe(201);
         expect(adsFor(created)).toEqual([VICTIMS_BIZ]);
+    });
+
+    // The KYB gate checks the business the ad is for, whoever the caller is.
+    // It checked only the caller's own business or employment; an admin has
+    // neither, so it let them post for a business that has not passed KYB.
+    test('an admin looking in on a business that has not passed KYB is refused, and nothing is posted', async () => {
+        const { a, created } = app({ victim: { kybStatus: 'PENDING' } });
+        const res = await post(a, ADMIN, {}, VICTIMS_BIZ);
+        expect(res.status).toBe(403);
+        expect(res.body.code).toBe('KYB_REQUIRED');
+        expect(created).toEqual([]);
+    });
+
+    test('an admin looking in on a suspended business is refused, and nothing is posted', async () => {
+        const { a, created } = app({ victim: { isSuspended: true } });
+        const res = await post(a, ADMIN, {}, VICTIMS_BIZ);
+        expect(res.status).toBe(403);
+        expect(res.body.code).toBe('BUSINESS_SUSPENDED');
+        expect(created).toEqual([]);
+    });
+
+    test('the owner and staff of a business that has not passed KYB are refused as before', async () => {
+        const { a, created } = app({ victim: { kybStatus: 'PENDING' } });
+        expect((await post(a, VICTIM, {})).body.code).toBe('KYB_REQUIRED');
+        expect((await post(a, STAFF, {})).body.code).toBe('KYB_REQUIRED');
+        expect(created).toEqual([]);
     });
 });
