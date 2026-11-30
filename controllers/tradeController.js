@@ -63,6 +63,16 @@ const _getOrCreateTradeConversation = async (tx, trade) => {
     });
 };
 
+// A trade as its answer carries it: the buyer and vendor are { id, username }.
+// Their rows are read with fcmToken for push notifications; the other party's
+// push token was sent back in the initiate and accept answers.
+const _publicParty = (party, id) => (party ? { id: party.id ?? id, username: party.username } : party);
+const _tradeForResponse = (trade) => ({
+    ...trade,
+    user: _publicParty(trade.user, trade.userId),
+    vendor: _publicParty(trade.vendor, trade.vendorId),
+});
+
 // =============================================================================
 // 1. INITIATE TRADE — Smart Queue State Machine
 //
@@ -390,7 +400,7 @@ exports.initiateTrade = async (req, res) => {
         res.status(201).json({
             success: true,
             queued: false,
-            trade: newTrade,
+            trade: _tradeForResponse(newTrade),
             earnings: {
                 expectedVendorEarningsUsdc,
                 vendorSplitPct: vendorSplit,
@@ -581,7 +591,7 @@ exports.acceptTrade = async (req, res) => {
             }
         });
 
-        res.status(200).json({ success: true, trade: updatedTrade });
+        res.status(200).json({ success: true, trade: _tradeForResponse(updatedTrade) });
 
     } catch (error) {
         if (isStepUpRejection(error)) return respondStepUpRejected(res, error);
