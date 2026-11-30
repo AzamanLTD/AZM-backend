@@ -8,7 +8,10 @@
 // appeared in the portal. It now answers SCHEDULED/BOARDING trips departing
 // from now on (soonest first), then every other trip (most recent first);
 // ?status= narrows both; ?limit= and ?cursor= page through, with hasMore and
-// nextCursor beside `trips` (which the portal reads, unchanged).
+// nextCursor beside `trips` (which the portal reads, unchanged). The
+// upcoming/past boundary is the first page's, carried in the cursor: taken
+// afresh on each page, a trip that departed between two page loads was
+// listed twice.
 // =============================================================================
 
 jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
@@ -116,5 +119,30 @@ describe('GET /api/marketplace/business/trips', () => {
     test('a cursor that is not one is refused', async () => {
         const { status } = await list({ cursor: 'nonsense' });
         expect(status).toBe(400);
+        const badNow = Buffer.from(JSON.stringify({ part: 'past', at: new Date().toISOString(), id: 'x', now: 'not a time' }), 'utf8').toString('base64url');
+        expect((await list({ cursor: badNow })).status).toBe(400);
+    });
+
+    test('a trip that departs between two page loads is listed once', async () => {
+        // next-000 departs a day from now. Page 1 is loaded now; page 2 two
+        // days later, when next-000 has departed (and is still SCHEDULED).
+        const seen = [];
+        const first = await list({ limit: '10' });
+        seen.push(...first.body.trips.map((t) => t.id));
+        expect(seen[0]).toBe('next-000');
+        jest.useFakeTimers({ now: new Date(now + 2 * DAY), doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+        try {
+            let cursor = first.body.nextCursor;
+            while (cursor) {
+                const { body } = await list({ limit: '40', cursor });
+                seen.push(...body.trips.map((t) => t.id));
+                cursor = body.hasMore ? body.nextCursor : null;
+            }
+        } finally {
+            jest.useRealTimers();
+        }
+        expect(seen.filter((id) => id === 'next-000')).toHaveLength(1);
+        expect(seen).toHaveLength(TRIPS.length);
+        expect(new Set(seen).size).toBe(TRIPS.length);
     });
 });

@@ -436,6 +436,13 @@ exports.listMyTransitTrips = async (req, res) => {
         // 100: once a business had run 100 trips, its upcoming ones never
         // appeared. ?status= narrows both parts; ?limit= (1-100, default
         // 100) and ?cursor= (nextCursor of the previous page) page through.
+        //
+        // The upcoming/past boundary ("now") is fixed by the first page and
+        // carried in the cursor, so every page splits the trips at the same
+        // instant. It was taken afresh on each page: a trip that departed
+        // between two page loads was listed as upcoming on one page and
+        // again as past on a later one. (A cursor without it, from before,
+        // pages from the time of the request.)
         const status = req.query.status ? String(req.query.status) : null;
         const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 100);
         let cursor = null;
@@ -443,11 +450,12 @@ exports.listMyTransitTrips = async (req, res) => {
             try {
                 cursor = JSON.parse(Buffer.from(String(req.query.cursor), 'base64url').toString('utf8'));
             } catch (_) { cursor = null; }
-            if (!cursor || !['upcoming', 'past'].includes(cursor.part) || !cursor.id || Number.isNaN(Date.parse(cursor.at))) {
+            if (!cursor || !['upcoming', 'past'].includes(cursor.part) || !cursor.id || Number.isNaN(Date.parse(cursor.at))
+                || (cursor.now !== undefined && Number.isNaN(Date.parse(cursor.now)))) {
                 return res.status(400).json({ success: false, message: 'Invalid cursor.' });
             }
         }
-        const now = new Date();
+        const now = cursor && cursor.now !== undefined ? new Date(cursor.now) : new Date();
         const UPCOMING = ['SCHEDULED', 'BOARDING'];
         const include = {
             vehicle: { select: { id: true, type: true, make: true, model: true, imageUrl: true, licensePlate: true, capacity: true, driverName: true, driverPhotoUrl: true } },
@@ -490,7 +498,12 @@ exports.listMyTransitTrips = async (req, res) => {
         const hasMore = found.length > limit;
         const last = page[page.length - 1];
         const nextCursor = hasMore && last
-            ? Buffer.from(JSON.stringify({ part: last.part, at: new Date(last.trip.departureAt).toISOString(), id: last.trip.id }), 'utf8').toString('base64url')
+            ? Buffer.from(JSON.stringify({
+                part: last.part,
+                at: new Date(last.trip.departureAt).toISOString(),
+                id: last.trip.id,
+                now: now.toISOString(),
+            }), 'utf8').toString('base64url')
             : null;
         return res.status(200).json({ success: true, trips: page.map((p) => p.trip), hasMore, nextCursor });
     } catch (err) {
