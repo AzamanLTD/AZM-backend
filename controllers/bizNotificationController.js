@@ -14,27 +14,22 @@
 
 const logger = require('../src/config/logger');
 const bizNotificationService = require('../services/bizNotificationService');
-const { resolveBusinessActor } = require('../services/businessActor');
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-// The right the staff permission templates grant for the notification feed
-// (config/permissionTemplates.js). The owner holds every right.
-const NOTIFICATIONS_VIEW = ['notifications.view'];
-
 /**
- * The business whose notifications the caller may read and mark: the one
- * they own, or the one they work at while holding notifications.view
- * (services/businessActor). null otherwise. This used to be the owner's
- * business only, so staff granted notifications.view were answered 403
- * "You do not own a business profile.". `user` is the authenticated user.
+ * Load the BusinessProfile owned by the calling user (null if none).
+ * Owner-only on purpose: the feed carries settlement amounts, invoice
+ * payments, penalties and KYB rejection reasons, and its read state is
+ * shared, while notifications.view is in every staff template. Which staff
+ * may see it is for the owner to decide.
  */
-async function _ownedProfile(prisma, user) {
-    const actor = await resolveBusinessActor(prisma, user, { anyOf: NOTIFICATIONS_VIEW });
-    return actor ? { id: actor.businessProfileId } : null;
+async function _ownedProfile(prisma, userId) {
+    return prisma.businessProfile.findFirst({
+        where: { userId },
+        select: { id: true }
+    });
 }
-
-const NO_ACCESS = 'You do not have access to the business notifications.';
 
 // =============================================================================
 // 1. GET /api/business/notifications — paginated feed + unread count.
@@ -42,9 +37,9 @@ const NO_ACCESS = 'You do not have access to the business notifications.';
 exports.getNotifications = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const profile = await _ownedProfile(prisma, req.user);
+        const profile = await _ownedProfile(prisma, req.user.id);
         if (!profile) {
-            return res.status(403).json({ success: false, message: NO_ACCESS });
+            return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
         }
 
         const { limit, cursor, unreadOnly } = req.query;
@@ -66,9 +61,9 @@ exports.getNotifications = async (req, res) => {
 exports.getUnreadCount = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const profile = await _ownedProfile(prisma, req.user);
+        const profile = await _ownedProfile(prisma, req.user.id);
         if (!profile) {
-            return res.status(403).json({ success: false, message: NO_ACCESS });
+            return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
         }
 
         const count = await bizNotificationService.getUnreadCount(prisma, profile.id);
@@ -85,9 +80,9 @@ exports.markAsRead = async (req, res) => {
     const prisma = req.app.get('prisma');
     const io = req.app.get('socketio');
     try {
-        const profile = await _ownedProfile(prisma, req.user);
+        const profile = await _ownedProfile(prisma, req.user.id);
         if (!profile) {
-            return res.status(403).json({ success: false, message: NO_ACCESS });
+            return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
         }
 
         const notification = await bizNotificationService.markAsRead(prisma, req.params.id, profile.id);
@@ -118,9 +113,9 @@ exports.markAllAsRead = async (req, res) => {
     const prisma = req.app.get('prisma');
     const io = req.app.get('socketio');
     try {
-        const profile = await _ownedProfile(prisma, req.user);
+        const profile = await _ownedProfile(prisma, req.user.id);
         if (!profile) {
-            return res.status(403).json({ success: false, message: NO_ACCESS });
+            return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
         }
 
         const result = await bizNotificationService.markAllAsRead(prisma, profile.id);

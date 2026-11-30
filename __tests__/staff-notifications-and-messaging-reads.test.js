@@ -2,10 +2,12 @@
 // People the server wrongly refused.
 //
 // C1. GET /api/business/notifications (and unread-count, read, read-all)
-//     answered 403 "You do not own a business profile." to staff, although
-//     the staff permission templates grant notifications.view. Staff holding
-//     it now read and mark the business's notifications; the owner is
-//     unchanged; staff without it are refused.
+//     stay owner-only. They were opened to staff holding notifications.view,
+//     but that right is in every staff template (base staff, driver,
+//     housekeeping, kitchen), the feed carries settlement amounts, invoice
+//     payments, penalties and KYB rejection reasons, and its read state is
+//     shared, so any staff member could read it and mark the owner's
+//     notifications read. Which staff see it is the owner's decision.
 // C2. GET /api/business-os/messaging-config, /messaging-config/preferences
 //     and /messaging-stats found the business by the caller's ownership, so
 //     staff with settings.manage (and an admin looking in) were told "not
@@ -56,21 +58,20 @@ describe('C1. business notifications', () => {
         return { status, body };
     };
 
-    test('staff with notifications.view read the feed and the unread count', async () => {
-        const feed = await call('getNotifications', SUPERVISOR);
+    test('the owner reads the feed and the unread count', async () => {
+        const feed = await call('getNotifications', OWNER);
         expect(feed.status).toBe(200);
         expect(feed.body.notifications).toHaveLength(1);
-        const count = await call('getUnreadCount', SUPERVISOR);
+        const count = await call('getUnreadCount', OWNER);
         expect(count.body).toEqual({ success: true, count: 4 });
     });
 
-    test('the owner is unchanged', async () => {
-        expect((await call('getNotifications', OWNER)).status).toBe(200);
-    });
-
-    test('staff without notifications.view are refused', async () => {
-        const out = await call('getNotifications', COOK);
-        expect(out.status).toBe(403);
+    test.each([['getNotifications'], ['getUnreadCount'], ['markAsRead'], ['markAllAsRead']])('%s refuses staff, even with notifications.view', async (fn) => {
+        for (const who of [SUPERVISOR, COOK]) {
+            const out = await call(fn, who, { params: { id: 'n1' } });
+            expect(out.status).toBe(403);
+            expect(JSON.stringify(out.body)).not.toContain('New order');
+        }
     });
 });
 
