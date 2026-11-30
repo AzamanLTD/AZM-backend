@@ -1,13 +1,16 @@
 // =============================================================================
 // GET /api/storefront/me/experience answers a missing-themes failure as
-// GET /api/storefront/me/draft does.
+// GET /api/storefront/me/draft does, and nothing else that way.
 //
 // With no storefront theme installed, making a business's first draft fails
 // ("No active themes found ..."). /me/draft answered 400 with that message;
 // /me/experience passed the error to the app's error handler, which answered
-// 500, so the portal showed a server fault for a setup problem. Both routes
-// run for real here, mounted as the registry mounts them, with a Prisma
-// stand-in that has no themes.
+// 500, so the portal showed a server fault for a setup problem. That fix
+// answered every draft failure with its own status (or 400) and its own
+// message, so a database error reached the client as is. Only the
+// missing-themes failure is a 400 now; any other is a 500 with a generic
+// message. Both routes run for real here, mounted as the registry mounts
+// them, with a Prisma stand-in that has no themes.
 // =============================================================================
 
 jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
@@ -60,11 +63,23 @@ describe('no storefront themes installed', () => {
         expect(prisma.businessStorefrontLayout.create).not.toHaveBeenCalled();
     });
 
-    test('a failure that names its own status keeps it', async () => {
+    test('any other failure is a 500 with a generic message, never the database error', async () => {
         const { a, prisma } = app();
-        prisma.businessStorefrontLayout.findUnique.mockRejectedValue(Object.assign(new Error('Draft is being changed. Try again.'), { statusCode: 409, code: 'STOREFRONT_DRAFT_BUSY' }));
+        const dbError = Object.assign(
+            new Error('Invalid `prisma.businessStorefrontLayout.findUnique()` invocation: Can\'t reach database server at `db.internal:5432`'),
+            { code: 'P1001', statusCode: 400 },
+        );
+        prisma.businessStorefrontLayout.findUnique.mockRejectedValue(dbError);
         const res = await request(a).get('/api/storefront/me/experience').set('Authorization', auth);
-        expect(res.status).toBe(409);
-        expect(res.body).toEqual({ success: false, message: 'Draft is being changed. Try again.', code: 'STOREFRONT_DRAFT_BUSY' });
+        expect(res.status).toBe(500);
+        expect(res.body).toEqual({ success: false, message: 'The storefront could not be opened. Try again.' });
+        expect(JSON.stringify(res.body)).not.toMatch(/prisma|database|P1001/i);
+    });
+
+    test('an error that only reads like the missing-themes one is not answered as it', async () => {
+        const { a, prisma } = app();
+        prisma.businessStorefrontLayout.findUnique.mockRejectedValue(new Error('No active themes found in replica'));
+        const res = await request(a).get('/api/storefront/me/experience').set('Authorization', auth);
+        expect(res.status).toBe(500);
     });
 });
