@@ -93,7 +93,29 @@ exports.getAllDisputes = async (req, res) => {
             prisma.trade.findMany(findArgs),
             wantsTotal ? prisma.trade.count({ where }) : Promise.resolve(undefined)
         ]);
-        const { rows: disputes, more } = splitProbe(fetched, take);
+        const { rows: pageTrades, more } = splitProbe(fetched, take);
+
+        // The exact amount a ruling moves: the trade's frozen dispute amount,
+        // the TransactionHistory OVERPAYMENT_FREEZE_<tradeId> row that
+        // disputeResolutionService.resolveDispute settles (rounded down to
+        // 8 places, as it does). The admin portal's ruling confirmation must
+        // state it. null when the trade has no freeze (a ruling then refuses).
+        const freezes = pageTrades.length
+            ? await prisma.transactionHistory.findMany({
+                where: { txHash: { in: pageTrades.map((t) => `OVERPAYMENT_FREEZE_${t.id}`) } },
+                select: { txHash: true, amountUsdc: true },
+            })
+            : [];
+        const frozenByTrade = new Map(freezes.map((f) => [f.txHash, f.amountUsdc]));
+        const disputes = pageTrades.map((t) => {
+            const amount = frozenByTrade.get(`OVERPAYMENT_FREEZE_${t.id}`);
+            return {
+                ...t,
+                frozenAmountUsdc: amount == null
+                    ? null
+                    : new Prisma.Decimal(String(amount)).toDecimalPlaces(8, Prisma.Decimal.ROUND_DOWN).toFixed(8),
+            };
+        });
 
         const envelope = buildPageEnvelope(disputes, take, mode, page, total, { more });
         res.status(200).json({ success: true, disputes, pagination: envelope });
