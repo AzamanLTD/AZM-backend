@@ -24,7 +24,7 @@ const router = express.Router();
 const adminController = require('../controllers/adminController');
 const profitBreakdownController = require('../controllers/adminProfitBreakdownController');
 const { protect, adminOnly } = require('../middleware/authMiddleware');
-const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
+const { requireEffectivePermission, requireEffectiveAdminRole } = require('../middleware/requireEffectivePermission');
 const adminReconciliationController = require('../controllers/adminReconciliationController');
 const { idempotency } = require('../middleware/idempotency');
 const { validate } = require('../middleware/validate');
@@ -500,10 +500,12 @@ router.post('/business-kyb/:bizId/reject',             requireEffectivePermissio
 // ─── BUSINESS MANAGEMENT (WS4, 2026-06-18) ───────────────────────────────────
 // List all businesses + suspend/unsuspend. protect + adminOnly applied globally.
 const businessAdminCtrl = require('../controllers/businessAdminController');
-// The business lists and the business page carry each owner's account
-// (username and email): they need users.view, as the KYB queue does. They
-// were open to every admin role.
-router.get('/businesses',                    requireEffectivePermission('users.view'), businessAdminCtrl.getBusinesses);
+// Every verified admin role may list businesses and open one (the business
+// portal's chooser loads these to look in on a business, finance admins
+// included). The owner's contact details (account email) go only to a role
+// holding users.view; without it they are left out and the answer carries
+// contactsHidden: true (businessAdminCtrl.ownerView).
+router.get('/businesses',                    requireEffectiveAdminRole(), businessAdminCtrl.getBusinesses);
 router.post('/businesses/:bizId/suspend',    requireEffectivePermission('business.manage'), businessAdminCtrl.suspendBusiness);
 router.post('/businesses/:bizId/unsuspend',  requireEffectivePermission('business.manage'), businessAdminCtrl.unsuspendBusiness);
 router.delete('/businesses/:bizId',          requireEffectivePermission('business.manage'), businessAdminCtrl.deleteBusiness);
@@ -517,9 +519,10 @@ router.delete('/ad-posts/:id',               requireEffectivePermission('busines
 router.get('/audit-log/general', requireEffectivePermission('audit.view'), adminController.getAuditLog);
 
 // ─── MARKETPLACE OVERSIGHT (Admin View-All Mode) ─────────────────────────────
-router.get('/marketplace-businesses', requireEffectivePermission('users.view'), async (req, res) => {
+router.get('/marketplace-businesses', requireEffectiveAdminRole(), async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
+        const owner = businessAdminCtrl.ownerView(req);
         const { category, kybStatus, search } = req.query;
         // Exclude test/seed businesses from the admin portal list (same list
         // as the public searchBusinesses exclusion in businessService.js).
@@ -544,7 +547,7 @@ router.get('/marketplace-businesses', requireEffectivePermission('users.view'), 
         const businesses = await prisma.businessProfile.findMany({
             where,
             include: {
-                user: { select: { id: true, username: true, email: true, role: true } },
+                user: { select: { ...owner.select, role: true } },
                 locations: { select: { id: true, label: true, city: true } },
                 _count: {
                     select: {
@@ -560,19 +563,20 @@ router.get('/marketplace-businesses', requireEffectivePermission('users.view'), 
             orderBy: { createdAt: 'desc' },
         });
 
-        return res.status(200).json({ success: true, businesses });
+        return res.status(200).json({ success: true, businesses, contactsHidden: owner.contactsHidden });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });
     }
 });
 
-router.get('/marketplace-businesses/:bizId', requireEffectivePermission('users.view'), async (req, res) => {
+router.get('/marketplace-businesses/:bizId', requireEffectiveAdminRole(), async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
+        const owner = businessAdminCtrl.ownerView(req);
         const business = await prisma.businessProfile.findUnique({
             where: { id: req.params.bizId },
             include: {
-                user: { select: { id: true, username: true, email: true, role: true } },
+                user: { select: { ...owner.select, role: true } },
                 locations: true,
                 products: { take: 10, orderBy: { createdAt: 'desc' } },
                 penaltyPolicy: true,
@@ -592,7 +596,7 @@ router.get('/marketplace-businesses/:bizId', requireEffectivePermission('users.v
 
         if (!business) return res.status(404).json({ success: false, message: 'Business not found.' });
 
-        return res.status(200).json({ success: true, business });
+        return res.status(200).json({ success: true, business, contactsHidden: owner.contactsHidden });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });
     }
