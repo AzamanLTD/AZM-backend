@@ -40,6 +40,8 @@ class GroupChatSocketService {
       const { groupId } = data || {};
       const userId = authedId;
       if (!groupId) return;
+      // Only someone who was in the group's room announces leaving it.
+      if (!socket.rooms || !socket.rooms.has(`group_${groupId}`)) return;
       socket.leave(`group_${groupId}`);
       socket.to(`group_${groupId}`).emit('group_member_offline', {
         groupId, userId: parseInt(userId)
@@ -141,6 +143,9 @@ class GroupChatSocketService {
       const { groupId, isTyping } = data || {};
       const userId = authedId;
       if (!groupId || !userId) return;
+      // Typing goes only to a group whose room the sender joined (joining
+      // checks membership).
+      if (!socket.rooms || !socket.rooms.has(`group_${groupId}`)) return;
       socket.to(`group_${groupId}`).emit(
         isTyping ? 'group_typing_started' : 'group_typing_stopped',
         { groupId, userId: parseInt(userId) }
@@ -153,6 +158,11 @@ class GroupChatSocketService {
         const { groupId, lastMessageId } = data;
         const userId = authedId;
         if (!groupId || !userId) return;
+        // Only a member marks the group read and announces it.
+        const member = await this.prisma.groupMember.findFirst({
+          where: { groupId, userId: parseInt(userId), removedAt: null }
+        });
+        if (!member) return;
         await this.prisma.groupReadCursor.upsert({
           where: { groupId_userId: { groupId, userId: parseInt(userId) } },
           create: {

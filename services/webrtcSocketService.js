@@ -132,11 +132,14 @@ class WebRTCSocketService {
 
     // ── 4. CALL REJECT — callee declines the call ────────────────────────
     socket.on('webrtc_call_reject', async (data) => {
-      const { to, callId, reason } = data;
-      if (!to) return;
-
+      const { callId, reason } = data || {};
+      // Only a party to the call rejects it, and the notice goes to the
+      // other party: anyone could end anyone's call by its id, and send
+      // "rejected" to any user.
       const call = this.activeCalls.get(callId);
-      if (call) {
+      if (!call || (call.callerId !== userId && call.calleeId !== userId)) return;
+      const to = call.callerId === userId ? call.calleeId : call.callerId;
+      {
         this.prisma.callLog.update({
           where: { id: callId },
           data: { status: 'REJECTED' },
@@ -161,9 +164,13 @@ class WebRTCSocketService {
 
     // ── 6. CALL END — either party terminates the call ──────────────────
     socket.on('webrtc_call_end', async (data) => {
-      const { to, callId } = data;
+      const { callId } = data || {};
+      // Only a party to the call ends it, and the notice goes to the other
+      // party (see webrtc_call_reject).
       const call = this.activeCalls.get(callId);
-      if (call) {
+      if (!call || (call.callerId !== userId && call.calleeId !== userId)) return;
+      const to = call.callerId === userId ? call.calleeId : call.callerId;
+      {
         const now = new Date();
         const duration = call.startedAt ? Math.floor((now - call.startedAt) / 1000) : 0;
 

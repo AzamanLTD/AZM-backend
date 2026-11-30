@@ -92,6 +92,8 @@ class FriendSocketService {
             if (!friendshipId) return;
 
             const room = `friend_chat_${friendshipId}`;
+            // Only someone who was in the chat room announces leaving it.
+            if (!socket.rooms || !socket.rooms.has(room)) return;
             socket.leave(room);
             logger.info(`👥 ${socket.id} left friend chat room ${room}`);
 
@@ -345,6 +347,9 @@ class FriendSocketService {
             if (!friendshipId || !userId) return;
 
             const room = `friend_chat_${friendshipId}`;
+            // Typing goes only to a chat the sender joined (joining checks
+            // the friendship).
+            if (!socket.rooms || !socket.rooms.has(room)) return;
             socket.to(room).emit('friend_typing', {
                 userId: parseInt(userId),
                 friendshipId,

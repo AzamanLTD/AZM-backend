@@ -163,7 +163,9 @@ function setupSocketHandlers(io, deps) {
 
         // 2. LIVE CHAT
         socket.on('typing', (data) => {
-            if (data && data.tradeId) {
+            // Only into a trade room the sender joined (join_trade checks the
+            // trade's parties).
+            if (data && data.tradeId && socket.rooms && socket.rooms.has(`trade_${data.tradeId}`)) {
                 socket.to(`trade_${data.tradeId}`).emit('vendor_typing', { isTyping: data.isTyping });
             }
         });
@@ -242,12 +244,25 @@ function setupSocketHandlers(io, deps) {
             }
         });
 
-        // HIGH-10: Admin spy room
-        socket.on('join_admin_spy', () => {
-            if (socket.user.role === 'ADMIN') {
-                socket.join('admin_spy_room');
-            } else {
-                socket.emit('error', { message: 'Access denied: Admin role required.' });
+        // HIGH-10: Admin spy room. It carries every trade and personal
+        // message, so it admits only an admin whose role, resolved from the
+        // database as requireEffectivePermission does (never the token's
+        // role claim, which says ADMIN for every specialized admin), holds
+        // messages.view: support admins, super admins and legacy full
+        // admins. A read-only, finance or compliance admin is refused.
+        socket.on('join_admin_spy', async () => {
+            const denied = () => socket.emit('error', { message: 'Access denied: the messages.view admin permission is required.' });
+            try {
+                const rbac = require('../../controllers/adminRbacController');
+                const role = await rbac.resolveEffectiveAdminRole(prisma, userId);
+                if (role && rbac.checkAdminPermission({ id: userId, role }, 'messages.view')) {
+                    socket.join('admin_spy_room');
+                } else {
+                    denied();
+                }
+            } catch (err) {
+                logger.error({ err }, 'join_admin_spy: admin role resolution failed');
+                denied();
             }
         });
 

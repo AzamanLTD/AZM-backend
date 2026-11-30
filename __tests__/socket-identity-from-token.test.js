@@ -213,7 +213,7 @@ describe('sending uses the verified user', () => {
 
     test('extend_time: only the buyer or vendor may move a trade deadline', async () => {
         const stranger = wire({ id: STRANGER, role: 'USER' });
-        await stranger.fire('extend_time', { tradeId: 7, addedMinutes: 600 });
+        await stranger.fire('extend_time', { tradeId: 7, addedMinutes: 30 });
         expect(stranger.prisma.trade.update).not.toHaveBeenCalled();
         expect(stranger.sent).toContainEqual({ event: 'extend_time_error', payload: { reason: 'not_participant' } });
     });
