@@ -124,13 +124,16 @@ exports.updateBusinessProfile = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         // The owner, or staff with settings.manage, edit the business profile
-        // (services/businessActor); the service finds the business by its owner.
+        // (services/businessActor): the business the actor acts for, by its id.
         const { resolveBusinessActor } = require('../services/businessActor');
         const actor = await resolveBusinessActor(prisma, req, { anyOf: ['settings.manage'] });
         if (!actor) return res.status(403).json({ success: false, message: 'You do not have permission to edit this business.' });
-        const userId = actor.ownerUserId;
         const updates = req.body || {};
-        const businessProfile = await businessService.updateBusinessProfile(prisma, { userId, updates });
+        const businessProfile = await businessService.updateBusinessProfile(prisma, {
+            businessProfileId: actor.businessProfileId,
+            userId: actor.ownerUserId,
+            updates,
+        });
 
         // The public storefront response is cached and includes the merchant's
         // escrow-protection capability. Invalidate only when that capability

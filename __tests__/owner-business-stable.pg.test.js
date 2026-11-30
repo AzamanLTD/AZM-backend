@@ -88,6 +88,18 @@ run('an owner of several businesses (PostgreSQL)', () => {
         }
     });
 
+    test('a profile edit by the owner edits the oldest business, after writes to the others', async () => {
+        const { owner, oldest, second, third } = await threeBusinesses();
+        const businessService = require('../services/businessService');
+        for (const biz of [second, third]) {
+            await prisma.businessProfile.update({ where: { id: biz.id }, data: { isPausedByOwner: true } });
+        }
+        const edited = await businessService.updateBusinessProfile(prisma, { userId: owner.id, updates: { description: 'Open late' } });
+        expect(edited.id).toBe(oldest.id);
+        const descriptions = await prisma.businessProfile.findMany({ where: { userId: owner.id }, select: { id: true, description: true } });
+        expect(descriptions.filter((d) => d.description === 'Open late').map((d) => d.id)).toEqual([oldest.id]);
+    });
+
     test('saving settings through the portal keeps acting for the same business', async () => {
         const { owner, oldest, second, third } = await threeBusinesses();
         const app = express();

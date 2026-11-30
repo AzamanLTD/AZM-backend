@@ -124,9 +124,21 @@ function world() {
             delete: async () => ({ id: 'ad-1' }),
         }),
     };
+    // The profile edit locks its row with raw SQL: answer it the same way.
+    const queryRaw = async (strings, ...values) => {
+        const sql = strings.join('?').replace(/\s+/g, ' ');
+        if (/WHERE "id" = \?/.test(sql)) return rows.filter((r) => r.id === values[0]).map((r) => ({ id: r.id }));
+        if (/WHERE "userId" = \?/.test(sql)) {
+            let list = rows.filter((r) => r.userId === values[0]);
+            if (/ORDER BY "createdAt" ASC, "id" ASC/.test(sql)) list = sorted(list, [{ createdAt: 'asc' }, { id: 'asc' }]);
+            return list.slice(0, 1).map((r) => ({ id: r.id }));
+        }
+        throw new Error(`unexpected SQL: ${sql}`);
+    };
     const prisma = new Proxy(tables, {
         get: (target, key) => {
             if (key in target) return target[key];
+            if (key === '$queryRaw') return queryRaw;
             if (key === '$transaction') return async (fn) => (typeof fn === 'function' ? fn(prisma) : Promise.all(fn));
             if (typeof key !== 'string' || key === 'then' || key.startsWith('$')) return undefined;
             target[key] = table();
@@ -243,6 +255,25 @@ describe('an owner of three businesses', () => {
         expect(w.written).toEqual([A, A, A, A]);
     });
 
+    test('editing the profile edits the same business, after a write to it', async () => {
+        const w = world();
+        await w.write(A);
+        await businessService.updateBusinessProfile(w.prisma, { userId: OWNER, updates: { description: 'Open late' } });
+        expect(w.written).toEqual([A, A]);
+    });
+
+    test('staff of the owner\'s second business edit that business\'s profile, not the oldest', async () => {
+        const w = world();
+        const STAFF = 901;
+        w.prisma.businessEmployee.findFirst = jest.fn(async () => ({ businessProfileId: B, businessProfile: { id: B } }));
+        w.prisma.businessEmployee.findUnique = jest.fn(async () => ({ permissions: ['settings.manage'], status: 'ACTIVE', role: 'MANAGER' }));
+        const res = resOf();
+        await require('../controllers/businessController').updateBusinessProfile(
+            { ...reqOf(w.prisma, { method: 'PATCH', body: { description: 'Open late' } }), user: { id: STAFF } }, res);
+        expect(res.statusCode).toBe(200);
+        expect(w.written).toEqual([B]);
+    });
+
     test('two businesses made in the same instant: the lower id', async () => {
         const w = world();
         w.rows.splice(0, w.rows.length,
@@ -306,6 +337,27 @@ describe('the code base', () => {
                     const where = whereAt(text, m.index);
                     if (/\buserId\b/.test(where) && !/\b(id|bizId)\s*:/.test(where)) {
                         offenders.push(`${rel}:${text.slice(0, m.index).split('\n').length}`);
+                    }
+                }
+            }
+        }
+        expect(offenders).toEqual([]);
+    });
+
+    test('raw SQL that picks a business by its owner orders it the same way', () => {
+        const offenders = [];
+        for (const dir of DIRS) {
+            const abs = path.join(ROOT, dir);
+            if (!fs.existsSync(abs)) continue;
+            for (const file of files(abs)) {
+                const text = fs.readFileSync(file, 'utf8');
+                const re = /FROM\s+"BusinessProfile"[^`']{0,200}?WHERE\s+"userId"\s*=/g;
+                let m;
+                while ((m = re.exec(text))) {
+                    const rest = text.slice(m.index, m.index + 400);
+                    const statement = rest.slice(0, rest.search(/`|'\s*[,)]/) === -1 ? rest.length : rest.search(/`|'\s*[,)]/));
+                    if (!/ORDER BY "createdAt" ASC, "id" ASC/.test(statement)) {
+                        offenders.push(`${path.relative(ROOT, file).split(path.sep).join('/')}:${text.slice(0, m.index).split('\n').length}`);
                     }
                 }
             }
