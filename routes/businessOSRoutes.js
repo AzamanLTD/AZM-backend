@@ -1450,10 +1450,27 @@ router.get('/feedback', requirePermission('feedback.view'), wrap(async (req, res
     res.json({ success: true, summary });
 }));
 
+// Feedback is given in the caller's own name: the giver is the caller's own
+// active staff record in this business. It was req.body.fromEmployeeId, so
+// anyone with feedback.give could file feedback as a colleague. A body
+// naming someone else is refused; a caller with no staff record here (the
+// owner, an admin looking in) cannot give staff feedback, since a giver must
+// be a member of staff (EmployeeFeedback.giverEmployeeId).
 router.post('/feedback', requirePermission('feedback.give'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const feedback = await svc.feedbackService.createFeedback({ ...req.body, businessProfileId: bpId });
+    const own = await svc.prisma.businessEmployee.findFirst({
+        where: { businessProfileId: bpId, userId: req.user.id, status: 'ACTIVE' },
+        select: { id: true },
+    });
+    if (!own) {
+        return res.status(403).json({ success: false, code: 'FEEDBACK_GIVER_NOT_STAFF', message: 'Feedback is given in your own name as a member of staff, and you have no active staff record in this business.' });
+    }
+    const named = req.body && req.body.fromEmployeeId;
+    if (named && String(named) !== own.id) {
+        return res.status(403).json({ success: false, code: 'FEEDBACK_GIVER_NOT_YOU', message: 'You can only give feedback as yourself.' });
+    }
+    const feedback = await svc.feedbackService.createFeedback({ ...req.body, fromEmployeeId: own.id, businessProfileId: bpId });
     res.status(201).json({ success: true, feedback });
 }));
 
