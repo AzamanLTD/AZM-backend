@@ -1897,8 +1897,8 @@ router.patch('/restaurant/inventory/:id', requirePermission('restaurant.inventor
     // GREATEST(0, currentStock + adjustment) preserves the documented
     // floor-at-zero adjustment semantics, and the tenant predicate is
     // mutation-level (a foreign item is indistinguishable from a missing
-    // one). An explicit `currentStock` body value stays an INTENTIONAL
-    // absolute replacement (unchanged semantics).
+    // one). An explicit `currentStock` total no longer replaces the stock
+    // (see below).
     if (adjustment !== undefined) {
         const adj = parseFloat(adjustment);
         if (!Number.isFinite(adj)) {
@@ -1916,8 +1916,25 @@ router.patch('/restaurant/inventory/:id', requirePermission('restaurant.inventor
         return res.json({ success: true, item });
     }
 
+    // Stock changes only through a restock (which books its cost) or an
+    // adjustment (the atomic change above). A `currentStock` total from the
+    // edit form was written as given: an edit saved after a restock put the
+    // old total back, wiping the restock while its supply-ledger entry
+    // stayed. A total that would change the stock is now refused, with
+    // nothing changed; the total the item already holds (an edit form sends
+    // it back with the other fields) is accepted and changes nothing.
+    if (currentStock !== undefined) {
+        const sent = parseFloat(currentStock);
+        if (!Number.isFinite(sent) || sent !== Number(existing.currentStock)) {
+            return res.status(409).json({
+                success: false,
+                code: 'STOCK_CHANGE_NEEDS_ADJUSTMENT',
+                message: 'Stock is changed by a restock or an adjustment (send adjustment: the change, such as -3), not by a new total: a total from an edit form can undo a restock made meanwhile. Nothing was changed.',
+                currentStock: existing.currentStock,
+            });
+        }
+    }
     const updateData = {};
-    if (currentStock !== undefined) updateData.currentStock = parseFloat(currentStock);
     if (minimumStock !== undefined) updateData.minimumStock = parseFloat(minimumStock);
     if (costPerUnit !== undefined) updateData.costPerUnit = parseFloat(costPerUnit);
     if (category !== undefined) updateData.category = category;
