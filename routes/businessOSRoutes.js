@@ -4300,18 +4300,22 @@ router.get('/marketing/broadcast/history', requirePermission(['marketing.view', 
     });
 }));
 
+// A broadcast reaches every follower: its title and message are capped.
+const BROADCAST_TITLE_MAX = 120;
+const BROADCAST_MESSAGE_MAX = 1000;
+const BROADCASTS_PER_WEEK = 3;
+
 router.post('/marketing/broadcast', requirePermission(['marketing.publish', 'followers.broadcast']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
-    const { message, title } = req.body;
-    if (!message?.trim()) return res.status(400).json({ message: 'Message required' });
-
-    // Rate limit: max 3 broadcasts per 7 days
-    const weekAgo = new Date(); weekAgo.setDate(weekAgo.getDate() - 7);
-    const recentCount = await svc.prisma.auditLog.count({
-        where: { ...broadcastRecords(bpId), createdAt: { gte: weekAgo } },
-    });
-    if (recentCount >= 3) return res.status(429).json({ message: 'Broadcast limit reached (3 per week). Try again later.' });
+    const { message, title } = req.body || {};
+    if (typeof message !== 'string' || !message.trim()) return res.status(400).json({ message: 'Message required' });
+    if (message.length > BROADCAST_MESSAGE_MAX) {
+        return res.status(400).json({ message: `Message is too long (at most ${BROADCAST_MESSAGE_MAX} characters).` });
+    }
+    if (title != null && (typeof title !== 'string' || title.length > BROADCAST_TITLE_MAX)) {
+        return res.status(400).json({ message: `Title must be text of at most ${BROADCAST_TITLE_MAX} characters.` });
+    }
 
     // Get all followers (a follower is BusinessFollower.customerId; there is
     // no userId column).
@@ -4320,17 +4324,32 @@ router.post('/marketing/broadcast', requirePermission(['marketing.publish', 'fol
         select: { customerId: true },
     });
 
-    // Record the broadcast first; if it cannot be recorded nothing is sent.
+    // Rate limit: max 3 broadcasts per 7 days. The count and the record are
+    // one step under a row lock on the business: counted and recorded
+    // separately, parallel requests all counted the same number and all
+    // went out. A second broadcast of the same business waits here for the
+    // first to commit, then counts it. Record first; if it cannot be
+    // recorded nothing is sent.
     const { audit: recordBroadcast } = require('../utils/audit');
-    await recordBroadcast(svc.prisma, {
-        actorId: req.user?.id || null,
-        actorName: req.user?.username || null,
-        action: BROADCAST_ACTION,
-        targetType: 'BUSINESS',
-        targetId: String(bpId),
-        metadata: { businessProfileId: bpId, title: title || 'Update from your business', message, recipientCount: followers.length },
-        ipAddress: req.ip,
-    }, { throwOnError: true });
+    const weekAgo = new Date(); weekAgo.setDate(weekAgo.getDate() - 7);
+    const recorded = await svc.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT id FROM "BusinessProfile" WHERE "id" = ${bpId} FOR UPDATE`;
+        const recentCount = await tx.auditLog.count({
+            where: { ...broadcastRecords(bpId), createdAt: { gte: weekAgo } },
+        });
+        if (recentCount >= BROADCASTS_PER_WEEK) return false;
+        await recordBroadcast(tx, {
+            actorId: req.user?.id || null,
+            actorName: req.user?.username || null,
+            action: BROADCAST_ACTION,
+            targetType: 'BUSINESS',
+            targetId: String(bpId),
+            metadata: { businessProfileId: bpId, title: title || 'Update from your business', message, recipientCount: followers.length },
+            ipAddress: req.ip,
+        }, { throwOnError: true });
+        return true;
+    });
+    if (!recorded) return res.status(429).json({ message: 'Broadcast limit reached (3 per week). Try again later.' });
 
     // Emit socket events to each follower (best-effort). The socket server
     // is set on the app as 'socketio' (server.js); 'io' was never set, so no

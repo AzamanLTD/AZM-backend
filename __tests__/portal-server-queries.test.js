@@ -276,16 +276,47 @@ describe('GET /api/storefront/me/analytics', () => {
 });
 
 describe('followers broadcast', () => {
-    test('send records the broadcast, reaches each follower, and history lists it', async () => {
-        const log = [];
-        const prisma = schemaCheckedPrisma({
+    // The business row lock (SELECT ... FOR UPDATE) as PostgreSQL holds it:
+    // taken by $executeRaw inside a transaction, held until that transaction
+    // ends, so a second transaction taking it waits for the first.
+    function broadcastDb(log = []) {
+        const locks = [];
+        let held = Promise.resolve();
+        let stub;
+        const handlers = {
             businessFollower: { findMany: async () => [{ customerId: 21 }, { customerId: 22 }] },
             auditLog: {
-                count: async () => log.length,
+                count: async ({ where }) => log.filter((r) => !where.createdAt || r.createdAt >= where.createdAt.gte).length,
                 create: async ({ data }) => { const row = { id: `a${log.length + 1}`, createdAt: new Date(), ...data }; log.push(row); return row; },
                 findMany: async () => [...log].reverse(),
             },
+        };
+        stub = schemaCheckedPrisma(handlers, {
+            log,
+            locks,
+            $transaction: async (fn) => {
+                let release = () => {};
+                const tx = new Proxy(stub, {
+                    get(target, prop) {
+                        if (prop !== '$executeRaw') return target[prop];
+                        return async (strings, ...values) => {
+                            locks.push({ sql: strings.join('?'), values });
+                            const before = held;
+                            held = new Promise((resolve) => { release = resolve; });
+                            await before;
+                            return 1;
+                        };
+                    },
+                });
+                try { return await fn(tx); } finally { release(); }
+            },
         });
+        return stub;
+    }
+
+    test('send records the broadcast, reaches each follower, and history lists it', async () => {
+        const prisma = broadcastDb();
+        const { log } = prisma;
         const sent = [];
         const io = { to: (room) => ({ emit: (event, payload) => sent.push({ room, event, payload }) }) };
         const send = await call('post', '/marketing/broadcast', prisma, { body: { title: 'New menu', message: 'Jollof Fridays' }, appGets: { socketio: io } });
@@ -298,6 +329,48 @@ describe('followers broadcast', () => {
         expect(history.status).toBe(200);
         expect(history.json.total).toBe(1);
         expect(history.json.broadcasts[0]).toEqual(expect.objectContaining({ title: 'New menu', message: 'Jollof Fridays', recipientCount: 2 }));
+    });
+
+    test.each([
+        ['a title over 120 characters', { title: 't'.repeat(121), message: 'Open late' }],
+        ['a message over 1000 characters', { title: 'Hi', message: 'm'.repeat(1001) }],
+        ['a title that is not text', { title: { x: 1 }, message: 'Open late' }],
+        ['a message that is not text', { title: 'Hi', message: ['Open late'] }],
+    ])('%s is refused with 400 and nothing is recorded or sent', async (_w, body) => {
+        const prisma = broadcastDb();
+        const sent = [];
+        const io = { to: (room) => ({ emit: () => sent.push(room) }) };
+        const out = await call('post', '/marketing/broadcast', prisma, { body, appGets: { socketio: io } });
+        expect(out.status).toBe(400);
+        expect(prisma.log).toEqual([]);
+        expect(sent).toEqual([]);
+    });
+
+    test('the longest allowed title and message go out', async () => {
+        const prisma = broadcastDb();
+        const out = await call('post', '/marketing/broadcast', prisma, { body: { title: 't'.repeat(120), message: 'm'.repeat(1000) }, appGets: { socketio: { to: () => ({ emit: () => {} }) } } });
+        expect(out.status).toBe(200);
+    });
+
+    test('three a week holds under parallel requests: counted and recorded under the business row lock', async () => {
+        // Two this week already; two sent at the same moment: one goes out.
+        const now = new Date();
+        const prisma = broadcastDb([
+            { id: 'a1', createdAt: now, action: 'FOLLOWERS_BROADCAST' },
+            { id: 'a2', createdAt: now, action: 'FOLLOWERS_BROADCAST' },
+        ]);
+        const sent = [];
+        const io = { to: (room) => ({ emit: () => sent.push(room) }) };
+        const results = await Promise.all([
+            call('post', '/marketing/broadcast', prisma, { body: { message: 'one' }, appGets: { socketio: io } }),
+            call('post', '/marketing/broadcast', prisma, { body: { message: 'two' }, appGets: { socketio: io } }),
+        ]);
+        expect(results.map((r) => r.status).sort()).toEqual([200, 429]);
+        expect(prisma.log).toHaveLength(3);
+        expect(sent).toHaveLength(2); // one broadcast, two followers
+        expect(prisma.locks.length).toBeGreaterThan(0);
+        expect(prisma.locks[0].sql).toMatch(/FROM "BusinessProfile" WHERE "id" = \? FOR UPDATE/);
+        expect(prisma.locks[0].values).toEqual([BIZ]);
     });
 
     test('with none sent, history is honestly empty', async () => {

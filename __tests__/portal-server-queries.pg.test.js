@@ -188,6 +188,15 @@ run('business portal queries (PostgreSQL)', () => {
         expect(history.json.broadcasts[0]).toEqual(expect.objectContaining({ message: 'Open late tonight', recipientCount: 1 }));
     });
 
+    test('followers broadcast: three a week holds when four are sent at once', async () => {
+        const { owner, biz } = await seedBusiness(prisma);
+        const io = { to: () => ({ emit: () => {} }) };
+        const results = await Promise.all([1, 2, 3, 4].map((n) => call('post', '/marketing/broadcast', owner, biz, { body: { message: `news ${n}` }, appGets: { socketio: io } })));
+        expect(results.map((r) => r.status).sort()).toEqual([200, 200, 200, 429]);
+        const history = await call('get', '/marketing/broadcast/history', owner, biz);
+        expect(history.json.total).toBe(3);
+    });
+
     test('room rack: guest name, half-open date window, pending not occupying', async () => {
         const { biz } = await seedBusiness(prisma);
         const guest = await seedUser(prisma);
