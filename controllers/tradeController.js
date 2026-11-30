@@ -911,7 +911,7 @@ exports.getTradeHistory = async (req, res) => {
     const userId = req.user.id;
 
     try {
-        const { take, cursor, mode, page } = parsePagination(req.query);
+        const { take, cursor, mode, page, skip } = parsePagination(req.query);
 
         const where = { OR: [{ userId }, { vendorId: userId }] };
         if (req.query.status) {
@@ -923,10 +923,13 @@ exports.getTradeHistory = async (req, res) => {
             else if (statuses.length > 1) where.status = { in: statuses };
         }
 
+        // Offset mode (?page=, no cursor) skips the pages before this one.
+        // It was not skipped, so ?page=2 answered page 1 again.
         const findArgs = {
             where,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
             take: probeTake(take),
+            ...(mode === 'offset' && skip > 0 ? { skip } : {}),
         };
         if (cursor) {
             // Phase H10 BUGFIX (2026-05-27): the previous code called

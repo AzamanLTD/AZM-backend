@@ -87,6 +87,22 @@ describe('GET /api/trades/history (cursor mode, no total)', () => {
         expect(res.body.history.map((t) => t.id)).toEqual([9, 8]);
         expect(res.body).toEqual(expect.objectContaining({ hasMore: false, nextCursor: null, limit: 2 }));
     });
+
+    // ?page= was read but not skipped: page 2 answered page 1 again.
+    test('?page=2 is the second page, not the first again', async () => {
+        const prisma = { trade: tableOf([{ id: 9 }, { id: 8 }, { id: 7 }, { id: 6 }, { id: 5 }]) };
+        const pageOf = async (page) => {
+            const res = resOf();
+            await getTradeHistory({ app: { get: () => prisma }, user: { id: 1 }, query: { limit: '2', page: String(page) } }, res);
+            return res.body;
+        };
+        const [one, two, three] = [await pageOf(1), await pageOf(2), await pageOf(3)];
+        expect(one.history.map((t) => t.id)).toEqual([9, 8]);
+        expect(two.history.map((t) => t.id)).toEqual([7, 6]);
+        expect(three.history.map((t) => t.id)).toEqual([5]);
+        expect([one.hasMore, two.hasMore, three.hasMore]).toEqual([true, true, false]);
+        expect([one.page, two.page, three.page]).toEqual([1, 2, 3]);
+    });
 });
 
 describe('notifications', () => {
