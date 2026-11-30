@@ -363,11 +363,45 @@ const checkOutReservation = async (prisma, { reservationId, businessUserId }) =>
         if (reservation.status !== 'CHECKED_IN') {
             throw fail('RESERVATION_NOT_CHECKOUT_READY', `Reservation is ${reservation.status}, cannot check out.`);
         }
-        return claimReservation(tx, {
+        const checkedOut = await claimReservation(tx, {
             reservationId,
             from: ['CHECKED_IN'],
             data: { status: 'CHECKED_OUT', checkedOutAt: new Date() },
         });
+
+        // A hotel stay (its serviceItemId is one of this business's rooms)
+        // frees its room, in this same transaction. Check-out used to leave
+        // the room OCCUPIED with currentReservationId set, so it could not be
+        // cleaned, re-let or walked into until someone fixed it by hand.
+        // Any other reservation is unchanged.
+        const room = reservation.serviceItemId
+            ? await tx.hotelRoom.findFirst({
+                where: { id: reservation.serviceItemId, businessProfileId: reservation.businessProfileId },
+                select: { id: true },
+            })
+            : null;
+        if (room) {
+            // Release it: it needs cleaning (DIRTY), no reservation holds it.
+            // Only when this stay holds it, or nothing does and it is not
+            // out of service; another stay's room is never touched.
+            await tx.hotelRoom.updateMany({
+                where: {
+                    id: room.id,
+                    businessProfileId: reservation.businessProfileId,
+                    OR: [
+                        { currentReservationId: reservationId },
+                        { currentReservationId: null, status: { not: 'MAINTENANCE' } },
+                    ],
+                },
+                data: { status: 'DIRTY', currentReservationId: null, checkedInAt: null, checkoutDueAt: null },
+            });
+            // The checkout clean, as the hotel ops service creates it. It also
+            // moves a free room from needs-cleaning to CLEANING, the state
+            // completing the task returns to AVAILABLE from.
+            const { HotelOpsService } = require('./businessOS/hotelOpsService');
+            await new HotelOpsService(tx).generateHousekeepingTask(reservationId, reservation.businessProfileId);
+        }
+        return checkedOut;
     });
 
 module.exports = {
