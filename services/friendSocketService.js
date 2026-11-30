@@ -24,12 +24,16 @@ class FriendSocketService {
     }
 
     registerHandlers(socket) {
-
+        // Who is acting is the verified socket user, never a userId or
+        // senderId in the payload. The user's own user_<id> room is joined
+        // on connect (src/sockets/connectionHandler.js).
+        const authedId = socket.user && socket.user.id;
 
         // ── 1. JOIN FRIEND CHAT ROOM ────────────────────────────────────────
         socket.on('join_friend_chat', async (data) => {
             try {
-                const { friendshipId, userId } = data;
+                const { friendshipId } = data || {};
+                const userId = authedId;
                 if (!friendshipId || !userId) return;
 
                 // Verify user is part of this friendship
@@ -56,7 +60,6 @@ class FriendSocketService {
 
                 const room = `friend_chat_${friendshipId}`;
                 socket.join(room);
-                socket.join(`user_${userId}`);
 
                 logger.info(`👥 ${socket.id} → friend chat room ${room}`);
 
@@ -84,7 +87,8 @@ class FriendSocketService {
 
         // ── 2. LEAVE FRIEND CHAT ROOM ───────────────────────────────────────
         socket.on('leave_friend_chat', (data) => {
-            const { friendshipId, userId } = data || {};
+            const { friendshipId } = data || {};
+            const userId = authedId;
             if (!friendshipId) return;
 
             const room = `friend_chat_${friendshipId}`;
@@ -104,7 +108,8 @@ class FriendSocketService {
         // immediate optimistic updates.
         socket.on('send_friend_message', async (data) => {
             try {
-                const { friendshipId, senderId, content, messageType, metadata, tempId, disappearAfterSeconds } = data;
+                const { friendshipId, content, messageType, metadata, tempId, disappearAfterSeconds } = data;
+                const senderId = authedId;
                 if (!friendshipId || !senderId || !content) return;
 
                 const parsedSenderId = parseInt(senderId);
@@ -229,12 +234,13 @@ class FriendSocketService {
         socket.on('send_friend_message_v2', async (data) => {
             try {
                 const {
-                    friendshipId, senderId, content, type, localId,
+                    friendshipId, content, type, localId,
                     replyToId, replyToText, replyToSenderName,
                     mediaUrl, mediaType, mediaMimeType, mediaSize,
                     mediaDuration, mediaWaveformPeaks, linkPreview,
                     metadata, disappearAfterSeconds
                 } = data;
+                const senderId = authedId;
                 if (!friendshipId || !senderId || (!content && !mediaUrl && !metadata)) return;
 
                 const friendship = await this.prisma.friendship.findUnique({
@@ -244,6 +250,10 @@ class FriendSocketService {
                 if (!friendship) return socket.emit('friend_error', { reason: 'not_found' });
                 if (friendship.status !== 'ACCEPTED') {
                     return socket.emit('friend_error', { reason: 'not_friends' });
+                }
+                // Only the two friends write in their chat.
+                if (friendship.requesterId !== parseInt(senderId) && friendship.addresseeId !== parseInt(senderId)) {
+                    return socket.emit('friend_error', { reason: 'not_participant' });
                 }
 
                 const receiverId = friendship.requesterId === parseInt(senderId)
@@ -330,7 +340,8 @@ class FriendSocketService {
 
         // ── 4. TYPING INDICATORS ────────────────────────────────────────────
         socket.on('typing_friend', (data) => {
-            const { friendshipId, userId, isTyping } = data || {};
+            const { friendshipId, isTyping } = data || {};
+            const userId = authedId;
             if (!friendshipId || !userId) return;
 
             const room = `friend_chat_${friendshipId}`;
@@ -344,7 +355,8 @@ class FriendSocketService {
         // ── 5. MARK MESSAGES READ (socket path) ─────────────────────────────
         socket.on('mark_friend_messages_read', async (data) => {
             try {
-                const { friendshipId, userId } = data || {};
+                const { friendshipId } = data || {};
+                const userId = authedId;
                 if (!friendshipId || !userId) return;
 
                 const parsedUserId = parseInt(userId);

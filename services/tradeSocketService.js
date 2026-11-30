@@ -18,12 +18,9 @@ class TradeSocketService {
     }
 
     registerHandlers(socket) {
-        socket.on('join_admin_spy', (data) => {
-            const { adminUserId } = data || {};
-            if (!adminUserId) return;
-            socket.join(ADMIN_SPY_ROOM);
-            logger.info(`🕵️ Admin ${adminUserId} (${socket.id}) joined ${ADMIN_SPY_ROOM}`);
-        });
+        // join_admin_spy is answered only by src/sockets/connectionHandler.js,
+        // which checks the verified role. A second listener here joined anyone
+        // who named an admin id in the payload (Socket.IO runs every listener).
 
         socket.on('extend_time', async (data) => {
             try {
@@ -42,6 +39,12 @@ class TradeSocketService {
 
                 if (!trade) {
                     socket.emit('extend_time_error', { reason: 'trade_not_found' });
+                    return;
+                }
+                // Only the trade's buyer or vendor may move its deadline.
+                const me = socket.user && socket.user.id;
+                if (me == null || (trade.userId !== me && trade.vendorId !== me)) {
+                    socket.emit('extend_time_error', { reason: 'not_participant' });
                     return;
                 }
 

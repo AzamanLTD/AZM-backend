@@ -11,18 +11,22 @@ class GroupChatSocketService {
   }
 
   registerHandlers(socket) {
+    // Who is acting is the verified socket user, never a userId or senderId
+    // in the payload. The user's own user_<id> room is joined on connect
+    // (src/sockets/connectionHandler.js).
+    const authedId = socket.user && socket.user.id;
 
     // ── JOIN GROUP ──────────────────────────────────────────────────────
     socket.on('join_group', async (data) => {
       try {
-        const { groupId, userId } = data;
+        const { groupId } = data || {};
+        const userId = authedId;
         if (!groupId || !userId) return;
         const member = await this.prisma.groupMember.findFirst({
           where: { groupId, userId: parseInt(userId), removedAt: null }
         });
         if (!member) return socket.emit('group_error', { reason: 'not_member' });
         socket.join(`group_${groupId}`);
-        socket.join(`user_${userId}`);
         socket.emit('group_joined', { groupId });
         // Notify others that this member is online
         socket.to(`group_${groupId}`).emit('group_member_online', {
@@ -33,7 +37,8 @@ class GroupChatSocketService {
 
     // ── LEAVE GROUP ─────────────────────────────────────────────────────
     socket.on('leave_group', (data) => {
-      const { groupId, userId } = data || {};
+      const { groupId } = data || {};
+      const userId = authedId;
       if (!groupId) return;
       socket.leave(`group_${groupId}`);
       socket.to(`group_${groupId}`).emit('group_member_offline', {
@@ -44,11 +49,12 @@ class GroupChatSocketService {
     // ── SEND GROUP MESSAGE ───────────────────────────────────────────────
     socket.on('send_group_message', async (data) => {
       try {
-        const { groupId, senderId, content, type, localId,
+        const { groupId, content, type, localId,
                 replyToId, replyToText, replyToSenderName,
                 mediaUrl, mediaType, mediaMimeType, mediaSize,
                 mediaDuration, mediaWaveformPeaks, linkPreview,
                 metadata, disappearAfterSeconds } = data;
+        const senderId = authedId;
         if (!groupId || !senderId || (!content && !mediaUrl && !metadata)) return;
 
         const member = await this.prisma.groupMember.findFirst({
@@ -132,7 +138,8 @@ class GroupChatSocketService {
 
     // ── GROUP TYPING ────────────────────────────────────────────────────
     socket.on('group_typing', (data) => {
-      const { groupId, userId, isTyping } = data;
+      const { groupId, isTyping } = data || {};
+      const userId = authedId;
       if (!groupId || !userId) return;
       socket.to(`group_${groupId}`).emit(
         isTyping ? 'group_typing_started' : 'group_typing_stopped',
@@ -143,7 +150,8 @@ class GroupChatSocketService {
     // ── GROUP READ CURSOR ───────────────────────────────────────────────
     socket.on('group_mark_read', async (data) => {
       try {
-        const { groupId, userId, lastMessageId } = data;
+        const { groupId, lastMessageId } = data;
+        const userId = authedId;
         if (!groupId || !userId) return;
         await this.prisma.groupReadCursor.upsert({
           where: { groupId_userId: { groupId, userId: parseInt(userId) } },
@@ -165,12 +173,18 @@ class GroupChatSocketService {
     // is confirmed, or a payout is sent. Displays a special card bubble.
     socket.on('susu_event_card', async (data) => {
       try {
-        const { groupId, type, metadata, senderId } = data;
-        if (!groupId || !type) return;
+        const { groupId, type, metadata } = data;
+        const senderId = authedId;
+        if (!groupId || !type || !senderId) return;
+        // A card is posted only by a member of the group, as themselves.
+        const member = await this.prisma.groupMember.findFirst({
+          where: { groupId, userId: parseInt(senderId), removedAt: null }
+        });
+        if (!member) return socket.emit('group_error', { reason: 'not_member' });
         // type: SUSU_CONTRIBUTION | SUSU_PAYOUT | SUSU_CYCLE_COMPLETE
         const msg = await this.prisma.groupMessage.create({
           data: {
-            groupId, senderId: senderId ? parseInt(senderId) : null,
+            groupId, senderId: parseInt(senderId),
             type: 'SUSU_EVENT', content: '',
             metadata, localId: crypto.randomUUID(), status: 'sent'
           }

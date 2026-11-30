@@ -93,19 +93,24 @@ class ChatSocketService {
   }
 
   registerHandlers(socket) {
+    // Who is acting is the verified socket user, never a userId or senderId
+    // in the payload: a payload id let any user join another user's rooms,
+    // send as them and mark their messages read. The user's own user_<id>
+    // room is joined on connect (src/sockets/connectionHandler.js).
+    const authedId = socket.user && socket.user.id;
 
     // ── JOIN TRADE CHAT ─────────────────────────────────────────────────
     socket.on('join_trade_chat', async (data) => {
       try {
-        const { tradeId, userId } = data;
+        const { tradeId } = data || {};
+        const userId = authedId;
         if (!tradeId || !userId) return;
         const cleanId = String(tradeId).replace(/^#/, '');
         const trade = await this.prisma.trade.findUnique({ where: { id: parseInt(cleanId) } });
         if (!trade) return socket.emit('chat_error', { reason: 'trade_not_found' });
-        const isP = trade.userId === parseInt(userId) || trade.vendorId === parseInt(userId);
+        const isP = trade.userId === userId || trade.vendorId === userId;
         if (!isP) return socket.emit('chat_error', { reason: 'not_participant' });
         socket.join(`trade_${cleanId}`);
-        socket.join(`user_${userId}`);
         await this.getOrCreateTradeConversation(cleanId);
       } catch (e) { socket.emit('chat_error', { reason: 'server_error' }); }
     });
@@ -113,12 +118,12 @@ class ChatSocketService {
     // ── JOIN PERSONAL CHAT ──────────────────────────────────────────────
     socket.on('join_personal_chat', async (data) => {
       try {
-        const { userId, otherUserId } = data;
+        const { otherUserId } = data || {};
+        const userId = authedId;
         if (!userId || !otherUserId) return;
         const { conversation, roomHash } =
           await this.getOrCreatePersonalConversation(userId, otherUserId);
         socket.join(`personal_${roomHash}`);
-        socket.join(`user_${userId}`);
         socket.emit('personal_chat_joined', {
           conversationId: conversation.id, roomHash,
           participants: conversation.participants.map(p => ({ id: p.id, username: p.username })),
@@ -131,10 +136,19 @@ class ChatSocketService {
     // the client matches on localId and skips the duplicate render.
     socket.on('send_trade_message', async (data) => {
       try {
-        const { senderId, content, tradeId, messageType, localId,
+        const { content, tradeId, messageType, localId,
                 replyToId, replyToText, replyToSenderName, disappearAfterSeconds } = data;
+        const senderId = authedId;
         if (!senderId || !tradeId || !content) return;
         const cleanId = String(tradeId).replace(/^#/, '');
+        // Only the trade's buyer or vendor writes in its chat.
+        const trade = await this.prisma.trade.findUnique({
+          where: { id: parseInt(cleanId) }, select: { userId: true, vendorId: true }
+        });
+        if (!trade) return socket.emit('chat_error', { reason: 'trade_not_found' });
+        if (trade.userId !== senderId && trade.vendorId !== senderId) {
+          return socket.emit('chat_error', { reason: 'not_participant' });
+        }
         const conversation = await this.getOrCreateTradeConversation(cleanId);
         if (!conversation) return socket.emit('chat_error', { reason: 'trade_not_found' });
 
@@ -177,9 +191,6 @@ class ChatSocketService {
         this.emitToRoomAndSpy(`trade_${cleanId}`, 'new_trade_message', payload);
 
         // ③ Delivery receipt for recipient
-        const trade = await this.prisma.trade.findUnique({
-          where: { id: parseInt(cleanId) }, select: { userId: true, vendorId: true }
-        });
         if (trade) {
           const recipientId = trade.userId === parseInt(senderId) ? trade.vendorId : trade.userId;
           const recipientSockets = await this.io.in(`user_${recipientId}`).allSockets();
@@ -202,8 +213,9 @@ class ChatSocketService {
     // ── SEND PERSONAL MESSAGE (premium) ────────────────────────────────
     socket.on('send_personal_message', async (data) => {
       try {
-        const { senderId, content, otherUserId, messageType, localId,
+        const { content, otherUserId, messageType, localId,
                 replyToId, replyToText, replyToSenderName } = data;
+        const senderId = authedId;
         if (!senderId || !otherUserId || !content) return;
         const { conversation, roomHash } =
           await this.getOrCreatePersonalConversation(senderId, otherUserId);
@@ -261,7 +273,8 @@ class ChatSocketService {
     // Broadcasts message_read to sender(s) so their bubbles go blue-tick.
     socket.on('mark_messages_read', async (data) => {
       try {
-        const { context, contextId, userId, upToMessageId } = data;
+        const { context, contextId, upToMessageId } = data;
+        const userId = authedId;
         if (!context || !contextId || !userId) return;
         const readerIdInt = parseInt(userId);
 
@@ -328,7 +341,8 @@ class ChatSocketService {
     // context: 'friend' | 'trade' | 'group' | 'ticket'
     socket.on('react_to_message', async (data) => {
       try {
-        const { messageId, emoji, userId, context, contextId } = data;
+        const { messageId, emoji, context, contextId } = data;
+        const userId = authedId;
         if (!messageId || !emoji || !userId) return;
         const ALLOWED_EMOJIS = ['👍','❤️','😂','😮','😢','🙏','🔥','✅'];
         if (!ALLOWED_EMOJIS.includes(emoji)) return;
@@ -399,7 +413,8 @@ class ChatSocketService {
     // emit: edit_message { messageId, newContent, userId, context, contextId }
     socket.on('edit_message', async (data) => {
       try {
-        const { messageId, newContent, userId, context, contextId } = data;
+        const { messageId, newContent, context, contextId } = data;
+        const userId = authedId;
         if (!messageId || !newContent || !userId) return;
         if (typeof newContent !== 'string' || !newContent.trim()) return;
 
@@ -441,7 +456,8 @@ class ChatSocketService {
     // Soft delete: sets deletedAt, content becomes 'This message was deleted'
     socket.on('delete_message', async (data) => {
       try {
-        const { messageId, userId, context, contextId } = data;
+        const { messageId, context, contextId } = data;
+        const userId = authedId;
         if (!messageId || !userId) return;
         const now = new Date();
 
@@ -477,7 +493,8 @@ class ChatSocketService {
 
     // ── TYPING INDICATORS (debounced) ───────────────────────────────────
     socket.on('typing', (data) => {
-      const { userId, context, contextId, isTyping } = data;
+      const { context, contextId, isTyping } = data || {};
+      const userId = authedId;
       if (!userId || !context || !contextId) return;
 
       let room;
@@ -507,29 +524,29 @@ class ChatSocketService {
 
     // Keep backward-compat aliases
     socket.on('typing_personal', (data) => {
-      const { userId, otherUserId, isTyping } = data;
+      const { otherUserId, isTyping } = data || {};
+      const userId = authedId;
       if (!userId || !otherUserId) return;
       const hash = this.generatePersonalRoomHash(userId, otherUserId);
       socket.to(`personal_${hash}`).emit('user_typing_personal', { userId, isTyping });
     });
     socket.on('typing_trade', (data) => {
-      const { tradeId, userId, isTyping } = data;
+      const { tradeId, isTyping } = data || {};
+      const userId = authedId;
       if (!tradeId || !userId) return;
       const cleanId = String(tradeId).replace(/^#/, '');
       socket.to(`trade_${cleanId}`).emit('user_typing_trade', { userId, isTyping });
     });
 
     // ── ADMIN SPY ───────────────────────────────────────────────────────
-    socket.on('join_admin_spy', (data) => {
-      const { adminUserId } = data || {};
-      if (!adminUserId) return;
-      socket.join(ADMIN_SPY_ROOM);
-    });
+    // join_admin_spy is answered only by src/sockets/connectionHandler.js,
+    // which checks the verified ADMIN role.
 
     // ── SEND CRYPTO TRANSFER (preserved) ───────────────────────────────
     socket.on('send_crypto_transfer', async (data) => {
       try {
-        const { senderId, receiverId, amountUsdc, conversationId } = data;
+        const { receiverId, amountUsdc, conversationId } = data;
+        const senderId = authedId;
         if (!senderId || !receiverId || !amountUsdc) return;
         this.io.to(`user_${senderId}`).emit('transfer_pending', { conversationId, amountUsdc });
         this.io.to(`user_${receiverId}`).emit('transfer_incoming',
