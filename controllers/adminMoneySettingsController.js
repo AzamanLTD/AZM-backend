@@ -93,7 +93,13 @@ exports.getHistory = async (req, res) => {
 
 /**
  * PUT /api/admin/money-settings/:key
- * Body: { value, note } | { value, reason, effectiveFrom|effectiveAt }
+ * Body: { value, note, expectedRevisionId } | { value, reason, effectiveFrom|effectiveAt, expectedRevisionId }
+ *
+ * expectedRevisionId is required: the revision this change replaces (the
+ * setting's headRevisionId in GET /api/admin/money-settings, or the
+ * revisionId of the last save; null when the setting has none). A browser's
+ * resend of a dropped request then lands once: the second copy is refused
+ * 409 MONEY_SETTING_CHANGED_MEANWHILE instead of storing a second revision.
  */
 exports.updateSetting = async (req, res) => {
     try {
@@ -107,6 +113,8 @@ exports.updateSetting = async (req, res) => {
             note: body.note,
             effectiveAt: body.effectiveAt,
             effectiveFrom: body.effectiveFrom,
+            expectedRevisionId: body.expectedRevisionId,
+            requireExpectedRevision: true,
             ...actorOf(req),
         });
 
