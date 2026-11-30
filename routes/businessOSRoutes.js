@@ -4449,18 +4449,46 @@ router.get('/analytics/customer', requirePermission('analytics.view'), wrap(asyn
     const dateFilter = startDate && endDate ? { gte: new Date(startDate), lte: new Date(endDate) } : undefined;
     const where = { businessProfileId: bpId, ...(dateFilter ? { createdAt: dateFilter } : {}) };
 
+    // Only orders the business was paid for count: PAID, DELIVERED and
+    // COMPLETED. Unpaid, cancelled, refunded and disputed orders were counted
+    // as orders and as revenue. Each currency is averaged over its own
+    // orders: the USDC average (avgOrderValue) divided the USDC total by the
+    // cedi orders too, whose money is in amountGhs. A NULL currency is a
+    // legacy USDC order.
+    const PAID_STATUSES = ['PAID', 'DELIVERED', 'COMPLETED'];
     const [orders, reviews] = await Promise.all([
-        svc.prisma.businessOrder.findMany({ where, select: { customerId: true, amountUsdc: true, createdAt: true, status: true } }),
+        svc.prisma.businessOrder.findMany({
+            where: { ...where, status: { in: PAID_STATUSES } },
+            select: { customerId: true, amountUsdc: true, amountGhs: true, currency: true, createdAt: true, status: true },
+        }),
         svc.prisma.businessReview.findMany({ where: { businessProfileId: bpId }, select: { rating: true, createdAt: true } }),
     ]);
 
     const customerMap = {};
     orders.forEach(o => { if (!customerMap[o.customerId]) customerMap[o.customerId] = []; customerMap[o.customerId].push(o); });
     const repeatRate = Object.values(customerMap).filter(arr => arr.length > 1).length / Math.max(Object.keys(customerMap).length, 1) * 100;
-    const avgOrderValue = orders.reduce((s, o) => s + parseFloat(o.amountUsdc || 0), 0) / Math.max(orders.length, 1);
+    const ghsOrders = orders.filter(o => o.currency === 'GHS');
+    const usdcOrders = orders.filter(o => o.currency !== 'GHS');
+    const sum = (rows, field) => rows.reduce((s, o) => s.plus(new Prisma.Decimal(String(o[field] ?? 0))), new Prisma.Decimal(0));
+    const revenueUsdc = sum(usdcOrders, 'amountUsdc');
+    const revenueGhs = sum(ghsOrders, 'amountGhs');
+    const avgOrderValue = usdcOrders.length ? revenueUsdc.div(usdcOrders.length).toNumber() : 0;
+    const avgOrderValueGhs = ghsOrders.length ? revenueGhs.div(ghsOrders.length).toDecimalPlaces(2).toNumber() : 0;
     const avgRating = reviews.reduce((s, r) => s + r.rating, 0) / Math.max(reviews.length, 1);
 
-    res.json({ data: { totalOrders: orders.length, uniqueCustomers: Object.keys(customerMap).length, repeatRate, avgOrderValue, avgRating, reviewCount: reviews.length } });
+    res.json({ data: {
+        totalOrders: orders.length,
+        uniqueCustomers: Object.keys(customerMap).length,
+        repeatRate,
+        avgOrderValue,
+        avgOrderValueGhs,
+        ordersUsdc: usdcOrders.length,
+        ordersGhs: ghsOrders.length,
+        revenueUsdc: revenueUsdc.toNumber(),
+        revenueGhs: revenueGhs.toNumber(),
+        avgRating,
+        reviewCount: reviews.length,
+    } });
 }));
 
 router.get('/analytics/operational', requirePermission('analytics.view'), wrap(async (req, res) => {
