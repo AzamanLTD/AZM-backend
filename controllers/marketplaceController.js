@@ -412,20 +412,69 @@ exports.listMyTransitTrips = async (req, res) => {
         const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.trips.view', 'transit.trips.manage']);
         if (!profile) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
-        const { status } = req.query;
-        const where = { businessProfileId: profile.id };
-        if (status) where.status = status;
-
-        const trips = await prisma.transitTrip.findMany({
-            where,
-            orderBy: { departureAt: 'asc' },
-            take: 100,
-            include: {
-                vehicle: { select: { id: true, type: true, make: true, model: true, imageUrl: true, licensePlate: true, capacity: true, driverName: true, driverPhotoUrl: true } },
-                _count: { select: { bookings: true, seats: true } }
+        // Upcoming trips first: SCHEDULED or BOARDING and departing from now
+        // on, soonest first; then every other trip, most recent departure
+        // first. The list was every trip by departure, oldest first, cut at
+        // 100: once a business had run 100 trips, its upcoming ones never
+        // appeared. ?status= narrows both parts; ?limit= (1-100, default
+        // 100) and ?cursor= (nextCursor of the previous page) page through.
+        const status = req.query.status ? String(req.query.status) : null;
+        const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 100);
+        let cursor = null;
+        if (req.query.cursor) {
+            try {
+                cursor = JSON.parse(Buffer.from(String(req.query.cursor), 'base64url').toString('utf8'));
+            } catch (_) { cursor = null; }
+            if (!cursor || !['upcoming', 'past'].includes(cursor.part) || !cursor.id || Number.isNaN(Date.parse(cursor.at))) {
+                return res.status(400).json({ success: false, message: 'Invalid cursor.' });
             }
-        });
-        return res.status(200).json({ success: true, trips });
+        }
+        const now = new Date();
+        const UPCOMING = ['SCHEDULED', 'BOARDING'];
+        const include = {
+            vehicle: { select: { id: true, type: true, make: true, model: true, imageUrl: true, licensePlate: true, capacity: true, driverName: true, driverPhotoUrl: true } },
+            _count: { select: { bookings: true, seats: true } }
+        };
+        const after = (dir) => (cursor ? [{ OR: [
+            { departureAt: { [dir]: new Date(cursor.at) } },
+            { departureAt: new Date(cursor.at), id: { [dir]: cursor.id } },
+        ] }] : []);
+
+        const found = [];
+        const upcomingStatuses = status ? (UPCOMING.includes(status) ? [status] : []) : UPCOMING;
+        if (upcomingStatuses.length && (!cursor || cursor.part === 'upcoming')) {
+            const rows = await prisma.transitTrip.findMany({
+                where: { AND: [
+                    { businessProfileId: profile.id, status: { in: upcomingStatuses }, departureAt: { gte: now } },
+                    ...after('gt'),
+                ] },
+                orderBy: [{ departureAt: 'asc' }, { id: 'asc' }],
+                take: limit + 1,
+                include,
+            });
+            rows.forEach((trip) => found.push({ part: 'upcoming', trip }));
+        }
+        if (found.length <= limit) {
+            const rows = await prisma.transitTrip.findMany({
+                where: { AND: [
+                    { businessProfileId: profile.id, ...(status ? { status } : {}) },
+                    { NOT: { AND: [{ status: { in: UPCOMING } }, { departureAt: { gte: now } }] } },
+                    ...(cursor && cursor.part === 'past' ? after('lt') : []),
+                ] },
+                orderBy: [{ departureAt: 'desc' }, { id: 'desc' }],
+                take: limit + 1 - found.length,
+                include,
+            });
+            rows.forEach((trip) => found.push({ part: 'past', trip }));
+        }
+
+        const page = found.slice(0, limit);
+        const hasMore = found.length > limit;
+        const last = page[page.length - 1];
+        const nextCursor = hasMore && last
+            ? Buffer.from(JSON.stringify({ part: last.part, at: new Date(last.trip.departureAt).toISOString(), id: last.trip.id }), 'utf8').toString('base64url')
+            : null;
+        return res.status(200).json({ success: true, trips: page.map((p) => p.trip), hasMore, nextCursor });
     } catch (err) {
         return res.status(500).json({ success: false, message: err.message });
     }
