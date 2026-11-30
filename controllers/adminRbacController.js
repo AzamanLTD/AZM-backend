@@ -218,15 +218,55 @@ function getApprovalRequirement(type, amount) {
 // A native cedi payout (settlementCurrency GHS_NATIVE) is stored with amount 0
 // and its real value in amountGhs, so sizing it from `amount` put every cedi
 // payout, however large, in the no-approval tier. It is valued at the
-// platform's transaction rate (GlobalSettings.liveRetailRate, cedis per
-// USDC; a GHS-only payout itself uses no rate). With no usable rate it is
-// sized as the top tier: fail closed.
+// platform's transaction rate, read through the same fresh-rate gate quotes
+// use (getFreshServerRateGhsPerUsdc: an external KOTANI_PAY observation within
+// the freshness window, not superseded by a manual change). A GHS-only payout
+// itself uses no rate. It fails closed to the strictest tier (Infinity):
+//  - with no fresh, trusted rate (RateUnavailableError). Reading the raw
+//    liveRetailRate never failed, since that column defaults to 12.50;
+//  - with a missing, zero or negative amountGhs, which would otherwise size
+//    as 0, the no-approval tier.
+// The division is exact (Decimal); only the final value is a Number, as the
+// tier thresholds compare Numbers.
 async function withdrawalApprovalValue(db, withdrawal) {
   if (String(withdrawal.settlementCurrency || '') !== 'GHS_NATIVE') return Number(withdrawal.amount);
-  const settings = await db.globalSettings.findUnique({ where: { id: 1 }, select: { liveRetailRate: true } });
-  const rate = settings && settings.liveRetailRate != null ? new Prisma.Decimal(settings.liveRetailRate) : null;
+  let amountGhs;
+  try {
+    amountGhs = withdrawal.amountGhs != null ? new Prisma.Decimal(withdrawal.amountGhs) : null;
+  } catch (_) {
+    amountGhs = null;
+  }
+  if (!amountGhs || !amountGhs.isFinite() || !amountGhs.greaterThan(0)) return Number.POSITIVE_INFINITY;
+  const { getFreshServerRateGhsPerUsdc, RateUnavailableError } = require('../src/services/transactionQuoteService');
+  let rate;
+  try {
+    ({ rateGhsPerUsdcExact: rate } = await getFreshServerRateGhsPerUsdc({ prisma: db }));
+  } catch (err) {
+    if (err instanceof RateUnavailableError) return Number.POSITIVE_INFINITY;
+    throw err;
+  }
   if (!rate || !rate.greaterThan(0)) return Number.POSITIVE_INFINITY;
-  return Number(new Prisma.Decimal(withdrawal.amountGhs ?? 0).div(rate));
+  return Number(amountGhs.div(rate));
+}
+
+// The value that sizes an approval request's tier. A WITHDRAWAL request is
+// sized from the withdrawal it is bound to (entityId), exactly as the request
+// was formed and as approveWithdrawal sizes it: request.amount holds the
+// withdrawal's USDC amount, which is 0 for a cedi payout. A request whose
+// withdrawal does not exist (formed before requests were bound to one) keeps
+// its stored amount: its approval can never release a withdrawal, since
+// approveWithdrawal accepts only evidence bound to a real withdrawal's id.
+async function approvalRequestValue(db, request) {
+  const stored = Number(request.amount);
+  if (String(request.type || '').trim().toUpperCase() !== 'WITHDRAWAL') return stored;
+  const withdrawalId = /^\d+$/.test(String(request.entityId || '').trim()) ? parseInt(request.entityId, 10) : NaN;
+  if (!Number.isInteger(withdrawalId)) return stored;
+  const withdrawal = await db.withdrawal.findUnique({
+    where: { id: withdrawalId },
+    select: { id: true, amount: true, amountGhs: true, settlementCurrency: true },
+  });
+  if (!withdrawal) return stored;
+  return withdrawalApprovalValue(db, withdrawal);
 }
 
 // Role eligibility for a tier's requiredRoles set. Legacy ADMIN always
@@ -513,8 +553,10 @@ async function approveRequest(req, res) {
         throw approvalError('APPROVAL_SELF', 'Cannot approve your own request.');
       }
 
-      // Tier role eligibility for the request's monetary amount.
-      const tier = getApprovalTier(Number(request.amount));
+      // Tier role eligibility for the request's real value (a cedi payout's
+      // request.amount is 0; it is sized from its withdrawal).
+      const tierValue = await approvalRequestValue(tx, request);
+      const tier = getApprovalTier(tierValue);
       if (!isApprovalRoleEligible(effectiveRole, tier.requiredRoles)) {
         throw approvalError(
           'APPROVAL_FORBIDDEN_ROLE',
@@ -527,7 +569,7 @@ async function approveRequest(req, res) {
       // Recorded role strings are audit evidence, never the trust basis:
       // prior participation is re-derived from the authoritative role
       // source inside this same transaction.
-      if (Number(request.amount) >= 50000) {
+      if (tierValue >= 50000) {
         const priorUserIds = [...new Set(
           approvals.map((a) => a?.userId).filter((uid) => Number.isInteger(uid))
         )];
