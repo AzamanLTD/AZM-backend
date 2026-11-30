@@ -500,7 +500,10 @@ router.post('/business-kyb/:bizId/reject',             requireEffectivePermissio
 // ─── BUSINESS MANAGEMENT (WS4, 2026-06-18) ───────────────────────────────────
 // List all businesses + suspend/unsuspend. protect + adminOnly applied globally.
 const businessAdminCtrl = require('../controllers/businessAdminController');
-router.get('/businesses',                    businessAdminCtrl.getBusinesses);
+// The business lists and the business page carry each owner's account
+// (username and email): they need users.view, as the KYB queue does. They
+// were open to every admin role.
+router.get('/businesses',                    requireEffectivePermission('users.view'), businessAdminCtrl.getBusinesses);
 router.post('/businesses/:bizId/suspend',    requireEffectivePermission('business.manage'), businessAdminCtrl.suspendBusiness);
 router.post('/businesses/:bizId/unsuspend',  requireEffectivePermission('business.manage'), businessAdminCtrl.unsuspendBusiness);
 router.delete('/businesses/:bizId',          requireEffectivePermission('business.manage'), businessAdminCtrl.deleteBusiness);
@@ -514,7 +517,7 @@ router.delete('/ad-posts/:id',               requireEffectivePermission('busines
 router.get('/audit-log/general', requireEffectivePermission('audit.view'), adminController.getAuditLog);
 
 // ─── MARKETPLACE OVERSIGHT (Admin View-All Mode) ─────────────────────────────
-router.get('/marketplace-businesses', async (req, res) => {
+router.get('/marketplace-businesses', requireEffectivePermission('users.view'), async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const { category, kybStatus, search } = req.query;
@@ -563,7 +566,7 @@ router.get('/marketplace-businesses', async (req, res) => {
     }
 });
 
-router.get('/marketplace-businesses/:bizId', async (req, res) => {
+router.get('/marketplace-businesses/:bizId', requireEffectivePermission('users.view'), async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const business = await prisma.businessProfile.findUnique({
