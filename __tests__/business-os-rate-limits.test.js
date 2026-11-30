@@ -181,7 +181,8 @@ describe('routes that move money', () => {
             registry = require('../src/routes/index');
         });
         const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'index.js'), 'utf8');
-        expect(source).toMatch(/app\.use\('\/api\/business', generalLimiter, limitRoutes\(financialLimiter, BUSINESS_MONEY_ROUTES\), require\('\.\.\/\.\.\/routes\/businessRoutes'\)\);/);
+        expect(source).toMatch(/const businessMoneyLimit = limitRoutes\(financialLimiter, BUSINESS_MONEY_ROUTES\);/);
+        expect(source).toMatch(/app\.use\('\/api\/business', generalLimiter, businessMoneyLimit, require\('\.\.\/\.\.\/routes\/businessRoutes'\)\);/);
         const app = express();
         app.use('/api/business', limiters.generalLimiter, registry.limitRoutes(limiters.financialLimiter, registry.BUSINESS_MONEY_ROUTES), (req, res) => res.json({ ok: true }));
         const pay = () => request(app).post('/api/business/invoices/inv-1/pay').set('Authorization', token(OWNER));

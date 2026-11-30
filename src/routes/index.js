@@ -80,8 +80,11 @@ function mountRoutes(app, {
     // DO move money (the P2P pay side of this flow) do not exist yet.
     app.use('/api/payment-requests', generalLimiter, require('../../routes/paymentRequestRoutes'));
     // Paying an invoice debits the payer: that one route also carries the
-    // money limiter, as the other payment routes do.
-    app.use('/api/business', generalLimiter, limitRoutes(financialLimiter, BUSINESS_MONEY_ROUTES), require('../../routes/businessRoutes'));
+    // money limiter, as the other payment routes do. Built on its own line:
+    // scripts/route-checker reads each app.use('<prefix>', ..., require(...))
+    // line, and a call between the prefix and the require hid the mount.
+    const businessMoneyLimit = limitRoutes(financialLimiter, BUSINESS_MONEY_ROUTES);
+    app.use('/api/business', generalLimiter, businessMoneyLimit, require('../../routes/businessRoutes'));
     // MARKETPLACE MIX P1 (§3.1): public cross-business item discovery feed.
     // Read-only, public by contract (pre-login browsing), feature-flagged
     // via AZM_MARKETPLACE_DISCOVERY_ENABLED (404 until enabled).
