@@ -101,22 +101,41 @@ exports.getHistory = async (req, res) => {
  * resend of a dropped request then lands once: the second copy is refused
  * 409 MONEY_SETTING_CHANGED_MEANWHILE instead of storing a second revision.
  */
+function writeInputOf(req) {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    return {
+        key: req.params.key,
+        value: body.value,
+        reason: body.reason,
+        note: body.note,
+        effectiveAt: body.effectiveAt,
+        effectiveFrom: body.effectiveFrom,
+        expectedRevisionId: body.expectedRevisionId,
+        requireExpectedRevision: true,
+        ...actorOf(req),
+    };
+}
+
+/**
+ * PUT /api/admin/money-settings/:key, before the second factor: every check
+ * the write makes (key, owner decision, value and bounds, reason, effective
+ * time, the revision it replaces), so a change that will be refused does not
+ * use up the admin's one-time code. It runs after the money.settings.write
+ * check, so no one without that right learns anything from it.
+ */
+exports.precheckWrite = async (req, res, next) => {
+    try {
+        await moneySettingsService.precheckWrite(prismaOf(req), writeInputOf(req));
+        return next();
+    } catch (err) {
+        return sendError(res, err);
+    }
+};
+
 exports.updateSetting = async (req, res) => {
     try {
         const prisma = prismaOf(req);
-        const body = req.body && typeof req.body === 'object' ? req.body : {};
-
-        const result = await moneySettingsService.writeSetting(prisma, {
-            key: req.params.key,
-            value: body.value,
-            reason: body.reason,
-            note: body.note,
-            effectiveAt: body.effectiveAt,
-            effectiveFrom: body.effectiveFrom,
-            expectedRevisionId: body.expectedRevisionId,
-            requireExpectedRevision: true,
-            ...actorOf(req),
-        });
+        const result = await moneySettingsService.writeSetting(prisma, writeInputOf(req));
 
         return res.json({
             success: true,

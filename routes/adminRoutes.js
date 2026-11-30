@@ -144,7 +144,9 @@ const adminMoneySettingsController = require('../controllers/adminMoneySettingsC
 const { require2FA } = require('../middleware/require2FA');
 router.get('/money-settings',            requireEffectivePermission('money.settings.view'),  adminMoneySettingsController.getSettings);
 router.get('/money-settings/:key/history', requireEffectivePermission('money.settings.view'), adminMoneySettingsController.getHistory);
-router.put('/money-settings/:key',       requireEffectivePermission('money.settings.write'), require2FA(), adminMoneySettingsController.updateSetting);
+// The value is checked before the second factor (precheckWrite), as the Fee
+// Lab checks before it: a refused change does not use up the one-time code.
+router.put('/money-settings/:key',       requireEffectivePermission('money.settings.write'), adminMoneySettingsController.precheckWrite, require2FA(), adminMoneySettingsController.updateSetting);
 
 // ─── FEE LAB (every charge point: live values, booked revenue, volumes) ─────
 // Publishing writes the values where the app reads them, in one audited

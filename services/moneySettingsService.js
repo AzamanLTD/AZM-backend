@@ -287,7 +287,29 @@ function normaliseExpectedRevision(input) {
 async function writeSetting(prisma, input, deps = {}) {
     const auditFn = deps.auditFn || audit;
     const now = deps.now || new Date();
+    const { key, verdict, reason, effectiveAt, adminId, adminName, expectedRevisionId } = prepareWrite(input, now);
 
+    const data = {
+        key,
+        kind: verdict.kind,
+        valueInt: verdict.kind === 'int' || verdict.kind === 'bps' ? verdict.valueInt : null,
+        valueText: verdict.kind === 'ghs' ? verdict.valueText : null,
+        valueEnum: verdict.kind === 'enum' ? verdict.valueEnum : null,
+        effectiveAt,
+        adminId,
+        adminName,
+        reason,
+    };
+    return storeRevision(prisma, { key, verdict, reason, effectiveAt, adminId, adminName, expectedRevisionId, data, input, auditFn, now });
+}
+
+/**
+ * Every check a write makes before it touches the database: the key, the
+ * owner's protected decision, the value and its bounds, the reason, the
+ * effective time, the acting admin and the revision it replaces. Throws the
+ * typed refusal; returns the normalised write.
+ */
+function prepareWrite(input, now) {
     const key = contract.canonicalKey(input && input.key);
     if (!key) {
         throw new MoneySettingsError(
@@ -342,34 +364,45 @@ async function writeSetting(prisma, input, deps = {}) {
             { key }
         );
     }
+    return { key, verdict, reason, effectiveAt, adminId, adminName, expectedRevisionId };
+}
 
-    const data = {
-        key,
-        kind: verdict.kind,
-        valueInt: verdict.kind === 'int' || verdict.kind === 'bps' ? verdict.valueInt : null,
-        valueText: verdict.kind === 'ghs' ? verdict.valueText : null,
-        valueEnum: verdict.kind === 'enum' ? verdict.valueEnum : null,
-        effectiveAt,
-        adminId,
-        adminName,
-        reason,
-    };
+/**
+ * The checks a write makes, without writing: run BEFORE the second factor
+ * (PUT /api/admin/money-settings/:key), so a change that would be refused
+ * does not use up the admin's one-time code. Also refuses a stated
+ * expectedRevisionId that is already stale (the write re-checks it under its
+ * lock). Only an admin who holds money.settings.write reaches it, and every
+ * bound it enforces is published in the snapshot already.
+ */
+async function precheckWrite(prisma, input, now = new Date()) {
+    const prepared = prepareWrite(input, now);
+    if (prepared.expectedRevisionId !== undefined) {
+        const head = await findHeadRevision(prisma, prepared.key);
+        assertExpectedRevision(prepared.key, prepared.expectedRevisionId, head ? head.id : null);
+    }
+    return prepared;
+}
 
+function assertExpectedRevision(key, expectedRevisionId, currentRevisionId) {
+    if (currentRevisionId !== expectedRevisionId) {
+        throw new MoneySettingsError(
+            'MONEY_SETTING_CHANGED_MEANWHILE',
+            'This setting changed after you loaded it, or this change was already saved. Reload and check it before saving again.',
+            409,
+            { key, expectedRevisionId, currentRevisionId }
+        );
+    }
+}
+
+async function storeRevision(prisma, { key, verdict, reason, effectiveAt, adminId, adminName, expectedRevisionId, data, input, auditFn, now }) {
     const created = await prisma.$transaction(async (tx) => {
         if (expectedRevisionId !== undefined) {
             // One writer per key at a time, so two copies of one change
             // cannot both read the same newest revision.
             await tx.$queryRawUnsafe('SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext($1))', `money-setting:${key}`);
             const head = await findHeadRevision(tx, key);
-            const currentRevisionId = head ? head.id : null;
-            if (currentRevisionId !== expectedRevisionId) {
-                throw new MoneySettingsError(
-                    'MONEY_SETTING_CHANGED_MEANWHILE',
-                    'This setting changed after you loaded it, or this change was already saved. Reload and check it before saving again.',
-                    409,
-                    { key, expectedRevisionId, currentRevisionId }
-                );
-            }
+            assertExpectedRevision(key, expectedRevisionId, head ? head.id : null);
         }
         const revision = await tx.adminMoneySettingRevision.create({ data });
 
@@ -432,6 +465,7 @@ module.exports = {
     getCurrentSetting,
     getHistory,
     writeSetting,
+    precheckWrite,
     readRolloutFlags,
     findActiveRevision,
     findHeadRevision,
