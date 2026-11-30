@@ -244,21 +244,27 @@ function setupSocketHandlers(io, deps) {
             }
         });
 
-        // HIGH-10: Admin spy room. It carries every trade and personal
-        // message, so it admits only an admin whose role, resolved from the
-        // database as requireEffectivePermission does (never the token's
-        // role claim, which says ADMIN for every specialized admin), holds
-        // messages.view: support admins, super admins and legacy full
-        // admins. A read-only, finance or compliance admin is refused.
+        // HIGH-10: Admin rooms. The admin portal sends join_admin_spy on
+        // every connect. The admin's role is resolved from the database as
+        // requireEffectivePermission does (never the token's role claim,
+        // which says ADMIN for every specialized admin).
+        //  - admin_ops_room: operational events (admin_alert for withdrawals,
+        //    payouts, custody and the CFO worker, escrow_* events, vendor
+        //    applications, trade timer events). Every verified admin joins.
+        //  - admin_spy_room: the message mirror (copies of trade and personal
+        //    chat messages). Only an admin holding messages.view joins:
+        //    support admins, super admins and legacy full admins.
+        // A finance, compliance or read-only admin used to be refused the one
+        // admin room and so lost every live alert along with the messages.
         socket.on('join_admin_spy', async () => {
-            const denied = () => socket.emit('error', { message: 'Access denied: the messages.view admin permission is required.' });
+            const denied = () => socket.emit('error', { message: 'Access denied: an admin role is required.' });
             try {
                 const rbac = require('../../controllers/adminRbacController');
                 const role = await rbac.resolveEffectiveAdminRole(prisma, userId);
-                if (role && rbac.checkAdminPermission({ id: userId, role }, 'messages.view')) {
+                if (!role) return denied();
+                socket.join('admin_ops_room');
+                if (rbac.checkAdminPermission({ id: userId, role }, 'messages.view')) {
                     socket.join('admin_spy_room');
-                } else {
-                    denied();
                 }
             } catch (err) {
                 logger.error({ err }, 'join_admin_spy: admin role resolution failed');

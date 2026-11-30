@@ -195,7 +195,7 @@ describe('final realtime event contracts', () => {
             const userEmit = jest.fn();
             const adminEmit = jest.fn();
             const io = {
-                to: jest.fn((room) => ({ emit: room === 'admin_spy_room' ? adminEmit : userEmit })),
+                to: jest.fn((room) => ({ emit: room === 'admin_ops_room' ? adminEmit : userEmit })),
             };
             await moolreDisbursementWebhook({
                 headers: { 'x-moolre-webhook-secret': 'contract-secret' },
@@ -205,7 +205,7 @@ describe('final realtime event contracts', () => {
 
             expect(io.to).toHaveBeenNthCalledWith(1, 'user_505');
             expect(io.to).toHaveBeenNthCalledWith(2, 'user_505');
-            expect(io.to).toHaveBeenNthCalledWith(3, 'admin_spy_room');
+            expect(io.to).toHaveBeenNthCalledWith(3, 'admin_ops_room');
 
             expect(exactKeys(adminEmit.mock.calls[0][1])).toEqual([
                 'changed', 'providerTxId', 'reference', 'status', 'timestamp', 'type',
@@ -225,13 +225,13 @@ describe('final realtime event contracts', () => {
     });
 
     describe('adminAlertService room boundary', () => {
-        test('generic operational admin alerts retain the canonical admin_spy_room destination', () => {
+        test('generic operational admin alerts go to admin_ops_room, the room every verified admin joins', () => {
             const io = { to: jest.fn(() => ({ emit: jest.fn() })) };
             const service = new AdminAlertService({ io });
             service.emit('LARGE_WITHDRAWAL_PENDING', {
                 withdrawalId: 'withdrawal-1', userId: 505, amount: 900,
             });
-            expect(io.to).toHaveBeenCalledWith('admin_spy_room');
+            expect(io.to).toHaveBeenCalledWith('admin_ops_room');
         });
     });
 });

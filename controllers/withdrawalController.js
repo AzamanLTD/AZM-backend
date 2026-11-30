@@ -610,7 +610,7 @@ exports.fiatWithdrawal = async (req, res) => {
                 details: { dispatched: true, error: 'no failover tag and no adapter identity on an accepted dispatch' },
             }, {
                 escalate: async () => {
-                    if (io) io.to('admin_spy_room').emit('admin_alert', {
+                    if (io) io.to('admin_ops_room').emit('admin_alert', {
                         type: 'WITHDRAWAL_DISPATCH_IDENTITY_UNKNOWN',
                         reference,
                         timestamp: new Date().toISOString(),
@@ -644,7 +644,7 @@ exports.fiatWithdrawal = async (req, res) => {
                 },
             }, {
                 escalate: async () => {
-                    if (io) io.to('admin_spy_room').emit('admin_alert', {
+                    if (io) io.to('admin_ops_room').emit('admin_alert', {
                         type: 'WITHDRAWAL_DISPATCH_IDENTITY_CONTRADICTION',
                         reference,
                         timestamp: new Date().toISOString(),
@@ -695,7 +695,7 @@ exports.fiatWithdrawal = async (req, res) => {
                 details: { stage: 'DISPATCH_EVIDENCE', provider: actualProviderName, error: evidenceErr.message },
             }, {
                 escalate: async () => {
-                    if (io) io.to('admin_spy_room').emit('admin_alert', {
+                    if (io) io.to('admin_ops_room').emit('admin_alert', {
                         type: 'RECONCILIATION_EVIDENCE_WRITE_FAILED',
                         timestamp: new Date().toISOString(),
                     });
@@ -737,7 +737,7 @@ exports.fiatWithdrawal = async (req, res) => {
                     },
                 }, {
                     escalate: async () => {
-                        if (io) io.to('admin_spy_room').emit('admin_alert', {
+                        if (io) io.to('admin_ops_room').emit('admin_alert', {
                             type: 'WITHDRAWAL_OWNERSHIP_WRITE_FAILED',
                             reference,
                             provider: actualProviderName,
@@ -767,7 +767,7 @@ exports.fiatWithdrawal = async (req, res) => {
                 details: { stage: 'IN_TRANSIT', provider: actualProviderName, error: inTransitErr.message },
             }, {
                 escalate: async () => {
-                    if (io) io.to('admin_spy_room').emit('admin_alert', {
+                    if (io) io.to('admin_ops_room').emit('admin_alert', {
                         type: 'RECONCILIATION_EVIDENCE_WRITE_FAILED',
                         timestamp: new Date().toISOString(),
                     });
@@ -798,7 +798,7 @@ exports.fiatWithdrawal = async (req, res) => {
                         actionPayload: { action: 'OPEN_WAR_ROOM', fiatPool: data.fiatPoolBalance }
                     });
                     if (io) {
-                        io.to('admin_spy_room').emit('admin_alert', {
+                        io.to('admin_ops_room').emit('admin_alert', {
                             type:      'LIQUIDITY_LOW',
                             fiatPool:  data.fiatPoolBalance,
                             threshold: FIAT_POOL_ALERT_THRESH,
@@ -865,14 +865,14 @@ exports.fiatWithdrawal = async (req, res) => {
                     details: { provider: actualProviderName || null, error: mtnErr.message, dispatched: true },
                 }, {
                 escalate: async () => {
-                    if (io) io.to('admin_spy_room').emit('admin_alert', {
+                    if (io) io.to('admin_ops_room').emit('admin_alert', {
                         type: 'RECONCILIATION_EVIDENCE_WRITE_FAILED',
                         timestamp: new Date().toISOString(),
                     });
                 }
             });
                 if (io) {
-                    io.to('admin_spy_room').emit('admin_alert', {
+                    io.to('admin_ops_room').emit('admin_alert', {
                         type: 'WITHDRAWAL_POST_DISPATCH_FAILURE',
                         reference,
                         userId,
@@ -911,14 +911,14 @@ exports.fiatWithdrawal = async (req, res) => {
                     details: { provider: 'DISBURSEMENT_FAILOVER', outcome: dispatchOutcome || 'UNCLASSIFIED', error: mtnErr.message },
                 }, {
                 escalate: async () => {
-                    if (io) io.to('admin_spy_room').emit('admin_alert', {
+                    if (io) io.to('admin_ops_room').emit('admin_alert', {
                         type: 'RECONCILIATION_EVIDENCE_WRITE_FAILED',
                         timestamp: new Date().toISOString(),
                     });
                 }
             });
                 if (io) {
-                    io.to('admin_spy_room').emit('admin_alert', {
+                    io.to('admin_ops_room').emit('admin_alert', {
                         type: 'WITHDRAWAL_DISPATCH_OUTCOME_UNKNOWN',
                         reference,
                         userId,
@@ -948,7 +948,7 @@ exports.fiatWithdrawal = async (req, res) => {
                 // inconsistent state — flag loudly so an admin investigates.
                 logger.error({ err: reverseErr }, '[fiatWithdrawal] CRITICAL: reversal failed after MTN error');
                 if (io) {
-                    io.to('admin_spy_room').emit('admin_alert', {
+                    io.to('admin_ops_room').emit('admin_alert', {
                         type:       'WITHDRAWAL_REVERSAL_FAILED',
                         reference,
                         userId,
@@ -1030,7 +1030,7 @@ exports.fiatWithdrawal = async (req, res) => {
                     details: { error: phaseErr.message, stage: 'POST_RESPONSE_DISPATCH_PHASE' },
                 }, {
                     escalate: async () => {
-                        if (io) io.to('admin_spy_room').emit('admin_alert', {
+                        if (io) io.to('admin_ops_room').emit('admin_alert', {
                             type: 'WITHDRAWAL_POST_RESPONSE_PHASE_FAILURE',
                             reference,
                             timestamp: new Date().toISOString(),
@@ -1545,7 +1545,7 @@ exports.cryptoWithdrawal = async (req, res) => {
                 logger.error({ err: execErr.message, executionId: result.execution.id },
                     '[cryptoWithdrawal] AMBIGUOUS execution outcome — reconciliation required, NO auto-refund');
                 if (io) {
-                    io.to('admin_spy_room').emit('admin_alert', {
+                    io.to('admin_ops_room').emit('admin_alert', {
                         type: 'CRYPTO_WITHDRAWAL_RECONCILIATION_REQUIRED',
                         userId,
                         executionId: result.execution.id,
@@ -1689,7 +1689,7 @@ exports.cryptoWithdrawal = async (req, res) => {
                     details: { error: phaseErr.message, stage: 'POST_RESPONSE_KMS_PHASE' },
                 }, {
                     escalate: async () => {
-                        if (io) io.to('admin_spy_room').emit('admin_alert', {
+                        if (io) io.to('admin_ops_room').emit('admin_alert', {
                             type: 'CRYPTO_WITHDRAWAL_POST_RESPONSE_PHASE_FAILURE',
                             executionId: result.execution.id,
                             timestamp: new Date().toISOString(),

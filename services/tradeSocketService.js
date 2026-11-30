@@ -1,5 +1,8 @@
 const logger = require('../src/config/logger');
-const ADMIN_SPY_ROOM = 'admin_spy_room';
+// Trade timer events (time_extended, milestone_warning) carry no message
+// content, so they go to the room every verified admin joins, not to
+// admin_spy_room, which holds the message copies.
+const ADMIN_OPS_ROOM = 'admin_ops_room';
 
 class TradeSocketService {
     constructor(io, prisma) {
@@ -10,11 +13,11 @@ class TradeSocketService {
     emitToTradeAndSpy(tradeId, eventName, payload) {
         const tradeRoom = `trade_${tradeId}`;
         this.io.to(tradeRoom).emit(eventName, payload);
-        this.io.to(ADMIN_SPY_ROOM).emit(eventName, { tradeId, ...payload });
+        this.io.to(ADMIN_OPS_ROOM).emit(eventName, { tradeId, ...payload });
     }
 
     proxyTradeEventToSpy(tradeId, eventName, payload) {
-        this.io.to(ADMIN_SPY_ROOM).emit(eventName, { tradeId, ...payload });
+        this.io.to(ADMIN_OPS_ROOM).emit(eventName, { tradeId, ...payload });
     }
 
     registerHandlers(socket) {

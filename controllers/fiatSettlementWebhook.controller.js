@@ -162,7 +162,7 @@ const handleSettlement = (provider, authenticate, normalize) => async (req, res)
                     reason: 'OUTBOUND_EVIDENCE_PERSISTENCE_FAILED',
                     details: { provider, observedStatus: 'PENDING' },
                 }, {
-                    escalate: () => io && io.to('admin_spy_room').emit('admin_alert', {
+                    escalate: () => io && io.to('admin_ops_room').emit('admin_alert', {
                         type: 'RECONCILIATION_EVIDENCE_WRITE_FAILED',
                         timestamp: new Date().toISOString(),
                     }),
@@ -222,7 +222,7 @@ const handleSettlement = (provider, authenticate, normalize) => async (req, res)
             // Admin is a projection of the same canonical settlement. Publish a
             // small invalidation signal to the admin room; the portal refetches
             // authoritative data instead of trusting this payload as ledger truth.
-            io.to('admin_spy_room').emit('admin_alert', {
+            io.to('admin_ops_room').emit('admin_alert', {
                 type: result.status === 'COMPLETED' ? 'WITHDRAWAL_SETTLED' : 'WITHDRAWAL_FAILED',
                 reference: result.reference,
                 status: result.status,

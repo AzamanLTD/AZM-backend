@@ -595,10 +595,12 @@ async function approveRequest(req, res) {
       return { request: updated, isFullyApproved };
     });
 
-    // Socket notify other admins
-    const io = req.app.get('io');
+    // Socket notify other admins. It read app 'io' (the server registers
+    // 'socketio') and sent to admin_room, a room nobody joins; the room every
+    // verified admin joins is admin_ops_room.
+    const io = req.app.get('socketio') || req.app.get('io');
     if (io && result.isFullyApproved) {
-      io.to('admin_room').emit('approval_completed', {
+      io.to('admin_ops_room').emit('approval_completed', {
         requestId,
         type: result.request.type,
         entityId: result.request.entityId,

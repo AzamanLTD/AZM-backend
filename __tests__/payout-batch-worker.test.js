@@ -306,7 +306,7 @@ describe('PayoutBatchWorker provider outcome classification', () => {
             providerOutcome: 'UNKNOWN_OUTCOME', error: 'socket hang up',
         }]);
         // observability alert for ambiguous dispatches, to the admin room only
-        expect(io.to).toHaveBeenCalledWith('admin_spy_room');
+        expect(io.to).toHaveBeenCalledWith('admin_ops_room');
         expect(io.emit).not.toHaveBeenCalledWith('admin_alert', expect.anything());
         expect(adminEmit).toHaveBeenCalledWith('admin_alert', expect.objectContaining({
             type: 'PAYOUTS_PENDING_PROVIDER_RECONCILIATION', count: 1,

@@ -5,6 +5,9 @@
 const logger = require('../src/config/logger');
 const crypto = require('crypto');
 
+// The message mirror: copies of trade and personal chat messages. Only an
+// admin holding messages.view joins it (src/sockets/connectionHandler.js).
+// Operational events go to admin_ops_room instead.
 const ADMIN_SPY_ROOM = 'admin_spy_room';
 
 class ChatSocketService {

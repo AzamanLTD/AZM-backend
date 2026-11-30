@@ -4,8 +4,8 @@
 //
 // Sends real-time operational alerts to admins for events that need a human
 // looking *now*, as opposed to user-facing notifications. Two channels:
-//   1. Socket: broadcast to the 'admin_spy_room' (the admin portal + embedded
-//      mobile admin screens join this room) — instant in-dashboard banner.
+//   1. Socket: broadcast to the 'admin_ops_room' (every verified admin's
+//      portal joins it on connect) — instant in-dashboard banner.
 //   2. Email: a single digest line to ADMIN_ALERT_EMAIL — survives nobody
 //      being logged in at 3am. Email is fire-and-forget and mock-safe (the
 const logger = require('../src/config/logger');
@@ -34,7 +34,9 @@ const ALERT_DEFS = {
     ESCROW_DISPUTE:           { severity: 'HIGH',     title: 'Escrow dispute filed' },
 };
 
-const ADMIN_ROOM = 'admin_spy_room';
+// Operational alerts go to every verified admin, not only those who may read
+// messages (admin_spy_room carries the message copies).
+const ADMIN_ROOM = 'admin_ops_room';
 
 class AdminAlertService {
     /**

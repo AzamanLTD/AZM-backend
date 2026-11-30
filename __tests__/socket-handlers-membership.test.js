@@ -190,7 +190,7 @@ describe('e. client-sent trade events', () => {
         const w = wire({ id: STRANGER });
         expect(w.handlers[event]).toBeUndefined();
         await w.fire(event, { tradeId: 7, status: 'COMPLETED' });
-        expect(w.io.emitted.filter((e) => e.room === 'admin_spy_room')).toEqual([]);
+        expect(w.io.emitted.filter((e) => e.room === 'admin_spy_room' || e.room === 'admin_ops_room')).toEqual([]);
     });
 });
 
@@ -223,10 +223,10 @@ describe('f. calls', () => {
 });
 
 describe('g. join_admin_spy', () => {
-    function connect(userId, assignment) {
+    function connect(userId, assignment, storedRole = 'ADMIN') {
         const prisma = {
             adminRoleAssignment: { findUnique: jest.fn(async () => (assignment ? { userId, role: assignment, assignedAt: new Date('2026-02-01') } : null)) },
-            user: { findUnique: jest.fn(async () => ({ role: 'ADMIN', isDeleted: false, banStatus: 'ACTIVE', createdAt: new Date('2026-01-01') })), update: jest.fn(() => Promise.resolve()) },
+            user: { findUnique: jest.fn(async () => ({ role: storedRole, isDeleted: false, banStatus: 'ACTIVE', createdAt: new Date('2026-01-01') })), update: jest.fn(() => Promise.resolve()) },
         };
         let onConnection;
         const io = { on: (event, fn) => { if (event === 'connection') onConnection = fn; }, to: () => ({ emit: () => {} }) };
@@ -241,16 +241,30 @@ describe('g. join_admin_spy', () => {
         return s;
     }
 
-    test.each([['READ_ONLY_ADMIN'], ['FINANCE_ADMIN'], ['COMPLIANCE_ADMIN']])('a %s (token says ADMIN) is refused', async (role) => {
+    // Operational events (admin_alert, escrow_*, vendor applications) go to
+    // admin_ops_room; the message mirror stays in admin_spy_room. A finance,
+    // compliance or read-only admin was refused the one admin room and lost
+    // every live alert with it.
+    test.each([['READ_ONLY_ADMIN'], ['FINANCE_ADMIN'], ['COMPLIANCE_ADMIN']])('a %s (token says ADMIN) gets the operations room but not the message mirror', async (role) => {
         const s = connect(5, role);
         await s.fire('join_admin_spy');
+        expect(s.joined.has('admin_ops_room')).toBe(true);
         expect(s.joined.has('admin_spy_room')).toBe(false);
     });
 
-    test.each([['SUPPORT_ADMIN'], ['SUPER_ADMIN'], [null]])('a %s (null = legacy full admin) joins', async (role) => {
+    test.each([['SUPPORT_ADMIN'], ['SUPER_ADMIN'], [null]])('a %s (null = legacy full admin) joins both rooms', async (role) => {
         const s = connect(5, role);
         await s.fire('join_admin_spy');
+        expect(s.joined.has('admin_ops_room')).toBe(true);
         expect(s.joined.has('admin_spy_room')).toBe(true);
+    });
+
+    test('an account that is not an admin in the database joins neither, whatever its token says', async () => {
+        const s = connect(5, 'FINANCE_ADMIN', 'USER');
+        await s.fire('join_admin_spy');
+        expect(s.joined.has('admin_ops_room')).toBe(false);
+        expect(s.joined.has('admin_spy_room')).toBe(false);
+        expect(s.sent).toContainEqual(expect.objectContaining({ event: 'error' }));
     });
 });
 

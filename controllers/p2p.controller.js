@@ -392,7 +392,7 @@ exports.flagOverpayment = async (req, res) => {
             });
 
             // Alert all admin sockets
-            io.to('admin_spy_room').emit('admin_alert', {
+            io.to('admin_ops_room').emit('admin_alert', {
                 type:             'OVERPAYMENT_DISPUTE',
                 tradeId,
                 overpaidAmountUsdc,
