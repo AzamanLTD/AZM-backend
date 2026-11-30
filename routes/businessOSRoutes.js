@@ -4531,11 +4531,14 @@ router.post('/sync-outbox', requirePermission('orders.manage'), wrap(async (req,
 // ═══════════════════════════════════════════════════════════════════════════
 
 // GET /api/business-os/messaging-config — get current messaging channel connections
-router.get("/messaging-config", wrap(async (req, res) => {
+// The three messaging reads (this one, /messaging-config/preferences and
+// /messaging-stats) had no permission check and found the business by the
+// caller's ownership, so staff with settings.manage and an admin looking in
+// were told "not connected" and zeros. They now run the same check as the
+// messaging writes (settings.manage) and read the business it resolved.
+router.get("/messaging-config", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId;
     if (!bpId) return res.json({ waConnected: false, smsConnected: false });
 
     const config = await prisma.businessMessagingConfig.findUnique({
@@ -4705,11 +4708,9 @@ router.patch("/messaging-config/preferences", requirePermission("settings.manage
 }));
 
 // GET /api/business-os/messaging-config/preferences — get notification routing
-router.get("/messaging-config/preferences", wrap(async (req, res) => {
+router.get("/messaging-config/preferences", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId;
     if (!bpId) return res.json({ preferences: {} });
 
     const pref = await prisma.businessNotificationPreference.findUnique({ where: { businessProfileId: bpId } });
@@ -4717,11 +4718,9 @@ router.get("/messaging-config/preferences", wrap(async (req, res) => {
 }));
 
 // GET /api/business-os/messaging-stats — this month's messaging cost breakdown
-router.get("/messaging-stats", wrap(async (req, res) => {
+router.get("/messaging-stats", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bizProfileId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bizProfileId = req.businessProfileId;
     if (!bizProfileId) return res.json({ whatsapp: 0, sms: 0, messages: 0 });
 
     const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
