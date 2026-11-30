@@ -193,6 +193,18 @@ exports.getDeliveries = async (req, res) => {
         const { webhookId } = req.params;
         const { status, limit = 50 } = req.query;
 
+        // Only the owner of the endpoint reads its deliveries (the payloads
+        // carry the business's orders and reservations). Anyone else is
+        // answered as if it did not exist.
+        const profile = await _ownedProfile(prisma, req.user.id);
+        const owned = profile && await prisma.businessWebhook.findFirst({
+            where: { id: webhookId, businessProfileId: profile.id },
+            select: { id: true },
+        });
+        if (!owned) {
+            return res.status(404).json({ success: false, message: 'Endpoint not found' });
+        }
+
         const where = { webhookId };
         if (status) where.status = String(status).toUpperCase();
 

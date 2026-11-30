@@ -56,6 +56,26 @@ describe('webhook signing secret', () => {
         expect(JSON.stringify(out.json)).not.toMatch(/secret|s3cr3t/);
     });
 
+    test('delivery logs are read only by the endpoint\'s owner', async () => {
+        const run = async (ownsIt) => {
+            const prisma = prismaStub();
+            prisma.businessWebhook.findFirst = jest.fn(async ({ where }) => (ownsIt && where.businessProfileId === 'biz' ? { id: where.id } : null));
+            prisma.webhookDelivery = { findMany: jest.fn(async () => [{ id: 'd1', payload: { data: { customerId: 40 } } }]) };
+            let status = 200; let json = null;
+            await ctrl.getDeliveries({ app: { get: () => prisma }, user: { id: 9 }, params: { webhookId: 'wh-1' }, query: {} }, {
+                status(c) { status = c; return this; },
+                json(b) { json = b; return this; },
+            });
+            return { status, json, prisma };
+        };
+        const stranger = await run(false);
+        expect(stranger.status).toBe(404);
+        expect(stranger.prisma.webhookDelivery.findMany).not.toHaveBeenCalled();
+        const owner = await run(true);
+        expect(owner.status).toBe(200);
+        expect(owner.json.data).toHaveLength(1);
+    });
+
     test('creating an endpoint and rotating its secret still show the new secret', async () => {
         const created = await call(ctrl.createEndpoint, { body: { url: 'https://hooks.example/y', events: ['order.created'] } });
         expect(created.json.data.secret).toMatch(/^[0-9a-f]{64}$/);
