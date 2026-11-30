@@ -40,7 +40,20 @@ router.get('/me/experience', protect, protectActive, requirePermission('storefro
     });
     if (!business) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
-    const draft = await storefrontService.getOrCreateDraft(prisma, businessProfileId, business.category);
+    // Making the first draft can fail for a reason the caller is told, such
+    // as no storefront themes installed. GET /me/draft answers that failure
+    // with its status (400 unless the error names one) and message; this
+    // route passed it on as a 500. It now answers the same way.
+    let draft;
+    try {
+      draft = await storefrontService.getOrCreateDraft(prisma, businessProfileId, business.category);
+    } catch (err) {
+      return res.status(err.statusCode || 400).json({
+        success: false,
+        message: err.message,
+        ...(err.code ? { code: err.code } : {}),
+      });
+    }
     const draftLayout = draft.layoutJson && typeof draft.layoutJson === 'object' ? draft.layoutJson : {};
 
     let blueprint = hasOwnExperience(draftLayout)
