@@ -113,24 +113,36 @@ class HotelOpsService {
         const nextDay = new Date(targetDate);
         nextDay.setDate(nextDay.getDate() + 1);
 
-        // Get all active reservations for this date
+        // Stays that cover this date: they start before the next day begins
+        // and end after this one begins. The window used `lte: nextDay`, so a
+        // stay arriving at midnight tomorrow (stays are whole days) was
+        // counted as occupying the room today.
         const reservations = await this.prisma.reservation.findMany({
             where: {
                 businessProfileId,
                 status: { in: ['CONFIRMED', 'CHECKED_IN', 'PENDING'] },
-                startDatetime: { lte: nextDay },
+                startDatetime: { lt: nextDay },
                 endDatetime: { gt: targetDate },
             },
+            include: { customer: { select: { username: true } } },
         });
 
-        // Map rooms to their reservation status
+        // A room is occupied on the date when a checked-in or confirmed stay
+        // covers it; a pending request is shown but does not occupy it. When
+        // several stays touch the date (one leaving, one arriving), the
+        // checked-in one is shown first, then a confirmed one.
+        const RANK = { CHECKED_IN: 0, CONFIRMED: 1, PENDING: 2 };
+        const OCCUPYING = new Set(['CHECKED_IN', 'CONFIRMED']);
         return rooms.map(room => {
-            const reservation = reservations.find(r => r.serviceItemId === room.id);
+            const reservation = reservations
+                .filter(r => r.serviceItemId === room.id)
+                .sort((a, b) => RANK[a.status] - RANK[b.status])[0];
             return {
                 ...room,
                 reservation: reservation || null,
-                isOccupied: !!reservation,
-                guestName: reservation?.customerName || null,
+                isOccupied: !!reservation && OCCUPYING.has(reservation.status),
+                // Reservation has no customerName; the guest is the customer.
+                guestName: reservation?.customer?.username || null,
             };
         });
     }

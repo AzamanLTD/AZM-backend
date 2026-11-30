@@ -452,7 +452,7 @@ class ShiftService {
                 where: { id: swapId, businessProfileId: context.businessProfileId },
             });
             if (!swap) throw new Error('Swap request not found.');
-            if (swap.status !== 'PENDING' && swap.status !== 'OPEN') throw new Error('Swap is no longer pending.');
+            if (swap.status !== 'PENDING') throw new Error('Swap is no longer pending.');
 
             const employee = await tx.businessEmployee.findFirst({
                 where: { id: claimingEmployeeId, businessProfileId: context.businessProfileId },
@@ -476,7 +476,7 @@ class ShiftService {
                 where: {
                     id: swapId,
                     businessProfileId: context.businessProfileId,
-                    status: { in: ['PENDING', 'OPEN'] },
+                    status: 'PENDING',
                 },
                 data: { claimingEmployeeId, claimingUserId: employee.userId, claimingShiftId },
             });
@@ -496,7 +496,7 @@ class ShiftService {
                         include: { requestingShift: true, claimingShift: true },
                     });
                     if (!swap) throw new Error('Swap not found.');
-                    if (swap.status !== 'PENDING' && swap.status !== 'OPEN') throw new Error('Swap is no longer pending.');
+                    if (swap.status !== 'PENDING') throw new Error('Swap is no longer pending.');
                     if (!swap.claimingEmployeeId) throw new Error('No employee has claimed this swap yet.');
 
                     const origShift = swap.requestingShift;
@@ -546,7 +546,7 @@ class ShiftService {
                         where: {
                             id: swapId,
                             businessProfileId: context.businessProfileId,
-                            status: { in: ['PENDING', 'OPEN'] },
+                            status: 'PENDING',
                         },
                         data: { status: 'APPROVED', managerNote, respondedAt: new Date() },
                     });
@@ -570,7 +570,7 @@ class ShiftService {
             where: {
                 id: swapId,
                 businessProfileId: context.businessProfileId,
-                status: { in: ['PENDING', 'OPEN'] },
+                status: 'PENDING',
             },
             data: { status: 'REJECTED', managerNote, respondedAt: new Date() },
         });
