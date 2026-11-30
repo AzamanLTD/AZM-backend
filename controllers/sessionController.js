@@ -11,8 +11,23 @@
 //   POST /api/security/sessions/:id/revoke — revoke a single session
 // =============================================================================
 
+const crypto = require('crypto');
 const logger = require('../src/config/logger');
 const { revokeAllForUser } = require('../services/authTokenService');
+
+// A session's handle. A refresh token's id IS the refresh token
+// (authTokenService issues { token: id } and looks sessions up by id), so
+// listing sessions by id handed every live token to whoever could read the
+// list. The list now shows a keyed hash of the id, computed when it is read,
+// and revoke finds the caller's session whose hash matches. The token itself
+// never leaves the server; no column is added.
+function sessionHandle(tokenId) {
+    return crypto
+        .createHmac('sha256', String(process.env.JWT_SECRET || ''))
+        .update(`azaman-session-handle:${tokenId}`)
+        .digest('hex')
+        .slice(0, 32);
+}
 
 /**
  * GET /api/security/sessions
@@ -43,7 +58,7 @@ exports.listSessions = async (req, res) => {
 
         // Format for the frontend — parse user agents into readable labels
         const formatted = sessions.map(s => ({
-            id: s.id,
+            id: sessionHandle(s.id),
             device: _parseUserAgent(s.userAgent),
             userAgent: s.userAgent,
             ipAddress: s.ipAddress,
@@ -102,16 +117,19 @@ exports.revokeAllSessions = async (req, res) => {
 exports.revokeSession = async (req, res) => {
     const prisma = req.app.get('prisma');
     const userId = req.user.id;
-    const { id } = req.params;
+    const handle = String(req.params.id || '');
 
     try {
-        // Ensure the token belongs to this user before revoking
-        const token = await prisma.refreshToken.findUnique({
-            where: { id },
-            select: { userId: true, revokedAt: true },
+        // The caller's own session whose handle matches (only their tokens
+        // are looked at, so another user's session can never match).
+        const mine = await prisma.refreshToken.findMany({
+            where: { userId },
+            select: { id: true, revokedAt: true },
         });
+        const token = mine.find((t) => sessionHandle(t.id) === handle);
+        const id = token && token.id;
 
-        if (!token || token.userId !== userId) {
+        if (!token) {
             return res.status(404).json({
                 success: false,
                 message: 'Session not found.',
@@ -130,7 +148,7 @@ exports.revokeSession = async (req, res) => {
             data: { revokedAt: new Date() },
         });
 
-        logger.info({ userId, sessionId: id }, '[sessions] revoked single session');
+        logger.info({ userId, session: handle }, '[sessions] revoked single session');
         return res.json({
             success: true,
             message: 'Session revoked.',
@@ -175,3 +193,6 @@ function _parseUserAgent(ua) {
     return `${browser} on ${os}`;
 }
 
+
+// Exposed for tests: the handle a session is listed and revoked by.
+exports._sessionHandle = sessionHandle;

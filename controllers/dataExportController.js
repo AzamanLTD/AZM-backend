@@ -91,7 +91,9 @@ exports.exportUserData = async (req, res) => {
             // Active + revoked sessions
             prisma.refreshToken.findMany({
                 where: { userId },
-                select: { id: true, userAgent: true, ipAddress: true, createdAt: true, expiresAt: true, revokedAt: true },
+                // Never the id: a refresh token's id IS the token (authTokenService
+                // looks sessions up by it), so exporting it handed out live sessions.
+                select: { userAgent: true, ipAddress: true, createdAt: true, expiresAt: true, revokedAt: true },
                 orderBy: { createdAt: 'desc' },
                 take: limit,
             }),
