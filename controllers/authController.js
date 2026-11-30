@@ -14,6 +14,31 @@ const bcrypt = require('bcryptjs');
 const { checkLockout, recordFailedAttempt, resetFailedAttempts } = require('../middleware/accountLockout');
 const { issueTokenPair } = require('../services/authTokenService');
 
+// Who signed in, as the login answer tells the client (the app stores role,
+// id and balances from it; the admin portal's session login refuses anyone
+// whose answer does not say ADMIN; the business portal reads role and id).
+// Read with this select only: the signing fields (id, username, role,
+// tokenVersion) and the account's own display fields. Never the password
+// hash, the 2FA secret or the PIN hash.
+const LOGIN_ANSWER_SELECT = Object.freeze({
+    id: true,
+    username: true,
+    email: true,
+    role: true,
+    tokenVersion: true,
+    displayName: true,
+    profilePictureUrl: true,
+    kycStatus: true,
+    availableBalance: true,
+    azmBalance: true,
+    vendorLevel: true,
+    loyaltyTier: true,
+    onboardingCompleted: true,
+    selectedTheme: true,
+    tradesCompleted: true,
+    preferredCurrency: true,
+});
+
 // Calendar-day difference (UTC midnight-to-midnight), NOT a rolling 24h
 // window. See the BUGFIX note at the login-streak call site for why this
 // matters — comparing raw elapsed ms silently breaks streaks for anyone
@@ -374,28 +399,18 @@ exports.login = async (req, res) => {
         }
 
         // ── Normal login flow (with account lockout) ───────────────────────
-        if (!user) {
-            // Run lockout check — it returns null for unknown emails but
-            // also resets expired lockouts for known accounts
-            try {
-                user = await checkLockout(prisma, normalizedEmail);
-            } catch (lockErr) {
-                return res.status(lockErr.status || 423).json({
-                    success: false,
-                    message: lockErr.message
-                });
-            }
-        } else {
-            // User found via admin seed path — still check lockout
-            try {
-                const lockoutChecked = await checkLockout(prisma, normalizedEmail);
-                if (lockoutChecked) user = lockoutChecked;
-            } catch (lockErr) {
-                return res.status(lockErr.status || 423).json({
-                    success: false,
-                    message: lockErr.message
-                });
-            }
+        // The lockout check refuses a locked account and resets an expired
+        // lock. It reads only the columns it needs, so its row must never
+        // stand in for the user: it used to replace `user`, and the login
+        // answer then had no role, username or email, the default KYC status
+        // and zero balances, and the daily streak always restarted.
+        try {
+            await checkLockout(prisma, normalizedEmail);
+        } catch (lockErr) {
+            return res.status(lockErr.status || 423).json({
+                success: false,
+                message: lockErr.message
+            });
         }
 
         if (!user) {
@@ -442,14 +457,18 @@ exports.login = async (req, res) => {
         // Re-fetch with the freshly bumped tokenVersion (it can stay stable here
         // — login does not bump it — but the read-back also picks up any pending
         // bump that an admin action made between our findUnique and now).
+        // The answer is read with an explicit select (LOGIN_ANSWER_SELECT):
+        // the signed-in account's own fields, never its password hash, 2FA
+        // secret or PIN hash.
         const refreshedUser = await prisma.user.findUnique({
             where: { id: user.id },
-            select: { id: true, username: true, role: true, tokenVersion: true },
+            select: { ...LOGIN_ANSWER_SELECT },
         });
+        const signedIn = refreshedUser || user;
 
         const { accessToken, refreshToken, refreshExpiresAt } = await issueTokenPair(
             prisma,
-            refreshedUser || user,
+            signedIn,
             { userAgent: req.headers['user-agent'], ipAddress: req.ip }
         );
 
@@ -461,22 +480,22 @@ exports.login = async (req, res) => {
             refreshToken,
             refreshExpiresAt: refreshExpiresAt.toISOString(),
             user: {
-                id: user.id,
-                username: user.username,
-                email: user.email,
-                role: user.role,
-                displayName: user.displayName || null,
-                profilePictureUrl: user.profilePictureUrl || null,
-                kycStatus: user.kycStatus || 'UNVERIFIED',
-                availableBalance: user.availableBalance || 0.0,
-                azmBalance: user.azmBalance || 0.0,
-                vendorLevel: user.vendorLevel || 'BRONZE',
-                loyaltyTier: user.loyaltyTier || 'STANDARD',
-                onboardingCompleted: user.onboardingCompleted || false,
-                selectedTheme: user.selectedTheme || 'dark',
+                id: signedIn.id,
+                username: signedIn.username,
+                email: signedIn.email,
+                role: signedIn.role,
+                displayName: signedIn.displayName || null,
+                profilePictureUrl: signedIn.profilePictureUrl || null,
+                kycStatus: signedIn.kycStatus || 'UNVERIFIED',
+                availableBalance: signedIn.availableBalance || 0.0,
+                azmBalance: signedIn.azmBalance || 0.0,
+                vendorLevel: signedIn.vendorLevel || 'BRONZE',
+                loyaltyTier: signedIn.loyaltyTier || 'STANDARD',
+                onboardingCompleted: signedIn.onboardingCompleted || false,
+                selectedTheme: signedIn.selectedTheme || 'dark',
                 loginStreak: loginStreak,
-                tradesCompleted: user.tradesCompleted || 0,
-                preferredCurrency: user.preferredCurrency || 'usdc',
+                tradesCompleted: signedIn.tradesCompleted || 0,
+                preferredCurrency: signedIn.preferredCurrency || 'usdc',
             }
         });
 
