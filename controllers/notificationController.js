@@ -29,7 +29,8 @@ exports.getNotifications = async (req, res) => {
         });
 
         // result.notifications is the array; envelope wraps it with cursor info.
-        const envelope = buildPageEnvelope(result.notifications, take, mode, page, result.total);
+        const envelope = buildPageEnvelope(result.notifications, take, mode, page, result.total,
+            typeof result.hasMore === 'boolean' ? { more: result.hasMore } : {});
 
         res.status(200).json({
             success: true,
