@@ -261,13 +261,38 @@ class HotelOpsService {
         }
 
         const allDone = checklist.every(item => item.done);
+        const completesNow = allDone && task.status !== 'COMPLETED' && task.status !== 'INSPECTED';
+        const at = new Date();
 
-        return this.prisma.hotelHousekeepingTask.update({
+        const updated = await this.prisma.hotelHousekeepingTask.update({
             where: { id: taskId },
             data: {
                 checklistItems: checklist,
-                ...(allDone && { status: 'COMPLETED', completedAt: new Date() }),
+                ...(completesNow && { status: 'COMPLETED', completedAt: at }),
             },
+        });
+        // Ticking the last item completes the task: the room moves on as
+        // when /complete is used. It used to stay CLEANING, off sale.
+        if (completesNow) await this._freeCleanedRoom(task.roomId, businessProfileId, at);
+        return updated;
+    }
+
+    // The one step every way of finishing a clean shares (/complete, the last
+    // checklist item, a passed inspection): the room goes from CLEANING back
+    // to AVAILABLE. r34/F — a CONDITIONAL transition: if the room was
+    // re-occupied (walk-in/move) or re-blocked while housekeeping ran, the
+    // task completes but the room is NOT forced AVAILABLE — a bare update
+    // used to be able to mark a currently-occupied room as available,
+    // silently desyncing the occupancy projection.
+    //
+    // completedAt, when given, is the task's completion time, written as the
+    // room's updatedAt: the room then records that this task's clean is what
+    // put it on sale, until anything else writes to the room (a failed
+    // inspection relies on it; see inspectHousekeeping).
+    async _freeCleanedRoom(roomId, businessProfileId, completedAt = null) {
+        return this.prisma.hotelRoom.updateMany({
+            where: { id: roomId, businessProfileId, status: 'CLEANING', currentReservationId: null },
+            data: { status: 'AVAILABLE', ...(completedAt ? { updatedAt: completedAt } : {}) },
         });
     }
 
@@ -281,25 +306,18 @@ class HotelOpsService {
         const room = await this.prisma.hotelRoom.findFirst({ where: { id: task.roomId, businessProfileId }, select: { id: true } });
         if (!room) throw new Error('Task room not found for this business.');
 
+        const at = new Date();
         const updated = await this.prisma.hotelHousekeepingTask.update({
             where: { id: taskId },
             data: {
                 status: 'COMPLETED',
-                completedAt: new Date(),
+                completedAt: at,
                 afterPhotoUrl: photoProofUrl,
                 description: notes,
             },
         });
 
-        // r34/F — CLEANING→AVAILABLE is a CONDITIONAL transition: if the
-        // room was re-occupied (walk-in/move) or re-blocked while housekeeping
-        // ran, the task completes but the room is NOT forced AVAILABLE — a
-        // bare update here used to be able to mark a currently-occupied room
-        // as available, silently desyncing the occupancy projection.
-        await this.prisma.hotelRoom.updateMany({
-            where: { id: room.id, businessProfileId, status: 'CLEANING', currentReservationId: null },
-            data: { status: 'AVAILABLE' },
-        });
+        await this._freeCleanedRoom(room.id, businessProfileId, at);
 
         return updated;
     }
@@ -324,12 +342,36 @@ class HotelOpsService {
             },
         });
 
-        // If failed, reopen the task
-        if (!passed) {
+        if (passed) {
+            // A passed inspection finishes the clean however the task got
+            // here (an inspector may pass a task nobody marked complete): the
+            // room moves on as with /complete. It used to stay CLEANING.
+            await this._freeCleanedRoom(task.roomId, businessProfileId);
+        } else {
+            // If failed, reopen the task. The room comes off sale (back to
+            // CLEANING) only when this task's clean is what put it on sale:
+            // its completion freed the room (the room's updatedAt is the
+            // task's completedAt, written together by _freeCleanedRoom) and
+            // nothing has written to the room since. It used to take any free
+            // AVAILABLE room off sale: a room that was already on sale before
+            // the task (a refresh of an available room), or one a later clean
+            // or stay has moved on since this stale task.
             await this.prisma.hotelHousekeepingTask.update({
                 where: { id: taskId },
                 data: { status: 'IN_PROGRESS' },
             });
+            if (task.completedAt) {
+                await this.prisma.hotelRoom.updateMany({
+                    where: {
+                        id: task.roomId,
+                        businessProfileId,
+                        status: 'AVAILABLE',
+                        currentReservationId: null,
+                        updatedAt: task.completedAt,
+                    },
+                    data: { status: 'CLEANING' },
+                });
+            }
         }
 
         return updated;

@@ -119,4 +119,40 @@ function requireEffectivePermission(...permissions) {
     };
 }
 
-module.exports = { requireEffectivePermission };
+// Any verified admin role, whatever its permissions: the role is resolved
+// from database state exactly as above and fails closed the same way (no
+// resolvable role 403, a resolution error 503). For reads every admin role
+// may make, where the handler then decides from req.effectiveAdminRole what
+// that role may see (adminRoleHolds).
+function requireEffectiveAdminRole() {
+    return async (req, res, next) => {
+        if (!req.user || !req.user.id) {
+            return res.status(401).json({ success: false, message: 'Authentication required.' });
+        }
+        let effectiveRole;
+        try {
+            effectiveRole = await rbac.resolveEffectiveAdminRole(req.app.get('prisma'), req.user.id);
+        } catch (err) {
+            logger.error({ err }, '[requireEffectiveAdminRole] effective-role resolution failed');
+            return res.status(503).json({ success: false, message: 'Authorization check unavailable. Try again.' });
+        }
+        if (!effectiveRole) {
+            return res.status(403).json({
+                success: false,
+                message: 'Your admin role could not be verified against the authoritative role source.',
+                yourRole: effectiveRole,
+            });
+        }
+        req.effectiveAdminRole = effectiveRole;
+        return next();
+    };
+}
+
+// Does the admin role this request was verified with (req.effectiveAdminRole,
+// set only by the gates above) hold `permission`? false when no gate ran.
+function adminRoleHolds(req, permission) {
+    const role = req && req.effectiveAdminRole;
+    return Boolean(role && rbac.checkAdminPermission({ id: req.user && req.user.id, role }, permission));
+}
+
+module.exports = { requireEffectivePermission, requireEffectiveAdminRole, adminRoleHolds };

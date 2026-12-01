@@ -228,7 +228,14 @@ const businessCancelReservation = async (prisma, { reservationId, businessProfil
 // so it takes the guest's QR, or an ID check (stayCheckInService, which holds
 // the money until the guest confirms). The rule lives here so no caller can
 // skip it.
-const checkInReservation = async (prisma, { reservationId, businessUserId, requireFreshClaim = false, method = 'MANUAL' }) => {
+//
+// businessProfileId is the business the caller acts for (businessActor or
+// requirePermission), and the reservation must be that business's own. It
+// was the owner's user id, compared with the reservation's business owner:
+// staff of one of an owner's businesses could act on the reservations of
+// the owner's other businesses. Businesses are compared by id, here, in
+// markNoShowReservation and in checkOutReservation.
+const checkInReservation = async (prisma, { reservationId, businessProfileId, requireFreshClaim = false, method = 'MANUAL' }) => {
     // A QR token is a ONE-USE credential; a staff retry on the same reservation
     // is not. `requireFreshClaim` keeps the convergent default for the manual
     // path and makes the token path refuse any use that did not itself perform
@@ -239,7 +246,7 @@ const checkInReservation = async (prisma, { reservationId, businessUserId, requi
         : null;
     return runConvergent(prisma, reservationId, 'CHECKED_IN', async (tx) => {
         const reservation = await loadAggregate(tx, reservationId);
-        if (!reservation || reservation.businessProfile?.userId !== businessUserId) {
+        if (!reservation || !businessProfileId || reservation.businessProfileId !== businessProfileId) {
             throw fail('RESERVATION_NOT_FOUND', 'Reservation not found.');
         }
         if (reservation.status === 'CHECKED_IN') {
@@ -275,11 +282,11 @@ const checkInReservation = async (prisma, { reservationId, businessUserId, requi
     }, { onConverge: refuseIfConverged });
 };
 
-const markNoShowReservation = async (prisma, { reservationId, businessUserId = null, worker = false }) =>
+const markNoShowReservation = async (prisma, { reservationId, businessProfileId = null, worker = false }) =>
     runConvergent(prisma, reservationId, 'NO_SHOW', async (tx) => {
         const reservation = await loadAggregate(tx, reservationId);
         if (!reservation) throw fail('RESERVATION_NOT_FOUND', 'Reservation not found.');
-        if (!worker && reservation.businessProfile?.userId !== businessUserId) {
+        if (!worker && (!businessProfileId || reservation.businessProfileId !== businessProfileId)) {
             throw fail('RESERVATION_NOT_FOUND', 'Reservation not found.');
         }
         if (reservation.status === 'NO_SHOW') return reservation;
@@ -353,10 +360,10 @@ const markNoShowReservation = async (prisma, { reservationId, businessUserId = n
         });
     });
 
-const checkOutReservation = async (prisma, { reservationId, businessUserId }) =>
+const checkOutReservation = async (prisma, { reservationId, businessProfileId }) =>
     runConvergent(prisma, reservationId, 'CHECKED_OUT', async (tx) => {
         const reservation = await loadAggregate(tx, reservationId);
-        if (!reservation || reservation.businessProfile?.userId !== businessUserId) {
+        if (!reservation || !businessProfileId || reservation.businessProfileId !== businessProfileId) {
             throw fail('RESERVATION_NOT_FOUND', 'Reservation not found.');
         }
         if (reservation.status === 'CHECKED_OUT') return reservation;

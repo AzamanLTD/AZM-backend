@@ -49,6 +49,7 @@ function getPrisma(req) {
 // adminBusinessScope validated it (req.adminBusinessScope is set there ONLY
 // for a genuine ADMIN + a real business id).
 const { resolveBusinessContext } = require('../middleware/requirePermission');
+const { findOwnedBusiness } = require('../services/ownedBusiness');
 const { nextDocumentNumber } = require('../services/businessOS/documentNumberService');
 const { audit } = require('../utils/audit');
 async function getBusinessProfileId(req) {
@@ -637,10 +638,43 @@ router.get('/time-off', requirePermission('shifts.view'), wrap(async (req, res) 
     res.json({ success: true, requests });
 }));
 
-router.post('/time-off', wrap(async (req, res) => {
+// Who a time-off request is for. It had no permission check and took the
+// employee from the body, so any member of staff could file leave for any
+// colleague. A member of staff files for themselves (their own active staff
+// record here); filing for someone else needs the right to decide time off
+// (shifts.approve_timeoff, checked by requirePermission, so the owner and a
+// full-access admin looking in may too).
+const timeOffFor = async (req, res, next) => {
+    try {
+        const bpId = await getBusinessProfileId(req);
+        const own = bpId
+            ? await getPrisma(req).businessEmployee.findFirst({
+                where: { businessProfileId: bpId, userId: req.user.id, status: 'ACTIVE' },
+                select: { id: true },
+            })
+            : null;
+        const named = req.body && req.body.employeeId ? String(req.body.employeeId) : null;
+        if (own && (!named || named === own.id)) {
+            req.timeOffEmployeeId = own.id;
+            return next();
+        }
+        if (!named) {
+            return res.status(403).json({ success: false, code: 'TIME_OFF_NOT_STAFF', message: 'You can request time off only as a member of staff of this business.' });
+        }
+        return requirePermission('shifts.approve_timeoff')(req, res, () => {
+            req.timeOffEmployeeId = named;
+            next();
+        });
+    } catch (err) {
+        logger.error({ err }, '[BusinessOS] time-off filer');
+        return res.status(500).json({ success: false, message: 'We could not check who this request is for. Try again.' });
+    }
+};
+
+router.post('/time-off', timeOffFor, wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const request = await svc.timeOffService.requestTimeOff({ ...req.body, businessProfileId: bpId });
+    const request = await svc.timeOffService.requestTimeOff({ ...req.body, employeeId: req.timeOffEmployeeId, businessProfileId: bpId });
     res.status(201).json({ success: true, request });
 }));
 
@@ -1431,6 +1465,7 @@ router.post('/transit/manifests/board', requirePermission('transit.manifests.man
     const result = await svc.transitOpsService.boardPassenger({
         bookingId: req.body && req.body.bookingId,
         azamanId: req.body && req.body.azamanId,
+        actorUserId: req.user.id,
     }, bpId);
     // The passenger hears at once (best effort): a boarding that was not them
     // is reported before the held fare is released.
@@ -1449,10 +1484,27 @@ router.get('/feedback', requirePermission('feedback.view'), wrap(async (req, res
     res.json({ success: true, summary });
 }));
 
+// Feedback is given in the caller's own name: the giver is the caller's own
+// active staff record in this business. It was req.body.fromEmployeeId, so
+// anyone with feedback.give could file feedback as a colleague. A body
+// naming someone else is refused; a caller with no staff record here (the
+// owner, an admin looking in) cannot give staff feedback, since a giver must
+// be a member of staff (EmployeeFeedback.giverEmployeeId).
 router.post('/feedback', requirePermission('feedback.give'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const feedback = await svc.feedbackService.createFeedback({ ...req.body, businessProfileId: bpId });
+    const own = await svc.prisma.businessEmployee.findFirst({
+        where: { businessProfileId: bpId, userId: req.user.id, status: 'ACTIVE' },
+        select: { id: true },
+    });
+    if (!own) {
+        return res.status(403).json({ success: false, code: 'FEEDBACK_GIVER_NOT_STAFF', message: 'Feedback is given in your own name as a member of staff, and you have no active staff record in this business.' });
+    }
+    const named = req.body && req.body.fromEmployeeId;
+    if (named && String(named) !== own.id) {
+        return res.status(403).json({ success: false, code: 'FEEDBACK_GIVER_NOT_YOU', message: 'You can only give feedback as yourself.' });
+    }
+    const feedback = await svc.feedbackService.createFeedback({ ...req.body, fromEmployeeId: own.id, businessProfileId: bpId });
     res.status(201).json({ success: true, feedback });
 }));
 
@@ -1846,8 +1898,8 @@ router.patch('/restaurant/inventory/:id', requirePermission('restaurant.inventor
     // GREATEST(0, currentStock + adjustment) preserves the documented
     // floor-at-zero adjustment semantics, and the tenant predicate is
     // mutation-level (a foreign item is indistinguishable from a missing
-    // one). An explicit `currentStock` body value stays an INTENTIONAL
-    // absolute replacement (unchanged semantics).
+    // one). An explicit `currentStock` total no longer replaces the stock
+    // (see below).
     if (adjustment !== undefined) {
         const adj = parseFloat(adjustment);
         if (!Number.isFinite(adj)) {
@@ -1865,8 +1917,25 @@ router.patch('/restaurant/inventory/:id', requirePermission('restaurant.inventor
         return res.json({ success: true, item });
     }
 
+    // Stock changes only through a restock (which books its cost) or an
+    // adjustment (the atomic change above). A `currentStock` total from the
+    // edit form was written as given: an edit saved after a restock put the
+    // old total back, wiping the restock while its supply-ledger entry
+    // stayed. A total that would change the stock is now refused, with
+    // nothing changed; the total the item already holds (an edit form sends
+    // it back with the other fields) is accepted and changes nothing.
+    if (currentStock !== undefined) {
+        const sent = parseFloat(currentStock);
+        if (!Number.isFinite(sent) || sent !== Number(existing.currentStock)) {
+            return res.status(409).json({
+                success: false,
+                code: 'STOCK_CHANGE_NEEDS_ADJUSTMENT',
+                message: 'Stock is changed by a restock or an adjustment (send adjustment: the change, such as -3), not by a new total: a total from an edit form can undo a restock made meanwhile. Nothing was changed.',
+                currentStock: existing.currentStock,
+            });
+        }
+    }
     const updateData = {};
-    if (currentStock !== undefined) updateData.currentStock = parseFloat(currentStock);
     if (minimumStock !== undefined) updateData.minimumStock = parseFloat(minimumStock);
     if (costPerUnit !== undefined) updateData.costPerUnit = parseFloat(costPerUnit);
     if (category !== undefined) updateData.category = category;
@@ -4381,18 +4450,46 @@ router.get('/analytics/customer', requirePermission('analytics.view'), wrap(asyn
     const dateFilter = startDate && endDate ? { gte: new Date(startDate), lte: new Date(endDate) } : undefined;
     const where = { businessProfileId: bpId, ...(dateFilter ? { createdAt: dateFilter } : {}) };
 
+    // Only orders the business was paid for count: PAID, DELIVERED and
+    // COMPLETED. Unpaid, cancelled, refunded and disputed orders were counted
+    // as orders and as revenue. Each currency is averaged over its own
+    // orders: the USDC average (avgOrderValue) divided the USDC total by the
+    // cedi orders too, whose money is in amountGhs. A NULL currency is a
+    // legacy USDC order.
+    const PAID_STATUSES = ['PAID', 'DELIVERED', 'COMPLETED'];
     const [orders, reviews] = await Promise.all([
-        svc.prisma.businessOrder.findMany({ where, select: { customerId: true, amountUsdc: true, createdAt: true, status: true } }),
+        svc.prisma.businessOrder.findMany({
+            where: { ...where, status: { in: PAID_STATUSES } },
+            select: { customerId: true, amountUsdc: true, amountGhs: true, currency: true, createdAt: true, status: true },
+        }),
         svc.prisma.businessReview.findMany({ where: { businessProfileId: bpId }, select: { rating: true, createdAt: true } }),
     ]);
 
     const customerMap = {};
     orders.forEach(o => { if (!customerMap[o.customerId]) customerMap[o.customerId] = []; customerMap[o.customerId].push(o); });
     const repeatRate = Object.values(customerMap).filter(arr => arr.length > 1).length / Math.max(Object.keys(customerMap).length, 1) * 100;
-    const avgOrderValue = orders.reduce((s, o) => s + parseFloat(o.amountUsdc || 0), 0) / Math.max(orders.length, 1);
+    const ghsOrders = orders.filter(o => o.currency === 'GHS');
+    const usdcOrders = orders.filter(o => o.currency !== 'GHS');
+    const sum = (rows, field) => rows.reduce((s, o) => s.plus(new Prisma.Decimal(String(o[field] ?? 0))), new Prisma.Decimal(0));
+    const revenueUsdc = sum(usdcOrders, 'amountUsdc');
+    const revenueGhs = sum(ghsOrders, 'amountGhs');
+    const avgOrderValue = usdcOrders.length ? revenueUsdc.div(usdcOrders.length).toNumber() : 0;
+    const avgOrderValueGhs = ghsOrders.length ? revenueGhs.div(ghsOrders.length).toDecimalPlaces(2).toNumber() : 0;
     const avgRating = reviews.reduce((s, r) => s + r.rating, 0) / Math.max(reviews.length, 1);
 
-    res.json({ data: { totalOrders: orders.length, uniqueCustomers: Object.keys(customerMap).length, repeatRate, avgOrderValue, avgRating, reviewCount: reviews.length } });
+    res.json({ data: {
+        totalOrders: orders.length,
+        uniqueCustomers: Object.keys(customerMap).length,
+        repeatRate,
+        avgOrderValue,
+        avgOrderValueGhs,
+        ordersUsdc: usdcOrders.length,
+        ordersGhs: ghsOrders.length,
+        revenueUsdc: revenueUsdc.toNumber(),
+        revenueGhs: revenueGhs.toNumber(),
+        avgRating,
+        reviewCount: reviews.length,
+    } });
 }));
 
 router.get('/analytics/operational', requirePermission('analytics.view'), wrap(async (req, res) => {
@@ -4579,9 +4676,7 @@ router.get("/messaging-config", requirePermission("settings.manage"), wrap(async
 // POST /api/business-os/messaging-config/whatsapp — connect/disconnect WhatsApp
 router.post("/messaging-config/whatsapp", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
     const { action, phoneNumber, apiKey } = req.body; // action: 'connect' | 'disconnect'
@@ -4614,9 +4709,7 @@ router.post("/messaging-config/whatsapp", requirePermission("settings.manage"), 
 // POST /api/business-os/messaging-config/sms — connect/disconnect SMS
 router.post("/messaging-config/sms", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
     const { action, apiKey, senderId, provider } = req.body;
@@ -4647,9 +4740,7 @@ router.post("/messaging-config/sms", requirePermission("settings.manage"), wrap(
 // POST /api/business-os/messaging-config/test — send a test message
 router.post("/messaging-config/test", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
     const { phoneNumber, channel } = req.body; // channel: 'whatsapp' | 'sms'
@@ -4705,9 +4796,7 @@ router.post("/messaging-config/test", requirePermission("settings.manage"), wrap
 // PATCH /api/business-os/messaging-config/preferences — update notification routing
 router.patch("/messaging-config/preferences", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
     const { preferences } = req.body; // { order_ready: { whatsapp: true, sms: false }, ... }

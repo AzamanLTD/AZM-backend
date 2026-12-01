@@ -67,7 +67,8 @@ describeOrSkip('money settings route authority (real PostgreSQL)', () => {
     const PASSWORD = 'Confirm-Pass-1';
     const PASSWORD_HASH = bcrypt.hashSync(PASSWORD, 4);
     const bearer = (user) => `Bearer ${jwt.sign({ id: user.id, role: 'ADMIN', tokenVersion: 0 }, JWT_SECRET)}`;
-    const body = { value: 120, note: 'authority test', password: PASSWORD };
+    // expectedRevisionId: the revision a change replaces (none yet: null).
+    const body = { value: 120, note: 'authority test', password: PASSWORD, expectedRevisionId: null };
     const revisions = () => prisma.adminMoneySettingRevision.count();
 
     const URL_BASE = '/api/admin/money-settings';
@@ -89,10 +90,13 @@ describeOrSkip('money settings route authority (real PostgreSQL)', () => {
 
     it('a write without the second factor is refused — and nothing is stored', async () => {
         const finance = await mkAssigned('FINANCE_ADMIN');
-        const noFactor = await request(app).put(`${URL_BASE}/quoteTtl.payment_topup`).set('Authorization', bearer(finance)).send({ value: 120, note: 'no second factor' });
+        // A change that is otherwise complete (it names the revision it
+        // replaces), so the refusal is the second factor's and not the
+        // precheck's, which runs first.
+        const noFactor = await request(app).put(`${URL_BASE}/quoteTtl.payment_topup`).set('Authorization', bearer(finance)).send({ value: 120, note: 'no second factor', expectedRevisionId: null });
         expect(noFactor.status).toBe(401);
         expect(noFactor.body.code).toBe('PASSWORD_REQUIRED');
-        const wrong = await request(app).put(`${URL_BASE}/quoteTtl.payment_topup`).set('Authorization', bearer(finance)).send({ value: 120, note: 'wrong', password: 'not-it' });
+        const wrong = await request(app).put(`${URL_BASE}/quoteTtl.payment_topup`).set('Authorization', bearer(finance)).send({ value: 120, note: 'wrong', password: 'not-it', expectedRevisionId: null });
         expect(wrong.status).toBe(401);
         expect(await revisions()).toBe(0);
     });
@@ -134,7 +138,7 @@ describeOrSkip('money settings route authority (real PostgreSQL)', () => {
 
     it('legacy ADMIN retains access (existing fallback policy, asserted so it is reviewable)', async () => {
         const legacy = await mkLegacyAdmin();
-        const res = await request(app).put(`${URL_BASE}/stepUpThresholdGhs`).set('Authorization', bearer(legacy)).send({ value: '25.00', note: 'legacy admin', password: PASSWORD });
+        const res = await request(app).put(`${URL_BASE}/stepUpThresholdGhs`).set('Authorization', bearer(legacy)).send({ value: '25.00', note: 'legacy admin', password: PASSWORD, expectedRevisionId: null });
         expect(res.status).toBeLessThan(300);
         expect(await revisions()).toBe(1);
     });

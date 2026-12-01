@@ -40,7 +40,7 @@ const actingFor = (anyOf, refusal) => {
     return async (req, res, next) => {
         if (req.adminBusinessScope) return adminScoped(req, res, next);
         try {
-            const actor = await resolveBusinessActor(req.app.get('prisma'), req.user, { anyOf });
+            const actor = await resolveBusinessActor(req.app.get('prisma'), req, { anyOf });
             if (!actor) return res.status(403).json({ success: false, message: refusal });
             req.businessProfileId = actor.businessProfileId;
             return next();

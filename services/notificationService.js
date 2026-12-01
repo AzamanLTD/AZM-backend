@@ -377,15 +377,18 @@ class NotificationService {
         // Secondary `id` sort breaks ties on createdAt (notification fan-out
         // can produce same-millisecond rows) so cursor pages don't skip or
         // duplicate.
+        // One row beyond the page is fetched to tell whether another page
+        // follows (hasMore); it is not returned.
         if (cursor) {
-            const notifications = await this.prisma.notification.findMany({
+            const fetched = await this.prisma.notification.findMany({
                 where,
                 orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-                take: limit,
+                take: limit + 1,
                 cursor: { id: String(cursor) },
                 skip: 1
             });
-            return { notifications, page: null, limit, total: null, mode: 'cursor' };
+            const notifications = fetched.slice(0, limit);
+            return { notifications, page: null, limit, total: null, mode: 'cursor', hasMore: fetched.length > limit };
         }
 
         // Legacy offset mode. Total is only computed on page 1 to spare the
@@ -396,14 +399,15 @@ class NotificationService {
             where,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
             skip,
-            take: limit
+            take: limit + 1
         });
         const countPromise = page === 1
             ? this.prisma.notification.count({ where })
             : Promise.resolve(null);
-        const [notifications, total] = await Promise.all([findPromise, countPromise]);
+        const [fetched, total] = await Promise.all([findPromise, countPromise]);
+        const notifications = fetched.slice(0, limit);
 
-        return { notifications, total, page, limit, mode: 'offset' };
+        return { notifications, total, page, limit, mode: 'offset', hasMore: fetched.length > limit };
     }
 
     async markAsRead(notificationId, userId) {

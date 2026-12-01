@@ -71,7 +71,7 @@ function hotel({ serviceItemId = 'room-1', roomOfBusiness = true, room: roomOver
 describe('D1. hotel check-out', () => {
     test('frees the room and creates the checkout clean in the same transaction', async () => {
         const { prisma, room, tasks, finishClean } = hotel();
-        const out = await checkOutReservation(prisma, { reservationId: 'res-1', businessUserId: 9 });
+        const out = await checkOutReservation(prisma, { reservationId: 'res-1', businessProfileId: 'bp-1' });
         expect(out.status).toBe('CHECKED_OUT');
         expect(room.currentReservationId).toBeNull();
         expect(room.checkedInAt).toBeNull();
@@ -87,7 +87,7 @@ describe('D1. hotel check-out', () => {
     test('a reservation that is not a stay in one of the business\'s rooms checks out as before', async () => {
         for (const opts of [{ serviceItemId: null }, { roomOfBusiness: false }]) {
             const { prisma, room, tasks } = hotel(opts);
-            const out = await checkOutReservation(prisma, { reservationId: 'res-1', businessUserId: 9 });
+            const out = await checkOutReservation(prisma, { reservationId: 'res-1', businessProfileId: 'bp-1' });
             expect(out.status).toBe('CHECKED_OUT');
             expect(room.status).toBe('OCCUPIED');
             expect(tasks).toEqual([]);
@@ -100,7 +100,7 @@ describe('D1. hotel check-out', () => {
         ['held by nobody', null],
     ])('a. an out-of-service room %s stays MAINTENANCE, also after its clean', async (_w, holder) => {
         const { prisma, room, tasks, finishClean } = hotel({ room: { status: 'MAINTENANCE', currentReservationId: holder, ...(holder ? {} : { checkedInAt: null, checkoutDueAt: null }) } });
-        await checkOutReservation(prisma, { reservationId: 'res-1', businessUserId: 9 });
+        await checkOutReservation(prisma, { reservationId: 'res-1', businessProfileId: 'bp-1' });
         expect(room.status).toBe('MAINTENANCE');
         expect(room.currentReservationId).toBeNull();
         expect(room.checkedInAt).toBeNull();
@@ -111,7 +111,7 @@ describe('D1. hotel check-out', () => {
 
     test.each(['PENDING', 'IN_PROGRESS'])('b. with a %s clean already open, the room is CLEANING for it and finishing it frees the room', async (status) => {
         const { prisma, room, tasks, finishClean } = hotel({ openTask: { id: 'open-1', status, taskType: 'STAYOVER_CLEAN' } });
-        await checkOutReservation(prisma, { reservationId: 'res-1', businessUserId: 9 });
+        await checkOutReservation(prisma, { reservationId: 'res-1', businessProfileId: 'bp-1' });
         expect(tasks.map((t) => t.id)).toEqual(['open-1']);
         expect(room.status).toBe('CLEANING');
         await finishClean('open-1');
@@ -120,7 +120,7 @@ describe('D1. hotel check-out', () => {
 
     test('c. a room another stay holds is left alone and gets no checkout clean', async () => {
         const { prisma, room, tasks } = hotel({ room: { status: 'OCCUPIED', currentReservationId: 'walk-in-2' } });
-        const out = await checkOutReservation(prisma, { reservationId: 'res-1', businessUserId: 9 });
+        const out = await checkOutReservation(prisma, { reservationId: 'res-1', businessProfileId: 'bp-1' });
         expect(out.status).toBe('CHECKED_OUT');
         expect(room).toEqual(expect.objectContaining({ status: 'OCCUPIED', currentReservationId: 'walk-in-2' }));
         expect(tasks).toEqual([]);

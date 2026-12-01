@@ -35,7 +35,7 @@ exports.getBusinessStats = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const userId = req.user.id;
-        const profile = await _ownedProfile(prisma, req.user, ORDER_READ);
+        const profile = await _ownedProfile(prisma, req, ORDER_READ);
         if (!profile) {
             return res.status(403).json({ success: false, message: 'You do not have permission for this business\'s orders.' });
         }
@@ -57,7 +57,7 @@ exports.listBusinessOrders = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const userId = req.user.id;
-        const profile = await _ownedProfile(prisma, req.user, ORDER_READ);
+        const profile = await _ownedProfile(prisma, req, ORDER_READ);
         if (!profile) {
             return res.status(403).json({ success: false, message: 'You do not have permission for this business\'s orders.' });
         }
@@ -91,7 +91,7 @@ exports.getOrder = async (req, res) => {
         const { orderId } = req.params;
 
         const order = await businessOrderService.getOrder(prisma, { orderId });
-        const profile = order ? await _ownedProfile(prisma, req.user, ORDER_READ) : null;
+        const profile = order ? await _ownedProfile(prisma, req, ORDER_READ) : null;
         const isOwner = Boolean(order && profile && profile.id === order.businessProfileId);
         const isCustomer = Boolean(order && userId === order.customerId);
         // Someone who may not see the order is answered exactly as if it did
@@ -118,7 +118,7 @@ exports.markDelivered = async (req, res) => {
         const { orderId } = req.params;
         const { deliveryNotes } = req.body;
 
-        const profile = await _ownedProfile(prisma, req.user, ORDER_WORK);
+        const profile = await _ownedProfile(prisma, req, ORDER_WORK);
         if (!profile) {
             return res.status(403).json({ success: false, message: 'You do not have permission for this business\'s orders.' });
         }

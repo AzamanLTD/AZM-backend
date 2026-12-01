@@ -9,7 +9,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
-const { parsePagination, buildPageEnvelope } = require('../utils/pagination');
+const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 
 // ── Helper ───────────────────────────────────────────────────────────────────
 
@@ -247,15 +247,15 @@ exports.getChatHistory = async (req, res) => {
         }
 
         // Cursor mode — newest-first window.
-        const messages = await prisma.message.findMany({
+        const { rows: messages, more } = splitProbe(await prisma.message.findMany({
             where:   { conversationId: conversation.id },
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            take,
+            take: probeTake(take),
             include: { sender: { select: { id: true, username: true, role: true } } },
             ...(cursor ? { cursor: { id: String(cursor) }, skip: 1 } : {})
-        });
+        }), take);
 
-        const envelope = buildPageEnvelope(messages, take, mode, page);
+        const envelope = buildPageEnvelope(messages, take, mode, page, undefined, { more });
 
         return res.status(200).json({
             success: true,

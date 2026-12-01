@@ -25,10 +25,7 @@ const bizNotificationService = require('../services/bizNotificationService');
  * may see it is for the owner to decide.
  */
 async function _ownedProfile(prisma, userId) {
-    return prisma.businessProfile.findFirst({
-        where: { userId },
-        select: { id: true }
-    });
+    return require('../services/ownedBusiness').findOwnedBusiness(prisma, userId, { select: { id: true } });
 }
 
 // =============================================================================

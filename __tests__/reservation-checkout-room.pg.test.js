@@ -28,7 +28,7 @@ run('reservation check-out releases the hotel room (PostgreSQL)', () => {
     const ref = () => `RES-CO-${Date.now()}-${++seq}`;
 
     test('the room needs cleaning, is held by nobody, and has its checkout clean', async () => {
-        const { owner, biz } = await seedBusiness(prisma);
+        const { biz } = await seedBusiness(prisma);
         const guest = await seedUser(prisma);
         const room = await prisma.hotelRoom.create({ data: { businessProfileId: biz.id, roomNumber: '301', roomType: 'STANDARD', basePriceUsdc: 60 } });
         const start = new Date(Date.now() - 2 * 864e5);
@@ -39,7 +39,7 @@ run('reservation check-out releases the hotel room (PostgreSQL)', () => {
         await prisma.hotelRoom.update({ where: { id: room.id }, data: { status: 'OCCUPIED', currentReservationId: reservation.id, checkedInAt: start } });
 
         const { checkOutReservation } = require('../services/reservationLifecycleService');
-        const out = await checkOutReservation(prisma, { reservationId: reservation.id, businessUserId: owner.id });
+        const out = await checkOutReservation(prisma, { reservationId: reservation.id, businessProfileId: biz.id });
         expect(out.status).toBe('CHECKED_OUT');
 
         const after = await prisma.hotelRoom.findUnique({ where: { id: room.id } });
@@ -60,13 +60,13 @@ run('reservation check-out releases the hotel room (PostgreSQL)', () => {
         } });
         return { owner, biz, guest, room, reservation, start };
     }
-    const checkOut = (reservation, owner) => require('../services/reservationLifecycleService')
-        .checkOutReservation(prisma, { reservationId: reservation.id, businessUserId: owner.id });
+    const checkOut = (reservation, biz) => require('../services/reservationLifecycleService')
+        .checkOutReservation(prisma, { reservationId: reservation.id, businessProfileId: biz.id });
 
     test('an out-of-service room the stay held stays MAINTENANCE, with the hold released', async () => {
-        const { owner, room, reservation, start } = await stayInRoom();
+        const { biz, room, reservation, start } = await stayInRoom();
         await prisma.hotelRoom.update({ where: { id: room.id }, data: { status: 'MAINTENANCE', currentReservationId: reservation.id, checkedInAt: start } });
-        await checkOut(reservation, owner);
+        await checkOut(reservation, biz);
         const after = await prisma.hotelRoom.findUnique({ where: { id: room.id } });
         expect(after.status).toBe('MAINTENANCE');
         expect(after.currentReservationId).toBeNull();
@@ -74,23 +74,23 @@ run('reservation check-out releases the hotel room (PostgreSQL)', () => {
     });
 
     test('with a clean already open, the room is CLEANING for it and no second task is made', async () => {
-        const { owner, biz, room, reservation, start } = await stayInRoom();
+        const { biz, room, reservation, start } = await stayInRoom();
         await prisma.hotelRoom.update({ where: { id: room.id }, data: { status: 'OCCUPIED', currentReservationId: reservation.id, checkedInAt: start } });
         const open = await prisma.hotelHousekeepingTask.create({ data: { businessProfileId: biz.id, roomId: room.id, taskType: 'DAILY_REFRESH' } });
-        await checkOut(reservation, owner);
+        await checkOut(reservation, biz);
         expect((await prisma.hotelRoom.findUnique({ where: { id: room.id } })).status).toBe('CLEANING');
         const tasks = await prisma.hotelHousekeepingTask.findMany({ where: { roomId: room.id } });
         expect(tasks.map((t) => t.id)).toEqual([open.id]);
     });
 
     test('a room another stay holds is left alone and gets no checkout clean', async () => {
-        const { owner, biz, guest, room, reservation } = await stayInRoom();
+        const { biz, guest, room, reservation } = await stayInRoom();
         const walkIn = await prisma.reservation.create({ data: {
             reservationRef: ref(), businessProfileId: biz.id, customerId: guest.id,
             status: 'CHECKED_IN', startDatetime: new Date(Date.now() + 60e3), endDatetime: new Date(Date.now() + 864e5), amountUsdc: 60,
         } });
         await prisma.hotelRoom.update({ where: { id: room.id }, data: { status: 'OCCUPIED', currentReservationId: walkIn.id, checkedInAt: new Date() } });
-        const out = await checkOut(reservation, owner);
+        const out = await checkOut(reservation, biz);
         expect(out.status).toBe('CHECKED_OUT');
         const after = await prisma.hotelRoom.findUnique({ where: { id: room.id } });
         expect(after.status).toBe('OCCUPIED');
@@ -99,14 +99,14 @@ run('reservation check-out releases the hotel room (PostgreSQL)', () => {
     });
 
     test('a reservation that is not a room stay checks out with no room or task change', async () => {
-        const { owner, biz } = await seedBusiness(prisma);
+        const { biz } = await seedBusiness(prisma);
         const guest = await seedUser(prisma);
         const reservation = await prisma.reservation.create({ data: {
             reservationRef: ref(), businessProfileId: biz.id, customerId: guest.id,
             status: 'CHECKED_IN', startDatetime: new Date(Date.now() - 36e5), endDatetime: new Date(), amountUsdc: 20,
         } });
         const { checkOutReservation } = require('../services/reservationLifecycleService');
-        const out = await checkOutReservation(prisma, { reservationId: reservation.id, businessUserId: owner.id });
+        const out = await checkOutReservation(prisma, { reservationId: reservation.id, businessProfileId: biz.id });
         expect(out.status).toBe('CHECKED_OUT');
         expect(await prisma.hotelHousekeepingTask.count({ where: { businessProfileId: biz.id } })).toBe(0);
     });
