@@ -8,6 +8,7 @@
 
 const logger = require('../src/config/logger');
 const { withOrderTrackingMutation } = require('../services/orderTrackingMutationSafeService');
+const { isTillOrder } = require('../src/lib/tillOrder');
 
 const wrap = (fn) => async (req, res) => {
     try { await fn(req, res); }
@@ -28,7 +29,9 @@ const assertOrderParticipant = async (prisma, orderId, userId) => {
     });
 
     if (!order) return { order: null, authorized: false };
-    if (order.customerId === userId) return { order, authorized: true };
+    // A till sale is nobody's purchase: the person an old till sale was
+    // recorded against (the cashier) is not its customer.
+    if (order.customerId === userId && !isTillOrder(order)) return { order, authorized: true };
 
     // The business's side: the owner, or staff with an orders right
     // (services/businessActor). It used to select BusinessProfile.ownerId,
@@ -237,8 +240,9 @@ exports.updateStatus = wrap(async function updateStatus(req, res) {
     );
 
     const notificationService = req.app.get('notificationService');
-    // A walk-in sale (customerId NULL) has no customer to notify.
-    if (notificationService && order.customerId != null) {
+    // A walk-in sale (customerId NULL) has no customer to notify, and an old
+    // till sale's recorded customer is the cashier, not a customer.
+    if (notificationService && order.customerId != null && !isTillOrder(order)) {
         await notificationService.sendToUser(order.customerId, {
             type: 'ORDER_TRACKING',
             title: `Order ${order.orderRef} — ${status.trim()}`,
