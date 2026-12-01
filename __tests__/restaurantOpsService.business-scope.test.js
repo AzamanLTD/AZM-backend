@@ -116,7 +116,7 @@ describe('RestaurantOpsService business scoping', () => {
             .rejects.toThrow('Kitchen order not found.');
         expect(prisma.kitchenOrder.findFirst).toHaveBeenCalledWith({
             where: { id: 'order-b', businessProfileId: bpA },
-            select: { id: true },
+            select: { id: true, status: true, startedAt: true },
         });
         expect(prisma.kitchenOrder.update).not.toHaveBeenCalled();
     });
@@ -127,7 +127,8 @@ describe('RestaurantOpsService business scoping', () => {
         const prisma = {
             businessEmployee: { findFirst: jest.fn().mockResolvedValue(employee) },
             kitchenOrder: {
-                findFirst: jest.fn().mockResolvedValue({ id: 'order-a' }),
+                // A NEW ticket: assigning a chef starts it (PREPARING).
+                findFirst: jest.fn().mockResolvedValue({ id: 'order-a', status: 'NEW', startedAt: null }),
                 update: jest.fn().mockResolvedValue(updated),
             },
         };
