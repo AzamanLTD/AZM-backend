@@ -116,7 +116,8 @@ exports.listMyProducts = async (req, res) => {
     }
 };
 
-// PUBLIC: no cost, supplier or media.studio (publicProductView).
+// PUBLIC: the public view of the product (publicProductView). A failure is
+// logged and answered with a generic message: no database text goes out.
 exports.getProduct = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
@@ -128,7 +129,8 @@ exports.getProduct = async (req, res) => {
         if (!product) return res.status(404).json({ success: false, message: 'Product not found.' });
         return res.status(200).json({ success: true, product: publicProductView(product) });
     } catch (err) {
-        return res.status(400).json({ success: false, message: err.message });
+        logger.error({ err: err }, '[getProduct] error');
+        return res.status(500).json({ success: false, message: 'We could not load this product. Try again.' });
     }
 };
 
@@ -214,11 +216,12 @@ exports.listProductsByBizId = async (req, res) => {
             limit,
             cursor
         });
-        result.products = result.products.map(publicProductView);   // PUBLIC: no cost, supplier or media.studio
+        result.products = result.products.map(publicProductView);   // PUBLIC: the public view
 
         return res.status(200).json({ success: true, ...result });
     } catch (err) {
+        // PUBLIC: logged, and a generic answer; no database text goes out.
         logger.error({ err: err }, '[listProductsByBizId] error');
-        return res.status(400).json({ success: false, message: err.message });
+        return res.status(500).json({ success: false, message: 'We could not load these products. Try again.' });
     }
 };

@@ -181,7 +181,7 @@ exports.getPublicMenu = async (req, res) => {
             orderBy: { totalOrders: 'desc' },
         });
 
-        // PUBLIC: products without cost, supplier or media.studio (services/productMedia).
+        // PUBLIC: the public view of each product (services/productMedia).
         const { publicProductView } = require('../services/productMedia');
         return res.status(200).json({
             success: true,
@@ -190,7 +190,8 @@ exports.getPublicMenu = async (req, res) => {
             uncategorised: uncategorised.map(publicProductView),
         });
     } catch (err) {
+        // PUBLIC: logged, and a generic answer; no database text goes out.
         logger.error({ err: err }, '[getPublicMenu]');
-        return res.status(500).json({ success: false, message: err.message });
+        return res.status(500).json({ success: false, message: 'We could not load this menu. Try again.' });
     }
 };

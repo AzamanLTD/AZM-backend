@@ -42,12 +42,12 @@ const req = (method) => ({
 
 beforeEach(() => logger.error.mockClear());
 
+// The owner's own section routes (signed in) answer with the error's text.
 test.each([
     ['createSection', 'POST'],
     ['listMySections', 'GET'],
     ['updateSection', 'PATCH'],
     ['deleteSection', 'DELETE'],
-    ['getPublicMenu', 'GET'],
 ])('%s logs the failure and answers 500', async (handler, method) => {
     const r = res();
     await expect(ctrl[handler](req(method), r)).resolves.not.toThrow();
@@ -56,5 +56,18 @@ test.each([
     expect(logger.error).toHaveBeenCalledWith(
         { err: expect.objectContaining({ message: 'database unavailable' }) },
         `[${handler}]`,
+    );
+});
+
+// The public menu logs the real error and answers a generic message
+// (public-read-error-paths covers it with the other public reads).
+test('getPublicMenu logs the failure and answers 500 without the database text', async () => {
+    const r = res();
+    await expect(ctrl.getPublicMenu(req('GET'), r)).resolves.not.toThrow();
+    expect(r.statusCode).toBe(500);
+    expect(r.body).toEqual({ success: false, message: 'We could not load this menu. Try again.' });
+    expect(logger.error).toHaveBeenCalledWith(
+        { err: expect.objectContaining({ message: 'database unavailable' }) },
+        '[getPublicMenu]',
     );
 });
