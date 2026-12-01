@@ -86,7 +86,11 @@ async function counts(limiters, person, address) {
     }
     return out;
 }
-const only = (limiters, expected) => Object.fromEntries(limiters.TIERS.map((t) => [t, expected[t] || 0]));
+// The per-address ceiling counts every request the general limiter counts.
+const only = (limiters, expected) => {
+    const withCeiling = { generalAddress: expected.general || 0, ...expected };
+    return Object.fromEntries(limiters.TIERS.map((t) => [t, withCeiling[t] || 0]));
+};
 
 // ── 1. Each limiter counts a request exactly once ───────────────────────────
 describe('one request, one count per limiter', () => {
@@ -143,6 +147,8 @@ describe('one request, one count per limiter', () => {
         ['a control-plane request (four routers on one prefix)', 'get', '/api/admin/control-plane/summary', { general: 1 }],
         ['a storefront request (eight routers on one prefix)', 'get', '/api/storefront/me/draft', { general: 1 }],
         ['a payment provider callback', 'post', '/api/deposit/fiat/webhook', { webhook: 1 }],
+        ['a passkey sign-in', 'post', '/api/security/webauthn/login/begin', { general: 1, auth: 1 }],
+        ['another security request', 'get', '/api/security/webauthn/credentials', { general: 1 }],
     ])('%s is counted once by each limiter that applies, and by no other', async (what, method, url, expected) => {
         const person = freshPerson();
         const address = freshAddress();
@@ -171,6 +177,49 @@ describe('one request, one count per limiter', () => {
         expect(await limiters.__hitsForTest('businessMoney', `user_${victim}`)).toBe(0);
         expect(await limiters.__hitsForTest('general', address)).toBe(2);
         expect(await limiters.__hitsForTest('businessMoney', address)).toBe(1);
+    });
+
+    test('an expired token is counted against the sender\'s address, not the person it names', async () => {
+        const person = freshPerson();
+        const address = freshAddress();
+        const expired = `Bearer ${jwt.sign({ id: person, tokenVersion: 0, exp: Math.floor(Date.now() / 1000) - 60 }, process.env.JWT_SECRET)}`;
+        await request(app).get('/api/business-os/employees/me').set('X-Forwarded-For', address).set('Authorization', expired);
+        expect(await limiters.__hitsForTest('general', `user_${person}`)).toBe(0);
+        expect(await limiters.__hitsForTest('general', address)).toBe(1);
+    });
+});
+
+// ── 1b. Tokens of many accounts do not multiply what one address may send ──
+describe('one address, many accounts', () => {
+    test(`one address is held to the ceiling, however many accounts' tokens it sends`, async () => {
+        const { app, limiters } = buildRegistry();
+        const ceiling = limiters.GENERAL_ADDRESS_CEILING;
+        expect(ceiling).toBe(600);
+        const address = freshAddress();
+        // 50 requests per account stay under each person's 60.
+        const people = Array.from({ length: ceiling / 50 }, () => freshPerson());
+        const statuses = [];
+        for (const person of people) {
+            for (let i = 0; i < 50; i += 1) statuses.push((await send(app, { url: '/api/users/lookup/AZ-1', person, address })).status);
+        }
+        expect(statuses).toEqual(Array(ceiling).fill(200));
+        const next = await send(app, { url: '/api/users/lookup/AZ-1', person: freshPerson(), address });
+        expect(next.status).toBe(429);
+        // Another address is not held by it.
+        expect((await send(app, { url: '/api/users/lookup/AZ-1', person: freshPerson(), address: freshAddress() })).status).toBe(200);
+    });
+
+    test('passkey sign-in is held to 5 a minute per address, whatever tokens are attached', async () => {
+        const { app } = buildRegistry();
+        const address = freshAddress();
+        const statuses = [];
+        for (let i = 0; i < 6; i += 1) {
+            statuses.push((await send(app, { method: 'post', url: '/api/security/webauthn/login/begin', person: freshPerson(), address })).status);
+        }
+        expect(statuses.slice(0, 5)).toEqual(Array(5).fill(200));
+        expect(statuses[5]).toBe(429);
+        // Finishing a passkey sign-in is the same allowance.
+        expect((await send(app, { method: 'post', url: '/api/security/webauthn/login/finish', address })).status).toBe(429);
     });
 });
 
@@ -308,6 +357,7 @@ describe('a restaurant on one connection', () => {
         // the end: the venue's screens share one connection.
         expect(sent).toBeGreaterThan(120);
         for (const [person] of day) expect(await limiters.__hitsForTest('general', `user_${person}`)).toBeLessThan(60);
+        expect(await limiters.__hitsForTest('generalAddress', address)).toBeLessThan(limiters.GENERAL_ADDRESS_CEILING / 3);
         // The waiter's screen used none of the waiter's money allowance, and
         // the cashier's sales none of the cashier's wallet allowance.
         expect(await limiters.__hitsForTest('financial', `user_${waiter}`)).toBe(0);
@@ -401,6 +451,8 @@ describe('the money route lists', () => {
         expect(REGISTRY).toMatch(/mountBusinessOS\(app, \{ businessMoneyLimiter, generalLimiter \}\);/);
         expect(REGISTRY).toMatch(/limitRoutes\(businessMoneyLimiter, BUSINESS_OS_MONEY_ROUTES\)/);
         expect(REGISTRY).not.toMatch(/app\.use\('\/api\/dine-in', financialLimiter/);
+        expect(REGISTRY).toMatch(/const passkeyLoginLimit = limitRoutes\(authLimiter, PASSKEY_LOGIN_ROUTES\);/);
+        expect(REGISTRY).toMatch(/app\.use\('\/api\/security', generalLimiter, passkeyLoginLimit, require\('\.\.\/\.\.\/routes\/securityRoutes'\)\);/);
         const server = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
         expect(server).toMatch(/mountRoutes\(app, \{[^}]*\bbusinessMoneyLimiter\b/);
     });

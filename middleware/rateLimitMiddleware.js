@@ -109,21 +109,17 @@ const _failOpen = (limiter) => (req, res, next) => {
 //
 // Each tier gets its own memory limiter, built from its own options. A shared
 // one would key one tier's requests with another's key generator and count
-// two tiers' requests against one counter.
+// two tiers' requests against one counter. It is built here, when the module
+// loads: express-rate-limit expects its limiters to be created up front, not
+// during a request (it logs ERR_ERL_CREATED_IN_REQUEST_HANDLER otherwise).
 const _failSafe = (label, limiter, opts) => {
-    let memory = null;
-    const memoryLimiter = () => {
-        if (!memory) {
-            // Same thresholds; explicitly memory store, no Redis store.
-            const { store, ...rest } = opts;
-            memory = rateLimit(rest);
-        }
-        return memory;
-    };
+    // Same thresholds; explicitly memory store, no Redis store.
+    const { store, ...memoryOpts } = opts;
+    const memory = rateLimit(memoryOpts);
     return (req, res, next) => {
         const fallback = () => {
             logger.warn(`[RateLimit] ${label} tier degrading to in-process memory limiter (Redis unavailable)`);
-            memoryLimiter()(req, res, (err) => {
+            memory(req, res, (err) => {
                 // The memory store cannot fail; any error here is a bug — fail
                 // open rather than 500 a request over our own protection bug.
                 if (err) {
@@ -275,13 +271,37 @@ const businessMoneyLimiter = _countOnce('businessMoney', _failSafe('Business mon
 // whose dashboard, kitchen screen and dine-in screen share the venue's
 // connection sends about 50 requests a minute between them with nobody
 // touching anything, and the next page load was refused.
-const generalLimiter = _countOnce('general', _failOpen(_tier('general', rateLimit(_opts({
+//
+// One address is still held to GENERAL_ADDRESS_CEILING requests a minute,
+// signed in or not, so that tokens from many accounts cannot multiply what
+// one address may send. The ceiling counts in each instance's memory (no
+// Redis store, so it adds no Redis command to every request; N instances →
+// N× the ceiling), and adds no rate-limit headers: the person's limit is the
+// one a client sees.
+const GENERAL_ADDRESS_CEILING = 600;
+const _addressKey = (req) => ipKeyGenerator(req.ip || req.socket?.remoteAddress || 'unknown');
+const generalAddressCeiling = _tier('generalAddress', rateLimit({
+    windowMs: 60_000,
+    max: GENERAL_ADDRESS_CEILING,
+    standardHeaders: false,
+    legacyHeaders: false,
+    keyGenerator: _addressKey,
+    message: { success: false, message: 'Too many requests from this network. Please try again shortly.' },
+}));
+const generalPerPerson = _failOpen(_tier('general', rateLimit(_opts({
     windowMs: 60_000,
     max: 60,
     prefix: 'rl:gen:',
     keyGenerator: _personKey,
     message: 'Rate limit exceeded. Please try again shortly.',
-})))));
+}))));
+const generalLimiter = _countOnce('general', (req, res, next) => generalAddressCeiling(req, res, (err) => {
+    // The memory store cannot fail; any error here is a bug — fail open.
+    if (err) {
+        logger.error({ err: err.message }, '[RateLimit] General address ceiling error — failing open');
+    }
+    return generalPerPerson(req, res, next);
+}));
 
 // ── E2EE BUNDLE CLAIM: 10 claims per 15 min per (claimant, target) pair ──────
 // r40.3 (audit P1 — OPK exhaustion): every successful GET /api/e2ee/keys/:userId
@@ -339,6 +359,7 @@ module.exports = {
     __setRedisErroringForTest,
     __hitsForTest,
     TIERS: Object.freeze([..._tiers.keys()]),
+    GENERAL_ADDRESS_CEILING,
     authLimiter,
     sessionLimiter,
     financialLimiter,

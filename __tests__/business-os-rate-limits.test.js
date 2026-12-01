@@ -160,6 +160,9 @@ describe('routes that move money', () => {
         for (const [m, p] of registry.BUSINESS_MONEY_ROUTES) expect([m, p, business.has(`${m} ${p}`)]).toEqual([m, p, true]);
         const dineIn = served([require('../routes/dineInRoutes')]);
         for (const [m, p] of registry.DINE_IN_MONEY_ROUTES) expect([m, p, dineIn.has(`${m} ${p}`)]).toEqual([m, p, true]);
+        // Not money, but listed the same way: passkey sign-in, behind the login limiter.
+        const security = served([require('../routes/securityRoutes')]);
+        for (const [m, p] of registry.PASSKEY_LOGIN_ROUTES) expect([m, p, security.has(`${m} ${p}`)]).toEqual([m, p, true]);
     });
 
     test("use a money bucket of their own, not the person's wallet bucket", async () => {

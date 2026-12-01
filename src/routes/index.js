@@ -54,7 +54,11 @@ function mountRoutes(app, {
     app.use('/api/payout-destinations', generalLimiter, require('../../routes/payoutDestinationRoutes'));
     app.use('/api/bank-beneficiaries', financialLimiter, require('../../routes/bankBeneficiaryRoutes'));
     app.use('/api/admin/chat', generalLimiter, require('../../routes/adminChatRoutes'));
-    app.use('/api/security', generalLimiter, require('../../routes/securityRoutes'));
+    // Passkey sign-in is a sign-in attempt, made before anyone is signed in:
+    // the login limiter (5 a minute per address) is on it as on passwords.
+    // Built on its own line for scripts/route-checker.
+    const passkeyLoginLimit = limitRoutes(authLimiter, PASSKEY_LOGIN_ROUTES);
+    app.use('/api/security', generalLimiter, passkeyLoginLimit, require('../../routes/securityRoutes'));
     // §WP-H G: action-bound step-up capability (challenge + grant issuance).
     app.use('/api/step-up', financialLimiter, require('../../routes/stepUpRoutes'));
     app.use('/api/users', generalLimiter, require('../../routes/userRoutes'));
@@ -273,6 +277,17 @@ const AUTH_CREDENTIAL_ROUTES = Object.freeze([
 ]);
 
 /**
+ * /api/security passkey sign-in (routes/securityRoutes): no sign-in needed,
+ * and its answer shows whether an email has a passkey. The general limit is
+ * counted per person, so a sender attaching tokens of several accounts would
+ * get 60 a minute per account; the login limiter counts per address.
+ */
+const PASSKEY_LOGIN_ROUTES = Object.freeze([
+    ['post', '/webauthn/login/begin'],
+    ['post', '/webauthn/login/finish'],
+]);
+
+/**
  * /api/auth requests that carry a session, not a password: restoring a
  * portal session (each page load), refreshing the app's token, signing out.
  * The refresh token is the credential; they have their own limiter.
@@ -338,6 +353,7 @@ module.exports = {
     mountBusinessOS,
     AUTH_CREDENTIAL_ROUTES,
     AUTH_SESSION_ROUTES,
+    PASSKEY_LOGIN_ROUTES,
     BUSINESS_OS_MONEY_ROUTES,
     BUSINESS_MONEY_ROUTES,
     DINE_IN_MONEY_ROUTES,
