@@ -89,8 +89,9 @@ runs.
 - **Parameters:** only `sslmode`, `sslcert`, `sslrootcert`, `application_name`,
   `connect_timeout`, `schema` (`public` only) and `channel_binding` (`disable`,
   `prefer` or `require`). Neon adds `channel_binding=require` to the connection
-  strings it hands out. Anything else, such as `pgbouncer` or `connection_limit`,
-  is refused.
+  strings it hands out. Each may appear once: a repeated key is refused, because
+  the database libraries keep its last value. Anything else, such as `pgbouncer`
+  or `connection_limit`, is refused.
 - **Refusals:** a refusal names a refused parameter, when the name is on the
   guard's fixed list, or says which part of the identity differs. It never prints
   a value, a host or a credential.

@@ -336,6 +336,11 @@ describe('malformed and parameterised URLs are refused, not interpreted', () => 
         ['unknown pooler directive', `${PROD_URL}?pgbouncer=true`],
         ['channel_binding with a value libpq does not know', `${PROD_URL}?sslmode=require&channel_binding=evil`],
         ['a second channel_binding with a bad value', `${PROD_URL}?channel_binding=require&channel_binding=evil`],
+        ['a second schema after a public one', `${PROD_URL}?schema=public&schema=evil`],
+        ['a repeated sslmode', `${PROD_URL}?sslmode=require&sslmode=disable`],
+        ['an empty channel_binding', `${PROD_URL}?channel_binding=`],
+        ['a percent-encoded channel_binding name with a bad value', `${PROD_URL}?channel%5Fbinding=evil`],
+        ['channel_binding in another case', `${PROD_URL}?Channel_Binding=require`],
     ])('%s is refused', (_label, url) => {
         const v = evaluateReleaseTarget(approvedDeploy({ DATABASE_URL: url }));
         expect(v.allowed).toBe(false);
@@ -392,6 +397,16 @@ describe('a refusal says what to fix, in fixed words only', () => {
         expect(v.reason).toContain('parameters the release does not accept: an unrecognised parameter');
         expect(v.reason).not.toContain('y_other');
         expect(leaks(JSON.stringify(v))).toEqual([]);
+    });
+
+    test('a repeated parameter is refused by name, whatever the order of its values', () => {
+        for (const query of ['schema=public&schema=evil', 'schema=evil&schema=public']) {
+            const v = evaluateReleaseTarget(approvedDeploy({ DATABASE_URL: `${PROD_URL}?${query}` }));
+            expect(v.allowed).toBe(false);
+            expect(v.code).toBe('RELEASE_REFUSED_UNEXPECTED_URL_PARAMETERS');
+            expect(v.reason).toContain('it repeats parameters: schema');
+            expect(v.reason).not.toContain('evil');
+        }
     });
 
     test('a bad channel_binding value is not repeated', () => {

@@ -312,11 +312,22 @@ function inspectTarget(databaseUrl) {
     }
     if (!database) return { error: 'RELEASE_REFUSED_NO_DATABASE' };
 
-    const unexpected = [...new Set(url.searchParams.keys())].filter((k) => !ALLOWED_URL_PARAMS.includes(k));
+    const keys = [...url.searchParams.keys()];
+    const unexpected = [...new Set(keys)].filter((k) => !ALLOWED_URL_PARAMS.includes(k));
     if (unexpected.length) {
         return {
             error: 'RELEASE_REFUSED_UNEXPECTED_URL_PARAMETERS',
             detail: `it carries parameters the release does not accept: ${nameParams(unexpected)}`,
+        };
+    }
+    // A repeated key is refused outright: the checks below read one value, but
+    // pg-connection-string and Prisma keep the LAST one, so `schema=public&schema=evil`
+    // would pass a first-value check and run the DDL in `evil`.
+    const repeated = [...new Set(keys.filter((k, i) => keys.indexOf(k) !== i))];
+    if (repeated.length) {
+        return {
+            error: 'RELEASE_REFUSED_UNEXPECTED_URL_PARAMETERS',
+            detail: `it repeats parameters: ${nameParams(repeated)}`,
         };
     }
     if (url.searchParams.getAll('channel_binding').some((v) => !CHANNEL_BINDING_VALUES.includes(v))) {
@@ -334,7 +345,8 @@ function inspectTarget(databaseUrl) {
 
 /** Refused parameter names, in fixed words only (see NAMEABLE_URL_PARAMS). */
 function nameParams(names) {
-    const words = names.map((k) => (NAMEABLE_URL_PARAMS.includes(k) ? k : 'an unrecognised parameter'));
+    const nameable = (k) => ALLOWED_URL_PARAMS.includes(k) || NAMEABLE_URL_PARAMS.includes(k);
+    const words = names.map((k) => (nameable(k) ? k : 'an unrecognised parameter'));
     return [...new Set(words)].join(', ');
 }
 
