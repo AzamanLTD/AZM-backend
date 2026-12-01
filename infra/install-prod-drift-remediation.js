@@ -106,12 +106,21 @@ async function stage1(db) {
   ok &= await run(db, 'TransactionType.OVERPAYMENT_FREEZE enum value',
     'ALTER TYPE "TransactionType" ADD VALUE IF NOT EXISTS \'OVERPAYMENT_FREEZE\'');
 
-  // A customer at an open dine-in tab asks for the bill (services/dineInBillRequestService).
   // Product Photo Studio: the cut-out and the edit record kept beside a
   // product's pictures (services/productMedia.js). Additive and nullable.
+  // Asks the catalogue first, like the User and FraudAssessment columns
+  // below: this installer runs at every boot, and ADD COLUMN IF NOT EXISTS
+  // still takes its ACCESS EXCLUSIVE lock on BusinessProduct when the column
+  // exists, queueing every menu and till read behind any long transaction.
   ok &= await run(db, 'BusinessProduct.media column',
-    'ALTER TABLE "BusinessProduct" ADD COLUMN IF NOT EXISTS "media" JSONB');
+    `DO $$ BEGIN
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'BusinessProduct' AND column_name = 'media') THEN
+         ALTER TABLE "BusinessProduct" ADD COLUMN "media" JSONB;
+       END IF;
+     END $$;`);
 
+  // A customer at an open dine-in tab asks for the bill (services/dineInBillRequestService).
   ok &= await run(db, 'BizNotifType.DINE_IN_BILL_REQUESTED enum value',
     'ALTER TYPE "BizNotifType" ADD VALUE IF NOT EXISTS \'DINE_IN_BILL_REQUESTED\'');
 

@@ -43,11 +43,30 @@ test('FraudAssessment gets asset and amountExact, and old rows their exact amoun
     expect(sql).toContain('UPDATE "FraudAssessment" SET "amountExact" = "amountUsdc" WHERE "amountExact" = 0 AND "amountUsdc" <> 0');
 });
 
+test('BusinessProduct.media (Product Photo Studio) is created as the schema declares it', async () => {
+    expect(declared('BusinessProduct', 'media')).toMatch(/^media\s+Json\?$/);
+    const sql = (await statementsRun()).join('\n');
+    expect(sql).toContain('ALTER TABLE "BusinessProduct" ADD COLUMN "media" JSONB;');
+});
+
 test('every boot asks the catalogue before it alters or indexes, so it takes no lock for nothing', async () => {
     const sql = await statementsRun();
-    for (const s of sql.filter((x) => /nativeGhsBalance|FraudAssessment" ADD|FraudAssessment_asset_createdAt_idx/.test(x))) {
+    const checked = sql.filter((x) => /nativeGhsBalance|FraudAssessment" ADD|FraudAssessment_asset_createdAt_idx|BusinessProduct" ADD/.test(x));
+    // The filter must find the statements it is about, or this passes on nothing.
+    for (const name of ['"nativeGhsBalance"', '"FraudAssessment" ADD COLUMN "asset"', '"BusinessProduct" ADD COLUMN "media"']) {
+        expect([name, checked.some((s) => s.includes(name))]).toEqual([name, true]);
+    }
+    for (const s of checked) {
         expect(s).toMatch(/^DO \$\$ BEGIN IF (NOT EXISTS \(SELECT 1 FROM information_schema\.columns|to_regclass)/);
     }
+});
+
+test('the media column is looked up in the catalogue, never added with a bare IF NOT EXISTS', async () => {
+    const sql = await statementsRun();
+    const media = sql.filter((s) => /"BusinessProduct"[^;]*"media"/.test(s));
+    expect(media).toHaveLength(1);
+    expect(media[0]).toMatch(/information_schema\.columns WHERE table_schema = current_schema\(\) AND table_name = 'BusinessProduct' AND column_name = 'media'/);
+    expect(media[0]).not.toMatch(/IF NOT EXISTS "media"/);
 });
 
 test('the new columns come before anything that reads User through Prisma', async () => {
