@@ -398,14 +398,16 @@ describe('GET /api/business/products: what each reader is sent', () => {
     });
 });
 
-describe('public product reads leave out cost, supplier and media.studio', () => {
-    // The public view of a product row: no costPrice, no supplierId, no
-    // media.studio. Stock and the selling price stay.
+describe('public product reads leave out cost, supplier, sales, reorder level and media.studio', () => {
+    // The public view of a product row: no costPrice, supplierId,
+    // totalRevenue, lowStockThreshold or media.studio. Stock, SKU, barcode
+    // and the selling price stay.
     const noStudio = (p) => {
         expect(p.media).toEqual({ cutoutUrl: 'https://cdn.example/a-cutout.png' });
-        expect(p).not.toHaveProperty('costPrice');
-        expect(p).not.toHaveProperty('supplierId');
-        expect(p.stockQty).toBe(40);
+        for (const hidden of ['costPrice', 'supplierId', 'totalRevenue', 'lowStockThreshold']) {
+            expect([hidden, hidden in p]).toEqual([hidden, false]);
+        }
+        expect(p).toMatchObject({ stockQty: 40, sku: 'SKU-1', barcode: '123' });
         expect(p).toHaveProperty('priceUsdc');
     };
 
@@ -418,7 +420,9 @@ describe('public product reads leave out cost, supplier and media.studio', () =>
             noStudio(res.body.product);
         }
         const own = await request(app).get('/api/business/products').set('Authorization', token(OWNER));
-        expect(own.body.products.find((p) => p.id === 'p1')).toMatchObject({ costPrice: '1.10000000', supplierId: 'sup-1' });
+        expect(own.body.products.find((p) => p.id === 'p1')).toMatchObject({
+            costPrice: '1.10000000', supplierId: 'sup-1', totalRevenue: '22.5', lowStockThreshold: 5,
+        });
     });
 
     test('GET /api/business/products/:id', async () => {
