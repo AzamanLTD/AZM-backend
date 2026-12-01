@@ -3,12 +3,13 @@
 // Owner-facing: CRUD for their own catalog sections.
 // Public-facing: GET sections + products for a business profile.
 
+const logger = require('../src/config/logger');
+
 // ── Owner: create section ─────────────────────────────────────────────────────
 /**
  * Resolve which BusinessProfile a write should target.
  * - Normal users: always their own profile (unchanged behavior/security).
  * - ADMIN role only: may pass an explicit `businessProfileId` in the body to
-const logger = require('../src/config/logger');
  *   manage/seed another business's catalogue (oversight/support use, same
  *   trust tier as the existing admin suspend/KYB routes).
  */
@@ -180,14 +181,17 @@ exports.getPublicMenu = async (req, res) => {
             orderBy: { totalOrders: 'desc' },
         });
 
+        // PUBLIC: the public view of each product (services/productMedia).
+        const { publicProductView } = require('../services/productMedia');
         return res.status(200).json({
             success: true,
             locationId: requestedLocationId,
-            sections,
-            uncategorised,
+            sections: sections.map((s) => ({ ...s, products: (s.products || []).map(publicProductView) })),
+            uncategorised: uncategorised.map(publicProductView),
         });
     } catch (err) {
+        // PUBLIC: logged, and a generic answer; no database text goes out.
         logger.error({ err: err }, '[getPublicMenu]');
-        return res.status(500).json({ success: false, message: err.message });
+        return res.status(500).json({ success: false, message: 'We could not load this menu. Try again.' });
     }
 };

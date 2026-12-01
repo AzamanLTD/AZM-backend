@@ -19,9 +19,13 @@ const businessProductService = require('../services/businessProductService');
 // the menu (restaurants) or the stock list (shops): reading needs a menu or
 // retail view right, changing them a menu or retail manage right.
 // Someone who only shoots and edits product photos can see the list (to
-// find the product) and change its pictures, nothing else.
-const { PRODUCT_PHOTO_RIGHT, PRODUCT_PHOTO_WORK } = require('../services/productMedia');
-const PRODUCT_READ = ['restaurant.menu.view', 'restaurant.menu.manage', 'retail.view', 'retail.manage', PRODUCT_PHOTO_RIGHT];
+// find the product) and change its pictures, nothing else: what they are
+// sent of a product is photoWorkView (no price, cost, stock or supplier).
+const {
+    PRODUCT_PHOTO_RIGHT, PRODUCT_PHOTO_WORK, PRODUCT_FULL_READ,
+    isPhotoOnlyActor, photoWorkView, publicProductView,
+} = require('../services/productMedia');
+const PRODUCT_READ = [...PRODUCT_FULL_READ, PRODUCT_PHOTO_RIGHT];
 const PRODUCT_WORK = ['restaurant.menu.manage', 'retail.manage'];
 async function _ownedProfile(prisma, user, anyOf) {
     const { actorProfile } = require('../services/businessActor');
@@ -104,6 +108,7 @@ exports.listMyProducts = async (req, res) => {
             limit,
             cursor
         });
+        if (isPhotoOnlyActor(profile._actor)) result.products = result.products.map(photoWorkView);
 
         return res.status(200).json({ success: true, ...result });
     } catch (err) {
@@ -111,6 +116,8 @@ exports.listMyProducts = async (req, res) => {
     }
 };
 
+// PUBLIC: the public view of the product (publicProductView). A failure is
+// logged and answered with a generic message: no database text goes out.
 exports.getProduct = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
@@ -120,9 +127,10 @@ exports.getProduct = async (req, res) => {
             includeBusinessProfile: true
         });
         if (!product) return res.status(404).json({ success: false, message: 'Product not found.' });
-        return res.status(200).json({ success: true, product });
+        return res.status(200).json({ success: true, product: publicProductView(product) });
     } catch (err) {
-        return res.status(400).json({ success: false, message: err.message });
+        logger.error({ err: err }, '[getProduct] error');
+        return res.status(500).json({ success: false, message: 'We could not load this product. Try again.' });
     }
 };
 
@@ -147,12 +155,13 @@ exports.updateProduct = async (req, res) => {
 };
 
 // PATCH /api/business/products/:productId/photos — a product's pictures only.
-// For the owner, anyone who may manage the menu or stock, and anyone given
-// just the product-photos right.
+// For the owner, anyone who may manage the menu or stock, anyone given just
+// the product-photos right, and an admin looking in whose role may change the
+// business. Photo-only staff get back photoWorkView, not the whole row.
 exports.updateProductPhotos = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const profile = await _ownedProfile(prisma, req.user, PRODUCT_PHOTO_WORK);
+        const profile = await _ownedProfile(prisma, req, PRODUCT_PHOTO_WORK);
         if (!profile) {
             return res.status(403).json({ success: false, message: 'You are not allowed to change product photos for this business.' });
         }
@@ -163,9 +172,10 @@ exports.updateProductPhotos = async (req, res) => {
             imageUrls,
             media,
         });
-        return res.status(200).json({ success: true, product });
+        const out = isPhotoOnlyActor(profile._actor) ? photoWorkView(product) : product;
+        return res.status(200).json({ success: true, product: out });
     } catch (err) {
-        return res.status(400).json({ success: false, message: err.message });
+        return res.status(err.status || 400).json({ success: false, message: err.message });
     }
 };
 
@@ -199,6 +209,11 @@ exports.listProductsByBizId = async (req, res) => {
         if (!biz || biz.isSuspended) return res.status(404).json({ success: false, message: 'Business not found.' });
 
         const { limit, cursor, locationId } = req.query;
+        // A cursor is one product id: a repeated ?cursor= (an array) or an
+        // overlong one is the caller's mistake, answered 400 before any query.
+        if (cursor !== undefined && (typeof cursor !== 'string' || cursor.length > 200)) {
+            return res.status(400).json({ success: false, message: BAD_PAGE_REQUEST });
+        }
         const result = await businessProductService.listProducts(prisma, {
             businessProfileId: biz.id,
             isActive: true,
@@ -206,10 +221,23 @@ exports.listProductsByBizId = async (req, res) => {
             limit,
             cursor
         });
+        result.products = result.products.map(publicProductView);   // PUBLIC: the public view
 
         return res.status(200).json({ success: true, ...result });
     } catch (err) {
+        // PUBLIC: logged, and a generic answer; no database text goes out.
         logger.error({ err: err }, '[listProductsByBizId] error');
-        return res.status(400).json({ success: false, message: err.message });
+        // Prisma refusing the page asked for (a cursor it cannot use) is a
+        // bad request, as it always was; anything else is ours.
+        if (_isBadPageRequest(err)) {
+            return res.status(400).json({ success: false, message: BAD_PAGE_REQUEST });
+        }
+        return res.status(500).json({ success: false, message: 'We could not load these products. Try again.' });
     }
 };
+
+const BAD_PAGE_REQUEST = 'That page of products could not be found. Check the cursor and try again.';
+const _isBadPageRequest = (err) => Boolean(err && (
+    err.name === 'PrismaClientValidationError'
+    || (err.name === 'PrismaClientKnownRequestError' && err.code === 'P2025')
+));

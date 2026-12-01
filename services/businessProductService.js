@@ -19,7 +19,7 @@
 // price exists", and consumers must render their truthful fallback state.
 const priceService = require('./businessPriceService');
 const { Prisma } = require('@prisma/client');
-const { cleanImageUrls, cleanProductMedia } = require('./productMedia');
+const { cleanImageUrls, cleanProductMedia, storedPictureUrls } = require('./productMedia');
 
 const VALID_CATEGORIES = new Set([
     'FREELANCE_SERVICES', 'RETAIL', 'FOOD_BEVERAGE', 'TECHNOLOGY', 'REAL_ESTATE',
@@ -97,10 +97,12 @@ const _validateFields = ({
     name, description, priceUsdc, imageUrls, category, catalogSectionId, tags,
     calorieCount, preparationMins, variants, modifierGroups, locationId,
     deliveryTerms, estimatedDelivery, isAvailable, media,
-}, { partial }) => {
+}, { partial, stored }) => {
+    // `stored`: the picture addresses the product already holds
+    // (storedPictureUrls); they pass unchanged, new ones must be https.
     const data = {};
 
-    if (media !== undefined) data.media = cleanProductMedia(media);
+    if (media !== undefined) data.media = cleanProductMedia(media, { stored });
 
     if (name !== undefined || !partial) {
         const clean = String(name || '').trim();
@@ -114,7 +116,7 @@ const _validateFields = ({
         data.priceUsdc = price;
     }
 
-    if (imageUrls !== undefined) data.imageUrls = cleanImageUrls(imageUrls);
+    if (imageUrls !== undefined) data.imageUrls = cleanImageUrls(imageUrls, { stored });
 
     if (description !== undefined) {
         if (description != null && String(description).length > 1000) throw new Error('description must be max 1000 chars.');
@@ -269,7 +271,9 @@ const updateProduct = async (prisma, { productId, businessProfileId, updates }) 
         if (UPDATABLE_FIELDS.has(key)) filtered[key] = value;
     }
 
-    const data = _validateFields(filtered, { partial: true });
+    // The editors send the product's stored pictures back on every save:
+    // those pass as they are (an older http one included).
+    const data = _validateFields(filtered, { partial: true, stored: storedPictureUrls(product) });
     if (data.media === null) data.media = Prisma.DbNull;
 
     if ('catalogSectionId' in data) data.catalogSectionId = await _resolveSection(prisma, businessProfileId, data.catalogSectionId);
@@ -359,20 +363,24 @@ const deleteProduct = async (prisma, { productId, businessProfileId }) => {
 
 // A product's pictures, and only its pictures: what someone holding just
 // the product-photos right may change. Name, price, options and stock are
-// untouched whatever else the request carries.
+// untouched whatever else the request carries. A hidden product (isActive
+// false, the owner's ordinary hide switch; there is no deleted flag) is photo
+// work like any other. Pictures the product already holds pass as they are;
+// new ones must be https (productMedia).
 const updateProductPhotos = async (prisma, { productId, businessProfileId, imageUrls, media }) => {
     if (!productId) throw new Error('productId is required.');
     const product = await prisma.businessProduct.findUnique({
         where: { id: productId },
-        select: { id: true, businessProfileId: true },
+        select: { id: true, businessProfileId: true, imageUrls: true, media: true },
     });
     if (!product) throw new Error('Product not found.');
     if (product.businessProfileId !== businessProfileId) throw new Error('You do not own this product.');
 
+    const stored = storedPictureUrls(product);
     const data = {};
-    if (imageUrls !== undefined) data.imageUrls = cleanImageUrls(imageUrls);
+    if (imageUrls !== undefined) data.imageUrls = cleanImageUrls(imageUrls, { stored });
     if (media !== undefined) {
-        const clean = cleanProductMedia(media);
+        const clean = cleanProductMedia(media, { stored });
         data.media = clean === null ? Prisma.DbNull : clean;
     }
     if (Object.keys(data).length === 0) throw new Error('Send imageUrls, media, or both.');

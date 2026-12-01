@@ -170,25 +170,7 @@ function mountRoutes(app, {
 
     const chatUploadExtended = require('../../routes/chatUploadRoutesExtended');
     app.use('/api/chat', chatUploadExtended);
-    // Who may upload is decided BEFORE the file is read: product pictures need
-    // someone who acts for a business (services/productMedia.js). Logos and
-    // KYB papers stay open to any signed-in user, because they are uploaded
-    // while a business is still being registered.
-    const { requireProductPhotoUploader, isAllowedPhotoMime } = require('../../services/productMedia');
-    app.post('/api/business/upload/image', generalLimiter, require('../../middleware/authMiddleware').protect, requireProductPhotoUploader, chatUploadExtended.imageUpload.single('file'), async (req, res) => {
-        if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
-        if (!isAllowedPhotoMime(req.file.mimetype)) {
-            return res.status(415).json({ success: false, message: 'Upload a JPEG, PNG, WebP or HEIC picture.' });
-        }
-        try {
-            const folder = req.query.folder === 'logos' ? 'business/logos' : req.query.folder === 'kyb' ? 'business/kyb' : 'business/products';
-            const { url } = await require('../../services/cloudinaryService').uploadToCloudinary(req.file, folder);
-            res.status(200).json({ success: true, url, mimeType: req.file.mimetype, size: req.file.size, filename: req.file.originalname });
-        } catch (err) {
-            logger.error({ err }, 'Business image upload error');
-            res.status(500).json({ success: false, message: 'Upload failed' });
-        }
-    });
+    mountBusinessImageUpload(app, { generalLimiter });
 
     const { protect: protectVendorUpload } = require('../../middleware/authMiddleware');
     const vendorDocsUpload = chatUploadExtended.vendorDocsUpload;
@@ -310,10 +292,43 @@ function mountBusinessOS(app, { financialLimiter, generalLimiter }) {
     app.use('/api/business-os', require('../../routes/businessOSRoutes'));
 }
 
+/**
+ * POST /api/business/upload/image — the business picture upload (the app's
+ * product photos, logo and KYB papers).
+ *
+ * Who may upload is decided BEFORE the file is read: product pictures need
+ * someone who acts for a business (services/productMedia.js), an admin
+ * looking in included. Logos and KYB papers stay open to any signed-in user,
+ * because they are uploaded while a business is still being registered.
+ * Pictures only: JPEG, PNG, WebP, GIF or HEIC; anything else (SVG included)
+ * is refused with 415.
+ */
+function mountBusinessImageUpload(app, { generalLimiter }) {
+    const logger = require('../../src/config/logger');
+    const { protect } = require('../../middleware/authMiddleware');
+    const { imageUpload } = require('../../routes/chatUploadRoutesExtended');
+    const { requireProductPhotoUploader, isAllowedPhotoMime } = require('../../services/productMedia');
+    app.post('/api/business/upload/image', generalLimiter, protect, requireProductPhotoUploader, imageUpload.single('file'), async (req, res) => {
+        if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
+        if (!isAllowedPhotoMime(req.file.mimetype)) {
+            return res.status(415).json({ success: false, message: 'Upload a JPEG, PNG, WebP, GIF or HEIC picture.' });
+        }
+        try {
+            const folder = req.query.folder === 'logos' ? 'business/logos' : req.query.folder === 'kyb' ? 'business/kyb' : 'business/products';
+            const { url } = await require('../../services/cloudinaryService').uploadToCloudinary(req.file, folder);
+            res.status(200).json({ success: true, url, mimeType: req.file.mimetype, size: req.file.size, filename: req.file.originalname });
+        } catch (err) {
+            logger.error({ err }, 'Business image upload error');
+            res.status(500).json({ success: false, message: 'Upload failed' });
+        }
+    });
+}
+
 module.exports = {
     mountRoutes,
     mountAuth,
     mountBusinessOS,
+    mountBusinessImageUpload,
     AUTH_CREDENTIAL_ROUTES,
     AUTH_SESSION_ROUTES,
     BUSINESS_OS_MONEY_ROUTES,

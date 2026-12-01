@@ -61,10 +61,25 @@ async function stage1(db) {
   console.log('[stage 1] Prisma-model objects required by deployed code');
   let ok = true;
 
+  // Every column and index here asks the catalogue before it alters: this
+  // installer runs at every boot, and ALTER TABLE ... ADD COLUMN IF NOT
+  // EXISTS takes its ACCESS EXCLUSIVE lock (CREATE INDEX IF NOT EXISTS its
+  // SHARE lock) even when the object exists. AzmRewardLog and AzmSpendLog
+  // take a row on every AZM credit and debit.
   ok &= await run(db, 'AzmRewardLog.dedupKey column',
-    'ALTER TABLE "AzmRewardLog" ADD COLUMN IF NOT EXISTS "dedupKey" TEXT');
+    `DO $$ BEGIN
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'AzmRewardLog' AND column_name = 'dedupKey') THEN
+         ALTER TABLE "AzmRewardLog" ADD COLUMN "dedupKey" TEXT;
+       END IF;
+     END $$;`);
   ok &= await run(db, 'AzmSpendLog.dedupKey column',
-    'ALTER TABLE "AzmSpendLog" ADD COLUMN IF NOT EXISTS "dedupKey" TEXT');
+    `DO $$ BEGIN
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'AzmSpendLog' AND column_name = 'dedupKey') THEN
+         ALTER TABLE "AzmSpendLog" ADD COLUMN "dedupKey" TEXT;
+       END IF;
+     END $$;`);
 
   // Backfill dedupKey from the legacy metadata location (first row per
   // identity wins; duplicates — none found in production — would stay NULL
@@ -99,24 +114,48 @@ async function stage1(db) {
      WHERE r.id = ranked.id AND ranked.rn = 1 AND r."dedupKey" IS NULL`);
 
   ok &= await run(db, 'AzmRewardLog dedup unique index',
-    'CREATE UNIQUE INDEX IF NOT EXISTS "AzmRewardLog_userId_source_dedupKey_key" ON "AzmRewardLog"("userId", "source", "dedupKey")');
+    `DO $$ BEGIN
+       IF to_regclass(format('%I.%I', current_schema(), 'AzmRewardLog_userId_source_dedupKey_key')) IS NULL THEN
+         CREATE UNIQUE INDEX "AzmRewardLog_userId_source_dedupKey_key" ON "AzmRewardLog"("userId", "source", "dedupKey");
+       END IF;
+     END $$;`);
   ok &= await run(db, 'AzmSpendLog dedup unique index',
-    'CREATE UNIQUE INDEX IF NOT EXISTS "AzmSpendLog_userId_source_dedupKey_key" ON "AzmSpendLog"("userId", "source", "dedupKey")');
+    `DO $$ BEGIN
+       IF to_regclass(format('%I.%I', current_schema(), 'AzmSpendLog_userId_source_dedupKey_key')) IS NULL THEN
+         CREATE UNIQUE INDEX "AzmSpendLog_userId_source_dedupKey_key" ON "AzmSpendLog"("userId", "source", "dedupKey");
+       END IF;
+     END $$;`);
 
   ok &= await run(db, 'TransactionType.OVERPAYMENT_FREEZE enum value',
     'ALTER TYPE "TransactionType" ADD VALUE IF NOT EXISTS \'OVERPAYMENT_FREEZE\'');
 
-  // A customer at an open dine-in tab asks for the bill (services/dineInBillRequestService).
   // Product Photo Studio: the cut-out and the edit record kept beside a
   // product's pictures (services/productMedia.js). Additive and nullable.
+  // Asks the catalogue first, like the User and FraudAssessment columns
+  // below: this installer runs at every boot, and ADD COLUMN IF NOT EXISTS
+  // still takes its ACCESS EXCLUSIVE lock on BusinessProduct when the column
+  // exists, queueing every menu and till read behind any long transaction.
   ok &= await run(db, 'BusinessProduct.media column',
-    'ALTER TABLE "BusinessProduct" ADD COLUMN IF NOT EXISTS "media" JSONB');
+    `DO $$ BEGIN
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'BusinessProduct' AND column_name = 'media') THEN
+         ALTER TABLE "BusinessProduct" ADD COLUMN "media" JSONB;
+       END IF;
+     END $$;`);
 
+  // A customer at an open dine-in tab asks for the bill (services/dineInBillRequestService).
   ok &= await run(db, 'BizNotifType.DINE_IN_BILL_REQUESTED enum value',
     'ALTER TYPE "BizNotifType" ADD VALUE IF NOT EXISTS \'DINE_IN_BILL_REQUESTED\'');
 
+  // Asks the catalogue first: BusinessProfile is read by nearly every
+  // business request.
   ok &= await run(db, 'BusinessProfile.stakeBalance column',
-    'ALTER TABLE "BusinessProfile" ADD COLUMN IF NOT EXISTS "stakeBalance" DECIMAL(20,8) NOT NULL DEFAULT 0');
+    `DO $$ BEGIN
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'BusinessProfile' AND column_name = 'stakeBalance') THEN
+         ALTER TABLE "BusinessProfile" ADD COLUMN "stakeBalance" DECIMAL(20,8) NOT NULL DEFAULT 0;
+       END IF;
+     END $$;`);
 
   ok &= await run(db, 'BusinessOrderItem table',
     `CREATE TABLE IF NOT EXISTS "BusinessOrderItem" (
@@ -132,10 +171,20 @@ async function stage1(db) {
        "updatedAt" TIMESTAMP(3) NOT NULL,
        CONSTRAINT "BusinessOrderItem_pkey" PRIMARY KEY ("id")
      )`);
+  // Ask the catalogue first: CREATE INDEX IF NOT EXISTS takes its SHARE lock
+  // (blocking every order-line write) even when the index exists.
   ok &= await run(db, 'BusinessOrderItem.orderId index',
-    'CREATE INDEX IF NOT EXISTS "BusinessOrderItem_orderId_idx" ON "BusinessOrderItem"("orderId")');
+    `DO $$ BEGIN
+       IF to_regclass(format('%I.%I', current_schema(), 'BusinessOrderItem_orderId_idx')) IS NULL THEN
+         CREATE INDEX "BusinessOrderItem_orderId_idx" ON "BusinessOrderItem"("orderId");
+       END IF;
+     END $$;`);
   ok &= await run(db, 'BusinessOrderItem.productId index',
-    'CREATE INDEX IF NOT EXISTS "BusinessOrderItem_productId_idx" ON "BusinessOrderItem"("productId")');
+    `DO $$ BEGIN
+       IF to_regclass(format('%I.%I', current_schema(), 'BusinessOrderItem_productId_idx')) IS NULL THEN
+         CREATE INDEX "BusinessOrderItem_productId_idx" ON "BusinessOrderItem"("productId");
+       END IF;
+     END $$;`);
   ok &= await run(db, 'BusinessOrderItem.orderId FK', `DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BusinessOrderItem_orderId_fkey') THEN
       ALTER TABLE "BusinessOrderItem"
@@ -154,11 +203,20 @@ async function stage1(db) {
   // Gift economic atomicity (2026-09-17): AzmGift.dedupKey is the exactly-once
   // gift-row claim for idempotent gift sends. Production AzmGift is empty — no
   // backfill. Additive + idempotent; runs in the release chain before the new
-  // gift code can execute.
+  // gift code can execute. Asks the catalogue first, as above.
   ok &= await run(db, 'AzmGift.dedupKey column',
-    'ALTER TABLE "AzmGift" ADD COLUMN IF NOT EXISTS "dedupKey" TEXT');
+    `DO $$ BEGIN
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'AzmGift' AND column_name = 'dedupKey') THEN
+         ALTER TABLE "AzmGift" ADD COLUMN "dedupKey" TEXT;
+       END IF;
+     END $$;`);
   ok &= await run(db, 'AzmGift dedup unique index',
-    'CREATE UNIQUE INDEX IF NOT EXISTS "AzmGift_dedupKey_key" ON "AzmGift"("dedupKey")');
+    `DO $$ BEGIN
+       IF to_regclass(format('%I.%I', current_schema(), 'AzmGift_dedupKey_key')) IS NULL THEN
+         CREATE UNIQUE INDEX "AzmGift_dedupKey_key" ON "AzmGift"("dedupKey");
+       END IF;
+     END $$;`);
 
   // Declared in the schema after the 15 Oct production commit, created by
   // nothing on the production path (CI's `db push` made them, so CI never

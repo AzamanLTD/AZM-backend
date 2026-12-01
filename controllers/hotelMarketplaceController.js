@@ -16,6 +16,7 @@ const reservationController = require('./reservationController');
 const { startOfUtcDay, findNightlyRates } = require('../services/hotelPricingService');
 const { bookingEscrowFee } = require('../services/bookingEscrowService');
 const priceService = require('../services/businessPriceService');
+const { publicProductView } = require('../services/productMedia');
 
 function toPublicRoom(room) {
     return {
@@ -55,7 +56,19 @@ function toPublicBusinessMeta(meta) {
 }
 
 
+// PUBLIC: a failure is logged and answered with a generic message. Without
+// this it reached the global error handler, which adds err.message
+// (database text) outside production.
 exports.getBusinessDetail = async (req, res) => {
+    try {
+        return await businessDetail(req, res);
+    } catch (err) {
+        logger.error({ err }, '[getBusinessDetail] error');
+        return res.status(500).json({ success: false, message: 'We could not load this business. Try again.' });
+    }
+};
+
+async function businessDetail(req, res) {
     const prisma = req.app.get('prisma');
     const { bizId } = req.params;
 
@@ -104,10 +117,11 @@ exports.getBusinessDetail = async (req, res) => {
     }
 
     const isHotel = business.category === 'HOSPITALITY';
-    const products = business.products.map((product) => ({
+    // PUBLIC: no cost, supplier, sales, reorder level or media.studio
+    // (services/productMedia publicProductView).
+    const products = business.products.map(publicProductView).map((product) => ({
         ...product,
         priceUsdc: Number(product.priceUsdc),
-        totalRevenue: Number(product.totalRevenue),
         imageUrls: Array.isArray(product.imageUrls) ? product.imageUrls : [],
         variants: product.variants ?? null,
         modifierGroups: product.modifierGroups ?? null,
@@ -148,7 +162,7 @@ exports.getBusinessDetail = async (req, res) => {
             hotelRooms: isHotel ? business.hotelRooms.map(toPublicRoom) : [],
         },
     });
-};
+}
 
 // =============================================================================
 // GET /api/marketplace/business/:bizId/stay-quote?checkIn&checkOut&guests
