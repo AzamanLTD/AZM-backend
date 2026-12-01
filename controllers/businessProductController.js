@@ -209,6 +209,11 @@ exports.listProductsByBizId = async (req, res) => {
         if (!biz || biz.isSuspended) return res.status(404).json({ success: false, message: 'Business not found.' });
 
         const { limit, cursor, locationId } = req.query;
+        // A cursor is one product id: a repeated ?cursor= (an array) or an
+        // overlong one is the caller's mistake, answered 400 before any query.
+        if (cursor !== undefined && (typeof cursor !== 'string' || cursor.length > 200)) {
+            return res.status(400).json({ success: false, message: BAD_PAGE_REQUEST });
+        }
         const result = await businessProductService.listProducts(prisma, {
             businessProfileId: biz.id,
             isActive: true,
@@ -222,6 +227,17 @@ exports.listProductsByBizId = async (req, res) => {
     } catch (err) {
         // PUBLIC: logged, and a generic answer; no database text goes out.
         logger.error({ err: err }, '[listProductsByBizId] error');
+        // Prisma refusing the page asked for (a cursor it cannot use) is a
+        // bad request, as it always was; anything else is ours.
+        if (_isBadPageRequest(err)) {
+            return res.status(400).json({ success: false, message: BAD_PAGE_REQUEST });
+        }
         return res.status(500).json({ success: false, message: 'We could not load these products. Try again.' });
     }
 };
+
+const BAD_PAGE_REQUEST = 'That page of products could not be found. Check the cursor and try again.';
+const _isBadPageRequest = (err) => Boolean(err && (
+    err.name === 'PrismaClientValidationError'
+    || (err.name === 'PrismaClientKnownRequestError' && err.code === 'P2025')
+));
