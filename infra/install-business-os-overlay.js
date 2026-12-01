@@ -11,7 +11,9 @@
 //
 // All statements are additive (CREATE TABLE IF NOT EXISTS, ADD COLUMN IF
 // NOT EXISTS, CREATE INDEX IF NOT EXISTS) — no drops, no renames, no
-// alterations. Safe to run repeatedly.
+// alterations, with one relaxation: DineInTab.customerId becomes nullable for
+// walk-in tabs (infra/lib/walkInTabDdl.js), guarded by a CHECK that a walk-in
+// tab carries a label. Safe to run repeatedly.
 //
 // Schema additions installed:
 //   • ProfitSource enum value EWA_FEE  (Business OS P0 settlement repair,

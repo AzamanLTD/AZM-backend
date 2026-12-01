@@ -133,7 +133,7 @@ run('walk-in tab DDL on the pre-change shape (real PostgreSQL)', () => {
     });
 
     test('the database refuses a walk-in tab without a label, and takes one with a label', async () => {
-        for (const label of [null, '', '   ']) {
+        for (const label of [null, '', '   ', '\t', ' \n ']) {
             await expect(inScratch((tx) => tx.$executeRawUnsafe(
                 'INSERT INTO "DineInTab" ("id", "customerId", "guestLabel") VALUES ($1, NULL, $2)', `walk-in-${label}`, label,
             ))).rejects.toThrow(/ck_dineintab_walk_in_has_label/);

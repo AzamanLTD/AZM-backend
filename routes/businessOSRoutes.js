@@ -1205,11 +1205,14 @@ router.patch('/restaurant/tables/:id/status', requirePermission('restaurant.tabl
             await tx.dineInTab.update({ where: { id: activeTab.id }, data: { status } });
             return status;
         }
-        // No active tab — create one with this status. Seating a table seats a
-        // walk-in: the tab belongs to no customer account (it used to borrow a
-        // shared "guest-walkin" user, which only worked if that account existed
-        // and gave it every walk-in's tab), is labelled with the table, and is
-        // a cedi tab like every walk-in tab (DineInService.openTab).
+        // No active tab — create one with this status. It belongs to no
+        // customer account (it used to borrow a shared "guest-walkin" user,
+        // which only worked if that account existed and gave that account every
+        // walk-in's tab), is labelled with the table, and is in cedis like every
+        // walk-in tab. NOTE: this route stores the TABLE's state (SEATED,
+        // ORDERED, ...) in the tab's status, and only an OPEN tab takes lines
+        // or a cash close; a tab created here cannot be served until that is
+        // separated. Open a serviceable walk-in tab with POST /api/dine-in/tabs.
         try {
             await tx.dineInTab.create({
                 data: {

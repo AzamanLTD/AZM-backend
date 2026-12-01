@@ -275,6 +275,19 @@ run('walk-in dine-in tab (real PostgreSQL)', () => {
         const late = await sendTicket({ dineInTabId: tabId });
         expect(late.status).toBe(409);
         expect(late.body.code).toBe('TAB_NOT_OPEN');
+
+        // A paid tab cannot be marked defaulted: its income stays with a
+        // paid tab.
+        const cancel = await request(app).post(`/api/dine-in/tabs/${tabId}/default`).send({ reason: 'walked out' });
+        expect(cancel.status).toBe(400);
+        expect(cancel.body.message).toBe('Cannot cancel a tab that has been paid.');
+        expect((await tabRow(tabId)).status).toBe('PAID');
+
+        // The paid tab still holds T7 until staff clear the table; the waiter
+        // is told so in plain words.
+        const next = await openTab({ walkIn: true, guestLabel: 'Esi', currency: 'GHS', locationId: r.location.id, tableId: r.table.id });
+        expect(next.status).toBe(409);
+        expect(next.body.code).toBe('TABLE_NOT_CLEARED');
     });
 
     // ── nobody's purchase ────────────────────────────────────────────────────
@@ -289,14 +302,19 @@ run('walk-in dine-in tab (real PostgreSQL)', () => {
 
         const tabId = await settledWalkIn(r);
 
-        // Nothing a review is unlocked by was created: no invoice, no order.
+        // A review is unlocked only by a paid invoice or a completed order
+        // naming the reviewer. Nothing of either kind was created, and the tab
+        // itself is neither: offering its id as one unlocks nothing.
         expect(await db.businessInvoice.count({ where: { businessProfileId: r.profile.id } })).toBe(0);
         expect(await db.businessOrder.count({ where: { businessProfileId: r.profile.id } })).toBe(0);
-        const tab = await db.dineInTab.findUnique({ where: { id: tabId } });
+        expect((await db.dineInTab.findUnique({ where: { id: tabId } })).invoiceId).toBeNull();
         for (const reviewerId of [r.owner.id, customer.id]) {
             await expect(reviewService.createReview(db, {
-                businessProfileId: r.profile.id, reviewerId, rating: 5, sourceType: 'INVOICE', invoiceId: tab.invoiceId,
-            })).rejects.toThrow('invoiceId required for INVOICE review.');
+                businessProfileId: r.profile.id, reviewerId, rating: 5, sourceType: 'INVOICE', invoiceId: tabId,
+            })).rejects.toThrow('Invoice not found.');
+            await expect(reviewService.createReview(db, {
+                businessProfileId: r.profile.id, reviewerId, rating: 5, sourceType: 'ORDER', orderId: tabId,
+            })).rejects.toThrow('Order not found.');
         }
         expect(await db.businessReview.count({ where: { businessProfileId: r.profile.id } })).toBe(0);
 
@@ -315,7 +333,9 @@ run('walk-in dine-in tab (real PostgreSQL)', () => {
 
         // No account can read it, ask for its bill, or pay it.
         asUser(customer);
-        expect((await request(app).get(`/api/dine-in/tabs/${tabId}`)).status).toBe(400);
+        const read = await request(app).get(`/api/dine-in/tabs/${tabId}`);
+        expect(read.status).toBe(400);
+        expect(read.body.message).toBe('Not authorized to view this tab.');
         expect((await request(app).post(`/api/dine-in/tabs/${tabId}/request-bill`).send({})).status).toBe(404);
         const pay = await request(app).post(`/api/dine-in/tabs/${tabId}/pay`).send({});
         expect(pay.status).toBe(400);
@@ -359,9 +379,28 @@ run('walk-in dine-in tab (real PostgreSQL)', () => {
 
         const sameTable = await openTab({ walkIn: true, guestLabel: 'Esi', locationId: r.location.id, tableId: r.table.id });
         expect(sameTable.status).toBe(409);
-        expect(sameTable.body.code).toBe('TABLE_HAS_OPEN_TAB');
+        expect(sameTable.body.code).toBe('TABLE_NOT_CLEARED');
+
+        // The portal's current call names no table and no guest: the tab is
+        // called "Walk-in" rather than refused.
+        const bare = await openTab({ customerAzamanId: 'guest-walkin' });
+        expect(bare.status).toBe(201);
+        expect(bare.body).toMatchObject({ customerId: null, guestLabel: 'Walk-in', tableId: null, currency: 'GHS' });
 
         expect(await db.user.count({ where: { OR: [{ azamanId: 'guest-walkin' }, { email: 'guest-walkin@azaman.azm' }] } })).toBe(0);
+    });
+
+    test('the table floor shows a walk-in tab by its label, with its total in cedis', async () => {
+        const r = await seedRestaurant();
+        asUser(r.owner);
+        const opened = await openTab({ walkIn: true, guestLabel: 'Ama', currency: 'GHS', locationId: r.location.id, tableId: r.table.id });
+        await addItem(opened.body.id, { productId: r.waakye.id, quantity: 2 });
+        await addItem(opened.body.id, { productId: r.kelewele.id, quantity: 3 });
+
+        const floor = await request(app).get('/api/business-os/restaurant/tables');
+        const t7 = floor.body.tables.find((t) => t.id === r.table.id);
+        // 2 x 12.35 + 3 x 0.10, not the zeroed USDC columns.
+        expect(t7.currentTab).toMatchObject({ customerName: 'Ama', walkIn: true, currency: 'GHS', itemCount: 2, totalAmount: 25 });
     });
 
     test('seating a table opens a walk-in tab without any shared guest account', async () => {
@@ -398,9 +437,11 @@ run('walk-in dine-in tab (real PostgreSQL)', () => {
 
     test('the database itself refuses a walk-in tab with no label', async () => {
         const r = await seedRestaurant();
-        await expect(db.$executeRawUnsafe(
-            `INSERT INTO "DineInTab" ("id", "businessProfileId", "customerId", "guestLabel", "status")
-             VALUES ('walk-in-no-label-${Date.now()}', $1, NULL, '  ', 'OPEN')`, r.profile.id,
-        )).rejects.toThrow(/ck_dineintab_walk_in_has_label/);
+        for (const label of [null, '  ', '\t\n']) {
+            await expect(db.$executeRawUnsafe(
+                `INSERT INTO "DineInTab" ("id", "businessProfileId", "customerId", "guestLabel", "status")
+                 VALUES ('walk-in-no-label-${Date.now()}', $1, NULL, $2, 'OPEN')`, r.profile.id, label,
+            )).rejects.toThrow(/ck_dineintab_walk_in_has_label/);
+        }
     });
 });

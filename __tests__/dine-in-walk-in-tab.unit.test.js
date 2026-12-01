@@ -88,7 +88,7 @@ describe('opening a walk-in tab', () => {
         const prisma = stub();
         prisma.dineInTab.create.mockRejectedValue(Object.assign(new Error('Unique constraint failed'), { code: 'P2002' }));
         await expect(new DineInService(prisma).openTab({ businessProfileId: 'biz-1', walkIn: true, locationId: 'loc-1', tableId: 'table-1' }))
-            .rejects.toMatchObject({ code: 'TABLE_HAS_OPEN_TAB', message: 'This table already has an open tab.' });
+            .rejects.toMatchObject({ code: 'TABLE_NOT_CLEARED' });
     });
 
     test('labels are trimmed and inner spaces collapsed', () => {
@@ -146,6 +146,12 @@ describe('serving and settling a walk-in tab', () => {
         expect(prisma.dineInTab.update).not.toHaveBeenCalled();
     });
 
+    test('once paid in cash it cannot be marked defaulted', async () => {
+        const prisma = { dineInTab: { findUnique: jest.fn(async () => ({ ...walkInTab, status: 'PAID' })), update: jest.fn() } };
+        await expect(new DineInService(prisma).cancelTab('tab-1', 'biz-1')).rejects.toThrow('Cannot cancel a tab that has been paid.');
+        expect(prisma.dineInTab.update).not.toHaveBeenCalled();
+    });
+
     test('cancelling it tells no one over the socket', async () => {
         const prisma = { dineInTab: { findUnique: jest.fn(async () => walkInTab), update: jest.fn(async () => ({})) } };
         const { io, to } = ioSpy();
@@ -193,6 +199,9 @@ describe('a kitchen ticket from a tab: refused before anything is read', () => {
         [{ dineInTabId: 'tab-1', items: [{ tabItemId: 'l-1', quantity: 1.5 }] }, 'INVALID_INPUT'],
         [{ dineInTabId: 'tab-1', items: [{ tabItemId: 'l-1', modifiers: 'no onion' }] }, 'INVALID_INPUT'],
         [{ dineInTabId: 42 }, 'INVALID_INPUT'],
+        [{ dineInTabId: 'tab-1', serverName: 'x'.repeat(101) }, 'INVALID_INPUT'],
+        [{ dineInTabId: 'tab-1', specialInstructions: { text: 'no onion' } }, 'INVALID_INPUT'],
+        [{ dineInTabId: 'tab-1', isRush: 'yes' }, 'INVALID_INPUT'],
     ])('%j', async (input, code) => {
         const { prisma, ops } = svc();
         await expect(ops.createKitchenOrder({ businessProfileId: 'biz-1', ...input })).rejects.toMatchObject({ code, statusCode: 400 });

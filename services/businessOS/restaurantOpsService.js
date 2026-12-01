@@ -5,6 +5,7 @@
 // table management, and menu engineering (station routing, 86'd items).
 // =============================================================================
 
+const { Prisma } = require('@prisma/client');
 const logger = require('../../src/config/logger');
 
 // Serializable-conflict retry policy (shared with the feedback aggregate
@@ -93,6 +94,16 @@ function parseTabTicketLines(items) {
 }
 
 const sameLabel = (a, b) => String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+
+// Optional ticket text, checked against its column so a bad value is a plain
+// 400 rather than a database error.
+const optionalText = (value, field, max) => {
+    if (value == null || value === '') return null;
+    if (typeof value !== 'string' || value.length > max) {
+        throw ticketFail('INVALID_INPUT', `${field} must be text of at most ${max} characters.`);
+    }
+    return value;
+};
 
 class RestaurantOpsService {
     constructor(prisma) {
@@ -199,6 +210,10 @@ class RestaurantOpsService {
             throw ticketFail('INVALID_INPUT', 'A kitchen ticket comes from a tab or from an order, not both.');
         }
         const requested = parseTabTicketLines(items);
+        const ticketServer = optionalText(serverName, 'serverName', 100);
+        const ticketNotes = optionalText(specialInstructions, 'specialInstructions', 500);
+        const ticketStation = optionalText(station, 'station', 50);
+        if (isRush != null && typeof isRush !== 'boolean') throw ticketFail('INVALID_INPUT', 'isRush must be true or false.');
 
         return this.prisma.$transaction(async (tx) => {
             const rows = await tx.$queryRawUnsafe(
@@ -287,7 +302,7 @@ class RestaurantOpsService {
                 dineInTabItemId: pick.line.id,
                 name: pick.line.name,
                 quantity: pick.quantity,
-                station: pick.station || station || 'HOT',
+                station: pick.station || ticketStation || 'HOT',
                 modifiers: pick.modifiers,
                 status: 'NEW',
             }));
@@ -311,11 +326,11 @@ class RestaurantOpsService {
                     dineInTabId: tab.id,
                     ticketNumber: todayCount + 1,
                     tableNumber: ticketTable,
-                    serverName,
-                    station: station || 'HOT',
+                    serverName: ticketServer,
+                    station: ticketStation || 'HOT',
                     allergyAlerts: [],
-                    specialInstructions,
-                    isRush: isRush || false,
+                    specialInstructions: ticketNotes,
+                    isRush: isRush === true,
                     items: { create: ticketLines },
                 },
                 include: {
@@ -611,7 +626,14 @@ class RestaurantOpsService {
                     customerName: activeTab.customer?.username || activeTab.guestLabel || 'Walk-in',
                     walkIn: activeTab.customerId == null,
                     itemCount: activeTab.items.length,
-                    totalAmount: activeTab.items.reduce((s, i) => s + parseFloat(i.unitPriceUsdc) * i.quantity, 0),
+                    // In the tab's own currency: a cedi tab's lines are in the
+                    // cedi columns (its USDC columns are zero), summed exactly.
+                    currency: activeTab.currency || null,
+                    totalAmount: Number(activeTab.items.reduce((sum, i) => sum.plus(
+                        activeTab.currency === 'GHS'
+                            ? new Prisma.Decimal(String(i.lineTotalGhs ?? 0))
+                            : new Prisma.Decimal(String(i.unitPriceUsdc ?? 0)).times(i.quantity ?? 0),
+                    ), new Prisma.Decimal(0)).toFixed(activeTab.currency === 'GHS' ? 2 : 8)),
                     openedAt: activeTab.openedAt,
                     durationMinutes: Math.round((new Date() - new Date(activeTab.openedAt)) / (1000 * 60)),
                 } : null,

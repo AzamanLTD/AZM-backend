@@ -67,9 +67,14 @@ class DineInService {
         if (tabCurrency !== null && !['GHS', 'USDC'].includes(tabCurrency)) {
             throw new Error('currency must be GHS or USDC.');
         }
+        // The portal's placeholder sends no name and often no table: such a
+        // tab is called "Walk-in" rather than refused, so the live portal
+        // keeps working until it sends walkIn with a name or table.
+        let fallbackLabel = null;
         if (azamanId === LEGACY_WALK_IN_AZAMAN_ID) {
             azamanId = null;
             walkIn = true;
+            fallbackLabel = 'Walk-in';
         }
         const isWalkIn = walkIn === true;
         if (isWalkIn && azamanId) throw walkInFail('WALK_IN_WITH_CUSTOMER', 'A walk-in tab has no customer. Send walkIn or customerAzamanId, not both.');
@@ -116,9 +121,9 @@ class DineInService {
                         });
                         if (existing) throw new Error('Customer already has an open tab at this business.');
                     }
-                    const walkInLabel = isWalkIn ? (label || normalizeGuestLabel(table?.label)) : null;
+                    const walkInLabel = isWalkIn ? (label || normalizeGuestLabel(table?.label) || fallbackLabel) : null;
                     if (isWalkIn && !walkInLabel) {
-                        throw walkInFail('WALK_IN_LABEL_REQUIRED', 'A walk-in tab needs a guest name or a table.');
+                        throw walkInFail('WALK_IN_LABEL_REQUIRED', 'A walk-in tab needs a guest name, or a table that has a label.');
                     }
                     return tx.dineInTab.create({
                         data: {
@@ -136,11 +141,14 @@ class DineInService {
                 this._emitToCustomer(tab.customerId, 'dine_in_tab_opened', { tabId: tab.id, businessProfileId, locationId: locationId || null, tableId: tableId || null });
                 return tab;
             } catch (error) {
-                // One active tab per table is a database rule
-                // (DineInTab_active_tab_per_table_key). Say so plainly instead
-                // of passing Prisma's unique-constraint text to the waiter.
+                // One tab per table until the table is cleared is a database
+                // rule (DineInTab_active_tab_per_table_key counts every tab
+                // that is not CLOSED, so a paid tab still holds its table until
+                // staff set the table back to OPEN). Say so plainly instead of
+                // passing Prisma's unique-constraint text to the waiter.
                 if (error?.code === 'P2002' && tableId) {
-                    throw walkInFail('TABLE_HAS_OPEN_TAB', 'This table already has an open tab.');
+                    throw walkInFail('TABLE_NOT_CLEARED',
+                        'This table still has a tab that has not been cleared. Clear the table before opening another tab on it.');
                 }
                 if (!isSerializableConflict(error) || attempt === SERIALIZABLE_RETRY_LIMIT - 1) throw error;
                 await waitForSerializableRetry(attempt);
@@ -446,6 +454,10 @@ class DineInService {
             throw new Error('Tab not found.');
         }
         if (tab.status === 'CLOSED') throw new Error('Cannot cancel a closed tab.');
+        // A tab paid in cash at the till has its income on the business
+        // ledger; marking it defaulted afterwards would leave that income
+        // against a cancelled tab.
+        if (tab.status === 'PAID') throw new Error('Cannot cancel a tab that has been paid.');
         await this.prisma.dineInTab.update({ where: { id: tabId }, data: { status: 'CANCELLED' } });
         this._emitToCustomer(tab.customerId, 'dine_in_tab_cancelled', { tabId });
         return { success: true };

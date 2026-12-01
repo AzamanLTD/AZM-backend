@@ -17,8 +17,14 @@
 //
 // Order matters: the label CHECK exists before customerId may be NULL, so no
 // unlabelled walk-in tab can be written in between. Every existing row has a
-// customer, so the CHECK holds for all of them. It is COALESCE-guarded because
-// a CHECK that evaluates to NULL passes.
+// customer, so the CHECK holds for all of them. A label must contain a
+// non-whitespace character (tabs and newlines count as blank). It is
+// COALESCE-guarded because a CHECK that evaluates to NULL passes.
+//
+// When a step does alter a table (the first run on the live database) it
+// waits at most LOCK_TIMEOUT for its lock and then fails the installer, which
+// fails the release, instead of queueing every request to that table behind a
+// long-running transaction.
 //
 // Names match what `prisma db push` gives the same schema (CI runs db push
 // before the installers), so the two paths converge on one shape.
@@ -28,10 +34,15 @@
 // =============================================================================
 'use strict';
 
+const LOCK_TIMEOUT = '10s';
+// Inside a DO block: applies to that block's own transaction only.
+const LIMIT_LOCK_WAIT = `PERFORM set_config('lock_timeout', '${LOCK_TIMEOUT}', true);`;
+
 const WALK_IN_TAB_DDL = Object.freeze([
     `DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns
         WHERE table_schema = current_schema() AND table_name = 'DineInTab' AND column_name = 'guestLabel') THEN
+      ${LIMIT_LOCK_WAIT}
       ALTER TABLE "DineInTab" ADD COLUMN "guestLabel" VARCHAR(100);
     END IF;
   END $$;`,
@@ -40,8 +51,9 @@ const WALK_IN_TAB_DDL = Object.freeze([
         JOIN pg_catalog.pg_class t ON t.oid = c.conrelid
         JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
         WHERE n.nspname = current_schema() AND t.relname = 'DineInTab' AND c.conname = 'ck_dineintab_walk_in_has_label') THEN
+      ${LIMIT_LOCK_WAIT}
       ALTER TABLE "DineInTab" ADD CONSTRAINT ck_dineintab_walk_in_has_label CHECK (
-        "customerId" IS NOT NULL OR COALESCE(length(btrim("guestLabel")), 0) > 0
+        "customerId" IS NOT NULL OR COALESCE("guestLabel" ~ '\\S', false)
       );
     END IF;
   END $$;`,
@@ -49,37 +61,44 @@ const WALK_IN_TAB_DDL = Object.freeze([
     IF EXISTS (SELECT 1 FROM information_schema.columns
         WHERE table_schema = current_schema() AND table_name = 'DineInTab' AND column_name = 'customerId'
           AND is_nullable = 'NO') THEN
+      ${LIMIT_LOCK_WAIT}
       ALTER TABLE "DineInTab" ALTER COLUMN "customerId" DROP NOT NULL;
     END IF;
   END $$;`,
     `DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns
         WHERE table_schema = current_schema() AND table_name = 'KitchenOrder' AND column_name = 'dineInTabId') THEN
+      ${LIMIT_LOCK_WAIT}
       ALTER TABLE "KitchenOrder" ADD COLUMN "dineInTabId" TEXT;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints
         WHERE table_schema = current_schema() AND constraint_name = 'KitchenOrder_dineInTabId_fkey') THEN
+      ${LIMIT_LOCK_WAIT}
       ALTER TABLE "KitchenOrder" ADD CONSTRAINT "KitchenOrder_dineInTabId_fkey" FOREIGN KEY ("dineInTabId")
         REFERENCES "DineInTab"("id") ON DELETE SET NULL ON UPDATE CASCADE;
     END IF;
     IF to_regclass(quote_ident(current_schema()) || '."KitchenOrder_dineInTabId_idx"') IS NULL THEN
+      ${LIMIT_LOCK_WAIT}
       CREATE INDEX "KitchenOrder_dineInTabId_idx" ON "KitchenOrder"("dineInTabId");
     END IF;
   END $$;`,
     `DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns
         WHERE table_schema = current_schema() AND table_name = 'KitchenOrderItem' AND column_name = 'dineInTabItemId') THEN
+      ${LIMIT_LOCK_WAIT}
       ALTER TABLE "KitchenOrderItem" ADD COLUMN "dineInTabItemId" TEXT;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints
         WHERE table_schema = current_schema() AND constraint_name = 'KitchenOrderItem_dineInTabItemId_fkey') THEN
+      ${LIMIT_LOCK_WAIT}
       ALTER TABLE "KitchenOrderItem" ADD CONSTRAINT "KitchenOrderItem_dineInTabItemId_fkey" FOREIGN KEY ("dineInTabItemId")
         REFERENCES "DineInTabItem"("id") ON DELETE SET NULL ON UPDATE CASCADE;
     END IF;
     IF to_regclass(quote_ident(current_schema()) || '."KitchenOrderItem_dineInTabItemId_idx"') IS NULL THEN
+      ${LIMIT_LOCK_WAIT}
       CREATE INDEX "KitchenOrderItem_dineInTabItemId_idx" ON "KitchenOrderItem"("dineInTabItemId");
     END IF;
   END $$;`,
 ]);
 
-module.exports = { WALK_IN_TAB_DDL };
+module.exports = { WALK_IN_TAB_DDL, LOCK_TIMEOUT };

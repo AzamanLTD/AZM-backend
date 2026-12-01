@@ -47,7 +47,7 @@ exports.openTab = async (req, res) => {
         }));
         res.status(201).json(result);
     } catch (err) {
-        const status = err.code === 'TABLE_HAS_OPEN_TAB' ? 409 : 400;
+        const status = err.code === 'TABLE_NOT_CLEARED' ? 409 : 400;
         res.status(status).json({ success: false, code: err.code || undefined, message: err.message });
     }
 };
