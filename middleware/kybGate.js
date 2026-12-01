@@ -21,8 +21,7 @@ const kybGate = async (req, res, next) => {
         const { PrismaClient } = require('@prisma/client');
         const prisma = req.app.get('prisma') || new PrismaClient();
 
-        const business = await prisma.businessProfile.findFirst({
-            where: { userId: req.user.id },
+        const business = await require('../services/ownedBusiness').findOwnedBusiness(prisma, req.user.id, {
             select: { id: true, kybStatus: true, isSuspended: true },
         });
 

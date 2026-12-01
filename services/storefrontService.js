@@ -157,6 +157,12 @@ function generateDefaultLayout(businessProfileId, category = 'UNIVERSAL') {
   };
 }
 
+// No storefront theme is installed, so no first draft can be made: a setup
+// problem the caller is told about. Marked so a route can tell it from any
+// other failure (isNoThemesError); the message is unchanged.
+const noThemesError = (message) => Object.assign(new Error(message), { noThemes: true });
+const isNoThemesError = (err) => Boolean(err && err.noThemes === true);
+
 /**
  * Get or create a draft layout for a business.
  * @param {object} prisma - Prisma client instance (req.app.get('prisma'))
@@ -182,7 +188,7 @@ async function getOrCreateDraft(prisma, businessProfileId, category) {
         orderBy: { displayOrder: 'asc' },
       });
       if (!anyTheme) {
-        throw new Error('No active themes found. Run seed scripts: node scripts/seed-storefront-catalog.js');
+        throw noThemesError('No active themes found. Run seed scripts: node scripts/seed-storefront-catalog.js');
       }
     }
 
@@ -191,7 +197,7 @@ async function getOrCreateDraft(prisma, businessProfileId, category) {
     }) || await prisma.businessStorefrontTheme.findFirst({ where: { isActive: true } });
 
     if (!themeToUse) {
-      throw new Error('No active themes found. Run: node scripts/seed-storefront-catalog.js');
+      throw noThemesError('No active themes found. Run: node scripts/seed-storefront-catalog.js');
     }
 
     const layoutJson = generateDefaultLayout(businessProfileId, category);
@@ -378,7 +384,8 @@ async function getHistory(prisma, businessProfileId, limit = 20) {
     where: { businessProfileId },
     orderBy: { version: 'desc' },
     take: Math.min(limit, 100),
-    include: { theme: true },
+    // A version has no theme relation, only its themeId (sent with the row);
+    // `include: { theme: true }` made every history read fail with a 400.
   });
 }
 
@@ -680,6 +687,7 @@ async function getAnalytics(prisma, businessProfileId, options = {}) {
 module.exports = {
   generateDefaultLayout,
   getOrCreateDraft,
+  isNoThemesError,
   getPublishedLayout,
   saveDraft,
   publishLayout,

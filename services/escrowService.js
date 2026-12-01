@@ -356,7 +356,7 @@ const fundEscrow = async (prisma, { escrowId, payerId, financialOperation = null
         try {
             _socketIo.to(`user_${updatedEscrow.payerId}`).emit('escrow_funded', payload);
             _socketIo.to(`user_${updatedEscrow.payeeId}`).emit('escrow_funded', payload);
-            _socketIo.to('admin_spy_room').emit('escrow_funded', payload);
+            _socketIo.to('admin_ops_room').emit('escrow_funded', payload);
         } catch (err) {
             logger.warn({ err, escrowId: updatedEscrow.id }, '[escrowService.fundEscrow] realtime emit failed');
         }
@@ -498,7 +498,7 @@ const markSatisfied = async (prisma, { escrowId, userId, authorize = null }) => 
         try {
             _socketIo.to(`user_${pending.payerId}`).emit('escrow_pending_settlement', payload);
             _socketIo.to(`user_${pending.payeeId}`).emit('escrow_pending_settlement', payload);
-            _socketIo.to('admin_spy_room').emit('escrow_pending_settlement', payload);
+            _socketIo.to('admin_ops_room').emit('escrow_pending_settlement', payload);
         } catch (err) {
             logger.warn({ err, escrowId: pending.id }, '[escrowService.markSatisfied] realtime emit failed');
         }
@@ -908,7 +908,7 @@ const resolveDispute = async (prisma, { escrowId, adminId, ruling, rulingNotes, 
                 try {
                     _socketIo.to(`user_${result.escrow.payerId}`).emit('escrow_refunded', payload);
                     _socketIo.to(`user_${result.escrow.payeeId}`).emit('escrow_refunded', payload);
-                    _socketIo.to('admin_spy_room').emit('escrow_refunded', payload);
+                    _socketIo.to('admin_ops_room').emit('escrow_refunded', payload);
                 } catch (err) {
                     logger.warn(
                         { err: err, escrowId: result.escrow.id },
@@ -1189,7 +1189,7 @@ const _afterReleaseCommitted = (prisma, updated, escrowId, finalStatus) => {
         try {
             _socketIo.to(`user_${updated.payerId}`).emit('escrow_settled', payload);
             _socketIo.to(`user_${updated.payeeId}`).emit('escrow_settled', payload);
-            _socketIo.to('admin_spy_room').emit('escrow_settled', payload);
+            _socketIo.to('admin_ops_room').emit('escrow_settled', payload);
         } catch (err) {
             logger.warn({ err: err, escrowId: updated.id }, '[escrowService._releaseEscrow] realtime emit failed');
         }
@@ -1290,7 +1290,7 @@ const _refundEscrow = async (prisma, escrowId, finalStatus = 'REFUNDED', opts = 
         try {
             _socketIo.to(`user_${updated.payerId}`).emit('escrow_refunded', payload);
             _socketIo.to(`user_${updated.payeeId}`).emit('escrow_refunded', payload);
-            _socketIo.to('admin_spy_room').emit('escrow_refunded', payload);
+            _socketIo.to('admin_ops_room').emit('escrow_refunded', payload);
         } catch (err) {
             logger.warn({ err: err, escrowId: updated.id }, '[escrowService._refundEscrow] realtime emit failed');
         }

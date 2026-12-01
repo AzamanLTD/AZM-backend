@@ -2,7 +2,7 @@
 const logger = require('../src/config/logger');
 const { getReadPrisma } = require('../src/config/readReplica');
 const { sendPushNotification } = require('../utils/firebaseService');
-const { parsePagination, buildPageEnvelope } = require('../utils/pagination');
+const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 const { audit } = require('../utils/audit');
 const { Prisma } = require('@prisma/client');
 const ledger = require('../services/ledgerService');
@@ -71,7 +71,7 @@ exports.getAllDisputes = async (req, res) => {
         const findArgs = {
             where,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            take,
+            take: probeTake(take),
             include: {
                 user: { select: { id: true, username: true, email: true } },
                 vendor: { select: { id: true, username: true, email: true } },
@@ -89,12 +89,35 @@ exports.getAllDisputes = async (req, res) => {
         // pagination chips, but we don't need to recompute the total on
         // every page navigation. Cursor mode never needs a total.
         const wantsTotal = mode === 'offset' && page === 1;
-        const [disputes, total] = await Promise.all([
+        const [fetched, total] = await Promise.all([
             prisma.trade.findMany(findArgs),
             wantsTotal ? prisma.trade.count({ where }) : Promise.resolve(undefined)
         ]);
+        const { rows: pageTrades, more } = splitProbe(fetched, take);
 
-        const envelope = buildPageEnvelope(disputes, take, mode, page, total);
+        // The exact amount a ruling moves: the trade's frozen dispute amount,
+        // the TransactionHistory OVERPAYMENT_FREEZE_<tradeId> row that
+        // disputeResolutionService.resolveDispute settles (rounded down to
+        // 8 places, as it does). The admin portal's ruling confirmation must
+        // state it. null when the trade has no freeze (a ruling then refuses).
+        const freezes = pageTrades.length
+            ? await prisma.transactionHistory.findMany({
+                where: { txHash: { in: pageTrades.map((t) => `OVERPAYMENT_FREEZE_${t.id}`) } },
+                select: { txHash: true, amountUsdc: true },
+            })
+            : [];
+        const frozenByTrade = new Map(freezes.map((f) => [f.txHash, f.amountUsdc]));
+        const disputes = pageTrades.map((t) => {
+            const amount = frozenByTrade.get(`OVERPAYMENT_FREEZE_${t.id}`);
+            return {
+                ...t,
+                frozenAmountUsdc: amount == null
+                    ? null
+                    : new Prisma.Decimal(String(amount)).toDecimalPlaces(8, Prisma.Decimal.ROUND_DOWN).toFixed(8),
+            };
+        });
+
+        const envelope = buildPageEnvelope(disputes, take, mode, page, total, { more });
         res.status(200).json({ success: true, disputes, pagination: envelope });
     } catch (error) {
         logger.error("Fetch Disputes Error:", error);
@@ -136,7 +159,7 @@ exports.getLiveTrades = async (req, res) => {
         const findArgs = {
             where,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            take,
+            take: probeTake(take),
             include: {
                 user: { select: { id: true, username: true, email: true } },
                 vendor: { select: { id: true, username: true, email: true } },
@@ -151,14 +174,15 @@ exports.getLiveTrades = async (req, res) => {
         }
 
         const wantsTotal = mode === 'offset' && page === 1;
-        const [trades, total] = await Promise.all([
+        const [fetched, total] = await Promise.all([
             prisma.trade.findMany(findArgs),
             wantsTotal ? prisma.trade.count({ where }) : Promise.resolve(undefined)
         ]);
+        const { rows: trades, more } = splitProbe(fetched, take);
 
         logger.info(`📊 Admin War Room: Returning ${trades.length} live trades (page ${page}, mode ${mode})`);
 
-        const envelope = buildPageEnvelope(trades, take, mode, page, total);
+        const envelope = buildPageEnvelope(trades, take, mode, page, total, { more });
         res.status(200).json({ success: true, trades, pagination: envelope });
     } catch (error) {
         logger.error("Fetch Live Trades Error:", error);
@@ -463,7 +487,7 @@ exports.getPendingKyc = async (req, res) => {
         const findArgs = {
             where,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            take,
+            take: probeTake(take),
             select: {
                 id: true,
                 username: true,
@@ -485,10 +509,11 @@ exports.getPendingKyc = async (req, res) => {
         }
 
         const wantsTotal = mode === 'offset' && page === 1;
-        const [applications, total] = await Promise.all([
+        const [fetched, total] = await Promise.all([
             prisma.user.findMany(findArgs),
             wantsTotal ? prisma.user.count({ where }) : Promise.resolve(undefined)
         ]);
+        const { rows: applications, more } = splitProbe(fetched, take);
 
         // Decrypt the at-rest-encrypted idNumber for the authorized admin
         // review view (this endpoint is adminOnly). Legacy plaintext rows
@@ -500,7 +525,7 @@ exports.getPendingKyc = async (req, res) => {
             idNumber: u.idNumber ? fieldCipher.tryDecrypt(u.idNumber) : null,
         }));
 
-        const envelope = buildPageEnvelope(decrypted, take, mode, page, total);
+        const envelope = buildPageEnvelope(decrypted, take, mode, page, total, { more });
         res.status(200).json({ success: true, applications: decrypted, pagination: envelope });
     } catch (error) {
         logger.error("Fetch KYC Error:", error);
@@ -763,7 +788,7 @@ exports.liquidateProfits = async (req, res) => {
         );
 
         try {
-            io.emit('admin_alert', {
+            io.to('admin_ops_room').emit('admin_alert', {
                 type:             'PROFIT_LIQUIDATION',
                 amountLiquidated: data.amountLiquidated,
                 newProfitFees:    data.newProfitFees,
@@ -1306,7 +1331,7 @@ exports.getPendingWithdrawals = async (req, res) => {
         const findArgs = {
             where,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            take,
+            take: probeTake(take),
             include: {
                 user: {
                     select: {
@@ -1330,7 +1355,7 @@ exports.getPendingWithdrawals = async (req, res) => {
 
         const wantsTotal = mode === 'offset' && page === 1;
         // Run pending list + frozen list + count in parallel.
-        const [pending, frozen, totalPending] = await Promise.all([
+        const [fetchedPending, frozen, totalPending] = await Promise.all([
             prisma.withdrawal.findMany(findArgs),
             prisma.transactionHistory.findMany({
                 where: { status: 'FROZEN_DISPUTE' },
@@ -1343,7 +1368,8 @@ exports.getPendingWithdrawals = async (req, res) => {
             wantsTotal ? prisma.withdrawal.count({ where }) : Promise.resolve(undefined)
         ]);
 
-        const envelope = buildPageEnvelope(pending, take, mode, page, totalPending);
+        const { rows: pending, more } = splitProbe(fetchedPending, take);
+        const envelope = buildPageEnvelope(pending, take, mode, page, totalPending, { more });
 
         return res.status(200).json({
             success: true,
@@ -1439,7 +1465,7 @@ exports.approveWithdrawal = async (req, res) => {
             // client-supplied value.
             const authoritative = await tx.withdrawal.findUnique({
                 where: { id: withdrawalId },
-                select: { amount: true, status: true }
+                select: { amount: true, amountGhs: true, settlementCurrency: true, status: true }
             });
             if (!authoritative) {
                 const err = new Error('Withdrawal not found.');
@@ -1455,7 +1481,11 @@ exports.approveWithdrawal = async (req, res) => {
                 err.statusCode = 409;
                 throw err;
             }
-            const requirement = rbac.getApprovalRequirement('WITHDRAWAL', Number(authoritative.amount));
+            // The tier is sized from the payout's real value: a native cedi
+            // payout is stored with amount 0 and its value in amountGhs, so
+            // sizing it from `amount` let one admin approve any cedi payout.
+            const tierValue = await rbac.withdrawalApprovalValue(tx, authoritative);
+            const requirement = rbac.getApprovalRequirement('WITHDRAWAL', tierValue);
 
             if (requirement.requiredApprovals > 1) {
                 // P0 (r272 follow-up) — approval-evidence binding. The old
@@ -1466,7 +1496,7 @@ exports.approveWithdrawal = async (req, res) => {
                 // must now prove, per request, that it was approved for THIS
                 // withdrawal exactly:
                 const withdrawalAmount = new Prisma.Decimal(authoritative.amount);
-                const requiresFinCompliance = Number(authoritative.amount) >= 50000;
+                const requiresFinCompliance = tierValue >= 50000;
                 const candidates = await tx.adminApprovalRequest.findMany({
                     where: { type: 'WITHDRAWAL', entityId: String(withdrawalId), status: 'APPROVED' },
                     orderBy: { id: 'asc' },
@@ -2422,7 +2452,7 @@ exports.getNeedsManualReview = async (req, res) => {
         const findArgs = {
             where,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            take,
+            take: probeTake(take),
             include: {
                 user: {
                     select: {
@@ -2445,12 +2475,13 @@ exports.getNeedsManualReview = async (req, res) => {
         }
 
         const wantsTotal = mode === 'offset' && page === 1;
-        const [withdrawals, total] = await Promise.all([
+        const [fetched, total] = await Promise.all([
             prisma.withdrawal.findMany(findArgs),
             wantsTotal ? prisma.withdrawal.count({ where }) : Promise.resolve(undefined)
         ]);
+        const { rows: withdrawals, more } = splitProbe(fetched, take);
 
-        const envelope = buildPageEnvelope(withdrawals, take, mode, page, total);
+        const envelope = buildPageEnvelope(withdrawals, take, mode, page, total, { more });
 
         // P0 (NEEDS_MANUAL_REVIEW dead-end): attach the durable parking
         // evidence (reason + phase) so the operator can see WHY the row is

@@ -104,6 +104,27 @@ describe('HotelOpsService business scoping', () => {
         expect(tx.reservation.create).toHaveBeenCalledTimes(1);
     });
 
+    test('a walk-in records the date and time the guest arrived', async () => {
+        // Without it a walk-in is checked in with no arrival time, and is
+        // missing from every figure that counts check-ins by arrival.
+        const tx = {
+            reservation: { create: jest.fn().mockResolvedValue({ id: 'reservation-a' }) },
+            hotelRoom: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+        };
+        const prisma = {
+            hotelRoom: { findFirst: jest.fn().mockResolvedValue({ id: 'room-a', status: 'AVAILABLE', basePriceUsdc: 100 }) },
+            user: { findUnique: jest.fn().mockResolvedValue({ id: 42 }) },
+            $transaction: jest.fn(async callback => callback(tx)),
+        };
+        const before = Date.now();
+        await new HotelOpsService(prisma).createWalkIn(bpA, { customerId: 42, roomId: 'room-a', nights: 2 });
+        const { data } = tx.reservation.create.mock.calls[0][0];
+        expect(data.status).toBe('CHECKED_IN');
+        expect(data.checkedInAt).toEqual(data.startDatetime);
+        expect(data.checkedInAt.getTime()).toBeGreaterThanOrEqual(before);
+        expect(data.checkedInAt.getTime()).toBeLessThanOrEqual(Date.now());
+    });
+
     test('rejects room moves across business boundaries', async () => {
         const prisma = { reservation: { findFirst: jest.fn().mockResolvedValue(null) }, hotelRoom: { findFirst: jest.fn(), update: jest.fn() }, $transaction: jest.fn() };
         const svc = new HotelOpsService(prisma);

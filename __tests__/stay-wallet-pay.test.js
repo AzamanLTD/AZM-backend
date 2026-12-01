@@ -201,7 +201,7 @@ describe('after paying', () => {
         const db = makeDb();
         const out = await payStay(db);
         // The QR path (qrCheckInService.verifyAndCheckIn) calls this authority.
-        await lifecycle.checkInReservation(db, { method: 'QR', reservationId: out.reservation.id, businessUserId: 20, requireFreshClaim: true });
+        await lifecycle.checkInReservation(db, { method: 'QR', reservationId: out.reservation.id, businessProfileId: 'bp-h', requireFreshClaim: true });
         expect(reservation(db).status).toBe('CHECKED_IN');
         expect(escrow(db).status).toBe('SETTLED');
         expect(user(db, 20).availableBalance).toBeCloseTo(out.payment.amountUsdc, 9);
@@ -502,7 +502,7 @@ describe('checking in with the QR', () => {
     const scan = async (db, reservationId) => {
         const qr = require('../services/qrCheckInService');
         const { token } = await qr.generateCheckInToken(db, { reservationId, customerId: 10 });
-        return qr.verifyAndCheckIn(db, { token, businessUserId: 20 });
+        return qr.verifyAndCheckIn(db, { token, businessProfileId: 'bp-h' });
     };
     const at = (db, startOffsetMs, endOffsetMs) => {
         reservation(db).startDatetime = new Date(Date.now() + startOffsetMs);

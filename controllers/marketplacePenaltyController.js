@@ -4,7 +4,7 @@ const { PenaltyPolicyService } = require('../services/marketplace/penaltyPolicyS
 exports.getPolicy = async (req, res) => {
     try {
         const prisma = req.prisma || req.app.get('prisma');
-        const business = await require('../services/businessActor').actorProfile(prisma, req.user, ['settings.manage', 'reservations.view', 'reservations.manage'], { id: true });
+        const business = await require('../services/businessActor').actorProfile(prisma, req, ['settings.manage', 'reservations.view', 'reservations.manage'], { id: true });
         if (!business) return res.status(404).json({ success: false, message: 'No business profile.' });
 
         const svc = new PenaltyPolicyService(prisma);
@@ -16,7 +16,7 @@ exports.getPolicy = async (req, res) => {
 exports.updatePolicy = async (req, res) => {
     try {
         const prisma = req.prisma || req.app.get('prisma');
-        const business = await require('../services/businessActor').actorProfile(prisma, req.user, ['settings.manage'], { id: true });
+        const business = await require('../services/businessActor').actorProfile(prisma, req, ['settings.manage'], { id: true });
         if (!business) return res.status(404).json({ success: false, message: 'No business profile.' });
 
         const svc = new PenaltyPolicyService(prisma);

@@ -81,6 +81,7 @@ const { createPushIfOffline, createEmitBalanceUpdate } = require('./src/sockets/
 // --- RATE LIMITING (CRITICAL-3) ---
 const {
     authLimiter,
+    sessionLimiter,
     financialLimiter,
     generalLimiter,
     webhookLimiter
@@ -285,6 +286,7 @@ captureMountPaths(app);
 const { mountRoutes } = require('./src/routes/index');
 mountRoutes(app, {
     authLimiter,
+    sessionLimiter,
     financialLimiter,
     generalLimiter,
     webhookLimiter,

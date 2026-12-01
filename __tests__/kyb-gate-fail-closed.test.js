@@ -62,15 +62,18 @@ describe('kybGate security boundary', () => {
 
     // Staff act for their employer, so the employer's suspension and
     // verification apply to them (they found no business of their own and
-    // passed straight through).
+    // passed straight through). The gate finds the employer through the
+    // employment, then reads its verification by id.
     const staffReq = (employerBusiness) => ({
         user: { id: 31 },
         app: {
             get: jest.fn().mockReturnValue({
-                businessProfile: { findFirst: jest.fn().mockResolvedValue(null) },
+                businessProfile: {
+                    findFirst: jest.fn(async ({ where }) => (employerBusiness && where.id === employerBusiness.id ? employerBusiness : null)),
+                },
                 businessEmployee: {
                     findFirst: jest.fn(async ({ where }) => (where.userId === 31 && where.status === 'ACTIVE' && employerBusiness
-                        ? { businessProfile: employerBusiness } : null)),
+                        ? { businessProfileId: employerBusiness.id, businessProfile: { id: employerBusiness.id } } : null)),
                 },
             }),
         },

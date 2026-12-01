@@ -220,22 +220,24 @@ function getExperienceBlueprint(business) {
 }
 
 async function saveExperienceBlueprint(prisma, businessProfileId, blueprint) {
-  const business = await prisma.businessProfile.findUnique({
-    where: { id: businessProfileId },
-    select: { category: true, businessMeta: true },
-  });
-  if (!business) {
-    const error = new Error('Business profile not found.');
-    error.statusCode = 404;
-    throw error;
-  }
-
-  const normalized = normalizeExperienceBlueprint(blueprint, business.category);
-  const meta = asPlainObject(business.businessMeta);
-  const updated = await prisma.businessProfile.update({
-    where: { id: businessProfileId },
-    data: { businessMeta: { ...meta, experienceBlueprint: normalized } },
-    select: { id: true, category: true, businessMeta: true },
+  // Read, change and write with the row locked, so another writer of
+  // businessMeta (the portal look, permission templates) at the same moment
+  // is neither lost nor loses this.
+  const updated = await prisma.$transaction(async (tx) => {
+    const locked = await tx.$queryRaw`SELECT "category", "businessMeta" FROM "BusinessProfile" WHERE "id" = ${businessProfileId} FOR UPDATE`;
+    const business = locked[0];
+    if (!business) {
+      const error = new Error('Business profile not found.');
+      error.statusCode = 404;
+      throw error;
+    }
+    const normalized = normalizeExperienceBlueprint(blueprint, business.category);
+    const meta = asPlainObject(business.businessMeta);
+    return tx.businessProfile.update({
+      where: { id: businessProfileId },
+      data: { businessMeta: { ...meta, experienceBlueprint: normalized } },
+      select: { id: true, category: true, businessMeta: true },
+    });
   });
 
   return getExperienceBlueprint(updated);

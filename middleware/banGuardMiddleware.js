@@ -16,6 +16,7 @@
 const logger = require('../src/config/logger');
 const { protect } = require('./authMiddleware');
 const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
+const { findOwnedBusiness } = require('../services/ownedBusiness');
 
 const APPEAL_EMAIL = process.env.APPEAL_EMAIL || 'support@azaman.me';
 
@@ -52,10 +53,7 @@ const establishBusinessRequestContext = async (req, res, next) => {
             });
             isBusinessOwner = Boolean(scopedBusiness);
         } else {
-            const ownedBusiness = await prisma.businessProfile.findFirst({
-                where: { userId },
-                select: { id: true },
-            });
+            const ownedBusiness = await findOwnedBusiness(prisma, userId, { select: { id: true } });
             if (ownedBusiness) {
                 businessProfileId = ownedBusiness.id;
                 isBusinessOwner = true;
