@@ -225,16 +225,26 @@ run('r32 I — legacy POS cash routes over the canonical service', () => {
         expect(await stockOf(A.product)).toBe(100);
     });
 
-    test("3. a foreign business cannot replay another business's idempotency key", async () => {
+    test("3. another business's idempotency key is neither replayed nor a refusal: it is that business's own", async () => {
         const key = `foreign-${++seq}`;
-        await seedCommitted({ idempotencyKey: key });
+        const committed = await seedCommitted({ idempotencyKey: key });
 
+        // The key used to be looked up across every business, so B's sale was
+        // refused for good because A had once used the same key.
         asUser(B.owner);
-        const foreign = await cashSale({ items: [{ productId: B.product.id, quantity: 1 }], cashReceived: 1000, idempotencyKey: key });
-        expect(foreign.status).toBe(400);
-        expect(foreign.body.message).toContain('another business');
-        expect(foreign.body.code).toBe('POS_VALIDATION_ERROR');
-        expect(await db.businessOrder.count({ where: { businessProfileId: B.biz.id } })).toBe(0);
+        const own = await cashSale({ items: [{ productId: B.product.id, quantity: 1 }], cashReceived: 1000, idempotencyKey: key });
+        expect(own.status).toBe(201);
+        expect(own.body.duplicate).toBe(false);
+        expect(own.body.order.id).not.toBe(committed.id);
+        expect(own.body.order.businessProfileId).toBe(B.biz.id);
+        expect(own.body.computedGrand).toBe('8.00');
+
+        // A's committed sale is untouched, and still replays for A.
+        expect(await db.businessOrder.count({ where: { businessProfileId: A.biz.id, idempotencyKey: key } })).toBe(1);
+        asUser(A.owner);
+        const replay = await cashSale({ items: [{ productId: A.product.id, quantity: 2 }], cashReceived: 1000, idempotencyKey: key });
+        expect(replay.status).toBe(200);
+        expect(replay.body.order.id).toBe(committed.id);
     });
 
     test('4. one key cannot be replayed with a different tip (fingerprint binding)', async () => {

@@ -38,6 +38,38 @@ describe('Order tracking controller boundaries', () => {
         expect(prisma.orderTracking).toBeUndefined();
     });
 
+    test('an old till sale recorded against the cashier is not theirs to track as its customer', async () => {
+        // The live till recorded each cash sale against the cashier who rang it
+        // up. A till sale is nobody's purchase: that cashier, now with no
+        // orders right (former staff, say), gets no customer access.
+        const prisma = {
+            businessOrder: {
+                findUnique: jest.fn().mockResolvedValue({
+                    customerId: 'cashier-1',
+                    businessProfileId: 'biz-1',
+                    status: 'COMPLETED',
+                    orderRef: 'POS-LX3K-ABCDE',
+                }),
+            },
+            businessProfile: {
+                findUnique: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 'owner-1' }),
+                findFirst: jest.fn().mockResolvedValue(null),
+            },
+            businessEmployee: { findFirst: jest.fn().mockResolvedValue(null) },
+        };
+        const req = {
+            params: { orderId: 'order-1' },
+            user: { id: 'cashier-1' },
+            app: { get: jest.fn((key) => key === 'prisma' ? prisma : undefined) },
+        };
+        const res = makeResponse();
+
+        await controller.getTimeline(req, res);
+
+        expect(res.status).toHaveBeenCalledWith(403);
+        expect(prisma.orderTracking).toBeUndefined();
+    });
+
     test('timeline is readable by the customer', async () => {
         const prisma = {
             businessOrder: {

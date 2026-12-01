@@ -273,7 +273,9 @@ class EscrowExpiryWorker {
                     select: { id: true, orderRef: true, customerId: true, businessProfile: { select: { userId: true, businessName: true } } },
                 });
                 if (!order) continue;
-                await this.notificationService.sendNotification({
+                // Every escrow-paid order has its buyer; a walk-in sale (no
+                // customer) is never escrow-paid, and is skipped if one were.
+                if (order.customerId != null) await this.notificationService.sendNotification({
                     userId: order.customerId,
                     title: 'Order complete',
                     body: `No problem was reported for ${order.orderRef}, so ${order.businessProfile ? order.businessProfile.businessName : 'the store'} has been paid.`,

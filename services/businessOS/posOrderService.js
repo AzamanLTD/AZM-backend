@@ -3,9 +3,11 @@
 const crypto = require('crypto');
 const logger = require('../../src/config/logger');
 const { Prisma } = require('@prisma/client');
-const { computeTaxLinesExact, parseExactDecimal, toFixed8 } = require('../../utils/exactInvoiceMath');
+const { parseExactDecimal, toFixed8 } = require('../../utils/exactInvoiceMath');
 const priceService = require('../businessPriceService');
 const { readOrderAmount, readOrderLineAmount } = require('../../src/lib/businessOrderCurrency');
+const saleTax = require('./saleTax');
+const { TILL_ORDER_REF_PREFIX, tillOrdersOnly } = require('../../src/lib/tillOrder');
 
 // =============================================================================
 // TILL (POS) SETTLEMENT CONTRACT
@@ -22,8 +24,18 @@ const { readOrderAmount, readOrderLineAmount } = require('../../src/lib/business
 //   • Lines carry cedi money in cedi columns (unitPriceGhs / lineTotalGhs), never
 //     in unitPrice / lineTotal, which every reader treats as USDC
 //     (prisma/sql/2026-11-28-business-order-item-currency-contract.sql).
-//   • Tax is the business's default tax preset applied to the cedi subtotal and
-//     rounded HALF_UP to the pesewa: the same rule as the dine-in cash close.
+//   • Tax is every default tax preset of the business, oldest first, on the
+//     cedi subtotal, each line rounded HALF_UP to the pesewa: the same rule as
+//     the dine-in cash close (services/businessOS/saleTax.js). A flat preset in
+//     another currency is returned in `taxLines` as not applied, with the
+//     reason; one with no currency applies in cedis, marked currencyAssumed.
+//   • A walk-in sale belongs to no one: customerId is NULL, so it appears in no
+//     customer's history and unlocks no review. A sale that names a customer is
+//     refused: there is no way yet for the customer to agree to a purchase
+//     being put on their account, and a cashier must not be able to do it.
+//   • Every new sale carries an idempotency key, looked up within the business
+//     only. The database holds it to exactly once per business for walk-in
+//     sales (a partial unique index, installed by the currency overlay).
 //   • The merchant's income is ONE native-GHS ledger row (currency 'GHS', amount
 //     NULL, amountGhs) written in the SAME serializable transaction as the
 //     order, its lines and the stock decrement. They commit together or not at
@@ -42,14 +54,14 @@ const { readOrderAmount, readOrderLineAmount } = require('../../src/lib/business
 //   • A line that selects a variant or add-on (GHS_OPTION_PRICE_UNAVAILABLE).
 //     Option price deltas are USDC numbers with no confirmed cedi counterpart.
 //
-// The contract is still a CODE gate, not a GlobalSettings row and not an
-// environment flag: there is no runtime knob to flip, no secret to change and
-// no production configuration involved. It is deliberately TWO conditions —
-// `enabled` alone cannot open the till, because a contract with no currency
-// cannot represent a sale. A third condition is read from the database itself:
-// the cedi line columns must exist. Until the release overlay
-// (infra/install-business-currency-overlay.js) has run, a new sale is refused
-// with POS_SETTLEMENT_NOT_ENABLED and nothing is written.
+// The contract is a CODE gate and not an environment flag. It is deliberately
+// TWO conditions — `enabled` alone cannot open the till, because a contract
+// with no currency cannot represent a sale. Two more are read from the
+// database on every sale: the owner's switch (GlobalSettings.posCashTillEnabled,
+// off by default) and the cedi line columns, which must exist. Until the
+// release overlay (infra/install-business-currency-overlay.js) has run and the
+// owner has opened the till, a new sale is refused with
+// POS_SETTLEMENT_NOT_ENABLED and nothing is written.
 // =============================================================================
 const POS_SETTLEMENT_CONTRACT = Object.freeze({
     enabled: true,
@@ -192,6 +204,15 @@ class PosInsufficientStockError extends PosOrderError {
 }
 
 const posValidation = (message) => new PosOrderValidationError(message);
+
+// The idempotency key a till sale is identified by: a plain string of visible
+// ASCII, no spaces, 1 to 128 characters (a UUID is 36). Anything else is
+// refused before it reaches a query.
+const IDEMPOTENCY_KEY_MAX_LENGTH = 128;
+const IDEMPOTENCY_KEY_PATTERN = /^[\x21-\x7E]+$/;
+const validIdempotencyKey = (key) => typeof key === 'string'
+    && key.length >= 1 && key.length <= IDEMPOTENCY_KEY_MAX_LENGTH
+    && IDEMPOTENCY_KEY_PATTERN.test(key);
 
 /**
  * The single response contract for a POS order failure, shared by the canonical
@@ -382,6 +403,12 @@ class PosOrderService {
 
         const requestedCustomerId = customerId == null ? null : Number(customerId);
         if (requestedCustomerId != null && (!Number.isInteger(requestedCustomerId) || requestedCustomerId < 1)) throw posValidation('Invalid customerId.');
+        // A key that is sent must be a plain one before it reaches any query.
+        // A NEW sale without one is refused further down; a request that names
+        // one may still be the replay of a committed sale.
+        if (idempotencyKey !== undefined && idempotencyKey !== null && !validIdempotencyKey(idempotencyKey)) {
+            throw posValidation(`idempotencyKey must be a string of 1 to ${IDEMPOTENCY_KEY_MAX_LENGTH} visible characters, with no spaces.`);
+        }
         const idempotencyFingerprint = idempotencyKey
             ? buildIdempotencyFingerprint({
                 businessProfileId, actorId, normalizedItems, paymentMethod: pm,
@@ -412,25 +439,35 @@ class PosOrderService {
         // Sub-pesewa cash does not exist in a drawer. Postgres would round it to
         // the column scale silently, so it is refused here, where it is still exact.
         if (cash.decimalPlaces() > GHS_DP) throw posValidation('cashGiven must be a cedi amount with at most 2 decimal places.');
+        // A walk-in sale belongs to no one. Naming a customer would put a
+        // purchase on their account (their order history, a "verified
+        // purchase" review) without them agreeing to it, so it is refused until
+        // a customer-consent flow exists.
+        if (requestedCustomerId != null) {
+            throw posValidation('A till sale cannot be put on a customer\'s account yet. Ring it up as a walk-in sale, without customerId. Nothing was recorded.');
+        }
+        // Exactly once needs a key: without one, a retried request is a second sale.
+        if (!idempotencyKey) throw posValidation('idempotencyKey is required for a till sale. Nothing was recorded.');
 
         const currency = POS_SETTLEMENT_CONTRACT.orderCurrency;
-        const orderRef = `POS-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+        // The prefix is what marks a till sale everywhere else (src/lib/tillOrder.js).
+        const orderRef = `${TILL_ORDER_REF_PREFIX}${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
         for (let attempt = 0; attempt < SERIALIZABLE_RETRY_LIMIT; attempt += 1) {
             try {
                 const result = await this.prisma.$transaction(async (tx) => {
-                    if (idempotencyKey) {
-                        const txExisting = await this._findIdempotentOrder(businessProfileId, idempotencyKey, idempotencyFingerprint, tx);
-                        if (txExisting) return { order: txExisting, duplicate: true };
-                    }
+                    const txExisting = await this._findIdempotentOrder(businessProfileId, idempotencyKey, idempotencyFingerprint, tx);
+                    if (txExisting) return { order: txExisting, duplicate: true };
                     await this._validateOrderContext(tx, businessProfileId, locationId, tableId);
                     // Cedi prices, read at transaction time. Throws — and so
                     // rolls back with nothing written — if any line has none.
                     const computed = await this._priceItems(tx, businessProfileId, normalizedItems, locationId);
                     const taxResult = await this._computeTax(tx, businessProfileId, computed.subtotal);
                     // A cedi sale settles to the pesewa. The subtotal is exact
-                    // 2dp already (2dp prices x integer quantities); the tax is
-                    // quantized HALF_UP before it is stored, so the order, the
-                    // ledger row and the receipt can never differ by a fraction.
+                    // 2dp already (2dp prices x integer quantities); each tax
+                    // line is rounded HALF_UP to the pesewa and the tax is their
+                    // sum (already 2dp: the quantization below changes nothing),
+                    // so the order, the ledger row and the receipt can never
+                    // differ by a fraction.
                     const computedTax = toPesewaExact(taxResult.taxTotal);
                     const computedGrand = computed.subtotal.plus(computedTax);
 
@@ -443,14 +480,10 @@ class PosOrderService {
 
                     await this._consumeInventory(tx, businessProfileId, computed.items);
 
-                    // A walk-in has no account: the sale is then recorded
-                    // against the cashier who rang it up (customerId is required
-                    // on an order). A named customer must exist.
-                    const effectiveCustomerId = requestedCustomerId || actorId;
-                    if (requestedCustomerId) {
-                        const customer = await tx.user.findUnique({ where: { id: requestedCustomerId }, select: { id: true } });
-                        if (!customer) throw posValidation('Customer not found.');
-                    }
+                    // A walk-in sale is recorded against no one: customerId is
+                    // NULL. It used to be the cashier who rang it up, which put
+                    // the sale in the cashier's own order history and let them
+                    // post a "verified purchase" review of their own business.
                     // cashReceived / cashChange carry no currency of their own:
                     // they are in the ORDER's currency, so on this GHS order they
                     // are cedis, exact to the pesewa (see readOrderCash in
@@ -458,7 +491,7 @@ class PosOrderService {
                     // 0.00, not NULL: "no change was due" is a fact about the
                     // sale, not a missing value.
                     const order = await tx.businessOrder.create({ data: {
-                        businessProfileId, customerId: effectiveCustomerId, status: 'COMPLETED', orderRef,
+                        businessProfileId, customerId: null, status: 'COMPLETED', orderRef,
                         title: `POS Sale (${pm})`,
                         currency, amountGhs: computedGrand, amountUsdc: null,
                         paymentMethod: pm, idempotencyKey,
@@ -483,13 +516,14 @@ class PosOrderService {
                         metadata: {
                             orderRef, paymentMethod: pm, currency, source: source ?? null,
                             subtotal: computed.subtotal.toFixed(GHS_DP), tax: computedTax.toFixed(GHS_DP),
-                            taxLines: taxResult.taxLines.map((l) => ({ name: l.name, type: l.type, value: l.value.toString(), computedAmount: toFixed8(l.computedAmount) })),
+                            taxLines: saleTax.appliedLinesForLedger(taxResult.lines),
+                            ...(taxResult.lines.some((l) => !l.applied) ? { taxLinesNotApplied: saleTax.notAppliedLinesForLedger(taxResult.lines) } : {}),
                             cashReceived: cash.toFixed(GHS_DP), cashChange: cashChange.toFixed(GHS_DP),
                             items: normalizedItems.length, locationId, tableId,
                             ...(idempotencyFingerprint ? { posIdempotencyFingerprint: idempotencyFingerprint } : {}),
                         },
                     } });
-                    return { order, duplicate: false, lines: computed.items, computedSubtotal: computed.subtotal, computedTax, computedGrand, change: cashChange };
+                    return { order, duplicate: false, lines: computed.items, taxLines: taxResult.lines, computedSubtotal: computed.subtotal, computedTax, computedGrand, change: cashChange };
                 }, { isolationLevel: 'Serializable' });
                 logger.info({ businessProfileId, actorId, orderId: result.order.id, duplicate: result.duplicate }, '[POS] order settled atomically');
                 if (result.duplicate) return this._replayResult(result.order);
@@ -504,6 +538,9 @@ class PosOrderService {
                     computedTax: result.computedTax.toFixed(GHS_DP),
                     computedGrand: result.computedGrand.toFixed(GHS_DP),
                     change: result.change.toFixed(GHS_DP),
+                    // Every default preset, applied or not: one that was not
+                    // applied says why, so no tax is left out silently.
+                    taxLines: saleTax.taxLinesForResponse(result.taxLines, currency),
                     lines: result.lines.map((line) => ({
                         productId: line.productId,
                         name: line.name,
@@ -568,6 +605,8 @@ class PosOrderService {
             computedGrand: exact(money.currency === 'GHS' ? order.amountGhs : order.amountUsdc),
             // No change recorded reads as none given, as it always has.
             change: exact(order.cashChange ?? 0),
+            // As recorded with the sale; null for a sale that recorded none.
+            taxLines: saleTax.taxLinesFromLedger(recorded, money.currency),
             lines,
         };
     }
@@ -596,28 +635,35 @@ class PosOrderService {
         throw new PosSettlementNotEnabledError();
     }
 
+    /**
+     * Tax on the cedi subtotal: every default preset of the business, oldest
+     * first, through the exact tax authority (services/businessOS/saleTax.js).
+     * A flat preset stated in another currency is returned as not applied,
+     * with the reason; one with no currency applies in cedis, marked
+     * currencyAssumed. Each applied line is already rounded to the pesewa. A client with
+     * no BusinessTaxPreset model (unit and compatibility adapters) has no
+     * configured tax; a real Prisma transaction always has it.
+     */
     async _computeTax(tx, businessProfileId, subtotal) {
-        // Real Prisma transactions always expose BusinessTaxPreset. Keep unit
-        // and compatibility adapters that predate the model usable by treating
-        // an absent model delegate as "no configured tax" rather than crashing.
-        // r39/P0: the subtotal is a Prisma.Decimal and the computation runs
-        // through the exact tax authority — no float path at all. The caller
-        // quantizes the result to the pesewa for a cedi sale.
-        const taxPreset = tx.businessTaxPreset;
-        if (!taxPreset?.findFirst) return computeTaxLinesExact([], subtotal);
-        const defaultPreset = await taxPreset.findFirst({
-            where: { businessProfileId, isDefault: true },
-            orderBy: { createdAt: 'asc' },
-            select: { name: true, type: true, value: true },
-        });
-        return computeTaxLinesExact(defaultPreset ? [defaultPreset] : [], subtotal);
+        return saleTax.computeDefaultSaleTax(tx, businessProfileId, subtotal, POS_SETTLEMENT_CONTRACT.orderCurrency);
     }
 
+    /**
+     * The committed TILL sale this business already recorded under this key,
+     * or null. Looked up within the business only: a key another business
+     * used is its own and decides nothing here. (It was looked up across every
+     * business, so another business using the same key refused this sale for
+     * good.) And among till sales only (orderRef 'POS-', src/lib/tillOrder.js):
+     * a storefront order that happens to carry the same key is not this sale
+     * and is never replayed as one.
+     */
     async _findIdempotentOrder(businessProfileId, idempotencyKey, fingerprint = null, client = this.prisma) {
-        if (!idempotencyKey) return null;
-        const existing = await client.businessOrder.findFirst({ where: { idempotencyKey } });
+        if (!idempotencyKey || !businessProfileId) return null;
+        const existing = await client.businessOrder.findFirst({
+            where: { businessProfileId, idempotencyKey, ...tillOrdersOnly() },
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        });
         if (!existing) return null;
-        if (existing.businessProfileId !== businessProfileId) throw posValidation('Idempotency key already belongs to another business.');
         if (fingerprint && client.businessLedgerEntry?.findFirst) {
             // The sale's own row, never a reversal of it: a reversal shares the
             // source but carries no fingerprint, and reading it instead would

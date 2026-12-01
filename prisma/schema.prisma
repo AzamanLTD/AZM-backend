@@ -3082,6 +3082,12 @@ model BusinessTaxPreset {
   name              String      @db.VarChar(100) // e.g. "VAT", "NHIL", "Service Charge"
   type              TaxLineType // PERCENTAGE or FLAT
   value             Decimal     @db.Decimal(10, 4) // percent (15.0) or flat amount (5.00)
+  /// The currency of a FLAT amount: 'GHS' | 'USDC' | NULL (not stated). A flat
+  /// preset with a currency is applied to a sale only in that currency; one
+  /// with none applies in the sale's currency, marked currencyAssumed
+  /// (services/businessOS/saleTax.js). A percentage needs none. Installed by
+  /// infra/install-business-currency-overlay.js.
+  currency          String?     @db.VarChar(8)
   isDefault         Boolean     @default(false)
 
   businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
@@ -3689,7 +3695,10 @@ model ConversationMoneyTicket {
 model BusinessOrder {
   id                String              @id @default(uuid())
   businessProfileId String
-  customerId        Int
+  /// NULL on a walk-in till sale: it belongs to no account, so it shows in no
+  /// one's order history and unlocks no review. Every other order has its buyer.
+  /// Made nullable by infra/install-business-currency-overlay.js.
+  customerId        Int?
   productId         String?
   escrowId          String?             @unique
   ticketId          String?             @unique
@@ -3737,7 +3746,10 @@ model BusinessOrder {
   updatedAt DateTime @updatedAt
 
   businessProfile BusinessProfile     @relation(fields: [businessProfileId], references: [id])
-  customer        User                @relation("OrderCustomer", fields: [customerId], references: [id])
+  // Restrict, as when the relation was required (and as the database has it):
+  // an optional relation would default to SetNull, and a deleted user's
+  // orders would then read as walk-in sales that belong to no one.
+  customer        User?               @relation("OrderCustomer", fields: [customerId], references: [id], onDelete: Restrict)
   product         BusinessProduct?    @relation(fields: [productId], references: [id])
   escrow          SmartEscrow?        @relation(fields: [escrowId], references: [id])
   ticket          Ticket?             @relation(fields: [ticketId], references: [id])
@@ -3751,6 +3763,11 @@ model BusinessOrder {
   // convergence installer infra/install-retail-checkout-integrity.js, so
   // `prisma db push` converges to the same shape instead of recreating the
   // legacy global unique. NULLS DISTINCT keeps keyless rows exempt.
+  // NULLS DISTINCT also exempts a walk-in sale (customerId NULL), so the till's
+  // exactly-once guarantee is a second, PARTIAL unique index that Prisma cannot
+  // declare: "BusinessOrder_walkIn_businessProfileId_idempotencyKey_key" on
+  // (businessProfileId, idempotencyKey) WHERE customerId IS NULL AND
+  // idempotencyKey IS NOT NULL, installed by infra/install-business-currency-overlay.js.
   @@unique([businessProfileId, customerId, idempotencyKey], map: "BusinessOrder_businessProfileId_customerId_idempotencyKey_key")
   @@index([businessProfileId])
   @@index([businessProfileId, status])
@@ -3786,6 +3803,8 @@ model BusinessOrderItem {
   productId    String
   name         String   @db.VarChar(200)
   unitPrice    Decimal? @db.Decimal(20, 8) // USDC. NULL on a native-GHS line
+  /// At least 1: CHECK ck_businessorderitem_quantity_positive (quantity > 0),
+  /// installed by infra/install-business-currency-overlay.js.
   quantity     Int      @default(1)
   notes        String?  @db.VarChar(500)
   lineTotal    Decimal? @db.Decimal(20, 8) // USDC. NULL on a native-GHS line

@@ -47,7 +47,7 @@ function baseTx(overrides = {}) {
             updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         },
         businessPrice: { findMany: jest.fn().mockResolvedValue([ghsPrice('prod-1', '20.00')]) },
-        businessTaxPreset: { findFirst: jest.fn().mockResolvedValue(null) },
+        businessTaxPreset: { findMany: jest.fn().mockResolvedValue([]) },
         recipeIngredient: { findMany: jest.fn().mockResolvedValue([]) },
         inventoryItem: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
         businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn() },
@@ -160,7 +160,7 @@ describe('PosOrderService — what a cedi cash sale cannot carry', () => {
     const sale = (extra = {}) => ({
         businessProfileId: 'biz-1', actorId: 7,
         items: [{ productId: 'prod-1', quantity: 1 }],
-        paymentMethod: 'CASH', cashGiven: '50.00',
+        paymentMethod: 'CASH', cashGiven: '50.00', idempotencyKey: 'carry-1',
         ...extra,
     });
 
@@ -220,7 +220,7 @@ describe('PosOrderService — a cedi sale, as written', () => {
                 updateMany: jest.fn().mockResolvedValue({ count: 1 }),
             },
             businessPrice: { findMany: jest.fn().mockResolvedValue([ghsPrice('prod-1', '0.10'), ghsPrice('prod-2', '12.35')]) },
-            businessTaxPreset: { findFirst: jest.fn().mockResolvedValue({ name: 'VAT', type: 'PERCENTAGE', value: 15 }) },
+            businessTaxPreset: { findMany: jest.fn().mockResolvedValue([{ id: 't1', name: 'VAT', type: 'PERCENTAGE', value: 15, currency: null }]) },
             businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
         });
         const prisma = {
@@ -247,6 +247,7 @@ describe('PosOrderService — a cedi sale, as written', () => {
             computedTax: '1.90',
             computedGrand: '14.55',
             change: '5.45',
+            taxLines: [{ name: 'VAT', type: 'PERCENTAGE', value: '15', currency: null, applied: true, amount: '1.90' }],
             lines: [
                 { productId: 'prod-1', name: 'Kelewele', quantity: 3, unitPrice: '0.10', lineTotal: '0.30' },
                 { productId: 'prod-2', name: 'Waakye', quantity: 1, unitPrice: '12.35', lineTotal: '12.35' },
@@ -254,10 +255,12 @@ describe('PosOrderService — a cedi sale, as written', () => {
         });
         expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: 'Serializable' });
 
-        // The order: cedis in the cedi column, no USDC amount at all.
+        // The order: cedis in the cedi column, no USDC amount at all, and no
+        // customer: a walk-in sale belongs to no one, not to the cashier (7).
         const order = tx.businessOrder.create.mock.calls[0][0].data;
+        expect(order.customerId).toBeNull();
         expect(order).toMatchObject({
-            businessProfileId: 'biz-1', customerId: 7, status: 'COMPLETED',
+            businessProfileId: 'biz-1', status: 'COMPLETED',
             title: 'POS Sale (CASH)', currency: 'GHS', amountUsdc: null,
             paymentMethod: 'CASH', idempotencyKey: 'sale-1',
         });
@@ -283,6 +286,9 @@ describe('PosOrderService — a cedi sale, as written', () => {
             paymentMethod: 'CASH', currency: 'GHS', source: 'POS',
             subtotal: '12.65', tax: '1.90', cashReceived: '20.00', cashChange: '5.45', items: 2,
         });
+        // The line as charged, to the pesewa; nothing was left unapplied.
+        expect(entry.metadata.taxLines).toEqual([{ name: 'VAT', type: 'PERCENTAGE', value: '15', currency: null, computedAmount: '1.90000000' }]);
+        expect(entry.metadata.taxLinesNotApplied).toBeUndefined();
         expect(entry.metadata.posIdempotencyFingerprint).toMatch(/^[0-9a-f]{64}$/);
 
         // Tracked stock went down for the tracked product only.
@@ -311,7 +317,7 @@ describe('PosOrderService — a cedi sale, as written', () => {
         };
         const intent = (cashGiven) => ({
             businessProfileId: 'biz-1', actorId: 7, items: [{ productId: 'prod-1', quantity: 1 }],
-            paymentMethod: 'CASH', cashGiven,
+            paymentMethod: 'CASH', cashGiven, idempotencyKey: `cash-${cashGiven}`,
         });
 
         const short = build();
@@ -405,35 +411,81 @@ describe('PosOrderService settlement internals', () => {
             .rejects.toMatchObject({ code: 'GHS_PRICE_UNAVAILABLE' });
     });
 
-    test('_computeTax uses the business default preset through the exact tax authority', async () => {
-        const tx = baseTx({
-            businessTaxPreset: { findFirst: jest.fn().mockResolvedValue({ name: 'VAT', type: 'PERCENTAGE', value: 2.5 }) },
-        });
+    const presets = (...rows) => baseTx({ businessTaxPreset: { findMany: jest.fn().mockResolvedValue(rows) } });
+
+    test('_computeTax applies EVERY default preset, asked for in a stable order', async () => {
+        // VAT and a levy, both default. Only the oldest one used to be applied.
+        const tx = presets(
+            { id: 't1', name: 'VAT', type: 'PERCENTAGE', value: 15, currency: null },
+            { id: 't2', name: 'NHIL', type: 'PERCENTAGE', value: 2.5, currency: null },
+        );
         const result = await new PosOrderService({})._computeTax(tx, 'biz-1', decimal('40'));
-        expect(String(result.taxTotal)).toBe('1');
-        expect(tx.businessTaxPreset.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+        // 15% of 40 = 6.00; 2.5% of 40 = 1.00.
+        expect(result.taxTotal.toFixed(2)).toBe('7.00');
+        expect(result.lines.map((l) => [l.name, l.applied, l.computedAmount.toFixed(2)])).toEqual([['VAT', true, '6.00'], ['NHIL', true, '1.00']]);
+        expect(tx.businessTaxPreset.findMany).toHaveBeenCalledWith({
             where: { businessProfileId: 'biz-1', isDefault: true },
-        }));
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+            select: { id: true, name: true, type: true, value: true, currency: true },
+        });
     });
 
-    test('_computeTax supports a FLAT preset and rejects an unsupported type', async () => {
-        const flat = baseTx({
-            businessTaxPreset: { findFirst: jest.fn().mockResolvedValue({ name: 'Service', type: 'FLAT', value: 5 }) },
-        });
-        const flatResult = await new PosOrderService({})._computeTax(flat, 'biz-1', decimal('40'));
-        expect(String(flatResult.taxTotal)).toBe('5');
+    test('_computeTax rounds each cedi line to the pesewa, so the lines add up to the tax charged', async () => {
+        const tx = presets(
+            { id: 't1', name: 'VAT', type: 'PERCENTAGE', value: 15, currency: null },
+            { id: 't2', name: 'NHIL', type: 'PERCENTAGE', value: 2.5, currency: null },
+        );
+        // 15% of 12.65 = 1.8975 -> 1.90; 2.5% of 12.65 = 0.31625 -> 0.32.
+        const result = await new PosOrderService({})._computeTax(tx, 'biz-1', decimal('12.65'));
+        expect(result.lines.map((l) => l.computedAmount.toFixed(2))).toEqual(['1.90', '0.32']);
+        expect(result.taxTotal.toFixed(2)).toBe('2.22');
+    });
 
-        const weird = baseTx({
-            businessTaxPreset: { findFirst: jest.fn().mockResolvedValue({ name: 'Unknown', type: 'WEIRD', value: 10 }) },
-        });
+    test('_computeTax applies a FLAT preset stated in cedis, and rejects an unsupported type', async () => {
+        const flat = presets({ id: 't1', name: 'Service', type: 'FLAT', value: 5, currency: 'GHS' });
+        const flatResult = await new PosOrderService({})._computeTax(flat, 'biz-1', decimal('40'));
+        expect(flatResult.taxTotal.toFixed(2)).toBe('5.00');
+        expect(flatResult.lines[0]).toMatchObject({ name: 'Service', applied: true, currency: 'GHS' });
+
+        const weird = presets({ id: 't1', name: 'Unknown', type: 'WEIRD', value: 10, currency: null });
         await expect(new PosOrderService({})._computeTax(weird, 'biz-1', decimal('40')))
             .rejects.toThrow("Unsupported tax line type for 'Unknown'");
+    });
+
+    test('_computeTax still charges a FLAT preset with no currency, in cedis, and marks the currency as assumed', async () => {
+        // Every flat preset written before the currency column (and every one
+        // the portal writes today) has none: it is charged as it always was.
+        const tx = presets(
+            { id: 't1', name: 'VAT', type: 'PERCENTAGE', value: 10, currency: null },
+            { id: 't2', name: 'Levy', type: 'FLAT', value: 5, currency: null },
+        );
+        const result = await new PosOrderService({})._computeTax(tx, 'biz-1', decimal('40'));
+        expect(result.taxTotal.toFixed(2)).toBe('9.00');
+        expect(result.lines.map((l) => [l.name, l.applied, l.computedAmount.toFixed(2), l.currencyAssumed])).toEqual([
+            ['VAT', true, '4.00', undefined],
+            ['Levy', true, '5.00', true],
+        ]);
+    });
+
+    test('_computeTax never applies a FLAT preset stated in another currency to a cedi sale, and says so', async () => {
+        const tx = presets(
+            { id: 't1', name: 'VAT', type: 'PERCENTAGE', value: 10, currency: null },
+            { id: 't3', name: 'Dollar fee', type: 'FLAT', value: 1, currency: 'USDC' },
+        );
+        const result = await new PosOrderService({})._computeTax(tx, 'biz-1', decimal('40'));
+        // Only the 10%: 1 USDC is not 1 cedi.
+        expect(result.taxTotal.toFixed(2)).toBe('4.00');
+        expect(result.lines.map((l) => [l.name, l.applied, l.reason])).toEqual([
+            ['VAT', true, undefined],
+            ['Dollar fee', false, 'FLAT_TAX_OTHER_CURRENCY'],
+        ]);
     });
 
     test('_computeTax falls back to no tax when no preset is configured', async () => {
         const tx = baseTx();
         const result = await new PosOrderService({})._computeTax(tx, 'biz-1', decimal('40'));
         expect(String(result.taxTotal)).toBe('0');
+        expect(result.lines).toEqual([]);
     });
 
     test('_consumeInventory decrements tracked stock with a guarded update', async () => {
@@ -481,5 +533,143 @@ describe('PosOrderService settlement internals', () => {
             where: { id: 'inv-1', businessProfileId: 'biz-1', isActive: true, currentStock: { gte: 0.5 } },
             data: { currentStock: { decrement: 0.5 } },
         });
+    });
+});
+
+describe('PosOrderService — whose sale it is, and the key that makes it happen once', () => {
+    const openTill = (tx, overrides = {}) => ({
+        $queryRawUnsafe: schemaInstalled(),
+        globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
+        businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+        $transaction: jest.fn(async (fn) => fn(tx)),
+        ...overrides,
+    });
+    const sellingTx = () => baseTx({
+        businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
+        user: { findUnique: jest.fn().mockResolvedValue({ id: 42 }) },
+    });
+    const sale = (extra = {}) => ({
+        businessProfileId: 'biz-1', actorId: 7,
+        items: [{ productId: 'prod-1', quantity: 1 }],
+        paymentMethod: 'CASH', cashGiven: '50.00', idempotencyKey: 'walk-in-1',
+        ...extra,
+    });
+
+    test('a walk-in sale is recorded against no one, and no user is looked up', async () => {
+        const tx = sellingTx();
+        await new PosOrderService(openTill(tx)).createOrder(sale());
+        expect(tx.businessOrder.create.mock.calls[0][0].data.customerId).toBeNull();
+        expect(tx.user.findUnique).not.toHaveBeenCalled();
+    });
+
+    test.each([42, '42'])('a sale that names a customer (%p) is refused before anything is opened or written', async (customerId) => {
+        const tx = sellingTx();
+        const prisma = openTill(tx);
+        await expect(new PosOrderService(prisma).createOrder(sale({ customerId })))
+            .rejects.toMatchObject({ code: 'POS_VALIDATION_ERROR', statusCode: 400, message: expect.stringContaining('customer') });
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+        expect(tx.user.findUnique).not.toHaveBeenCalled();
+        expect(tx.businessOrder.create).not.toHaveBeenCalled();
+    });
+
+    test('a new sale without an idempotency key is refused before any write', async () => {
+        for (const idempotencyKey of [undefined, null]) {
+            const tx = sellingTx();
+            const prisma = openTill(tx);
+            // eslint-disable-next-line no-await-in-loop
+            await expect(new PosOrderService(prisma).createOrder(sale({ idempotencyKey })))
+                .rejects.toMatchObject({ code: 'POS_VALIDATION_ERROR', statusCode: 400, message: expect.stringContaining('idempotencyKey is required') });
+            expect(prisma.$transaction).not.toHaveBeenCalled();
+            expect(tx.businessOrder.create).not.toHaveBeenCalled();
+        }
+    });
+
+    test.each([
+        ['an empty string', ''],
+        ['a number', 12345],
+        ['an object', { key: 'x' }],
+        ['a padded string', ' key-1 '],
+        ['a string with a space', 'key 1'],
+        ['a control character', 'key\n1'],
+        ['129 characters', 'k'.repeat(129)],
+    ])('a key that is %s is refused before any query', async (_label, idempotencyKey) => {
+        const tx = sellingTx();
+        const prisma = openTill(tx);
+        await expect(new PosOrderService(prisma).createOrder(sale({ idempotencyKey })))
+            .rejects.toMatchObject({ code: 'POS_VALIDATION_ERROR', statusCode: 400 });
+        expect(prisma.businessOrder.findFirst).not.toHaveBeenCalled();
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    test('a 128-character key is accepted', async () => {
+        const tx = sellingTx();
+        const result = await new PosOrderService(openTill(tx)).createOrder(sale({ idempotencyKey: 'k'.repeat(128) }));
+        expect(result.duplicate).toBe(false);
+    });
+
+    test('the key is looked up within the business only, so another business using it cannot refuse this sale', async () => {
+        const tx = sellingTx();
+        // A database where the key belongs to biz-2 only: a lookup scoped to
+        // biz-1 finds nothing, an unscoped one would find biz-2's order.
+        const theirs = { id: 'their-order', businessProfileId: 'biz-2', currency: 'GHS', amountGhs: decimal('5.00'), amountUsdc: null };
+        const findFirst = jest.fn(async ({ where }) => (where.businessProfileId === 'biz-2' || where.businessProfileId === undefined ? theirs : null));
+        tx.businessOrder.findFirst = findFirst;
+        const prisma = openTill(tx, { businessOrder: { findFirst } });
+
+        const result = await new PosOrderService(prisma).createOrder(sale({ idempotencyKey: 'shared-key' }));
+
+        expect(result.duplicate).toBe(false);
+        expect(tx.businessOrder.create).toHaveBeenCalledTimes(1);
+        for (const [args] of findFirst.mock.calls) {
+            expect(args.where).toEqual({ businessProfileId: 'biz-1', idempotencyKey: 'shared-key', orderRef: { startsWith: 'POS-' } });
+        }
+    });
+
+    test('the key is looked up among till sales only: a storefront order with the same key is not this sale', async () => {
+        const tx = sellingTx();
+        // The business's storefront order carries the same key. A lookup that
+        // honoured only business and key would replay it as a till sale.
+        const storefrontOrder = { id: 'shop-order', businessProfileId: 'biz-1', orderRef: 'ORD-1', currency: 'GHS', amountGhs: decimal('99.00'), amountUsdc: null, customerId: 40 };
+        const findFirst = jest.fn(async ({ where }) => (where.orderRef?.startsWith === 'POS-' ? null : storefrontOrder));
+        tx.businessOrder.findFirst = findFirst;
+        const prisma = openTill(tx, { businessOrder: { findFirst } });
+
+        const result = await new PosOrderService(prisma).createOrder(sale({ idempotencyKey: 'same-as-the-shop' }));
+
+        expect(result.duplicate).toBe(false);
+        expect(result.order.id).toBe('order-1');
+        expect(tx.businessOrder.create).toHaveBeenCalledTimes(1);
+        // And the till sale it writes carries the prefix that marks it.
+        expect(tx.businessOrder.create.mock.calls[0][0].data.orderRef).toMatch(/^POS-/);
+    });
+
+    test('the response lists every tax line: one in another currency is not applied and says why, one with none is charged as assumed', async () => {
+        const tx = sellingTx();
+        tx.businessTaxPreset = { findMany: jest.fn().mockResolvedValue([
+            { id: 't1', name: 'VAT', type: 'PERCENTAGE', value: 15, currency: null },
+            { id: 't2', name: 'Levy', type: 'FLAT', value: 2, currency: null },
+            { id: 't3', name: 'Bag', type: 'FLAT', value: '0.50', currency: 'GHS' },
+            { id: 't4', name: 'Dollar fee', type: 'FLAT', value: 1, currency: 'USDC' },
+        ]) };
+        const result = await new PosOrderService(openTill(tx)).createOrder(sale());
+        // 20.00 + 15% (3.00) + the levy (2.00, as it always was) + 0.50 = 25.50.
+        // The dollar fee is not charged on cedis.
+        expect(result.computedTax).toBe('5.50');
+        expect(result.computedGrand).toBe('25.50');
+        expect(result.taxLines).toEqual([
+            { name: 'VAT', type: 'PERCENTAGE', value: '15', currency: null, applied: true, amount: '3.00' },
+            { name: 'Levy', type: 'FLAT', value: '2', currency: null, currencyAssumed: true, applied: true, amount: '2.00' },
+            { name: 'Bag', type: 'FLAT', value: '0.5', currency: 'GHS', applied: true, amount: '0.50' },
+            {
+                name: 'Dollar fee', type: 'FLAT', value: '1', currency: 'USDC', applied: false, amount: null,
+                reason: 'FLAT_TAX_OTHER_CURRENCY', message: expect.stringContaining('in USDC'),
+            },
+        ]);
+        // The ledger row records both, so a replay can say so too.
+        const { metadata } = tx.businessLedgerEntry.create.mock.calls[0][0].data;
+        expect(metadata.taxLines.find((l) => l.name === 'Levy')).toEqual({ name: 'Levy', type: 'FLAT', value: '2', currency: null, currencyAssumed: true, computedAmount: '2.00000000' });
+        expect(metadata.taxLinesNotApplied).toEqual([
+            { name: 'Dollar fee', type: 'FLAT', value: '1', currency: 'USDC', reason: 'FLAT_TAX_OTHER_CURRENCY' },
+        ]);
     });
 });

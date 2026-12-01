@@ -14,6 +14,7 @@
 
 const logger = require('../src/config/logger');
 const businessOrderService = require('../services/businessOrderService');
+const { isTillOrder } = require('../src/lib/tillOrder');
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -93,7 +94,8 @@ exports.getOrder = async (req, res) => {
         const order = await businessOrderService.getOrder(prisma, { orderId });
         const profile = order ? await _ownedProfile(prisma, req, ORDER_READ) : null;
         const isOwner = Boolean(order && profile && profile.id === order.businessProfileId);
-        const isCustomer = Boolean(order && userId === order.customerId);
+        // An old till sale carries the cashier's id: it is not their purchase.
+        const isCustomer = Boolean(order && userId === order.customerId && !isTillOrder(order));
         // Someone who may not see the order is answered exactly as if it did
         // not exist: a 403 for a real order and a 404 for a missing one told
         // anyone which order ids exist.
@@ -129,7 +131,8 @@ exports.markDelivered = async (req, res) => {
             deliveryNotes
         });
 
-        if (io) {
+        // A walk-in sale (customerId NULL) has no one to tell.
+        if (io && order.customerId != null) {
             io.to(`user_${order.customerId}`).emit('business_order_delivered', { order });
         }
 
@@ -142,7 +145,7 @@ exports.markDelivered = async (req, res) => {
             } catch (_) { /* the notice falls back to the window wording */ }
         }
         const notificationService = req.app.get('notificationService');
-        if (notificationService) {
+        if (notificationService && order.customerId != null) {
             setImmediate(() => {
                 // An escrow-paid order: the buyer has the release window to
                 // confirm or report a problem (businessOrderService).

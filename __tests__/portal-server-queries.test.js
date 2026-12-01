@@ -100,13 +100,19 @@ describe('GET /booking/dashboard', () => {
             ...owner,
             businessOrder: {
                 count: async ({ where }) => (where.status ? counts[where.status] : 20),
-                aggregate: async () => ({ _sum: { amountUsdc: new Prisma.Decimal('512.5') } }),
+                // Cedi orders carry no USDC amount: their revenue is asked for
+                // on its own (currency GHS, amountGhs), never added to USDC.
+                aggregate: async ({ where, _sum }) => (_sum.amountGhs
+                    ? { _sum: { amountGhs: where.currency === 'GHS' ? new Prisma.Decimal('130.5') : null } }
+                    : { _sum: { amountUsdc: new Prisma.Decimal('512.5') } }),
             },
             businessProfile: { findFirst: async (args) => (args.select && args.select.allowOverbooking ? { allowOverbooking: true } : { id: BIZ, userId: OWNER }) },
         });
         const out = await call('get', '/booking/dashboard', prisma);
         expect(out.status).toBe(200);
         expect(out.json.stats).toEqual(expect.objectContaining({ totalOrders: 20, pending: 4, confirmed: 6, completed: 9, cancelled: 1 }));
+        expect(out.json.stats.revenueUsdc).toBe('512.5');
+        expect(out.json.stats.revenueGhs).toBe('130.50');
         expect(out.json.overbookingAllowed).toBe(true);
     });
 });

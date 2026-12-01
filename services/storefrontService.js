@@ -9,6 +9,8 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const { Prisma } = require('@prisma/client');
+const { excludingTillOrders } = require('../src/lib/tillOrder');
 const { migrateLayout, generateEmptyLayout } = require('./storefrontSchemaMigration');
 const { validateStudioDocument } = require('./storefrontStudioValidation');
 
@@ -644,18 +646,30 @@ async function getAnalytics(prisma, businessProfileId, options = {}) {
     if (ev.metadata?.visitorId) visitorIds.add(ev.metadata.visitorId);
   }
 
-  // Order stats: count orders placed from the storefront in the date range
-  const orderStats = { totalOrders: 0, totalOrderValue: 0, pendingOrders: 0 };
+  // Order stats: count orders placed from the storefront in the date range.
+  // totalOrderValue is the USDC figure it always was; a cedi order carries no
+  // USDC amount, so the cedis are their own exact figure beside it, never added in.
+  // Till sales were not placed from the storefront and are left out: every
+  // cedi till sale would otherwise land in the storefront's cedi figure.
+  // BusinessOrder has no field that names the storefront itself, so "not a
+  // till sale" is the limit that can be stated (src/lib/tillOrder.js).
+  const orderStats = { totalOrders: 0, totalOrderValue: 0, totalOrderValueByCurrency: { USDC: '0.00000000', GHS: '0.00' }, pendingOrders: 0 };
   try {
     const orders = await prisma.businessOrder.findMany({
       where: {
         businessProfileId,
         createdAt: { gte: startDate },
+        ...excludingTillOrders(),
       },
-      select: { id: true, status: true, amountUsdc: true },
+      select: { id: true, status: true, amountUsdc: true, amountGhs: true, currency: true },
     });
     orderStats.totalOrders = orders.length;
     orderStats.totalOrderValue = orders.reduce((sum, o) => sum + (parseFloat(o.amountUsdc) || 0), 0);
+    const exactSum = (rows, field) => rows.reduce((s, o) => s.plus(new Prisma.Decimal(String(o[field] ?? 0))), new Prisma.Decimal(0));
+    orderStats.totalOrderValueByCurrency = {
+      USDC: exactSum(orders.filter((o) => o.currency !== 'GHS'), 'amountUsdc').toFixed(8),
+      GHS: exactSum(orders.filter((o) => o.currency === 'GHS'), 'amountGhs').toFixed(2),
+    };
     orderStats.pendingOrders = orders.filter(o => o.status === 'AWAITING_PAYMENT').length;
   } catch (_) { /* order stats are best-effort */ }
 

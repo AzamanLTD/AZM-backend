@@ -12,6 +12,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const { Prisma } = require('@prisma/client');
 const { requireKyc } = require('../middleware/requireKyc');
 const router = require('express').Router();
 const { protect }       = require('../middleware/authMiddleware');
@@ -286,14 +287,24 @@ router.get('/marketplace/stats', protect, forOrders, async (req, res) => {
         const prisma = req.app.get('prisma');
         const bpId = req.businessProfileId;
 
-        const [orders, products, reviews, revenue] = await Promise.all([
+        const [orders, products, reviews, revenue, revenueGhs] = await Promise.all([
             prisma.businessOrder.count({ where: { businessProfileId: bpId } }),
             prisma.businessProduct.count({ where: { businessProfileId: bpId } }),
             prisma.businessReview.count({ where: { businessProfileId: bpId } }),
             prisma.businessOrder.aggregate({ where: { businessProfileId: bpId, status: 'COMPLETED' }, _sum: { amountUsdc: true } }),
+            prisma.businessOrder.aggregate({ where: { businessProfileId: bpId, status: 'COMPLETED', currency: 'GHS' }, _sum: { amountGhs: true } }),
         ]);
 
-        res.json({ orders, products, reviews, revenue: +((revenue._sum.amountUsdc || 0).toString()) });
+        // `revenue` is the USDC sum it always was: a cedi order has no USDC
+        // amount, so it was left out. Cedis are their own figure, never added in.
+        res.json({
+            orders, products, reviews,
+            revenue: +((revenue._sum.amountUsdc || 0).toString()),
+            revenueByCurrency: {
+                USDC: new Prisma.Decimal(String(revenue._sum.amountUsdc ?? 0)).toFixed(8),
+                GHS: new Prisma.Decimal(String(revenueGhs._sum.amountGhs ?? 0)).toFixed(2),
+            },
+        });
     } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 });
 

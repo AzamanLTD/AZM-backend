@@ -202,7 +202,7 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
             paymentMethod: 'CASH',
             cash: '20.00000000',
             change: '5.45000000',
-            customerId: owner.id, // a walk-in: recorded against the cashier
+            customerId: null, // a walk-in sale belongs to no one, not the cashier
             title: 'POS Sale (CASH)',
         });
 
@@ -224,8 +224,12 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
             paymentMethod: 'CASH', currency: 'GHS', source: 'POS',
             subtotal: '12.65', tax: '1.90', cashReceived: '20.00', cashChange: '5.45', items: 2,
         });
+        // The line as charged, to the pesewa (1.8975 -> 1.90).
         expect(ledger[0].metadata.taxLines).toEqual([
-            { name: 'VAT', type: 'PERCENTAGE', value: '15', computedAmount: '1.89750000' },
+            { name: 'VAT', type: 'PERCENTAGE', value: '15', currency: null, computedAmount: '1.90000000' },
+        ]);
+        expect(res.body.taxLines).toEqual([
+            { name: 'VAT', type: 'PERCENTAGE', value: '15', currency: null, applied: true, amount: '1.90' },
         ]);
 
         // Stock went down by exactly the quantity sold. The retail checkout
@@ -349,6 +353,7 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
 
         const res = await posOrder({
             items: [{ productId: migrated.id, quantity: 1 }, { productId: future.id, quantity: 1 }], cashGiven: '5000.00',
+            idempotencyKey: `till-${seq}-unpriced`,
         });
         expect(res.status).toBe(422);
         expect(res.body.code).toBe('GHS_PRICE_UNAVAILABLE');
@@ -386,7 +391,7 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
         const last = await seedProduct(profile, owner, { name: 'Last One', priceGhs: '5.00', stockQty: 1 });
         const before = await snapshot(profile);
 
-        const res = await posOrder({ items: [{ productId: last.id, quantity: 2 }], cashGiven: '50.00' });
+        const res = await posOrder({ items: [{ productId: last.id, quantity: 2 }], cashGiven: '50.00', idempotencyKey: `till-${seq}-stock` });
         expect(res.status).toBe(409);
         expect(res.body).toEqual({
             success: false,
@@ -502,7 +507,7 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
              FROM "User" WHERE id = $1`, owner.id))[0];
         const [beforeBalances, profitBefore] = await Promise.all([balances(), db.adminProfitLog.count()]);
 
-        const res = await posOrder({ items: [{ productId: waakye.id, quantity: 2 }], cashGiven: '30.00' });
+        const res = await posOrder({ items: [{ productId: waakye.id, quantity: 2 }], cashGiven: '30.00', idempotencyKey: `till-${seq}-fee` });
         expect(res.status).toBe(201);
 
         // Azaman never held this cash and took nothing from it.
@@ -522,8 +527,8 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
     test('revenue readers count the sale as cedis and never add it to USDC', async () => {
         const { owner, profile } = await seed();
         const waakye = await seedProduct(profile, owner, { name: 'Waakye', priceGhs: '12.35' });
-        expect((await posOrder({ items: [{ productId: waakye.id, quantity: 2 }], cashGiven: '30.00' })).status).toBe(201);
-        expect((await posOrder({ items: [{ productId: waakye.id, quantity: 1 }], cashGiven: '12.35' })).status).toBe(201);
+        expect((await posOrder({ items: [{ productId: waakye.id, quantity: 2 }], cashGiven: '30.00', idempotencyKey: `till-${seq}-rev-a` })).status).toBe(201);
+        expect((await posOrder({ items: [{ productId: waakye.id, quantity: 1 }], cashGiven: '12.35', idempotencyKey: `till-${seq}-rev-b` })).status).toBe(201);
 
         // A sale committed in USDC before the cedi contract, and its income row.
         const legacy = await db.businessOrder.create({
@@ -557,7 +562,7 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
     test('the database refuses a line that mislabels its money', async () => {
         const { owner, profile } = await seed();
         const waakye = await seedProduct(profile, owner, { name: 'Waakye', priceGhs: '12.35' });
-        const res = await posOrder({ items: [{ productId: waakye.id, quantity: 1 }], cashGiven: '12.35' });
+        const res = await posOrder({ items: [{ productId: waakye.id, quantity: 1 }], cashGiven: '12.35', idempotencyKey: `till-${seq}-db` });
         const orderId = res.body.order.id;
         const line = (data) => db.businessOrderItem.create({ data: { orderId, productId: waakye.id, name: 'x', quantity: 2, ...data } });
         const d = (v) => new Prisma.Decimal(v);
@@ -576,9 +581,139 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
         // A free or negative cedi line.
         await expect(line({ unitPrice: null, lineTotal: null, unitPriceGhs: d('0'), lineTotalGhs: d('0') }))
             .rejects.toThrow(/ck_businessorderitem_ghs_line_exact/);
+        // A line of nothing, or less than nothing, whatever its money says.
+        await expect(line({ unitPrice: null, lineTotal: null, unitPriceGhs: d('12.35'), lineTotalGhs: d('0'), quantity: 0 }))
+            .rejects.toThrow(/ck_businessorderitem_quantity_positive/);
+        await expect(line({ unitPrice: d('5'), lineTotal: d('-5'), quantity: -1 }))
+            .rejects.toThrow(/ck_businessorderitem_quantity_positive/);
 
         // Only the sale's own line is there.
         expect(await db.businessOrderItem.count({ where: { orderId } })).toBe(1);
+    });
+
+    // ── whose sale it is ─────────────────────────────────────────────────────
+    test('a walk-in sale belongs to no one; a sale that names a customer is refused and writes nothing', async () => {
+        const { owner, profile } = await seed();
+        const waakye = await seedProduct(profile, owner, { name: 'Waakye', priceGhs: '12.35', stockQty: 5 });
+        seq += 1;
+        const shopper = await db.user.create({
+            data: { username: `${USER}-c${Date.now()}-${seq}`, email: `tillghs-c${Date.now()}-${seq}@t.test`, password: 'x' },
+        });
+        const before = await snapshot(profile);
+
+        // Naming a customer would put the purchase on their account without them.
+        const named = await posOrder({ items: [{ productId: waakye.id, quantity: 1 }], cashGiven: '20.00', customerId: shopper.id, idempotencyKey: `till-${seq}-named` });
+        expect(named.status).toBe(400);
+        expect(named.body.code).toBe('POS_VALIDATION_ERROR');
+        expect(await snapshot(profile)).toEqual(before);
+        const aliasNamed = await cashSaleAlias({ items: [{ productId: waakye.id, quantity: 1 }], cashReceived: '20.00', customerId: shopper.id, idempotencyKey: `till-${seq}-named-alias` });
+        expect(aliasNamed.status).toBe(400);
+        expect(await snapshot(profile)).toEqual(before);
+
+        const walkIn = await posOrder({ items: [{ productId: waakye.id, quantity: 1 }], cashGiven: '20.00', idempotencyKey: `till-${seq}-walk-in` });
+        expect(walkIn.status).toBe(201);
+        expect(walkIn.body.order.customerId).toBeNull();
+        expect((await orderRow(walkIn.body.order.id)).customerId).toBeNull();
+
+        // It is in no one's order history: not the cashier's, not the shopper's.
+        for (const user of [owner, shopper]) {
+            // eslint-disable-next-line no-await-in-loop
+            const history = await businessOrderService.listOrdersForCustomer(db, { customerId: user.id });
+            expect(history.orders.map((o) => o.id)).not.toContain(walkIn.body.order.id);
+        }
+        // And the business list shows it, with no customer and no invented name.
+        const list = await businessOrderService.listOrdersForBusiness(db, { businessProfileId: profile.id });
+        const listed = list.orders.find((o) => o.id === walkIn.body.order.id);
+        expect(listed.customer).toBeNull();
+        expect(listed.items[0]).toMatchObject({ unitPrice: null, lineTotal: null });
+        expect(String(listed.items[0].lineTotalGhs)).toBe('12.35');
+    });
+
+    test('a sale with no idempotency key is refused and writes nothing', async () => {
+        const { owner, profile } = await seed();
+        const waakye = await seedProduct(profile, owner, { name: 'Waakye', priceGhs: '12.35', stockQty: 5 });
+        const before = await snapshot(profile);
+        const res = await posOrder({ items: [{ productId: waakye.id, quantity: 1 }], cashGiven: '20.00' });
+        expect(res.status).toBe(400);
+        expect(res.body.code).toBe('POS_VALIDATION_ERROR');
+        expect(res.body.message).toContain('idempotencyKey is required');
+        expect(await snapshot(profile)).toEqual(before);
+    });
+
+    test('the same key in two businesses is two sales: a key belongs to the business that used it', async () => {
+        const a = await seed();
+        const aProduct = await seedProduct(a.profile, a.owner, { name: 'Waakye', priceGhs: '12.35' });
+        const b = await seed();
+        const bProduct = await seedProduct(b.profile, b.owner, { name: 'Waakye', priceGhs: '8.00' });
+        const key = `till-${seq}-shared`;
+
+        asUser(a.owner);
+        const first = await posOrder({ items: [{ productId: aProduct.id, quantity: 1 }], cashGiven: '20.00', idempotencyKey: key });
+        asUser(b.owner);
+        const second = await posOrder({ items: [{ productId: bProduct.id, quantity: 1 }], cashGiven: '20.00', idempotencyKey: key });
+
+        // It was refused for good: the key was looked up across businesses.
+        expect(first.status).toBe(201);
+        expect(second.status).toBe(201);
+        expect(second.body.order.id).not.toBe(first.body.order.id);
+        expect(second.body.computedGrand).toBe('8.00');
+    });
+
+    test('an old till sale recorded against the cashier is not their purchase: not in their history, not reviewable', async () => {
+        const { owner, profile } = await seed();
+        // As the live till wrote every sale: against the cashier, 'POS-'.
+        const old = await db.businessOrder.create({
+            data: {
+                businessProfileId: profile.id, customerId: owner.id, status: 'COMPLETED', orderRef: `POS-OLD-${Date.now()}-${seq}`,
+                title: 'POS Sale (CASH)', amountUsdc: new Prisma.Decimal('7.25'), paymentMethod: 'CASH', completedAt: new Date(),
+            },
+        });
+        const history = await businessOrderService.listOrdersForCustomer(db, { customerId: owner.id });
+        expect(history.orders.map((o) => o.id)).not.toContain(old.id);
+        const { createReview } = require('../services/businessReviewService');
+        await expect(createReview(db, {
+            businessProfileId: profile.id, reviewerId: owner.id, rating: 5, sourceType: 'ORDER', orderId: old.id,
+        })).rejects.toThrow('A till sale cannot be reviewed.');
+        expect(await db.businessReview.count({ where: { orderId: old.id } })).toBe(0);
+    });
+
+    test('a storefront order under the same key is not this sale: the till sells, it does not replay the shop order', async () => {
+        const { owner, profile } = await seed();
+        const waakye = await seedProduct(profile, owner, { name: 'Waakye', priceGhs: '12.35' });
+        seq += 1;
+        const shopper = await db.user.create({
+            data: { username: `${USER}-k${Date.now()}-${seq}`, email: `tillghs-k${Date.now()}-${seq}@t.test`, password: 'x' },
+        });
+        const key = `till-${seq}-shop-key`;
+        const shopOrder = await db.businessOrder.create({
+            data: {
+                businessProfileId: profile.id, customerId: shopper.id, status: 'AWAITING_PAYMENT', orderRef: `ORD-SHOP-${Date.now()}-${seq}`,
+                title: 'Storefront order', amountUsdc: new Prisma.Decimal('9'), idempotencyKey: key,
+            },
+        });
+        const res = await posOrder({ items: [{ productId: waakye.id, quantity: 1 }], cashGiven: '20.00', idempotencyKey: key });
+        expect(res.status).toBe(201);
+        expect(res.body.duplicate).toBe(false);
+        expect(res.body.order.id).not.toBe(shopOrder.id);
+        expect(res.body.order.orderRef).toMatch(/^POS-/);
+    });
+
+    test('the database holds a walk-in sale to one order per business and key', async () => {
+        const { owner, profile } = await seed();
+        const waakye = await seedProduct(profile, owner, { name: 'Waakye', priceGhs: '12.35' });
+        const key = `till-${seq}-db-once`;
+        const res = await posOrder({ items: [{ productId: waakye.id, quantity: 1 }], cashGiven: '20.00', idempotencyKey: key });
+        expect(res.status).toBe(201);
+
+        // A second walk-in order under the same key in the same business,
+        // written around the service: the partial unique index refuses it.
+        await expect(db.businessOrder.create({
+            data: {
+                businessProfileId: profile.id, customerId: null, status: 'COMPLETED', orderRef: `POS-DUP-${Date.now()}-${seq}`,
+                title: 'POS Sale (CASH)', currency: 'GHS', amountGhs: new Prisma.Decimal('12.35'), amountUsdc: null, idempotencyKey: key,
+            },
+        })).rejects.toMatchObject({ code: 'P2002' });
+        expect((await snapshot(profile)).orders).toBe(1);
     });
 
     // ── asking before selling ────────────────────────────────────────────────

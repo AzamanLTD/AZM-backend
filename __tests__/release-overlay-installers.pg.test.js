@@ -92,6 +92,7 @@ run('money installers on a clean disposable database (the release path)', () => 
             "title" TEXT NOT NULL,
             "amountUsdc" DECIMAL(20,8) NOT NULL,
             "status" TEXT,
+            "idempotencyKey" TEXT,
             "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
         )`);
         // A legacy order written before the currency contract existed.
@@ -112,11 +113,25 @@ run('money installers on a clean disposable database (the release path)', () => 
         )`);
         await psql(`INSERT INTO "BusinessOrderItem" ("id","orderId","productId","name","unitPrice","quantity","lineTotal")
             VALUES ('line-legacy-1','legacy-1','prod-1','Jollof',6.25000000,2,12.50000000)`);
+        // A line of zero, written before any quantity check: the release must
+        // not fail on it, and must not pretend it validated it either.
+        await psql(`INSERT INTO "BusinessOrderItem" ("id","orderId","productId","name","unitPrice","quantity","lineTotal")
+            VALUES ('line-legacy-zero','legacy-1','prod-1','Jollof',6.25000000,0,0)`);
 
-        // The settings row as the release finds it: no till switch yet. The
-        // business currency overlay adds the switch, off.
+        // The settings row and the tax presets, as the release finds them: no
+        // till switch and no preset currency yet.
         await psql(`CREATE TABLE "GlobalSettings" ("id" INTEGER PRIMARY KEY)`);
         await psql(`INSERT INTO "GlobalSettings" ("id") VALUES (1)`);
+        await psql(`CREATE TABLE "BusinessTaxPreset" (
+            "id" TEXT PRIMARY KEY,
+            "businessProfileId" TEXT NOT NULL,
+            "name" VARCHAR(100) NOT NULL,
+            "type" TEXT NOT NULL,
+            "value" DECIMAL(10,4) NOT NULL,
+            "isDefault" BOOLEAN NOT NULL DEFAULT false
+        )`);
+        await psql(`INSERT INTO "BusinessTaxPreset" ("id","businessProfileId","name","type","value","isDefault")
+            VALUES ('preset-legacy','biz-1','Levy','FLAT',2,true)`);
 
         // AdminMoneySettingRevision is deliberately NOT created: the #404 gap was a
         // Prisma model with nothing in production to back it.
@@ -282,10 +297,11 @@ run('money installers on a clean disposable database (the release path)', () => 
             expect(byName.lineTotal.is_nullable).toBe('YES');
         });
 
-        test('exactly the two line CHECKs are installed by the shared SQL file', async () => {
+        test('the two line CHECKs of the shared SQL file are installed, and the quantity CHECK beside them', async () => {
             expect(await constraintNames('BusinessOrderItem')).toEqual([
                 'ck_businessorderitem_currency_shape',
                 'ck_businessorderitem_ghs_line_exact',
+                'ck_businessorderitem_quantity_positive',
             ]);
         });
 
@@ -336,6 +352,73 @@ run('money installers on a clean disposable database (the release path)', () => 
                 `SELECT "unitPriceGhs", "lineTotalGhs" FROM "BusinessOrderItem" WHERE id = 'line-usdc-1'`
             );
             expect(row).toEqual({ unitPriceGhs: null, lineTotalGhs: null });
+        });
+    });
+
+    // The same installer carries the till's own schema: the switch, walk-in
+    // sales with no customer and their exactly-once key, positive line
+    // quantities, and the currency of a flat tax preset.
+    describe("the till's schema the same installer adds", () => {
+        const order = (id, { business = 'biz-1', customer = null, key = null } = {}) => psql(
+            `INSERT INTO "BusinessOrder" ("id","businessProfileId","customerId","orderRef","title","currency","amountGhs","idempotencyKey")
+             VALUES ('${id}','${business}',${customer === null ? 'NULL' : `'${customer}'`},'REF-${id}','POS Sale (CASH)','GHS',12.35,${key === null ? 'NULL' : `'${key}'`})`
+        );
+
+        test('the till switch is installed off', async () => {
+            const [col] = await db.$queryRawUnsafe(
+                `SELECT data_type, is_nullable, column_default FROM information_schema.columns
+                 WHERE table_name = 'GlobalSettings' AND column_name = 'posCashTillEnabled'`
+            );
+            expect(col).toEqual({ data_type: 'boolean', is_nullable: 'NO', column_default: 'false' });
+            const [row] = await db.$queryRawUnsafe(`SELECT "posCashTillEnabled" AS open FROM "GlobalSettings" WHERE id = 1`);
+            expect(row.open).toBe(false);
+        });
+
+        test('a walk-in sale may have no customer', async () => {
+            const [col] = await db.$queryRawUnsafe(
+                `SELECT is_nullable FROM information_schema.columns WHERE table_name = 'BusinessOrder' AND column_name = 'customerId'`
+            );
+            expect(col.is_nullable).toBe('YES');
+            await order('walk-in-1', { key: 'till-key-1' });
+        });
+
+        test('one walk-in sale per business and key: the database refuses a second', async () => {
+            // Postgres names the columns of the index that refused it, not the index:
+            // these two are the walk-in index's (a sale with a customer is keyed on three).
+            await expect(order('walk-in-dup', { key: 'till-key-1' }))
+                .rejects.toThrow(/23505[\s\S]*\(\\?"businessProfileId\\?", \\?"idempotencyKey\\?"\)=\(biz-1, till-key-1\) already exists/);
+            // Another business may use the same key; so may a sale with a customer
+            // (the scoped unique covers those); keyless sales are not limited.
+            await order('walk-in-other-biz', { business: 'biz-2', key: 'till-key-1' });
+            await order('with-customer', { customer: 'cust-1', key: 'till-key-1' });
+            await order('keyless-1');
+            await order('keyless-2');
+        });
+
+        test('a line must sell at least one; old rows that do not leave the check in force but unvalidated', async () => {
+            const [check] = await db.$queryRawUnsafe(
+                `SELECT convalidated FROM pg_constraint WHERE conname = 'ck_businessorderitem_quantity_positive'`
+            );
+            // line-legacy-zero was there first: the release did not fail on it.
+            expect(check.convalidated).toBe(false);
+            await expect(psql(`INSERT INTO "BusinessOrderItem" ("id","orderId","productId","name","unitPrice","quantity","lineTotal")
+                VALUES ('line-bad-qty','legacy-1','prod-1','x',1,0,0)`)).rejects.toThrow(/ck_businessorderitem_quantity_positive/);
+            await expect(psql(`INSERT INTO "BusinessOrderItem" ("id","orderId","productId","name","unitPrice","quantity","lineTotal")
+                VALUES ('line-bad-qty-2','legacy-1','prod-1','x',1,-2,-2)`)).rejects.toThrow(/ck_businessorderitem_quantity_positive/);
+        });
+
+        test('a tax preset can state the currency of a flat amount, and only GHS or USDC', async () => {
+            const [col] = await db.$queryRawUnsafe(
+                `SELECT character_maximum_length, is_nullable FROM information_schema.columns
+                 WHERE table_name = 'BusinessTaxPreset' AND column_name = 'currency'`
+            );
+            expect(col).toEqual({ character_maximum_length: 8, is_nullable: 'YES' });
+            // The preset that was there keeps no currency: not stated, never assumed.
+            const [legacy] = await db.$queryRawUnsafe(`SELECT "currency" FROM "BusinessTaxPreset" WHERE id = 'preset-legacy'`);
+            expect(legacy.currency).toBeNull();
+            await psql(`UPDATE "BusinessTaxPreset" SET "currency" = 'GHS' WHERE id = 'preset-legacy'`);
+            await expect(psql(`UPDATE "BusinessTaxPreset" SET "currency" = 'EUR' WHERE id = 'preset-legacy'`))
+                .rejects.toThrow(/ck_businesstaxpreset_currency_allowed/);
         });
     });
 
@@ -398,7 +481,16 @@ run('money installers on a clean disposable database (the release path)', () => 
     });
 
     describe('re-running the release chain', () => {
+        const checks = async () => Object.fromEntries((await db.$queryRawUnsafe(
+            `SELECT conname, oid::text AS oid, convalidated FROM pg_constraint
+             WHERE conrelid IN ('"BusinessOrder"'::regclass, '"BusinessOrderItem"'::regclass, '"BusinessTaxPreset"'::regclass) AND contype = 'c'`
+        )).map((c) => [c.conname, c]));
+
         test('both installers are no-ops on a database where they already ran', async () => {
+            // The old zero line is corrected, so this run can validate the check.
+            await psql(`UPDATE "BusinessOrderItem" SET "quantity" = 1, "lineTotal" = 6.25 WHERE id = 'line-legacy-zero'`);
+            const before = await checks();
+
             expect(() => runInstaller('install-business-currency-overlay.js')).not.toThrow();
             expect(() => runInstaller('install-admin-money-settings-overlay.js')).not.toThrow();
             expect(await constraintNames('BusinessOrder')).toEqual([
@@ -409,15 +501,61 @@ run('money installers on a clean disposable database (the release path)', () => 
             expect(await constraintNames('BusinessOrderItem')).toEqual([
                 'ck_businessorderitem_currency_shape',
                 'ck_businessorderitem_ghs_line_exact',
+                'ck_businessorderitem_quantity_positive',
             ]);
+            // No constraint was dropped and added again (which re-checks every
+            // row under an exclusive lock): each is the very same object.
+            const after = await checks();
+            expect(Object.keys(after).sort()).toEqual(Object.keys(before).sort());
+            for (const name of Object.keys(before)) expect(after[name].oid).toBe(before[name].oid);
+            // The quantity check is validated now that no old row breaks it.
+            expect(before.ck_businessorderitem_quantity_positive.convalidated).toBe(false);
+            expect(after.ck_businessorderitem_quantity_positive.convalidated).toBe(true);
             // The rows written between the two runs are all still there.
             const [lines] = await db.$queryRawUnsafe(`SELECT count(*)::int AS n FROM "BusinessOrderItem"`);
-            expect(lines.n).toBe(3);
+            expect(lines.n).toBe(4);
             const [row] = await db.$queryRawUnsafe(
                 `SELECT count(*)::int AS n FROM "AdminMoneySettingRevision"`
             );
             expect(row.n).toBe(3);
+            // That re-run compared every constraint's stored body with the one
+            // Postgres words from this release on a temporary copy: they matched,
+            // or it would have stopped. No probe table is left behind.
+            const [probe] = await db.$queryRawUnsafe(`SELECT to_regclass('azm_constraint_probe')::text AS t`);
+            expect(probe.t).toBeNull();
         }, 120000);
+
+        test('a same-named constraint with another body stops the release, and nothing is changed', async () => {
+            const defOf = async () => (await db.$queryRawUnsafe(
+                `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = 'ck_businessorder_currency_allowed'`
+            ))[0].def;
+            const original = await defOf();
+            // Someone widened it by hand, under the same name.
+            await psql(`ALTER TABLE "BusinessOrder" DROP CONSTRAINT ck_businessorder_currency_allowed`);
+            await psql(`ALTER TABLE "BusinessOrder" ADD CONSTRAINT ck_businessorder_currency_allowed CHECK ("currency" IS NULL OR "currency" IN ('GHS', 'USDC', 'EUR'))`);
+            const widened = await defOf();
+            try {
+                let failure;
+                try { runInstaller('install-business-currency-overlay.js'); } catch (error) { failure = error; }
+                expect(failure).toBeDefined();
+                expect(String(failure.stdout) + String(failure.stderr)).toMatch(/ck_businessorder_currency_allowed exists with another definition/);
+                // It was neither replaced nor dropped.
+                expect(await defOf()).toBe(widened);
+            } finally {
+                await psql(`ALTER TABLE "BusinessOrder" DROP CONSTRAINT ck_businessorder_currency_allowed`);
+                await psql(`ALTER TABLE "BusinessOrder" ADD CONSTRAINT ck_businessorder_currency_allowed CHECK ("currency" IS NULL OR "currency" IN ('GHS', 'USDC'))`);
+            }
+            expect(await defOf()).toBe(original);
+            expect(() => runInstaller('install-business-currency-overlay.js')).not.toThrow();
+        }, 120000);
+
+        test('the walk-in key index was built concurrently and is valid', async () => {
+            const [index] = await db.$queryRawUnsafe(
+                `SELECT i.indisvalid AS valid, i.indisunique AS "unique" FROM pg_index i
+                 WHERE i.indexrelid = to_regclass('"BusinessOrder_walkIn_businessProfileId_idempotencyKey_key"')`
+            );
+            expect(index).toEqual({ valid: true, unique: true });
+        });
     });
 
     describe('money-settings database hardening', () => {

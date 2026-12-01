@@ -4,6 +4,7 @@ const { sumOrdersByCurrency, averageOrderValue } = require('../src/lib/businessR
 const { randomBytes } = require('crypto');
 const { Prisma } = require('@prisma/client');
 const { OrderCurrencyError, CODES: CURRENCY_CODES } = require('../src/lib/businessOrderCurrency');
+const { excludingTillOrders } = require('../src/lib/tillOrder');
 // Native-GHS pricing authority: a cedi order is priced from the merchant's own
 // confirmed price row, never from a client number and never from a conversion.
 const { resolveEffectiveGhsPrice, BusinessPriceError } = require('./businessPriceService');
@@ -35,8 +36,12 @@ const ORDER_INCLUDE = {
     // The order's lines (cart checkout writes one BusinessOrderItem per
     // product). Order reads left them out, so a multi-item order showed no
     // items. A legacy single-product order has none and keeps `product`.
+    // A line's money is in the order's currency: unitPrice / lineTotal (USDC)
+    // on a USDC or legacy order, unitPriceGhs / lineTotalGhs on a cedi order
+    // (prisma/sql/2026-11-28-business-order-item-currency-contract.sql). Only
+    // the USDC pair was read, so a cedi order's lines showed no price at all.
     items: {
-        select: { id: true, productId: true, name: true, unitPrice: true, quantity: true, notes: true, lineTotal: true },
+        select: { id: true, productId: true, name: true, unitPrice: true, quantity: true, notes: true, lineTotal: true, unitPriceGhs: true, lineTotalGhs: true },
         orderBy: { createdAt: 'asc' },
     },
 };
@@ -297,8 +302,13 @@ const listOrdersForBusiness = async (prisma, { businessProfileId, status, limit,
 };
 
 const listOrdersForCustomer = async (prisma, { customerId, status, limit, cursor }) => {
+    // A customer's history is the orders that carry THEIR id. A walk-in till
+    // sale carries none (customerId NULL), so it is in no one's history. A
+    // missing id must never become "no filter", which would list every order.
+    if (!Number.isInteger(customerId) || customerId < 1) throw new Error('customerId is required.');
     const take = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
-    const scope = { customerId };
+    // Old till sales carry the CASHIER's id: they are not the cashier's purchases.
+    const scope = { customerId, ...excludingTillOrders() };
     if (status) scope.status = status;
     const boundary = await _cursorBoundary(prisma, cursor, scope);
     const where = { ...scope };
@@ -558,8 +568,9 @@ const getBusinessStats = async (prisma, { businessProfileId }) => {
         avgOrderValueByCurrency: averageOrderValue(revenue),
         // Legacy USDC scalar: USDC revenue over the completed USDC orders.
         // It divided by every completed order, cedi ones included, so a
-        // merchant taking cedis saw their USDC average shrink.
-        avgOrderValue: revenue.counts.USDC > 0 ? totalRevenue / revenue.counts.USDC : 0,
+        // merchant taking cedis saw their USDC average shrink. With no USDC
+        // order there is no USDC average: null, not 0.
+        avgOrderValue: revenue.counts.USDC > 0 ? totalRevenue / revenue.counts.USDC : null,
         recentOrders,
         revenueByDay,
         revenueByDayBasis: 'PER_CURRENCY',

@@ -20,6 +20,7 @@
  * @param {function} deps.emitBalanceUpdate
  */
 const logger = require('../config/logger');
+const { isTillOrder } = require('../lib/tillOrder');
 
 function setupSocketHandlers(io, deps) {
     const {
@@ -135,15 +136,18 @@ function setupSocketHandlers(io, deps) {
             try {
                 const order = await prisma.businessOrder.findUnique({
                     where: { id: orderId.toString() },
-                    select: { customerId: true, businessProfileId: true }
+                    select: { customerId: true, businessProfileId: true, orderRef: true }
                 });
                 if (order) {
-                    // Check if user is the customer or the business owner
+                    // Check if user is the customer or the business owner. A
+                    // till sale has no customer: an old one recorded against
+                    // the cashier does not let the cashier in as its customer.
                     const bizProfile = await prisma.businessProfile.findUnique({
                         where: { id: order.businessProfileId },
                         select: { userId: true }
                     });
-                    if (order.customerId === userId || bizProfile?.userId === userId) {
+                    const asCustomer = order.customerId === userId && !isTillOrder(order);
+                    if (asCustomer || bizProfile?.userId === userId) {
                         socket.join(`order_${orderId}`);
                     }
                 }

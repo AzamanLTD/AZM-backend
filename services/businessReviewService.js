@@ -9,6 +9,8 @@
 // =============================================================================
 'use strict';
 
+const { isTillOrder } = require('../src/lib/tillOrder');
+
 // ── createReview ───────────────────────────────────────────────────────────
 const createReview = async (prisma, {
   businessProfileId, locationId, reviewerId, rating, comment, sourceType, orderId, invoiceId
@@ -23,6 +25,12 @@ const createReview = async (prisma, {
     if (!order) throw new Error('Order not found.');
     if (order.businessProfileId !== businessProfileId) throw new Error('Order does not belong to this business.');
     if (order.status !== 'COMPLETED') throw new Error('Can only review completed orders.');
+    // A till sale is never the reviewer's purchase. A new one belongs to no one
+    // (customerId NULL); an old one was recorded against the cashier who rang
+    // it up, and would let staff post a "verified purchase" review of their
+    // own business. Both are refused, whoever asks.
+    if (isTillOrder(order)) throw new Error('A till sale cannot be reviewed.');
+    if (order.customerId == null) throw new Error('This sale has no customer, so it cannot be reviewed.');
     if (order.customerId !== reviewerId) throw new Error('Only the customer can review this order.');
   } else if (sourceType === 'INVOICE') {
     if (!invoiceId) throw new Error("invoiceId required for INVOICE review.");

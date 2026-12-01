@@ -220,9 +220,11 @@ describe('storefront checkout integrity boundary', () => {
     expect(response.body.data.total).toBe(1);
     expect(response.body.data.orders[0].items).toHaveLength(1);
     expect(response.body.data.orders[0].items[0].variants).toEqual({ Size: 'Large' });
-    expect(prisma.businessOrder.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { businessProfileId: 'business-1', customerId: 7 },
-    }));
+    // Never a till sale: an old one carries the cashier's id, and is not the
+    // cashier's purchase. The count is asked the same question.
+    const where = { businessProfileId: 'business-1', customerId: 7, orderRef: { not: { startsWith: 'POS-' } } };
+    expect(prisma.businessOrder.findMany).toHaveBeenCalledWith(expect.objectContaining({ where }));
+    expect(prisma.businessOrder.count).toHaveBeenCalledWith({ where });
   });
 
   test('supports the existing /me/orders frontend contract with cursor pagination', async () => {
@@ -253,6 +255,8 @@ describe('storefront checkout integrity boundary', () => {
     expect(response.body.data.orders[0].businessProfile.businessName).toBe('Store');
     expect(response.body.data.orders[0].items[0].variants).toEqual({ Size: 'Large' });
     expect(response.body.data.nextCursor).toBeNull();
+    // The customer's own history never holds a till sale.
+    expect(prisma.businessOrder.findMany.mock.calls[0][0].where).toEqual({ customerId: 7, orderRef: { not: { startsWith: 'POS-' } } });
   });
 
   test('protects order detail from cross-customer access', async () => {
@@ -267,7 +271,7 @@ describe('storefront checkout integrity boundary', () => {
 
     expect(response.status).toBe(404);
     expect(prisma.businessOrder.findFirst).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: 'order-owned-by-someone-else', customerId: 7 },
+      where: { id: 'order-owned-by-someone-else', customerId: 7, orderRef: { not: { startsWith: 'POS-' } } },
     }));
   });
 });

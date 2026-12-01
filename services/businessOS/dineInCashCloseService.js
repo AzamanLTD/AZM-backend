@@ -15,8 +15,9 @@
 //   • one serializable transaction covers the idempotency claim, the
 //     OPEN -> PAID CAS transition, and the BusinessLedgerEntry;
 //   • totals are re-derived from the durable tab items (never the client);
-//   • tax comes from the business's default tax preset — the same machinery
-//     the invoice/POS settlement uses, replacing the hardcoded 5%;
+//   • tax comes from every default tax preset of the business, each flat one
+//     only in the tab's own currency — the same rule as the till
+//     (services/businessOS/saleTax.js), replacing the hardcoded 5%;
 //   • a business-scoped idempotency key replays the exact durable result;
 //     the same key with a different request fails closed;
 //   • a key that belongs to another business is refused, never replayed;
@@ -33,8 +34,8 @@ const { Prisma } = require('@prisma/client');
 // the exact-decimal business tax authority: the subtotal enters as a
 // Prisma.Decimal and the tax is computed exactly (HALF_UP quantized to 8dp
 // per line), matching the Decimal(20,8) storage contract.
-const { computeTaxLinesExact, toFixed8 } = require('../../utils/exactInvoiceMath');
 const ledger = require('../ledgerService');
+const saleTax = require('./saleTax');
 
 const SERIALIZABLE_RETRY_LIMIT = 3;
 const SERIALIZABLE_BACKOFF_MS = 10;
@@ -223,22 +224,22 @@ class DineInCashCloseService {
                         return sum.plus(new Prisma.Decimal(item.unitPriceUsdc).times(new Prisma.Decimal(item.quantity ?? 0)));
                     }, new Prisma.Decimal(0));
 
-                    // Tax via the business's default preset — the same
-                    // machinery as the invoice/POS settlement boundary.
-                    const preset = tx.businessTaxPreset
-                        ? await tx.businessTaxPreset.findFirst({
-                            where: { businessProfileId, isDefault: true },
-                            orderBy: { createdAt: 'asc' },
-                            select: { name: true, type: true, value: true },
-                        })
-                        : null;
+                    // Tax: every default preset of the business, oldest first,
+                    // the same rule as the till (services/businessOS/saleTax.js).
+                    // It took only the oldest default. A flat preset stated in
+                    // another currency than the tab's (a legacy untagged tab is
+                    // USDC) is returned in taxLines as not applied, with the
+                    // reason; one with no currency applies in the tab's currency,
+                    // as it always did, marked currencyAssumed.
                     // r39/P1 — the Decimal subtotal feeds the exact tax
                     // authority directly; no JS Number round-trip (the old
                     // path computed 6dp float tax and re-parsed it).
-                    const taxResult = computeTaxLinesExact(preset ? [preset] : [], subtotalDec);
+                    const saleCurrency = isGhsTab ? 'GHS' : 'USDC';
+                    const taxResult = await saleTax.computeDefaultSaleTax(tx, businessProfileId, subtotalDec, saleCurrency);
                     // A cedi tab settles to the pesewa: every derived figure is
-                    // quantized to 2dp BEFORE it is stored, so the tab, the ledger
-                    // entry and the receipt can never disagree by a fraction.
+                    // quantized to 2dp BEFORE it is stored (each cedi tax line is
+                    // already), so the tab, the ledger entry and the receipt can
+                    // never disagree by a fraction.
                     const isGhs = isGhsTab;
                     const q = (d) => (isGhs ? new Prisma.Decimal(d).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP) : d);
                     const taxTotalDec = q(taxResult.taxTotal);
@@ -312,7 +313,8 @@ class DineInCashCloseService {
                                 tip: tip.toFixed(8),
                                 subtotal: subtotalDec.toFixed(8),
                                 taxTotal: taxTotalDec.toFixed(8),
-                                taxLines: taxResult.taxLines.map((l) => ({ name: l.name, type: l.type, value: l.value.toString(), computedAmount: toFixed8(l.computedAmount) })),
+                                taxLines: saleTax.appliedLinesForLedger(taxResult.lines),
+                                ...(taxResult.lines.some((l) => !l.applied) ? { taxLinesNotApplied: saleTax.notAppliedLinesForLedger(taxResult.lines) } : {}),
                                 paymentMethod: 'CASH',
                                 ...(cash != null ? { cashReceived: cash.toFixed(8), cashChange: changeDec.toFixed(8) } : {}),
                                 ...(fingerprint ? { dineInCashCloseFingerprint: fingerprint } : {}),
@@ -329,6 +331,8 @@ class DineInCashCloseService {
                         tip: Number(tip.toFixed(8)),
                         grandTotal: Number(grandTotalDec.toFixed(8)),
                         change: Number(changeDec.toFixed(8)),
+                        // Every default preset, applied or not, as exact strings.
+                        taxLines: saleTax.taxLinesForResponse(taxResult.lines, saleCurrency),
                     };
                 }, { isolationLevel: 'Serializable' });
                 return result;
