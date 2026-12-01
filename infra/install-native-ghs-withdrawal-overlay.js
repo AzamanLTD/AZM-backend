@@ -60,6 +60,16 @@ const STATEMENTS = [
      ON "SavedBankBeneficiary" ("userId", "accountNumberHmac")`,
   `CREATE INDEX IF NOT EXISTS "SavedBankBeneficiary_userId_status_idx"
      ON "SavedBankBeneficiary" ("userId", "status")`,
+  // The schema's relation to User (onDelete: Cascade): without it a deleted
+  // user's encrypted payees stayed behind. Found missing by a release
+  // rehearsal from the live schema (CI's `db push` always made it).
+  `DO $$ BEGIN
+     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'SavedBankBeneficiary_userId_fkey') THEN
+       ALTER TABLE "SavedBankBeneficiary"
+         ADD CONSTRAINT "SavedBankBeneficiary_userId_fkey"
+         FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+     END IF;
+   END $$;`,
 ];
 
 async function installNativeGhsWithdrawalOverlay(prisma) {

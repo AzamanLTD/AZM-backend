@@ -61,6 +61,33 @@ describe('WP-H release-chain authority verification', () => {
         expect(log.mock.calls.flat().join(' ')).toMatch(/Provisioning is a DBA action/);
     });
 
+    test('the production shape: no table and an unsplit connection -> ABSENT and passes', async () => {
+        // Production gets tables from installers only (never `db push`), so it
+        // has no activation table, and it connects as the database owner. Seen
+        // in a release rehearsal from the live schema: this was DRIFT and failed
+        // the release's last step.
+        for (const unsplit of [
+            [enforcement.PROBLEM.SESSION_IDENTITY_PRIVILEGED],
+            [enforcement.PROBLEM.RUNTIME_IS_SUPERUSER, enforcement.PROBLEM.SESSION_IDENTITY_PRIVILEGED],
+        ]) {
+            inspectAs([...unsplit, enforcement.PROBLEM.TABLE_MISSING]);
+            const r = await verifyAuthorityBoundary({}, {});
+            expect(r.verdict).toBe('ABSENT');
+            expect(r.ok).toBe(true);
+        }
+        inspectAs([enforcement.PROBLEM.SESSION_IDENTITY_PRIVILEGED, enforcement.PROBLEM.TABLE_MISSING]);
+        const strict = await verifyAuthorityBoundary({}, { strict: true });
+        expect(strict.verdict).toBe('ABSENT_STRICT');
+        expect(strict.ok).toBe(false);
+    });
+
+    test('no table plus anything outside the split family is still DRIFT', async () => {
+        inspectAs([enforcement.PROBLEM.TABLE_MISSING, enforcement.PROBLEM.TRIGGER_FUNCTION_MISSING]);
+        const r = await verifyAuthorityBoundary({}, {});
+        expect(r.verdict).toBe('DRIFT');
+        expect(r.ok).toBe(false);
+    });
+
     test('an absent boundary FAILS under --strict (use once the split is done)', async () => {
         inspectAs([enforcement.PROBLEM.TABLE_MISSING]);
         const r = await verifyAuthorityBoundary({}, { strict: true });

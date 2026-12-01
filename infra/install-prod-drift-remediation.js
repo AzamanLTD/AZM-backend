@@ -155,6 +155,31 @@ async function stage1(db) {
   ok &= await run(db, 'AzmGift dedup unique index',
     'CREATE UNIQUE INDEX IF NOT EXISTS "AzmGift_dedupKey_key" ON "AzmGift"("dedupKey")');
 
+  // Declared in the schema after the 15 Oct production commit, created by
+  // nothing on the production path (CI's `db push` made them, so CI never
+  // noticed). Prisma selects every declared column, so until these exist:
+  //   - User.nativeGhsBalance: every User read that names no columns fails,
+  //     login and sign-up included, and the release chain stops at its first
+  //     Prisma step (seed-susu-foundation, step 4). The CHECK on it is
+  //     install-ghs-wallet-overlay's.
+  //   - FraudAssessment.asset / amountExact: every new assessment write
+  //     fails (and is swallowed) and the admin fraud list errors.
+  //     Mirrors prisma/migrations/20261103220000_fraud_assessment_asset_semantics.
+  // Adding a column with a constant default rewrites nothing (PostgreSQL 11+).
+  ok &= await run(db, 'User.nativeGhsBalance column',
+    'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "nativeGhsBalance" DECIMAL(20,8) NOT NULL DEFAULT 0');
+  ok &= await run(db, 'FraudAssessment.asset and amountExact columns',
+    `ALTER TABLE "FraudAssessment"
+       ADD COLUMN IF NOT EXISTS "asset" VARCHAR(10) NOT NULL DEFAULT 'USDC',
+       ADD COLUMN IF NOT EXISTS "amountExact" DECIMAL(30,8) NOT NULL DEFAULT 0`);
+  // Rows written before the columns existed were all USDC: their exact
+  // amount is their USDC amount. Idempotent: only rows still at 0.
+  ok &= await run(db, 'FraudAssessment.amountExact backfill',
+    `UPDATE "FraudAssessment" SET "amountExact" = "amountUsdc"
+      WHERE "amountExact" = 0 AND "amountUsdc" <> 0`);
+  ok &= await run(db, 'FraudAssessment asset index',
+    'CREATE INDEX IF NOT EXISTS "FraudAssessment_asset_createdAt_idx" ON "FraudAssessment" ("asset", "createdAt" DESC)');
+
   return !!ok;
 }
 
