@@ -90,10 +90,13 @@ describeOrSkip('money settings route authority (real PostgreSQL)', () => {
 
     it('a write without the second factor is refused — and nothing is stored', async () => {
         const finance = await mkAssigned('FINANCE_ADMIN');
-        const noFactor = await request(app).put(`${URL_BASE}/quoteTtl.payment_topup`).set('Authorization', bearer(finance)).send({ value: 120, note: 'no second factor' });
+        // A change that is otherwise complete (it names the revision it
+        // replaces), so the refusal is the second factor's and not the
+        // precheck's, which runs first.
+        const noFactor = await request(app).put(`${URL_BASE}/quoteTtl.payment_topup`).set('Authorization', bearer(finance)).send({ value: 120, note: 'no second factor', expectedRevisionId: null });
         expect(noFactor.status).toBe(401);
         expect(noFactor.body.code).toBe('PASSWORD_REQUIRED');
-        const wrong = await request(app).put(`${URL_BASE}/quoteTtl.payment_topup`).set('Authorization', bearer(finance)).send({ value: 120, note: 'wrong', password: 'not-it' });
+        const wrong = await request(app).put(`${URL_BASE}/quoteTtl.payment_topup`).set('Authorization', bearer(finance)).send({ value: 120, note: 'wrong', password: 'not-it', expectedRevisionId: null });
         expect(wrong.status).toBe(401);
         expect(await revisions()).toBe(0);
     });
