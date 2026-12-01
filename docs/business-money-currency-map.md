@@ -14,8 +14,9 @@ production by itself.
 | `BusinessOrder` | `currency` (`GHS` / `USDC` / NULL for legacy), `amountGhs` `Decimal(20,2)`, nullable `amountUsdc`. Pairing enforced by CHECKs in `prisma/sql/2026-11-15-business-order-currency-contract.sql`. |
 | `BusinessOrderItem` | `unitPriceGhs` / `lineTotalGhs` `Decimal(20,2)` for a cedi line; `unitPrice` / `lineTotal` (USDC) are nullable and empty on a cedi line. Exactly one pair per line, enforced by CHECKs in `prisma/sql/2026-11-28-business-order-item-currency-contract.sql`. |
 | `DineInTab`, `DineInTabItem`, `BusinessInvoice`, `BusinessLedgerEntry` | Native-GHS carriers and CHECKs in `prisma/sql/2026-11-16-dine-in-currency-contract.sql`. A cedi ledger row has `currency: 'GHS'`, `amount` NULL and the cedis in `amountGhs`. |
-| Till (POS) sale | **Open, for cash, in cedis.** `POS_SETTLEMENT_CONTRACT = { enabled: true, orderCurrency: 'GHS' }` in `services/businessOS/posOrderService.js`. |
+| Till (POS) sale | **Cash, in cedis, once the owner opens it.** `POS_SETTLEMENT_CONTRACT = { enabled: true, orderCurrency: 'GHS' }` in `services/businessOS/posOrderService.js`, and the owner's switch `GlobalSettings.posCashTillEnabled` (installed off, no writer in the API). |
 | `AZM`, `SPLIT` at the till | Refused permanently (`POS_PAYMENT_METHOD_UNSUPPORTED`). |
+| `BusinessTaxPreset` | `currency` (`GHS` / `USDC` / NULL = not stated) for a flat amount. |
 
 ### What a till cash sale records
 
@@ -23,10 +24,12 @@ production by itself.
 serializable transaction:
 
 1. **Order**: `currency: 'GHS'`, `amountGhs` = subtotal + tax to the pesewa,
-   `amountUsdc: null`, `paymentMethod: 'CASH'`, `status: 'COMPLETED'`.
+   `amountUsdc: null`, `paymentMethod: 'CASH'`, `status: 'COMPLETED'`, and
+   `customerId: null`: a walk-in sale belongs to no one.
 2. **Lines**: `unitPriceGhs` and `lineTotalGhs` from the merchant's confirmed cedi price
    (`BusinessPrice`, resolved by `businessPriceService.resolveEffectiveGhsPrices`).
-   `unitPrice` and `lineTotal` stay NULL.
+   `unitPrice` and `lineTotal` stay NULL. The database refuses a quantity below 1
+   (`ck_businessorderitem_quantity_positive`).
 3. **Ledger**: one `INCOME` / `SALES` row, `currency: 'GHS'`, `amount: null`,
    `amountGhs` = the order total, `sourceType: 'POS_SALE'`.
 4. **Stock**: tracked product stock and recipe ingredients are decremented.
@@ -36,8 +39,22 @@ Rules the service holds to:
 - **No USDC fallback and no conversion.** `BusinessProduct.priceUsdc` is not read. If any
   line has no eligible cedi price the whole sale is refused with `GHS_PRICE_UNAVAILABLE`
   (422), naming the products, and nothing is written.
-- **Tax** is the business's default tax preset on the cedi subtotal, rounded HALF_UP to
-  the pesewa: the same rule as the dine-in cash close.
+- **A walk-in sale belongs to no one.** `customerId` is NULL, so the sale is in no
+  customer's order history, counts as no customer in analytics, and cannot be
+  reviewed. It used to be recorded against the cashier, who could then post a
+  "verified purchase" review of their own business. A sale that names a `customerId`
+  is refused (`POS_VALIDATION_ERROR`, nothing written) until a customer-consent flow
+  exists: a cashier must not be able to put a purchase on someone's account.
+- **Every new sale needs an idempotency key**: a string of 1 to 128 visible characters,
+  no spaces. It is looked up within the business only. The database holds a walk-in
+  sale to exactly once per (business, key) with the partial unique index
+  `BusinessOrder_walkIn_businessProfileId_idempotencyKey_key`.
+- **Tax** is every default tax preset of the business, oldest first, on the cedi
+  subtotal, each line rounded HALF_UP to the pesewa (`services/businessOS/saleTax.js`):
+  the same rule as the dine-in cash close. A percentage applies to every sale. A flat
+  amount applies only when its `currency` is the sale's: a flat preset with no
+  currency, or another currency, is not applied, and the response's `taxLines` lists it
+  with `applied: false` and the reason.
 - **Cash received and change** are stored in `BusinessOrder.cashReceived` /
   `cashChange`. Those columns carry no currency of their own: they are in the order's
   currency, so on a GHS order they are cedis, exact to the pesewa. Cash with more than
@@ -50,18 +67,47 @@ Rules the service holds to:
   sale total and booked as sales income. A tip is refused (`POS_TIP_UNSUPPORTED`).
 - **No variants or add-ons.** Option price deltas are USDC numbers with no confirmed cedi
   counterpart. A line that selects one is refused (`GHS_OPTION_PRICE_UNAVAILABLE`).
-- **The contract is code, plus an installed schema.** There is no runtime flag. The till
-  also checks that the cedi line columns exist; until the release overlay has run, a new
-  sale is refused with `POS_SETTLEMENT_NOT_ENABLED` and nothing is written.
-  `GET /api/business-os/pos/settlement` reports the same answer, so a client asks
-  instead of assuming.
+- **The contract is code, plus the owner's switch, plus an installed schema.** The till
+  reads `GlobalSettings.posCashTillEnabled` on every sale (off by default; anything that
+  cannot answer means closed) and checks that the cedi line columns exist. Until the
+  release overlay has run and the owner has opened the till, a new sale is refused with
+  `POS_SETTLEMENT_NOT_ENABLED` and nothing is written. `GET /api/business-os/pos/settlement`
+  reports the same answer, so a client asks instead of assuming.
 
 ### Release step
 
 `infra/install-business-currency-overlay.js` (already in `npm run release`) applies both
-order-currency SQL files: the order contract and the order-line contract. It must run
-before this code serves traffic. Prisma selects every declared column, so until
-`unitPriceGhs` / `lineTotalGhs` exist every order-line read fails, not only a till sale.
+order-currency SQL files: the order contract and the order-line contract. It also
+installs the till switch (off), a nullable `BusinessOrder.customerId`, the walk-in key
+index, the line quantity CHECK and `BusinessTaxPreset.currency`. It must run before this
+code serves traffic. Prisma selects every declared column, so until `unitPriceGhs` /
+`lineTotalGhs` exist every order-line read fails, not only a till sale.
+
+Every statement asks the catalogue first, so a re-run takes no lock and scans nothing.
+The quantity CHECK is added `NOT VALID` and then validated; if old rows break it, it
+stays in force for new rows, the installer warns, and the next release validates it.
+
+### Rollback
+
+An older version cannot read what the till writes:
+
+- a cedi line has no `unitPrice` / `lineTotal`, and every version before #419 requires
+  the USDC line price, so an order page that lists a cedi sale's lines fails;
+- a walk-in sale has no customer, and every version before the one that made
+  `BusinessOrder.customerId` nullable (#419 and #427 included) requires
+  `BusinessOrder.customer`, so every order list or page that includes a walk-in sale
+  fails.
+
+No USDC price is invented to make those rows readable: a cedi sale has none. So:
+
+1. **Close the till before any rollback**: set `GlobalSettings.posCashTillEnabled` to
+   false, so no new cedi or walk-in sale is written while the old version is deployed.
+2. **Once a cedi sale or a walk-in sale exists, roll forward, not back.** Fix the fault
+   in a new release. Going back breaks the order pages that hold those sales for as long
+   as the old version runs.
+
+Before the first such sale, a rollback is safe: the columns and constraints this
+release adds are all additive and the old code does not read them.
 
 ## Positioning this document is written against (owner-stated, 2026-11-15)
 
