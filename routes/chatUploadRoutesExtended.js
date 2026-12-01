@@ -7,7 +7,7 @@
  *   POST /api/chat/upload/audio    — 5MB audio upload → Cloudinary
  *   POST /api/chat/upload/video    — 50MB video upload → Cloudinary
  *   POST /api/chat/upload/document — 25MB document upload → Cloudinary
- *   POST /api/chat/upload-media    — Legacy 8MB image-only (kept for old builds)
+ *   POST /api/chat/upload-media    — Legacy 8MB image-only, signed in (kept for old builds)
  *   POST /api/chat/link-preview    — Fetch OpenGraph metadata for a URL
  *   POST /api/chat/business-upload — closed (410); business pictures go to
  *                                    /api/business/upload/image
@@ -181,7 +181,10 @@ const chatMediaUpload = multer({
     fileFilter: imageFileFilter
 });
 
-router.post('/upload-media', chatMediaUpload.any(), async (req, res) => {
+// Signed-in callers only, checked before the file is read. Its one caller,
+// the app's in-trade chat (widgets/chat_interface.dart), always sends the
+// user's token; signed out, anyone could put pictures into chat/images.
+router.post('/upload-media', protect, chatMediaUpload.any(), async (req, res) => {
     try {
         const file = Array.isArray(req.files) ? req.files[0] : req.file;
         if (!file) return res.status(400).json({ error: 'No file uploaded' });
