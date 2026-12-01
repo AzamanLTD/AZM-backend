@@ -38,6 +38,8 @@ describe('PosOrderService location/table/product boundaries', () => {
     // A till that may sell: the cedi line columns are installed.
     const openTill = (transaction) => ({
         $queryRawUnsafe: jest.fn().mockResolvedValue([{ n: 4 }]),
+
+        globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
         businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
         $transaction: jest.fn(async (fn) => fn(transaction)),
     });

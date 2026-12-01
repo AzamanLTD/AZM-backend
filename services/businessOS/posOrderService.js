@@ -282,6 +282,28 @@ const settlementContractOpen = () => POS_SETTLEMENT_CONTRACT.enabled === true
     && typeof POS_SETTLEMENT_CONTRACT.orderCurrency === 'string'
     && POS_SETTLEMENT_CONTRACT.orderCurrency.length > 0;
 
+// The owner's switch for the till: GlobalSettings.posCashTillEnabled, off by
+// default and, like every money rollout flag, with no writer in this API. It
+// is read on every sale, so the till can be closed while the service runs.
+// Anything that cannot answer (no settings row, the column not installed
+// yet, an error) means closed.
+async function tillOpenedByOwner(client) {
+    if (typeof client?.globalSettings?.findUnique !== 'function') return false;
+    try {
+        const settings = await client.globalSettings.findUnique({ where: { id: 1 }, select: { posCashTillEnabled: true } });
+        return settings?.posCashTillEnabled === true;
+    } catch {
+        return false;
+    }
+}
+
+/** The till takes a new sale only when the contract, the owner and the schema all say so. */
+async function tillOpen(client) {
+    return settlementContractOpen()
+        && await tillOpenedByOwner(client)
+        && await cediLineSchemaInstalled(client);
+}
+
 function buildIdempotencyFingerprint({ businessProfileId, actorId, normalizedItems, paymentMethod, cash, requestedAzm, source, locationId, tableId, requestedCustomerId, tipAmount }) {
     // r39/P0 — money fields enter the fingerprint as their EXACT 8dp decimal
     // string forms, so one idempotency key can never be replayed against a
@@ -318,7 +340,7 @@ class PosOrderService {
      * then no currency and no method is offered.
      */
     async getSettlement() {
-        const open = settlementContractOpen() && await cediLineSchemaInstalled(this.prisma);
+        const open = await tillOpen(this.prisma);
         return open
             ? { available: true, currency: POS_SETTLEMENT_CONTRACT.orderCurrency, methods: [...POS_SETTLEMENT_METHODS] }
             : { available: false, currency: null, methods: [] };
@@ -564,7 +586,7 @@ class PosOrderService {
      * in progress.
      */
     async _refuseNewSettlement({ businessProfileId, idempotencyKey, idempotencyFingerprint }) {
-        if (settlementContractOpen() && await cediLineSchemaInstalled(this.prisma)) {
+        if (await tillOpen(this.prisma)) {
             return null;
         }
         if (idempotencyKey) {

@@ -59,6 +59,10 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
         app.use('/api/business-os', businessOSRoutes);
     });
     afterAll(async () => { await db.$disconnect(); });
+    // The till takes a sale only when the owner's switch is on (off by
+    // default): open it for these suites, and close it again after.
+    beforeAll(async () => { await db.$executeRawUnsafe('UPDATE "GlobalSettings" SET "posCashTillEnabled" = true WHERE id = 1'); });
+    afterAll(async () => { await db.$executeRawUnsafe('UPDATE "GlobalSettings" SET "posCashTillEnabled" = false WHERE id = 1'); });
 
     async function cleanup() {
         global.__TILL_USER__ = null;

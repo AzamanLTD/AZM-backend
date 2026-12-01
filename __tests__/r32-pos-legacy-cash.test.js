@@ -132,6 +132,10 @@ run('r32 I — legacy POS cash routes over the canonical service', () => {
         app = buildApp();
     });
     afterAll(async () => { await db.$disconnect(); });
+    // The till takes a sale only when the owner's switch is on (off by
+    // default): open it for these suites, and close it again after.
+    beforeAll(async () => { await db.$executeRawUnsafe('UPDATE "GlobalSettings" SET "posCashTillEnabled" = true WHERE id = 1'); });
+    afterAll(async () => { await db.$executeRawUnsafe('UPDATE "GlobalSettings" SET "posCashTillEnabled" = false WHERE id = 1'); });
     afterEach(async () => {
         global.__R32_USER__ = null;
         await db.$executeRawUnsafe('TRUNCATE TABLE "BusinessLedgerEntry", "BusinessOrderItem", "BusinessOrder", "AzmSpendLog", "BusinessTaxPreset", "RecipeIngredient", "InventoryItem", "BusinessProduct", "BusinessProfile", "User" RESTART IDENTITY CASCADE');
