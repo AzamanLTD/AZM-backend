@@ -74,7 +74,7 @@ describe('financial realtime extension contracts', () => {
         expect(io.to.mock.calls.map(([room]) => room)).toEqual([
             'user_101',
             'user_202',
-            'admin_spy_room',
+            'admin_ops_room',
         ]);
         const refundCalls = emit.mock.calls.filter(([event]) => event === 'escrow_refunded');
         expect(refundCalls).toHaveLength(3);
@@ -179,7 +179,7 @@ describe('financial realtime extension contracts', () => {
         expect(io.to.mock.calls.map(([room]) => room)).toEqual([
             'user_11',
             'user_22',
-            'admin_spy_room',
+            'admin_ops_room',
         ]);
         const pendingCalls = emit.mock.calls.filter(([event]) => event === 'escrow_pending_settlement');
         expect(pendingCalls).toHaveLength(3);

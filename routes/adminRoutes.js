@@ -41,6 +41,32 @@ const {
 router.use(protect);
 router.use(adminOnly);
 
+// ─── THE CALLER'S OWN ADMIN RIGHTS ───────────────────────────────────────────
+// GET /api/admin/me/permissions — the caller's effective admin role and the
+// permissions it holds, resolved exactly as requireEffectivePermission does
+// (AdminRoleAssignment + the live User row, never the token's role claim).
+// Nothing returned this before, so the admin portal could not tell which
+// actions the server would allow. '*' means every permission.
+router.get('/me/permissions', async (req, res) => {
+    const rbac = require('../controllers/adminRbacController');
+    let role;
+    try {
+        role = await rbac.resolveEffectiveAdminRole(req.app.get('prisma'), req.user.id);
+    } catch (err) {
+        logger.error({ err }, '[admin/me/permissions] effective-role resolution failed');
+        return res.status(503).json({ success: false, message: 'Authorization check unavailable. Try again.' });
+    }
+    if (!role) {
+        return res.status(403).json({
+            success: false,
+            message: 'Your admin role could not be verified against the authoritative role source.',
+            role: null,
+            permissions: [],
+        });
+    }
+    return res.json({ success: true, role, permissions: rbac.permissionsForAdminRole(role) });
+});
+
 // ─── PLATFORM OVERVIEW ───────────────────────────────────────────────────────
 router.get('/stats', requireEffectivePermission('reports.view'), adminController.getPlatformStats);
 router.get('/system-health', requireEffectivePermission('reports.view'), adminController.getSystemHealth);
@@ -112,14 +138,17 @@ router.post('/users/:id/risk-tier',  requireEffectivePermission('users.risk_tier
 // (controllers/adminRbacController.js); a permission absent from every
 // specialized role is reserved to SUPER_ADMIN, so the catalog entry IS the grant.
 const adminMoneySettingsController = require('../controllers/adminMoneySettingsController');
+// A money-setting write changes quote TTLs, FX spreads and the step-up
+// threshold for every user, so it needs a second factor, like the Fee Lab
+// publish below and the other money writes. It had none.
+const { require2FA } = require('../middleware/require2FA');
 router.get('/money-settings',            requireEffectivePermission('money.settings.view'),  adminMoneySettingsController.getSettings);
 router.get('/money-settings/:key/history', requireEffectivePermission('money.settings.view'), adminMoneySettingsController.getHistory);
-router.put('/money-settings/:key',       requireEffectivePermission('money.settings.write'), adminMoneySettingsController.updateSetting);
+router.put('/money-settings/:key',       requireEffectivePermission('money.settings.write'), require2FA(), adminMoneySettingsController.updateSetting);
 
 // ─── FEE LAB (every charge point: live values, booked revenue, volumes) ─────
 // Publishing writes the values where the app reads them, in one audited
 // transaction (services/feeLabService.js), so it needs a second factor too.
-const { require2FA } = require('../middleware/require2FA');
 const adminFeeLabController = require('../controllers/adminFeeLabController');
 router.get('/fee-lab',          requireEffectivePermission('fees.manage'), adminFeeLabController.getOverview);
 router.get('/fee-lab/history',  requireEffectivePermission('fees.manage'), adminFeeLabController.getHistory);

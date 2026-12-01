@@ -763,7 +763,7 @@ exports.liquidateProfits = async (req, res) => {
         );
 
         try {
-            io.emit('admin_alert', {
+            io.to('admin_ops_room').emit('admin_alert', {
                 type:             'PROFIT_LIQUIDATION',
                 amountLiquidated: data.amountLiquidated,
                 newProfitFees:    data.newProfitFees,
@@ -1439,7 +1439,7 @@ exports.approveWithdrawal = async (req, res) => {
             // client-supplied value.
             const authoritative = await tx.withdrawal.findUnique({
                 where: { id: withdrawalId },
-                select: { amount: true, status: true }
+                select: { amount: true, amountGhs: true, settlementCurrency: true, status: true }
             });
             if (!authoritative) {
                 const err = new Error('Withdrawal not found.');
@@ -1455,7 +1455,11 @@ exports.approveWithdrawal = async (req, res) => {
                 err.statusCode = 409;
                 throw err;
             }
-            const requirement = rbac.getApprovalRequirement('WITHDRAWAL', Number(authoritative.amount));
+            // The tier is sized from the payout's real value: a native cedi
+            // payout is stored with amount 0 and its value in amountGhs, so
+            // sizing it from `amount` let one admin approve any cedi payout.
+            const tierValue = await rbac.withdrawalApprovalValue(tx, authoritative);
+            const requirement = rbac.getApprovalRequirement('WITHDRAWAL', tierValue);
 
             if (requirement.requiredApprovals > 1) {
                 // P0 (r272 follow-up) — approval-evidence binding. The old
@@ -1466,7 +1470,7 @@ exports.approveWithdrawal = async (req, res) => {
                 // must now prove, per request, that it was approved for THIS
                 // withdrawal exactly:
                 const withdrawalAmount = new Prisma.Decimal(authoritative.amount);
-                const requiresFinCompliance = Number(authoritative.amount) >= 50000;
+                const requiresFinCompliance = tierValue >= 50000;
                 const candidates = await tx.adminApprovalRequest.findMany({
                     where: { type: 'WITHDRAWAL', entityId: String(withdrawalId), status: 'APPROVED' },
                     orderBy: { id: 'asc' },

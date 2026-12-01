@@ -13,6 +13,28 @@ const logger = require('../../src/config/logger');
 // under Serializable isolation and retry on serialization conflicts.
 const SERIALIZABLE_RETRY_LIMIT = 3;
 const isSerializableConflict = (error) => error?.code === 'P2034';
+
+// What a kitchen ticket carries of its order. Kitchen staff are shown no
+// customer details beyond a name: the order used to come with the customer's
+// whole User row (password hash, 2FA secret, PIN hash, phone, balances).
+// No client reads more than this.
+const KDS_ORDER_SELECT = {
+    id: true,
+    orderRef: true,
+    status: true,
+    customer: { select: { id: true, username: true } },
+};
+// The "order ready" SMS needs the customer's phone. It is read for that and
+// removed before the ticket is returned.
+const KDS_ORDER_SELECT_WITH_PHONE = {
+    ...KDS_ORDER_SELECT,
+    customer: { select: { id: true, username: true, phoneNumber: true } },
+};
+const withoutCustomerPhone = (ticket) => {
+    if (!ticket?.businessOrder?.customer) return ticket;
+    const { phoneNumber: _phone, ...customer } = ticket.businessOrder.customer;
+    return { ...ticket, businessOrder: { ...ticket.businessOrder, customer } };
+};
 const waitForRetry = (attempt) => new Promise((resolve) => {
     setTimeout(resolve, 10 * (2 ** attempt));
 });
@@ -94,7 +116,7 @@ class RestaurantOpsService {
                 items: { create: orderItems },
             },
             include: {
-                businessOrder: true,
+                businessOrder: { select: KDS_ORDER_SELECT },
                 items: true,
             },
         });
@@ -110,7 +132,7 @@ class RestaurantOpsService {
         const orders = await this.prisma.kitchenOrder.findMany({
             where,
             orderBy: { ticketNumber: 'asc' },
-            include: { items: true, businessOrder: { include: { customer: true } } },
+            include: { items: true, businessOrder: { select: KDS_ORDER_SELECT } },
         });
 
         orders.sort((a, b) => {
@@ -162,7 +184,7 @@ class RestaurantOpsService {
         if (!order) throw new Error('Kitchen order not found.');
 
         // Idempotent re-submit of the current status: converge, don't error.
-        if (order.status === status) return this.prisma.kitchenOrder.findUnique({ where: { id: orderId }, include: { businessOrder: { include: { customer: true } } } });
+        if (order.status === status) return this.prisma.kitchenOrder.findUnique({ where: { id: orderId }, include: { businessOrder: { select: KDS_ORDER_SELECT } } });
 
         const currentIdx = FLOW.indexOf(order.status);
         const nextIdx = FLOW.indexOf(status);
@@ -178,7 +200,7 @@ class RestaurantOpsService {
         const updated = await this.prisma.kitchenOrder.update({
             where: { id: orderId },
             data: updates,
-            include: { businessOrder: { include: { customer: true } } },
+            include: { businessOrder: { select: KDS_ORDER_SELECT_WITH_PHONE } },
         });
 
         if (status === 'READY') {
@@ -193,7 +215,7 @@ class RestaurantOpsService {
             }
         }
 
-        return updated;
+        return withoutCustomerPhone(updated);
     }
 
     // r32 audit item D — CANONICAL ITEM IDENTIFIER CONTRACT.

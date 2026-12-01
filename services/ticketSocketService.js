@@ -109,6 +109,9 @@ class TicketSocketService {
         socket.on('ticket_typing', (data) => {
             const { ticketId, isTyping } = data || {};
             if (!ticketId || !userId) return;
+            // Typing goes only to a ticket room the sender joined (joining
+            // checks the participant).
+            if (!socket.rooms || !socket.rooms.has(`ticket_${ticketId}`)) return;
             socket.to(`ticket_${ticketId}`).emit('ticket_typing_update', {
                 ticketId,
                 userId,

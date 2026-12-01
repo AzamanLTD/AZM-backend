@@ -6,6 +6,7 @@
 // =============================================================================
 
 const { getBusinessRequestContext } = require('../../src/lib/businessRequestContext');
+const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT } = require('./employeeFields');
 
 const SERIALIZABLE_RETRY_LIMIT = 3;
 const SERIALIZABLE_BACKOFF_MS = 10;
@@ -101,9 +102,7 @@ class ShiftService {
                     notes,
                 },
                 include: {
-                    employee: {
-                        include: { user: { select: { username: true } } },
-                    },
+                    employee: { select: EMPLOYEE_PEER_SELECT },
                 },
             });
         });
@@ -271,9 +270,7 @@ class ShiftService {
         return this.prisma.shift.findMany({
             where,
             include: {
-                employee: {
-                    include: { user: { select: { username: true, email: true } } },
-                },
+                employee: { select: EMPLOYEE_PEER_SELECT },
             },
             orderBy: { startTime: 'asc' },
         });
@@ -295,7 +292,9 @@ class ShiftService {
         return this.prisma.shift.findMany({
             where,
             include: {
+                // The caller's own employee record: all but the PIN hash.
                 employee: {
+                    omit: OWN_EMPLOYEE_OMIT,
                     include: {
                         businessProfile: { select: { businessName: true, logoUrl: true } },
                     },
@@ -312,9 +311,7 @@ class ShiftService {
                 status: { in: ['CLOCKED_IN', 'LATE'] },
             },
             include: {
-                employee: {
-                    include: { user: { select: { username: true, email: true } } },
-                },
+                employee: { select: EMPLOYEE_PEER_SELECT },
             },
             orderBy: { clockInTime: 'asc' },
         });
@@ -329,9 +326,7 @@ class ShiftService {
                 shiftDate: { gte: now },
             },
             include: {
-                employee: {
-                    include: { user: { select: { username: true, email: true } } },
-                },
+                employee: { select: EMPLOYEE_PEER_SELECT },
             },
             orderBy: { startTime: 'asc' },
             take: 20,
@@ -591,8 +586,8 @@ class ShiftService {
             include: {
                 requestingShift: true,
                 claimingShift: true,
-                requestingEmployee: { include: { user: { select: { username: true } } } },
-                claimingEmployee: { include: { user: { select: { username: true } } } },
+                requestingEmployee: { select: EMPLOYEE_PEER_SELECT },
+                claimingEmployee: { select: EMPLOYEE_PEER_SELECT },
             },
             orderBy: { createdAt: 'desc' },
         });

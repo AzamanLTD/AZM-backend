@@ -143,7 +143,7 @@ const hasDb = !!process.env.TEST_DATABASE_URL;
             return {
                 emit,
                 req: {
-                    app: { get: (k) => (k === 'prisma' ? prisma : (k === 'socketio' ? { emit } : null)) },
+                    app: { get: (k) => (k === 'prisma' ? prisma : (k === 'socketio' ? { emit, to: jest.fn(() => ({ emit })) } : null)) },
                     body,
                     user: { id: 7, username: 'ops' },
                     ip: '127.0.0.1',

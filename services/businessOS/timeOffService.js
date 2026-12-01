@@ -4,6 +4,8 @@
 // Time-Off Request Service — sick, vacation, personal, emergency, unpaid.
 // =============================================================================
 
+const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT } = require('./employeeFields');
+
 class TimeOffService {
     constructor(prisma) {
         this.prisma = prisma;
@@ -118,20 +120,33 @@ class TimeOffService {
         return this.prisma.timeOffRequest.findUnique({ where: { id: requestId } });
     }
 
-    async getTimeOffRequests(businessProfileId, { employeeId, status, type } = {}) {
+    // viewer ({ userId, permissions }, server-resolved): the list is open to
+    // shifts.view, which every default role holds, so coworkers read each
+    // other's leave reasons (often medical or family) and the manager's note
+    // on the decision. The reason and the manager's note are kept only for
+    // the person who asked, the owner (or a full-access admin) and those who
+    // decide time off (shifts.approve_timeoff); for anyone else both are left
+    // out. Without a viewer (internal callers) rows are unchanged.
+    async getTimeOffRequests(businessProfileId, { employeeId, status, type } = {}, { viewer = null } = {}) {
         const where = { businessProfileId };
         if (employeeId) where.employeeId = employeeId;
         if (status) where.status = status;
         if (type) where.type = type;
 
-        return this.prisma.timeOffRequest.findMany({
+        const rows = await this.prisma.timeOffRequest.findMany({
             where,
             include: {
-                employee: {
-                    include: { user: { select: { username: true } } },
-                },
+                employee: { select: EMPLOYEE_PEER_SELECT },
             },
             orderBy: { createdAt: 'desc' },
+        });
+        if (!viewer) return rows;
+        const perms = Array.isArray(viewer.permissions) ? viewer.permissions : [];
+        if (perms.includes('*') || perms.includes('shifts.approve_timeoff')) return rows;
+        return rows.map((row) => {
+            if (row.userId != null && row.userId === viewer.userId) return row;
+            const { reason: _reason, managerNote: _managerNote, ...rest } = row;
+            return rest;
         });
     }
 
@@ -145,7 +160,9 @@ class TimeOffService {
         return this.prisma.timeOffRequest.findMany({
             where: { employeeId: { in: employeeIds } },
             include: {
+                // The caller's own employee record: all but the PIN hash.
                 employee: {
+                    omit: OWN_EMPLOYEE_OMIT,
                     include: {
                         businessProfile: { select: { businessName: true } },
                     },

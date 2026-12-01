@@ -7,6 +7,7 @@
 
 const { Prisma } = require('@prisma/client');
 const { randomBytes } = require('crypto');
+const { EMPLOYEE_PEER_SELECT } = require('./employeeFields');
 
 class HotelOpsService {
     constructor(prisma) {
@@ -320,12 +321,12 @@ class HotelOpsService {
             }),
             this.prisma.hotelHousekeepingTask.findMany({
                 where: { businessProfileId, status: 'IN_PROGRESS' },
-                include: { room: true, employee: { include: { user: { select: { username: true } } } } },
+                include: { room: true, employee: { select: EMPLOYEE_PEER_SELECT } },
                 orderBy: { startedAt: 'asc' },
             }),
             this.prisma.hotelHousekeepingTask.findMany({
                 where: { businessProfileId, status: 'COMPLETED' },
-                include: { room: true, employee: { include: { user: { select: { username: true } } } } },
+                include: { room: true, employee: { select: EMPLOYEE_PEER_SELECT } },
                 orderBy: { completedAt: 'desc' },
                 take: 20,
             }),

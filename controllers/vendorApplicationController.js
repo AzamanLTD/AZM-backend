@@ -139,7 +139,7 @@ exports.submitApplication = async (req, res) => {
     try {
       const io = req.app.get('socketio');
       if (io) {
-        io.to('admin_spy_room').emit('vendor_application_new', {
+        io.to('admin_ops_room').emit('vendor_application_new', {
           applicationId: application.id,
           userId,
           username: user.username,
