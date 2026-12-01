@@ -167,6 +167,8 @@ that the SAME token can be replayed — but only for the same service, branch,
 commit and database, and only until it expires (15 minutes by default, 60 at
 most). It cannot authorize any other release. Do not describe it as one-time.
 
+**Key rotated on 2026-12-01.** The key pinned on 2026-11-17 was generated in an agent workspace, and its private half was left readable there. It is retired (`RETIRED_DEPLOY_AUTH_KEYS` in `infra/lib/releaseTargetGuard.js`), and a release signed with it is refused. The new private key was generated on the operator's own machine; it has never been in this repository, in CI or in an agent workspace.
+
 **Trust assumption, not implied.** The signature proves possession of the
 operator's private key. It is NOT cryptographic proof that Render started the
 process; that cannot be established from inside a process. If the private key

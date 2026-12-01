@@ -109,12 +109,23 @@ const DEPLOY_COMMIT_ENV = 'RENDER_GIT_COMMIT';
  * the matching private key lives with the operator. `DEPLOY_AUTH` is exported so
  * a test can substitute its own keypair; there is no environment override, so a
  * forger cannot supply a different verification key at runtime.
+ *
+ * Rotated 2026-12-01. The key pinned before (from 2026-11-17) was generated in
+ * an agent workspace and its private half was left readable there, so it is
+ * retired (RETIRED_DEPLOY_AUTH_KEYS): a release signed with it is refused. The
+ * new private key was generated on the operator's own machine and has never
+ * left it.
  */
 const DEPLOY_AUTH = {
     publicKeyPem: `-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEA3Q9g+IPL7HAoD4AgixIBR7KGmi4MQsZoUjvspWyRkYA=
+MCowBQYDK2VwAyEAyw87FQl4ATDCMQiyuMCYQFApu45visEyrISJaFfS8Rc=
 -----END PUBLIC KEY-----`,
 };
+
+/** Verification keys that must never be pinned again (their private halves were exposed). */
+const RETIRED_DEPLOY_AUTH_KEYS = Object.freeze([
+    'MCowBQYDK2VwAyEA3Q9g+IPL7HAoD4AgixIBR7KGmi4MQsZoUjvspWyRkYA=',
+]);
 
 const b64url = (buf) => Buffer.from(buf).toString('base64url');
 
@@ -440,6 +451,7 @@ module.exports = {
     DEPLOY_COMMIT_ENV,
     DEPLOY_AUTH_MAX_WINDOW_SECONDS,
     DEPLOY_AUTH,
+    RETIRED_DEPLOY_AUTH_KEYS,
     deployAuthorizationVerdict,
     AUTH_REFUSALS,
     matchesApprovedDatabase,
