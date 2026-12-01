@@ -60,6 +60,24 @@ const STATEMENTS = [
      ON "SavedBankBeneficiary" ("userId", "accountNumberHmac")`,
   `CREATE INDEX IF NOT EXISTS "SavedBankBeneficiary_userId_status_idx"
      ON "SavedBankBeneficiary" ("userId", "status")`,
+  // The schema's relation to User (onDelete: Cascade): without it a deleted
+  // user's encrypted payees stayed behind. Found missing by a release
+  // rehearsal from the live schema (CI's `db push` always made it).
+  // Added NOT VALID, so it binds every new write at once, then validated
+  // apart: rows that already point at a deleted user leave it NOT VALID with
+  // a warning instead of stopping the release.
+  `DO $$ BEGIN
+     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'SavedBankBeneficiary_userId_fkey') THEN
+       ALTER TABLE "SavedBankBeneficiary"
+         ADD CONSTRAINT "SavedBankBeneficiary_userId_fkey"
+         FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE NOT VALID;
+     END IF;
+   END $$;`,
+  `DO $$ BEGIN
+     ALTER TABLE "SavedBankBeneficiary" VALIDATE CONSTRAINT "SavedBankBeneficiary_userId_fkey";
+   EXCEPTION WHEN foreign_key_violation THEN
+     RAISE WARNING 'SavedBankBeneficiary_userId_fkey stays NOT VALID: saved payees point at users that no longer exist';
+   END $$;`,
 ];
 
 async function installNativeGhsWithdrawalOverlay(prisma) {

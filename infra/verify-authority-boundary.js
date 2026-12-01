@@ -51,7 +51,17 @@ async function verifyAuthorityBoundary(prisma, { strict = false, log = () => {} 
     // A probe failure is NOT absence: we cannot tell what is there, so we refuse
     // to certify it. The release stays green only on a positively absent boundary.
     const probeFailed = problems.includes(PROBLEM.ENFORCEMENT_PROBE_FAILED);
-    const absent = problems.length > 0 && problems.every((p) => ABSENT_PROBLEMS.has(p));
+    // Absent: no table. Alongside it, only the connection-split family may
+    // appear (a superuser or owner login), because that is the production
+    // shape before the split: production gets its tables from installers,
+    // never from `db push`, so it has no table, and its connection is the
+    // database owner's. That was reported as DRIFT and failed the release's
+    // last step (a CI database never shows it: its `db push` makes the
+    // table). A missing table alone already passed, so once the split is done
+    // this changes nothing.
+    const absent = problems.length > 0
+        && problems.includes(PROBLEM.TABLE_MISSING)
+        && problems.every((p) => ABSENT_PROBLEMS.has(p) || UNSPLIT.includes(p));
     const neverInstalled = NEVER_INSTALLED.every((p) => problems.includes(p));
     const unsplit = UNSPLIT.some((p) => problems.includes(p));
 
