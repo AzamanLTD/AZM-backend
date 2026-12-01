@@ -515,7 +515,44 @@ run('money installers on a clean disposable database (the release path)', () => 
                 `SELECT count(*)::int AS n FROM "AdminMoneySettingRevision"`
             );
             expect(row.n).toBe(3);
+            // That re-run compared every constraint's stored body with the one
+            // Postgres words from this release on a temporary copy: they matched,
+            // or it would have stopped. No probe table is left behind.
+            const [probe] = await db.$queryRawUnsafe(`SELECT to_regclass('azm_constraint_probe')::text AS t`);
+            expect(probe.t).toBeNull();
         }, 120000);
+
+        test('a same-named constraint with another body stops the release, and nothing is changed', async () => {
+            const defOf = async () => (await db.$queryRawUnsafe(
+                `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = 'ck_businessorder_currency_allowed'`
+            ))[0].def;
+            const original = await defOf();
+            // Someone widened it by hand, under the same name.
+            await psql(`ALTER TABLE "BusinessOrder" DROP CONSTRAINT ck_businessorder_currency_allowed`);
+            await psql(`ALTER TABLE "BusinessOrder" ADD CONSTRAINT ck_businessorder_currency_allowed CHECK ("currency" IS NULL OR "currency" IN ('GHS', 'USDC', 'EUR'))`);
+            const widened = await defOf();
+            try {
+                let failure;
+                try { runInstaller('install-business-currency-overlay.js'); } catch (error) { failure = error; }
+                expect(failure).toBeDefined();
+                expect(String(failure.stdout) + String(failure.stderr)).toMatch(/ck_businessorder_currency_allowed exists with another definition/);
+                // It was neither replaced nor dropped.
+                expect(await defOf()).toBe(widened);
+            } finally {
+                await psql(`ALTER TABLE "BusinessOrder" DROP CONSTRAINT ck_businessorder_currency_allowed`);
+                await psql(`ALTER TABLE "BusinessOrder" ADD CONSTRAINT ck_businessorder_currency_allowed CHECK ("currency" IS NULL OR "currency" IN ('GHS', 'USDC'))`);
+            }
+            expect(await defOf()).toBe(original);
+            expect(() => runInstaller('install-business-currency-overlay.js')).not.toThrow();
+        }, 120000);
+
+        test('the walk-in key index was built concurrently and is valid', async () => {
+            const [index] = await db.$queryRawUnsafe(
+                `SELECT i.indisvalid AS valid, i.indisunique AS "unique" FROM pg_index i
+                 WHERE i.indexrelid = to_regclass('"BusinessOrder_walkIn_businessProfileId_idempotencyKey_key"')`
+            );
+            expect(index).toEqual({ valid: true, unique: true });
+        });
     });
 
     describe('money-settings database hardening', () => {

@@ -84,7 +84,13 @@ code serves traffic. Prisma selects every declared column, so until `unitPriceGh
 `lineTotalGhs` exist every order-line read fails, not only a till sale.
 
 Every statement asks the catalogue first, so a re-run takes no lock and scans nothing.
-The quantity CHECK is added `NOT VALID` and then validated; if old rows break it, it
+A constraint counts as in place only with the same body: `pg_get_constraintdef` is
+compared with the body Postgres words for this release on an empty temporary copy of
+the table. A same-named constraint with another body stops the release before anything
+changes, naming both; it is not replaced automatically, because the one in place may be
+stricter on purpose. The walk-in key index is built `CONCURRENTLY` (order writes go on),
+and an invalid one left by a failed build is dropped and built again. The quantity and
+tax-currency CHECKs are added `NOT VALID` and then validated; if old rows break one, it
 stays in force for new rows, the installer warns, and the next release validates it.
 
 ### Rollback
