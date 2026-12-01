@@ -113,6 +113,11 @@ run('money installers on a clean disposable database (the release path)', () => 
         await psql(`INSERT INTO "BusinessOrderItem" ("id","orderId","productId","name","unitPrice","quantity","lineTotal")
             VALUES ('line-legacy-1','legacy-1','prod-1','Jollof',6.25000000,2,12.50000000)`);
 
+        // The settings row as the release finds it: no till switch yet. The
+        // business currency overlay adds the switch, off.
+        await psql(`CREATE TABLE "GlobalSettings" ("id" INTEGER PRIMARY KEY)`);
+        await psql(`INSERT INTO "GlobalSettings" ("id") VALUES (1)`);
+
         // AdminMoneySettingRevision is deliberately NOT created: the #404 gap was a
         // Prisma model with nothing in production to back it.
 

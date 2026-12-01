@@ -1528,6 +1528,12 @@ model GlobalSettings {
 
   nativeGhsWithdrawalEnabled Boolean @default(false)
 
+  // The till's cedi cash sales (#419). OFF (default): every new sale is
+  // refused with POS_SETTLEMENT_NOT_ENABLED and nothing is written. Like the
+  // other rollout flags it has no writer in the API. It is read on every
+  // sale, so the till can be closed while the service runs.
+  posCashTillEnabled Boolean @default(false)
+
   // Phase Q15: App Version Gate
   minAppVersion  String @default("1.0.0") // Minimum supported app version (semver)
   forceUpdateUrl String @default("https://play.google.com/store/apps/details?id=com.azaman.app")

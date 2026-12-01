@@ -77,6 +77,18 @@ const WIDEN_CURRENCY = `DO $$ BEGIN
   END IF;
 END $$;`;
 
+// The till's switch (GlobalSettings.posCashTillEnabled, schema.prisma): off
+// unless the owner turns it on, so installing the till's columns never opens
+// the till by itself. Asks the catalogue first, so a re-run takes no lock.
+const TILL_SWITCH = `DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'GlobalSettings' AND column_name = 'posCashTillEnabled'
+  ) THEN
+    ALTER TABLE "GlobalSettings" ADD COLUMN "posCashTillEnabled" BOOLEAN NOT NULL DEFAULT false;
+  END IF;
+END $$;`;
+
 async function main() {
   for (const file of SQL_FILES) {
     for (const sql of statementsFromFile(file)) {
@@ -89,7 +101,8 @@ async function main() {
     }
   }
   await prisma.$executeRawUnsafe(WIDEN_CURRENCY);
-  logger.info('[business-currency-overlay] BusinessOrder currency + amountGhs, BusinessOrderItem cedi line columns, and their constraints installed (idempotent)');
+  await prisma.$executeRawUnsafe(TILL_SWITCH);
+  logger.info('[business-currency-overlay] BusinessOrder currency + amountGhs, BusinessOrderItem cedi line columns, their constraints, and the till switch (off) installed (idempotent)');
 }
 
 main()

@@ -66,7 +66,7 @@ describe('PosOrderService — the settlement contract', () => {
     });
 
     test('getSettlement offers cedis and cash once the cedi line columns exist', async () => {
-        const prisma = { $queryRawUnsafe: schemaInstalled() };
+        const prisma = { $queryRawUnsafe: schemaInstalled(), globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) }, };
         await expect(new PosOrderService(prisma).getSettlement())
             .resolves.toEqual({ available: true, currency: 'GHS', methods: ['CASH'] });
     });
@@ -101,6 +101,46 @@ describe('PosOrderService — the settlement contract', () => {
         expect(tx.businessLedgerEntry.create).not.toHaveBeenCalled();
     });
 
+    describe("the owner's switch (GlobalSettings.posCashTillEnabled)", () => {
+        const sale = { businessProfileId: 'biz-1', actorId: 7, items: [{ productId: 'prod-1', quantity: 1 }], paymentMethod: 'CASH', cashGiven: '50.00' };
+        const tillWith = (findUnique) => {
+            const tx = baseTx();
+            return {
+                tx,
+                prisma: {
+                    $queryRawUnsafe: schemaInstalled(),
+                    globalSettings: { findUnique },
+                    businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+                    $transaction: jest.fn(async (fn) => fn(tx)),
+                },
+            };
+        };
+
+        test.each([
+            ['the switch is off (the default)', jest.fn().mockResolvedValue({ posCashTillEnabled: false })],
+            ['there is no settings row', jest.fn().mockResolvedValue(null)],
+            ['the column is not installed yet', jest.fn().mockRejectedValue(new Error('The column `GlobalSettings.posCashTillEnabled` does not exist'))],
+        ])('the till is closed when %s, and a sale is refused before any write', async (_, findUnique) => {
+            const { prisma, tx } = tillWith(findUnique);
+            const service = new PosOrderService(prisma);
+            await expect(service.getSettlement()).resolves.toEqual({ available: false, currency: null, methods: [] });
+            await expect(service.createOrder(sale)).rejects.toMatchObject({ code: POS_SETTLEMENT_REFUSAL_CODE });
+            expect(prisma.$transaction).not.toHaveBeenCalled();
+            expect(tx.businessOrder.create).not.toHaveBeenCalled();
+            expect(tx.businessLedgerEntry.create).not.toHaveBeenCalled();
+        });
+
+        test('it is read on every sale, so the till closes while the service runs', async () => {
+            const findUnique = jest.fn()
+                .mockResolvedValueOnce({ posCashTillEnabled: true })
+                .mockResolvedValueOnce({ posCashTillEnabled: false });
+            const service = new PosOrderService(tillWith(findUnique).prisma);
+            await expect(service.getSettlement()).resolves.toMatchObject({ available: true });
+            await expect(service.getSettlement()).resolves.toMatchObject({ available: false });
+            expect(findUnique).toHaveBeenCalledWith({ where: { id: 1 }, select: { posCashTillEnabled: true } });
+        });
+    });
+
     test('a client that cannot be asked about the schema is treated as not installed', async () => {
         let isolated;
         jest.isolateModules(() => { isolated = require('../services/businessOS/posOrderService'); });
@@ -112,6 +152,8 @@ describe('PosOrderService — the settlement contract', () => {
 describe('PosOrderService — what a cedi cash sale cannot carry', () => {
     const openTill = (tx) => ({
         $queryRawUnsafe: schemaInstalled(),
+
+        globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
         businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
         $transaction: jest.fn(async (fn) => fn(tx)),
     });
@@ -183,6 +225,8 @@ describe('PosOrderService — a cedi sale, as written', () => {
         });
         const prisma = {
             $queryRawUnsafe: schemaInstalled(),
+
+            globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
             businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
             $transaction: jest.fn(async (fn) => fn(tx)),
         };
@@ -258,6 +302,8 @@ describe('PosOrderService — a cedi sale, as written', () => {
                 tx,
                 prisma: {
                     $queryRawUnsafe: schemaInstalled(),
+
+                    globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
                     businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
                     $transaction: jest.fn(async (fn) => fn(tx)),
                 },

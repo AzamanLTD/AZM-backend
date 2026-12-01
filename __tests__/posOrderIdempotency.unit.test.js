@@ -174,6 +174,8 @@ describe('PosOrderService idempotency intent binding', () => {
         const tx = baseTx();
         const prisma = {
             $queryRawUnsafe: jest.fn().mockResolvedValue([{ n: 4 }]),
+
+            globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
             businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
             businessLedgerEntry: { findFirst: jest.fn().mockResolvedValue(null) },
             $transaction: jest.fn(async (fn) => fn(tx)),
@@ -205,6 +207,8 @@ describe('PosOrderService idempotency intent binding', () => {
         tx.businessOrder.findFirst = jest.fn().mockResolvedValue(committed);
         const prisma = {
             $queryRawUnsafe: jest.fn().mockResolvedValue([{ n: 4 }]),
+
+            globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
             businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
             businessLedgerEntry: { findFirst: jest.fn().mockResolvedValue({ metadata: { subtotal: '20.00', tax: '0.00' } }) },
             businessOrderItem: { findMany: jest.fn().mockResolvedValue([]) },
@@ -231,6 +235,8 @@ describe('PosOrderService idempotency intent binding', () => {
         const collision = Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
         const prisma = {
             $queryRawUnsafe: jest.fn().mockResolvedValue([{ n: 4 }]),
+
+            globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
             businessOrder: {
                 findFirst: jest.fn()
                     .mockResolvedValueOnce(null)        // fast path: nothing yet
@@ -256,6 +262,8 @@ describe('PosOrderService idempotency intent binding', () => {
         const conflict = Object.assign(new Error('could not serialize access'), { code: 'P2034' });
         const retried = {
             $queryRawUnsafe: jest.fn().mockResolvedValue([{ n: 4 }]),
+
+            globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
             businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
             $transaction: jest.fn()
                 .mockRejectedValueOnce(conflict)
@@ -271,6 +279,8 @@ describe('PosOrderService idempotency intent binding', () => {
         const outage = Object.assign(new Error('connection reset'), { code: 'P1001' });
         const broken = {
             $queryRawUnsafe: jest.fn().mockResolvedValue([{ n: 4 }]),
+
+            globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
             businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
             $transaction: jest.fn().mockRejectedValue(outage),
         };
