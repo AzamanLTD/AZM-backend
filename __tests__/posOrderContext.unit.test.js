@@ -1,8 +1,9 @@
 // =============================================================================
-// Location, table, product and customer boundaries are enforced INSIDE the
-// settlement transaction. The boundary methods are driven directly here, so
-// each rule is asserted on its own; the last tests drive a whole sale to show
-// the named customer is checked and recorded.
+// Location, table and product boundaries are enforced INSIDE the settlement
+// transaction. The boundary methods are driven directly here, so each rule is
+// asserted on its own; the last tests drive a whole sale to show who a sale
+// belongs to: a walk-in sale to no one, and a sale that names a customer is
+// refused (there is no way yet for the customer to agree to it).
 // =============================================================================
 const { Prisma } = require('@prisma/client');
 const { PosOrderService } = require('../services/businessOS/posOrderService');
@@ -25,7 +26,7 @@ describe('PosOrderService location/table/product boundaries', () => {
                     confirmedAt: new Date('2026-11-01T00:00:00Z'), effectiveFrom: new Date('2026-11-01T00:00:00Z'), effectiveTo: null,
                 }]),
             },
-            businessTaxPreset: { findFirst: jest.fn().mockResolvedValue(null) },
+            businessTaxPreset: { findMany: jest.fn().mockResolvedValue([]) },
             businessOrderItem: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
             businessLedgerEntry: { create: jest.fn().mockResolvedValue({ id: 'ledger-1' }) },
             user: { findUnique: jest.fn().mockResolvedValue({ id: 42 }) },
@@ -112,36 +113,35 @@ describe('PosOrderService location/table/product boundaries', () => {
         expect(transaction.businessOrder.create).not.toHaveBeenCalled();
     });
 
-    test('a named customer is checked and the sale is recorded against them', async () => {
-        const transaction = tx({
-            businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
-        });
-
-        await new PosOrderService(openTill(transaction)).createOrder({
-            businessProfileId: 'biz-1', actorId: 1, items: [{ productId: 'prod-1', quantity: 1 }],
-            paymentMethod: 'CASH', cashGiven: 25, customerId: '42', idempotencyKey: 'ctx-6',
-        });
-        expect(transaction.user.findUnique).toHaveBeenCalledWith({ where: { id: 42 }, select: { id: true } });
-        expect(transaction.businessOrder.create.mock.calls[0][0].data.customerId).toBe(42);
+    test('a named customer refuses the sale, existing or not, before anything is opened or written', async () => {
+        // The customer existed and the sale went on their account: a cashier
+        // could put a purchase into anyone's order history, or onto a review.
+        for (const customerId of ['42', 999]) {
+            const transaction = tx({
+                businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
+            });
+            const prisma = openTill(transaction);
+            // eslint-disable-next-line no-await-in-loop
+            await expect(new PosOrderService(prisma).createOrder({
+                businessProfileId: 'biz-1', actorId: 1, items: [{ productId: 'prod-1', quantity: 1 }],
+                paymentMethod: 'CASH', cashGiven: 25, customerId, idempotencyKey: `ctx-named-${customerId}`,
+            })).rejects.toMatchObject({ code: 'POS_VALIDATION_ERROR', statusCode: 400 });
+            expect(prisma.$transaction).not.toHaveBeenCalled();
+            expect(transaction.user.findUnique).not.toHaveBeenCalled();
+            expect(transaction.businessOrder.create).not.toHaveBeenCalled();
+            expect(transaction.businessLedgerEntry.create).not.toHaveBeenCalled();
+        }
     });
 
-    test('an unknown customer refuses the sale; a walk-in is recorded against the cashier', async () => {
-        const unknown = tx({ user: { findUnique: jest.fn().mockResolvedValue(null) } });
-        await expect(new PosOrderService(openTill(unknown)).createOrder({
-            businessProfileId: 'biz-1', actorId: 1, items: [{ productId: 'prod-1', quantity: 1 }],
-            paymentMethod: 'CASH', cashGiven: 25, customerId: 999,
-        })).rejects.toThrow('Customer not found.');
-        expect(unknown.businessOrder.create).not.toHaveBeenCalled();
-        expect(unknown.businessLedgerEntry.create).not.toHaveBeenCalled();
-
+    test('a walk-in sale is recorded against no one, not the cashier who rang it up', async () => {
         const walkIn = tx({
             businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-2' }) },
         });
         await new PosOrderService(openTill(walkIn)).createOrder({
             businessProfileId: 'biz-1', actorId: 1, items: [{ productId: 'prod-1', quantity: 1 }],
-            paymentMethod: 'CASH', cashGiven: 25,
+            paymentMethod: 'CASH', cashGiven: 25, idempotencyKey: 'ctx-walk-in',
         });
         expect(walkIn.user.findUnique).not.toHaveBeenCalled();
-        expect(walkIn.businessOrder.create.mock.calls[0][0].data.customerId).toBe(1);
+        expect(walkIn.businessOrder.create.mock.calls[0][0].data.customerId).toBeNull();
     });
 });

@@ -3711,6 +3711,7 @@ router.post('/pos/cash-sale', requirePermission('orders.manage'), wrap(async (re
         computedTax: result.computedTax,
         computedGrand: result.computedGrand,
         change: result.change,
+        taxLines: result.taxLines,
         lines: result.lines,
     };
     if (result.duplicate) payload.message = 'Duplicate (idempotent)';
@@ -3755,6 +3756,8 @@ router.post('/pos/cash-close-tab', requirePermission('orders.manage'), wrap(asyn
             taxTotal: result.taxTotal,
             grandTotal: result.grandTotal,
             change: result.change,
+            // Each default tax preset, applied or not (a replay does not carry them).
+            ...(result.taxLines ? { taxLines: result.taxLines } : {}),
         };
         if (result.duplicate) payload.message = 'Duplicate (idempotent)';
         res.json(payload);

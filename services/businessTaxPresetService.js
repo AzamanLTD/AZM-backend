@@ -1,6 +1,10 @@
 'use strict';
 
 const TAX_TYPES = new Set(['PERCENTAGE', 'FLAT']);
+// The currency of a FLAT amount. A flat preset is applied to a sale only in
+// its own currency, and one with none stated is never applied
+// (services/businessOS/saleTax.js). A percentage needs none.
+const TAX_CURRENCIES = new Set(['GHS', 'USDC']);
 
 const fail = (message, code) => {
     const error = new Error(message);
@@ -8,7 +12,16 @@ const fail = (message, code) => {
     return error;
 };
 
-const normalizeInput = ({ name, type, value, isDefault }) => {
+/** undefined: not given. null: not stated. Otherwise 'GHS' or 'USDC'. */
+const normalizeCurrency = (currency) => {
+    if (currency === undefined) return undefined;
+    if (currency === null || currency === '') return null;
+    const upper = typeof currency === 'string' ? currency.trim().toUpperCase() : '';
+    if (!TAX_CURRENCIES.has(upper)) throw fail('currency must be GHS or USDC.', 'INVALID_TAX_PRESET');
+    return upper;
+};
+
+const normalizeInput = ({ name, type, value, isDefault, currency }) => {
     const normalizedName = String(name ?? '').trim();
     if (!normalizedName) throw fail('name is required.', 'INVALID_TAX_PRESET');
     if (normalizedName.length > 100) throw fail('name must be 100 characters or fewer.', 'INVALID_TAX_PRESET');
@@ -25,6 +38,7 @@ const normalizeInput = ({ name, type, value, isDefault }) => {
         type,
         value: numericValue,
         isDefault: Boolean(isDefault),
+        currency: normalizeCurrency(currency),
     };
 };
 
@@ -77,6 +91,8 @@ const createTaxPreset = async (prisma, businessProfileId, input) => {
                 type: normalized.type,
                 value: normalized.value,
                 isDefault: normalized.isDefault,
+                // Left out when not given: the column is then NULL (not stated).
+                ...(normalized.currency !== undefined ? { currency: normalized.currency } : {}),
             },
         });
     });
@@ -103,6 +119,8 @@ const updateTaxPreset = async (prisma, businessProfileId, id, input) => {
         patch.value = numericValue;
     }
     if (input.isDefault !== undefined) patch.isDefault = Boolean(input.isDefault);
+    const currency = normalizeCurrency(input.currency);
+    if (currency !== undefined) patch.currency = currency;
 
     if (Object.keys(patch).length === 0) throw fail('At least one field is required.', 'INVALID_TAX_PRESET');
 

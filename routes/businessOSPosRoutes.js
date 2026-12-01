@@ -47,8 +47,10 @@ router.get('/pos/settlement', requirePermission('orders.manage'), wrap(async (re
 // POST /api/business-os/pos/order — a walk-in CASH sale, recorded in cedis.
 // 201 (200 on an idempotent replay):
 //   { success, order, duplicate, currency, computedSubtotal, computedTax,
-//     computedGrand, change, lines }
-// Every money value is an exact decimal string in `currency`.
+//     computedGrand, change, taxLines, lines }
+// Every money value is an exact decimal string in `currency`. The request must
+// carry an idempotencyKey, and must not name a customerId: the sale belongs to
+// no one (order.customerId is null).
 router.post('/pos/order', requirePermission('orders.manage'), wrap(async (req, res) => {
     const businessProfileId = await getBusinessProfileId(req);
     const result = await new PosOrderService(getPrisma(req)).createOrder({

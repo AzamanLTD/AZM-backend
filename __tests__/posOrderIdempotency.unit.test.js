@@ -41,7 +41,7 @@ const baseTx = () => ({
         create: jest.fn().mockResolvedValue({ id: 'order-new' }),
     },
     businessLedgerEntry: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'ledger-1' }) },
-    businessTaxPreset: { findFirst: jest.fn().mockResolvedValue(null) },
+    businessTaxPreset: { findMany: jest.fn().mockResolvedValue([]) },
     businessProduct: { findFirst: jest.fn().mockResolvedValue({ id: 'prod-1', name: 'Meal', stockQty: null }), updateMany: jest.fn() },
     businessPrice: { findMany: jest.fn().mockResolvedValue([ghsPrice('prod-1', '20.00')]) },
     businessOrderItem: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
@@ -69,6 +69,13 @@ describe('PosOrderService idempotency intent binding', () => {
             paymentMethod: 'CASH', cashGiven: 50, idempotencyKey: 'same-key',
         })).rejects.toThrow('Idempotency key already used for a different POS request.');
         expect(prisma.$transaction).not.toHaveBeenCalled();
+        // The key is looked up within this business only. It was looked up
+        // across every business, so another business's sale under the same key
+        // refused this one for good.
+        expect(prisma.businessOrder.findFirst).toHaveBeenCalledWith({
+            where: { businessProfileId: 'biz-1', idempotencyKey: 'same-key' },
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        });
         // The fingerprint is read from the sale's own ledger row, never from a
         // reversal of it (which shares the source but carries no fingerprint).
         expect(prisma.businessLedgerEntry.findFirst).toHaveBeenCalledWith({
@@ -91,7 +98,11 @@ describe('PosOrderService idempotency intent binding', () => {
             businessOrder: { findFirst: jest.fn().mockResolvedValue(existing) },
             businessLedgerEntry: {
                 findFirst: jest.fn().mockResolvedValue({
-                    metadata: { posIdempotencyFingerprint: fingerprint(intent), currency: 'GHS', subtotal: '40.00', tax: '1.00' },
+                    metadata: {
+                        posIdempotencyFingerprint: fingerprint(intent), currency: 'GHS', subtotal: '40.00', tax: '1.00',
+                        taxLines: [{ name: 'NHIL', type: 'PERCENTAGE', value: '2.5', currency: null, computedAmount: '1.00000000' }],
+                        taxLinesNotApplied: [{ name: 'Levy', type: 'FLAT', value: '2', currency: null, reason: 'FLAT_TAX_CURRENCY_NOT_SET' }],
+                    },
                 }),
             },
             businessOrderItem: {
@@ -116,6 +127,14 @@ describe('PosOrderService idempotency intent binding', () => {
             computedTax: '1.00',
             computedGrand: '41.00',
             change: '9.00',
+            // The tax lines the sale was recorded with, the one not applied included.
+            taxLines: [
+                { name: 'NHIL', type: 'PERCENTAGE', value: '2.5', currency: null, applied: true, amount: '1.00' },
+                {
+                    name: 'Levy', type: 'FLAT', value: '2', currency: null, applied: false, amount: null,
+                    reason: 'FLAT_TAX_CURRENCY_NOT_SET', message: expect.stringContaining('no currency'),
+                },
+            ],
             lines: [{ productId: 'prod-1', name: 'Meal', quantity: 2, unitPrice: '20.00', lineTotal: '40.00' }],
         });
         // Nothing was repriced and nothing was written.
@@ -148,6 +167,8 @@ describe('PosOrderService idempotency intent binding', () => {
         expect(result.change).toBe('9.00000000');
         expect(result.computedSubtotal).toBeNull();
         expect(result.computedTax).toBeNull();
+        // It recorded no tax lines, and none are invented for it.
+        expect(result.taxLines).toBeNull();
         expect(prisma.businessProduct.findFirst).not.toHaveBeenCalled();
         expect(prisma.$transaction).not.toHaveBeenCalled();
     });
@@ -271,7 +292,7 @@ describe('PosOrderService idempotency intent binding', () => {
         };
         const ok = await new PosOrderService(retried).createOrder({
             businessProfileId: 'biz-1', actorId: 7, items: [{ productId: 'prod-1', quantity: 1 }],
-            paymentMethod: 'CASH', cashGiven: 25,
+            paymentMethod: 'CASH', cashGiven: 25, idempotencyKey: 'retried-key',
         });
         expect(ok.duplicate).toBe(false);
         expect(retried.$transaction).toHaveBeenCalledTimes(2);
@@ -286,7 +307,7 @@ describe('PosOrderService idempotency intent binding', () => {
         };
         await expect(new PosOrderService(broken).createOrder({
             businessProfileId: 'biz-1', actorId: 7, items: [{ productId: 'prod-1', quantity: 1 }],
-            paymentMethod: 'CASH', cashGiven: 25,
+            paymentMethod: 'CASH', cashGiven: 25, idempotencyKey: 'outage-key',
         })).rejects.toBe(outage);
         expect(broken.$transaction).toHaveBeenCalledTimes(1);
     });

@@ -217,11 +217,13 @@ run('POS settlement contract — cedi cash sales, and what stays refused', () =>
 
         const [order] = await db.$queryRawUnsafe(
             `SELECT "currency", "amountGhs"::text AS ghs, "amountUsdc", "status"::text AS status, "paymentMethod",
-                    "cashReceived"::text AS cash, "cashChange"::text AS change
+                    "cashReceived"::text AS cash, "cashChange"::text AS change, "customerId"
              FROM "BusinessOrder" WHERE id = $1`, res.body.order.id);
         expect(order).toEqual({
             currency: 'GHS', ghs: '105.06', amountUsdc: null, status: 'COMPLETED', paymentMethod: 'CASH',
             cash: '1000.00000000', change: '894.94000000',
+            // A walk-in sale belongs to no one, not to the cashier who rang it up.
+            customerId: null,
         });
 
         const lines = await db.$queryRawUnsafe(
@@ -250,6 +252,23 @@ run('POS settlement contract — cedi cash sales, and what stays refused', () =>
         expect(res.body.order).toBeUndefined();
         expect(res.body.computedGrand).toBeUndefined();
         expect(JSON.stringify(res.body)).not.toMatch(/orderRef|computedGrand|"status":"COMPLETED"/);
+        expect(await snapshot()).toEqual(before);
+    });
+
+    test('1c. a sale that names a customer is refused on both routes and writes nothing', async () => {
+        await confirmGhsPrice('51.25');
+        const before = await snapshot();
+        // The cashier's own id included: naming anyone puts the sale on their account.
+        for (const customerId of [A.owner.id, 999999]) {
+            // eslint-disable-next-line no-await-in-loop
+            const res = await posOrder(saleBody({ paymentMethod: 'CASH', customerId }));
+            expect(res.status).toBe(400);
+            expect(res.body.code).toBe(POS_VALIDATION_CODE);
+            expect(res.body.order).toBeUndefined();
+        }
+        const alias = await cashSaleAlias({ items: saleBody().items, cashReceived: 1000, customerId: A.owner.id, idempotencyKey: `named-${++seq}` });
+        expect(alias.status).toBe(400);
+        expect(alias.body.code).toBe(POS_VALIDATION_CODE);
         expect(await snapshot()).toEqual(before);
     });
 
