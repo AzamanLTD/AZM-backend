@@ -1,26 +1,38 @@
 #!/usr/bin/env node
-// Release installer for the native-GHS BusinessOrder columns.
+// Release installer for the native-GHS BusinessOrder columns and the native-GHS
+// BusinessOrderItem line columns: the order currency contract, total and lines.
 //
 // WHY THIS EXISTS: prisma/schema.prisma declares BusinessOrder.currency,
 // BusinessOrder.amountGhs and a nullable amountUsdc, and
 // src/lib/businessOrderCurrency.js enforces the pairing in the service layer.
+// It also declares BusinessOrderItem.unitPriceGhs / lineTotalGhs with nullable
+// unitPrice / lineTotal, which is where a cedi till sale writes its lines.
 // But service-layer enforcement is not the authority, and under this
 // repository's release model the only production DDL path is the overlay
 // installers run by `npm run release` — `prisma db push` is a dev/test path and
 // creates no CHECK constraints. Without this installer production has no
 // currency column at all and a GHS order has nowhere to put a cedi amount.
 //
+// RUN IT BEFORE THE CODE SERVES TRAFFIC. Prisma selects every declared column
+// whenever it reads or writes a row, so until the columns exist every order and
+// order-line read fails, not only a cedi sale. The till additionally checks for
+// the line columns itself and refuses a new sale (POS_SETTLEMENT_NOT_ENABLED,
+// nothing written) while they are missing.
+//
 // SINGLE SOURCE OF TRUTH: the DDL itself is NOT restated here. This installer
-// applies prisma/sql/2026-11-15-business-order-currency-contract.sql — the same
-// file the real-PostgreSQL contract suite applies — so the release chain and the
-// tests can never drift apart. Edit the .sql file, not this runner.
+// applies, in order,
+//   1. prisma/sql/2026-11-15-business-order-currency-contract.sql      (the order)
+//   2. prisma/sql/2026-11-28-business-order-item-currency-contract.sql (its lines)
+// — the same files the real-PostgreSQL contract suites apply — so the release
+// chain and the tests can never drift apart. Edit the .sql files, not this runner.
 //
 // LEGACY DATA: rows written before this overlay carry currency = NULL and a
-// nominal amountUsdc. They stay valid under the contract's constraints and are
-// never relabelled as native GHS. A row may not hold cedi values in the USDC
-// column, and may not hold both amounts.
+// nominal amountUsdc; their lines carry unitPrice + lineTotal and no cedi
+// values. They stay valid under the contract's constraints and are never
+// relabelled as native GHS. A row may not hold cedi values in the USDC column,
+// and may not hold both amounts.
 //
-// Idempotent: every statement in the SQL file is guarded, so re-running is a
+// Idempotent: every statement in the SQL files is guarded, so re-running is a
 // no-op. Mirrors install-business-price-overlay.js (PrismaClient + raw
 // statements, fail-closed exit code).
 
@@ -31,7 +43,12 @@ const logger = require('../src/config/logger');
 
 const prisma = new PrismaClient();
 
-const SQL_FILE = path.join(__dirname, '..', 'prisma', 'sql', '2026-11-15-business-order-currency-contract.sql');
+const SQL_DIR = path.join(__dirname, '..', 'prisma', 'sql');
+// Order first, then its lines: the line contract assumes the order contract.
+const SQL_FILES = [
+  path.join(SQL_DIR, '2026-11-15-business-order-currency-contract.sql'),
+  path.join(SQL_DIR, '2026-11-28-business-order-item-currency-contract.sql'),
+];
 
 // Strip comment lines BEFORE splitting: a comment may legitimately contain a
 // semicolon, and splitting first produces "unterminated quoted string".
@@ -61,16 +78,18 @@ const WIDEN_CURRENCY = `DO $$ BEGIN
 END $$;`;
 
 async function main() {
-  for (const sql of statementsFromFile(SQL_FILE)) {
-    try {
-      await prisma.$executeRawUnsafe(sql);
-    } catch (error) {
-      logger.error(`[business-currency-overlay] statement failed: ${error.message}`);
-      throw error;
+  for (const file of SQL_FILES) {
+    for (const sql of statementsFromFile(file)) {
+      try {
+        await prisma.$executeRawUnsafe(sql);
+      } catch (error) {
+        logger.error(`[business-currency-overlay] statement failed (${path.basename(file)}): ${error.message}`);
+        throw error;
+      }
     }
   }
   await prisma.$executeRawUnsafe(WIDEN_CURRENCY);
-  logger.info('[business-currency-overlay] BusinessOrder currency + amountGhs + constraints installed (idempotent)');
+  logger.info('[business-currency-overlay] BusinessOrder currency + amountGhs, BusinessOrderItem cedi line columns, and their constraints installed (idempotent)');
 }
 
 main()

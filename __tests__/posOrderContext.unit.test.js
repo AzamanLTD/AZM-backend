@@ -1,11 +1,10 @@
 // =============================================================================
-// WP-POS-C0 — location/table/product boundaries are enforced INSIDE the
-// settlement transaction, which no NEW order can reach while the containment
-// contract is closed (PosOrderService.createOrder refuses first). The boundary
-// methods are therefore driven directly, so their assertions stay alive for the
-// day a truthful order-currency contract re-opens settlement. The containment
-// suite proves createOrder refuses before any of them run.
+// Location, table, product and customer boundaries are enforced INSIDE the
+// settlement transaction. The boundary methods are driven directly here, so
+// each rule is asserted on its own; the last tests drive a whole sale to show
+// the named customer is checked and recorded.
 // =============================================================================
+const { Prisma } = require('@prisma/client');
 const { PosOrderService } = require('../services/businessOS/posOrderService');
 
 describe('PosOrderService location/table/product boundaries', () => {
@@ -15,14 +14,33 @@ describe('PosOrderService location/table/product boundaries', () => {
             businessLocation: { findFirst: jest.fn().mockResolvedValue({ id: 'loc-1' }) },
             businessTable: { findFirst: jest.fn().mockResolvedValue({ id: 'table-1' }) },
             businessProduct: {
-                findFirst: jest.fn().mockResolvedValue({ id: 'prod-1', name: 'Meal', priceUsdc: 20, stockQty: null }),
+                findFirst: jest.fn().mockResolvedValue({ id: 'prod-1', name: 'Meal', stockQty: null }),
                 updateMany: jest.fn().mockResolvedValue({ count: 1 }),
             },
+            // The merchant's confirmed, current cedi price for the product.
+            businessPrice: {
+                findMany: jest.fn().mockResolvedValue([{
+                    id: 'price-1', businessProductId: 'prod-1', currency: 'GHS', amountExact: new Prisma.Decimal('20.00'),
+                    scope: 'DEFAULT', locationId: null, status: 'ACTIVE', confirmedByType: 'BUSINESS',
+                    confirmedAt: new Date('2026-11-01T00:00:00Z'), effectiveFrom: new Date('2026-11-01T00:00:00Z'), effectiveTo: null,
+                }]),
+            },
+            businessTaxPreset: { findFirst: jest.fn().mockResolvedValue(null) },
+            businessOrderItem: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+            businessLedgerEntry: { create: jest.fn().mockResolvedValue({ id: 'ledger-1' }) },
+            user: { findUnique: jest.fn().mockResolvedValue({ id: 42 }) },
             recipeIngredient: { findMany: jest.fn().mockResolvedValue([]) },
             inventoryItem: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
             ...overrides,
         };
     }
+
+    // A till that may sell: the cedi line columns are installed.
+    const openTill = (transaction) => ({
+        $queryRawUnsafe: jest.fn().mockResolvedValue([{ n: 4 }]),
+        businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+        $transaction: jest.fn(async (fn) => fn(transaction)),
+    });
 
     test('rejects tableId without locationId', async () => {
         const transaction = tx();
@@ -65,28 +83,63 @@ describe('PosOrderService location/table/product boundaries', () => {
                 isAvailable: true,
                 OR: [{ locationId: null }, { locationId: 'loc-1' }],
             },
-            select: { id: true, name: true, priceUsdc: true, stockQty: true },
+            // The USDC price is not selected: the till prices in cedis only.
+            select: { id: true, name: true, stockQty: true },
         });
+    });
+
+    test('a product outside the business or the branch refuses the sale before any price is read', async () => {
+        const transaction = tx({ businessProduct: { findFirst: jest.fn().mockResolvedValue(null), updateMany: jest.fn() } });
+        await expect(new PosOrderService({})._priceItems(transaction, 'biz-1', [{ productId: 'foreign-1', quantity: 1 }], undefined))
+            .rejects.toThrow('Invalid or unavailable global product: foreign-1');
+        await expect(new PosOrderService({})._priceItems(transaction, 'biz-1', [{ productId: 'foreign-1', quantity: 1 }], 'loc-1'))
+            .rejects.toThrow('Invalid, unavailable, or out-of-location product: foreign-1');
+        expect(transaction.businessPrice.findMany).not.toHaveBeenCalled();
     });
 
     test('customerId shape is validated before any economic step runs', async () => {
         const transaction = tx();
-        const prisma = { businessOrder: { findFirst: jest.fn().mockResolvedValue(null) }, $transaction: jest.fn(async (fn) => fn(transaction)) };
-        const service = new PosOrderService(prisma);
+        const prisma = openTill(transaction);
 
-        // A malformed id is a request problem (400), decided before the refusal.
-        await expect(service.createOrder({
+        // A malformed id is a request problem (400), decided before anything else.
+        await expect(new PosOrderService(prisma).createOrder({
             businessProfileId: 'biz-1', actorId: 1, items: [{ productId: 'prod-1', quantity: 1 }],
             paymentMethod: 'CASH', cashGiven: 25, customerId: '4.5', idempotencyKey: 'ctx-5',
         })).rejects.toThrow('Invalid customerId.');
-
-        // A valid numeric id proceeds to the containment refusal, so "preserved
-        // for cash orders" is not a claim this deployment can make any more.
-        await expect(service.createOrder({
-            businessProfileId: 'biz-1', actorId: 1, items: [{ productId: 'prod-1', quantity: 1 }],
-            paymentMethod: 'CASH', cashGiven: 25, customerId: '42', idempotencyKey: 'ctx-6',
-        })).rejects.toMatchObject({ code: 'POS_SETTLEMENT_NOT_ENABLED' });
         expect(prisma.$transaction).not.toHaveBeenCalled();
         expect(transaction.businessOrder.create).not.toHaveBeenCalled();
+    });
+
+    test('a named customer is checked and the sale is recorded against them', async () => {
+        const transaction = tx({
+            businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
+        });
+
+        await new PosOrderService(openTill(transaction)).createOrder({
+            businessProfileId: 'biz-1', actorId: 1, items: [{ productId: 'prod-1', quantity: 1 }],
+            paymentMethod: 'CASH', cashGiven: 25, customerId: '42', idempotencyKey: 'ctx-6',
+        });
+        expect(transaction.user.findUnique).toHaveBeenCalledWith({ where: { id: 42 }, select: { id: true } });
+        expect(transaction.businessOrder.create.mock.calls[0][0].data.customerId).toBe(42);
+    });
+
+    test('an unknown customer refuses the sale; a walk-in is recorded against the cashier', async () => {
+        const unknown = tx({ user: { findUnique: jest.fn().mockResolvedValue(null) } });
+        await expect(new PosOrderService(openTill(unknown)).createOrder({
+            businessProfileId: 'biz-1', actorId: 1, items: [{ productId: 'prod-1', quantity: 1 }],
+            paymentMethod: 'CASH', cashGiven: 25, customerId: 999,
+        })).rejects.toThrow('Customer not found.');
+        expect(unknown.businessOrder.create).not.toHaveBeenCalled();
+        expect(unknown.businessLedgerEntry.create).not.toHaveBeenCalled();
+
+        const walkIn = tx({
+            businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-2' }) },
+        });
+        await new PosOrderService(openTill(walkIn)).createOrder({
+            businessProfileId: 'biz-1', actorId: 1, items: [{ productId: 'prod-1', quantity: 1 }],
+            paymentMethod: 'CASH', cashGiven: 25,
+        });
+        expect(walkIn.user.findUnique).not.toHaveBeenCalled();
+        expect(walkIn.businessOrder.create.mock.calls[0][0].data.customerId).toBe(1);
     });
 });

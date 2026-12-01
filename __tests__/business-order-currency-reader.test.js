@@ -83,6 +83,81 @@ describe('readOrderAmount — one interpretation, no guessing', () => {
     });
 });
 
+describe('readOrderLineAmount — a line is read in its order\'s currency, never by which column is filled', () => {
+    const { Prisma } = require('@prisma/client');
+    const { readOrderLineAmount } = c;
+    const d = (v) => new Prisma.Decimal(v);
+    const ghsOrder = { id: 'o-ghs', currency: 'GHS', amountUsdc: null, amountGhs: d('24.70') };
+    const usdcOrder = { id: 'o-usdc', currency: 'USDC', amountUsdc: d('10'), amountGhs: null };
+    const legacyOrder = { id: 'o-old', currency: null, amountUsdc: d('10'), amountGhs: null };
+    const ghsLine = { id: 'l1', unitPrice: null, lineTotal: null, unitPriceGhs: d('12.35'), lineTotalGhs: d('24.7') };
+    const usdcLine = { id: 'l2', unitPrice: d('5'), lineTotal: d('10'), unitPriceGhs: null, lineTotalGhs: null };
+
+    test('a cedi line of a GHS order reads as exact cedis at 2dp', () => {
+        expect(readOrderLineAmount(ghsOrder, ghsLine))
+            .toEqual({ currency: 'GHS', unitPrice: '12.35', lineTotal: '24.70', legacy: false });
+    });
+
+    test('a USDC line reads as USDC at 8dp, and a legacy order\'s line says it is legacy', () => {
+        expect(readOrderLineAmount(usdcOrder, usdcLine))
+            .toEqual({ currency: 'USDC', unitPrice: '5.00000000', lineTotal: '10.00000000', legacy: false });
+        expect(readOrderLineAmount(legacyOrder, usdcLine).legacy).toBe(true);
+    });
+
+    test('a line written before the cedi columns existed (no cedi fields at all) still reads as USDC', () => {
+        expect(readOrderLineAmount(legacyOrder, { id: 'l-old', unitPrice: d('5'), lineTotal: d('10') }))
+            .toEqual({ currency: 'USDC', unitPrice: '5.00000000', lineTotal: '10.00000000', legacy: true });
+    });
+
+    test('a line whose money disagrees with its order is refused, not reinterpreted', () => {
+        // A USDC-shaped line on a GHS order: reading it as cedis would relabel
+        // dollars, and reading it as dollars would contradict the order.
+        expect(() => readOrderLineAmount(ghsOrder, usdcLine)).toThrow(expect.objectContaining({ code: CODES.CORRUPT }));
+        // A cedi-shaped line on a USDC or legacy order.
+        expect(() => readOrderLineAmount(usdcOrder, ghsLine)).toThrow(expect.objectContaining({ code: CODES.CORRUPT }));
+        expect(() => readOrderLineAmount(legacyOrder, ghsLine)).toThrow(expect.objectContaining({ code: CODES.CORRUPT }));
+    });
+
+    test('a line carrying both pairs, or half of one, is refused', () => {
+        const both = { id: 'l3', unitPrice: d('12.35'), lineTotal: d('24.7'), unitPriceGhs: d('12.35'), lineTotalGhs: d('24.7') };
+        expect(() => readOrderLineAmount(ghsOrder, both)).toThrow(expect.objectContaining({ code: CODES.CORRUPT }));
+        expect(() => readOrderLineAmount(usdcOrder, both)).toThrow(expect.objectContaining({ code: CODES.CORRUPT }));
+        expect(() => readOrderLineAmount(ghsOrder, { id: 'l4', unitPriceGhs: d('12.35'), lineTotalGhs: null }))
+            .toThrow(expect.objectContaining({ code: CODES.CORRUPT }));
+        expect(() => readOrderLineAmount(usdcOrder, { id: 'l5', unitPrice: d('5'), lineTotal: null }))
+            .toThrow(expect.objectContaining({ code: CODES.CORRUPT }));
+    });
+
+    test('a missing line, or a line of an unreadable order, is refused', () => {
+        expect(() => readOrderLineAmount(ghsOrder, null)).toThrow(expect.objectContaining({ code: CODES.CORRUPT }));
+        expect(() => readOrderLineAmount({ id: 'bad', currency: 'GHS', amountUsdc: d('1'), amountGhs: d('1') }, ghsLine))
+            .toThrow(expect.objectContaining({ code: CODES.CORRUPT }));
+    });
+});
+
+describe('readOrderCash — cash tendered and change are in the order\'s currency', () => {
+    const { Prisma } = require('@prisma/client');
+    const { readOrderCash } = c;
+    const d = (v) => new Prisma.Decimal(v);
+
+    test('on a GHS order they are cedis, exact to the pesewa', () => {
+        const order = { id: 'o1', currency: 'GHS', amountUsdc: null, amountGhs: d('14.55'), cashReceived: d('20'), cashChange: d('5.45') };
+        expect(readOrderCash(order)).toEqual({ currency: 'GHS', cashReceived: '20.00', cashChange: '5.45', legacy: false });
+    });
+
+    test('on a legacy order they keep their historical USDC meaning', () => {
+        const order = { id: 'o2', currency: null, amountUsdc: d('102.5'), amountGhs: null, cashReceived: d('200'), cashChange: d('97.5') };
+        expect(readOrderCash(order)).toEqual({ currency: 'USDC', cashReceived: '200.00000000', cashChange: '97.50000000', legacy: true });
+    });
+
+    test('zero change is zero, and nothing recorded stays nothing', () => {
+        const exact = { id: 'o3', currency: 'GHS', amountUsdc: null, amountGhs: d('12.35'), cashReceived: d('12.35'), cashChange: d('0') };
+        expect(readOrderCash(exact).cashChange).toBe('0.00');
+        const none = { id: 'o4', currency: 'GHS', amountUsdc: null, amountGhs: d('12.35'), cashReceived: null, cashChange: null };
+        expect(readOrderCash(none)).toEqual({ currency: 'GHS', cashReceived: null, cashChange: null, legacy: false });
+    });
+});
+
 // ── Real PostgreSQL round trip ───────────────────────────────────────────────
 const hasDb = !!process.env.TEST_DATABASE_URL;
 const describeDb = hasDb ? describe : describe.skip;

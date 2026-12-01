@@ -18,12 +18,12 @@ async function getBusinessProfileId(req) {
     return profile.id;
 }
 
-// WP-POS-C0 — the response contract is decided by the service's typed errors,
-// not by "everything unexpected is a 400". A typed POS refusal keeps its own
-// stable code and status (POS_SETTLEMENT_NOT_ENABLED / 422), a validation
-// problem keeps 400 with its pinned message, and an infrastructure or database
-// failure answers 500 — a broken database is not a client mistake, and it must
-// not be mistaken for the contractual refusal.
+// The response contract is decided by the service's typed errors, not by
+// "everything unexpected is a 400". A typed POS refusal keeps its own stable
+// code and status (GHS_PRICE_UNAVAILABLE / 422, POS_INSUFFICIENT_CASH / 400,
+// ...), a validation problem keeps 400 with its pinned message, and an
+// infrastructure or database failure answers 500 — a broken database is not a
+// client mistake, and it must not be mistaken for a contractual refusal.
 function wrap(handler) {
     return async (req, res) => {
         try { await handler(req, res); }
@@ -33,6 +33,22 @@ function wrap(handler) {
 
 router.use(protect, protectActive);
 
+// GET /api/business-os/pos/settlement — can this till record a sale, and in what?
+// The answer comes from the service's settlement contract and the installed
+// schema, so a client asks instead of hard-coding it:
+//   { success: true, available: true,  currency: 'GHS', methods: ['CASH'] }
+//   { success: true, available: false, currency: null,  methods: [] }
+// Same right as ringing up a sale.
+router.get('/pos/settlement', requirePermission('orders.manage'), wrap(async (req, res) => {
+    const settlement = await new PosOrderService(getPrisma(req)).getSettlement();
+    res.json({ success: true, ...settlement });
+}));
+
+// POST /api/business-os/pos/order — a walk-in CASH sale, recorded in cedis.
+// 201 (200 on an idempotent replay):
+//   { success, order, duplicate, currency, computedSubtotal, computedTax,
+//     computedGrand, change, lines }
+// Every money value is an exact decimal string in `currency`.
 router.post('/pos/order', requirePermission('orders.manage'), wrap(async (req, res) => {
     const businessProfileId = await getBusinessProfileId(req);
     const result = await new PosOrderService(getPrisma(req)).createOrder({
@@ -47,6 +63,9 @@ router.post('/pos/order', requirePermission('orders.manage'), wrap(async (req, r
         locationId: req.body.locationId,
         tableId: req.body.tableId,
         customerId: req.body.customerId,
+        // Passed through so a tip is REFUSED (POS_TIP_UNSUPPORTED), never
+        // dropped from the sale without the cashier knowing.
+        tipAmount: req.body.tipAmount,
     });
     res.status(result.duplicate ? 200 : 201).json({ success: true, ...result });
 }));

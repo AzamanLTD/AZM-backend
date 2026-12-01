@@ -19,10 +19,8 @@
 //     by routes/businessOSPosRoutes.js (canonical service);
 //   • /pos/cash-sale delegates to the canonical PosOrderService (CASH path)
 //     keeping the legacy request/response envelope;
-//   • the service accepts a VALIDATED tipAmount: bounded, non-negative,
-//     part of the idempotency fingerprint and the ledger metadata;
-//   • every settlement is one serializable transaction: inventory, balance
-//     debit, order, and ledger commit or roll back together.
+//   • every settlement is one serializable transaction: inventory, order,
+//     lines and ledger commit or roll back together.
 // =============================================================================
 const request = require('supertest');
 const express = require('express');
@@ -40,23 +38,22 @@ jest.mock('../middleware/banGuardMiddleware', () => {
 const { PrismaClient, Prisma } = require('@prisma/client');
 const businessOSRoutes = require('../routes/businessOSRoutes');      // legacy + everything else
 const businessOSPosRoutes = require('../routes/businessOSPosRoutes'); // canonical /pos/order (mounted FIRST)
+const priceService = require('../services/businessPriceService');
 const { seedBusiness } = require('./helpers/factories');
 
 const url = process.env.TEST_DATABASE_URL;
 const run = url ? describe : describe.skip;
 
 // =============================================================================
-// WP-POS-C0 — this suite used to assert that POS sales SETTLE through the
-// canonical service. They no longer can: PosOrderService refuses every new
-// order until a truthful order-currency contract exists. The route-level
-// contract this suite now proves is:
-//   • both POS entry points refuse a new sale with POS_SETTLEMENT_NOT_ENABLED;
-//   • a sale that was committed BEFORE containment still replays, including
+// The till sells again, in cedis. The route-level contract this suite proves:
+//   • the legacy alias records a truthful cedi cash sale through the canonical
+//     service, with the tax decided by the server, never by the client;
+//   • a sale committed before the cedi contract still replays, including
 //     through the legacy alias;
 //   • the business-scoped key and the intent fingerprint still guard replay;
-//   • pre-economic validation (tips, money shape) still answers 400 while
-//     anything that needs pricing now stops at the containment refusal;
-//   • nothing is written by a refusal.
+//   • validation answers 400 with its pinned messages, and a refusal writes
+//     nothing;
+//   • AZM stays refused and spends nobody's balance.
 // =============================================================================
 
 run('r32 I — legacy POS cash routes over the canonical service', () => {
@@ -88,7 +85,15 @@ run('r32 I — legacy POS cash routes over the canonical service', () => {
         ...extra,
     });
 
-    /** An order committed before containment, seeded directly. */
+    /** The merchant confirms a cedi price: the only thing the till will charge. */
+    const confirmGhsPrice = (seeded, amountGhs) => db.$transaction((tx) => priceService.setPrice(tx, {
+        businessProductId: seeded.product.id, amountGhs, confirmedByType: 'BUSINESS', confirmedById: String(seeded.owner.id),
+    }));
+
+    const scope = () => ({ businessProfileId: { in: [A.biz.id, B.biz.id] } });
+    const stockOf = async (product) => Number((await db.businessProduct.findUnique({ where: { id: product.id }, select: { stockQty: true } })).stockQty);
+
+    /** An order committed in USDC before the cedi contract, seeded directly. */
     const seedCommitted = async ({ idempotencyKey, amount = 103.5, storedFingerprint = undefined } = {}) => {
         const orderRef = `POS-SEED-${++seq}`;
         const order = await db.businessOrder.create({
@@ -139,6 +144,10 @@ run('r32 I — legacy POS cash routes over the canonical service', () => {
         // The canonical service enforces stock — give the seeds inventory.
         await db.businessProduct.update({ where: { id: A.product.id }, data: { stockQty: 100 } });
         await db.businessProduct.update({ where: { id: B.product.id }, data: { stockQty: 100 } });
+        // Each product is sold at its merchant's confirmed cedi price. The
+        // factory's USDC price (50) is never what the till charges.
+        await confirmGhsPrice(A, '51.75');
+        await confirmGhsPrice(B, '8.00');
 
         // Authoritative 2.5% tax preset for business A.
         await db.businessTaxPreset.create({
@@ -146,19 +155,51 @@ run('r32 I — legacy POS cash routes over the canonical service', () => {
         });
     });
 
-    test('1. the legacy cash-sale alias refuses a new sale before any economic write', async () => {
-        const res = await cashSale(saleBody(A.product, { tipAmount: 1, subtotal: 9999, taxTotal: 9999 }));
+    test('1. the legacy cash-sale alias records a cedi sale with server-computed tax', async () => {
+        // The client's own subtotal and tax are ignored: nothing here is theirs to decide.
+        const res = await cashSale(saleBody(A.product, { subtotal: 9999, taxTotal: 9999 }));
+
+        // 2 x 51.75 = 103.50. 2.5% = 2.5875 -> 2.59 (HALF_UP to the pesewa).
+        // 103.50 + 2.59 = 106.09. Cash 1000.00 -> change 893.91.
+        expect(res.status).toBe(201);
+        expect(res.body).toMatchObject({
+            success: true,
+            duplicate: false,
+            currency: 'GHS',
+            computedSubtotal: '103.50',
+            computedTax: '2.59',
+            computedGrand: '106.09',
+            change: '893.91',
+        });
+        expect(res.body.message).toBeUndefined();
+
+        const [order] = await db.$queryRawUnsafe(
+            `SELECT "currency", "amountGhs"::text AS ghs, "amountUsdc", "paymentMethod" FROM "BusinessOrder" WHERE id = $1`,
+            res.body.order.id);
+        expect(order).toEqual({ currency: 'GHS', ghs: '106.09', amountUsdc: null, paymentMethod: 'CASH' });
+
+        // Order and income row were written together, and stock moved once.
+        expect(await db.businessOrder.count({ where: scope() })).toBe(1);
+        const entries = await db.businessLedgerEntry.findMany({ where: scope() });
+        expect(entries).toHaveLength(1);
+        expect(entries[0].currency).toBe('GHS');
+        expect(entries[0].amount).toBeNull();
+        expect(new Prisma.Decimal(entries[0].amountGhs).equals('106.09')).toBe(true);
+        expect(await stockOf(A.product)).toBe(98);
+        expect(await stockOf(B.product)).toBe(100);
+    });
+
+    test('1b. a tip is refused before any economic write', async () => {
+        const res = await cashSale(saleBody(A.product, { tipAmount: 1 }));
 
         expect(res.status).toBe(422);
         expect(res.body.success).toBe(false);
-        expect(res.body.code).toBe('POS_SETTLEMENT_NOT_ENABLED');
+        expect(res.body.code).toBe('POS_TIP_UNSUPPORTED');
         expect(res.body.order).toBeUndefined();
 
-        // Client-supplied subtotal/taxTotal are irrelevant: nothing was priced.
-        expect(await db.businessOrder.count({ where: { businessProfileId: { in: [A.biz.id, B.biz.id] } } })).toBe(0);
-        expect(await db.businessLedgerEntry.count({ where: { businessProfileId: { in: [A.biz.id, B.biz.id] } } })).toBe(0);
-        const product = await db.businessProduct.findUnique({ where: { id: A.product.id }, select: { stockQty: true } });
-        expect(Number(product.stockQty)).toBe(100);
+        expect(await db.businessOrder.count({ where: scope() })).toBe(0);
+        expect(await db.businessLedgerEntry.count({ where: scope() })).toBe(0);
+        expect(await stockOf(A.product)).toBe(100);
     });
 
     test('2. idempotency: a committed order replays through the legacy alias', async () => {
@@ -170,10 +211,14 @@ run('r32 I — legacy POS cash routes over the canonical service', () => {
         expect(replay.body.message).toBe('Duplicate (idempotent)');
         expect(replay.body.order.id).toBe(committed.id);
         expect(replay.body.order.orderRef).toBe(committed.orderRef);
+        // The old sale was in USDC and is reported as USDC, not as cedis.
+        expect(replay.body.currency).toBe('USDC');
+        expect(replay.body.computedGrand).toBe('103.50000000');
 
         // A replay creates nothing new.
         expect(await db.businessOrder.count({ where: { idempotencyKey: key } })).toBe(1);
-        expect(await db.businessLedgerEntry.count({ where: { businessProfileId: { in: [A.biz.id, B.biz.id] } } })).toBe(1);
+        expect(await db.businessLedgerEntry.count({ where: scope() })).toBe(1);
+        expect(await stockOf(A.product)).toBe(100);
     });
 
     test("3. a foreign business cannot replay another business's idempotency key", async () => {
@@ -185,6 +230,7 @@ run('r32 I — legacy POS cash routes over the canonical service', () => {
         expect(foreign.status).toBe(400);
         expect(foreign.body.message).toContain('another business');
         expect(foreign.body.code).toBe('POS_VALIDATION_ERROR');
+        expect(await db.businessOrder.count({ where: { businessProfileId: B.biz.id } })).toBe(0);
     });
 
     test('4. one key cannot be replayed with a different tip (fingerprint binding)', async () => {
@@ -198,8 +244,7 @@ run('r32 I — legacy POS cash routes over the canonical service', () => {
         expect(await db.businessOrder.count({ where: { idempotencyKey: key } })).toBe(1);
     });
 
-    test('5. pre-economic validation still answers 400; anything needing pricing stops at containment', async () => {
-        // Pre-economic: the tip and money shape are validated BEFORE the gate.
+    test('5. validation answers 400 with its pinned messages, and writes nothing', async () => {
         const badTip = await cashSale(saleBody(A.product, { tipAmount: -5 }));
         expect(badTip.status).toBe(400);
         expect(badTip.body.message).toBe('Invalid tip amount.');
@@ -209,18 +254,24 @@ run('r32 I — legacy POS cash routes over the canonical service', () => {
         expect(padded.status).toBe(400);
         expect(padded.body.code).toBe('POS_VALIDATION_ERROR');
 
-        // Post-economic-context: cash sufficiency and catalog scoping need a
-        // priced order, which cannot exist, so the refusal (not those errors)
-        // is the answer — and it is NOT misreported as a validation problem.
+        // Cash that does not cover the total: the exact shortfall, in cedis.
         const short = await cashSale(saleBody(A.product, { cashReceived: 1 }));
-        expect(short.status).toBe(422);
-        expect(short.body.code).toBe('POS_SETTLEMENT_NOT_ENABLED');
-        expect(short.body.message).not.toContain('Insufficient cash');
+        expect(short.status).toBe(400);
+        expect(short.body).toMatchObject({
+            code: 'POS_INSUFFICIENT_CASH', message: 'Insufficient cash received.',
+            currency: 'GHS', required: '106.09', received: '1.00', shortBy: '105.09',
+        });
 
+        // Another business's product is not in this business's catalogue.
         const foreignProduct = await cashSale(saleBody(B.product));
-        expect(foreignProduct.status).toBe(422);
-        expect(foreignProduct.body.code).toBe('POS_SETTLEMENT_NOT_ENABLED');
-        expect(foreignProduct.body.message).not.toContain('Invalid or unavailable');
+        expect(foreignProduct.status).toBe(400);
+        expect(foreignProduct.body.code).toBe('POS_VALIDATION_ERROR');
+        expect(foreignProduct.body.message).toContain('Invalid or unavailable');
+
+        expect(await db.businessOrder.count({ where: scope() })).toBe(0);
+        expect(await db.businessLedgerEntry.count({ where: scope() })).toBe(0);
+        expect(await stockOf(A.product)).toBe(100);
+        expect(await stockOf(B.product)).toBe(100);
     });
 
     test('6. the unified /pos/order route refuses AZM instead of spending the cashier balance', async () => {
@@ -239,8 +290,8 @@ run('r32 I — legacy POS cash routes over the canonical service', () => {
         const after = await db.user.findUnique({ where: { id: A.owner.id }, select: { azmBalance: true } });
         expect(Number(after.azmBalance)).toBe(200); // the cashier paid nothing
         expect(await db.azmSpendLog.count({ where: { source: 'POS_SALE' } })).toBe(0);
-        expect(await db.businessLedgerEntry.count({ where: { businessProfileId: { in: [A.biz.id, B.biz.id] } } })).toBe(0);
-        expect(await db.businessOrder.count({ where: { businessProfileId: { in: [A.biz.id, B.biz.id] } } })).toBe(0);
+        expect(await db.businessLedgerEntry.count({ where: scope() })).toBe(0);
+        expect(await db.businessOrder.count({ where: scope() })).toBe(0);
     });
 
     test('7. an AZM order that cannot be covered is refused with no partial writes', async () => {
@@ -254,7 +305,7 @@ run('r32 I — legacy POS cash routes over the canonical service', () => {
         expect(res.status).toBe(422);
         expect(res.body.code).toBe('POS_PAYMENT_METHOD_UNSUPPORTED');
 
-        expect(await db.businessOrder.count({ where: { businessProfileId: { in: [A.biz.id, B.biz.id] } } })).toBe(0);
+        expect(await db.businessOrder.count({ where: scope() })).toBe(0);
         expect(await db.businessLedgerEntry.count({ where: { sourceType: 'POS_SALE' } })).toBe(0);
         expect(await db.azmSpendLog.count({ where: { source: 'POS_SALE' } })).toBe(0);
         const after = await db.user.findUnique({ where: { id: A.owner.id }, select: { azmBalance: true } });

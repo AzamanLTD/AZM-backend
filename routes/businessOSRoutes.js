@@ -3693,13 +3693,20 @@ router.post('/pos/cash-sale', requirePermission('orders.manage'), wrap(async (re
         throw err;
     }
 
+    // The service decides every figure and its currency; this alias only
+    // keeps the legacy envelope. Money values are exact decimal strings in
+    // `currency` — never re-derived here from the order's cash columns, which
+    // carry no currency of their own.
     const payload = {
         success: true,
         order: result.order,
+        duplicate: result.duplicate,
+        currency: result.currency,
         computedSubtotal: result.computedSubtotal,
         computedTax: result.computedTax,
         computedGrand: result.computedGrand,
-        change: result.change ?? Number(result.order.cashChange || 0),
+        change: result.change,
+        lines: result.lines,
     };
     if (result.duplicate) payload.message = 'Duplicate (idempotent)';
     res.status(result.duplicate ? 200 : 201).json(payload);
@@ -4610,13 +4617,15 @@ router.post('/sync-outbox', requirePermission('orders.manage'), wrap(async (req,
         
         try {
             if (type === 'create_order') {
-                // RETIRED. This branch wrote a COMPLETED order (and a ledger
+                // RETIRED, and it stays retired now that the till sells
+                // again. This branch wrote a COMPLETED order (and a ledger
                 // income row) from a client-supplied float total, with a
                 // default customer id of 1, a client-controlled createdAt and
-                // no transaction, bypassing the POS settlement containment
-                // that /pos/order enforces (POS_SETTLEMENT_NOT_ENABLED). The
-                // portal's offline outbox replays through /pos/order, so no
-                // client relies on it. It now records nothing.
+                // no transaction, bypassing everything /pos/order enforces:
+                // confirmed cedi prices, server-computed tax, stock, and one
+                // serializable transaction for the order and its ledger row.
+                // The portal's offline outbox replays through /pos/order, so
+                // no client relies on it. It records nothing.
                 results.push({
                     id: idempotencyKey,
                     status: 'FAILED',
@@ -5519,8 +5528,17 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
 
     if (!product) return res.status(404).json({ error: 'No product matches that barcode/SKU' });
 
+    // The price the till will charge: the merchant's confirmed cedi price, as
+    // an exact 2dp string, through the same resolver the sale itself uses
+    // (POST /pos/order). null means the item has no eligible cedi price and the
+    // till will refuse it (GHS_PRICE_UNAVAILABLE). Never derived from priceUsdc.
+    const priceService = require('../services/businessPriceService');
+    const resolvedGhs = await priceService.resolveEffectiveGhsPrices(prisma, [product.id]);
+    const ghsRow = resolvedGhs.get(product.id);
+    const priceGhs = ghsRow ? priceService.pesewasToGhsString(priceService.toPesewas(ghsRow.amountExact)) : null;
+
     const isLowStock = product.stockQty !== null && product.stockQty <= (product.lowStockThreshold || 5);
-    res.json({ ...product, isLowStock });
+    res.json({ ...product, priceGhs, isLowStock });
 }));
 
 module.exports = router;

@@ -130,4 +130,74 @@ function readOrderAmount(order) {
     throw new OrderCurrencyError(CODES.UNKNOWN, `Unsupported order currency: ${String(currency)}`, { currency });
 }
 
-module.exports = { CURRENCIES, CODES, OrderCurrencyError, parseGhsAmount, readOrderAmount, decimalText };
+/**
+ * The only sanctioned reading of one BusinessOrderItem's money.
+ *
+ * A line has no currency column of its own: its currency is its ORDER's
+ * currency, and the line carries its money in exactly one of two column pairs
+ * (prisma/sql/2026-11-28-business-order-item-currency-contract.sql):
+ *   - GHS order          -> unitPriceGhs + lineTotalGhs, exact 2dp, USDC pair NULL
+ *   - USDC / legacy order -> unitPrice + lineTotal (USDC, 8dp), cedi pair NULL
+ * The order decides which pair is read. A line whose filled pair disagrees with
+ * its order is refused, never reinterpreted: reading the "other" pair is how a
+ * 12.00 GHS line becomes "12.00 USDC" on a receipt.
+ *
+ * @returns {{currency:'GHS'|'USDC', unitPrice:string, lineTotal:string, legacy:boolean}}
+ */
+function readOrderLineAmount(order, item) {
+    if (!item || typeof item !== 'object') {
+        throw new OrderCurrencyError(CODES.CORRUPT, 'Cannot read money from a missing order line.');
+    }
+    const { currency, legacy } = readOrderAmount(order);
+    const has = (v) => v !== null && v !== undefined;
+    const hasUsdc = has(item.unitPrice) || has(item.lineTotal);
+    const hasGhs = has(item.unitPriceGhs) || has(item.lineTotalGhs);
+    const detail = { orderId: order.id ?? null, itemId: item.id ?? null };
+    if (currency === 'GHS') {
+        if (hasUsdc || !has(item.unitPriceGhs) || !has(item.lineTotalGhs)) {
+            throw new OrderCurrencyError(CODES.CORRUPT,
+                'Line of a GHS order must carry exactly its GHS unit price and line total.', detail);
+        }
+        return {
+            currency: 'GHS',
+            unitPrice: decimalText(item.unitPriceGhs, 2),
+            lineTotal: decimalText(item.lineTotalGhs, 2),
+            legacy: false,
+        };
+    }
+    if (hasGhs || !has(item.unitPrice) || !has(item.lineTotal)) {
+        throw new OrderCurrencyError(CODES.CORRUPT,
+            'Line of a USDC order must carry exactly its USDC unit price and line total.', detail);
+    }
+    return {
+        currency: 'USDC',
+        unitPrice: decimalText(item.unitPrice, 8),
+        lineTotal: decimalText(item.lineTotal, 8),
+        legacy,
+    };
+}
+
+/**
+ * The only sanctioned reading of the cash tendered and the change given on an
+ * order. BusinessOrder.cashReceived and cashChange carry no currency of their
+ * own: they are IN THE ORDER'S CURRENCY. On a GHS order they are cedis, exact
+ * to the pesewa (the till refuses sub-pesewa cash before writing); on a USDC or
+ * legacy order they keep their historical 8dp meaning. A null stays null: "not
+ * recorded" is not the same statement as zero.
+ *
+ * @returns {{currency:'GHS'|'USDC', cashReceived:string|null, cashChange:string|null, legacy:boolean}}
+ */
+function readOrderCash(order) {
+    const { currency, legacy } = readOrderAmount(order);
+    const dp = currency === 'GHS' ? 2 : 8;
+    return {
+        currency,
+        cashReceived: decimalText(order.cashReceived, dp),
+        cashChange: decimalText(order.cashChange, dp),
+        legacy,
+    };
+}
+
+module.exports = {
+    CURRENCIES, CODES, OrderCurrencyError, parseGhsAmount, readOrderAmount, readOrderLineAmount, readOrderCash, decimalText,
+};
