@@ -276,14 +276,16 @@ const businessMoneyLimiter = _countOnce('businessMoney', _failSafe('Business mon
 // signed in or not, so that tokens from many accounts cannot multiply what
 // one address may send. The ceiling counts in each instance's memory (no
 // Redis store, so it adds no Redis command to every request; N instances →
-// N× the ceiling), and adds no rate-limit headers: the person's limit is the
-// one a client sees.
+// N× the ceiling). It sets the standard rate-limit headers, so its 429
+// carries Retry-After; on a request it lets through, the person's limit runs
+// next and its headers replace the ceiling's, so the person's limit is the
+// one a client sees until the ceiling refuses.
 const GENERAL_ADDRESS_CEILING = 600;
 const _addressKey = (req) => ipKeyGenerator(req.ip || req.socket?.remoteAddress || 'unknown');
 const generalAddressCeiling = _tier('generalAddress', rateLimit({
     windowMs: 60_000,
     max: GENERAL_ADDRESS_CEILING,
-    standardHeaders: false,
+    standardHeaders: true,
     legacyHeaders: false,
     keyGenerator: _addressKey,
     message: { success: false, message: 'Too many requests from this network. Please try again shortly.' },

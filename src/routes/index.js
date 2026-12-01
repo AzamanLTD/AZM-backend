@@ -54,9 +54,10 @@ function mountRoutes(app, {
     app.use('/api/payout-destinations', generalLimiter, require('../../routes/payoutDestinationRoutes'));
     app.use('/api/bank-beneficiaries', financialLimiter, require('../../routes/bankBeneficiaryRoutes'));
     app.use('/api/admin/chat', generalLimiter, require('../../routes/adminChatRoutes'));
-    // Passkey sign-in is a sign-in attempt, made before anyone is signed in:
-    // the login limiter (5 a minute per address) is on it as on passwords.
-    // Built on its own line for scripts/route-checker.
+    // Starting a passkey sign-in is made before anyone is signed in and shows
+    // whether an email has a passkey: the login limiter (5 a minute per
+    // address) is on it as on passwords. Built on its own line for
+    // scripts/route-checker.
     const passkeyLoginLimit = limitRoutes(authLimiter, PASSKEY_LOGIN_ROUTES);
     app.use('/api/security', generalLimiter, passkeyLoginLimit, require('../../routes/securityRoutes'));
     // §WP-H G: action-bound step-up capability (challenge + grant issuance).
@@ -277,14 +278,16 @@ const AUTH_CREDENTIAL_ROUTES = Object.freeze([
 ]);
 
 /**
- * /api/security passkey sign-in (routes/securityRoutes): no sign-in needed,
- * and its answer shows whether an email has a passkey. The general limit is
- * counted per person, so a sender attaching tokens of several accounts would
- * get 60 a minute per account; the login limiter counts per address.
+ * /api/security: starting a passkey sign-in (routes/securityRoutes). It needs
+ * no sign-in, and its answer shows whether an email has a passkey. The
+ * general limit is counted per person, so a sender attaching tokens of
+ * several accounts would get 60 a minute per account; the login limiter
+ * counts per address. Finishing a sign-in is not listed: it needs the
+ * passkey's signed answer to a challenge, which cannot be guessed, and
+ * counting it too would spend two of the address's 5 sign-ins on one.
  */
 const PASSKEY_LOGIN_ROUTES = Object.freeze([
     ['post', '/webauthn/login/begin'],
-    ['post', '/webauthn/login/finish'],
 ]);
 
 /**

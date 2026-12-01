@@ -147,7 +147,8 @@ describe('one request, one count per limiter', () => {
         ['a control-plane request (four routers on one prefix)', 'get', '/api/admin/control-plane/summary', { general: 1 }],
         ['a storefront request (eight routers on one prefix)', 'get', '/api/storefront/me/draft', { general: 1 }],
         ['a payment provider callback', 'post', '/api/deposit/fiat/webhook', { webhook: 1 }],
-        ['a passkey sign-in', 'post', '/api/security/webauthn/login/begin', { general: 1, auth: 1 }],
+        ['starting a passkey sign-in', 'post', '/api/security/webauthn/login/begin', { general: 1, auth: 1 }],
+        ['finishing a passkey sign-in', 'post', '/api/security/webauthn/login/finish', { general: 1 }],
         ['another security request', 'get', '/api/security/webauthn/credentials', { general: 1 }],
     ])('%s is counted once by each limiter that applies, and by no other', async (what, method, url, expected) => {
         const person = freshPerson();
@@ -205,11 +206,15 @@ describe('one address, many accounts', () => {
         expect(statuses).toEqual(Array(ceiling).fill(200));
         const next = await send(app, { url: '/api/users/lookup/AZ-1', person: freshPerson(), address });
         expect(next.status).toBe(429);
+        // The refusal says when to try again, and names the ceiling.
+        expect(Number(next.headers['retry-after'])).toBeGreaterThan(0);
+        expect(next.headers['ratelimit-limit']).toBe(String(ceiling));
+        expect(next.body.message).toMatch(/this network/);
         // Another address is not held by it.
         expect((await send(app, { url: '/api/users/lookup/AZ-1', person: freshPerson(), address: freshAddress() })).status).toBe(200);
     });
 
-    test('passkey sign-in is held to 5 a minute per address, whatever tokens are attached', async () => {
+    test('starting a passkey sign-in is held to 5 a minute per address, whatever tokens are attached', async () => {
         const { app } = buildRegistry();
         const address = freshAddress();
         const statuses = [];
@@ -218,8 +223,10 @@ describe('one address, many accounts', () => {
         }
         expect(statuses.slice(0, 5)).toEqual(Array(5).fill(200));
         expect(statuses[5]).toBe(429);
-        // Finishing a passkey sign-in is the same allowance.
-        expect((await send(app, { method: 'post', url: '/api/security/webauthn/login/finish', address })).status).toBe(429);
+        // Password sign-in shares that allowance; finishing a passkey sign-in
+        // (a signed answer, not a guess) does not spend it.
+        expect((await send(app, { method: 'post', url: '/api/auth/login', address })).status).toBe(429);
+        expect((await send(app, { method: 'post', url: '/api/security/webauthn/login/finish', address })).status).toBe(200);
     });
 });
 
