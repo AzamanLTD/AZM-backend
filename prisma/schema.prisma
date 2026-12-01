@@ -3417,6 +3417,10 @@ model BusinessProduct {
   description       String?           @db.VarChar(1000)
   priceUsdc         Decimal           @db.Decimal(20, 8)
   imageUrls         Json? // String[] of Cloudinary URLs
+  // Product Photo Studio: { cutoutUrl, studio }. cutoutUrl is the product
+  // alone on a transparent background; studio is the edit that made the
+  // first picture in imageUrls. See services/productMedia.js.
+  media             Json?
   category          BusinessCategory? // null inherits from profile
   isActive          Boolean           @default(true)
   slug              String            @unique

@@ -107,6 +107,11 @@ async function stage1(db) {
     'ALTER TYPE "TransactionType" ADD VALUE IF NOT EXISTS \'OVERPAYMENT_FREEZE\'');
 
   // A customer at an open dine-in tab asks for the bill (services/dineInBillRequestService).
+  // Product Photo Studio: the cut-out and the edit record kept beside a
+  // product's pictures (services/productMedia.js). Additive and nullable.
+  ok &= await run(db, 'BusinessProduct.media column',
+    'ALTER TABLE "BusinessProduct" ADD COLUMN IF NOT EXISTS "media" JSONB');
+
   ok &= await run(db, 'BizNotifType.DINE_IN_BILL_REQUESTED enum value',
     'ALTER TYPE "BizNotifType" ADD VALUE IF NOT EXISTS \'DINE_IN_BILL_REQUESTED\'');
 

@@ -170,8 +170,16 @@ function mountRoutes(app, {
 
     const chatUploadExtended = require('../../routes/chatUploadRoutesExtended');
     app.use('/api/chat', chatUploadExtended);
-    app.post('/api/business/upload/image', require('../../middleware/authMiddleware').protect, chatUploadExtended.imageUpload.single('file'), async (req, res) => {
+    // Who may upload is decided BEFORE the file is read: product pictures need
+    // someone who acts for a business (services/productMedia.js). Logos and
+    // KYB papers stay open to any signed-in user, because they are uploaded
+    // while a business is still being registered.
+    const { requireProductPhotoUploader, isAllowedPhotoMime } = require('../../services/productMedia');
+    app.post('/api/business/upload/image', generalLimiter, require('../../middleware/authMiddleware').protect, requireProductPhotoUploader, chatUploadExtended.imageUpload.single('file'), async (req, res) => {
         if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
+        if (!isAllowedPhotoMime(req.file.mimetype)) {
+            return res.status(415).json({ success: false, message: 'Upload a JPEG, PNG, WebP or HEIC picture.' });
+        }
         try {
             const folder = req.query.folder === 'logos' ? 'business/logos' : req.query.folder === 'kyb' ? 'business/kyb' : 'business/products';
             const { url } = await require('../../services/cloudinaryService').uploadToCloudinary(req.file, folder);

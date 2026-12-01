@@ -18,7 +18,10 @@ const businessProductService = require('../services/businessProductService');
 // The business the caller acts for (services/businessActor). Products are
 // the menu (restaurants) or the stock list (shops): reading needs a menu or
 // retail view right, changing them a menu or retail manage right.
-const PRODUCT_READ = ['restaurant.menu.view', 'restaurant.menu.manage', 'retail.view', 'retail.manage'];
+// Someone who only shoots and edits product photos can see the list (to
+// find the product) and change its pictures, nothing else.
+const { PRODUCT_PHOTO_RIGHT, PRODUCT_PHOTO_WORK } = require('../services/productMedia');
+const PRODUCT_READ = ['restaurant.menu.view', 'restaurant.menu.manage', 'retail.view', 'retail.manage', PRODUCT_PHOTO_RIGHT];
 const PRODUCT_WORK = ['restaurant.menu.manage', 'retail.manage'];
 async function _ownedProfile(prisma, user, anyOf) {
     const { actorProfile } = require('../services/businessActor');
@@ -46,7 +49,7 @@ exports.createProduct = async (req, res) => {
         const {
             name, description, priceUsdc, imageUrls, category, catalogSectionId,
             tags, calorieCount, preparationMins, variants, modifierGroups,
-            locationId, deliveryTerms, estimatedDelivery, isAvailable,
+            locationId, deliveryTerms, estimatedDelivery, isAvailable, media,
         } = req.body;
 
         if (!name || priceUsdc === undefined || priceUsdc === null) {
@@ -73,6 +76,7 @@ exports.createProduct = async (req, res) => {
             deliveryTerms,
             estimatedDelivery,
             isAvailable,
+            media,
         });
 
         return res.status(201).json({ success: true, product });
@@ -136,6 +140,29 @@ exports.updateProduct = async (req, res) => {
             updates: req.body
         });
 
+        return res.status(200).json({ success: true, product });
+    } catch (err) {
+        return res.status(400).json({ success: false, message: err.message });
+    }
+};
+
+// PATCH /api/business/products/:productId/photos — a product's pictures only.
+// For the owner, anyone who may manage the menu or stock, and anyone given
+// just the product-photos right.
+exports.updateProductPhotos = async (req, res) => {
+    const prisma = req.app.get('prisma');
+    try {
+        const profile = await _ownedProfile(prisma, req.user, PRODUCT_PHOTO_WORK);
+        if (!profile) {
+            return res.status(403).json({ success: false, message: 'You are not allowed to change product photos for this business.' });
+        }
+        const { imageUrls, media } = req.body || {};
+        const product = await businessProductService.updateProductPhotos(prisma, {
+            productId: req.params.productId,
+            businessProfileId: profile.id,
+            imageUrls,
+            media,
+        });
         return res.status(200).json({ success: true, product });
     } catch (err) {
         return res.status(400).json({ success: false, message: err.message });
