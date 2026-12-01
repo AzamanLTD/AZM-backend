@@ -458,7 +458,13 @@ class DineInService {
         // ledger; marking it defaulted afterwards would leave that income
         // against a cancelled tab.
         if (tab.status === 'PAID') throw new Error('Cannot cancel a tab that has been paid.');
-        await this.prisma.dineInTab.update({ where: { id: tabId }, data: { status: 'CANCELLED' } });
+        // The same rule at the write: a cash close (or close) that commits
+        // between the read above and this update must win, not be overwritten.
+        const cancelled = await this.prisma.dineInTab.updateMany({
+            where: { id: tabId, status: { notIn: ['CLOSED', 'PAID'] } },
+            data: { status: 'CANCELLED' },
+        });
+        if (cancelled.count !== 1) throw new Error('Cannot cancel this tab: it was closed or paid just now.');
         this._emitToCustomer(tab.customerId, 'dine_in_tab_cancelled', { tabId });
         return { success: true };
     }

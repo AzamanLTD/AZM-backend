@@ -18,7 +18,8 @@
 // Order matters: the label CHECK exists before customerId may be NULL, so no
 // unlabelled walk-in tab can be written in between. Every existing row has a
 // customer, so the CHECK holds for all of them. A label must contain a
-// non-whitespace character (tabs and newlines count as blank). It is
+// non-whitespace character (tabs and newlines count as blank; the POSIX class
+// needs no backslash, so it does not depend on standard_conforming_strings). It is
 // COALESCE-guarded because a CHECK that evaluates to NULL passes.
 //
 // When a step does alter a table (the first run on the live database) it
@@ -53,7 +54,7 @@ const WALK_IN_TAB_DDL = Object.freeze([
         WHERE n.nspname = current_schema() AND t.relname = 'DineInTab' AND c.conname = 'ck_dineintab_walk_in_has_label') THEN
       ${LIMIT_LOCK_WAIT}
       ALTER TABLE "DineInTab" ADD CONSTRAINT ck_dineintab_walk_in_has_label CHECK (
-        "customerId" IS NOT NULL OR COALESCE("guestLabel" ~ '\\S', false)
+        "customerId" IS NOT NULL OR COALESCE("guestLabel" ~ '[^[:space:]]', false)
       );
     END IF;
   END $$;`,

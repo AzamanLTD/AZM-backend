@@ -147,13 +147,24 @@ describe('serving and settling a walk-in tab', () => {
     });
 
     test('once paid in cash it cannot be marked defaulted', async () => {
-        const prisma = { dineInTab: { findUnique: jest.fn(async () => ({ ...walkInTab, status: 'PAID' })), update: jest.fn() } };
+        const prisma = { dineInTab: { findUnique: jest.fn(async () => ({ ...walkInTab, status: 'PAID' })), updateMany: jest.fn() } };
         await expect(new DineInService(prisma).cancelTab('tab-1', 'biz-1')).rejects.toThrow('Cannot cancel a tab that has been paid.');
-        expect(prisma.dineInTab.update).not.toHaveBeenCalled();
+        expect(prisma.dineInTab.updateMany).not.toHaveBeenCalled();
+    });
+
+    test('a cash close that lands between the read and the write wins over the cancel', async () => {
+        // Read as OPEN, but by the time of the write it is PAID: the write
+        // matches nothing and the cancel is refused.
+        const prisma = { dineInTab: { findUnique: jest.fn(async () => walkInTab), updateMany: jest.fn(async () => ({ count: 0 })) } };
+        await expect(new DineInService(prisma).cancelTab('tab-1', 'biz-1')).rejects.toThrow('it was closed or paid just now');
+        expect(prisma.dineInTab.updateMany).toHaveBeenCalledWith({
+            where: { id: 'tab-1', status: { notIn: ['CLOSED', 'PAID'] } },
+            data: { status: 'CANCELLED' },
+        });
     });
 
     test('cancelling it tells no one over the socket', async () => {
-        const prisma = { dineInTab: { findUnique: jest.fn(async () => walkInTab), update: jest.fn(async () => ({})) } };
+        const prisma = { dineInTab: { findUnique: jest.fn(async () => walkInTab), updateMany: jest.fn(async () => ({ count: 1 })) } };
         const { io, to } = ioSpy();
         await new DineInService(prisma, io).cancelTab('tab-1', 'biz-1');
         expect(to).not.toHaveBeenCalled();
