@@ -47,8 +47,15 @@
 //     • retryStrategy with a 500ms floor, exponential growth, 10s cap —
 //       worst case ~6 reconnect attempts/min/connection instead of ~600.
 //     • Boot gate: ONE PING (5s timeout) before registering anything in
-//       Bull mode. Redis dead at boot → clean wholesale fallback, zero
-//       partial Bull state, zero orphaned repeatable jobs.
+//       Bull mode. Redis dead at boot → nothing scheduled, zero partial Bull
+//       state, zero orphaned repeatable jobs — and the recovery probe below
+//       is armed exactly as after a runtime trip, with one early try
+//       (30s) because a boot miss is usually a slow cold start, not an
+//       outage. Until 2026-12-01 a boot miss armed nothing, so a single
+//       slow PING left every job unscheduled until the next restart.
+//     • Jobs registered before init() has decided the mode (server.js does
+//       this while init() is still waiting on Redis) are recorded and
+//       scheduled by init() once the mode is known — never dropped.
 //     • Runtime circuit breaker: fatal error classes (Upstash quota
 //       exhausted, OOM) trip immediately; 20 consecutive connection-class
 //       errors trip sustained-failure. On trip: close ALL Bull workers and
@@ -88,6 +95,15 @@ const RETRY_CAP_MS = 10_000;             // reconnect cap — preserves recovery
 const SUSTAINED_ERROR_TRIP = 20;         // consecutive connection-class errors → trip
 const WORKER_ERROR_LOG_THROTTLE_MS = 60_000; // one error line per worker per minute
 const RECOVERY_PROBE_INTERVAL_MS = 300_000;  // 1 PING / 5 min while breaker is open
+const BOOT_RETRY_DELAY_MS = 30_000;          // after a missed boot gate: one early probe
+
+// The one authoritative label per mode, for the `[Scheduling] Mode:` line.
+const MODE_LABELS = Object.freeze({
+    distributed: 'DISTRIBUTED',
+    single_instance_fallback: 'SINGLE_INSTANCE_FALLBACK',
+    unavailable_no_scheduling: 'UNAVAILABLE_NO_SCHEDULING',
+    disabled_no_scheduling: 'DISABLED_NO_SCHEDULING',
+});
 
 // Errors that mean "Redis is unavailable for everything, now":
 // quota exhausted / memory pressure / auth are never transient per-tick errors.
@@ -120,20 +136,28 @@ class BullScheduler {
         this.breakerTripped = false;
         this._transitioning = false;    // serializes exactly-once mode switches
         this._probeTimer = null;
+        this._bootRetryTimer = null;
         this._consecutiveErrors = 0;
         this._workerErrorLogAt = new Map(); // name → last logged error ts (throttle)
         // Instance-level knobs (env-overridable; tests shrink them). These bound
         // the worst-case latency of failure paths, never the semantics.
         this.addTimeoutMs = parseInt(process.env.SCHED_ADD_TIMEOUT_MS || '', 10) || ADD_TIMEOUT_MS;
         this.probeIntervalMs = parseInt(process.env.SCHED_PROBE_INTERVAL_MS || '', 10) || RECOVERY_PROBE_INTERVAL_MS;
+        this.bootRetryMs = parseInt(process.env.SCHED_BOOT_RETRY_MS || '', 10) || BOOT_RETRY_DELAY_MS;
         this.sustainedErrorTrip = parseInt(process.env.SCHED_SUSTAINED_TRIP || '', 10) || SUSTAINED_ERROR_TRIP;
     }
 
     /**
-     * Initialise. Called once at boot before any register().
-     * Decides the operating mode and logs exactly ONE authoritative mode line.
+     * Initialise. Called once at boot.
+     * Decides the operating mode and logs exactly ONE authoritative mode line,
+     * then schedules every job that was registered before the mode was known.
      */
     async init() {
+        await this._decideMode();
+        await this._schedulePending();
+    }
+
+    async _decideMode() {
         if (!process.env.REDIS_URL) {
             // An EXPLICIT, ENFORCED mode, never an inference. Local scheduling is
             // only correct when this process really is the only one; an instance
@@ -177,7 +201,7 @@ class BullScheduler {
             const encrypted = String(process.env.REDIS_URL).toLowerCase().startsWith('rediss://');
             this._logMode(`Redis connected — BullMQ distributed scheduling (${encrypted ? 'TLS' : 'plain'})`);
         } catch (err) {
-            // Clean wholesale fallback: no partial Bull state, no retry loop.
+            // Clean wholesale fallback: no partial Bull state.
             await this._hardDisconnect();
             this.useBull = false;
             // Redis was CONFIGURED and did not answer. Falling back to local
@@ -185,7 +209,29 @@ class BullScheduler {
             // independent scheduler and run the same financial job N times. The
             // scheduler refuses to schedule until Redis answers again.
             this.mode = 'unavailable_no_scheduling';
-            this._logMode(`Redis configured but unavailable at boot (${err.message}) — NO scheduling (fail closed)`);
+            // ...and it must keep asking. A boot miss is most often a slow cold
+            // start (a free instance with a busy event loop), not an outage, so
+            // arm the same recovery probe a runtime trip arms, plus one early
+            // try. A successful probe restores distributed mode for every
+            // registered job through the same exactly-once transition.
+            this.breakerTripped = true;
+            this._startProbe();
+            this._scheduleBootRetry();
+            this._logMode(
+                `Redis configured but unavailable at boot (${err.message}) — NO scheduling (fail closed) `
+                + `until the recovery probe reaches Redis (first try in ${Math.round(this.bootRetryMs / 1000)}s)`
+            );
+        }
+    }
+
+    /**
+     * Schedule every recorded job that is in no mechanism yet, by the same rule
+     * as register(). Used once, right after init() has decided the mode.
+     */
+    async _schedulePending() {
+        for (const name of [...this.jobs.keys()]) {
+            if (this.queues.has(name) || this.fallbacks.has(name)) continue;
+            await this._schedule(name);
         }
     }
 
@@ -193,7 +239,7 @@ class BullScheduler {
      * One authoritative mode line per boot / transition. Never per-worker.
      */
     _logMode(reason) {
-        const modeLabel = this.mode === 'distributed' ? 'DISTRIBUTED' : 'SINGLE_INSTANCE_FALLBACK';
+        const modeLabel = MODE_LABELS[this.mode] || String(this.mode).toUpperCase();
         logger.info(`[Scheduling] Mode: ${modeLabel} — ${reason}`);
     }
 
@@ -285,8 +331,19 @@ class BullScheduler {
         logger.info(`[BullScheduler] Recovery probe armed — 1 PING every ${Math.round(this.probeIntervalMs / 60000)} min until Redis answers`);
     }
 
+    /** One early probe after a missed boot gate, ahead of the 5-minute cadence. */
+    _scheduleBootRetry() {
+        if (this._bootRetryTimer) return;
+        this._bootRetryTimer = setTimeout(() => {
+            this._bootRetryTimer = null;
+            this._probeTick().catch(() => {});
+        }, this.bootRetryMs);
+        this._bootRetryTimer.unref?.();
+    }
+
     async _stopProbe() {
         if (this._probeTimer) { clearInterval(this._probeTimer); this._probeTimer = null; }
+        if (this._bootRetryTimer) { clearTimeout(this._bootRetryTimer); this._bootRetryTimer = null; }
     }
 
     /**
@@ -399,6 +456,19 @@ class BullScheduler {
      */
     async register(name, cronExpr, handler, opts = {}) {
         this.jobs.set(name, { cronExpr, handler, opts });
+
+        // Before init() has chosen a mode there is nothing to schedule WITH.
+        // The job is recorded, and init() schedules it once the mode is known.
+        if (this.mode === null) {
+            logger.info({ job: name }, `[BullScheduler] "${name}" recorded before init() — scheduled once the mode is decided`);
+            return;
+        }
+        await this._schedule(name);
+    }
+
+    /** Put one recorded job into the current mode's mechanism, or refuse it. */
+    async _schedule(name) {
+        const { cronExpr, handler, opts } = this.jobs.get(name);
 
         if (this.useBull) {
             try {

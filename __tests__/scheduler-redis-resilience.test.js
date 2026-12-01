@@ -6,8 +6,10 @@
 // Covers (per docs/REDIS_OPERATING_MODES.md):
 //   1. Redis-off startup → single-instance fallback, all jobs scheduled
 //   2. Redis-on normal startup → distributed mode, bounded retryStrategy
-//   3. Redis down at boot (ping gate) → clean wholesale fallback, no partial
-//      Bull state, connection hard-disconnected (no retry loop)
+//   3. Redis down at boot (ping gate) → nothing scheduled, no partial Bull
+//      state, connection hard-disconnected, recovery probe armed; a later
+//      successful probe restores distributed mode for every registered job
+//   3b. Jobs registered before init() are scheduled once the mode is decided
 //   4. Fatal runtime Redis error → circuit breaker trips → every job
 //      re-registered on fallback EXACTLY once, no job in both mechanisms
 //   5. Non-connection worker errors (job handler failures) NEVER trip the
@@ -200,7 +202,108 @@ describe('Scheduler Redis resilience', () => {
         expect(sched.fallbacks.size).toBe(0);;
         expect(activeMechanisms(sched)).toBe(0);;
 
+        // ...and it keeps asking: the same recovery probe a runtime trip arms.
+        expect(sched.breakerTripped).toBe(true);
+        expect(sched._probeTimer).toBeTruthy();
+        expect(sched._bootRetryTimer).toBeTruthy();
+
         await sched.closeAll();
+        expect(sched._probeTimer).toBe(null);
+        expect(sched._bootRetryTimer).toBe(null);
+    });
+
+    test('a missed boot gate recovers on its own: the early retry restores distributed mode for every job registered meanwhile', async () => {
+        process.env.REDIS_URL = 'rediss://default:pw@fake.upstash.io:6379';
+        redisMockState.pingShouldFail = true;
+        const sched = new BullScheduler();
+        sched.bootRetryMs = 20;
+
+        await sched.init();
+        expect(sched.getMode()).toBe('unavailable_no_scheduling');
+        await sched.register('jobA', '60000', async () => {});
+        await sched.register('jobB', '0 * * * *', async () => {});
+        expect(activeMechanisms(sched)).toBe(0);
+
+        redisMockState.pingShouldFail = false; // the slow start is over
+        await new Promise((r) => setTimeout(r, 120));
+
+        expect(sched.getMode()).toBe('distributed');
+        expect(sched.useBull).toBe(true);
+        expect(sched.breakerTripped).toBe(false);
+        expect(sched.queues.size).toBe(2);
+        expect(sched.workers.size).toBe(2);
+        expect(sched.fallbacks.size).toBe(0);
+        expect(activeMechanisms(sched)).toBe(2);
+        expect(sched._probeTimer).toBe(null);
+        expect(sched._bootRetryTimer).toBe(null);
+
+        await sched.closeAll();
+    });
+
+    test('while Redis stays down after a missed boot gate, the early retry schedules nothing and the probe stays armed', async () => {
+        process.env.REDIS_URL = 'rediss://default:pw@fake.upstash.io:6379';
+        redisMockState.pingShouldFail = true;
+        const sched = new BullScheduler();
+        sched.bootRetryMs = 20;
+
+        await sched.init();
+        await sched.register('jobA', '60000', async () => {});
+        await new Promise((r) => setTimeout(r, 120));
+
+        expect(sched.getMode()).toBe('unavailable_no_scheduling');
+        expect(sched.useBull).toBe(false);
+        expect(activeMechanisms(sched)).toBe(0);
+        expect(sched.breakerTripped).toBe(true);
+        expect(sched._probeTimer).toBeTruthy();
+
+        await sched.closeAll();
+    });
+
+    // ── 3b. Jobs registered before init() ───────────────────────────────────
+    test('a job registered before init() is scheduled once Redis answers the boot gate', async () => {
+        process.env.REDIS_URL = 'rediss://default:pw@fake.upstash.io:6379';
+        const sched = new BullScheduler();
+
+        await sched.register('early', '3600000', async () => {});
+        expect(sched.jobs.has('early')).toBe(true);
+        expect(activeMechanisms(sched)).toBe(0);
+
+        await sched.init();
+        expect(sched.getMode()).toBe('distributed');
+        expect(sched.queues.has('early')).toBe(true);
+        expect(MockQueue.instances.get('early').repeatables).toHaveLength(1);
+
+        await sched.register('late', '0 * * * *', async () => {});
+        expect(sched.queues.size).toBe(2);
+        expect(activeMechanisms(sched)).toBe(2);
+
+        await sched.closeAll();
+    });
+
+    test('a job registered before init() follows the decided mode: local only when explicitly single-instance, nothing otherwise', async () => {
+        const savedSingle = process.env.SCHEDULER_SINGLE_INSTANCE;
+        try {
+            delete process.env.REDIS_URL;
+            process.env.SCHEDULER_SINGLE_INSTANCE = 'true';
+            const single = new BullScheduler();
+            await single.register('early', '*/5 * * * *', async () => {});
+            await single.init();
+            expect(single.getMode()).toBe('single_instance_fallback');
+            expect(single.fallbacks.has('early')).toBe(true);
+            await single.closeAll();
+
+            delete process.env.SCHEDULER_SINGLE_INSTANCE;
+            const disabled = new BullScheduler();
+            await disabled.register('early', '*/5 * * * *', async () => {});
+            await disabled.init();
+            expect(disabled.getMode()).toBe('disabled_no_scheduling');
+            expect(activeMechanisms(disabled)).toBe(0);
+            expect(disabled.jobs.has('early')).toBe(true);
+            await disabled.closeAll();
+        } finally {
+            if (savedSingle === undefined) delete process.env.SCHEDULER_SINGLE_INSTANCE;
+            else process.env.SCHEDULER_SINGLE_INSTANCE = savedSingle;
+        }
     });
 
     // ── 4. Fatal runtime error trips the breaker ─────────────────────────────
