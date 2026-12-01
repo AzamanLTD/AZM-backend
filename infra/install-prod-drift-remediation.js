@@ -171,10 +171,20 @@ async function stage1(db) {
        "updatedAt" TIMESTAMP(3) NOT NULL,
        CONSTRAINT "BusinessOrderItem_pkey" PRIMARY KEY ("id")
      )`);
+  // Ask the catalogue first: CREATE INDEX IF NOT EXISTS takes its SHARE lock
+  // (blocking every order-line write) even when the index exists.
   ok &= await run(db, 'BusinessOrderItem.orderId index',
-    'CREATE INDEX IF NOT EXISTS "BusinessOrderItem_orderId_idx" ON "BusinessOrderItem"("orderId")');
+    `DO $$ BEGIN
+       IF to_regclass(format('%I.%I', current_schema(), 'BusinessOrderItem_orderId_idx')) IS NULL THEN
+         CREATE INDEX "BusinessOrderItem_orderId_idx" ON "BusinessOrderItem"("orderId");
+       END IF;
+     END $$;`);
   ok &= await run(db, 'BusinessOrderItem.productId index',
-    'CREATE INDEX IF NOT EXISTS "BusinessOrderItem_productId_idx" ON "BusinessOrderItem"("productId")');
+    `DO $$ BEGIN
+       IF to_regclass(format('%I.%I', current_schema(), 'BusinessOrderItem_productId_idx')) IS NULL THEN
+         CREATE INDEX "BusinessOrderItem_productId_idx" ON "BusinessOrderItem"("productId");
+       END IF;
+     END $$;`);
   ok &= await run(db, 'BusinessOrderItem.orderId FK', `DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BusinessOrderItem_orderId_fkey') THEN
       ALTER TABLE "BusinessOrderItem"

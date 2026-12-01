@@ -51,13 +51,14 @@ test('BusinessProduct.media (Product Photo Studio) is created as the schema decl
 
 test('every boot asks the catalogue before it alters or indexes, so it takes no lock for nothing', async () => {
     const sql = await statementsRun();
-    const checked = sql.filter((x) => /nativeGhsBalance|FraudAssessment" ADD|FraudAssessment_asset_createdAt_idx|BusinessProduct" ADD|"dedupKey" TEXT|dedupKey_key"|"stakeBalance" DECIMAL/.test(x));
+    const checked = sql.filter((x) => /nativeGhsBalance|FraudAssessment" ADD|FraudAssessment_asset_createdAt_idx|BusinessProduct" ADD|"dedupKey" TEXT|dedupKey_key"|"stakeBalance" DECIMAL|BusinessOrderItem_(orderId|productId)_idx/.test(x));
     // The filter must find the statements it is about, or this passes on nothing.
     for (const name of [
         '"nativeGhsBalance"', '"FraudAssessment" ADD COLUMN "asset"', '"BusinessProduct" ADD COLUMN "media"',
         '"AzmRewardLog" ADD COLUMN "dedupKey"', '"AzmSpendLog" ADD COLUMN "dedupKey"', '"AzmGift" ADD COLUMN "dedupKey"',
         '"BusinessProfile" ADD COLUMN "stakeBalance"',
         '"AzmRewardLog_userId_source_dedupKey_key"', '"AzmSpendLog_userId_source_dedupKey_key"', '"AzmGift_dedupKey_key"',
+        '"BusinessOrderItem_orderId_idx"', '"BusinessOrderItem_productId_idx"',
     ]) {
         expect([name, checked.some((s) => s.includes(name))]).toEqual([name, true]);
     }
@@ -99,17 +100,24 @@ test('no statement adds a column with a bare ADD COLUMN IF NOT EXISTS', async ()
 });
 
 test.each([
-    ['AzmRewardLog_userId_source_dedupKey_key', '"AzmRewardLog"("userId", "source", "dedupKey")'],
-    ['AzmSpendLog_userId_source_dedupKey_key', '"AzmSpendLog"("userId", "source", "dedupKey")'],
-    ['AzmGift_dedupKey_key', '"AzmGift"("dedupKey")'],
-])('the unique index %s is built only when to_regclass finds none', async (name, on) => {
+    ['AzmRewardLog_userId_source_dedupKey_key', 'CREATE UNIQUE INDEX', '"AzmRewardLog"("userId", "source", "dedupKey")'],
+    ['AzmSpendLog_userId_source_dedupKey_key', 'CREATE UNIQUE INDEX', '"AzmSpendLog"("userId", "source", "dedupKey")'],
+    ['AzmGift_dedupKey_key', 'CREATE UNIQUE INDEX', '"AzmGift"("dedupKey")'],
+    ['BusinessOrderItem_orderId_idx', 'CREATE INDEX', '"BusinessOrderItem"("orderId")'],
+    ['BusinessOrderItem_productId_idx', 'CREATE INDEX', '"BusinessOrderItem"("productId")'],
+])('the index %s is built only when to_regclass finds none', async (name, create, on) => {
     const sql = await statementsRun();
     const builds = sql.filter((s) => s.includes(`"${name}"`));
     expect(builds).toHaveLength(1);
     expect(builds[0]).toBe(
         `DO $$ BEGIN IF to_regclass(format('%I.%I', current_schema(), '${name}')) IS NULL THEN `
-        + `CREATE UNIQUE INDEX "${name}" ON ${on}; END IF; END $$;`,
+        + `${create} "${name}" ON ${on}; END IF; END $$;`,
     );
+});
+
+test('no statement builds an index with a bare CREATE INDEX IF NOT EXISTS', async () => {
+    const sql = await statementsRun();
+    expect(sql.filter((s) => /CREATE (UNIQUE )?INDEX IF NOT EXISTS/i.test(s))).toEqual([]);
 });
 
 test('the new columns come before anything that reads User through Prisma', async () => {
