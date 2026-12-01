@@ -12,6 +12,8 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const { resolveBusinessContext } = require('./requirePermission');
+
 const kybGate = async (req, res, next) => {
     try {
         // Skip if no authenticated user (let auth middleware handle that)
@@ -29,25 +31,27 @@ const kybGate = async (req, res, next) => {
             });
         }
 
-        let business = await prisma.businessProfile.findFirst({
-            where: { userId: req.user.id },
-            select: { id: true, kybStatus: true, isSuspended: true },
+        // The business the caller acts for, resolved by the one resolver
+        // requirePermission and services/businessActor use (so it is the
+        // business the handler then acts for): an admin looking in
+        // (req.adminBusinessScope) acts for the business looked at, an owner
+        // for their own, staff for their employer (ACTIVE employment). The
+        // check below is about that business, whoever the caller is. Before,
+        // only the caller's own business or employment was checked; an admin
+        // has neither, so the gate let them through to act for an unverified
+        // or suspended business.
+        const context = await resolveBusinessContext(prisma, req.user, {
+            adminScoped: Boolean(req.adminBusinessScope),
+            adminScopedBusinessId: (req.adminBusinessScope && req.adminBusinessScope.businessProfileId) || null,
         });
+        const business = context && context.businessProfileId
+            ? await prisma.businessProfile.findFirst({
+                where: { id: context.businessProfileId },
+                select: { id: true, kybStatus: true, isSuspended: true },
+            })
+            : null;
 
-        // Staff act for their employer (ACTIVE employment, resolved as
-        // requirePermission resolves it), so the employer's suspension and
-        // verification apply to them too. Before, a staff member found no
-        // business of their own here and passed straight through.
-        if (!business) {
-            const employment = await prisma.businessEmployee.findFirst({
-                where: { userId: req.user.id, status: 'ACTIVE' },
-                orderBy: { hireDate: 'asc' },
-                select: { businessProfile: { select: { id: true, kybStatus: true, isSuspended: true } } },
-            });
-            business = (employment && employment.businessProfile) || null;
-        }
-
-        // Neither an owner nor active staff: not acting for a business — skip
+        // Not acting for any business — skip (the handler decides)
         if (!business) return next();
 
         // If suspended, block everything

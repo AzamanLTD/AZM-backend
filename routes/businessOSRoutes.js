@@ -25,6 +25,7 @@ const { RestaurantOpsService } = require('../services/businessOS/restaurantOpsSe
 const { TransitOpsService } = require('../services/businessOS/transitOpsService');
 const { EmployeeFeedbackService } = require('../services/businessOS/employeeFeedbackService');
 const { BusinessGroupService } = require("../services/businessOS/businessGroupService");
+const { OWN_EMPLOYEE_OMIT } = require('../services/businessOS/employeeFields');
 
 // Auth middleware — the existing backend exports { protect, adminOnly }
 const { protect } = require('../middleware/authMiddleware');
@@ -48,6 +49,7 @@ function getPrisma(req) {
 // adminBusinessScope validated it (req.adminBusinessScope is set there ONLY
 // for a genuine ADMIN + a real business id).
 const { resolveBusinessContext } = require('../middleware/requirePermission');
+const { findOwnedBusiness } = require('../services/ownedBusiness');
 const { nextDocumentNumber } = require('../services/businessOS/documentNumberService');
 const { audit } = require('../utils/audit');
 async function getBusinessProfileId(req) {
@@ -138,6 +140,8 @@ router.get('/employees/me', wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const employee = await prisma.businessEmployee.findFirst({
         where: { userId: req.user.id, status: 'ACTIVE' },
+        // The caller's own record, all but the kiosk PIN hash.
+        omit: OWN_EMPLOYEE_OMIT,
         include: {
             businessProfile: {
                 select: { id: true, businessName: true, category: true, logoUrl: true },
@@ -318,7 +322,10 @@ router.get('/employees/shifts/open', wrap(async (req, res) => {
     });
     if (!employee) return res.json({ success: true, swaps: [] });
     const svc = getServices(req);
-    const swaps = await svc.shiftService.getShiftSwaps(employee.businessProfileId, { status: 'OPEN' });
+    // A swap waiting to be taken is PENDING (ShiftSwapStatus has no OPEN;
+    // asking for OPEN made this answer 400) and not yet claimed: a claimed
+    // swap stays PENDING until a manager decides, and is not open.
+    const swaps = await svc.shiftService.getShiftSwaps(employee.businessProfileId, { status: 'PENDING', unclaimed: true });
     res.json({ success: true, swaps });
 }));
 
@@ -401,7 +408,7 @@ router.get('/employees', requirePermission('employees.view'), wrap(async (req, r
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const { role, status, search } = req.query;
-    const employees = await svc.employeeService.listEmployees(bpId, { role, status });
+    const employees = await svc.employeeService.listEmployees(bpId, { role, status }, { viewerPermissions: req.resolvedPermissions });
     res.json({ success: true, employees });
 }));
 
@@ -423,7 +430,7 @@ router.post('/employees', requirePermission('employees.create'), wrap(async (req
 router.get('/employees/:id', requirePermission('employees.view'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const employee = await svc.employeeService.getEmployee(req.params.id, bpId);
+    const employee = await svc.employeeService.getEmployee(req.params.id, bpId, { viewerPermissions: req.resolvedPermissions });
     res.json({ success: true, employee });
 }));
 
@@ -609,7 +616,9 @@ router.post('/shifts/swaps/:id/reject', requirePermission('shifts.approve_swap')
     res.json({ success: true, swap });
 }));
 
-router.get('/shifts/swaps', wrap(async (req, res) => {
+// Read like the other shift lists (GET /shifts, /shifts/team/*): it had no
+// permission check, so anyone at the business could list every swap.
+router.get('/shifts/swaps', requirePermission('shifts.view'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const swaps = await svc.shiftService.getShiftSwaps(bpId, req.query);
@@ -623,14 +632,49 @@ router.get('/shifts/swaps', wrap(async (req, res) => {
 router.get('/time-off', requirePermission('shifts.view'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const requests = await svc.timeOffService.getTimeOffRequests(bpId, req.query);
+    const requests = await svc.timeOffService.getTimeOffRequests(bpId, req.query, {
+        viewer: { userId: req.user.id, permissions: req.resolvedPermissions || [] },
+    });
     res.json({ success: true, requests });
 }));
 
-router.post('/time-off', wrap(async (req, res) => {
+// Who a time-off request is for. It had no permission check and took the
+// employee from the body, so any member of staff could file leave for any
+// colleague. A member of staff files for themselves (their own active staff
+// record here); filing for someone else needs the right to decide time off
+// (shifts.approve_timeoff, checked by requirePermission, so the owner and a
+// full-access admin looking in may too).
+const timeOffFor = async (req, res, next) => {
+    try {
+        const bpId = await getBusinessProfileId(req);
+        const own = bpId
+            ? await getPrisma(req).businessEmployee.findFirst({
+                where: { businessProfileId: bpId, userId: req.user.id, status: 'ACTIVE' },
+                select: { id: true },
+            })
+            : null;
+        const named = req.body && req.body.employeeId ? String(req.body.employeeId) : null;
+        if (own && (!named || named === own.id)) {
+            req.timeOffEmployeeId = own.id;
+            return next();
+        }
+        if (!named) {
+            return res.status(403).json({ success: false, code: 'TIME_OFF_NOT_STAFF', message: 'You can request time off only as a member of staff of this business.' });
+        }
+        return requirePermission('shifts.approve_timeoff')(req, res, () => {
+            req.timeOffEmployeeId = named;
+            next();
+        });
+    } catch (err) {
+        logger.error({ err }, '[BusinessOS] time-off filer');
+        return res.status(500).json({ success: false, message: 'We could not check who this request is for. Try again.' });
+    }
+};
+
+router.post('/time-off', timeOffFor, wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const request = await svc.timeOffService.requestTimeOff({ ...req.body, businessProfileId: bpId });
+    const request = await svc.timeOffService.requestTimeOff({ ...req.body, employeeId: req.timeOffEmployeeId, businessProfileId: bpId });
     res.status(201).json({ success: true, request });
 }));
 
@@ -1013,7 +1057,9 @@ router.post('/hotel/housekeeping', requirePermission('hotel.housekeeping.manage'
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     const { roomId, taskType, priority, notes, checklistItems } = req.body;
-    const room = await prisma.hotelRoom.findFirst({ where: { id: roomId, businessProfileId }, select: { id: true } });
+    // The business is bpId; `businessProfileId` was never declared here, so
+    // every create answered 400 "businessProfileId is not defined".
+    const room = await prisma.hotelRoom.findFirst({ where: { id: roomId, businessProfileId: bpId }, select: { id: true } });
     if (!room) return res.status(404).json({ success: false, message: 'Room not found' });
     const task = await prisma.hotelHousekeepingTask.create({
         data: {
@@ -1419,6 +1465,7 @@ router.post('/transit/manifests/board', requirePermission('transit.manifests.man
     const result = await svc.transitOpsService.boardPassenger({
         bookingId: req.body && req.body.bookingId,
         azamanId: req.body && req.body.azamanId,
+        actorUserId: req.user.id,
     }, bpId);
     // The passenger hears at once (best effort): a boarding that was not them
     // is reported before the held fare is released.
@@ -1437,10 +1484,27 @@ router.get('/feedback', requirePermission('feedback.view'), wrap(async (req, res
     res.json({ success: true, summary });
 }));
 
+// Feedback is given in the caller's own name: the giver is the caller's own
+// active staff record in this business. It was req.body.fromEmployeeId, so
+// anyone with feedback.give could file feedback as a colleague. A body
+// naming someone else is refused; a caller with no staff record here (the
+// owner, an admin looking in) cannot give staff feedback, since a giver must
+// be a member of staff (EmployeeFeedback.giverEmployeeId).
 router.post('/feedback', requirePermission('feedback.give'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const feedback = await svc.feedbackService.createFeedback({ ...req.body, businessProfileId: bpId });
+    const own = await svc.prisma.businessEmployee.findFirst({
+        where: { businessProfileId: bpId, userId: req.user.id, status: 'ACTIVE' },
+        select: { id: true },
+    });
+    if (!own) {
+        return res.status(403).json({ success: false, code: 'FEEDBACK_GIVER_NOT_STAFF', message: 'Feedback is given in your own name as a member of staff, and you have no active staff record in this business.' });
+    }
+    const named = req.body && req.body.fromEmployeeId;
+    if (named && String(named) !== own.id) {
+        return res.status(403).json({ success: false, code: 'FEEDBACK_GIVER_NOT_YOU', message: 'You can only give feedback as yourself.' });
+    }
+    const feedback = await svc.feedbackService.createFeedback({ ...req.body, fromEmployeeId: own.id, businessProfileId: bpId });
     res.status(201).json({ success: true, feedback });
 }));
 
@@ -1834,8 +1898,8 @@ router.patch('/restaurant/inventory/:id', requirePermission('restaurant.inventor
     // GREATEST(0, currentStock + adjustment) preserves the documented
     // floor-at-zero adjustment semantics, and the tenant predicate is
     // mutation-level (a foreign item is indistinguishable from a missing
-    // one). An explicit `currentStock` body value stays an INTENTIONAL
-    // absolute replacement (unchanged semantics).
+    // one). An explicit `currentStock` total no longer replaces the stock
+    // (see below).
     if (adjustment !== undefined) {
         const adj = parseFloat(adjustment);
         if (!Number.isFinite(adj)) {
@@ -1853,8 +1917,25 @@ router.patch('/restaurant/inventory/:id', requirePermission('restaurant.inventor
         return res.json({ success: true, item });
     }
 
+    // Stock changes only through a restock (which books its cost) or an
+    // adjustment (the atomic change above). A `currentStock` total from the
+    // edit form was written as given: an edit saved after a restock put the
+    // old total back, wiping the restock while its supply-ledger entry
+    // stayed. A total that would change the stock is now refused, with
+    // nothing changed; the total the item already holds (an edit form sends
+    // it back with the other fields) is accepted and changes nothing.
+    if (currentStock !== undefined) {
+        const sent = parseFloat(currentStock);
+        if (!Number.isFinite(sent) || sent !== Number(existing.currentStock)) {
+            return res.status(409).json({
+                success: false,
+                code: 'STOCK_CHANGE_NEEDS_ADJUSTMENT',
+                message: 'Stock is changed by a restock or an adjustment (send adjustment: the change, such as -3), not by a new total: a total from an edit form can undo a restock made meanwhile. Nothing was changed.',
+                currentStock: existing.currentStock,
+            });
+        }
+    }
     const updateData = {};
-    if (currentStock !== undefined) updateData.currentStock = parseFloat(currentStock);
     if (minimumStock !== undefined) updateData.minimumStock = parseFloat(minimumStock);
     if (costPerUnit !== undefined) updateData.costPerUnit = parseFloat(costPerUnit);
     if (category !== undefined) updateData.category = category;
@@ -2087,19 +2168,25 @@ router.post('/permission-templates', requirePermission('settings.manage'), wrap(
     if (!name || !Array.isArray(permissions)) {
         return res.status(400).json({ success: false, message: 'name and permissions[] are required.' });
     }
-    const bp = await prisma.businessProfile.findFirst({ where: { id: bpId }, select: { businessMeta: true } });
-    const meta = bp.businessMeta || {};
-    const customTemplates = meta.customPermissionTemplates || [];
-    const existing = customTemplates.findIndex(t => t.name === name);
     const template = { name, permissions, description: description || '', system: false, createdAt: new Date().toISOString() };
-    if (existing >= 0) {
-        customTemplates[existing] = { ...customTemplates[existing], ...template };
-    } else {
-        customTemplates.push(template);
-    }
-    await prisma.businessProfile.update({
-        where: { id: bpId },
-        data: { businessMeta: { ...meta, customPermissionTemplates: customTemplates } },
+    // Read, change and write the templates with the row locked, so another
+    // writer of businessMeta (the portal look, the experience blueprint) at
+    // the same moment is neither lost nor loses this.
+    await prisma.$transaction(async (tx) => {
+        const locked = await tx.$queryRaw`SELECT "businessMeta" FROM "BusinessProfile" WHERE "id" = ${bpId} FOR UPDATE`;
+        const raw = locked[0]?.businessMeta;
+        const meta = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+        const customTemplates = Array.isArray(meta.customPermissionTemplates) ? [...meta.customPermissionTemplates] : [];
+        const existing = customTemplates.findIndex(t => t.name === name);
+        if (existing >= 0) {
+            customTemplates[existing] = { ...customTemplates[existing], ...template };
+        } else {
+            customTemplates.push(template);
+        }
+        await tx.businessProfile.update({
+            where: { id: bpId },
+            data: { businessMeta: { ...meta, customPermissionTemplates: customTemplates } },
+        });
     });
     res.json({ success: true, template });
 }));
@@ -2280,6 +2367,76 @@ router.patch('/pause', requirePermission('settings.manage'), wrap(async (req, re
         ipAddress: req.ip,
     });
     res.json({ success: true, isPausedByOwner: bp.isPausedByOwner });
+}));
+
+// ── The business's look in its portals ─────────────────────────────────────
+// PUT /api/business-os/portal-look — keep the look (businessMeta.portalLook);
+// DELETE goes back to the starting look. Anyone who may manage the business's
+// settings may change it; every device of everyone who works there then sees
+// it (GET /api/business/me carries businessMeta). An Azaman admin looking in
+// is refused: a business's look is its own to choose.
+function refuseAdminLook(req, res) {
+    if (req.businessContext?.isAdminImpersonation) {
+        res.status(403).json({ success: false, code: 'PORTAL_LOOK_ADMIN_SCOPE', message: "A business's look is its own to choose." });
+        return true;
+    }
+    return false;
+}
+
+router.put('/portal-look', requirePermission('settings.manage'), wrap(async (req, res) => {
+    if (refuseAdminLook(req, res)) return;
+    const { parsePortalLook, savePortalLook, PortalLookError } = require('../services/businessOS/portalLook');
+    const prisma = getPrisma(req);
+    const bpId = req.businessProfileId;
+    let look;
+    try {
+        look = parsePortalLook(req.body?.look);
+        await savePortalLook(prisma, bpId, look);
+    } catch (err) {
+        if (err instanceof PortalLookError) {
+            return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        }
+        throw err;
+    }
+    const { logBusinessAudit } = require('../utils/businessAudit');
+    await logBusinessAudit(prisma, {
+        businessProfileId: bpId,
+        actorId: req.user.id,
+        actorName: req.user.username,
+        action: 'PORTAL_LOOK_CHANGED',
+        targetType: 'BUSINESS_PROFILE',
+        targetId: bpId,
+        metadata: { look },
+        ipAddress: req.ip,
+    });
+    res.json({ success: true, look });
+}));
+
+router.delete('/portal-look', requirePermission('settings.manage'), wrap(async (req, res) => {
+    if (refuseAdminLook(req, res)) return;
+    const { clearPortalLook, PortalLookError } = require('../services/businessOS/portalLook');
+    const prisma = getPrisma(req);
+    const bpId = req.businessProfileId;
+    try {
+        await clearPortalLook(prisma, bpId);
+    } catch (err) {
+        if (err instanceof PortalLookError) {
+            return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        }
+        throw err;
+    }
+    const { logBusinessAudit } = require('../utils/businessAudit');
+    await logBusinessAudit(prisma, {
+        businessProfileId: bpId,
+        actorId: req.user.id,
+        actorName: req.user.username,
+        action: 'PORTAL_LOOK_RESET',
+        targetType: 'BUSINESS_PROFILE',
+        targetId: bpId,
+        metadata: {},
+        ipAddress: req.ip,
+    });
+    res.json({ success: true, look: null });
 }));
 
 
@@ -2515,7 +2672,10 @@ router.get('/availability/slots-preview', requirePermission('reservations.view')
         const date = new Date(startDate);
         date.setDate(date.getDate() + d);
         const dayOfWeek = dayNames[date.getDay()];
-        const dayRules = rules.filter(r => r.dayOfWeek === dayOfWeek);
+        // AvailabilityRule.dayOfWeek is a list of day numbers (0 = Sunday ..
+        // 6 = Saturday; empty = every day). It used to be compared with the
+        // day's name, so no day was ever open.
+        const dayRules = rules.filter(r => !Array.isArray(r.dayOfWeek) || r.dayOfWeek.length === 0 || r.dayOfWeek.includes(date.getDay()));
         const daySlot = {
             date: date.toISOString().slice(0, 10),
             dayName: dayOfWeek.charAt(0) + dayOfWeek.slice(1).toLowerCase(),
@@ -2684,8 +2844,9 @@ router.post('/orders/:id/refund', requirePermission('orders.refund'), wrap(async
 router.get('/invoices/stats', requirePermission('invoices.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    if (!bpId) return res.json({ success: true, stats: { draft: 0, sent: 0, paid: 0, voided: 0, totalRevenueUsdc: '0' } });
-    const [draft, sent, paid, voided, totalRevenue] = await Promise.all([
+    // No business: say so, never zeros that read as "no invoices".
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business found for this account.' });
+    const [draft, sent, paid, voided, totalRevenue, totalRevenueGhs] = await Promise.all([
         prisma.businessInvoice.count({ where: { businessProfileId: bpId, status: 'DRAFT' } }),
         prisma.businessInvoice.count({ where: { businessProfileId: bpId, status: 'SENT' } }),
         prisma.businessInvoice.count({ where: { businessProfileId: bpId, status: 'PAID' } }),
@@ -2697,12 +2858,20 @@ router.get('/invoices/stats', requirePermission('invoices.view'), wrap(async (re
             where: { businessProfileId: bpId, status: 'PAID' },
             _sum: { billTotalUsdc: true },
         }),
+        // A cedi invoice (currency 'GHS') keeps its money in the *Ghs
+        // columns with the *Usdc columns at zero, so the USDC total never
+        // counted it and there was no cedi figure at all.
+        prisma.businessInvoice.aggregate({
+            where: { businessProfileId: bpId, status: 'PAID', currency: 'GHS' },
+            _sum: { billTotalGhs: true },
+        }),
     ]);
     res.json({
         success: true,
         stats: {
             draft, sent, paid, voided,
             totalRevenueUsdc: totalRevenue._sum.billTotalUsdc?.toString() || '0',
+            totalRevenueGhs: totalRevenueGhs._sum.billTotalGhs != null ? new Prisma.Decimal(totalRevenueGhs._sum.billTotalGhs).toFixed(2) : '0.00',
         },
     });
 }));
@@ -2718,7 +2887,9 @@ router.get('/invoices/recurring', requirePermission('invoices.view'), wrap(async
 
     const invoices = await prisma.businessInvoice.findMany({
         where: { businessProfileId: bpId, isRecurring: true },
-        include: { lineItems: true, customer: { select: { id: true, email: true, full_name: true } } },
+        // User has no full_name column (the select made this answer 400);
+        // the recurring panel shows the customer's name, else their email.
+        include: { lineItems: true, customer: { select: { id: true, email: true, username: true } } },
         orderBy: { recurringNextDate: 'asc' },
     });
     res.json({ success: true, invoices });
@@ -2791,6 +2962,13 @@ router.post('/invoices/process-recurring', requirePermission('invoices.manage'),
         const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
         const newRef = `INV-${dateStr}-${rand}`;
 
+        // The copy carries the template's money as it is stored. A tax line
+        // is { name, type, value, computedAmount(, computedAmountGhs) }: the
+        // copy wrote `label` and `amount`, which BusinessInvoiceTaxLine does
+        // not have, so a template with taxes could not be processed. A cedi
+        // template (currency 'GHS') keeps its money in the *Ghs columns with
+        // the *Usdc columns at zero; the copy took only the USDC figures and
+        // came out as a zero-value invoice in no currency.
         const newInvoice = await prisma.businessInvoice.create({
             data: {
                 businessProfileId: template.businessProfileId,
@@ -2799,6 +2977,10 @@ router.post('/invoices/process-recurring', requirePermission('invoices.manage'),
                 customerId: template.customerId,
                 invoiceRef: newRef,
                 status: 'DRAFT',
+                currency: template.currency,
+                subtotalGhs: template.subtotalGhs,
+                taxTotalGhs: template.taxTotalGhs,
+                billTotalGhs: template.billTotalGhs,
                 subtotalUsdc: template.subtotalUsdc,
                 taxTotalUsdc: template.taxTotalUsdc,
                 billTotalUsdc: template.billTotalUsdc,
@@ -2808,16 +2990,19 @@ router.post('/invoices/process-recurring', requirePermission('invoices.manage'),
                     create: template.lineItems.map(li => ({
                         description: li.description,
                         quantity: li.quantity,
+                        unitPriceGhs: li.unitPriceGhs,
+                        lineTotalGhs: li.lineTotalGhs,
                         unitPrice: li.unitPrice,
                         lineTotal: li.lineTotal,
                     })),
                 },
                 taxLines: {
                     create: template.taxLines.map(tl => ({
-                        label: tl.label,
+                        name: tl.name,
                         type: tl.type,
                         value: tl.value,
-                        amount: tl.amount,
+                        computedAmountGhs: tl.computedAmountGhs,
+                        computedAmount: tl.computedAmount,
                     })),
                 },
             },
@@ -2851,10 +3036,13 @@ router.get('/booking/dashboard', requirePermission('reservations.view'), wrap(as
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.json({ success: true, stats: { totalOrders: 0, pending: 0, confirmed: 0, completed: 0, cancelled: 0, revenueUsdc: '0' }, overbookingAllowed: false });
 
+    // An order waits as AWAITING_PAYMENT and is accepted (funded, to be
+    // fulfilled) as PAID (BusinessOrderStatus). The counts asked for PENDING
+    // and CONFIRMED, which the enum does not have, so the route answered 400.
     const [totalOrders, pending, confirmed, completed, cancelled, revenueAgg, bp] = await Promise.all([
         prisma.businessOrder.count({ where: { businessProfileId: bpId } }),
-        prisma.businessOrder.count({ where: { businessProfileId: bpId, status: 'PENDING' } }),
-        prisma.businessOrder.count({ where: { businessProfileId: bpId, status: 'CONFIRMED' } }),
+        prisma.businessOrder.count({ where: { businessProfileId: bpId, status: 'AWAITING_PAYMENT' } }),
+        prisma.businessOrder.count({ where: { businessProfileId: bpId, status: 'PAID' } }),
         prisma.businessOrder.count({ where: { businessProfileId: bpId, status: 'COMPLETED' } }),
         prisma.businessOrder.count({ where: { businessProfileId: bpId, status: 'CANCELLED' } }),
         prisma.businessOrder.aggregate({ where: { businessProfileId: bpId, status: 'COMPLETED' }, _sum: { amountUsdc: true } }),
@@ -2884,10 +3072,17 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
 
     const items = [];
 
-    // 1. Overdue housekeeping tasks (>4h, not done)
+    // Each alert's `link` is a page of the business portal, by the portal's
+    // own address (its route list: src/App.jsx in AZM-businessPortal). An
+    // address the portal does not have sends the reader back to its home page.
+
+    // 1. Overdue housekeeping tasks (>4h, not done). Done is COMPLETED, or
+    // INSPECTED once checked. This asked for "not 'DONE'", a status
+    // HousekeepingStatus does not have; Prisma refused it, the catch below
+    // swallowed that, and the alert never appeared.
     try {
         const overdueHousekeeping = await prisma.hotelHousekeepingTask.findMany({
-            where: { businessProfileId: bpId, status: { not: 'DONE' }, createdAt: { lt: fourHoursAgo } },
+            where: { businessProfileId: bpId, status: { notIn: ['COMPLETED', 'INSPECTED'] }, createdAt: { lt: fourHoursAgo } },
             select: { id: true, taskType: true, priority: true, createdAt: true, roomId: true },
             take: 5,
         });
@@ -2897,7 +3092,7 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 severity: t.priority <= 2 ? 'urgent' : 'warning',
                 title: `Overdue housekeeping: ${t.taskType}`,
                 subtitle: `Room ${t.roomId?.slice(-6) || 'N/A'} — pending ${Math.round((now - t.createdAt) / 60000)}min`,
-                link: '/hotel/housekeeping',
+                link: '/hotel-housekeeping',
                 createdAt: t.createdAt,
             });
         }
@@ -2916,7 +3111,7 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 severity: 'urgent',
                 title: `Kitchen ticket #${t.ticketNumber} aging`,
                 subtitle: `${t.tableNumber || 'Takeout'} — ${Math.round((now - t.sentAt) / 60000)}min in kitchen`,
-                link: '/restaurant/kitchen',
+                link: '/restaurant-kitchen',
                 createdAt: t.sentAt,
             });
         }
@@ -2935,7 +3130,7 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 severity: 'warning',
                 title: `Vehicle maintenance overdue`,
                 subtitle: `${m.type}: ${m.description?.slice(0, 60) || 'Scheduled service'}`,
-                link: '/transit/fleet',
+                link: '/transit-fleet',
                 createdAt: m.scheduledDate,
             });
         }
@@ -2954,17 +3149,22 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 severity: 'warning',
                 title: 'Pending shift swap request',
                 subtitle: s.reason?.slice(0, 60) || 'Awaiting response',
-                link: '/employees',
+                link: '/scheduling',
                 createdAt: s.requestedAt,
             });
         }
     } catch (e) { /* model may not exist */ }
 
-    // 5. Pending time-off requests
+    // 5. Pending time-off requests. This list is open to analytics.view, so a
+    // request's reason (often medical or family) is shown only to someone who
+    // decides time off (shifts.approve_timeoff, or the owner / full access);
+    // anyone else sees the start date instead and the reason is not read.
     try {
+        const perms = Array.isArray(req.resolvedPermissions) ? req.resolvedPermissions : [];
+        const mayReadReason = perms.includes('*') || perms.includes('shifts.approve_timeoff');
         const pendingTimeOff = await prisma.timeOffRequest.findMany({
             where: { businessProfileId: bpId, status: 'PENDING' },
-            select: { id: true, type: true, startDate: true, isEmergency: true, reason: true },
+            select: { id: true, type: true, startDate: true, isEmergency: true, ...(mayReadReason ? { reason: true } : {}) },
             take: 5,
         });
         for (const t of pendingTimeOff) {
@@ -2972,8 +3172,8 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 type: 'TIME_OFF_PENDING',
                 severity: t.isEmergency ? 'urgent' : 'warning',
                 title: `${t.isEmergency ? 'Emergency ' : ''}Time-off request: ${t.type}`,
-                subtitle: t.reason?.slice(0, 60) || `Starting ${t.startDate.toLocaleDateString()}`,
-                link: '/employees',
+                subtitle: (mayReadReason && t.reason?.slice(0, 60)) || `Starting ${t.startDate.toLocaleDateString()}`,
+                link: '/time-off',
                 createdAt: t.startDate,
             });
         }
@@ -3030,7 +3230,7 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 severity: i.currentStock <= 0 ? 'urgent' : 'warning',
                 title: `Low stock: ${i.name}`,
                 subtitle: `${i.currentStock} ${i.unit} left (min: ${i.minimumStock})`,
-                link: '/restaurant/inventory',
+                link: '/restaurant-inventory',
                 createdAt: now,
             });
         }
@@ -3050,28 +3250,39 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
 router.get('/dashboard/employee-stats', requirePermission('analytics.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    if (!bpId) return res.json({ success: true, stats: { totalEmployees: 0, activeShifts: 0, pendingTimeOff: 0, monthlyPayroll: 0 } });
+    // No business: say so, never zeros that read as "no staff, no payroll".
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business found for this account.' });
 
     const now = new Date();
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    // A payroll period is its month, "YYYY-MM" (PayrollRecord.period).
+    const thisPeriod = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
+    // These used to ask for BusinessEmployee.isActive, PayrollRecord
+    // .netAmountUsdc / .periodStart and payroll status PAID, none of which
+    // exist, and each .catch turned the failure into 0, so the dashboard
+    // showed no staff and no payroll. Now they use the real fields, and a
+    // failing count fails the route (500 with a message) instead of a zero.
     const [totalEmployees, activeShifts, pendingTimeOff, payrollRecords] = await Promise.all([
-        prisma.businessEmployee.count({ where: { businessProfileId: bpId, isActive: true } }).catch(() => 0),
+        prisma.businessEmployee.count({ where: { businessProfileId: bpId, status: 'ACTIVE' } }),
+        // On duty now: clocked in (on time or late), as the team-on-duty list counts.
         prisma.shift.findMany({
-            where: { businessProfileId: bpId, status: 'SCHEDULED', startTime: { lte: now }, endTime: { gte: now } },
+            where: { businessProfileId: bpId, status: { in: ['CLOCKED_IN', 'LATE'] } },
             select: { id: true },
-        }).catch(() => []),
-        prisma.timeOffRequest.count({ where: { businessProfileId: bpId, status: 'PENDING' } }).catch(() => 0),
+        }),
+        prisma.timeOffRequest.count({ where: { businessProfileId: bpId, status: 'PENDING' } }),
+        // This month's payroll that has been paid (PROCESSED).
         prisma.payrollRecord.findMany({
-            where: { businessProfileId: bpId, status: 'PAID', periodStart: { gte: monthStart } },
-            select: { netAmountUsdc: true },
-        }).catch(() => []),
-    ]);
+            where: { businessProfileId: bpId, status: 'PROCESSED', period: thisPeriod },
+            select: { netAmount: true },
+        }),
+    ]).catch((err) => {
+        throw Object.assign(new Error(`The staff figures could not be counted: ${err.message}`), { statusCode: 500 });
+    });
 
     // r39/P1 — exact Decimal aggregation (no float accumulate), with a
     // Number() display mirror for the toFixed(2) report string only.
     const monthlyPayroll = payrollRecords.reduce(
-        (sum, r) => sum.plus(new Prisma.Decimal(r.netAmountUsdc ?? 0)),
+        (sum, r) => sum.plus(new Prisma.Decimal(r.netAmount ?? 0)),
         new Prisma.Decimal(0)
     );
 
@@ -3821,17 +4032,29 @@ router.get('/finance/expenses', requirePermission('finance.view'), wrap(async (r
 router.get('/finance/escrow-held', requirePermission('finance.view'), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
-    // Sum all open escrow balances for this business
-    const escrows = await svc.prisma.escrow.findMany({
+    // The business's money held in escrow until release: a SmartEscrow tied
+    // to one of its orders, reservations, transit bookings or dine-in tabs,
+    // funded and not yet paid out or refunded (disputed money is still held).
+    // This used to read a model (`escrow`) and statuses (HELD, HOLDING,
+    // PENDING_RELEASE) the schema does not have, so it answered 400 to
+    // everyone. SmartEscrow keeps one currency, USDC (amountUsdc), so the
+    // total is USDC.
+    const { HELD_ESCROW_STATUSES } = require('../services/stayPaymentService');
+    const escrows = await svc.prisma.smartEscrow.findMany({
         where: {
-            status: { in: ['HELD', 'HOLDING', 'PENDING_RELEASE'] },
-            order: { businessProfileId: bpId },
+            status: { in: HELD_ESCROW_STATUSES },
+            OR: [
+                { businessOrder: { is: { businessProfileId: bpId } } },
+                { reservation: { is: { businessProfileId: bpId } } },
+                { transitBooking: { is: { businessProfileId: bpId } } },
+                { dineInTab: { is: { businessProfileId: bpId } } },
+            ],
         },
-        select: { amountUsdc: true, status: true },
+        select: { id: true, amountUsdc: true, status: true },
     });
     // r39/P1 — exact Decimal sum over DB decimals (parseFloat never here).
     const totalHeld = escrows.reduce((s, e) => s.plus(new Prisma.Decimal(e.amountUsdc ?? 0)), new Prisma.Decimal(0));
-    res.json({ data: { totalHeld, escrowCount: escrows.length, escrows } });
+    res.json({ success: true, data: { totalHeld, escrowCount: escrows.length, escrows } });
 }));
 
 // ── Recurring Expense Templates ────────────────────────────────────────────────
@@ -3897,24 +4120,34 @@ router.delete('/finance/recurring/:id', requirePermission('finance.ledger.manage
 router.get('/finance/payroll-position', requirePermission('finance.view'), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
-    const [payrolls, ewaRequests] = await Promise.all([
+    // This used to read a model (eWARequest), a column (netPayUsdc) and a
+    // status (APPROVED) the schema does not have, so it answered 400 to
+    // everyone. The real models:
+    //   - PayrollRecord: PENDING is prepared and not yet paid; PROCESSED is
+    //     paid. There is no approval step, so nothing is ever "approved and
+    //     waiting": approvedPayroll is 0.
+    //   - Early wage access is paid out of the business's balance when the
+    //     employee draws it (EwaService) and is taken off their next net pay.
+    //     BusinessEmployee.withdrawnEarly is what has been drawn since the
+    //     last payroll: the EWA float. It is already paid, so it is not owed.
+    // What the business still owes is the net of its prepared, unpaid payroll.
+    const [payrolls, employees] = await Promise.all([
         svc.prisma.payrollRecord.findMany({
-            where: { businessProfileId: bpId, status: { in: ['PENDING', 'APPROVED'] } },
-            select: { netPayUsdc: true, status: true, periodEnd: true },
+            where: { businessProfileId: bpId, status: 'PENDING' },
+            select: { netAmount: true },
         }),
-        svc.prisma.eWARequest.findMany({
-            where: { businessProfileId: bpId, status: 'APPROVED' },
-            select: { requestedAmountUsdc: true },
+        svc.prisma.businessEmployee.findMany({
+            where: { businessProfileId: bpId, withdrawnEarly: { gt: 0 } },
+            select: { withdrawnEarly: true },
         }),
     ]);
     // r39/P1 — exact Decimal liability aggregation (parseFloat never here).
-    const pendingPayroll = payrolls.filter(p => p.status === 'PENDING')
-        .reduce((s, p) => s.plus(new Prisma.Decimal(p.netPayUsdc ?? 0)), new Prisma.Decimal(0));
-    const approvedPayroll = payrolls.filter(p => p.status === 'APPROVED')
-        .reduce((s, p) => s.plus(new Prisma.Decimal(p.netPayUsdc ?? 0)), new Prisma.Decimal(0));
-    const ewaFloat = ewaRequests
-        .reduce((s, e) => s.plus(new Prisma.Decimal(e.requestedAmountUsdc ?? 0)), new Prisma.Decimal(0));
-    const totalLiability = pendingPayroll.plus(approvedPayroll).plus(ewaFloat);
+    const pendingPayroll = payrolls
+        .reduce((s, p) => s.plus(new Prisma.Decimal(p.netAmount ?? 0)), new Prisma.Decimal(0));
+    const approvedPayroll = new Prisma.Decimal(0);
+    const ewaFloat = employees
+        .reduce((s, e) => s.plus(new Prisma.Decimal(e.withdrawnEarly ?? 0)), new Prisma.Decimal(0));
+    const totalLiability = pendingPayroll.plus(approvedPayroll);
     res.json({ data: { pendingPayroll, approvedPayroll, ewaFloat, totalLiability } });
 }));
 
@@ -4070,6 +4303,13 @@ router.post('/marketing/reviews/:id/flag', requirePermission(['marketing.publish
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const { reason } = req.body;
     const bpId = req.businessProfileId;
+    // A business reports only reviews of itself. Any review id was accepted,
+    // so a business could file reports against other businesses' reviews.
+    const ownReview = await svc.prisma.businessReview.findFirst({
+        where: { id: req.params.id, businessProfileId: bpId },
+        select: { id: true },
+    });
+    if (!ownReview) return res.status(404).json({ success: false, message: 'Review not found.' });
     // Write an audit log entry for admin review
     const { audit } = require('../utils/audit');
     await audit(svc.prisma, {
@@ -4085,6 +4325,16 @@ router.post('/marketing/reviews/:id/flag', requirePermission(['marketing.publish
 }));
 
 // ── Followers broadcast ────────────────────────────────────────────────────────
+// Where a broadcast is recorded. Both routes used BusinessNotification type
+// 'BROADCAST', which BizNotifType does not have, so history and send answered
+// 400 and no broadcast was ever sent or stored. The schema is not changed
+// here: a broadcast is recorded as an AuditLog row (action
+// FOLLOWERS_BROADCAST, target this business; title, message and recipient
+// count in metadata), written before anything is sent. History reads those
+// rows, so it lists exactly the broadcasts that were sent.
+const BROADCAST_ACTION = 'FOLLOWERS_BROADCAST';
+const broadcastRecords = (bpId) => ({ action: BROADCAST_ACTION, targetType: 'BUSINESS', targetId: String(bpId) });
+
 // GET /api/business-os/marketing/broadcast/history — list past broadcasts
 router.get('/marketing/broadcast/history', requirePermission(['marketing.view', 'followers.broadcast']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
@@ -4094,30 +4344,22 @@ router.get('/marketing/broadcast/history', requirePermission(['marketing.view', 
     const skip = (page - 1) * limit;
 
     const [broadcasts, total] = await Promise.all([
-        svc.prisma.businessNotification.findMany({
-            where: { businessProfileId: bpId, type: 'BROADCAST' },
+        svc.prisma.auditLog.findMany({
+            where: broadcastRecords(bpId),
             orderBy: { createdAt: 'desc' },
             skip,
             take: limit,
-            select: {
-                id: true,
-                title: true,
-                body: true,
-                metadata: true,
-                createdAt: true,
-            },
+            select: { id: true, metadata: true, createdAt: true },
         }),
-        svc.prisma.businessNotification.count({
-            where: { businessProfileId: bpId, type: 'BROADCAST' },
-        }),
+        svc.prisma.auditLog.count({ where: broadcastRecords(bpId) }),
     ]);
 
     res.json({
         success: true,
         broadcasts: broadcasts.map(b => ({
             id: b.id,
-            title: b.title,
-            message: b.body,
+            title: b.metadata?.title ?? null,
+            message: b.metadata?.message ?? '',
             recipientCount: b.metadata?.recipientCount || 0,
             sentAt: b.createdAt,
         })),
@@ -4127,40 +4369,63 @@ router.get('/marketing/broadcast/history', requirePermission(['marketing.view', 
     });
 }));
 
+// A broadcast reaches every follower: its title and message are capped.
+const BROADCAST_TITLE_MAX = 120;
+const BROADCAST_MESSAGE_MAX = 1000;
+const BROADCASTS_PER_WEEK = 3;
+
 router.post('/marketing/broadcast', requirePermission(['marketing.publish', 'followers.broadcast']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
-    const { message, title } = req.body;
-    if (!message?.trim()) return res.status(400).json({ message: 'Message required' });
+    const { message, title } = req.body || {};
+    if (typeof message !== 'string' || !message.trim()) return res.status(400).json({ message: 'Message required' });
+    if (message.length > BROADCAST_MESSAGE_MAX) {
+        return res.status(400).json({ message: `Message is too long (at most ${BROADCAST_MESSAGE_MAX} characters).` });
+    }
+    if (title != null && (typeof title !== 'string' || title.length > BROADCAST_TITLE_MAX)) {
+        return res.status(400).json({ message: `Title must be text of at most ${BROADCAST_TITLE_MAX} characters.` });
+    }
 
-    // Rate limit: max 3 broadcasts per 7 days
-    const weekAgo = new Date(); weekAgo.setDate(weekAgo.getDate() - 7);
-    const recentCount = await svc.prisma.businessNotification.count({
-        where: { businessProfileId: bpId, type: 'BROADCAST', createdAt: { gte: weekAgo } },
-    });
-    if (recentCount >= 3) return res.status(429).json({ message: 'Broadcast limit reached (3 per week). Try again later.' });
-
-    // Get all followers
+    // Get all followers (a follower is BusinessFollower.customerId; there is
+    // no userId column).
     const followers = await svc.prisma.businessFollower.findMany({
         where: { businessProfileId: bpId },
-        select: { userId: true },
+        select: { customerId: true },
     });
 
-    // Create a notification record for tracking (business-side)
-    await svc.prisma.businessNotification.create({
-        data: {
-            businessProfileId: bpId,
-            type: 'BROADCAST',
-            title: title || 'Update from your business',
-            body: message,
-            metadata: { recipientCount: followers.length },
-        },
+    // Rate limit: max 3 broadcasts per 7 days. The count and the record are
+    // one step under a row lock on the business: counted and recorded
+    // separately, parallel requests all counted the same number and all
+    // went out. A second broadcast of the same business waits here for the
+    // first to commit, then counts it. Record first; if it cannot be
+    // recorded nothing is sent.
+    const { audit: recordBroadcast } = require('../utils/audit');
+    const weekAgo = new Date(); weekAgo.setDate(weekAgo.getDate() - 7);
+    const recorded = await svc.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT id FROM "BusinessProfile" WHERE "id" = ${bpId} FOR UPDATE`;
+        const recentCount = await tx.auditLog.count({
+            where: { ...broadcastRecords(bpId), createdAt: { gte: weekAgo } },
+        });
+        if (recentCount >= BROADCASTS_PER_WEEK) return false;
+        await recordBroadcast(tx, {
+            actorId: req.user?.id || null,
+            actorName: req.user?.username || null,
+            action: BROADCAST_ACTION,
+            targetType: 'BUSINESS',
+            targetId: String(bpId),
+            metadata: { businessProfileId: bpId, title: title || 'Update from your business', message, recipientCount: followers.length },
+            ipAddress: req.ip,
+        }, { throwOnError: true });
+        return true;
     });
+    if (!recorded) return res.status(429).json({ message: 'Broadcast limit reached (3 per week). Try again later.' });
 
-    // Emit socket events to each follower (best-effort)
-    const io = req.app.get('io');
+    // Emit socket events to each follower (best-effort). The socket server
+    // is set on the app as 'socketio' (server.js); 'io' was never set, so no
+    // follower was ever sent a broadcast.
+    const io = req.app.get('socketio');
     if (io) {
-        followers.forEach(f => io.to(`user_${f.userId}`).emit('business_broadcast', { businessProfileId: bpId, title, message }));
+        followers.forEach(f => io.to(`user_${f.customerId}`).emit('business_broadcast', { businessProfileId: bpId, title, message }));
     }
 
     res.json({ ok: true, sentTo: followers.length });
@@ -4185,18 +4450,46 @@ router.get('/analytics/customer', requirePermission('analytics.view'), wrap(asyn
     const dateFilter = startDate && endDate ? { gte: new Date(startDate), lte: new Date(endDate) } : undefined;
     const where = { businessProfileId: bpId, ...(dateFilter ? { createdAt: dateFilter } : {}) };
 
+    // Only orders the business was paid for count: PAID, DELIVERED and
+    // COMPLETED. Unpaid, cancelled, refunded and disputed orders were counted
+    // as orders and as revenue. Each currency is averaged over its own
+    // orders: the USDC average (avgOrderValue) divided the USDC total by the
+    // cedi orders too, whose money is in amountGhs. A NULL currency is a
+    // legacy USDC order.
+    const PAID_STATUSES = ['PAID', 'DELIVERED', 'COMPLETED'];
     const [orders, reviews] = await Promise.all([
-        svc.prisma.businessOrder.findMany({ where, select: { customerId: true, amountUsdc: true, createdAt: true, status: true } }),
+        svc.prisma.businessOrder.findMany({
+            where: { ...where, status: { in: PAID_STATUSES } },
+            select: { customerId: true, amountUsdc: true, amountGhs: true, currency: true, createdAt: true, status: true },
+        }),
         svc.prisma.businessReview.findMany({ where: { businessProfileId: bpId }, select: { rating: true, createdAt: true } }),
     ]);
 
     const customerMap = {};
     orders.forEach(o => { if (!customerMap[o.customerId]) customerMap[o.customerId] = []; customerMap[o.customerId].push(o); });
     const repeatRate = Object.values(customerMap).filter(arr => arr.length > 1).length / Math.max(Object.keys(customerMap).length, 1) * 100;
-    const avgOrderValue = orders.reduce((s, o) => s + parseFloat(o.amountUsdc || 0), 0) / Math.max(orders.length, 1);
+    const ghsOrders = orders.filter(o => o.currency === 'GHS');
+    const usdcOrders = orders.filter(o => o.currency !== 'GHS');
+    const sum = (rows, field) => rows.reduce((s, o) => s.plus(new Prisma.Decimal(String(o[field] ?? 0))), new Prisma.Decimal(0));
+    const revenueUsdc = sum(usdcOrders, 'amountUsdc');
+    const revenueGhs = sum(ghsOrders, 'amountGhs');
+    const avgOrderValue = usdcOrders.length ? revenueUsdc.div(usdcOrders.length).toNumber() : 0;
+    const avgOrderValueGhs = ghsOrders.length ? revenueGhs.div(ghsOrders.length).toDecimalPlaces(2).toNumber() : 0;
     const avgRating = reviews.reduce((s, r) => s + r.rating, 0) / Math.max(reviews.length, 1);
 
-    res.json({ data: { totalOrders: orders.length, uniqueCustomers: Object.keys(customerMap).length, repeatRate, avgOrderValue, avgRating, reviewCount: reviews.length } });
+    res.json({ data: {
+        totalOrders: orders.length,
+        uniqueCustomers: Object.keys(customerMap).length,
+        repeatRate,
+        avgOrderValue,
+        avgOrderValueGhs,
+        ordersUsdc: usdcOrders.length,
+        ordersGhs: ghsOrders.length,
+        revenueUsdc: revenueUsdc.toNumber(),
+        revenueGhs: revenueGhs.toNumber(),
+        avgRating,
+        reviewCount: reviews.length,
+    } });
 }));
 
 router.get('/analytics/operational', requirePermission('analytics.view'), wrap(async (req, res) => {
@@ -4355,11 +4648,14 @@ router.post('/sync-outbox', requirePermission('orders.manage'), wrap(async (req,
 // ═══════════════════════════════════════════════════════════════════════════
 
 // GET /api/business-os/messaging-config — get current messaging channel connections
-router.get("/messaging-config", wrap(async (req, res) => {
+// The three messaging reads (this one, /messaging-config/preferences and
+// /messaging-stats) had no permission check and found the business by the
+// caller's ownership, so staff with settings.manage and an admin looking in
+// were told "not connected" and zeros. They now run the same check as the
+// messaging writes (settings.manage) and read the business it resolved.
+router.get("/messaging-config", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId;
     if (!bpId) return res.json({ waConnected: false, smsConnected: false });
 
     const config = await prisma.businessMessagingConfig.findUnique({
@@ -4380,9 +4676,7 @@ router.get("/messaging-config", wrap(async (req, res) => {
 // POST /api/business-os/messaging-config/whatsapp — connect/disconnect WhatsApp
 router.post("/messaging-config/whatsapp", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
     const { action, phoneNumber, apiKey } = req.body; // action: 'connect' | 'disconnect'
@@ -4415,9 +4709,7 @@ router.post("/messaging-config/whatsapp", requirePermission("settings.manage"), 
 // POST /api/business-os/messaging-config/sms — connect/disconnect SMS
 router.post("/messaging-config/sms", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
     const { action, apiKey, senderId, provider } = req.body;
@@ -4448,9 +4740,7 @@ router.post("/messaging-config/sms", requirePermission("settings.manage"), wrap(
 // POST /api/business-os/messaging-config/test — send a test message
 router.post("/messaging-config/test", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
     const { phoneNumber, channel } = req.body; // channel: 'whatsapp' | 'sms'
@@ -4506,9 +4796,7 @@ router.post("/messaging-config/test", requirePermission("settings.manage"), wrap
 // PATCH /api/business-os/messaging-config/preferences — update notification routing
 router.patch("/messaging-config/preferences", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
     const { preferences } = req.body; // { order_ready: { whatsapp: true, sms: false }, ... }
@@ -4529,11 +4817,9 @@ router.patch("/messaging-config/preferences", requirePermission("settings.manage
 }));
 
 // GET /api/business-os/messaging-config/preferences — get notification routing
-router.get("/messaging-config/preferences", wrap(async (req, res) => {
+router.get("/messaging-config/preferences", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId;
     if (!bpId) return res.json({ preferences: {} });
 
     const pref = await prisma.businessNotificationPreference.findUnique({ where: { businessProfileId: bpId } });
@@ -4541,11 +4827,9 @@ router.get("/messaging-config/preferences", wrap(async (req, res) => {
 }));
 
 // GET /api/business-os/messaging-stats — this month's messaging cost breakdown
-router.get("/messaging-stats", wrap(async (req, res) => {
+router.get("/messaging-stats", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bizProfileId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bizProfileId = req.businessProfileId;
     if (!bizProfileId) return res.json({ whatsapp: 0, sms: 0, messages: 0 });
 
     const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
@@ -4834,9 +5118,20 @@ router.patch('/retail/suppliers/:id', requirePermission('retail.manage'), wrap(a
     const bpId = await getBusinessProfileId(req);
     const { id } = req.params;
 
+    // Only a supplier's own details are editable. The body used to be written
+    // as it came, so it could move the supplier to another business
+    // (businessProfileId) or attach products and purchase orders through
+    // nested writes.
+    const EDITABLE = ['name', 'contactName', 'email', 'phone', 'address', 'notes', 'isActive'];
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const data = Object.fromEntries(EDITABLE.filter((k) => body[k] !== undefined).map((k) => [k, body[k]]));
+    if (data.name !== undefined && !String(data.name).trim()) {
+        return res.status(400).json({ success: false, message: 'Supplier name is required.' });
+    }
+
     const supplier = await prisma.supplier.update({
         where: { id, businessProfileId: bpId },
-        data: req.body,
+        data,
     });
     res.json({ success: true, supplier });
 }));

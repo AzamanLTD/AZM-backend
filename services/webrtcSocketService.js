@@ -100,8 +100,13 @@ class WebRTCSocketService {
     });
 
     // ── 2. CALL OFFER — SDP offer from caller → callee ───────────────────
+    // Offer, answer, ICE candidates and media state are relayed only to the
+    // other party of a call the sender is in (_peerOf). They went to
+    // whatever `to` the client named, so anyone could push SDP offers and
+    // ICE candidates (and with them their network addresses) at any user.
     socket.on('webrtc_call_offer', (data) => {
-      const { to, callId, sdp } = data;
+      const { callId, sdp } = data || {};
+      const to = this._peerOf(callId, userId);
       if (!to || !sdp) return;
       this.io.to(`user_${to}`).emit('webrtc_call_offer', {
         callId, from: userId, sdp,
@@ -110,11 +115,13 @@ class WebRTCSocketService {
 
     // ── 3. CALL ANSWER — SDP answer from callee → caller ──────────────────
     socket.on('webrtc_call_answer', async (data) => {
-      const { to, callId, sdp } = data;
+      const { callId, sdp } = data || {};
+      const to = this._peerOf(callId, userId);
       if (!to || !sdp) return;
 
+      // Only the callee's answer accepts a ringing call.
       const call = this.activeCalls.get(callId);
-      if (call && call.status === 'RINGING') {
+      if (call && call.status === 'RINGING' && call.calleeId === userId) {
         call.status = 'ACCEPTED';
         call.startedAt = new Date();
 
@@ -132,11 +139,14 @@ class WebRTCSocketService {
 
     // ── 4. CALL REJECT — callee declines the call ────────────────────────
     socket.on('webrtc_call_reject', async (data) => {
-      const { to, callId, reason } = data;
-      if (!to) return;
-
+      const { callId, reason } = data || {};
+      // Only a party to the call rejects it, and the notice goes to the
+      // other party: anyone could end anyone's call by its id, and send
+      // "rejected" to any user.
       const call = this.activeCalls.get(callId);
-      if (call) {
+      if (!call || (call.callerId !== userId && call.calleeId !== userId)) return;
+      const to = call.callerId === userId ? call.calleeId : call.callerId;
+      {
         this.prisma.callLog.update({
           where: { id: callId },
           data: { status: 'REJECTED' },
@@ -152,7 +162,8 @@ class WebRTCSocketService {
 
     // ── 5. ICE CANDIDATE — relay ICE candidates between peers ────────────
     socket.on('webrtc_ice_candidate', (data) => {
-      const { to, callId, candidate } = data;
+      const { callId, candidate } = data || {};
+      const to = this._peerOf(callId, userId);
       if (!to || !candidate) return;
       this.io.to(`user_${to}`).emit('webrtc_ice_candidate', {
         callId, from: userId, candidate,
@@ -161,9 +172,13 @@ class WebRTCSocketService {
 
     // ── 6. CALL END — either party terminates the call ──────────────────
     socket.on('webrtc_call_end', async (data) => {
-      const { to, callId } = data;
+      const { callId } = data || {};
+      // Only a party to the call ends it, and the notice goes to the other
+      // party (see webrtc_call_reject).
       const call = this.activeCalls.get(callId);
-      if (call) {
+      if (!call || (call.callerId !== userId && call.calleeId !== userId)) return;
+      const to = call.callerId === userId ? call.calleeId : call.callerId;
+      {
         const now = new Date();
         const duration = call.startedAt ? Math.floor((now - call.startedAt) / 1000) : 0;
 
@@ -183,11 +198,14 @@ class WebRTCSocketService {
 
     // ── 7. CALL QUALITY METRICS — sent at end of call ───────────────────
     socket.on('webrtc_call_metrics', async (data) => {
-      const { callId, packetsLost, jitterMs, roundTripMs, audioBitrate, videoBitrate } = data;
+      const { callId, packetsLost, jitterMs, roundTripMs, audioBitrate, videoBitrate } = data || {};
       if (!callId) return;
 
-      this.prisma.callLog.update({
-        where: { id: callId },
+      // Metrics arrive after the call has ended (and left activeCalls), so
+      // the party check is in the write: only a call the sender was in. Any
+      // user could overwrite any call's metrics by its id.
+      this.prisma.callLog.updateMany({
+        where: { id: callId, OR: [{ callerId: userId }, { calleeId: userId }] },
         data: {
           packetsLost: packetsLost || 0,
           jitterMs: jitterMs || 0,
@@ -200,12 +218,23 @@ class WebRTCSocketService {
 
     // ── 8. MEDIA STATE — mute/unmute/video toggle notifications ────────
     socket.on('webrtc_media_state', (data) => {
-      const { to, callId, audioEnabled, videoEnabled } = data;
+      const { callId, audioEnabled, videoEnabled } = data || {};
+      const to = this._peerOf(callId, userId);
       if (!to) return;
       this.io.to(`user_${to}`).emit('webrtc_media_state', {
         callId, from: userId, audioEnabled, videoEnabled,
       });
     });
+  }
+
+  // The other party of call callId when userId is one of its two parties;
+  // otherwise null.
+  _peerOf(callId, userId) {
+    const call = callId != null ? this.activeCalls.get(callId) : null;
+    if (!call) return null;
+    if (call.callerId === userId) return call.calleeId;
+    if (call.calleeId === userId) return call.callerId;
+    return null;
   }
 
   _cleanupCall(callId) {

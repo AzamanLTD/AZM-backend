@@ -24,7 +24,7 @@ const router = express.Router();
 const adminController = require('../controllers/adminController');
 const profitBreakdownController = require('../controllers/adminProfitBreakdownController');
 const { protect, adminOnly } = require('../middleware/authMiddleware');
-const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
+const { requireEffectivePermission, requireEffectiveAdminRole } = require('../middleware/requireEffectivePermission');
 const adminReconciliationController = require('../controllers/adminReconciliationController');
 const { idempotency } = require('../middleware/idempotency');
 const { validate } = require('../middleware/validate');
@@ -40,6 +40,32 @@ const {
 // ═══════════════════════════════════════════════════════════════════════════════
 router.use(protect);
 router.use(adminOnly);
+
+// ─── THE CALLER'S OWN ADMIN RIGHTS ───────────────────────────────────────────
+// GET /api/admin/me/permissions — the caller's effective admin role and the
+// permissions it holds, resolved exactly as requireEffectivePermission does
+// (AdminRoleAssignment + the live User row, never the token's role claim).
+// Nothing returned this before, so the admin portal could not tell which
+// actions the server would allow. '*' means every permission.
+router.get('/me/permissions', async (req, res) => {
+    const rbac = require('../controllers/adminRbacController');
+    let role;
+    try {
+        role = await rbac.resolveEffectiveAdminRole(req.app.get('prisma'), req.user.id);
+    } catch (err) {
+        logger.error({ err }, '[admin/me/permissions] effective-role resolution failed');
+        return res.status(503).json({ success: false, message: 'Authorization check unavailable. Try again.' });
+    }
+    if (!role) {
+        return res.status(403).json({
+            success: false,
+            message: 'Your admin role could not be verified against the authoritative role source.',
+            role: null,
+            permissions: [],
+        });
+    }
+    return res.json({ success: true, role, permissions: rbac.permissionsForAdminRole(role) });
+});
 
 // ─── PLATFORM OVERVIEW ───────────────────────────────────────────────────────
 router.get('/stats', requireEffectivePermission('reports.view'), adminController.getPlatformStats);
@@ -112,14 +138,19 @@ router.post('/users/:id/risk-tier',  requireEffectivePermission('users.risk_tier
 // (controllers/adminRbacController.js); a permission absent from every
 // specialized role is reserved to SUPER_ADMIN, so the catalog entry IS the grant.
 const adminMoneySettingsController = require('../controllers/adminMoneySettingsController');
+// A money-setting write changes quote TTLs, FX spreads and the step-up
+// threshold for every user, so it needs a second factor, like the Fee Lab
+// publish below and the other money writes. It had none.
+const { require2FA } = require('../middleware/require2FA');
 router.get('/money-settings',            requireEffectivePermission('money.settings.view'),  adminMoneySettingsController.getSettings);
 router.get('/money-settings/:key/history', requireEffectivePermission('money.settings.view'), adminMoneySettingsController.getHistory);
-router.put('/money-settings/:key',       requireEffectivePermission('money.settings.write'), adminMoneySettingsController.updateSetting);
+// The value is checked before the second factor (precheckWrite), as the Fee
+// Lab checks before it: a refused change does not use up the one-time code.
+router.put('/money-settings/:key',       requireEffectivePermission('money.settings.write'), adminMoneySettingsController.precheckWrite, require2FA(), adminMoneySettingsController.updateSetting);
 
 // ─── FEE LAB (every charge point: live values, booked revenue, volumes) ─────
 // Publishing writes the values where the app reads them, in one audited
 // transaction (services/feeLabService.js), so it needs a second factor too.
-const { require2FA } = require('../middleware/require2FA');
 const adminFeeLabController = require('../controllers/adminFeeLabController');
 router.get('/fee-lab',          requireEffectivePermission('fees.manage'), adminFeeLabController.getOverview);
 router.get('/fee-lab/history',  requireEffectivePermission('fees.manage'), adminFeeLabController.getHistory);
@@ -161,19 +192,24 @@ router.get("/users/:id/detail", requireEffectivePermission('users.view'), async 
 
         if (!user) return res.status(404).json({ success: false, message: "User not found." });
 
-        // Fetch related data in parallel
+        // Fetch related data in parallel. These selects named fields the
+        // models do not have (Trade.buyerId/amountUsdc/feeUsdc/adTitle,
+        // Withdrawal.amountUsdc/feeUsdc/method/destinationLabel,
+        // DisputeResolution.buyerId/vendorId/resolution, Ad.userId/title/
+        // pricePerUsdc), so the user record always answered 500. They now
+        // read the real columns; the buyer on a trade is userId.
         const [recentTrades, recentWithdrawals, recentTransactions, recentDisputes, activeAds] = await Promise.all([
             readPrisma.trade.findMany({
-                where: { OR: [{ buyerId: userId }, { vendorId: userId }] },
+                where: { OR: [{ userId }, { vendorId: userId }] },
                 orderBy: { createdAt: "desc" },
                 take: 10,
-                select: { id: true, status: true, amountUsdc: true, feeUsdc: true, createdAt: true, adTitle: true, buyerId: true, vendorId: true }
+                select: { id: true, status: true, type: true, crypto: true, amountCrypto: true, amountFiat: true, currency: true, createdAt: true, userId: true, vendorId: true }
             }),
             readPrisma.withdrawal.findMany({
                 where: { userId },
                 orderBy: { createdAt: "desc" },
                 take: 10,
-                select: { id: true, amountUsdc: true, feeUsdc: true, status: true, method: true, createdAt: true, destinationLabel: true }
+                select: { id: true, amount: true, amountGhs: true, settlementCurrency: true, status: true, payoutMethod: true, network: true, createdAt: true }
             }),
             readPrisma.transactionHistory.findMany({
                 where: { userId },
@@ -182,16 +218,16 @@ router.get("/users/:id/detail", requireEffectivePermission('users.view'), async 
                 select: { id: true, type: true, amountUsdc: true, feeUsdc: true, status: true, createdAt: true, txHash: true }
             }),
             readPrisma.disputeResolution.findMany({
-                where: { OR: [{ buyerId: userId }, { vendorId: userId }] },
+                where: { trade: { OR: [{ userId }, { vendorId: userId }] } },
                 orderBy: { createdAt: "desc" },
                 take: 5,
-                select: { id: true, status: true, reason: true, createdAt: true, resolution: true, tradeId: true }
+                select: { id: true, status: true, reason: true, createdAt: true, ruling: true, tradeId: true }
             }),
             readPrisma.ad.findMany({
-                where: { userId, status: "ACTIVE" },
+                where: { vendorId: userId, status: "ACTIVE" },
                 orderBy: { createdAt: "desc" },
                 take: 5,
-                select: { id: true, title: true, type: true, pricePerUsdc: true, status: true, createdAt: true }
+                select: { id: true, type: true, crypto: true, pricePerUSD: true, paymentMethod: true, status: true, createdAt: true }
             })
         ]);
 
@@ -464,7 +500,12 @@ router.post('/business-kyb/:bizId/reject',             requireEffectivePermissio
 // ─── BUSINESS MANAGEMENT (WS4, 2026-06-18) ───────────────────────────────────
 // List all businesses + suspend/unsuspend. protect + adminOnly applied globally.
 const businessAdminCtrl = require('../controllers/businessAdminController');
-router.get('/businesses',                    businessAdminCtrl.getBusinesses);
+// Every verified admin role may list businesses and open one (the business
+// portal's chooser loads these to look in on a business, finance admins
+// included). The owner's contact details (account email) go only to a role
+// holding users.view; without it they are left out and the answer carries
+// contactsHidden: true (businessAdminCtrl.ownerView).
+router.get('/businesses',                    requireEffectiveAdminRole(), businessAdminCtrl.getBusinesses);
 router.post('/businesses/:bizId/suspend',    requireEffectivePermission('business.manage'), businessAdminCtrl.suspendBusiness);
 router.post('/businesses/:bizId/unsuspend',  requireEffectivePermission('business.manage'), businessAdminCtrl.unsuspendBusiness);
 router.delete('/businesses/:bizId',          requireEffectivePermission('business.manage'), businessAdminCtrl.deleteBusiness);
@@ -478,9 +519,10 @@ router.delete('/ad-posts/:id',               requireEffectivePermission('busines
 router.get('/audit-log/general', requireEffectivePermission('audit.view'), adminController.getAuditLog);
 
 // ─── MARKETPLACE OVERSIGHT (Admin View-All Mode) ─────────────────────────────
-router.get('/marketplace-businesses', async (req, res) => {
+router.get('/marketplace-businesses', requireEffectiveAdminRole(), async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
+        const owner = businessAdminCtrl.ownerView(req);
         const { category, kybStatus, search } = req.query;
         // Exclude test/seed businesses from the admin portal list (same list
         // as the public searchBusinesses exclusion in businessService.js).
@@ -505,7 +547,7 @@ router.get('/marketplace-businesses', async (req, res) => {
         const businesses = await prisma.businessProfile.findMany({
             where,
             include: {
-                user: { select: { id: true, username: true, email: true, role: true } },
+                user: { select: { ...owner.select, role: true } },
                 locations: { select: { id: true, label: true, city: true } },
                 _count: {
                     select: {
@@ -521,19 +563,20 @@ router.get('/marketplace-businesses', async (req, res) => {
             orderBy: { createdAt: 'desc' },
         });
 
-        return res.status(200).json({ success: true, businesses });
+        return res.status(200).json({ success: true, businesses, contactsHidden: owner.contactsHidden });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });
     }
 });
 
-router.get('/marketplace-businesses/:bizId', async (req, res) => {
+router.get('/marketplace-businesses/:bizId', requireEffectiveAdminRole(), async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
+        const owner = businessAdminCtrl.ownerView(req);
         const business = await prisma.businessProfile.findUnique({
             where: { id: req.params.bizId },
             include: {
-                user: { select: { id: true, username: true, email: true, role: true } },
+                user: { select: { ...owner.select, role: true } },
                 locations: true,
                 products: { take: 10, orderBy: { createdAt: 'desc' } },
                 penaltyPolicy: true,
@@ -553,7 +596,7 @@ router.get('/marketplace-businesses/:bizId', async (req, res) => {
 
         if (!business) return res.status(404).json({ success: false, message: 'Business not found.' });
 
-        return res.status(200).json({ success: true, business });
+        return res.status(200).json({ success: true, business, contactsHidden: owner.contactsHidden });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });
     }

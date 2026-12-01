@@ -37,7 +37,7 @@ async function _resolveTargetProfile(prisma, req) {
         if (!profile) throw Object.assign(new Error('businessProfileId not found.'), { status: 404 });
         return profile;
     }
-    return _ownedProfile(prisma, req.user, PRODUCT_WORK);
+    return _ownedProfile(prisma, req, PRODUCT_WORK);
 }
 
 // =============================================================================
@@ -89,7 +89,7 @@ exports.listMyProducts = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const userId = req.user.id;
-        const profile = await _ownedProfile(prisma, req.user, PRODUCT_READ);
+        const profile = await _ownedProfile(prisma, req, PRODUCT_READ);
         if (!profile) return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
 
         const { isActive, locationId, limit, cursor } = req.query;
@@ -131,7 +131,7 @@ exports.updateProduct = async (req, res) => {
     try {
         const userId = req.user.id;
         const { productId } = req.params;
-        const profile = await _ownedProfile(prisma, req.user, PRODUCT_WORK);
+        const profile = await _ownedProfile(prisma, req, PRODUCT_WORK);
         if (!profile) return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
 
         const product = await businessProductService.updateProduct(prisma, {
@@ -174,7 +174,7 @@ exports.deleteProduct = async (req, res) => {
     try {
         const userId = req.user.id;
         const { productId } = req.params;
-        const profile = await _ownedProfile(prisma, req.user, PRODUCT_WORK);
+        const profile = await _ownedProfile(prisma, req, PRODUCT_WORK);
         if (!profile) return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
 
         const product = await businessProductService.deleteProduct(prisma, {

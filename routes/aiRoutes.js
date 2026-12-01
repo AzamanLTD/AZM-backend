@@ -35,18 +35,31 @@ router.get('/cfo-insights', protect, adminOnly, async (req, res) => {
     try {
         const prisma = req.app.get('prisma');
 
-        // Gather financial data
-        const [totalUsers, totalVolume, totalFees, paidInvoices, pendingDisputes, activePools] = await Promise.all([
+        // Gather financial data. These read Trade.amountUsd, prisma.fee,
+        // escrow dispute status OPEN and prisma.susuPool, none of which
+        // exist, and each .catch turned the failure into 0, so the summary
+        // always said $0 volume, $0 fees, no disputes and no pools. Now:
+        // completed trade volume (amountCrypto, USD-pegged), revenue to date,
+        // escrow disputes not yet RESOLVED, and ACTIVE susu groups; a failing
+        // read is a 500, not a zero.
+        //
+        // Revenue is read as the admin Revenue page reads it
+        // (services/profitRevenueService readRevenue), never as a sum of
+        // AdminProfitLog: that table is an audit trail holding each cash-out's
+        // full principal, profit liquidations (counted twice), the referrer's
+        // share of exit fees, and refunds as positive rows.
+        const profitRevenue = require('../services/profitRevenueService');
+        const [totalUsers, totalVolume, revenue, paidInvoices, pendingDisputes, activePools] = await Promise.all([
             prisma.user.count(),
-            prisma.trade.aggregate({ _sum: { amountUsd: true } }).catch(() => ({ _sum: { amountUsd: 0 } })),
-            prisma.fee.aggregate({ _sum: { amount: true } }).catch(() => ({ _sum: { amount: 0 } })),
-            prisma.businessInvoice.count({ where: { status: 'PAID' } }).catch(() => 0),
-            prisma.escrowDispute.count({ where: { status: 'OPEN' } }).catch(() => 0),
-            prisma.susuPool.count({ where: { status: 'ACTIVE' } }).catch(() => 0),
+            prisma.trade.aggregate({ where: { status: 'COMPLETED' }, _sum: { amountCrypto: true } }),
+            profitRevenue.readRevenue(prisma, { from: new Date(0), to: new Date() }),
+            prisma.businessInvoice.count({ where: { status: 'PAID' } }),
+            prisma.escrowDispute.count({ where: { status: { not: 'RESOLVED' } } }),
+            prisma.susuGroup.count({ where: { status: 'ACTIVE' } }),
         ]);
 
-        const volumeUsd = (totalVolume._sum?.amountUsd || 0).toString();
-        const feesUsd = (totalFees._sum?.amount || 0).toString();
+        const volumeUsd = (totalVolume._sum?.amountCrypto || 0).toString();
+        const feesUsd = String(revenue.totalUsdc);
 
         // Generate insights
         const insights = {
@@ -71,67 +84,59 @@ router.get('/discount-candidates', protect, adminOnly, async (req, res) => {
     try {
         const prisma = req.app.get('prisma');
 
-        // Find users with high trade activity
-        const users = await prisma.user.findMany({
-            where: { isBanned: false },
-            select: {
-                id: true,
-                email: true,
-                full_name: true,
-                _count: {
-                    select: {
-                        tradesAsBuyer: true,
-                        tradesAsSeller: true,
-                    },
-                },
-            },
-            take: 200,
-        }).catch(() => []);
+        // Find users with high trade activity. This read User.isBanned,
+        // full_name and tradesAsSeller, none of which exist, and swallowed
+        // the failure into an empty list. A user in good standing has
+        // banStatus ACTIVE; their trades are tradesAsBuyer + tradesAsVendor.
+        //
+        // The ranking is done by the database over every user, by the same
+        // measure (trades as buyer + trades as vendor): taking 200 users in
+        // no order and ranking only those missed the most active users
+        // whenever there were more than 200.
+        const MIN_TRADES = 5;
+        const LIMIT = 10;
+        const ranked = await prisma.$queryRaw`
+            SELECT p.uid AS "userId", COUNT(*)::int AS "tradeCount"
+            FROM (
+                SELECT t."userId" AS uid FROM "Trade" t
+                UNION ALL
+                SELECT t."vendorId" AS uid FROM "Trade" t
+            ) p
+            JOIN "User" u ON u.id = p.uid
+            WHERE u."banStatus" = 'ACTIVE' AND u."isDeleted" = false
+            GROUP BY p.uid
+            HAVING COUNT(*) >= ${MIN_TRADES}
+            ORDER BY "tradeCount" DESC, p.uid ASC
+            LIMIT ${LIMIT}`;
 
-        const candidates = users
-            .map(u => ({
-                userId: u.id,
-                userName: u.full_name || u.email || `User ${u.id}`,
-                tradeCount: (u._count?.tradesAsBuyer || 0) + (u._count?.tradesAsSeller || 0),
+        const ids = ranked.map((r) => Number(r.userId));
+        const users = ids.length
+            ? await prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, email: true, username: true } })
+            : [];
+        const byId = new Map(users.map((u) => [u.id, u]));
+
+        const candidates = ranked.map((r) => {
+            const id = Number(r.userId);
+            const u = byId.get(id) || {};
+            return {
+                userId: id,
+                userName: u.username || u.email || `User ${id}`,
+                tradeCount: Number(r.tradeCount),
                 totalVolume: 0,
                 reason: 'High trade activity',
-            }))
-            .filter(c => c.tradeCount >= 5)
-            .sort((a, b) => b.tradeCount - a.tradeCount)
-            .slice(0, 10);
+            };
+        });
 
         res.json(candidates);
     } catch (err) {
         logger.error('[AI Routes] discount-candidates error:', err);
-        res.json([]);
-    }
-});
-
-// POST /api/ai/approve-discount — approves a loyalty discount credit
-router.post('/approve-discount', protect, adminOnly, async (req, res) => {
-    try {
-        const { userId, amount, duration } = req.body;
-        const prisma = req.app.get('prisma');
-
-        if (!userId || !amount) {
-            return res.status(400).json({ message: 'userId and amount are required.' });
-        }
-
-        // Apply a fee discount by creating a credit record
-        // This could be a platform balance credit or a fee waiver
-        const user = await prisma.user.findUnique({
-            where: { id: parseInt(userId, 10) || userId },
-            select: { id: true, email: true, full_name: true },
-        });
-
-        if (!user) {
-            return res.status(404).json({ message: 'User not found.' });
-        }
-
-        res.json({ success: true, message: `Discount of $${amount} approved for ${user.full_name || user.email} for ${duration || 30} days.` });
-    } catch (err) {
-        logger.error('[AI Routes] approve-discount error:', err);
         res.status(500).json({ message: err.message });
     }
 });
+
+// POST /api/ai/approve-discount is removed. It selected User.full_name
+// (always 500) and, past that, answered "Discount approved" without writing
+// anything: no credit, fee waiver or record exists behind it. No page calls
+// it. A real discount approval needs its own reviewed design (amount limits,
+// the approval workflow, the ledger).
 

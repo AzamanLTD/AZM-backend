@@ -7,6 +7,7 @@
 
 const { Prisma } = require('@prisma/client');
 const { randomBytes } = require('crypto');
+const { EMPLOYEE_PEER_SELECT } = require('./employeeFields');
 
 class HotelOpsService {
     constructor(prisma) {
@@ -112,24 +113,36 @@ class HotelOpsService {
         const nextDay = new Date(targetDate);
         nextDay.setDate(nextDay.getDate() + 1);
 
-        // Get all active reservations for this date
+        // Stays that cover this date: they start before the next day begins
+        // and end after this one begins. The window used `lte: nextDay`, so a
+        // stay arriving at midnight tomorrow (stays are whole days) was
+        // counted as occupying the room today.
         const reservations = await this.prisma.reservation.findMany({
             where: {
                 businessProfileId,
                 status: { in: ['CONFIRMED', 'CHECKED_IN', 'PENDING'] },
-                startDatetime: { lte: nextDay },
+                startDatetime: { lt: nextDay },
                 endDatetime: { gt: targetDate },
             },
+            include: { customer: { select: { username: true } } },
         });
 
-        // Map rooms to their reservation status
+        // A room is occupied on the date when a checked-in or confirmed stay
+        // covers it; a pending request is shown but does not occupy it. When
+        // several stays touch the date (one leaving, one arriving), the
+        // checked-in one is shown first, then a confirmed one.
+        const RANK = { CHECKED_IN: 0, CONFIRMED: 1, PENDING: 2 };
+        const OCCUPYING = new Set(['CHECKED_IN', 'CONFIRMED']);
         return rooms.map(room => {
-            const reservation = reservations.find(r => r.serviceItemId === room.id);
+            const reservation = reservations
+                .filter(r => r.serviceItemId === room.id)
+                .sort((a, b) => RANK[a.status] - RANK[b.status])[0];
             return {
                 ...room,
                 reservation: reservation || null,
-                isOccupied: !!reservation,
-                guestName: reservation?.customerName || null,
+                isOccupied: !!reservation && OCCUPYING.has(reservation.status),
+                // Reservation has no customerName; the guest is the customer.
+                guestName: reservation?.customer?.username || null,
             };
         });
     }
@@ -152,7 +165,21 @@ class HotelOpsService {
         });
         if (!room) throw new Error('Reservation room not found for this business.');
 
-        // Check if there's already a pending task for this room
+        // The room's state while a clean is open: CLEANING, the state
+        // completing the task returns to AVAILABLE from. Only when the room
+        // is genuinely free (r34/F: no holding reservation; a blind update
+        // could clobber a room a guest was checked or moved into meanwhile)
+        // and not out of service: a MAINTENANCE room stays MAINTENANCE, so
+        // finishing the clean does not put it back on sale.
+        const markCleaning = () => this.prisma.hotelRoom.updateMany({
+            where: { id: room.id, businessProfileId, currentReservationId: null, status: { not: 'MAINTENANCE' } },
+            data: { status: 'CLEANING' },
+        });
+
+        // A clean already open for this room is this checkout's clean. The
+        // room is moved to CLEANING for it too: it used to stay as check-out
+        // left it (DIRTY), and finishing a task frees only a CLEANING room,
+        // so the room stayed DIRTY for good.
         const existing = await this.prisma.hotelHousekeepingTask.findFirst({
             where: {
                 roomId: reservation.serviceItemId,
@@ -160,7 +187,10 @@ class HotelOpsService {
                 status: { in: ['PENDING', 'IN_PROGRESS'] },
             },
         });
-        if (existing) return existing;
+        if (existing) {
+            await markCleaning();
+            return existing;
+        }
 
         // Generate task items based on room type
         const defaultItems = [
@@ -184,15 +214,9 @@ class HotelOpsService {
             },
         });
 
-        // r34/F — set the room to CLEANING only when it is genuinely free
-        // (no holding reservation): a blind update here could clobber an
-        // OCCUPIED room if a guest re-checked-in/was moved into it while the
-        // checkout clean was being generated. The task is created either way;
-        // only the room projection stays truthful.
-        await this.prisma.hotelRoom.updateMany({
-            where: { id: room.id, businessProfileId, currentReservationId: null },
-            data: { status: 'CLEANING' },
-        });
+        // The task is created either way; only the room projection stays
+        // truthful (see markCleaning).
+        await markCleaning();
 
         return task;
     }
@@ -237,13 +261,38 @@ class HotelOpsService {
         }
 
         const allDone = checklist.every(item => item.done);
+        const completesNow = allDone && task.status !== 'COMPLETED' && task.status !== 'INSPECTED';
+        const at = new Date();
 
-        return this.prisma.hotelHousekeepingTask.update({
+        const updated = await this.prisma.hotelHousekeepingTask.update({
             where: { id: taskId },
             data: {
                 checklistItems: checklist,
-                ...(allDone && { status: 'COMPLETED', completedAt: new Date() }),
+                ...(completesNow && { status: 'COMPLETED', completedAt: at }),
             },
+        });
+        // Ticking the last item completes the task: the room moves on as
+        // when /complete is used. It used to stay CLEANING, off sale.
+        if (completesNow) await this._freeCleanedRoom(task.roomId, businessProfileId, at);
+        return updated;
+    }
+
+    // The one step every way of finishing a clean shares (/complete, the last
+    // checklist item, a passed inspection): the room goes from CLEANING back
+    // to AVAILABLE. r34/F — a CONDITIONAL transition: if the room was
+    // re-occupied (walk-in/move) or re-blocked while housekeeping ran, the
+    // task completes but the room is NOT forced AVAILABLE — a bare update
+    // used to be able to mark a currently-occupied room as available,
+    // silently desyncing the occupancy projection.
+    //
+    // completedAt, when given, is the task's completion time, written as the
+    // room's updatedAt: the room then records that this task's clean is what
+    // put it on sale, until anything else writes to the room (a failed
+    // inspection relies on it; see inspectHousekeeping).
+    async _freeCleanedRoom(roomId, businessProfileId, completedAt = null) {
+        return this.prisma.hotelRoom.updateMany({
+            where: { id: roomId, businessProfileId, status: 'CLEANING', currentReservationId: null },
+            data: { status: 'AVAILABLE', ...(completedAt ? { updatedAt: completedAt } : {}) },
         });
     }
 
@@ -257,25 +306,18 @@ class HotelOpsService {
         const room = await this.prisma.hotelRoom.findFirst({ where: { id: task.roomId, businessProfileId }, select: { id: true } });
         if (!room) throw new Error('Task room not found for this business.');
 
+        const at = new Date();
         const updated = await this.prisma.hotelHousekeepingTask.update({
             where: { id: taskId },
             data: {
                 status: 'COMPLETED',
-                completedAt: new Date(),
+                completedAt: at,
                 afterPhotoUrl: photoProofUrl,
                 description: notes,
             },
         });
 
-        // r34/F — CLEANING→AVAILABLE is a CONDITIONAL transition: if the
-        // room was re-occupied (walk-in/move) or re-blocked while housekeeping
-        // ran, the task completes but the room is NOT forced AVAILABLE — a
-        // bare update here used to be able to mark a currently-occupied room
-        // as available, silently desyncing the occupancy projection.
-        await this.prisma.hotelRoom.updateMany({
-            where: { id: room.id, businessProfileId, status: 'CLEANING', currentReservationId: null },
-            data: { status: 'AVAILABLE' },
-        });
+        await this._freeCleanedRoom(room.id, businessProfileId, at);
 
         return updated;
     }
@@ -300,12 +342,36 @@ class HotelOpsService {
             },
         });
 
-        // If failed, reopen the task
-        if (!passed) {
+        if (passed) {
+            // A passed inspection finishes the clean however the task got
+            // here (an inspector may pass a task nobody marked complete): the
+            // room moves on as with /complete. It used to stay CLEANING.
+            await this._freeCleanedRoom(task.roomId, businessProfileId);
+        } else {
+            // If failed, reopen the task. The room comes off sale (back to
+            // CLEANING) only when this task's clean is what put it on sale:
+            // its completion freed the room (the room's updatedAt is the
+            // task's completedAt, written together by _freeCleanedRoom) and
+            // nothing has written to the room since. It used to take any free
+            // AVAILABLE room off sale: a room that was already on sale before
+            // the task (a refresh of an available room), or one a later clean
+            // or stay has moved on since this stale task.
             await this.prisma.hotelHousekeepingTask.update({
                 where: { id: taskId },
                 data: { status: 'IN_PROGRESS' },
             });
+            if (task.completedAt) {
+                await this.prisma.hotelRoom.updateMany({
+                    where: {
+                        id: task.roomId,
+                        businessProfileId,
+                        status: 'AVAILABLE',
+                        currentReservationId: null,
+                        updatedAt: task.completedAt,
+                    },
+                    data: { status: 'CLEANING' },
+                });
+            }
         }
 
         return updated;
@@ -320,12 +386,12 @@ class HotelOpsService {
             }),
             this.prisma.hotelHousekeepingTask.findMany({
                 where: { businessProfileId, status: 'IN_PROGRESS' },
-                include: { room: true, employee: { include: { user: { select: { username: true } } } } },
+                include: { room: true, employee: { select: EMPLOYEE_PEER_SELECT } },
                 orderBy: { startedAt: 'asc' },
             }),
             this.prisma.hotelHousekeepingTask.findMany({
                 where: { businessProfileId, status: 'COMPLETED' },
-                include: { room: true, employee: { include: { user: { select: { username: true } } } } },
+                include: { room: true, employee: { select: EMPLOYEE_PEER_SELECT } },
                 orderBy: { completedAt: 'desc' },
                 take: 20,
             }),
@@ -540,6 +606,11 @@ HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { cus
                 customerId,
                 customerNotes: `Phone: ${phone || 'N/A'}. ${notes || ''}`.trim(),
                 status: 'CHECKED_IN',
+                // The guest is at the desk: they arrive now. A walk-in used to
+                // be checked in with no arrival time recorded, so anything
+                // reading when a guest arrived had to guess it from when the
+                // booking was made.
+                checkedInAt: startDatetime,
                 startDatetime,
                 endDatetime,
                 depositUsdc: depositUsdc ? new Prisma.Decimal(depositUsdc) : new Prisma.Decimal(0),

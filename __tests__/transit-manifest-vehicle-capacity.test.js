@@ -1,6 +1,7 @@
 // The business routes' manifest and boarding (services/businessOS/transitOpsService)
-// are the transit boarding service's, reached with the business owner's id
-// once the trip or booking is proven to be the business's. (They used to read
+// are the transit boarding service's, reached with the id of the business in
+// context once the trip or booking is proven to be the business's (it was the
+// owner's user id, which matches every business that owner has). (They used to read
 // trip.reservations, which transit trips do not have; this file used to mock
 // that relation, so it passed while every real request failed.)
 jest.mock('../services/transitBoardingService', () => ({
@@ -19,11 +20,12 @@ const prismaFor = ({ trip = { id: 'trip-a' }, booking = { id: 'bk-a' }, ownerId 
 beforeEach(() => jest.clearAllMocks());
 
 describe('business manifest', () => {
-    test('is the transit manifest, built for the business owner', async () => {
+    test('is the transit manifest, built for the business in context', async () => {
         const prisma = prismaFor();
         const out = await new TransitOpsService(prisma).getTripManifest('trip-a', 'business-a');
         expect(prisma.transitTrip.findFirst).toHaveBeenCalledWith({ where: { id: 'trip-a', businessProfileId: 'business-a' }, select: { id: true } });
-        expect(boarding.buildTripManifest).toHaveBeenCalledWith(prisma, { tripId: 'trip-a', businessUserId: 42 });
+        expect(boarding.buildTripManifest).toHaveBeenCalledWith(prisma, { tripId: 'trip-a', businessProfileId: 'business-a' });
+        expect(prisma.businessProfile.findUnique).not.toHaveBeenCalled();
         expect(out.trip.id).toBe('trip-a');
     });
 
@@ -35,11 +37,12 @@ describe('business manifest', () => {
 });
 
 describe('business boarding by ID check', () => {
-    test("boards through the transit rule with the owner's id", async () => {
+    test('boards through the transit rule for the business in context, recording who boarded', async () => {
         const prisma = prismaFor();
-        const out = await new TransitOpsService(prisma).boardPassenger({ bookingId: 'bk-a', azamanId: 'AZM-1' }, 'business-a');
+        const out = await new TransitOpsService(prisma).boardPassenger({ bookingId: 'bk-a', azamanId: 'AZM-1', actorUserId: 31 }, 'business-a');
         expect(prisma.transitBooking.findFirst).toHaveBeenCalledWith({ where: { id: 'bk-a', businessProfileId: 'business-a' }, select: { id: true } });
-        expect(boarding.boardByIdCheck).toHaveBeenCalledWith(prisma, { bookingId: 'bk-a', businessUserId: 42, azamanId: 'AZM-1' });
+        expect(boarding.boardByIdCheck).toHaveBeenCalledWith(prisma, { bookingId: 'bk-a', businessProfileId: 'business-a', actorUserId: 31, azamanId: 'AZM-1' });
+        expect(prisma.businessProfile.findUnique).not.toHaveBeenCalled();
         expect(out.booking.status).toBe('IN_PROGRESS');
     });
 

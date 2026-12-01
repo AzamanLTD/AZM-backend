@@ -1080,8 +1080,8 @@ class PayoutBatchWorker {
             details: isManualTrigger ? results : undefined
         };
 
-        if (results.flaggedManualReview.length > 0 && this.io) {
-            this.io.emit('admin_alert', {
+        if (results.flaggedManualReview.length > 0) {
+            this._alertAdmins({
                 type: 'PAYOUTS_NEED_MANUAL_REVIEW',
                 count: results.flaggedManualReview.length,
                 items: results.flaggedManualReview,
@@ -1093,8 +1093,8 @@ class PayoutBatchWorker {
         // at the provider. The withdrawal stays PROCESSING and reconciliation
         // owns the outcome — this alert only tells admins a payout is being
         // reconciled, it does NOT request manual state changes.
-        if (results.unknownOutcome.length > 0 && this.io) {
-            this.io.emit('admin_alert', {
+        if (results.unknownOutcome.length > 0) {
+            this._alertAdmins({
                 type: 'PAYOUTS_PENDING_PROVIDER_RECONCILIATION',
                 count: results.unknownOutcome.length,
                 items: results.unknownOutcome,
@@ -1103,6 +1103,23 @@ class PayoutBatchWorker {
         }
 
         return summary;
+    }
+
+    // An operational alert to the admins' room. It is sent after the batch's
+    // money work is done and recorded, so it must never be able to fail the
+    // run: without a socket server that can address a room it is logged
+    // instead, and a delivery error is logged, never thrown.
+    _alertAdmins(alert) {
+        const io = this.io;
+        if (!io || typeof io.to !== 'function') {
+            logger.warn({ alert: alert.type, count: alert.count }, '[PayoutBatch] admin alert not sent: no socket room available');
+            return;
+        }
+        try {
+            io.to('admin_ops_room').emit('admin_alert', alert);
+        } catch (err) {
+            logger.error({ err, alert: alert.type }, '[PayoutBatch] admin alert could not be sent');
+        }
     }
 
     // §r41 — AUTHORITATIVE PARKING CLAIM (final-audit: stale manual-review

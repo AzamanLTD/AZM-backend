@@ -25,7 +25,7 @@ const { checkInErrorResponse } = require('../utils/checkInErrors');
 const ctrl = require('../controllers/marketplaceController');
 
 const call = async (body, user = { id: 7 }) => {
-    const prisma = { businessProfile: { findUnique: jest.fn(async () => ({ userId: 7 })) } };
+    const prisma = { businessProfile: { findUnique: jest.fn(async ({ where }) => ({ id: where.id, userId: 7 })) } };
     const r = {}; r.status = jest.fn(() => r); r.json = jest.fn(() => r);
     await ctrl.businessCheckIn({ app: { get: () => prisma }, body, user }, r);
     return { status: r.status.mock.calls[0][0], body: r.json.mock.calls[0][0] };
@@ -76,5 +76,13 @@ test('direct check-in by reservation id acts for the business, so front-desk sta
     lifecycle.checkInReservation.mockResolvedValue({ id: 'r-1', status: 'CHECKED_IN' });
     const out = await call({ reservationId: 'r-1' }, { id: 31 });
     expect(out.status).toBe(200);
-    expect(lifecycle.checkInReservation.mock.calls[0][1]).toEqual({ reservationId: 'r-1', businessUserId: 7 });
+    expect(lifecycle.checkInReservation.mock.calls[0][1]).toEqual({ reservationId: 'r-1', businessProfileId: 'bp-1' });
+});
+
+test('someone who checks in for no business is refused before anything is checked in', async () => {
+    perms.resolveBusinessContext.mockResolvedValue(null);
+    const out = await call({ reservationId: 'r-1' }, { id: 99 });
+    expect(out.status).toBe(403);
+    expect(out.body.code).toBe('NOT_PERMITTED');
+    expect(lifecycle.checkInReservation).not.toHaveBeenCalled();
 });

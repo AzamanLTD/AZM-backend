@@ -35,10 +35,7 @@ exports.createAdPost = async (prisma, { businessProfileId, userId, templateType,
 };
 
 exports.removeAdPost = async (prisma, { adPostId, userId }) => {
-    const business = await prisma.businessProfile.findFirst({
-        where: { userId },
-        select: { id: true },
-    });
+    const business = await require('./ownedBusiness').findOwnedBusiness(prisma, userId, { select: { id: true } });
     if (!business) throw new Error('Business profile not found.');
     const svc = new AdPostService(prisma);
     return svc.deleteAdPost(adPostId, business.id);

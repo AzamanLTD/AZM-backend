@@ -58,7 +58,7 @@ async function paidPassenger({ departInMs = 30 * 60 * 1000 } = {}) {
 }
 
 const board = (db, bookingId, extra = {}) => boarding.boardByIdCheck(db, {
-    bookingId, businessUserId: 20, azamanId: 'AZM-000000010', ...extra,
+    bookingId, businessProfileId: 'bp-1', actorUserId: 20, azamanId: 'AZM-000000010', ...extra,
 });
 const depart = (db, agoMs = HOUR) => {
     trip(db).departureAt = new Date(Date.now() - agoMs);
@@ -68,7 +68,7 @@ const depart = (db, agoMs = HOUR) => {
 describe('the manifest', () => {
     test('lists each passenger by seat with what staff check against an ID', async () => {
         const { db, bookingId } = await paidPassenger();
-        const m = await boarding.buildTripManifest(db, { tripId: 'trip-1', businessUserId: 20 });
+        const m = await boarding.buildTripManifest(db, { tripId: 'trip-1', businessProfileId: 'bp-1' });
         expect(m.counts).toEqual({ booked: 1, boarded: 0, waiting: 1, noShow: 0 });
         expect(m.policy.allowIdCheck).toBe(true);
         expect(m.seats).toEqual([expect.objectContaining({ seatId: '1A', bookingId, azamanId: 'AZM-000000010', displayName: 'Ama' })]);
@@ -84,13 +84,13 @@ describe('the manifest', () => {
 
     test('is the trip business\'s only', async () => {
         const { db } = await paidPassenger();
-        await expect(boarding.buildTripManifest(db, { tripId: 'trip-1', businessUserId: 99 }))
+        await expect(boarding.buildTripManifest(db, { tripId: 'trip-1', businessProfileId: 'bp-other' }))
             .rejects.toMatchObject({ code: 'NOT_FOUND', httpStatus: 404 });
     });
 
     test('offers no ID boarding before the window opens', async () => {
         const { db } = await paidPassenger({ departInMs: 3 * HOUR });
-        const m = await boarding.buildTripManifest(db, { tripId: 'trip-1', businessUserId: 20 });
+        const m = await boarding.buildTripManifest(db, { tripId: 'trip-1', businessProfileId: 'bp-1' });
         expect(m.passengers[0].canBoardById).toBe(false);
     });
 });
@@ -107,13 +107,13 @@ describe('AZM-ID search', () => {
     test('adds the passenger\'s transit bookings, and their names only with a booking here', async () => {
         const { db, bookingId } = await paidPassenger();
         const found = { customer: { id: 10, username: 'ama', azamanId: 'AZM-000000010' }, reservations: [] };
-        const out = await boarding.enrichAzamanIdSearch(db, { businessUserId: 20, result: found });
+        const out = await boarding.enrichAzamanIdSearch(db, { businessProfileId: 'bp-1', result: found });
         expect(out.transitBookings.map((b) => b.id)).toEqual([bookingId]);
         expect(out.customer.legalName).toBe('Ama Owusu');
         expect(out.boardingPolicy.allowIdCheck).toBe(true);
 
         db.transitBooking.rows[0].status = 'CANCELLED';
-        const none = await boarding.enrichAzamanIdSearch(db, { businessUserId: 20, result: found });
+        const none = await boarding.enrichAzamanIdSearch(db, { businessProfileId: 'bp-1', result: found });
         expect(none.transitBookings).toEqual([]);
         expect(none.customer.legalName).toBeNull();
         expect(none.customer.displayName).toBeNull();
@@ -142,7 +142,7 @@ describe('boarding by ID check', () => {
 
     test('only the trip\'s business can board (another\'s booking reads as missing)', async () => {
         const { db, row, bookingId } = await paidPassenger();
-        await expect(board(db, bookingId, { businessUserId: 99 }))
+        await expect(board(db, bookingId, { businessProfileId: 'bp-other' }))
             .rejects.toMatchObject({ code: 'NOT_FOUND', httpStatus: 404 });
         await expect(board(db, 'no-such-booking'))
             .rejects.toMatchObject({ code: 'NOT_FOUND', httpStatus: 404 });
@@ -184,14 +184,14 @@ describe('boarding by ID check', () => {
     test('"QR only" refuses every ID check, and keeps the other settings', async () => {
         const { db, row, bookingId } = await paidPassenger();
         db.businessProfile.rows[0].businessMeta = { cuisine: 'local' };
-        await boarding.setTransitBoardingPolicy(db, { businessUserId: 20, allowIdCheck: false });
+        await boarding.setTransitBoardingPolicy(db, { businessProfileId: 'bp-1', allowIdCheck: false });
         expect(db.businessProfile.rows[0].businessMeta.cuisine).toBe('local');
-        expect(await boarding.getTransitBoardingPolicy(db, { businessUserId: 20 })).toEqual({ allowIdCheck: false });
+        expect(await boarding.getTransitBoardingPolicy(db, { businessProfileId: 'bp-1' })).toEqual({ allowIdCheck: false });
         await expect(board(db, bookingId)).rejects.toMatchObject({ code: 'ID_CHECK_DISABLED' });
         expect(row.status).toBe('CONFIRMED');
-        const m = await boarding.buildTripManifest(db, { tripId: 'trip-1', businessUserId: 20 });
+        const m = await boarding.buildTripManifest(db, { tripId: 'trip-1', businessProfileId: 'bp-1' });
         expect(m.passengers[0].canBoardById).toBe(false);
-        await expect(boarding.setTransitBoardingPolicy(db, { businessUserId: 20, allowIdCheck: 'no' }))
+        await expect(boarding.setTransitBoardingPolicy(db, { businessProfileId: 'bp-1', allowIdCheck: 'no' }))
             .rejects.toMatchObject({ code: 'BAD_REQUEST' });
     });
 });

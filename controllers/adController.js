@@ -6,7 +6,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
-const { parsePagination, buildPageEnvelope } = require('../utils/pagination');
+const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 
 // 1. CREATE AD (With Vendor & Collateral Check)
 exports.createAd = async (req, res) => {
@@ -140,7 +140,7 @@ exports.getMarketplaceAds = async (req, res) => {
             // Pull a wider window so the AI scorer has room to re-rank.
             findArgs.take = Math.min(take * 3, 100);
         } else {
-            findArgs.take = take;
+            findArgs.take = probeTake(take);
             // Phase E2: boosted ads sort first, then by createdAt desc
             findArgs.orderBy = [{ isBoosted: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }];
             if (cursor) {
@@ -150,6 +150,10 @@ exports.getMarketplaceAds = async (req, res) => {
         }
 
         let ads = await prisma.ad.findMany(findArgs);
+        // The extra row fetched beyond the page says whether another page
+        // follows; it is not part of this one (AI mode is one page).
+        let more = false;
+        if (!aiOn) ({ rows: ads, more } = splitProbe(ads, take));
 
         // Phase E2: expire stale boosts on read (lazy cleanup).
         // Ads with isBoosted=true but expired boostExpiresAt get marked
@@ -308,7 +312,15 @@ exports.getMarketplaceAds = async (req, res) => {
             });
         }
 
-        const envelope = buildPageEnvelope(ads, take, mode, page);
+        // The vendor's payment details are read above only to score matches.
+        // This list needs no sign-in, so they are never sent.
+        ads = ads.map((ad) => {
+            if (!ad.vendor || !('paymentDetails' in ad.vendor)) return ad;
+            const { paymentDetails: _details, ...vendor } = ad.vendor;
+            return { ...ad, vendor };
+        });
+
+        const envelope = buildPageEnvelope(ads, take, mode, page, undefined, { more });
         // AI mode is fundamentally single-page: the scorer re-ranks every
         // request, so the same ad can appear on multiple pages or none at
         // all. Force `hasMore=false` + `nextCursor=null` to make the contract
