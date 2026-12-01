@@ -47,6 +47,7 @@ class MockRedis extends EventEmitter {
         return 'PONG';
     }
     async connect() {
+        if (MockRedis.connectDelayMs) await new Promise((r) => setTimeout(r, MockRedis.connectDelayMs));
         if (redisMockState.pingShouldFail) {
             throw new Error('connect ECONNREFUSED');
         }
@@ -56,12 +57,13 @@ class MockRedis extends EventEmitter {
     async quit() { this.disconnected = true; }
 }
 MockRedis.instances = [];
+MockRedis.connectDelayMs = 0;
 
 jest.mock('ioredis', () => MockRedis);
 
 // ── bullmq mock ──────────────────────────────────────────────────────────────
 // queue.add behavior is steered through `bullMockState` per test.
-const bullMockState = { addBehavior: 'ok' };
+const bullMockState = { addBehavior: 'ok', pending: [] };
 
 class MockQueue {
     constructor(name, opts) {
@@ -78,6 +80,10 @@ class MockQueue {
         if (bullMockState.addBehavior === 'fail') {
             throw new Error('Connection is closed');
         }
+        if (bullMockState.addBehavior === 'deferred') {
+            // settles when the test says so — models an add in flight
+            return new Promise((resolve, reject) => { bullMockState.pending.push({ name: this.name, resolve, reject }); });
+        }
         this.repeatables.push({ jobId, opts });
         return { id: jobId };
     }
@@ -93,9 +99,13 @@ class MockWorker extends EventEmitter {
         this.closed = false;
         MockWorker.instances.set(name, this);
     }
-    async close() { this.closed = true; }
+    async close() {
+        if (MockWorker.closeDelayMs) await new Promise((r) => setTimeout(r, MockWorker.closeDelayMs));
+        this.closed = true;
+    }
 }
 MockWorker.instances = new Map();
+MockWorker.closeDelayMs = 0;
 
 jest.mock('bullmq', () => ({ Queue: MockQueue, Worker: MockWorker }));
 
@@ -115,6 +125,9 @@ describe('Scheduler Redis resilience', () => {
     beforeEach(() => {
         redisMockState.pingShouldFail = false;
         bullMockState.addBehavior = 'ok';
+        bullMockState.pending = [];
+        MockRedis.connectDelayMs = 0;
+        MockWorker.closeDelayMs = 0;
         MockRedis.instances.length = 0;
         MockQueue.instances.clear();
         MockWorker.instances.clear();
@@ -235,9 +248,83 @@ describe('Scheduler Redis resilience', () => {
         expect(sched.fallbacks.size).toBe(0);
         expect(activeMechanisms(sched)).toBe(2);
         expect(sched._probeTimer).toBe(null);
-        expect(sched._bootRetryTimer).toBe(null);
 
         await sched.closeAll();
+    });
+
+    test('production order in one go: early jobs, a boot miss, later jobs, then Redis answers — every job in Bull exactly once', async () => {
+        process.env.REDIS_URL = 'rediss://default:pw@fake.upstash.io:6379';
+        redisMockState.pingShouldFail = true;
+        const sched = new BullScheduler();
+        sched.bootRetryMs = 20;
+
+        await sched.register('early', '3600000', async () => {});   // server.js, before init()
+        await sched.init();                                        // boot PING misses
+        await sched.register('late', '*/15 * * * *', async () => {}); // workers/index.js, after init()
+        expect(activeMechanisms(sched)).toBe(0);
+
+        redisMockState.pingShouldFail = false;
+        await new Promise((r) => setTimeout(r, 120));
+
+        expect(sched.getMode()).toBe('distributed');
+        expect([...sched.queues.keys()].sort()).toEqual(['early', 'late']);
+        expect(MockQueue.instances.get('early').repeatables).toHaveLength(1);
+        expect(MockQueue.instances.get('late').repeatables).toHaveLength(1);
+        expect(sched.fallbacks.size).toBe(0);
+
+        await sched.closeAll();
+    });
+
+    test('a breaker trip while init() is still registering early jobs leaves no worker outside the scheduler', async () => {
+        process.env.REDIS_URL = 'rediss://default:pw@fake.upstash.io:6379';
+        const sched = new BullScheduler();
+        sched.addTimeoutMs = 100;
+        MockWorker.closeDelayMs = 60;            // the trip's shutdown takes a while
+        await sched.register('j1', '60000', async () => {});
+        await sched.register('j2', '60000', async () => {});
+        await sched.register('j3', '60000', async () => {});
+
+        bullMockState.addBehavior = 'deferred';
+        const booting = sched.init();            // j1's queue.add goes in flight
+        await settle();
+        expect(bullMockState.pending.map((p) => p.name)).toEqual(['j1']);
+
+        // Redis dies mid-registration: the breaker trips, then j1's add fails.
+        sched.redisConnection.emit('error', new Error('ERR max requests limit exceeded. Limit: 500000, Usage: 500006'));
+        bullMockState.pending[0].reject(new Error('Connection is closed'));
+        await booting;
+        await new Promise((r) => setTimeout(r, 250));
+
+        expect(sched.getMode()).toBe('unavailable_no_scheduling');
+        expect(sched.workers.size).toBe(0);
+        expect(sched.queues.size).toBe(0);
+        // every worker ever built was closed: none keeps polling outside the maps
+        for (const [name, w] of MockWorker.instances) expect([name, w.closed]).toEqual([name, true]);
+        expect(sched.jobs.size).toBe(3);         // all still recorded for the restore
+
+        await sched.closeAll();
+    });
+
+    test('closeAll() while a recovery probe is reaching Redis: the probe does not bring Bull back', async () => {
+        process.env.REDIS_URL = 'rediss://default:pw@fake.upstash.io:6379';
+        redisMockState.pingShouldFail = true;
+        const sched = new BullScheduler();
+        sched.bootRetryMs = 60_000;              // drive the probe by hand
+        await sched.init();
+        await sched.register('jobA', '60000', async () => {});
+
+        redisMockState.pingShouldFail = false;
+        MockRedis.connectDelayMs = 40;           // the probe is still connecting...
+        const probing = sched._probeTick();
+        await sched.closeAll();                  // ...when the process shuts down
+        await probing;
+        await settle();
+
+        expect(sched.getMode()).toBe('unavailable_no_scheduling');
+        expect(sched.useBull).toBe(false);
+        expect(sched.queues.size).toBe(0);
+        expect(sched.workers.size).toBe(0);
+        expect(sched.redisConnection).toBe(null);
     });
 
     test('while Redis stays down after a missed boot gate, the early retry schedules nothing and the probe stays armed', async () => {

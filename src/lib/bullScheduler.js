@@ -137,6 +137,7 @@ class BullScheduler {
         this._transitioning = false;    // serializes exactly-once mode switches
         this._probeTimer = null;
         this._bootRetryTimer = null;
+        this._closed = false;           // set by closeAll(); stops probes and restores in flight
         this._consecutiveErrors = 0;
         this._workerErrorLogAt = new Map(); // name → last logged error ts (throttle)
         // Instance-level knobs (env-overridable; tests shrink them). These bound
@@ -351,7 +352,7 @@ class BullScheduler {
      * billed by Upstash, so probing a quota-dead Redis costs nothing.
      */
     async _probeTick() {
-        if (this._transitioning || !this.breakerTripped || !process.env.REDIS_URL) return;
+        if (this._closed || this._transitioning || !this.breakerTripped || !process.env.REDIS_URL) return;
         let probe = null;
         try {
             // Same validated factory as every other scheduler connection: a
@@ -380,7 +381,10 @@ class BullScheduler {
      * failure we land back in fallback with every job still scheduled.
      */
     async _restoreBull() {
-        if (this._transitioning) return;
+        // Only from a tripped breaker: a second, overlapping probe must not
+        // restore again over a restore that already succeeded (it would replace
+        // and leak the live connection).
+        if (this._closed || this._transitioning || !this.breakerTripped) return;
         this._transitioning = true;
         try {
             const { Queue, Worker } = require('bullmq');
@@ -395,6 +399,8 @@ class BullScheduler {
             } finally {
                 if (restorePing) { try { restorePing.disconnect(); } catch (_) { /* already gone */ } }
             }
+            // closeAll() ran while this restore was waiting on Redis: stay shut.
+            if (this._closed) return;
 
             // Close every fallback timer FIRST — a job must never tick through
             // both mechanisms at once.
@@ -468,6 +474,12 @@ class BullScheduler {
 
     /** Put one recorded job into the current mode's mechanism, or refuse it. */
     async _schedule(name) {
+        // A mode switch is in progress. A trip has already taken its list of
+        // workers to close, so a Queue/Worker built now would be dropped from
+        // the maps unclosed and keep polling outside the scheduler. The job is
+        // recorded; the transition places it (a trip leaves it for the restore,
+        // and a restore walks the live registry).
+        if (this._transitioning) return;
         const { cronExpr, handler, opts } = this.jobs.get(name);
 
         if (this.useBull) {
@@ -675,6 +687,7 @@ class BullScheduler {
      */
     async closeAll() {
         logger.info('[BullScheduler] Shutting down...');
+        this._closed = true;   // a probe or restore already in flight must not bring Bull back
         await this._stopProbe();
         this._shutdownFallbacks();
         if (!this.useBull) return;
