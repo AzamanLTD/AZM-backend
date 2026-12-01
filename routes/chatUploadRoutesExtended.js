@@ -9,7 +9,8 @@
  *   POST /api/chat/upload/document — 25MB document upload → Cloudinary
  *   POST /api/chat/upload-media    — Legacy 8MB image-only (kept for old builds)
  *   POST /api/chat/link-preview    — Fetch OpenGraph metadata for a URL
- *   POST /api/business/upload/image — Business image upload → Cloudinary
+ *   POST /api/chat/business-upload — closed (410); business pictures go to
+ *                                    /api/business/upload/image
  *   POST /api/vendor/upload-docs   — Vendor KYC documents → Cloudinary
  */
 const express = require('express');
@@ -192,23 +193,17 @@ router.post('/upload-media', chatMediaUpload.any(), async (req, res) => {
     }
 });
 
-// ── POST /api/business/upload/image ─────────────────────────────────────────
-router.post('/business-upload', protect, chatImageUpload.single('file'), async (req, res) => {
-    if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
-    try {
-        const folder = req.query.folder === 'logos' ? 'business/logos'
-                     : req.query.folder === 'kyb'   ? 'business/kyb'
-                     : 'business/products';
-        const { url } = await uploadToCloudinary(req.file, folder);
-        res.status(200).json({
-            success: true, url, mimeType: req.file.mimetype,
-            size: req.file.size, filename: req.file.originalname
-        });
-    } catch (err) {
-        logger.error({ err }, 'Business image upload error');
-        res.status(500).json({ success: false, message: 'Upload failed' });
-    }
-});
+// ── POST /api/chat/business-upload (CLOSED) ─────────────────────────────────
+// A copy of the business image upload that checked only that the caller was
+// signed in, so any customer could put any image into the business products
+// folder. No client calls it: the app uploads to /api/business/upload/image
+// (src/routes/index.js), which decides who may upload before the file is
+// read, and the portals upload straight to Cloudinary. It answers 410 without
+// reading the request body.
+router.post('/business-upload', (req, res) => res.status(410).json({
+    success: false,
+    message: 'This upload address is closed. Upload business pictures to /api/business/upload/image.',
+}));
 
 // ── POST /api/vendor/upload-docs ─────────────────────────────────────────────
 const vendorDocsDir = 'uploads/vendor/';

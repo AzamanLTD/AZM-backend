@@ -25,7 +25,10 @@ const MAX_IMAGE_URLS = 10;
 const MAX_URL_LENGTH = 2048;
 const MAX_STUDIO_BYTES = 4096;
 
-const PHOTO_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif']);
+// The picture types the business upload accepts, for products, logos and KYB
+// papers alike. GIF is in: the app sends .gif files as image/gif. SVG is not:
+// it is a document that can carry script, not a picture.
+const PHOTO_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/heic', 'image/heif']);
 const isAllowedPhotoMime = (mime) => PHOTO_MIMES.has(String(mime || '').toLowerCase());
 
 const _isHttpsUrl = (value) => {
@@ -37,21 +40,24 @@ const _isHttpsUrl = (value) => {
     }
 };
 
-// imageUrls: up to ten strings. (Kept as permissive as it has always been
-// about what the strings are: existing products carry URLs from several
-// hosts, and local development serves uploads over http.)
+// imageUrls: up to ten https addresses. Anything else (http, javascript:,
+// data:, a bare path) is refused: these are shown to every customer.
 const cleanImageUrls = (imageUrls) => {
     if (!Array.isArray(imageUrls) || !imageUrls.every((u) => typeof u === 'string')) {
         throw new Error('imageUrls must be an array of strings.');
     }
     if (imageUrls.length > MAX_IMAGE_URLS) throw new Error('imageUrls max 10 items.');
     if (imageUrls.some((u) => u.length > MAX_URL_LENGTH)) throw new Error('An image URL is too long.');
+    if (!imageUrls.every(_isHttpsUrl)) {
+        throw new Error('Each image URL must be an https:// address.');
+    }
     return imageUrls;
 };
 
 // media: null clears it. Otherwise only the two known keys are kept, the
 // cut-out must be an https URL, and the edit record must be a small plain
-// object (it is shown to nobody; it lets the picture be reopened and changed).
+// object (it lets the picture be reopened and changed; public product
+// responses leave it out, see publicProductView).
 const cleanProductMedia = (media) => {
     if (media === null) return null;
     if (typeof media !== 'object' || Array.isArray(media)) throw new Error('media must be an object.');
@@ -80,34 +86,79 @@ const cleanProductMedia = (media) => {
 
 // Express middleware for POST /api/business/upload/image, placed before the
 // file is read. A product picture (the default folder) may be uploaded only
-// by someone who acts for a business: its owner, or staff holding a right in
-// PRODUCT_PHOTO_WORK. Logos and KYB papers are uploaded while a business is
-// being registered, before any profile exists, so they stay open to any
+// by someone who acts for a business: its owner, staff holding a right in
+// PRODUCT_PHOTO_WORK, or an admin looking in (x-admin-business-id) whose role
+// may change the business. Logos and KYB papers are uploaded while a business
+// is being registered, before any profile exists, so they stay open to any
 // signed-in user.
 const requireProductPhotoUploader = async (req, res, next) => {
     try {
         const folder = req.query && req.query.folder;
         if (folder === 'logos' || folder === 'kyb') return next();
         const { actorProfile } = require('./businessActor');
-        const profile = await actorProfile(req.app.get('prisma'), req.user, PRODUCT_PHOTO_WORK, { id: true });
+        // The request, not req.user: an admin looking in is then answered
+        // (and their change logged) as on every other product route.
+        const profile = await actorProfile(req.app.get('prisma'), req, PRODUCT_PHOTO_WORK, { id: true });
         if (!profile) {
             return res.status(403).json({
                 success: false,
                 message: 'You are not allowed to upload product photos for a business.',
             });
         }
-        req.photoBusinessProfileId = profile.id;
         return next();
     } catch (err) {
+        if (err && err.status === 503) {
+            return res.status(503).json({ success: false, message: err.message });
+        }
         return res.status(500).json({ success: false, message: 'Upload failed' });
     }
+};
+
+// Product rights that already show the whole product row (price, cost,
+// stock, supplier). PRODUCT_PHOTO_RIGHT is not one of them.
+const PRODUCT_FULL_READ = ['restaurant.menu.view', 'restaurant.menu.manage', 'retail.view', 'retail.manage'];
+
+// Does this actor (services/businessActor) hold the photo right and no
+// product right that shows the whole row? Owners ('*'), staff with a menu or
+// retail right, and admins looking in are not photo-only.
+const isPhotoOnlyActor = (actor) => {
+    if (!actor || actor.isAdmin) return false;
+    const { hasPermission } = require('./businessActor');
+    return !hasPermission(actor.permissions, PRODUCT_FULL_READ)
+        && hasPermission(actor.permissions, [PRODUCT_PHOTO_RIGHT]);
+};
+
+// What photo work needs of a product, and nothing commercial: no prices,
+// cost, stock, supplier, sales figures or options.
+const photoWorkView = (product) => (product ? {
+    id: product.id,
+    name: product.name,
+    category: product.category ?? null,
+    imageUrls: Array.isArray(product.imageUrls) ? product.imageUrls : [],
+    media: product.media ?? null,
+    isActive: product.isActive,
+} : product);
+
+// A product as the public sees it: media.studio (the edit record, for the
+// business's own Photo Studio) is left out; the cut-out stays.
+const publicProductView = (product) => {
+    if (!product || !product.media || typeof product.media !== 'object' || !('studio' in product.media)) {
+        return product;
+    }
+    const media = { ...product.media };
+    delete media.studio;
+    return { ...product, media: Object.keys(media).length ? media : null };
 };
 
 module.exports = {
     PRODUCT_PHOTO_RIGHT,
     PRODUCT_PHOTO_WORK,
+    PRODUCT_FULL_READ,
     isAllowedPhotoMime,
     cleanImageUrls,
     cleanProductMedia,
     requireProductPhotoUploader,
+    isPhotoOnlyActor,
+    photoWorkView,
+    publicProductView,
 };

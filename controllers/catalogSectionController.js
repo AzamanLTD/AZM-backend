@@ -180,11 +180,13 @@ exports.getPublicMenu = async (req, res) => {
             orderBy: { totalOrders: 'desc' },
         });
 
+        // PUBLIC: products without media.studio (services/productMedia).
+        const { publicProductView } = require('../services/productMedia');
         return res.status(200).json({
             success: true,
             locationId: requestedLocationId,
-            sections,
-            uncategorised,
+            sections: sections.map((s) => ({ ...s, products: (s.products || []).map(publicProductView) })),
+            uncategorised: uncategorised.map(publicProductView),
         });
     } catch (err) {
         logger.error({ err: err }, '[getPublicMenu]');

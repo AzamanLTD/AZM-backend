@@ -359,15 +359,22 @@ const deleteProduct = async (prisma, { productId, businessProfileId }) => {
 
 // A product's pictures, and only its pictures: what someone holding just
 // the product-photos right may change. Name, price, options and stock are
-// untouched whatever else the request carries.
+// untouched whatever else the request carries. A deleted product (deleteProduct
+// sets isActive false) is refused: its pictures are not photo work any more.
 const updateProductPhotos = async (prisma, { productId, businessProfileId, imageUrls, media }) => {
     if (!productId) throw new Error('productId is required.');
     const product = await prisma.businessProduct.findUnique({
         where: { id: productId },
-        select: { id: true, businessProfileId: true },
+        select: { id: true, businessProfileId: true, isActive: true },
     });
     if (!product) throw new Error('Product not found.');
     if (product.businessProfileId !== businessProfileId) throw new Error('You do not own this product.');
+    if (product.isActive === false) {
+        throw Object.assign(
+            new Error('This product has been deleted, so its photos cannot be changed. Restore the product first.'),
+            { status: 409 },
+        );
+    }
 
     const data = {};
     if (imageUrls !== undefined) data.imageUrls = cleanImageUrls(imageUrls);

@@ -16,6 +16,7 @@ const reservationController = require('./reservationController');
 const { startOfUtcDay, findNightlyRates } = require('../services/hotelPricingService');
 const { bookingEscrowFee } = require('../services/bookingEscrowService');
 const priceService = require('../services/businessPriceService');
+const { publicProductView } = require('../services/productMedia');
 
 function toPublicRoom(room) {
     return {
@@ -104,7 +105,8 @@ exports.getBusinessDetail = async (req, res) => {
     }
 
     const isHotel = business.category === 'HOSPITALITY';
-    const products = business.products.map((product) => ({
+    // PUBLIC: no media.studio (services/productMedia publicProductView).
+    const products = business.products.map(publicProductView).map((product) => ({
         ...product,
         priceUsdc: Number(product.priceUsdc),
         totalRevenue: Number(product.totalRevenue),

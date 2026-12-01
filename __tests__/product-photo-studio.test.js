@@ -72,11 +72,11 @@ describe('the product-photos right', () => {
 });
 
 describe('what may be uploaded', () => {
-    test('pictures only', () => {
-        for (const mime of ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'IMAGE/JPEG']) {
+    test('pictures only: GIF yes (the app sends .gif as image/gif), SVG no', () => {
+        for (const mime of ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/heic', 'image/heif', 'IMAGE/JPEG', 'Image/GIF']) {
             expect(isAllowedPhotoMime(mime)).toBe(true);
         }
-        for (const mime of ['image/svg+xml', 'image/gif', 'application/pdf', 'text/html', '', undefined]) {
+        for (const mime of ['image/svg+xml', 'application/pdf', 'text/html', 'image/x-icon', '', undefined]) {
             expect(isAllowedPhotoMime(mime)).toBe(false);
         }
     });
@@ -90,6 +90,38 @@ describe('imageUrls', () => {
         expect(() => cleanImageUrls([1])).toThrow('array of strings');
         expect(() => cleanImageUrls(Array(11).fill('https://cdn.example/a.jpg'))).toThrow('max 10');
         expect(() => cleanImageUrls(['https://cdn.example/' + 'a'.repeat(3000)])).toThrow('too long');
+    });
+
+    test('https addresses only: javascript:, data:, http and bare paths are refused', () => {
+        for (const bad of [
+            'javascript:alert(1)',
+            'JAVASCRIPT:alert(1)',
+            'data:image/png;base64,AAAA',
+            'http://cdn.example/a.jpg',
+            'ftp://cdn.example/a.jpg',
+            '//cdn.example/a.jpg',
+            '/uploads/a.jpg',
+            'a.jpg',
+            '',
+        ]) {
+            expect(() => cleanImageUrls(['https://cdn.example/ok.jpg', bad])).toThrow('Each image URL must be an https:// address.');
+        }
+        expect(cleanImageUrls(['HTTPS://res.cloudinary.com/x/image/upload/a.jpg']))
+            .toEqual(['HTTPS://res.cloudinary.com/x/image/upload/a.jpg']);
+    });
+
+    test('the full product create and update refuse them the same way, before anything is written', async () => {
+        const prisma = fakePrisma({
+            businesses: [BIZ],
+            products: { p1: { id: 'p1', businessProfileId: 'biz-1', businessProfile: { businessName: 'B' } } },
+        });
+        await expect(productService.updateProduct(prisma, {
+            productId: 'p1', businessProfileId: 'biz-1', updates: { imageUrls: ['javascript:alert(1)'] },
+        })).rejects.toThrow('https:// address');
+        await expect(productService.createProduct(prisma, {
+            businessProfileId: 'biz-1', name: 'Jollof', priceUsdc: 2, imageUrls: ['data:image/png;base64,AAAA'],
+        })).rejects.toThrow('https:// address');
+        expect(prisma.updates).toHaveLength(0);
     });
 });
 
@@ -180,6 +212,60 @@ describe('changing a product\'s pictures', () => {
         })).rejects.toThrow('https URL');
         expect(prisma.updates).toHaveLength(0);
     });
+
+    test('a deleted product (isActive false) is refused with 409, and nothing is written', async () => {
+        const prisma = fakePrisma({ products: { gone: { id: 'gone', businessProfileId: 'biz-1', isActive: false } } });
+        const err = await productService.updateProductPhotos(prisma, {
+            productId: 'gone', businessProfileId: 'biz-1', imageUrls: ['https://cdn.example/a.jpg'],
+        }).catch((e) => e);
+        expect(err.message).toBe('This product has been deleted, so its photos cannot be changed. Restore the product first.');
+        expect(err.status).toBe(409);
+        expect(prisma.updates).toHaveLength(0);
+    });
+});
+
+describe('what photo-only staff are sent, and what the public is sent', () => {
+    const {
+        isPhotoOnlyActor, photoWorkView, publicProductView, PRODUCT_FULL_READ,
+    } = require('../services/productMedia');
+
+    test('photo-only means the photo right and no menu or retail right; owners and admins never are', () => {
+        expect(PRODUCT_FULL_READ).toEqual(['restaurant.menu.view', 'restaurant.menu.manage', 'retail.view', 'retail.manage']);
+        expect(isPhotoOnlyActor({ permissions: ['products.photos.manage'] })).toBe(true);
+        expect(isPhotoOnlyActor({ permissions: ['products.photos.manage', 'shifts.view'] })).toBe(true);
+        for (const right of PRODUCT_FULL_READ) {
+            expect(isPhotoOnlyActor({ permissions: ['products.photos.manage', right] })).toBe(false);
+        }
+        expect(isPhotoOnlyActor({ isOwner: true, permissions: ['*'] })).toBe(false);
+        expect(isPhotoOnlyActor({ isAdmin: true, permissions: ['*'] })).toBe(false);
+        expect(isPhotoOnlyActor({ isAdmin: true, permissions: [] })).toBe(false);
+        expect(isPhotoOnlyActor(null)).toBe(false);
+    });
+
+    test('photo work gets id, name, category, pictures, media and active state, nothing commercial', () => {
+        const row = {
+            id: 'p1', businessProfileId: 'biz-1', name: 'Jollof', category: 'FOOD_BEVERAGE', isActive: true,
+            imageUrls: ['https://cdn.example/a.jpg'], media: { cutoutUrl: 'https://cdn.example/c.png', studio: { frame: 'square' } },
+            priceUsdc: '2.5', priceGhs: '30.00', costPrice: '1.1', supplierId: 'sup-1', stockQty: 40, lowStockThreshold: 5,
+            sku: 'SKU1', barcode: '123', totalOrders: 9, totalRevenue: '22.5', variants: [], modifierGroups: [],
+        };
+        expect(photoWorkView(row)).toEqual({
+            id: 'p1', name: 'Jollof', category: 'FOOD_BEVERAGE', isActive: true,
+            imageUrls: ['https://cdn.example/a.jpg'], media: { cutoutUrl: 'https://cdn.example/c.png', studio: { frame: 'square' } },
+        });
+        expect(photoWorkView({ id: 'p2', name: 'Bare', isActive: false })).toEqual({
+            id: 'p2', name: 'Bare', category: null, imageUrls: [], media: null, isActive: false,
+        });
+    });
+
+    test('the public view leaves out media.studio and keeps the cut-out', () => {
+        const row = { id: 'p1', costPrice: '1', media: { cutoutUrl: 'https://cdn.example/c.png', studio: { frame: 'square' } } };
+        expect(publicProductView(row)).toEqual({ id: 'p1', costPrice: '1', media: { cutoutUrl: 'https://cdn.example/c.png' } });
+        expect(row.media.studio).toEqual({ frame: 'square' });   // the row itself is not changed
+        expect(publicProductView({ id: 'p2', media: { studio: { frame: 'square' } } })).toEqual({ id: 'p2', media: null });
+        expect(publicProductView({ id: 'p3', media: null })).toEqual({ id: 'p3', media: null });
+        expect(publicProductView(null)).toBeNull();
+    });
 });
 
 describe('the photos-only route', () => {
@@ -254,13 +340,18 @@ describe('uploading: who is let in before the file is read', () => {
     const call = async ({ folder, prisma, user = { id: 'u1', role: 'USER' } }) => {
         const r = res();
         let passed = false;
-        await requireProductPhotoUploader(
-            { query: folder ? { folder } : {}, user, app: { get: () => prisma } },
-            r,
-            () => { passed = true; },
-        );
-        return { r, passed };
+        const req = { method: 'POST', query: folder ? { folder } : {}, user, app: { get: () => prisma } };
+        await requireProductPhotoUploader(req, r, () => { passed = true; });
+        return { r, passed, req };
     };
+
+    test('sets nothing on the request for later (no leftover business id)', async () => {
+        const { passed, req } = await call({
+            folder: 'products', prisma: fakePrisma({ businesses: [BIZ] }), user: { id: 'owner-1', role: 'USER' },
+        });
+        expect(passed).toBe(true);
+        expect(Object.keys(req).sort()).toEqual(['app', 'method', 'query', 'user']);
+    });
 
     test('a signed-in user with no business cannot upload product pictures', async () => {
         for (const folder of [undefined, 'products', 'anything-else']) {
