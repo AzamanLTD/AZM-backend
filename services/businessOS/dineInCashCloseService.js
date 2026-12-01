@@ -226,10 +226,11 @@ class DineInCashCloseService {
 
                     // Tax: every default preset of the business, oldest first,
                     // the same rule as the till (services/businessOS/saleTax.js).
-                    // It took only the oldest default. A flat preset applies only
-                    // in the tab's own currency (a legacy untagged tab is USDC);
-                    // one with no currency, or another, is returned in taxLines
-                    // as not applied, with the reason.
+                    // It took only the oldest default. A flat preset stated in
+                    // another currency than the tab's (a legacy untagged tab is
+                    // USDC) is returned in taxLines as not applied, with the
+                    // reason; one with no currency applies in the tab's currency,
+                    // as it always did, marked currencyAssumed.
                     // r39/P1 — the Decimal subtotal feeds the exact tax
                     // authority directly; no JS Number round-trip (the old
                     // path computed 6dp float tax and re-parsed it).

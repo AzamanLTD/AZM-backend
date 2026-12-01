@@ -106,6 +106,31 @@ describe('GET /api/business-os/analytics/customer', () => {
         }
     });
 
+    // The live till recorded every sale against the cashier, so production
+    // holds till sales whose customer is a member of staff. They are walk-in
+    // sales here too, not a customer who keeps coming back.
+    test('an old till sale recorded against the cashier is a walk-in, not a customer', async () => {
+        const CASHIER = 9;
+        const tillSales = [
+            { customerId: CASHIER, orderRef: 'POS-MGK3X1-AB12C', status: 'COMPLETED', currency: null, amountUsdc: '4.00000000', amountGhs: null },
+            { customerId: CASHIER, orderRef: 'POS-1764500000000-42', status: 'COMPLETED', currency: null, amountUsdc: '6.00000000', amountGhs: null },
+        ].map((o) => ({ ...o, businessProfileId: BIZ, createdAt: new Date() }));
+        ORDERS.push(...tillSales);
+        try {
+            const { data } = (await request(app()).get('/api/business-os/analytics/customer').set('Authorization', auth)).body;
+            expect(data).toEqual(expect.objectContaining({
+                totalOrders: 6,
+                uniqueCustomers: 3,     // not the cashier
+                walkInOrders: 2,
+                ordersUsdc: 4,
+                revenueUsdc: 50,        // still revenue: 10 + 30 + 4 + 6
+            }));
+            expect(data.repeatRate).toBeCloseTo(100 / 3, 5); // the cashier is no repeat customer
+        } finally {
+            ORDERS.splice(ORDERS.length - tillSales.length, tillSales.length);
+        }
+    });
+
     test('a figure that cannot be computed is null, not 0', async () => {
         const only = ORDERS.splice(0, ORDERS.length);
         ORDERS.push({ customerId: null, status: 'COMPLETED', currency: 'GHS', amountUsdc: null, amountGhs: '10.00', businessProfileId: BIZ, createdAt: new Date() });
@@ -132,6 +157,9 @@ describe('GET /api/business-os/analytics/predictive', () => {
             // Two walk-in sales with the same gap: nobody's, so nobody at risk.
             { customerId: null, createdAt: old(28), amountUsdc: null, status: 'COMPLETED' },
             { customerId: null, createdAt: old(27), amountUsdc: null, status: 'COMPLETED' },
+            // Two old till sales recorded against the cashier (9): not a customer either.
+            { customerId: 9, orderRef: 'POS-A', createdAt: old(28), amountUsdc: '4', status: 'COMPLETED' },
+            { customerId: 9, orderRef: 'POS-B', createdAt: old(27), amountUsdc: '4', status: 'COMPLETED' },
         ];
         const a = app();
         const prisma = a.get('prisma');

@@ -10,6 +10,7 @@
 
 const logger = require('../src/config/logger');
 const { Prisma } = require('@prisma/client');
+const { excludingTillOrders } = require('../src/lib/tillOrder');
 const { migrateLayout, generateEmptyLayout } = require('./storefrontSchemaMigration');
 const { validateStudioDocument } = require('./storefrontStudioValidation');
 
@@ -648,12 +649,17 @@ async function getAnalytics(prisma, businessProfileId, options = {}) {
   // Order stats: count orders placed from the storefront in the date range.
   // totalOrderValue is the USDC figure it always was; a cedi order carries no
   // USDC amount, so the cedis are their own exact figure beside it, never added in.
+  // Till sales were not placed from the storefront and are left out: every
+  // cedi till sale would otherwise land in the storefront's cedi figure.
+  // BusinessOrder has no field that names the storefront itself, so "not a
+  // till sale" is the limit that can be stated (src/lib/tillOrder.js).
   const orderStats = { totalOrders: 0, totalOrderValue: 0, totalOrderValueByCurrency: { USDC: '0.00000000', GHS: '0.00' }, pendingOrders: 0 };
   try {
     const orders = await prisma.businessOrder.findMany({
       where: {
         businessProfileId,
         createdAt: { gte: startDate },
+        ...excludingTillOrders(),
       },
       select: { id: true, status: true, amountUsdc: true, amountGhs: true, currency: true },
     });

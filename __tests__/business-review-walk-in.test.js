@@ -44,6 +44,30 @@ test.each([
     expect(writes).toEqual([]);
 });
 
+// Production holds till sales from before walk-ins had no customer: the live
+// till recorded every one against the cashier. Such an order still carries the
+// cashier's id, and is refused all the same: a till sale is never a purchase
+// to review, whoever it was recorded against.
+test.each([
+    ['the live till', 'POS-MGK3X1-AB12C'],
+    ['the retired cash-sale route and sync outbox', 'POS-1764500000000-42'],
+])('an old till sale from %s, recorded against the cashier, cannot be reviewed by them', async (_from, orderRef) => {
+    const { prisma, writes } = prismaWith({ ...walkIn, orderRef, customerId: 7 });
+    await expect(createReview(prisma, {
+        businessProfileId: 'biz-1', reviewerId: 7, rating: 5, sourceType: 'ORDER', orderId: 'o-walk',
+    })).rejects.toThrow('A till sale cannot be reviewed.');
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+});
+
+test('a storefront order is still reviewed by its customer', async () => {
+    const { prisma, writes } = prismaWith({ ...walkIn, orderRef: 'ORD-MGK3X1-9F2A1B', customerId: 40 });
+    await createReview(prisma, {
+        businessProfileId: 'biz-1', reviewerId: 40, rating: 4, sourceType: 'ORDER', orderId: 'o-walk',
+    });
+    expect(writes).toContain('businessReview.create');
+});
+
 test('an order still needs its own customer to review it', async () => {
     const { prisma } = prismaWith({ ...walkIn, customerId: 40 });
     await expect(createReview(prisma, {

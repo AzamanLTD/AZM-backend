@@ -4,6 +4,9 @@ const { Prisma } = require('@prisma/client');
 const router = require('express').Router();
 const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
+// A customer's own orders never include a till sale: old ones carry the
+// cashier's id, and they are not the cashier's purchases.
+const { excludingTillOrders } = require('../src/lib/tillOrder');
 const {
   validateConfiguredProduct,
   configuredUnitPrice,
@@ -399,6 +402,7 @@ router.get('/me/orders', protect, protectActive, async (req, res, next) => {
 
     const where = {
       customerId: req.user.id,
+      ...excludingTillOrders(),
       ...(status ? { status } : {}),
       ...(cursor ? { OR: [{ createdAt: { lt: cursor.createdAt } }, { createdAt: cursor.createdAt, id: { lt: cursor.id } }] } : {}),
     };
@@ -421,7 +425,7 @@ router.get('/me/orders/:orderId', protect, protectActive, async (req, res, next)
   try {
     const prisma = req.app.get('prisma');
     const order = await prisma.businessOrder.findFirst({
-      where: { id: req.params.orderId, customerId: req.user.id },
+      where: { id: req.params.orderId, customerId: req.user.id, ...excludingTillOrders() },
       include: { items: true, escrow: true, ticket: true, businessProfile: { select: { id: true, businessName: true, category: true, logoUrl: true } } },
     });
     if (!order) return res.status(404).json({ success: false, message: 'Order not found.' });
@@ -438,9 +442,10 @@ router.get('/:businessProfileId/orders', protect, protectActive, async (req, res
     const { businessProfileId } = req.params;
     const take = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 50);
     const skip = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+    const where = { businessProfileId, customerId: req.user.id, ...excludingTillOrders() };
     const [orders, total] = await Promise.all([
-      prisma.businessOrder.findMany({ where: { businessProfileId, customerId: req.user.id }, include: { items: true, escrow: true }, orderBy: { createdAt: 'desc' }, take, skip }),
-      prisma.businessOrder.count({ where: { businessProfileId, customerId: req.user.id } }),
+      prisma.businessOrder.findMany({ where, include: { items: true, escrow: true }, orderBy: { createdAt: 'desc' }, take, skip }),
+      prisma.businessOrder.count({ where }),
     ]);
     await attachVariantSnapshotsToOrders(prisma, orders);
     return res.json({ success: true, data: { orders, total, hasMore: skip + orders.length < total } });
@@ -452,7 +457,7 @@ router.get('/:businessProfileId/orders', protect, protectActive, async (req, res
 router.get('/:businessProfileId/orders/:orderId', protect, protectActive, async (req, res, next) => {
   try {
     const prisma = req.app.get('prisma');
-    const order = await prisma.businessOrder.findFirst({ where: { id: req.params.orderId, businessProfileId: req.params.businessProfileId, customerId: req.user.id }, include: { items: true, escrow: true, ticket: true } });
+    const order = await prisma.businessOrder.findFirst({ where: { id: req.params.orderId, businessProfileId: req.params.businessProfileId, customerId: req.user.id, ...excludingTillOrders() }, include: { items: true, escrow: true, ticket: true } });
     if (!order) return res.status(404).json({ success: false, message: 'Order not found.' });
     await attachVariantSnapshots(prisma, order);
     return res.json({ success: true, data: { order } });

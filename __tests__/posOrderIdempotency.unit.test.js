@@ -69,11 +69,12 @@ describe('PosOrderService idempotency intent binding', () => {
             paymentMethod: 'CASH', cashGiven: 50, idempotencyKey: 'same-key',
         })).rejects.toThrow('Idempotency key already used for a different POS request.');
         expect(prisma.$transaction).not.toHaveBeenCalled();
-        // The key is looked up within this business only. It was looked up
-        // across every business, so another business's sale under the same key
-        // refused this one for good.
+        // The key is looked up within this business only, among its till
+        // sales. It was looked up across every business, so another business's
+        // sale under the same key refused this one for good; and a storefront
+        // order carrying the same key is not a till sale to replay.
         expect(prisma.businessOrder.findFirst).toHaveBeenCalledWith({
-            where: { businessProfileId: 'biz-1', idempotencyKey: 'same-key' },
+            where: { businessProfileId: 'biz-1', idempotencyKey: 'same-key', orderRef: { startsWith: 'POS-' } },
             orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         });
         // The fingerprint is read from the sale's own ledger row, never from a
@@ -100,8 +101,11 @@ describe('PosOrderService idempotency intent binding', () => {
                 findFirst: jest.fn().mockResolvedValue({
                     metadata: {
                         posIdempotencyFingerprint: fingerprint(intent), currency: 'GHS', subtotal: '40.00', tax: '1.00',
-                        taxLines: [{ name: 'NHIL', type: 'PERCENTAGE', value: '2.5', currency: null, computedAmount: '1.00000000' }],
-                        taxLinesNotApplied: [{ name: 'Levy', type: 'FLAT', value: '2', currency: null, reason: 'FLAT_TAX_CURRENCY_NOT_SET' }],
+                        taxLines: [
+                            { name: 'NHIL', type: 'PERCENTAGE', value: '2.5', currency: null, computedAmount: '0.50000000' },
+                            { name: 'Levy', type: 'FLAT', value: '0.5', currency: null, currencyAssumed: true, computedAmount: '0.50000000' },
+                        ],
+                        taxLinesNotApplied: [{ name: 'Dollar fee', type: 'FLAT', value: '1', currency: 'USDC', reason: 'FLAT_TAX_OTHER_CURRENCY' }],
                     },
                 }),
             },
@@ -129,10 +133,11 @@ describe('PosOrderService idempotency intent binding', () => {
             change: '9.00',
             // The tax lines the sale was recorded with, the one not applied included.
             taxLines: [
-                { name: 'NHIL', type: 'PERCENTAGE', value: '2.5', currency: null, applied: true, amount: '1.00' },
+                { name: 'NHIL', type: 'PERCENTAGE', value: '2.5', currency: null, applied: true, amount: '0.50' },
+                { name: 'Levy', type: 'FLAT', value: '0.5', currency: null, currencyAssumed: true, applied: true, amount: '0.50' },
                 {
-                    name: 'Levy', type: 'FLAT', value: '2', currency: null, applied: false, amount: null,
-                    reason: 'FLAT_TAX_CURRENCY_NOT_SET', message: expect.stringContaining('no currency'),
+                    name: 'Dollar fee', type: 'FLAT', value: '1', currency: 'USDC', applied: false, amount: null,
+                    reason: 'FLAT_TAX_OTHER_CURRENCY', message: expect.stringContaining('in USDC'),
                 },
             ],
             lines: [{ productId: 'prod-1', name: 'Meal', quantity: 2, unitPrice: '20.00', lineTotal: '40.00' }],

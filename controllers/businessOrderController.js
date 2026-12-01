@@ -14,6 +14,7 @@
 
 const logger = require('../src/config/logger');
 const businessOrderService = require('../services/businessOrderService');
+const { isTillOrder } = require('../src/lib/tillOrder');
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -93,7 +94,8 @@ exports.getOrder = async (req, res) => {
         const order = await businessOrderService.getOrder(prisma, { orderId });
         const profile = order ? await _ownedProfile(prisma, req, ORDER_READ) : null;
         const isOwner = Boolean(order && profile && profile.id === order.businessProfileId);
-        const isCustomer = Boolean(order && userId === order.customerId);
+        // An old till sale carries the cashier's id: it is not their purchase.
+        const isCustomer = Boolean(order && userId === order.customerId && !isTillOrder(order));
         // Someone who may not see the order is answered exactly as if it did
         // not exist: a 403 for a real order and a 404 for a missing one told
         // anyone which order ids exist.

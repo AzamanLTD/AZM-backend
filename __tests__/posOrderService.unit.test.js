@@ -452,18 +452,31 @@ describe('PosOrderService settlement internals', () => {
             .rejects.toThrow("Unsupported tax line type for 'Unknown'");
     });
 
-    test('_computeTax never applies a FLAT preset with no currency, or another currency, to a cedi sale, and says so', async () => {
+    test('_computeTax still charges a FLAT preset with no currency, in cedis, and marks the currency as assumed', async () => {
+        // Every flat preset written before the currency column (and every one
+        // the portal writes today) has none: it is charged as it always was.
         const tx = presets(
             { id: 't1', name: 'VAT', type: 'PERCENTAGE', value: 10, currency: null },
             { id: 't2', name: 'Levy', type: 'FLAT', value: 5, currency: null },
+        );
+        const result = await new PosOrderService({})._computeTax(tx, 'biz-1', decimal('40'));
+        expect(result.taxTotal.toFixed(2)).toBe('9.00');
+        expect(result.lines.map((l) => [l.name, l.applied, l.computedAmount.toFixed(2), l.currencyAssumed])).toEqual([
+            ['VAT', true, '4.00', undefined],
+            ['Levy', true, '5.00', true],
+        ]);
+    });
+
+    test('_computeTax never applies a FLAT preset stated in another currency to a cedi sale, and says so', async () => {
+        const tx = presets(
+            { id: 't1', name: 'VAT', type: 'PERCENTAGE', value: 10, currency: null },
             { id: 't3', name: 'Dollar fee', type: 'FLAT', value: 1, currency: 'USDC' },
         );
         const result = await new PosOrderService({})._computeTax(tx, 'biz-1', decimal('40'));
-        // Only the 10%: 5.00 of an unknown currency is not 5.00 cedis.
+        // Only the 10%: 1 USDC is not 1 cedi.
         expect(result.taxTotal.toFixed(2)).toBe('4.00');
         expect(result.lines.map((l) => [l.name, l.applied, l.reason])).toEqual([
             ['VAT', true, undefined],
-            ['Levy', false, 'FLAT_TAX_CURRENCY_NOT_SET'],
             ['Dollar fee', false, 'FLAT_TAX_OTHER_CURRENCY'],
         ]);
     });
@@ -608,32 +621,55 @@ describe('PosOrderService — whose sale it is, and the key that makes it happen
         expect(result.duplicate).toBe(false);
         expect(tx.businessOrder.create).toHaveBeenCalledTimes(1);
         for (const [args] of findFirst.mock.calls) {
-            expect(args.where).toEqual({ businessProfileId: 'biz-1', idempotencyKey: 'shared-key' });
+            expect(args.where).toEqual({ businessProfileId: 'biz-1', idempotencyKey: 'shared-key', orderRef: { startsWith: 'POS-' } });
         }
     });
 
-    test('the response lists every tax line, and one not applied says why', async () => {
+    test('the key is looked up among till sales only: a storefront order with the same key is not this sale', async () => {
+        const tx = sellingTx();
+        // The business's storefront order carries the same key. A lookup that
+        // honoured only business and key would replay it as a till sale.
+        const storefrontOrder = { id: 'shop-order', businessProfileId: 'biz-1', orderRef: 'ORD-1', currency: 'GHS', amountGhs: decimal('99.00'), amountUsdc: null, customerId: 40 };
+        const findFirst = jest.fn(async ({ where }) => (where.orderRef?.startsWith === 'POS-' ? null : storefrontOrder));
+        tx.businessOrder.findFirst = findFirst;
+        const prisma = openTill(tx, { businessOrder: { findFirst } });
+
+        const result = await new PosOrderService(prisma).createOrder(sale({ idempotencyKey: 'same-as-the-shop' }));
+
+        expect(result.duplicate).toBe(false);
+        expect(result.order.id).toBe('order-1');
+        expect(tx.businessOrder.create).toHaveBeenCalledTimes(1);
+        // And the till sale it writes carries the prefix that marks it.
+        expect(tx.businessOrder.create.mock.calls[0][0].data.orderRef).toMatch(/^POS-/);
+    });
+
+    test('the response lists every tax line: one in another currency is not applied and says why, one with none is charged as assumed', async () => {
         const tx = sellingTx();
         tx.businessTaxPreset = { findMany: jest.fn().mockResolvedValue([
             { id: 't1', name: 'VAT', type: 'PERCENTAGE', value: 15, currency: null },
             { id: 't2', name: 'Levy', type: 'FLAT', value: 2, currency: null },
             { id: 't3', name: 'Bag', type: 'FLAT', value: '0.50', currency: 'GHS' },
+            { id: 't4', name: 'Dollar fee', type: 'FLAT', value: 1, currency: 'USDC' },
         ]) };
         const result = await new PosOrderService(openTill(tx)).createOrder(sale());
-        // 20.00 + 15% (3.00) + 0.50 = 23.50. The levy has no currency: not charged.
-        expect(result.computedTax).toBe('3.50');
-        expect(result.computedGrand).toBe('23.50');
+        // 20.00 + 15% (3.00) + the levy (2.00, as it always was) + 0.50 = 25.50.
+        // The dollar fee is not charged on cedis.
+        expect(result.computedTax).toBe('5.50');
+        expect(result.computedGrand).toBe('25.50');
         expect(result.taxLines).toEqual([
             { name: 'VAT', type: 'PERCENTAGE', value: '15', currency: null, applied: true, amount: '3.00' },
-            {
-                name: 'Levy', type: 'FLAT', value: '2', currency: null, applied: false, amount: null,
-                reason: 'FLAT_TAX_CURRENCY_NOT_SET', message: expect.stringContaining('no currency'),
-            },
+            { name: 'Levy', type: 'FLAT', value: '2', currency: null, currencyAssumed: true, applied: true, amount: '2.00' },
             { name: 'Bag', type: 'FLAT', value: '0.5', currency: 'GHS', applied: true, amount: '0.50' },
+            {
+                name: 'Dollar fee', type: 'FLAT', value: '1', currency: 'USDC', applied: false, amount: null,
+                reason: 'FLAT_TAX_OTHER_CURRENCY', message: expect.stringContaining('in USDC'),
+            },
         ]);
-        // The ledger row records the one not applied, so a replay can say so too.
-        expect(tx.businessLedgerEntry.create.mock.calls[0][0].data.metadata.taxLinesNotApplied).toEqual([
-            { name: 'Levy', type: 'FLAT', value: '2', currency: null, reason: 'FLAT_TAX_CURRENCY_NOT_SET' },
+        // The ledger row records both, so a replay can say so too.
+        const { metadata } = tx.businessLedgerEntry.create.mock.calls[0][0].data;
+        expect(metadata.taxLines.find((l) => l.name === 'Levy')).toEqual({ name: 'Levy', type: 'FLAT', value: '2', currency: null, currencyAssumed: true, computedAmount: '2.00000000' });
+        expect(metadata.taxLinesNotApplied).toEqual([
+            { name: 'Dollar fee', type: 'FLAT', value: '1', currency: 'USDC', reason: 'FLAT_TAX_OTHER_CURRENCY' },
         ]);
     });
 });

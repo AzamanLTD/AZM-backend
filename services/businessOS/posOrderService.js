@@ -7,6 +7,7 @@ const { parseExactDecimal, toFixed8 } = require('../../utils/exactInvoiceMath');
 const priceService = require('../businessPriceService');
 const { readOrderAmount, readOrderLineAmount } = require('../../src/lib/businessOrderCurrency');
 const saleTax = require('./saleTax');
+const { TILL_ORDER_REF_PREFIX, tillOrdersOnly } = require('../../src/lib/tillOrder');
 
 // =============================================================================
 // TILL (POS) SETTLEMENT CONTRACT
@@ -25,9 +26,9 @@ const saleTax = require('./saleTax');
 //     (prisma/sql/2026-11-28-business-order-item-currency-contract.sql).
 //   • Tax is every default tax preset of the business, oldest first, on the
 //     cedi subtotal, each line rounded HALF_UP to the pesewa: the same rule as
-//     the dine-in cash close (services/businessOS/saleTax.js). A flat preset is
-//     applied only if its currency is GHS; one with no currency, or another
-//     currency, is returned in `taxLines` as not applied, with the reason.
+//     the dine-in cash close (services/businessOS/saleTax.js). A flat preset in
+//     another currency is returned in `taxLines` as not applied, with the
+//     reason; one with no currency applies in cedis, marked currencyAssumed.
 //   • A walk-in sale belongs to no one: customerId is NULL, so it appears in no
 //     customer's history and unlocks no review. A sale that names a customer is
 //     refused: there is no way yet for the customer to agree to a purchase
@@ -449,7 +450,8 @@ class PosOrderService {
         if (!idempotencyKey) throw posValidation('idempotencyKey is required for a till sale. Nothing was recorded.');
 
         const currency = POS_SETTLEMENT_CONTRACT.orderCurrency;
-        const orderRef = `POS-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+        // The prefix is what marks a till sale everywhere else (src/lib/tillOrder.js).
+        const orderRef = `${TILL_ORDER_REF_PREFIX}${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
         for (let attempt = 0; attempt < SERIALIZABLE_RETRY_LIMIT; attempt += 1) {
             try {
                 const result = await this.prisma.$transaction(async (tx) => {
@@ -636,8 +638,9 @@ class PosOrderService {
     /**
      * Tax on the cedi subtotal: every default preset of the business, oldest
      * first, through the exact tax authority (services/businessOS/saleTax.js).
-     * A flat preset not stated in cedis is returned as not applied, with the
-     * reason. Each applied line is already rounded to the pesewa. A client with
+     * A flat preset stated in another currency is returned as not applied,
+     * with the reason; one with no currency applies in cedis, marked
+     * currencyAssumed. Each applied line is already rounded to the pesewa. A client with
      * no BusinessTaxPreset model (unit and compatibility adapters) has no
      * configured tax; a real Prisma transaction always has it.
      */
@@ -646,16 +649,18 @@ class PosOrderService {
     }
 
     /**
-     * The committed sale this business already recorded under this key, or
-     * null. Looked up within the business only: a key another business used
-     * is its own and decides nothing here. (It was looked up across every
+     * The committed TILL sale this business already recorded under this key,
+     * or null. Looked up within the business only: a key another business
+     * used is its own and decides nothing here. (It was looked up across every
      * business, so another business using the same key refused this sale for
-     * good.)
+     * good.) And among till sales only (orderRef 'POS-', src/lib/tillOrder.js):
+     * a storefront order that happens to carry the same key is not this sale
+     * and is never replayed as one.
      */
     async _findIdempotentOrder(businessProfileId, idempotencyKey, fingerprint = null, client = this.prisma) {
         if (!idempotencyKey || !businessProfileId) return null;
         const existing = await client.businessOrder.findFirst({
-            where: { businessProfileId, idempotencyKey },
+            where: { businessProfileId, idempotencyKey, ...tillOrdersOnly() },
             orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         });
         if (!existing) return null;

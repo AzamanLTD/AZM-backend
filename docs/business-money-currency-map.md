@@ -46,15 +46,26 @@ Rules the service holds to:
   is refused (`POS_VALIDATION_ERROR`, nothing written) until a customer-consent flow
   exists: a cashier must not be able to put a purchase on someone's account.
 - **Every new sale needs an idempotency key**: a string of 1 to 128 visible characters,
-  no spaces. It is looked up within the business only. The database holds a walk-in
+  no spaces. It is looked up within the business only, among its till sales (a storefront
+  order that carries the same key is not replayed as a till sale). The database holds a walk-in
   sale to exactly once per (business, key) with the partial unique index
   `BusinessOrder_walkIn_businessProfileId_idempotencyKey_key`.
 - **Tax** is every default tax preset of the business, oldest first, on the cedi
   subtotal, each line rounded HALF_UP to the pesewa (`services/businessOS/saleTax.js`):
   the same rule as the dine-in cash close. A percentage applies to every sale. A flat
-  amount applies only when its `currency` is the sale's: a flat preset with no
-  currency, or another currency, is not applied, and the response's `taxLines` lists it
-  with `applied: false` and the reason.
+  preset with a `currency` applies only to a sale in that currency; on any other sale
+  the response's `taxLines` lists it with `applied: false` and the reason. A flat preset
+  with no currency (every one written before the column, and every one the portal
+  writes until it has a field for it) applies as it always did, in the sale's currency,
+  and its line says `currencyAssumed: true` in the response and the ledger row. The
+  preset service keeps one default per business, so "every default" differs only for
+  older rows with several defaults.
+- **Till sales are nobody's purchase.** Every till sale has an `orderRef` starting
+  `POS-` (`src/lib/tillOrder.js`). Production holds old till sales recorded against the
+  cashier; such an order is kept out of a customer's own order history (`/my-orders`,
+  the storefront's `/me/orders` and per-business order lists, and their detail reads),
+  cannot be reviewed, and counts as a walk-in, not a customer, in customer analytics.
+  The storefront's order figures leave till sales out. No data is changed.
 - **Cash received and change** are stored in `BusinessOrder.cashReceived` /
   `cashChange`. Those columns carry no currency of their own: they are in the order's
   currency, so on a GHS order they are cedis, exact to the pesewa. Cash with more than

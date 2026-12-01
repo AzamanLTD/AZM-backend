@@ -3083,9 +3083,10 @@ model BusinessTaxPreset {
   type              TaxLineType // PERCENTAGE or FLAT
   value             Decimal     @db.Decimal(10, 4) // percent (15.0) or flat amount (5.00)
   /// The currency of a FLAT amount: 'GHS' | 'USDC' | NULL (not stated). A flat
-  /// preset is applied to a sale only in its own currency, and one with no
-  /// currency is never applied (services/businessOS/saleTax.js). A percentage
-  /// needs none. Installed by infra/install-business-currency-overlay.js.
+  /// preset with a currency is applied to a sale only in that currency; one
+  /// with none applies in the sale's currency, marked currencyAssumed
+  /// (services/businessOS/saleTax.js). A percentage needs none. Installed by
+  /// infra/install-business-currency-overlay.js.
   currency          String?     @db.VarChar(8)
   isDefault         Boolean     @default(false)
 

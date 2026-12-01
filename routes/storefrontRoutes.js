@@ -17,6 +17,7 @@ const { requirePermission } = require('../middleware/requirePermission');
 const multer = require('multer');
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 const storefrontService = require('../services/storefrontService');
+const { excludingTillOrders } = require('../src/lib/tillOrder');
 const storefrontPublishSafeService = require('../services/storefrontPublishSafeService');
 const renderService = require('../services/storefrontRenderService');
 // Shared GHS price authority (final acceptance follow-up 2026-10-19): the
@@ -962,7 +963,8 @@ router.get('/me/orders', protect, protectActive, wrap(async (req, res) => {
   const { status, limit: limitStr, cursor } = req.query;
   const limit = Math.min(parseInt(limitStr, 10) || 20, 50);
 
-  const where = { customerId: userId };
+  // Never a till sale: old ones carry the cashier's id (src/lib/tillOrder.js).
+  const where = { customerId: userId, ...excludingTillOrders() };
   if (status) where.status = String(status).toUpperCase();
 
   const orders = await prisma.businessOrder.findMany({
@@ -996,7 +998,7 @@ router.get('/me/orders/:orderId', protect, protectActive, wrap(async (req, res) 
   const { orderId } = req.params;
 
   const order = await prisma.businessOrder.findFirst({
-    where: { id: orderId, customerId: userId },
+    where: { id: orderId, customerId: userId, ...excludingTillOrders() },
     include: {
       businessProfile: {
         select: { id: true, businessName: true, businessType: true, logoUrl: true, contactPhone: true },

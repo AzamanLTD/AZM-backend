@@ -60,6 +60,18 @@ describe('GET /api/business/orders/:orderId', () => {
         });
     });
 
+    test('an old till sale recorded against the cashier is not theirs to read as its customer', async () => {
+        const prisma = schemaCheckedPrisma({
+            businessOrder: { findUnique: async () => ({ ...ORDER, orderRef: 'POS-MGK3X1-AB12C', customerId: 7 }) },
+            businessProfile: { findUnique: async () => null, findFirst: async () => null },
+            businessEmployee: { findFirst: async () => null },
+        });
+        let status = 200;
+        await controller.getOrder({ app: { get: () => prisma }, user: { id: 7 }, params: { orderId: 'o-1' } },
+            { status(c) { status = c; return this; }, json() { return this; } });
+        expect(status).toBe(404);
+    });
+
     test('a walk-in sale is no one\'s: not even the cashier who rang it up can read it as its customer', async () => {
         const prisma = schemaCheckedPrisma({
             businessOrder: { findUnique: async () => ({ ...ORDER, customerId: null, customer: null }) },
@@ -89,11 +101,13 @@ describe('walk-in sales in order lists', () => {
         expect(out.orders[0].items[0].lineTotalGhs.toFixed(2)).toBe('24.70');
     });
 
-    test('a customer\'s history is asked for by their own id only, so it never holds a walk-in sale', async () => {
+    test('a customer\'s history is asked for by their own id, never with a till sale in it', async () => {
         const prisma = schemaCheckedPrisma({ businessOrder: { findMany: async () => [] } });
         await service.listOrdersForCustomer(prisma, { customerId: 40 });
         const read = prisma.calls.find((c) => c.model === 'businessOrder' && c.method === 'findMany').args;
-        expect(read.where).toEqual({ customerId: 40 });
+        // A walk-in sale carries no id; an old till sale carries the CASHIER's,
+        // and is left out by its 'POS-' reference.
+        expect(read.where).toEqual({ customerId: 40, orderRef: { not: { startsWith: 'POS-' } } });
 
         // A missing id is refused: it must never become "no filter" (every order).
         for (const customerId of [undefined, null, 0, '40']) {

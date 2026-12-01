@@ -659,6 +659,45 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
         expect(second.body.computedGrand).toBe('8.00');
     });
 
+    test('an old till sale recorded against the cashier is not their purchase: not in their history, not reviewable', async () => {
+        const { owner, profile } = await seed();
+        // As the live till wrote every sale: against the cashier, 'POS-'.
+        const old = await db.businessOrder.create({
+            data: {
+                businessProfileId: profile.id, customerId: owner.id, status: 'COMPLETED', orderRef: `POS-OLD-${Date.now()}-${seq}`,
+                title: 'POS Sale (CASH)', amountUsdc: new Prisma.Decimal('7.25'), paymentMethod: 'CASH', completedAt: new Date(),
+            },
+        });
+        const history = await businessOrderService.listOrdersForCustomer(db, { customerId: owner.id });
+        expect(history.orders.map((o) => o.id)).not.toContain(old.id);
+        const { createReview } = require('../services/businessReviewService');
+        await expect(createReview(db, {
+            businessProfileId: profile.id, reviewerId: owner.id, rating: 5, sourceType: 'ORDER', orderId: old.id,
+        })).rejects.toThrow('A till sale cannot be reviewed.');
+        expect(await db.businessReview.count({ where: { orderId: old.id } })).toBe(0);
+    });
+
+    test('a storefront order under the same key is not this sale: the till sells, it does not replay the shop order', async () => {
+        const { owner, profile } = await seed();
+        const waakye = await seedProduct(profile, owner, { name: 'Waakye', priceGhs: '12.35' });
+        seq += 1;
+        const shopper = await db.user.create({
+            data: { username: `${USER}-k${Date.now()}-${seq}`, email: `tillghs-k${Date.now()}-${seq}@t.test`, password: 'x' },
+        });
+        const key = `till-${seq}-shop-key`;
+        const shopOrder = await db.businessOrder.create({
+            data: {
+                businessProfileId: profile.id, customerId: shopper.id, status: 'AWAITING_PAYMENT', orderRef: `ORD-SHOP-${Date.now()}-${seq}`,
+                title: 'Storefront order', amountUsdc: new Prisma.Decimal('9'), idempotencyKey: key,
+            },
+        });
+        const res = await posOrder({ items: [{ productId: waakye.id, quantity: 1 }], cashGiven: '20.00', idempotencyKey: key });
+        expect(res.status).toBe(201);
+        expect(res.body.duplicate).toBe(false);
+        expect(res.body.order.id).not.toBe(shopOrder.id);
+        expect(res.body.order.orderRef).toMatch(/^POS-/);
+    });
+
     test('the database holds a walk-in sale to one order per business and key', async () => {
         const { owner, profile } = await seed();
         const waakye = await seedProduct(profile, owner, { name: 'Waakye', priceGhs: '12.35' });

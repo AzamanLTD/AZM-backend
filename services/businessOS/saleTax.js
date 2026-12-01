@@ -5,16 +5,19 @@
 // preset of the business, in a stable order, each in the sale's own currency.
 //
 //   • ALL default presets apply, oldest first (createdAt, then id). The sale
-//     used to take only the oldest default (findFirst), so a business with VAT
-//     and a levy both marked default was charged the VAT alone.
+//     used to take only the oldest default (findFirst). The preset writer
+//     keeps one default per business, so this differs only for older rows
+//     with several defaults; it is ready for VAT and levies that stack.
 //   • A PERCENTAGE preset is a rate and has no currency: it applies to every
 //     sale.
-//   • A FLAT preset is an amount, and an amount has a currency
-//     (BusinessTaxPreset.currency). It applies only to a sale in that currency.
-//     One with no currency stated is never applied: 5.00 of an unknown
-//     currency is not 5.00 cedis. Neither is applied silently left out: it is
-//     returned as a tax line with `applied: false` and the reason, so the
-//     response says what was not charged.
+//   • A FLAT preset is an amount. With a currency stated
+//     (BusinessTaxPreset.currency) it applies only to a sale in that currency;
+//     on any other sale it is returned as a tax line with `applied: false` and
+//     the reason, never left out silently.
+//   • A FLAT preset with NO currency stated (every preset written before the
+//     column existed, and every one the portal writes until it has a field for
+//     it) applies as it always did, in the sale's own currency. Its line says
+//     so (`currencyAssumed: true`), in the response and in the ledger row.
 //   • The arithmetic is the exact tax authority (utils/exactInvoiceMath), no
 //     floats. A cedi sale settles to the pesewa: each applied line is rounded
 //     HALF_UP to 2dp and the tax total is the sum of those lines, so the lines
@@ -26,9 +29,7 @@ const { Prisma } = require('@prisma/client');
 const { computeTaxLinesExact, toFixed8 } = require('../../utils/exactInvoiceMath');
 
 const TAX_NOT_APPLIED = Object.freeze({
-    // A flat amount with no currency stated.
-    CURRENCY_NOT_SET: 'FLAT_TAX_CURRENCY_NOT_SET',
-    // A flat amount in a currency other than the sale's.
+    // A flat amount stated in a currency other than the sale's.
     OTHER_CURRENCY: 'FLAT_TAX_OTHER_CURRENCY',
 });
 
@@ -53,9 +54,7 @@ async function loadDefaultTaxPresets(client, businessProfileId) {
     return Array.isArray(rows) ? rows : [];
 }
 
-const notAppliedMessage = (preset, reason, saleCurrency) => (reason === TAX_NOT_APPLIED.CURRENCY_NOT_SET
-    ? `'${preset.name}' is a flat amount with no currency, so it was not applied to this ${saleCurrency} sale. Set its currency to apply it.`
-    : `'${preset.name}' is a flat amount in ${normalizeCurrency(preset.currency)}, so it was not applied to this ${saleCurrency} sale.`);
+const notAppliedMessage = (preset, saleCurrency) => `'${preset.name}' is a flat amount in ${normalizeCurrency(preset.currency)}, so it was not applied to this ${saleCurrency} sale.`;
 
 /**
  * Tax for one sale.
@@ -64,8 +63,9 @@ const notAppliedMessage = (preset, reason, saleCurrency) => (reason === TAX_NOT_
  * @param {Prisma.Decimal} subtotal
  * @param {'GHS'|'USDC'} currency  the sale's currency
  * @returns {{ taxTotal: Prisma.Decimal, lines: object[] }} `lines` holds every
- *   preset in order: applied ones with their exact `computedAmount`, and the
- *   ones not applied with `applied: false`, `reason` and `message`.
+ *   preset in order: applied ones with their exact `computedAmount` (and
+ *   `currencyAssumed: true` for a flat one with no currency), and the ones not
+ *   applied with `applied: false`, `reason` and `message`.
  */
 function computeSaleTax(presets, subtotal, currency) {
     const saleCurrency = normalizeCurrency(currency);
@@ -74,16 +74,15 @@ function computeSaleTax(presets, subtotal, currency) {
     let taxTotal = new Prisma.Decimal(0);
     for (const preset of presets || []) {
         const presetCurrency = normalizeCurrency(preset.currency);
-        if (preset.type === 'FLAT' && presetCurrency !== saleCurrency) {
-            const reason = presetCurrency === null ? TAX_NOT_APPLIED.CURRENCY_NOT_SET : TAX_NOT_APPLIED.OTHER_CURRENCY;
+        if (preset.type === 'FLAT' && presetCurrency !== null && presetCurrency !== saleCurrency) {
             lines.push({
                 name: String(preset.name || '').trim().slice(0, 100),
                 type: preset.type,
                 value: new Prisma.Decimal(String(preset.value)),
                 currency: presetCurrency,
                 applied: false,
-                reason,
-                message: notAppliedMessage(preset, reason, saleCurrency),
+                reason: TAX_NOT_APPLIED.OTHER_CURRENCY,
+                message: notAppliedMessage(preset, saleCurrency),
             });
             continue;
         }
@@ -94,7 +93,14 @@ function computeSaleTax(presets, subtotal, currency) {
             ? line.computedAmount.toDecimalPlaces(GHS_DP, Prisma.Decimal.ROUND_HALF_UP)
             : line.computedAmount;
         taxTotal = taxTotal.plus(computedAmount);
-        lines.push({ ...line, computedAmount, currency: presetCurrency, applied: true });
+        lines.push({
+            ...line,
+            computedAmount,
+            currency: presetCurrency,
+            applied: true,
+            // A flat amount with no currency, charged in this sale's currency.
+            ...(preset.type === 'FLAT' && presetCurrency === null ? { currencyAssumed: true } : {}),
+        });
     }
     return { taxTotal, lines };
 }
@@ -104,9 +110,11 @@ async function computeDefaultSaleTax(client, businessProfileId, subtotal, curren
     return computeSaleTax(await loadDefaultTaxPresets(client, businessProfileId), subtotal, currency);
 }
 
+const assumed = (l) => (l.currencyAssumed ? { currencyAssumed: true } : {});
+
 /** The applied lines, as the ledger has always recorded them, plus the preset's currency. */
 const appliedLinesForLedger = (lines) => lines.filter((l) => l.applied)
-    .map((l) => ({ name: l.name, type: l.type, value: l.value.toString(), currency: l.currency, computedAmount: toFixed8(l.computedAmount) }));
+    .map((l) => ({ name: l.name, type: l.type, value: l.value.toString(), currency: l.currency, ...assumed(l), computedAmount: toFixed8(l.computedAmount) }));
 
 /** The lines that were not applied, for the ledger row: why each one. */
 const notAppliedLinesForLedger = (lines) => lines.filter((l) => !l.applied)
@@ -122,7 +130,7 @@ const dpFor = (currency) => (normalizeCurrency(currency) === 'GHS' ? GHS_DP : 8)
 function taxLinesForResponse(lines, currency) {
     const dp = dpFor(currency);
     return lines.map((l) => (l.applied
-        ? { name: l.name, type: l.type, value: l.value.toString(), currency: l.currency, applied: true, amount: l.computedAmount.toFixed(dp) }
+        ? { name: l.name, type: l.type, value: l.value.toString(), currency: l.currency, ...assumed(l), applied: true, amount: l.computedAmount.toFixed(dp) }
         : { name: l.name, type: l.type, value: l.value.toString(), currency: l.currency, applied: false, amount: null, reason: l.reason, message: l.message }));
 }
 
@@ -136,12 +144,12 @@ function taxLinesFromLedger(metadata, currency) {
     const saleCurrency = normalizeCurrency(currency);
     const dp = dpFor(currency);
     const applied = metadata.taxLines.map((l) => ({
-        name: l.name, type: l.type, value: String(l.value), currency: l.currency ?? null,
+        name: l.name, type: l.type, value: String(l.value), currency: l.currency ?? null, ...assumed(l),
         applied: true, amount: new Prisma.Decimal(String(l.computedAmount)).toFixed(dp),
     }));
     const notApplied = (Array.isArray(metadata.taxLinesNotApplied) ? metadata.taxLinesNotApplied : []).map((l) => ({
         name: l.name, type: l.type, value: String(l.value), currency: l.currency ?? null,
-        applied: false, amount: null, reason: l.reason, message: notAppliedMessage(l, l.reason, saleCurrency),
+        applied: false, amount: null, reason: l.reason, message: notAppliedMessage(l, saleCurrency),
     }));
     return [...applied, ...notApplied];
 }

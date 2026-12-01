@@ -1,9 +1,10 @@
 'use strict';
 
 const TAX_TYPES = new Set(['PERCENTAGE', 'FLAT']);
-// The currency of a FLAT amount. A flat preset is applied to a sale only in
-// its own currency, and one with none stated is never applied
-// (services/businessOS/saleTax.js). A percentage needs none.
+// The currency of a FLAT amount. A flat preset with a currency is applied to
+// a sale only in that currency; one with none stated applies in the sale's own
+// currency, as before, marked currencyAssumed (services/businessOS/saleTax.js).
+// It is optional: the portal has no field for it yet. A percentage needs none.
 const TAX_CURRENCIES = new Set(['GHS', 'USDC']);
 
 const fail = (message, code) => {

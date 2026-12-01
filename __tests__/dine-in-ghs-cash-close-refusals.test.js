@@ -64,10 +64,12 @@ test('the requested currency changes the replay fingerprint', () => {
 
 // =============================================================================
 // Tax on a cash close: EVERY default preset, oldest first (it took only the
-// oldest), and a flat preset only in the tab's own currency. A flat preset
-// with no currency, or another currency, is not applied: the response's
-// taxLines and the ledger row say so, instead of leaving it out silently.
-// The same rule as the till (services/businessOS/saleTax.js).
+// oldest). A flat preset stated in another currency than the tab's is not
+// applied: the response's taxLines and the ledger row say so, instead of
+// leaving it out silently. A flat preset with no currency (every one written
+// before the column) is charged as it always was, in the tab's currency, and
+// its line says currencyAssumed. The same rule as the till
+// (services/businessOS/saleTax.js).
 // =============================================================================
 describe('the tax on a cash close', () => {
     function closing(tab, presets) {
@@ -100,48 +102,64 @@ describe('the tax on a cash close', () => {
         { id: 't4', name: 'Bag', type: 'FLAT', value: new Prisma.Decimal('0.5'), currency: 'GHS' },
         { id: 't5', name: 'Dollar fee', type: 'FLAT', value: new Prisma.Decimal('1'), currency: 'USDC' },
     ];
+    const cediTab = () => openTab({
+        currency: 'GHS',
+        items: [{ id: 'i1', quantity: 2, unitPriceUsdc: null, lineTotalUsdc: null, unitPriceGhs: new Prisma.Decimal('10.00'), lineTotalGhs: new Prisma.Decimal('20.00') }],
+    });
 
-    test('a cedi tab is taxed by every default preset, and only cedi flat amounts', async () => {
-        const tab = openTab({
-            currency: 'GHS',
-            items: [{ id: 'i1', quantity: 2, unitPriceUsdc: null, lineTotalUsdc: null, unitPriceGhs: new Prisma.Decimal('10.00'), lineTotalGhs: new Prisma.Decimal('20.00') }],
-        });
-        const { prisma, tx, ledgerRows } = closing(tab, PRESETS);
+    test('a legacy flat preset (no currency) still charges its 5.00 on a cedi tab, marked as assumed', async () => {
+        const levy = [{ id: 't1', name: 'Service levy', type: 'FLAT', value: new Prisma.Decimal('5'), currency: null }];
+        const { prisma, ledgerRows } = closing(cediTab(), levy);
         const result = await new DineInCashCloseService(prisma).closeTab({ businessProfileId: 'biz-1', actorId: 9, tabId: 'tab-1', currency: 'GHS' });
 
-        // 20.00: VAT 3.00 + NHIL 0.50 + Bag 0.50 = 4.00. The levy has no
-        // currency and the fee is in USDC: neither is charged on cedis.
-        expect(result.taxTotal).toBe(4);
-        expect(result.grandTotal).toBe(24);
-        expect(result.taxLines.map((l) => [l.name, l.applied, l.amount, l.reason ?? null])).toEqual([
-            ['VAT', true, '3.00', null],
-            ['NHIL', true, '0.50', null],
-            ['Levy', false, null, 'FLAT_TAX_CURRENCY_NOT_SET'],
-            ['Bag', true, '0.50', null],
-            ['Dollar fee', false, null, 'FLAT_TAX_OTHER_CURRENCY'],
+        expect(result.taxTotal).toBe(5);
+        expect(result.grandTotal).toBe(25);
+        expect(result.taxLines).toEqual([
+            { name: 'Service levy', type: 'FLAT', value: '5', currency: null, currencyAssumed: true, applied: true, amount: '5.00' },
+        ]);
+        expect(ledgerRows[0].metadata.taxLines).toEqual([
+            { name: 'Service levy', type: 'FLAT', value: '5', currency: null, currencyAssumed: true, computedAmount: '5.00000000' },
+        ]);
+        expect(ledgerRows[0].metadata.taxLinesNotApplied).toBeUndefined();
+    });
+
+    test('a cedi tab is taxed by every default preset; a flat amount stated in USDC is not charged and says so', async () => {
+        const { prisma, tx, ledgerRows } = closing(cediTab(), PRESETS);
+        const result = await new DineInCashCloseService(prisma).closeTab({ businessProfileId: 'biz-1', actorId: 9, tabId: 'tab-1', currency: 'GHS' });
+
+        // 20.00: VAT 3.00 + NHIL 0.50 + Levy 2.00 (no currency: as before) +
+        // Bag 0.50 = 6.00. The fee is in USDC: not charged on cedis.
+        expect(result.taxTotal).toBe(6);
+        expect(result.grandTotal).toBe(26);
+        expect(result.taxLines.map((l) => [l.name, l.applied, l.amount, l.reason ?? null, l.currencyAssumed ?? false])).toEqual([
+            ['VAT', true, '3.00', null, false],
+            ['NHIL', true, '0.50', null, false],
+            ['Levy', true, '2.00', null, true],
+            ['Bag', true, '0.50', null, false],
+            ['Dollar fee', false, null, 'FLAT_TAX_OTHER_CURRENCY', false],
         ]);
         expect(tx.businessTaxPreset.findMany).toHaveBeenCalledWith(expect.objectContaining({
             where: { businessProfileId: 'biz-1', isDefault: true },
             orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         }));
-        expect(ledgerRows[0].metadata.taxLines.map((l) => l.name)).toEqual(['VAT', 'NHIL', 'Bag']);
+        expect(ledgerRows[0].metadata.taxLines.map((l) => l.name)).toEqual(['VAT', 'NHIL', 'Levy', 'Bag']);
         expect(ledgerRows[0].metadata.taxLinesNotApplied.map((l) => [l.name, l.reason])).toEqual([
-            ['Levy', 'FLAT_TAX_CURRENCY_NOT_SET'], ['Dollar fee', 'FLAT_TAX_OTHER_CURRENCY'],
+            ['Dollar fee', 'FLAT_TAX_OTHER_CURRENCY'],
         ]);
     });
 
-    test('a USDC tab takes only USDC flat amounts: a flat preset with no currency is not assumed to be dollars', async () => {
+    test('a USDC tab charges a flat preset with no currency as before, and one stated in cedis not at all', async () => {
         const { prisma } = closing(openTab(), PRESETS); // legacy untagged tab: USDC, subtotal 7
         const result = await new DineInCashCloseService(prisma).closeTab({ businessProfileId: 'biz-1', actorId: 9, tabId: 'tab-1' });
 
-        // 7: VAT 1.05 + NHIL 0.175 + the 1 USDC fee = 2.225.
-        expect(result.taxTotal).toBe(2.225);
-        expect(result.taxLines.map((l) => [l.name, l.applied, l.amount])).toEqual([
-            ['VAT', true, '1.05000000'],
-            ['NHIL', true, '0.17500000'],
-            ['Levy', false, null],
-            ['Bag', false, null],
-            ['Dollar fee', true, '1.00000000'],
+        // 7: VAT 1.05 + NHIL 0.175 + Levy 2 (as before) + the 1 USDC fee = 4.225.
+        expect(result.taxTotal).toBe(4.225);
+        expect(result.taxLines.map((l) => [l.name, l.applied, l.amount, l.currencyAssumed ?? false])).toEqual([
+            ['VAT', true, '1.05000000', false],
+            ['NHIL', true, '0.17500000', false],
+            ['Levy', true, '2.00000000', true],
+            ['Bag', false, null, false],
+            ['Dollar fee', true, '1.00000000', false],
         ]);
     });
 });

@@ -10,6 +10,7 @@
 const logger = require('../src/config/logger');
 const { downloadInvoicePdf } = require('../controllers/invoiceController');
 const { Prisma } = require('@prisma/client'); // r39 exact-decimal aggregation
+const { isTillOrder } = require('../src/lib/tillOrder');
 const express = require('express');
 const router = express.Router();
 
@@ -4475,20 +4476,22 @@ router.get('/analytics/customer', requirePermission('analytics.view'), wrap(asyn
     const [orders, reviews] = await Promise.all([
         svc.prisma.businessOrder.findMany({
             where: { ...where, status: { in: PAID_STATUSES } },
-            select: { customerId: true, amountUsdc: true, amountGhs: true, currency: true, createdAt: true, status: true },
+            select: { customerId: true, orderRef: true, amountUsdc: true, amountGhs: true, currency: true, createdAt: true, status: true },
         }),
         svc.prisma.businessReview.findMany({ where: { businessProfileId: bpId }, select: { rating: true, createdAt: true } }),
     ]);
 
-    // Customers are people: a walk-in till sale (customerId NULL) is nobody's,
-    // so it is an order and revenue but never a customer, and never a repeat.
-    // It used to be grouped under the key "null" as one very loyal customer.
+    // Customers are people: a till sale is nobody's, so it is an order and
+    // revenue but never a customer, and never a repeat. A new one has no
+    // customer (it used to be grouped under the key "null" as one very loyal
+    // customer); an old one carries the cashier's id (src/lib/tillOrder.js).
     // With no named customer there is no repeat rate to state: null, not 0.
+    const walkIn = (o) => o.customerId == null || isTillOrder(o);
     const customerMap = {};
-    orders.forEach(o => { if (o.customerId == null) return; if (!customerMap[o.customerId]) customerMap[o.customerId] = []; customerMap[o.customerId].push(o); });
+    orders.forEach(o => { if (walkIn(o)) return; if (!customerMap[o.customerId]) customerMap[o.customerId] = []; customerMap[o.customerId].push(o); });
     const customerCount = Object.keys(customerMap).length;
     const repeatRate = customerCount > 0 ? Object.values(customerMap).filter(arr => arr.length > 1).length / customerCount * 100 : null;
-    const walkInOrders = orders.filter(o => o.customerId == null).length;
+    const walkInOrders = orders.filter(walkIn).length;
     const ghsOrders = orders.filter(o => o.currency === 'GHS');
     const usdcOrders = orders.filter(o => o.currency !== 'GHS');
     const sum = (rows, field) => rows.reduce((s, o) => s.plus(new Prisma.Decimal(String(o[field] ?? 0))), new Prisma.Decimal(0));
@@ -4547,7 +4550,7 @@ router.get('/analytics/predictive', requirePermission('analytics.view'), wrap(as
     
     const recentOrders = await prisma.businessOrder.findMany({
         where: { businessProfileId: bpId, createdAt: { gte: thirtyDaysAgo } },
-        select: { createdAt: true, customerId: true, amountUsdc: true, status: true, productId: true }
+        select: { createdAt: true, customerId: true, orderRef: true, amountUsdc: true, status: true, productId: true }
     });
     
     // Implement trailing-average algorithm for next 7 days
@@ -4575,11 +4578,12 @@ router.get('/analytics/predictive', requirePermission('analytics.view'), wrap(as
         });
     }
 
-    // 2. Churn Risk (customers who ordered before but not recently). A walk-in
-    // till sale (customerId NULL) is nobody's: it is not a customer at risk.
+    // 2. Churn Risk (customers who ordered before but not recently). A till
+    // sale is nobody's (no customer, or the cashier on an old one): it is not
+    // a customer at risk.
     const byCustomer = {};
     recentOrders.forEach(o => {
-        if (o.customerId == null) return;
+        if (o.customerId == null || isTillOrder(o)) return;
         if (!byCustomer[o.customerId]) byCustomer[o.customerId] = { orders: [], uid: o.customerId };
         byCustomer[o.customerId].orders.push(o);
     });

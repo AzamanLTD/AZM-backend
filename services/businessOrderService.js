@@ -4,6 +4,7 @@ const { sumOrdersByCurrency, averageOrderValue } = require('../src/lib/businessR
 const { randomBytes } = require('crypto');
 const { Prisma } = require('@prisma/client');
 const { OrderCurrencyError, CODES: CURRENCY_CODES } = require('../src/lib/businessOrderCurrency');
+const { excludingTillOrders } = require('../src/lib/tillOrder');
 // Native-GHS pricing authority: a cedi order is priced from the merchant's own
 // confirmed price row, never from a client number and never from a conversion.
 const { resolveEffectiveGhsPrice, BusinessPriceError } = require('./businessPriceService');
@@ -306,7 +307,8 @@ const listOrdersForCustomer = async (prisma, { customerId, status, limit, cursor
     // missing id must never become "no filter", which would list every order.
     if (!Number.isInteger(customerId) || customerId < 1) throw new Error('customerId is required.');
     const take = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
-    const scope = { customerId };
+    // Old till sales carry the CASHIER's id: they are not the cashier's purchases.
+    const scope = { customerId, ...excludingTillOrders() };
     if (status) scope.status = status;
     const boundary = await _cursorBoundary(prisma, cursor, scope);
     const where = { ...scope };
