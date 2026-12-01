@@ -82,6 +82,22 @@ documents it under default environment variables as available at build time and
 runtime. That is what makes the binding real at the phase where `npm run release`
 runs.
 
+**What the service's `DATABASE_URL` may carry.**
+- **Host:** the approved database's **direct** host. Neon's pooled address (the
+  same endpoint id with `-pooler`) is refused, because DDL must not run through
+  PgBouncer.
+- **Parameters:** only `sslmode`, `sslcert`, `sslrootcert`, `application_name`,
+  `connect_timeout`, `schema` (`public` only) and `channel_binding` (`disable`,
+  `prefer` or `require`). Neon adds `channel_binding=require` to the connection
+  strings it hands out. Each may appear once: a repeated key is refused, because
+  the database libraries keep its last value. Anything else, such as `pgbouncer`
+  or `connection_limit`, is refused.
+- **Refusals:** a refusal names a refused parameter, when the name is on the
+  guard's fixed list, or says which part of the identity differs. It never prints
+  a value, a host or a credential.
+- **Why this was added:** this was added on 2026-12-01, after a build refused
+  Render's URL with only the code `RELEASE_REFUSED_UNEXPECTED_URL_PARAMETERS`.
+
 **Operator procedure for one release — six steps, in this order**
 
 Render's own semantics decide the order, because saving an environment variable

@@ -20,8 +20,8 @@
 //
 // Pure module: no I/O, no logging, no environment mutation. The verdict never
 // contains a connection URL, host, port, username, password or database name —
-// only fixed classifications and codes — so a refusal can never leak a
-// credential into a build log.
+// only fixed classifications, codes and parameter names from a fixed list — so a
+// refusal can never leak a credential into a build log.
 // =============================================================================
 
 /**
@@ -62,6 +62,30 @@ const RENDER_MARKER = 'RENDER';
  */
 const ALLOWED_URL_PARAMS = Object.freeze([
     'sslmode', 'sslcert', 'sslrootcert', 'application_name', 'connect_timeout', 'schema',
+    'channel_binding',
+]);
+
+/**
+ * `channel_binding` decides how the server's login is checked (SCRAM channel
+ * binding, as in libpq), never where the DDL lands. Neon adds
+ * `channel_binding=require` to every connection string it hands out. Only
+ * libpq's own values are accepted.
+ */
+const CHANNEL_BINDING_VALUES = Object.freeze(['disable', 'prefer', 'require']);
+
+/**
+ * Parameter names a refusal may repeat: libpq's and Prisma's connection
+ * parameters. A refusal names a parameter only from this fixed list, so nothing
+ * read from the URL reaches a build log; any other name is reported as "an
+ * unrecognised parameter".
+ */
+const NAMEABLE_URL_PARAMS = Object.freeze([
+    'pgbouncer', 'connection_limit', 'pool_timeout', 'socket_timeout', 'statement_cache_size',
+    'sslaccept', 'sslpassword', 'sslidentity', 'sslkey', 'sslcrl', 'sslnegotiation',
+    'host', 'hostaddr', 'port', 'dbname', 'user', 'password', 'passfile', 'service',
+    'options', 'search_path', 'target_session_attrs', 'load_balance_hosts', 'replication',
+    'gssencmode', 'krbsrvname', 'require_auth', 'client_encoding', 'fallback_application_name',
+    'keepalives', 'keepalives_idle', 'keepalives_interval', 'keepalives_count', 'tcp_user_timeout',
 ]);
 
 /**
@@ -288,13 +312,61 @@ function inspectTarget(databaseUrl) {
     }
     if (!database) return { error: 'RELEASE_REFUSED_NO_DATABASE' };
 
-    const unexpected = [...new Set(url.searchParams.keys())].filter((k) => !ALLOWED_URL_PARAMS.includes(k));
-    if (unexpected.length) return { error: 'RELEASE_REFUSED_UNEXPECTED_URL_PARAMETERS' };
+    const keys = [...url.searchParams.keys()];
+    const unexpected = [...new Set(keys)].filter((k) => !ALLOWED_URL_PARAMS.includes(k));
+    if (unexpected.length) {
+        return {
+            error: 'RELEASE_REFUSED_UNEXPECTED_URL_PARAMETERS',
+            detail: `it carries parameters the release does not accept: ${nameParams(unexpected)}`,
+        };
+    }
+    // A repeated key is refused outright: the checks below read one value, but
+    // pg-connection-string and Prisma keep the LAST one, so `schema=public&schema=evil`
+    // would pass a first-value check and run the DDL in `evil`.
+    const repeated = [...new Set(keys.filter((k, i) => keys.indexOf(k) !== i))];
+    if (repeated.length) {
+        return {
+            error: 'RELEASE_REFUSED_UNEXPECTED_URL_PARAMETERS',
+            detail: `it repeats parameters: ${nameParams(repeated)}`,
+        };
+    }
+    if (url.searchParams.getAll('channel_binding').some((v) => !CHANNEL_BINDING_VALUES.includes(v))) {
+        return {
+            error: 'RELEASE_REFUSED_UNEXPECTED_URL_PARAMETERS',
+            detail: `channel_binding must be ${CHANNEL_BINDING_VALUES.join(', ')}`,
+        };
+    }
     if (url.searchParams.has('schema') && url.searchParams.get('schema') !== 'public') {
         return { error: 'RELEASE_REFUSED_NON_PUBLIC_SCHEMA' };
     }
 
     return { target: { host, port: url.port || '5432', database } };
+}
+
+/** Refused parameter names, in fixed words only (see NAMEABLE_URL_PARAMS). */
+function nameParams(names) {
+    const nameable = (k) => ALLOWED_URL_PARAMS.includes(k) || NAMEABLE_URL_PARAMS.includes(k);
+    const words = names.map((k) => (nameable(k) ? k : 'an unrecognised parameter'));
+    return [...new Set(words)].join(', ');
+}
+
+/** Neon's pooled (PgBouncer) address for an endpoint: `-pooler` after the endpoint id. */
+function pooledAddressOf(host) {
+    const [endpoint, ...rest] = host.split('.');
+    return [`${endpoint}-pooler`, ...rest].join('.');
+}
+
+/** Which part of the database identity differs, in fixed words: never the values. */
+function describeMismatch(target) {
+    const parts = [];
+    if (target.host === pooledAddressOf(APPROVED_PRODUCTION.databaseHost)) {
+        parts.push('the host is the pooled (-pooler) address of the approved database, and DDL must run on its direct address');
+    } else if (target.host !== APPROVED_PRODUCTION.databaseHost) {
+        parts.push('the host differs');
+    }
+    if (target.port !== APPROVED_PRODUCTION.databasePort) parts.push('the port differs');
+    if (target.database !== APPROVED_PRODUCTION.databaseName) parts.push('the database name differs');
+    return parts.join('; ');
 }
 
 function identifyTarget(databaseUrl) {
@@ -383,11 +455,13 @@ function evaluateReleaseTarget(env = process.env) {
                 ? 'RELEASE_REFUSED_NO_DATABASE'
                 : inspected.error;
             return refuse(code,
-                'the DATABASE_URL is not a usable, unparameterised PostgreSQL target identity for this build', { context });
+                `the DATABASE_URL is not a usable PostgreSQL target identity for this build${inspected.detail ? `: ${inspected.detail}` : ''}`,
+                { context });
         }
         if (!productionDatabase) {
             return refuse('RELEASE_REFUSED_WRONG_DATABASE',
-                'the configured database is not the approved production database (host, port and database name must all match)', { context });
+                `the configured database is not the approved production database (host, port and database name must all match): ${describeMismatch(target)}`,
+                { context });
         }
 
         // 5. Independent authorization for THIS release. The identity tuple
@@ -418,7 +492,8 @@ function evaluateReleaseTarget(env = process.env) {
     }
     if (!target) {
         return refuse(inspected.error || 'RELEASE_REFUSED_NO_DATABASE',
-            'the DATABASE_URL is not a usable PostgreSQL target identity', { context, target: 'unidentified' });
+            `the DATABASE_URL is not a usable PostgreSQL target identity${inspected.detail ? `: ${inspected.detail}` : ''}`,
+            { context, target: 'unidentified' });
     }
     if (String(env.NODE_ENV || '').toLowerCase() === 'production') {
         return refuse('RELEASE_REFUSED_PRODUCTION_NODE_ENV',
