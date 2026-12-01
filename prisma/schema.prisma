@@ -4957,7 +4957,14 @@ model DineInTab {
   businessProfileId String
   locationId        String?
   tableId           String?
-  customerId        Int
+  // NULL for a walk-in: a guest without the Azaman app. A walk-in tab belongs
+  // to no account, so it can never unlock a review, appear in anyone's tab or
+  // order history, or be paid from a wallet; it settles in cash at the till.
+  // Installed by infra/install-business-os-overlay.js, which also adds the
+  // CHECK that a walk-in tab carries a guestLabel.
+  customerId        Int?
+  // What staff call a walk-in: a display name ("Ama") or the table label.
+  guestLabel        String?   @db.VarChar(100)
   status            String    @default("OPEN")
   openedAt          DateTime  @default(now())
   closedAt          DateTime?
@@ -4983,10 +4990,11 @@ model DineInTab {
   businessProfile BusinessProfile   @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location        BusinessLocation? @relation(fields: [locationId], references: [id])
   table           BusinessTable?    @relation(fields: [tableId], references: [id])
-  customer        User              @relation("DineInTabCustomer", fields: [customerId], references: [id])
+  customer        User?             @relation("DineInTabCustomer", fields: [customerId], references: [id], onDelete: Restrict)
   invoice         BusinessInvoice?  @relation(fields: [invoiceId], references: [id])
   escrow          SmartEscrow?      @relation(fields: [escrowId], references: [id])
   items           DineInTabItem[]
+  kitchenOrders   KitchenOrder[]
 
   @@index([businessProfileId, status])
   @@index([customerId, status])
@@ -5007,9 +5015,10 @@ model DineInTabItem {
   addedAt       DateTime @default(now())
   addedBy       Int
 
-  dineInTab   DineInTab        @relation(fields: [dineInTabId], references: [id], onDelete: Cascade)
-  product     BusinessProduct? @relation(fields: [productId], references: [id])
-  addedByUser User             @relation("DineInTabStaff", fields: [addedBy], references: [id])
+  dineInTab    DineInTab          @relation(fields: [dineInTabId], references: [id], onDelete: Cascade)
+  product      BusinessProduct?   @relation(fields: [productId], references: [id])
+  addedByUser  User               @relation("DineInTabStaff", fields: [addedBy], references: [id])
+  kitchenItems KitchenOrderItem[]
 
   @@index([dineInTabId])
 }
@@ -5680,6 +5689,10 @@ model KitchenOrder {
   businessProfileId String
   locationId        String?
   businessOrderId   String? @unique // FK to BusinessOrder
+  // The dine-in tab the ticket was sent from (NULL for an order ticket). A tab
+  // ticket's location, table and lines are the tab's own; see
+  // RestaurantOpsService.createKitchenOrder.
+  dineInTabId       String?
 
   // Kitchen ticket number (sequential per location per day)
   ticketNumber Int
@@ -5711,6 +5724,7 @@ model KitchenOrder {
   businessProfile BusinessProfile    @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location        BusinessLocation?  @relation(fields: [locationId], references: [id])
   businessOrder   BusinessOrder?     @relation(fields: [businessOrderId], references: [id])
+  dineInTab       DineInTab?         @relation(fields: [dineInTabId], references: [id], onDelete: SetNull)
   chef            BusinessEmployee?  @relation("KitchenChefEmployee", fields: [employeeId], references: [id])
   items           KitchenOrderItem[]
 
@@ -5721,12 +5735,16 @@ model KitchenOrder {
   @@index([businessProfileId, status])
   @@index([locationId, status])
   @@index([station, status])
+  @@index([dineInTabId])
 }
 
 model KitchenOrderItem {
-  id             String  @id @default(uuid())
-  kitchenOrderId String
-  productId      String?
+  id              String  @id @default(uuid())
+  kitchenOrderId  String
+  productId       String?
+  // The tab line this ticket line cooks (NULL for an order ticket). A tab line
+  // is sent to the kitchen at most up to its own quantity.
+  dineInTabItemId String?
 
   name      String   @db.VarChar(200)
   quantity  Int      @default(1)
@@ -5736,13 +5754,15 @@ model KitchenOrderItem {
   status   KitchenOrderStatus @default(NEW)
   bumpedAt DateTime? // when chef taps "bump" (dismiss)
 
-  kitchenOrder KitchenOrder     @relation(fields: [kitchenOrderId], references: [id], onDelete: Cascade)
-  product      BusinessProduct? @relation(fields: [productId], references: [id])
+  kitchenOrder  KitchenOrder     @relation(fields: [kitchenOrderId], references: [id], onDelete: Cascade)
+  product       BusinessProduct? @relation(fields: [productId], references: [id])
+  dineInTabItem DineInTabItem?   @relation(fields: [dineInTabItemId], references: [id], onDelete: SetNull)
 
   createdAt DateTime @default(now())
 
   @@index([kitchenOrderId])
   @@index([station, status])
+  @@index([dineInTabItemId])
 }
 
 // ── Transit Operations Models ─────────────────────────────────────────────────

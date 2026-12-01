@@ -35,7 +35,6 @@ run('r36/P1 — dine-in table status race', () => {
     let db;
     let app;
     let A, B;
-    let guest;
     let tableA, tableB;
 
     const asUser = (user) => { global.__R36_DI_USER__ = user ? { id: user.id } : null; };
@@ -62,13 +61,8 @@ run('r36/P1 — dine-in table status race', () => {
         A = await seedBusiness(db);
         B = await seedBusiness(db);
         asUser(A.owner);
-
-        guest = await db.user.findUnique({ where: { email: 'guest-walkin@azaman.azm' } });
-        if (!guest) {
-            guest = await db.user.create({
-                data: { username: 'guest-walkin', email: 'guest-walkin@azaman.azm', password: 'x', role: 'USER' },
-            });
-        }
+        // No shared "guest-walkin" account is seeded: seating a table opens a
+        // walk-in tab that belongs to no customer.
 
         const locA = await db.businessLocation.create({
             data: { businessProfileId: A.biz.id, label: 'Main Hall', address: 'Accra', latitude: 5.6, longitude: -0.2 },
@@ -88,7 +82,8 @@ run('r36/P1 — dine-in table status race', () => {
         expect(await activeTabs(tableA.id)).toBe(1);
         const tab = await db.dineInTab.findFirst({ where: { tableId: tableA.id } });
         expect(tab.status).toBe('SEATED');
-        expect(tab.customerId).toBe(guest.id);
+        expect(tab.customerId).toBeNull();
+        expect(tab.guestLabel).toBe('T1');
     });
 
     test('subsequent statuses UPDATE the existing tab, never a second one', async () => {

@@ -39,9 +39,17 @@ exports.openTab = async (req, res) => {
             // 'GHS' opens a cedi tab (priced from confirmed GHS prices, closed
             // in cedis). Omitted keeps the legacy USDC tab.
             currency: req.body.currency,
+            // walkIn: true opens a tab for a guest without the Azaman app: no
+            // customer account, labelled with guestLabel or the table's label,
+            // settled in cash at the till.
+            walkIn: req.body.walkIn,
+            guestLabel: req.body.guestLabel,
         }));
         res.status(201).json(result);
-    } catch (err) { res.status(400).json({ success: false, message: err.message }); }
+    } catch (err) {
+        const status = err.code === 'TABLE_HAS_OPEN_TAB' ? 409 : 400;
+        res.status(status).json({ success: false, code: err.code || undefined, message: err.message });
+    }
 };
 
 exports.addItem = async (req, res) => {
@@ -103,7 +111,13 @@ exports.finalizeTab = async (req, res) => {
             tipUsdc: req.body.tipUsdc,
         }));
         res.json(result);
-    } catch (err) { res.status(400).json({ success: false, message: err.message }); }
+    } catch (err) {
+        // WALK_IN_CASH_ONLY: a walk-in tab is closed in cash at the till
+        // (POST /api/business-os/pos/cash-close-tab), never finalized for a
+        // wallet payment nobody can make.
+        const status = err.code === 'WALK_IN_CASH_ONLY' ? 409 : 400;
+        res.status(status).json({ success: false, code: err.code || undefined, message: err.message });
+    }
 };
 
 exports.confirmAndPay = async (req, res) => {
@@ -115,7 +129,7 @@ exports.confirmAndPay = async (req, res) => {
             tipUsdc: req.body.tipUsdc,
         }));
         res.json({ success: true, ...result });
-    } catch (err) { res.status(400).json({ success: false, message: err.message }); }
+    } catch (err) { res.status(400).json({ success: false, code: err.code || undefined, message: err.message }); }
 };
 
 // GET /api/dine-in/my-tabs?set=active|closed — the caller's own tabs.
@@ -225,8 +239,10 @@ exports.getGuests = async (req, res) => {
         const businessId = await getEffectiveBusinessProfileId(req, prisma);
         if (!businessId) return res.status(404).json({ success: false, message: 'No business profile.' });
 
+        // Guests are Azaman customers. A walk-in tab has no customer account
+        // and is not a guest record.
         const guests = await prisma.dineInTab.findMany({
-            where: { businessProfileId: businessId },
+            where: { businessProfileId: businessId, customerId: { not: null } },
             include: { customer: { select: { id: true, username: true, azamanId: true } } },
             distinct: ['customerId'],
             take: 50,
