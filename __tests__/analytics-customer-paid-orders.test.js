@@ -81,4 +81,64 @@ describe('GET /api/business-os/analytics/customer', () => {
         const { data } = (await request(app()).get('/api/business-os/analytics/customer').set('Authorization', auth)).body;
         expect(data.avgOrderValue * data.ordersUsdc).toBe(data.revenueUsdc);
     });
+
+    // A walk-in till sale (customerId NULL) is an order and cedi revenue, but
+    // nobody's: it was grouped under the key "null" as one customer, and as a
+    // repeat customer once there were two of them.
+    test('walk-in sales count as orders and revenue, never as a customer or a repeat', async () => {
+        const walkIns = [
+            { customerId: null, status: 'COMPLETED', currency: 'GHS', amountUsdc: null, amountGhs: '24.70' },
+            { customerId: null, status: 'COMPLETED', currency: 'GHS', amountUsdc: null, amountGhs: '12.35' },
+        ].map((o) => ({ ...o, businessProfileId: BIZ, createdAt: new Date() }));
+        ORDERS.push(...walkIns);
+        try {
+            const { data } = (await request(app()).get('/api/business-os/analytics/customer').set('Authorization', auth)).body;
+            expect(data).toEqual(expect.objectContaining({
+                totalOrders: 6,
+                uniqueCustomers: 3,     // customers 1, 2 and 3: not "null"
+                walkInOrders: 2,
+                ordersGhs: 4,
+                revenueGhs: 237.55,     // 150 + 50.50 + 24.70 + 12.35
+            }));
+            expect(data.repeatRate).toBeCloseTo(100 / 3, 5);
+        } finally {
+            ORDERS.splice(ORDERS.length - walkIns.length, walkIns.length);
+        }
+    });
+
+    test('a figure that cannot be computed is null, not 0', async () => {
+        const only = ORDERS.splice(0, ORDERS.length);
+        ORDERS.push({ customerId: null, status: 'COMPLETED', currency: 'GHS', amountUsdc: null, amountGhs: '10.00', businessProfileId: BIZ, createdAt: new Date() });
+        try {
+            const { data } = (await request(app()).get('/api/business-os/analytics/customer').set('Authorization', auth)).body;
+            // No USDC order: no USDC average. No named customer: no repeat rate.
+            expect(data.avgOrderValue).toBeNull();
+            expect(data.avgOrderValueGhs).toBe(10);
+            expect(data.uniqueCustomers).toBe(0);
+            expect(data.repeatRate).toBeNull();
+        } finally {
+            ORDERS.splice(0, ORDERS.length, ...only);
+        }
+    });
+});
+
+describe('GET /api/business-os/analytics/predictive', () => {
+    test('a walk-in sale is never a customer at churn risk', async () => {
+        const old = (days) => new Date(Date.now() - days * 86400000);
+        const recent = [
+            // A real customer who ordered twice, then stopped: at risk.
+            { customerId: 1, createdAt: old(28), amountUsdc: '5', status: 'COMPLETED' },
+            { customerId: 1, createdAt: old(27), amountUsdc: '5', status: 'COMPLETED' },
+            // Two walk-in sales with the same gap: nobody's, so nobody at risk.
+            { customerId: null, createdAt: old(28), amountUsdc: null, status: 'COMPLETED' },
+            { customerId: null, createdAt: old(27), amountUsdc: null, status: 'COMPLETED' },
+        ];
+        const a = app();
+        const prisma = a.get('prisma');
+        prisma.businessOrder.findMany = jest.fn(async () => recent);
+        prisma.inventoryItem = { findMany: jest.fn(async () => []) };
+        const res = await request(a).get('/api/business-os/analytics/predictive').set('Authorization', auth);
+        expect(res.status).toBe(200);
+        expect(res.body.churnRisk.map((c) => c.customerId)).toEqual([1]);
+    });
 });

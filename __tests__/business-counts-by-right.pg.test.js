@@ -217,7 +217,7 @@ describeDb('home page figures by right (real PostgreSQL)', () => {
     test('the other reads beside them run on the real schema', async () => {
         const stats = await get('/api/business/marketplace/stats', who.owner);
         expect(stats.status).toBe(200);
-        expect(stats.body).toEqual({ orders: 0, products: 0, reviews: 3, revenue: 0 });
+        expect(stats.body).toEqual({ orders: 0, products: 0, reviews: 3, revenue: 0, revenueByCurrency: { USDC: '0.00000000', GHS: '0.00' } });
         const trips = await get('/api/business/transit/trips', who.owner);
         expect(trips.status).toBe(200);
         expect(trips.body).toEqual([]);

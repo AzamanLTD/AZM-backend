@@ -129,7 +129,8 @@ exports.markDelivered = async (req, res) => {
             deliveryNotes
         });
 
-        if (io) {
+        // A walk-in sale (customerId NULL) has no one to tell.
+        if (io && order.customerId != null) {
             io.to(`user_${order.customerId}`).emit('business_order_delivered', { order });
         }
 
@@ -142,7 +143,7 @@ exports.markDelivered = async (req, res) => {
             } catch (_) { /* the notice falls back to the window wording */ }
         }
         const notificationService = req.app.get('notificationService');
-        if (notificationService) {
+        if (notificationService && order.customerId != null) {
             setImmediate(() => {
                 // An escrow-paid order: the buyer has the release window to
                 // confirm or report a problem (businessOrderService).

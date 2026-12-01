@@ -237,7 +237,8 @@ exports.updateStatus = wrap(async function updateStatus(req, res) {
     );
 
     const notificationService = req.app.get('notificationService');
-    if (notificationService) {
+    // A walk-in sale (customerId NULL) has no customer to notify.
+    if (notificationService && order.customerId != null) {
         await notificationService.sendToUser(order.customerId, {
             type: 'ORDER_TRACKING',
             title: `Order ${order.orderRef} — ${status.trim()}`,

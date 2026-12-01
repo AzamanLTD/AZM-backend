@@ -3034,18 +3034,22 @@ router.post('/invoices/process-recurring', requirePermission('invoices.manage'),
 router.get('/booking/dashboard', requirePermission('reservations.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    if (!bpId) return res.json({ success: true, stats: { totalOrders: 0, pending: 0, confirmed: 0, completed: 0, cancelled: 0, revenueUsdc: '0' }, overbookingAllowed: false });
+    if (!bpId) return res.json({ success: true, stats: { totalOrders: 0, pending: 0, confirmed: 0, completed: 0, cancelled: 0, revenueUsdc: '0', revenueGhs: '0.00' }, overbookingAllowed: false });
 
     // An order waits as AWAITING_PAYMENT and is accepted (funded, to be
     // fulfilled) as PAID (BusinessOrderStatus). The counts asked for PENDING
     // and CONFIRMED, which the enum does not have, so the route answered 400.
-    const [totalOrders, pending, confirmed, completed, cancelled, revenueAgg, bp] = await Promise.all([
+    const [totalOrders, pending, confirmed, completed, cancelled, revenueAgg, revenueGhsAgg, bp] = await Promise.all([
         prisma.businessOrder.count({ where: { businessProfileId: bpId } }),
         prisma.businessOrder.count({ where: { businessProfileId: bpId, status: 'AWAITING_PAYMENT' } }),
         prisma.businessOrder.count({ where: { businessProfileId: bpId, status: 'PAID' } }),
         prisma.businessOrder.count({ where: { businessProfileId: bpId, status: 'COMPLETED' } }),
         prisma.businessOrder.count({ where: { businessProfileId: bpId, status: 'CANCELLED' } }),
         prisma.businessOrder.aggregate({ where: { businessProfileId: bpId, status: 'COMPLETED' }, _sum: { amountUsdc: true } }),
+        // Cedi orders carry their money in amountGhs and none in amountUsdc,
+        // so the USDC sum left them out: they get their own figure, never
+        // added to the USDC one.
+        prisma.businessOrder.aggregate({ where: { businessProfileId: bpId, status: 'COMPLETED', currency: 'GHS' }, _sum: { amountGhs: true } }),
         prisma.businessProfile.findFirst({ where: { id: bpId }, select: { allowOverbooking: true } }),
     ]);
 
@@ -3054,6 +3058,7 @@ router.get('/booking/dashboard', requirePermission('reservations.view'), wrap(as
         stats: {
             totalOrders, pending, confirmed, completed, cancelled,
             revenueUsdc: (revenueAgg._sum?.amountUsdc || 0).toString(),
+            revenueGhs: new Prisma.Decimal(String(revenueGhsAgg._sum?.amountGhs ?? 0)).toFixed(2),
         },
         overbookingAllowed: bp?.allowOverbooking || false,
     });
@@ -4472,21 +4477,29 @@ router.get('/analytics/customer', requirePermission('analytics.view'), wrap(asyn
         svc.prisma.businessReview.findMany({ where: { businessProfileId: bpId }, select: { rating: true, createdAt: true } }),
     ]);
 
+    // Customers are people: a walk-in till sale (customerId NULL) is nobody's,
+    // so it is an order and revenue but never a customer, and never a repeat.
+    // It used to be grouped under the key "null" as one very loyal customer.
+    // With no named customer there is no repeat rate to state: null, not 0.
     const customerMap = {};
-    orders.forEach(o => { if (!customerMap[o.customerId]) customerMap[o.customerId] = []; customerMap[o.customerId].push(o); });
-    const repeatRate = Object.values(customerMap).filter(arr => arr.length > 1).length / Math.max(Object.keys(customerMap).length, 1) * 100;
+    orders.forEach(o => { if (o.customerId == null) return; if (!customerMap[o.customerId]) customerMap[o.customerId] = []; customerMap[o.customerId].push(o); });
+    const customerCount = Object.keys(customerMap).length;
+    const repeatRate = customerCount > 0 ? Object.values(customerMap).filter(arr => arr.length > 1).length / customerCount * 100 : null;
+    const walkInOrders = orders.filter(o => o.customerId == null).length;
     const ghsOrders = orders.filter(o => o.currency === 'GHS');
     const usdcOrders = orders.filter(o => o.currency !== 'GHS');
     const sum = (rows, field) => rows.reduce((s, o) => s.plus(new Prisma.Decimal(String(o[field] ?? 0))), new Prisma.Decimal(0));
     const revenueUsdc = sum(usdcOrders, 'amountUsdc');
     const revenueGhs = sum(ghsOrders, 'amountGhs');
-    const avgOrderValue = usdcOrders.length ? revenueUsdc.div(usdcOrders.length).toNumber() : 0;
-    const avgOrderValueGhs = ghsOrders.length ? revenueGhs.div(ghsOrders.length).toDecimalPlaces(2).toNumber() : 0;
+    // An average over no orders cannot be computed: null, never 0.
+    const avgOrderValue = usdcOrders.length ? revenueUsdc.div(usdcOrders.length).toNumber() : null;
+    const avgOrderValueGhs = ghsOrders.length ? revenueGhs.div(ghsOrders.length).toDecimalPlaces(2).toNumber() : null;
     const avgRating = reviews.reduce((s, r) => s + r.rating, 0) / Math.max(reviews.length, 1);
 
     res.json({ data: {
         totalOrders: orders.length,
-        uniqueCustomers: Object.keys(customerMap).length,
+        uniqueCustomers: customerCount,
+        walkInOrders,
         repeatRate,
         avgOrderValue,
         avgOrderValueGhs,
@@ -4559,9 +4572,11 @@ router.get('/analytics/predictive', requirePermission('analytics.view'), wrap(as
         });
     }
 
-    // 2. Churn Risk (customers who ordered before but not recently)
+    // 2. Churn Risk (customers who ordered before but not recently). A walk-in
+    // till sale (customerId NULL) is nobody's: it is not a customer at risk.
     const byCustomer = {};
     recentOrders.forEach(o => {
+        if (o.customerId == null) return;
         if (!byCustomer[o.customerId]) byCustomer[o.customerId] = { orders: [], uid: o.customerId };
         byCustomer[o.customerId].orders.push(o);
     });

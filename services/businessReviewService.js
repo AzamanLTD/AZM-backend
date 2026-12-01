@@ -23,6 +23,9 @@ const createReview = async (prisma, {
     if (!order) throw new Error('Order not found.');
     if (order.businessProfileId !== businessProfileId) throw new Error('Order does not belong to this business.');
     if (order.status !== 'COMPLETED') throw new Error('Can only review completed orders.');
+    // A walk-in till sale belongs to no one (customerId NULL), so no one holds
+    // a purchase to review: not the cashier who rang it up, not anyone else.
+    if (order.customerId == null) throw new Error('This sale has no customer, so it cannot be reviewed.');
     if (order.customerId !== reviewerId) throw new Error('Only the customer can review this order.');
   } else if (sourceType === 'INVOICE') {
     if (!invoiceId) throw new Error("invoiceId required for INVOICE review.");

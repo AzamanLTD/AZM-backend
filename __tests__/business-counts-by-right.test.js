@@ -336,7 +336,9 @@ describe('the other reads beside them, which had the same fault', () => {
     test('marketplace figures: an order right, as for the order figures', async () => {
         const allowed = await get(buildPrisma({ rights: ['orders.view'] }), '/marketplace/stats', STAFF);
         expect(allowed.status).toBe(200);
-        expect(allowed.body).toEqual({ orders: 3, products: 2, reviews: 5, revenue: 42.5 });
+        // `revenue` stays the USDC figure the portal reads; cedis are their own
+        // figure beside it, never added in.
+        expect(allowed.body).toEqual({ orders: 3, products: 2, reviews: 5, revenue: 42.5, revenueByCurrency: { USDC: '42.50000000', GHS: '0.00' } });
         refused(
             await get(buildPrisma({ rights: ['reviews.view'] }), '/marketplace/stats', STAFF),
             "You do not have permission to see this business's orders.",
