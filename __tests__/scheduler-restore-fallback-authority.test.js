@@ -229,6 +229,7 @@ describe('DEFECT A — a failed Bull restore cannot create local schedulers', ()
         const before = MockRedis.instances.length;
 
         redisMockState.pingShouldFail = true;
+        sched.breakerTripped = true;   // a restore only ever runs from a tripped breaker
         await sched._restoreBull();
 
         const opened = MockRedis.instances.slice(before);

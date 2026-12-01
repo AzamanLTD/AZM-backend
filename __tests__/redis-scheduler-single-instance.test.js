@@ -59,6 +59,10 @@ describe('financial scheduler operating modes', () => {
     expect(s.fallbacks.size).toBe(0);
     // and it must not have left a live connection behind
     expect(s.redisConnection).toBeFalsy();
+    // the recovery probe is armed, and stopping the scheduler disarms it
+    expect(s._probeTimer).toBeTruthy();
+    await s.closeAll();
+    expect(s._probeTimer).toBe(null);
   });
 
   test('the source has exactly ONE path into single-instance scheduling, and it is the explicit flag', () => {

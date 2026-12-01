@@ -14,9 +14,16 @@ The mode is decided once at boot by `src/lib/bullScheduler.js` `init()`:
 
 | Condition | Mode |
 |---|---|
-| `REDIS_URL` unset | `single_instance_fallback` |
-| `REDIS_URL` set, boot PING fails (5s gate) | `single_instance_fallback` |
+| `REDIS_URL` unset, `SCHEDULER_SINGLE_INSTANCE=true` | `single_instance_fallback` |
+| `REDIS_URL` unset, no explicit opt-in | `disabled_no_scheduling` (nothing scheduled) |
+| `REDIS_URL` set, boot PING fails (5s gate) | `unavailable_no_scheduling`: nothing scheduled; the recovery probe is armed (first try after 30s, then every 5 min) and restores `distributed` when Redis answers |
 | `REDIS_URL` set, boot PING succeeds | `distributed` |
+
+Jobs registered before `init()` has decided the mode are recorded and
+scheduled by `init()` once it has. (Updated 2026-12-01: this table said a
+failed boot PING fell back to local scheduling, which stopped being true on
+2026-11-17; and until 2026-12-01 a failed boot PING armed no probe, so one
+slow PING left every job unscheduled until the next restart.)
 
 The current mode is logged as ONE authoritative line at boot
 (`[Scheduling] Mode: …`) and exposed via `GET /health` → `scheduler`.
