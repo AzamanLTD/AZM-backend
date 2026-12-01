@@ -5,6 +5,7 @@ function mountRoutes(app, {
     authLimiter,
     sessionLimiter,
     financialLimiter,
+    businessMoneyLimiter,
     generalLimiter,
     webhookLimiter,
 }) {
@@ -53,7 +54,12 @@ function mountRoutes(app, {
     app.use('/api/payout-destinations', generalLimiter, require('../../routes/payoutDestinationRoutes'));
     app.use('/api/bank-beneficiaries', financialLimiter, require('../../routes/bankBeneficiaryRoutes'));
     app.use('/api/admin/chat', generalLimiter, require('../../routes/adminChatRoutes'));
-    app.use('/api/security', generalLimiter, require('../../routes/securityRoutes'));
+    // Starting a passkey sign-in is made before anyone is signed in and shows
+    // whether an email has a passkey: the login limiter (5 a minute per
+    // address) is on it as on passwords. Built on its own line for
+    // scripts/route-checker.
+    const passkeyLoginLimit = limitRoutes(authLimiter, PASSKEY_LOGIN_ROUTES);
+    app.use('/api/security', generalLimiter, passkeyLoginLimit, require('../../routes/securityRoutes'));
     // §WP-H G: action-bound step-up capability (challenge + grant issuance).
     app.use('/api/step-up', financialLimiter, require('../../routes/stepUpRoutes'));
     app.use('/api/users', generalLimiter, require('../../routes/userRoutes'));
@@ -93,7 +99,14 @@ function mountRoutes(app, {
     app.use('/api/reservations', generalLimiter, require('../../routes/reservationRoutes'));
     app.use('/api/follows', generalLimiter, require('../../routes/followRoutes'));
     app.use('/api/ad-posts', generalLimiter, require('../../routes/adPostRoutes'));
-    app.use('/api/dine-in', financialLimiter, require('../../routes/dineInRoutes'));
+    // Only paying a tab moves money (from the customer's wallet): that route
+    // carries the money limiter. The rest of dine-in (the waiter's tab list,
+    // polled every 20 seconds, opening a tab, one request per line added,
+    // the bill) sat on it too, and used up the waiter's 10 money requests a
+    // minute. Built on its own line for scripts/route-checker (see
+    // businessMoneyLimit above).
+    const dineInMoneyLimit = limitRoutes(financialLimiter, DINE_IN_MONEY_ROUTES);
+    app.use('/api/dine-in', generalLimiter, dineInMoneyLimit, require('../../routes/dineInRoutes'));
     app.use('/api/showcases', generalLimiter, require('../../routes/showcaseRoutes'));
     app.use('/api/marketplace-finance', financialLimiter, require('../../routes/marketplaceFinanceRoutes'));
     app.use('/api/marketplace-seat-map', generalLimiter, require('../../routes/marketplaceSeatMapRoutes'));
@@ -144,7 +157,7 @@ function mountRoutes(app, {
     app.use('/api/admin/control-plane', generalLimiter, require('../../routes/adminReconciliationRoutes'));
 
     app.use('/api/marketplace', generalLimiter, require('../../routes/marketplaceRoutes'));
-    mountBusinessOS(app, { financialLimiter, generalLimiter });
+    mountBusinessOS(app, { businessMoneyLimiter, generalLimiter });
     // routes/developerRoutes.js (/api/developer: API keys and webhooks) is not
     // mounted. It checked only that the caller was signed in, never whose
     // business a key or webhook belonged to: any user could read every
@@ -191,8 +204,8 @@ function mountRoutes(app, {
 
 /**
  * The Business OS requests that move money: they, and only they, carry the
- * money limiter (10 a minute per person). [method, path] as the routers
- * declare them.
+ * business money limiter (10 a minute per person, in a bucket of its own, not
+ * the person's wallet bucket). [method, path] as the routers declare them.
  */
 const BUSINESS_OS_MONEY_ROUTES = Object.freeze([
     ['post', '/pos/order'],                // POS sale (routes/businessOSPosRoutes)
@@ -206,9 +219,21 @@ const BUSINESS_OS_MONEY_ROUTES = Object.freeze([
     ['post', '/transit/trips/:id/cancel'], // refunds every paid booking on the trip
 ]);
 
-/** The same for /api/business: paying an invoice debits the payer. */
+/**
+ * /api/business: paying an invoice debits the payer's wallet, so it carries
+ * the financial (wallet) limiter, as the other wallet payments do.
+ */
 const BUSINESS_MONEY_ROUTES = Object.freeze([
     ['post', '/invoices/:invoiceId/pay'],
+]);
+
+/**
+ * /api/dine-in: paying a tab debits the customer's wallet (the financial
+ * limiter). Finalizing a tab only totals the bill; reporting a default
+ * cancels it; neither moves money.
+ */
+const DINE_IN_MONEY_ROUTES = Object.freeze([
+    ['post', '/tabs/:tabId/pay'],
 ]);
 
 /**
@@ -232,6 +257,19 @@ const AUTH_CREDENTIAL_ROUTES = Object.freeze([
     ['post', '/sso'],
     ['post', '/business-session/login'],
     ['post', '/admin-session/login'],
+]);
+
+/**
+ * /api/security: starting a passkey sign-in (routes/securityRoutes). It needs
+ * no sign-in, and its answer shows whether an email has a passkey. The
+ * general limit is counted per person, so a sender attaching tokens of
+ * several accounts would get 60 a minute per account; the login limiter
+ * counts per address. Finishing a sign-in is not listed: it needs the
+ * passkey's signed answer to a challenge, which cannot be guessed, and
+ * counting it too would spend two of the address's 5 sign-ins on one.
+ */
+const PASSKEY_LOGIN_ROUTES = Object.freeze([
+    ['post', '/webauthn/login/begin'],
 ]);
 
 /**
@@ -272,8 +310,9 @@ function mountAuth(app, { authLimiter, sessionLimiter, generalLimiter }) {
  * They used to be mounted beside each router, so they ran again for every
  * router a request fell through; and the money limiter sat on the whole
  * prefix, twice, so every portal read used two of a person's 10 money
- * requests a minute. The money limiter now applies to the routes that move
- * money (BUSINESS_OS_MONEY_ROUTES) and no others.
+ * requests a minute. The business money limiter applies to the routes that
+ * move money (BUSINESS_OS_MONEY_ROUTES) and no others; it has its own
+ * bucket, so a cashier's sales do not use up their own wallet's allowance.
  *
  * Canonical scoped Business OS financial/operational mutation handlers are
  * mounted before the legacy monolithic router during the cleanup migration.
@@ -282,9 +321,10 @@ function mountAuth(app, { authLimiter, sessionLimiter, generalLimiter }) {
  * overlay convergence flips businessOSReady. Never serve a request against
  * an unverified schema; the rest of the platform keeps serving.
  */
-function mountBusinessOS(app, { financialLimiter, generalLimiter }) {
+function mountBusinessOS(app, { businessMoneyLimiter, generalLimiter }) {
+    if (typeof businessMoneyLimiter !== 'function') throw new Error('mountBusinessOS needs the business money limiter');
     const { businessOSReadiness } = require('../../src/boot/businessOS');
-    app.use('/api/business-os', generalLimiter, businessOSReadiness, limitRoutes(financialLimiter, BUSINESS_OS_MONEY_ROUTES));
+    app.use('/api/business-os', generalLimiter, businessOSReadiness, limitRoutes(businessMoneyLimiter, BUSINESS_OS_MONEY_ROUTES));
     app.use('/api/business-os', require('../../routes/businessOSFinanceRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSInventoryRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSPosRoutes'));
@@ -331,7 +371,9 @@ module.exports = {
     mountBusinessImageUpload,
     AUTH_CREDENTIAL_ROUTES,
     AUTH_SESSION_ROUTES,
+    PASSKEY_LOGIN_ROUTES,
     BUSINESS_OS_MONEY_ROUTES,
     BUSINESS_MONEY_ROUTES,
+    DINE_IN_MONEY_ROUTES,
     limitRoutes,
 };

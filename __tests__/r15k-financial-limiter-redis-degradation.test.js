@@ -122,3 +122,77 @@ describe('r15k: financial tier degradation when Redis is unavailable', () => {
         expect(last).toBe(200);
     });
 });
+
+// Redis failing for real: a store whose every call throws, as an exhausted or
+// unreachable Upstash does. The money tiers (the wallet's and the business's)
+// each fall back to a memory counter of their own; the general tier fails
+// open, but one address is still held to the in-memory address ceiling.
+describe('Redis down: each tier as the registry uses it', () => {
+    const buildWithFailingRedis = () => {
+        let limiters;
+        const saved = process.env.REDIS_URL;
+        process.env.REDIS_URL = 'redis://stand-in:6379';
+        try {
+            jest.isolateModules(() => {
+                jest.doMock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
+                jest.doMock('ioredis', () => jest.fn().mockImplementation(() => ({ on: jest.fn(), call: jest.fn() })));
+                jest.doMock('rate-limit-redis', () => ({
+                    RedisStore: class {
+                        constructor(options) { this.prefix = options.prefix; }
+                        init() {}
+                        async get() { throw new Error('Redis unavailable'); }
+                        async increment() { throw new Error('Redis unavailable'); }
+                        async decrement() { throw new Error('Redis unavailable'); }
+                        async resetKey() { throw new Error('Redis unavailable'); }
+                    },
+                }));
+                limiters = require('../middleware/rateLimitMiddleware');
+            });
+        } finally {
+            if (saved === undefined) delete process.env.REDIS_URL; else process.env.REDIS_URL = saved;
+            jest.dontMock('../src/config/logger');
+            jest.dontMock('ioredis');
+            jest.dontMock('rate-limit-redis');
+        }
+        const app = express();
+        app.use('/api/wallet', limiters.financialLimiter, (req, res) => res.json({ ok: true }));
+        app.use('/api/till', limiters.businessMoneyLimiter, (req, res) => res.json({ ok: true }));
+        app.use('/api/read', limiters.generalLimiter, (req, res) => res.json({ ok: true }));
+        return { app, limiters };
+    };
+    const bearer = (id) => `Bearer ${jwt.sign({ id }, process.env.JWT_SECRET, { expiresIn: '1h' })}`;
+    afterEach(() => middleware.__setRedisErroringForTest(false));
+
+    test('the business money tier stays limited: 10 a minute per person, then 429', async () => {
+        const { app, limiters } = buildWithFailingRedis();
+        const statuses = [];
+        for (let i = 0; i < 11; i++) statuses.push((await request(app).post('/api/till').set('Authorization', bearer(9951))).status);
+        expect(statuses.slice(0, 10)).toEqual(Array(10).fill(200));
+        expect(statuses[10]).toBe(429);
+        limiters.__setRedisErroringForTest(false);
+    });
+
+    test('the business money and wallet fallbacks are separate counters, each still 10', async () => {
+        const { app, limiters } = buildWithFailingRedis();
+        const till = () => request(app).post('/api/till').set('Authorization', bearer(9952));
+        const wallet = () => request(app).post('/api/wallet').set('Authorization', bearer(9952));
+        for (let i = 0; i < 10; i++) expect((await till()).status).toBe(200);
+        expect((await till()).status).toBe(429);
+        for (let i = 0; i < 10; i++) expect((await wallet()).status).toBe(200);
+        expect((await wallet()).status).toBe(429);
+        limiters.__setRedisErroringForTest(false);
+    });
+
+    test('the general tier fails open per person, but one address is still held to the ceiling', async () => {
+        const { app, limiters } = buildWithFailingRedis();
+        const ceiling = limiters.GENERAL_ADDRESS_CEILING;
+        // One person past their 60: not refused while the store is down.
+        const statuses = [];
+        for (let i = 0; i < 70; i++) statuses.push((await request(app).get('/api/read').set('Authorization', bearer(9953))).status);
+        expect(statuses).toEqual(Array(70).fill(200));
+        // The address, counted in memory, still stops at the ceiling.
+        for (let i = 70; i < ceiling; i++) expect((await request(app).get('/api/read')).status).toBe(200);
+        expect((await request(app).get('/api/read')).status).toBe(429);
+        limiters.__setRedisErroringForTest(false);
+    });
+});

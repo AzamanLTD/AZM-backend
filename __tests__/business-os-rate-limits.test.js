@@ -9,6 +9,10 @@
 // before every page answered 429, and an office behind one address had about
 // 20 general requests a minute between everyone in it.
 //
+// The general limiter now counts a signed-in request against the person (an
+// office no longer shares one 60), and the Business OS money routes have a
+// money bucket of their own, apart from the person's wallet.
+//
 // These tests mount the registry's own Business OS block (mountBusinessOS)
 // with the real limiters and the real routers; only Prisma is a stand-in.
 // Each app is built in a fresh module registry, so its limiters start empty.
@@ -51,7 +55,7 @@ function build() {
         const app = express();
         app.set('prisma', fakePrisma());
         app.use(express.json());
-        registry.mountBusinessOS(app, { financialLimiter: limiters.financialLimiter, generalLimiter: limiters.generalLimiter });
+        registry.mountBusinessOS(app, { businessMoneyLimiter: limiters.businessMoneyLimiter, generalLimiter: limiters.generalLimiter });
         built = { app, limiters, registry };
     });
     return built;
@@ -69,12 +73,24 @@ describe('ordinary Business OS reads', () => {
         expect(statuses).toEqual(Array(30).fill(200));
     });
 
-    test('an office behind one address gets the full 60 a minute between its people, then 429', async () => {
+    test('people behind one address each get 60 a minute, then 429', async () => {
         const { app } = build();
         const statuses = [];
-        for (let i = 0; i < 60; i += 1) statuses.push((await read(app, i % 2 ? COLLEAGUE : OWNER)).status);
-        expect(statuses).toEqual(Array(60).fill(200));
+        for (let i = 0; i < 120; i += 1) statuses.push((await read(app, i % 2 ? COLLEAGUE : OWNER)).status);
+        expect(statuses).toEqual(Array(120).fill(200));
         expect((await read(app, OWNER)).status).toBe(429);
+        expect((await read(app, COLLEAGUE)).status).toBe(429);
+    });
+
+    test("requests without a valid token share the address's 60 a minute", async () => {
+        const { app } = build();
+        const anonymous = () => request(app).get('/api/business-os/employees/me');
+        const statuses = [];
+        for (let i = 0; i < 60; i += 1) statuses.push((await anonymous()).status);
+        expect(statuses).toEqual(Array(60).fill(401));
+        expect((await anonymous()).status).toBe(429);
+        // A signed-in person at that address is not held by it.
+        expect((await read(app, OWNER)).status).toBe(200);
     });
 
     test('a read is counted once, by the general limiter only', async () => {
@@ -142,6 +158,22 @@ describe('routes that move money', () => {
         for (const [m, p] of registry.BUSINESS_OS_MONEY_ROUTES) expect([m, p, businessOS.has(`${m} ${p}`)]).toEqual([m, p, true]);
         const business = served([require('../routes/businessRoutes')]);
         for (const [m, p] of registry.BUSINESS_MONEY_ROUTES) expect([m, p, business.has(`${m} ${p}`)]).toEqual([m, p, true]);
+        const dineIn = served([require('../routes/dineInRoutes')]);
+        for (const [m, p] of registry.DINE_IN_MONEY_ROUTES) expect([m, p, dineIn.has(`${m} ${p}`)]).toEqual([m, p, true]);
+        // Not money, but listed the same way: passkey sign-in, behind the login limiter.
+        const security = served([require('../routes/securityRoutes')]);
+        for (const [m, p] of registry.PASSKEY_LOGIN_ROUTES) expect([m, p, security.has(`${m} ${p}`)]).toEqual([m, p, true]);
+    });
+
+    test("use a money bucket of their own, not the person's wallet bucket", async () => {
+        const { app, limiters } = build();
+        const wallet = express();
+        wallet.use('/api/wallet', limiters.financialLimiter, (req, res) => res.json({ ok: true }));
+        const send = () => request(wallet).post('/api/wallet/send').set('Authorization', token(OWNER));
+        for (let i = 0; i < 10; i += 1) await payout(app, OWNER);
+        expect((await payout(app, OWNER)).status).toBe(429);
+        for (let i = 0; i < 10; i += 1) expect((await send()).status).toBe(200);
+        expect((await send()).status).toBe(429);
     });
 
     test('the money limiter runs on each money route as mounted, and not on other writes', async () => {
