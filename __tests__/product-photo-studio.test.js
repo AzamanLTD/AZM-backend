@@ -110,6 +110,94 @@ describe('imageUrls', () => {
             .toEqual(['HTTPS://res.cloudinary.com/x/image/upload/a.jpg']);
     });
 
+    describe('stored addresses pass; new ones must be https (localhost http outside production)', () => {
+        const OLD = 'http://old-host.example/jollof.jpg';
+        const stored = new Set([OLD, 'uploads/legacy.jpg']);
+        const inEnv = (env, fn) => {
+            const before = process.env.NODE_ENV;
+            process.env.NODE_ENV = env;
+            try { return fn(); } finally { process.env.NODE_ENV = before; }
+        };
+        // The same for an async call: the environment holds until it settles.
+        const inEnvAsync = async (env, fn) => {
+            const before = process.env.NODE_ENV;
+            process.env.NODE_ENV = env;
+            try { return await fn(); } finally { process.env.NODE_ENV = before; }
+        };
+
+        test('an address the product already holds passes unchanged, http or a bare path', () => {
+            for (const env of ['production', 'test']) {
+                inEnv(env, () => {
+                    expect(cleanImageUrls([OLD, 'https://cdn.example/new.jpg'], { stored })).toEqual([OLD, 'https://cdn.example/new.jpg']);
+                    expect(cleanImageUrls(['uploads/legacy.jpg'], { stored })).toEqual(['uploads/legacy.jpg']);
+                    expect(cleanProductMedia({ cutoutUrl: OLD }, { stored })).toEqual({ cutoutUrl: OLD });
+                });
+            }
+        });
+
+        test('a new http address is refused in production, localhost included', () => {
+            inEnv('production', () => {
+                for (const bad of ['http://new-host.example/a.jpg', 'http://localhost:3000/uploads/products/a.jpg', 'http://127.0.0.1:3000/uploads/a.jpg']) {
+                    expect(() => cleanImageUrls([bad], { stored })).toThrow('Each image URL must be an https:// address.');
+                    expect(() => cleanProductMedia({ cutoutUrl: bad }, { stored })).toThrow('https URL');
+                }
+            });
+        });
+
+        test('outside production, http://localhost and http://127.0.0.1 are accepted (the local upload fallback)', () => {
+            inEnv('development', () => {
+                const local = ['http://localhost:3000/uploads/business/products/a.jpg', 'http://127.0.0.1:3000/uploads/a.jpg'];
+                expect(cleanImageUrls(local)).toEqual(local);
+                expect(cleanProductMedia({ cutoutUrl: local[0] })).toEqual({ cutoutUrl: local[0] });
+                for (const bad of ['http://new-host.example/a.jpg', 'http://localhost.evil.example/a.jpg', 'http://10.0.0.5/a.jpg']) {
+                    expect(() => cleanImageUrls([bad])).toThrow('https:// address');
+                }
+            });
+        });
+
+        test('javascript:, data: and other schemes are refused everywhere, even when stored', () => {
+            const dangerous = ['javascript:alert(1)', 'java\tscript:alert(1)', ' JavaScript:alert(1)', 'data:image/png;base64,AAAA', 'vbscript:x', 'file:///etc/passwd'];
+            const storedBad = new Set(dangerous);
+            for (const env of ['production', 'development']) {
+                inEnv(env, () => {
+                    for (const bad of dangerous) {
+                        expect(() => cleanImageUrls([bad], { stored: storedBad })).toThrow('https:// address');
+                        expect(() => cleanProductMedia({ cutoutUrl: bad }, { stored: storedBad })).toThrow('https URL');
+                    }
+                });
+            }
+        });
+
+        test('storedPictureUrls reads the product\'s imageUrls and its cut-out', () => {
+            const { storedPictureUrls } = require('../services/productMedia');
+            expect([...storedPictureUrls({ imageUrls: [OLD, 7], media: { cutoutUrl: 'http://old/c.png', studio: {} } })])
+                .toEqual([OLD, 'http://old/c.png']);
+            expect([...storedPictureUrls(null)]).toEqual([]);
+            expect([...storedPictureUrls({ imageUrls: null, media: null })]).toEqual([]);
+        });
+
+        test('a full update that sends the stored http picture back with a new price is accepted', async () => {
+            const prisma = fakePrisma({
+                products: { p1: { id: 'p1', businessProfileId: 'biz-1', name: 'Jollof', imageUrls: [OLD], media: null, businessProfile: { businessName: 'B' } } },
+            });
+            await inEnvAsync('production', () => productService.updateProduct(prisma, {
+                productId: 'p1', businessProfileId: 'biz-1', updates: { name: 'Jollof', priceUsdc: 3, imageUrls: [OLD] },
+            }));
+            expect(prisma.updates).toHaveLength(1);
+            expect(prisma.updates[0].data).toMatchObject({ priceUsdc: 3, imageUrls: [OLD] });
+        });
+
+        test('the same update adding a new http picture (even localhost) is refused in production, and nothing is written', async () => {
+            const prisma = fakePrisma({
+                products: { p1: { id: 'p1', businessProfileId: 'biz-1', name: 'Jollof', imageUrls: [OLD], media: null, businessProfile: { businessName: 'B' } } },
+            });
+            await expect(inEnvAsync('production', () => productService.updateProduct(prisma, {
+                productId: 'p1', businessProfileId: 'biz-1', updates: { priceUsdc: 3, imageUrls: [OLD, 'http://localhost:3000/uploads/b.jpg'] },
+            }))).rejects.toThrow('Each image URL must be an https:// address.');
+            expect(prisma.updates).toHaveLength(0);
+        });
+    });
+
     test('the full product create and update refuse them the same way, before anything is written', async () => {
         const prisma = fakePrisma({
             businesses: [BIZ],
@@ -213,14 +301,31 @@ describe('changing a product\'s pictures', () => {
         expect(prisma.updates).toHaveLength(0);
     });
 
-    test('a deleted product (isActive false) is refused with 409, and nothing is written', async () => {
-        const prisma = fakePrisma({ products: { gone: { id: 'gone', businessProfileId: 'biz-1', isActive: false } } });
-        const err = await productService.updateProductPhotos(prisma, {
-            productId: 'gone', businessProfileId: 'biz-1', imageUrls: ['https://cdn.example/a.jpg'],
-        }).catch((e) => e);
-        expect(err.message).toBe('This product has been deleted, so its photos cannot be changed. Restore the product first.');
-        expect(err.status).toBe(409);
-        expect(prisma.updates).toHaveLength(0);
+    test('a hidden product (isActive false, the owner\'s hide switch) can still have its photos changed', async () => {
+        const prisma = fakePrisma({ products: { hidden: { id: 'hidden', businessProfileId: 'biz-1', isActive: false } } });
+        await productService.updateProductPhotos(prisma, {
+            productId: 'hidden', businessProfileId: 'biz-1', imageUrls: ['https://cdn.example/a.jpg'],
+        });
+        expect(prisma.updates).toEqual([{ id: 'hidden', data: { imageUrls: ['https://cdn.example/a.jpg'] } }]);
+    });
+
+    test('the photos route keeps a stored http picture and refuses a new one in production', async () => {
+        const OLD = 'http://old-host.example/jollof.jpg';
+        const before = process.env.NODE_ENV;
+        process.env.NODE_ENV = 'production';
+        try {
+            const prisma = fakePrisma({ products: { p1: { id: 'p1', businessProfileId: 'biz-1', imageUrls: [OLD], media: null } } });
+            await productService.updateProductPhotos(prisma, {
+                productId: 'p1', businessProfileId: 'biz-1', imageUrls: ['https://cdn.example/new.jpg', OLD],
+            });
+            expect(prisma.updates[0].data.imageUrls).toEqual(['https://cdn.example/new.jpg', OLD]);
+            await expect(productService.updateProductPhotos(prisma, {
+                productId: 'p1', businessProfileId: 'biz-1', imageUrls: ['http://new-host.example/b.jpg'],
+            })).rejects.toThrow('https:// address');
+            expect(prisma.updates).toHaveLength(1);
+        } finally {
+            process.env.NODE_ENV = before;
+        }
     });
 });
 

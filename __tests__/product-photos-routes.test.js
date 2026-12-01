@@ -335,12 +335,14 @@ describe('PATCH /api/business/products/:id/photos', () => {
         }
     });
 
-    test('a deleted product is refused (409), and nothing is written', async () => {
-        const { app, writes } = stand({ products: [product({ isActive: false })] });
-        const res = await patch(app, OWNER);
-        expect(res.status).toBe(409);
-        expect(res.body.message).toBe('This product has been deleted, so its photos cannot be changed. Restore the product first.');
-        expect(writes).toHaveLength(0);
+    test('a hidden product (isActive false, the owner\'s hide switch) is photo work like any other', async () => {
+        for (const as of [OWNER, PHOTOGRAPHER]) {
+            const { app, writes } = stand({ products: [product({ isActive: false })] });
+            const res = await patch(app, as);
+            expect([as, res.status]).toEqual([as, 200]);
+            expect(writes).toHaveLength(1);
+            expect(res.body.product.isActive).toBe(false);
+        }
     });
 
     test('image addresses must be https: javascript: and data: are refused with a clear message', async () => {
@@ -360,6 +362,44 @@ describe('PATCH /api/business/products/:id/photos', () => {
         expect(res.status).toBe(400);
         expect(res.body.message).toBe('Each image URL must be an https:// address.');
         expect(writes).toHaveLength(0);
+    });
+
+    describe('a product whose stored picture is an older http address', () => {
+        const OLD = 'http://old-host.example/jollof.jpg';
+        const withEnv = async (env, fn) => {
+            const before = process.env.NODE_ENV;
+            process.env.NODE_ENV = env;
+            try { return await fn(); } finally { process.env.NODE_ENV = before; }
+        };
+        const save = (app, body) => request(app).patch('/api/business/products/p1').set('Authorization', token(OWNER)).send(body);
+
+        test('in production, the editor\'s save (stored pictures sent back, new price) is accepted', async () => {
+            const { app, writes } = stand({ products: [product({ imageUrls: [OLD] })] });
+            const res = await withEnv('production', () => save(app, { name: 'Jollof', priceUsdc: 3, imageUrls: [OLD] }));
+            expect(res.status).toBe(200);
+            expect(writes).toHaveLength(1);
+            expect(writes[0].data).toMatchObject({ priceUsdc: 3, imageUrls: [OLD] });
+        });
+
+        test('in production, a newly added http picture is refused, localhost included', async () => {
+            for (const added of ['http://new-host.example/b.jpg', 'http://localhost:3000/uploads/business/products/b.jpg']) {
+                const { app, writes } = stand({ products: [product({ imageUrls: [OLD] })] });
+                const res = await withEnv('production', () => save(app, { priceUsdc: 3, imageUrls: [OLD, added] }));
+                expect([added, res.status, res.body.message]).toEqual([added, 400, 'Each image URL must be an https:// address.']);
+                expect(writes).toHaveLength(0);
+            }
+        });
+
+        test('in development, a localhost http picture (the local upload fallback) is accepted', async () => {
+            const local = 'http://localhost:3000/uploads/business/products/b.jpg';
+            const { app, writes } = stand({ products: [product({ imageUrls: [OLD] })] });
+            const res = await withEnv('development', () => save(app, { priceUsdc: 3, imageUrls: [OLD, local] }));
+            expect(res.status).toBe(200);
+            expect(writes[0].data.imageUrls).toEqual([OLD, local]);
+            const photos = await withEnv('development', () => request(app).patch('/api/business/products/p1/photos')
+                .set('Authorization', token(PHOTOGRAPHER)).send({ media: { cutoutUrl: 'http://127.0.0.1:3000/uploads/c.png' } }));
+            expect(photos.status).toBe(200);
+        });
     });
 });
 

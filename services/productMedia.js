@@ -31,39 +31,79 @@ const MAX_STUDIO_BYTES = 4096;
 const PHOTO_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/heic', 'image/heif']);
 const isAllowedPhotoMime = (mime) => PHOTO_MIMES.has(String(mime || '').toLowerCase());
 
-const _isHttpsUrl = (value) => {
-    if (typeof value !== 'string' || value.length === 0 || value.length > MAX_URL_LENGTH) return false;
+// The upload without Cloudinary saves to local disk and answers
+// http://localhost:<port>/uploads/... (services/cloudinaryService).
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1']);
+
+// The scheme a browser would read in `value` ('https:', 'javascript:', ...),
+// or null when it has none (a relative path). The URL parser drops the tabs
+// and newlines a browser drops, so 'java\tscript:' reads as 'javascript:'.
+const _schemeOf = (value) => {
     try {
-        return new URL(value).protocol === 'https:';
+        return new URL(value).protocol;
     } catch (_) {
-        return false;
+        return null;
     }
 };
 
-// imageUrls: up to ten https addresses. Anything else (http, javascript:,
-// data:, a bare path) is refused: these are shown to every customer.
-const cleanImageUrls = (imageUrls) => {
+// May `value` be kept as a product picture address?
+//   - A scheme other than http or https (javascript:, data:, ...): never,
+//     stored or not.
+//   - Already stored on the product (in `stored`): yes, unchanged. Older
+//     products carry http addresses, and the app's editor and the portal
+//     send a product's stored pictures back on every save.
+//   - New to the product: https only; outside production also
+//     http://localhost and http://127.0.0.1, for the local upload fallback.
+const _acceptableUrl = (value, stored) => {
+    if (typeof value !== 'string' || value.length === 0 || value.length > MAX_URL_LENGTH) return false;
+    const scheme = _schemeOf(value);
+    if (scheme !== null && scheme !== 'http:' && scheme !== 'https:') return false;
+    if (stored && stored.has(value)) return true;
+    if (scheme === 'https:') return true;
+    if (scheme === 'http:' && process.env.NODE_ENV !== 'production') {
+        return LOCAL_HOSTS.has(new URL(value).hostname);
+    }
+    return false;
+};
+
+// The picture addresses a product already holds: its imageUrls and its
+// cut-out. Pass the stored row (or nothing, for a new product).
+const storedPictureUrls = (product) => {
+    const urls = new Set();
+    if (product && Array.isArray(product.imageUrls)) {
+        for (const u of product.imageUrls) if (typeof u === 'string') urls.add(u);
+    }
+    if (product && product.media && typeof product.media === 'object' && typeof product.media.cutoutUrl === 'string') {
+        urls.add(product.media.cutoutUrl);
+    }
+    return urls;
+};
+
+// imageUrls: up to ten addresses, each acceptable (_acceptableUrl): what is
+// new must be https, what the product already holds passes, and javascript:,
+// data: and the like never do. These are shown to every customer.
+const cleanImageUrls = (imageUrls, { stored } = {}) => {
     if (!Array.isArray(imageUrls) || !imageUrls.every((u) => typeof u === 'string')) {
         throw new Error('imageUrls must be an array of strings.');
     }
     if (imageUrls.length > MAX_IMAGE_URLS) throw new Error('imageUrls max 10 items.');
     if (imageUrls.some((u) => u.length > MAX_URL_LENGTH)) throw new Error('An image URL is too long.');
-    if (!imageUrls.every(_isHttpsUrl)) {
+    if (!imageUrls.every((u) => _acceptableUrl(u, stored))) {
         throw new Error('Each image URL must be an https:// address.');
     }
     return imageUrls;
 };
 
 // media: null clears it. Otherwise only the two known keys are kept, the
-// cut-out must be an https URL, and the edit record must be a small plain
-// object (it lets the picture be reopened and changed; public product
-// responses leave it out, see publicProductView).
-const cleanProductMedia = (media) => {
+// cut-out follows the imageUrls rule (_acceptableUrl), and the edit record
+// must be a small plain object (it lets the picture be reopened and changed;
+// public product responses leave it out, see publicProductView).
+const cleanProductMedia = (media, { stored } = {}) => {
     if (media === null) return null;
     if (typeof media !== 'object' || Array.isArray(media)) throw new Error('media must be an object.');
     const out = {};
     if (media.cutoutUrl !== undefined && media.cutoutUrl !== null) {
-        if (!_isHttpsUrl(media.cutoutUrl)) throw new Error('media.cutoutUrl must be an https URL.');
+        if (!_acceptableUrl(media.cutoutUrl, stored)) throw new Error('media.cutoutUrl must be an https URL.');
         out.cutoutUrl = media.cutoutUrl;
     }
     if (media.studio !== undefined && media.studio !== null) {
@@ -167,6 +207,7 @@ module.exports = {
     PRODUCT_PHOTO_WORK,
     PRODUCT_FULL_READ,
     isAllowedPhotoMime,
+    storedPictureUrls,
     cleanImageUrls,
     cleanProductMedia,
     requireProductPhotoUploader,
