@@ -82,7 +82,10 @@ describe('WP-H release-chain authority verification', () => {
     });
 
     test('no table plus anything outside the split family is still DRIFT', async () => {
-        inspectAs([enforcement.PROBLEM.TABLE_MISSING, enforcement.PROBLEM.TRIGGER_FUNCTION_MISSING]);
+        // With the table missing the inspector returns early; the one other
+        // problem it can then report outside the split family is a session it
+        // cannot prove. That must still stop the release.
+        inspectAs([enforcement.PROBLEM.TABLE_MISSING, enforcement.PROBLEM.SESSION_IDENTITY_UNPROVABLE]);
         const r = await verifyAuthorityBoundary({}, {});
         expect(r.verdict).toBe('DRIFT');
         expect(r.ok).toBe(false);

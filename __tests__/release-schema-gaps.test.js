@@ -21,17 +21,33 @@ async function statementsRun() {
     return sql;
 }
 
+// The column as prisma/schema.prisma declares it, read from the schema itself.
+function declared(model, field) {
+    const schema = require('fs').readFileSync(require('path').join(__dirname, '..', 'prisma', 'schema.prisma'), 'utf8');
+    const body = schema.match(new RegExp(`model ${model} \\{([\\s\\S]*?)\\n\\}`))[1];
+    return body.split('\n').map((l) => l.trim()).find((l) => l.startsWith(`${field} `));
+}
+
 test('User.nativeGhsBalance is created as the schema declares it', async () => {
+    expect(declared('User', 'nativeGhsBalance')).toMatch(/Decimal\s+@default\(0(\.0)?\)\s+@db\.Decimal\(20, 8\)/);
     const sql = await statementsRun();
-    expect(sql).toContain('ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "nativeGhsBalance" DECIMAL(20,8) NOT NULL DEFAULT 0');
+    expect(sql.join('\n')).toContain('ALTER TABLE "User" ADD COLUMN "nativeGhsBalance" DECIMAL(20,8) NOT NULL DEFAULT 0;');
 });
 
 test('FraudAssessment gets asset and amountExact, and old rows their exact amount', async () => {
-    const sql = await statementsRun();
-    const add = sql.find((s) => s.startsWith('ALTER TABLE "FraudAssessment"'));
-    expect(add).toMatch(/ADD COLUMN IF NOT EXISTS "asset" VARCHAR\(10\) NOT NULL DEFAULT 'USDC'/);
-    expect(add).toMatch(/ADD COLUMN IF NOT EXISTS "amountExact" DECIMAL\(30,8\) NOT NULL DEFAULT 0/);
+    expect(declared('FraudAssessment', 'asset')).toMatch(/String\s+@default\("USDC"\)\s+@db\.VarChar\(10\)/);
+    expect(declared('FraudAssessment', 'amountExact')).toMatch(/Decimal\s+@default\(0\)\s+@db\.Decimal\(30, 8\)/);
+    const sql = (await statementsRun()).join('\n');
+    expect(sql).toContain(`ALTER TABLE "FraudAssessment" ADD COLUMN "asset" VARCHAR(10) NOT NULL DEFAULT 'USDC';`);
+    expect(sql).toContain('ALTER TABLE "FraudAssessment" ADD COLUMN "amountExact" DECIMAL(30,8) NOT NULL DEFAULT 0;');
     expect(sql).toContain('UPDATE "FraudAssessment" SET "amountExact" = "amountUsdc" WHERE "amountExact" = 0 AND "amountUsdc" <> 0');
+});
+
+test('every boot asks the catalogue before it alters or indexes, so it takes no lock for nothing', async () => {
+    const sql = await statementsRun();
+    for (const s of sql.filter((x) => /nativeGhsBalance|FraudAssessment" ADD|FraudAssessment_asset_createdAt_idx/.test(x))) {
+        expect(s).toMatch(/^DO \$\$ BEGIN IF (NOT EXISTS \(SELECT 1 FROM information_schema\.columns|to_regclass)/);
+    }
 });
 
 test('the new columns come before anything that reads User through Prisma', async () => {

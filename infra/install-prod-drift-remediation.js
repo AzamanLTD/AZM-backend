@@ -166,19 +166,40 @@ async function stage1(db) {
   //     fails (and is swallowed) and the admin fraud list errors.
   //     Mirrors prisma/migrations/20261103220000_fraud_assessment_asset_semantics.
   // Adding a column with a constant default rewrites nothing (PostgreSQL 11+).
+  // Each statement asks the catalogue first: this installer also runs at
+  // every boot, and ALTER TABLE ... IF NOT EXISTS (and CREATE INDEX IF NOT
+  // EXISTS) still take their lock when the object exists, so a long
+  // transaction on User during a boot would queue every login behind it.
   ok &= await run(db, 'User.nativeGhsBalance column',
-    'ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "nativeGhsBalance" DECIMAL(20,8) NOT NULL DEFAULT 0');
+    `DO $$ BEGIN
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'User' AND column_name = 'nativeGhsBalance') THEN
+         ALTER TABLE "User" ADD COLUMN "nativeGhsBalance" DECIMAL(20,8) NOT NULL DEFAULT 0;
+       END IF;
+     END $$;`);
   ok &= await run(db, 'FraudAssessment.asset and amountExact columns',
-    `ALTER TABLE "FraudAssessment"
-       ADD COLUMN IF NOT EXISTS "asset" VARCHAR(10) NOT NULL DEFAULT 'USDC',
-       ADD COLUMN IF NOT EXISTS "amountExact" DECIMAL(30,8) NOT NULL DEFAULT 0`);
+    `DO $$ BEGIN
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'FraudAssessment' AND column_name = 'asset') THEN
+         ALTER TABLE "FraudAssessment" ADD COLUMN "asset" VARCHAR(10) NOT NULL DEFAULT 'USDC';
+       END IF;
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'FraudAssessment' AND column_name = 'amountExact') THEN
+         ALTER TABLE "FraudAssessment" ADD COLUMN "amountExact" DECIMAL(30,8) NOT NULL DEFAULT 0;
+       END IF;
+     END $$;`);
   // Rows written before the columns existed were all USDC: their exact
-  // amount is their USDC amount. Idempotent: only rows still at 0.
+  // amount is their USDC amount. Idempotent: only rows still at 0, and the
+  // writer always sets it, so after the first run this matches nothing.
   ok &= await run(db, 'FraudAssessment.amountExact backfill',
     `UPDATE "FraudAssessment" SET "amountExact" = "amountUsdc"
       WHERE "amountExact" = 0 AND "amountUsdc" <> 0`);
   ok &= await run(db, 'FraudAssessment asset index',
-    'CREATE INDEX IF NOT EXISTS "FraudAssessment_asset_createdAt_idx" ON "FraudAssessment" ("asset", "createdAt" DESC)');
+    `DO $$ BEGIN
+       IF to_regclass(format('%I.%I', current_schema(), 'FraudAssessment_asset_createdAt_idx')) IS NULL THEN
+         CREATE INDEX "FraudAssessment_asset_createdAt_idx" ON "FraudAssessment" ("asset", "createdAt" DESC);
+       END IF;
+     END $$;`);
 
   return !!ok;
 }
