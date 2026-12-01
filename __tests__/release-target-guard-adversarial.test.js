@@ -334,6 +334,8 @@ describe('malformed and parameterised URLs are refused, not interpreted', () => 
         ['hostile query parameter', `${PROD_URL}?options=-c%20search_path%3Devil`],
         ['non-public schema', `${PROD_URL}?schema=evil`],
         ['unknown pooler directive', `${PROD_URL}?pgbouncer=true`],
+        ['channel_binding with a value libpq does not know', `${PROD_URL}?sslmode=require&channel_binding=evil`],
+        ['a second channel_binding with a bad value', `${PROD_URL}?channel_binding=require&channel_binding=evil`],
     ])('%s is refused', (_label, url) => {
         const v = evaluateReleaseTarget(approvedDeploy({ DATABASE_URL: url }));
         expect(v.allowed).toBe(false);
@@ -350,6 +352,86 @@ describe('malformed and parameterised URLs are refused, not interpreted', () => 
         const v = evaluateReleaseTarget(approvedDeploy({ DATABASE_URL: `${PROD_URL}?sslmode=require` }));
         expect(v.allowed).toBe(true);
         expect(v.code).toBe('RELEASE_TARGET_PRODUCTION');
+    });
+
+    test.each(['require', 'prefer', 'disable'])(
+        'Neon\'s own connection string is approved (sslmode=require&channel_binding=%s)', (value) => {
+            const v = evaluateReleaseTarget(approvedDeploy({
+                DATABASE_URL: `${PROD_URL}?sslmode=require&channel_binding=${value}`,
+            }));
+            expect(v.allowed).toBe(true);
+            expect(v.code).toBe('RELEASE_TARGET_PRODUCTION');
+        });
+
+    test('channel_binding does not stand in for the signature', () => {
+        const v = evaluateReleaseTarget(renderIdentity({
+            DATABASE_URL: `${PROD_URL}?sslmode=require&channel_binding=require`,
+        }));
+        expect(v.allowed).toBe(false);
+        expect(v.code).toBe('RELEASE_REFUSED_NO_DEPLOY_AUTHORIZATION');
+    });
+});
+
+describe('a refusal says what to fix, in fixed words only', () => {
+    const POOLED_HOST = APPROVED_PRODUCTION.databaseHost.replace(/^([^.]+)\./, '$1-pooler.');
+    const leaks = (text) => [SECRET, USER, APPROVED_PRODUCTION.databaseHost, POOLED_HOST, '://']
+        .filter((s) => text.includes(s));
+
+    test('a known parameter is named, never its value', () => {
+        const v = evaluateReleaseTarget(approvedDeploy({
+            DATABASE_URL: `${PROD_URL}?sslmode=require&pgbouncer=${SECRET}&connection_limit=1`,
+        }));
+        expect(v.code).toBe('RELEASE_REFUSED_UNEXPECTED_URL_PARAMETERS');
+        expect(v.reason).toContain('parameters the release does not accept: pgbouncer, connection_limit');
+        expect(leaks(JSON.stringify(v))).toEqual([]);
+    });
+
+    test('an unknown parameter name is not repeated, because the name could be anything', () => {
+        const v = evaluateReleaseTarget(approvedDeploy({ DATABASE_URL: `${PROD_URL}?x_${SECRET}=1&y_other=2` }));
+        expect(v.code).toBe('RELEASE_REFUSED_UNEXPECTED_URL_PARAMETERS');
+        expect(v.reason).toContain('parameters the release does not accept: an unrecognised parameter');
+        expect(v.reason).not.toContain('y_other');
+        expect(leaks(JSON.stringify(v))).toEqual([]);
+    });
+
+    test('a bad channel_binding value is not repeated', () => {
+        const v = evaluateReleaseTarget(approvedDeploy({ DATABASE_URL: `${PROD_URL}?channel_binding=${SECRET}` }));
+        expect(v.code).toBe('RELEASE_REFUSED_UNEXPECTED_URL_PARAMETERS');
+        expect(v.reason).toContain('channel_binding must be disable, prefer, require');
+        expect(leaks(JSON.stringify(v))).toEqual([]);
+    });
+
+    test('Neon\'s pooled address of the approved database is refused, and the reason says so', () => {
+        const v = evaluateReleaseTarget(approvedDeploy({
+            DATABASE_URL: `postgresql://${USER}:${SECRET}@${POOLED_HOST}/${APPROVED_PRODUCTION.databaseName}?sslmode=require&channel_binding=require`,
+        }));
+        expect(v.allowed).toBe(false);
+        expect(v.code).toBe('RELEASE_REFUSED_WRONG_DATABASE');
+        expect(v.reason).toContain('the host is the pooled (-pooler) address of the approved database');
+        expect(leaks(JSON.stringify(v))).toEqual([]);
+    });
+
+    test('another host, port or database name is said in fixed words', () => {
+        const other = evaluateReleaseTarget(approvedDeploy({
+            DATABASE_URL: `postgresql://${USER}:${SECRET}@ep-other-branch-123456.eu-west-2.aws.neon.tech:6543/otherdb`,
+        }));
+        expect(other.code).toBe('RELEASE_REFUSED_WRONG_DATABASE');
+        expect(other.reason).toContain('the host differs; the port differs; the database name differs');
+        expect(other.reason).not.toContain('ep-other-branch');
+        expect(other.reason).not.toContain('otherdb');
+
+        const name = evaluateReleaseTarget(approvedDeploy({
+            DATABASE_URL: `postgresql://${USER}:${SECRET}@${APPROVED_PRODUCTION.databaseHost}/otherdb`,
+        }));
+        expect(name.reason).toMatch(/must all match\): the database name differs$/);
+    });
+
+    test('the build log line names the parameter and nothing from the URL', () => {
+        const out = verify(approvedDeploy({ DATABASE_URL: `${PROD_URL}?sslmode=require&pgbouncer=true` }));
+        expect(out.status).not.toBe(0);
+        expect(out.stderr).toContain('RELEASE_REFUSED_UNEXPECTED_URL_PARAMETERS');
+        expect(out.stderr).toContain('does not accept: pgbouncer');
+        expect(leaks(out.stdout + out.stderr)).toEqual([]);
     });
 });
 
