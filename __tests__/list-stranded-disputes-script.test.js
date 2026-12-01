@@ -30,14 +30,15 @@ const VENDORS = [
 ];
 const RULINGS = [{ tradeId: 302 }];
 
-function stub({ trades = TRADES } = {}) {
+function stub({ trades = TRADES, vendors = VENDORS, escrows = [] } = {}) {
     const calls = [];
     const record = (model, method, answer) => async (args) => { calls.push(`${model}.${method}`); return answer(args); };
     const prisma = schemaCheckedPrisma({
         trade: { findMany: record('trade', 'findMany', () => trades) },
         transactionHistory: { findMany: record('transactionHistory', 'findMany', () => FREEZES) },
-        user: { findMany: record('user', 'findMany', () => VENDORS) },
+        user: { findMany: record('user', 'findMany', () => vendors) },
         disputeResolution: { findMany: record('disputeResolution', 'findMany', () => RULINGS) },
+        smartEscrow: { findMany: record('smartEscrow', 'findMany', () => escrows) },
     });
     return { prisma, calls };
 }
@@ -49,27 +50,61 @@ async function run(opts) {
     return { report, calls, out: lines.join('\n') };
 }
 
-const verdicts = (report) => Object.fromEntries(report.results.map((r) => [r.tradeId, r.verdict]));
+const verdicts = (report) => Object.fromEntries(report.results.map((r) => [`${r.kind} ${r.id}`, r.verdict]));
 
 test('a vendor whose bucket an earlier ruling emptied has its later dispute stranded', async () => {
     const { report, out } = await run();
     expect(verdicts(report)).toEqual({
-        101: 'settles', // the oldest of kofi's two takes 6 of the 10
-        102: 'STRANDED', // 4 left, 6 needed
-        201: 'settles',
-        301: 'NO FREEZE RECORD',
-        302: 'ALREADY RULED',
+        'trade 101': 'settles', // the oldest of kofi's two takes 6 of the 10
+        'trade 102': 'STRANDED', // 4 left, 6 needed
+        'trade 201': 'settles',
+        'trade 302': 'ALREADY RULED',
     });
     const kofi = report.vendors.find((v) => v.vendorId === 50);
     expect(kofi.shortfall.toFixed(8)).toBe('2.00000000');
     expect(out).toContain('SHORT BY 2.00000000');
-    expect(out).toContain('Need a person before ruling: 3');
+    expect(out).toContain('Need a person before ruling: 2');
+});
+
+test('an ordinary dispute with nothing frozen is listed apart, not as stranded', async () => {
+    const { report, out } = await run();
+    expect(report.overrideOnly.map((r) => r.id)).toEqual([301]);
+    expect(report.results.some((r) => r.id === 301)).toBe(false);
+    expect(out).toContain('settled by admin override, not by a ruling): 1 (301)');
+});
+
+test('a disputed Smart Escrow on the same bucket is counted: no false all-clear', async () => {
+    // kofi: two trades of 6 and, as the payer, a disputed escrow of 6, with
+    // 12 left in the bucket. Both trade rulings would succeed and the escrow
+    // ruling then fail; the list must not say everything settles.
+    const { report, calls, out } = await run({
+        trades: TRADES.slice(0, 2),
+        vendors: [{ id: 50, username: 'kofi', disputeEscrowBalance: '12' }],
+        escrows: [{ id: 'esc-1', payerId: 50, payeeId: 9, amountUsdc: '6', createdAt: at('10-06') }],
+    });
+    expect(calls).toContain('smartEscrow.findMany');
+    expect(verdicts(report)).toEqual({ 'trade 101': 'settles', 'trade 102': 'settles', 'escrow esc-1': 'STRANDED' });
+    expect(report.vendors[0].needed.toFixed(8)).toBe('18.00000000');
+    expect(report.vendors[0].shortfall.toFixed(8)).toBe('6.00000000');
+    expect(out).toContain('smart escrow esc-1 | payee 9');
+    expect(out).not.toContain('can be ruled on as it stands');
+});
+
+test('claims on one bucket are taken oldest first, whichever kind', () => {
+    const { results } = assess({
+        trades: [{ id: 1, userId: 2, vendorId: 50, createdAt: at('10-09') }],
+        freezes: [{ txHash: 'OVERPAYMENT_FREEZE_1', amountUsdc: '5' }],
+        vendors: [{ id: 50, username: 'kofi', disputeEscrowBalance: '5' }],
+        rulings: [],
+        escrows: [{ id: 'old', payerId: 50, payeeId: 3, amountUsdc: '5', createdAt: at('10-01') }],
+    });
+    expect(results.map((r) => `${r.kind} ${r.id} ${r.verdict}`)).toEqual(['escrow old settles', 'trade 1 STRANDED']);
 });
 
 test('the frozen amount is rounded as the ruling rounds it', async () => {
     const { report } = await run();
-    const r = report.results.find((x) => x.tradeId === 201);
-    expect(r.frozen.toFixed(8)).toBe('5.00000000');
+    const r = report.results.find((x) => x.id === 201);
+    expect(r.amount.toFixed(8)).toBe('5.00000000');
     expect(r.verdict).toBe('settles'); // exactly what ama's bucket holds
 });
 
@@ -77,24 +112,14 @@ test('it only reads, and says where it is reading', async () => {
     const { calls, out } = await run();
     expect(calls.every((c) => c.endsWith('.findMany'))).toBe(true);
     expect(out).toContain('Read only');
-    expect(out).toContain('Database:');
+    expect(out).toContain('Database: (client passed in)');
 });
 
 test('with no open disputes it says so and asks nothing more', async () => {
     const { report, calls, out } = await run({ trades: [] });
-    expect(report).toEqual({ results: [], vendors: [] });
+    expect(report).toEqual({ results: [], overrideOnly: [], vendors: [] });
     expect(calls).toEqual(['trade.findMany']);
-    expect(out).toContain('Open disputes: 0');
-});
-
-test('every open dispute settling is reported as such', () => {
-    const { results } = assess({
-        trades: [TRADES[2]],
-        freezes: FREEZES,
-        vendors: VENDORS,
-        rulings: [],
-    });
-    expect(results.map((r) => r.verdict)).toEqual(['settles']);
+    expect(out).toContain('Open trade disputes: 0');
 });
 
 test('a vendor with no user row has an empty bucket, never an assumed one', () => {
