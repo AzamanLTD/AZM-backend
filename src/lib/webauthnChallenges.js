@@ -11,24 +11,34 @@
 // could take the server down five minutes later.
 //
 // Here a challenge is a plain map entry with its own expiry. Nothing runs on
-// a timer: an expired entry is dropped when it is read, and expired entries
-// are swept when new ones are added.
+// a timer. Every challenge lives exactly as long, so the map, kept in the
+// order challenges were made, is also in the order they expire: each new
+// challenge first drops the expired ones from the front, and stops at the
+// first that is still good. That costs only the entries it removes, however
+// many are waiting. Sign-in options are asked for without signing in, so the
+// map is also capped: past the cap the oldest challenge is dropped.
 // =============================================================================
 
 const TTL_MS = 5 * 60 * 1000;
-const SWEEP_AT = 1000;
+const MOST = 50_000;
 
 const challenges = new Map();
+let looked = 0; // entries the clean-up has looked at, for the tests
 
-function sweep(now) {
+function dropExpired(now) {
     for (const [key, entry] of challenges) {
-        if (entry.expiresAt <= now) challenges.delete(key);
+        looked += 1;
+        if (entry.expiresAt > now) break;
+        challenges.delete(key);
     }
 }
 
 /** Keep `challenge` under `key` for five minutes. */
 function remember(key, challenge, now = Date.now()) {
-    if (challenges.size >= SWEEP_AT) sweep(now);
+    dropExpired(now);
+    // A key kept again moves to the back, so the order stays the expiry order.
+    challenges.delete(key);
+    if (challenges.size >= MOST) challenges.delete(challenges.keys().next().value);
     challenges.set(key, { challenge, expiresAt: now + TTL_MS });
 }
 
@@ -48,4 +58,9 @@ function forget(key) {
     challenges.delete(key);
 }
 
-module.exports = { remember, recall, forget, TTL_MS, _size: () => challenges.size };
+module.exports = {
+    remember, recall, forget, TTL_MS, MOST,
+    _size: () => challenges.size,
+    _looked: () => looked,
+    _clear: () => { challenges.clear(); looked = 0; },
+};

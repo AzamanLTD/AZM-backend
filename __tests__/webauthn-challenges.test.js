@@ -26,6 +26,7 @@ describe('why the app settings could not hold challenges', () => {
 
 describe('the challenge store', () => {
     const now = 1_000_000;
+    beforeEach(() => challenges._clear());
 
     test('a challenge is kept, then forgotten', () => {
         challenges.remember('k1', 'abc', now);
@@ -44,10 +45,38 @@ describe('the challenge store', () => {
         expect(() => challenges.forget('never-kept')).not.toThrow();
     });
 
-    test('expired challenges are swept as new ones arrive', () => {
+    test('expired challenges are dropped as new ones arrive', () => {
         for (let i = 0; i < 1000; i += 1) challenges.remember(`old-${i}`, 'x', now);
         challenges.remember('fresh', 'y', now + challenges.TTL_MS + 1);
-        expect(challenges._size()).toBeLessThan(10);
+        expect(challenges._size()).toBe(1);
         expect(challenges.recall('fresh', now + challenges.TTL_MS + 2)).toBe('y');
+    });
+
+    test('a new challenge never walks the ones still good', () => {
+        // Thousands still good, none expired: each new one looks at the first and stops.
+        for (let i = 0; i < 5000; i += 1) challenges.remember(`live-${i}`, 'x', now + i);
+        const before = challenges._looked();
+        for (let i = 0; i < 5000; i += 1) challenges.remember(`more-${i}`, 'x', now + 5000 + i);
+        expect(challenges._size()).toBe(10000);
+        expect(challenges._looked() - before).toBe(5000);
+    });
+
+    test('a key kept again lives from then, and its old place does not stop the clean-up', () => {
+        challenges.remember('a', '1', now);
+        challenges.remember('b', '2', now + 10);
+        challenges.remember('a', '3', now + 20);
+        // b expires first now, then a.
+        challenges.remember('c', '4', now + challenges.TTL_MS + 15);
+        expect(challenges.recall('b', now + challenges.TTL_MS + 15)).toBeUndefined();
+        expect(challenges.recall('a', now + challenges.TTL_MS + 15)).toBe('3');
+        expect(challenges._size()).toBe(2);
+    });
+
+    test('the store is capped: past the cap the oldest challenge goes', () => {
+        for (let i = 0; i < challenges.MOST; i += 1) challenges.remember(`k-${i}`, 'x', now);
+        challenges.remember('one-more', 'y', now);
+        expect(challenges._size()).toBe(challenges.MOST);
+        expect(challenges.recall('k-0', now)).toBeUndefined();
+        expect(challenges.recall('one-more', now)).toBe('y');
     });
 });
