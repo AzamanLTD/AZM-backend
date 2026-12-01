@@ -1083,10 +1083,23 @@ router.get('/restaurant/kds', requirePermission('restaurant.kitchen.view'), wrap
     res.json({ success: true, board });
 }));
 
+// A ticket from a dine-in tab sends { dineInTabId, items?: [{ tabItemId,
+// quantity?, modifiers?, station? }] }; no items sends every tab line not yet
+// in the kitchen. Its refusals carry a code (TAB_NOT_FOUND, TAB_NOT_OPEN,
+// TAB_LOCATION_MISMATCH, TAB_TABLE_MISMATCH, TAB_ITEM_NOT_ON_TAB,
+// TAB_ITEM_ALREADY_SENT, NOTHING_TO_SEND, INVALID_INPUT).
 router.post('/restaurant/kds', requirePermission('restaurant.kitchen.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const order = await svc.restaurantOpsService.createKitchenOrder({ ...req.body, businessProfileId: bpId });
+    let order;
+    try {
+        order = await svc.restaurantOpsService.createKitchenOrder({ ...req.body, businessProfileId: bpId });
+    } catch (err) {
+        if (err.code && err.statusCode) {
+            return res.status(err.statusCode).json({ success: false, code: err.code, message: err.message });
+        }
+        throw err;
+    }
     res.status(201).json({ success: true, order });
 }));
 
@@ -1192,25 +1205,23 @@ router.patch('/restaurant/tables/:id/status', requirePermission('restaurant.tabl
             await tx.dineInTab.update({ where: { id: activeTab.id }, data: { status } });
             return status;
         }
-        // No active tab — create one with this status. The guest walk-in
-        // customer must exist; it is resolved INSIDE the transaction.
-        const guestUser = await tx.user.findFirst({
-            where: { email: 'guest-walkin@azaman.azm' },
-            select: { id: true },
-        });
-        if (!guestUser) {
-            throw Object.assign(
-                new Error('No active tab found and no guest user available. Open a tab first.'),
-                { status: 400 }
-            );
-        }
+        // No active tab — create one with this status. It belongs to no
+        // customer account (it used to borrow a shared "guest-walkin" user,
+        // which only worked if that account existed and gave that account every
+        // walk-in's tab), is labelled with the table, and is in cedis like every
+        // walk-in tab. NOTE: this route stores the TABLE's state (SEATED,
+        // ORDERED, ...) in the tab's status, and only an OPEN tab takes lines
+        // or a cash close; a tab created here cannot be served until that is
+        // separated. Open a serviceable walk-in tab with POST /api/dine-in/tabs.
         try {
             await tx.dineInTab.create({
                 data: {
                     businessProfileId: bpId,
                     locationId: table.locationId,
                     tableId: table.id,
-                    customerId: guestUser.id,
+                    customerId: null,
+                    guestLabel: (String(table.label || '').trim() || 'Walk-in').slice(0, 100),
+                    currency: 'GHS',
                     status,
                 },
             });

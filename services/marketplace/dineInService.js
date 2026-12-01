@@ -15,6 +15,16 @@ const selectionLabel = (selection) => {
     return entries.map(([group, value]) => `${group}: ${(Array.isArray(value) ? value : [value]).join(', ')}`).join(' · ');
 };
 
+const {
+    LEGACY_WALK_IN_AZAMAN_ID,
+    walkInFail,
+    normalizeGuestLabel,
+    isWalkInTab,
+    walkInCashOnly,
+    lineAuthor,
+    assertCustomerId,
+} = require('../dineInWalkIn');
+
 const SERIALIZABLE_RETRY_LIMIT = 3;
 const SERIALIZABLE_BACKOFF_MS = 10;
 
@@ -40,17 +50,50 @@ const transactionScopedPrisma = (prisma, tx) => new Proxy(prisma, {
 class DineInService {
     constructor(prisma, io) { this.prisma = prisma; this.io = io; }
 
-    async openTab({ businessProfileId, azamanId, locationId, tableId, currency = null }) {
+    // Socket events about a tab go to its customer. A walk-in tab has none, so
+    // nothing is emitted (never to a "user_null" room).
+    _emitToCustomer(customerId, event, payload) {
+        if (customerId == null) return;
+        this.io?.to(`user_${customerId}`).emit(event, payload);
+    }
+
+    // Opens a tab for an Azaman customer (azamanId) or for a walk-in guest
+    // without the app (walkIn: true). A walk-in tab has no customer: it is
+    // labelled with guestLabel, or with its table's label when none is given,
+    // and it settles in cash at the till.
+    async openTab({ businessProfileId, azamanId, locationId, tableId, currency = null, walkIn = false, guestLabel = null }) {
         if (!businessProfileId) throw new Error('businessProfileId is required.');
-        const tabCurrency = currency == null || currency === '' ? null : String(currency).trim().toUpperCase();
+        let tabCurrency = currency == null || currency === '' ? null : String(currency).trim().toUpperCase();
         if (tabCurrency !== null && !['GHS', 'USDC'].includes(tabCurrency)) {
             throw new Error('currency must be GHS or USDC.');
         }
-        if (!azamanId) throw new Error('azamanId is required.');
+        // The portal's placeholder sends no name and often no table: such a
+        // tab is called "Walk-in" rather than refused, so the live portal
+        // keeps working until it sends walkIn with a name or table.
+        let fallbackLabel = null;
+        if (azamanId === LEGACY_WALK_IN_AZAMAN_ID) {
+            azamanId = null;
+            walkIn = true;
+            fallbackLabel = 'Walk-in';
+        }
+        const isWalkIn = walkIn === true;
+        if (isWalkIn && azamanId) throw walkInFail('WALK_IN_WITH_CUSTOMER', 'A walk-in tab has no customer. Send walkIn or customerAzamanId, not both.');
+        // A walk-in pays cash at the till, and cash here is cedis: the tab is
+        // a GHS tab, so its lines carry confirmed cedi prices and the close
+        // books cedi income. A legacy USDC tab would book the cedis as USDC.
+        if (isWalkIn) {
+            if (tabCurrency === 'USDC') throw walkInFail('WALK_IN_GHS_ONLY', 'A walk-in tab is paid in cash, in cedis. Open it in GHS.');
+            tabCurrency = 'GHS';
+        }
+        if (!isWalkIn && !azamanId) throw new Error('azamanId is required.');
+        const label = isWalkIn ? normalizeGuestLabel(guestLabel) : null;
         if (tableId && !locationId) throw new Error('tableId requires locationId.');
 
-        const customer = await this.prisma.user.findUnique({ where: { azamanId }, select: { id: true, username: true } });
-        if (!customer) throw new Error(`No customer found with AZM-ID: ${azamanId}`);
+        let customer = null;
+        if (!isWalkIn) {
+            customer = await this.prisma.user.findUnique({ where: { azamanId }, select: { id: true, username: true } });
+            if (!customer) throw new Error(`No customer found with AZM-ID: ${azamanId}`);
+        }
 
         for (let attempt = 0; attempt < SERIALIZABLE_RETRY_LIMIT; attempt += 1) {
             try {
@@ -62,22 +105,31 @@ class DineInService {
                         });
                         if (!location) throw new Error('Invalid or inactive business location.');
                     }
+                    let table = null;
                     if (tableId) {
-                        const table = await tx.businessTable.findFirst({
+                        table = await tx.businessTable.findFirst({
                             where: { id: tableId, locationId, isActive: true },
-                            select: { id: true },
+                            // A walk-in with no name is labelled by its table.
+                            select: isWalkIn ? { id: true, label: true } : { id: true },
                         });
                         if (!table) throw new Error('Invalid or inactive business table for location.');
                     }
 
-                    const existing = await tx.dineInTab.findFirst({
-                        where: { businessProfileId, customerId: customer.id, status: 'OPEN' },
-                    });
-                    if (existing) throw new Error('Customer already has an open tab at this business.');
+                    if (customer) {
+                        const existing = await tx.dineInTab.findFirst({
+                            where: { businessProfileId, customerId: customer.id, status: 'OPEN' },
+                        });
+                        if (existing) throw new Error('Customer already has an open tab at this business.');
+                    }
+                    const walkInLabel = isWalkIn ? (label || normalizeGuestLabel(table?.label) || fallbackLabel) : null;
+                    if (isWalkIn && !walkInLabel) {
+                        throw walkInFail('WALK_IN_LABEL_REQUIRED', 'A walk-in tab needs a guest name, or a table that has a label.');
+                    }
                     return tx.dineInTab.create({
                         data: {
                             businessProfileId,
-                            customerId: customer.id,
+                            customerId: customer ? customer.id : null,
+                            ...(isWalkIn ? { guestLabel: walkInLabel } : {}),
                             locationId: locationId || null,
                             tableId: tableId || null,
                             status: 'OPEN',
@@ -86,9 +138,18 @@ class DineInService {
                         include: { items: true },
                     });
                 }, { isolationLevel: 'Serializable' });
-                this.io?.to(`user_${customer.id}`).emit('dine_in_tab_opened', { tabId: tab.id, businessProfileId, locationId: locationId || null, tableId: tableId || null });
+                this._emitToCustomer(tab.customerId, 'dine_in_tab_opened', { tabId: tab.id, businessProfileId, locationId: locationId || null, tableId: tableId || null });
                 return tab;
             } catch (error) {
+                // One tab per table until the table is cleared is a database
+                // rule (DineInTab_active_tab_per_table_key counts every tab
+                // that is not CLOSED, so a paid tab still holds its table until
+                // staff set the table back to OPEN). Say so plainly instead of
+                // passing Prisma's unique-constraint text to the waiter.
+                if (error?.code === 'P2002' && tableId) {
+                    throw walkInFail('TABLE_NOT_CLEARED',
+                        'This table still has a tab that has not been cleared. Clear the table before opening another tab on it.');
+                }
                 if (!isSerializableConflict(error) || attempt === SERIALIZABLE_RETRY_LIMIT - 1) throw error;
                 await waitForSerializableRetry(attempt);
             }
@@ -160,10 +221,10 @@ class DineInService {
                 unitPriceUsdc: unitDec,
                 quantity: qty,
                 lineTotalUsdc: lineDec,
-                addedBy: addedBy || tab.customerId,
+                addedBy: lineAuthor(addedBy, tab),
             },
         });
-        this.io?.to(`user_${tab.customerId}`).emit('dine_in_item_added', { tabId, item });
+        this._emitToCustomer(tab.customerId, 'dine_in_item_added', { tabId, item });
         return item;
     }
 
@@ -200,7 +261,7 @@ class DineInService {
                 addedBy: customerId,
             },
         });
-        this.io?.to(`user_${tab.customerId}`).emit('dine_in_item_added', { tabId, item: configuredItem });
+        this._emitToCustomer(tab.customerId, 'dine_in_item_added', { tabId, item: configuredItem });
         return configuredItem;
     }
 
@@ -224,6 +285,10 @@ class DineInService {
                         throw new Error('Tab not found.');
                     }
                     if (tab.status !== 'OPEN') throw new Error('Tab is not OPEN.');
+                    // Finalizing hands the bill to the customer to pay from
+                    // their wallet. A walk-in has no wallet here: their tab
+                    // stays OPEN and is closed in cash at the till.
+                    if (isWalkInTab(tab)) throw walkInCashOnly();
                     // Exact, and deliberately the same authority the cash-close
                     // path sums (the durable item line totals), so finalize and
                     // close can never disagree about what a tab is worth.
@@ -271,7 +336,7 @@ class DineInService {
                     if (claimed.count !== 1) throw new Error('Tab was finalized by another request.');
                     return tx.dineInTab.findUnique({ where: { id: tabId }, include: { items: true } });
                 }, { isolationLevel: 'Serializable' });
-                this.io?.to(`user_${finalized.customerId}`).emit('dine_in_tab_finalized', {
+                this._emitToCustomer(finalized.customerId, 'dine_in_tab_finalized', {
                     tabId,
                     currency: finalized.currency || null,
                     // The total a client displays must be the total that was stored,
@@ -291,6 +356,9 @@ class DineInService {
     async confirmAndPay(tabId, customerId, { tipUsdc } = {}) {
         let tab = await this.prisma.dineInTab.findUnique({ where: { id: tabId }, include: { items: true, invoice: true } });
         if (!tab) throw new Error('Tab not found.');
+        // A walk-in tab belongs to no account, so no account can pay it, be
+        // invoiced for it, or review it afterwards.
+        if (isWalkInTab(tab)) throw walkInCashOnly();
         if (tab.customerId !== customerId) throw new Error('Not authorized to pay this tab.');
         if (tab.status !== 'FINALIZED' && tab.status !== 'CLOSED') throw new Error('Tab must be FINALIZED before payment.');
         let invoice = tab.invoice;
@@ -371,6 +439,7 @@ class DineInService {
     async confirmTab(tabId, customerId) {
         const tab = await this.prisma.dineInTab.findUnique({ where: { id: tabId } });
         if (!tab) throw new Error('Tab not found.');
+        if (isWalkInTab(tab)) throw walkInCashOnly();
         if (tab.customerId !== customerId) throw new Error('Not authorized.');
         if (tab.status !== 'FINALIZED') throw new Error('Tab must be FINALIZED before confirmation.');
         return this.prisma.dineInTab.update({ where: { id: tabId }, data: { status: 'CLOSED', closedAt: new Date() }, include: { items: true } });
@@ -385,8 +454,18 @@ class DineInService {
             throw new Error('Tab not found.');
         }
         if (tab.status === 'CLOSED') throw new Error('Cannot cancel a closed tab.');
-        await this.prisma.dineInTab.update({ where: { id: tabId }, data: { status: 'CANCELLED' } });
-        this.io?.to(`user_${tab.customerId}`).emit('dine_in_tab_cancelled', { tabId });
+        // A tab paid in cash at the till has its income on the business
+        // ledger; marking it defaulted afterwards would leave that income
+        // against a cancelled tab.
+        if (tab.status === 'PAID') throw new Error('Cannot cancel a tab that has been paid.');
+        // The same rule at the write: a cash close (or close) that commits
+        // between the read above and this update must win, not be overwritten.
+        const cancelled = await this.prisma.dineInTab.updateMany({
+            where: { id: tabId, status: { notIn: ['CLOSED', 'PAID'] } },
+            data: { status: 'CANCELLED' },
+        });
+        if (cancelled.count !== 1) throw new Error('Cannot cancel this tab: it was closed or paid just now.');
+        this._emitToCustomer(tab.customerId, 'dine_in_tab_cancelled', { tabId });
         return { success: true };
     }
 
@@ -404,10 +483,30 @@ class DineInService {
     }
 
     async getTab(tabId) {
-        return this.prisma.dineInTab.findUnique({ where: { id: tabId }, include: { items: true, invoice: true, customer: { select: { id: true, username: true, azamanId: true } }, businessProfile: { select: { id: true, businessName: true, logoUrl: true } } } });
+        return this.prisma.dineInTab.findUnique({
+            where: { id: tabId },
+            include: {
+                items: true,
+                invoice: true,
+                customer: { select: { id: true, username: true, azamanId: true } },
+                businessProfile: { select: { id: true, businessName: true, logoUrl: true } },
+                // The tab's kitchen tickets, so the tab and the kitchen can be
+                // read side by side: which lines went, and how far each got.
+                kitchenOrders: {
+                    select: {
+                        id: true, ticketNumber: true, status: true, sentAt: true, readyAt: true, servedAt: true,
+                        items: { select: { id: true, dineInTabItemId: true, name: true, quantity: true, status: true } },
+                    },
+                    orderBy: { sentAt: 'asc' },
+                },
+            },
+        });
     }
 
     async getCustomerTabs(userId, status) {
+        // A missing id must never become "no filter" (every tab) or
+        // "customerId IS NULL" (every walk-in tab).
+        assertCustomerId(userId);
         const where = { customerId: userId }; if (status) where.status = status;
         return this.prisma.dineInTab.findMany({ where, include: { items: true, invoice: true, businessProfile: { select: { id: true, businessName: true, logoUrl: true } } }, orderBy: { openedAt: 'desc' } });
     }

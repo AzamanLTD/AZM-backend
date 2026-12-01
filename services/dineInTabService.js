@@ -1,5 +1,6 @@
 // Adapter: bridges dineInController to DineInService class
 const DineInService = require('./marketplace/dineInService');
+const { assertCustomerId } = require('./dineInWalkIn');
 const { notifyDineInEvent } = require('./bizNotificationService');
 const {
     addItem: addItemAtomically,
@@ -57,7 +58,17 @@ const notifyRecoveredPayment = async (prisma, tab, io) => {
 };
 
 exports.openTab = async (prisma, opts) => {
-    const result = await service(prisma, opts).openTab({ businessProfileId: opts.businessProfileId, azamanId: opts.azamanId || opts.customerAzamanId, locationId: opts.locationId, tableId: opts.tableId, currency: opts.currency });
+    const result = await service(prisma, opts).openTab({
+        businessProfileId: opts.businessProfileId,
+        azamanId: opts.azamanId || opts.customerAzamanId,
+        locationId: opts.locationId,
+        tableId: opts.tableId,
+        currency: opts.currency,
+        // A guest without the Azaman app: a tab with no customer account.
+        // Only the boolean true opens one.
+        walkIn: opts.walkIn === true ? true : undefined,
+        guestLabel: opts.guestLabel,
+    });
     await notify(prisma, opts, result, 'DINE_IN_TAB_OPENED');
     return result;
 };
@@ -102,6 +113,9 @@ const CUSTOMER_TAB_SETS = Object.freeze({
     closed: ['CLOSED', 'CANCELLED'],
 });
 exports.listCustomerTabs = async (prisma, { customerId, set = 'active', limit = 30 }) => {
+    // Never "no filter" or "customerId IS NULL": a walk-in tab is in nobody's
+    // list.
+    assertCustomerId(customerId);
     const statuses = CUSTOMER_TAB_SETS[set];
     if (!statuses) throw Object.assign(new Error('set must be active or closed.'), { httpStatus: 400 });
     return prisma.dineInTab.findMany({

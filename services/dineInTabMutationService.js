@@ -5,6 +5,8 @@ const {
     configuredUnitPrice,
     normalizedSelection,
 } = require('./storefrontProductConfigurationService');
+// Who added a line; a walk-in tab (no customer) needs the staff member.
+const { lineAuthor } = require('./dineInWalkIn');
 
 const selectionLabel = (selection) => {
     const entries = Object.entries(selection || {});
@@ -23,6 +25,13 @@ const lockOpenTab = async (tx, tabId) => {
     if (!tab) throw new Error('Tab not found.');
     if (tab.status !== 'OPEN') throw new Error('Cannot mutate a tab that is not OPEN.');
     return tab;
+};
+
+// Socket events go to the tab's customer; a walk-in tab (no customer) has no
+// one to tell, so nothing is emitted.
+const emitToCustomer = (io, tab, event, payload) => {
+    if (tab.customerId == null) return;
+    io?.to(`user_${tab.customerId}`).emit(event, payload);
 };
 
 const productWhereForTab = (tab, productId) => {
@@ -108,10 +117,10 @@ const addItem = async (prisma, { tabId, businessProfileId, productId, name, pric
                     name: String(itemName).slice(0, 200),
                     quantity,
                     ...ghsLineData(unitPesewas, quantity),
-                    addedBy: addedBy || tab.customerId,
+                    addedBy: lineAuthor(addedBy, tab),
                 },
             });
-            io?.to(`user_${tab.customerId}`).emit('dine_in_item_added', { tabId, item });
+            emitToCustomer(io, tab, 'dine_in_item_added', { tabId, item });
             return item;
         }
         let itemName = name;
@@ -137,11 +146,11 @@ const addItem = async (prisma, { tabId, businessProfileId, productId, name, pric
                 unitPriceUsdc: authoritativePrice,
                 quantity,
                 lineTotalUsdc: authoritativePrice * quantity,
-                addedBy: addedBy || tab.customerId,
+                addedBy: lineAuthor(addedBy, tab),
             },
         });
 
-        io?.to(`user_${tab.customerId}`).emit('dine_in_item_added', { tabId, item });
+        emitToCustomer(io, tab, 'dine_in_item_added', { tabId, item });
         return item;
     });
 };

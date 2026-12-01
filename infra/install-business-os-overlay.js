@@ -11,7 +11,9 @@
 //
 // All statements are additive (CREATE TABLE IF NOT EXISTS, ADD COLUMN IF
 // NOT EXISTS, CREATE INDEX IF NOT EXISTS) — no drops, no renames, no
-// alterations. Safe to run repeatedly.
+// alterations, with one relaxation: DineInTab.customerId becomes nullable for
+// walk-in tabs (infra/lib/walkInTabDdl.js), guarded by a CHECK that a walk-in
+// tab carries a label. Safe to run repeatedly.
 //
 // Schema additions installed:
 //   • ProfitSource enum value EWA_FEE  (Business OS P0 settlement repair,
@@ -241,6 +243,14 @@ STATEMENTS.push('ALTER TABLE "DineInTab" ADD COLUMN IF NOT EXISTS "paymentMethod
 STATEMENTS.push('ALTER TABLE "DineInTab" ADD COLUMN IF NOT EXISTS "idempotencyKey" TEXT;');
 STATEMENTS.push('ALTER TABLE "DineInTab" ADD COLUMN IF NOT EXISTS "cashReceived" DECIMAL(20,8);');
 STATEMENTS.push('CREATE UNIQUE INDEX IF NOT EXISTS "DineInTab_idempotencyKey_key" ON "DineInTab"("idempotencyKey") WHERE "idempotencyKey" IS NOT NULL;');
+
+// ── Walk-in dine-in tabs and kitchen tickets tied to their tab (2026-12-01) ──
+// DineInTab.customerId becomes nullable (a walk-in has no account) with a
+// guestLabel and a CHECK that a walk-in carries one; KitchenOrder.dineInTabId
+// and KitchenOrderItem.dineInTabItemId tie a ticket to its tab. Each statement
+// reads the catalogue before it alters anything, because this installer also
+// runs at boot. See infra/lib/walkInTabDdl.js.
+STATEMENTS.push(...require('./lib/walkInTabDdl').WALK_IN_TAB_DDL);
 
 // BusinessInvoice payment method + idempotency
 STATEMENTS.push('ALTER TABLE "BusinessInvoice" ADD COLUMN IF NOT EXISTS "paymentMethod" VARCHAR(20);');
