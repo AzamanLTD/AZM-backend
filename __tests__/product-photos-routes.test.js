@@ -398,10 +398,28 @@ describe('GET /api/business/products: what each reader is sent', () => {
     });
 });
 
-describe('public product reads leave out media.studio', () => {
+describe('public product reads leave out cost, supplier and media.studio', () => {
+    // The public view of a product row: no costPrice, no supplierId, no
+    // media.studio. Stock and the selling price stay.
     const noStudio = (p) => {
         expect(p.media).toEqual({ cutoutUrl: 'https://cdn.example/a-cutout.png' });
+        expect(p).not.toHaveProperty('costPrice');
+        expect(p).not.toHaveProperty('supplierId');
+        expect(p.stockQty).toBe(40);
+        expect(p).toHaveProperty('priceUsdc');
     };
+
+    test('signed in or not, the public read is the public view; the owner\'s own list keeps cost and supplier', async () => {
+        const { app } = stand();
+        for (const as of [null, CUSTOMER, OWNER, STOCK_CLERK]) {
+            const call = request(app).get('/api/business/products/p1');
+            const res = await (as ? call.set('Authorization', token(as)) : call);
+            expect([as, res.status]).toEqual([as, 200]);
+            noStudio(res.body.product);
+        }
+        const own = await request(app).get('/api/business/products').set('Authorization', token(OWNER));
+        expect(own.body.products.find((p) => p.id === 'p1')).toMatchObject({ costPrice: '1.10000000', supplierId: 'sup-1' });
+    });
 
     test('GET /api/business/products/:id', async () => {
         const { app, rows } = stand();

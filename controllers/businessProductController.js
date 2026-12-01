@@ -116,7 +116,7 @@ exports.listMyProducts = async (req, res) => {
     }
 };
 
-// PUBLIC: no media.studio (publicProductView).
+// PUBLIC: no cost, supplier or media.studio (publicProductView).
 exports.getProduct = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
@@ -214,7 +214,7 @@ exports.listProductsByBizId = async (req, res) => {
             limit,
             cursor
         });
-        result.products = result.products.map(publicProductView);   // PUBLIC: no media.studio
+        result.products = result.products.map(publicProductView);   // PUBLIC: no cost, supplier or media.studio
 
         return res.status(200).json({ success: true, ...result });
     } catch (err) {

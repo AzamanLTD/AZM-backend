@@ -181,7 +181,7 @@ exports.getPublicMenu = async (req, res) => {
             orderBy: { totalOrders: 'desc' },
         });
 
-        // PUBLIC: products without media.studio (services/productMedia).
+        // PUBLIC: products without cost, supplier or media.studio (services/productMedia).
         const { publicProductView } = require('../services/productMedia');
         return res.status(200).json({
             success: true,

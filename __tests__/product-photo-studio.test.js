@@ -258,12 +258,21 @@ describe('what photo-only staff are sent, and what the public is sent', () => {
         });
     });
 
-    test('the public view leaves out media.studio and keeps the cut-out', () => {
-        const row = { id: 'p1', costPrice: '1', media: { cutoutUrl: 'https://cdn.example/c.png', studio: { frame: 'square' } } };
-        expect(publicProductView(row)).toEqual({ id: 'p1', costPrice: '1', media: { cutoutUrl: 'https://cdn.example/c.png' } });
-        expect(row.media.studio).toEqual({ frame: 'square' });   // the row itself is not changed
+    test('the public view leaves out cost, supplier and media.studio; keeps the cut-out and stock', () => {
+        const { PUBLIC_HIDDEN_FIELDS } = require('../services/productMedia');
+        expect(PUBLIC_HIDDEN_FIELDS).toEqual(['costPrice', 'supplierId']);
+        const row = {
+            id: 'p1', priceUsdc: '2.5', costPrice: '1', supplierId: 'sup-1', stockQty: 3,
+            media: { cutoutUrl: 'https://cdn.example/c.png', studio: { frame: 'square' } },
+        };
+        expect(publicProductView(row)).toEqual({
+            id: 'p1', priceUsdc: '2.5', stockQty: 3, media: { cutoutUrl: 'https://cdn.example/c.png' },
+        });
+        // The row itself is not changed.
+        expect(row).toMatchObject({ costPrice: '1', supplierId: 'sup-1', media: { studio: { frame: 'square' } } });
         expect(publicProductView({ id: 'p2', media: { studio: { frame: 'square' } } })).toEqual({ id: 'p2', media: null });
-        expect(publicProductView({ id: 'p3', media: null })).toEqual({ id: 'p3', media: null });
+        expect(publicProductView({ id: 'p3', media: null, costPrice: null })).toEqual({ id: 'p3', media: null });
+        expect(publicProductView({ id: 'p4' })).toEqual({ id: 'p4' });
         expect(publicProductView(null)).toBeNull();
     });
 });

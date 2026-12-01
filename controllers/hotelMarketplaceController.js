@@ -105,7 +105,7 @@ exports.getBusinessDetail = async (req, res) => {
     }
 
     const isHotel = business.category === 'HOSPITALITY';
-    // PUBLIC: no media.studio (services/productMedia publicProductView).
+    // PUBLIC: no cost, supplier or media.studio (services/productMedia publicProductView).
     const products = business.products.map(publicProductView).map((product) => ({
         ...product,
         priceUsdc: Number(product.priceUsdc),

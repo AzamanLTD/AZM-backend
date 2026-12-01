@@ -139,15 +139,25 @@ const photoWorkView = (product) => (product ? {
     isActive: product.isActive,
 } : product);
 
-// A product as the public sees it: media.studio (the edit record, for the
-// business's own Photo Studio) is left out; the cut-out stays.
+// What the public product reads (GET /products/:id, /:bizId/products,
+// /:bizId/menu, /api/marketplace/business/:bizId) never send: what the
+// business pays for the product and who supplies it. These routes are open
+// to anyone; the owner, staff with a product right and admins read the
+// whole row from GET /api/business/products. stockQty stays (availability).
+const PUBLIC_HIDDEN_FIELDS = ['costPrice', 'supplierId'];
+
+// A product as the public sees it: no cost or supplier, and no media.studio
+// (the edit record, for the business's own Photo Studio); the cut-out stays.
 const publicProductView = (product) => {
-    if (!product || !product.media || typeof product.media !== 'object' || !('studio' in product.media)) {
-        return product;
+    if (!product || typeof product !== 'object') return product;
+    const out = { ...product };
+    for (const field of PUBLIC_HIDDEN_FIELDS) delete out[field];
+    if (out.media && typeof out.media === 'object' && 'studio' in out.media) {
+        const media = { ...out.media };
+        delete media.studio;
+        out.media = Object.keys(media).length ? media : null;
     }
-    const media = { ...product.media };
-    delete media.studio;
-    return { ...product, media: Object.keys(media).length ? media : null };
+    return out;
 };
 
 module.exports = {
@@ -160,5 +170,6 @@ module.exports = {
     requireProductPhotoUploader,
     isPhotoOnlyActor,
     photoWorkView,
+    PUBLIC_HIDDEN_FIELDS,
     publicProductView,
 };
