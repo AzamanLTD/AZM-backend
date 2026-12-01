@@ -383,7 +383,10 @@ run('money installers on a clean disposable database (the release path)', () => 
         });
 
         test('one walk-in sale per business and key: the database refuses a second', async () => {
-            await expect(order('walk-in-dup', { key: 'till-key-1' })).rejects.toThrow(/BusinessOrder_walkIn_businessProfileId_idempotencyKey_key/);
+            // Postgres names the columns of the index that refused it, not the index:
+            // these two are the walk-in index's (a sale with a customer is keyed on three).
+            await expect(order('walk-in-dup', { key: 'till-key-1' }))
+                .rejects.toThrow(/23505[\s\S]*\(\\?"businessProfileId\\?", \\?"idempotencyKey\\?"\)=\(biz-1, till-key-1\) already exists/);
             // Another business may use the same key; so may a sale with a customer
             // (the scoped unique covers those); keyless sales are not limited.
             await order('walk-in-other-biz', { business: 'biz-2', key: 'till-key-1' });

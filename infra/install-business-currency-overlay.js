@@ -457,6 +457,9 @@ async function main() {
     logger.info('[business-currency-overlay] BusinessOrder currency + amountGhs, BusinessOrderItem cedi line columns, their constraints, the till switch (off), walk-in sales, positive line quantities and the tax preset currency installed (idempotent)');
   } catch (error) {
     logger.error(`[business-currency-overlay] failed: ${error.message}`);
+    // The logger is silent under NODE_ENV=test and may be quiet elsewhere: why
+    // the release stopped is always written where the runner can read it.
+    process.stderr.write(`[business-currency-overlay] failed: ${error.message}\n`);
     process.exitCode = 1;
   } finally {
     await prisma.$disconnect();
