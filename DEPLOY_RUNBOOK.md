@@ -345,7 +345,16 @@ paths are:
   process start, in the background, non-fatal. Its current `main` sequence
   (source order, mid-way through the chain — NOT appended last):
   1. retail-checkout-integrity
-  2. prod-drift-remediation
+  2. prod-drift-remediation — since 2026-12-01 it also creates
+     `AdminRoleAssignment` and the seven control-plane tables
+     (`ControlDepartment`, `ControlPermission`, `ControlDuty`,
+     `StaffProfile`, `StaffPermissionGrant`, `StaffDutyAssignment`,
+     `StaffActivityEvent`, from migration `20260828040000`). Production had
+     never had them: every admin request failed closed with 503 ("Authorization
+     check unavailable") because the admin role check reads
+     `AdminRoleAssignment`. The control-plane migration is applied only while
+     one of its tables is missing, so a boot never re-seeds what an admin
+     changed.
   3. susu overlay
   4. transaction-quote overlay
   5. wallet-address overlay
