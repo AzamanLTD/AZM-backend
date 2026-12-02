@@ -338,6 +338,30 @@ function statementsFromMigration(file) {
     .filter(Boolean);
 }
 
+// Which table a statement of that migration is about, so only the statements
+// for a missing table run. A statement of a kind not listed here stops the
+// installer rather than run for the wrong table or be skipped: the migration
+// file is its one source, and a later edit of it must be looked at.
+function targetTable(statement) {
+  const m = /^CREATE TABLE IF NOT EXISTS "(\w+)"/.exec(statement)
+    || /^CREATE (?:UNIQUE )?INDEX IF NOT EXISTS "\w+" ON "(\w+)"/.exec(statement)
+    || /^INSERT INTO "(\w+)"/.exec(statement);
+  if (!m) {
+    throw new Error(`a statement this installer cannot place in a table: ${statement.split('\n')[0].slice(0, 80)}`);
+  }
+  return m[1];
+}
+
+// A table's creation waits for a lock on "User" (four of them point at it). It
+// gives up quickly rather than queue every write to "User" behind a long open
+// transaction; the release (or the next boot) then tries again.
+const CONTROL_PLANE_LOCK_TIMEOUT = '5s';
+
+// ONE transaction, for ONLY the tables that are missing:
+//  - all or nothing: tables without their seed rows can never be left behind
+//    for a later run to skip (the gate below reads the tables alone);
+//  - a table that exists, and the rows an admin has changed in it, are not
+//    touched, even when another table is still missing.
 async function controlPlane(db) {
   let present;
   try {
@@ -351,23 +375,32 @@ async function controlPlane(db) {
     console.error(`  FAIL: control-plane tables, catalogue read: ${err.message}`);
     return false;
   }
-  if (CONTROL_PLANE_TABLES.every((t) => present.has(t))) {
+  const missing = CONTROL_PLANE_TABLES.filter((t) => !present.has(t));
+  if (missing.length === 0) {
     console.log('  ok: control-plane tables already present');
     return true;
   }
 
   let statements;
   try {
-    statements = statementsFromMigration(CONTROL_PLANE_MIGRATION);
+    statements = statementsFromMigration(CONTROL_PLANE_MIGRATION)
+      .map((sql) => ({ sql, table: targetTable(sql) }))
+      .filter(({ table }) => missing.includes(table));
   } catch (err) {
-    console.error(`  FAIL: control-plane migration file unreadable (${CONTROL_PLANE_MIGRATION}): ${err.message}`);
+    console.error(`  FAIL: control-plane migration (${CONTROL_PLANE_MIGRATION}): ${err.message}`);
     return false;
   }
-  let ok = true;
-  for (const statement of statements) {
-    ok &= await run(db, `control plane: ${statement.split('\n')[0].slice(0, 70)}`, statement);
+  try {
+    await db.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${CONTROL_PLANE_LOCK_TIMEOUT}'`);
+      for (const { sql } of statements) await tx.$executeRawUnsafe(sql);
+    }, { timeout: 60_000, maxWait: 10_000 });
+  } catch (err) {
+    console.error(`  FAIL: control-plane tables (rolled back, nothing created): ${err.message}`);
+    return false;
   }
-  return !!ok;
+  console.log(`  ok: control-plane tables created: ${missing.join(', ')} (${statements.length} statements, one transaction)`);
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -547,6 +580,7 @@ module.exports = {
   // and the database test that runs these two parts alone.
   installAdminRoleAssignment: adminRoleAssignment,
   installControlPlane: controlPlane,
+  targetTable,
   CONTROL_PLANE_TABLES,
   CONTROL_PLANE_MIGRATION,
   statementsFromMigration,

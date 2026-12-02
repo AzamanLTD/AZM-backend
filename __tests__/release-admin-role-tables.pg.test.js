@@ -64,8 +64,16 @@ run('the admin role tables, created from the shape production has', () => {
     });
 
     afterAll(async () => {
-        try { await db?.$disconnect(); } finally {
-            try { await admin?.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`); } finally { await admin?.$disconnect(); }
+        try {
+            // Give the connection its own search_path back before the schemas go.
+            await db?.$executeRawUnsafe('RESET search_path');
+        } finally {
+            try { await db?.$disconnect(); } finally {
+                try {
+                    await admin?.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
+                    await admin?.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}_rollback" CASCADE`);
+                } finally { await admin?.$disconnect(); }
+            }
         }
     });
 
@@ -143,7 +151,7 @@ run('the admin role tables, created from the shape production has', () => {
             expect(await count('StaffProfile')).toBe(1);
         });
 
-        it('are completed when only one is missing, and nothing that exists is lost', async () => {
+        it('are completed when only one is missing, and nothing that exists is touched', async () => {
             await db.$executeRawUnsafe('DROP TABLE "StaffActivityEvent"');
             expect(await exists('StaffActivityEvent')).toBe(false);
 
@@ -151,7 +159,59 @@ run('the admin role tables, created from the shape production has', () => {
 
             expect(await exists('StaffActivityEvent')).toBe(true);
             expect(await count('StaffProfile')).toBe(1);
+            // The rows an admin changed above are still changed: only the missing
+            // table's statements ran, so no seed was written again.
+            const [perm] = await db.$queryRawUnsafe(`SELECT "isActive" FROM "ControlPermission" WHERE "key" = 'audit.export'`);
+            expect(perm.isActive).toBe(false);
+            expect(await count('ControlDuty')).toBe(5);
             expect(await count('ControlPermission')).toBe(14);
+        });
+
+        it('a seed table missing alone is seeded alone', async () => {
+            await db.$executeRawUnsafe('DROP TABLE "StaffDutyAssignment"');
+            await db.$executeRawUnsafe('DROP TABLE "ControlDuty" CASCADE');
+
+            expect(await quiet(() => installControlPlane(db))).toBe(true);
+
+            expect(await count('ControlDuty')).toBe(6);
+            const [perm] = await db.$queryRawUnsafe(`SELECT "isActive" FROM "ControlPermission" WHERE "key" = 'audit.export'`);
+            expect(perm.isActive).toBe(false);
+        });
+    });
+
+    describe('when the tables cannot all be made', () => {
+        const SECOND = `${SCHEMA}_rollback`;
+        const countIn = async (name) => (await db.$queryRawUnsafe(
+            `SELECT count(*)::int AS n FROM unnest(ARRAY[${CONTROL_PLANE_TABLES.map((t) => `'${t}'`).join(',')}]::text[]) AS t(name)
+              WHERE to_regclass(format('%I.%I', current_schema(), t.name)) IS NOT NULL`,
+        ))[0].n;
+
+        beforeAll(async () => {
+            await admin.$executeRawUnsafe(`CREATE SCHEMA "${SECOND}"`);
+        });
+
+        it('creates none of them, so a retry starts clean and seeds them (all or nothing)', async () => {
+            await db.$executeRawUnsafe(`SET search_path TO "${SECOND}"`);
+            // A "User" with no primary key: the first three tables can be made, then
+            // StaffProfile cannot point at it. Without one transaction the first
+            // three would stay, and the next run would see tables and skip the seeds.
+            await db.$executeRawUnsafe('CREATE TABLE "User" ("id" INTEGER)');
+            await db.$executeRawUnsafe('INSERT INTO "User" ("id") VALUES (1)');
+            const errors = jest.spyOn(console, 'error').mockImplementation(() => {});
+            const failed = await quiet(() => installControlPlane(db));
+            const said = errors.mock.calls.map((c) => c.join(' ')).join('\n');
+            errors.mockRestore();
+
+            expect(failed).toBe(false);
+            expect(said).toContain('rolled back, nothing created');
+            expect(await countIn(SECOND)).toBe(0);
+
+            // The cause is mended; the retry makes all seven and seeds them.
+            await db.$executeRawUnsafe('ALTER TABLE "User" ADD PRIMARY KEY ("id")');
+            expect(await quiet(() => installControlPlane(db))).toBe(true);
+            expect(await countIn(SECOND)).toBe(7);
+            expect(await count('ControlPermission')).toBe(14);
+            expect(await count('ControlDuty')).toBe(6);
         });
     });
 });

@@ -11,17 +11,39 @@
 jest.mock('@prisma/client', () => ({ PrismaClient: jest.fn(() => ({})) }));
 const fs = require('fs');
 const {
-    installProdDriftRemediation, CONTROL_PLANE_TABLES, CONTROL_PLANE_MIGRATION, statementsFromMigration,
+    installProdDriftRemediation, CONTROL_PLANE_TABLES, CONTROL_PLANE_MIGRATION, statementsFromMigration, targetTable,
 } = require('../infra/install-prod-drift-remediation');
+
+// A client that records what runs. `$transaction` hands the same recorder to its
+// callback (a rolled-back real one is proved in the database test), and counts.
+function recordingClient({ present = [], execute, query } = {}) {
+    const sql = [];
+    const db = {
+        $executeRawUnsafe: async (s) => {
+            if (execute) await execute(String(s));
+            sql.push(String(s).replace(/\s+/g, ' ').trim());
+            return 0;
+        },
+        $queryRawUnsafe: async (q) => {
+            if (query) return query(String(q));
+            return /unnest\(ARRAY\[/.test(String(q)) ? present.map((name) => ({ name })) : [];
+        },
+        $transaction: async (fn, options) => {
+            sql.transactions = (sql.transactions || 0) + 1;
+            sql.transactionOptions = options;
+            sql.push('BEGIN');
+            const out = await fn(db);
+            sql.push('COMMIT');
+            return out;
+        },
+    };
+    return { db, sql };
+}
 
 // `present` names the control-plane tables the catalogue says exist (none by
 // default: an empty answer means "absent", as for every other check here).
 async function statementsRun(present = []) {
-    const sql = [];
-    const db = {
-        $executeRawUnsafe: async (s) => { sql.push(String(s).replace(/\s+/g, ' ').trim()); return 0; },
-        $queryRawUnsafe: async (q) => (/unnest\(ARRAY\[/.test(String(q)) ? present.map((name) => ({ name })) : []),
-    };
+    const { db, sql } = recordingClient({ present });
     const result = await installProdDriftRemediation(db);
     sql.result = result;
     return sql;
@@ -200,6 +222,20 @@ describe('the control-plane tables', () => {
         expect(sql.result.ok).toBe(true);
     });
 
+    it('are created in ONE transaction, which gives up on a lock quickly instead of queueing logins', async () => {
+        const sql = await statementsRun([]);
+        expect(sql.transactions).toBe(1);
+        expect(sql.transactionOptions).toEqual({ timeout: 60_000, maxWait: 10_000 });
+        const begin = sql.indexOf('BEGIN');
+        const commit = sql.indexOf('COMMIT');
+        expect(sql[begin + 1]).toBe("SET LOCAL lock_timeout = '5s'");
+        // Every control-plane statement is between BEGIN and COMMIT, and nothing else is.
+        const inside = sql.slice(begin + 1, commit);
+        expect(inside.every((s) => s.startsWith('SET LOCAL') || /^(CREATE TABLE|CREATE (UNIQUE )?INDEX|INSERT INTO) /.test(s))).toBe(true);
+        expect(inside.filter((s) => s.startsWith('INSERT INTO'))).toHaveLength(2);
+        expect(sql.slice(commit + 1).some((s) => /Control(Department|Permission|Duty)|Staff(Profile|PermissionGrant|DutyAssignment|ActivityEvent)/.test(s))).toBe(false);
+    });
+
     it('seed their starting permissions and duties without overwriting a row that exists', async () => {
         const sql = (await statementsRun([])).join('\n');
         for (const key of ['staff.view', 'staff.manage', 'disputes.resolve', 'withdrawals.approve', 'audit.export']) {
@@ -216,18 +252,33 @@ describe('the control-plane tables', () => {
         expect(sql.result.ok).toBe(true);
     });
 
-    it('are completed when only some exist (every statement tolerates what is there)', async () => {
-        const sql = await statementsRun(['ControlDepartment', 'ControlPermission']);
+    it('are completed when only some exist, touching only the missing ones', async () => {
+        const present = ['ControlDepartment', 'ControlPermission'];
+        const sql = await statementsRun(present);
         expect(sql.some((s) => s.startsWith('CREATE TABLE IF NOT EXISTS "StaffProfile"'))).toBe(true);
+        expect(sql.some((s) => s.startsWith('INSERT INTO "ControlDuty"'))).toBe(true);
+        // What exists is not created again, not indexed again, and not re-seeded:
+        // an admin may have deactivated a permission, and a re-run would restore it.
+        for (const t of present) {
+            expect([t, sql.some((s) => s.startsWith(`CREATE TABLE IF NOT EXISTS "${t}"`))]).toEqual([t, false]);
+            expect([t, sql.some((s) => s.startsWith(`INSERT INTO "${t}"`))]).toEqual([t, false]);
+            expect([t, sql.some((s) => s.includes(` ON "${t}"`))]).toEqual([t, false]);
+        }
         expect(sql.result.ok).toBe(true);
+    });
+
+    it('only a missing table has its seed rows written', async () => {
+        const all = CONTROL_PLANE_TABLES;
+        const seedsFor = async (present) => (await statementsRun(present)).filter((s) => s.startsWith('INSERT INTO')).map((s) => s.match(/INSERT INTO "(\w+)"/)[1]);
+        expect(await seedsFor([])).toEqual(['ControlPermission', 'ControlDuty']);
+        expect(await seedsFor(all.filter((t) => t !== 'ControlDuty'))).toEqual(['ControlDuty']);
+        expect(await seedsFor(all.filter((t) => t !== 'ControlPermission'))).toEqual(['ControlPermission']);
+        expect(await seedsFor(all.filter((t) => t !== 'StaffActivityEvent'))).toEqual([]);
     });
 
     it('ask the catalogue by name, in the current schema', async () => {
         const asked = [];
-        const db = {
-            $executeRawUnsafe: async () => 0,
-            $queryRawUnsafe: async (q) => { asked.push(String(q).replace(/\s+/g, ' ')); return []; },
-        };
+        const { db } = recordingClient({ query: async (q) => { asked.push(String(q).replace(/\s+/g, ' ')); return []; } });
         await installProdDriftRemediation(db);
         const q = asked.find((x) => /unnest\(ARRAY\[/.test(x));
         expect(q).toContain("to_regclass(format('%I.%I', current_schema(), t.name)) IS NOT NULL");
@@ -235,25 +286,57 @@ describe('the control-plane tables', () => {
     });
 
     it('a failed statement fails the installer, so the release stops there', async () => {
-        const db = {
-            $executeRawUnsafe: async (s) => { if (String(s).includes('"StaffProfile"')) throw new Error('boom'); return 0; },
-            $queryRawUnsafe: async () => [],
-        };
+        const { db } = recordingClient({ execute: async (s) => { if (s.includes('"StaffProfile"')) throw new Error('boom'); } });
         const errors = jest.spyOn(console, 'error').mockImplementation(() => {});
         const result = await installProdDriftRemediation(db);
+        const said = errors.mock.calls.map((c) => c.join(' ')).join('\n');
         errors.mockRestore();
         expect(result.ok).toBe(false);
         expect(result.stage1).toBe(false);
+        expect(said).toContain('rolled back, nothing created');
     });
 
     it('a failed catalogue read fails it too, rather than skipping the tables', async () => {
-        const db = {
-            $executeRawUnsafe: async () => 0,
-            $queryRawUnsafe: async (q) => { if (/unnest\(ARRAY\[/.test(String(q))) throw new Error('catalogue down'); return []; },
-        };
+        const { db } = recordingClient({ query: async (q) => { if (/unnest\(ARRAY\[/.test(q)) throw new Error('catalogue down'); return []; } });
         const errors = jest.spyOn(console, 'error').mockImplementation(() => {});
         const result = await installProdDriftRemediation(db);
         errors.mockRestore();
         expect(result.ok).toBe(false);
+    });
+
+    // The migration file is the one source, read and split by this installer. These
+    // checks do not use the installer's own splitter to say what the file holds.
+    it('the splitter reads the file as it is: one statement per semicolon, none hidden in a comment or a string', () => {
+        const lines = fs.readFileSync(CONTROL_PLANE_MIGRATION, 'utf8').split(/\r?\n/);
+        const code = lines.filter((l) => !l.trim().startsWith('--')).join('\n');
+        const starts = lines.filter((l) => /^(CREATE TABLE|CREATE (UNIQUE )?INDEX|INSERT INTO) /.test(l)).length;
+        const semicolons = (code.match(/;/g) || []).length;
+        const statements = statementsFromMigration(CONTROL_PLANE_MIGRATION);
+        expect(statements).toHaveLength(starts);
+        expect(statements).toHaveLength(semicolons);
+        expect(code).not.toMatch(/\$\$|\/\*/);
+        for (const s of statements) expect(s).not.toContain(';');
+    });
+
+    it('every statement of the migration belongs to one of the seven tables, and an unknown kind stops the installer', () => {
+        for (const s of statementsFromMigration(CONTROL_PLANE_MIGRATION)) {
+            expect([s.split('\n')[0], CONTROL_PLANE_TABLES.includes(targetTable(s))]).toEqual([s.split('\n')[0], true]);
+        }
+        expect(() => targetTable('DROP TABLE "StaffProfile"')).toThrow(/cannot place in a table/);
+        expect(() => targetTable('ALTER TABLE "StaffProfile" ADD COLUMN "x" TEXT')).toThrow(/cannot place in a table/);
+    });
+
+    it('a statement it cannot place stops the installer before anything runs', async () => {
+        const { db, sql } = recordingClient({});
+        const real = fs.readFileSync;
+        const spy = jest.spyOn(fs, 'readFileSync').mockImplementation((file, ...rest) => (
+            String(file) === CONTROL_PLANE_MIGRATION ? 'DROP TABLE "StaffProfile";\n' : real(file, ...rest)));
+        const errors = jest.spyOn(console, 'error').mockImplementation(() => {});
+        const result = await installProdDriftRemediation(db);
+        spy.mockRestore();
+        errors.mockRestore();
+        expect(result.ok).toBe(false);
+        expect(sql.transactions || 0).toBe(0);
+        expect(sql.some((s) => s.startsWith('DROP TABLE'))).toBe(false);
     });
 });
