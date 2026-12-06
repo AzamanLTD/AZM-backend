@@ -22,6 +22,7 @@ ready. It is the same contract `make test-full` exercises locally.
 | `PUBLIC_APP_URL` | production | Canonical https **origin only** (no path/query/fragment) used to mint share URLs. Never derived from the Host header. |
 | `CORS_ORIGINS` | production | Exact deployed origins; never a wildcard in production. |
 | `REDIS_URL` | no | Connection string for the shared Redis layer. TLS is decided by the shared policy, not by sniffing the scheme. |
+| `SCHEDULER_SINGLE_INSTANCE` | yes on one instance | `true` runs scheduled jobs in-process and keeps BullMQ off Redis even when `REDIS_URL` is set. Required on a single instance; without it and without Redis, nothing is scheduled. See `docs/REDIS_OPERATING_MODES.md`. |
 | `REDIS_REQUIRED` | no | `1` makes `/readyz` fail when Redis is unreachable. Unset means a Redis outage degrades features but does not remove the fleet. |
 | `STEP_UP_ENFORCEMENT` | no | `off` unless action-bound step-up is being rolled out. Gates are no-ops while off. |
 | `AZM_RELEASE_TARGET_POLICY` | release only | `disposable-postgres` on a disposable test target. Production runs the approved release path. |

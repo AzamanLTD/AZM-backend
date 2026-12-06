@@ -10,12 +10,15 @@
 //
 // ── Operating modes (explicit, single source of truth: this file) ───────────
 //
-//   DISTRIBUTED  — REDIS_URL is set AND Redis answers a boot-time PING.
+//   DISTRIBUTED  — REDIS_URL is set, SCHEDULER_SINGLE_INSTANCE is not true,
+//                  AND Redis answers a boot-time PING.
 //                  BullMQ queues + workers own the cadence. Intended for
 //                  multi-instance deployments.
 //
-//   SINGLE_INSTANCE_FALLBACK — REDIS_URL is unset AND SCHEDULER_SINGLE_INSTANCE
-//                  =true: a deliberate, explicit Redis-off deployment. Only
+//   SINGLE_INSTANCE_FALLBACK — SCHEDULER_SINGLE_INSTANCE=true, whether or not
+//                  REDIS_URL is set: a deliberate, explicit single-instance
+//                  deployment (Redis, if set, serves OTP, rate limits,
+//                  sockets and caches, never scheduling). Only
 //                  THIS mode schedules in-process (node-cron + setInterval).
 //                  It is never entered as a consequence of a Redis failure.
 //
@@ -159,18 +162,27 @@ class BullScheduler {
     }
 
     async _decideMode() {
+        // An EXPLICIT, ENFORCED mode, never an inference. Local scheduling is
+        // only correct when this process really is the only one; an instance
+        // that merely lost its Redis config must not quietly become a second
+        // scheduler running the same financial jobs.
+        //
+        // The flag wins over REDIS_URL. A deployment that declares itself the
+        // only instance gains nothing from BullMQ (there is no second instance
+        // to coordinate with), while BullMQ's per-queue polling costs a
+        // continuous stream of Redis commands. Redis, when configured, stays
+        // in use for what needs shared state (OTP codes, unlock attempt
+        // budgets, rate limits, Socket.IO, caches); it is just not used here.
+        if (String(process.env.SCHEDULER_SINGLE_INSTANCE || '').toLowerCase() === 'true') {
+            this.mode = 'single_instance_fallback';
+            this._logMode(process.env.REDIS_URL
+                ? 'SCHEDULER_SINGLE_INSTANCE=true — in-process scheduling; REDIS_URL is set but NOT used for scheduling'
+                : 'REDIS_URL unset + SCHEDULER_SINGLE_INSTANCE=true — explicit single-instance scheduling');
+            return;
+        }
         if (!process.env.REDIS_URL) {
-            // An EXPLICIT, ENFORCED mode, never an inference. Local scheduling is
-            // only correct when this process really is the only one; an instance
-            // that merely lost its Redis config must not quietly become a second
-            // scheduler running the same financial jobs.
-            if (String(process.env.SCHEDULER_SINGLE_INSTANCE || '').toLowerCase() === 'true') {
-                this.mode = 'single_instance_fallback';
-                this._logMode('REDIS_URL unset + SCHEDULER_SINGLE_INSTANCE=true — explicit single-instance scheduling');
-            } else {
-                this.mode = 'disabled_no_scheduling';
-                this._logMode('REDIS_URL unset and SCHEDULER_SINGLE_INSTANCE is not true — NO scheduling (fail closed)');
-            }
+            this.mode = 'disabled_no_scheduling';
+            this._logMode('REDIS_URL unset and SCHEDULER_SINGLE_INSTANCE is not true — NO scheduling (fail closed)');
             return;
         }
 

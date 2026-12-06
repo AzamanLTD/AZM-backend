@@ -48,6 +48,27 @@ describe('financial scheduler operating modes', () => {
     expect(s.useBull).toBe(false);
   });
 
+  test('the explicit flag wins over REDIS_URL: in-process scheduling, no Redis connection for scheduling', async () => {
+    // Unreachable on purpose: if the scheduler tried Redis at all, this would
+    // land in unavailable_no_scheduling instead.
+    process.env.REDIS_URL = 'redis://127.0.0.1:1';
+    process.env.SCHEDULER_SINGLE_INSTANCE = 'true';
+    const { BullScheduler } = loadScheduler();
+    const s = new BullScheduler();
+    await s.init();
+    expect(s.mode).toBe('single_instance_fallback');
+    expect(s.useBull).toBe(false);
+    expect(s.redisConnection).toBeFalsy();
+    expect(s.breakerTripped).toBe(false);
+    expect(s._probeTimer).toBeFalsy();
+    let runs = 0;
+    await s.register('every-hour', '0 * * * *', async () => { runs += 1; });
+    expect(s.fallbacks.has('every-hour')).toBe(true);
+    expect(s.queues.size).toBe(0);
+    expect(runs).toBe(0);
+    await s.closeAll();
+  });
+
   test('a CONFIGURED but unreachable Redis schedules nothing (never local fallback)', async () => {
     // Port 1 on loopback: connection refused immediately, no DNS, no waiting.
     process.env.REDIS_URL = 'redis://127.0.0.1:1';

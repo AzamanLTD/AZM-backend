@@ -135,6 +135,9 @@ describe('Scheduler Redis resilience', () => {
 
     afterEach(async () => {
         delete process.env.REDIS_URL;
+        // The single-instance flag now wins over REDIS_URL, so a case that sets
+        // it must never leak it into the distributed-mode cases that follow.
+        delete process.env.SCHEDULER_SINGLE_INSTANCE;
     });
 
     // ── 1. Redis-off startup ─────────────────────────────────────────────────

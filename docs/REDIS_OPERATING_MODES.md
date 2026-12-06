@@ -14,10 +14,18 @@ The mode is decided once at boot by `src/lib/bullScheduler.js` `init()`:
 
 | Condition | Mode |
 |---|---|
-| `REDIS_URL` unset, `SCHEDULER_SINGLE_INSTANCE=true` | `single_instance_fallback` |
+| `SCHEDULER_SINGLE_INSTANCE=true` (whether or not `REDIS_URL` is set) | `single_instance_fallback` |
 | `REDIS_URL` unset, no explicit opt-in | `disabled_no_scheduling` (nothing scheduled) |
-| `REDIS_URL` set, boot PING fails (5s gate) | `unavailable_no_scheduling`: nothing scheduled; the recovery probe is armed (first try after 30s, then every 5 min) and restores `distributed` when Redis answers |
-| `REDIS_URL` set, boot PING succeeds | `distributed` |
+| `REDIS_URL` set, flag not true, boot PING fails (5s gate) | `unavailable_no_scheduling`: nothing scheduled; the recovery probe is armed (first try after 30s, then every 5 min) and restores `distributed` when Redis answers |
+| `REDIS_URL` set, flag not true, boot PING succeeds | `distributed` |
+
+Updated 2026-12-06: the single-instance flag now wins over `REDIS_URL`.
+A deployment that declares itself the only instance schedules in-process and
+never opens a Redis connection for scheduling, while Redis (when set) keeps
+serving the parts that need shared state (see "What still needs Redis"). This
+is the intended production setup on one free instance: BullMQ's polling used
+the whole Upstash free quota (500,000 commands) in about 35 hours on
+1-2 Dec 2026.
 
 Jobs registered before `init()` has decided the mode are recorded and
 scheduled by `init()` once it has. (Updated 2026-12-01: this table said a
@@ -68,13 +76,30 @@ Intended for **multiple backend instances**.
   - Fatal error classes (Upstash `max requests limit`, OOM, auth) trip
     the scheduler circuit breaker immediately; 20 consecutive
     connection-class errors trip it on sustained failure.
-  - On trip: ALL Bull workers/queues close, Redis hard-disconnects, and
-    every job re-registers on the in-process fallback exactly once —
-    no job is ever scheduled through both mechanisms simultaneously.
+  - On trip: ALL Bull workers/queues close and Redis hard-disconnects.
+    Jobs stay registered but are NOT scheduled locally (no local fallback
+    since 2026-11-17): with several replicas, each would run the same
+    financial job. Nothing is scheduled until the recovery probe restores
+    distributed mode.
   - While tripped, one recovery PING every 5 minutes; on success the
     scheduler restores distributed mode with the same exactly-once
     discipline. A quota-dead Upstash rejects commands, and rejected
     commands are not billed — probing costs nothing.
+
+## What still needs Redis (production)
+
+Money paths never use Redis, but two security paths refuse to work in
+production without it, by design (an in-process store would give each
+instance its own budget and a restart would clear lockouts):
+
+- SMS codes: `services/smsService.js` refuses with `OTP_STORE_UNAVAILABLE`
+  (phone verification, SMS-code app unlock).
+- App-unlock PIN and authenticator attempt budgets:
+  `services/appUnlockService.js` `_assertAuthoritativeStore`.
+
+So production should run with `SCHEDULER_SINGLE_INSTANCE=true` AND
+`REDIS_URL` set: the scheduler stays in-process and Redis carries only these
+low-volume paths plus rate limits, Socket.IO and caches.
 
 ## Worker notes (Redis OFF)
 
