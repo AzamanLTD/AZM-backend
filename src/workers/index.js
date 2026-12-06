@@ -93,7 +93,7 @@ async function startWorkers(app, {
 
     await register('leaderboard', '0 0 * * 0', () => leaderboardWorker.computeWeeklyLeaderboard());
     await register('analytics', '0 * * * *', () => analyticsWorker.aggregateDailySnapshot());
-    await register('cfo', '0 * * * *', () => cfoWorker.runCfoCycle());
+    await register('cfo', '0 * * * *', () => cfoWorker.analyzeExpenses());
     await register('savings', String(60 * 60 * 1000), () => savingsWorker._checkReminders());
     // Settlement is a user-visible financial lifecycle. Keep the reconciliation
     // cadence short enough that a missed provider webhook is repaired quickly.
