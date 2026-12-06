@@ -53,6 +53,7 @@ exports.createSavedAccount = wrap(async function createSavedAccount(req, res) {
             providerCode: body.providerCode,
             nickname: body.nickname,
             accountFields: body.accountFields,
+            reminderDayOfMonth: body.reminderDayOfMonth,
         });
         logger.info(
             { userId: req.user.id, serviceCode: account.serviceCode, accountId: account.id },
@@ -72,6 +73,7 @@ exports.updateSavedAccount = wrap(async function updateSavedAccount(req, res) {
             id: req.params.id,
             nickname: body.nickname,
             isPrimary: body.isPrimary,
+            reminderDayOfMonth: body.reminderDayOfMonth,
         });
         res.status(200).json({ success: true, data: { account } });
     } catch (err) {

@@ -7645,6 +7645,11 @@ model SavedServiceAccount {
   isPrimary          Boolean   @default(false)
   lastUsedAt         DateTime?
 
+  /// The member's OWN reminder: "this bill is usually due on day N of the
+  /// month". Typed by the member, never a provider fact, and published as such.
+  /// Null means the member set none. 1-31; the database refuses anything else.
+  reminderDayOfMonth Int?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 

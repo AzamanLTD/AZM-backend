@@ -87,6 +87,7 @@ function assertDistinctFromSuiteDatabase(testUri, suiteUri) {
 const MIGRATIONS = [
     'prisma/migrations/20261030120000_saved_service_accounts/migration.sql',
     'prisma/migrations/20261030200000_saved_service_hardening/migration.sql',
+    'prisma/migrations/20261206120000_saved_service_reminder_day/migration.sql',
 ];
 
 const KEY = 'a'.repeat(64);
@@ -160,6 +161,7 @@ const FP_KEY = 'b'.repeat(64);
         expect(names).toEqual(expect.arrayContaining([
             'accountDataCiphertext', 'accountDataKeyVersion', 'accountFingerprint',
             'accountMask', 'serviceTemplateVersion', 'verificationStatus', 'isPrimary',
+            'reminderDayOfMonth',
         ]));
 
         const indexes = await prisma.$queryRawUnsafe(
@@ -173,7 +175,26 @@ const FP_KEY = 'b'.repeat(64);
         expect(checks.map((c) => c.conname)).toEqual(expect.arrayContaining([
             'SavedServiceAccount_verificationStatus_check',
             'SavedServiceAccount_verifiedAt_check',
+            'SavedServiceAccount_reminderDayOfMonth_check',
         ]));
+    });
+
+    test('the member reminder round-trips and the database refuses an impossible day', async () => {
+        const stamp = Date.now();
+        const user = await prisma.user.create({ data: { email: `r${stamp}@t.local`, username: `r${stamp}`, password: 'x', azamanId: `AZM-R${stamp}` } });
+        const created = await svc.createAccount({ userId: user.id, ...ECG, reminderDayOfMonth: 31 });
+        expect(created.dueReminder).toEqual({ dayOfMonth: 31, source: 'MEMBER' });
+
+        const cleared = await svc.updateAccount({ userId: user.id, id: created.id, reminderDayOfMonth: null });
+        expect(cleared.dueReminder).toBeNull();
+
+        for (const bad of [0, 32]) {
+            await expect(prisma.$executeRawUnsafe(
+                `UPDATE "SavedServiceAccount" SET "reminderDayOfMonth" = $1 WHERE "id" = $2`, bad, created.id))
+                .rejects.toThrow();
+        }
+
+        await prisma.user.delete({ where: { id: user.id } });
     });
 
     test('create, list, rename, delete against real Prisma', async () => {
@@ -405,6 +426,7 @@ describe('reset-target safety', () => {
                 'accountDataCiphertext', 'accountDataKeyVersion', 'accountFingerprint',
                 'accountMask', 'serviceTemplateVersion', 'verificationStatus', 'verifiedAt',
                 'isPrimary', 'userId', 'serviceCode', 'providerCode', 'nickname',
+                'reminderDayOfMonth',
             ]));
 
             const indexes = await prisma.$queryRawUnsafe(
@@ -424,6 +446,7 @@ describe('reset-target safety', () => {
                 'SavedServiceAccount_userId_fkey',
                 'SavedServiceAccount_verificationStatus_check',
                 'SavedServiceAccount_verifiedAt_check',
+                'SavedServiceAccount_reminderDayOfMonth_check',
             ]));
 
             // The database, not the application, is what refuses a fake VERIFIED
@@ -438,7 +461,7 @@ describe('reset-target safety', () => {
             // The migration files and the installer must not drift apart.
             const migrations = fs.readdirSync(path.join(__dirname, '..', 'prisma', 'migrations'))
                 .filter((d) => d.includes('saved_service'));
-            expect(migrations.length).toBe(2);
+            expect(migrations.length).toBe(3);
             const migrationSql = migrations
                 .map((d) => fs.readFileSync(path.join(__dirname, '..', 'prisma', 'migrations', d, 'migration.sql'), 'utf8'))
                 .join('\n');
@@ -446,6 +469,8 @@ describe('reset-target safety', () => {
                 expect(migrationSql).toContain(name);
             }
             expect(ddl.join('\n')).toContain('SavedServiceAccount_verifiedAt_check');
+            expect(migrationSql).toContain('SavedServiceAccount_reminderDayOfMonth_check');
+            expect(ddl.join('\n')).toContain('SavedServiceAccount_reminderDayOfMonth_check');
         } finally {
             await prisma.$disconnect();
         }
