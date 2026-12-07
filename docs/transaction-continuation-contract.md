@@ -44,12 +44,15 @@ quotes, references or rates — it returns ONLY persisted data.
 | No token | `401` | protect response |
 
 - `status` is the honest ledger enum value: `PENDING` (still payable /
-  awaiting webhook), `COMPLETED` (settled; `settledAt` set), `FAILED`
+  awaiting webhook), `COMPLETED` (settled), `FAILED`
   (provider-reported failure — start a new quote), `FROZEN_DISPUTE`
   (handled by the dispute flow, not this endpoint).
 - `payerPhoneMasked` is `233****567`-style; raw MSISDNs are never
   returned (same masking convention as the deposit history).
-- `settledAt` is null until `COMPLETED`.
+- `settledAt` is the settlement stamp persisted in the row's metadata by the
+  settle path (`metadata.settledAt`). It is null until `COMPLETED`, and also
+  null on a `COMPLETED` row that carries no persisted stamp. It is never
+  derived from `createdAt`.
 
 ## Payment-direction flow + payload taxonomy (documented for the frontend)
 
