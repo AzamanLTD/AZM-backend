@@ -46,12 +46,12 @@ function makeDb() {
     };
 }
 
-const call = async (db, { bizId = 'BIZ-H', checkIn = IN, checkOut = OUT, guests } = {}) => {
+const call = async (db, { bizId = 'BIZ-H', checkIn = IN, checkOut = OUT, guests, roomType } = {}) => {
     let status = null; let body = null;
     await ctrl.getStayQuote({
         app: { get: () => db },
         params: { bizId },
-        query: { checkIn, checkOut, ...(guests != null ? { guests: String(guests) } : {}) },
+        query: { checkIn, checkOut, ...(guests != null ? { guests: String(guests) } : {}), ...(roomType !== undefined ? { roomType } : {}) },
     }, { status(c) { status = c; return this; }, json(b) { body = b; return this; } });
     return { status, body };
 };
@@ -90,6 +90,42 @@ describe('stay quote', () => {
         const db = makeDb();
         db.businessProfile.rows[0].isSuspended = true;
         expect((await call(db)).status).toBe(404);
+    });
+
+    test('each quoted room carries its room type and a null cedi total (no GHS room rate exists)', async () => {
+        const out = await call(makeDb(), { guests: 2 });
+        expect(out.body.roomType).toBeNull();
+        for (const room of out.body.rooms) {
+            expect(room.totalGhs).toBeNull();
+            expect(typeof room.roomType).toBe('string');
+        }
+        expect(out.body.rooms.find((r) => r.roomId === 'r1').roomType).toBe('DELUXE');
+    });
+
+    test('roomType preselects one room type: only those rooms are quoted', async () => {
+        const out = await call(makeDb(), { guests: 2, roomType: 'DELUXE' });
+        expect(out.status).toBe(200);
+        expect(out.body.roomType).toBe('DELUXE');
+        expect(out.body.rooms.map((r) => r.roomId).sort()).toEqual(['r1', 'r3', 'r4']);
+        // Same pricing as the unfiltered quote.
+        expect(out.body.rooms.find((r) => r.roomId === 'r1')).toEqual(expect.objectContaining({ totalUsdc: 239, bookable: true }));
+        const trimmed = await call(makeDb(), { guests: 2, roomType: '  SUITE ' });
+        expect(trimmed.body.rooms.map((r) => r.roomId)).toEqual(['r5']);
+    });
+
+    test('a room type this hotel does not have, or a malformed one, is a 400', async () => {
+        const unknown = await call(makeDb(), { roomType: 'PENTHOUSE' });
+        expect(unknown.status).toBe(400);
+        expect(unknown.body.code).toBe('ROOM_TYPE_UNKNOWN');
+        // Another business's room type does not leak in.
+        const db = makeDb();
+        db.hotelRoom.rows.push({ id: 'x1', businessProfileId: 'bp-other', roomNumber: '1', roomType: 'VILLA', floor: 0, capacity: 2, status: 'AVAILABLE', basePriceUsdc: 10, weekendPriceUsdc: null });
+        expect((await call(db, { roomType: 'VILLA' })).body.code).toBe('ROOM_TYPE_UNKNOWN');
+        // Exact match: case differs, so not this hotel's type.
+        expect((await call(makeDb(), { roomType: 'deluxe' })).body.code).toBe('ROOM_TYPE_UNKNOWN');
+        expect((await call(makeDb(), { roomType: '   ' })).body.code).toBe('ROOM_TYPE_INVALID');
+        expect((await call(makeDb(), { roomType: 'X'.repeat(51) })).body.code).toBe('ROOM_TYPE_INVALID');
+        expect((await call(makeDb(), { roomType: ['DELUXE', 'SUITE'] })).body.code).toBe('ROOM_TYPE_INVALID');
     });
 
     test('the route is public and read-only (GET)', () => {
