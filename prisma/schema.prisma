@@ -2812,7 +2812,7 @@ model SmartEscrow {
   /// NULL (every row written before this column) or 'USDC': a USDC escrow,
   /// exactly as before. 'GHS': a cedi escrow funded from the payer's native
   /// cedi wallet; the money is amountGhs/feeGhs and the hold lives in the
-  /// ledger (ghs:escrow:escrow-{id}:locked|dispute), not in a User column.
+  /// ledger (ghs:escrow:escrow-<id>:locked or :dispute), not in a User column.
   currency String?  @db.VarChar(8)
   /// Exact cedis, 2dp pesewas. Only on a GHS escrow.
   amountGhs Decimal? @db.Decimal(20, 2)
