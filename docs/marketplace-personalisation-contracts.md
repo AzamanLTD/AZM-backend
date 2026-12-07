@@ -18,8 +18,8 @@ dependencies of it; all personalisation PRs branch from current `main`.
 
 **PR:** AzamanLTD/AZM-backend — `feat/marketplace-bookmarks`
 **Model:** `BusinessBookmark` (additive; provisioned by
-`infra/install-business-bookmark-overlay.js` in the release chain, boot-time
-autoRelease, and CI — the repo's established provisioning convention).
+`infra/install-business-bookmark-overlay.js`, a `npm run release` step that
+also runs in both CI lanes; it is not run at boot).
 Distinct from follows BY CONTRACT: following is a public relationship that
 drives the story/ad feed; bookmarking is a private per-user collection with
 no feed or notification effect.

@@ -250,6 +250,10 @@ jobs:
         run: node infra/install-dine-in-currency-overlay.js
       - name: Install notification dismissal overlay
         run: node infra/install-notification-dismissal-overlay.js
+      - name: Install business bookmark overlay
+        run: node infra/install-business-bookmark-overlay.js
+      - name: Install business recommendation feedback overlay
+        run: node infra/install-business-recommendation-feedback-overlay.js
 
       - name: Install inventory restock authority
         run: node infra/install-inventory-restock-overlay.js

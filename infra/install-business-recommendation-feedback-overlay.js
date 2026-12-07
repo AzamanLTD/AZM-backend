@@ -3,13 +3,13 @@
 // table (marketplace personalisation, Backend D — "Show less like this").
 //
 // PROVISIONING CONTRACT (DEPLOY_RUNBOOK.md): production DDL is deployed
-// EXCLUSIVELY by these overlay installers via `npm run release` AND via
-// the boot-time autoRelease.js chain. The table below is the exact shape
-// `prisma db push` renders from prisma/schema.prisma, so the db-push path
-// (disposable dev/test + CI) and the release-chain/boot-time paths
-// (production) converge on the identical structure.
+// EXCLUSIVELY by the overlay installers of `npm run release`; this one is a
+// release step and runs in both CI lanes. It is not run at boot. The table
+// below is the exact shape `prisma db push` renders from
+// prisma/schema.prisma, so the db-push path (disposable dev/test + CI) and
+// the release chain (production) converge on the identical structure.
 //
-// Idempotent: safe to re-run on every deploy/start. FAIL-CLOSED on drift.
+// Idempotent: safe to re-run on every release. FAIL-CLOSED on drift.
 
 const { PrismaClient } = require('@prisma/client');
 

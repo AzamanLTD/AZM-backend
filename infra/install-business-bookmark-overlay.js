@@ -3,15 +3,13 @@
 // (marketplace personalisation, Backend A — user-scoped saved businesses).
 //
 // PROVISIONING CONTRACT (DEPLOY_RUNBOOK.md): production DDL is deployed
-// EXCLUSIVELY by these overlay installers via `npm run release` AND via
-// the boot-time autoRelease.js chain (Render Free plan does not run the
-// pre-deploy command, so boot-time provisioning is the real production
-// path there). The table is therefore created HERE with the exact shape
-// `prisma db push` renders from prisma/schema.prisma, so the db-push path
-// (disposable dev/test + CI) and the release-chain/boot-time paths
-// (production) converge on the identical structure.
+// EXCLUSIVELY by the overlay installers of `npm run release`; this one is a
+// release step and runs in both CI lanes. It is not run at boot. The table
+// is created HERE with the exact shape `prisma db push` renders from
+// prisma/schema.prisma, so the db-push path (disposable dev/test + CI) and
+// the release chain (production) converge on the identical structure.
 //
-// Idempotent: safe to re-run on every deploy/start. FAIL-CLOSED on drift:
+// Idempotent: safe to re-run on every release. FAIL-CLOSED on drift:
 // a wrong column type, missing constraint, missing cascade rule or
 // missing index aborts with a clear error instead of silently leaving a
 // mismatched table.

@@ -113,9 +113,8 @@ exports.searchBusinesses = async (req, res) => {
             priceRange: priceRange || null,
             minRating: minRating || null,
             sort: sort || null,
-            // Backend D: per-viewer "Show less" demotion. Null for
-            // anonymous callers; the search route resolves the viewer via
-            // optionalAuth when #371 lands.
+            // Backend D: per-viewer "Show less" demotion. The search route
+            // resolves the viewer through optionalAuth; null when anonymous.
             viewerId: req.user ? req.user.id : null
         });
 

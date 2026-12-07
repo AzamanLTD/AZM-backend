@@ -64,7 +64,7 @@ followed/discovery surfaces once they pass a viewer).
 Additive `BusinessRecommendationFeedback` model, provisioned per repo
 convention by `infra/install-business-recommendation-feedback-overlay.js`
 (idempotent, fail-closed pg_catalog validation) wired into `npm run
-release`, boot-time autoRelease, CI, and DEPLOY_RUNBOOK.md.
+release` (DEPLOY_RUNBOOK.md) and both CI lanes; it is not run at boot.
 
 ## Test authority
 
