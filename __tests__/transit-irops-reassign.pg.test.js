@@ -118,6 +118,40 @@ run('trip reassignment (PostgreSQL)', () => {
         expect(bookings.every((b) => b.tripId === s.trip.id && b.vehicleId === s.oldBus.id)).toBe(true);
     });
 
+    // Needs two database connections: one holds the reassignment open while
+    // the other tries to save the seat map (CI's PostgreSQL; a one-session
+    // local shim cannot run it).
+    const twoSessions = !/connection_limit=1(?![0-9])/.test(url || '');
+    (twoSessions ? test : test.skip)('a seat-map save racing a reassignment waits, then refuses to drop the moved seats', async () => {
+        const { saveVehicleSeatMap } = require('../services/transitSeatLayout');
+        const s = await seed({ targetLayout: [cell('1A', 'VIP'), cell('2A'), cell('4A'), cell('4B'), cell('5A')] });
+        let release;
+        const gate = new Promise((r) => { release = r; });
+        let reassigned;
+        const inFlight = prisma.$transaction(async (tx) => {
+            reassigned = await reassignTripTx(tx, {
+                businessProfileId: s.biz.id, sourceTripId: s.trip.id, targetVehicle: s.newBus, reason: 'Breakdown',
+            });
+            await gate;
+        }, { timeout: 20000 });
+        // Let the reassignment take the seat-map row first.
+        while (!reassigned) await new Promise((r) => setTimeout(r, 25));
+
+        // The operator removes 1A from the replacement bus at the same moment.
+        let settled = false;
+        const save = saveVehicleSeatMap(prisma, {
+            vehicleId: s.newBus.id, layout: [cell('2A'), cell('4A'), cell('4B'), cell('5A')], rows: 3, cols: 2,
+        }).then((v) => { settled = true; return v; }, (e) => { settled = true; throw e; });
+        await new Promise((r) => setTimeout(r, 400));
+        expect(settled).toBe(false); // waiting on the reassignment
+
+        release();
+        await inFlight;
+        await expect(save).rejects.toMatchObject({ code: 'SEAT_MAP_BOOKED_SEATS' });
+        const map = await prisma.transitSeatMap.findUnique({ where: { vehicleId: s.newBus.id } });
+        expect(map.layout.map((c) => c.seatId)).toContain('1A');
+    }, 30000);
+
     test('a cancelled trip is not reassigned again', async () => {
         const s = await seed({ targetLayout: [cell('1A', 'VIP'), cell('2A'), cell('2B')] });
         await reassign(s);
