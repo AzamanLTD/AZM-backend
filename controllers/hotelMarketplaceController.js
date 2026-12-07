@@ -18,6 +18,7 @@ const { bookingEscrowFee } = require('../services/bookingEscrowService');
 const priceService = require('../services/businessPriceService');
 const { publicProductView } = require('../services/productMedia');
 const { withPublicFeatured } = require('../services/marketplace/featuredBusiness');
+const { withPublicDineInSwitches } = require('../services/marketplace/dineInSwitches');
 
 function toPublicRoom(room) {
     return {
@@ -108,6 +109,8 @@ async function businessDetail(req, res) {
             businessMeta: true,
             isFeatured: true,
             featuredUntil: true,
+            selfServiceDineIn: true,
+            acceptsReservations: true,
             locations: {
                 where: { isActive: true },
                 orderBy: [{ isPrimary: 'desc' }, { label: 'asc' }],
@@ -164,7 +167,7 @@ async function businessDetail(req, res) {
             business: {
                 // `featured` from the one read rule; the stored columns are
                 // not published (services/marketplace/featuredBusiness).
-                ...withPublicFeatured(business),
+                ...withPublicDineInSwitches(withPublicFeatured(business)),
                 businessMeta: toPublicBusinessMeta(business.businessMeta),
                 totalVolume: Number(business.totalVolume),
                 averageRating: Number(business.averageRating),

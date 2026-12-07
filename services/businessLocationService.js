@@ -10,6 +10,10 @@
 
 const MAX_GALLERY_URLS = 10;
 const MAX_LOCATIONS_PER_BUSINESS = 20;
+// A table's QR token (BusinessTable.scanToken) opens tabs at that table. It
+// is read only through GET /api/business-os/restaurant/tables/:id/qr, which
+// needs restaurant.tables.manage; table lists leave it out.
+const TABLE_TOKEN_OMIT = Object.freeze({ scanToken: true });
 
 // ── Create Location ──────────────────────────────────────────────────────────
 const createLocation = async (prisma, { businessProfileId, label, address, city,
@@ -56,7 +60,8 @@ const createLocation = async (prisma, { businessProfileId, label, address, city,
 const listMyLocations = async (prisma, { businessProfileId }) => {
   return prisma.businessLocation.findMany({
     where: { businessProfileId },
-    include: { tables: { where: { isActive: true }, orderBy: { label: "asc" } } },
+    // The table QR token is served only by the QR route (tables.manage).
+    include: { tables: { where: { isActive: true }, omit: TABLE_TOKEN_OMIT, orderBy: { label: "asc" } } },
     orderBy: [{ isPrimary: "desc" }, { createdAt: "asc" }],
   });
 };
@@ -132,7 +137,7 @@ const createTable = async (prisma, { businessProfileId, locationId, label }) => 
   if (!cleanLabel) throw new Error("Table label is required.");
   // @@unique([locationId, label]) enforces no duplicates at DB level.
   // Catch P2002 in the controller and return a clear 409 message.
-  return prisma.businessTable.create({ data: { locationId, label: cleanLabel } });
+  return prisma.businessTable.create({ data: { locationId, label: cleanLabel }, omit: TABLE_TOKEN_OMIT });
 };
 
 // ── List Tables ──────────────────────────────────────────────────────────────
@@ -141,6 +146,7 @@ const listTables = async (prisma, { businessProfileId, locationId }) => {
   if (!loc) throw new Error('Location not found.');
   return prisma.businessTable.findMany({
     where: { locationId, isActive: true },
+    omit: TABLE_TOKEN_OMIT,
     orderBy: { label: 'asc' },
   });
 };
@@ -152,7 +158,7 @@ const deleteTable = async (prisma, { businessProfileId, tableId }) => {
     include: { location: { select: { businessProfileId: true } } },
   });
   if (!table || table.location.businessProfileId !== businessProfileId) throw new Error('Table not found.');
-  return prisma.businessTable.update({ where: { id: tableId }, data: { isActive: false } });
+  return prisma.businessTable.update({ where: { id: tableId }, data: { isActive: false }, omit: TABLE_TOKEN_OMIT });
 };
 
 // ── Nearby Search ─────────────────────────────────────────────────────────────

@@ -23,6 +23,9 @@
 //   • BusinessNotificationPreference   table + indexes + FK
 //   • HotelRateOverride                 table + indexes + FK
 //   • HotelRoomBlock                    table + indexes + FK
+//   • BusinessTable.scanToken, BusinessProfile.selfServiceDineIn /
+//     acceptsReservations, DineInTab.openedVia  (table QR dine-in,
+//     infra/lib/tableScanDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -251,6 +254,14 @@ STATEMENTS.push('CREATE UNIQUE INDEX IF NOT EXISTS "DineInTab_idempotencyKey_key
 // reads the catalogue before it alters anything, because this installer also
 // runs at boot. See infra/lib/walkInTabDdl.js.
 STATEMENTS.push(...require('./lib/walkInTabDdl').WALK_IN_TAB_DDL);
+
+// ── Table QR dine-in (2026-12-07) ───────────────────────────────────────────
+// BusinessTable.scanToken (unique, the token in a table's QR code),
+// BusinessProfile.selfServiceDineIn / acceptsReservations (owner opt-ins,
+// default false) and DineInTab.openedVia ('TABLE_QR' for a customer-opened
+// tab, with its CHECK). Catalogue-guarded like the walk-in DDL above, because
+// this installer also runs at boot. See infra/lib/tableScanDdl.js.
+STATEMENTS.push(...require('./lib/tableScanDdl').TABLE_SCAN_DDL);
 
 // BusinessInvoice payment method + idempotency
 STATEMENTS.push('ALTER TABLE "BusinessInvoice" ADD COLUMN IF NOT EXISTS "paymentMethod" VARCHAR(20);');

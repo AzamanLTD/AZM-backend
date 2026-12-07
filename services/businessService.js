@@ -20,8 +20,15 @@ const VALID_CATEGORIES = new Set([
 const UPDATABLE_FIELDS = new Set([
     'businessName', 'description', 'website', 'logoUrl', 'phoneNumber',
     'contactEmail', 'address', 'country', 'category', 'coverPhotoUrl',
-    'adAccentColor', 'offerEscrowProtection', 'offeredCategories'
+    'adAccentColor', 'offerEscrowProtection', 'offeredCategories',
+    // Table QR dine-in (2026-12-07): owner opt-ins, booleans only.
+    'selfServiceDineIn', 'acceptsReservations'
 ]);
+
+// Owner switches stored as their own BusinessProfile columns. Only a real
+// boolean is accepted: "true", 1 or null would otherwise be coerced or
+// refused by the database with a 500.
+const BOOLEAN_SWITCHES = new Set(['selfServiceDineIn', 'acceptsReservations']);
 
 // WORKSTREAM D — maximum ADDITIONAL offerings a profile may declare. The
 // marketplace card renders a handful of icons; 8 is a hard, truthful cap.
@@ -372,6 +379,13 @@ const updateBusinessProfile = async (prisma, { businessProfileId = null, userId,
                 // against the FINAL intended category, so it holds even when
                 // the same request also changes `category` (key-order-proof).
                 data.offeredCategories = _validateOfferedCategories(value);
+                continue;
+            }
+            if (BOOLEAN_SWITCHES.has(key)) {
+                if (typeof value !== 'boolean') {
+                    throw new ProfileValidationError(`${key} must be true or false.`);
+                }
+                data[key] = value;
                 continue;
             }
             if (key === 'offerEscrowProtection') {

@@ -373,6 +373,18 @@ paths are:
   fails). This whole boot sequence is the "startup schema-convergence
   activity" visible in Render logs.
 
+Since 2026-12-07 the Business OS overlay also installs table QR dine-in
+(`infra/lib/tableScanDdl.js`, same DDL as
+`prisma/migrations/20261207180000_table_qr_dine_in`):
+`BusinessTable."scanToken"` (VARCHAR(64), nullable, unique index
+`BusinessTable_scanToken_key`), `BusinessProfile."selfServiceDineIn"` and
+`"acceptsReservations"` (BOOLEAN NOT NULL DEFAULT false), and
+`DineInTab."openedVia"` (VARCHAR(20), nullable) with the CHECK
+`ck_dineintab_opened_via`. Each step reads the catalogue first, so a converged
+database takes no lock. No release step is added. Prisma selects every declared
+column of these three tables, so the columns must exist before code that
+declares them serves traffic.
+
 Two consequences of that split:
 
 - An installer added ONLY to the release chain (e.g. a future

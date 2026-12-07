@@ -2959,6 +2959,15 @@ model BusinessProfile {
   // infra/install-marketplace-discovery-overlay.js.
   isFeatured             Boolean        @default(false)
   featuredUntil          DateTime?
+  // Table QR dine-in (2026-12-07). selfServiceDineIn: the restaurant lets a
+  // customer open (or rejoin) a cedi tab by scanning the QR code on a table
+  // and order to it from the app (POST /api/dine-in/tables/:token/join).
+  // acceptsReservations: the app shows Book for this business. Both default
+  // false (a restaurant opts in), are set through PATCH /api/business/profile
+  // and are published on the public profile reads. Installed by
+  // infra/install-business-os-overlay.js (infra/lib/tableScanDdl.js).
+  selfServiceDineIn      Boolean        @default(false)
+  acceptsReservations    Boolean        @default(false)
 
   // Public contact info
   phoneNumber  String? @db.VarChar(20)
@@ -3164,6 +3173,11 @@ model BusinessTable {
   label      String  @db.VarChar(50) // e.g. "Table 4", "Counter 1", "VIP Room"
   isActive   Boolean @default(true)
   metadata   Json? // floor-plan layout: { positionX, positionY, shape, seats, rotation }
+  // Table QR dine-in (2026-12-07): the random token printed in the table's QR
+  // code (https://azaman.app/t/<token>). Never derived from the id; created on
+  // first read of the QR payload and replaced when staff rotate it, which
+  // retires the old code at once. Installed by infra/lib/tableScanDdl.js.
+  scanToken  String? @unique @db.VarChar(64)
 
   location BusinessLocation  @relation(fields: [locationId], references: [id], onDelete: Cascade)
   invoices BusinessInvoice[]
@@ -5056,6 +5070,11 @@ model DineInTab {
   customerId        Int?
   // What staff call a walk-in: a display name ("Ama") or the table label.
   guestLabel        String?   @db.VarChar(100)
+  // Who opened the tab: NULL for staff (every tab before 2026-12-07), or
+  // 'TABLE_QR' when the customer opened it by scanning the table's QR code.
+  // A TABLE_QR tab always has a customer and a table (CHECK in
+  // infra/lib/tableScanDdl.js).
+  openedVia         String?   @db.VarChar(20)
   status            String    @default("OPEN")
   openedAt          DateTime  @default(now())
   closedAt          DateTime?
