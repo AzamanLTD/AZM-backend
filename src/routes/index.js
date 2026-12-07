@@ -116,6 +116,10 @@ function mountRoutes(app, {
     // businessMoneyLimit above).
     const dineInMoneyLimit = limitRoutes(financialLimiter, DINE_IN_MONEY_ROUTES);
     app.use('/api/dine-in', generalLimiter, dineInMoneyLimit, require('../../routes/dineInRoutes'));
+    // Presence ("You're at <venue>"): challenge/resolve, the person's session
+    // and choices. Behind GlobalSettings.presenceEnabled (off); see
+    // routes/presenceRoutes.js.
+    app.use('/api/presence', generalLimiter, require('../../routes/presenceRoutes'));
     app.use('/api/showcases', generalLimiter, require('../../routes/showcaseRoutes'));
     app.use('/api/marketplace-finance', financialLimiter, require('../../routes/marketplaceFinanceRoutes'));
     app.use('/api/marketplace-seat-map', generalLimiter, require('../../routes/marketplaceSeatMapRoutes'));
@@ -338,6 +342,7 @@ function mountBusinessOS(app, { businessMoneyLimiter, generalLimiter }) {
     app.use('/api/business-os', require('../../routes/businessOSInventoryRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSPosRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSKioskRoutes'));
+    app.use('/api/business-os', require('../../routes/businessOSPresenceRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSProductPriceRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSRoutes'));
 }
