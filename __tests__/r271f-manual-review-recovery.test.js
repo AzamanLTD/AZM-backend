@@ -450,6 +450,8 @@ describeOrSkip('r271f P0 #2: NEEDS_MANUAL_REVIEW deterministic recovery', () => 
         expect(row.manualReview.reasons.length).toBe(1);
         expect(row.manualReview.reasons[0].reason).toBe('MISSING_TRANSACTION_REFERENCE');
         expect(row.manualReview.reasons[0].phase).toBe('PRE_DISPATCH');
+        // Same shape as test 4, which resolve RESUMEs: the listing offers it.
+        expect(row.manualReview.resolutionOptions).toEqual(['RESUME', 'REJECT', 'ESCALATE']);
     });
 
     test('15: validation — unknown action and missing reason are refused (400)', async () => {

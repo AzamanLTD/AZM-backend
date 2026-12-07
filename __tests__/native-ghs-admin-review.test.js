@@ -248,6 +248,9 @@ maybe('native-GHS payout in the operator review queue (real PostgreSQL)', () => 
             const row = (list.body.withdrawals || []).find((w) => w.id === mirror.id);
             expect(row).toBeTruthy();
             expect(row.manualReview.reasons.map((r) => r.reason)).toContain('BANK_DESTINATION_CHANGED');
+            // The listing offers what resolve accepts: no dispatcher re-selects
+            // a native-GHS payout, so REJECT and ESCALATE, never RESUME.
+            expect(row.manualReview.resolutionOptions).toEqual(['REJECT', 'ESCALATE']);
             expect(row.manualReview.reasons.find((r) => r.reason === 'BANK_DESTINATION_CHANGED').phase).toBe('PRE_DISPATCH');
         }
     });

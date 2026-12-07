@@ -1969,7 +1969,16 @@ async function _excludeBridgeLinked(prisma, candidates) {
     return candidates.filter((c) => !linkedSet.has(c.id));
 }
 
-async function _resolveCanonicalWithdrawalTx(prisma, withdrawal) {
+/**
+ * The canonical TransactionHistory row for a withdrawal mirror.
+ *
+ * opts.readOnly: never write. A legacy row with a single orphan candidate is
+ * normally ADOPTED here through a durable claim; read-only callers (the
+ * review listing) get the candidate back without claiming it. Evaluating
+ * eligibility against the candidate is the stricter view (canonical checks
+ * only add blockers), so a listing never offers more than resolve allows.
+ */
+async function _resolveCanonicalWithdrawalTx(prisma, withdrawal, opts = {}) {
     let linkedId = null;
     if (typeof prisma.$queryRawUnsafe === 'function') {
         const rows = await prisma.$queryRawUnsafe(
@@ -2025,6 +2034,7 @@ async function _resolveCanonicalWithdrawalTx(prisma, withdrawal) {
 
     if (txRows.length === 1) {
         const txRow = txRows[0];
+        if (opts.readOnly) return txRow;
         // r18: adopting the orphan is a DURABLE OWNERSHIP CLAIM, not a
         // fire-and-forget backfill. Exactly one concurrent caller can win
         // the unique bridge per canonical; a loser (another mirror claimed
@@ -2488,9 +2498,21 @@ exports.getNeedsManualReview = async (req, res) => {
         // parked and which resolution actions are backend-provable. Rows
         // parked before the fail-closed evidence fix carry no phase — the
         // backend then only ever proves ESCALATE for them.
+        //
+        // The options come from _reviewEligibility, the same rule the resolve
+        // endpoint enforces, so the listing offers exactly what resolve would
+        // accept for each row at the time of reading. Resolve re-checks on
+        // the primary, so a stale listing can never move money.
         const parkingEvidence = await _manualReviewParkingEvidence(prisma, withdrawals);
+        const eligibilityById = await _reviewEligibilityForListing(prisma, withdrawals);
         for (const w of withdrawals) {
-            w.manualReview = parkingEvidence.get(w.id) || { reasons: [], resolutionOptions: ['ESCALATE'] };
+            const evidence = parkingEvidence.get(w.id) || { reasons: [] };
+            const eligibility = eligibilityById.get(w.id);
+            w.manualReview = {
+                ...evidence,
+                resolutionOptions: eligibility ? eligibility.resolutionOptions : ['ESCALATE'],
+                blockers: eligibility ? [...eligibility.blockers, ...eligibility.resumeBlockers] : [],
+            };
         }
         const projected = withdrawals.map(projectWithdrawalForOperator);
 
@@ -2679,7 +2701,7 @@ async function _manualReviewParkingEvidence(prisma, withdrawals) {
             // it belongs to some other payout, provably not this one.
             continue;
         }
-        const entry = evidence.get(id) || { reasons: [], resolutionOptions: ['ESCALATE'] };
+        const entry = evidence.get(id) || { reasons: [] };
         const projected = {
             reason: String(row.reason),
             phase: row.details?.phase || null,
@@ -2702,6 +2724,47 @@ async function _manualReviewParkingEvidence(prisma, withdrawals) {
         evidence.set(id, entry);
     }
     return evidence;
+}
+
+/**
+ * The actions resolveManualReview accepts, given an eligibility verdict.
+ * ESCALATE is always available; REJECT needs positive proof the provider
+ * never dispatched (mayMove); RESUME additionally needs a real redispatch
+ * path. This is the ONE place the rule lives: resolve gates on it and the
+ * review listing reports it.
+ */
+function _resolutionOptionsFor({ mayMove, resumeBlocked }) {
+    if (!mayMove) return ['ESCALATE'];
+    return resumeBlocked ? ['REJECT', 'ESCALATE'] : ['RESUME', 'REJECT', 'ESCALATE'];
+}
+
+// How many rows' eligibility the listing evaluates at once. Each row is a
+// handful of reads; a bound keeps one listing from taking the whole pool.
+const REVIEW_LISTING_ELIGIBILITY_CONCURRENCY = 5;
+
+/**
+ * Eligibility for every row on a review-listing page, keyed by withdrawal id.
+ * A row whose eligibility cannot be read is left out, so the listing falls
+ * back to ESCALATE for it (fail closed) instead of failing the whole page.
+ */
+async function _reviewEligibilityForListing(prisma, withdrawals) {
+    const out = new Map();
+    const rows = Array.isArray(withdrawals) ? withdrawals : [];
+    let next = 0;
+    async function worker() {
+        while (next < rows.length) {
+            const w = rows[next++];
+            try {
+                const canonical = await _resolveCanonicalWithdrawalTx(prisma, w, { readOnly: true });
+                out.set(w.id, await _reviewEligibility(prisma, w, canonical));
+            } catch (err) {
+                logger.warn({ err, withdrawalId: w.id }, '[getNeedsManualReview] eligibility unavailable; offering ESCALATE only');
+            }
+        }
+    }
+    const workers = Array.from({ length: Math.min(REVIEW_LISTING_ELIGIBILITY_CONCURRENCY, rows.length) }, worker);
+    await Promise.all(workers);
+    return out;
 }
 
 /**
@@ -2805,13 +2868,17 @@ async function _reviewEligibility(prisma, withdrawal, canonical) {
         resumeBlockers.push('The accepted destination changed. Re-dispatching would pay an account the customer never confirmed; reject and let the customer create a new withdrawal against the re-validated payee.');
     }
 
+    const mayMove = blockers.length === 0;
+    const resumeBlocked = resumeBlockers.length > 0;
     return {
-        mayMove: blockers.length === 0,
+        mayMove,
         blockers,
         safeReasons,
-        resumeBlocked: resumeBlockers.length > 0,
+        resumeBlocked,
         resumeBlockers,
-        resolutionOptions: (blockers.length === 0 && resumeBlockers.length === 0) ? ['RESUME', 'REJECT', 'ESCALATE'] : ['REJECT', 'ESCALATE'],
+        // Previously REJECT was listed whenever RESUME was not, including
+        // when mayMove was false and resolve refuses REJECT.
+        resolutionOptions: _resolutionOptionsFor({ mayMove, resumeBlocked }),
         canonicalReference: canonical?.txHash || null,
         canonicalStatus: canonical ? canonical.status : null
     };
@@ -2860,18 +2927,19 @@ exports.resolveManualReview = async (req, res) => {
         const canonical = await _resolveCanonicalWithdrawalTx(prisma, withdrawal);
         const eligibility = await _reviewEligibility(prisma, withdrawal, canonical);
 
-        if (action === 'RESUME' || action === 'REJECT') {
-            if (!eligibility.mayMove) {
-                return res.status(409).json({
-                    success: false,
-                    message: 'Resolution is refused: the backend cannot prove the provider never dispatched this payout. Escalate to the reconciliation authority instead.',
-                    data: { withdrawalId, blockers: eligibility.blockers }
-                });
-            }
+        // The gate is the same option list the review listing reports, so the
+        // listing and this endpoint cannot disagree about what is allowed.
+        const actionAllowed = eligibility.resolutionOptions.includes(action);
+        if (!actionAllowed && !eligibility.mayMove) {
+            return res.status(409).json({
+                success: false,
+                message: 'Resolution is refused: the backend cannot prove the provider never dispatched this payout. Escalate to the reconciliation authority instead.',
+                data: { withdrawalId, blockers: eligibility.blockers, availableActions: eligibility.resolutionOptions }
+            });
         }
 
         // §P1-1 RESUME is only honest where a real redispatch path exists.
-        if (action === 'RESUME' && eligibility.resumeBlocked) {
+        if (!actionAllowed) {
             return res.status(409).json({
                 success: false,
                 code: 'RESUME_NOT_AVAILABLE',
