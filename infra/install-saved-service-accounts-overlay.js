@@ -5,8 +5,9 @@
 // `_prisma_migrations` baseline, so `prisma migrate deploy` is NOT a release
 // path here — the same reason every other finance table ships as an overlay
 // installer. This file is the production counterpart of
-// prisma/migrations/20261030120000_saved_service_accounts and
-// prisma/migrations/20261030200000_saved_service_hardening, and must stay
+// prisma/migrations/20261030120000_saved_service_accounts,
+// prisma/migrations/20261030200000_saved_service_hardening and
+// prisma/migrations/20261206120000_saved_service_reminder_day, and must stay
 // byte-equivalent to them in shape. Idempotent: safe to re-run on every deploy.
 const { PrismaClient } = require('@prisma/client');
 
@@ -36,6 +37,8 @@ const ddl = [
 `CREATE UNIQUE INDEX IF NOT EXISTS "SavedServiceAccount_one_primary_per_service"
   ON "SavedServiceAccount"("userId", "serviceCode") WHERE "isPrimary" = true;`,
 `ALTER TABLE "SavedServiceAccount" ADD COLUMN IF NOT EXISTS "serviceTemplateVersion" VARCHAR(16) NOT NULL DEFAULT '1';`,
+// The member's own due-day reminder (nullable, so existing rows are untouched).
+`ALTER TABLE "SavedServiceAccount" ADD COLUMN IF NOT EXISTS "reminderDayOfMonth" INTEGER;`,
 // Constraint creation is not idempotent in PostgreSQL, so each one is guarded.
 `DO $$ BEGIN
   ALTER TABLE "SavedServiceAccount" ADD CONSTRAINT "SavedServiceAccount_userId_fkey"
@@ -48,6 +51,10 @@ EXCEPTION WHEN duplicate_object THEN NULL; END $$;`,
 `DO $$ BEGIN
   ALTER TABLE "SavedServiceAccount" ADD CONSTRAINT "SavedServiceAccount_verifiedAt_check"
     CHECK (("verificationStatus" = 'VERIFIED') = ("verifiedAt" IS NOT NULL));
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;`,
+`DO $$ BEGIN
+  ALTER TABLE "SavedServiceAccount" ADD CONSTRAINT "SavedServiceAccount_reminderDayOfMonth_check"
+    CHECK ("reminderDayOfMonth" IS NULL OR ("reminderDayOfMonth" BETWEEN 1 AND 31));
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;`,
 ];
 

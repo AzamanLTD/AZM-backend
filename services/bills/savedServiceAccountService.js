@@ -18,6 +18,14 @@ const {
 const NICKNAME_MAX = 64;
 const VERIFICATION_STATES = new Set(['UNVERIFIED', 'PENDING', 'VERIFIED', 'FAILED']);
 
+/**
+ * Who said a bill is due. Only the member can say it today: no provider
+ * publishes a due date for these services, and none is connected. The value is
+ * part of the public payload so a client can never present the member's own
+ * reminder as the biller's statement.
+ */
+const DUE_REMINDER_SOURCE = 'MEMBER';
+
 function httpError(status, code, message) {
     const err = new Error(message);
     err.status = status;
@@ -86,6 +94,21 @@ function validateNickname(nickname) {
     return trimmed;
 }
 
+/**
+ * The member's due-day reminder: a whole number 1-31, or null for none.
+ * Strings are refused rather than coerced, so "15th" or "" never becomes a
+ * date the member did not choose. Day 29-31 is accepted; a shorter month falls
+ * on its last day, which the client resolves.
+ */
+function validateReminderDay(value) {
+    if (value === null) return null;
+    if (!Number.isInteger(value) || value < 1 || value > 31) {
+        throw httpError(400, 'INVALID_REMINDER_DAY',
+            'reminderDayOfMonth must be a whole number from 1 to 31, or null.');
+    }
+    return value;
+}
+
 /** Resolves the registry entry, refusing unknown or mismatched service/provider pairs. */
 function resolveService(serviceCode, providerCode) {
     const service = getService(serviceCode);
@@ -116,6 +139,11 @@ function toPublicAccount(record, service) {
         verifiedAt: record.verifiedAt,
         isPrimary: record.isPrimary,
         lastUsedAt: record.lastUsedAt,
+        // The member's own reminder, labelled with its source. Null when the
+        // member set none: there is no other due date to fall back on.
+        dueReminder: Number.isInteger(record.reminderDayOfMonth)
+            ? { dayOfMonth: record.reminderDayOfMonth, source: DUE_REMINDER_SOURCE }
+            : null,
         createdAt: record.createdAt,
         updatedAt: record.updatedAt,
         capabilities: service ? { ...service.capabilities } : null,
@@ -126,7 +154,8 @@ function createService({ prisma }) {
     return {
         /**
          * @param {{userId:number, serviceCode:string, providerCode?:string,
-         *          nickname?:string, accountFields:object}} input
+         *          nickname?:string, accountFields:object,
+         *          reminderDayOfMonth?:number|null}} input
          */
         async createAccount(input) {
             const userId = input && input.userId;
@@ -139,6 +168,9 @@ function createService({ prisma }) {
             // before any cryptographic work happens.
             const fields = validateFields(service, input.accountFields);
             const nickname = validateNickname(input.nickname) || service.label;
+            const reminderDayOfMonth = input.reminderDayOfMonth === undefined
+                ? null
+                : validateReminderDay(input.reminderDayOfMonth);
             const identity = fields[service.identityField];
             if (!identity) {
                 throw httpError(400, 'MISSING_ACCOUNT_FIELD', `Field "${service.identityField}" is required.`);
@@ -178,6 +210,7 @@ function createService({ prisma }) {
                         // Saving is not verifying. Only a provider lookup may
                         // move this out of UNVERIFIED.
                         verificationStatus: 'UNVERIFIED',
+                        reminderDayOfMonth,
                     },
                 });
                 return toPublicAccount(record, service);
@@ -199,11 +232,12 @@ function createService({ prisma }) {
         },
 
         /**
-         * Only nickname and primary state are mutable. Identity changes are a new
-         * account plus a delete, so a saved record never silently becomes a
-         * different meter.
+         * Only nickname, primary state and the member's due-day reminder are
+         * mutable. Identity changes are a new account plus a delete, so a saved
+         * record never silently becomes a different meter. A null reminder
+         * clears it; an absent one leaves it alone.
          */
-        async updateAccount({ userId, id, nickname, isPrimary }) {
+        async updateAccount({ userId, id, nickname, isPrimary, reminderDayOfMonth }) {
             const row = await prisma.savedServiceAccount.findFirst({ where: { id, userId } });
             if (!row) throw httpError(404, 'SAVED_ACCOUNT_NOT_FOUND', 'Saved account not found.');
 
@@ -219,8 +253,11 @@ function createService({ prisma }) {
                 }
                 data.isPrimary = isPrimary;
             }
+            if (reminderDayOfMonth !== undefined) {
+                data.reminderDayOfMonth = validateReminderDay(reminderDayOfMonth);
+            }
             if (Object.keys(data).length === 0) {
-                throw httpError(400, 'NOTHING_TO_UPDATE', 'Provide nickname or isPrimary.');
+                throw httpError(400, 'NOTHING_TO_UPDATE', 'Provide nickname, isPrimary or reminderDayOfMonth.');
             }
 
             let updated;
@@ -271,6 +308,8 @@ module.exports = {
     resolveService,
     canonicaliseField,
     toPublicAccount,
+    validateReminderDay,
+    DUE_REMINDER_SOURCE,
     VERIFICATION_STATES,
     NICKNAME_MAX,
 };

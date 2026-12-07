@@ -775,3 +775,82 @@ describe('ciphertext is bound to one owner and one service', () => {
         }
     });
 });
+
+describe('the member\'s own due-day reminder', () => {
+    function build(seed) {
+        freshCrypto();
+        jest.resetModules();
+        process.env.SAVED_SERVICE_ENCRYPTION_KEY = KEY;
+        process.env.SAVED_SERVICE_FINGERPRINT_KEY = FP_KEY;
+        const prisma = fakePrisma(seed);
+        const mod = require('../services/bills/savedServiceAccountService');
+        return { svc: mod.createService({ prisma }), prisma, mod };
+    }
+
+    test('an account saved without a reminder publishes null, never a default day', async () => {
+        const { svc, prisma } = build();
+        const created = await svc.createAccount({ userId: 1, ...ECG });
+        expect(created.dueReminder).toBeNull();
+        expect(prisma._rows[0].reminderDayOfMonth).toBeNull();
+        const [listed] = await svc.listAccounts(1);
+        expect(listed.dueReminder).toBeNull();
+    });
+
+    test('a reminder is published with the member as its source', async () => {
+        const { svc } = build();
+        const created = await svc.createAccount({ userId: 1, ...ECG, reminderDayOfMonth: 15 });
+        expect(created.dueReminder).toEqual({ dayOfMonth: 15, source: 'MEMBER' });
+        const [listed] = await svc.listAccounts(1);
+        expect(listed.dueReminder).toEqual({ dayOfMonth: 15, source: 'MEMBER' });
+        // The payload carries no field that could be read as a provider due date.
+        expect(Object.keys(listed)).not.toEqual(expect.arrayContaining(['dueDate']));
+    });
+
+    test('days 1 and 31 are accepted; anything else is refused before a write', async () => {
+        const { svc, prisma } = build();
+        await svc.createAccount({ userId: 1, ...ECG, reminderDayOfMonth: 1 });
+        await svc.createAccount({ userId: 1, ...ECG, accountFields: { meterNumber: '2222222222' }, reminderDayOfMonth: 31 });
+        for (const bad of [0, 32, -1, 15.5, '15', '15th', '', true, {}, NaN]) {
+            await expect(svc.createAccount({
+                userId: 1, ...ECG, accountFields: { meterNumber: '3333333333' }, reminderDayOfMonth: bad,
+            })).rejects.toMatchObject({ status: 400, code: 'INVALID_REMINDER_DAY' });
+        }
+        expect(prisma._rows).toHaveLength(2);
+    });
+
+    test('the reminder can be set, changed and cleared; absent leaves it alone', async () => {
+        const { svc } = build();
+        const created = await svc.createAccount({ userId: 1, ...ECG });
+
+        const set = await svc.updateAccount({ userId: 1, id: created.id, reminderDayOfMonth: 5 });
+        expect(set.dueReminder).toEqual({ dayOfMonth: 5, source: 'MEMBER' });
+
+        const renamed = await svc.updateAccount({ userId: 1, id: created.id, nickname: 'Flat' });
+        expect(renamed.dueReminder).toEqual({ dayOfMonth: 5, source: 'MEMBER' });
+
+        const moved = await svc.updateAccount({ userId: 1, id: created.id, reminderDayOfMonth: 28 });
+        expect(moved.dueReminder.dayOfMonth).toBe(28);
+
+        const cleared = await svc.updateAccount({ userId: 1, id: created.id, reminderDayOfMonth: null });
+        expect(cleared.dueReminder).toBeNull();
+
+        await expect(svc.updateAccount({ userId: 1, id: created.id, reminderDayOfMonth: 0 }))
+            .rejects.toMatchObject({ code: 'INVALID_REMINDER_DAY' });
+    });
+
+    test('another member cannot set a reminder on an account they do not own', async () => {
+        const { svc, prisma } = build();
+        const created = await svc.createAccount({ userId: 1, ...ECG });
+        await expect(svc.updateAccount({ userId: 2, id: created.id, reminderDayOfMonth: 10 }))
+            .rejects.toMatchObject({ status: 404 });
+        expect(prisma._rows[0].reminderDayOfMonth).toBeNull();
+    });
+
+    test('a row read back with no column value publishes null rather than a guessed day', () => {
+        const { mod } = build();
+        const row = { id: 'x', serviceCode: 'ECG_PREPAID', providerCode: 'ECG', nickname: 'n', accountMask: '••••7890' };
+        expect(mod.toPublicAccount(row, null).dueReminder).toBeNull();
+        expect(mod.toPublicAccount({ ...row, reminderDayOfMonth: 12 }, null).dueReminder)
+            .toEqual({ dayOfMonth: 12, source: mod.DUE_REMINDER_SOURCE });
+    });
+});
