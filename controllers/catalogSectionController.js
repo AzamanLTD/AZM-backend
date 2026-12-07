@@ -168,8 +168,10 @@ exports.getPublicMenu = async (req, res) => {
             where:   { businessProfileId: profile.id, isActive: true, ...locationFilter },
             orderBy: { displayOrder: 'asc' },
             include: {
+                // Sold-out (86'd) dishes stay on the menu, flagged soldOut
+                // below; only deactivated/deleted products are hidden.
                 products: {
-                    where: { isActive: true, isAvailable: true, ...locationFilter },
+                    where: { isActive: true, ...locationFilter },
                     // BusinessProduct has no displayOrder — sort by popularity
                     orderBy: { totalOrders: 'desc' },
                 },
@@ -178,14 +180,18 @@ exports.getPublicMenu = async (req, res) => {
 
         // Products not assigned to any section
         const uncategorised = await prisma.businessProduct.findMany({
-            where:   { businessProfileId: profile.id, isActive: true, isAvailable: true, catalogSectionId: null, ...locationFilter },
+            where:   { businessProfileId: profile.id, isActive: true, catalogSectionId: null, ...locationFilter },
             orderBy: { totalOrders: 'desc' },
         });
 
         // PUBLIC: the public view of each product (services/productMedia).
         const { publicProductView } = require('../services/productMedia');
-        const sectionsOut = sections.map((s) => ({ ...s, products: (s.products || []).map(publicProductView) }));
-        const uncategorisedOut = uncategorised.map(publicProductView);
+        // soldOut: the kitchen marked the dish 86 (isAvailable false). It is
+        // shown so customers see the full menu, and ordering it is refused
+        // with ITEM_SOLD_OUT (services/menuAvailabilityService).
+        const menuItemView = (p) => ({ ...publicProductView(p), soldOut: p.isAvailable === false });
+        const sectionsOut = sections.map((s) => ({ ...s, products: (s.products || []).map(menuItemView) }));
+        const uncategorisedOut = uncategorised.map(menuItemView);
 
         // Authoritative GHS listing price per item: the same shared resolver
         // and serialization as every other product read (storefront products,

@@ -18,6 +18,9 @@ const {
   orderFingerprint,
   findExistingByScopedKey,
 } = require('../utils/storefrontOrderIdentity');
+// Sold-out (86'd) dishes and dishes outside their section's serving window
+// are refused with a typed code before any order is written.
+const { findOrderRefusal, sendOrderRefusal } = require('../services/menuAvailabilityService');
 
 const ORDER_STATUSES = new Set([
   'AWAITING_PAYMENT', 'PAID', 'DELIVERED', 'COMPLETED', 'DISPUTED', 'REFUNDED', 'CANCELLED',
@@ -189,6 +192,8 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
       return res.status(400).json({ success: false, message: 'All items must have a productId.' });
     }
 
+    if (sendOrderRefusal(res, await findOrderRefusal(prisma, { businessProfileId, productIds }))) return undefined;
+
     const products = await prisma.businessProduct.findMany({
       where: { id: { in: productIds }, businessProfileId, isActive: true, isAvailable: true },
       select: { id: true, priceUsdc: true, variants: true, modifierGroups: true },
@@ -340,6 +345,8 @@ router.post('/:businessProfileId/order', protect, protectActive, async (req, res
         return res.status(200).json({ success: true, data: { order, idempotent: true } });
       }
     }
+
+    if (sendOrderRefusal(res, await findOrderRefusal(prisma, { businessProfileId, productIds: [body.productId] }))) return undefined;
 
     req.body = { ...body, ...(idempotencyKey ? { idempotencyKey } : {}) };
 
