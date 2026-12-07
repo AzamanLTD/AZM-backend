@@ -3765,6 +3765,15 @@ model BusinessOrder {
   // The deduction route claims it atomically; a retry or concurrent duplicate
   // can never double-reduce stock.
   inventoryDeductedAt    DateTime?
+  // The promotion applied at storefront checkout (services/promotionService),
+  // if any: its id, the code the customer used (null for an automatic one),
+  // and the discount taken off, in the order's own currency (only USDC
+  // orders are discounted today). amountUsdc is already net of the discount.
+  // Plain columns, not a relation: a promotion is soft-deleted, never removed.
+  // Installed in production by infra/install-business-os-overlay.js.
+  promotionId            String?
+  promotionCode          String?   @db.VarChar(50)
+  discountAmount         Decimal?  @db.Decimal(20, 8)
 
   updatedAt DateTime @updatedAt
 
@@ -3803,6 +3812,8 @@ model BusinessOrder {
   // the paginated list read straight from the index.
   @@index([businessProfileId, status, createdAt(sort: Desc)])
   @@index([customerId, status, createdAt(sort: Desc)])
+  // Per-customer promotion limits count a customer's orders under a promotion.
+  @@index([promotionId, customerId])
   @@index([customerId, createdAt(sort: Desc)])
 }
 

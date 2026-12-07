@@ -21,6 +21,9 @@ const {
 // Sold-out (86'd) dishes and dishes outside their section's serving window
 // are refused with a typed code before any order is written.
 const { findOrderRefusal, sendOrderRefusal } = require('../services/menuAvailabilityService');
+// Promotions: chosen (code or automatic) before the order is written, applied
+// atomically once its line prices are final (services/promotionService).
+const promotionService = require('../services/promotionService');
 
 const ORDER_STATUSES = new Set([
   'AWAITING_PAYMENT', 'PAID', 'DELIVERED', 'COMPLETED', 'DISPUTED', 'REFUNDED', 'CANCELLED',
@@ -243,6 +246,17 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
       }
     }
 
+    const promotionCodeSent = body.promotionCode != null && String(body.promotionCode).trim() !== '';
+    let promotionChoice = null;
+    try {
+      promotionChoice = await promotionService.selectPromotion(prisma, {
+        businessProfileId, customerId: userId, code: body.promotionCode, items: preparedItems,
+      });
+    } catch (err) {
+      if (!(err instanceof promotionService.PromotionError)) throw err;
+      return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+    }
+
     req.body = { ...body, ...(idempotencyKey ? { idempotencyKey } : {}) };
     req._storefrontConfiguredItems = preparedItems;
 
@@ -295,6 +309,20 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
           );
 
           if (configuredOrder?.items) payload.data.order = configuredOrder;
+
+          const promoted = await promotionService.applyCheckoutPromotion(prisma, {
+            order: payload.data.order,
+            choice: promotionChoice,
+            codeSent: promotionCodeSent,
+            customerId: userId,
+            items: preparedItems,
+            paymentMode: body.paymentMode,
+            logger: req.app.get('logger'),
+          });
+          if (promoted.refusal) {
+            originalStatus(promoted.refusal.status);
+            return originalJson({ success: false, code: promoted.refusal.code, message: promoted.refusal.message });
+          }
         }
       } catch (err) {
         return persistenceFailure(res, originalStatus, originalJson, req.app.get('logger'), err);
