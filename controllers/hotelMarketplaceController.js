@@ -17,6 +17,8 @@ const { startOfUtcDay, findNightlyRates } = require('../services/hotelPricingSer
 const { bookingEscrowFee } = require('../services/bookingEscrowService');
 const priceService = require('../services/businessPriceService');
 const { publicProductView } = require('../services/productMedia');
+// A room is sold for its dates, not for today's housekeeping status.
+const roomAvailability = require('../services/hotelRoomAvailability');
 const { withPublicFeatured } = require('../services/marketplace/featuredBusiness');
 
 function toPublicRoom(room) {
@@ -190,7 +192,7 @@ async function businessDetail(req, res) {
 // double-booking rule (active reservation on the same room overlapping).
 // =============================================================================
 const MAX_QUOTE_NIGHTS = 60;
-const ACTIVE_RESERVATION_STATUSES = ['PENDING', 'CONFIRMED', 'CHECKED_IN'];
+const { ACTIVE_RESERVATION_STATUSES } = roomAvailability;
 
 exports.getStayQuote = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -270,12 +272,16 @@ exports.getStayQuote = async (req, res) => {
         for (const room of rooms) {
             const nightly = await findNightlyRates(prisma, room, checkInDay, checkOutDay);
             const total = nightly.reduce((sum, n) => sum.add(n.priceUsdc), new Prisma.Decimal(0));
-            const reason = room.status !== 'AVAILABLE' ? 'ROOM_UNAVAILABLE'
+            // Today's status (occupied, being cleaned) does not decide other
+            // dates: only out of service, the dates' closures and bookings,
+            // and a guest not yet checked out for tonight do.
+            const reason = roomAvailability.isOutOfService(room) ? 'ROOM_UNAVAILABLE'
                 : guests > room.capacity ? 'TOO_SMALL'
                     : blocked.has(room.id) ? 'BLOCKED'
                         : taken.has(room.id) ? 'BOOKED'
-                            : total.lte(0) ? 'NO_PRICE'
-                                : null;
+                            : roomAvailability.isHeldTonight(room, checkInDay) ? 'OCCUPIED'
+                                : total.lte(0) ? 'NO_PRICE'
+                                    : null;
             quoted.push({
                 roomId: room.id,
                 roomType: room.roomType,
@@ -418,8 +424,10 @@ exports.createHotelReservation = async (req, res) => {
         where: { id: selectedRoomId, businessProfileId: business.id },
     });
     if (!room) return res.status(404).json({ success: false, message: 'Room not found.' });
-    if (room.status !== 'AVAILABLE') {
-        return res.status(409).json({ success: false, message: `Room ${room.roomNumber} is currently ${room.status.toLowerCase()}.` });
+    // Out of service for every date. A room occupied or being cleaned today
+    // can still be booked for dates it is free (hotelRoomAvailability).
+    if (roomAvailability.isOutOfService(room)) {
+        return res.status(409).json({ success: false, code: 'ROOM_UNAVAILABLE', message: `Room ${room.roomNumber} is out of service.` });
     }
 
     const guests = Math.max(parseInt(partySize, 10) || 1, 1);
@@ -427,16 +435,14 @@ exports.createHotelReservation = async (req, res) => {
         return res.status(409).json({ success: false, message: `Room ${room.roomNumber} accommodates up to ${room.capacity} guest${room.capacity === 1 ? '' : 's'}.` });
     }
 
-    const block = await prisma.hotelRoomBlock.findFirst({
-        where: {
-            roomId: room.id,
-            startDate: { lt: checkOutDay },
-            endDate: { gt: checkInDay },
-        },
-        select: { id: true, reason: true },
-    });
+    const block = await roomAvailability.findBlock(prisma, room.id, checkInDay, checkOutDay);
     if (block) {
-        return res.status(409).json({ success: false, message: block.reason ? `Room unavailable: ${block.reason}` : 'Room is unavailable for those dates.' });
+        return res.status(409).json({ success: false, code: 'BLOCKED', message: block.reason ? `Room unavailable: ${block.reason}` : 'Room is unavailable for those dates.' });
+    }
+    // A guest still in the room keeps it for tonight. Overlapping bookings
+    // are refused by reservationController (and the capacity trigger).
+    if (roomAvailability.isHeldTonight(room, checkInDay)) {
+        return res.status(409).json({ success: false, code: 'OCCUPIED', message: `A guest is still in room ${room.roomNumber} tonight.` });
     }
 
     const nightlyRates = await findNightlyRates(prisma, room, checkInDay, checkOutDay);
