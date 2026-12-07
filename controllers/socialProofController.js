@@ -46,8 +46,8 @@ exports.getForBusiness = async (req, res) => {
         return res.status(200).json({ success: true, businessProfileId, ...proof });
     } catch (err) {
         return res.status(err.status || 500).json({
-            success: false, code: err.code || 'INTERNAL_ERROR',
-            message: err.message,
+            success: false, code: (err.status && err.code) || 'INTERNAL_ERROR',
+            message: err.status ? err.message : 'Internal error.',
         });
     }
 };
@@ -91,8 +91,8 @@ exports.getForBusinesses = async (req, res) => {
         return res.status(200).json({ success: true, proofs });
     } catch (err) {
         return res.status(err.status || 500).json({
-            success: false, code: err.code || 'INTERNAL_ERROR',
-            message: err.message,
+            success: false, code: (err.status && err.code) || 'INTERNAL_ERROR',
+            message: err.status ? err.message : 'Internal error.',
         });
     }
 };

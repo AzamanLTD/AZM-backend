@@ -26,8 +26,8 @@ exports.bookmark = async (req, res) => {
     } catch (err) {
         res.status(err.status || 500).json({
             success: false,
-            code: err.code || 'INTERNAL_ERROR',
-            message: err.message,
+            code: (err.status && err.code) || 'INTERNAL_ERROR',
+            message: err.status ? err.message : 'Internal error.',
         });
     }
 };
@@ -47,8 +47,8 @@ exports.unbookmark = async (req, res) => {
     } catch (err) {
         res.status(err.status || 500).json({
             success: false,
-            code: err.code || 'INTERNAL_ERROR',
-            message: err.message,
+            code: (err.status && err.code) || 'INTERNAL_ERROR',
+            message: err.status ? err.message : 'Internal error.',
         });
     }
 };
@@ -64,8 +64,8 @@ exports.checkBookmarked = async (req, res) => {
     } catch (err) {
         res.status(err.status || 500).json({
             success: false,
-            code: err.code || 'INTERNAL_ERROR',
-            message: err.message,
+            code: (err.status && err.code) || 'INTERNAL_ERROR',
+            message: err.status ? err.message : 'Internal error.',
         });
     }
 };
@@ -81,8 +81,8 @@ exports.myBookmarks = async (req, res) => {
     } catch (err) {
         res.status(err.status || 500).json({
             success: false,
-            code: err.code || 'INTERNAL_ERROR',
-            message: err.message,
+            code: (err.status && err.code) || 'INTERNAL_ERROR',
+            message: err.status ? err.message : 'Internal error.',
         });
     }
 };

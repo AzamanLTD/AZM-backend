@@ -13,7 +13,7 @@ exports.applyShowLess = async (req, res) => {
         });
     } catch (err) {
         res.status(err.status || 500).json({
-            success: false, code: err.code || 'INTERNAL_ERROR', message: err.message });
+            success: false, code: (err.status && err.code) || 'INTERNAL_ERROR', message: err.status ? err.message : 'Internal error.' });
     }
 };
 
@@ -25,7 +25,7 @@ exports.undoShowLess = async (req, res) => {
         res.json({ success: true, state: 'NONE', removed });
     } catch (err) {
         res.status(err.status || 500).json({
-            success: false, code: err.code || 'INTERNAL_ERROR', message: err.message });
+            success: false, code: (err.status && err.code) || 'INTERNAL_ERROR', message: err.status ? err.message : 'Internal error.' });
     }
 };
 
@@ -36,7 +36,7 @@ exports.checkSuppressed = async (req, res) => {
         res.json({ success: true, applied });
     } catch (err) {
         res.status(err.status || 500).json({
-            success: false, code: err.code || 'INTERNAL_ERROR', message: err.message });
+            success: false, code: (err.status && err.code) || 'INTERNAL_ERROR', message: err.status ? err.message : 'Internal error.' });
     }
 };
 
@@ -48,6 +48,6 @@ exports.mySuppressed = async (req, res) => {
         res.json({ success: true, total, suppressed });
     } catch (err) {
         res.status(err.status || 500).json({
-            success: false, code: err.code || 'INTERNAL_ERROR', message: err.message });
+            success: false, code: (err.status && err.code) || 'INTERNAL_ERROR', message: err.status ? err.message : 'Internal error.' });
     }
 };
