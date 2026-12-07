@@ -31,6 +31,14 @@ function toPublicRoom(room) {
         status: room.status,
         basePriceUsdc: Number(room.basePriceUsdc),
         weekendPriceUsdc: room.weekendPriceUsdc == null ? null : Number(room.weekendPriceUsdc),
+        // Nightly cedi price, same rule as every product priceGhs: an exact
+        // 2dp string only when a confirmed GHS price exists, null otherwise
+        // (never 0, never a conversion of the USDC rate). Hotel rooms have no
+        // GHS price record today (BusinessPrice is keyed to BusinessProduct;
+        // HotelRoom carries USDC rates only), so these are always null until
+        // a cedi room rate exists. Clients show the USDC rate when null.
+        priceGhs: null,
+        weekendPriceGhs: null,
         amenities: room.amenities || [],
         imageUrls: room.imageUrls || [],
     };
@@ -196,6 +204,17 @@ exports.getStayQuote = async (req, res) => {
             return res.status(400).json({ success: false, code: 'STAY_TOO_LONG', message: `A stay can be at most ${MAX_QUOTE_NIGHTS} nights.` });
         }
         const guests = Math.min(Math.max(parseInt(req.query.guests, 10) || 1, 1), 50);
+        // Optional: quote only the rooms of one room type (the app opens
+        // booking on a type the guest picked). Room types are the hotel's own
+        // HotelRoom.roomType labels, matched exactly; a type this hotel has
+        // no room of is a 400, never an empty list.
+        let roomTypeFilter = null;
+        if (req.query.roomType !== undefined) {
+            roomTypeFilter = typeof req.query.roomType === 'string' ? req.query.roomType.trim() : '';
+            if (!roomTypeFilter || roomTypeFilter.length > 50) {
+                return res.status(400).json({ success: false, code: 'ROOM_TYPE_INVALID', message: 'roomType must be a room type name of up to 50 characters.' });
+            }
+        }
 
         const business = await prisma.businessProfile.findUnique({
             where: { bizId },
@@ -208,10 +227,16 @@ exports.getStayQuote = async (req, res) => {
             return res.status(409).json({ success: false, message: 'This business is not configured as a hotel.' });
         }
 
-        const rooms = await prisma.hotelRoom.findMany({
+        const allRooms = await prisma.hotelRoom.findMany({
             where: { businessProfileId: business.id },
             orderBy: [{ floor: 'asc' }, { roomNumber: 'asc' }],
         });
+        const rooms = roomTypeFilter === null
+            ? allRooms
+            : allRooms.filter((r) => r.roomType === roomTypeFilter);
+        if (roomTypeFilter !== null && rooms.length === 0) {
+            return res.status(400).json({ success: false, code: 'ROOM_TYPE_UNKNOWN', message: 'This hotel has no rooms of that type.' });
+        }
         const ids = rooms.map((r) => r.id);
         const [blocks, booked] = ids.length === 0 ? [[], []] : await Promise.all([
             prisma.hotelRoomBlock.findMany({
@@ -248,10 +273,14 @@ exports.getStayQuote = async (req, res) => {
                                 : null;
             quoted.push({
                 roomId: room.id,
+                roomType: room.roomType,
                 bookable: reason === null,
                 reason,
                 capacity: room.capacity,
                 totalUsdc: Number(total.toFixed(8)),
+                // No cedi room rate exists yet (see toPublicRoom): null, never
+                // a converted USDC total.
+                totalGhs: null,
                 // Paying in the app: the price plus the Azaman fee, held
                 // until check-in. payTotalUsdc is what the guest approves.
                 feeUsdc: bookingEscrowFee(settings, round6(Number(total))).feeUsdc,
@@ -266,6 +295,7 @@ exports.getStayQuote = async (req, res) => {
             checkOut: checkOutDay.toISOString().slice(0, 10),
             nights: nightsCount,
             guests,
+            roomType: roomTypeFilter,
             // Paid in the app from the wallet and held until the guest checks
             // in with their QR (POST .../reservations with payWith WALLET).
             payAt: 'APP',

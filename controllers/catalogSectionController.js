@@ -4,6 +4,7 @@
 // Public-facing: GET sections + products for a business profile.
 
 const logger = require('../src/config/logger');
+const priceService = require('../services/businessPriceService');
 
 // ── Owner: create section ─────────────────────────────────────────────────────
 /**
@@ -183,11 +184,35 @@ exports.getPublicMenu = async (req, res) => {
 
         // PUBLIC: the public view of each product (services/productMedia).
         const { publicProductView } = require('../services/productMedia');
+        const sectionsOut = sections.map((s) => ({ ...s, products: (s.products || []).map(publicProductView) }));
+        const uncategorisedOut = uncategorised.map(publicProductView);
+
+        // Authoritative GHS listing price per item: the same shared resolver
+        // and serialization as every other product read (storefront products,
+        // marketplace business detail, businessProductService._attachGhsPrices).
+        // Exact 2dp string when an eligible current BusinessPrice row exists,
+        // null otherwise; never 0 and never a conversion of priceUsdc. The
+        // resolver answers the global (DEFAULT) price only, so a
+        // location-scoped menu carries the same priceGhs as the full menu.
+        // Option prices: variants/modifierGroups pass through as stored; an
+        // option's own priceDeltaGhs (if the business set one) is the only
+        // cedi figure for it. The resolver has no per-option price.
+        const allItems = [...sectionsOut.flatMap((s) => s.products), ...uncategorisedOut];
+        const resolvedGhs = allItems.length > 0
+            ? await priceService.resolveEffectiveGhsPrices(prisma, [...new Set(allItems.map((p) => p.id))])
+            : new Map();
+        for (const item of allItems) {
+            const row = resolvedGhs.get(item.id);
+            item.priceGhs = row
+                ? priceService.pesewasToGhsString(priceService.toPesewas(row.amountExact))
+                : null;
+        }
+
         return res.status(200).json({
             success: true,
             locationId: requestedLocationId,
-            sections: sections.map((s) => ({ ...s, products: (s.products || []).map(publicProductView) })),
-            uncategorised: uncategorised.map(publicProductView),
+            sections: sectionsOut,
+            uncategorised: uncategorisedOut,
         });
     } catch (err) {
         // PUBLIC: logged, and a generic answer; no database text goes out.
