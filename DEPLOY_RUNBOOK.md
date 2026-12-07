@@ -385,6 +385,22 @@ database takes no lock. No release step is added. Prisma selects every declared
 column of these three tables, so the columns must exist before code that
 declares them serves traffic.
 
+Since 2026-12-07 the Business OS overlay also installs Presence
+(`infra/lib/presenceDdl.js`, same DDL as
+`prisma/migrations/20261207200000_presence`): `GlobalSettings."presenceEnabled"`
+(BOOLEAN NOT NULL DEFAULT false, the rollout switch; it has no API writer)
+and five new tables, `PresenceBeacon`, `PresenceChallenge`, `PresenceSession`,
+`PresencePreference` and `PresenceEvent`, with the partial unique index
+`PresenceBeacon_live_beaconKey_key` and the CHECKs `ck_presencebeacon_frame`,
+`ck_presencesession_role` and `ck_presencesession_method`. Each step reads the
+catalogue first, so a converged database takes no lock. No release step is
+added. The Prisma client ignores `presenceEnabled` (`@ignore`), so
+GlobalSettings reads keep working before the overlay has run; the server reads
+the switch with raw SQL and treats a missing column as off. Switching Presence
+on is a database change the owner makes
+(`UPDATE "GlobalSettings" SET "presenceEnabled" = true`), after the app and
+portal builds that use it are out.
+
 Two consequences of that split:
 
 - An installer added ONLY to the release chain (e.g. a future

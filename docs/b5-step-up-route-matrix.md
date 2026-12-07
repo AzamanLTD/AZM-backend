@@ -10,12 +10,12 @@ every mutation route (POST/PUT/PATCH/DELETE) in `routes/*.js` whose path
 matches a money term, plus an explicit list of value-moving routes whose paths
 carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 
-**Measured population: 142 in-scope routes.**
+**Measured population: 143 in-scope routes.**
 
 | class | count | meaning |
 |---|---|---|
 | GATED | 8 | carries `whenStepUpEnforced(requireActionStepUp(...))` |
-| CUSTOMER_GAP | 32 | moves customer value, no gate — recorded gap, may only shrink |
+| CUSTOMER_GAP | 33 | moves customer value, no gate — recorded gap, may only shrink |
 | CUSTOMER_EXEMPT | 3 | moves value; step-up not required, economic reason recorded |
 | BUSINESS | 11 | KYB-scoped business operator on their own business |
 | OPERATOR | 21 | admin/operator action — separate operator authorisation, never customer step-up |
@@ -44,7 +44,7 @@ grant → exact retry → transaction consumption). The other gates are wired an
 covered by the static guard and unit-level action binding; they are NOT proven
 end-to-end by that withdrawal test, and this document does not claim they are.
 
-## 2. Recorded customer coverage gaps (32)
+## 2. Recorded customer coverage gaps (33)
 
 Genuinely value-moving customer routes with no action-bound step-up. This list
 is frozen by the guard: it may only shrink, and every entry carries the
@@ -73,6 +73,7 @@ economic reason it is still open.
 | `savings POST /goals/:id/deposit` | savings deposit; fresh-rate + idempotent, no action-bound step-up |
 | `savings POST /goals/:id/withdraw` | savings withdrawal; 2FA + fresh-rate + idempotent, no action-bound step-up |
 | `sharedBill POST /dine-in/:tabId/pay` | pays a part of a shared bill from the cedi wallet; KYC(pay) + 2FA + idempotent, no action-bound step-up |
+| `sharedBill POST /dine-in/:tabId/pay-rest` | pays every unpaid part of a shared bill from the cedi wallet, each in the name of its person; KYC(pay) + 2FA + idempotent, no action-bound step-up |
 | `sharedBill POST /requests/:requestId/pay` | a friend pays a part of a bill sent to them in chat, from the cedi wallet; KYC(pay) + 2FA + idempotent, no action-bound step-up |
 | `sharedVault POST /:id/deposit` | shared-vault deposit; idempotent, no action-bound step-up |
 | `storefrontCheckoutIntegrity POST /:businessProfileId/order` | storefront checkout (integrity variant); no action-bound step-up |

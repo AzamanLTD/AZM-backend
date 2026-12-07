@@ -44,6 +44,17 @@ exports.createInvoice = async (req, res) => {
   try {
     const profile = await _ownedProfile(prisma, req, INVOICE_WORK);
     const { customerId, locationId, tableId, lineItems, taxLines, businessNote, idempotencyKey: bodyIdempotencyKey } = req.body;
+    // The bill's currency: 'GHS' bills in cedis (the figures sent are cedis),
+    // 'USDC' or nothing keeps the USDC bill. It used to be dropped here, so a
+    // cedi invoice was saved as USDC carrying cedi figures.
+    const rawCurrency = req.body.currency;
+    let currency = null;
+    if (rawCurrency !== undefined && rawCurrency !== null && rawCurrency !== '') {
+      currency = typeof rawCurrency === 'string' ? rawCurrency.trim().toUpperCase() : null;
+      if (currency !== 'GHS' && currency !== 'USDC') {
+        return res.status(400).json({ success: false, message: 'currency must be GHS or USDC.' });
+      }
+    }
     const headerIdempotencyKey = req.get('Idempotency-Key');
     const hasHeaderIdempotencyKey = headerIdempotencyKey !== undefined && headerIdempotencyKey !== null;
     const normalizedHeader = hasHeaderIdempotencyKey ? String(headerIdempotencyKey).trim() : null;
@@ -58,7 +69,7 @@ exports.createInvoice = async (req, res) => {
     if (!customerId) return res.status(400).json({ success: false, message: "customerId required." });
     const result = await invoiceCreationBoundary.createInvoice(prisma, {
       businessProfileId: profile.id, customerId, locationId, tableId,
-      lineItems, taxLines, businessNote, idempotencyKey,
+      lineItems, taxLines, businessNote, idempotencyKey, currency,
     });
     return res.status(result.replayed ? 200 : 201).json({
       success: true,

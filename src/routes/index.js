@@ -122,6 +122,10 @@ function mountRoutes(app, {
     // not. Built on its own line for scripts/route-checker.
     const sharedBillMoneyLimit = limitRoutes(financialLimiter, SHARED_BILL_MONEY_ROUTES);
     app.use('/api/shared-bills', generalLimiter, sharedBillMoneyLimit, require('../../routes/sharedBillRoutes'));
+    // Presence ("You're at <venue>"): challenge/resolve, the person's session
+    // and choices. Behind GlobalSettings.presenceEnabled (off); see
+    // routes/presenceRoutes.js.
+    app.use('/api/presence', generalLimiter, require('../../routes/presenceRoutes'));
     app.use('/api/showcases', generalLimiter, require('../../routes/showcaseRoutes'));
     app.use('/api/marketplace-finance', financialLimiter, require('../../routes/marketplaceFinanceRoutes'));
     app.use('/api/marketplace-seat-map', generalLimiter, require('../../routes/marketplaceSeatMapRoutes'));
@@ -355,6 +359,7 @@ function mountBusinessOS(app, { businessMoneyLimiter, generalLimiter }) {
     app.use('/api/business-os', require('../../routes/businessOSInventoryRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSPosRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSKioskRoutes'));
+    app.use('/api/business-os', require('../../routes/businessOSPresenceRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSProductPriceRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSRoutes'));
 }

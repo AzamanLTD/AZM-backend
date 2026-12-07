@@ -92,6 +92,7 @@ describe('§B5 step-up route coverage', () => {
             // Shared bills (2026-12-07): same protections as paying a tab; a
             // deliberate addition, see scripts/step-up-route-inventory.js.
             'sharedBillRoutes.js|POST|/dine-in/:tabId/pay',
+            'sharedBillRoutes.js|POST|/dine-in/:tabId/pay-rest',
             'sharedBillRoutes.js|POST|/requests/:requestId/pay',
         ].sort();
         expect(gaps).toEqual(FROZEN);

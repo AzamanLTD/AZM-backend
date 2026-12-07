@@ -259,6 +259,7 @@ const REGISTRY = {
     // sharedBillsEnabled switch. Added to the recorded gap on purpose; an
     // action-bound step-up for them is an owner decision.
     'sharedBillRoutes.js|POST|/dine-in/:tabId/pay': R(CLASS.CUSTOMER_GAP, 'pays a part of a shared bill from the cedi wallet; KYC(pay) + 2FA + idempotent, no action-bound step-up'),
+    'sharedBillRoutes.js|POST|/dine-in/:tabId/pay-rest': R(CLASS.CUSTOMER_GAP, 'pays every unpaid part of a shared bill from the cedi wallet, each in the name of its person; KYC(pay) + 2FA + idempotent, no action-bound step-up'),
     'sharedBillRoutes.js|POST|/requests/:requestId/pay': R(CLASS.CUSTOMER_GAP, 'a friend pays a part of a bill sent to them in chat, from the cedi wallet; KYC(pay) + 2FA + idempotent, no action-bound step-up'),
     'sharedBillRoutes.js|POST|/requests/:requestId/decline': R(CLASS.NON_VALUE, 'the friend declines a bill sent to them; no value moves'),
     'sharedBillRoutes.js|POST|/requests/:requestId/cancel': R(CLASS.NON_VALUE, 'the sender takes back a bill sent to a friend; no value moves'),
