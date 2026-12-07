@@ -112,6 +112,8 @@ describe('storefront checkout integrity boundary', () => {
           },
         ]),
       },
+      // No automatic promotion runs for this business.
+      businessPromotion: { findMany: jest.fn().mockResolvedValue([]) },
       $queryRaw: jest.fn().mockResolvedValue([]),
       $executeRaw: jest.fn().mockResolvedValue(1),
       $transaction: jest.fn(async callback => callback({
@@ -160,6 +162,7 @@ describe('storefront checkout integrity boundary', () => {
           { id: 'product-1', variants: {} },
         ]),
       },
+      businessPromotion: { findMany: jest.fn().mockResolvedValue([]) },
       $queryRaw: jest.fn()
         .mockResolvedValueOnce([])
         .mockResolvedValueOnce([{
