@@ -29,6 +29,7 @@ const MONEY_SETTING_KEYS = Object.freeze([
     'fxSpread.PAYMENT_TOPUP_USDC_FROM_GHS',
     'stepUpThresholdGhs',
     'balanceHeadlineMode',
+    'bankPayoutFeeGhs',
 ]);
 
 /**
@@ -65,6 +66,21 @@ const FX_SPREAD = Object.freeze({ min: 0, max: 1000 });
 const STEP_UP_THRESHOLD = Object.freeze({
     min: '0.00',
     max: '1000000000.00',
+    maxInclusive: true,
+});
+
+/**
+ * The cedi fee on one BANK payout (native-GHS withdrawal to a bank account).
+ * Read by src/services/nativeGhsWithdrawalService: this setting wins, else the
+ * BANK_PAYOUT_FEE_GHS env var, else no fee is agreed and the BANK leg refuses.
+ * 0.00 is meaningful ("agreed: no fee"). The ceiling stops a typo becoming a
+ * fee nobody chose. NOTE: until the refund policy for a non-zero bank fee is
+ * approved, the payout service refuses the BANK leg for any value above 0.00
+ * (BANK_FEE_POLICY_UNAPPROVED) whichever source it came from.
+ */
+const BANK_PAYOUT_FEE = Object.freeze({
+    min: '0.00',
+    max: '1000.00',
     maxInclusive: true,
 });
 
@@ -109,6 +125,7 @@ const SETTING_KINDS = Object.freeze({
     'fxSpread.PAYMENT_TOPUP_USDC_FROM_GHS': 'bps',
     stepUpThresholdGhs: 'ghs',
     balanceHeadlineMode: 'enum',
+    bankPayoutFeeGhs: 'ghs',
 });
 
 const BOUNDS = Object.freeze({
@@ -120,6 +137,7 @@ const BOUNDS = Object.freeze({
     'fxSpread.PAYMENT_TOPUP_USDC_FROM_GHS': FX_SPREAD,
     stepUpThresholdGhs: STEP_UP_THRESHOLD,
     balanceHeadlineMode: { values: HEADLINE_MODES },
+    bankPayoutFeeGhs: BANK_PAYOUT_FEE,
 });
 
 /** Read-only rollout flags. There is no writer for these anywhere in this API. */
@@ -264,16 +282,19 @@ function validateValue(key, rawValue) {
             );
         }
         const canonical = canonicaliseGhs(s);
-        if (compareDecimalStrings(canonical, STEP_UP_THRESHOLD.min) < 0) {
-            return invalid(CODES.OUT_OF_BOUNDS, `${key} must be at least ${STEP_UP_THRESHOLD.min}`, {
-                min: STEP_UP_THRESHOLD.min,
+        // Each GHS key has its own bounds (a fee and a threshold are not the
+        // same kind of number).
+        const ghsBounds = BOUNDS[key];
+        if (compareDecimalStrings(canonical, ghsBounds.min) < 0) {
+            return invalid(CODES.OUT_OF_BOUNDS, `${key} must be at least ${ghsBounds.min}`, {
+                min: ghsBounds.min,
             });
         }
-        if (compareDecimalStrings(canonical, STEP_UP_THRESHOLD.max) > 0) {
+        if (compareDecimalStrings(canonical, ghsBounds.max) > 0) {
             return invalid(
                 CODES.OUT_OF_BOUNDS,
-                `${key} must not exceed ${STEP_UP_THRESHOLD.max}`,
-                { max: STEP_UP_THRESHOLD.max }
+                `${key} must not exceed ${ghsBounds.max}`,
+                { max: ghsBounds.max }
             );
         }
         return { ok: true, kind, valueText: canonical, canonical };
@@ -328,6 +349,7 @@ module.exports = {
     QUOTE_TTL_DEFAULTS,
     FX_SPREAD,
     STEP_UP_THRESHOLD,
+    BANK_PAYOUT_FEE,
     HEADLINE_MODES,
     OWNER_RESOLVED_KEY,
     SUPERSEDED_HEADLINE_MODES,

@@ -67,12 +67,54 @@ const REVERSAL_MARKER = 'nativeGhsWithdrawalReversal';
  * plan and the MoMo payout must both read this, so a bank fee setting (or its
  * absence) can never move a MoMo quote.
  */
+const BANK_PAYOUT_FEE_SETTING_KEY = 'bankPayoutFeeGhs';
+
 function momoPayoutFeePolicy() {
   return GHS_NATIVE_FEE_POLICY;
 }
 
-function bankPayoutFeePolicy() {
-  const raw = process.env.BANK_PAYOUT_FEE_GHS;
+/**
+ * Where the BANK payout fee comes from. Precedence (owner rule: every fee is
+ * admin-settable):
+ *   1. the admin money setting `bankPayoutFeeGhs` (the newest ACTIVE revision,
+ *      written through /api/admin/money-settings with bounds and an audit
+ *      trail),
+ *   2. else the BANK_PAYOUT_FEE_GHS environment variable,
+ *   3. else the default: no fee agreed, so the BANK leg refuses.
+ * A revision that cannot be read (no table on this database, a stubbed client,
+ * a malformed row) falls through to the env value: today's behaviour, never a
+ * guessed fee.
+ * @returns {Promise<{raw: string|null, source: 'admin'|'env'|'default'}>}
+ */
+async function resolveBankPayoutFeeSource(prisma, { now = new Date() } = {}) {
+  try {
+    if (prisma && prisma.adminMoneySettingRevision && typeof prisma.adminMoneySettingRevision.findFirst === 'function') {
+      const row = await prisma.adminMoneySettingRevision.findFirst({
+        where: { key: BANK_PAYOUT_FEE_SETTING_KEY, effectiveAt: { lte: now } },
+        orderBy: [{ effectiveAt: 'desc' }, { createdAt: 'desc' }],
+      });
+      if (row && row.kind === 'ghs' && typeof row.valueText === 'string' && row.valueText.trim() !== '') {
+        return { raw: row.valueText.trim(), source: 'admin' };
+      }
+    }
+  } catch (err) {
+    logger.warn({ err: err && err.message }, '[nativeGhsWithdrawal] bank payout fee setting unreadable; using the environment value');
+  }
+  const env = process.env.BANK_PAYOUT_FEE_GHS;
+  if (env !== undefined && env !== null && String(env).trim() !== '') {
+    return { raw: String(env).trim(), source: 'env' };
+  }
+  return { raw: null, source: 'default' };
+}
+
+/** True when a configured fee is a number other than zero (an unapproved fee). */
+function isNonZeroFee(raw) {
+  const configured = String(raw ?? '').trim();
+  return configured !== '' && !/^0*(\.0+)?$/.test(configured);
+}
+
+/** The BANK fee policy for one configured value (pure; see bankPayoutFeePolicy). */
+function bankPayoutFeePolicyFrom(raw) {
   if (raw === undefined || raw === null || String(raw).trim() === '') return null;
   let fee;
   try {
@@ -89,13 +131,31 @@ function bankPayoutFeePolicy() {
   // afford to fund our unresolved policy. Until the fee payer and the refund
   // policy are explicitly approved, a non-zero fee must not enable the rail.
   // (Zero is a real policy and must be configured explicitly, which is why an
-  // absent value still refuses: silence is not a fee agreement.)
+  // absent value still refuses: silence is not a fee agreement.) This holds
+  // for the admin setting exactly as for the env value.
   if (fee.greaterThan(0)) return null;
   return {
     code: 'BANK_FEE_V1',
     feeGhs: fee.toFixed(2),
     note: 'Configured zero-fee bank policy. The recipient receives exactly amountGhs and the debit equals the recipient amount.',
   };
+}
+
+/**
+ * The BANK payout fee policy in force, or null when the BANK leg must refuse.
+ * `unapproved` says WHY it is null: a non-zero fee is configured (a policy
+ * gap), as opposed to no fee configured at all.
+ * @returns {Promise<{policy: object|null, unapproved: boolean, source: string}>}
+ */
+async function resolveBankPayoutFeePolicy(prisma, opts = {}) {
+  const { raw, source } = await resolveBankPayoutFeeSource(prisma, opts);
+  const policy = bankPayoutFeePolicyFrom(raw);
+  return { policy, unapproved: !policy && isNonZeroFee(raw), source };
+}
+
+/** The BANK payout fee policy in force, or null (see resolveBankPayoutFeePolicy). */
+async function bankPayoutFeePolicy(prisma, opts = {}) {
+  return (await resolveBankPayoutFeePolicy(prisma, opts)).policy;
 }
 
 const GHS_NATIVE_FEE_POLICY = Object.freeze({
@@ -226,10 +286,10 @@ async function processNativeGhsWithdrawal(prisma, userId, args, opts = {}) {
   // promise the customer a zero-fee bank payout that nobody has agreed to.
   // Until the bank fee is documented, the BANK rail refuses before any
   // mutation instead of running on an assumption.
-  const feePolicy = destinationType === 'BANK' ? bankPayoutFeePolicy() : GHS_NATIVE_FEE_POLICY;
+  const bankFee = destinationType === 'BANK' ? await resolveBankPayoutFeePolicy(prisma) : null;
+  const feePolicy = destinationType === 'BANK' ? bankFee.policy : GHS_NATIVE_FEE_POLICY;
   if (!feePolicy) {
-    const configured = String(process.env.BANK_PAYOUT_FEE_GHS ?? '').trim();
-    if (configured !== '' && !/^0*(\.0+)?$/.test(configured)) {
+    if (bankFee && bankFee.unapproved) {
       // §P1-3: a non-zero fee policy is configured but NOT approved, because the
       // reversal path does not refund the fee. Refuse as a policy gap, not as a
       // missing configuration, so nobody "fixes" it by zeroing the number they
@@ -2177,6 +2237,9 @@ module.exports = {
   // §P0-2/§P1-3: the quote and the payout must resolve the SAME rail fee
   // policy, so it is exported rather than re-derived by callers.
   bankPayoutFeePolicy,
+  bankPayoutFeePolicyFrom,
+  resolveBankPayoutFeePolicy,
+  BANK_PAYOUT_FEE_SETTING_KEY,
   momoPayoutFeePolicy,
   GHS_NATIVE_FEE_POLICY,
   buildMomoDestinationSnapshot,

@@ -148,7 +148,7 @@ async function getCurrentSetting(prisma, key, now = new Date()) {
 async function getSnapshot(prisma, now = new Date()) {
     const settings = [];
     for (const key of contract.MONEY_SETTING_KEYS) {
-        // Sequential on purpose: 8 keys, and a stable order makes the response
+        // Sequential on purpose: a handful of keys, and a stable order makes the response
         // diffable in the admin UI and in tests. headRevisionId is what a
         // change to this key states it replaces (null: none written yet).
         const current = await getCurrentSetting(prisma, key, now);

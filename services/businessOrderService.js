@@ -3,7 +3,7 @@ const { emitWebhookEvent } = require('./webhookEmitter');
 const { sumOrdersByCurrency, averageOrderValue } = require('../src/lib/businessRevenueAggregate');
 const { randomBytes } = require('crypto');
 const { Prisma } = require('@prisma/client');
-const { OrderCurrencyError, CODES: CURRENCY_CODES } = require('../src/lib/businessOrderCurrency');
+const { OrderCurrencyError, CODES: CURRENCY_CODES, readOrderAmount } = require('../src/lib/businessOrderCurrency');
 const { excludingTillOrders } = require('../src/lib/tillOrder');
 // Native-GHS pricing authority: a cedi order is priced from the merchant's own
 // confirmed price row, never from a client number and never from a conversion.
@@ -16,6 +16,25 @@ const logger = require('../src/config/logger');
 // Fixed at delivery time (deliveredAt is written once, by markDelivered).
 const ORDER_RELEASE_AFTER_DELIVERY_MS = 72 * 60 * 60 * 1000;
 const _RELEASABLE_ESCROW = ['FUNDED', 'IN_PROGRESS', 'PENDING_SETTLEMENT'];
+
+// The money fields of an order.delivered / order.completed webhook, in the
+// order's OWN currency. Reporting only: nothing here moves money.
+//  - USDC (and legacy untagged) orders keep the historical payload exactly
+//    (`amount` is Number(amountUsdc)) and only gain `currency: 'USDC'`.
+//  - GHS orders report `amount` from amountGhs, plus the exact 2dp string as
+//    `amountGhs` (the same field order.created sends): a cedi order never
+//    reports the 0 its empty USDC column used to produce.
+//  - An order whose money cannot be read reports `amount: null`, never 0.
+const _webhookMoney = (order) => {
+    try {
+        const { currency, amount } = readOrderAmount(order);
+        if (currency === 'GHS') return { currency: 'GHS', amount: Number(amount), amountGhs: amount };
+        return { currency: 'USDC', amount: Number(order.amountUsdc) };
+    } catch (err) {
+        logger.warn({ err: err && err.message, orderId: order && order.id }, '[businessOrder.webhook] order amount unreadable; reporting no amount');
+        return { currency: (order && order.currency) || null, amount: null };
+    }
+};
 
 const _generateOrderRef = async (prisma) => {
     for (let i = 0; i < 5; i++) {
@@ -376,7 +395,7 @@ const markDelivered = async (prisma, { orderId, businessProfileId, deliveryNotes
         emitWebhookEvent(businessProfileId, 'order.delivered', {
             orderId: order.id,
             orderRef: order.orderRef,
-            amount: Number(order.amountUsdc),
+            ..._webhookMoney(order),
             status: order.status,
         });
     }
@@ -387,7 +406,7 @@ const updateOrderStatusFromEscrow = async (prisma, escrowId, escrowStatus) => {
     if (!_ESCROW_TO_ORDER[escrowStatus]) return null;
     const order = await prisma.businessOrder.findFirst({
         where: { escrowId },
-        select: { id: true, status: true, businessProfileId: true, orderRef: true, amountUsdc: true }
+        select: { id: true, status: true, businessProfileId: true, orderRef: true, amountUsdc: true, amountGhs: true, currency: true }
     });
     if (!order) return null;
     if (!_ESCROW_ALLOWED_ORDER_STATES[escrowStatus]?.includes(order.status)) return order;
@@ -396,12 +415,14 @@ const updateOrderStatusFromEscrow = async (prisma, escrowId, escrowStatus) => {
     if (mapped === 'COMPLETED') data.completedAt = new Date();
     const transitioned = await prisma.businessOrder.updateMany({ where: { id: order.id, status: order.status }, data });
     if (transitioned.count === 0) return prisma.businessOrder.findUnique({ where: { id: order.id }, select: { id: true, status: true, completedAt: true, cancelledAt: true } });
-    const updated = await prisma.businessOrder.findUnique({ where: { id: order.id }, select: { id: true, status: true, completedAt: true, cancelledAt: true, orderRef: true, amountUsdc: true } });
+    const updated = await prisma.businessOrder.findUnique({ where: { id: order.id }, select: { id: true, status: true, completedAt: true, cancelledAt: true, orderRef: true, amountUsdc: true, amountGhs: true, currency: true } });
     if (mapped === 'COMPLETED' && updated?.status === 'COMPLETED') {
         emitWebhookEvent(order.businessProfileId, 'order.completed', {
             orderId: updated.id,
             orderRef: updated.orderRef || order.orderRef,
-            amount: Number(updated.amountUsdc ?? order.amountUsdc),
+            // The money is read from the row this function selected itself
+            // (the post-update read carries the same columns as a fallback).
+            ..._webhookMoney(updated && (updated.amountUsdc != null || updated.amountGhs != null) ? updated : order),
             status: updated.status,
         });
     }
@@ -425,7 +446,7 @@ const _releaseDeliveredOrder = async (prisma, { orderId, now }) => {
         await tx.$executeRaw`SELECT id FROM "SmartEscrow" WHERE "id" = ${escrowId} FOR UPDATE`;
         const order = await tx.businessOrder.findUnique({
             where: { id: orderId },
-            select: { id: true, status: true, deliveredAt: true, escrowId: true, businessProfileId: true, orderRef: true, amountUsdc: true },
+            select: { id: true, status: true, deliveredAt: true, escrowId: true, businessProfileId: true, orderRef: true, amountUsdc: true, amountGhs: true, currency: true },
         });
         if (!order || order.status !== 'DELIVERED' || order.escrowId !== escrowId) {
             return { released: false, reason: 'NOT_DELIVERED' };
@@ -468,7 +489,7 @@ const _releaseDeliveredOrder = async (prisma, { orderId, now }) => {
             emitWebhookEvent(out.order.businessProfileId, 'order.completed', {
                 orderId: out.order.id,
                 orderRef: out.order.orderRef,
-                amount: Number(out.order.amountUsdc),
+                ..._webhookMoney(out.order),
                 status: 'COMPLETED',
             });
         } catch (err) {
