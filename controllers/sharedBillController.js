@@ -16,7 +16,7 @@ const ioOf = (req) => (req.app && typeof req.app.get === 'function'
 
 const refuse = (res, err, where) => {
     if (err && err.httpStatus) {
-        const { httpStatus, code, message, totalGhs, sumGhs, differenceGhs, requestStatus, tabId } = err;
+        const { httpStatus, code, message, totalGhs, sumGhs, differenceGhs, requestStatus, tabId, amountGhs } = err;
         return res.status(httpStatus).json({
             success: false,
             code,
@@ -24,6 +24,7 @@ const refuse = (res, err, where) => {
             ...(totalGhs !== undefined ? { totalGhs, sumGhs, differenceGhs } : {}),
             ...(requestStatus ? { requestStatus } : {}),
             ...(tabId ? { tabId } : {}),
+            ...(amountGhs !== undefined ? { amountGhs } : {}),
         });
     }
     logger.error({ err }, `[sharedBill.${where}] failed`);
@@ -38,7 +39,7 @@ exports.getDineInBill = async (req, res) => {
     } catch (err) { return refuse(res, err, 'getDineInBill'); }
 };
 
-// PUT /api/shared-bills/dine-in/:tabId/split { mode, amounts?, assignments? }
+// PUT /api/shared-bills/dine-in/:tabId/split { mode, amounts? } — the host only.
 exports.setDineInSplit = async (req, res) => {
     try {
         const body = req.body || {};
@@ -47,17 +48,29 @@ exports.setDineInSplit = async (req, res) => {
             userId: req.user.id,
             mode: body.mode,
             amounts: body.amounts,
-            assignments: body.assignments,
         });
-        const io = ioOf(req);
-        for (const p of out.people) io?.to(`user_${p.userId}`).emit('shared_bill_updated', { tabId: req.params.tabId });
-        for (const card of out.cancelled) {
-            for (const id of [card.requesterId, card.payerId]) {
-                io?.to(`user_${id}`).emit('shared_bill_request_updated', { requestId: card.id, status: card.status, messageId: card.messageId, friendshipId: card.friendshipId });
-            }
-        }
+        sharedBills.announceSplitChanged(prismaOf(req), ioOf(req), out)
+            .catch((err) => logger.warn({ err }, '[sharedBill] announce split failed'));
         return res.json({ success: true, ...out.view });
     } catch (err) { return refuse(res, err, 'setDineInSplit'); }
+};
+
+// PUT /api/shared-bills/dine-in/:tabId/lines/:itemId { action: CLAIM | UNCLAIM | SHARE } — anyone at the table.
+exports.setLineSplit = async (req, res) => {
+    try {
+        const out = await sharedBills.setLineSplit(prismaOf(req), {
+            tabId: req.params.tabId,
+            userId: req.user.id,
+            itemId: req.params.itemId,
+            action: (req.body || {}).action,
+        });
+        sharedBills.emitBillChanged(ioOf(req), {
+            tabId: req.params.tabId,
+            participantIds: out.people.map((p) => p.userId),
+            cancelled: out.cancelled,
+        });
+        return res.json({ success: true, ...out.view });
+    } catch (err) { return refuse(res, err, 'setLineSplit'); }
 };
 
 const settle = async (req, res, run, where) => {
@@ -71,13 +84,22 @@ const settle = async (req, res, run, where) => {
     } catch (err) { return refuse(res, err, where); }
 };
 
-// POST /api/shared-bills/dine-in/:tabId/pay { shareId? }
+// POST /api/shared-bills/dine-in/:tabId/pay { shareId?, expectedAmountGhs? }
 exports.payMyShare = (req, res) => settle(req, res, () => sharedBills.payMyShare(prismaOf(req), {
     tabId: req.params.tabId,
     payerId: req.user.id,
     shareId: (req.body && req.body.shareId) || null,
+    expectedAmountGhs: (req.body && req.body.expectedAmountGhs) ?? null,
     financialOperation: res.locals?.financialOperation || null,
 }), 'payMyShare');
+
+// POST /api/shared-bills/dine-in/:tabId/pay-rest { expectedAmountGhs? } — "I'll get this".
+exports.payRest = (req, res) => settle(req, res, () => sharedBills.payRest(prismaOf(req), {
+    tabId: req.params.tabId,
+    payerId: req.user.id,
+    expectedAmountGhs: (req.body && req.body.expectedAmountGhs) ?? null,
+    financialOperation: res.locals?.financialOperation || null,
+}), 'payRest');
 
 // POST /api/shared-bills/requests/:requestId/pay — the friend pays.
 exports.payRequest = async (req, res) => {

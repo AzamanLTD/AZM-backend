@@ -5229,8 +5229,9 @@ model SharedBill {
   taxTotalGhs       Decimal   @default(0) @db.Decimal(20, 2)
   totalGhs          Decimal   @db.Decimal(20, 2)
   paidGhs           Decimal   @default(0) @db.Decimal(20, 2)
-  /// WHOLE | EVEN | BY_ITEM | CUSTOM
-  splitMode         String    @default("WHOLE") @db.VarChar(16)
+  /// BY_ITEM (default: each pays what they ordered) | EVEN | CUSTOM.
+  /// WHOLE is an older value, read as BY_ITEM.
+  splitMode         String    @default("BY_ITEM") @db.VarChar(16)
   /// OPEN | PAID
   status            String    @default("OPEN") @db.VarChar(16)
   createdAt         DateTime  @default(now())
@@ -5244,6 +5245,22 @@ model SharedBill {
   @@unique([subjectType, subjectId])
   @@index([businessProfileId, status])
   @@index([ownerId])
+}
+
+/// Who had a line on a shared table bill, when someone at the table said so
+/// ("I had that", "I didn't", "we all shared it"). Without a row a line is its
+/// orderer's. ownerIds empty: the whole table shares it. Fixed once money has
+/// been paid on the line.
+model DineInTabLineSplit {
+  id          String   @id @default(uuid())
+  dineInTabId String
+  /// DineInTabItem.id (one row per line).
+  itemId      String   @unique
+  ownerIds    Int[]
+  updatedById Int
+  updatedAt   DateTime @updatedAt
+
+  @@index([dineInTabId])
 }
 
 /// One person's part of a bill. Paid once, in full, by that person or by a

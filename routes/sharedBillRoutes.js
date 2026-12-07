@@ -4,13 +4,17 @@
 // (src/routes/index.js). Every route refuses with SHARED_BILLS_DISABLED while
 // GlobalSettings.sharedBillsEnabled is off.
 //
-// The two routes that move money (paying a part of a bill, and a friend
-// paying a part sent to them) carry the same protections as paying a tab:
+// The three routes that move money (paying my part of a bill, paying the
+// rest of it, and a friend paying a part sent to them) carry the same protections as paying a tab:
 // KYC (pay), a second factor, and the Idempotency-Key authority. Its claim is
 // committed inside the payment transaction (services/sharedBillService
 // payShare), so a refusal provably wrote nothing and releases the key.
 // The financial rate limiter covers those two routes only
 // (SHARED_BILL_MONEY_ROUTES); the bill screen's reads do not use it up.
+//
+// Splitting: nobody has to. Each person's part is what they ordered unless
+// someone at the table says who had a line (PUT .../lines/:itemId) or the
+// host splits the whole bill evenly or into set amounts (PUT .../split).
 // =============================================================================
 'use strict';
 
@@ -30,7 +34,9 @@ const payGates = [protect, requireKyc('pay'), require2FA()];
 // A restaurant table's bill (subject DINE_IN_TAB).
 router.get('/dine-in/:tabId', protect, ctrl.getDineInBill);
 router.put('/dine-in/:tabId/split', protect, ctrl.setDineInSplit);
+router.put('/dine-in/:tabId/lines/:itemId', protect, ctrl.setLineSplit);
 router.post('/dine-in/:tabId/pay', ...payGates, idempotency({ failurePolicy: 'RELEASE', releaseOn4xx: true }), ctrl.payMyShare);
+router.post('/dine-in/:tabId/pay-rest', ...payGates, idempotency({ failurePolicy: 'RELEASE', releaseOn4xx: true }), ctrl.payRest);
 router.post('/dine-in/:tabId/ask-friend', protect, ctrl.askFriend);
 router.delete('/dine-in/:tabId/guests/:userId', protect, ctrl.removeGuest);
 

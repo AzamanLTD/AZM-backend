@@ -8,9 +8,13 @@
  *     TABLE_OCCUPIED and every shared-bill route says SHARED_BILLS_DISABLED;
  *   • with it on, a friend scanning the same table joins the host's tab as a
  *     guest, orders to it, and each line records who ordered it;
- *   • splits: by item (a waiter's line shared, tax shared in proportion, to
- *     the pesewa), evenly (the odd pesewa goes to the first), custom amounts
- *     that must add up (refused with the difference otherwise);
+ *   • nobody waits for a split: by default each pays what they ordered (a
+ *     waiter's line shared, tax in proportion, to the pesewa); anyone at the
+ *     table says who had a line until money is paid on it; only the host
+ *     switches to evenly (odd pesewa to the first) or custom amounts that
+ *     must add up, only before anyone pays, and everyone is told;
+ *   • "pay the rest": one person pays every unpaid share, each in its
+ *     person's name, and the tab closes;
  *   • paying a share moves cedis wallet → business wallet with the fee, posts
  *     a balanced GHS ledger entry, a business income line per payment, and
  *     closes the tab when the last share is paid;
@@ -170,6 +174,12 @@ run('shared bills and pay for me (real PostgreSQL)', () => {
     const finalize = (r, tabId) => new DineInService(db).finalizeTab(tabId, r.profile.id);
     const view = (user, tabId) => { asUser(user); return request(app).get(`/api/shared-bills/dine-in/${tabId}`); };
     const split = (user, tabId, body) => { asUser(user); return request(app).put(`/api/shared-bills/dine-in/${tabId}/split`).send(body); };
+    const line = (user, tabId, itemId, action) => { asUser(user); return request(app).put(`/api/shared-bills/dine-in/${tabId}/lines/${itemId}`).send({ action }); };
+    const payRest = (user, tabId, body = {}, k = newKey()) => {
+        asUser(user);
+        return request(app).post(`/api/shared-bills/dine-in/${tabId}/pay-rest`).set('Idempotency-Key', k).send(body);
+    };
+    const shareOf = (v, user) => v.body.bill.shares.find((s) => s.person.id === user.id);
     const pay = (user, tabId, body = {}, k = newKey()) => {
         asUser(user);
         return request(app).post(`/api/shared-bills/dine-in/${tabId}/pay`).set('Idempotency-Key', k).send(body);
@@ -227,22 +237,31 @@ run('shared bills and pay for me (real PostgreSQL)', () => {
             expect(byName.Kelewele.addedByStaff).toBe(true);
             // 27.36 + 15% (4.104 → 4.10) = 31.46
             expect(v.body.totals).toEqual({ subtotalGhs: '27.36', taxTotalGhs: '4.10', totalGhs: '31.46' });
-            expect(v.body.bill).toBeNull();
-
-            // Only the host splits.
-            expect((await split(guest, tabId, { mode: 'EVEN' })).body.code).toBe('HOST_ONLY');
-
-            const byItem = await split(host, tabId, { mode: 'BY_ITEM' });
-            expect(byItem.status).toBe(200);
-            const amounts = Object.fromEntries(byItem.body.bill.shares.map((s) => [s.person.id, s.amountGhs]));
-            // Host 12.35 + 2.51 = 14.86, guest 10.00 + 2.50 = 12.50 (the
-            // waiter's 5.01 shared, the odd pesewa to the host). Tax 4.10 in
-            // proportion: 2.2269 / 1.8730 → 2.22 / 1.87, and the pesewa left
+            // Nobody has split anything: by default each pays what they
+            // ordered. Host 12.35 + 2.51 = 14.86, guest 10.00 + 2.50 = 12.50
+            // (the waiter's 5.01 shared, the odd pesewa to the host). Tax 4.10
+            // in proportion: 2.2269 / 1.8730 → 2.22 / 1.87, and the pesewa left
             // over goes to the larger remainder (the host): 2.23 / 1.87.
+            expect(v.body.bill.splitMode).toBe('BY_ITEM');
+            const amounts = Object.fromEntries(v.body.bill.shares.map((s) => [s.person.id, s.amountGhs]));
             expect(amounts).toEqual({ [host.id]: '17.09', [guest.id]: '14.37' });
+            expect(v.body.viewer).toMatchObject({ role: 'GUEST', canChangeSplit: false, canPayRest: true, myShare: { amountGhs: '14.37', status: 'UNPAID' } });
+            expect(byName.Kelewele).toMatchObject({ sharedByTable: true, paidForBy: [{ id: host.id }, { id: guest.id }] });
+            expect((await view(host, tabId)).body.viewer.canChangeSplit).toBe(true);
 
+            // Only the host changes the whole split; everyone else is told.
+            expect((await split(guest, tabId, { mode: 'EVEN' })).body.code).toBe('HOST_ONLY');
             const even = await split(host, tabId, { mode: 'EVEN' });
+            expect(even.status).toBe(200);
             expect(even.body.bill.shares.map((s) => s.amountGhs)).toEqual(['15.73', '15.73']);
+            await new Promise((r) => setTimeout(r, 300));
+            const told = await db.notification.findMany({ where: { userId: guest.id } }).catch(() => null);
+            if (told) expect(told.map((n) => n.title).join('|')).toMatch(/changed the split/);
+            // Lines are not shared out one by one while the bill is split evenly.
+            const kelewele = byName.Kelewele.id;
+            expect((await line(guest, tabId, kelewele, 'CLAIM')).body.code).toBe('SPLIT_NOT_BY_ITEM');
+            const back = await split(host, tabId, { mode: 'BY_ITEM' });
+            expect(Object.fromEntries(back.body.bill.shares.map((s) => [s.person.id, s.amountGhs]))).toEqual(amounts);
 
             const wrong = await split(host, tabId, { mode: 'CUSTOM', amounts: [{ userId: host.id, amountGhs: '20.00' }, { userId: guest.id, amountGhs: '11.45' }] });
             expect(wrong.status).toBe(422);
@@ -268,10 +287,16 @@ run('shared bills and pay for me (real PostgreSQL)', () => {
 
         test('paying shares: wallets, fee, ledger, business income per payment, tab closes on the last; never twice', async () => {
             const { r, host, guest, tabId } = await tableOfTwo();
-            await split(host, tabId, { mode: 'BY_ITEM' });
+
+            // No split needed: the guest pays what they ordered straight away.
+            // A stale amount (the screen showed something else) writes nothing.
+            const stale = await pay(guest, tabId, { expectedAmountGhs: '15.00' });
+            expect(stale.status).toBe(409);
+            expect(stale.body).toMatchObject({ code: 'SHARE_CHANGED', amountGhs: '14.37' });
+            expect(await balance(guest)).toBe('500.00');
 
             const k = newKey();
-            const first = await pay(guest, tabId, {}, k);
+            const first = await pay(guest, tabId, { expectedAmountGhs: '14.37' }, k);
             expect(first.status).toBe(200);
             expect(first.body.receipt).toMatchObject({ amountGhs: '14.37', onBehalf: false, bill: { totalGhs: '31.46', paidGhs: '14.37', remainingGhs: '17.09', status: 'OPEN' } });
             expect(await balance(guest)).toBe('485.63');
@@ -280,7 +305,7 @@ run('shared bills and pay for me (real PostgreSQL)', () => {
             expect((await db.dineInTab.findUnique({ where: { id: tabId } })).status).toBe('FINALIZED');
 
             // Same key: the same answer, replayed. New key: already paid, no charge.
-            const again = await pay(guest, tabId, {}, k);
+            const again = await pay(guest, tabId, { expectedAmountGhs: '14.37' }, k);
             expect(again.status).toBe(200);
             expect(again.body.receipt.paymentId).toBe(first.body.receipt.paymentId);
             const fresh = await pay(guest, tabId);
@@ -330,8 +355,8 @@ run('shared bills and pay for me (real PostgreSQL)', () => {
         test('two people paying the last share at once: one payment', async () => {
             const { host, guest, tabId } = await tableOfTwo();
             await befriend(host, guest);
-            // WHOLE: the host's share is the whole bill. The host sends it to the
-            // guest, then both pay it at the same moment.
+            // The host sends their part to the guest, then both pay it at the
+            // same moment.
             asUser(host);
             const asked = await request(app).post(`/api/shared-bills/dine-in/${tabId}/ask-friend`).send({ friendUserId: guest.id });
             expect(asked.status).toBe(201);
@@ -349,7 +374,7 @@ run('shared bills and pay for me (real PostgreSQL)', () => {
             expect(['SHARE_ALREADY_PAID', 'REQUEST_NOT_PENDING']).toContain(loser.body.code);
             expect(await db.sharedBillPayment.count({ where: { bill: { subjectId: tabId } } })).toBe(1);
             const spent = (Number(await balance(host)) + Number(await balance(guest)));
-            expect(spent.toFixed(2)).toBe((1000 - 31.46).toFixed(2));
+            expect(spent.toFixed(2)).toBe((1000 - 17.09).toFixed(2));
         });
 
         test('pay for me: friends only; decline; the friend pays in the owner\'s name; receipts for both', async () => {
@@ -439,17 +464,113 @@ run('shared bills and pay for me (real PostgreSQL)', () => {
             expect(removed.body.splitReset).toBe(true);
             const v = await view(host, tabId);
             expect(v.body.people).toHaveLength(1);
-            expect(v.body.bill).toBeNull();
+            // The even split named the guest: back to what each ordered, and
+            // with the guest gone the host's part is the whole bill.
+            expect(v.body.bill.splitMode).toBe('BY_ITEM');
+            expect(v.body.bill.shares.map((s) => [s.person.id, s.amountGhs])).toEqual([[host.id, '31.46']]);
             // The guest's line stays on the bill.
             expect(v.body.items.find((i) => i.name === 'Banku').orderedBy.id).toBe(guest.id);
             // A removed guest can no longer read the bill.
             expect((await view(guest, tabId)).status).toBe(404);
         });
 
+        test('anyone at the table says who had a line, until money is paid on it', async () => {
+            const r = await seedRestaurant({ taxPct: null });
+            const [ama, kofi, yaw] = [await seedUser('ama', '100'), await seedUser('kofi', '100'), await seedUser('yaw', '100')];
+            const tabId = (await join(ama, r.token)).body.tab.id;
+            await join(kofi, r.token);
+            await join(yaw, r.token);
+            await order(ama, tabId, r.jollof.id);
+            await order(kofi, tabId, r.banku.id);
+            await dineInTabService.addItem(db, { tabId, businessProfileId: r.profile.id, name: 'Kelewele', priceGhs: '6.00', quantity: 1, userId: r.owner.id });
+            const open = await view(yaw, tabId);
+            const ids = Object.fromEntries(open.body.items.map((i) => [i.name, i.id]));
+            // While the tab is open there is no bill yet: a preview by item.
+            expect(open.body.bill).toBeNull();
+            expect(Object.fromEntries(open.body.preview.byItem.map((p) => [p.userId, p.amountGhs])))
+                .toEqual({ [ama.id]: '14.35', [kofi.id]: '12.00', [yaw.id]: '2.00' });
+            // Yaw had some of the Banku too: Kofi and Yaw share it.
+            const claimed = await line(yaw, tabId, ids.Banku, 'CLAIM');
+            expect(claimed.status).toBe(200);
+            expect(claimed.body.items.find((i) => i.name === 'Banku').paidForBy.map((p) => p.id)).toEqual([kofi.id, yaw.id]);
+            expect((await line(ama, tabId, 'not-a-line', 'CLAIM')).status).toBe(404);
+            expect((await line(ama, tabId, ids.Jollof, 'EAT')).body.code).toBe('INVALID_LINE_ACTION');
+            await finalize(r, tabId);
+
+            const v = await view(ama, tabId);
+            expect(Object.fromEntries(v.body.bill.shares.map((s) => [s.person.id, s.amountGhs])))
+                .toEqual({ [ama.id]: '14.35', [kofi.id]: '7.00', [yaw.id]: '7.00' });
+
+            // Kofi pays his part. The Banku and the Kelewele were paid on, so
+            // who had them is fixed; Kofi, paid up, cannot take on more lines.
+            expect((await pay(kofi, tabId, { expectedAmountGhs: '7.00' })).status).toBe(200);
+            expect((await line(yaw, tabId, ids.Banku, 'UNCLAIM')).body.code).toBe('LINE_ALREADY_PAID');
+            expect((await line(kofi, tabId, ids.Jollof, 'CLAIM')).body.code).toBe('YOUR_SHARE_PAID');
+            // The split mode is locked too.
+            expect((await split(ama, tabId, { mode: 'EVEN' })).body.code).toBe('SPLIT_LOCKED');
+
+            // Ama says the Jollof was for the table: only people still to pay
+            // share it (6.18 / 6.17); Kofi's paid 7.00 never changes.
+            const shared = await line(ama, tabId, ids.Jollof, 'SHARE');
+            expect(shared.status).toBe(200);
+            const after = Object.fromEntries(shared.body.bill.shares.map((s) => [s.person.id, [s.amountGhs, s.status]]));
+            expect(after).toEqual({ [ama.id]: ['8.18', 'UNPAID'], [kofi.id]: ['7.00', 'PAID'], [yaw.id]: ['13.17', 'UNPAID'] });
+            expect(shared.body.bill.remainingGhs).toBe('21.35');
+        });
+
+        test("pay the rest: one person pays every unpaid share, each in its person's name; never twice", async () => {
+            const { r, host, guest, tabId } = await tableOfTwo({ guestGhs: '100' });
+            const stale = await payRest(guest, tabId, { expectedAmountGhs: '30.00' });
+            expect(stale.status).toBe(409);
+            expect(stale.body).toMatchObject({ code: 'AMOUNT_CHANGED', amountGhs: '31.46' });
+
+            const k = newKey();
+            const done = await payRest(guest, tabId, { expectedAmountGhs: '31.46' }, k);
+            expect(done.status).toBe(200);
+            expect(done.body.amountGhs).toBe('31.46');
+            expect(done.body.receipts).toHaveLength(2);
+            const forHost = done.body.receipts.find((x) => x.paidFor.id === host.id);
+            expect(forHost).toMatchObject({ amountGhs: '17.09', onBehalf: true, paidBy: { id: guest.id }, billOwner: { id: host.id } });
+            expect(done.body.receipt.bill).toMatchObject({ paidGhs: '31.46', remainingGhs: '0.00', status: 'PAID' });
+            expect(await balance(guest)).toBe('68.54');
+            expect(await balance(host)).toBe('500.00');
+            const tab = await db.dineInTab.findUnique({ where: { id: tabId } });
+            expect(tab.status).toBe('CLOSED');
+            expect(tab.customerId).toBe(host.id);
+
+            // The same key replays; a new key is told it went through; no charge.
+            const again = await payRest(guest, tabId, { expectedAmountGhs: '31.46' }, k);
+            expect(again.status).toBe(200);
+            expect(again.body.receipts.map((x) => x.paymentId).sort()).toEqual(done.body.receipts.map((x) => x.paymentId).sort());
+            const fresh = await payRest(guest, tabId);
+            expect(fresh.status).toBe(200);
+            expect(fresh.body.alreadyPaid).toBe(true);
+            expect((await payRest(host, tabId)).body.code).toBe('BILL_CLOSED');
+            expect(await balance(guest)).toBe('68.54');
+
+            const income = await db.businessLedgerEntry.findMany({ where: { businessProfileId: r.profile.id, sourceType: 'DINE_IN_SHARED_BILL' } });
+            expect(income.map((e) => new Prisma.Decimal(e.amountGhs).toFixed(2)).sort()).toEqual(['14.37', '17.09']);
+            expect(await db.sharedBillPayment.count({ where: { bill: { subjectId: tabId }, payerId: guest.id } })).toBe(2);
+        });
+
+        test('pay the rest with too little in the wallet writes nothing', async () => {
+            const { host, guest, tabId } = await tableOfTwo({ guestGhs: '20' });
+            const poor = await payRest(guest, tabId);
+            expect(poor.status).toBe(402);
+            expect(poor.body.code).toBe('INSUFFICIENT_FUNDS');
+            expect(await balance(guest)).toBe('20.00');
+            expect(await db.sharedBillPayment.count({ where: { bill: { subjectId: tabId } } })).toBe(0);
+            // After the host pays their part, 14.37 is left, which the guest can pay.
+            expect((await pay(host, tabId)).status).toBe(200);
+            const rest = await payRest(guest, tabId, { expectedAmountGhs: '14.37' });
+            expect(rest.status).toBe(200);
+            expect(rest.body.receipts).toHaveLength(1);
+            expect(rest.body.receipts[0].onBehalf).toBe(false);
+        });
+
         test('the business sees guests, shares and who paid for whom', async () => {
             const { r, host, guest, tabId } = await tableOfTwo();
             await befriend(host, guest);
-            await split(host, tabId, { mode: 'BY_ITEM' });
             const v = await view(host, tabId);
             const hostShare = v.body.bill.shares.find((s) => s.person.id === host.id);
             asUser(host);

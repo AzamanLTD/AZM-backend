@@ -47,6 +47,19 @@ DO $$ BEGIN
     END IF;
   END $$;
 
+-- Who had a line, when someone at the table said so.
+CREATE TABLE IF NOT EXISTS "DineInTabLineSplit" (
+    "id" TEXT NOT NULL,
+    "dineInTabId" TEXT NOT NULL,
+    "itemId" TEXT NOT NULL,
+    "ownerIds" INTEGER[],
+    "updatedById" INTEGER NOT NULL,
+    "updatedAt" TIMESTAMP(3) NOT NULL,
+    CONSTRAINT "DineInTabLineSplit_pkey" PRIMARY KEY ("id")
+);
+CREATE UNIQUE INDEX IF NOT EXISTS "DineInTabLineSplit_itemId_key" ON "DineInTabLineSplit"("itemId");
+CREATE INDEX IF NOT EXISTS "DineInTabLineSplit_dineInTabId_idx" ON "DineInTabLineSplit"("dineInTabId");
+
 CREATE TABLE IF NOT EXISTS "SharedBill" (
     "id" TEXT NOT NULL,
     "subjectType" VARCHAR(32) NOT NULL,
@@ -58,7 +71,7 @@ CREATE TABLE IF NOT EXISTS "SharedBill" (
     "taxTotalGhs" DECIMAL(20,2) NOT NULL DEFAULT 0,
     "totalGhs" DECIMAL(20,2) NOT NULL,
     "paidGhs" DECIMAL(20,2) NOT NULL DEFAULT 0,
-    "splitMode" VARCHAR(16) NOT NULL DEFAULT 'WHOLE',
+    "splitMode" VARCHAR(16) NOT NULL DEFAULT 'BY_ITEM',
     "status" VARCHAR(16) NOT NULL DEFAULT 'OPEN',
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,

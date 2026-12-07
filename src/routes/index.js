@@ -252,12 +252,13 @@ const DINE_IN_MONEY_ROUTES = Object.freeze([
 ]);
 
 /**
- * /api/shared-bills: paying a part of a bill debits the payer's cedi wallet
- * (the financial limiter). Splitting, asking a friend, declining and reading
- * move no money.
+ * /api/shared-bills: paying a part of a bill, or the rest of it, debits the
+ * payer's cedi wallet (the financial limiter). Splitting, saying who had a
+ * line, asking a friend, declining and reading move no money.
  */
 const SHARED_BILL_MONEY_ROUTES = Object.freeze([
     ['post', '/dine-in/:tabId/pay'],
+    ['post', '/dine-in/:tabId/pay-rest'],
     ['post', '/requests/:requestId/pay'],
 ]);
 

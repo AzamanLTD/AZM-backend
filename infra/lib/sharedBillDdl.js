@@ -10,6 +10,7 @@
 //   • GlobalSettings."sharedBillsEnabled" BOOLEAN NOT NULL DEFAULT false: the
 //     admin switch. Off, nothing below is used.
 //   • DineInTabGuest: the other Azaman users at a host's table.
+//   • DineInTabLineSplit: who had a line, when someone at the table said so.
 //   • SharedBill, SharedBillShare, SharedBillPayment, SharedBillPayRequest:
 //     one bill (in cedis) per subject, its shares, the payments made for them
 //     and the requests sent to friends.
@@ -25,7 +26,7 @@
 // The new tables are created with IF NOT EXISTS (nobody else uses them yet).
 //
 // Names match what `prisma db push` gives the same schema, so the two paths
-// converge. Same DDL as prisma/migrations/20261207200000_shared_bills.
+// converge. Same DDL as prisma/migrations/20261207210000_shared_bills.
 // =============================================================================
 'use strict';
 
@@ -82,6 +83,18 @@ const SHARED_BILL_DDL = Object.freeze([
   END $$;`,
     addConstraint('DineInTabGuest', 'ck_dineintabguest_status', `CHECK ("status" IN ('ACTIVE', 'REMOVED', 'LEFT'))`),
 
+    `CREATE TABLE IF NOT EXISTS "DineInTabLineSplit" (
+    "id" TEXT NOT NULL,
+    "dineInTabId" TEXT NOT NULL,
+    "itemId" TEXT NOT NULL,
+    "ownerIds" INTEGER[],
+    "updatedById" INTEGER NOT NULL,
+    "updatedAt" TIMESTAMP(3) NOT NULL,
+    CONSTRAINT "DineInTabLineSplit_pkey" PRIMARY KEY ("id")
+  );`,
+    'CREATE UNIQUE INDEX IF NOT EXISTS "DineInTabLineSplit_itemId_key" ON "DineInTabLineSplit"("itemId");',
+    'CREATE INDEX IF NOT EXISTS "DineInTabLineSplit_dineInTabId_idx" ON "DineInTabLineSplit"("dineInTabId");',
+
     `CREATE TABLE IF NOT EXISTS "SharedBill" (
     "id" TEXT NOT NULL,
     "subjectType" VARCHAR(32) NOT NULL,
@@ -93,7 +106,7 @@ const SHARED_BILL_DDL = Object.freeze([
     "taxTotalGhs" DECIMAL(20,2) NOT NULL DEFAULT 0,
     "totalGhs" DECIMAL(20,2) NOT NULL,
     "paidGhs" DECIMAL(20,2) NOT NULL DEFAULT 0,
-    "splitMode" VARCHAR(16) NOT NULL DEFAULT 'WHOLE',
+    "splitMode" VARCHAR(16) NOT NULL DEFAULT 'BY_ITEM',
     "status" VARCHAR(16) NOT NULL DEFAULT 'OPEN',
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,

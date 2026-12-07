@@ -34,7 +34,7 @@ describe('shared bill splits', () => {
         expect(svc.allocateProportional(7n, [500n, 300n, 200n])).toEqual([4n, 2n, 1n]);
     });
 
-    test('by item: own lines, a waiter\'s line shared, explicit assignment, tax in proportion', () => {
+    test('by item (the default): own lines, a waiter\x27s line shared, a line two people had, tax in proportion', () => {
         const items = [
             { id: 'a', name: 'Jollof', quantity: 1, lineTotalGhs: '12.35', addedBy: 1 },
             { id: 'b', name: 'Banku', quantity: 1, lineTotalGhs: '10.00', addedBy: 2 },
@@ -43,7 +43,7 @@ describe('shared bill splits', () => {
         ];
         const shares = svc.computeShares({
             mode: 'BY_ITEM', tab: tab(items), people, totals: totals('35.36', '5.30'),
-            assignments: { d: [2, 3] },
+            claims: { d: [2, 3] },
         });
         expect(sum(shares)).toBe('40.66');
         const host = shares.find((s) => s.userId === 1);
@@ -52,12 +52,62 @@ describe('shared bill splits', () => {
         expect(guest3.breakdown.find((b) => b.name === 'Sobolo')).toMatchObject({ amountGhs: '4.00', sharedWith: 2 });
     });
 
-    test('by item refuses lines given to someone not at the table, or unknown lines', () => {
-        const items = [{ id: 'a', name: 'Jollof', quantity: 1, lineTotalGhs: '12.35', addedBy: 1 }];
-        expect(() => svc.computeShares({ mode: 'BY_ITEM', tab: tab(items), people, totals: totals('12.35', '0'), assignments: { a: [42] } }))
-            .toThrow(expect.objectContaining({ code: 'NOT_AT_TABLE' }));
-        expect(() => svc.computeShares({ mode: 'BY_ITEM', tab: tab(items), people, totals: totals('12.35', '0'), assignments: { zz: [1] } }))
-            .toThrow(expect.objectContaining({ code: 'UNKNOWN_ITEM' }));
+    test('by item with no choices: each pays what they ordered; nobody waits for a split', () => {
+        const items = [
+            { id: 'a', name: 'Jollof', quantity: 1, lineTotalGhs: '85.00', addedBy: 1 },
+            { id: 'b', name: 'Banku', quantity: 1, lineTotalGhs: '110.00', addedBy: 2 },
+            { id: 'c', name: 'Sobolo', quantity: 1, lineTotalGhs: '25.00', addedBy: 3 },
+        ];
+        const shares = svc.computeShares({ mode: 'BY_ITEM', tab: tab(items), people, totals: totals('220.00', '0') });
+        expect(amounts(shares)).toEqual({ 1: '85.00', 2: '110.00', 3: '25.00' });
+    });
+
+    test('a line nobody had, or had only by someone not at the table, is shared by the table', () => {
+        const items = [
+            { id: 'a', name: 'Platter', quantity: 1, lineTotalGhs: '10.00', addedBy: 1 },
+            { id: 'b', name: 'Water', quantity: 1, lineTotalGhs: '3.00', addedBy: 2 },
+        ];
+        const shares = svc.computeShares({
+            mode: 'BY_ITEM', tab: tab(items), people, totals: totals('13.00', '0'),
+            claims: { a: [], b: [42] },
+        });
+        // 10.00 / 3 = 3.34, 3.33, 3.33 and 3.00 / 3 = 1.00 each.
+        expect(amounts(shares)).toEqual({ 1: '4.34', 2: '4.33', 3: '4.33' });
+    });
+
+    test('after a payment: the paid share never changes; what is left falls on people still to pay', () => {
+        const items = [
+            { id: 'a', name: 'Jollof', quantity: 1, lineTotalGhs: '12.35', addedBy: 1 },
+            { id: 'b', name: 'Banku', quantity: 1, lineTotalGhs: '10.00', addedBy: 2 },
+            { id: 'c', name: 'Kelewele', quantity: 1, lineTotalGhs: '6.00', addedBy: 99 },
+            { id: 'd', name: 'Sobolo', quantity: 1, lineTotalGhs: '4.00', addedBy: 3 },
+        ];
+        const t = totals('32.35', '3.24');
+        const before = svc.byItemParts({ tab: tab(items), people, totals: t, claims: {} });
+        const guest2 = before.find((p) => p.userId === 2);
+        // Guest 2 pays: Banku, a third of the waiter's Kelewele, and tax.
+        const paidShares = [{ userId: 2, status: 'PAID', amountGhs: (Number(guest2.pesewas) / 100).toFixed(2), breakdown: guest2.breakdown }];
+        // Then guest 3 marks the Sobolo as shared. Guest 2 has paid, so it is
+        // shared by the two still to pay; the Kelewele, already paid on,
+        // stays a third each.
+        const after = svc.byItemParts({ tab: tab(items), people, totals: t, claims: { d: [] }, paidShares });
+        expect(after.map((p) => p.userId)).toEqual([1, 3]);
+        expect(after.reduce((a, p) => a + Number(p.pesewas), 0) + Number(guest2.pesewas)).toBe(3559);
+        const host = after.find((p) => p.userId === 1);
+        expect(host.breakdown.find((b) => b.name === 'Sobolo')).toMatchObject({ amountGhs: '2.00', sharedWith: 2 });
+        expect(after.find((p) => p.userId === 3).breakdown.find((b) => b.name === 'Kelewele')).toMatchObject({ amountGhs: '2.00', sharedWith: 3 });
+    });
+
+    test('line owners keep the table order, so the odd pesewa is predictable', () => {
+        const claims = new Map([['x', [3, 1]]]);
+        const { owners, shared } = svc.lineOwners({ id: 'x', addedBy: 3 }, { claims, everyone: [1, 2, 3], unpaid: [1, 2, 3], locked: new Set() });
+        expect(owners).toEqual([1, 3]);
+        expect(shared).toBe(false);
+    });
+
+    test('a mode that is not BY_ITEM, EVEN or CUSTOM is refused', () => {
+        expect(() => svc.computeShares({ mode: 'WHOLE', tab: tab([]), people, totals: totals('9.99', '0') }))
+            .toThrow(expect.objectContaining({ code: 'INVALID_SPLIT_MODE' }));
     });
 
     test('custom: must add up exactly, two decimals at most, people at the table, once each', () => {
@@ -74,10 +124,6 @@ describe('shared bill splits', () => {
             .toThrow(expect.objectContaining({ code: 'DUPLICATE_PERSON' }));
         expect(() => svc.computeShares({ mode: 'CUSTOM', tab: tab([]), people, totals: t, amounts: [{ userId: 1, amountGhs: 31.46 }] }))
             .not.toThrow();
-    });
-
-    test('whole: the host pays it all', () => {
-        expect(amounts(svc.computeShares({ mode: 'WHOLE', tab: tab([]), people, totals: totals('9.99', '0') }))).toEqual({ 1: '9.99' });
     });
 
     test('the switch is off when the client has no settings model or the row says so', async () => {
