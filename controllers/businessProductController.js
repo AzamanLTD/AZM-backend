@@ -32,6 +32,36 @@ async function _ownedProfile(prisma, user, anyOf) {
     return actorProfile(prisma, user, anyOf, { id: true, businessName: true, kybStatus: true });
 }
 
+// Who confirms a cedi price sent with a product write: an admin acting for a
+// business confirms as ADMIN, everyone else (owner or staff with the right)
+// as BUSINESS. The person's own user id is the audit trail.
+function _priceActor(req, profile) {
+    const asAdmin = Boolean(profile?._asAdmin || profile?._actor?.isAdmin);
+    return { type: asAdmin ? 'ADMIN' : 'BUSINESS', id: String(req.user.id) };
+}
+
+// A refusal with a stable code (cedi price rules, PRICE_CHANGED, ...) keeps
+// it on the wire, so a client can act on the code instead of the words.
+function _fail(res, err) {
+    const code = typeof err?.code === 'string' && !/^P\d{4}$/.test(err.code) ? err.code : undefined;
+    return res.status(err?.status || 400).json({ success: false, ...(code ? { code } : {}), message: err.message });
+}
+
+async function _auditPrice(prisma, req, profile, product, previousPriceGhs) {
+    if (!product?.priceGhs) return;
+    const { logBusinessAudit } = require('../utils/businessAudit');
+    await logBusinessAudit(prisma, {
+        businessProfileId: profile.id,
+        actorId: req.user.id,
+        actorName: req.user.username,
+        action: 'PRODUCT_PRICE_GHS_SET',
+        targetType: 'BusinessProduct',
+        targetId: product.id,
+        metadata: { name: product.name, priceGhs: product.priceGhs, previousPriceGhs: previousPriceGhs ?? null },
+        ipAddress: req.ip,
+    });
+}
+
 async function _resolveTargetProfile(prisma, req) {
     if (req.user.role === 'ADMIN' && req.body.businessProfileId) {
         const profile = await prisma.businessProfile.findFirst({
@@ -39,7 +69,7 @@ async function _resolveTargetProfile(prisma, req) {
             select: { id: true, businessName: true, kybStatus: true }
         });
         if (!profile) throw Object.assign(new Error('businessProfileId not found.'), { status: 404 });
-        return profile;
+        return Object.assign(profile, { _asAdmin: true });
     }
     return _ownedProfile(prisma, req, PRODUCT_WORK);
 }
@@ -51,13 +81,16 @@ exports.createProduct = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const {
-            name, description, priceUsdc, imageUrls, category, catalogSectionId,
+            name, description, priceUsdc, priceGhs, imageUrls, category, catalogSectionId,
             tags, calorieCount, preparationMins, variants, modifierGroups,
             locationId, deliveryTerms, estimatedDelivery, isAvailable, media,
         } = req.body;
 
-        if (!name || priceUsdc === undefined || priceUsdc === null) {
-            return res.status(400).json({ success: false, message: 'name and priceUsdc are required.' });
+        // The merchant's price is in cedis (priceGhs). priceUsdc is still
+        // accepted from older clients, and is no longer required.
+        const given = (v) => v !== undefined && v !== null && v !== '';
+        if (!name || (!given(priceGhs) && !given(priceUsdc))) {
+            return res.status(400).json({ success: false, code: 'PRICE_REQUIRED', message: 'name and priceGhs are required.' });
         }
 
         const profile = await _resolveTargetProfile(prisma, req);
@@ -68,6 +101,8 @@ exports.createProduct = async (req, res) => {
             name,
             description,
             priceUsdc,
+            priceGhs,
+            priceActor: _priceActor(req, profile),
             imageUrls,
             category,
             catalogSectionId,
@@ -82,10 +117,11 @@ exports.createProduct = async (req, res) => {
             isAvailable,
             media,
         });
+        await _auditPrice(prisma, req, profile, product, null);
 
         return res.status(201).json({ success: true, product });
     } catch (err) {
-        return res.status(err.status || 400).json({ success: false, message: err.message });
+        return _fail(res, err);
     }
 };
 
@@ -142,15 +178,24 @@ exports.updateProduct = async (req, res) => {
         const profile = await _ownedProfile(prisma, req, PRODUCT_WORK);
         if (!profile) return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
 
+        const priceChange = req.body && Object.prototype.hasOwnProperty.call(req.body, 'priceGhs');
+        let previousPriceGhs = null;
+        if (priceChange) {
+            const { resolveEffectiveGhsPrice, pesewasToGhsString, toPesewas } = require('../services/businessPriceService');
+            const row = await resolveEffectiveGhsPrice(prisma, productId).catch(() => null);
+            previousPriceGhs = row ? pesewasToGhsString(toPesewas(row.amountExact)) : null;
+        }
         const product = await businessProductService.updateProduct(prisma, {
             productId,
             businessProfileId: profile.id,
-            updates: req.body
+            updates: req.body,
+            priceActor: _priceActor(req, profile),
         });
+        if (priceChange) await _auditPrice(prisma, req, profile, product, previousPriceGhs);
 
         return res.status(200).json({ success: true, product });
     } catch (err) {
-        return res.status(400).json({ success: false, message: err.message });
+        return _fail(res, err);
     }
 };
 

@@ -220,7 +220,8 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
       hasStorefront: !!hasStorefront,
       products: products.map(p => ({
         ...p,
-        priceUsdc: Number(p.priceUsdc),
+        // null for a product priced only in cedis, never 0.
+        priceUsdc: p.priceUsdc === null || p.priceUsdc === undefined ? null : Number(p.priceUsdc),
         imageUrls: p.imageUrls || [],
         priceGhs: (() => {
           const row = resolvedGhs.get(p.id);
@@ -586,6 +587,18 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
       return res.status(404).json({ success: false, message: `Product ${item.productId} not available.` });
     }
   }
+  // A product priced only in cedis has no USDC price (priceUsdc NULL). This
+  // checkout charges USDC, so it refuses such an item with a typed code
+  // rather than charging 0, its options alone, or a converted figure.
+  const noUsdc = products.filter(p => p.priceUsdc === null || p.priceUsdc === undefined);
+  if (noUsdc.length > 0) {
+    return res.status(422).json({
+      success: false,
+      code: 'USDC_PRICE_UNAVAILABLE',
+      message: 'Some items are priced in cedis only and cannot be paid in USDC here.',
+      productIds: noUsdc.map(p => p.id),
+    });
+  }
 
   // Calculate totals and build order items
   let totalAmount = 0;
@@ -861,6 +874,16 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
       amountUsdc: null,
     };
   } else {
+    // A product priced only in cedis has no USDC price (priceUsdc NULL). This
+    // checkout charges USDC, so it refuses such an item with a typed code
+    // rather than charging 0, its options alone, or a converted figure.
+    if (product.priceUsdc === null || product.priceUsdc === undefined) {
+      return res.status(422).json({
+        success: false,
+        code: 'USDC_PRICE_UNAVAILABLE',
+        message: 'This item is priced in cedis only. Pay for it in cedis.',
+      });
+    }
     moneyFields = {
       currency: requestedCurrency === 'USDC' ? 'USDC' : null,
       amountUsdc: new Prisma.Decimal(String(product.priceUsdc)).times(qty),
