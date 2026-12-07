@@ -26,6 +26,8 @@
 // installer applies, in order,
 //   1. prisma/sql/2026-11-15-business-order-currency-contract.sql      (the order)
 //   2. prisma/sql/2026-11-28-business-order-item-currency-contract.sql (its lines)
+//   3. prisma/sql/2026-12-07-smart-escrow-currency-contract.sql        (the cedi
+//      escrow that holds a cedi store order's payment, and its fee setting)
 // — the same files the real-PostgreSQL contract suites apply — so the release
 // chain and the tests can never drift apart. Edit the .sql files, not this runner.
 //
@@ -78,6 +80,9 @@ const SQL_DIR = path.join(__dirname, '..', 'prisma', 'sql');
 const SQL_FILES = [
   path.join(SQL_DIR, '2026-11-15-business-order-currency-contract.sql'),
   path.join(SQL_DIR, '2026-11-28-business-order-item-currency-contract.sql'),
+  // The escrow that holds a cedi order's payment (SmartEscrow currency,
+  // amountGhs, feeGhs) and the per-currency escrow fee setting.
+  path.join(SQL_DIR, '2026-12-07-smart-escrow-currency-contract.sql'),
 ];
 
 // Strip comment lines BEFORE splitting: a comment may legitimately contain a
@@ -306,6 +311,18 @@ const TILL_SWITCH = `DO $$ BEGIN
   END IF;
 END $$;`;
 
+// The cedi store purchase switch (GlobalSettings.nativeGhsPurchaseEnabled,
+// schema.prisma): off unless an admin turns it on, so installing the cedi
+// escrow columns never opens cedi purchases by itself.
+const NATIVE_GHS_PURCHASE_SWITCH = `DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'GlobalSettings' AND column_name = 'nativeGhsPurchaseEnabled'
+  ) THEN
+    ALTER TABLE "GlobalSettings" ADD COLUMN "nativeGhsPurchaseEnabled" BOOLEAN NOT NULL DEFAULT false;
+  END IF;
+END $$;`;
+
 // A walk-in till sale belongs to no one: BusinessOrder.customerId admits NULL.
 // The column must exist (every order has had it); a missing one stops the
 // release rather than being skipped.
@@ -342,6 +359,7 @@ const GUARDED_BLOCKS = Object.freeze([
   ['till switch', TILL_SWITCH],
   ['walk-in customer', WALK_IN_CUSTOMER],
   ['tax preset currency', TAX_PRESET_CURRENCY],
+  ['native GHS purchase switch', NATIVE_GHS_PURCHASE_SWITCH],
 ]);
 
 // ── Walk-in sales: exactly once per (business, key), at the database ──────────
@@ -454,7 +472,7 @@ async function main() {
   try {
     const report = await install(prisma);
     for (const line of report) logger.info(`[business-currency-overlay] ${line}`);
-    logger.info('[business-currency-overlay] BusinessOrder currency + amountGhs, BusinessOrderItem cedi line columns, their constraints, the till switch (off), walk-in sales, positive line quantities and the tax preset currency installed (idempotent)');
+    logger.info('[business-currency-overlay] BusinessOrder currency + amountGhs, BusinessOrderItem cedi line columns, their constraints, the till switch (off), walk-in sales, positive line quantities, the tax preset currency, the cedi escrow columns and the cedi purchase switch (off) installed (idempotent)');
   } catch (error) {
     logger.error(`[business-currency-overlay] failed: ${error.message}`);
     // The logger is silent under NODE_ENV=test and may be quiet elsewhere: why

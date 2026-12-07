@@ -117,6 +117,27 @@ run('native-GHS invoices and tab finalisation (real PostgreSQL)', () => {
         expect(taxes.map((t) => t.amount)).toEqual(['1.90']);
     });
 
+    test('POST /api/business/invoices with currency GHS stores and returns a cedi bill', async () => {
+        // The route used to drop `currency`, saving cedi figures as a USDC bill.
+        const { owner, customer, profile } = await seed();
+        const controller = require('../controllers/businessInvoiceController');
+        let status = 0; let body = null;
+        await controller.createInvoice({
+            app: { get: () => db },
+            user: { id: owner.id },
+            body: { customerId: customer.id, currency: 'GHS', taxLines: [], lineItems: [{ description: 'Banku', quantity: 2, unitPrice: '65.00' }] },
+            get: () => undefined,
+        }, { status(c) { status = c; return this; }, json(b) { body = JSON.parse(JSON.stringify(b)); return this; } });
+
+        expect(status).toBe(201);
+        expect(body.invoice.currency).toBe('GHS');
+        expect(body.invoice.billTotalGhs).toBe('130');
+        const [row] = await db.$queryRawUnsafe(
+            `SELECT "currency", "businessProfileId", "billTotalGhs"::text AS total, "billTotalUsdc"::text AS usdc
+             FROM "BusinessInvoice" WHERE id = $1`, body.invoice.id);
+        expect(row).toEqual({ currency: 'GHS', businessProfileId: profile.id, total: '130.00', usdc: '0.00000000' });
+    });
+
     test('a legacy invoice is byte-identical: untagged, USDC totals, no cedi fields', async () => {
         const { customer, profile } = await seed();
 

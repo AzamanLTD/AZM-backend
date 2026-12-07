@@ -462,6 +462,16 @@ and `BusinessProfile."featuredUntil"` (TIMESTAMP(3), nullable), with
 step is added. Prisma selects every declared `BusinessProfile` column, so
 these columns must exist before code that declares them serves traffic.
 
+Since 2026-12-07 it also makes `BusinessProduct."priceUsdc"` nullable
+(`ALTER COLUMN ... DROP NOT NULL`, run only while the catalogue still says
+NOT NULL; same DDL as
+`prisma/migrations/20261207140000_business_product_price_usdc_optional`), so a
+product priced only in cedis keeps NULL there. No row changes and no scan.
+Until it has run, creating a product with a cedi price and no USDC price fails
+at the database (nothing is written). Rollback: an older version reads a NULL
+`priceUsdc` as 0 on product lists and fails its USDC checkout for that item, so
+once cedi-only products exist, roll forward rather than back.
+
 **On the live Free-plan service the boot-time path IS the provisioning
 path** (see the Free-plan section above — verified 2026-10-15): current
 `main` includes this installer in `infra/autoRelease.js`, and
