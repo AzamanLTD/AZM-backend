@@ -2,25 +2,29 @@
 'use strict';
 const svc = require('../services/loyaltyService');
 const logger = require('../src/config/logger');
+const { canManageLoyalty, PROGRAM_RIGHTS } = require('../middleware/loyaltyBusinessAccess');
 
 // ── Business side ────────────────────────────────────────────────────────────────
 exports.createProgram = async (req, res) => {
   try {
-    const prog = await svc.createProgram(req.app.get('prisma'), { businessProfileId: req.params.businessId, ...req.body });
+    const prog = await svc.createProgram(req.app.get('prisma'), { ...req.body, businessProfileId: req.params.businessId });
     res.status(201).json({ success: true, data: prog });
   } catch (e) { logger.error('createProgram', e); res.status(400).json({ success: false, message: e.message }); }
 };
 
 exports.listPrograms = async (req, res) => {
   try {
-    const list = await svc.listPrograms(req.app.get('prisma'), { businessProfileId: req.params.businessId, includeInactive: req.query.includeInactive === 'true' });
+    // Inactive programmes are the business's own: shown only to its staff.
+    const includeInactive = req.query.includeInactive === 'true'
+      && await canManageLoyalty(req, req.params.businessId, PROGRAM_RIGHTS);
+    const list = await svc.listPrograms(req.app.get('prisma'), { businessProfileId: req.params.businessId, includeInactive });
     res.json({ success: true, data: list });
   } catch (e) { logger.error('listPrograms', e); res.status(400).json({ success: false, message: e.message }); }
 };
 
 exports.updateProgram = async (req, res) => {
   try {
-    const prog = await svc.updateProgram(req.app.get('prisma'), { programId: req.params.programId, businessProfileId: req.params.businessId, ...req.body });
+    const prog = await svc.updateProgram(req.app.get('prisma'), { ...req.body, programId: req.params.programId, businessProfileId: req.params.businessId });
     res.json({ success: true, data: prog });
   } catch (e) { logger.error('updateProgram', e); res.status(400).json({ success: false, message: e.message }); }
 };
