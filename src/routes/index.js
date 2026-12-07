@@ -101,6 +101,9 @@ function mountRoutes(app, {
     // Marketplace personalisation (Backend A): user-scoped saved businesses.
     // Distinct from follows by contract — private collection, no feed effect.
     app.use('/api/bookmarks', generalLimiter, require('../../routes/bookmarkRoutes'));
+    // Marketplace personalisation (Backend C): per-viewer social-proof
+    // aggregates (friends / friends-of-friends following a business).
+    app.use('/api/social-proof', generalLimiter, require('../../routes/socialProofRoutes'));
     app.use('/api/ad-posts', generalLimiter, require('../../routes/adPostRoutes'));
     // Only paying a tab moves money (from the customer's wallet): that route
     // carries the money limiter. The rest of dine-in (the waiter's tab list,
