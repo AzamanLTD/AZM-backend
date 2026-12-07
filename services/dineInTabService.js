@@ -2,6 +2,7 @@
 const DineInService = require('./marketplace/dineInService');
 const { assertCustomerId } = require('./dineInWalkIn');
 const { notifyDineInEvent } = require('./bizNotificationService');
+const { lineKitchenStates } = require('./businessOS/kitchenRoutingService');
 const {
     addItem: addItemAtomically,
     addCustomerItem: addCustomerItemAtomically,
@@ -137,7 +138,10 @@ exports.getTab = async (prisma, { tabId, customerId, businessProfileId, io }) =>
     const isBusinessReader = businessProfileId != null && tab.businessProfile?.id === businessProfileId;
     const isCustomerReader = customerId != null && tab.customerId === customerId;
     if (!isBusinessReader && !isCustomerReader) throw new Error('Not authorized to view this tab.');
-    return tab;
+    // Each line says how far it got in the kitchen (kitchenRoutingService
+    // lineKitchenStates): the customer's bill shows it, live over the tab room.
+    const states = new Map(lineKitchenStates(tab.items, tab.kitchenOrders).map((l) => [l.tabItemId, l.kitchenState]));
+    return { ...tab, items: (tab.items || []).map((item) => ({ ...item, kitchenState: states.get(item.id) || 'NOT_SENT' })) };
 };
 
 exports.confirmTab = async (prisma, { tabId, customerId, io }) => service(prisma, { io }).confirmTab(tabId, customerId);

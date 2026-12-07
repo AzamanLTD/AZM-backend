@@ -120,7 +120,12 @@ function wrap(handler) {
             }
             // Handlers may attach a specific statusCode (e.g. kiosk 404/409);
             // the default remains a conservative 400.
-            res.status(err.statusCode || 400).json({ success: false, message: err.message });
+            // A typed refusal (err.code with err.statusCode) keeps its code.
+            res.status(err.statusCode || 400).json({
+                success: false,
+                ...(err.statusCode && typeof err.code === 'string' ? { code: err.code } : {}),
+                message: err.message,
+            });
         }
     };
 }
@@ -1077,7 +1082,9 @@ router.post('/hotel/housekeeping', requirePermission('hotel.housekeeping.manage'
 }));
 
 
-router.get('/restaurant/kds', requirePermission('restaurant.kitchen.view'), wrap(async (req, res) => {
+// The board: kitchen staff, and waiters (who confirm PENDING tickets and take
+// READY ones from the pass).
+router.get('/restaurant/kds', requirePermission(['restaurant.kitchen.view', 'restaurant.dinein.manage']), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const board = await svc.restaurantOpsService.getKDSBoard(bpId, req.query);
@@ -1094,7 +1101,7 @@ router.post('/restaurant/kds', requirePermission('restaurant.kitchen.manage'), w
     const bpId = await getBusinessProfileId(req);
     let order;
     try {
-        order = await svc.restaurantOpsService.createKitchenOrder({ ...req.body, businessProfileId: bpId });
+        order = await svc.restaurantOpsService.createKitchenOrder({ ...req.body, businessProfileId: bpId, actorId: req.user.id });
     } catch (err) {
         if (err.code && err.statusCode) {
             return res.status(err.statusCode).json({ success: false, code: err.code, message: err.message });
@@ -1137,6 +1144,112 @@ router.post('/restaurant/kds/:id/assign-chef', requirePermission('restaurant.kit
     const bpId = await getBusinessProfileId(req);
     const order = await svc.restaurantOpsService.assignChef(req.params.id, req.body.employeeId, bpId);
     res.json({ success: true, order });
+}));
+
+// ── Kitchen routing, the hold, the pass (kitchenRoutingService) ──────────────
+// Owner decision 7 Dec 2026: a restaurant sends dishes straight to the kitchen
+// (AUTO) or waits for a waiter (CONFIRM), and the pass can hold the kitchen in
+// a rush and release the queue. Events: docs/live-events.md.
+const kitchenRouting = require('../services/businessOS/kitchenRoutingService');
+const WAITER_OR_KITCHEN = ['restaurant.dinein.manage', 'restaurant.kitchen.manage'];
+
+router.get('/restaurant/kitchen/settings', requirePermission(['restaurant.kitchen.view', 'restaurant.dinein.manage', 'settings.manage']), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const settings = await kitchenRouting.getSettings(getPrisma(req), bpId, { locationId: req.query.locationId });
+    res.json({ success: true, settings });
+}));
+
+router.put('/restaurant/kitchen/settings', requirePermission('settings.manage'), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const settings = await kitchenRouting.setRouting(getPrisma(req), bpId, req.body?.kitchenRouting);
+    await audit(getPrisma(req), {
+        actorId: req.user.id, actorName: req.user.username || null, action: 'KITCHEN_ROUTING_SET',
+        targetType: 'BUSINESS', targetId: bpId, metadata: { kitchenRouting: settings.kitchenRouting }, ipAddress: req.ip,
+    });
+    res.json({ success: true, settings });
+}));
+
+router.post('/restaurant/kitchen/hold', requirePermission('restaurant.kitchen.manage'), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const result = await kitchenRouting.setHold(getPrisma(req), bpId, {
+        on: req.body?.on,
+        locationId: req.body?.locationId,
+        releaseQueued: req.body?.releaseQueued,
+        actorId: req.user.id,
+    });
+    await audit(getPrisma(req), {
+        actorId: req.user.id, actorName: req.user.username || null, action: req.body.on ? 'KITCHEN_HOLD_ON' : 'KITCHEN_HOLD_OFF',
+        targetType: 'BUSINESS', targetId: bpId, metadata: { locationId: req.body?.locationId || null, released: result.released.length }, ipAddress: req.ip,
+    });
+    res.json({ success: true, ...result });
+}));
+
+router.post('/restaurant/kitchen/release', requirePermission('restaurant.kitchen.manage'), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const result = await kitchenRouting.release(getPrisma(req), bpId, {
+        orderIds: req.body?.orderIds,
+        locationId: req.body?.locationId,
+        actorId: req.user.id,
+    });
+    res.json({ success: true, ...result });
+}));
+
+router.post('/restaurant/kds/confirm-tab', requirePermission(WAITER_OR_KITCHEN), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const tabId = req.body?.dineInTabId;
+    if (typeof tabId !== 'string' || !tabId) {
+        return res.status(400).json({ success: false, code: 'INVALID_INPUT', message: 'dineInTabId is required.' });
+    }
+    const { tickets } = await kitchenRouting.confirm(getPrisma(req), bpId, { dineInTabId: tabId, actorId: req.user.id });
+    res.json({ success: true, confirmed: tickets });
+}));
+
+router.post('/restaurant/kds/:id/confirm', requirePermission(WAITER_OR_KITCHEN), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const order = await kitchenRouting.confirmOne(getPrisma(req), bpId, req.params.id, req.user.id);
+    res.json({ success: true, order });
+}));
+
+router.post('/restaurant/kds/:id/decline', requirePermission(WAITER_OR_KITCHEN), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const result = await kitchenRouting.decline(getPrisma(req), bpId, req.params.id);
+    res.json({ success: true, ...result });
+}));
+
+// The pass hands a READY ticket to the floor.
+router.post('/restaurant/kds/:id/served', requirePermission(WAITER_OR_KITCHEN), wrap(async (req, res) => {
+    const svc = getServices(req);
+    const bpId = await getBusinessProfileId(req);
+    const current = await getPrisma(req).kitchenOrder.findFirst({ where: { id: req.params.id, businessProfileId: bpId }, select: { status: true } });
+    if (!current) return res.status(404).json({ success: false, code: 'NOT_FOUND', message: 'Kitchen order not found.' });
+    if (current.status !== 'READY' && current.status !== 'SERVED') {
+        return res.status(409).json({ success: false, code: 'NOT_READY', message: 'Only a ticket on the pass (ready) can be served.' });
+    }
+    await svc.restaurantOpsService.updateOrderStatus(req.params.id, 'SERVED', bpId);
+    const [order] = await kitchenRouting.loadTickets(getPrisma(req), [req.params.id]);
+    res.json({ success: true, order });
+}));
+
+// The kitchen has run out: cancel that line and sell the dish out at once.
+router.post('/restaurant/kds/:id/items/:itemId/out', requirePermission(['restaurant.kitchen.manage', 'restaurant.menu.manage']), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const result = await kitchenRouting.markItemOut(getPrisma(req), bpId, req.params.id, req.params.itemId);
+    res.json({ success: true, ...result });
+}));
+
+// A menu section's kitchen station (GRILL, DRINKS, ...); null clears it.
+router.patch('/restaurant/sections/:id/station', requirePermission('restaurant.menu.manage'), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const station = kitchenRouting.normalizeStation(req.body?.station ?? null);
+    const prisma = getPrisma(req);
+    const found = await prisma.catalogSection.findFirst({ where: { id: req.params.id, businessProfileId: bpId }, select: { id: true } });
+    if (!found) return res.status(404).json({ success: false, code: 'NOT_FOUND', message: 'Section not found.' });
+    const section = await prisma.catalogSection.update({
+        where: { id: found.id },
+        data: { station },
+        select: { id: true, name: true, station: true },
+    });
+    res.json({ success: true, section });
 }));
 
 router.get('/restaurant/kds/stats', requirePermission('restaurant.kitchen.view'), wrap(async (req, res) => {

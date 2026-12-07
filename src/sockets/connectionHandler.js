@@ -21,6 +21,7 @@
  */
 const logger = require('../config/logger');
 const { isTillOrder } = require('../lib/tillOrder');
+const { registerLiveChannelHandlers } = require('./liveChannels');
 
 function setupSocketHandlers(io, deps) {
     const {
@@ -157,6 +158,11 @@ function setupSocketHandlers(io, deps) {
             const orderId = typeof data === 'object' ? data?.orderId : data;
             if (orderId) socket.leave(`order_${orderId}`);
         });
+
+        // Live channels: a business's kitchen, a dine-in tab, a table, a
+        // transit trip. Every join is checked against the database
+        // (src/sockets/liveChannels.js; events in docs/live-events.md).
+        registerLiveChannelHandlers(socket, { prisma, userId });
 
         // --- Socket Service Handlers ---
         tradeSocketService.registerHandlers(socket);

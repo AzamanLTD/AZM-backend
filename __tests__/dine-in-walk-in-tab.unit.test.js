@@ -1,3 +1,11 @@
+// A new line's kitchen ticket (services/businessOS/kitchenRoutingService.js)
+// has its own tests (kitchen-routing.unit.test.js, kitchen-routing.pg.test.js).
+jest.mock('../services/businessOS/kitchenRoutingService', () => ({
+    ...jest.requireActual('../services/businessOS/kitchenRoutingService'),
+    ticketForTabLine: jest.fn(async () => 'kitchen-ticket-1'),
+    announce: jest.fn(async () => []),
+}));
+
 /**
  * Walk-in dine-in tabs and tab kitchen tickets: the guards that hold before
  * any database row is touched. The full flow on real PostgreSQL is in

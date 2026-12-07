@@ -518,6 +518,15 @@ exports.listMyTransitTrips = async (req, res) => {
 // opened a minute before departure), never more.
 const DEPARTURE_EDIT_SKEW_MS = 5 * 60 * 1000;
 
+// Passengers and staff watching a trip (room transit_trip_<id>,
+// src/sockets/liveChannels.js) see its status and times change live.
+const emitTripUpdated = (trip) => {
+    if (!trip?.id) return;
+    require('../src/sockets/liveChannels').emitTrip(trip.id, {
+        tripId: trip.id, status: trip.status, departureAt: trip.departureAt, arrivalAt: trip.arrivalAt || null,
+    });
+};
+
 exports.updateTransitTrip = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
@@ -598,8 +607,10 @@ exports.updateTransitTrip = async (req, res) => {
                     summary: result.summary,
                 });
             }
+            emitTripUpdated(updated);
             return res.status(200).json({ success: true, trip: updated, summary: result.summary });
         }
+        emitTripUpdated(updated);
         return res.status(200).json({ success: true, trip: updated });
     } catch (err) {
         return res.status(500).json({ success: false, message: err.message });
