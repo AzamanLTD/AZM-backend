@@ -2452,6 +2452,44 @@ router.delete('/portal-look', requirePermission('settings.manage'), wrap(async (
 }));
 
 
+// ── The vertical experience the app opens the store into ───────────────────
+// PUT /api/business-os/experience-vertical  body: { vertical: <category> | null }
+// Chooses which of the business's own categories (primary or declared
+// offering) the app opens the store as; null goes back to the category. Kept
+// under businessMeta.experienceVertical; read publicly at
+// GET /api/business/:bizId/experience (services/marketplace/merchantExperience).
+// storefront.manage: the same right as the storefront experience settings.
+router.put('/experience-vertical', requirePermission('storefront.manage'), wrap(async (req, res) => {
+    const {
+        parseVerticalRequest, saveExperienceVertical, MerchantExperienceError,
+    } = require('../services/marketplace/merchantExperience');
+    const prisma = getPrisma(req);
+    const bpId = req.businessProfileId;
+    let vertical;
+    let experience;
+    try {
+        vertical = parseVerticalRequest(req.body);
+        experience = await saveExperienceVertical(prisma, bpId, vertical);
+    } catch (err) {
+        if (err instanceof MerchantExperienceError) {
+            return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        }
+        throw err;
+    }
+    const { logBusinessAudit } = require('../utils/businessAudit');
+    await logBusinessAudit(prisma, {
+        businessProfileId: bpId,
+        actorId: req.user.id,
+        actorName: req.user.username,
+        action: vertical === null ? 'EXPERIENCE_VERTICAL_CLEARED' : 'EXPERIENCE_VERTICAL_SET',
+        targetType: 'BUSINESS_PROFILE',
+        targetId: bpId,
+        metadata: { vertical },
+        ipAddress: req.ip,
+    });
+    res.json({ success: true, ...experience });
+}));
+
 // ── MODULE 06: UNIVERSAL BOOKING, ORDERS & INVOICING ────────────────────────
 
 // ── Tax Presets ──────────────────────────────────────────────────────────────

@@ -454,6 +454,14 @@ detects, drops and rebuilds on the next run). The installer is wired into
 `npm run release` AND boot `infra/autoRelease.js` (same exported function —
 no subprocess divergence).
 
+Since 2026-12-07 the same installer also adds the admin-set marketplace
+banner flag, `BusinessProfile."isFeatured"` (BOOLEAN NOT NULL DEFAULT false)
+and `BusinessProfile."featuredUntil"` (TIMESTAMP(3), nullable), with
+`ADD COLUMN IF NOT EXISTS` (same DDL as
+`prisma/migrations/20261207120000_business_profile_featured`). No release
+step is added. Prisma selects every declared `BusinessProfile` column, so
+these columns must exist before code that declares them serves traffic.
+
 **On the live Free-plan service the boot-time path IS the provisioning
 path** (see the Free-plan section above — verified 2026-10-15): current
 `main` includes this installer in `infra/autoRelease.js`, and

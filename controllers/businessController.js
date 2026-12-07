@@ -11,6 +11,7 @@
 const logger = require('../src/config/logger');
 const businessService = require('../services/businessService');
 const { attachStoryState } = require('../services/marketplace/businessStoryStateService');
+const { withPublicFeatured } = require('../services/marketplace/featuredBusiness');
 const storefrontRenderService = require('../services/storefrontRenderService');
 
 // =============================================================================
@@ -87,10 +88,40 @@ exports.getBusinessByBizId = async (req, res) => {
         // shape with hasUnseenStory: null. Additive: no existing field
         // changes; privacy is unchanged (booleans + one timestamp only).
         await attachStoryState(prisma, [business], req.user ? req.user.id : null);
-        return res.status(200).json({ success: true, business });
+        // Marketplace banner: the public `featured` outcome, not the stored
+        // columns (services/marketplace/featuredBusiness).
+        return res.status(200).json({ success: true, business: withPublicFeatured(business) });
     } catch (err) {
         logger.error({ err: err }, '[getBusinessByBizId] error');
         return res.status(500).json({ success: false, message: err.message });
+    }
+};
+
+// =============================================================================
+// GET /api/business/:bizId/experience — PUBLIC.
+//
+// Which vertical experience the app opens this store into:
+//   { success, bizId, vertical, source: 'merchant' | 'category', options }
+// vertical is a BusinessCategory value; source says whether the business
+// chose it or it is the business's category (services/marketplace/
+// merchantExperience). A suspended or unknown business is 404, as the menu.
+// =============================================================================
+exports.getPublicExperience = async (req, res) => {
+    const prisma = req.app.get('prisma');
+    try {
+        const { PROFILE_SELECT, resolveExperience } = require('../services/marketplace/merchantExperience');
+        const business = await prisma.businessProfile.findUnique({
+            where: { bizId: req.params.bizId },
+            select: { ...PROFILE_SELECT, bizId: true, isSuspended: true },
+        });
+        if (!business || business.isSuspended) {
+            return res.status(404).json({ success: false, message: 'Business not found.' });
+        }
+        return res.status(200).json({ success: true, bizId: business.bizId, ...resolveExperience(business) });
+    } catch (err) {
+        // PUBLIC: logged, and a generic answer; no database text goes out.
+        logger.error({ err }, '[getPublicExperience] error');
+        return res.status(500).json({ success: false, message: 'We could not load this store. Try again.' });
     }
 };
 

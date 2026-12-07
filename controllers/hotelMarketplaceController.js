@@ -17,6 +17,7 @@ const { startOfUtcDay, findNightlyRates } = require('../services/hotelPricingSer
 const { bookingEscrowFee } = require('../services/bookingEscrowService');
 const priceService = require('../services/businessPriceService');
 const { publicProductView } = require('../services/productMedia');
+const { withPublicFeatured } = require('../services/marketplace/featuredBusiness');
 
 function toPublicRoom(room) {
     return {
@@ -105,6 +106,8 @@ async function businessDetail(req, res) {
             averageRating: true,
             reviewCount: true,
             businessMeta: true,
+            isFeatured: true,
+            featuredUntil: true,
             locations: {
                 where: { isActive: true },
                 orderBy: [{ isPrimary: 'desc' }, { label: 'asc' }],
@@ -159,7 +162,9 @@ async function businessDetail(req, res) {
         success: true,
         data: {
             business: {
-                ...business,
+                // `featured` from the one read rule; the stored columns are
+                // not published (services/marketplace/featuredBusiness).
+                ...withPublicFeatured(business),
                 businessMeta: toPublicBusinessMeta(business.businessMeta),
                 totalVolume: Number(business.totalVolume),
                 averageRating: Number(business.averageRating),

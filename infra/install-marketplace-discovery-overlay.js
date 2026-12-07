@@ -45,6 +45,11 @@
 //      (leaving an INVALID index) is detected via pg_index.indisvalid,
 //      dropped, and rebuilt on the next run — IF NOT EXISTS alone would
 //      silently keep an invalid index forever.
+//   6. BusinessProfile."isFeatured" (BOOLEAN NOT NULL DEFAULT false) and
+//      "featuredUntil" (TIMESTAMP(3), nullable) — the admin-set marketplace
+//      banner flag (2026-12-07, services/marketplace/featuredBusiness).
+//      Additive; every existing business starts not featured. Same DDL as
+//      prisma/migrations/20261207120000_business_profile_featured.
 //
 // Idempotent: safe to re-run on every deploy. CI runs this installer after
 // `db push` (probes no-op); the production release chain runs it standalone.
@@ -130,6 +135,15 @@ const STATEMENTS = [
     "updatedAt" TIMESTAMP(3) NOT NULL,
     CONSTRAINT "CatalogSectionTaxonomy_pkey" PRIMARY KEY ("id")
   );`,
+
+  // 6. Marketplace banner flag (admin-set) — additive columns. The NOT NULL
+  // DEFAULT false column is added in one statement (no table rewrite on
+  // PostgreSQL 11+). Prisma selects every declared BusinessProfile column, so
+  // these must exist before code that declares them serves traffic.
+  `ALTER TABLE "BusinessProfile"
+     ADD COLUMN IF NOT EXISTS "isFeatured" BOOLEAN NOT NULL DEFAULT false;`,
+  `ALTER TABLE "BusinessProfile"
+     ADD COLUMN IF NOT EXISTS "featuredUntil" TIMESTAMP(3);`,
 ];
 
 // Discovery indexes (§3.3) — built CONCURRENTLY (no write-blocking lock), so

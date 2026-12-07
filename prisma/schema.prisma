@@ -2950,6 +2950,15 @@ model BusinessProfile {
   // business is publicly discoverable" behavior — flipping it to false hides
   // the business from Mix WITHOUT touching its custom storefront.
   isPubliclyDiscoverable Boolean        @default(true)
+  // Marketplace banner (2026-12-07): an Azaman admin features a business as a
+  // full-width banner in the app's marketplace grid (PUT
+  // /api/admin/businesses/:bizId/featured, business.manage, audit-logged).
+  // It is featured while isFeatured is true AND featuredUntil is null or
+  // still ahead (services/marketplace/featuredBusiness). Public reads publish
+  // only that outcome as `featured`. Installed by
+  // infra/install-marketplace-discovery-overlay.js.
+  isFeatured             Boolean        @default(false)
+  featuredUntil          DateTime?
 
   // Public contact info
   phoneNumber  String? @db.VarChar(20)
