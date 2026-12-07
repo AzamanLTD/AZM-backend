@@ -60,6 +60,31 @@ const priceService = require('./businessPriceService');
 
 const ghsFail = (code, message) => Object.assign(new Error(message), { code });
 
+// Does the selection pick an option that carries a cedi price of its own
+// (priceDeltaGhs, any stored shape)? Matched by option name, so a name used
+// in two groups counts as chosen in both: the refusal errs on the safe side.
+const choosesCediOptionPrice = (product, normalized) => {
+    const priced = new Set();
+    const walk = (value) => {
+        if (Array.isArray(value)) { value.forEach(walk); return; }
+        if (!value || typeof value !== 'object') return;
+        if (Array.isArray(value.options)) value.options.forEach(walk);
+        if (Array.isArray(value.values)) value.values.forEach(walk);
+        const delta = value.priceDeltaGhs;
+        if (delta !== undefined && delta !== null && Number(delta) !== 0) {
+            const name = String(value.name ?? value.label ?? value.value ?? '').trim();
+            if (name) priced.add(name);
+        }
+        if (!Array.isArray(value.options) && !Array.isArray(value.values) && value.priceDeltaGhs === undefined) {
+            Object.values(value).filter(Array.isArray).forEach(walk); // legacy { Size: [...] }
+        }
+    };
+    walk(product.variants);
+    walk(product.modifierGroups);
+    if (priced.size === 0) return false;
+    return Object.values(normalized || {}).flat().some((name) => priced.has(String(name)));
+};
+
 async function confirmedGhsPesewas(tx, productId) {
     const resolved = await priceService.resolveEffectiveGhsPrices(tx, [productId]);
     const row = resolved.get(productId);
@@ -133,6 +158,11 @@ const addItem = async (prisma, { tabId, businessProfileId, productId, name, pric
                 select: { id: true, name: true, priceUsdc: true },
             });
             if (!product) throw new Error('Product is unavailable for this restaurant/location.');
+            // A product priced only in cedis has no USDC price: a USDC tab
+            // refuses it with a code, never prices it at 0 or by conversion.
+            if (product.priceUsdc === null || product.priceUsdc === undefined) {
+                throw ghsFail('USDC_PRICE_UNAVAILABLE', 'This item is priced in cedis only. Add it to a cedi tab.');
+            }
             authoritativePrice = Number(product.priceUsdc);
             itemName = product.name;
         }
@@ -175,13 +205,14 @@ const addCustomerItem = async (prisma, { tabId, customerId, productId, selection
         if (validation.error) throw new Error(validation.error);
         const normalized = normalizedSelection(product, selection);
         const unitPrice = configuredUnitPrice(product, normalized);
-        if (!(unitPrice > 0)) throw new Error('Product price must be positive.');
         const label = selectionLabel(normalized);
         if (tab.currency === 'GHS') {
-            // Options are priced in USDC deltas today; a GHS delta has no
-            // sanctioned write path yet. A selection that changes the price
-            // is refused on a cedi tab rather than converted or ignored.
-            if (unitPrice !== Number(product.priceUsdc)) {
+            // Option prices on a cedi tab are not charged yet: a selection
+            // that carries a USDC or a cedi option price is refused rather
+            // than converted or ignored. Measured on the options alone, so a
+            // product priced only in cedis (priceUsdc NULL) is still served.
+            const usdcOptions = configuredUnitPrice({ ...product, priceUsdc: 0 }, normalized);
+            if (usdcOptions !== 0 || choosesCediOptionPrice(product, normalized)) {
                 throw ghsFail('GHS_OPTION_PRICE_UNAVAILABLE', 'These options change the price and are not yet priced in GHS.');
             }
             const unitPesewas = await confirmedGhsPesewas(tx, product.id);
@@ -200,6 +231,10 @@ const addCustomerItem = async (prisma, { tabId, customerId, productId, selection
             return item;
         }
 
+        if (product.priceUsdc === null || product.priceUsdc === undefined) {
+            throw ghsFail('USDC_PRICE_UNAVAILABLE', 'This item is priced in cedis only. Add it to a cedi tab.');
+        }
+        if (!(unitPrice > 0)) throw new Error('Product price must be positive.');
         const item = await tx.dineInTabItem.create({
             data: {
                 dineInTabId: tabId,

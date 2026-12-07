@@ -9,6 +9,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const { cediTextFor } = require('../services/merchantCediText');
 const { Prisma } = require('@prisma/client');
 const router = require('express').Router();
 const { protect } = require('../middleware/authMiddleware');
@@ -219,7 +220,8 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
       hasStorefront: !!hasStorefront,
       products: products.map(p => ({
         ...p,
-        priceUsdc: Number(p.priceUsdc),
+        // null for a product priced only in cedis, never 0.
+        priceUsdc: p.priceUsdc === null || p.priceUsdc === undefined ? null : Number(p.priceUsdc),
         imageUrls: p.imageUrls || [],
         priceGhs: (() => {
           const row = resolvedGhs.get(p.id);
@@ -585,6 +587,18 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
       return res.status(404).json({ success: false, message: `Product ${item.productId} not available.` });
     }
   }
+  // A product priced only in cedis has no USDC price (priceUsdc NULL). This
+  // checkout charges USDC, so it refuses such an item with a typed code
+  // rather than charging 0, its options alone, or a converted figure.
+  const noUsdc = products.filter(p => p.priceUsdc === null || p.priceUsdc === undefined);
+  if (noUsdc.length > 0) {
+    return res.status(422).json({
+      success: false,
+      code: 'USDC_PRICE_UNAVAILABLE',
+      message: 'Some items are priced in cedis only and cannot be paid in USDC here.',
+      productIds: noUsdc.map(p => p.id),
+    });
+  }
 
   // Calculate totals and build order items
   let totalAmount = 0;
@@ -627,9 +641,10 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
 
       // Fee resolution (same as escrowService / bookingEscrowService)
       const settings = await tx.globalSettings.findUnique({ where: { id: 1 } });
+      // Fallback: the schema default (0.5%), the same constant escrowService uses.
       const feePct = settings && settings.smartEscrowFeePct != null
         ? Number(settings.smartEscrowFeePct)
-        : 0.01; // fallback 1%
+        : require('../services/escrowService').SMART_ESCROW_FEE_PCT_DEFAULT;
       const feeUsdc = parseFloat((totalAmount * feePct).toFixed(6));
 
       // Create the ticket (escrow communication channel)
@@ -754,7 +769,12 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         businessProfileId,
         type: 'NEW_ORDER',
         title: `New Storefront Order — ${orderRef}`,
-        body: `${customer?.displayName || 'A customer'} ordered ${itemSummary} (${totalAmount.toFixed(2)} USDC). Status: Awaiting Payment.`,
+        // In cedis only (services/merchantCediText.js): this order is kept in
+        // USDC, so its cedi value at the current rate, or no amount.
+        body: await (async () => {
+          const amountText = await cediTextFor(prisma, { usdc: totalAmount });
+          return `${customer?.displayName || 'A customer'} ordered ${itemSummary}${amountText ? ` (${amountText})` : ''}. Status: Awaiting Payment.`;
+        })(),
         metadata: { orderId: result.id, orderRef, amount: totalAmount, itemCount: items.length, source: 'cart_checkout' },
       },
     });
@@ -854,6 +874,16 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
       amountUsdc: null,
     };
   } else {
+    // A product priced only in cedis has no USDC price (priceUsdc NULL). This
+    // checkout charges USDC, so it refuses such an item with a typed code
+    // rather than charging 0, its options alone, or a converted figure.
+    if (product.priceUsdc === null || product.priceUsdc === undefined) {
+      return res.status(422).json({
+        success: false,
+        code: 'USDC_PRICE_UNAVAILABLE',
+        message: 'This item is priced in cedis only. Pay for it in cedis.',
+      });
+    }
     moneyFields = {
       currency: requestedCurrency === 'USDC' ? 'USDC' : null,
       amountUsdc: new Prisma.Decimal(String(product.priceUsdc)).times(qty),

@@ -93,6 +93,11 @@ exports.getSettings = async (req, res) => {
 
                 // Shared bills and "pay for me" (off by default).
                 sharedBillsEnabled: settings.sharedBillsEnabled === true,
+                // Cedi store purchases (native cedi wallet → cedi escrow).
+                // The switch is off unless an admin turned it on; the cedi fee
+                // is null when it follows the USDC percentage.
+                nativeGhsPurchaseEnabled: settings.nativeGhsPurchaseEnabled === true,
+                smartEscrowFeePctGhs: settings.smartEscrowFeePctGhs == null ? null : Number(settings.smartEscrowFeePctGhs),
             }
         });
     } catch (error) {
@@ -191,6 +196,7 @@ exports.updateSettings = async (req, res) => {
             'susuProfitPct',
             'smartEscrowFeePct', 'escrowDraftExpiryHours', 'escrowFundedExpiryDays',
             'sharedBillsEnabled',
+            'nativeGhsPurchaseEnabled', 'smartEscrowFeePctGhs',
         ];
 
         const updateData = {};
@@ -226,14 +232,34 @@ exports.updateSettings = async (req, res) => {
             let newValue = req.body[field];
             const oldValue = current[field];
 
-            // Shared bills and "pay for me": a plain on/off switch. Only the
-            // booleans true and false are accepted (never "true" or 1).
-            if (field === 'sharedBillsEnabled') {
+            // On/off switches: a real boolean only (never "true" or 1),
+            // audited like every other field below. sharedBillsEnabled is
+            // shared bills and "pay for me"; nativeGhsPurchaseEnabled is the
+            // cedi purchase kill switch.
+            if (field === 'sharedBillsEnabled' || field === 'nativeGhsPurchaseEnabled') {
                 if (typeof newValue !== 'boolean') {
                     return res.status(400).json({
                         success: false,
-                        message: 'sharedBillsEnabled must be true or false.',
+                        message: `${field} must be true or false.`
                     });
+                }
+                updateData[field] = newValue;
+                changes[field] = { old: oldValue, new: newValue };
+                continue;
+            }
+
+            // The escrow fee on a cedi sale, a fraction 0..1. null clears it,
+            // so the cedi fee follows the USDC percentage (smartEscrowFeePct).
+            if (field === 'smartEscrowFeePctGhs') {
+                if (newValue !== null) {
+                    const n = typeof newValue === 'string' && newValue.trim() !== '' ? Number(newValue) : newValue;
+                    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > 1) {
+                        return res.status(400).json({
+                            success: false,
+                            message: `smartEscrowFeePctGhs must be a number between 0 and 1, or null to follow smartEscrowFeePct (got ${newValue}).`
+                        });
+                    }
+                    newValue = n;
                 }
                 updateData[field] = newValue;
                 changes[field] = { old: oldValue, new: newValue };

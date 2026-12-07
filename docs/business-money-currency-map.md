@@ -126,6 +126,36 @@ No USDC price is invented to make those rows readable: a cedi sale has none. So:
 Before the first such sale, a rollback is safe: the columns and constraints this
 release adds are all additive and the old code does not read them.
 
+## The merchant's price is in cedis (2026-12-07)
+
+Owner rule: cedis are authoritative, and a store owner never sees or enters USDC.
+
+- **Where the price is set.** `POST` / `PATCH /api/business/products` take `priceGhs`
+  (an exact 2dp string; a JSON number only when its decimal text is already exact).
+  `PUT /api/business-os/products/:productId/price-ghs` sets one price and
+  `POST /api/business-os/products/price-ghs/bulk` sets up to 200 at once, all or
+  nothing. All need `restaurant.menu.manage` or `retail.manage`, the rights that guard
+  product edits, and each change writes a business audit row
+  (`PRODUCT_PRICE_GHS_SET`, `PRODUCT_PRICES_GHS_BULK_SET`).
+- **Confirmation.** The price a merchant types is their confirmation: the
+  `BusinessPrice` row is written by `setPrice` with `confirm: true`, the person's
+  user id and the time (`BUSINESS`, or `ADMIN` for an admin looking in on the
+  business), in the same transaction as the product write. It is eligible at once for
+  the till, the storefront cedi checkout and the menus. `confirmPrice` stays for its
+  own case: an unconfirmed `MIGRATION` row that a person confirms later. A merchant
+  entry supersedes such a row (it is archived).
+- **`priceUsdc` is optional** and NULL on a product priced only in cedis, never 0 and
+  never converted from the cedi price. Every USDC charging path refuses such a product
+  with `USDC_PRICE_UNAVAILABLE`: the storefront order and cart checkouts (422) and a
+  USDC dine-in tab. A product with no USDC price may not carry USDC option prices
+  (`USDC_OPTION_PRICE_WITHOUT_BASE`), so no USDC charge can be built from options
+  alone. Column change: `infra/install-marketplace-discovery-overlay.js` (release and
+  boot) and `prisma/migrations/20261207140000_business_product_price_usdc_optional`.
+- **Option cedi prices** (`priceDeltaGhs` on a size or add-on) are now kept by the
+  product write path as exact 2dp strings and checked with `validateGhsDeltas` against
+  the item's cedi price. The till and cedi dine-in tabs still refuse a selection that
+  carries one (`GHS_OPTION_PRICE_UNAVAILABLE`): charging them is the cedi checkout work.
+
 ## Positioning this document is written against (owner-stated, 2026-11-15)
 
 The customer app and the web portals are **local-fiat-first**. They run with no USDC

@@ -82,6 +82,12 @@ async function _injectSystemMessage(prisma, io, ticket, content, metadata = {}) 
     }
 }
 
+/** The held amount in the escrow's own money: "GHS 12.50" or "12.50 USDC". */
+function _heldAmountLabel(escrow) {
+    if (escrowService.isGhsEscrow(escrow)) return `GHS ${Number(escrow.amountGhs).toFixed(2)}`;
+    return `${Number(escrow.amountUsdc).toFixed(2)} USDC`;
+}
+
 function _emitToParties(io, escrow, event, payload) {
     if (!io) return;
     io.to(`user_${escrow.payerId}`).emit(event, payload);
@@ -141,6 +147,7 @@ exports.fundEscrow = async (req, res) => {
         // §r42.1 wired claim: committed INSIDE the funding transaction.
         const result = await escrowService.fundEscrow(prisma, {
             escrowId, payerId: userId,
+            fundingSource: req.body.fundingSource ?? null,
             financialOperation: res.locals?.financialOperation || null,
             authorize: (tx) => requireConsumedStepUp(tx, req),
         });
@@ -156,14 +163,17 @@ exports.fundEscrow = async (req, res) => {
 
         await _injectSystemMessage(
             prisma, io, loaded.escrow.ticket,
-            `💰 Escrow funded — ${Number(escrow.amountUsdc).toFixed(2)} USDC is now locked. Deal is live.`,
+            `💰 Escrow funded — ${_heldAmountLabel(escrow)} is now locked. Deal is live.`,
             { event: 'ESCROW_FUNDED', escrowId: escrow.id }
         );
 
         await audit(prisma, {
             actorId: req.user.id, actorName: req.user.username,
             action: 'ESCROW_FUNDED', targetType: 'SMARTESCROW', targetId: String(escrow.id),
-            metadata: { amountUsdc: escrow.amountUsdc }, ipAddress: req.ip,
+            metadata: escrowService.isGhsEscrow(escrow)
+                ? { currency: 'GHS', amountGhs: escrow.amountGhs, feeGhs: escrow.feeGhs, fundingSource: escrow.fundingSource }
+                : { amountUsdc: escrow.amountUsdc },
+            ipAddress: req.ip,
         });
 
         // The wired service committed the claim with THIS exact body — the
@@ -178,6 +188,20 @@ exports.fundEscrow = async (req, res) => {
         // lets the authority release the key (releaseOn4xx on this wired
         // route); the funding itself never ran.
         if (err.code === 'ESCROW_ALREADY_FUNDED' || err.code === 'ESCROW_STATE_CHANGED') {
+            return res.status(409).json({ success: false, code: err.code, message: err.message });
+        }
+        // Cedi escrows. Each of these provably committed nothing (refused
+        // before the transaction, or rolled back inside it).
+        if (err.code === escrowService.NATIVE_GHS_PURCHASE_DISABLED) {
+            return res.status(503).json({ success: false, code: err.code, message: err.message });
+        }
+        if (err.code === 'GHS_INSUFFICIENT_BALANCE') {
+            return res.status(400).json({ success: false, code: err.code, message: err.message });
+        }
+        if (err.code === 'FUNDING_SOURCE_NOT_AVAILABLE') {
+            return res.status(422).json({ success: false, code: err.code, message: err.message });
+        }
+        if (err.code === 'GHS_WALLET_UNRECONCILED') {
             return res.status(409).json({ success: false, code: err.code, message: err.message });
         }
         const code = /insufficient/i.test(err.message) ? 400 : 500;
@@ -363,7 +387,9 @@ exports.raiseDispute = async (req, res) => {
                 ticketId: escrow.ticketId,
                 disputeId: result.dispute.id,
                 raisedByUsername: raiserName,
-                amount: Number(escrow.amountUsdc)
+                ...(escrowService.isGhsEscrow(escrow)
+                    ? { currency: 'GHS', amount: Number(escrow.amountGhs) }
+                    : { amount: Number(escrow.amountUsdc) })
             }));
         }
 
