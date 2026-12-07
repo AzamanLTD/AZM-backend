@@ -49,6 +49,9 @@ const DISCOUNT_TYPES = ['PERCENT', 'FLAT', 'BUY_X_GET_Y'];
 const SCOPES = ['ORDER', 'PRODUCT', 'FIRST_TIME', 'MIN_SPEND'];
 const CODE_RE = /^[A-Z0-9][A-Z0-9_-]{2,49}$/;
 const DECIMAL_RE = /^\d{1,12}(\.\d{1,8})?$/;
+// discountValue is Decimal(10, 4): at most 6 whole digits and 4 decimals. A
+// wider value would overflow the column (a 500) or be rounded silently.
+const DISCOUNT_VALUE_RE = /^\d{1,6}(\.\d{1,4})?$/;
 const MAX_APPLICABLE_PRODUCTS = 200;
 
 class PromotionError extends Error {
@@ -117,6 +120,9 @@ function promotionWriteData(body, { partial = false, existing = null } = {}) {
     if (has('discountValue') || !partial) {
         const v = decimalOrNull(b.discountValue, 'discountValue');
         if (v === null) throw new PromotionError('INVALID_PROMOTION', 'discountValue is required.', 400);
+        if (!DISCOUNT_VALUE_RE.test(v)) {
+            throw new PromotionError('INVALID_PROMOTION', 'discountValue may have at most 6 digits before the point and 4 after it.', 400);
+        }
         data.discountValue = v;
     }
     if (has('buyQuantity')) data.buyQuantity = positiveIntOrNull(b.buyQuantity, 'buyQuantity');
@@ -317,7 +323,7 @@ async function checkEligibility(db, promotion, { customerId, now = new Date(), e
 // Returns { promotion, discount, subtotal, total } or null (no code sent and
 // no automatic promotion fits). Throws PromotionError when a sent code cannot
 // be used. items carry the authoritative configured unit prices.
-async function selectPromotion(prisma, { businessProfileId, customerId, code, items, now = new Date() }) {
+async function selectPromotion(prisma, { businessProfileId, customerId, code, items, now = new Date(), excludeOrderId = null }) {
     if (code != null && String(code).trim() !== '') {
         const wanted = normalizeCode(code);
         const promotion = await prisma.businessPromotion.findFirst({
@@ -325,7 +331,7 @@ async function selectPromotion(prisma, { businessProfileId, customerId, code, it
             orderBy: { createdAt: 'desc' },
         });
         if (!promotion) throw new PromotionError('PROMOTION_NOT_FOUND', 'This promotion code is not valid.', 404);
-        await checkEligibility(prisma, promotion, { customerId, now });
+        await checkEligibility(prisma, promotion, { customerId, now, excludeOrderId });
         return { promotion, ...computeDiscount(promotion, items) };
     }
     const automatic = await prisma.businessPromotion.findMany({
@@ -334,7 +340,7 @@ async function selectPromotion(prisma, { businessProfileId, customerId, code, it
     let best = null;
     for (const promotion of automatic) {
         try {
-            await checkEligibility(prisma, promotion, { customerId, now });
+            await checkEligibility(prisma, promotion, { customerId, now, excludeOrderId });
             const result = computeDiscount(promotion, items);
             if (!best || result.discount.gt(best.discount)) best = { promotion, ...result };
         } catch (err) {
@@ -457,17 +463,47 @@ async function applyCheckoutPromotion(prisma, { order, choice, codeSent, custome
 
 // A checkout whose explicitly sent code could not be applied after the order
 // was written: the unpaid order (and its unfunded escrow) is withdrawn so the
-// customer is never charged a price they did not agree to.
+// customer is never charged a price they did not agree to. Its idempotency
+// key is released: a retry with the same key is a new checkout (and meets the
+// same refusal), never a replay of the withdrawn order as a success.
 async function withdrawUnpaidOrder(prisma, order) {
     await prisma.$transaction(async (tx) => {
-        await tx.businessOrder.updateMany({
-            where: { id: order.id, status: 'AWAITING_PAYMENT' },
-            data: { status: 'CANCELLED', cancelledAt: new Date() },
+        // promotionId null: an order a concurrent replay has just discounted
+        // is the customer's agreed price and stays.
+        const withdrawn = await tx.businessOrder.updateMany({
+            where: { id: order.id, status: 'AWAITING_PAYMENT', promotionId: null },
+            data: { status: 'CANCELLED', cancelledAt: new Date(), idempotencyKey: null, idempotencyRequestHash: null },
         });
-        if (order.escrowId) {
+        if (withdrawn.count === 1 && order.escrowId) {
             await tx.smartEscrow.updateMany({ where: { id: order.escrowId, status: 'DRAFT' }, data: { status: 'EXPIRED' } });
         }
     });
+}
+
+// A replayed checkout (same idempotency key, same request) whose order is
+// still unpaid and carries no promotion: the first attempt wrote the order but
+// its discount step did not finish (a database error answered 503 "retry
+// safely"). Finish it now, priced from the order's own committed lines, so a
+// retry never leaves the customer at full price for a code that was accepted.
+// Returns { order } or { refusal } exactly like applyCheckoutPromotion.
+async function completeReplayedPromotion(prisma, { order, code, customerId, paymentMode, logger }) {
+    if (!order?.id || order.status !== 'AWAITING_PAYMENT' || order.promotionId) return { order };
+    const codeSent = code != null && String(code).trim() !== '';
+    const items = (order.items || []).map((line) => ({
+        productId: line.productId, unitPrice: line.unitPrice, quantity: line.quantity,
+    }));
+    let choice;
+    try {
+        choice = await selectPromotion(prisma, {
+            businessProfileId: order.businessProfileId, customerId, code, items, excludeOrderId: order.id,
+        });
+    } catch (err) {
+        if (!(err instanceof PromotionError)) throw err;
+        if (!codeSent) return { order };
+        await withdrawUnpaidOrder(prisma, order);
+        return { refusal: err };
+    }
+    return applyCheckoutPromotion(prisma, { order, choice, codeSent, customerId, items, paymentMode, logger });
 }
 
 module.exports = {
@@ -483,5 +519,6 @@ module.exports = {
     selectPromotion,
     applyPromotionToOrder,
     applyCheckoutPromotion,
+    completeReplayedPromotion,
     withdrawUnpaidOrder,
 };

@@ -195,6 +195,35 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
       return res.status(400).json({ success: false, message: 'All items must have a productId.' });
     }
 
+    // A replay is answered before the menu checks: a retry of a checkout
+    // that already succeeded must get its order back even if a dish has
+    // since sold out or its serving window closed.
+    const clientKey = body.idempotencyKey == null ? null : String(body.idempotencyKey).trim();
+    const idempotencyKey = clientKey ? scopedIdempotencyKey(businessProfileId, userId, clientKey) : null;
+    const requestHash = checkoutFingerprint(body);
+
+    if (idempotencyKey) {
+      const existing = await findExistingByScopedKey(prisma, businessProfileId, userId, idempotencyKey);
+      if (existing) {
+        if (existing.idempotencyRequestHash && existing.idempotencyRequestHash !== requestHash) {
+          return res.status(409).json({ success: false, message: 'This checkout idempotency key was already used for different cart contents.' });
+        }
+        try {
+          const order = await prisma.businessOrder.findUnique({ where: { id: existing.id }, include: { items: true, escrow: true } });
+          const promoted = await promotionService.completeReplayedPromotion(prisma, {
+            order, code: body.promotionCode, customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
+          });
+          if (promoted.refusal) {
+            return res.status(promoted.refusal.status).json({ success: false, code: promoted.refusal.code, message: promoted.refusal.message });
+          }
+          await attachVariantSnapshots(prisma, order);
+          return res.status(200).json({ success: true, data: { order, idempotent: true } });
+        } catch (err) {
+          return persistenceFailure(res, res.status.bind(res), res.json.bind(res), req.app.get('logger'), err);
+        }
+      }
+    }
+
     if (sendOrderRefusal(res, await findOrderRefusal(prisma, { businessProfileId, productIds }))) return undefined;
 
     const products = await prisma.businessProduct.findMany({
@@ -224,26 +253,6 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
         unitPrice: configuredUnitPrice(product, item.variants),
         selection: normalizedSelection(product, item.variants),
       });
-    }
-
-    const clientKey = body.idempotencyKey == null ? null : String(body.idempotencyKey).trim();
-    const idempotencyKey = clientKey ? scopedIdempotencyKey(businessProfileId, userId, clientKey) : null;
-    const requestHash = checkoutFingerprint(body);
-
-    if (idempotencyKey) {
-      const existing = await findExistingByScopedKey(prisma, businessProfileId, userId, idempotencyKey);
-      if (existing) {
-        if (existing.idempotencyRequestHash && existing.idempotencyRequestHash !== requestHash) {
-          return res.status(409).json({ success: false, message: 'This checkout idempotency key was already used for different cart contents.' });
-        }
-        try {
-          const order = await prisma.businessOrder.findUnique({ where: { id: existing.id }, include: { items: true, escrow: true } });
-          await attachVariantSnapshots(prisma, order);
-          return res.status(200).json({ success: true, data: { order, idempotent: true } });
-        } catch (err) {
-          return persistenceFailure(res, res.status.bind(res), res.json.bind(res), req.app.get('logger'), err);
-        }
-      }
     }
 
     const promotionCodeSent = body.promotionCode != null && String(body.promotionCode).trim() !== '';
@@ -278,6 +287,13 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
             }
             try {
               const order = await prisma.businessOrder.findUnique({ where: { id: existing.id }, include: { items: true, escrow: true } });
+              const promoted = await promotionService.completeReplayedPromotion(prisma, {
+                order, code: body.promotionCode, customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
+              });
+              if (promoted.refusal) {
+                originalStatus(promoted.refusal.status);
+                return originalJson({ success: false, code: promoted.refusal.code, message: promoted.refusal.message });
+              }
               await attachVariantSnapshots(prisma, order);
               originalStatus(200);
               return originalJson({ success: true, data: { order, idempotent: true } });

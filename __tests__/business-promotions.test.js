@@ -63,6 +63,9 @@ describe('promotionWriteData', () => {
         expect(bad({ scope: 'MIN_SPEND' })).toThrow(/minSpendUsdc/);
         expect(bad({ usageLimit: 0 })).toThrow(/usageLimit/);
         expect(bad({ code: 'a b' })).toThrow(/code/);
+        // discountValue is Decimal(10, 4): wider values are refused, not overflowed or rounded.
+        expect(bad({ discountType: 'FLAT', discountValue: '1000000' })).toThrow(/6 digits/);
+        expect(bad({ discountType: 'FLAT', discountValue: '1.12345' })).toThrow(/4 after/);
     });
 
     test('partial updates check the merged promotion', () => {
@@ -282,8 +285,8 @@ describe('applyCheckoutPromotion', () => {
         });
         expect(out.refusal).toMatchObject({ code: 'PROMOTION_LIMIT_REACHED' });
         expect(tx.businessOrder.updateMany).toHaveBeenCalledWith(expect.objectContaining({
-            where: { id: 'ord-1', status: 'AWAITING_PAYMENT' },
-            data: expect.objectContaining({ status: 'CANCELLED' }),
+            where: { id: 'ord-1', status: 'AWAITING_PAYMENT', promotionId: null },
+            data: expect.objectContaining({ status: 'CANCELLED', idempotencyKey: null, idempotencyRequestHash: null }),
         }));
     });
 

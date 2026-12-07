@@ -31,7 +31,8 @@ describe('storefront checkout integrity boundary', () => {
           { id: 'product-1', variants: { Size: ['Small', 'Large'] } },
         ]),
       },
-      $queryRaw: jest.fn(),
+      // No earlier order under this key (the replay lookup runs first).
+      $queryRaw: jest.fn().mockResolvedValue([]),
     };
 
     const response = await request(makeApp(prisma))

@@ -128,6 +128,69 @@ run('storefront promotions and menu availability (PostgreSQL)', () => {
         expect(second.body.code).toBe('PROMOTION_LIMIT_REACHED');
     });
 
+    const promoData = (code, extra = {}) => ({
+        businessProfileId: biz.id, code, name: code, discountType: 'PERCENT', discountValue: '10',
+        scope: 'ORDER', applicableProductIds: [], startDate: new Date(Date.now() - 86400000),
+        endDate: new Date(Date.now() + 86400000), ...extra,
+    });
+
+    it('a retried checkout gets its order back even after the dish sold out', async () => {
+        const dish = await prisma.businessProduct.create({
+            data: { businessProfileId: biz.id, name: 'Jollof', priceUsdc: 5, stockQty: null, slug: `promo-pg-retry-${Date.now()}`, isActive: true, isAvailable: true },
+        });
+        const body = { idempotencyKey: `retry-86-${Date.now()}`, items: [{ productId: dish.id, quantity: 1 }] };
+        const first = await checkout({ userId: alice.id, body: { ...body } });
+        expect(first.status).toBe(201);
+        await prisma.businessProduct.update({ where: { id: dish.id }, data: { isAvailable: false } });
+        const retry = await checkout({ userId: alice.id, body: { ...body } });
+        expect(retry.status).toBe(200);
+        expect(retry.body.data.idempotent).toBe(true);
+        expect(retry.body.data.order.id).toBe(first.body.data.order.id);
+    });
+
+    it('a retry finishes a discount the first attempt did not apply', async () => {
+        const promo = await prisma.businessPromotion.create({ data: promoData('PGRETRY') });
+        const body = { idempotencyKey: `retry-promo-${Date.now()}`, items: [{ productId: product.id, quantity: 2 }], promotionCode: 'PGRETRY' };
+        const first = await checkout({ userId: carol.id, body: { ...body } });
+        expect(first.status).toBe(201);
+        const id = first.body.data.order.id;
+        // As if the discount step had failed after the order was written.
+        await prisma.businessOrder.update({ where: { id }, data: { promotionId: null, promotionCode: null, discountAmount: null, amountUsdc: '25' } });
+        await prisma.businessPromotion.update({ where: { id: promo.id }, data: { usageCount: 0 } });
+
+        const retry = await checkout({ userId: carol.id, body: { ...body } });
+        expect(retry.status).toBe(200);
+        const order = await prisma.businessOrder.findUnique({ where: { id } });
+        expect(order.promotionId).toBe(promo.id);
+        expect(order.amountUsdc.toString()).toBe('22.5');
+        expect((await prisma.businessPromotion.findUnique({ where: { id: promo.id } })).usageCount).toBe(1);
+        // A further retry changes nothing.
+        await checkout({ userId: carol.id, body: { ...body } });
+        expect((await prisma.businessPromotion.findUnique({ where: { id: promo.id } })).usageCount).toBe(1);
+    });
+
+    it('a refused code releases the idempotency key: a retry is refused again, never a success', async () => {
+        const promo = await prisma.businessPromotion.create({ data: promoData('PGGONE', { usageLimit: 1 }) });
+        const key = `retry-gone-${Date.now()}`;
+        const body = { idempotencyKey: key, items: [{ productId: product.id, quantity: 1 }], promotionCode: 'PGGONE' };
+        const first = await checkout({ userId: bob.id, body: { ...body } });
+        expect(first.status).toBe(201);
+        const id = first.body.data.order.id;
+        // Withdraw it as the refusal path does, then check the key is free.
+        const promotionService = require('../services/promotionService');
+        await prisma.businessOrder.update({ where: { id }, data: { promotionId: null } });
+        await promotionService.withdrawUnpaidOrder(prisma, { id, escrowId: null });
+        const withdrawn = await prisma.businessOrder.findUnique({ where: { id } });
+        expect(withdrawn.status).toBe('CANCELLED');
+        expect(withdrawn.idempotencyKey).toBeNull();
+
+        const retry = await checkout({ userId: bob.id, body: { ...body } });
+        expect(retry.status).toBe(409);
+        expect(retry.body.code).toBe('PROMOTION_LIMIT_REACHED');
+        expect(retry.body.success).toBe(false);
+        expect(promo.id).toBeTruthy();
+    });
+
     it('concurrent checkouts never use a single-use code twice', async () => {
         const promo = await prisma.businessPromotion.create({
             data: {
