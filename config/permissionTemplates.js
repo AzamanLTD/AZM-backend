@@ -122,6 +122,12 @@ const PERMISSION_KEYS = {
   catalogue: [
     { key: 'products.photos.manage', label: 'Take and edit product photos', module: 'Catalogue' },
   ],
+  // Presence (2026-12-07): who is at the business now, and the Bluetooth
+  // beacons that tell the app where a person is.
+  presence: [
+    { key: 'presence.view',           label: 'See who is here',          module: 'Presence' },
+    { key: 'presence.beacons.manage', label: 'Manage beacons',           module: 'Presence' },
+  ],
 };
 
 // Flatten for quick lookups
@@ -169,6 +175,7 @@ const ROLE_TEMPLATES = {
       // A manager of a shop runs its stock too (the template had no retail
       // rights at all).
       'retail.view', 'retail.manage',
+      'presence.view', 'presence.beacons.manage',
     ],
     system: true,
   },
@@ -195,6 +202,7 @@ const ROLE_TEMPLATES = {
       'marketing.view', 'reviews.view', 'reviews.respond', 'storefront.manage',
       'customers.messages',
       'notifications.view', 'analytics.view',
+      'presence.view', 'presence.beacons.manage',
     ],
     system: true,
   },
@@ -211,6 +219,7 @@ const ROLE_TEMPLATES = {
       'invoices.view',
       'customers.messages',
       'notifications.view',
+      'presence.view',
     ],
     system: true,
   },
@@ -246,6 +255,7 @@ const ROLE_TEMPLATES = {
       'restaurant.dinein.manage',
       'orders.view',
       'notifications.view',
+      'presence.view',
     ],
     system: true,
   },
@@ -375,7 +385,7 @@ const EMPLOYEE_ROLE_TEMPLATES = {
     description: 'Restaurant floor: tables, menu, order entry.',
     // A waiter opens and runs table tabs (dine-in) and seats guests (tables);
     // without these a default waiter could not take a table's order.
-    permissions: ['shifts.view', 'restaurant.menu.view', 'orders.view', 'orders.manage', 'restaurant.dinein.manage', 'restaurant.tables.manage', 'feedback.give', 'feedback.view'],
+    permissions: ['shifts.view', 'restaurant.menu.view', 'orders.view', 'orders.manage', 'restaurant.dinein.manage', 'restaurant.tables.manage', 'feedback.give', 'feedback.view', 'presence.view'],
     system: true,
   },
   CHEF: {
@@ -387,7 +397,7 @@ const EMPLOYEE_ROLE_TEMPLATES = {
   RECEPTIONIST: {
     label: 'Receptionist',
     description: 'Front desk: reservations, check-in, guest view.',
-    permissions: ['shifts.view', 'reservations.view', 'reservations.manage', 'hotel.front_desk.manage', 'hotel.guests.view', 'customers.messages', 'feedback.give', 'feedback.view'],
+    permissions: ['shifts.view', 'reservations.view', 'reservations.manage', 'hotel.front_desk.manage', 'hotel.guests.view', 'customers.messages', 'feedback.give', 'feedback.view', 'presence.view'],
     system: true,
   },
   CONCIERGE: {
