@@ -240,7 +240,7 @@ class DisputeResolutionService {
                     userId: trade.userId,
                     title: 'Dispute Resolved',
                     body: `Trade #${tradeId} dispute resolved ${ruling === 'BUYER_WINS' ? 'in your favor' : ruling === 'VENDOR_WINS' ? 'in the vendor\'s favor' : 'with a split'}. ${buyerAmount.greaterThan(0) ? `$${displayUsdc(buyerAmount)} credited.` : ''}`,
-                    category: 'TRADE',
+                    category: 'SECURITY_ACCOUNT', // canonical dispute category (notificationService.formatDisputeUpdated); 'TRADE' is not a NotificationCategory value
                     actionPayload: { action: 'OPEN_TRADE', tradeId: String(tradeId) },
                 });
 
@@ -249,7 +249,7 @@ class DisputeResolutionService {
                     userId: trade.vendorId,
                     title: 'Dispute Resolved',
                     body: `Trade #${tradeId} dispute resolved ${ruling === 'VENDOR_WINS' ? 'in your favor' : ruling === 'BUYER_WINS' ? 'in the buyer\'s favor' : 'with a split'}. ${vendorAmount.greaterThan(0) ? `$${displayUsdc(vendorAmount)} credited.` : ''}`,
-                    category: 'TRADE',
+                    category: 'SECURITY_ACCOUNT', // canonical dispute category (notificationService.formatDisputeUpdated); 'TRADE' is not a NotificationCategory value
                     actionPayload: { action: 'OPEN_TRADE', tradeId: String(tradeId) },
                 });
             } catch (err) {

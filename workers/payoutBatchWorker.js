@@ -789,12 +789,19 @@ class PayoutBatchWorker {
                     if (claimOutcome.parked) {
                         results.flaggedManualReview.push({ id: withdrawal.id, reason: claimOutcome.parkReason, amount });
                         if (this.notificationService) {
+                            // Same contract as _flagForManualReview: `body`, not
+                            // `message` (a missing body means no row ever persists).
                             await this.notificationService.sendNotification({
                                 userId: withdrawal.userId,
                                 title: 'Withdrawal Under Review',
-                                message: 'Your withdrawal is being reviewed by our team. This usually takes less than 24 hours.',
-                                type: 'WITHDRAWAL_REVIEW',
+                                body: 'Your withdrawal is being reviewed by our team. This usually takes less than 24 hours.',
                                 category: 'GENERAL',
+                                actionPayload: {
+                                    action: 'WITHDRAWAL_STATUS',
+                                    type: 'WITHDRAWAL_REVIEW',
+                                    withdrawalId: String(withdrawal.id),
+                                    status: 'NEEDS_MANUAL_REVIEW'
+                                }
                             }).catch(() => {});
                         }
                         logger.info(`[payoutBatchWorker] flagged withdrawal #${withdrawal.id} → NEEDS_MANUAL_REVIEW (${claimOutcome.parkReason})`);
@@ -1188,12 +1195,23 @@ class PayoutBatchWorker {
         }
 
         if (this.notificationService) {
+            // The service signature takes `body`, not `message`: the old call
+            // passed `message`, leaving `body` undefined, so the Notification
+            // create always failed (required column) and the catch swallowed it.
+            // The user was never told their withdrawal went to manual review.
+            // The canonical WITHDRAWAL_STATUS action/keys (see adminController)
+            // carry the event; `type` rides inside actionPayload.
             await this.notificationService.sendNotification({
                 userId: withdrawal.userId,
                 title: 'Withdrawal Under Review',
-                message: 'Your withdrawal is being reviewed by our team. This usually takes less than 24 hours.',
-                type: 'WITHDRAWAL_REVIEW',
-                category: 'GENERAL'
+                body: 'Your withdrawal is being reviewed by our team. This usually takes less than 24 hours.',
+                category: 'GENERAL',
+                actionPayload: {
+                    action: 'WITHDRAWAL_STATUS',
+                    type: 'WITHDRAWAL_REVIEW',
+                    withdrawalId: String(withdrawal.id),
+                    status: 'NEEDS_MANUAL_REVIEW'
+                }
             }).catch(() => {});
         }
 
