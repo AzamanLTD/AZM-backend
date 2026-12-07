@@ -480,8 +480,9 @@ const updateProduct = async (prisma, { productId, businessProfileId, updates, pr
 
     const optionsChange = 'variants' in data || 'modifierGroups' in data;
     if (optionsChange) {
+        // The stored row always carries the column: NULL means cedi-only.
         const effectiveUsdc = 'priceUsdc' in data ? data.priceUsdc : product.priceUsdc;
-        _assertNoUsdcDeltasWithoutUsdcPrice(effectiveUsdc,
+        if (effectiveUsdc === null) _assertNoUsdcDeltasWithoutUsdcPrice(effectiveUsdc,
             'variants' in data ? data.variants : undefined,
             'modifierGroups' in data ? data.modifierGroups : undefined);
     }
