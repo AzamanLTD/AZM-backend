@@ -30,6 +30,7 @@ const VALID_MESSAGE_TYPES = new Set([
 // Smart Escrow & Business Accounts (2026-06-14): ESCROW-type tickets auto-create
 // a SmartEscrow record; business-mode tickets bypass the friendship requirement.
 const logger = require('../src/config/logger');
+const { cediTextFor } = require('../services/merchantCediText');
 const escrowService = require('../services/escrowService');
 const businessOrderService = require('../services/businessOrderService');
 const bizNotificationService = require('../services/bizNotificationService');
@@ -276,11 +277,14 @@ exports.createTicket = async (req, res) => {
                     select: { userId: true, businessName: true }
                 });
                 if (bizProfile && notificationService) {
+                    // In cedis only (services/merchantCediText.js): a ticket order is
+                    // kept in USDC, so its cedi value at the current rate, or no amount.
+                    const amountText = await cediTextFor(prisma, { usdc: escrowAmount });
                     setImmediate(() => {
                         notificationService.sendNotification({
                             userId:   bizProfile.userId,
                             title:    'New Order',
-                            body:     `${cleanName} -- ${Number(escrowAmount).toFixed(2)} USDC. Awaiting payment.`,
+                            body:     amountText ? `${cleanName} · ${amountText}. Awaiting payment.` : `${cleanName}. Awaiting payment.`,
                             category: 'GENERAL',
                             actionPayload: {
                                 // The app's owner surface for this (there is no

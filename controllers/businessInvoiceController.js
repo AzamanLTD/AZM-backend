@@ -9,6 +9,7 @@
 // =============================================================================
 'use strict';
 const logger = require('../src/config/logger');
+const { cediTextFor } = require('../services/merchantCediText');
 const invoiceSvc = require('../services/businessInvoiceService');
 const invoiceCreationBoundary = require('../services/businessInvoiceCreationBoundary');
 const reviewSvc  = require('../services/businessReviewService');
@@ -258,6 +259,10 @@ exports.payInvoice = async (req, res) => {
       return res.json({ success: true, invoice, customerPays, alreadyPaid: true });
     }
     const bizOwnerId = invoice.businessProfile?.userId ?? null;
+    // In cedis only (services/merchantCediText.js): what the business received
+    // is kept in USDC, so its cedi value at the current rate, or no amount.
+    // A cedi invoice is said without an amount rather than with a wrong one.
+    const receivedText = invoice.currency === 'GHS' ? null : await cediTextFor(prisma, { usdc: businessReceives });
     setImmediate(() => {
       try {
         // Real-time balance update to both parties
@@ -271,7 +276,9 @@ exports.payInvoice = async (req, res) => {
           notificationService.sendNotification({
             userId: bizOwnerId,
             title: '💰 Invoice Paid',
-            body: `${invoice.businessProfile.businessName}: Invoice ${invoice.invoiceRef} paid — you received ${Number(businessReceives).toFixed(2)} USDC`,
+            body: receivedText
+              ? `${invoice.businessProfile.businessName}: Invoice ${invoice.invoiceRef} paid — you received ${receivedText}`
+              : `${invoice.businessProfile.businessName}: Invoice ${invoice.invoiceRef} paid`,
             category: 'GENERAL',
             actionPayload: { action: 'OPEN_INVOICE', invoiceId: invoice.id, route: `/business/invoices/${invoice.id}` },
           });
