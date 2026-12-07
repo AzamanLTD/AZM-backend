@@ -627,9 +627,10 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
 
       // Fee resolution (same as escrowService / bookingEscrowService)
       const settings = await tx.globalSettings.findUnique({ where: { id: 1 } });
+      // Fallback: the schema default (0.5%), the same constant escrowService uses.
       const feePct = settings && settings.smartEscrowFeePct != null
         ? Number(settings.smartEscrowFeePct)
-        : 0.01; // fallback 1%
+        : require('../services/escrowService').SMART_ESCROW_FEE_PCT_DEFAULT;
       const feeUsdc = parseFloat((totalAmount * feePct).toFixed(6));
 
       // Create the ticket (escrow communication channel)

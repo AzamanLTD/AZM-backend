@@ -132,7 +132,8 @@ async function finalizeConfiguredCheckout(prisma, order, preparedItems, paymentM
       let feePct = null;
       const settings = await tx.globalSettings.findUnique({ where: { id: 1 }, select: { smartEscrowFeePct: true } });
       if (settings?.smartEscrowFeePct != null) feePct = Number(settings.smartEscrowFeePct);
-      if (!Number.isFinite(feePct)) feePct = 0.01;
+      // Fallback: the schema default (0.5%), the same constant escrowService uses.
+      if (!Number.isFinite(feePct)) feePct = require('../services/escrowService').SMART_ESCROW_FEE_PCT_DEFAULT;
       const feeUsdc = Number((authoritativeTotal * feePct).toFixed(6));
       if (order.escrow?.id) {
         // Only while unpaid: a funded escrow's amount is the money locked.

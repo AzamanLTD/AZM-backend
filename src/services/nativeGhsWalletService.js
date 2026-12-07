@@ -254,8 +254,74 @@ async function ghsWalletReconciliation({ db, userId }) {
     };
 }
 
+// ── Cedi escrow holds (cedi store checkout, phase 1) ────────────────────────
+// A funded cedi escrow moves the payer's cedis OUT of ghs:user:{id}:liability
+// (and nativeGhsBalance, so ghsWalletReconciliation above still holds per
+// user) INTO a per-escrow hold. The holds have no User projection, so they are
+// reconciled against the escrow rows themselves:
+//   FUNDED / IN_PROGRESS / PENDING_SETTLEMENT  locked = amountGhs, dispute = 0
+//   DISPUTED / ADMIN_REVIEW                    locked = 0, dispute = amountGhs
+//   anything else (DRAFT, SETTLED, RELEASED,
+//   REFUNDED, EXPIRED)                         locked = 0, dispute = 0
+// Every cedi is then accounted for: cedi wallet liabilities (= projections)
+// plus open holds is what the customers and merchants are owed in cedis.
+const GHS_ESCROW_HELD = ['FUNDED', 'IN_PROGRESS', 'PENDING_SETTLEMENT'];
+const GHS_ESCROW_DISPUTED = ['DISPUTED', 'ADMIN_REVIEW'];
+
+/**
+ * Read-side reconciliation of cedi escrow holds against the escrow rows.
+ * Reports every residual exactly; never patches anything.
+ * @param {{ db, escrowId?: string, limit?: number }} opts
+ */
+async function ghsEscrowHoldReconciliation({ db, escrowId = null, limit = 1000 }) {
+    if (!db) throw new GhsWalletError('GHS_DB_REQUIRED', 'ghsEscrowHoldReconciliation requires a Prisma client');
+    const escrows = await db.smartEscrow.findMany({
+        where: { currency: 'GHS', ...(escrowId ? { id: escrowId } : {}) },
+        select: { id: true, status: true, amountGhs: true },
+        orderBy: { createdAt: 'asc' },
+        take: limit,
+    });
+    const zero = new Prisma.Decimal(0);
+    let heldLedger = zero;
+    let heldExpected = zero;
+    const exceptions = [];
+    for (const e of escrows) {
+        const amount = e.amountGhs == null ? null : new Prisma.Decimal(String(e.amountGhs));
+        const expectLocked = GHS_ESCROW_HELD.includes(e.status) ? amount : zero;
+        const expectDispute = GHS_ESCROW_DISPUTED.includes(e.status) ? amount : zero;
+        const locked = new Prisma.Decimal((await ledger.accountBalance(db, `ghs:escrow:escrow-${e.id}:locked`)).balance);
+        const dispute = new Prisma.Decimal((await ledger.accountBalance(db, `ghs:escrow:escrow-${e.id}:dispute`)).balance);
+        heldLedger = heldLedger.plus(locked).plus(dispute);
+        if (expectLocked == null || expectDispute == null) {
+            exceptions.push({ kind: 'GHS_ESCROW_AMOUNT_MISSING', escrowId: e.id, status: e.status });
+            continue;
+        }
+        heldExpected = heldExpected.plus(expectLocked).plus(expectDispute);
+        if (!locked.eq(expectLocked) || !dispute.eq(expectDispute)) {
+            exceptions.push({
+                kind: 'GHS_ESCROW_HOLD_DISAGREEMENT',
+                escrowId: e.id,
+                status: e.status,
+                ledgerLocked: locked.toFixed(2),
+                expectedLocked: expectLocked.toFixed(2),
+                ledgerDispute: dispute.toFixed(2),
+                expectedDispute: expectDispute.toFixed(2),
+            });
+        }
+    }
+    return {
+        checkedEscrows: escrows.length,
+        heldLedgerExact: heldLedger,
+        heldExpectedExact: heldExpected,
+        residualExact: heldLedger.minus(heldExpected),
+        exceptions,
+        reconciled: exceptions.length === 0 && heldLedger.eq(heldExpected),
+    };
+}
+
 module.exports = {
     GhsWalletError,
+    ghsEscrowHoldReconciliation,
     creditNativeGhs,
     debitNativeGhs,
     ghsWalletReconciliation,
