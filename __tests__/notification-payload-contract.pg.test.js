@@ -4,8 +4,10 @@
 //
 // Pins the documented contract (docs/notification-payload-contract.md):
 //   A. Every NotificationCategory enum value survives the service's
-//      normalization (STOREFRONT was previously dropped to GENERAL);
-//      unknown categories fail safe to GENERAL.
+//      normalization (STOREFRONT was previously dropped to GENERAL); the
+//      legacy labels MARKETPLACE / MARKET / TRADE land on the enum value they
+//      name (STOREFRONT / MONEY / MONEY), never GENERAL; anything else still
+//      persists as GENERAL but is logged.
 //   B. The four repaired producers persist schema-valid notifications:
 //      1. counterProposeReservation  — was a PrismaClientValidationError on
 //         nonexistent `type`/`metadata` columns + invalid `MARKETPLACE`
@@ -37,11 +39,13 @@ const hasDb = !!process.env.TEST_DATABASE_URL;
 const describeOrSkip = hasDb ? describe : describe.skip;
 if (!hasDb) console.warn('[notification-payload-contract.test] TEST_DATABASE_URL not set — DB suites skipped.');
 
-// The Prisma NotificationCategory enum, mirrored exactly.
-const ENUM_CATEGORIES = [
-    'GENERAL', 'SECURITY_ACCOUNT', 'VENDOR_PRIORITY', 'ADMIN_SYSTEM', 'MONEY',
-    'SOCIAL', 'CHAT', 'SYSTEM', 'VAULT', 'SUSU', 'SMART_ROUTE', 'AUCTION', 'STOREFRONT',
-];
+// The Prisma NotificationCategory enum, read from the schema itself so the
+// service's list cannot drift from it unnoticed.
+const ENUM_CATEGORIES = (() => {
+    const schema = fs.readFileSync(path.join(__dirname, '..', 'prisma', 'schema.prisma'), 'utf8');
+    const block = /enum NotificationCategory \{([\s\S]*?)\}/.exec(schema)[1];
+    return block.split(/\r?\n/).map((l) => l.replace(/\/\/.*$/, '').trim()).filter(Boolean);
+})();
 
 // ── A. Category normalization (unit, always runs) ─────────────────────────
 describe('NotificationService category normalization', () => {
@@ -66,12 +70,33 @@ describe('NotificationService category normalization', () => {
         expect(created[0].category).toBe(category);
     });
 
-    test('unknown categories fail safe to GENERAL (legacy/typo tolerance)', async () => {
+    test('the service category list is exactly the schema enum', () => {
+        const { NOTIFICATION_CATEGORIES } = require('../services/notificationService');
+        expect([...NOTIFICATION_CATEGORIES].sort()).toEqual([...ENUM_CATEGORIES].sort());
+    });
+
+    test('legacy MARKETPLACE / MARKET / TRADE labels land on their real category, never GENERAL', async () => {
         const { svc, created } = makeService();
-        await svc.sendNotification({ userId: 1, title: 't', body: 'b', category: 'TRADE', actionPayload: {} });
-        await svc.sendNotification({ userId: 1, title: 't', body: 'b', category: 'MARKET', actionPayload: {} });
         await svc.sendNotification({ userId: 1, title: 't', body: 'b', category: 'MARKETPLACE', actionPayload: {} });
-        expect(created.map((d) => d.category)).toEqual(['GENERAL', 'GENERAL', 'GENERAL']);
+        await svc.sendNotification({ userId: 1, title: 't', body: 'b', category: 'MARKET', actionPayload: {} });
+        await svc.sendNotification({ userId: 1, title: 't', body: 'b', category: 'TRADE', actionPayload: {} });
+        expect(created.map((d) => d.category)).toEqual(['STOREFRONT', 'MONEY', 'MONEY']);
+    });
+
+    test('an unknown category still persists as GENERAL, and is logged rather than silent', async () => {
+        const logger = require('../src/config/logger');
+        const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+        try {
+            const { svc, created } = makeService();
+            await svc.sendNotification({ userId: 1, title: 't', body: 'b', category: 'NOT_A_CATEGORY', actionPayload: {} });
+            expect(created.map((d) => d.category)).toEqual(['GENERAL']);
+            expect(warn).toHaveBeenCalledWith(
+                expect.objectContaining({ category: 'NOT_A_CATEGORY' }),
+                expect.stringContaining('unknown notification category'),
+            );
+        } finally {
+            warn.mockRestore();
+        }
     });
 
     test('missing actionPayload deep-links safely to home', async () => {
@@ -125,7 +150,9 @@ describe('Notification producer static invariants', () => {
         // etc.) own their own category strings and are out of scope here.
         const offenders = [];
         const enumSet = new Set(ENUM_CATEGORIES);
-        const blockRe = /(?:notification\.create\(\s*\{\s*data:\s*\{|sendNotification\(\s*\{)([\s\S]{0,1200}?)\n\s*\}\s*\)?/g;
+        // notify({...}) and notifyBestEffort(prisma, {...}) are the wrappers the
+        // reservation paths put around the same two writes.
+        const blockRe = /(?:notification\.create\(\s*\{\s*data:\s*\{|sendNotification\(\s*\{|\bnotify\(\s*\{|notifyBestEffort\(\s*[\w.]+\s*,\s*\{)([\s\S]{0,1200}?)\r?\n\s*\}\s*\)?/g;
         const catRe = /category:\s*['"]([A-Z_]+)['"]/;
         for (const file of sources) {
             const src = fs.readFileSync(file, 'utf8');
@@ -232,7 +259,7 @@ describeOrSkip('Notification payload contract — repaired producers (DB)', () =
         const notifs = await prisma.notification.findMany({ where: { userId: customer.id } });
         expect(notifs).toHaveLength(1);
         const n = notifs[0];
-        expect(n.category).toBe('GENERAL');
+        expect(n.category).toBe('STOREFRONT');
         expect(n.title).toContain('proposed an alternative time');
         expect(n.actionPayload).toMatchObject({
             action: 'COUNTER_PROPOSAL',
@@ -269,7 +296,7 @@ describeOrSkip('Notification payload contract — repaired producers (DB)', () =
 
         const notifs = await prisma.notification.findMany({ where: { userId: biz.userId } });
         expect(notifs).toHaveLength(1);
-        expect(notifs[0].category).toBe('GENERAL');
+        expect(notifs[0].category).toBe('STOREFRONT');
         expect(notifs[0].body).toContain('accepted your proposed alternative');
         expect(notifs[0].actionPayload).toMatchObject({
             action: 'COUNTER_PROPOSAL_ACCEPTED',
@@ -395,7 +422,7 @@ describeOrSkip('Notification payload contract — repaired producers (DB)', () =
         const notifs = await prisma.notification.findMany({ where: { userId: owner.id } });
         expect(notifs).toHaveLength(1);
         const n = notifs[0];
-        expect(n.category).toBe('GENERAL');
+        expect(n.category).toBe('STOREFRONT');
         expect(n.body).toContain('4★');
         expect(n.actionPayload).toMatchObject({
             action: 'REVIEW_RECEIVED',

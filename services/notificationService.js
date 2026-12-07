@@ -17,6 +17,19 @@
 const logger = require('../src/config/logger');
 const { sendPushNotification } = require('../utils/firebaseService');
 
+const NOTIFICATION_CATEGORIES = Object.freeze([
+    'GENERAL', 'SECURITY_ACCOUNT', 'VENDOR_PRIORITY', 'ADMIN_SYSTEM', 'MONEY', 'SOCIAL',
+    'CHAT', 'SYSTEM', 'VAULT', 'SUSU', 'SMART_ROUTE', 'AUCTION', 'STOREFRONT',
+]);
+
+// MARKETPLACE: marketplace bookings, reviews and storefront events are STOREFRONT.
+// MARKET: USDC/GHS rate events are MONEY. TRADE: P2P trade events are MONEY.
+const LEGACY_CATEGORY_ALIASES = Object.freeze({
+    MARKETPLACE: 'STOREFRONT',
+    MARKET: 'MONEY',
+    TRADE: 'MONEY',
+});
+
 class NotificationService {
     constructor(prisma, io) {
         this.prisma           = prisma;
@@ -449,24 +462,28 @@ class NotificationService {
     // converges safely with concurrent markAsRead (independent columns).
     async dismissNotification(notificationId, userId) {
         const parsedUserId = parseInt(userId, 10);
-        // Owner-scoped mutation: the row is fetched (and later updated)
-        // keyed by BOTH id and owner. A notification that belongs to another
-        // user is indistinguishable from one that does not exist — same
-        // honest 404, no existence disclosure through a 403.
-        const notification = await this.prisma.notification.findFirst({
-            where: { id: notificationId, userId: parsedUserId }
+        const owned = { id: String(notificationId), userId: parsedUserId };
+        // Owner-scoped mutation: every statement is keyed by BOTH id and
+        // owner. A notification that belongs to another user is
+        // indistinguishable from one that does not exist — same honest 404,
+        // no existence disclosure through a 403.
+        //
+        // Write-once audit field: the first dismissal stamps dismissedAt in a
+        // single conditional UPDATE (dismissedAt IS NULL), so two concurrent
+        // dismissals cannot both stamp it; a repeat dismissal changes nothing.
+        // Read state is never touched by dismissal.
+        await this.prisma.notification.updateMany({
+            where: { ...owned, dismissedAt: null },
+            data: { isDismissed: true, dismissedAt: new Date() }
         });
-        if (!notification) throw new Error('Notification not found');
-
-        // Idempotent: re-dismissing an already-dismissed row preserves the
-        // FIRST dismissal timestamp (audit field is write-once) and only
-        // re-asserts the flag; read state is never touched by dismissal.
-        const data = { isDismissed: true };
-        if (!notification.isDismissed) data.dismissedAt = new Date();
-        return this.prisma.notification.update({
-            where: { id: notification.id },
-            data
-        });
+        const row = await this.prisma.notification.findFirst({ where: owned });
+        if (!row) throw new Error('Notification not found');
+        if (!row.isDismissed) {
+            // A stamped row whose flag was cleared by hand: re-assert the flag
+            // and keep the original stamp.
+            return this.prisma.notification.update({ where: { id: row.id }, data: { isDismissed: true } });
+        }
+        return row;
     }
 
     // =========================================================================
@@ -474,12 +491,24 @@ class NotificationService {
     // =========================================================================
 
     _normalizeCategory(category) {
-        // Must mirror the Prisma NotificationCategory enum exactly. STOREFRONT was
-        // previously missing here, so a legitimate enum category was silently
-        // downgraded to GENERAL at the persistence boundary.
-        const valid = ['GENERAL', 'SECURITY_ACCOUNT', 'VENDOR_PRIORITY', 'ADMIN_SYSTEM', 'MONEY', 'SOCIAL', 'CHAT', 'SYSTEM', 'VAULT', 'SUSU', 'SMART_ROUTE', 'AUCTION', 'STOREFRONT'];
-        return valid.includes(category) ? category : 'GENERAL';
+        // Must mirror the Prisma NotificationCategory enum exactly (the
+        // payload-contract suite checks it against prisma/schema.prisma).
+        // STOREFRONT was once missing here, so a real enum category was
+        // silently downgraded to GENERAL at the persistence boundary.
+        if (NOTIFICATION_CATEGORIES.includes(category)) return category;
+        // Labels some producers used that are not enum values. Each one names
+        // something the enum already has a category for, so it is filed there
+        // rather than quietly becoming GENERAL.
+        if (Object.prototype.hasOwnProperty.call(LEGACY_CATEGORY_ALIASES, category)) {
+            return LEGACY_CATEGORY_ALIASES[category];
+        }
+        // Anything else is a producer bug. It still persists (a lost
+        // notification is worse), but it is logged, never silent.
+        logger.warn({ category }, '[NotificationService] unknown notification category stored as GENERAL');
+        return 'GENERAL';
     }
 }
 
 module.exports = NotificationService;
+module.exports.NOTIFICATION_CATEGORIES = NOTIFICATION_CATEGORIES;
+module.exports.LEGACY_CATEGORY_ALIASES = LEGACY_CATEGORY_ALIASES;

@@ -2,8 +2,11 @@
 
 Single source of truth for the notification payload ecosystem. There is exactly
 one taxonomy: the Prisma `NotificationCategory` enum. Producers must emit only
-these categories; unknown values fail safe to `GENERAL` at the persistence
-boundary (`services/notificationService.js` `_normalizeCategory`).
+these categories. At the persistence boundary
+(`services/notificationService.js` `_normalizeCategory`) the legacy labels
+`MARKETPLACE`, `MARKET` and `TRADE` are filed under the enum value they name
+(`STOREFRONT`, `MONEY`, `MONEY`); any other unknown value persists as `GENERAL`
+and is logged as a producer bug.
 
 The single payload authority is `notificationService.sendNotification`
 (and, for worker paths, `prisma.notification.create` with the same shape).
@@ -25,11 +28,11 @@ The canonical payload shape is a deep-link envelope:
 
 | Category | Intended meaning | Representative emitters |
 | --- | --- | --- |
-| `GENERAL` | catch-all / user-facing lifecycle events without a dedicated category | reservation counter-proposal, business order events, transit reminders, withdrawal review notice, trade chat/accept updates |
+| `GENERAL` | catch-all / user-facing lifecycle events without a dedicated category | business order events, transit reminders, withdrawal review notice, trade chat updates |
 | `SECURITY_ACCOUNT` | account-security and account-state events: logins, password changes, 2FA, KYC, dispute resolution | `securityController`, `adminController` (KYC_STATUS/ACCOUNT_STATUS), `notificationService.formatDisputeUpdated`, `disputeResolutionService` |
 | `VENDOR_PRIORITY` | vendor-facing alerts requiring attention | trade-request notifications to vendors (`tradeRoutes`), vendor application results |
 | `ADMIN_SYSTEM` | admin operations console events (war room, queue) | `queueController`, `adminController` war-room emits |
-| `MONEY` | deposits, withdrawals, transfers, invoices, escrow events | `walletController`, invoice/payment services, escrow lifecycle |
+| `MONEY` | deposits, withdrawals, transfers, invoices, escrow events, P2P trade events, rate alerts | `walletController`, invoice/payment services, escrow lifecycle, socket trade-accept (`connectionHandler`), `rateAlertService` |
 | `SOCIAL` | friend requests, follows, story reactions, referrals | `friendController`, `storyController`, referral service |
 | `CHAT` | direct conversation messages | conversation/socket message paths (`OPEN_CHAT`) |
 | `SYSTEM` | platform-wide announcements | `adminController` broadcasts |
@@ -37,7 +40,7 @@ The canonical payload shape is a deep-link envelope:
 | `SUSU` | susu cycle events | susu services (`OPEN_SUSU`, `OPEN_SUSU_INVITE`, `OPEN_DEPOSIT_FOR_SUSU`, `OPEN_SUSU_CONTRACT`) |
 | `SMART_ROUTE` | smart-route execution events | r19 smart-route execution snapshot |
 | `AUCTION` | auction lifecycle | `auctionController` (`OPEN_AUCTION`) |
-| `STOREFRONT` | storefront / retail checkout events | retail checkout integrity paths |
+| `STOREFRONT` | storefront, retail checkout and marketplace booking events | retail checkout integrity paths, reservation counter-proposal / acceptance / ID check-in / expiry (`reservationController`, `reservationNoShowWorker`), business review received (`businessReviewService`) |
 
 Frontend mapping (verified in `AZM-frontend lib/models/notification_model.dart`):
 the shipped client enum knows the 8 original categories; `VAULT`, `SUSU`,
@@ -114,9 +117,11 @@ crashes an older client.
 
 - Missing `actionPayload` → stored as `{ route: '/', action: 'OPEN_HOME' }`
   (`_ensureDeepLink`): the notification lists normally and taps to home.
-- Unknown `category` string → fails safe to `GENERAL`, never rejected (legacy
-  rows emitted before this audit — e.g. historical `TRADE`/`MARKET` literals —
-  all persisted as `GENERAL` and are indistinguishable from new emissions).
+- Legacy `category` labels → `MARKETPLACE` is stored as `STOREFRONT`, `MARKET`
+  and `TRADE` as `MONEY`. Rows written before this change with those labels
+  were stored as `GENERAL`; they are not rewritten.
+- Any other unknown `category` string → persists as `GENERAL` (a lost
+  notification is worse) and is logged with the offending value, never silent.
 - Missing required fields (`userId`, `title`, `body`) → the create fails loudly
   in dev/CI; producers that must not fail their request wrap in
   `.catch()` with a structured log (never a silent swallow — see the
@@ -153,5 +158,6 @@ crashes an older client.
 Plus the normalization repair: `STOREFRONT` was missing from the
 `_normalizeCategory` allow-list, so a legitimate enum category was silently
 downgraded to `GENERAL` at the persistence boundary — now pinned by test, along
-with the category-literal alignment (`TRADE` → `SECURITY_ACCOUNT`/`GENERAL`,
-`MARKET` → `GENERAL`) that makes emitted labels match what actually persists.
+with the category-literal alignment: dispute resolution `TRADE` →
+`SECURITY_ACCOUNT`, socket trade-accept `TRADE` → `MONEY`, rate alert `MARKET` →
+`MONEY`, and every reservation / review `MARKETPLACE` → `STOREFRONT`.

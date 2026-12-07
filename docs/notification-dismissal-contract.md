@@ -30,8 +30,10 @@ contract.
 | Case | Status | Body |
 |---|---|---|
 | Newly/already dismissed (idempotent) | `200` | `{ success: true, notification: { id, isRead, isDismissed, dismissedAt } }` |
-| Unknown notification | `404` | `{ success: false, message: "Notification not found" }` |
-| Another user's notification | `403` | `{ success: false, message: "Not authorized" }` |
+| Unknown notification, or another user's | `404` | `{ success: false, message: "Notification not found" }` (no existence disclosure) |
+
+`dismissedAt` is written once, by the first dismissal, in one conditional
+update; a repeat or concurrent dismissal never moves it.
 
 Unchanged: `GET /api/notifications` (now filters `isDismissed: false`),
 `GET /api/notifications/unread-count` (same filter), `PATCH /:id/read`,
@@ -43,15 +45,15 @@ Additive columns `Notification.isDismissed` (BOOLEAN NOT NULL DEFAULT
 false, backfilled) and `Notification.dismissedAt` (TIMESTAMP(3) NULL)
 plus the `(userId, isDismissed)` index, provisioned per repo convention
 by `infra/install-notification-dismissal-overlay.js` (idempotent,
-fail-closed pg_catalog validation), wired into `npm run release`,
-boot-time autoRelease, the CI workflow and DEPLOY_RUNBOOK.md. Verified
-twice on a disposable database (create-from-empty + re-run no-op).
+fail-closed pg_catalog validation), wired into `npm run release` (the
+33-command chain in DEPLOY_RUNBOOK.md) and both CI lanes (`test.yml`,
+`financial-durability.yml`). It is not run at boot.
 
 ## Test authority
 
 `__tests__/notification-dismissal.test.js` — 9/9 real-PostgreSQL tests
-over the mounted route stack with canonical JWTs: ownership (403 on
-foreign rows), honest 404, list/count consistency, idempotent repeat,
+over the mounted route stack with canonical JWTs: ownership (the same 404
+for foreign rows as for unknown ids), list/count consistency, idempotent repeat,
 read/dismiss convergence both orders, socket event on the owner room,
 record-and-payload preservation, markAllAsRead consistency,
 unreadOnly hiding. Seed-scoped cleanup; no global truncation.

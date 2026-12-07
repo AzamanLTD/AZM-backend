@@ -234,7 +234,7 @@ function setupSocketHandlers(io, deps) {
                     userId:        trade.userId,
                     title:         'Trade Accepted',
                     body:          `Vendor accepted your order #${tradeId}. Complete payment to continue.`,
-                    category:      'GENERAL', // 'TRADE' is not a NotificationCategory value; GENERAL is what actually persisted
+                    category:      'MONEY', // a P2P trade event; 'TRADE' is not a NotificationCategory value
                     actionPayload: { action: 'OPEN_TRADE', tradeId: String(tradeId) }
                 });
                 pushIfOffline(

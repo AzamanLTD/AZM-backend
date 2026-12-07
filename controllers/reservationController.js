@@ -401,7 +401,7 @@ exports.checkInById = async (req, res) => {
                 title: 'You were checked in by ID check',
                 body: (result.businessName || 'Your hotel') + ' checked your ID and checked you in. '
                     + (result.paymentHeld ? 'Was this you? Confirm it or report it in Orders & bookings.' : 'Enjoy your stay.'),
-                category: 'MARKETPLACE',
+                category: 'STOREFRONT',
                 actionPayload: { route: '/bookings?tab=reservations', reservationId: result.reservation.id },
             });
         }
@@ -719,11 +719,12 @@ exports.counterProposeReservation = async (req, res) => {
         // (PrismaClientValidationError AFTER the reservation update had already
         // committed, so the customer saw a 500 on a request that actually
         // succeeded and the business side got nothing). The event type rides
-        // inside actionPayload (the model's Json column) and the category uses
-        // a real enum value, matching the transit-reminder remediation (#270).
+        // inside actionPayload (the model's Json column) and the category is the
+        // real enum value for marketplace bookings, STOREFRONT (transit-reminder
+        // remediation #270 precedent).
         await notifyBestEffort(req.prisma, {
             userId: reservation.customerId,
-            category: 'GENERAL',
+            category: 'STOREFRONT',
             title: `${reservation.businessProfile.businessName} proposed an alternative time`,
             body: message || `The business has proposed ${new Date(proposedStartDatetime).toLocaleString()}. Tap to review.`,
             actionPayload: {
@@ -804,7 +805,7 @@ exports.acceptCounterProposal = async (req, res) => {
         if (counterBizOwner) {
             await notifyBestEffort(req.prisma, {
                 userId: counterBizOwner.userId,
-                category: 'GENERAL',
+                category: 'STOREFRONT',
                 title: 'Counter-proposal accepted',
                 body: 'The customer accepted your proposed alternative time.',
                 actionPayload: {

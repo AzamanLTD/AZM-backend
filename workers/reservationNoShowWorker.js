@@ -391,7 +391,7 @@ const sweepUnansweredRequests = async (prisma, { now = new Date(), pageSize = 10
                     title: 'Your request was not confirmed',
                     body: `${r.reservationRef}: the business did not confirm in time, so the request was closed. `
                         + 'Anything you paid for it is back in your wallet.',
-                    category: 'MARKETPLACE',
+                    category: 'STOREFRONT',
                     actionPayload: { route: '/bookings?tab=reservations' },
                 });
             } catch (_) { /* the expiry stands either way */ }
@@ -402,7 +402,7 @@ const sweepUnansweredRequests = async (prisma, { now = new Date(), pageSize = 10
                         userId: business.userId,
                         title: 'A request expired',
                         body: `${r.reservationRef} was not confirmed in time, so it was closed and the time is free again.`,
-                        category: 'MARKETPLACE',
+                        category: 'STOREFRONT',
                         actionPayload: { route: '/business/notifications', reservationId: r.id },
                     });
                 }

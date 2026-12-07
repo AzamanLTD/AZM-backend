@@ -123,7 +123,7 @@ const createReview = async (prisma, {
           await prisma.notification.create({
               data: {
                   userId: business.userId,
-                  category: 'GENERAL',
+                  category: 'STOREFRONT',
                   title: 'New review',
                   body: `${r}★ review from a customer.`,
                   actionPayload: {

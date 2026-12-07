@@ -130,10 +130,7 @@ exports.dismissNotification = async (req, res) => {
         if (error.message === 'Notification not found') {
             return res.status(404).json({ success: false, message: error.message });
         }
-        if (error.message === 'Not authorized') {
-            return res.status(403).json({ success: false, message: error.message });
-        }
-        res.status(500).json({ success: false, message: error.message });
+        res.status(500).json({ success: false, message: 'Could not dismiss the notification.' });
     }
 };
 
