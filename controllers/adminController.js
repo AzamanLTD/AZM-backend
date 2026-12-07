@@ -14,6 +14,7 @@ const financeService = require('../services/finance.service');
 const nativeGhsWithdrawalService = require('../src/services/nativeGhsWithdrawalService');
 const { resolvePayoutOwner } = require('../services/payoutProviderOwnership');
 const { recordReconciliationException } = require('../services/reconciliationExceptionService');
+const { withdrawalNoticeFigure } = require('../utils/withdrawalNoticeAmount');
 
 /**
  * Helper: retrieve the singleton NotificationService from app context.
@@ -1621,11 +1622,15 @@ exports.approveWithdrawal = async (req, res) => {
             });
         }
 
-        // Notify user
+        // Notify user. Same figure rule as the rejection notice: a native-GHS
+        // payout's `amount` is a zero USDC mirror and must never be shown.
+        const approvedFigure = withdrawalNoticeFigure(withdrawal);
         await _getNotificationService(req).sendNotification({
             userId: withdrawal.userId,
             title: 'Withdrawal Approved',
-            body: `Your withdrawal of ${withdrawal.amount} ${withdrawal.payoutMethod} has been approved and is being processed.`,
+            body: approvedFigure
+                ? `Your withdrawal of ${approvedFigure} has been approved and is being processed.`
+                : 'Your withdrawal has been approved and is being processed.',
             category: 'GENERAL',
             actionPayload: { action: 'WITHDRAWAL_STATUS', withdrawalId: String(withdrawalId), status: 'APPROVED' }
         });
@@ -1783,7 +1788,7 @@ exports.rejectWithdrawal = async (req, res) => {
                 throw err;
             }
 
-            await _notifyRejection(req, { withdrawal, withdrawalId, reason, io, emitBalanceUpdate, refundedAmount: reversed.refundedAmount });
+            await _notifyRejection(req, { withdrawal, withdrawalId, reason, io, emitBalanceUpdate, refundedAmount: reversed.refundedAmount, refundedCurrency: reversed.refundedCurrency });
 
             await audit(prisma, {
                 actorId: req.user.id, actorName: req.user.username,
@@ -2120,12 +2125,17 @@ async function _rejectionSafetyGate(prisma, withdrawal, canonical) {
     return { safe: true };
 }
 
-async function _notifyRejection(req, { withdrawal, withdrawalId, reason, io, emitBalanceUpdate, refundedAmount }) {
-    const prisma = req.app.get('prisma');
+async function _notifyRejection(req, { withdrawal, withdrawalId, reason, io, emitBalanceUpdate, refundedAmount, refundedCurrency }) {
+    // A native-GHS payout's `amount` is a zero USDC mirror; the figure comes
+    // from what was refunded (or amountGhs). With no known figure the notice
+    // is worded without one rather than saying 0.
+    const figure = withdrawalNoticeFigure(withdrawal, { refundedAmount, refundedCurrency });
     await _getNotificationService(req).sendNotification({
         userId: withdrawal.userId,
         title: 'Withdrawal Rejected',
-        body: `Your withdrawal of ${withdrawal.amount} was rejected: ${reason}. Funds have been returned to your wallet.`,
+        body: figure
+            ? `Your withdrawal of ${figure} was rejected: ${reason}. Funds have been returned to your wallet.`
+            : `Your withdrawal was rejected: ${reason}. Funds have been returned to your wallet.`,
         category: 'GENERAL',
         actionPayload: { action: 'WITHDRAWAL_STATUS', withdrawalId: String(withdrawalId), status: 'REJECTED' }
     });
@@ -3034,7 +3044,7 @@ exports.resolveManualReview = async (req, res) => {
                 throw err;
             }
 
-            await _notifyRejection(req, { withdrawal, withdrawalId, reason, io, emitBalanceUpdate, refundedAmount: reversed.refundedAmount });
+            await _notifyRejection(req, { withdrawal, withdrawalId, reason, io, emitBalanceUpdate, refundedAmount: reversed.refundedAmount, refundedCurrency: reversed.refundedCurrency });
 
             await audit(prisma, {
                 actorId: req.user.id, actorName: req.user.username,
