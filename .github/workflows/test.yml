@@ -290,6 +290,15 @@ jobs:
         # Marketplace personalisation (Backend E): Notification.isDismissed /
         # dismissedAt + index. Mirrors the release chain (npm run release).
         run: node infra/install-notification-dismissal-overlay.js
+      - name: Install business bookmark overlay
+        # Marketplace personalisation (Backend A): BusinessBookmark table
+        # behind /api/bookmarks. Mirrors the release chain (npm run release).
+        run: node infra/install-business-bookmark-overlay.js
+
+      - name: Install business recommendation feedback overlay
+        # Marketplace personalisation (Backend D): per-user "Show less"
+        # feedback table. Mirrors the release chain (npm run release).
+        run: node infra/install-business-recommendation-feedback-overlay.js
 
       - name: Install provider-observation claim (§WP-I cross-path single use)
         run: node infra/install-provider-observation-claim.js
