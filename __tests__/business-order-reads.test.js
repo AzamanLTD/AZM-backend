@@ -85,6 +85,53 @@ describe('GET /api/business/orders/:orderId', () => {
     });
 });
 
+describe("the order's escrow, in its own currency", () => {
+    // A cedi escrow keeps its money and Azaman's fee in amountGhs / feeGhs
+    // with the USDC pair NULL; the order read left those out, so the portal
+    // could not show the fee on a cedi sale.
+    const read = async (escrow) => {
+        const prisma = schemaCheckedPrisma({
+            businessOrder: { findUnique: async () => ({ ...ORDER, escrow }) },
+            businessProfile: { findUnique: async () => null, findFirst: async () => null },
+            businessEmployee: { findFirst: async () => null },
+        });
+        let body;
+        await controller.getOrder({ app: { get: () => prisma }, user: { id: 40 }, params: { orderId: 'o-1' } },
+            { status() { return this; }, json(b) { body = b; return this; } });
+        return { body: JSON.parse(JSON.stringify(body)), prisma };
+    };
+
+    test("the read asks for the escrow's currency and cedi amount and fee", async () => {
+        const { prisma } = await read(null);
+        const args = prisma.calls.find((c) => c.model === 'businessOrder').args;
+        expect(args.include.escrow.select).toEqual(expect.objectContaining({
+            currency: true, amountGhs: true, feeGhs: true, amountUsdc: true, feeUsdc: true,
+        }));
+    });
+
+    test('a cedi escrow answers with its cedi amount and fee, and no USDC', async () => {
+        const { body } = await read({
+            id: 'e-1', status: 'FUNDED', currency: 'GHS',
+            amountGhs: new Prisma.Decimal('130.00'), feeGhs: new Prisma.Decimal('3.25'),
+            amountUsdc: null, feeUsdc: null,
+        });
+        expect(body.order.escrow).toEqual(expect.objectContaining({
+            currency: 'GHS', amountGhs: '130', feeGhs: '3.25', amountUsdc: null, feeUsdc: null,
+        }));
+    });
+
+    test('a USDC escrow answers null for the cedi fields, never 0', async () => {
+        const { body } = await read({
+            id: 'e-2', status: 'FUNDED', currency: null,
+            amountGhs: null, feeGhs: null,
+            amountUsdc: new Prisma.Decimal('10'), feeUsdc: new Prisma.Decimal('0.25'),
+        });
+        expect(body.order.escrow.amountGhs).toBeNull();
+        expect(body.order.escrow.feeGhs).toBeNull();
+        expect(body.order.escrow.currency).toBeNull();
+    });
+});
+
 describe('walk-in sales in order lists', () => {
     const WALK_IN = {
         id: 'o-walk', businessProfileId: 'bp-1', customerId: null, customer: null, status: 'COMPLETED',
