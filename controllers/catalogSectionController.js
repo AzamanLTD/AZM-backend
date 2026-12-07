@@ -5,6 +5,7 @@
 
 const logger = require('../src/config/logger');
 const priceService = require('../services/businessPriceService');
+const { normalizeWindowValue } = require('../services/menuAvailabilityService');
 
 // ── Owner: create section ─────────────────────────────────────────────────────
 /**
@@ -36,6 +37,11 @@ exports.createSection = async (req, res) => {
         const { name, description, displayOrder, availableFrom, availableTo, imageUrl, locationId } = req.body;
         if (!name || !String(name).trim())
             return res.status(400).json({ success: false, message: 'Section name is required.' });
+        // Serving times are enforced at order time, so they must be readable.
+        const fromCheck = normalizeWindowValue(availableFrom);
+        const toCheck = normalizeWindowValue(availableTo);
+        const windowError = fromCheck.error || toCheck.error;
+        if (windowError) return res.status(400).json({ success: false, code: 'INVALID_SERVING_TIME', message: windowError });
 
         const section = await prisma.catalogSection.create({
             data: {
@@ -43,8 +49,8 @@ exports.createSection = async (req, res) => {
                 name:              String(name).trim().slice(0, 100),
                 description:       description ? String(description).trim().slice(0, 300) : null,
                 displayOrder:      parseInt(displayOrder, 10) || 0,
-                availableFrom:     availableFrom || null,
-                availableTo:       availableTo   || null,
+                availableFrom:     fromCheck.value ?? null,
+                availableTo:       toCheck.value ?? null,
                 imageUrl:          imageUrl      || null,
                 locationId:        locationId    || null,
             },
@@ -98,6 +104,12 @@ exports.updateSection = async (req, res) => {
             if (ALLOWED.includes(k)) data[k] = v;
         }
         if (data.name) data.name = String(data.name).trim().slice(0, 100);
+        for (const field of ['availableFrom', 'availableTo']) {
+            if (!(field in data)) continue;
+            const checked = normalizeWindowValue(data[field]);
+            if (checked.error) return res.status(400).json({ success: false, code: 'INVALID_SERVING_TIME', message: checked.error });
+            data[field] = checked.value;
+        }
 
         const section = await prisma.catalogSection.update({ where: { id: sectionId }, data });
         return res.status(200).json({ success: true, section });
@@ -190,7 +202,18 @@ exports.getPublicMenu = async (req, res) => {
         // shown so customers see the full menu, and ordering it is refused
         // with ITEM_SOLD_OUT (services/menuAvailabilityService).
         const menuItemView = (p) => ({ ...publicProductView(p), soldOut: p.isAvailable === false });
-        const sectionsOut = sections.map((s) => ({ ...s, products: (s.products || []).map(menuItemView) }));
+        // availableNow: is the section inside its serving window right now
+        // (availableFrom/availableTo, "HH:mm" in Africa/Accra time)? A
+        // section with no window is always serving. Ordering a dish from a
+        // section that is not serving is refused with
+        // ITEM_OUTSIDE_SERVING_HOURS. Dishes in no section are never limited.
+        const { sectionAvailableNow } = require('../services/menuAvailabilityService');
+        const menuNow = new Date();
+        const sectionsOut = sections.map((s) => ({
+            ...s,
+            availableNow: sectionAvailableNow(s, menuNow),
+            products: (s.products || []).map(menuItemView),
+        }));
         const uncategorisedOut = uncategorised.map(menuItemView);
 
         // Authoritative GHS listing price per item: the same shared resolver
