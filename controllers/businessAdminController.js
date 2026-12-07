@@ -10,6 +10,7 @@
 //   POST /api/admin/businesses/:bizId/suspend      body: { reason }
 const logger = require('../src/config/logger');
 //   POST /api/admin/businesses/:bizId/unsuspend
+//   PUT  /api/admin/businesses/:bizId/featured     body: { featured, featuredUntil? }
 //
 // :bizId is the public BIZ-XXXXXXXXX identifier (BusinessProfile.bizId), not the
 // internal uuid.
@@ -74,6 +75,8 @@ exports.getBusinesses = async (req, res) => {
                     isVerified: true,
                     isSuspended: true,
                     suspendReason: true,
+                    isFeatured: true,
+                    featuredUntil: true,
                     totalEscrows: true,
                     completedEscrows: true,
                     totalVolume: true,
@@ -84,7 +87,11 @@ exports.getBusinesses = async (req, res) => {
             prisma.businessProfile.count({ where }),
         ]);
 
-        const businesses = rows.map(({ user, ...b }) => ({ ...b, owner: user }));
+        // `featured` is the marketplace read rule (services/marketplace/
+        // featuredBusiness): what the app shows now, next to the stored flag.
+        const { isFeaturedNow } = require('../services/marketplace/featuredBusiness');
+        const now = new Date();
+        const businesses = rows.map(({ user, ...b }) => ({ ...b, featured: isFeaturedNow(b, now), owner: user }));
 
         return res.status(200).json({
             success: true,
@@ -125,6 +132,41 @@ exports.suspendBusiness = async (req, res) => {
     } catch (error) {
         logger.error({ err: error }, '[suspendBusiness] error');
         return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// =============================================================================
+// PUT /api/admin/businesses/:bizId/featured
+//   body: { featured: true, featuredUntil?: ISO date-time | null }
+//       | { featured: false }
+//
+// Sets or clears the marketplace banner flag. A business is shown as featured
+// while the flag is on and featuredUntil is null or still ahead
+// (services/marketplace/featuredBusiness). The change and its AuditLog row
+// (BUSINESS_FEATURED / BUSINESS_UNFEATURED, with before and after) commit
+// together. Guarded by business.manage in routes/adminRoutes.js.
+// =============================================================================
+exports.setBusinessFeatured = async (req, res) => {
+    const prisma = req.app.get('prisma');
+    const {
+        FeaturedBusinessError, parseFeaturedRequest, setBusinessFeatured,
+    } = require('../services/marketplace/featuredBusiness');
+    try {
+        const { isFeatured, featuredUntil } = parseFeaturedRequest(req.body);
+        const business = await setBusinessFeatured(prisma, {
+            bizId: req.params.bizId,
+            isFeatured,
+            featuredUntil,
+            actor: req.user,
+            ipAddress: req.ip,
+        });
+        return res.status(200).json({ success: true, business });
+    } catch (error) {
+        if (error instanceof FeaturedBusinessError) {
+            return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+        }
+        logger.error({ err: error }, '[setBusinessFeatured] error');
+        return res.status(500).json({ success: false, message: 'The featured flag could not be changed. Try again.' });
     }
 };
 

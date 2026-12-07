@@ -278,7 +278,15 @@ const searchBusinesses = async (prisma, { query, category, verified, limit, curs
         }
     }
 
-    return { rows: rows.map(_withEscrowProtectionCapability), hasMore, nextCursor };
+    // Marketplace banner: `featured` from the one read rule (flag on, and no
+    // end or an end still ahead); the stored columns are not published.
+    const { withPublicFeatured } = require('./marketplace/featuredBusiness');
+    const now = new Date();
+    return {
+        rows: rows.map((row) => withPublicFeatured(_withEscrowProtectionCapability(row), now)),
+        hasMore,
+        nextCursor,
+    };
 };
 
 // =============================================================================

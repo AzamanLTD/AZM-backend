@@ -151,6 +151,7 @@ router.get('/:bizId/reviews',                         invoiceCtrl.listReviews); 
 // Static /catalog/* paths and the two-segment /:bizId/menu lookup, all declared
 // before the /:bizId single-segment catch-all below.
 router.get('/:bizId/menu',                     catalogCtrl.getPublicMenu);          // public
+router.get('/:bizId/experience',               ctrl.getPublicExperience);           // public — vertical the app opens the store into
 router.get('/catalog/sections',                protect, catalogCtrl.listMySections);
 router.post('/catalog/sections',               protect, catalogCtrl.createSection);
 router.patch('/catalog/sections/:sectionId',   protect, catalogCtrl.updateSection);

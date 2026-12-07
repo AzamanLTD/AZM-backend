@@ -508,6 +508,9 @@ const businessAdminCtrl = require('../controllers/businessAdminController');
 router.get('/businesses',                    requireEffectiveAdminRole(), businessAdminCtrl.getBusinesses);
 router.post('/businesses/:bizId/suspend',    requireEffectivePermission('business.manage'), businessAdminCtrl.suspendBusiness);
 router.post('/businesses/:bizId/unsuspend',  requireEffectivePermission('business.manage'), businessAdminCtrl.unsuspendBusiness);
+// Marketplace banner flag (services/marketplace/featuredBusiness): the same
+// back-office right as suspending a business, audit-logged.
+router.put('/businesses/:bizId/featured',    requireEffectivePermission('business.manage'), businessAdminCtrl.setBusinessFeatured);
 router.delete('/businesses/:bizId',          requireEffectivePermission('business.manage'), businessAdminCtrl.deleteBusiness);
 router.delete('/ad-posts/:id',               requireEffectivePermission('business.manage'), businessAdminCtrl.deleteAdPost);
 
