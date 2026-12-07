@@ -18,9 +18,9 @@
 //      assertions on the live route stack, not mere existence checks.
 //   C. The pre-existing rails are untouched (POST /, GET /, GET /approved,
 //      POST /upload-screenshot) with their exact controller bindings.
-//   D. getSupportedMethods preserves the client contract
-//      ({ success: true, methods }) for both the settings-backed and
-//      fallback paths.
+//   D. getSupportedMethods answers the client contract
+//      ({ success: true, methods: string[] }) for both the settings-backed
+//      and fallback paths, and a failed read is a 500.
 //   E. deleteTradeAccount behavior, exercised with a mocked Prisma client:
 //      404 nonexistent, 403 foreign account, 400 already archived,
 //      400 active-ad reference, 200 soft-archive success — and in EVERY
@@ -172,26 +172,41 @@ describe('§4 trade-account handler behavior (mocked Prisma, no DB)', () => {
         return { req, res, prisma, tx };
     };
 
-    describe('getSupportedMethods — client contract { success: true, methods }', () => {
-        test('D1. settings-backed path parses the stored JSON and returns it', async () => {
+    describe('getSupportedMethods — client contract { success: true, methods: string[] }', () => {
+        // The app maps every entry with toString(), so `methods` must be keys.
+        test('D1. settings-backed path returns the configured keys, details alongside', async () => {
             const { req, res, prisma } = makeCtx();
             prisma.globalSettings.findUnique.mockResolvedValue({
-                supportedPaymentMethods: '[{"type":"CASHAPP","fields":["cashtag"]}]',
+                supportedPaymentMethods: '[{"key":"CASHAPP","label":"CashApp","requiredFields":[{"name":"cashtag"}]},"ZELLE"]',
             });
             await controller.getSupportedMethods(req, res);
             expect(res.statusCode).toBe(200);
             expect(res.body.success).toBe(true);
-            expect(res.body.methods).toEqual([{ type: 'CASHAPP', fields: ['cashtag'] }]);
+            expect(res.body.methods).toEqual(['CASHAPP', 'ZELLE']);
+            expect(res.body.methodDetails).toEqual([
+                { key: 'CASHAPP', label: 'CashApp', requiredFields: [{ name: 'cashtag' }] },
+                'ZELLE',
+            ]);
         });
 
-        test('D2. no settings row → hardcoded fallback, still the same contract shape', async () => {
+        test('D2. no settings row → the accepted keys of the validator, methodDetails null', async () => {
             const { req, res, prisma } = makeCtx();
             prisma.globalSettings.findUnique.mockResolvedValue(null);
             await controller.getSupportedMethods(req, res);
             expect(res.statusCode).toBe(200);
             expect(res.body.success).toBe(true);
-            expect(Array.isArray(res.body.methods)).toBe(true);
-            expect(res.body.methods.length).toBeGreaterThan(0);
+            expect(res.body.methods).toEqual(require('../services/tradeAccountValidation').getSupportedMethods());
+            expect(res.body.methods.every((m) => typeof m === 'string')).toBe(true);
+            expect(res.body.methodDetails).toBeNull();
+        });
+
+        test('D3. a failed read is a 500, never a success with a guessed list', async () => {
+            const { req, res, prisma } = makeCtx();
+            prisma.globalSettings.findUnique.mockRejectedValue(new Error('db down'));
+            await controller.getSupportedMethods(req, res);
+            expect(res.statusCode).toBe(500);
+            expect(res.body.success).toBe(false);
+            expect(res.body.methods).toBeUndefined();
         });
     });
 

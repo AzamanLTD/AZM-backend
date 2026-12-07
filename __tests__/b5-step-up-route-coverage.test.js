@@ -36,9 +36,12 @@ describe('§B5 step-up route coverage', () => {
         expect(result.registryMisses).toEqual([]);
     });
 
-    test('the gated set is exactly the recorded seven, and each is behind whenStepUpEnforced', () => {
+    test('the gated set is exactly the recorded eight, and each is behind whenStepUpEnforced', () => {
         const gated = result.byClass[CLASS.GATED].map(keyOf).sort();
         expect(gated).toEqual([
+            // The queue entry point creates trades through the same handler as
+            // /api/trades/initiate, so it binds the same TRADE_INITIATE grant.
+            'aiRoutes.js|POST|/queue/initiate',
             'escrowRoutes.js|POST|/fund',
             'escrowRoutes.js|POST|/satisfy',
             'p2pRoutes.js|POST|/complete',

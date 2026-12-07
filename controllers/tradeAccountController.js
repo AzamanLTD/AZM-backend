@@ -139,35 +139,41 @@ exports.getApprovedTradeAccounts = async (req, res) => {
 
 /**
  * GET /api/trade-accounts/supported-methods
- * Returns the list of supported payment method types + their required fields.
+ *
+ * `methods` is always a list of method keys (strings), which is what the app
+ * reads (`trade_account_service.dart` maps each entry with toString()).
+ * `methodDetails` carries the admin-configured entries (label, risk level,
+ * required fields) when GlobalSettings holds them, and null otherwise.
+ * A failed read answers 500; it never passes a guessed list off as the
+ * configured one.
  */
 exports.getSupportedMethods = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        // Try to read from GlobalSettings (admin-configurable)
         const settings = await prisma.globalSettings.findUnique({
             where: { id: 1 },
             select: { supportedPaymentMethods: true }
         });
 
-        if (settings?.supportedPaymentMethods) {
-            const methods = typeof settings.supportedPaymentMethods === 'string'
-                ? JSON.parse(settings.supportedPaymentMethods)
-                : settings.supportedPaymentMethods;
-            return res.status(200).json({ success: true, methods });
+        let configured = settings ? settings.supportedPaymentMethods : null;
+        if (typeof configured === 'string') configured = JSON.parse(configured);
+
+        if (Array.isArray(configured) && configured.length > 0) {
+            const methods = configured
+                .map((m) => (typeof m === 'string' ? m : (m && typeof m.key === 'string' ? m.key : null)))
+                .filter((k) => typeof k === 'string' && k.length > 0);
+            return res.status(200).json({ success: true, methods, methodDetails: configured });
         }
 
-        // Fallback to hardcoded list
-        res.status(200).json({
+        // Nothing configured: the methods the add-account validator accepts.
+        return res.status(200).json({
             success: true,
-            methods: getSupportedMethods()
+            methods: getSupportedMethods(),
+            methodDetails: null
         });
     } catch (error) {
-        // Fallback on any error
-        res.status(200).json({
-            success: true,
-            methods: getSupportedMethods()
-        });
+        logger.error("Get Supported Methods Error:", error);
+        return res.status(500).json({ success: false, message: 'Could not load the supported payment methods.' });
     }
 };
 

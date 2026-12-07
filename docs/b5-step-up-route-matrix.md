@@ -10,11 +10,11 @@ every mutation route (POST/PUT/PATCH/DELETE) in `routes/*.js` whose path
 matches a money term, plus an explicit list of value-moving routes whose paths
 carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 
-**Measured population: 137 in-scope routes.**
+**Measured population: 138 in-scope routes.**
 
 | class | count | meaning |
 |---|---|---|
-| GATED | 7 | carries `whenStepUpEnforced(requireActionStepUp(...))` |
+| GATED | 8 | carries `whenStepUpEnforced(requireActionStepUp(...))` |
 | CUSTOMER_GAP | 30 | moves customer value, no gate — recorded gap, may only shrink |
 | CUSTOMER_EXEMPT | 3 | moves value; step-up not required, economic reason recorded |
 | BUSINESS | 11 | KYB-scoped business operator on their own business |
@@ -26,10 +26,11 @@ carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 **`STEP_UP_ENFORCEMENT` is OFF**, so every gate below is dormant in production
 today. This document does not change that flag and must not.
 
-## 1. Gated today (7)
+## 1. Gated today (8)
 
 | route | action |
 |---|---|
+| `ai POST /queue/initiate` | TRADE_INITIATE — queue entry point; same descriptor as /api/trades/initiate |
 | `escrow POST /fund` | ESCROW_FUND |
 | `escrow POST /satisfy` | ESCROW_RELEASE |
 | `p2p POST /complete` | P2P_TRADE_COMPLETE |

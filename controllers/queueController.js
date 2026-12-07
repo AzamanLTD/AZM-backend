@@ -15,6 +15,7 @@
 
 const logger = require('../src/config/logger');
 const NotificationService = require('../services/notificationService');
+const { requireConsumedStepUp, isStepUpRejection, respondStepUpRejected } = require('../middleware/requireActionStepUp');
 
 // =============================================================================
 // HELPER: Emit position updates to all WAITING buyers in a queue after a
@@ -290,6 +291,12 @@ const initiateTradeWithQueue = async (req, res) => {
                     return { alreadyQueued: existingQueueEntry };
                 }
 
+                // §WP-H G — the queue entry is what this request authorises
+                // here, so the grant (when enforced) is spent in the same
+                // commit as the entry, or neither is (same rule as the queue
+                // branch of tradeController.initiateTrade).
+                await requireConsumedStepUp(tx, req);
+
                 const queueEntry = await tx.tradeQueue.create({
                     data: {
                         buyerId: userId,
@@ -381,6 +388,7 @@ const initiateTradeWithQueue = async (req, res) => {
         const tradeController = require('./tradeController');
         return tradeController.initiateTrade(req, res);
     } catch (error) {
+        if (isStepUpRejection(error)) return respondStepUpRejected(res, error);
         logger.error('[Smart Queue] initiateTradeWithQueue error:', error);
         res.status(500).json({ success: false, message: error.message });
     }
