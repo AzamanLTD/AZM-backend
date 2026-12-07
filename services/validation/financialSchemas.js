@@ -64,6 +64,9 @@ exports.cryptoWithdrawalSchema = z.object({
 // SmartEscrow.id is a String @default(uuid()). fundEscrow reads { escrowId }.
 exports.fundEscrowSchema = z.object({
   escrowId: z.string().uuid('escrowId must be a valid UUID'),
+  // Cedi escrows only: how the payer funds it. Omitted = the cedi wallet.
+  // USDC_CONVERTED is a known value that the service refuses for now.
+  fundingSource: z.enum(['GHS_WALLET', 'USDC_CONVERTED']).optional(),
 });
 
 // raiseDispute reads { escrowId, reason, evidenceUrls? }. Mirrors the

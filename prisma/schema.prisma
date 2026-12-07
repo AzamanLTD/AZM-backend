@@ -1536,6 +1536,16 @@ model GlobalSettings {
   // sale, so the till can be closed while the service runs.
   posCashTillEnabled Boolean @default(false)
 
+  // Cedi store purchases paid from the native cedi wallet into a GHS escrow.
+  // OFF (default): creating or funding a GHS escrow is refused with 503
+  // NATIVE_GHS_PURCHASE_DISABLED and nothing is written. Release, refund and
+  // dispute of a GHS escrow that is already funded keep working, so held
+  // cedis are never stranded. Set through PUT /api/admin/settings (audited).
+  nativeGhsPurchaseEnabled Boolean @default(false)
+  // The escrow fee on a cedi sale. NULL: the same percentage as USDC
+  // (smartEscrowFeePct). Range [0..1]. Set through PUT /api/admin/settings.
+  smartEscrowFeePctGhs Decimal? @db.Decimal(6, 4)
+
   // Phase Q15: App Version Gate
   minAppVersion  String @default("1.0.0") // Minimum supported app version (semver)
   forceUpdateUrl String @default("https://play.google.com/store/apps/details?id=com.azaman.app")
@@ -2792,9 +2802,36 @@ model SmartEscrow {
   ticketId   String       @unique
   payerId    Int
   payeeId    Int
-  amountUsdc Decimal      @db.Decimal(20, 8)
-  feeUsdc    Decimal      @default(0.0) @db.Decimal(20, 8)
+  // amountUsdc/feeUsdc admit NULL for a native-GHS escrow, which holds no
+  // USDC at all (never a fake 0). The pairing is a CHECK in
+  // prisma/sql/2026-12-07-smart-escrow-currency-contract.sql.
+  amountUsdc Decimal?     @db.Decimal(20, 8)
+  feeUsdc    Decimal?     @default(0.0) @db.Decimal(20, 8)
   status     EscrowStatus @default(DRAFT)
+
+  /// NULL (every row written before this column) or 'USDC': a USDC escrow,
+  /// exactly as before. 'GHS': a cedi escrow funded from the payer's native
+  /// cedi wallet; the money is amountGhs/feeGhs and the hold lives in the
+  /// ledger (ghs:escrow:escrow-<id>:locked or :dispute), not in a User column.
+  currency String?  @db.VarChar(8)
+  /// Exact cedis, 2dp pesewas. Only on a GHS escrow.
+  amountGhs Decimal? @db.Decimal(20, 2)
+  feeGhs    Decimal? @db.Decimal(20, 2)
+  /// How the payer funded a GHS escrow (set at funding, NULL before it and on
+  /// every USDC escrow). The escrow itself is always cedis: the merchant is
+  /// released cedis whatever the source, and a refund goes back to this source.
+  ///   'GHS_WALLET'     — the payer's native cedi wallet (the only source today)
+  ///   'USDC_CONVERTED' — reserved: USDC converted at a server-locked rate. Not
+  ///                      accepted yet. For it the three fields below record the
+  ///                      exact USDC debited, the locked GHS-per-USDC rate and the
+  ///                      quote id (CHECK in 2026-12-07-smart-escrow-currency-contract.sql),
+  ///                      because its refund returns that original USDC (pro rata
+  ///                      for a partial refund or split) while the merchant side
+  ///                      unwinds in cedis.
+  fundingSource         String?  @db.VarChar(16)
+  fundingUsdc           Decimal? @db.Decimal(20, 8)
+  fundingRateGhsPerUsdc Decimal? @db.Decimal(20, 8)
+  fundingQuoteId        String?  @db.VarChar(64)
 
   // Satisfaction tracking — BOTH must be true for auto-settlement
   payerSatisfied Boolean @default(false)

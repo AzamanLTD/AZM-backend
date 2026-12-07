@@ -62,6 +62,18 @@ const GHS_USER_LIABILITY_RE = /^ghs:user:(\d+):liability$/;
 const USER_DISPUTE_RE = /^user:(\d+):dispute$/;
 const USER_UNALLOCATED_RE = /^user:(\d+):unallocated$/;
 const ESCROW_LOCKED_RE = /^escrow:([A-Za-z0-9][A-Za-z0-9_.-]*):locked$/;
+// Cedi store checkout — the per-escrow cedi HOLD of a GHS SmartEscrow. There is
+// no User projection column for it (unlike escrow:{key}:locked ↔
+// User.escrowLockedBalance): the native cedi wallet's only projection is
+// User.nativeGhsBalance ↔ ghs:user:{id}:liability, and a funded cedi escrow
+// moves the customer's cedis OUT of that liability into this restricted one.
+//   ghs:escrow:{key}:locked   — held while the order is funded (FUNDED,
+//                               IN_PROGRESS, PENDING_SETTLEMENT)
+//   ghs:escrow:{key}:dispute  — held while the escrow is disputed (DISPUTED,
+//                               ADMIN_REVIEW)
+// Both are GHS liabilities, reconciled per escrow against SmartEscrow.amountGhs
+// and status (nativeGhsWalletService.ghsEscrowHoldReconciliation).
+const GHS_ESCROW_HOLD_RE = /^ghs:escrow:([A-Za-z0-9][A-Za-z0-9_.-]*):(locked|dispute)$/;
 
 // Canonical chart of accounts. accountClass + normalSide + asset identity.
 // §P.5 economics (inventory lots, pnl:inventory realized cost, GHS liquidity
@@ -113,6 +125,10 @@ const CANONICAL_ACCOUNTS = {
   // remainder stays visible here as an explicit balance.
   'clearing:orderbook:usdc': { accountClass: 'CLEARING',   normalSide: 'DEBIT',  asset: 'USDC', network: null },
   'revenue:fees':           { accountClass: 'REVENUE',    normalSide: 'CREDIT', asset: 'USDC', network: null },
+  // Cedi store checkout: the escrow fee on a cedi sale, realized in cedis at
+  // funding (the GHS twin of revenue:fees; a refund that gives the fee back
+  // reverses it). Never blended into revenue:fees: GHS and USDC are different assets.
+  'revenue:fees:ghs':       { accountClass: 'REVENUE',    normalSide: 'CREDIT', asset: 'GHS',  network: null },
   'revenue:spread':         { accountClass: 'REVENUE',    normalSide: 'CREDIT', asset: 'USDC', network: null },
   'expense:gas':            { accountClass: 'EXPENSE',    normalSide: 'DEBIT',  asset: 'USDC', network: null },
   'expense:provider':       { accountClass: 'EXPENSE',    normalSide: 'DEBIT',  asset: 'USDC', network: null },
@@ -230,6 +246,10 @@ function classifyAccountCode(code) {
   const ghsUserMatch = GHS_USER_LIABILITY_RE.exec(code);
   if (ghsUserMatch) {
     return { kind: 'GHS_USER_LIABILITY', userId: Number(ghsUserMatch[1]), spec: { accountClass: 'LIABILITY', normalSide: 'CREDIT', asset: 'GHS', network: null } };
+  }
+  const ghsEscrowMatch = GHS_ESCROW_HOLD_RE.exec(code);
+  if (ghsEscrowMatch) {
+    return { kind: ghsEscrowMatch[2] === 'locked' ? 'GHS_ESCROW_LOCKED' : 'GHS_ESCROW_DISPUTE', key: ghsEscrowMatch[1], spec: { accountClass: 'LIABILITY', normalSide: 'CREDIT', asset: 'GHS', network: null } };
   }
   const escrowMatch = ESCROW_LOCKED_RE.exec(code);
   if (escrowMatch) {
