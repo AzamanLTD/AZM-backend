@@ -71,6 +71,7 @@ const EXPLICIT_SCOPE = [
     ['p2pRoutes.js', 'POST', '/complete'],
     ['tradeRoutes.js', 'POST', '/initiate'],
     ['tradeRoutes.js', 'POST', '/accept'],
+    ['aiRoutes.js', 'POST', '/queue/initiate'],
     ['vaultRoutes.js', 'POST', '/:id/break'],
     ['azmConversionRoutes.js', 'POST', '/'],
     ['dineInRoutes.js', 'POST', '/tabs/:tabId/pay'],
@@ -219,6 +220,7 @@ const REGISTRY = {
     'p2pRoutes.js|POST|/complete': R(CLASS.GATED, 'P2P_TRADE_COMPLETE'),
     'tradeRoutes.js|POST|/initiate': R(CLASS.GATED, 'TRADE_INITIATE'),
     'tradeRoutes.js|POST|/accept': R(CLASS.GATED, 'TRADE_ACCEPT'),
+    'aiRoutes.js|POST|/queue/initiate': R(CLASS.GATED, 'TRADE_INITIATE — queue entry point; same descriptor as /api/trades/initiate'),
 
     // ── recorded customer coverage gaps (frozen; may only shrink) ────────────
     'withdrawalRoutes.js|POST|/fiat': R(CLASS.CUSTOMER_GAP, 'legacy fiat withdrawal; KYC + 2FA + idempotent, no action-bound step-up'),
