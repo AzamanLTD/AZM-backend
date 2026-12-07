@@ -118,6 +118,15 @@ run('cedi store escrow lifecycle (real PostgreSQL)', () => {
         await expectReconciled(escrow.id, customer.id, owner.id);
     });
 
+    test('the order read carries the escrow currency and its cedi amount and fee', async () => {
+        const orderSvc = require('../services/businessOrderService');
+        const { order } = await seed();
+        const read = JSON.parse(JSON.stringify(await orderSvc.getOrder(db, { orderId: order.id })));
+        expect(read.escrow).toEqual(expect.objectContaining({
+            currency: 'GHS', amountGhs: '40', feeGhs: '0.2', amountUsdc: null, feeUsdc: null,
+        }));
+    });
+
     test('a short wallet is refused and nothing moves; a replayed fund moves nothing twice', async () => {
         const { customer, escrow } = await seed({ walletGhs: '40.10' });
         await expect(escrowService.fundEscrow(db, { escrowId: escrow.id, payerId: customer.id })).rejects.toMatchObject({ code: 'GHS_INSUFFICIENT_BALANCE' });
