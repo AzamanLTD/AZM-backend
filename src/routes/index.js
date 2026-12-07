@@ -116,6 +116,12 @@ function mountRoutes(app, {
     // businessMoneyLimit above).
     const dineInMoneyLimit = limitRoutes(financialLimiter, DINE_IN_MONEY_ROUTES);
     app.use('/api/dine-in', generalLimiter, dineInMoneyLimit, require('../../routes/dineInRoutes'));
+    // Shared bills and "pay for me": paying a part of a bill (yours, or one a
+    // friend sent you) debits the payer's cedi wallet and carries the money
+    // limiter; reading the bill, splitting it and sending it to a friend do
+    // not. Built on its own line for scripts/route-checker.
+    const sharedBillMoneyLimit = limitRoutes(financialLimiter, SHARED_BILL_MONEY_ROUTES);
+    app.use('/api/shared-bills', generalLimiter, sharedBillMoneyLimit, require('../../routes/sharedBillRoutes'));
     app.use('/api/showcases', generalLimiter, require('../../routes/showcaseRoutes'));
     app.use('/api/marketplace-finance', financialLimiter, require('../../routes/marketplaceFinanceRoutes'));
     app.use('/api/marketplace-seat-map', generalLimiter, require('../../routes/marketplaceSeatMapRoutes'));
@@ -243,6 +249,16 @@ const BUSINESS_MONEY_ROUTES = Object.freeze([
  */
 const DINE_IN_MONEY_ROUTES = Object.freeze([
     ['post', '/tabs/:tabId/pay'],
+]);
+
+/**
+ * /api/shared-bills: paying a part of a bill debits the payer's cedi wallet
+ * (the financial limiter). Splitting, asking a friend, declining and reading
+ * move no money.
+ */
+const SHARED_BILL_MONEY_ROUTES = Object.freeze([
+    ['post', '/dine-in/:tabId/pay'],
+    ['post', '/requests/:requestId/pay'],
 ]);
 
 /**
@@ -384,5 +400,6 @@ module.exports = {
     BUSINESS_OS_MONEY_ROUTES,
     BUSINESS_MONEY_ROUTES,
     DINE_IN_MONEY_ROUTES,
+    SHARED_BILL_MONEY_ROUTES,
     limitRoutes,
 };

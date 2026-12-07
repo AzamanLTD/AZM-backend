@@ -18,7 +18,11 @@ describe('my tabs', () => {
         // billRequestedAt: when the table asked for the bill (null: not asked).
         expect(payload).toEqual({ success: true, tabs: [{ id: 't1', billRequestedAt: null }] });
         const args = findMany.mock.calls[0][0];
-        expect(args.where).toEqual({ customerId: 10, status: { in: ['OPEN', 'FINALIZED'] } });
+        // Their own tabs and the tabs they sit at as a guest (shared bills).
+        expect(args.where).toEqual({
+            status: { in: ['OPEN', 'FINALIZED'] },
+            OR: [{ customerId: 10 }, { guests: { some: { userId: 10, status: 'ACTIVE' } } }],
+        });
         expect(args.take).toBe(30);
         expect(args.orderBy).toEqual({ openedAt: 'desc' });
         expect(args.include.businessProfile.select).toEqual(expect.objectContaining({ bizId: true, businessName: true }));

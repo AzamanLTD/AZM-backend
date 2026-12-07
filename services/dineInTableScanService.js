@@ -127,6 +127,7 @@ const assertTableJoinable = (table) => {
 };
 
 const ACTIVE_TAB_SELECT = { id: true, customerId: true, status: true };
+const sharedBills = require('./sharedBillService');
 
 // POST /api/dine-in/tables/:token/join. Returns { tabId, created }.
 const joinTable = async (prisma, { token, customerId }) => {
@@ -188,8 +189,14 @@ const joinTable = async (prisma, { token, customerId }) => {
         });
         if (active) {
             if (isRejoinable(active, customerId)) {
-                return { tabId: active.id, created: false };
+                return { tabId: active.id, created: false, role: 'HOST' };
             }
+            // Shared bills: a friend at the same table joins the host's open
+            // tab as a guest (when the admin switch is on). Off, or a tab that
+            // cannot take guests (walk-in, bill already brought), keeps the
+            // table occupied as before.
+            const asGuest = await sharedBills.joinAsGuest(tx, { tab: active, customerId, businessProfileId });
+            if (asGuest) return asGuest;
             throw fail(409, 'TABLE_OCCUPIED', 'Someone is already being served at this table. Please ask a waiter.');
         }
 
@@ -218,7 +225,7 @@ const joinTable = async (prisma, { token, customerId }) => {
             },
             select: { id: true },
         });
-        return { tabId: tab.id, created: true };
+        return { tabId: tab.id, created: true, role: 'HOST' };
     });
 
     try {
@@ -234,7 +241,7 @@ const joinTable = async (prisma, { token, customerId }) => {
             orderBy: { openedAt: 'desc' },
         });
         if (isRejoinable(winner, customerId)) {
-            return { tabId: winner.id, created: false, businessProfileId, tableId: table.id, tableLabel: table.label, locationId: table.locationId };
+            return { tabId: winner.id, created: false, role: 'HOST', businessProfileId, tableId: table.id, tableLabel: table.label, locationId: table.locationId };
         }
         throw fail(409, 'TABLE_OCCUPIED', 'Someone is already being served at this table. Please ask a waiter.');
     }

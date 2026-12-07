@@ -26,6 +26,10 @@
 //   • BusinessTable.scanToken, BusinessProfile.selfServiceDineIn /
 //     acceptsReservations, DineInTab.openedVia  (table QR dine-in,
 //     infra/lib/tableScanDdl.js)
+//   • DineInTabGuest, SharedBill, SharedBillShare, SharedBillPayment,
+//     SharedBillPayRequest, DirectMessageType BILL_PAY_REQUEST and
+//     GlobalSettings.sharedBillsEnabled  (shared bills and "pay for me",
+//     infra/lib/sharedBillDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -262,6 +266,15 @@ STATEMENTS.push(...require('./lib/walkInTabDdl').WALK_IN_TAB_DDL);
 // tab, with its CHECK). Catalogue-guarded like the walk-in DDL above, because
 // this installer also runs at boot. See infra/lib/tableScanDdl.js.
 STATEMENTS.push(...require('./lib/tableScanDdl').TABLE_SCAN_DDL);
+
+// ── Shared bills and "pay for me" (2026-12-07) ──────────────────────────────
+// DineInTabGuest (other Azaman users at a host's table), SharedBill /
+// SharedBillShare / SharedBillPayment / SharedBillPayRequest, the
+// BILL_PAY_REQUEST chat message type and GlobalSettings.sharedBillsEnabled
+// (the admin switch, default off). Catalogue-guarded where it touches an
+// existing table, because this installer also runs at boot. See
+// infra/lib/sharedBillDdl.js.
+STATEMENTS.push(...require('./lib/sharedBillDdl').SHARED_BILL_DDL);
 
 // BusinessInvoice payment method + idempotency
 STATEMENTS.push('ALTER TABLE "BusinessInvoice" ADD COLUMN IF NOT EXISTS "paymentMethod" VARCHAR(20);');

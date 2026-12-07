@@ -113,6 +113,10 @@ const CANONICAL_ACCOUNTS = {
   // remainder stays visible here as an explicit balance.
   'clearing:orderbook:usdc': { accountClass: 'CLEARING',   normalSide: 'DEBIT',  asset: 'USDC', network: null },
   'revenue:fees':           { accountClass: 'REVENUE',    normalSide: 'CREDIT', asset: 'USDC', network: null },
+  // Cedi store checkout: the escrow fee on a cedi sale, realized in cedis at
+  // funding (the GHS twin of revenue:fees; a refund that gives the fee back
+  // reverses it). Never blended into revenue:fees: GHS and USDC are different assets.
+  'revenue:fees:ghs':       { accountClass: 'REVENUE',    normalSide: 'CREDIT', asset: 'GHS',  network: null },
   'revenue:spread':         { accountClass: 'REVENUE',    normalSide: 'CREDIT', asset: 'USDC', network: null },
   'expense:gas':            { accountClass: 'EXPENSE',    normalSide: 'DEBIT',  asset: 'USDC', network: null },
   'expense:provider':       { accountClass: 'EXPENSE',    normalSide: 'DEBIT',  asset: 'USDC', network: null },

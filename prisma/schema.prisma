@@ -234,6 +234,9 @@ enum DirectMessageType {
   TICKET_LINK
   // B-1 (2026-06-28): sticker message support
   STICKER
+  // Shared bills (2026-12-07): "pay for me" — a bill or share sent to a friend
+  // in chat for them to pay from their wallet (SharedBillPayRequest).
+  BILL_PAY_REQUEST
 }
 
 enum VendorLevel {
@@ -1535,6 +1538,12 @@ model GlobalSettings {
   // other rollout flags it has no writer in the API. It is read on every
   // sale, so the till can be closed while the service runs.
   posCashTillEnabled Boolean @default(false)
+
+  // Shared bills and "pay for me" (2026-12-07). OFF (default): a second
+  // person scanning an occupied table is refused as before, and every
+  // shared-bill route refuses with SHARED_BILLS_DISABLED, nothing written.
+  // Set by an admin through PUT /api/admin/settings; read on every request.
+  sharedBillsEnabled Boolean @default(false)
 
   // Phase Q15: App Version Gate
   minAppVersion  String @default("1.0.0") // Minimum supported app version (semver)
@@ -5105,6 +5114,7 @@ model DineInTab {
   escrow          SmartEscrow?      @relation(fields: [escrowId], references: [id])
   items           DineInTabItem[]
   kitchenOrders   KitchenOrder[]
+  guests          DineInTabGuest[]
 
   @@index([businessProfileId, status])
   @@index([customerId, status])
@@ -5131,6 +5141,141 @@ model DineInTabItem {
   kitchenItems KitchenOrderItem[]
 
   @@index([dineInTabId])
+}
+
+// =============================================================================
+// SHARED BILLS AND "PAY FOR ME" (2026-12-07)
+//
+// One mechanism for any bill several Azaman users share or that one user asks
+// a friend to pay: a restaurant table's tab today (subjectType DINE_IN_TAB),
+// later a hotel room bill or a business invoice. Cedis only. Installed by
+// infra/lib/sharedBillDdl.js (business-os overlay) and
+// prisma/migrations/20261207200000_shared_bills. Behind
+// GlobalSettings.sharedBillsEnabled (off).
+// =============================================================================
+
+/// A guest at someone else's table: the second (third...) Azaman user who
+/// scanned the table QR code while the host's tab was open. The host is the
+/// tab's customer and has no row here.
+model DineInTabGuest {
+  id          String    @id @default(uuid())
+  dineInTabId String
+  userId      Int
+  /// ACTIVE | REMOVED (by the host) | LEFT (by the guest)
+  status      String    @default("ACTIVE") @db.VarChar(16)
+  joinedAt    DateTime  @default(now())
+  endedAt     DateTime?
+  endedBy     Int?
+
+  dineInTab DineInTab @relation(fields: [dineInTabId], references: [id], onDelete: Cascade)
+
+  @@unique([dineInTabId, userId])
+  @@index([userId, status])
+}
+
+/// The bill of one subject (one tab), in cedis, with how it is split.
+model SharedBill {
+  id                String    @id @default(uuid())
+  /// DINE_IN_TAB (later HOTEL_FOLIO, BUSINESS_INVOICE)
+  subjectType       String    @db.VarChar(32)
+  subjectId         String
+  businessProfileId String
+  /// The bill is in this user's name (the tab's customer). Every payment,
+  /// whoever makes it, is recorded against this bill.
+  ownerId           Int
+  currency          String    @default("GHS") @db.VarChar(8)
+  subtotalGhs       Decimal   @db.Decimal(20, 2)
+  taxTotalGhs       Decimal   @default(0) @db.Decimal(20, 2)
+  totalGhs          Decimal   @db.Decimal(20, 2)
+  paidGhs           Decimal   @default(0) @db.Decimal(20, 2)
+  /// WHOLE | EVEN | BY_ITEM | CUSTOM
+  splitMode         String    @default("WHOLE") @db.VarChar(16)
+  /// OPEN | PAID
+  status            String    @default("OPEN") @db.VarChar(16)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  paidAt            DateTime?
+
+  shares   SharedBillShare[]
+  payments SharedBillPayment[]
+  requests SharedBillPayRequest[]
+
+  @@unique([subjectType, subjectId])
+  @@index([businessProfileId, status])
+  @@index([ownerId])
+}
+
+/// One person's part of a bill. Paid once, in full, by that person or by a
+/// friend they asked.
+model SharedBillShare {
+  id        String    @id @default(uuid())
+  billId    String
+  /// Whose part this is (the bill owner or a guest).
+  userId    Int
+  amountGhs Decimal   @db.Decimal(20, 2)
+  /// UNPAID | PAID
+  status    String    @default("UNPAID") @db.VarChar(16)
+  /// The item lines behind a by-item share: [{ itemId, name, amountGhs }].
+  breakdown Json?
+  paidById  Int?
+  paidAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  bill     SharedBill             @relation(fields: [billId], references: [id], onDelete: Cascade)
+  payment  SharedBillPayment?
+  requests SharedBillPayRequest[]
+
+  @@unique([billId, userId])
+  @@index([billId, status])
+}
+
+/// Money that moved for a share: from the payer's cedi wallet to the
+/// business, "paid by <payer> for <onBehalfOf>" when they differ.
+model SharedBillPayment {
+  id                  String   @id @default(uuid())
+  billId              String
+  /// One payment per share: the database refuses a second.
+  shareId             String   @unique
+  payerId             Int
+  onBehalfOfId        Int
+  amountGhs           Decimal  @db.Decimal(20, 2)
+  feeGhs              Decimal  @default(0) @db.Decimal(20, 2)
+  businessReceivesGhs Decimal  @db.Decimal(20, 2)
+  payRequestId        String?  @unique
+  receiptRef          String   @unique @db.VarChar(32)
+  ledgerKey           String   @unique
+  createdAt           DateTime @default(now())
+
+  bill  SharedBill      @relation(fields: [billId], references: [id], onDelete: Restrict)
+  share SharedBillShare @relation(fields: [shareId], references: [id], onDelete: Restrict)
+
+  @@index([billId])
+  @@index([payerId])
+  @@index([onBehalfOfId])
+}
+
+/// "Pay for me": a share sent to a friend in chat (a BILL_PAY_REQUEST
+/// message). Azaman users only; there is no outside link.
+model SharedBillPayRequest {
+  id           String    @id @default(uuid())
+  billId       String
+  shareId      String
+  requesterId  Int
+  payerId      Int
+  friendshipId String
+  messageId    String?   @unique
+  amountGhs    Decimal   @db.Decimal(20, 2)
+  /// PENDING | PAID | DECLINED | CANCELLED | EXPIRED
+  status       String    @default("PENDING") @db.VarChar(16)
+  createdAt    DateTime  @default(now())
+  respondedAt  DateTime?
+
+  bill  SharedBill      @relation(fields: [billId], references: [id], onDelete: Cascade)
+  share SharedBillShare @relation(fields: [shareId], references: [id], onDelete: Cascade)
+
+  @@index([shareId, status])
+  @@index([payerId, status])
+  @@index([requesterId])
 }
 
 model PenaltyPolicy {

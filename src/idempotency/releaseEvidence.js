@@ -118,6 +118,31 @@ const RELEASE_EVIDENCE = [
         ),
     },
 
+    // ── shared bills: paying a part of a table's bill ───────────────────────
+    {
+        file: 'routes/sharedBillRoutes.js',
+        key: 'POST /dine-in/:tabId/pay',
+        policy: 'RELEASE_5XX',
+        ...IN_TX(
+            'services/sharedBillService.js',
+            "The business's books: one bill, one income line per payment.",
+            'await commitOperation(tx, financialOperation, 200, response);',
+            { file: '__tests__/shared-bills.pg.test.js', name: 'paying shares: wallets, fee, ledger, business income per payment, tab closes on the last; never twice' },
+            'Both shared-bill pay routes run payShare, which commits the claim inside the payment transaction.',
+        ),
+    },
+    {
+        file: 'routes/sharedBillRoutes.js',
+        key: 'POST /requests/:requestId/pay',
+        policy: 'RELEASE_5XX',
+        ...IN_TX(
+            'services/sharedBillService.js',
+            "The business's books: one bill, one income line per payment.",
+            'await commitOperation(tx, financialOperation, 200, response);',
+            { file: '__tests__/shared-bills.pg.test.js', name: "a card expires when someone else pays the share; not enough cedis writes nothing" },
+        ),
+    },
+
     // ── multi-currency conversion ───────────────────────────────────────────
     {
         file: 'routes/multiCurrencyRoutes.js',

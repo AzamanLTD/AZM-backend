@@ -90,6 +90,9 @@ exports.getSettings = async (req, res) => {
                 smartEscrowFeePct: Number(settings.smartEscrowFeePct),
                 escrowDraftExpiryHours: Number(settings.escrowDraftExpiryHours),
                 escrowFundedExpiryDays: Number(settings.escrowFundedExpiryDays),
+
+                // Shared bills and "pay for me" (off by default).
+                sharedBillsEnabled: settings.sharedBillsEnabled === true,
             }
         });
     } catch (error) {
@@ -187,6 +190,7 @@ exports.updateSettings = async (req, res) => {
             'minAppVersion', 'forceUpdateUrl', 'updateMessage',
             'susuProfitPct',
             'smartEscrowFeePct', 'escrowDraftExpiryHours', 'escrowFundedExpiryDays',
+            'sharedBillsEnabled',
         ];
 
         const updateData = {};
@@ -221,6 +225,20 @@ exports.updateSettings = async (req, res) => {
 
             let newValue = req.body[field];
             const oldValue = current[field];
+
+            // Shared bills and "pay for me": a plain on/off switch. Only the
+            // booleans true and false are accepted (never "true" or 1).
+            if (field === 'sharedBillsEnabled') {
+                if (typeof newValue !== 'boolean') {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'sharedBillsEnabled must be true or false.',
+                    });
+                }
+                updateData[field] = newValue;
+                changes[field] = { old: oldValue, new: newValue };
+                continue;
+            }
 
             // Type coercion for Decimal fields. Preserve integer expiry settings.
             if (typeof newValue === 'number' || (typeof newValue === 'string' && !isNaN(parseFloat(newValue)))) {
