@@ -15,6 +15,11 @@
 //   5. Refunded after delivery: the stock does not come back.
 //   6. The single-item /order route writes a line and holds stock too.
 //   7. A new product is untracked (stockQty NULL) unless a count is given.
+//   8. The owner's out-of-stock choice on the public reads: SHOW_SOLD_OUT
+//      stays listed with soldOut: true, HIDE leaves the shelf, untracked
+//      products are never hidden.
+//   9. The installer's one-time switch: products still at 0 that no stock
+//      count counted become untracked; counts are kept; a re-run is a no-op.
 // =============================================================================
 
 jest.mock('uuid', () => ({
@@ -213,5 +218,110 @@ run('online order options and stock (PostgreSQL)', () => {
         const res = await checkout(alice.id, { items: [{ productId: product.id, quantity: 40 }] });
         expect(res.status).toBe(201);
         expect(await stockOf(product.id)).toBeNull();
+    });
+    describe('what the public sees when tracked stock runs out', () => {
+        const getHandlerOf = (router, routePath) => {
+            const layer = router.stack.find(l => l.route && l.route.path === routePath && l.route.methods.get);
+            if (!layer) throw new Error(`route not mounted: ${routePath}`);
+            return layer.route.stack[layer.route.stack.length - 1].handle;
+        };
+        const call = (handler, { params, query = {} }) => new Promise((resolve, reject) => {
+            const req = { method: 'GET', headers: {}, params, query, body: {}, app, get: (k) => app.get(k) };
+            const res = {
+                app, locals: {}, statusCode: 200,
+                status(c) { this.statusCode = c; return this; },
+                json(b) { resolve({ status: this.statusCode, body: b }); return this; },
+                setHeader() {},
+            };
+            Promise.resolve(handler(req, res, reject)).catch(reject);
+        });
+
+        let shown, hidden, untrackedHide, inStockHide;
+        beforeAll(async () => {
+            shown = await makeProduct({ name: 'Shown at zero', stockQty: 0 });
+            hidden = await makeProduct({ name: 'Hidden at zero', stockQty: 0, outOfStockDisplay: 'HIDE' });
+            untrackedHide = await makeProduct({ name: 'Untracked hide', stockQty: null, outOfStockDisplay: 'HIDE' });
+            inStockHide = await makeProduct({ name: 'In stock hide', stockQty: 4, outOfStockDisplay: 'HIDE' });
+        });
+
+        const byId = (list) => new Map(list.map(p => [p.id, p]));
+        const expectShelf = (list) => {
+            const m = byId(list);
+            expect(m.get(shown.id)).toBeDefined();
+            expect(m.get(shown.id).soldOut).toBe(true);
+            expect(m.has(hidden.id)).toBe(false);
+            expect(m.get(untrackedHide.id).soldOut).toBe(false);
+            expect(m.get(inStockHide.id).soldOut).toBe(false);
+        };
+
+        it('defaults to SHOW_SOLD_OUT and the database refuses other values', async () => {
+            expect((await prisma.businessProduct.findUnique({ where: { id: shown.id } })).outOfStockDisplay).toBe('SHOW_SOLD_OUT');
+            await expect(prisma.businessProduct.update({ where: { id: shown.id }, data: { outOfStockDisplay: 'VANISH' } }))
+                .rejects.toThrow();
+        });
+
+        it('storefront products', async () => {
+            const res = await call(getHandlerOf(legacyRouter, '/:businessProfileId/products'), { params: { businessProfileId: biz.id }, query: { limit: '100' } });
+            expect(res.status).toBe(200);
+            expectShelf(res.body.data.products);
+        });
+
+        it('public menu', async () => {
+            const { getPublicMenu } = require('../controllers/catalogSectionController');
+            const res = await call(getPublicMenu, { params: { bizId: biz.bizId } });
+            expect(res.status).toBe(200);
+            expectShelf([...res.body.sections.flatMap(sec => sec.products), ...res.body.uncategorised]);
+        });
+
+        it('public product list and the marketplace business page', async () => {
+            const { listProductsByBizId } = require('../controllers/businessProductController');
+            const list = await call(listProductsByBizId, { params: { bizId: biz.bizId }, query: { limit: '50' } });
+            expect(list.status).toBe(200);
+            expectShelf(list.body.products);
+
+            const { getBusinessDetail } = require('../controllers/hotelMarketplaceController');
+            const detail = await call(getBusinessDetail, { params: { bizId: biz.bizId } });
+            expect(detail.status).toBe(200);
+            expectShelf(detail.body.data.business.products);
+        });
+
+        it('a sold-out SHOW_SOLD_OUT product is still refused at checkout', async () => {
+            const res = await checkout(alice.id, { items: [{ productId: shown.id, quantity: 1, variants: { Size: 'Small' } }] });
+            expect(res.status).toBe(409);
+            expect(res.body.code).toBe('INSUFFICIENT_STOCK');
+        });
+    });
+
+    it('installer: products still at 0 that were never counted become untracked, once', async () => {
+        const { installRetailCheckoutIntegrity } = require('../infra/install-retail-checkout-integrity');
+        // A database from before the change: the column still has DEFAULT 0.
+        await prisma.$executeRawUnsafe('ALTER TABLE "BusinessProduct" ALTER COLUMN "stockQty" SET DEFAULT 0');
+        const neverCounted = await makeProduct({ name: 'Never counted', stockQty: 0 });
+        const countedZero = await makeProduct({ name: 'Counted zero', stockQty: 0 });
+        const positive = await makeProduct({ name: 'Positive', stockQty: 6 });
+        const count = await prisma.stockCount.create({
+            data: { businessProfileId: biz.id, countNumber: `SC-${Date.now()}`, createdById: alice.id, status: 'RECONCILED' },
+        });
+        await prisma.stockCountItem.create({ data: { stockCountId: count.id, productId: countedZero.id, systemQty: 3, countedQty: 0 } });
+
+        try {
+            await installRetailCheckoutIntegrity(prisma);
+            expect(await stockOf(neverCounted.id)).toBeNull();
+            expect(await stockOf(countedZero.id)).toBe(0);
+            expect(await stockOf(positive.id)).toBe(6);
+            const [col] = await prisma.$queryRaw`
+                SELECT column_default FROM information_schema.columns
+                WHERE table_schema = current_schema() AND table_name = 'BusinessProduct' AND column_name = 'stockQty'`;
+            expect(col.column_default).toBeNull();
+
+            // The owner starts tracking at 0: a re-run leaves it alone.
+            await prisma.businessProduct.update({ where: { id: neverCounted.id }, data: { stockQty: 0 } });
+            await installRetailCheckoutIntegrity(prisma);
+            expect(await stockOf(neverCounted.id)).toBe(0);
+        } finally {
+            await prisma.stockCountItem.deleteMany({ where: { stockCountId: count.id } });
+            await prisma.stockCount.delete({ where: { id: count.id } });
+            await prisma.$executeRawUnsafe('ALTER TABLE "BusinessProduct" ALTER COLUMN "stockQty" DROP DEFAULT');
+        }
     });
 });

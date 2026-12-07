@@ -81,11 +81,14 @@ $$`);
 
   // stockQty NULL means "not tracked" (the stock-count and low-stock routes,
   // the till and the reservation trigger all read it so), but the column was
-  // created DEFAULT 0, so every new product started as tracked with nothing in
-  // stock and could not be sold online. New products are untracked until the
-  // merchant enters a count. Existing rows are not changed here. Asked of the
-  // catalogue first, so a re-run takes no lock; skipped if the column is absent.
-  await run('make new products untracked by default', `DO $$ BEGIN
+  // created DEFAULT 0, so every product started as tracked with nothing in
+  // stock and could not be sold online. Owner decision 2026-12-07: products
+  // are not tracked until the owner counts them. So, ONCE, in the same
+  // statement that drops the default: a product still at 0 that no stock
+  // count ever counted goes to NULL. Positive counts and zeros a count
+  // produced stay. Keyed on the default still being there, so a re-run
+  // changes nothing and takes no lock; skipped if the column is absent.
+  await run('make products untracked until counted', `DO $$ BEGIN
   IF EXISTS (
     SELECT 1 FROM information_schema.columns
      WHERE table_schema = current_schema()
@@ -93,7 +96,36 @@ $$`);
        AND column_name = 'stockQty'
        AND column_default IS NOT NULL
   ) THEN
+    IF to_regclass('"StockCountItem"') IS NOT NULL THEN
+      UPDATE "BusinessProduct" p SET "stockQty" = NULL
+       WHERE p."stockQty" = 0
+         AND NOT EXISTS (SELECT 1 FROM "StockCountItem" i WHERE i."productId" = p.id AND i."countedQty" IS NOT NULL);
+    ELSE
+      UPDATE "BusinessProduct" SET "stockQty" = NULL WHERE "stockQty" = 0;
+    END IF;
     ALTER TABLE "BusinessProduct" ALTER COLUMN "stockQty" DROP DEFAULT;
+  END IF;
+END $$`);
+
+  // The owner's choice for a tracked product at zero: SHOW_SOLD_OUT (listed,
+  // flagged sold out) or HIDE (off the public shelf). Same DDL as migration
+  // 20261207170000. Catalogue-guarded so a re-run takes no lock.
+  await run('add out-of-stock display choice', `DO $$ BEGIN
+  IF to_regclass('"BusinessProduct"') IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+     WHERE table_schema = current_schema()
+       AND table_name = 'BusinessProduct'
+       AND column_name = 'outOfStockDisplay'
+  ) THEN
+    ALTER TABLE "BusinessProduct" ADD COLUMN "outOfStockDisplay" VARCHAR(16) NOT NULL DEFAULT 'SHOW_SOLD_OUT';
+  END IF;
+  IF to_regclass('"BusinessProduct"') IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conname = 'BusinessProduct_outOfStockDisplay_check'
+       AND conrelid = to_regclass('"BusinessProduct"')
+  ) THEN
+    ALTER TABLE "BusinessProduct" ADD CONSTRAINT "BusinessProduct_outOfStockDisplay_check"
+      CHECK ("outOfStockDisplay" IN ('SHOW_SOLD_OUT', 'HIDE'));
   END IF;
 END $$`);
 

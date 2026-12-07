@@ -5,6 +5,7 @@
 
 const logger = require('../src/config/logger');
 const priceService = require('../services/businessPriceService');
+const { shelfVisibleWhere, isSoldOut } = require('../services/productStockDisplay');
 
 // ── Owner: create section ─────────────────────────────────────────────────────
 /**
@@ -169,7 +170,7 @@ exports.getPublicMenu = async (req, res) => {
             orderBy: { displayOrder: 'asc' },
             include: {
                 products: {
-                    where: { isActive: true, isAvailable: true, ...locationFilter },
+                    where: { isActive: true, isAvailable: true, ...locationFilter, AND: [shelfVisibleWhere()] },
                     // BusinessProduct has no displayOrder — sort by popularity
                     orderBy: { totalOrders: 'desc' },
                 },
@@ -178,14 +179,18 @@ exports.getPublicMenu = async (req, res) => {
 
         // Products not assigned to any section
         const uncategorised = await prisma.businessProduct.findMany({
-            where:   { businessProfileId: profile.id, isActive: true, isAvailable: true, catalogSectionId: null, ...locationFilter },
+            where:   { businessProfileId: profile.id, isActive: true, isAvailable: true, catalogSectionId: null, ...locationFilter, AND: [shelfVisibleWhere()] },
             orderBy: { totalOrders: 'desc' },
         });
 
         // PUBLIC: the public view of each product (services/productMedia).
         const { publicProductView } = require('../services/productMedia');
-        const sectionsOut = sections.map((s) => ({ ...s, products: (s.products || []).map(publicProductView) }));
-        const uncategorisedOut = uncategorised.map(publicProductView);
+        // soldOut: tracked stock has run out and the owner keeps the dish
+        // listed (outOfStockDisplay SHOW_SOLD_OUT). HIDE ones were left out
+        // above (services/productStockDisplay).
+        const menuItemView = (p) => ({ ...publicProductView(p), soldOut: isSoldOut(p) });
+        const sectionsOut = sections.map((s) => ({ ...s, products: (s.products || []).map(menuItemView) }));
+        const uncategorisedOut = uncategorised.map(menuItemView);
 
         // Authoritative GHS listing price per item: the same shared resolver
         // and serialization as every other product read (storefront products,

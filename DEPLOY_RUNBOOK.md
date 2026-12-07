@@ -347,8 +347,11 @@ paths are:
   1. retail-checkout-integrity — since 2026-12-07 its stock release trigger
      returns held stock only for an order cancelled or refunded before
      delivery, and it drops `BusinessProduct."stockQty"`'s `DEFAULT 0`
-     (catalogue-guarded, no row changes) so a new product is untracked until
-     a count is entered. Same DDL as migration `20261207170000`.
+     (catalogue-guarded) so a new product is untracked until a count is
+     entered; in that same one-time block, products still at 0 that no stock
+     count counted become untracked (owner decision 2026-12-07). It also adds
+     `BusinessProduct."outOfStockDisplay"` (SHOW_SOLD_OUT | HIDE, CHECK).
+     Same DDL as migration `20261207170000`.
   2. prod-drift-remediation — since 2026-12-01 it also creates
      `AdminRoleAssignment` and the seven control-plane tables
      (`ControlDepartment`, `ControlPermission`, `ControlDuty`,

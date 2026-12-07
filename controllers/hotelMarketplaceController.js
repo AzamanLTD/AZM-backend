@@ -17,6 +17,7 @@ const { startOfUtcDay, findNightlyRates } = require('../services/hotelPricingSer
 const { bookingEscrowFee } = require('../services/bookingEscrowService');
 const priceService = require('../services/businessPriceService');
 const { publicProductView } = require('../services/productMedia');
+const { shelfVisibleWhere, isSoldOut } = require('../services/productStockDisplay');
 const { withPublicFeatured } = require('../services/marketplace/featuredBusiness');
 
 function toPublicRoom(room) {
@@ -113,7 +114,7 @@ async function businessDetail(req, res) {
                 orderBy: [{ isPrimary: 'desc' }, { label: 'asc' }],
             },
             products: {
-                where: { isActive: true, isAvailable: true },
+                where: { isActive: true, isAvailable: true, AND: [shelfVisibleWhere()] },
                 orderBy: [{ catalogSectionId: 'asc' }, { name: 'asc' }],
             },
             hotelRooms: {
@@ -128,6 +129,9 @@ async function businessDetail(req, res) {
     }
 
     const isHotel = business.category === 'HOSPITALITY';
+    // Tracked stock at zero: listed as sold out unless the owner chose HIDE
+    // (those were left out by the query). services/productStockDisplay.
+    for (const p of business.products) p.soldOut = isSoldOut(p);
     // PUBLIC: no cost, supplier, sales, reorder level or media.studio
     // (services/productMedia publicProductView).
     const products = business.products.map(publicProductView).map((product) => ({

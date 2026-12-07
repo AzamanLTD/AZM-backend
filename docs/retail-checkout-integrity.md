@@ -55,7 +55,11 @@ Tracked products (`stockQty IS NOT NULL`, 0 included) are reserved atomically wh
 
 When an order transitions into `CANCELLED` or `REFUNDED` before it was delivered (`deliveredAt` NULL, not ending from `DELIVERED` or `COMPLETED`), its outstanding stock reservations are returned exactly once. After delivery the goods have left, so the reservation is closed without restocking. Untracked products remain unchanged. This keeps inventory authority in the backend/database rather than trusting the client cart.
 
-`stockQty` has no default (since 2026-12-07): a new product is untracked until the merchant enters a count. Products created earlier started at 0 and therefore count as tracked and sold out until a count is entered.
+`stockQty` has no default (since 2026-12-07): a new product is untracked until the merchant enters a count. Owner decision 2026-12-07: existing products are untracked until counted too, so the installer, once (in the same block that drops the default), sets `stockQty` to NULL on every product still at 0 that no stock count counted. Positive counts, and zeros a stock count produced, are kept.
+
+## Out of stock on the public shelf
+
+Tracking is per product: `PATCH /api/business-os/retail/products/:id/barcode` with `stockQty: null` turns it off, a whole number turns it on at that count (anything else is `400 INVALID_STOCK_SETTING`). The same route takes `outOfStockDisplay`, the owner's choice for a tracked product at zero: `SHOW_SOLD_OUT` (default) keeps it listed with `soldOut: true` and checkout refuses it with `INSUFFICIENT_STOCK`; `HIDE` leaves it off the public shelf until stock returns. The storefront products read, the public menu, the public product list and the marketplace business page all apply it (`services/productStockDisplay.js`); untracked products are never hidden. The discovery feed leaves out every tracked product at zero, whichever the choice. The column is CHECK-constrained to the two values by the installer.
 
 ## Order history
 

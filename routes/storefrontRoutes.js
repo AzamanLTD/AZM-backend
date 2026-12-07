@@ -43,6 +43,7 @@ const {
   insufficientStockResponse,
   recordLineSelections,
 } = require('../services/storefrontCheckoutLines');
+const { shelfVisibleWhere, isSoldOut } = require('../services/productStockDisplay');
 
 
 // §r42 storefront durable identity (docs/retail-checkout-integrity.md).
@@ -193,6 +194,9 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
       businessProfileId,
       isActive: true,
       isAvailable: true,
+      // A tracked product at zero stays listed (soldOut) unless the owner set
+      // it to HIDE (services/productStockDisplay).
+      AND: [shelfVisibleWhere()],
       ...(category ? { category } : {}),
     },
     select: {
@@ -207,10 +211,12 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
       variants: true,
       modifierGroups: true,
       slug: true,
+      stockQty: true,
     },
     orderBy: [{ catalogSectionId: 'asc' }, { name: 'asc' }],
     take,
   });
+  for (const p of products) p.soldOut = isSoldOut(p);
 
   // Authoritative GHS listing price per product — the same shared resolver
   // and serialization as the business-detail route (priceService is the

@@ -3480,6 +3480,11 @@ model BusinessProduct {
   // No default since 2026-12-07: a new product is untracked until the merchant
   // enters a count (installer: infra/install-retail-checkout-integrity.js).
   stockQty          Int?
+  // What the public sees when a tracked product reaches zero (owner's choice,
+  // 2026-12-07): SHOW_SOLD_OUT (stays listed, flagged soldOut) or HIDE (off
+  // the public shelf until restocked). CHECK-constrained by the installer.
+  // services/productStockDisplay.js.
+  outOfStockDisplay String   @default("SHOW_SOLD_OUT") @db.VarChar(16)
   lowStockThreshold Int?     @default(5) // Low-stock alert threshold
   supplierId        String? // Linked Supplier for POs
   calorieCount      Int?
