@@ -1927,13 +1927,12 @@ exports.bankFundingPlan = async (req, res) => {
         }
         // 3. the SAME fee policy the payout will charge. A quote that cannot
         // state the exact debit must not be minted.
-        const feePolicy = nativeGhsWithdrawalService.bankPayoutFeePolicy();
+        const bankFee = await nativeGhsWithdrawalService.resolveBankPayoutFeePolicy(prisma);
+        const feePolicy = bankFee.policy;
         if (!feePolicy) {
-            const configured = String(process.env.BANK_PAYOUT_FEE_GHS ?? '').trim();
-            const nonZero = configured !== '' && !/^0*(\.0+)?$/.test(configured);
             return res.status(503).json({
                 success: false,
-                code: nonZero ? 'BANK_FEE_POLICY_UNAPPROVED' : 'BANK_FEE_POLICY_UNEVIDENCED',
+                code: bankFee.unapproved ? 'BANK_FEE_POLICY_UNAPPROVED' : 'BANK_FEE_POLICY_UNEVIDENCED',
                 message: 'Bank payouts are not enabled, so no quote can be issued. Nothing was debited.',
             });
         }

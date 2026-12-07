@@ -415,12 +415,16 @@ class DineInService {
             const scopedPrisma = transactionScopedPrisma(this.prisma, tx);
             const payment = await invoiceService.payInvoice(scopedPrisma, { invoiceId: invoice.id, customerId, tipUsdc });
             const settledInvoice = payment.invoice;
-            const tip = Math.max(0, Number(settledInvoice?.tipUsdc ?? invoice.tipUsdc) || 0);
-            const billTotal = Number(settledInvoice?.billTotalUsdc ?? invoice.billTotalUsdc);
-            const grandTotal = billTotal + tip;
+            const closedData = tab.currency === 'GHS'
+                ? this._ghsClosedTotals(settledInvoice, invoice, tab)
+                : (() => {
+                    const tip = Math.max(0, Number(settledInvoice?.tipUsdc ?? invoice.tipUsdc) || 0);
+                    const billTotal = Number(settledInvoice?.billTotalUsdc ?? invoice.billTotalUsdc);
+                    return { tipUsdc: tip, grandTotalUsdc: billTotal + tip };
+                })();
             const closedUpdate = await tx.dineInTab.updateMany({
                 where: { id: tabId, status: 'FINALIZED', invoiceId: invoice.id },
-                data: { status: 'CLOSED', closedAt: new Date(), tipUsdc: tip, grandTotalUsdc: grandTotal, paymentMethod: 'AZAMAN_BALANCE' },
+                data: { status: 'CLOSED', closedAt: new Date(), ...closedData, paymentMethod: 'AZAMAN_BALANCE' },
             });
             if (closedUpdate.count !== 1) throw new Error('Tab could not be closed after payment; transaction rolled back.');
             const closed = await tx.dineInTab.findUnique({ where: { id: tabId }, include: { items: true, invoice: true } });
@@ -434,6 +438,27 @@ class DineInService {
             fee: settlement.payment.fee,
         });
         return { tab: settlement.closed, invoice: settlement.payment.invoice, payment: settlement.payment };
+    }
+
+    // The totals a closed cedi tab records. Reporting only: it reads what the
+    // invoice already settled and moves nothing. A GHS tab's money lives in its
+    // *Ghs columns; its USDC-named columns keep their zero defaults (the
+    // dine-in currency contract forbids a GHS tab carrying USDC money, and the
+    // schema has them NOT NULL). Writing "billTotalUsdc + tip" there recorded a
+    // USDC grand total the tab never had. A bill total that cannot be read is
+    // left unwritten rather than guessed.
+    _ghsClosedTotals(settledInvoice, invoice, tab) {
+        const pick = (key) => (settledInvoice && settledInvoice[key] != null ? settledInvoice[key] : (invoice ? invoice[key] : null));
+        const rawTip = pick('tipGhs');
+        let tip = new Prisma.Decimal(rawTip == null ? 0 : String(rawTip));
+        if (tip.isNegative()) tip = new Prisma.Decimal(0);
+        tip = tip.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+        const rawBill = pick('billTotalGhs') ?? (tab ? tab.grandTotalGhs : null);
+        const data = { tipGhs: tip };
+        if (rawBill != null) {
+            data.grandTotalGhs = new Prisma.Decimal(String(rawBill)).plus(tip).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+        }
+        return data;
     }
 
     async confirmTab(tabId, customerId) {
