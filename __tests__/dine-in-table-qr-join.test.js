@@ -207,7 +207,9 @@ describe('POST /api/dine-in/tables/:token/join', () => {
     });
 
     test('the customer already has a tab at this table: it is returned (200), nothing opened', async () => {
-        for (const status of ['OPEN', 'FINALIZED']) {
+        // Floor-plan states too: a waiter tapping "Seated" must not lock the
+        // customer out of their own tab.
+        for (const status of ['OPEN', 'FINALIZED', 'SEATED', 'ORDERED', 'BILLING']) {
             const prisma = fakePrisma({ tabs: [{ id: 'tab-mine', businessProfileId: 'bp-1', customerId: CUSTOMER, tableId: 'table-4', locationId: 'loc-1', status, currency: 'GHS' }] });
             const out = await callJoin(prisma);
             expect(out.status).toBe(200);
@@ -236,11 +238,13 @@ describe('POST /api/dine-in/tables/:token/join', () => {
     });
 
     test('an open tab at another table of the same business: 409 OPEN_TAB_ELSEWHERE with that tab id', async () => {
-        const prisma = fakePrisma({ tabs: [{ id: 'tab-other-table', businessProfileId: 'bp-1', customerId: CUSTOMER, tableId: 'table-9', status: 'OPEN' }] });
-        const out = await callJoin(prisma);
-        expect(out.status).toBe(409);
-        expect(out.payload).toEqual(expect.objectContaining({ code: 'OPEN_TAB_ELSEWHERE', tabId: 'tab-other-table' }));
-        expect(prisma.dineInTab.create).not.toHaveBeenCalled();
+        for (const status of ['OPEN', 'SEATED']) {
+            const prisma = fakePrisma({ tabs: [{ id: 'tab-other-table', businessProfileId: 'bp-1', customerId: CUSTOMER, tableId: 'table-9', status }] });
+            const out = await callJoin(prisma);
+            expect(out.status).toBe(409);
+            expect(out.payload).toEqual(expect.objectContaining({ code: 'OPEN_TAB_ELSEWHERE', tabId: 'tab-other-table' }));
+            expect(prisma.dineInTab.create).not.toHaveBeenCalled();
+        }
     });
 
     test('a closed tab at the table does not hold it: a new tab is opened', async () => {

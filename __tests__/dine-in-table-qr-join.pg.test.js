@@ -207,6 +207,29 @@ run('table QR dine-in (real PostgreSQL)', () => {
         expect(fresh.body.tab.id).toBe(tab.id);
     });
 
+    test('a waiter marking the table Seated does not lock the customer out of their tab', async () => {
+        const r = await seedRestaurant();
+        const { token } = await qrOf(r.owner, r.otherTable.id);
+        const customer = await seedUser('c');
+        const opened = await join(customer, token);
+        expect(opened.status).toBe(201);
+
+        asUser(r.owner);
+        const seated = await request(app).patch(`/api/business-os/restaurant/tables/${r.otherTable.id}/status`).send({ status: 'SEATED' });
+        expect(seated.status).toBe(200);
+
+        const again = await join(customer, token);
+        expect(again.status).toBe(200);
+        expect(again.body.created).toBe(false);
+        expect(again.body.tab.id).toBe(opened.body.tab.id);
+        expect(await db.dineInTab.count({ where: { tableId: r.otherTable.id, status: { not: 'CLOSED' } } })).toBe(1);
+
+        // Still one tab per customer per restaurant: the other table refuses.
+        const { token: other } = await qrOf(r.owner, r.table.id);
+        const elsewhere = await join(customer, other);
+        expect([elsewhere.status, elsewhere.body.code]).toEqual([409, 'OPEN_TAB_ELSEWHERE']);
+    });
+
     test('a double tap opens one tab', async () => {
         const r = await seedRestaurant();
         const { token } = await qrOf(r.owner, r.otherTable.id);

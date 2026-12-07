@@ -33,9 +33,13 @@ const TOKEN_BYTES = 24;
 // base64url of 24 bytes is exactly 32 characters from [A-Za-z0-9_-].
 const TOKEN_RE = /^[A-Za-z0-9_-]{32}$/;
 const OPENED_VIA_TABLE_QR = 'TABLE_QR';
-// The customer's own tab at the table that they may rejoin: still being
-// served (OPEN) or waiting for them to pay (FINALIZED).
-const REJOINABLE = new Set(['OPEN', 'FINALIZED']);
+// The customer's own tab at the table is rejoined whatever its status short
+// of CLOSED: OPEN, FINALIZED (waiting for them to pay), or a floor-plan state
+// a waiter set (SEATED, ORDERED, EATING, BILLING, CLEANING: the floor-plan
+// route PATCH /restaurant/tables/:id/status writes the table's state into
+// the active tab's status). Refusing those would lock the customer out of
+// their own tab.
+const isRejoinable = (tab, customerId) => !!tab && tab.customerId === customerId && tab.status !== 'CLOSED';
 
 const fail = (httpStatus, code, message, extra = {}) =>
     Object.assign(new Error(message), { httpStatus, code, ...extra });
@@ -183,7 +187,7 @@ const joinTable = async (prisma, { token, customerId }) => {
             orderBy: { openedAt: 'desc' },
         });
         if (active) {
-            if (active.customerId === customerId && REJOINABLE.has(active.status)) {
+            if (isRejoinable(active, customerId)) {
                 return { tabId: active.id, created: false };
             }
             throw fail(409, 'TABLE_OCCUPIED', 'Someone is already being served at this table. Please ask a waiter.');
@@ -192,7 +196,8 @@ const joinTable = async (prisma, { token, customerId }) => {
         // The staff path refuses a second open tab for a customer at one
         // business; so does this one, and it says where the open tab is.
         const elsewhere = await tx.dineInTab.findFirst({
-            where: { businessProfileId, customerId, status: 'OPEN' },
+            // Any tab of theirs that is not closed, floor-plan states included.
+            where: { businessProfileId, customerId, status: { not: 'CLOSED' } },
             select: { id: true, tableId: true },
         });
         if (elsewhere) {
@@ -228,7 +233,7 @@ const joinTable = async (prisma, { token, customerId }) => {
             select: ACTIVE_TAB_SELECT,
             orderBy: { openedAt: 'desc' },
         });
-        if (winner && winner.customerId === customerId && REJOINABLE.has(winner.status)) {
+        if (isRejoinable(winner, customerId)) {
             return { tabId: winner.id, created: false, businessProfileId, tableId: table.id, tableLabel: table.label, locationId: table.locationId };
         }
         throw fail(409, 'TABLE_OCCUPIED', 'Someone is already being served at this table. Please ask a waiter.');
