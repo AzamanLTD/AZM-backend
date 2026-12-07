@@ -171,9 +171,14 @@ exports.compound = wrap(async function compound(req, res) {
         return res.json({ success: true, message: 'No yield to compound yet', earned: 0, vault });
     }
 
-    // Add yield to vault balance
-    const updated = await prisma.vault.update({
-        where: { id },
+    // Add yield to vault balance — ONCE per period. `earned` was computed from
+    // the yieldLastCompoundAt read above, so the credit is a compare-and-set
+    // on that exact value: two concurrent requests that read the same
+    // lastCompound both compute the same `earned`, but only the first update
+    // matches; the second matches no row and credits nothing. yieldEnabled is
+    // in the guard too, so a request racing a disable cannot credit after it.
+    const claimed = await prisma.vault.updateMany({
+        where: { id, yieldEnabled: true, yieldLastCompoundAt: vault.yieldLastCompoundAt },
         data: {
             yieldEarnedUsdc: { increment: earned },
             currentAmountUsdc: { increment: earned },
@@ -181,7 +186,18 @@ exports.compound = wrap(async function compound(req, res) {
         },
     });
 
-    res.json({ success: true, earned, vault: updated });
+    const current = await prisma.vault.findUnique({ where: { id } });
+
+    if (claimed.count === 0) {
+        if (!current || !current.yieldEnabled) {
+            return res.status(400).json({ success: false, message: 'Yield not enabled' });
+        }
+        // Another request compounded this period first. Its credit stands;
+        // this one adds nothing, so it reports no earned figure.
+        return res.json({ success: true, alreadyCompounded: true, message: 'Yield was already compounded', vault: current });
+    }
+
+    res.json({ success: true, earned, vault: current });
 });
 
 // GET /api/vaults/:id/yield/earnings — get yield summary
