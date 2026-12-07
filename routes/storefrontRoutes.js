@@ -9,6 +9,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const { cediTextFor } = require('../services/merchantCediText');
 const { Prisma } = require('@prisma/client');
 const router = require('express').Router();
 const { protect } = require('../middleware/authMiddleware');
@@ -754,7 +755,12 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         businessProfileId,
         type: 'NEW_ORDER',
         title: `New Storefront Order — ${orderRef}`,
-        body: `${customer?.displayName || 'A customer'} ordered ${itemSummary} (${totalAmount.toFixed(2)} USDC). Status: Awaiting Payment.`,
+        // In cedis only (services/merchantCediText.js): this order is kept in
+        // USDC, so its cedi value at the current rate, or no amount.
+        body: await (async () => {
+          const amountText = await cediTextFor(prisma, { usdc: totalAmount });
+          return `${customer?.displayName || 'A customer'} ordered ${itemSummary}${amountText ? ` (${amountText})` : ''}. Status: Awaiting Payment.`;
+        })(),
         metadata: { orderId: result.id, orderRef, amount: totalAmount, itemCount: items.length, source: 'cart_checkout' },
       },
     });
