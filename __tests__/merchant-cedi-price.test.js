@@ -415,6 +415,27 @@ describe('USDC charging paths refuse a product with no USDC price', () => {
         expect(created).toHaveLength(1);
     });
 
+    test('a USDC escrow ticket for a cedi-only product is refused, and no ticket is written', async () => {
+        const { createTicket } = require('../controllers/ticketController');
+        const created = [];
+        const prisma = {
+            businessProfile: { findUnique: async () => ({ id: BIZ, userId: OWNER, businessName: 'Cedi Kitchen' }) },
+            businessProduct: { findUnique: async () => ({ id: 'p1', businessProfileId: BIZ, isActive: true, priceUsdc: null }) },
+            ticket: { create: async ({ data }) => { created.push(data); return { id: 't1', ...data }; } },
+            smartEscrow: { create: async ({ data }) => { created.push(data); return { id: 'e1', ...data }; } },
+        };
+        const req = {
+            app: { get: (k) => (k === 'prisma' ? prisma : null) },
+            user: { id: CUSTOMER, username: 'buyer' },
+            body: { businessProfileId: BIZ, productId: 'p1', name: 'Jollof', type: 'ESCROW', targetAmount: 1, targetCurrency: 'USDC' },
+        };
+        const res = { statusCode: 200, body: null, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; } };
+        await createTicket(req, res);
+        expect(res.statusCode).toBe(422);
+        expect(res.body.code).toBe('USDC_PRICE_UNAVAILABLE');
+        expect(created).toHaveLength(0);
+    });
+
     test('the storefront checkouts check priceUsdc before charging it', () => {
         const read = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
         const store = read('routes/storefrontRoutes.js');

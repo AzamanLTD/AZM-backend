@@ -173,6 +173,16 @@ exports.createTicket = async (req, res) => {
                 return res.status(409).json({ success: false, message: 'This product is no longer available.' });
             }
             if (!escrowAmount) {
+                // A product priced only in cedis has no USDC price (priceUsdc
+                // NULL). This escrow is USDC, so it is refused with a code
+                // rather than read as 0 or converted from the cedi price.
+                if (product.priceUsdc === null || product.priceUsdc === undefined) {
+                    return res.status(422).json({
+                        success: false,
+                        code: 'USDC_PRICE_UNAVAILABLE',
+                        message: 'This item is priced in cedis only. Pay for it in cedis.',
+                    });
+                }
                 escrowAmount = Number(product.priceUsdc);
             }
         }
