@@ -3450,7 +3450,12 @@ model BusinessProduct {
   businessProfileId String
   name              String            @db.VarChar(200)
   description       String?           @db.VarChar(1000)
-  priceUsdc         Decimal           @db.Decimal(20, 8)
+  // The optional USDC list price. NULL for a product priced only in cedis
+  // (BusinessPrice holds the merchant's cedi price); never 0 and never a
+  // conversion. Every USDC charging path refuses a NULL price
+  // (USDC_PRICE_UNAVAILABLE). Nullable since 2026-12-07 (installer:
+  // infra/install-marketplace-discovery-overlay.js).
+  priceUsdc         Decimal?          @db.Decimal(20, 8)
   imageUrls         Json? // String[] of Cloudinary URLs
   // Product Photo Studio: { cutoutUrl, studio }. cutoutUrl is the product
   // alone on a transparent background; studio is the edit that made the

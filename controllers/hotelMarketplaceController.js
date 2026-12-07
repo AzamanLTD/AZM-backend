@@ -132,7 +132,8 @@ async function businessDetail(req, res) {
     // (services/productMedia publicProductView).
     const products = business.products.map(publicProductView).map((product) => ({
         ...product,
-        priceUsdc: Number(product.priceUsdc),
+        // null for a product priced only in cedis, never 0.
+        priceUsdc: product.priceUsdc === null || product.priceUsdc === undefined ? null : Number(product.priceUsdc),
         imageUrls: Array.isArray(product.imageUrls) ? product.imageUrls : [],
         variants: product.variants ?? null,
         modifierGroups: product.modifierGroups ?? null,

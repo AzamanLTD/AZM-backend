@@ -194,6 +194,18 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
       select: { id: true, priceUsdc: true, variants: true, modifierGroups: true },
     });
     const productMap = new Map(products.map(product => [product.id, product]));
+    // A product priced only in cedis has no USDC price (priceUsdc NULL). This
+    // checkout charges USDC, so it refuses such an item with a typed code
+    // rather than charging 0, its options alone, or a converted figure.
+    const noUsdc = products.filter(product => product.priceUsdc === null || product.priceUsdc === undefined);
+    if (noUsdc.length > 0) {
+      return res.status(422).json({
+        success: false,
+        code: 'USDC_PRICE_UNAVAILABLE',
+        message: 'Some items are priced in cedis only and cannot be paid in USDC here.',
+        productIds: noUsdc.map(product => product.id),
+      });
+    }
     const preparedItems = [];
 
     for (const item of body.items) {
