@@ -344,7 +344,11 @@ paths are:
   → `infra/autoRelease.js` — the boot-time auto-release path runs at EVERY
   process start, in the background, non-fatal. Its current `main` sequence
   (source order, mid-way through the chain — NOT appended last):
-  1. retail-checkout-integrity
+  1. retail-checkout-integrity — since 2026-12-07 its stock release trigger
+     returns held stock only for an order cancelled or refunded before
+     delivery, and it drops `BusinessProduct."stockQty"`'s `DEFAULT 0`
+     (catalogue-guarded, no row changes) so a new product is untracked until
+     a count is entered. Same DDL as migration `20261207170000`.
   2. prod-drift-remediation — since 2026-12-01 it also creates
      `AdminRoleAssignment` and the seven control-plane tables
      (`ControlDepartment`, `ControlPermission`, `ControlDuty`,

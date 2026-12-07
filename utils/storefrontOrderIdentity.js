@@ -77,6 +77,12 @@ function orderFingerprint(body) {
   // before this change still converges instead of failing closed with a 409.
   const currency = body.currency == null ? null : String(body.currency).trim().toUpperCase();
   if (currency !== null) material.currency = currency;
+  // The chosen options decide the price and what is shipped, so they are
+  // material too. Same rule as currency: only when the caller sent some, so a
+  // request without options keeps its earlier hash.
+  if (body.variants && typeof body.variants === 'object' && Object.keys(body.variants).length > 0) {
+    material.variants = body.variants;
+  }
   return sha256(stableJson(material));
 }
 

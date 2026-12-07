@@ -43,15 +43,19 @@ The migration (and now the Prisma schema) enforces a database-level composite un
 
 The runtime convergence installer repeats the critical DDL after `db push`, and the readiness gate blocks checkout until that installer succeeds. This prevents a partially converged production database from accepting financial checkout traffic.
 
-## Variant snapshots
+## Variant snapshots and option pricing
 
-Selected variants are persisted as JSONB on `BusinessOrderItem`. The snapshot is immutable checkout metadata: product pricing and availability remain server-authoritative, while the exact customer selection is retained for fulfillment, customer history, and dispute evidence.
+Selected variants are persisted as JSONB on `BusinessOrderItem`. The snapshot is immutable checkout metadata: product pricing and availability remain server-authoritative, while the exact customer selection is retained for fulfillment, customer history, and dispute evidence. The line's `name` also carries the selection (`Tee — Size: Large · Extras: Gift wrap`), so every order reader shows what was chosen.
+
+A line's unit price is the product price plus the price change of every chosen size/colour and add-on, read from `BusinessProduct.variants` / `modifierGroups` on the server and summed as exact decimals (`services/storefrontCheckoutLines.js`). The client never sends a price. Pricing, the line rows, the snapshot and the stock hold are written in one transaction by the handler in `routes/storefrontRoutes.js`; the boundary no longer re-prices a committed order afterwards. `POST /:businessProfileId/order` takes the same `variants` object and writes one order line too. A cedi (`currency: 'GHS'`) order refuses options that change the price with `422 GHS_OPTION_PRICE_UNAVAILABLE`, as the till and cedi tabs do.
 
 ## Inventory authority
 
-Tracked products (`stockQty IS NOT NULL`) are reserved atomically when an order line is inserted. The database row is locked during the reservation, so concurrent checkouts cannot both consume the same stock. An insufficient-stock reservation aborts the enclosing checkout transaction.
+Tracked products (`stockQty IS NOT NULL`, 0 included) are reserved atomically when an order line is inserted, i.e. when the order is committed, the same moment the till takes stock. The database row is locked during the reservation, so concurrent checkouts cannot both consume the same stock. An insufficient-stock reservation aborts the enclosing checkout transaction. Before writing, the handler also sums each product's quantity across the cart and refuses an order larger than the stock on hand; both refusals answer `409` with `code: 'INSUFFICIENT_STOCK'` and `items: [{ productId, name, requested, available }]`.
 
-When an order transitions into `CANCELLED` or `REFUNDED`, its outstanding stock reservations are returned exactly once. Untracked products remain unchanged. This keeps inventory authority in the backend/database rather than trusting the client cart.
+When an order transitions into `CANCELLED` or `REFUNDED` before it was delivered (`deliveredAt` NULL, not ending from `DELIVERED` or `COMPLETED`), its outstanding stock reservations are returned exactly once. After delivery the goods have left, so the reservation is closed without restocking. Untracked products remain unchanged. This keeps inventory authority in the backend/database rather than trusting the client cart.
+
+`stockQty` has no default (since 2026-12-07): a new product is untracked until the merchant enters a count. Products created earlier started at 0 and therefore count as tracked and sold out until a count is entered.
 
 ## Order history
 
@@ -75,5 +79,6 @@ The historical migrations remain the source-of-record for database evolution:
 
 - `prisma/migrations/20260829_retail_checkout_integrity/migration.sql`
 - `prisma/migrations/20260829_retail_inventory_reservations/migration.sql`
+- `prisma/migrations/20261207170000_retail_stock_release_and_untracked_default/migration.sql`
 
 `infra/install-retail-checkout-integrity.js` mirrors the required additive/repair statements because production currently converges with `prisma db push`. The installer is executed during boot and the checkout readiness gate fails closed until it succeeds.

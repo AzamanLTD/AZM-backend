@@ -98,9 +98,7 @@ describe('storefront checkout integrity boundary', () => {
     expect(String(values[2])).toMatch(/^v1:business-1:7:/);
   });
 
-  test('forwards a valid checkout to the existing transaction and persists authoritative configuration', async () => {
-    const transactionExecuteRaw = jest.fn().mockResolvedValue(1);
-    const transactionProductUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
+  test('forwards a valid checkout with the scoped key and leaves the priced order as the handler wrote it', async () => {
     const prisma = {
       businessProduct: {
         findMany: jest.fn().mockResolvedValue([
@@ -114,25 +112,21 @@ describe('storefront checkout integrity boundary', () => {
       },
       $queryRaw: jest.fn().mockResolvedValue([]),
       $executeRaw: jest.fn().mockResolvedValue(1),
-      $transaction: jest.fn(async callback => callback({
-        $executeRaw: transactionExecuteRaw,
-        businessProduct: { updateMany: transactionProductUpdateMany },
-        globalSettings: { findUnique: jest.fn().mockResolvedValue(null) },
-      })),
+      $transaction: jest.fn(),
     };
 
+    // The legacy handler prices options, records them and holds stock in its
+    // own transaction (routes/storefrontRoutes.js); the boundary must not
+    // re-price the committed order afterwards.
+    const handlerOrder = {
+      id: 'order-1',
+      amountUsdc: '13',
+      items: [{ id: 'line-1', productId: 'product-1', unitPrice: '13', lineTotal: '13', quantity: 1, variants: { Size: 'Large', Sauce: ['Pepper'] } }],
+      escrow: null,
+    };
     const downstream = (req, res) => {
       expect(req.body.idempotencyKey).toMatch(/^v1:business-1:7:/);
-      return res.status(201).json({
-        success: true,
-        data: {
-          order: {
-            id: 'order-1',
-            items: [{ id: 'line-1', productId: 'product-1', unitPrice: 10, quantity: 1 }],
-            escrow: null,
-          },
-        },
-      });
+      return res.status(201).json({ success: true, data: { order: handlerOrder } });
     };
 
     const response = await request(makeApp(prisma, downstream))
@@ -143,14 +137,10 @@ describe('storefront checkout integrity boundary', () => {
       });
 
     expect(response.status).toBe(201);
-    expect(response.body.data.order.items[0].variants).toEqual({ Size: 'Large', Sauce: ['Pepper'] });
-    expect(response.body.data.order.items[0].unitPrice).toBe(13);
-    expect(response.body.data.order.amountUsdc).toBe(13);
+    expect(response.body.data.order).toEqual(handlerOrder);
+    // Only the request fingerprint is persisted; no second pricing transaction.
     expect(prisma.$executeRaw).toHaveBeenCalledTimes(1);
-    expect(transactionExecuteRaw).toHaveBeenCalledTimes(2);
-    expect(transactionProductUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: 'product-1' },
-    }));
+    expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
   test('converts a concurrent idempotency collision into a safe retry response', async () => {

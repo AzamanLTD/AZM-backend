@@ -3476,7 +3476,10 @@ model BusinessProduct {
   sku               String?  @unique @db.VarChar(50) // Stock Keeping Unit
   barcode           String?  @db.VarChar(100) // Barcode (EAN/UPC/QR)
   costPrice         Decimal? @db.Decimal(20, 8) // Cost for margin calculation
-  stockQty          Int?     @default(0) // Current stock (null = untracked)
+  // Current stock; NULL = not tracked (never refused, never decremented).
+  // No default since 2026-12-07: a new product is untracked until the merchant
+  // enters a count (installer: infra/install-retail-checkout-integrity.js).
+  stockQty          Int?
   lowStockThreshold Int?     @default(5) // Low-stock alert threshold
   supplierId        String? // Linked Supplier for POs
   calorieCount      Int?

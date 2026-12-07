@@ -35,6 +35,14 @@ const {
   isExactReplay,
 } = require('../utils/storefrontOrderIdentity');
 const { saveDraftSchema, applyTemplateSchema, revertSchema } = require('../services/validation/storefrontSchemas');
+const { selectionChangesPrice } = require('../services/storefrontProductConfigurationService');
+const {
+  priceConfiguredLine,
+  stockShortfalls,
+  insufficientStockFromError,
+  insufficientStockResponse,
+  recordLineSelections,
+} = require('../services/storefrontCheckoutLines');
 
 
 // §r42 storefront durable identity (docs/retail-checkout-integrity.md).
@@ -505,9 +513,11 @@ router.post('/me/media', protect, protectActive, requirePermission('storefront.m
 }));
 
 // POST /api/storefront/:businessProfileId/checkout — multi-item cart checkout (Phase C)
-// Accepts an array of items [{ productId, quantity, notes }] and creates a single
-// BusinessOrder with multiple BusinessOrderItem rows. Falls back to single-item
-// behavior if only one item is provided.
+// Accepts an array of items [{ productId, quantity, notes, variants }] and
+// creates a single BusinessOrder with multiple BusinessOrderItem rows. Each
+// line is priced on the server from the product row plus the options picked in
+// `variants` (services/storefrontCheckoutLines.js), and tracked stock is held
+// in the same transaction (409 INSUFFICIENT_STOCK when there is not enough).
 router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
   const { businessProfileId } = req.params;
@@ -576,7 +586,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
 
   const products = await prisma.businessProduct.findMany({
     where: { id: { in: productIds }, businessProfileId, isActive: true, isAvailable: true },
-    select: { id: true, name: true, priceUsdc: true },
+    select: { id: true, name: true, priceUsdc: true, variants: true, modifierGroups: true, stockQty: true },
   });
 
   const productMap = new Map(products.map(p => [p.id, p]));
@@ -587,29 +597,47 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   }
 
   // Calculate totals and build order items
-  let totalAmount = 0;
-  const orderItemsData = items.map(item => {
+  // Exact decimals throughout: unit = product price + the picked options'
+  // price changes, read from the product row; the client sends no price.
+  let totalAmount = new Prisma.Decimal(0);
+  const pricedLines = [];
+  for (const item of items) {
     const product = productMap.get(item.productId);
-    const qty = Math.max(1, parseInt(item.quantity, 10) || 1);
-    const unitPrice = parseFloat(product.priceUsdc);
-    const lineTotal = unitPrice * qty;
-    totalAmount += lineTotal;
+    const qty = Number(item.quantity);
+    if (!Number.isInteger(qty) || qty < 1 || qty > 1000) {
+      return res.status(400).json({ success: false, message: `Invalid quantity for product ${item.productId}.` });
+    }
+    const line = priceConfiguredLine(product, item.variants, qty);
+    if (line.error) {
+      return res.status(400).json({ success: false, code: line.code, message: line.error });
+    }
+    totalAmount = totalAmount.plus(line.lineTotal);
+    pricedLines.push({ ...line, productId: item.productId, notes: item.notes ? String(item.notes).slice(0, 500) : null });
+  }
 
-    return {
-      productId: item.productId,
-      name: product.name,
-      unitPrice: unitPrice,
-      quantity: qty,
-      notes: item.notes ? String(item.notes).slice(0, 500) : null,
-      lineTotal: lineTotal,
-    };
-  });
+  // Tracked stock (stockQty not NULL) must cover every product's total across
+  // the cart. The reservation trigger re-checks under a row lock at insert.
+  const shortfalls = stockShortfalls(productMap, pricedLines);
+  if (shortfalls.length > 0) return insufficientStockResponse(res, shortfalls);
+
+  const orderItemsData = pricedLines.map(line => ({
+    productId: line.productId,
+    name: line.name,
+    unitPrice: line.unitPrice,
+    quantity: line.quantity,
+    notes: line.notes,
+    lineTotal: line.lineTotal,
+  }));
+  // Display-only copies (analytics, notification metadata, socket): the order
+  // row itself holds the exact Decimal.
+  const totalAmountNumber = Number(totalAmount.toFixed(8));
 
   // Build order title (summary of items)
   const itemSummary = orderItemsData.length === 1
     ? `${orderItemsData[0].name}${orderItemsData[0].quantity > 1 ? ' x' + orderItemsData[0].quantity : ''}`
     : `${orderItemsData.length} items`;
-  const orderTitle = itemSummary;
+  // Line names carry the chosen options, so keep within the columns' widths.
+  const orderTitle = itemSummary.slice(0, 200);
 
   // Create the order with items in a transaction
   const { v4: uuidv4 } = require('uuid');
@@ -628,9 +656,9 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
       // Fee resolution (same as escrowService / bookingEscrowService)
       const settings = await tx.globalSettings.findUnique({ where: { id: 1 } });
       const feePct = settings && settings.smartEscrowFeePct != null
-        ? Number(settings.smartEscrowFeePct)
-        : 0.01; // fallback 1%
-      const feeUsdc = parseFloat((totalAmount * feePct).toFixed(6));
+        ? new Prisma.Decimal(String(settings.smartEscrowFeePct))
+        : new Prisma.Decimal('0.01'); // fallback 1%
+      const feeUsdc = totalAmount.times(feePct).toDecimalPlaces(6, Prisma.Decimal.ROUND_HALF_UP);
 
       // Create the ticket (escrow communication channel)
       const ticket = await tx.ticket.create({
@@ -671,7 +699,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         status: 'AWAITING_PAYMENT',
         orderRef,
         title: orderTitle,
-        description: `Multi-item storefront order: ${orderItemsData.map(i => i.name + ' x' + i.quantity).join(', ')}`,
+        description: `Multi-item storefront order: ${orderItemsData.map(i => i.name + ' x' + i.quantity).join(', ')}`.slice(0, 500),
         amountUsdc: totalAmount,
         customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null,
         deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
@@ -686,6 +714,9 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
       include: { items: true, escrow: true },
     });
 
+    // The chosen size/colour/add-ons, on each line, in the same transaction.
+    await recordLineSelections(tx, order, pricedLines);
+
     // Update product order counts
     for (const item of orderItemsData) {
       await tx.businessProduct.update({
@@ -699,6 +730,20 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
 
     return order;
   }).catch(async (err) => {
+    // The reservation trigger refused a line: someone else took the stock
+    // between the pre-check and the insert. Everything rolled back.
+    const stockRefusal = insufficientStockFromError(err);
+    if (stockRefusal) {
+      const product = productMap.get(stockRefusal.productId);
+      return {
+        insufficientStock: [{
+          productId: stockRefusal.productId,
+          name: product ? product.name : null,
+          requested: pricedLines.filter(l => l.productId === stockRefusal.productId).reduce((n, l) => n + l.quantity, 0),
+          available: stockRefusal.available,
+        }],
+      };
+    }
     // r42 convergence: a concurrent request with the SAME durable identity
     // (business + customer + key) won the composite unique race. The whole
     // transaction (ticket, escrow, order, product counters) rolled back —
@@ -721,6 +766,9 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     throw err;
   });
 
+  if (result.insufficientStock) {
+    return insufficientStockResponse(res, result.insufficientStock);
+  }
   if (result.idempotentWinner) {
     return storefrontReplayOrConflict(res, result.idempotentWinner, checkoutRequestHash);
   }
@@ -738,7 +786,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         businessProfileId,
         eventType: 'order_placed',
         visitorId: `user_${userId}`,
-        metadata: { orderId: result.id, orderRef, itemCount: items.length, amount: totalAmount, source: 'cart_checkout' },
+        metadata: { orderId: result.id, orderRef, itemCount: items.length, amount: totalAmountNumber, source: 'cart_checkout' },
       },
     });
   } catch (_) { /* analytics is best-effort */ }
@@ -755,7 +803,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         type: 'NEW_ORDER',
         title: `New Storefront Order — ${orderRef}`,
         body: `${customer?.displayName || 'A customer'} ordered ${itemSummary} (${totalAmount.toFixed(2)} USDC). Status: Awaiting Payment.`,
-        metadata: { orderId: result.id, orderRef, amount: totalAmount, itemCount: items.length, source: 'cart_checkout' },
+        metadata: { orderId: result.id, orderRef, amount: totalAmountNumber, itemCount: items.length, source: 'cart_checkout' },
       },
     });
   } catch (_) { /* notification is best-effort */ }
@@ -767,7 +815,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
       io.to(`business:${businessProfileId}`).emit('storefront:order:new', {
         orderId: result.id,
         orderRef,
-        amount: totalAmount,
+        amount: totalAmountNumber,
         itemCount: items.length,
       });
     }
@@ -777,12 +825,14 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
 }));
 
 // POST /api/storefront/:businessProfileId/order — customer places an order from the storefront
-// Requires authentication. Creates a BusinessOrder with status AWAITING_PAYMENT.
+// Requires authentication. Creates a BusinessOrder with status AWAITING_PAYMENT
+// and one BusinessOrderItem line carrying the chosen options (`variants`, the
+// same shape as a cart line) and holding tracked stock, as /checkout does.
 router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
   const { businessProfileId } = req.params;
   const userId = req.user.id;
-  const { productId, quantity = 1, customerNotes, deliveryNotes, idempotencyKey } = req.body;
+  const { productId, quantity = 1, customerNotes, deliveryNotes, idempotencyKey, variants } = req.body;
 
   if (!productId) return res.status(400).json({ success: false, message: 'productId is required.' });
 
@@ -812,13 +862,22 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   // Get product and validate
   const product = await prisma.businessProduct.findFirst({
     where: { id: productId, businessProfileId, isActive: true, isAvailable: true },
-    select: { id: true, name: true, priceUsdc: true, isActive: true, isAvailable: true },
+    select: { id: true, name: true, priceUsdc: true, isActive: true, isAvailable: true, variants: true, modifierGroups: true, stockQty: true },
   });
   if (!product) {
     return res.status(404).json({ success: false, message: 'Product not available.' });
   }
 
   const qty = Math.max(1, parseInt(quantity, 10) || 1);
+
+  // The chosen options must exist on the product; their price changes are
+  // read from the product row (services/storefrontCheckoutLines.js).
+  const line = priceConfiguredLine(product, variants, qty);
+  if (line.error) {
+    return res.status(400).json({ success: false, code: line.code, message: line.error });
+  }
+  const shortfalls = stockShortfalls(new Map([[product.id, product]]), [{ productId: product.id, quantity: qty }]);
+  if (shortfalls.length > 0) return insufficientStockResponse(res, shortfalls);
 
   // ── Currency is explicit, server-priced and durable ───────────────────────
   // The customer never supplies the economic amount; it is always derived here
@@ -837,7 +896,18 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   }
 
   let moneyFields;
+  let lineMoney;
   if (requestedCurrency === 'GHS') {
+    // Option price changes are USDC numbers, and no checkout charges a cedi
+    // option price (priceDeltaGhs) yet. A selection that changes the price is
+    // refused rather than converted or ignored, as on the till and cedi tabs.
+    if (selectionChangesPrice(product, line.selection)) {
+      return res.status(422).json({
+        success: false,
+        code: 'GHS_OPTION_PRICE_UNAVAILABLE',
+        message: 'These options change the price and are not yet priced in GHS.',
+      });
+    }
     const ghsPrice = await priceService.resolveEffectiveGhsPrice(prisma, productId);
     if (!ghsPrice) {
       // Fail closed with a typed code: the merchant has not published a
@@ -853,15 +923,22 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
       amountGhs: new Prisma.Decimal(ghsPrice.amountExact).times(qty),
       amountUsdc: null,
     };
+    lineMoney = {
+      unitPrice: null,
+      lineTotal: null,
+      unitPriceGhs: new Prisma.Decimal(ghsPrice.amountExact),
+      lineTotalGhs: new Prisma.Decimal(ghsPrice.amountExact).times(qty),
+    };
   } else {
     moneyFields = {
       currency: requestedCurrency === 'USDC' ? 'USDC' : null,
-      amountUsdc: new Prisma.Decimal(String(product.priceUsdc)).times(qty),
+      amountUsdc: line.lineTotal,
       amountGhs: null,
     };
+    lineMoney = { unitPrice: line.unitPrice, lineTotal: line.lineTotal };
   }
 
-  const orderTitle = qty > 1 ? `${product.name} x${qty}` : product.name;
+  const orderTitle = (qty > 1 ? `${line.name} x${qty}` : line.name).slice(0, 200);
 
   // Create the order
   const { v4: uuidv4 } = require('uuid');
@@ -869,23 +946,41 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
 
   let order;
   try {
-    order = await prisma.businessOrder.create({
-      data: {
-        businessProfileId,
-        customerId: userId,
-        productId,
-        status: 'AWAITING_PAYMENT',
-        orderRef,
-        title: orderTitle,
-        description: `Storefront order for ${orderTitle}`,
-        ...moneyFields,
-        customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null,
-        deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
-        idempotencyKey: idempotencyKey || null,
-        idempotencyRequestHash: idempotencyKey ? requestHash : null,
-      },
+    order = await prisma.$transaction(async (tx) => {
+      const created = await tx.businessOrder.create({
+        data: {
+          businessProfileId,
+          customerId: userId,
+          productId,
+          status: 'AWAITING_PAYMENT',
+          orderRef,
+          title: orderTitle,
+          description: `Storefront order for ${orderTitle}`.slice(0, 500),
+          ...moneyFields,
+          customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null,
+          deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
+          idempotencyKey: idempotencyKey || null,
+          idempotencyRequestHash: idempotencyKey ? requestHash : null,
+          // The line: what was bought, with its options, in the order's own
+          // currency. Inserting it holds tracked stock (reservation trigger).
+          items: {
+            create: [{ productId, name: line.name, quantity: qty, ...lineMoney }],
+          },
+        },
+        include: { items: true },
+      });
+      await recordLineSelections(tx, created, [{ productId, name: line.name, selection: line.selection }]);
+      return created;
     });
   } catch (err) {
+    // The reservation trigger refused: the last units went to someone else
+    // after the pre-check. Nothing was written.
+    const stockRefusal = insufficientStockFromError(err);
+    if (stockRefusal) {
+      return insufficientStockResponse(res, [{
+        productId: stockRefusal.productId, name: product.name, requested: qty, available: stockRefusal.available,
+      }]);
+    }
     // Race convergence: a concurrent request with the SAME durable identity
     // (business + customer + key) committed first — the composite unique
     // refused ours. Converge ONLY if the winner is an exact replay of THIS
