@@ -61,6 +61,9 @@ describe('HotelOpsService business scoping', () => {
         const prisma = {
             hotelRoom: { findFirst: jest.fn().mockResolvedValue({ id: 'room-a', status: 'AVAILABLE', basePriceUsdc: 100 }), update: jest.fn() },
             user: { findUnique: jest.fn().mockResolvedValue({ id: 42, azamanId: 'AZM-123456789' }) },
+            // The nights asked for are free: no closure, no other booking.
+            hotelRoomBlock: { findFirst: jest.fn().mockResolvedValue(null) },
+            reservation: { findFirst: jest.fn().mockResolvedValue(null) },
             $transaction: jest.fn(async (callback) => callback({
                 reservation: { create: jest.fn().mockResolvedValue({ id: 'reservation-a' }) },
                 // r34: the occupancy claim is a conditional updateMany
@@ -96,6 +99,9 @@ describe('HotelOpsService business scoping', () => {
         const prisma = {
             hotelRoom: { findFirst: jest.fn().mockResolvedValue({ id: 'room-a', status: 'AVAILABLE', basePriceUsdc: 100 }) },
             user: { findUnique: jest.fn().mockResolvedValue({ id: 42 }) },
+            // The nights asked for are free: no closure, no other booking.
+            hotelRoomBlock: { findFirst: jest.fn().mockResolvedValue(null) },
+            reservation: { findFirst: jest.fn().mockResolvedValue(null) },
             $transaction: jest.fn(async callback => callback(tx)),
         };
         const svc = new HotelOpsService(prisma);
@@ -114,6 +120,9 @@ describe('HotelOpsService business scoping', () => {
         const prisma = {
             hotelRoom: { findFirst: jest.fn().mockResolvedValue({ id: 'room-a', status: 'AVAILABLE', basePriceUsdc: 100 }) },
             user: { findUnique: jest.fn().mockResolvedValue({ id: 42 }) },
+            // The nights asked for are free: no closure, no other booking.
+            hotelRoomBlock: { findFirst: jest.fn().mockResolvedValue(null) },
+            reservation: { findFirst: jest.fn().mockResolvedValue(null) },
             $transaction: jest.fn(async callback => callback(tx)),
         };
         const before = Date.now();

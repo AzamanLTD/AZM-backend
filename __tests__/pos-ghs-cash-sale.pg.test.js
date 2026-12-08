@@ -554,7 +554,7 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
 
         const pl = await new BusinessLedgerService(db).getProfitLoss(profile.id);
         expect(pl.totalIncome).toBe(7.25); // 37.05 GHS is NOT 37.05 USDC
-        expect(pl.nativeGhs).toEqual({ currency: 'GHS', totalIncome: '37.05', totalExpenses: '0.00', netProfit: '37.05' });
+        expect(pl.nativeGhs).toMatchObject({ currency: 'GHS', totalIncome: '37.05', totalExpenses: '0.00', netProfit: '37.05', expenseByCategory: {} });
         expect(pl.incomeByCategory).toEqual({ SALES: 7.25 });
     });
 

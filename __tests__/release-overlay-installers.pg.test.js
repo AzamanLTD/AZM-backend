@@ -122,6 +122,20 @@ run('money installers on a clean disposable database (the release path)', () => 
         // till switch and no preset currency yet.
         await psql(`CREATE TABLE "GlobalSettings" ("id" INTEGER PRIMARY KEY)`);
         await psql(`INSERT INTO "GlobalSettings" ("id") VALUES (1)`);
+        // The escrow as production has it before the cedi escrow contract:
+        // USDC amount and fee NOT NULL, no currency, no cedi columns. A
+        // legacy USDC escrow must pass the new CHECKs untouched.
+        await psql(`CREATE TABLE "SmartEscrow" (
+            "id" TEXT PRIMARY KEY,
+            "ticketId" TEXT NOT NULL UNIQUE,
+            "payerId" INTEGER NOT NULL,
+            "payeeId" INTEGER NOT NULL,
+            "amountUsdc" DECIMAL(20,8) NOT NULL,
+            "feeUsdc" DECIMAL(20,8) NOT NULL DEFAULT 0,
+            "status" TEXT NOT NULL DEFAULT 'DRAFT'
+        )`);
+        await psql(`INSERT INTO "SmartEscrow" ("id","ticketId","payerId","payeeId","amountUsdc","feeUsdc","status")
+            VALUES ('escrow-legacy-1','TCK-1',1,2,12.50000000,0.12500000,'FUNDED')`);
         await psql(`CREATE TABLE "BusinessTaxPreset" (
             "id" TEXT PRIMARY KEY,
             "businessProfileId" TEXT NOT NULL,
