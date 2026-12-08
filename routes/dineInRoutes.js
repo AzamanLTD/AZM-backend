@@ -28,6 +28,12 @@ router.get('/guests/search',          protect, kybGate, dineInManage, ctrl.searc
 // business item endpoint so a customer can never be granted business access
 // merely by reaching the same URL.
 router.get('/my-tabs',                     protect, ctrl.getMyTabs);
+// Table QR dine-in: the customer scanned the code on a table
+// (https://azaman.app/t/<token>) and opens, or rejoins, their tab there. The
+// business must have switched on selfServiceDineIn; the same suspension and
+// KYB refusals as the staff open-tab apply (services/dineInTableScanService).
+// Rate-limited per person by the generalLimiter on the /api/dine-in mount.
+router.post('/tables/:token/join',         protect, ctrl.joinTable);
 router.post('/tabs/:tabId/customer-items', protect, ctrl.addCustomerItem);
 router.get('/tabs/:tabId',                 protect, ctrl.getTab);
 router.post('/tabs/:tabId/request-bill',   protect, ctrl.requestBill);

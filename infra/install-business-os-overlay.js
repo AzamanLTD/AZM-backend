@@ -23,6 +23,9 @@
 //   • BusinessNotificationPreference   table + indexes + FK
 //   • HotelRateOverride                 table + indexes + FK
 //   • HotelRoomBlock                    table + indexes + FK
+//   • BusinessTable.scanToken, BusinessProfile.selfServiceDineIn /
+//     acceptsReservations, DineInTab.openedVia  (table QR dine-in,
+//     infra/lib/tableScanDdl.js)
 //   • GlobalSettings.presenceEnabled and the Presence tables
 //     (infra/lib/presenceDdl.js)
 //
@@ -254,6 +257,13 @@ STATEMENTS.push('CREATE UNIQUE INDEX IF NOT EXISTS "DineInTab_idempotencyKey_key
 // runs at boot. See infra/lib/walkInTabDdl.js.
 STATEMENTS.push(...require('./lib/walkInTabDdl').WALK_IN_TAB_DDL);
 
+// ── Table QR dine-in (2026-12-07) ───────────────────────────────────────────
+// BusinessTable.scanToken (unique, the token in a table's QR code),
+// BusinessProfile.selfServiceDineIn / acceptsReservations (owner opt-ins,
+// default false) and DineInTab.openedVia ('TABLE_QR' for a customer-opened
+// tab, with its CHECK). Catalogue-guarded like the walk-in DDL above, because
+// this installer also runs at boot. See infra/lib/tableScanDdl.js.
+STATEMENTS.push(...require('./lib/tableScanDdl').TABLE_SCAN_DDL);
 // ── Presence (2026-12-07) ───────────────────────────────────────────────────
 // GlobalSettings.presenceEnabled (the rollout switch, default false) and the
 // five Presence tables (beacons, challenges, sessions, preferences, events),

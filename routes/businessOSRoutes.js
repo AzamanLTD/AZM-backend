@@ -1343,6 +1343,52 @@ router.delete('/restaurant/waitlist/:id', requirePermission('restaurant.tables.m
     res.json({ success: true });
 }));
 
+// ── Table QR codes (table QR dine-in) ─────────────────────────────────────────
+// The code printed on a table encodes https://azaman.app/t/<token>; a customer
+// who scans it opens or rejoins their tab there when the business has switched
+// on selfServiceDineIn (POST /api/dine-in/tables/:token/join). The token is
+// random, stored on the table, and issued on the first read here.
+
+// GET /api/business-os/restaurant/tables/:id/qr — { tableId, label, token, url }
+router.get('/restaurant/tables/:id/qr', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
+    const tableScan = require('../services/dineInTableScanService');
+    const bpId = await getBusinessProfileId(req);
+    try {
+        const qr = await tableScan.getTableQr(getPrisma(req), { businessProfileId: bpId, tableId: req.params.id });
+        return res.json({ success: true, qr });
+    } catch (err) {
+        if (!err.httpStatus) throw err;
+        return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+    }
+}));
+
+// POST /api/business-os/restaurant/tables/:id/qr/rotate — a new token; the
+// code printed before stops working at once. A tab already open at the table
+// is not touched.
+router.post('/restaurant/tables/:id/qr/rotate', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
+    const tableScan = require('../services/dineInTableScanService');
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    let qr;
+    try {
+        qr = await tableScan.rotateTableQr(prisma, { businessProfileId: bpId, tableId: req.params.id });
+    } catch (err) {
+        if (!err.httpStatus) throw err;
+        return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+    }
+    // Who retired a printed code, and when. The token itself is not logged.
+    await audit(prisma, {
+        actorId: req.user?.id || null,
+        actorName: req.user?.username || null,
+        action: 'TABLE_QR_ROTATED',
+        targetType: 'BUSINESS_TABLE',
+        targetId: qr.tableId,
+        metadata: { businessProfileId: bpId, previousTokenRetired: qr.previousTokenRetired },
+        ipAddress: req.ip,
+    });
+    return res.json({ success: true, qr });
+}));
+
 // ── Table metadata / floor plan (Module 04) ───────────────────────────────────
 
 // PATCH /api/business-os/restaurant/tables/:id/metadata — update table floor-plan metadata
