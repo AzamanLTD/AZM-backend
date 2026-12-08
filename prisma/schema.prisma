@@ -5230,6 +5230,13 @@ model DineInTab {
   paymentMethod     String?   @db.VarChar(20) // "AZAMAN_BALANCE" | "CASH" | "SPLIT"
   idempotencyKey    String?   @unique // for offline sync dedup
   cashReceived      Decimal?  @db.Decimal(20, 8)
+  // The waiter looking after this table (a User id: the owner or an
+  // employee), NULL while nobody has taken it. Set from the waiter's phone
+  // (claim, or opening the tab from the floor) or by a manager holding
+  // restaurant.floor.assign. Plain column, no foreign key, like
+  // KitchenOrder.confirmedById. Installed by infra/lib/waiterFloorDdl.js.
+  waiterUserId      Int?
+  waiterAssignedAt  DateTime?
 
   businessProfile BusinessProfile   @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location        BusinessLocation? @relation(fields: [locationId], references: [id])
@@ -5243,6 +5250,7 @@ model DineInTab {
 
   @@index([businessProfileId, status])
   @@index([customerId, status])
+  @@index([businessProfileId, waiterUserId])
 }
 
 model DineInTabItem {

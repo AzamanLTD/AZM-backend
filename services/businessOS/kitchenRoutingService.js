@@ -57,6 +57,8 @@ const TICKET_INCLUDE = Object.freeze({
             id: true,
             status: true,
             guestLabel: true,
+            // The waiter looking after the table (services/dineInWaiterBuzz).
+            waiterUserId: true,
             customer: { select: { id: true, username: true } },
             table: { select: { id: true, label: true } },
         },
@@ -254,6 +256,9 @@ async function announce(db, ticketIds, { created = [] } = {}) {
             if (order.dineInTabId) tabs.add(order.dineInTabId);
         }
         for (const tabId of tabs) await emitTabPicture(db, tabId);
+        // The table's own waiter: "Table 4: jollof x2 ready", and dishes
+        // waiting for their confirmation. Never throws.
+        await require('../dineInWaiterBuzz').buzzWaiters(db, tickets, { created: createdSet });
         return tickets;
     } catch (err) {
         logger.warn({ err }, '[kitchenRouting] live announce failed');
