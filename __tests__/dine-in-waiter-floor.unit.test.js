@@ -108,7 +108,7 @@ describe('waiter rights', () => {
         const fs = require('fs');
         const src = fs.readFileSync(require.resolve('../routes/dineInRoutes.js'), 'utf8');
         const lines = src.split('\n').filter((l) => /router\.(get|post)\('\/floor/.test(l));
-        expect(lines).toHaveLength(11);
+        expect(lines).toHaveLength(12);
         for (const l of lines) {
             expect(l).toMatch(/protect, kybGate, (floorServe|floorAssign),/);
         }

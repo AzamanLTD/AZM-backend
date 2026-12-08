@@ -5257,6 +5257,10 @@ model DineInTab {
   // KitchenOrder.confirmedById. Installed by infra/lib/waiterFloorDdl.js.
   waiterUserId      Int?
   waiterAssignedAt  DateTime?
+  // How many people sit at the table (covers), as the waiter or counter
+  // entered it; NULL when nobody said. Reports fall back to the Azaman
+  // guests on the tab. Installed by infra/lib/restaurantReportsDdl.js.
+  partySize         Int?
 
   businessProfile BusinessProfile   @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location        BusinessLocation? @relation(fields: [locationId], references: [id])

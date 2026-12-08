@@ -72,6 +72,7 @@ const TAB_SELECT = Object.freeze({
     currency: true,
     waiterUserId: true,
     waiterAssignedAt: true,
+    partySize: true,
     customer: { select: { id: true, username: true } },
     table: { select: { id: true, label: true } },
     items: {
@@ -123,7 +124,10 @@ function tableView(tab, { userId, names }) {
         guestLabel: tab.guestLabel,
         walkIn: tab.customer == null,
         customer: tab.customer ? { id: tab.customer.id, username: tab.customer.username } : null,
-        guestCount: (tab.customer ? 1 : 0) + (tab._count?.guests || 0),
+        guestCount: Number.isInteger(tab.partySize) && tab.partySize > 0
+            ? tab.partySize
+            : (tab.customer ? 1 : 0) + (tab._count?.guests || 0),
+        partySize: Number.isInteger(tab.partySize) ? tab.partySize : null,
         openedAt: tab.openedAt,
         openedVia: tab.openedVia,
         billRequestedAt: tab.billRequestedAt || null,
@@ -293,6 +297,27 @@ async function assign(prisma, { businessProfileId, tabId, waiterUserId, actorId 
     return moveWaiter(prisma, { businessProfileId, tabId, toUserId: target, actorId });
 }
 
+const MAX_PARTY = 99;
+
+/** How many people sit at the table (covers). Open tabs only. */
+async function setPartySize(prisma, { businessProfileId, tabId, partySize, userId }) {
+    if (!Number.isInteger(partySize) || partySize < 1 || partySize > MAX_PARTY) {
+        throw fail('INVALID_PARTY_SIZE', `A party is 1 to ${MAX_PARTY} people.`, 422);
+    }
+    const { count } = await prisma.dineInTab.updateMany({
+        where: { id: tabId, businessProfileId, status: 'OPEN' },
+        data: { partySize },
+    });
+    if (count !== 1) {
+        const exists = await prisma.dineInTab.findFirst({ where: { id: tabId, businessProfileId }, select: { id: true } });
+        if (!exists) throw fail('TAB_NOT_FOUND', 'Table not found.', 404);
+        throw fail('TAB_NOT_OPEN', 'This table has been closed.', 409);
+    }
+    const table = await readTable(prisma, businessProfileId, tabId, userId);
+    announceFloor(table);
+    return table;
+}
+
 async function tabOfBusiness(prisma, businessProfileId, tabId) {
     if (!isId(tabId)) throw fail('TAB_NOT_FOUND', 'Table not found.', 404);
     const tab = await prisma.dineInTab.findFirst({ where: { id: tabId, businessProfileId }, select: { id: true, status: true } });
@@ -441,5 +466,7 @@ module.exports = {
     confirmToKitchen,
     declineTicket,
     serve,
+    setPartySize,
+    MAX_PARTY,
     _internal: { tableView, runningTotalGhs, toPesewas },
 };

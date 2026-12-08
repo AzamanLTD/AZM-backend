@@ -42,6 +42,10 @@ router.post('/floor/tabs/:tabId/items',                  protect, kybGate, floor
 router.post('/floor/tabs/:tabId/confirm',                protect, kybGate, floorServe, floor.confirm);
 router.post('/floor/tabs/:tabId/tickets/:orderId/decline', protect, kybGate, floorServe, floor.decline);
 router.post('/floor/tabs/:tabId/served',                 protect, kybGate, floorServe, floor.serve);
+router.post('/floor/tabs/:tabId/party',                  protect, kybGate, floorServe, floor.setParty);
+// Restaurant reports (2026-12-08): restaurant.reports.view, or the general
+// analytics right.
+router.get('/reports', protect, kybGate, requirePermission(['restaurant.reports.view', 'analytics.view']), floor.getReport);
 
 // Customer-side. This deliberately uses a distinct path from the KYB-gated
 // business item endpoint so a customer can never be granted business access

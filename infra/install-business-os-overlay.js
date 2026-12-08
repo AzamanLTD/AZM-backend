@@ -360,6 +360,9 @@ STATEMENTS.push(...require('./lib/shopShelvesDdl').SHOP_SHELVES_DDL);
 // DineInTab.waiterUserId / waiterAssignedAt: the waiter looking after a table.
 // Catalogue-guarded. See infra/lib/waiterFloorDdl.js.
 STATEMENTS.push(...require('./lib/waiterFloorDdl').WAITER_FLOOR_DDL);
+// DineInTab.partySize: covers for the restaurant reports. Catalogue-guarded.
+// See infra/lib/restaurantReportsDdl.js.
+STATEMENTS.push(...require('./lib/restaurantReportsDdl').RESTAURANT_REPORTS_DDL);
 
 // ── Phone pairing (2026-12-08) ───────────────────────────────────────────────
 // DevicePairing: a staff phone paired to a portal session for a shift.
