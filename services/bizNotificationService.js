@@ -4,6 +4,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const { cediTextFor, partsOf } = require('./merchantCediText');
 
 let _socketIo = null;
 const setSocketIO = (io) => { _socketIo = io || null; };
@@ -29,27 +30,32 @@ const _clip = (value, max) => {
 const _orderLabel = (order) =>
     order.orderRef || (order.ticketId ? `#${String(order.ticketId).slice(-8)}` : 'your order');
 
-const _defaultCopy = (type, order) => {
-    const amount = Number(order.amountUsdc);
+// Money in these lines is cedis only (services/merchantCediText.js): a cedi
+// order's own amount, else "≈ GH₵ x" at the current rate, else no amount.
+const _withAmount = (amountText, withIt, without) => (amountText ? withIt(amountText) : without);
+
+const _defaultCopy = (type, order, amountText = null) => {
     const ref = _orderLabel(order);
     const item = order.title ? `\"${order.title}\"` : ref;
     switch (type) {
-        case 'NEW_ORDER': return { title: 'New Order', body: `New order ${item} · ${amount} USDC` };
-        case 'ORDER_FUNDED': return { title: 'Escrow Funded', body: `A buyer locked ${amount} USDC for order ${ref}.` };
+        case 'NEW_ORDER': return { title: 'New Order', body: _withAmount(amountText, (a) => `New order ${item} · ${a}`, `New order ${item}.`) };
+        case 'ORDER_FUNDED': return { title: 'Escrow Funded', body: _withAmount(amountText, (a) => `A buyer paid ${a} for order ${ref}. It is held until the order is complete.`, `A buyer paid for order ${ref}. It is held until the order is complete.`) };
         case 'ORDER_SATISFIED': return { title: 'Order Marked Satisfied', body: `The buyer marked order ${ref} satisfied.` };
         case 'ORDER_DISPUTED': return { title: 'Dispute Raised', body: `A dispute was raised on order ${ref}.` };
-        case 'ORDER_SETTLED': return { title: 'Order Settled', body: `Escrow released — ${amount} USDC delivered for order ${ref}.` };
+        case 'ORDER_SETTLED': return { title: 'Order Settled', body: _withAmount(amountText, (a) => `Payment released: ${a} for order ${ref}.`, `Payment released for order ${ref}.`) };
         case 'ORDER_REFUNDED': return { title: 'Order Refunded', body: `Order ${ref} was refunded to the buyer.` };
         case 'ORDER_CANCELLED': return { title: 'Order Cancelled', body: `Order ${ref} was cancelled before funding.` };
         default: return { title: 'Order Update', body: `Order ${ref} was updated.` };
     }
 };
 
-const _dineInCopy = (type, { tabId, totalAmount } = {}) => {
+const ORDER_TYPES_WITH_AMOUNT = new Set(['NEW_ORDER', 'ORDER_FUNDED', 'ORDER_SETTLED']);
+
+const _dineInCopy = (type, { tabId } = {}, amountText = null) => {
     const ref = tabId ? `Tab ${String(tabId).slice(-8)}` : 'Dine-in tab';
     switch (type) {
         case 'DINE_IN_TAB_OPENED': return { title: 'Dine-in Tab Opened', body: `${ref} was opened.` };
-        case 'DINE_IN_TAB_FINALIZED': return { title: 'Dine-in Tab Finalized', body: `${ref} is awaiting customer payment${totalAmount != null ? ` · ${Number(totalAmount)} USDC` : ''}.` };
+        case 'DINE_IN_TAB_FINALIZED': return { title: 'Dine-in Tab Finalized', body: `${ref} is awaiting customer payment${amountText ? ` · ${amountText}` : ''}.` };
         case 'DINE_IN_TAB_PAID': return { title: 'Dine-in Tab Paid', body: `${ref} has been paid and closed.` };
         case 'DINE_IN_BILL_REQUESTED': return { title: 'A table asks for the bill', body: `${ref}: the customer would like the bill.` };
         default: return { title: 'Dine-in Update', body: `${ref} was updated.` };
@@ -97,12 +103,15 @@ const notifyOrderEvent = async (prisma, { escrowId, type, title, body, extraMeta
             where: { escrowId },
             select: {
                 id: true, businessProfileId: true, productId: true, ticketId: true,
-                title: true, amountUsdc: true, orderRef: true,
+                title: true, amountUsdc: true, amountGhs: true, currency: true, orderRef: true,
                 businessProfile: { select: { userId: true } }
             }
         });
         if (!order) return null;
-        const copy = _defaultCopy(type, order);
+        const amountText = !body && ORDER_TYPES_WITH_AMOUNT.has(type)
+            ? await cediTextFor(prisma, partsOf(order, { ghs: 'amountGhs', usdc: 'amountUsdc' }))
+            : null;
+        const copy = _defaultCopy(type, order, amountText);
         const notification = await createNotification(prisma, {
             businessProfileId: order.businessProfileId,
             type, title: title || copy.title, body: body || copy.body,
@@ -131,7 +140,19 @@ const notifyDineInEvent = async (prisma, {
         if (!businessId) return null;
         const business = await prisma.businessProfile.findUnique({ where: { id: businessId }, select: { id: true, userId: true } });
         if (!business) return null;
-        const copy = _dineInCopy(type, { tabId, totalAmount });
+        // A tab's total is said in cedis: a cedi tab's own grand total, else
+        // the USDC total converted (≈), else no amount.
+        let amountText = null;
+        if (!body && type === 'DINE_IN_TAB_FINALIZED') {
+            let parts = {};
+            try {
+                const tab = await prisma.dineInTab.findUnique({ where: { id: tabId }, select: { currency: true, grandTotalGhs: true } });
+                if (tab?.currency === 'GHS') parts = { ghs: tab.grandTotalGhs };
+                else if (tab && totalAmount != null) parts = { usdc: totalAmount };
+            } catch (_) { /* currency unknown: no amount rather than a wrong one */ }
+            amountText = await cediTextFor(prisma, parts);
+        }
+        const copy = _dineInCopy(type, { tabId }, amountText);
         const notification = await createNotification(prisma, {
             businessProfileId: business.id, type, title: title || copy.title, body: body || copy.body,
             metadata: { tabId, ...(totalAmount != null ? { totalAmount: Number(totalAmount) } : {}), ...(extraMetadata || {}) }

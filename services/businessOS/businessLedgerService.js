@@ -107,11 +107,46 @@ class BusinessLedgerService {
     }
 
     // Native-GHS totals, kept in their own currency and never added to USDC.
+    // The same r39 rule as USDC: income is the signed sum of INCOME rows;
+    // expenses are the NEGATED signed net of non-INCOME rows, so an ordinary
+    // cedi expense (stored -50) reports +50 and a cross-period reversal
+    // reports a negative expense (a correction).
+    _ghsRows(entries) {
+        return entries.filter((e) => e.currency === 'GHS' && e.amountGhs != null);
+    }
+
     _sumGhs(entries, isIncome) {
-        return entries
-            .filter((e) => e.currency === 'GHS' && e.amountGhs != null)
+        const signed = this._ghsRows(entries)
             .filter((e) => (isIncome ? e.type === 'INCOME' : e.type !== 'INCOME'))
             .reduce((acc, e) => acc.plus(new Prisma.Decimal(e.amountGhs)), new Prisma.Decimal(0));
+        return isIncome ? signed : signed.negated();
+    }
+
+    // { category: '12.00' } over native-GHS rows; expenses positive (negated).
+    _ghsByCategory(entries, isIncome) {
+        const sums = {};
+        for (const e of this._ghsRows(entries)) {
+            if ((e.type === 'INCOME') !== isIncome) continue;
+            const key = e.category || 'Uncategorized';
+            sums[key] = (sums[key] || new Prisma.Decimal(0)).plus(new Prisma.Decimal(e.amountGhs));
+        }
+        const out = {};
+        for (const k of Object.keys(sums)) out[k] = (isIncome ? sums[k] : sums[k].negated()).toFixed(2);
+        return out;
+    }
+
+    // An exact cedi amount for a hand entry: > 0, at most 2 decimals.
+    _ghsMagnitude(value) {
+        const raw = typeof value === 'number' ? String(value) : (typeof value === 'string' ? value.trim() : null);
+        if (raw === null || !/^\d+(\.\d{1,2})?$/.test(raw)) {
+            throw this._fail(400, 'INVALID_AMOUNT', 'A cedi amount must be a positive number with at most 2 decimals.');
+        }
+        const magnitude = new Prisma.Decimal(raw);
+        if (magnitude.isZero()) throw this._fail(400, 'INVALID_AMOUNT', 'Ledger amount cannot be zero.');
+        if (magnitude.gt(new Prisma.Decimal(String(MAX_ABS_AMOUNT)))) {
+            throw this._fail(400, 'INVALID_AMOUNT', 'Ledger amount is unreasonably large.');
+        }
+        return magnitude;
     }
 
     // bucket value = Σ income − Σ non-income, per the cross-period rule.
@@ -131,13 +166,40 @@ class BusinessLedgerService {
     }
 
     // ── Create Ledger Entry ────────────────────────────────────────────────
-    async createEntry({ businessProfileId, type, category, description, amount, sourceType, sourceId, metadata, entryDate }) {
+    async createEntry({ businessProfileId, type, category, description, amount, amountGhs, currency, sourceType, sourceId, metadata, entryDate }) {
         if (!businessProfileId) throw this._fail(400, 'INVALID_INPUT', 'Business context required.');
         if (!LEDGER_ENTRY_TYPES.includes(type)) {
             throw this._fail(400, 'INVALID_TYPE', `Invalid ledger entry type '${type}'.`);
         }
         if (!category || !String(category).trim()) throw this._fail(400, 'INVALID_INPUT', 'Category required.');
         if (!description || !String(description).trim()) throw this._fail(400, 'INVALID_INPUT', 'Description required.');
+
+        // A cedi entry (merchants record in cedis): currency 'GHS', the cedis in
+        // amountGhs at 2dp, signed by type like USDC, and amount NULL — the
+        // shape ck_businessledgerentry_currency_shape requires. This only
+        // records a figure in the books; it moves no money.
+        if (currency === 'GHS') {
+            const magnitude = this._ghsMagnitude(amountGhs);
+            const signedGhs = INCOME_TYPES.has(type) ? magnitude : magnitude.negated();
+            return this.prisma.businessLedgerEntry.create({
+                data: {
+                    businessProfileId,
+                    type,
+                    category: String(category).trim().slice(0, 100),
+                    description: String(description).trim().slice(0, 500),
+                    currency: 'GHS',
+                    amount: null,
+                    amountGhs: signedGhs,
+                    sourceType: sourceType || 'MANUAL',
+                    sourceId: sourceId || null,
+                    metadata: metadata || {},
+                    createdAt: entryDate ? new Date(entryDate) : undefined,
+                },
+            });
+        }
+        if (currency != null && currency !== 'USDC') {
+            throw this._fail(400, 'INVALID_CURRENCY', `Unsupported ledger currency '${currency}'.`);
+        }
 
         const signedAmount = this._canonicalAmount(type, amount);
 
@@ -330,6 +392,8 @@ class BusinessLedgerService {
                 totalIncome: ghsIncomeDec.toFixed(2),
                 totalExpenses: ghsExpenseDec.toFixed(2),
                 netProfit: ghsIncomeDec.minus(ghsExpenseDec).toFixed(2),
+                incomeByCategory: this._ghsByCategory(entries, true),
+                expenseByCategory: this._ghsByCategory(entries, false),
             },
         };
     }
@@ -366,8 +430,32 @@ class BusinessLedgerService {
             return {
                 id: e.id, date: e.createdAt, type: e.type, category: e.category, description: e.description,
                 amount: this._num(amount), runningBalance: this._num(runningBalance),
+                currency: e.currency ?? null,
+                amountGhs: e.currency === 'GHS' && e.amountGhs != null ? new Prisma.Decimal(e.amountGhs).toFixed(2) : null,
             };
         });
+
+        // Native-GHS flow, in its own currency (literal signed flow, like USDC).
+        const zero = () => new Prisma.Decimal(0);
+        let ghsIn = zero(); let ghsOut = zero();
+        const ghsDaily = {};
+        for (const e of this._ghsRows(entries)) {
+            const amt = new Prisma.Decimal(e.amountGhs);
+            const dateKey = new Date(e.createdAt).toISOString().split('T')[0];
+            if (!ghsDaily[dateKey]) ghsDaily[dateKey] = { date: dateKey, inflow: zero(), outflow: zero(), net: zero() };
+            if (amt.isPositive()) { ghsIn = ghsIn.plus(amt); ghsDaily[dateKey].inflow = ghsDaily[dateKey].inflow.plus(amt); }
+            else { ghsOut = ghsOut.plus(amt.abs()); ghsDaily[dateKey].outflow = ghsDaily[dateKey].outflow.plus(amt.abs()); }
+            ghsDaily[dateKey].net = ghsDaily[dateKey].net.plus(amt);
+        }
+        const nativeGhs = {
+            currency: 'GHS',
+            totalInflow: ghsIn.toFixed(2),
+            totalOutflow: ghsOut.toFixed(2),
+            netFlow: ghsIn.minus(ghsOut).toFixed(2),
+            dailyFlow: Object.values(ghsDaily).map((d) => ({
+                date: d.date, inflow: d.inflow.toFixed(2), outflow: d.outflow.toFixed(2), net: d.net.toFixed(2),
+            })),
+        };
 
         // Amount-less (native-GHS) rows are excluded from the USDC inflow/outflow
         // arithmetic entirely rather than treated as zero movement.
@@ -385,6 +473,7 @@ class BusinessLedgerService {
             netFlow: this._num(runningBalance),
             startingBalance: 0,
             endingBalance: this._num(runningBalance),
+            nativeGhs,
         };
     }
 
@@ -411,9 +500,26 @@ class BusinessLedgerService {
         // Percentage shares are only meaningful over a POSITIVE total; a
         // net-negative period (corrections exceeding new expenses) reports
         // no percentages rather than nonsense ones.
+        // Native-GHS expenses by category (negated signed net, positive for
+        // ordinary expenses), in their own currency.
+        const ghsCats = {};
+        for (const e of this._ghsRows(entries)) {
+            if (e.type === 'INCOME') continue;
+            const key = e.category || 'Uncategorized';
+            if (!ghsCats[key]) ghsCats[key] = { category: key, sum: new Prisma.Decimal(0), count: 0 };
+            ghsCats[key].sum = ghsCats[key].sum.minus(new Prisma.Decimal(e.amountGhs));
+            ghsCats[key].count += 1;
+        }
+        const ghsList = Object.values(ghsCats).sort((a, b) => b.sum.comparedTo(a.sum));
+        const ghsTotal = ghsList.reduce((acc, c) => acc.plus(c.sum), new Prisma.Decimal(0));
         return {
             totalExpenses: total,
             categories: breakdown.map(e => ({ ...e, percentage: total > 0 ? (e.amount / total) * 100 : 0 })),
+            nativeGhs: {
+                currency: 'GHS',
+                totalExpenses: ghsTotal.toFixed(2),
+                categories: ghsList.map((c) => ({ category: c.category, amount: c.sum.toFixed(2), count: c.count })),
+            },
         };
     }
 
@@ -440,6 +546,20 @@ class BusinessLedgerService {
             expenses: { current: currentExpenses, previous: previousExpenses, change: previousExpenses > 0 ? ((currentExpenses - previousExpenses) / previousExpenses) * 100 : 0 },
             profit: { current: currentIncome - currentExpenses, previous: previousIncome - previousExpenses },
             totalEntries: allEntries.length,
+            // Native-GHS figures for the same windows, in their own currency,
+            // never added to the USDC figures above.
+            nativeGhs: (() => {
+                const ci = this._sumGhs(currentEntries, true);
+                const pi = this._sumGhs(previousEntries, true);
+                const ce = this._sumGhs(currentEntries, false);
+                const pe = this._sumGhs(previousEntries, false);
+                return {
+                    currency: 'GHS',
+                    revenue: { current: ci.toFixed(2), previous: pi.toFixed(2) },
+                    expenses: { current: ce.toFixed(2), previous: pe.toFixed(2) },
+                    profit: { current: ci.minus(ce).toFixed(2), previous: pi.minus(pe).toFixed(2) },
+                };
+            })(),
         };
     }
 

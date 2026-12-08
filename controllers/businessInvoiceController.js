@@ -9,6 +9,7 @@
 // =============================================================================
 'use strict';
 const logger = require('../src/config/logger');
+const { cediTextFor } = require('../services/merchantCediText');
 const invoiceSvc = require('../services/businessInvoiceService');
 const invoiceCreationBoundary = require('../services/businessInvoiceCreationBoundary');
 const reviewSvc  = require('../services/businessReviewService');
@@ -43,6 +44,17 @@ exports.createInvoice = async (req, res) => {
   try {
     const profile = await _ownedProfile(prisma, req, INVOICE_WORK);
     const { customerId, locationId, tableId, lineItems, taxLines, businessNote, idempotencyKey: bodyIdempotencyKey } = req.body;
+    // The bill's currency: 'GHS' bills in cedis (the figures sent are cedis),
+    // 'USDC' or nothing keeps the USDC bill. It used to be dropped here, so a
+    // cedi invoice was saved as USDC carrying cedi figures.
+    const rawCurrency = req.body.currency;
+    let currency = null;
+    if (rawCurrency !== undefined && rawCurrency !== null && rawCurrency !== '') {
+      currency = typeof rawCurrency === 'string' ? rawCurrency.trim().toUpperCase() : null;
+      if (currency !== 'GHS' && currency !== 'USDC') {
+        return res.status(400).json({ success: false, message: 'currency must be GHS or USDC.' });
+      }
+    }
     const headerIdempotencyKey = req.get('Idempotency-Key');
     const hasHeaderIdempotencyKey = headerIdempotencyKey !== undefined && headerIdempotencyKey !== null;
     const normalizedHeader = hasHeaderIdempotencyKey ? String(headerIdempotencyKey).trim() : null;
@@ -57,7 +69,7 @@ exports.createInvoice = async (req, res) => {
     if (!customerId) return res.status(400).json({ success: false, message: "customerId required." });
     const result = await invoiceCreationBoundary.createInvoice(prisma, {
       businessProfileId: profile.id, customerId, locationId, tableId,
-      lineItems, taxLines, businessNote, idempotencyKey,
+      lineItems, taxLines, businessNote, idempotencyKey, currency,
     });
     return res.status(result.replayed ? 200 : 201).json({
       success: true,
@@ -258,6 +270,10 @@ exports.payInvoice = async (req, res) => {
       return res.json({ success: true, invoice, customerPays, alreadyPaid: true });
     }
     const bizOwnerId = invoice.businessProfile?.userId ?? null;
+    // In cedis only (services/merchantCediText.js): what the business received
+    // is kept in USDC, so its cedi value at the current rate, or no amount.
+    // A cedi invoice is said without an amount rather than with a wrong one.
+    const receivedText = invoice.currency === 'GHS' ? null : await cediTextFor(prisma, { usdc: businessReceives });
     setImmediate(() => {
       try {
         // Real-time balance update to both parties
@@ -271,7 +287,9 @@ exports.payInvoice = async (req, res) => {
           notificationService.sendNotification({
             userId: bizOwnerId,
             title: '💰 Invoice Paid',
-            body: `${invoice.businessProfile.businessName}: Invoice ${invoice.invoiceRef} paid — you received ${Number(businessReceives).toFixed(2)} USDC`,
+            body: receivedText
+              ? `${invoice.businessProfile.businessName}: Invoice ${invoice.invoiceRef} paid — you received ${receivedText}`
+              : `${invoice.businessProfile.businessName}: Invoice ${invoice.invoiceRef} paid`,
             category: 'GENERAL',
             actionPayload: { action: 'OPEN_INVOICE', invoiceId: invoice.id, route: `/business/invoices/${invoice.id}` },
           });

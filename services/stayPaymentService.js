@@ -9,7 +9,9 @@
 //      and room moves use); two guests paying for the same room and dates are
 //      serialized, and the second sees the first and is refused, charged
 //      nothing;
-//   2. re-check the room is free (status, blocks, overlapping active stays);
+//   2. re-check the room is free for these dates (out of service, closures,
+//      overlapping active stays, a guest not yet checked out for tonight:
+//      hotelRoomAvailability; today's housekeeping status does not matter);
 //   3. create the reservation;
 //   4. create the booking escrow and fund it from the guest's wallet (price +
 //      Azaman fee debited, price locked, fee realized, ledger posted). Funding
@@ -40,6 +42,7 @@ const {
     bookingEscrowFee, _createBookingEscrowTx, _fundBookingEscrowTx, notifyBookingFunded,
 } = require('./bookingEscrowService');
 const { runDoubleCheck } = require('../utils/securityCheck');
+const roomAvailability = require('./hotelRoomAvailability');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const FUNDED_EXPIRY_DAYS_DEFAULT = 30;
@@ -47,7 +50,6 @@ const FUNDED_EXPIRY_DAYS_DEFAULT = 30;
 // has not ended (the no-show sweep decides an un-checked-in stay at its end).
 const STAY_ESCROW_GRACE_DAYS = 7;
 const MAX_STAY_NIGHTS = 60;
-const ACTIVE_RESERVATION_STATUSES = ['PENDING', 'CONFIRMED', 'CHECKED_IN'];
 // Money still held for the booking (not yet paid out or refunded).
 const HELD_ESCROW_STATUSES = ['FUNDED', 'IN_PROGRESS', 'PENDING_SETTLEMENT', 'DISPUTED', 'ADMIN_REVIEW'];
 // The capacity trigger's advisory-lock namespace
@@ -94,7 +96,9 @@ const priceStay = async (prisma, { bizId, roomId, checkInDate, checkOutDate, par
     if (!roomId) throw _err('ROOM_REQUIRED', 'roomId is required.');
     const room = await prisma.hotelRoom.findFirst({ where: { id: roomId, businessProfileId: business.id } });
     if (!room) throw _err('NOT_FOUND', 'Room not found.', 404);
-    if (room.status !== 'AVAILABLE') throw _err('ROOM_UNAVAILABLE', `Room ${room.roomNumber} is not available.`, 409);
+    // Out of service for every date. A room occupied or being cleaned today
+    // is still free for other dates (hotelRoomAvailability).
+    if (roomAvailability.isOutOfService(room)) throw _err('ROOM_UNAVAILABLE', `Room ${room.roomNumber} is out of service.`, 409);
     const guests = Math.max(parseInt(partySize, 10) || 1, 1);
     if (guests > room.capacity) {
         throw _err('TOO_SMALL', `Room ${room.roomNumber} accommodates up to ${room.capacity} guest${room.capacity === 1 ? '' : 's'}.`, 409);
@@ -212,26 +216,19 @@ const bookPaidStay = async (prisma, {
             // cannot deadlock. Then: the room is still free for these dates.
             await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${p.business.id}::text, ${BOOKING_LOCK_NAMESPACE}::bigint))`;
             await tx.$executeRaw`SELECT id FROM "HotelRoom" WHERE "id" = ${p.room.id} FOR UPDATE`;
-            const room = await tx.hotelRoom.findUnique({ where: { id: p.room.id }, select: { status: true } });
-            if (!room || room.status !== 'AVAILABLE') {
+            const room = await tx.hotelRoom.findUnique({ where: { id: p.room.id }, select: { status: true, currentReservationId: true } });
+            if (!room || roomAvailability.isOutOfService(room)) {
                 throw _err('ROOM_UNAVAILABLE', 'This room is no longer available. Nothing was charged.', 409);
             }
-            const block = await tx.hotelRoomBlock.findFirst({
-                where: { roomId: p.room.id, startDate: { lt: p.checkOutDay }, endDate: { gt: p.checkInDay } },
-                select: { id: true },
-            });
+            const block = await roomAvailability.findBlock(tx, p.room.id, p.checkInDay, p.checkOutDay);
             if (block) throw _err('BLOCKED', 'The room is closed for those dates. Nothing was charged.', 409);
-            const taken = await tx.reservation.findFirst({
-                where: {
-                    businessProfileId: p.business.id,
-                    serviceItemId: p.room.id,
-                    status: { in: ACTIVE_RESERVATION_STATUSES },
-                    startDatetime: { lt: p.checkOutDay },
-                    endDatetime: { gt: p.checkInDay },
-                },
-                select: { id: true },
+            const taken = await roomAvailability.findOverlappingStay(tx, {
+                businessProfileId: p.business.id, roomId: p.room.id, start: p.checkInDay, end: p.checkOutDay,
             });
             if (taken) throw _err('BOOKED', 'This room was just booked for those dates. Nothing was charged.', 409);
+            if (roomAvailability.isHeldTonight(room, p.checkInDay, now)) {
+                throw _err('OCCUPIED', 'A guest is still in this room tonight. Nothing was charged.', 409);
+            }
 
             // 3. The reservation.
             const created = await tx.reservation.create({
