@@ -6,7 +6,16 @@
 // A night is priced by, in order: a rate override for that date (room >
 // room type > hotel-wide), the weekend rate on nights dated Saturday or
 // Sunday (UTC), else the base rate. Days are UTC calendar days.
+//
+// Cedis (2026-12-08): each night also carries priceGhs, by the same rule on
+// the cedi columns (an override's priceGhs, else the weekend cedi rate on a
+// weekend night, else the base cedi rate). An override without a cedi price
+// makes that night's cedi price unknown (null): it never falls back to the
+// base rate the override replaced, and is never converted from USDC.
+// nightlyGhsTotal is the exact total, or null when any night is unknown.
 // =============================================================================
+
+const { Prisma } = require('@prisma/client');
 
 function startOfUtcDay(value) {
     const d = new Date(value);
@@ -57,12 +66,53 @@ async function findNightlyRates(prisma, room, checkInDay, checkOutDay) {
         const base = weekend && room.weekendPriceUsdc != null
             ? room.weekendPriceUsdc
             : room.basePriceUsdc;
+        const baseGhs = weekend && room.weekendPriceGhs != null
+            ? room.weekendPriceGhs
+            : (room.basePriceGhs ?? null);
+        const ghs = override ? (override.priceGhs ?? null) : baseGhs;
         return {
             date: dateKey,
-            priceUsdc: override ? override.priceUsdc : base,
+            // An override set in cedis only has no USDC price: 0 here means
+            // "no USDC price", which every USDC caller already refuses.
+            priceUsdc: override ? (override.priceUsdc ?? new Prisma.Decimal(0)) : base,
+            priceGhs: ghs != null && new Prisma.Decimal(String(ghs)).gt(0)
+                ? new Prisma.Decimal(String(ghs)).toFixed(2)
+                : null,
             source: override ? 'OVERRIDE' : weekend && room.weekendPriceUsdc != null ? 'WEEKEND' : 'BASE',
         };
     });
 }
 
-module.exports = { startOfUtcDay, addUtcDays, findNightlyRates };
+/** The exact cedi total of priced nights (Decimal), or null when any night has no cedi price. */
+function nightlyGhsTotal(nightly) {
+    if (!Array.isArray(nightly) || !nightly.length) return null;
+    let total = new Prisma.Decimal(0);
+    for (const n of nightly) {
+        if (n.priceGhs == null) return null;
+        total = total.add(new Prisma.Decimal(n.priceGhs));
+    }
+    return total.gt(0) ? total : null;
+}
+
+/**
+ * A cedi rate from a form or API body: undefined (not sent), null (cleared,
+ * '' or null), or an exact positive amount with at most 2 decimals as a
+ * string. Anything else is refused with code INVALID_GHS_RATE.
+ */
+function parseGhsRate(value, field = 'price') {
+    if (value === undefined) return undefined;
+    if (value === null || value === '') return null;
+    const text = typeof value === 'number' && Number.isFinite(value) ? String(value) : value;
+    if (typeof text !== 'string' || !/^\d{1,16}(\.\d{1,2})?$/.test(text.trim())) {
+        throw Object.assign(new Error(`${field} must be a cedi amount with at most two decimals (for example 450.00).`),
+            { code: 'INVALID_GHS_RATE', httpStatus: 400, statusCode: 400 });
+    }
+    const d = new Prisma.Decimal(text.trim());
+    if (!d.gt(0)) {
+        throw Object.assign(new Error(`${field} must be more than zero. Leave it empty if there is no cedi price.`),
+            { code: 'INVALID_GHS_RATE', httpStatus: 400, statusCode: 400 });
+    }
+    return d.toFixed(2);
+}
+
+module.exports = { startOfUtcDay, addUtcDays, findNightlyRates, nightlyGhsTotal, parseGhsRate };

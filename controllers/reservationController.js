@@ -39,13 +39,16 @@ exports.createReservation = async (req, res) => {
         if (!startDatetime)  return res.status(400).json({ success: false, message: 'startDatetime is required.' });
         if (!endDatetime)    return res.status(400).json({ success: false, message: 'endDatetime is required.' });
         let amount, deposit;
+        // A hotel stay priced in cedis (set only by the hotel adapter, from
+        // the server's own pricing: controllers/hotelMarketplaceController).
+        const cediAmount = res.locals && typeof res.locals.stayCediAmount === 'string' ? res.locals.stayCediAmount : null;
         try {
             amount = new Prisma.Decimal(amountUsdc);
             deposit = new Prisma.Decimal(depositUsdc == null ? 0 : depositUsdc);
         } catch (_) {
             return res.status(400).json({ success: false, message: 'Invalid monetary amount.' });
         }
-        if (!amount.isFinite() || amount.lte(0) || amount.decimalPlaces() > 8 ||
+        if (!amount.isFinite() || (cediAmount ? amount.lt(0) : amount.lte(0)) || amount.decimalPlaces() > 8 ||
             !deposit.isFinite() || deposit.lt(0) || deposit.decimalPlaces() > 8)
             return res.status(400).json({ success: false, message: 'Amounts must be nonnegative with at most 8 decimal places; amountUsdc must be positive.' });
 
@@ -63,6 +66,7 @@ exports.createReservation = async (req, res) => {
             businessProfileId: biz.id, customerId, locationId: locationId || null,
             serviceItemId: serviceItemId || null, start: start.toISOString(), end: end.toISOString(),
             partySize: parseInt(partySize, 10) || 1, amount: amount.toFixed(8), deposit: deposit.toFixed(8),
+            ...(cediAmount ? { amountGhs: cediAmount } : {}),
             cancellationPolicy: cancellationPolicy || null, customerNotes: customerNotes || null,
         })).digest('hex');
         const suppliedKey = req.headers?.['idempotency-key'] || req.get?.('Idempotency-Key');
@@ -120,6 +124,7 @@ exports.createReservation = async (req, res) => {
                 partySize:         parseInt(partySize, 10) || 1,
                 amountUsdc:        amount,
                 depositUsdc:       deposit,
+                ...(cediAmount ? { currency: 'GHS', amountGhs: new Prisma.Decimal(cediAmount) } : {}),
                 cancellationPolicy: cancellationPolicy || null,
                 customerNotes:     customerNotes || null,
                 status:            'PENDING',
@@ -179,14 +184,43 @@ exports.listMyReservations = async (req, res) => {
                 },
                 // A stay paid in the app: where its money is (held until
                 // check-in, paid to the hotel, refunded) and what was paid.
-                escrow: { select: { status: true, amountUsdc: true, feeUsdc: true } },
+                escrow: { select: { status: true, amountUsdc: true, feeUsdc: true, currency: true, amountGhs: true, feeGhs: true } },
             },
             ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
         });
         const hasMore = rows.length > take;
+        // A hotel stay names its room (the room booked, from HotelRoom), so
+        // the guest's app can show "Room 204, floor 2" (2026-12-08).
+        const page = hasMore ? rows.slice(0, take) : rows;
+        const roomIds = [...new Set(page.map((r) => r.serviceItemId).filter(Boolean))];
+        const rooms = roomIds.length && prisma.hotelRoom && typeof prisma.hotelRoom.findMany === 'function'
+            ? await prisma.hotelRoom.findMany({
+                where: { id: { in: roomIds } },
+                select: { id: true, businessProfileId: true, roomNumber: true, roomType: true, floor: true },
+            })
+            : [];
+        const roomById = new Map(rooms.map((room) => [room.id, room]));
+        // Cedi amounts go out as exact 2dp strings ("900.00"), the form the
+        // app reads; null stays null (never 0).
+        const ghs2 = (v) => (v == null ? null : new Prisma.Decimal(String(v)).toFixed(2));
+        const withRooms = page.map((r) => {
+            const room = r.serviceItemId ? roomById.get(r.serviceItemId) : null;
+            return {
+                ...r,
+                amountGhs: ghs2(r.amountGhs),
+                depositGhs: ghs2(r.depositGhs),
+                penaltyAmountGhs: ghs2(r.penaltyAmountGhs),
+                escrow: r.escrow
+                    ? { ...r.escrow, amountGhs: ghs2(r.escrow.amountGhs), feeGhs: ghs2(r.escrow.feeGhs) }
+                    : r.escrow,
+                room: room && room.businessProfileId === r.businessProfileId
+                    ? { id: room.id, roomNumber: room.roomNumber, roomType: room.roomType, floor: room.floor }
+                    : null,
+            };
+        });
         return res.status(200).json({
             success: true,
-            reservations: hasMore ? rows.slice(0, take) : rows,
+            reservations: withRooms,
             hasMore,
             nextCursor: hasMore ? rows[take - 1].id : null,
         });
@@ -317,7 +351,7 @@ exports.declineReservation = async (req, res) => {
             const notifier = req.app.get('notificationService');
             if (notifier && typeof notifier.sendNotification === 'function') {
                 const escrow = reservation.escrowId
-                    ? await prisma.smartEscrow.findUnique({ where: { id: reservation.escrowId }, select: { status: true, amountUsdc: true, feeUsdc: true, refundTxHash: true } })
+                    ? await prisma.smartEscrow.findUnique({ where: { id: reservation.escrowId }, select: { status: true, amountUsdc: true, feeUsdc: true, refundTxHash: true, currency: true, amountGhs: true, feeGhs: true } })
                     : null;
                 // What came back, as the refund recorded it.
                 const refundRow = escrow && escrow.status === 'REFUNDED' && escrow.refundTxHash
@@ -331,7 +365,18 @@ exports.declineReservation = async (req, res) => {
                     return `${w}.${f.padEnd(2, '0')} USDC`;
                 };
                 let refunded = 'Nothing was charged.';
-                if (escrow && escrow.status === 'REFUNDED') {
+                const ghs = (n) => `GH₵ ${Number(n).toFixed(2)}`;
+                if (escrow && escrow.status === 'REFUNDED' && escrow.currency === 'GHS') {
+                    // A cedi stay: the refund recorded what came back in cedis.
+                    if (Number(meta.feeRefundOwedGhs) > 0) {
+                        refunded = `The price you paid (${ghs(escrow.amountGhs)}) is back in your cedi wallet. `
+                            + `Our team will refund the Azaman fee (${ghs(meta.feeRefundOwedGhs)}) to you separately.`;
+                    } else if (Number(meta.feeRefundedGhs) > 0) {
+                        refunded = `Everything you paid (${ghs(Number(escrow.amountGhs) + Number(meta.feeRefundedGhs))}, the Azaman fee included) is back in your cedi wallet.`;
+                    } else {
+                        refunded = `The price you paid (${ghs(escrow.amountGhs)}) is back in your cedi wallet.`;
+                    }
+                } else if (escrow && escrow.status === 'REFUNDED') {
                     if (Number(meta.feeRefundOwedUsdc) > 0) {
                         refunded = `The price you paid (${usdc(escrow.amountUsdc)}) is back in your wallet. `
                             + `Our team will refund the Azaman fee (${usdc(meta.feeRefundOwedUsdc)}) to you separately.`;

@@ -325,6 +325,13 @@ STATEMENTS.push('CREATE UNIQUE INDEX IF NOT EXISTS "BusinessConversation_custome
 // ALTER TABLE reads the catalogue first. See infra/lib/kitchenRoutingDdl.js.
 STATEMENTS.push(...require('./lib/kitchenRoutingDdl').KITCHEN_ROUTING_DDL);
 
+// ── Hotel stays in cedis (2026-12-08) ───────────────────────────────────────
+// HotelRoom cedi rates, HotelRateOverride.priceGhs (priceUsdc nullable) and
+// Reservation.currency / amountGhs / penaltyAmountGhs, with their CHECKs.
+// Catalogue-guarded, because this installer also runs at boot. See
+// infra/lib/stayCediDdl.js.
+STATEMENTS.push(...require('./lib/stayCediDdl').STAY_CEDI_DDL);
+
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction
 //  because ALTER TYPE ADD VALUE must not be in a transaction block, and DO
