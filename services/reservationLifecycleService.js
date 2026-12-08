@@ -370,6 +370,9 @@ const checkOutReservation = async (prisma, { reservationId, businessProfileId })
         if (reservation.status !== 'CHECKED_IN') {
             throw fail('RESERVATION_NOT_CHECKOUT_READY', `Reservation is ${reservation.status}, cannot check out.`);
         }
+        // The room bill must be settled first (ROOM_BILL_OPEN); an empty one
+        // is closed here. services/stayFolioService.
+        await require('./stayFolioService').assertSettledForCheckout(tx, reservationId);
         const checkedOut = await claimReservation(tx, {
             reservationId,
             from: ['CHECKED_IN'],

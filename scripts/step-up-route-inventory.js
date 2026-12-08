@@ -136,6 +136,11 @@ const REGISTRY = {
     'businessOSRoutes.js|POST|/payroll/disburse': R(CLASS.BUSINESS, 'disburses the operator\'s own business payroll (payroll.disburse permission)'),
     'businessOSRoutes.js|POST|/pos/cash-sale': R(CLASS.BUSINESS, BUSINESS_REASON),
     'businessOSRoutes.js|POST|/pos/cash-close-tab': R(CLASS.BUSINESS, BUSINESS_REASON),
+    // The room bill (services/stayFolioService): the hotel's own staff post
+    // charges, move a table onto a room, and take cash at the desk.
+    'businessOSStayFolioRoutes.js|POST|/hotel/stays/:reservationId/charges': R(CLASS.BUSINESS, BUSINESS_REASON),
+    'businessOSStayFolioRoutes.js|POST|/hotel/stays/:reservationId/charge-table': R(CLASS.BUSINESS, BUSINESS_REASON),
+    'businessOSStayFolioRoutes.js|POST|/hotel/stays/:reservationId/settle-cash': R(CLASS.BUSINESS, BUSINESS_REASON),
     'businessOSRoutes.js|POST|/retail/purchase-orders': R(CLASS.BUSINESS, BUSINESS_REASON),
     'businessOSRoutes.js|PATCH|/retail/purchase-orders/:id': R(CLASS.BUSINESS, BUSINESS_REASON),
 
@@ -152,6 +157,7 @@ const REGISTRY = {
     'businessOSRoutes.js|POST|/employees/shifts/:shiftId/request-swap': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|PATCH|/restaurant/tables/:id/metadata': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|PATCH|/restaurant/sections/reorder': R(CLASS.NON_VALUE, NON_VALUE_REASON),
+    'businessOSRoutes.js|PATCH|/catalog/sections/reorder': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|POST|/feedback': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|POST|/restaurant/inventory': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|PATCH|/restaurant/inventory/:id': R(CLASS.NON_VALUE, NON_VALUE_REASON),

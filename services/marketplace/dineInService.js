@@ -118,7 +118,8 @@ class DineInService {
 
                     if (customer) {
                         const existing = await tx.dineInTab.findFirst({
-                            where: { businessProfileId, customerId: customer.id, status: 'OPEN' },
+                            // A room bill (a hotel stay's tab) is not a table.
+                            where: { businessProfileId, customerId: customer.id, status: 'OPEN', reservationId: null },
                         });
                         if (existing) throw new Error('Customer already has an open tab at this business.');
                     }

@@ -124,6 +124,9 @@ function mountRoutes(app, {
     // not. Built on its own line for scripts/route-checker.
     const sharedBillMoneyLimit = limitRoutes(financialLimiter, SHARED_BILL_MONEY_ROUTES);
     app.use('/api/shared-bills', generalLimiter, sharedBillMoneyLimit, require('../../routes/sharedBillRoutes'));
+    // A hotel guest's room bill (services/stayFolioService). Reads and adding
+    // a companion only: paying goes through /api/shared-bills and /api/dine-in.
+    app.use('/api/stays', generalLimiter, require('../../routes/stayRoutes'));
     // Presence ("You're at <venue>"): challenge/resolve, the person's session
     // and choices. Behind GlobalSettings.presenceEnabled (off); see
     // routes/presenceRoutes.js.
@@ -232,6 +235,7 @@ const BUSINESS_OS_MONEY_ROUTES = Object.freeze([
     ['post', '/pos/order'],                // POS sale (routes/businessOSPosRoutes)
     ['post', '/pos/cash-sale'],            // POS sale, legacy cash alias
     ['post', '/pos/cash-close-tab'],       // dine-in tab paid in cash at the till
+    ['post', '/hotel/stays/:reservationId/settle-cash'], // room bill paid in cash at the desk
     ['post', '/payroll/disburse'],         // pays staff from the owner's balance
     ['post', '/ewa/withdraw'],             // earned wage access, paid by the operator
     ['post', '/employees/my-ewa-request'], // earned wage access, asked by the worker
@@ -362,6 +366,7 @@ function mountBusinessOS(app, { businessMoneyLimiter, generalLimiter }) {
     app.use('/api/business-os', require('../../routes/businessOSPosRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSKioskRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSPresenceRoutes'));
+    app.use('/api/business-os', require('../../routes/businessOSStayFolioRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSProductPriceRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSRoutes'));
 }

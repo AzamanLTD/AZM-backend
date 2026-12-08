@@ -1550,6 +1550,10 @@ model GlobalSettings {
   // shared-bill route refuses with SHARED_BILLS_DISABLED, nothing written.
   // Set by an admin through PUT /api/admin/settings; read on every request.
   sharedBillsEnabled Boolean @default(false)
+  // The room bill (2026-12-08). OFF (default): no room bill is opened for a
+  // stay, nothing is posted to a room, and checkout is not held for one.
+  // Set through PUT /api/admin/settings (audited).
+  stayFolioEnabled Boolean @default(false)
   // Cedi store purchases paid from the native cedi wallet into a GHS escrow.
   // OFF (default): creating or funding a GHS escrow is refused with 503
   // NATIVE_GHS_PURCHASE_DISABLED and nothing is written. Release, refund and
@@ -3492,6 +3496,10 @@ model CatalogSection {
   // discoverable in the category's general feed but never under a specific
   // taxonomy chip.
   taxonomy          String  @default("UNMAPPED")
+  // The shop's featured shelf, shown first on the store page. At most one
+  // per business (services/shopShelvesService.featureSection switches it in
+  // one transaction). Installed by infra/lib/shopShelvesDdl.js.
+  isFeatured        Boolean @default(false)
 
   businessProfile BusinessProfile   @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location        BusinessLocation? @relation(fields: [locationId], references: [id])
@@ -4077,6 +4085,8 @@ model Reservation {
   businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id])
   customer        User            @relation("CustomerReservations", fields: [customerId], references: [id])
   escrow          SmartEscrow?    @relation(fields: [escrowId], references: [id])
+  // The room bill of this stay, once it is checked in (stayFolioEnabled).
+  roomBill        DineInTab?
 
   createdAt         DateTime        @default(now())
   updatedAt         DateTime        @updatedAt
@@ -5237,9 +5247,13 @@ model DineInTab {
   paymentMethod     String?   @db.VarChar(20) // "AZAMAN_BALANCE" | "CASH" | "SPLIT"
   idempotencyKey    String?   @unique // for offline sync dedup
   cashReceived      Decimal?  @db.Decimal(20, 8)
+  // The room bill (2026-12-08): the checked-in stay this tab is the bill of.
+  // NULL for every restaurant tab. infra/lib/stayFolioDdl.js.
+  reservationId     String?   @unique
 
   businessProfile BusinessProfile   @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location        BusinessLocation? @relation(fields: [locationId], references: [id])
+  reservation     Reservation?      @relation(fields: [reservationId], references: [id], onDelete: SetNull)
   table           BusinessTable?    @relation(fields: [tableId], references: [id])
   customer        User?             @relation("DineInTabCustomer", fields: [customerId], references: [id], onDelete: Restrict)
   invoice         BusinessInvoice?  @relation(fields: [invoiceId], references: [id])
