@@ -43,7 +43,10 @@ async function requestBill(prisma, { tabId, customerId, io = null, now = new Dat
             table: { select: { id: true, label: true } },
         },
     });
-    if (!tab || tab.customerId !== customerId) throw fail(404, 'NOT_FOUND', 'Tab not found.');
+    // The host, or a guest at the host's table (shared bills).
+    const atTable = tab && (tab.customerId === customerId
+        || await require('./sharedBillService').isActiveGuest(prisma, tab.id, customerId));
+    if (!atTable) throw fail(404, 'NOT_FOUND', 'Tab not found.');
     if (tab.status === 'FINALIZED') throw fail(409, 'BILL_READY', 'Your bill is ready. You can pay it now.');
     if (tab.status !== 'OPEN') throw fail(409, 'TAB_CLOSED', 'This tab is closed.');
 

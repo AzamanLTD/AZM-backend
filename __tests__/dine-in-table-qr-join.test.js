@@ -323,7 +323,8 @@ describe('a customer-opened tab takes customer items', () => {
             $queryRawUnsafe: jest.fn(async () => [{ ...tab }]),
             businessProduct: {
                 findFirst: jest.fn(async () => ({ id: 'p1', name: 'Jollof', priceUsdc: '2', variants: null, modifierGroups: null })),
-                // The sold-out / serving-window check sees the dish as orderable.
+                // The sold-out and serving-window check (menuAvailabilityService):
+                // the dish is available, in a section with no serving window.
                 findMany: jest.fn(async () => [{ id: 'p1', isAvailable: true, catalogSection: null }]),
             },
             dineInTabItem: { create: jest.fn(async ({ data }) => ({ id: 'line-1', ...data })) },

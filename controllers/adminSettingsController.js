@@ -91,6 +91,8 @@ exports.getSettings = async (req, res) => {
                 escrowDraftExpiryHours: Number(settings.escrowDraftExpiryHours),
                 escrowFundedExpiryDays: Number(settings.escrowFundedExpiryDays),
 
+                // Shared bills and "pay for me" (off by default).
+                sharedBillsEnabled: settings.sharedBillsEnabled === true,
                 // Cedi store purchases (native cedi wallet → cedi escrow).
                 // The switch is off unless an admin turned it on; the cedi fee
                 // is null when it follows the USDC percentage.
@@ -193,6 +195,7 @@ exports.updateSettings = async (req, res) => {
             'minAppVersion', 'forceUpdateUrl', 'updateMessage',
             'susuProfitPct',
             'smartEscrowFeePct', 'escrowDraftExpiryHours', 'escrowFundedExpiryDays',
+            'sharedBillsEnabled',
             'nativeGhsPurchaseEnabled', 'smartEscrowFeePctGhs',
         ];
 
@@ -229,13 +232,15 @@ exports.updateSettings = async (req, res) => {
             let newValue = req.body[field];
             const oldValue = current[field];
 
-            // The cedi purchase kill switch: a real boolean only (no "true"
-            // strings), audited like every other field below.
-            if (field === 'nativeGhsPurchaseEnabled') {
+            // On/off switches: a real boolean only (never "true" or 1),
+            // audited like every other field below. sharedBillsEnabled is
+            // shared bills and "pay for me"; nativeGhsPurchaseEnabled is the
+            // cedi purchase kill switch.
+            if (field === 'sharedBillsEnabled' || field === 'nativeGhsPurchaseEnabled') {
                 if (typeof newValue !== 'boolean') {
                     return res.status(400).json({
                         success: false,
-                        message: 'nativeGhsPurchaseEnabled must be true or false.'
+                        message: `${field} must be true or false.`
                     });
                 }
                 updateData[field] = newValue;

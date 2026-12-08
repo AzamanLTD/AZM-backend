@@ -2,6 +2,7 @@
 'use strict';
 
 const invoiceService = require('../businessInvoiceService');
+const sharedBills = require('../sharedBillService');
 const { Prisma } = require('@prisma/client');
 const {
     validateConfiguredProduct,
@@ -361,6 +362,8 @@ class DineInService {
         if (isWalkInTab(tab)) throw walkInCashOnly();
         if (tab.customerId !== customerId) throw new Error('Not authorized to pay this tab.');
         if (tab.status !== 'FINALIZED' && tab.status !== 'CLOSED') throw new Error('Tab must be FINALIZED before payment.');
+        // Shares already paid at the table: the rest is paid share by share.
+        await sharedBills.assertNoSharedPayments(this.prisma, tabId);
         let invoice = tab.invoice;
 
         if (invoice?.status === 'PAID') {
@@ -412,6 +415,12 @@ class DineInService {
         if (invoice.status === 'DRAFT') invoice = await invoiceService.sendInvoice(this.prisma, { invoiceId: invoice.id, businessProfileId: tab.businessProfileId });
 
         const settlement = await this.prisma.$transaction(async (tx) => {
+            // Same lock a share payment takes: a share paid between the check
+            // above and here is seen, and this whole-tab payment refuses.
+            if (typeof tx.$queryRawUnsafe === 'function') {
+                await sharedBills.lockTabRow(tx, tabId);
+                await sharedBills.assertNoSharedPayments(tx, tabId);
+            }
             const scopedPrisma = transactionScopedPrisma(this.prisma, tx);
             const payment = await invoiceService.payInvoice(scopedPrisma, { invoiceId: invoice.id, customerId, tipUsdc });
             const settledInvoice = payment.invoice;
@@ -467,6 +476,7 @@ class DineInService {
         if (isWalkInTab(tab)) throw walkInCashOnly();
         if (tab.customerId !== customerId) throw new Error('Not authorized.');
         if (tab.status !== 'FINALIZED') throw new Error('Tab must be FINALIZED before confirmation.');
+        await sharedBills.assertNoSharedPayments(this.prisma, tabId);
         return this.prisma.dineInTab.update({ where: { id: tabId }, data: { status: 'CLOSED', closedAt: new Date() }, include: { items: true } });
     }
 
@@ -485,10 +495,20 @@ class DineInService {
         if (tab.status === 'PAID') throw new Error('Cannot cancel a tab that has been paid.');
         // The same rule at the write: a cash close (or close) that commits
         // between the read above and this update must win, not be overwritten.
-        const cancelled = await this.prisma.dineInTab.updateMany({
-            where: { id: tabId, status: { notIn: ['CLOSED', 'PAID'] } },
-            data: { status: 'CANCELLED' },
-        });
+        // Money people at the table already paid stays against an open bill:
+        // a tab with paid shares cannot be cancelled. The tab lock is the
+        // one a share payment takes, so the two cannot both pass.
+        const cancelOnce = async (client) => {
+            if (typeof client.$queryRawUnsafe === 'function') await sharedBills.lockTabRow(client, tabId);
+            await sharedBills.assertNoSharedPayments(client, tabId);
+            return client.dineInTab.updateMany({
+                where: { id: tabId, status: { notIn: ['CLOSED', 'PAID'] } },
+                data: { status: 'CANCELLED' },
+            });
+        };
+        const cancelled = typeof this.prisma.$transaction === 'function'
+            ? await this.prisma.$transaction((tx) => cancelOnce(tx))
+            : await cancelOnce(this.prisma);
         if (cancelled.count !== 1) throw new Error('Cannot cancel this tab: it was closed or paid just now.');
         this._emitToCustomer(tab.customerId, 'dine_in_tab_cancelled', { tabId });
         return { success: true };

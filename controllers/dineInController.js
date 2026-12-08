@@ -4,6 +4,7 @@ const { resolvePermissions, resolveBusinessContext } = require('../middleware/re
 const tableScan = require('../services/dineInTableScanService');
 const { notifyDineInEvent } = require('../services/bizNotificationService');
 const logger = require('../src/config/logger');
+const sharedBills = require('../services/sharedBillService');
 
 const serviceOptions = (req, extra = {}) => ({
     ...extra,
@@ -172,7 +173,12 @@ const readTabView = async (req, prisma, { tabId, customerId, businessProfileId =
         })
         : tab?.businessProfile;
     const [marked] = tab ? await billRequests.withBillRequests(prisma, [{ ...tab, businessProfileId: tab.businessProfileId || business?.id }]) : [tab];
-    return tab ? { ...tab, table, businessProfile: business, billRequestedAt: marked ? marked.billRequestedAt || null : null } : tab;
+    if (!tab) return tab;
+    // Guests at the table and the shared bill, if any (shared bills).
+    const [withBill] = await sharedBills.withSharedBills(prisma, [
+        { ...tab, table, businessProfile: business, billRequestedAt: marked ? marked.billRequestedAt || null : null },
+    ]);
+    return withBill;
 };
 
 exports.getTab = async (req, res) => {
@@ -240,13 +246,21 @@ exports.joinTable = async (req, res) => {
             tableId: joined.tableId,
         });
     }
+    if (joined.guestJoined) {
+        // A friend sat down at the host's table: the host hears about it and
+        // can remove them from the bill screen.
+        sharedBills.announceGuestJoined(prisma, serviceOptions(req).io, {
+            tabId: joined.tabId, hostId: joined.hostId, guestId: req.user.id,
+        }).catch(() => null);
+    }
+    const role = joined.role || 'HOST';
     try {
         const tab = await readTabView(req, prisma, { tabId: joined.tabId, customerId: req.user.id });
-        return res.status(joined.created ? 201 : 200).json({ success: true, created: joined.created, tab });
+        return res.status(joined.created ? 201 : 200).json({ success: true, created: joined.created, role, tab });
     } catch (err) {
         logger.error({ err }, '[dineIn.joinTable] tab read failed');
         // The tab exists; the app can read it by id.
-        return res.status(joined.created ? 201 : 200).json({ success: true, created: joined.created, tab: { id: joined.tabId } });
+        return res.status(joined.created ? 201 : 200).json({ success: true, created: joined.created, role, tab: { id: joined.tabId } });
     }
 };
 
@@ -261,7 +275,10 @@ exports.getOpenTabs = async (req, res) => {
             status: req.query.status,
         }));
         // Which tables asked for the bill (the waiter's screen shows them).
-        res.json({ success: true, tabs: await billRequests.withBillRequests(prisma, (tabs || []).map((t) => ({ ...t, businessProfileId: t.businessProfileId || businessProfileId }))) });
+        const marked = await billRequests.withBillRequests(prisma, (tabs || []).map((t) => ({ ...t, businessProfileId: t.businessProfileId || businessProfileId })));
+        // Guests at each table and the shared bill (shares, who paid, "paid by
+        // X for Y"), for the waiter's and the counter's screens.
+        res.json({ success: true, tabs: await sharedBills.withSharedBills(prisma, marked) });
     } catch (err) { res.status(400).json({ success: false, message: err.message });
     }
 };

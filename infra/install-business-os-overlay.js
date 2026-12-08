@@ -26,6 +26,10 @@
 //   • BusinessTable.scanToken, BusinessProfile.selfServiceDineIn /
 //     acceptsReservations, DineInTab.openedVia  (table QR dine-in,
 //     infra/lib/tableScanDdl.js)
+//   • DineInTabGuest, DineInTabLineSplit, SharedBill, SharedBillShare, SharedBillPayment,
+//     SharedBillPayRequest, DirectMessageType BILL_PAY_REQUEST and
+//     GlobalSettings.sharedBillsEnabled  (shared bills and "pay for me",
+//     infra/lib/sharedBillDdl.js)
 //   • GlobalSettings.presenceEnabled and the Presence tables
 //     (infra/lib/presenceDdl.js)
 //
@@ -264,6 +268,16 @@ STATEMENTS.push(...require('./lib/walkInTabDdl').WALK_IN_TAB_DDL);
 // tab, with its CHECK). Catalogue-guarded like the walk-in DDL above, because
 // this installer also runs at boot. See infra/lib/tableScanDdl.js.
 STATEMENTS.push(...require('./lib/tableScanDdl').TABLE_SCAN_DDL);
+
+// ── Shared bills and "pay for me" (2026-12-07) ──────────────────────────────
+// DineInTabGuest (other Azaman users at a host's table), SharedBill /
+// SharedBillShare / SharedBillPayment / SharedBillPayRequest, the
+// BILL_PAY_REQUEST chat message type and GlobalSettings.sharedBillsEnabled
+// (the admin switch, default off). Catalogue-guarded where it touches an
+// existing table, because this installer also runs at boot. See
+// infra/lib/sharedBillDdl.js.
+STATEMENTS.push(...require('./lib/sharedBillDdl').SHARED_BILL_DDL);
+
 // ── Presence (2026-12-07) ───────────────────────────────────────────────────
 // GlobalSettings.presenceEnabled (the rollout switch, default false) and the
 // five Presence tables (beacons, challenges, sessions, preferences, events),

@@ -1,6 +1,7 @@
 // Adapter: bridges dineInController to DineInService class
 const DineInService = require('./marketplace/dineInService');
 const { assertCustomerId } = require('./dineInWalkIn');
+const sharedBills = require('./sharedBillService');
 const { notifyDineInEvent } = require('./bizNotificationService');
 const {
     addItem: addItemAtomically,
@@ -118,8 +119,15 @@ exports.listCustomerTabs = async (prisma, { customerId, set = 'active', limit = 
     assertCustomerId(customerId);
     const statuses = CUSTOMER_TAB_SETS[set];
     if (!statuses) throw Object.assign(new Error('set must be active or closed.'), { httpStatus: 400 });
+    // Their own tabs, and the tabs they sit at as a guest (shared bills).
     return prisma.dineInTab.findMany({
-        where: { customerId, status: { in: statuses } },
+        where: {
+            status: { in: statuses },
+            OR: [
+                { customerId },
+                { guests: { some: { userId: customerId, status: 'ACTIVE' } } },
+            ],
+        },
         include: {
             items: true,
             businessProfile: { select: { id: true, bizId: true, businessName: true, logoUrl: true } },
@@ -136,7 +144,10 @@ exports.getTab = async (prisma, { tabId, customerId, businessProfileId, io }) =>
     if (!tab) throw new Error('Tab not found.');
     const isBusinessReader = businessProfileId != null && tab.businessProfile?.id === businessProfileId;
     const isCustomerReader = customerId != null && tab.customerId === customerId;
-    if (!isBusinessReader && !isCustomerReader) throw new Error('Not authorized to view this tab.');
+    // A guest at the host's table (shared bills) reads the same tab.
+    const isGuestReader = !isBusinessReader && !isCustomerReader && customerId != null
+        && await sharedBills.isActiveGuest(prisma, tab.id, customerId);
+    if (!isBusinessReader && !isCustomerReader && !isGuestReader) throw new Error('Not authorized to view this tab.');
     return tab;
 };
 
