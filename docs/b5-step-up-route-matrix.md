@@ -152,6 +152,7 @@ separate operator authorisation.
 | `azm POST /spend/card-skin/equip` | equips an owned cosmetic; no balance change |
 | `bills POST /saved-accounts` | saves a bill account record; no funds move |
 | `businessDirectMessage POST /send` | does not move value |
+| `businessOS PATCH /catalog/sections/reorder` | does not move value |
 | `businessOS POST /employees/my-ewa-request` | creates an EWA request record; the payout is POST /ewa/withdraw |
 | `businessOS POST /employees/shifts/:shiftId/request-swap` | does not move value |
 | `businessOS POST /feedback` | does not move value |

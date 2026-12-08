@@ -159,6 +159,7 @@ const REGISTRY = {
     // A hotel guest asks for towels, a clean or a repair: a housekeeping task (services/stayRequestService).
     'stayRoutes.js|POST|/:reservationId/requests': R(CLASS.NON_VALUE, 'creates a housekeeping task for the room of the stay; no money'),
     'businessOSRoutes.js|PATCH|/restaurant/sections/reorder': R(CLASS.NON_VALUE, NON_VALUE_REASON),
+    'businessOSRoutes.js|PATCH|/catalog/sections/reorder': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|POST|/feedback': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|POST|/restaurant/inventory': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|PATCH|/restaurant/inventory/:id': R(CLASS.NON_VALUE, NON_VALUE_REASON),

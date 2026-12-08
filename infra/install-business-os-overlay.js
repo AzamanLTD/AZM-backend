@@ -30,6 +30,8 @@
 //     SharedBillPayRequest, DirectMessageType BILL_PAY_REQUEST and
 //     GlobalSettings.sharedBillsEnabled  (shared bills and "pay for me",
 //     infra/lib/sharedBillDdl.js)
+//   • CatalogSection.isFeatured  (the shop's featured shelf,
+//     infra/lib/shopShelvesDdl.js)
 //   • GlobalSettings.presenceEnabled and the Presence tables
 //     (infra/lib/presenceDdl.js)
 //   • ChatPreference: each person's own mute / archive of a direct or group
@@ -348,6 +350,11 @@ STATEMENTS.push(...require('./lib/stayCediDdl').STAY_CEDI_DDL);
 // checked-in stay's bill is a cedi tab tied to the stay. And the admin switch
 // GlobalSettings.stayFolioEnabled (off). See infra/lib/stayFolioDdl.js.
 STATEMENTS.push(...require('./lib/stayFolioDdl').STAY_FOLIO_DDL);
+
+// ── Shop shelves (2026-12-08) ───────────────────────────────────────────────
+// CatalogSection.isFeatured (the shop's featured shelf, default false).
+// Catalogue-guarded. See infra/lib/shopShelvesDdl.js.
+STATEMENTS.push(...require('./lib/shopShelvesDdl').SHOP_SHELVES_DDL);
 
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction
