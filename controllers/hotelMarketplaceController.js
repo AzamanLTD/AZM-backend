@@ -13,7 +13,7 @@ const logger = require('../src/config/logger');
 const { Prisma } = require('@prisma/client');
 const reservationController = require('./reservationController');
 // One pricing for the quote, the reservation and the paid stay.
-const { startOfUtcDay, findNightlyRates } = require('../services/hotelPricingService');
+const { startOfUtcDay, findNightlyRates, nightlyGhsTotal } = require('../services/hotelPricingService');
 const { bookingEscrowFee } = require('../services/bookingEscrowService');
 const priceService = require('../services/businessPriceService');
 const { publicProductView } = require('../services/productMedia');
@@ -22,6 +22,17 @@ const { shelfVisibleWhere, publicStockFields, restockFor } = require('../service
 const roomAvailability = require('../services/hotelRoomAvailability');
 const { withPublicFeatured } = require('../services/marketplace/featuredBusiness');
 const { withPublicDineInSwitches } = require('../services/marketplace/dineInSwitches');
+
+const usdcOrNull = (value) => {
+    if (value == null) return null;
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : null;
+};
+const ghsOrNull = (value) => {
+    if (value == null) return null;
+    const d = new Prisma.Decimal(String(value));
+    return d.gt(0) ? d.toFixed(2) : null;
+};
 
 function toPublicRoom(room) {
     return {
@@ -34,16 +45,14 @@ function toPublicRoom(room) {
         capacity: room.capacity,
         bedConfig: room.bedConfig,
         status: room.status,
-        basePriceUsdc: Number(room.basePriceUsdc),
-        weekendPriceUsdc: room.weekendPriceUsdc == null ? null : Number(room.weekendPriceUsdc),
-        // Nightly cedi price, same rule as every product priceGhs: an exact
-        // 2dp string only when a confirmed GHS price exists, null otherwise
-        // (never 0, never a conversion of the USDC rate). Hotel rooms have no
-        // GHS price record today (BusinessPrice is keyed to BusinessProduct;
-        // HotelRoom carries USDC rates only), so these are always null until
-        // a cedi room rate exists. Clients show the USDC rate when null.
-        priceGhs: null,
-        weekendPriceGhs: null,
+        // A rate that was never set is unknown (null), never 0 (2026-12-08).
+        basePriceUsdc: usdcOrNull(room.basePriceUsdc),
+        weekendPriceUsdc: usdcOrNull(room.weekendPriceUsdc),
+        // The hotel's nightly cedi rates (HotelRoom.basePriceGhs /
+        // weekendPriceGhs): exact 2dp strings, null when the hotel has not
+        // set one. Never a conversion of the USDC rate.
+        priceGhs: ghsOrNull(room.basePriceGhs),
+        weekendPriceGhs: ghsOrNull(room.weekendPriceGhs),
         amenities: room.amenities || [],
         imageUrls: room.imageUrls || [],
     };
@@ -277,11 +286,15 @@ exports.getStayQuote = async (req, res) => {
         // the payment charges with.
         const settings = await prisma.globalSettings.findUnique({ where: { id: 1 } });
         const round6 = (n) => parseFloat(Number(n).toFixed(6));
+        const { stayPayCurrency, stayFeeGhs } = require('../services/stayPaymentService');
 
         const quoted = [];
         for (const room of rooms) {
             const nightly = await findNightlyRates(prisma, room, checkInDay, checkOutDay);
             const total = nightly.reduce((sum, n) => sum.add(n.priceUsdc), new Prisma.Decimal(0));
+            // Cedis first: every night priced in cedis makes a cedi stay.
+            const totalGhs = nightlyGhsTotal(nightly);
+            const payCurrency = stayPayCurrency({ totalGhs, totalUsdc: total, settings });
             // Today's status (occupied, being cleaned) does not decide other
             // dates: only out of service, the dates' closures and bookings,
             // and a guest not yet checked out for tonight do.
@@ -290,23 +303,39 @@ exports.getStayQuote = async (req, res) => {
                     : blocked.has(room.id) ? 'BLOCKED'
                         : taken.has(room.id) ? 'BOOKED'
                             : roomAvailability.isHeldTonight(room, checkInDay) ? 'OCCUPIED'
-                                : total.lte(0) ? 'NO_PRICE'
+                                : (totalGhs == null && total.lte(0)) ? 'NO_PRICE'
                                     : null;
+            const feeGhs = totalGhs ? stayFeeGhs(settings, totalGhs) : null;
             quoted.push({
                 roomId: room.id,
+                roomNumber: room.roomNumber,
+                floor: room.floor,
                 roomType: room.roomType,
                 bookable: reason === null,
                 reason,
                 capacity: room.capacity,
-                totalUsdc: Number(total.toFixed(8)),
-                // No cedi room rate exists yet (see toPublicRoom): null, never
-                // a converted USDC total.
-                totalGhs: null,
+                // Unknown is null, never 0.
+                totalUsdc: total.gt(0) ? Number(total.toFixed(8)) : null,
+                // The exact cedi total of the hotel's cedi rates; null when
+                // any night has none (never a conversion of the USDC total).
+                totalGhs: totalGhs ? totalGhs.toFixed(2) : null,
+                // How a stay paid in the app is paid: GHS (the cedi wallet,
+                // when every night has a cedi price), USDC (the older rate),
+                // or null (it cannot be paid in the app; book and pay at
+                // the hotel).
+                payCurrency,
+                feeGhs: feeGhs ? feeGhs.toFixed(2) : null,
+                payTotalGhs: feeGhs ? totalGhs.add(feeGhs).toFixed(2) : null,
                 // Paying in the app: the price plus the Azaman fee, held
                 // until check-in. payTotalUsdc is what the guest approves.
-                feeUsdc: bookingEscrowFee(settings, round6(Number(total))).feeUsdc,
-                payTotalUsdc: round6(round6(Number(total)) + bookingEscrowFee(settings, round6(Number(total))).feeUsdc),
-                nightly: nightly.map((n) => ({ date: n.date, priceUsdc: Number(n.priceUsdc), source: n.source })),
+                feeUsdc: total.gt(0) ? bookingEscrowFee(settings, round6(Number(total))).feeUsdc : null,
+                payTotalUsdc: total.gt(0) ? round6(round6(Number(total)) + bookingEscrowFee(settings, round6(Number(total))).feeUsdc) : null,
+                nightly: nightly.map((n) => ({
+                    date: n.date,
+                    priceUsdc: Number(n.priceUsdc) > 0 ? Number(n.priceUsdc) : null,
+                    priceGhs: n.priceGhs,
+                    source: n.source,
+                })),
             });
         }
 
@@ -334,7 +363,7 @@ exports.getStayQuote = async (req, res) => {
 exports.createHotelReservation = async (req, res) => {
     const prisma = req.app.get('prisma');
     const { bizId } = req.params;
-    const { checkInDate, checkOutDate, roomId, productId, partySize, customerNotes, payWith, expectedTotalUsdc, expectedTerms } = req.body || {};
+    const { checkInDate, checkOutDate, roomId, productId, partySize, customerNotes, payWith, expectedTotalUsdc, expectedTotalGhs, expectedTerms } = req.body || {};
     const selectedRoomId = roomId || productId;
 
     // Paid from the wallet, held until check-in (stayPaymentService): one
@@ -355,6 +384,8 @@ exports.createHotelReservation = async (req, res) => {
                 partySize,
                 customerNotes,
                 expectedTotalUsdc: expectedTotalUsdc ?? null,
+                // A cedi stay: the cedi total the guest approved (quote payTotalGhs).
+                expectedTotalGhs: expectedTotalGhs ?? null,
                 // The cancellation terms the app showed (stay-quote terms).
                 expectedTerms: expectedTerms ?? null,
                 clientRequestKey: req.get('idempotency-key'),
@@ -379,6 +410,9 @@ exports.createHotelReservation = async (req, res) => {
             return res.status(result.replayed ? 200 : 201).json(result);
         } catch (err) {
             const code = err && typeof err.code === 'string' ? err.code : null;
+            if (code === 'GHS_INSUFFICIENT_BALANCE') {
+                return res.status(402).json({ success: false, code: 'INSUFFICIENT_BALANCE', message: 'Not enough in your cedi wallet for this stay. Nothing was charged.' });
+            }
             if (code === 'INSUFFICIENT_BALANCE') {
                 return res.status(402).json({ success: false, code, message: 'Not enough in your wallet for this stay. Nothing was charged.' });
             }
@@ -457,9 +491,12 @@ exports.createHotelReservation = async (req, res) => {
 
     const nightlyRates = await findNightlyRates(prisma, room, checkInDay, checkOutDay);
     const total = nightlyRates.reduce((sum, night) => sum.add(night.priceUsdc), new Prisma.Decimal(0));
+    // Cedis first: a stay with a cedi price for every night is booked in
+    // cedis (Reservation.currency GHS, amountGhs), whatever its USDC rate.
+    const totalGhs = nightlyGhsTotal(nightlyRates);
 
-    if (total.lte(0)) {
-        return res.status(409).json({ success: false, message: 'Room pricing is not configured.' });
+    if (!totalGhs && total.lte(0)) {
+        return res.status(409).json({ success: false, code: 'NO_PRICE', message: 'Room pricing is not configured.' });
     }
 
     // Delegate the actual Reservation creation to the existing canonical
@@ -471,10 +508,13 @@ exports.createHotelReservation = async (req, res) => {
         startDatetime: checkInDay.toISOString(),
         endDatetime: checkOutDay.toISOString(),
         partySize: guests,
-        amountUsdc: total.toFixed(8),
+        amountUsdc: totalGhs ? '0' : total.toFixed(8),
         depositUsdc: '0',
         customerNotes: customerNotes || undefined,
     };
+    // Set here, by the server's own pricing, never from the request body.
+    res.locals = res.locals || {};
+    if (totalGhs) res.locals.stayCediAmount = totalGhs.toFixed(2);
 
     return reservationController.createReservation(req, res);
 };
