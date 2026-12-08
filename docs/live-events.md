@@ -17,9 +17,9 @@ owner's business, or the active employment); a client never names it.
 
 | Event | Payload | Who may join | Room |
 |---|---|---|---|
-| `join_business_kitchen` | `{ locationId? }` | owner, or staff with `restaurant.kitchen.view` or `restaurant.dinein.manage` | `biz_<bp>_kitchen`, or `biz_<bp>_loc_<loc>_kitchen` with a location of that business |
-| `join_dinein_tab` | `{ tabId }` | the tab's customer, or staff of its business with `restaurant.dinein.manage` or `restaurant.kitchen.view` | `dinein_tab_<tabId>` |
-| `join_dinein_table` | `{ tableId }` | staff of the table's business with `restaurant.dinein.manage` or `restaurant.tables.manage` | `dinein_table_<tableId>` |
+| `join_business_kitchen` | `{ locationId? }` | owner, or staff with `restaurant.kitchen.view`, `restaurant.dinein.manage` or `restaurant.floor.serve` | `biz_<bp>_kitchen`, or `biz_<bp>_loc_<loc>_kitchen` with a location of that business |
+| `join_dinein_tab` | `{ tabId }` | the tab's customer, or staff of its business with `restaurant.dinein.manage`, `restaurant.kitchen.view` or `restaurant.floor.serve` | `dinein_tab_<tabId>` |
+| `join_dinein_table` | `{ tableId }` | staff of the table's business with `restaurant.dinein.manage`, `restaurant.tables.manage` or `restaurant.floor.serve` | `dinein_table_<tableId>` |
 | `join_transit_trip` | `{ tripId }` | a passenger with a booking on the trip, or staff with `transit.trips.view` or `transit.trips.manage` | `transit_trip_<tripId>` |
 
 `leave_business_kitchen { locationId? }` (no location leaves every kitchen
@@ -43,6 +43,9 @@ and `businessOrder { id, orderRef, status, customer { id, username } }`.
 | `menu_item_availability` | `{ businessProfileId, productId, isAvailable }` | kitchen | a dish was sold out ("out" from the kitchen, or the 86 toggle) or back |
 | `tab_kitchen_updated` | `{ tabId, lines: [{ tabItemId, name, quantity, kitchenState }] }` | `dinein_tab_<id>`, `dinein_table_<tableId>`, the tab customer's `user_<id>` | any ticket of the tab changed; always the whole tab |
 | `dine_in_item_added` | `{ tabId, item }` | the customer's `user_<id>` (as before), and now the tab and table rooms | a line was added |
+| `waiter_pass_ready` | `{ tabId, tableLabel, guestLabel, orderId, ticketNumber, status, lines: [{ itemId, tabItemId, name, quantity, status }], text }` | the table's waiter's `user_<id>` (`DineInTab.waiterUserId`) | a ticket of their table reached READY ("Table 4: Jollof x2 ready"); also a push notification. Once per ticket |
+| `waiter_confirm_needed` | same as `waiter_pass_ready` | the table's waiter's `user_<id>` | a new PENDING ticket waits for their confirmation (routing CONFIRM); also a push notification |
+| `floor_tab_updated` | `{ businessProfileId, locationId, tabId, waiter: { id, username } \| null }` | kitchen | a table was taken, given back or given to another waiter |
 | `trip_updated` | `{ tripId, status, departureAt, arrivalAt }` | `transit_trip_<id>` | the operator changed the trip |
 
 Earlier events (`order_*`, `balance_update`, trade, chat, `biz_notification`,

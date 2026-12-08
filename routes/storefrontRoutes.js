@@ -29,6 +29,7 @@ const renderService = require('../services/storefrontRenderService');
 // rail amount, byte-identical — never converted, never a substitute listing
 // price.
 const priceService = require('../services/businessPriceService');
+const shopShelves = require('../services/shopShelvesService');
 const {
   checkoutFingerprint,
   orderFingerprint,
@@ -251,6 +252,35 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
       })),
     },
   });
+}));
+
+// GET /api/storefront/:businessProfileId/shelves?perShelf=12 — the store page
+// as shelves: one per active catalogue section in the merchant's order, the
+// featured one first, then "More" for products no section holds. Live cedi
+// prices, stock and cut-outs (services/shopShelvesService).
+router.get('/:businessProfileId/shelves', wrap(async (req, res) => {
+  const data = await shopShelves.shelves(req.app.get('prisma'), {
+    businessProfileId: req.params.businessProfileId,
+    perShelf: req.query.perShelf,
+    logger: req.app.get('logger'),
+  });
+  if (!data) return res.status(404).json({ success: false, code: 'BUSINESS_NOT_FOUND', message: 'Business not found.' });
+  return res.json({ success: true, data });
+}));
+
+// GET /api/storefront/:businessProfileId/shelves/:sectionId — one shelf as a
+// full wall: q, colour, size, minGhs, maxGhs, inStock, sort
+// (popular | price_asc | price_desc | newest), offset, limit. "more" is the
+// shelf of products no section holds.
+router.get('/:businessProfileId/shelves/:sectionId', wrap(async (req, res) => {
+  const out = await shopShelves.sectionWall(req.app.get('prisma'), {
+    businessProfileId: req.params.businessProfileId,
+    sectionId: req.params.sectionId,
+    query: req.query,
+    logger: req.app.get('logger'),
+  });
+  if (out.status !== 200) return res.status(out.status).json({ success: false, code: out.code, message: out.message });
+  return res.json(out.body);
 }));
 
 router.get('/:businessProfileId/render', wrap(async (req, res) => {

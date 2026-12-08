@@ -157,6 +157,7 @@ const REGISTRY = {
     'businessOSRoutes.js|POST|/employees/shifts/:shiftId/request-swap': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|PATCH|/restaurant/tables/:id/metadata': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|PATCH|/restaurant/sections/reorder': R(CLASS.NON_VALUE, NON_VALUE_REASON),
+    'businessOSRoutes.js|PATCH|/catalog/sections/reorder': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|POST|/feedback': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|POST|/restaurant/inventory': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|PATCH|/restaurant/inventory/:id': R(CLASS.NON_VALUE, NON_VALUE_REASON),
@@ -259,6 +260,7 @@ const REGISTRY = {
     'storefrontCheckoutIntegrityRoutes.js|POST|/:businessProfileId/order': R(CLASS.CUSTOMER_GAP, 'storefront checkout (integrity variant); no action-bound step-up'),
     'dineInRoutes.js|POST|/tabs/:tabId/request-bill': R(CLASS.NON_VALUE, 'asks the restaurant for the bill (a notification); no value moves'),
     'dineInRoutes.js|POST|/tabs/:tabId/pay': R(CLASS.CUSTOMER_GAP, 'customer pays a dine-in tab; KYC(pay) + 2FA, no action-bound step-up'),
+    'dineInRoutes.js|POST|/floor/tabs/:tabId/tickets/:orderId/decline': R(CLASS.NON_VALUE, 'a waiter declines an unconfirmed kitchen ticket on an open tab; nothing is charged, no value moves'),
     // Shared bills (2026-12-07): the same protections as paying a tab (KYC pay,
     // 2FA, Idempotency-Key committed in the payment transaction), behind the
     // sharedBillsEnabled switch. Added to the recorded gap on purpose; an
