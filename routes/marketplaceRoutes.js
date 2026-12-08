@@ -73,6 +73,7 @@ router.get('/transit/places', protect, ctrl.transitPlaces);
 router.post('/transit/trips/:id/holds', protect, ctrl.holdTripSeats);
 router.delete('/transit/holds/:holdId', protect, ctrl.releaseTripSeatHold);
 router.get('/transit/trips/:id/seats', protect, ctrl.getTripSeats);
+router.get('/transit/trips/:id', protect, ctrl.getTransitTrip);
 // §r42 WIRING (transit booking identity, 2026-10-01): the shared financial
 // idempotency authority gives ONE logical seat-booking intent ONE durable
 // identity per (user, endpoint, key) — claim-before-execute, exact replay of

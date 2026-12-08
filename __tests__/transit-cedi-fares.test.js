@@ -132,3 +132,29 @@ describe('seat hold input', () => {
         expect(prisma.$transaction).not.toHaveBeenCalled();
     });
 });
+
+describe('one trip', () => {
+    const ctrl = require('../controllers/marketplaceController');
+    const call = async (trip) => {
+        const prisma = { transitTrip: { findUnique: jest.fn(async () => trip) } };
+        const out = {};
+        const res = { status: (s) => { out.status = s; return res; }, json: (b) => { out.body = b; return res; } };
+        await ctrl.getTransitTrip({ params: { id: 't-1' }, app: { get: () => prisma } }, res);
+        return out;
+    };
+
+    test('a cedi trip comes with its exact fare and no metadata', async () => {
+        const { Prisma } = require('@prisma/client');
+        const out = await call({ id: 't-1', fareGhs: new Prisma.Decimal('150'), fareUsdc: 0, metadata: { secret: 1 }, vehicle: null });
+        expect(out.status).toBe(200);
+        expect(out.body.trip.fareGhs).toBe('150.00');
+        expect(out.body.trip.fare).toMatchObject({ currency: 'GHS', fromGhs: '150.00' });
+        expect(out.body.trip.metadata).toBeUndefined();
+    });
+
+    test('a missing trip is 404', async () => {
+        const out = await call(null);
+        expect(out.status).toBe(404);
+        expect(out.body.code).toBe('NOT_FOUND');
+    });
+});

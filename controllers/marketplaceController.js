@@ -157,6 +157,33 @@ exports.listTransitTrips = async (req, res) => {
     }
 };
 
+// GET /api/marketplace/transit/trips/:id — one trip, for the seat screen and
+// the receipt (the app used to download every trip to find one). Public
+// fields only; the cedi fare as an exact 2-decimal string.
+exports.getTransitTrip = async (req, res) => {
+    const prisma = req.app.get('prisma');
+    try {
+        const trip = await prisma.transitTrip.findUnique({
+            where: { id: String(req.params.id) },
+            include: {
+                vehicle: { select: { id: true, type: true, make: true, model: true, imageUrl: true, driverName: true, driverPhotoUrl: true } },
+                businessProfile: { select: { id: true, businessName: true, logoUrl: true } },
+                _count: { select: { bookings: true } },
+            },
+        });
+        if (!trip) return res.status(404).json({ success: false, code: 'NOT_FOUND', message: 'Trip not found.' });
+        const fares = require('../services/transitFares');
+        const cedi = fares.ghsOrNull(trip.fareGhs);
+        return res.status(200).json({
+            success: true,
+            trip: { ...trip, metadata: undefined, fareGhs: cedi ? cedi.toFixed(2) : null, fare: fares.fareSummary(trip) },
+        });
+    } catch (err) {
+        logger.error({ err }, '[getTransitTrip]');
+        return res.status(500).json({ success: false, message: 'Could not load the trip.' });
+    }
+};
+
 // ── Ride search (R1) ─────────────────────────────────────────────────────────
 // GET /api/marketplace/transit/search?from=&to=&date=YYYY-MM-DD[&businessProfileId=]
 // GET /api/marketplace/transit/search/days?from=&to=&start=&days=14[&businessProfileId=]
