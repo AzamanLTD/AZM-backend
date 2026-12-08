@@ -7,11 +7,8 @@ const { protectActive } = require('../middleware/banGuardMiddleware');
 // A customer's own orders never include a till sale: old ones carry the
 // cashier's id, and they are not the cashier's purchases.
 const { excludingTillOrders } = require('../src/lib/tillOrder');
-const {
-  validateConfiguredProduct,
-  configuredUnitPrice,
-  normalizedSelection,
-} = require('../services/storefrontProductConfigurationService');
+const { validateConfiguredProduct } = require('../services/storefrontProductConfigurationService');
+const { priceConfiguredLine } = require('../services/storefrontCheckoutLines');
 const {
   scopedIdempotencyKey,
   checkoutFingerprint,
@@ -88,94 +85,13 @@ function persistenceFailure(res, originalStatus, originalJson, logger, err) {
   });
 }
 
-async function finalizeConfiguredCheckout(prisma, order, preparedItems, paymentMode, logger) {
-  if (!order?.id || !Array.isArray(preparedItems) || preparedItems.length === 0) return order;
-
-  const currentItems = Array.isArray(order.items) ? order.items : [];
-  const configuredTotals = preparedItems.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0);
-  const baseTotals = currentItems.reduce((sum, item) => sum + Number(item.unitPrice || 0) * Number(item.quantity || 0), 0);
-  const revenueAdjustments = new Map();
-
-  const updated = await prisma.$transaction(async tx => {
-    for (let index = 0; index < currentItems.length && index < preparedItems.length; index += 1) {
-      const returnedItem = currentItems[index];
-      const prepared = preparedItems[index];
-      const lineTotal = Number((prepared.unitPrice * prepared.quantity).toFixed(6));
-      const baseLineTotal = Number((Number(returnedItem.unitPrice || 0) * Number(returnedItem.quantity || 0)).toFixed(6));
-      const delta = Number((lineTotal - baseLineTotal).toFixed(6));
-      if (delta !== 0) revenueAdjustments.set(prepared.productId, (revenueAdjustments.get(prepared.productId) || 0) + delta);
-
-      await tx.$executeRaw`
-        UPDATE "BusinessOrderItem"
-        SET "unitPrice" = ${prepared.unitPrice},
-            "lineTotal" = ${lineTotal},
-            variants = ${JSON.stringify(prepared.selection)}::jsonb
-        WHERE id = ${returnedItem.id}
-          AND "orderId" = ${order.id}
-      `;
-
-      returnedItem.unitPrice = prepared.unitPrice;
-      returnedItem.lineTotal = lineTotal;
-      returnedItem.variants = prepared.selection;
-    }
-
-    const authoritativeTotal = Number(configuredTotals.toFixed(6));
-    await tx.$executeRaw`
-      UPDATE "BusinessOrder"
-      SET "amountUsdc" = ${authoritativeTotal}
-      WHERE id = ${order.id}
-    `;
-    order.amountUsdc = authoritativeTotal;
-
-    for (const [productId, delta] of revenueAdjustments.entries()) {
-      await tx.businessProduct.updateMany({
-        where: { id: productId },
-        data: { totalRevenue: { increment: delta } },
-      });
-    }
-
-    if (String(paymentMode || 'DIRECT').toUpperCase() === 'ESCROW') {
-      let feePct = null;
-      const settings = await tx.globalSettings.findUnique({ where: { id: 1 }, select: { smartEscrowFeePct: true } });
-      if (settings?.smartEscrowFeePct != null) feePct = Number(settings.smartEscrowFeePct);
-      // Fallback: the schema default (0.5%), the same constant escrowService uses.
-      if (!Number.isFinite(feePct)) feePct = require('../services/escrowService').SMART_ESCROW_FEE_PCT_DEFAULT;
-      const feeUsdc = Number((authoritativeTotal * feePct).toFixed(6));
-      if (order.escrow?.id) {
-        // Only while unpaid: a funded escrow's amount is the money locked.
-        // If it was funded in between (a replay handed out the escrow id
-        // first), the whole reconciliation rolls back and the order keeps
-        // the amount that was paid.
-        const repriced = await tx.$executeRaw`
-          UPDATE "SmartEscrow"
-          SET "amountUsdc" = ${authoritativeTotal},
-              "feeUsdc" = ${feeUsdc}
-          WHERE id = ${order.escrow.id}
-            AND status = 'DRAFT'
-        `;
-        if (repriced !== 1) {
-          throw new Error('ESCROW_NOT_DRAFT: the order was paid before its price was finalized.');
-        }
-        order.escrow.amountUsdc = authoritativeTotal;
-        order.escrow.feeUsdc = feeUsdc;
-      }
-      if (order.ticketId) {
-        await tx.$executeRaw`
-          UPDATE "Ticket"
-          SET "targetAmount" = ${authoritativeTotal}
-          WHERE id = ${order.ticketId}
-        `;
-      }
-    }
-
-    return order;
-  });
-
-  if (configuredTotals !== baseTotals) {
-    logger?.info?.({ orderId: updated.id, baseTotals, configuredTotals }, 'Storefront checkout amount reconciled from authoritative product configuration');
-  }
-  return updated;
-}
+// Pricing a configured cart (base price + chosen options, exact decimals),
+// recording the chosen options on each line and holding tracked stock all
+// happen in the legacy handler's own transaction (routes/storefrontRoutes.js,
+// services/storefrontCheckoutLines.js). This boundary used to re-price the
+// committed order afterwards in a second transaction, in JS numbers; an order
+// could then be left at the base price if that second step failed. It now
+// only refuses an invalid selection early and owns the durable identity.
 
 router.post('/:businessProfileId/checkout', protect, protectActive, async (req, res, next) => {
   try {
@@ -229,7 +145,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
 
     const products = await prisma.businessProduct.findMany({
       where: { id: { in: productIds }, businessProfileId, isActive: true, isAvailable: true },
-      select: { id: true, priceUsdc: true, variants: true, modifierGroups: true },
+      select: { id: true, name: true, priceUsdc: true, variants: true, modifierGroups: true },
     });
     const productMap = new Map(products.map(product => [product.id, product]));
     // A product priced only in cedis has no USDC price (priceUsdc NULL). This
@@ -245,8 +161,8 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
         productIds: noUsdc.map(product => product.id),
       });
     }
-    const preparedItems = [];
 
+    const preparedItems = [];
     for (const item of body.items) {
       const product = productMap.get(item.productId);
       if (!product) {
@@ -259,14 +175,14 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
       }
 
       const validation = validateConfiguredProduct(product, item.variants);
-      if (validation.error) return res.status(400).json({ success: false, message: validation.error });
+      if (validation.error) return res.status(400).json({ success: false, code: 'INVALID_PRODUCT_OPTIONS', message: validation.error });
 
-      preparedItems.push({
-        productId: product.id,
-        quantity,
-        unitPrice: configuredUnitPrice(product, item.variants),
-        selection: normalizedSelection(product, item.variants),
-      });
+      // Priced exactly as the order's own lines will be (base price plus the
+      // chosen options, Decimal), so the promotion chosen here is judged on
+      // the figures the customer is charged.
+      const line = priceConfiguredLine(product, item.variants, quantity);
+      if (line.error) return res.status(400).json({ success: false, code: line.code, message: line.error });
+      preparedItems.push({ productId: product.id, quantity, unitPrice: line.unitPrice });
     }
 
     const promotionCodeSent = body.promotionCode != null && String(body.promotionCode).trim() !== '';
@@ -281,7 +197,6 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
     }
 
     req.body = { ...body, ...(idempotencyKey ? { idempotencyKey } : {}) };
-    req._storefrontConfiguredItems = preparedItems;
 
     let statusCode = 200;
     const originalStatus = res.status.bind(res);
@@ -329,23 +244,18 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
             `;
           }
 
-          const returnedItems = Array.isArray(order.items) ? order.items : [];
-          const configuredOrder = await finalizeConfiguredCheckout(
-            prisma,
-            order,
-            req._storefrontConfiguredItems,
-            body.paymentMode,
-            req.app.get('logger'),
-          );
-
-          if (configuredOrder?.items) payload.data.order = configuredOrder;
-
+          // The discount is worked out on the lines the order was committed
+          // with: the server's own price for each product and chosen options
+          // (services/storefrontCheckoutLines.js), the same figures the
+          // customer is charged. The cart's priced lines are only the
+          // fallback if the order came back without its lines.
+          const committedLines = promotionService.orderPromotionLines(order);
           const promoted = await promotionService.applyCheckoutPromotion(prisma, {
-            order: payload.data.order,
+            order,
             choice: promotionChoice,
             codeSent: promotionCodeSent,
             customerId: userId,
-            items: preparedItems,
+            items: committedLines.length > 0 ? committedLines : preparedItems,
             paymentMode: body.paymentMode,
             logger: req.app.get('logger'),
           });
@@ -353,6 +263,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
             originalStatus(promoted.refusal.status);
             return originalJson({ success: false, code: promoted.refusal.code, message: promoted.refusal.message });
           }
+          if (promoted.order) payload.data.order = promoted.order;
         }
       } catch (err) {
         return persistenceFailure(res, originalStatus, originalJson, req.app.get('logger'), err);

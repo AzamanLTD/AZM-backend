@@ -76,7 +76,7 @@ describe('findOrderRefusal', () => {
 });
 
 describe('public menu', () => {
-    test('sold-out dishes are returned with soldOut: true and sections carry availableNow', async () => {
+    test('sold-out dishes (marked off or out of stock) are returned with soldOut: true and sections carry availableNow', async () => {
         jest.useFakeTimers().setSystemTime(at('15:00'));
         try {
             const prisma = {
@@ -84,7 +84,12 @@ describe('public menu', () => {
                 catalogSection: {
                     findMany: jest.fn().mockResolvedValue([
                         { id: 's-breakfast', availableFrom: '06:00', availableTo: '11:00', products: [{ id: 'p1', isAvailable: true }] },
-                        { id: 's-mains', availableFrom: null, availableTo: null, products: [{ id: 'p2', isAvailable: false }] },
+                        { id: 's-mains', availableFrom: null, availableTo: null, products: [
+                            { id: 'p2', isAvailable: false },
+                            // Tracked stock ran out; the owner keeps it listed.
+                            { id: 'p4', isAvailable: true, stockQty: 0, outOfStockDisplay: 'SHOW_SOLD_OUT' },
+                            { id: 'p5', isAvailable: true, stockQty: 3, outOfStockDisplay: 'SHOW_SOLD_OUT' },
+                        ] },
                     ]),
                 },
                 businessProduct: { findMany: jest.fn().mockResolvedValue([{ id: 'p3', isAvailable: false }]) },
@@ -96,10 +101,13 @@ describe('public menu', () => {
             await controller.getPublicMenu({ app: { get: () => prisma }, params: { bizId: 'BIZ-1' }, query: {} }, r);
             spy.mockRestore();
 
-            // The availability filter is gone; only deactivated products stay hidden.
+            // The availability filter is gone; only deactivated products and
+            // out-of-stock products the owner chose to hide stay hidden.
+            const { shelfVisibleWhere } = require('../services/productStockDisplay');
             const sectionArgs = prisma.catalogSection.findMany.mock.calls[0][0];
-            expect(sectionArgs.include.products.where).toEqual({ isActive: true });
+            expect(sectionArgs.include.products.where).toEqual({ isActive: true, AND: [shelfVisibleWhere()] });
             expect(prisma.businessProduct.findMany.mock.calls[0][0].where).not.toHaveProperty('isAvailable');
+            expect(prisma.businessProduct.findMany.mock.calls[0][0].where.AND).toEqual([shelfVisibleWhere()]);
 
             expect(r.status).toHaveBeenCalledWith(200);
             const body = r.json.mock.calls[0][0];
@@ -107,6 +115,8 @@ describe('public menu', () => {
             expect(body.sections[0].products[0]).toMatchObject({ id: 'p1', soldOut: false });
             expect(body.sections[1]).toMatchObject({ id: 's-mains', availableNow: true });
             expect(body.sections[1].products[0]).toMatchObject({ id: 'p2', soldOut: true });
+            expect(body.sections[1].products[1]).toMatchObject({ id: 'p4', soldOut: true });
+            expect(body.sections[1].products[2]).toMatchObject({ id: 'p5', soldOut: false });
             expect(body.uncategorised[0]).toMatchObject({ id: 'p3', soldOut: true });
         } finally {
             jest.useRealTimers();

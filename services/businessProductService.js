@@ -630,11 +630,13 @@ const _attachGhsPrices = async (prisma, products) => {
     return products;
 };
 
-const listProducts = async (prisma, { businessProfileId, isActive, locationId, limit, cursor }) => {
+const listProducts = async (prisma, { businessProfileId, isActive, locationId, limit, cursor, publicShelf = false }) => {
     const take = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
     const where = { businessProfileId };
     if (typeof isActive === 'boolean') where.isActive = isActive;
     if (locationId) where.OR = [{ locationId: null }, { locationId }];
+    // Public reads leave out tracked products at zero the owner set to HIDE.
+    if (publicShelf) where.AND = [require('./productStockDisplay').shelfVisibleWhere()];
 
     const rows = await prisma.businessProduct.findMany({
         where,

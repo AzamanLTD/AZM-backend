@@ -5583,20 +5583,25 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     const { id } = req.params;
-    const { sku, barcode, costPrice, stockQty, lowStockThreshold, supplierId } = req.body;
+    const { sku, barcode, costPrice, stockQty, outOfStockDisplay, lowStockThreshold, supplierId } = req.body;
 
-    const updateData = {};
+    // Stock tracking is per product: stockQty null = not tracked, a whole
+    // number = tracked at that count. outOfStockDisplay is what the public
+    // sees at zero: SHOW_SOLD_OUT (default) or HIDE.
+    const stock = require('../services/productStockDisplay').cleanStockSettings({ stockQty, outOfStockDisplay });
+    if (stock.error) return res.status(400).json({ success: false, code: 'INVALID_STOCK_SETTING', error: stock.error, message: stock.error });
+
+    const updateData = { ...stock.data };
     if (sku !== undefined) updateData.sku = sku;
     if (barcode !== undefined) updateData.barcode = barcode;
     if (costPrice !== undefined) updateData.costPrice = costPrice;
-    if (stockQty !== undefined) updateData.stockQty = stockQty;
     if (lowStockThreshold !== undefined) updateData.lowStockThreshold = lowStockThreshold;
     if (supplierId !== undefined) updateData.supplierId = supplierId;
 
     const product = await prisma.businessProduct.update({
         where: { id, businessProfileId: bpId },
         data: updateData,
-        select: { id: true, name: true, sku: true, barcode: true, costPrice: true, stockQty: true, lowStockThreshold: true, supplierId: true },
+        select: { id: true, name: true, sku: true, barcode: true, costPrice: true, stockQty: true, outOfStockDisplay: true, lowStockThreshold: true, supplierId: true },
     });
     res.json({ success: true, product });
 }));
@@ -5619,7 +5624,7 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
         where,
         select: {
             id: true, name: true, priceUsdc: true, sku: true, barcode: true,
-            stockQty: true, lowStockThreshold: true, costPrice: true,
+            stockQty: true, outOfStockDisplay: true, lowStockThreshold: true, costPrice: true,
             supplierId: true, isActive: true, isAvailable: true,
             imageUrls: true, category: true,
         },

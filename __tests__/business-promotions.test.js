@@ -308,3 +308,22 @@ describe('applyCheckoutPromotion', () => {
         expect(tx.businessOrder.updateMany).not.toHaveBeenCalled();
     });
 });
+
+describe('orderPromotionLines (the discount input from a committed order)', () => {
+    test('uses the committed unit price of each line, options included, and skips cedi lines', () => {
+        const lines = svc.orderPromotionLines({
+            items: [
+                { productId: 'p1', unitPrice: '10.40000000', quantity: 3 },
+                { productId: 'p2', unitPrice: null, unitPriceGhs: '25.00', quantity: 1 },
+                { productId: null, unitPrice: '1', quantity: 1 },
+            ],
+        });
+        expect(lines).toEqual([{ productId: 'p1', unitPrice: '10.40000000', quantity: 3 }]);
+        expect(svc.computeDiscount({ discountType: 'PERCENT', discountValue: '10', scope: 'ORDER', applicableProductIds: [] }, lines).discount.toString()).toBe('3.12');
+    });
+
+    test('an order with no lines gives no lines', () => {
+        expect(svc.orderPromotionLines({})).toEqual([]);
+        expect(svc.orderPromotionLines(null)).toEqual([]);
+    });
+});

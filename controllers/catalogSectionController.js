@@ -5,6 +5,7 @@
 
 const logger = require('../src/config/logger');
 const priceService = require('../services/businessPriceService');
+const { shelfVisibleWhere, isSoldOut } = require('../services/productStockDisplay');
 const { normalizeWindowValue } = require('../services/menuAvailabilityService');
 
 // ── Owner: create section ─────────────────────────────────────────────────────
@@ -183,7 +184,7 @@ exports.getPublicMenu = async (req, res) => {
                 // Sold-out (86'd) dishes stay on the menu, flagged soldOut
                 // below; only deactivated/deleted products are hidden.
                 products: {
-                    where: { isActive: true, ...locationFilter },
+                    where: { isActive: true, ...locationFilter, AND: [shelfVisibleWhere()] },
                     // BusinessProduct has no displayOrder — sort by popularity
                     orderBy: { totalOrders: 'desc' },
                 },
@@ -192,16 +193,20 @@ exports.getPublicMenu = async (req, res) => {
 
         // Products not assigned to any section
         const uncategorised = await prisma.businessProduct.findMany({
-            where:   { businessProfileId: profile.id, isActive: true, catalogSectionId: null, ...locationFilter },
+            where:   { businessProfileId: profile.id, isActive: true, catalogSectionId: null, ...locationFilter, AND: [shelfVisibleWhere()] },
             orderBy: { totalOrders: 'desc' },
         });
 
         // PUBLIC: the public view of each product (services/productMedia).
         const { publicProductView } = require('../services/productMedia');
-        // soldOut: the kitchen marked the dish 86 (isAvailable false). It is
-        // shown so customers see the full menu, and ordering it is refused
-        // with ITEM_SOLD_OUT (services/menuAvailabilityService).
-        const menuItemView = (p) => ({ ...publicProductView(p), soldOut: p.isAvailable === false });
+        // soldOut: the dish cannot be ordered right now, either because the
+        // kitchen marked it 86 (isAvailable false) or because its tracked
+        // stock has run out and the owner keeps it listed (outOfStockDisplay
+        // SHOW_SOLD_OUT; HIDE ones were left out above). It is shown so
+        // customers see the full menu; ordering it is refused (ITEM_SOLD_OUT
+        // from services/menuAvailabilityService, INSUFFICIENT_STOCK from the
+        // stock hold). See services/productStockDisplay.isSoldOut.
+        const menuItemView = (p) => ({ ...publicProductView(p), soldOut: isSoldOut(p) });
         // availableNow: is the section inside its serving window right now
         // (availableFrom/availableTo, "HH:mm" in Africa/Accra time)? A
         // section with no window is always serving. Ordering a dish from a

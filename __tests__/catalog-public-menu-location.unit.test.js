@@ -41,6 +41,8 @@ describe('public catalog menu location boundary', () => {
           where: {
             isActive: true,
             OR: [{ locationId: null }, { locationId: 'loc-1' }],
+            // Tracked-at-zero HIDE products stay off the menu.
+            AND: [require('../services/productStockDisplay').shelfVisibleWhere()],
           },
           orderBy: { totalOrders: 'desc' },
         },
