@@ -469,7 +469,8 @@ run('kitchen routing, hold and pass (real PostgreSQL)', () => {
         // Sold out: the customer can no longer order it.
         asUser(r.customer);
         const refused = await api.customerAdd(tabId, { productId: r.suya.id, quantity: 1 });
-        expect(refused.status).toBe(400);
+        expect(refused.status).toBe(409);
+        expect(refused.body.code).toBe('ITEM_SOLD_OUT');
     });
 
     test('rights: waiter confirms and serves but cannot hold or set routing; chef cannot set routing; cashier runs the tab; other businesses reach nothing', async () => {
