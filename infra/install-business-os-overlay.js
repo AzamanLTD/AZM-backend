@@ -363,6 +363,9 @@ STATEMENTS.push(...require('./lib/waiterFloorDdl').WAITER_FLOOR_DDL);
 // DineInTab.partySize: covers for the restaurant reports. Catalogue-guarded.
 // See infra/lib/restaurantReportsDdl.js.
 STATEMENTS.push(...require('./lib/restaurantReportsDdl').RESTAURANT_REPORTS_DDL);
+// TableBooking and RestaurantWaitlistEntry.customerId: booking a table.
+// Catalogue-guarded. See infra/lib/tableBookingDdl.js.
+STATEMENTS.push(...require('./lib/tableBookingDdl').TABLE_BOOKING_DDL);
 
 // ── Phone pairing (2026-12-08) ───────────────────────────────────────────────
 // DevicePairing: a staff phone paired to a portal session for a shift.

@@ -57,6 +57,9 @@ const EVENTS = Object.freeze({
     WAITER_PASS_READY: 'waiter_pass_ready',
     WAITER_CONFIRM_NEEDED: 'waiter_confirm_needed',
     FLOOR_TAB_UPDATED: 'floor_tab_updated',
+    // A table booking or the app waitlist changed (2026-12-08): to the
+    // kitchen rooms, where the counter and waiters listen.
+    TABLE_BOOKING_UPDATED: 'table_booking_updated',
 });
 
 // restaurant.floor.serve: a waiter's phone follows the kitchen, its tabs and
