@@ -98,6 +98,8 @@ exports.getSettings = async (req, res) => {
                 // is null when it follows the USDC percentage.
                 nativeGhsPurchaseEnabled: settings.nativeGhsPurchaseEnabled === true,
                 smartEscrowFeePctGhs: settings.smartEscrowFeePctGhs == null ? null : Number(settings.smartEscrowFeePctGhs),
+                // The room bill for hotel stays (off by default).
+                stayFolioEnabled: settings.stayFolioEnabled === true,
             }
         });
     } catch (error) {
@@ -197,6 +199,7 @@ exports.updateSettings = async (req, res) => {
             'smartEscrowFeePct', 'escrowDraftExpiryHours', 'escrowFundedExpiryDays',
             'sharedBillsEnabled',
             'nativeGhsPurchaseEnabled', 'smartEscrowFeePctGhs',
+            'stayFolioEnabled',
         ];
 
         const updateData = {};
@@ -235,8 +238,8 @@ exports.updateSettings = async (req, res) => {
             // On/off switches: a real boolean only (never "true" or 1),
             // audited like every other field below. sharedBillsEnabled is
             // shared bills and "pay for me"; nativeGhsPurchaseEnabled is the
-            // cedi purchase kill switch.
-            if (field === 'sharedBillsEnabled' || field === 'nativeGhsPurchaseEnabled') {
+            // cedi purchase kill switch; stayFolioEnabled is the room bill.
+            if (field === 'sharedBillsEnabled' || field === 'nativeGhsPurchaseEnabled' || field === 'stayFolioEnabled') {
                 if (typeof newValue !== 'boolean') {
                     return res.status(400).json({
                         success: false,
