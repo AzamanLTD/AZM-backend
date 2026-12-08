@@ -1,0 +1,257 @@
+// src/sockets/liveChannels.js
+// =============================================================================
+// Live channels: Socket.IO rooms for a business's kitchen (whole business or
+// one branch), a dine-in tab, a restaurant table and a transit trip, and the
+// events sent into them. The catalogue of events is docs/live-events.md.
+//
+// Before this, sockets only had per-user rooms (user_<id>, order_<id>, ...),
+// and the kitchen screen listened for kds_* events nobody sent, so it polled.
+//
+// Joining is always checked on the server against the database:
+//   • a kitchen room: the business owner, or an active employee holding
+//     restaurant.kitchen.view or restaurant.dinein.manage. The business is the
+//     caller's own (resolveBusinessContext), never one the client names; a
+//     branch room needs a location of that business;
+//   • a tab room: the tab's customer, or staff of the tab's business holding
+//     restaurant.dinein.manage or restaurant.kitchen.view;
+//   • a table room: staff of the table's business holding
+//     restaurant.dinein.manage or restaurant.tables.manage;
+//   • a trip room: a passenger with a booking on the trip, or staff of the
+//     trip's business holding transit.trips.view or transit.trips.manage.
+// A refused join is answered { ok: false, code } and changes nothing; an
+// unknown id is refused the same way as a foreign one.
+//
+// Emitting is best effort and never throws: a socket failure must not undo or
+// fail the write that caused it. Callers emit AFTER their transaction commits.
+// =============================================================================
+'use strict';
+
+const logger = require('../config/logger');
+
+let io = null;
+function setLiveIO(instance) { io = instance || null; }
+function getLiveIO() { return io; }
+
+const ROOMS = Object.freeze({
+    businessKitchen: (businessProfileId) => `biz_${businessProfileId}_kitchen`,
+    branchKitchen: (businessProfileId, locationId) => `biz_${businessProfileId}_loc_${locationId}_kitchen`,
+    tab: (tabId) => `dinein_tab_${tabId}`,
+    table: (tableId) => `dinein_table_${tableId}`,
+    trip: (tripId) => `transit_trip_${tripId}`,
+    user: (userId) => `user_${userId}`,
+});
+
+// Server -> client event names (docs/live-events.md).
+const EVENTS = Object.freeze({
+    KDS_NEW_ORDER: 'kds_new_order',
+    KDS_ORDER_UPDATED: 'kds_order_updated',
+    KDS_PASS_READY: 'kds_pass_ready',
+    KDS_HOLD_CHANGED: 'kds_hold_changed',
+    KITCHEN_SETTINGS_CHANGED: 'kitchen_settings_changed',
+    MENU_ITEM_AVAILABILITY: 'menu_item_availability',
+    TAB_KITCHEN_UPDATED: 'tab_kitchen_updated',
+    DINE_IN_ITEM_ADDED: 'dine_in_item_added',
+    TRIP_UPDATED: 'trip_updated',
+});
+
+const KITCHEN_RIGHTS = ['restaurant.kitchen.view', 'restaurant.dinein.manage'];
+const TAB_RIGHTS = ['restaurant.dinein.manage', 'restaurant.kitchen.view'];
+const TABLE_RIGHTS = ['restaurant.dinein.manage', 'restaurant.tables.manage'];
+const TRIP_RIGHTS = ['transit.trips.view', 'transit.trips.manage'];
+
+const safeEmit = (target, event, payload) => {
+    try {
+        target.emit(event, payload);
+    } catch (err) {
+        logger.warn({ err, event }, '[liveChannels] emit failed');
+    }
+};
+
+// One delivery per socket even when it sits in several of the rooms:
+// io.to(a).to(b) is a union.
+function emitToRooms(rooms, event, payload) {
+    if (!io) return;
+    const list = [...new Set(rooms.filter(Boolean))];
+    if (!list.length) return;
+    let target = io;
+    for (const room of list) target = target.to(room);
+    safeEmit(target, event, payload);
+}
+
+function kitchenRooms(businessProfileId, locationId) {
+    if (!businessProfileId) return [];
+    const rooms = [ROOMS.businessKitchen(businessProfileId)];
+    if (locationId) rooms.push(ROOMS.branchKitchen(businessProfileId, locationId));
+    return rooms;
+}
+
+function emitKitchen(businessProfileId, locationId, event, payload) {
+    emitToRooms(kitchenRooms(businessProfileId, locationId), event, payload);
+}
+
+// A business-wide kitchen change (settings) reaches every branch room too: a
+// branch screen joins only its own room.
+async function emitKitchenEverywhere(prisma, businessProfileId, event, payload) {
+    if (!io || !businessProfileId) return;
+    let locations = [];
+    try {
+        locations = await prisma.businessLocation.findMany({ where: { businessProfileId }, select: { id: true } });
+    } catch (err) {
+        logger.warn({ err }, '[liveChannels] could not list branches for a kitchen event');
+    }
+    emitToRooms([ROOMS.businessKitchen(businessProfileId), ...locations.map((l) => ROOMS.branchKitchen(businessProfileId, l.id))], event, payload);
+}
+
+function emitTab(tab, event, payload) {
+    if (!tab?.id) return;
+    emitToRooms([
+        ROOMS.tab(tab.id),
+        tab.tableId ? ROOMS.table(tab.tableId) : null,
+        tab.customerId != null ? ROOMS.user(tab.customerId) : null,
+    ], event, payload);
+}
+
+function emitTrip(tripId, payload) {
+    if (!tripId) return;
+    emitToRooms([ROOMS.trip(tripId)], EVENTS.TRIP_UPDATED, payload);
+}
+
+// ── Join authorisation ───────────────────────────────────────────────────────
+
+const deny = (code) => ({ ok: false, code });
+const isId = (value) => typeof value === 'string' && value.length > 0 && value.length <= 64;
+
+async function staffContext(prisma, userId) {
+    const { resolveBusinessContext, resolvePermissions } = require('../../middleware/requirePermission');
+    const context = await resolveBusinessContext(prisma, { id: userId });
+    if (!context) return null;
+    const permissions = await resolvePermissions(prisma, userId, context.businessProfileId);
+    return { businessProfileId: context.businessProfileId, permissions };
+}
+
+const holdsAny = (permissions, keys) => permissions.includes('*') || keys.some((k) => permissions.includes(k));
+
+async function authorizeKitchen(prisma, userId, { locationId } = {}) {
+    const staff = await staffContext(prisma, userId);
+    if (!staff || !holdsAny(staff.permissions, KITCHEN_RIGHTS)) return deny('FORBIDDEN');
+    if (locationId != null && locationId !== '') {
+        if (!isId(locationId)) return deny('NOT_FOUND');
+        const location = await prisma.businessLocation.findFirst({
+            where: { id: locationId, businessProfileId: staff.businessProfileId },
+            select: { id: true },
+        });
+        if (!location) return deny('NOT_FOUND');
+        return { ok: true, rooms: [ROOMS.branchKitchen(staff.businessProfileId, locationId)], businessProfileId: staff.businessProfileId };
+    }
+    return { ok: true, rooms: [ROOMS.businessKitchen(staff.businessProfileId)], businessProfileId: staff.businessProfileId };
+}
+
+async function authorizeTab(prisma, userId, { tabId } = {}) {
+    if (!isId(tabId)) return deny('NOT_FOUND');
+    const tab = await prisma.dineInTab.findUnique({
+        where: { id: tabId },
+        select: { id: true, businessProfileId: true, customerId: true },
+    });
+    if (!tab) return deny('NOT_FOUND');
+    if (tab.customerId != null && tab.customerId === userId) return { ok: true, rooms: [ROOMS.tab(tab.id)] };
+    // A friend sharing the host's table bill (an ACTIVE guest) follows the
+    // same tab live. Required here, not at the top, to keep the socket layer
+    // free of a load-order cycle with the services.
+    const { isActiveGuest } = require('../../services/sharedBillService');
+    if (await isActiveGuest(prisma, tab.id, userId)) return { ok: true, rooms: [ROOMS.tab(tab.id)] };
+    const staff = await staffContext(prisma, userId);
+    if (staff && staff.businessProfileId === tab.businessProfileId && holdsAny(staff.permissions, TAB_RIGHTS)) {
+        return { ok: true, rooms: [ROOMS.tab(tab.id)] };
+    }
+    return deny('NOT_FOUND');
+}
+
+async function authorizeTable(prisma, userId, { tableId } = {}) {
+    if (!isId(tableId)) return deny('NOT_FOUND');
+    const table = await prisma.businessTable.findUnique({
+        where: { id: tableId },
+        select: { id: true, location: { select: { businessProfileId: true } } },
+    });
+    if (!table) return deny('NOT_FOUND');
+    const staff = await staffContext(prisma, userId);
+    if (staff && staff.businessProfileId === table.location?.businessProfileId && holdsAny(staff.permissions, TABLE_RIGHTS)) {
+        return { ok: true, rooms: [ROOMS.table(table.id)] };
+    }
+    return deny('NOT_FOUND');
+}
+
+async function authorizeTrip(prisma, userId, { tripId } = {}) {
+    if (!isId(tripId)) return deny('NOT_FOUND');
+    const trip = await prisma.transitTrip.findUnique({ where: { id: tripId }, select: { id: true, businessProfileId: true } });
+    if (!trip) return deny('NOT_FOUND');
+    const booking = await prisma.transitBooking.findFirst({
+        where: { tripId: trip.id, customerId: userId },
+        select: { id: true },
+    });
+    if (booking) return { ok: true, rooms: [ROOMS.trip(trip.id)] };
+    const staff = await staffContext(prisma, userId);
+    if (staff && staff.businessProfileId === trip.businessProfileId && holdsAny(staff.permissions, TRIP_RIGHTS)) {
+        return { ok: true, rooms: [ROOMS.trip(trip.id)] };
+    }
+    return deny('NOT_FOUND');
+}
+
+// Leaving needs no check: a socket can only leave rooms it is in. The room is
+// derived the same way as for a join, so a leave cannot name another room.
+const leaveRooms = {
+    kitchen: (socket, data) => {
+        for (const room of socket.rooms || []) {
+            if (!room.endsWith('_kitchen')) continue;
+            const wantsBranch = isId(data?.locationId);
+            if (!wantsBranch || room.includes(`_loc_${data.locationId}_`)) socket.leave(room);
+        }
+    },
+    tab: (socket, data) => { if (isId(data?.tabId)) socket.leave(ROOMS.tab(data.tabId)); },
+    table: (socket, data) => { if (isId(data?.tableId)) socket.leave(ROOMS.table(data.tableId)); },
+    trip: (socket, data) => { if (isId(data?.tripId)) socket.leave(ROOMS.trip(data.tripId)); },
+};
+
+const asObject = (data, key) => (data && typeof data === 'object' ? data : { [key]: data });
+
+function registerLiveChannelHandlers(socket, { prisma, userId }) {
+    const join = (event, key, authorize) => {
+        socket.on(event, async (data, ack) => {
+            const reply = typeof ack === 'function' ? ack : () => {};
+            try {
+                const decision = await authorize(prisma, userId, asObject(data, key));
+                if (!decision.ok) return reply({ ok: false, code: decision.code });
+                for (const room of decision.rooms) socket.join(room);
+                return reply({ ok: true, rooms: decision.rooms });
+            } catch (err) {
+                logger.warn({ err, event }, '[liveChannels] join failed');
+                return reply({ ok: false, code: 'UNAVAILABLE' });
+            }
+        });
+    };
+    join('join_business_kitchen', 'locationId', authorizeKitchen);
+    join('join_dinein_tab', 'tabId', authorizeTab);
+    join('join_dinein_table', 'tableId', authorizeTable);
+    join('join_transit_trip', 'tripId', authorizeTrip);
+
+    const leave = (event, key, fn) => socket.on(event, (data, ack) => {
+        fn(socket, asObject(data, key));
+        if (typeof ack === 'function') ack({ ok: true });
+    });
+    leave('leave_business_kitchen', 'locationId', leaveRooms.kitchen);
+    leave('leave_dinein_tab', 'tabId', leaveRooms.tab);
+    leave('leave_dinein_table', 'tableId', leaveRooms.table);
+    leave('leave_transit_trip', 'tripId', leaveRooms.trip);
+}
+
+module.exports = {
+    ROOMS,
+    EVENTS,
+    setLiveIO,
+    getLiveIO,
+    emitKitchen,
+    emitKitchenEverywhere,
+    emitTab,
+    emitTrip,
+    registerLiveChannelHandlers,
+    _internal: { authorizeKitchen, authorizeTab, authorizeTable, authorizeTrip, kitchenRooms },
+};

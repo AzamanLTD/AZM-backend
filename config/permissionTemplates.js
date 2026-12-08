@@ -248,14 +248,32 @@ const ROLE_TEMPLATES = {
   },
   SERVER: {
     label: 'Server',
-    description: 'Takes orders, manages dine-in tabs.',
+    description: 'Takes orders, runs dine-in tabs, confirms dishes to the kitchen and serves from the pass.',
     permissions: [
       'shifts.view',
       'restaurant.menu.view',
       'restaurant.dinein.manage',
+      // Sees the kitchen board: dishes waiting for confirmation, and dishes
+      // ready on the pass.
+      'restaurant.kitchen.view',
+      'restaurant.tables.manage',
       'orders.view',
       'notifications.view',
       'presence.view',
+    ],
+    system: true,
+  },
+  CASHIER: {
+    label: 'Cashier',
+    description: 'Restaurant till: settles tabs, takes counter sales, confirms dishes to the kitchen.',
+    permissions: [
+      'shifts.view',
+      'restaurant.menu.view',
+      'restaurant.dinein.manage',
+      'restaurant.kitchen.view',
+      'orders.view', 'orders.manage',
+      'invoices.view',
+      'notifications.view',
     ],
     system: true,
   },
@@ -385,13 +403,25 @@ const EMPLOYEE_ROLE_TEMPLATES = {
     description: 'Restaurant floor: tables, menu, order entry.',
     // A waiter opens and runs table tabs (dine-in) and seats guests (tables);
     // without these a default waiter could not take a table's order.
-    permissions: ['shifts.view', 'restaurant.menu.view', 'orders.view', 'orders.manage', 'restaurant.dinein.manage', 'restaurant.tables.manage', 'feedback.give', 'feedback.view', 'presence.view'],
+    // restaurant.kitchen.view: the kitchen board, so a waiter sees the dishes
+    // waiting for their confirmation and the dishes ready on the pass
+    // (confirming and serving need only restaurant.dinein.manage).
+    permissions: ['shifts.view', 'restaurant.menu.view', 'orders.view', 'orders.manage', 'restaurant.dinein.manage', 'restaurant.tables.manage', 'restaurant.kitchen.view', 'feedback.give', 'feedback.view', 'presence.view'],
     system: true,
   },
   CHEF: {
     label: 'Chef',
     description: 'Kitchen display and kitchen order management.',
     permissions: ['shifts.view', 'restaurant.kitchen.view', 'restaurant.kitchen.manage', 'restaurant.inventory.view', 'feedback.give', 'feedback.view'],
+    system: true,
+  },
+  // The restaurant till. Templates seed a new employee's rights only; a
+  // manager can still give or take any right within their own (the
+  // delegation ceiling in services/businessOS/employeeService.js).
+  CASHIER: {
+    label: 'Cashier',
+    description: 'Restaurant till: settles tabs, takes counter sales, confirms dishes to the kitchen.',
+    permissions: ['shifts.view', 'restaurant.menu.view', 'restaurant.dinein.manage', 'restaurant.kitchen.view', 'orders.view', 'orders.manage', 'invoices.view', 'notifications.view', 'feedback.give', 'feedback.view'],
     system: true,
   },
   RECEPTIONIST: {

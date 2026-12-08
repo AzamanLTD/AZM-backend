@@ -319,6 +319,12 @@ STATEMENTS.push('CREATE INDEX IF NOT EXISTS "BusinessConversation_participantBId
 STATEMENTS.push('ALTER TABLE "BusinessConversation" ADD COLUMN IF NOT EXISTS "channel" VARCHAR(40);');
 STATEMENTS.push('CREATE UNIQUE INDEX IF NOT EXISTS "BusinessConversation_customer_support_key" ON "BusinessConversation"("businessProfileId", "participantBId") WHERE "channel" = $q$CUSTOMER_SUPPORT$q$;');
 
+// ── Kitchen routing, the kitchen hold and stations (2026-12-07) ─────────────
+// KitchenOrderStatus PENDING/HELD, EmployeeRole CASHIER, the KitchenControl
+// table, CatalogSection.station and who confirmed/released a ticket. Each
+// ALTER TABLE reads the catalogue first. See infra/lib/kitchenRoutingDdl.js.
+STATEMENTS.push(...require('./lib/kitchenRoutingDdl').KITCHEN_ROUTING_DDL);
+
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction
 //  because ALTER TYPE ADD VALUE must not be in a transaction block, and DO

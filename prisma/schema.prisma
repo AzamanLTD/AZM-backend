@@ -3104,6 +3104,7 @@ model BusinessProfile {
   recurringExpenses          RecurringExpenseTemplate[]
   waitlistEntries            RestaurantWaitlistEntry[]
   kitchenOrders              KitchenOrder[]
+  kitchenControls            KitchenControl[]
   driverAssignments          DriverAssignment[]
   orderTracking              OrderTracking[]
   vehicleMaintenances        VehicleMaintenance[]
@@ -3473,6 +3474,11 @@ model CatalogSection {
   availableTo       String? // "11:00"
   imageUrl          String?
   isActive          Boolean @default(true)
+  // The kitchen station this section's dishes are cooked at ("GRILL",
+  // "DRINKS"); NULL sends them to the default station. Upper-case, set by
+  // PATCH /api/business-os/restaurant/sections/:id/station. Installed by
+  // infra/lib/kitchenRoutingDdl.js.
+  station           String? @db.VarChar(50)
   // MARKETPLACE MIX P1 taxonomy (§4, D-2 DECIDED): canonical taxonomy id
   // (MEALS/STARTERS/SIDES/DRINKS/DESSERTS/ROOMS/RIDES/RETAIL_ITEMS/SERVICES/
   // UNMAPPED). The value is owned by the catalog_section_taxonomy mapping
@@ -5450,6 +5456,9 @@ enum EmployeeRole {
   RECEPTIONIST
   CONCIERGE
   SECURITY
+  // Restaurant till: settles tabs and takes counter sales. Installed by
+  // infra/lib/kitchenRoutingDdl.js.
+  CASHIER
 }
 
 enum EmployeeStatus {
@@ -5554,6 +5563,12 @@ enum RoomStatus {
 }
 
 enum KitchenOrderStatus {
+  // Waiting for a waiter to confirm (the restaurant's kitchen routing is
+  // CONFIRM). Installed by infra/lib/kitchenRoutingDdl.js.
+  PENDING
+  // Queued while the kitchen is on hold (KitchenControl.holdActive); released
+  // to NEW. Installed by infra/lib/kitchenRoutingDdl.js.
+  HELD
   NEW
   PREPARING
   READY
@@ -6076,6 +6091,14 @@ model KitchenOrder {
   // Chef assignment
   employeeId String?
 
+  // Kitchen routing (services/businessOS/kitchenRoutingService.js). Who let a
+  // PENDING ticket into the kitchen, and when a HELD one was released.
+  // Installed by infra/lib/kitchenRoutingDdl.js.
+  confirmedAt   DateTime?
+  confirmedById Int?
+  releasedAt    DateTime?
+  releasedById  Int?
+
   businessProfile BusinessProfile    @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location        BusinessLocation?  @relation(fields: [locationId], references: [id])
   businessOrder   BusinessOrder?     @relation(fields: [businessOrderId], references: [id])
@@ -6118,6 +6141,33 @@ model KitchenOrderItem {
   @@index([kitchenOrderId])
   @@index([station, status])
   @@index([dineInTabItemId])
+}
+
+// How a restaurant's kitchen takes new dishes (services/businessOS/
+// kitchenRoutingService.js). One row per business and scope: scopeKey '*' is
+// the whole business, otherwise a BusinessLocation id (that branch's kitchen).
+//   kitchenRouting  'AUTO' (a dish added to a tab goes straight to the
+//                   kitchen) or 'CONFIRM' (it waits for a waiter). Read from
+//                   the '*' row; NULL or no row means CONFIRM, which is how
+//                   every restaurant worked before this setting existed.
+//   holdActive      the pass has paused the kitchen: new tickets queue as HELD
+//                   until someone releases them. A business-wide hold covers
+//                   every branch; a branch hold covers that branch.
+// Installed by infra/lib/kitchenRoutingDdl.js.
+model KitchenControl {
+  id                String    @id @default(uuid())
+  businessProfileId String
+  scopeKey          String    @db.VarChar(64)
+  kitchenRouting    String?   @db.VarChar(16)
+  holdActive        Boolean   @default(false)
+  holdSetById       Int?
+  holdSetAt         DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+
+  @@unique([businessProfileId, scopeKey])
 }
 
 // ── Transit Operations Models ─────────────────────────────────────────────────

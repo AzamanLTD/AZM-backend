@@ -17,6 +17,13 @@
 // in-memory stand-in whose $transaction restores its state on a throw.
 // =============================================================================
 
+// A new tab line's kitchen ticket has its own tests (kitchen-live.unit.test.js,
+// kitchen-routing.pg.test.js); this suite's stub has no kitchen tables.
+jest.mock('../services/businessOS/kitchenRoutingService', () => ({
+    ...jest.requireActual('../services/businessOS/kitchenRoutingService'),
+    ticketForTabLine: jest.fn(async () => 'kitchen-ticket-1'),
+    announce: jest.fn(async () => []),
+}));
 jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
 
 const fs = require('fs');

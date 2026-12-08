@@ -1,0 +1,68 @@
+# Live events (Socket.IO)
+
+The server is Socket.IO on the API host. A client connects with its JWT in the
+handshake (`auth.token`) and is put in `user_<id>` and `balance_room_<id>` at
+once. Rooms do not survive a reconnect: join again on every `connect`.
+
+Code: `src/sockets/liveChannels.js` (rooms, joins, emit helpers),
+`services/businessOS/kitchenRoutingService.js` (kitchen events).
+
+## Joining (client to server)
+
+Every join takes an acknowledgement callback and answers
+`{ ok: true, rooms: [string] }` or `{ ok: false, code }` (`FORBIDDEN`,
+`NOT_FOUND`, `UNAVAILABLE`). An id that does not exist and one the caller may
+not see are both `NOT_FOUND`. The business is always the caller's own (the
+owner's business, or the active employment); a client never names it.
+
+| Event | Payload | Who may join | Room |
+|---|---|---|---|
+| `join_business_kitchen` | `{ locationId? }` | owner, or staff with `restaurant.kitchen.view` or `restaurant.dinein.manage` | `biz_<bp>_kitchen`, or `biz_<bp>_loc_<loc>_kitchen` with a location of that business |
+| `join_dinein_tab` | `{ tabId }` | the tab's customer, or staff of its business with `restaurant.dinein.manage` or `restaurant.kitchen.view` | `dinein_tab_<tabId>` |
+| `join_dinein_table` | `{ tableId }` | staff of the table's business with `restaurant.dinein.manage` or `restaurant.tables.manage` | `dinein_table_<tableId>` |
+| `join_transit_trip` | `{ tripId }` | a passenger with a booking on the trip, or staff with `transit.trips.view` or `transit.trips.manage` | `transit_trip_<tripId>` |
+
+`leave_business_kitchen { locationId? }` (no location leaves every kitchen
+room), `leave_dinein_tab { tabId }`, `leave_dinein_table { tableId }`,
+`leave_transit_trip { tripId }` need no check.
+
+## Events (server to client)
+
+`Order` is a kitchen ticket in the shape `GET /api/business-os/restaurant/kds`
+returns in `board.allOrders`: the KitchenOrder row with `items`,
+`dineInTab { id, status, guestLabel, customer { id, username }, table { id, label } }`
+and `businessOrder { id, orderRef, status, customer { id, username } }`.
+
+| Event | Payload | Rooms | When |
+|---|---|---|---|
+| `kds_new_order` | `{ businessProfileId, locationId, order }` | kitchen (business and the ticket's branch) | a ticket appears, in any state (PENDING, HELD, NEW) |
+| `kds_order_updated` | `{ businessProfileId, locationId, order }` | kitchen | any change: confirmed, released, bumped, an item moved, declined, a line out |
+| `kds_pass_ready` | `{ businessProfileId, locationId, order }` | kitchen | a ticket reached READY: the pass, and the waiter's "ready" buzz |
+| `kds_hold_changed` | `{ businessProfileId, locationId, holdActive, businessWide, holdSetById, holdSetByName, holdSetAt, queuedCount }` | kitchen (a business-wide change reaches every branch room) | the hold was switched on or off |
+| `kitchen_settings_changed` | `{ businessProfileId, kitchenRouting }` | every kitchen room of the business | routing changed |
+| `menu_item_availability` | `{ businessProfileId, productId, isAvailable }` | kitchen | a dish was sold out ("out" from the kitchen, or the 86 toggle) or back |
+| `tab_kitchen_updated` | `{ tabId, lines: [{ tabItemId, name, quantity, kitchenState }] }` | `dinein_tab_<id>`, `dinein_table_<tableId>`, the tab customer's `user_<id>` | any ticket of the tab changed; always the whole tab |
+| `dine_in_item_added` | `{ tabId, item }` | the customer's `user_<id>` (as before), and now the tab and table rooms | a line was added |
+| `trip_updated` | `{ tripId, status, departureAt, arrivalAt }` | `transit_trip_<id>` | the operator changed the trip |
+
+Earlier events (`order_*`, `balance_update`, trade, chat, `biz_notification`,
+`transit_booking_update`, ...) are unchanged.
+
+## Ticket and line states
+
+Ticket (`KitchenOrder.status`, also on each item):
+`PENDING` (waiting for a waiter) -> `NEW` or `HELD` (kitchen on hold) ->
+`NEW` -> `PREPARING` -> `READY` (on the pass) -> `SERVED`; `PENDING` or `HELD`
+can be declined to `CANCELLED`; a single line the kitchen is out of is
+`CANCELLED` on its own.
+
+Line (`kitchenState` on `GET /api/dine-in/tabs/:tabId` items and in
+`tab_kitchen_updated`): `NOT_SENT`, `AWAITING_CONFIRMATION`, `HELD`, `SENT`,
+`PREPARING`, `READY`, `SERVED`, `UNAVAILABLE`. A line split over several
+tickets shows its least advanced part.
+
+## Delivery
+
+Best effort, after the database write commits; a client that missed events
+(offline, reconnecting) reads the board or the tab again. Polling is the
+fallback, not the rule.

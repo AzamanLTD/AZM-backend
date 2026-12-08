@@ -51,7 +51,11 @@ function prismaStub(status = 'PREPARING') {
             findFirst: jest.fn(async () => ({ id: 'k1', status })),
             findUnique: jest.fn(async (args) => read(args)),
             update: jest.fn(async (args) => ({ ...read(args), status: args.data.status })),
+            // The status move is conditional on the status read (two staff
+            // bumping at once move a ticket one step).
+            updateMany: jest.fn(async () => ({ count: 1 })),
         },
+        catalogSection: { findMany: jest.fn(async () => []) },
     };
 }
 

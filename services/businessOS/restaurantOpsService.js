@@ -51,6 +51,10 @@ const KDS_TAB_SELECT = {
     table: { select: { id: true, label: true } },
 };
 
+// Kitchen routing and live events (required lazily: that module reads the
+// ticket shape from here).
+const routing = () => require('./kitchenRoutingService');
+
 const ticketFail = (code, message, statusCode = 400) => Object.assign(new Error(message), { code, statusCode });
 
 const MAX_TICKET_MODIFIERS = 20;
@@ -114,10 +118,10 @@ class RestaurantOpsService {
 
     // Create a kitchen order from a BusinessOrder, or (dineInTabId) from a
     // dine-in tab.
-    async createKitchenOrder({ businessProfileId, locationId, businessOrderId, dineInTabId, tableNumber, serverName, items, station, specialInstructions, isRush }) {
+    async createKitchenOrder({ businessProfileId, locationId, businessOrderId, dineInTabId, tableNumber, serverName, items, station, specialInstructions, isRush, actorId }) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         if (dineInTabId != null && dineInTabId !== '') {
-            return this._createTabTicket({ businessProfileId, locationId, businessOrderId, dineInTabId, tableNumber, serverName, items, station, specialInstructions, isRush });
+            return this._createTabTicket({ businessProfileId, locationId, businessOrderId, dineInTabId, tableNumber, serverName, items, station, specialInstructions, isRush, actorId });
         }
         if (locationId) {
             const location = await this.prisma.businessLocation.findFirst({
@@ -171,7 +175,7 @@ class RestaurantOpsService {
 
         const uniqueAllergies = [...new Set(allergyAlerts)];
 
-        return this.prisma.kitchenOrder.create({
+        const created = await this.prisma.kitchenOrder.create({
             data: {
                 businessProfileId,
                 locationId,
@@ -190,6 +194,8 @@ class RestaurantOpsService {
                 items: true,
             },
         });
+        await routing().announce(this.prisma, [], { created: [created.id] });
+        return created;
     }
 
     // A ticket sent from a dine-in tab. The kitchen and the tab must agree:
@@ -204,7 +210,7 @@ class RestaurantOpsService {
     // The tab row is locked FOR UPDATE, the same lock every tab mutation takes
     // (dineInTabMutationService.lockOpenTab), so two tickets for one tab, or a
     // ticket racing a new line, run one after the other.
-    async _createTabTicket({ businessProfileId, locationId, businessOrderId, dineInTabId, tableNumber, serverName, items, station, specialInstructions, isRush }) {
+    async _createTabTicket({ businessProfileId, locationId, businessOrderId, dineInTabId, tableNumber, serverName, items, station, specialInstructions, isRush, actorId }) {
         if (typeof dineInTabId !== 'string') throw ticketFail('INVALID_INPUT', 'dineInTabId must be a tab id.');
         if (businessOrderId) {
             throw ticketFail('INVALID_INPUT', 'A kitchen ticket comes from a tab or from an order, not both.');
@@ -215,7 +221,7 @@ class RestaurantOpsService {
         const ticketStation = optionalText(station, 'station', 50);
         if (isRush != null && typeof isRush !== 'boolean') throw ticketFail('INVALID_INPUT', 'isRush must be true or false.');
 
-        return this.prisma.$transaction(async (tx) => {
+        const outcome = await this.prisma.$transaction(async (tx) => {
             const rows = await tx.$queryRawUnsafe(
                 'SELECT "id", "businessProfileId", "locationId", "tableId", "status" FROM "DineInTab" WHERE "id" = $1 FOR UPDATE',
                 dineInTabId,
@@ -256,9 +262,24 @@ class RestaurantOpsService {
 
             const tabLines = await tx.dineInTabItem.findMany({
                 where: { dineInTabId: tab.id },
-                select: { id: true, productId: true, name: true, quantity: true },
+                select: { id: true, productId: true, name: true, quantity: true, product: { select: { catalogSection: { select: { station: true } } } } },
                 orderBy: { addedAt: 'asc' },
             });
+
+            // Kitchen routing CONFIRM: each line already has a PENDING ticket
+            // of its own, waiting for a waiter. A waiter who sends the lines
+            // (all of them, or the named ones, in the quantities, stations and
+            // notes they choose) is that confirmation: the waiting tickets of
+            // those lines are withdrawn and the lines go out as before.
+            const pendingRows = await tx.kitchenOrder.findMany({
+                where: { dineInTabId: tab.id, status: 'PENDING' },
+                select: { id: true, items: { select: { dineInTabItemId: true } } },
+            });
+            const wanted = requested === null ? null : new Set(requested.map((r) => r.tabItemId));
+            const withdrawn = pendingRows
+                .filter((row) => wanted === null || row.items.some((i) => wanted.has(i.dineInTabItemId)))
+                .map((row) => row.id);
+            if (withdrawn.length) await tx.kitchenOrder.deleteMany({ where: { id: { in: withdrawn }, status: 'PENDING' } });
             const sentRows = tabLines.length === 0 ? [] : await tx.kitchenOrderItem.findMany({
                 where: {
                     dineInTabItemId: { in: tabLines.map((line) => line.id) },
@@ -297,14 +318,23 @@ class RestaurantOpsService {
             // above reads a `metadata` column that does not exist), so a tab
             // ticket takes its station from the request and carries no
             // product-derived allergy alerts.
+            const holdRows = await tx.$queryRawUnsafe(
+                `SELECT 1 FROM "KitchenControl" WHERE "businessProfileId" = $1 AND "holdActive" = true
+                    AND ("scopeKey" = '*' OR "scopeKey" = $2) FOR SHARE`,
+                businessProfileId, ticketLocationId || '',
+            );
+            const held = holdRows.length > 0;
             const ticketLines = picks.map((pick) => ({
                 productId: pick.line.productId || null,
                 dineInTabItemId: pick.line.id,
                 name: pick.line.name,
                 quantity: pick.quantity,
-                station: pick.station || ticketStation || 'HOT',
+                // The line's own station, else its menu section's, else the
+                // ticket's, else the default.
+                station: pick.station || pick.line.product?.catalogSection?.station || ticketStation || 'HOT',
                 modifiers: pick.modifiers,
-                status: 'NEW',
+                // A ticket sent while the kitchen is on hold queues (HELD).
+                status: held ? 'HELD' : 'NEW',
             }));
 
             const today = new Date();
@@ -319,11 +349,13 @@ class RestaurantOpsService {
                 },
             });
 
-            return tx.kitchenOrder.create({
+            const order = await tx.kitchenOrder.create({
                 data: {
                     businessProfileId,
                     locationId: ticketLocationId,
                     dineInTabId: tab.id,
+                    status: held ? 'HELD' : 'NEW',
+                    ...(withdrawn.length ? { confirmedAt: new Date(), confirmedById: actorId ?? null } : {}),
                     ticketNumber: todayCount + 1,
                     tableNumber: ticketTable,
                     serverName: ticketServer,
@@ -338,13 +370,24 @@ class RestaurantOpsService {
                     dineInTab: { select: KDS_TAB_SELECT },
                 },
             });
+            return { order, withdrawn, locationId: ticketLocationId };
         });
+        routing().announceWithdrawn(businessProfileId, outcome.locationId, outcome.withdrawn);
+        await routing().announce(this.prisma, [], { created: [outcome.order.id] });
+        return outcome.order;
     }
 
+    // The board shows every live ticket: waiting for a waiter (PENDING),
+    // queued on hold (HELD), in the kitchen (NEW, PREPARING) and on the pass
+    // (READY). ?status= narrows it to one of them.
     async getKDSBoard(businessProfileId, { locationId, status } = {}) {
+        const { ACTIVE_STATUSES, DEFAULT_STATION } = routing();
+        if (status != null && status !== '' && !['PENDING', 'HELD', 'NEW', 'PREPARING', 'READY', 'SERVED', 'CANCELLED'].includes(status)) {
+            throw ticketFail('INVALID_INPUT', 'Unknown kitchen status: ' + status);
+        }
         const where = {
             businessProfileId,
-            status: status || { in: ['NEW', 'PREPARING'] },
+            status: status || { in: [...ACTIVE_STATUSES] },
         };
         if (locationId) where.locationId = locationId;
 
@@ -378,11 +421,25 @@ class RestaurantOpsService {
             });
         });
 
+        const counts = { PENDING: 0, HELD: 0, NEW: 0, PREPARING: 0, READY: 0 };
+        for (const o of orders) if (counts[o.status] != null) counts[o.status] += 1;
+        const sectionStations = await this.prisma.catalogSection.findMany({
+            where: { businessProfileId, station: { not: null } },
+            select: { station: true },
+        });
+        const stations = [...new Set([
+            DEFAULT_STATION,
+            ...sectionStations.map((row) => row.station),
+            ...orders.flatMap((o) => (o.items || []).map((i) => i.station || o.station)).filter(Boolean),
+        ])].sort();
+
         return {
             allOrders: orders,
             byStation,
             totalActive: orders.length,
             rushCount: orders.filter(o => o.isRush).length,
+            counts,
+            stations,
         };
     }
 
@@ -401,6 +458,11 @@ class RestaurantOpsService {
             where: { id: orderId, businessProfileId },
         });
         if (!order) throw new Error('Kitchen order not found.');
+        if (order.status === 'PENDING' || order.status === 'HELD') {
+            throw ticketFail('TICKET_NOT_IN_KITCHEN', order.status === 'PENDING'
+                ? 'This ticket is waiting for a waiter to confirm it.'
+                : 'This ticket is queued while the kitchen is on hold. Release it first.', 409);
+        }
 
         // Idempotent re-submit of the current status: converge, don't error.
         if (order.status === status) return this.prisma.kitchenOrder.findUnique({ where: { id: orderId }, include: { businessOrder: { select: KDS_ORDER_SELECT } } });
@@ -416,11 +478,20 @@ class RestaurantOpsService {
         if (status === 'READY') updates.readyAt = new Date();
         if (status === 'SERVED') updates.servedAt = new Date();
 
-        const updated = await this.prisma.kitchenOrder.update({
-            where: { id: orderId },
+        // Conditional on the status read above, so two staff bumping at once
+        // move the ticket one step, not two.
+        const moved = await this.prisma.kitchenOrder.updateMany({
+            where: { id: orderId, status: order.status },
             data: updates,
+        });
+        if (moved.count === 0) {
+            throw ticketFail('TICKET_CHANGED', 'Someone else has just moved this ticket. Refresh and try again.', 409);
+        }
+        const updated = await this.prisma.kitchenOrder.findUnique({
+            where: { id: orderId },
             include: { businessOrder: { select: KDS_ORDER_SELECT_WITH_PHONE } },
         });
+        await routing().announce(this.prisma, [orderId]);
 
         if (status === 'READY') {
             const messagingChannelsService = require('../messagingChannels');
@@ -457,6 +528,11 @@ class RestaurantOpsService {
             select: { id: true, status: true },
         });
         if (!order) throw new Error('Kitchen order not found.');
+        if (order.status === 'PENDING' || order.status === 'HELD') {
+            throw ticketFail('TICKET_NOT_IN_KITCHEN', order.status === 'PENDING'
+                ? 'This ticket is waiting for a waiter to confirm it.'
+                : 'This ticket is queued while the kitchen is on hold. Release it first.', 409);
+        }
         const currentIdx = FLOW.indexOf(order.status);
         const nextStatus = currentIdx >= 0 && currentIdx < FLOW.length - 1 ? FLOW[currentIdx + 1] : order.status;
         return this.updateOrderStatus(orderId, nextStatus, businessProfileId);
@@ -473,6 +549,9 @@ class RestaurantOpsService {
             select: { id: true, status: true },
         });
         if (!order) throw new Error('Order not found.');
+        if (order.status === 'PENDING' || order.status === 'HELD' || order.status === 'CANCELLED') {
+            throw ticketFail('TICKET_NOT_IN_KITCHEN', 'This ticket is not in the kitchen.', 409);
+        }
 
         const item = await this.prisma.kitchenOrderItem.findFirst({
             where: { id: itemId, kitchenOrderId: orderId },
@@ -504,10 +583,12 @@ class RestaurantOpsService {
                     }
 
                     // Recompute the parent order status from ALL its item rows.
-                    const items = await tx.kitchenOrderItem.findMany({
+                    // A line the kitchen ran out of (CANCELLED) no longer
+                    // holds the ticket back.
+                    const items = (await tx.kitchenOrderItem.findMany({
                         where: { kitchenOrderId: orderId },
                         select: { status: true },
-                    });
+                    })).filter((i) => i.status !== 'CANCELLED');
                     const allServed = items.length > 0 && items.every(i => i.status === 'SERVED');
                     const allReady = items.length > 0 && items.every(i => i.status === 'READY' || i.status === 'SERVED');
 
@@ -526,7 +607,10 @@ class RestaurantOpsService {
                     }
 
                     return tx.kitchenOrder.findUnique({ where: { id: orderId }, include: { items: true } });
-                }, { isolationLevel: 'Serializable' });
+                }, { isolationLevel: 'Serializable' }).then(async (result) => {
+                    await routing().announce(this.prisma, [orderId]);
+                    return result;
+                });
             } catch (error) {
                 if (!isSerializableConflict(error) || attempt === SERIALIZABLE_RETRY_LIMIT - 1) {
                     throw error;
@@ -561,10 +645,12 @@ class RestaurantOpsService {
             data.status = 'PREPARING';
             if (!order.startedAt) data.startedAt = new Date();
         }
-        return this.prisma.kitchenOrder.update({
+        const updated = await this.prisma.kitchenOrder.update({
             where: { id: orderId },
             data,
         });
+        await routing().announce(this.prisma, [orderId]);
+        return updated;
     }
 
     async getKDSStats(businessProfileId, { startDate, endDate } = {}) {
@@ -655,10 +741,15 @@ class RestaurantOpsService {
             throw new Error('Product does not belong to this business.');
         }
 
-        return this.prisma.businessProduct.update({
+        const updated = await this.prisma.businessProduct.update({
             where: { id: productId },
             data: { isAvailable: !is86ed },
         });
+        const live = require('../../src/sockets/liveChannels');
+        await live.emitKitchenEverywhere(this.prisma, businessProfileId, live.EVENTS.MENU_ITEM_AVAILABILITY, {
+            businessProfileId, productId, isAvailable: updated.isAvailable,
+        });
+        return updated;
     }
 
     async get86edItems(businessProfileId) {

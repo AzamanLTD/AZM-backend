@@ -317,6 +317,11 @@ describe('a customer-opened tab takes customer items', () => {
         const priceService = require('../services/businessPriceService');
         const spy = jest.spyOn(priceService, 'resolveEffectiveGhsPrices')
             .mockImplementation(async () => new Map([['p1', { amountExact: '25.50' }]]));
+        // Kitchen routing has its own tests (kitchen-routing.pg.test.js): here
+        // the line's ticket is a stub, and nothing is announced.
+        const kitchenRouting = require('../services/businessOS/kitchenRoutingService');
+        const ticketSpy = jest.spyOn(kitchenRouting, 'ticketForTabLine').mockImplementation(async () => 'ticket-1');
+        const announceSpy = jest.spyOn(kitchenRouting, 'announce').mockImplementation(async () => undefined);
         // The row the tab lock reads for a customer-opened tab.
         const tab = { id: 'tab-qr', businessProfileId: 'bp-1', locationId: 'loc-1', customerId: CUSTOMER, status: 'OPEN', currency: 'GHS' };
         const tx = {
@@ -340,6 +345,8 @@ describe('a customer-opened tab takes customer items', () => {
                 .rejects.toThrow(/Not authorized/);
         } finally {
             spy.mockRestore();
+            ticketSpy.mockRestore();
+            announceSpy.mockRestore();
         }
     });
 

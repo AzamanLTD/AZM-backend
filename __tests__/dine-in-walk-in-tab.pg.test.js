@@ -432,7 +432,10 @@ run('walk-in dine-in tab (real PostgreSQL)', () => {
 
         const mixed = await sendTicket({ dineInTabId: opened.body.id, businessOrderId: 'some-order' });
         expect(mixed.status).toBe(400);
-        expect(await db.kitchenOrder.count({ where: { dineInTabId: opened.body.id } })).toBe(0);
+        // The line's own ticket waits for a waiter (kitchen routing CONFIRM,
+        // the default); nothing reached the kitchen and nothing more was written.
+        expect(await db.kitchenOrder.count({ where: { dineInTabId: opened.body.id, status: { not: 'PENDING' } } })).toBe(0);
+        expect(await db.kitchenOrder.count({ where: { dineInTabId: opened.body.id, status: 'PENDING' } })).toBe(1);
     });
 
     test('the database itself refuses a walk-in tab with no label', async () => {

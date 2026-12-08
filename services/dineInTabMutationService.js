@@ -7,6 +7,11 @@ const {
 } = require('./storefrontProductConfigurationService');
 // Who added a line; a walk-in tab (no customer) needs the staff member.
 const { lineAuthor } = require('./dineInWalkIn');
+// Every new tab line gets its own kitchen ticket in the same transaction:
+// PENDING for a waiter to confirm, HELD while the kitchen is on hold, or NEW
+// (services/businessOS/kitchenRoutingService.js).
+const kitchenRouting = require('./businessOS/kitchenRoutingService');
+const live = require('../src/sockets/liveChannels');
 const sharedBills = require('./sharedBillService');
 const { findOrderRefusal } = require('./menuAvailabilityService');
 
@@ -20,7 +25,7 @@ const selectionLabel = (selection) => {
 
 const lockOpenTab = async (tx, tabId) => {
     const rows = await tx.$queryRawUnsafe(
-        'SELECT "id", "businessProfileId", "locationId", "customerId", "status", "currency" FROM "DineInTab" WHERE "id" = $1 FOR UPDATE',
+        'SELECT "id", "businessProfileId", "locationId", "tableId", "customerId", "status", "currency" FROM "DineInTab" WHERE "id" = $1 FOR UPDATE',
         tabId,
     );
     const tab = rows[0];
@@ -34,6 +39,19 @@ const lockOpenTab = async (tx, tabId) => {
 const emitToCustomer = (io, tab, event, payload) => {
     if (tab.customerId == null) return;
     io?.to(`user_${tab.customerId}`).emit(event, payload);
+};
+
+// Inside the add transaction: the line's kitchen ticket. After commit: tell
+// the kitchen and everyone watching the tab.
+const withKitchenTicket = async (tx, tab, item) => ({
+    tab,
+    item,
+    ticketId: await kitchenRouting.ticketForTabLine(tx, { tab, item }),
+});
+const announceNewLine = async (prisma, { tab, item, ticketId }) => {
+    live.emitTab({ id: tab.id, tableId: tab.tableId }, live.EVENTS.DINE_IN_ITEM_ADDED, { tabId: tab.id, item });
+    await kitchenRouting.announce(prisma, [], { created: [ticketId] });
+    return item;
 };
 
 const productWhereForTab = (tab, productId) => {
@@ -114,7 +132,7 @@ function ghsLineData(unitPesewas, quantity) {
 }
 
 const addItem = async (prisma, { tabId, businessProfileId, productId, name, price, priceGhs, quantity, addedBy, io }) => {
-    return prisma.$transaction(async (tx) => {
+    const added = await prisma.$transaction(async (tx) => {
         const tab = await lockOpenTab(tx, tabId);
         // r32 item F: a business-side mutation may only touch a tab of the
         // caller's effective business. Refusal is indistinguishable from an
@@ -148,7 +166,7 @@ const addItem = async (prisma, { tabId, businessProfileId, productId, name, pric
                 },
             });
             emitToCustomer(io, tab, 'dine_in_item_added', { tabId, item });
-            return item;
+            return withKitchenTicket(tx, tab, item);
         }
         let itemName = name;
         let authoritativePrice = productId ? null : Number(price);
@@ -183,12 +201,13 @@ const addItem = async (prisma, { tabId, businessProfileId, productId, name, pric
         });
 
         emitToCustomer(io, tab, 'dine_in_item_added', { tabId, item });
-        return item;
+        return withKitchenTicket(tx, tab, item);
     });
+    return announceNewLine(prisma, added);
 };
 
 const addCustomerItem = async (prisma, { tabId, customerId, productId, selection, quantity, io }) => {
-    return prisma.$transaction(async (tx) => {
+    const added = await prisma.$transaction(async (tx) => {
         const tab = await lockOpenTab(tx, tabId);
         // The host, or a guest at the host's table (shared bills). The line
         // records who ordered it (addedBy), which a by-item split reads.
@@ -233,7 +252,7 @@ const addCustomerItem = async (prisma, { tabId, customerId, productId, selection
             });
             io?.to(`user_${tab.customerId}`).emit('dine_in_item_added', { tabId, item });
             if (customerId !== tab.customerId) io?.to(`user_${customerId}`).emit('dine_in_item_added', { tabId, item });
-            return item;
+            return withKitchenTicket(tx, tab, item);
         }
 
         if (product.priceUsdc === null || product.priceUsdc === undefined) {
@@ -253,8 +272,9 @@ const addCustomerItem = async (prisma, { tabId, customerId, productId, selection
         });
 
         io?.to(`user_${tab.customerId}`).emit('dine_in_item_added', { tabId, item });
-        return item;
+        return withKitchenTicket(tx, tab, item);
     });
+    return announceNewLine(prisma, added);
 };
 
 const removeItem = async (prisma, { tabId, itemId }) => {
@@ -262,6 +282,16 @@ const removeItem = async (prisma, { tabId, itemId }) => {
         const tab = await lockOpenTab(tx, tabId);
         const item = await tx.dineInTabItem.findUnique({ where: { id: itemId } });
         if (!item || item.dineInTabId !== tab.id) throw new Error('Item not found on this tab.');
+        // A ticket still waiting (for a waiter, or on hold) for this line
+        // alone is withdrawn with it; the kitchen never cooks a removed dish.
+        await tx.kitchenOrder.updateMany({
+            where: { dineInTabId: tab.id, status: { in: ['PENDING', 'HELD'] }, items: { every: { dineInTabItemId: itemId } } },
+            data: { status: 'CANCELLED' },
+        });
+        await tx.kitchenOrderItem.updateMany({
+            where: { dineInTabItemId: itemId, status: { in: ['PENDING', 'HELD'] } },
+            data: { status: 'CANCELLED' },
+        });
         await tx.dineInTabItem.delete({ where: { id: itemId } });
         return { success: true };
     });

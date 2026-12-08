@@ -1,3 +1,11 @@
+// A new line's kitchen ticket (services/businessOS/kitchenRoutingService.js)
+// has its own tests (kitchen-routing.unit.test.js, kitchen-routing.pg.test.js).
+jest.mock('../services/businessOS/kitchenRoutingService', () => ({
+    ...jest.requireActual('../services/businessOS/kitchenRoutingService'),
+    ticketForTabLine: jest.fn(async () => 'kitchen-ticket-1'),
+    announce: jest.fn(async () => []),
+}));
+
 // __tests__/dine-in-ghs-items.test.js
 // =============================================================================
 // A cedi (GHS) dine-in tab prices its lines ONLY in cedis.
