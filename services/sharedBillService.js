@@ -1570,7 +1570,8 @@ async function joinAsGuest(tx, { tab, customerId, businessProfileId }) {
         throw fail(403, 'REMOVED_FROM_TABLE', 'The host removed you from this table\'s bill. Please ask a waiter.');
     }
     const ownTab = await tx.dineInTab.findFirst({
-        where: { businessProfileId, customerId, status: 'OPEN' },
+        // A room bill (a hotel stay's tab) is not a table of theirs.
+        where: { businessProfileId, customerId, status: 'OPEN', reservationId: null },
         select: { id: true },
     });
     if (ownTab) throw fail(409, 'OPEN_TAB_ELSEWHERE', 'You already have an open tab at this restaurant.', { tabId: ownTab.id });
