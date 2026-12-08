@@ -64,6 +64,10 @@ exports.getTable = handle('getTable', async (req, res, prisma) => {
 // walk-in tab) and makes the caller its waiter.
 exports.openTable = handle('openTable', async (req, res, prisma) => {
     const body = req.body || {};
+    const partySize = body.partySize == null ? null : body.partySize;
+    if (partySize != null && (!Number.isInteger(partySize) || partySize < 1 || partySize > floor.MAX_PARTY)) {
+        return res.status(422).json({ success: false, code: 'INVALID_PARTY_SIZE', message: `A party is 1 to ${floor.MAX_PARTY} people.` });
+    }
     // The phone names the table; its branch is the table's own.
     let locationId = typeof body.locationId === 'string' ? body.locationId : undefined;
     if (!locationId && typeof body.tableId === 'string' && body.tableId) {
@@ -92,8 +96,34 @@ exports.openTable = handle('openTable', async (req, res, prisma) => {
     }
     const tabId = opened?.id || opened?.tab?.id;
     if (!tabId) return res.status(201).json({ success: true, table: null });
-    const table = await floor.claim(prisma, { businessProfileId: req.businessProfileId, tabId, userId: req.user.id });
+    let table = await floor.claim(prisma, { businessProfileId: req.businessProfileId, tabId, userId: req.user.id });
+    if (partySize != null) {
+        table = await floor.setPartySize(prisma, { businessProfileId: req.businessProfileId, tabId, partySize, userId: req.user.id });
+    }
     res.status(201).json({ success: true, table });
+});
+
+// How many people sit at the table (covers for the reports).
+exports.setParty = handle('setParty', async (req, res, prisma) => {
+    const table = await floor.setPartySize(prisma, {
+        businessProfileId: req.businessProfileId,
+        tabId: req.params.tabId,
+        partySize: (req.body || {}).partySize,
+        userId: req.user.id,
+    });
+    res.json({ success: true, table });
+});
+
+// The restaurant's reports: covers, table turns, best and worst sellers,
+// sales per waiter. Cedi bills only (services/restaurantReportService.js).
+exports.getReport = handle('getReport', async (req, res, prisma) => {
+    const report = await require('../services/restaurantReportService').readReport(prisma, {
+        businessProfileId: req.businessProfileId,
+        from: req.query.from,
+        to: req.query.to,
+        locationId: typeof req.query.locationId === 'string' && req.query.locationId ? req.query.locationId : null,
+    });
+    res.json({ success: true, report });
 });
 
 exports.claim = handle('claim', async (req, res, prisma) => {

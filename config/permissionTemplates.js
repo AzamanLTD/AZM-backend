@@ -68,6 +68,7 @@ const PERMISSION_KEYS = {
     // restaurant.dinein.manage keep doing all of this too.
     { key: 'restaurant.floor.serve',  label: 'Wait tables (my tables, confirm to kitchen, serve)', module: 'Restaurants' },
     { key: 'restaurant.floor.assign', label: 'Give tables to waiters',  module: 'Restaurants' },
+    { key: 'restaurant.reports.view', label: 'See restaurant reports (covers, table turns, sellers, waiters)', module: 'Restaurants' },
   ],
   transit: [
     { key: 'transit.fleet.view',     label: 'View fleet',               module: 'Transit' },
@@ -166,7 +167,7 @@ const ROLE_TEMPLATES = {
       'restaurant.menu.view', 'restaurant.menu.manage', 'restaurant.tables.manage',
       'restaurant.kitchen.view', 'restaurant.kitchen.manage',
       'restaurant.inventory.view', 'restaurant.inventory.manage', 'restaurant.dinein.manage',
-      'restaurant.floor.serve', 'restaurant.floor.assign',
+      'restaurant.floor.serve', 'restaurant.floor.assign', 'restaurant.reports.view',
       'transit.fleet.view', 'transit.fleet.manage', 'transit.trips.view', 'transit.trips.manage',
       'transit.drivers.manage', 'transit.manifests.view', 'transit.manifests.manage',
       'transit.cargo.view', 'transit.cargo.manage', 'transit.maintenance.manage',
@@ -199,7 +200,7 @@ const ROLE_TEMPLATES = {
       'hotel.guests.view',
       'restaurant.menu.view', 'restaurant.tables.manage',
       'restaurant.kitchen.view', 'restaurant.inventory.view',
-      'restaurant.floor.serve', 'restaurant.floor.assign',
+      'restaurant.floor.serve', 'restaurant.floor.assign', 'restaurant.reports.view',
       'transit.fleet.view', 'transit.trips.view', 'transit.manifests.view',
       'transit.cargo.view',
       'reservations.view', 'reservations.manage',

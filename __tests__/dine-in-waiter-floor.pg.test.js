@@ -379,4 +379,97 @@ run('the waiter\'s floor (real PostgreSQL)', () => {
         expect(t.lines[0].lineTotalGhs).toBeNull();
         expect(JSON.stringify(t)).not.toMatch(/usdc/i);
     });
+    test('party size: seating with covers, changing them, and the refusals', async () => {
+        const r = await seedRestaurant();
+        asUser(r.waiter);
+        const seated = await api.open({ tableId: r.t4.id, walkIn: true, guestLabel: 'Ama', partySize: 4 });
+        expect(seated.status).toBe(201);
+        expect(seated.body.table).toMatchObject({ partySize: 4, guestCount: 4, mine: true });
+        const tabId = seated.body.table.tabId;
+
+        const changed = await request(app).post(`/api/dine-in/floor/tabs/${tabId}/party`).send({ partySize: 5 });
+        expect(changed.status).toBe(200);
+        expect(changed.body.table.guestCount).toBe(5);
+        expect((await db.dineInTab.findUnique({ where: { id: tabId } })).partySize).toBe(5);
+
+        for (const bad of [0, 100, 2.5, '3', null]) {
+            const res = await request(app).post(`/api/dine-in/floor/tabs/${tabId}/party`).send({ partySize: bad });
+            expect(res.status).toBe(422);
+            expect(res.body.code).toBe('INVALID_PARTY_SIZE');
+        }
+        expect((await api.open({ tableId: r.t5.id, walkIn: true, partySize: 0 })).body.code).toBe('INVALID_PARTY_SIZE');
+        expect(await db.dineInTab.count({ where: { tableId: r.t5.id } })).toBe(0);
+
+        await db.dineInTab.update({ where: { id: tabId }, data: { status: 'CLOSED', closedAt: new Date() } });
+        const closed = await request(app).post(`/api/dine-in/floor/tabs/${tabId}/party`).send({ partySize: 2 });
+        expect(closed.status).toBe(409);
+        expect(closed.body.code).toBe('TAB_NOT_OPEN');
+    });
+
+    test('reports: covers, table turns, sellers and sales per waiter from paid cedi bills', async () => {
+        const r = await seedRestaurant();
+        // Kojo seats T4 (4 people, 2 Jollof + 1 Suya); Efua seats T5 (2 people,
+        // 1 Jollof); one older USDC bill is paid too.
+        asUser(r.waiter);
+        const a = (await api.open({ tableId: r.t4.id, walkIn: true, guestLabel: 'Ama', partySize: 4 })).body.table.tabId;
+        expect((await api.add(a, { productId: r.jollof.id, quantity: 2 })).status).toBe(201);
+        expect((await api.add(a, { productId: r.suya.id, quantity: 1 })).status).toBe(201);
+        asUser(r.waiter2);
+        const b = (await api.open({ tableId: r.t5.id, walkIn: true, guestLabel: 'Yaw', partySize: 2 })).body.table.tabId;
+        expect((await api.add(b, { productId: r.jollof.id, quantity: 1 })).status).toBe(201);
+        asUser(r.owner);
+        const legacy = await api.staffOpen({ customerAzamanId: r.customer.azamanId, locationId: r.location.id });
+        expect(legacy.status).toBe(201);
+
+        // Paid: the bills close (as the till or the wallet would) 45 and 30
+        // minutes after they opened.
+        const paid = async (id, minutes, grand) => {
+            const closedAt = new Date(Date.now() - 60000);
+            await db.dineInTab.update({
+                where: { id },
+                data: { status: 'CLOSED', openedAt: new Date(closedAt.getTime() - minutes * 60000), closedAt, ...(grand ? { grandTotalGhs: grand, subtotalGhs: grand } : {}) },
+            });
+        };
+        await paid(a, 45, '110.50');
+        await paid(b, 30, '35.00');
+        await paid(legacy.body.id, 20, null);
+        // Still open: not in the report.
+        asUser(r.waiter);
+        await api.open({ walkIn: true, guestLabel: 'Kofi', partySize: 3 });
+
+        asUser(r.manager);
+        const res = await request(app).get('/api/dine-in/reports');
+        expect(res.status).toBe(200);
+        const rep = res.body.report;
+        expect(rep).toMatchObject({
+            currency: 'GHS',
+            bills: 2,
+            billsNotInCedi: 1,
+            salesGhs: '145.50',
+            covers: 6,
+            averageBillGhs: '72.75',
+            averagePerCoverGhs: '24.25',
+        });
+        expect(rep.turns).toMatchObject({ tables: 2, billsAtTables: 2, perTable: 1, averageMinutes: 38 });
+        expect(rep.turns.byTable.map((t) => [t.label, t.bills, t.averageMinutes])).toEqual([['T4', 1, 45], ['T5', 1, 30]]);
+        expect(rep.sellers.best.map((d) => [d.name, d.quantity, d.salesGhs])).toEqual([['Jollof', 3, '105.00'], ['Suya', 1, '40.50']]);
+        expect(rep.waiters.map((w) => [w.userId, w.bills, w.covers, w.salesGhs])).toEqual([
+            [r.waiter.id, 1, 4, '110.50'],
+            [r.waiter2.id, 1, 2, '35.00'],
+        ]);
+        expect(rep.waiters[0].name).toBe(r.waiter.username);
+        expect(JSON.stringify(rep)).not.toMatch(/usdc/i);
+
+        // A range with nothing paid in it.
+        const empty = await request(app).get('/api/dine-in/reports').query({ from: '2026-01-01', to: '2026-01-31' });
+        expect(empty.status).toBe(200);
+        expect(empty.body.report).toMatchObject({ bills: 0, salesGhs: '0.00', covers: 0 });
+        expect((await request(app).get('/api/dine-in/reports').query({ from: '2026-01-01', to: '2026-12-01' })).body.code).toBe('INVALID_RANGE');
+
+        // Rights: the owner and managers yes; a waiter (no reports right) no.
+        asUser(r.owner);
+        expect((await request(app).get('/api/dine-in/reports')).status).toBe(200);
+        asUser(r.waiter);
+        expect((await request(app).get('/api/dine-in/reports')).status).toBe(403);
+    });
 });
