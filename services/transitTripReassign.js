@@ -122,7 +122,8 @@ const reassignTripTx = async (tx, { businessProfileId, sourceTripId, targetVehic
     // Its live status is read under the same row lock first, so the
     // replacement carries what passengers were last told (a status tap
     // committing meanwhile waits for this transaction).
-    const [live] = await tx.$queryRaw`SELECT status FROM "TransitTrip" WHERE id = ${sourceTripId} FOR UPDATE`;
+    await tx.$executeRaw`SELECT id FROM "TransitTrip" WHERE id = ${sourceTripId} FOR UPDATE`;
+    const live = await tx.transitTrip.findUnique({ where: { id: sourceTripId }, select: { status: true } });
     const liveStatus = live && CARRIED_TRIP_STATUSES.includes(live.status) ? live.status : 'SCHEDULED';
     const closed = await tx.transitTrip.updateMany({
         where: { id: sourceTripId, businessProfileId, status: { notIn: NOT_REASSIGNABLE_TRIP_STATUSES } },
