@@ -341,6 +341,11 @@ STATEMENTS.push(...require('./lib/kitchenRoutingDdl').KITCHEN_ROUTING_DDL);
 // infra/lib/stayCediDdl.js.
 STATEMENTS.push(...require('./lib/stayCediDdl').STAY_CEDI_DDL);
 
+// ── Phone pairing (2026-12-08) ───────────────────────────────────────────────
+// DevicePairing: a staff phone paired to a portal session for a shift.
+// Catalogue-guarded. See infra/lib/devicePairingDdl.js.
+STATEMENTS.push(...require('./lib/devicePairingDdl').DEVICE_PAIRING_DDL);
+
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction
 //  because ALTER TYPE ADD VALUE must not be in a transaction block, and DO

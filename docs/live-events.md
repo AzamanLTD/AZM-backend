@@ -44,6 +44,9 @@ and `businessOrder { id, orderRef, status, customer { id, username } }`.
 | `tab_kitchen_updated` | `{ tabId, lines: [{ tabItemId, name, quantity, kitchenState }] }` | `dinein_tab_<id>`, `dinein_table_<tableId>`, the tab customer's `user_<id>` | any ticket of the tab changed; always the whole tab |
 | `dine_in_item_added` | `{ tabId, item }` | the customer's `user_<id>` (as before), and now the tab and table rooms | a line was added |
 | `trip_updated` | `{ tripId, status, departureAt, arrivalAt }` | `transit_trip_<id>` | the operator changed the trip |
+| `device_paired` | `{ pairing }` | the `user_<id>` of the portal user who showed the code | a staff phone claimed the pairing code |
+| `device_ended` | `{ pairing }` | that portal user's `user_<id>`, and the phone user's `user_<id>` | the portal or the phone ended the pairing |
+| `device_scan` | `{ pairingId, label, kind: 'BARCODE'\|'QR', value, staffUserId, staffName, at }` | that portal user's `user_<id>` | the paired phone scanned something; the scan itself is not stored |
 
 Earlier events (`order_*`, `balance_update`, trade, chat, `biz_notification`,
 `transit_booking_update`, ...) are unchanged.
