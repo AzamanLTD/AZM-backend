@@ -108,6 +108,7 @@ function makeDb({ passengerBalance = 100, operatorId = 20, fee = null, departInD
         }]),
         transitBookingSeat: table([]),
         transitSeatHold: table([]),
+        transitSeatHoldTally: table([]),
         transitBooking: table([], (row, key) => (key === 'escrow'
             ? db.smartEscrow.rows.find((e) => e.id === row.escrowId) || null
             : row[key])),
