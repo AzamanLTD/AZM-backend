@@ -1524,8 +1524,10 @@ router.patch('/restaurant/tables/:id/metadata', requirePermission('restaurant.ta
 // Arranging the catalogue's sections is arranging the menu or the shop's
 // shelves: the menu or retail right, not the floor plan's. The old floor-plan
 // right is still accepted so nobody who could do it before loses it.
-const SECTION_ARRANGE_RIGHTS = ['restaurant.menu.manage', 'retail.manage', 'restaurant.tables.manage'];
-const SECTION_FEATURE_RIGHTS = ['restaurant.menu.manage', 'retail.manage', 'storefront.manage'];
+// The rights are written inline on each route (not a shared constant) so the
+// route-coverage guards (__tests__/module01-route-coverage.test.js) can read
+// them: arranging takes the menu, retail or floor-plan right; featuring a
+// shelf takes the menu, retail or storefront right.
 
 // PATCH /api/business-os/restaurant/sections/reorder (the menu) and
 // PATCH /api/business-os/catalog/sections/reorder (the shop's shelves):
@@ -1540,12 +1542,12 @@ const arrangeSectionsHandler = wrap(async (req, res) => {
     if (out.status !== 200) return res.status(out.status).json({ success: false, code: out.code, message: out.message, sectionIds: out.sectionIds });
     return res.json(out.body);
 });
-router.patch('/restaurant/sections/reorder', requirePermission(SECTION_ARRANGE_RIGHTS), arrangeSectionsHandler);
-router.patch('/catalog/sections/reorder', requirePermission(SECTION_ARRANGE_RIGHTS), arrangeSectionsHandler);
+router.patch('/restaurant/sections/reorder', requirePermission(['restaurant.menu.manage', 'retail.manage', 'restaurant.tables.manage']), arrangeSectionsHandler);
+router.patch('/catalog/sections/reorder', requirePermission(['restaurant.menu.manage', 'retail.manage', 'restaurant.tables.manage']), arrangeSectionsHandler);
 
 // PATCH /api/business-os/catalog/sections/:id/featured { featured } — the
 // shop's featured shelf, shown first on the store page. At most one.
-router.patch('/catalog/sections/:id/featured', requirePermission(SECTION_FEATURE_RIGHTS), wrap(async (req, res) => {
+router.patch('/catalog/sections/:id/featured', requirePermission(['restaurant.menu.manage', 'retail.manage', 'storefront.manage']), wrap(async (req, res) => {
     const out = await require('../services/shopShelvesService').featureSection(getPrisma(req), {
         businessProfileId: await getBusinessProfileId(req),
         sectionId: req.params.id,
