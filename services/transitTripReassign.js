@@ -47,6 +47,12 @@ const MOVABLE_BOOKING_STATUSES = ['IN_PROGRESS', 'CONFIRMED', 'PENDING'];
 // boarding windows and payout holds for a journey already under way.
 const NOT_REASSIGNABLE_TRIP_STATUSES = ['CANCELLED', 'COMPLETED', 'DEPARTED', 'ARRIVED'];
 const MOVABLE_CARGO_STATUSES = ['PENDING', 'LOADED'];
+// The statuses a replacement takes over from the trip it replaces: a coach
+// already boarding or running late stays so on its replacement, and its
+// passengers keep the delay they were told about. Any other source status
+// (a reassignable trip has not left) opens the replacement as SCHEDULED.
+const CARRIED_TRIP_STATUSES = ['SCHEDULED', 'ACTIVE', 'BOARDING', 'DELAYED'];
+const CARRIED_TRIP_META = ['delay', 'boardingAt'];
 
 const _err = (code, message, httpStatus = 409, detail) =>
     Object.assign(new Error(message), { code, httpStatus, ...(detail ? { detail } : {}) });
@@ -113,6 +119,11 @@ const planSeatMoves = ({ seatRows, sourceLayout, targetLayout }) => {
  */
 const reassignTripTx = async (tx, { businessProfileId, sourceTripId, targetVehicle, departureAt = null, reason = null }) => {
     // 1. Close the source trip; this holds its row against new bookings.
+    // Its live status is read under the same row lock first, so the
+    // replacement carries what passengers were last told (a status tap
+    // committing meanwhile waits for this transaction).
+    const [live] = await tx.$queryRaw`SELECT status FROM "TransitTrip" WHERE id = ${sourceTripId} FOR UPDATE`;
+    const liveStatus = live && CARRIED_TRIP_STATUSES.includes(live.status) ? live.status : 'SCHEDULED';
     const closed = await tx.transitTrip.updateMany({
         where: { id: sourceTripId, businessProfileId, status: { notIn: NOT_REASSIGNABLE_TRIP_STATUSES } },
         data: { status: 'CANCELLED' },
@@ -167,14 +178,15 @@ const reassignTripTx = async (tx, { businessProfileId, sourceTripId, targetVehic
             fareUsdc: sourceTrip.fareUsdc,
             fareGhs: sourceTrip.fareGhs ?? null,
             availableSeats: Math.max(0, bookable - moves.length),
-            // An open, upcoming trip like any other (it was 'ACTIVE', which
-            // no list or search treats as upcoming).
-            status: 'SCHEDULED',
+            // The source's live status (boarding, delayed or scheduled): the
+            // passengers' trip goes on as they were told.
+            status: liveStatus,
             // Tier prices travel with the trip, so later bookings on the
             // replacement pay what the original trip charged.
             metadata: {
                 ...(sourceMeta.tierFares ? { tierFares: sourceMeta.tierFares } : {}),
                 ...(sourceMeta.tierFaresGhs ? { tierFaresGhs: sourceMeta.tierFaresGhs } : {}),
+                ...Object.fromEntries(CARRIED_TRIP_META.filter((k) => sourceMeta[k] != null).map((k) => [k, sourceMeta[k]])),
                 replacementFor: sourceTripId,
                 ...(reason ? { reassignReason: String(reason).slice(0, 500) } : {}),
             },
