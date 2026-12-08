@@ -365,7 +365,7 @@ describe('what photo-only staff are sent, and what the public is sent', () => {
 
     test('the public view leaves out cost, supplier and media.studio; keeps the cut-out and stock', () => {
         const { PUBLIC_HIDDEN_FIELDS } = require('../services/productMedia');
-        expect(PUBLIC_HIDDEN_FIELDS).toEqual(['costPrice', 'supplierId', 'totalRevenue', 'lowStockThreshold']);
+        expect(PUBLIC_HIDDEN_FIELDS).toEqual(['costPrice', 'costPriceGhs', 'supplierId', 'totalRevenue', 'lowStockThreshold']);
         const row = {
             id: 'p1', priceUsdc: '2.5', costPrice: '1', supplierId: 'sup-1', stockQty: 3,
             totalRevenue: '22.5', lowStockThreshold: 5, sku: 'SKU-1', barcode: '123',

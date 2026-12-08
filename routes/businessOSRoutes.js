@@ -52,6 +52,7 @@ function getPrisma(req) {
 const { resolveBusinessContext } = require('../middleware/requirePermission');
 const { findOwnedBusiness } = require('../services/ownedBusiness');
 const { nextDocumentNumber } = require('../services/businessOS/documentNumberService');
+const retailCost = require('../services/retailCostService');
 const { audit } = require('../utils/audit');
 async function getBusinessProfileId(req) {
     if (!req.user?.id) throw new Error('Authentication required.');
@@ -5394,6 +5395,16 @@ router.post('/retail/purchase-orders', requirePermission('retail.manage'), wrap(
     if (!items || !Array.isArray(items) || items.length === 0)
         return res.status(400).json({ success: false, message: 'At least one item is required.' });
 
+    let cediOrder = null;
+    if (retailCost.isCediOrder(items)) {
+        try {
+            cediOrder = retailCost.buildCediPurchaseOrder(items);
+        } catch (err) {
+            if (!(err instanceof retailCost.RetailCostError)) throw err;
+            return res.status(400).json({ success: false, code: err.code, field: err.field, error: err.message, message: err.message });
+        }
+    }
+
     // r32/G: the supplier must belong to the effective business — otherwise a
     // foreign supplier id could be attached to this business's PO.
     const supplier = await prisma.supplier.findFirst({
@@ -5417,7 +5428,10 @@ router.post('/retail/purchase-orders', requirePermission('retail.manage'), wrap(
 
 
     // Calculate totals
-    const processedItems = items.map(item => ({
+    // A cedi order (any line carries unitCostGhs, as the portal sends since
+    // 2026-12-08): exact pesewas per line and in total, USDC columns left at 0.
+    // An order with no cedi line is the older USDC shape, kept for old clients.
+    const processedItems = cediOrder ? cediOrder.items : items.map(item => ({
         productId: item.productId || null,
         productName: item.productName,
         sku: item.sku || null,
@@ -5425,7 +5439,7 @@ router.post('/retail/purchase-orders', requirePermission('retail.manage'), wrap(
         unitCost: parseFloat(item.unitCost) || 0,
         lineTotal: (parseInt(item.quantity, 10) || 1) * (parseFloat(item.unitCost) || 0),
     }));
-    const totalCost = processedItems.reduce((sum, item) => sum + item.lineTotal, 0);
+    const totalCost = cediOrder ? 0 : processedItems.reduce((sum, item) => sum + item.lineTotal, 0);
 
     // r36/P1: poNumber comes from the durable per-(business, docType)
     // sequence INSIDE the creation transaction — concurrent creations get
@@ -5440,6 +5454,7 @@ router.post('/retail/purchase-orders', requirePermission('retail.manage'), wrap(
                 supplierId,
                 status: 'SUBMITTED',
                 totalCost,
+                ...(cediOrder ? { totalCostGhs: cediOrder.totalCostGhs } : {}),
                 notes,
                 expectedDate: expectedDate ? new Date(expectedDate) : null,
                 createdById: req.user.id,
@@ -5695,7 +5710,19 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     const { id } = req.params;
-    const { sku, barcode, costPrice, stockQty, outOfStockDisplay, lowStockThreshold, supplierId } = req.body;
+    const { sku, barcode, costPrice, costPriceGhs, stockQty, outOfStockDisplay, lowStockThreshold, supplierId } = req.body;
+
+    // Cost is entered in cedis (exact 2dp string, 0 or more; null clears it).
+    // costPrice (USDC) is still accepted from older clients and never shown.
+    let costGhs;
+    if (costPriceGhs !== undefined) {
+        try {
+            costGhs = retailCost.parseCostGhs(costPriceGhs);
+        } catch (err) {
+            if (!(err instanceof retailCost.RetailCostError)) throw err;
+            return res.status(400).json({ success: false, code: err.code, field: err.field, error: err.message, message: err.message });
+        }
+    }
 
     // Stock tracking is per product: stockQty null = not tracked, a whole
     // number = tracked at that count. outOfStockDisplay is what the public
@@ -5707,13 +5734,14 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
     if (sku !== undefined) updateData.sku = sku;
     if (barcode !== undefined) updateData.barcode = barcode;
     if (costPrice !== undefined) updateData.costPrice = costPrice;
+    if (costPriceGhs !== undefined) updateData.costPriceGhs = costGhs;
     if (lowStockThreshold !== undefined) updateData.lowStockThreshold = lowStockThreshold;
     if (supplierId !== undefined) updateData.supplierId = supplierId;
 
     const product = await prisma.businessProduct.update({
         where: { id, businessProfileId: bpId },
         data: updateData,
-        select: { id: true, name: true, sku: true, barcode: true, costPrice: true, stockQty: true, outOfStockDisplay: true, lowStockThreshold: true, supplierId: true },
+        select: { id: true, name: true, sku: true, barcode: true, costPrice: true, costPriceGhs: true, stockQty: true, outOfStockDisplay: true, lowStockThreshold: true, supplierId: true },
     });
     res.json({ success: true, product });
 }));
@@ -5736,7 +5764,7 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
         where,
         select: {
             id: true, name: true, priceUsdc: true, sku: true, barcode: true,
-            stockQty: true, outOfStockDisplay: true, lowStockThreshold: true, costPrice: true,
+            stockQty: true, outOfStockDisplay: true, lowStockThreshold: true, costPrice: true, costPriceGhs: true,
             supplierId: true, isActive: true, isAvailable: true,
             imageUrls: true, category: true,
         },

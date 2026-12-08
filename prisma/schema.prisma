@@ -3576,6 +3576,11 @@ model BusinessProduct {
   sku               String?  @unique @db.VarChar(50) // Stock Keeping Unit
   barcode           String?  @db.VarChar(100) // Barcode (EAN/UPC/QR)
   costPrice         Decimal? @db.Decimal(20, 8) // Cost for margin calculation
+  // What one unit costs the business, in cedis (exact pesewas, 2dp). The
+  // merchant enters and reads cost in cedis only (2026-12-08); costPrice above
+  // is the old USDC field, kept for rows written before then and never shown
+  // to a merchant. NULL = no cedi cost yet. CHECK >= 0 (infra/lib/retailCostGhsDdl.js).
+  costPriceGhs      Decimal? @db.Decimal(20, 2)
   // Current stock; NULL = not tracked (never refused, never decremented).
   // No default since 2026-12-07: a new product is untracked until the merchant
   // enters a count (installer: infra/install-retail-checkout-integrity.js).
@@ -3685,6 +3690,10 @@ model PurchaseOrder {
   supplierId        String
   status            String              @default("DRAFT") // DRAFT, SUBMITTED, RECEIVED, CANCELLED
   totalCost         Decimal             @default(0) @db.Decimal(20, 8)
+  // A cedi purchase order (2026-12-08): the sum of its lines' lineTotalGhs,
+  // exact pesewas. NULL = an older USDC order (totalCost); a cedi order keeps
+  // totalCost at 0, which then means nothing.
+  totalCostGhs      Decimal?            @db.Decimal(20, 2)
   notes             String?             @db.VarChar(1000)
   expectedDate      DateTime?
   receivedDate      DateTime?
@@ -3710,6 +3719,11 @@ model PurchaseOrderItem {
   quantity        Int           @default(1)
   unitCost        Decimal       @default(0) @db.Decimal(20, 8)
   lineTotal       Decimal       @default(0) @db.Decimal(20, 8)
+  // Cedi line cost (2026-12-08), exact pesewas: unitCostGhs x quantity =
+  // lineTotalGhs. Both NULL on an older USDC line; on a cedi line unitCost and
+  // lineTotal stay 0 and mean nothing.
+  unitCostGhs     Decimal?      @db.Decimal(20, 2)
+  lineTotalGhs    Decimal?      @db.Decimal(20, 2)
   receivedQty     Int           @default(0)
   purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
   createdAt       DateTime      @default(now())

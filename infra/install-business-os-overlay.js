@@ -36,6 +36,9 @@
 //     chat  (infra/lib/chatPreferenceDdl.js)
 //   • DineInTab.reservationId and GlobalSettings.stayFolioEnabled (the room
 //     bill, infra/lib/stayFolioDdl.js)
+//   • BusinessProduct.costPriceGhs, PurchaseOrder.totalCostGhs and
+//     PurchaseOrderItem.unitCostGhs / lineTotalGhs (cost prices in cedis,
+//     infra/lib/retailCostGhsDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -475,6 +478,13 @@ STATEMENTS.push(`DO $$ BEGIN
       ALTER TABLE "PurchaseOrderItem" ADD CONSTRAINT "PurchaseOrderItem_purchaseOrderId_fkey" FOREIGN KEY ("purchaseOrderId") REFERENCES "PurchaseOrder"("id") ON DELETE CASCADE;
     END IF;
   END $$;`);
+
+// ── Retail cost prices in cedis (2026-12-08) ────────────────────────────────
+// BusinessProduct.costPriceGhs, PurchaseOrder.totalCostGhs and
+// PurchaseOrderItem.unitCostGhs / lineTotalGhs, with their CHECKs. After the
+// two tables above exist. Catalogue-guarded, because this installer also runs
+// at boot. See infra/lib/retailCostGhsDdl.js.
+STATEMENTS.push(...require('./lib/retailCostGhsDdl').RETAIL_COST_GHS_DDL);
 
 // ── Phase 3 Retail: StockCount ───────────────────────────────────────────────
 STATEMENTS.push(`CREATE TABLE IF NOT EXISTS "StockCount" (
