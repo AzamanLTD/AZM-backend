@@ -3,6 +3,7 @@
 
 const logger = require('../src/config/logger');
 const crypto = require('crypto');
+const { mutedUserIds } = require('./chatPreferenceService');
 
 class GroupChatSocketService {
   constructor(io, prisma) {
@@ -122,9 +123,15 @@ class GroupChatSocketService {
           include: { user: { select: { id: true, fcmToken: true } } }
         });
         const { sendPushNotification } = require('../utils/firebaseService');
+        const offline = [];
         for (const m of members) {
           const onlineSockets = await this.io.in(`user_${m.userId}`).allSockets();
-          if (onlineSockets.size === 0 && m.user.fcmToken) {
+          if (onlineSockets.size === 0 && m.user.fcmToken) offline.push(m);
+        }
+        // No push to members who muted this group (2026-12-08): one lookup.
+        const muted = await mutedUserIds(this.prisma, { groupId }, offline.map((m) => m.userId));
+        for (const m of offline) {
+          if (!muted.has(m.userId)) {
             await sendPushNotification(
               m.user.fcmToken,
               `Group message`,

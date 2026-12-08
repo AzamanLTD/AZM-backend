@@ -1011,6 +1011,7 @@ model User {
   presenceSessions    PresenceSession[]
   presencePreference  PresencePreference?
   presenceEvents      PresenceEvent[]
+  chatPreferences     ChatPreference[]
 
   @@index([phoneHash])
 }
@@ -2239,6 +2240,8 @@ model Friendship {
   peerTransfers  PeerTransfer[]
   // Phase UI-4 (2026-05-26): Tickets Engine
   tickets        Ticket[]
+  // Each friend's own mute / archive of this chat (2026-12-08)
+  chatPreferences ChatPreference[]
 
   createdAt DateTime @default(now())
 
@@ -4341,6 +4344,8 @@ model GroupChat {
   messages     GroupMessage[]
   vouchRecords VouchRecord[]
   joinRequests GroupJoinRequest[]
+  // Each member's own mute / archive of this group chat (2026-12-08)
+  chatPreferences ChatPreference[]
   susuGroup    SusuGroup?         @relation("GroupSusu", fields: [susuGroupId], references: [id], onDelete: SetNull)
   createdBy    User               @relation("GroupChatCreator", fields: [createdById], references: [id])
 
@@ -4375,6 +4380,37 @@ model GroupMember {
   @@unique([groupId, userId])
   @@index([userId])
   @@index([groupId, role])
+}
+
+// ── CHAT PREFERENCES (2026-12-08) ───────────────────────────────────────────
+// One person's own mute and archive of one conversation: a direct chat
+// (friendshipId) or a group chat (groupId), never both. Nothing here changes
+// messages, unread counts or live delivery.
+//   • mutedAt set: chat pushes for that conversation are not sent to this
+//     person (the message is still stored, counted unread and delivered live).
+//   • archivedAt set: the app lists the conversation under Archived. A new
+//     message does not unarchive it.
+// No row means neither. The CHECK ck_chatpreference_one_conversation (exactly
+// one of friendshipId / groupId is set) cannot be written in Prisma; it lives
+// in infra/lib/chatPreferenceDdl.js and
+// prisma/migrations/20261208100000_chat_preferences.
+model ChatPreference {
+  id           String    @id @default(uuid())
+  userId       Int
+  friendshipId String?
+  groupId      String?
+  mutedAt      DateTime?
+  archivedAt   DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  user       User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  friendship Friendship? @relation(fields: [friendshipId], references: [id], onDelete: Cascade)
+  group      GroupChat?  @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, friendshipId])
+  @@unique([userId, groupId])
+  @@index([userId])
 }
 
 // ── PHASE 6: GROUP JOIN REQUEST (member-proposed add → admin approval) ──────

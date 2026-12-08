@@ -32,6 +32,8 @@
 //     infra/lib/sharedBillDdl.js)
 //   • GlobalSettings.presenceEnabled and the Presence tables
 //     (infra/lib/presenceDdl.js)
+//   • ChatPreference: each person's own mute / archive of a direct or group
+//     chat  (infra/lib/chatPreferenceDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -285,6 +287,13 @@ STATEMENTS.push(...require('./lib/sharedBillDdl').SHARED_BILL_DDL);
 // like the walk-in DDL above, because this installer also runs at boot. See
 // infra/lib/presenceDdl.js.
 STATEMENTS.push(...require('./lib/presenceDdl').PRESENCE_DDL);
+
+// ── Chat mute and archive (2026-12-08) ──────────────────────────────────────
+// ChatPreference: one row per person per conversation (a friendship or a group
+// chat, the CHECK says exactly one), with mutedAt / archivedAt. A new table;
+// its foreign keys read the catalogue first, because this installer also runs
+// at boot. See infra/lib/chatPreferenceDdl.js.
+STATEMENTS.push(...require('./lib/chatPreferenceDdl').CHAT_PREFERENCE_DDL);
 
 // BusinessInvoice payment method + idempotency
 STATEMENTS.push('ALTER TABLE "BusinessInvoice" ADD COLUMN IF NOT EXISTS "paymentMethod" VARCHAR(20);');

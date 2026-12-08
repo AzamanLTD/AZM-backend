@@ -16,6 +16,7 @@ const friendController = require('../controllers/friendController');
 const directMessageController = require('../controllers/directMessageController');
 const chatProfileController = require('../controllers/chatProfileController');
 const peerTransferController = require('../controllers/peerTransferController');
+const chatPreferenceController = require('../controllers/chatPreferenceController');
 
 const protect = authMiddleware.protect;
 const { require2FA } = require('../middleware/require2FA');
@@ -71,6 +72,9 @@ router.get('/:friendshipId/media', protect, chatProfileController.getMedia);
 router.get('/:friendshipId/docs-links', protect, chatProfileController.getDocsAndLinks);
 router.get('/:friendshipId/receipts', protect, chatProfileController.getReceipts);
 router.get('/:friendshipId/trust-metrics', protect, chatProfileController.getTrustMetrics);
+// Mute / archive this chat for the caller only (2026-12-08). Two segments with
+// a fixed second one, so it never meets DELETE /:id or the /chat/... routes.
+router.put('/:friendshipId/chat-preferences', protect, chatPreferenceController.setFriendChatPreferences);
 
 // =============================================================================
 // PEER TRANSFERS

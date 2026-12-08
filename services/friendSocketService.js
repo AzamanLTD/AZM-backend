@@ -15,6 +15,7 @@
 
 const logger = require('../src/config/logger');
 const { sendPushNotification } = require('../utils/firebaseService');
+const { mutedUserIds } = require('./chatPreferenceService');
 const crypto = require('crypto');
 
 class FriendSocketService {
@@ -199,7 +200,9 @@ class FriendSocketService {
                 // FCM push if offline
                 try {
                     const receiverSockets = await this.io.in(`user_${receiverId}`).allSockets();
-                    if (receiverSockets.size === 0) {
+                    // No push to a receiver who muted this chat (2026-12-08).
+                    if (receiverSockets.size === 0
+                        && !(await mutedUserIds(this.prisma, { friendshipId }, [receiverId])).has(receiverId)) {
                         const receiver = await this.prisma.user.findUnique({
                             where: { id: receiverId },
                             select: { fcmToken: true }
@@ -325,7 +328,9 @@ class FriendSocketService {
                 } else {
                     const receiver = friendship.requesterId === receiverId
                         ? friendship.requester : friendship.addressee;
-                    if (receiver?.fcmToken) {
+                    // No push to a receiver who muted this chat (2026-12-08).
+                    if (receiver?.fcmToken
+                        && !(await mutedUserIds(this.prisma, { friendshipId }, [receiverId])).has(receiverId)) {
                         const { sendPushNotification } = require('../utils/firebaseService');
                         await sendPushNotification(
                             receiver.fcmToken,
