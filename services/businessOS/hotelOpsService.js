@@ -772,7 +772,7 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                 // only produces an accurate error message.
                 const targetRoom = await tx.hotelRoom.findFirst({
                     where: { id: newRoomId, businessProfileId },
-                    select: { status: true },
+                    select: { status: true, roomNumber: true },
                 });
                 if (!targetRoom) throw new Error('New room not found');
                 if (targetRoom.status !== 'AVAILABLE') throw new Error('New room is not available');
@@ -813,6 +813,15 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                     await tx.hotelRoom.updateMany({
                         where: { id: originRoomId, businessProfileId, currentReservationId: reservationId },
                         data: { status: 'DIRTY', currentReservationId: null },
+                    });
+                }
+
+                // 5. The room bill follows the guest: it is labelled with the
+                //    new room, so room service goes to the right door.
+                if (tx.dineInTab && typeof tx.dineInTab.updateMany === 'function') {
+                    await tx.dineInTab.updateMany({
+                        where: { reservationId, businessProfileId },
+                        data: { guestLabel: require('../stayFolioService').roomLabel(targetRoom) },
                     });
                 }
 

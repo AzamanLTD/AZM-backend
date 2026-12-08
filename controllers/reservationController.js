@@ -621,6 +621,10 @@ exports.checkOutReservation = async (req, res) => {
         if (['RESERVATION_NOT_CHECKOUT_READY', 'RESERVATION_STATE_CONFLICT'].includes(err.code)) {
             return res.status(409).json({ success: false, message: err.message });
         }
+        // The room bill is not settled yet (services/stayFolioService).
+        if (err.code === 'ROOM_BILL_OPEN') {
+            return res.status(409).json({ success: false, code: err.code, message: err.message, tabId: err.tabId, billStatus: err.billStatus });
+        }
         logger.error({ err }, '[reservation.checkout] atomic lifecycle failure');
         return res.status(500).json({ success: false, message: err.message });
     }

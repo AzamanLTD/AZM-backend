@@ -1,0 +1,512 @@
+// services/stayFolioService.js
+// =============================================================================
+// THE ROOM BILL (2026-12-08)
+//
+// A checked-in stay runs ONE bill. It is not a new kind of bill: it is a
+// cedi dine-in tab tied to the stay (DineInTab.reservationId), so everything
+// a restaurant table already has works on it unchanged:
+//
+//   • the hotel's restaurant and till post to it (here, staff with
+//     hotel.folio.post), and a restaurant table's tab can be moved onto it
+//     ("charge to room");
+//   • the guest orders room service from the hotel's menu onto it
+//     (POST /api/dine-in/tabs/:tabId/customer-items: the kitchen gets the
+//     ticket, labelled with the room);
+//   • the guest sees it live (GET /api/stays/:reservationId/bill, and the
+//     dine-in socket events the tab already sends);
+//   • at checkout the desk brings the bill (finalize) and the guests pay it
+//     through the shared bill (services/sharedBillService: split it, pay
+//     your part, ask a friend to pay), or the desk settles it in cash;
+//   • checkout is refused while the bill is open (ROOM_BILL_OPEN,
+//     services/reservationLifecycleService).
+//
+// The person who booked is the bill's host (the tab's customer). They can add
+// their companions (Azaman friends) to it; a companion can order on it, see
+// it and pay their part, as a guest at a table can.
+//
+// A stay that was not paid in the app (paid at the hotel) carries its nights
+// on the bill as its first line, in cedis, when the stay is priced in cedis.
+// A stay paid in the app does not: its nights are paid already.
+//
+// Money is cedis only, to the pesewa. Behind GlobalSettings.stayFolioEnabled
+// (off): no room bill is opened, nothing is posted, nothing is held.
+// =============================================================================
+'use strict';
+
+const { Prisma } = require('@prisma/client');
+const sharedBills = require('./sharedBillService');
+const saleTax = require('./businessOS/saleTax');
+const { confirmedGhsPesewas, customGhsPesewas, ghsLineData } = require('./dineInTabMutationService');
+
+const fail = (httpStatus, code, message, extra = {}) =>
+    Object.assign(new Error(message), { statusCode: httpStatus, httpStatus, code, ...extra });
+
+const D = (v) => (v instanceof Prisma.Decimal ? v : new Prisma.Decimal(String(v ?? 0)));
+const money = (v) => D(v).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP).toFixed(2);
+
+/** A bill still being run up or waiting to be paid. */
+const OPEN_STATES = Object.freeze(['OPEN', 'FINALIZED']);
+/** An escrow that paid the stay in the app (held, or paid to the hotel). */
+const PAID_IN_APP = Object.freeze(['FUNDED', 'IN_PROGRESS', 'PENDING_SETTLEMENT', 'SETTLED', 'RELEASED']);
+
+async function isEnabled(client) {
+    if (!client?.globalSettings || typeof client.globalSettings.findUnique !== 'function') return false;
+    const settings = await client.globalSettings.findUnique({ where: { id: 1 }, select: { stayFolioEnabled: true } });
+    return settings?.stayFolioEnabled === true;
+}
+
+async function assertEnabled(client) {
+    if (!(await isEnabled(client))) {
+        throw fail(403, 'STAY_FOLIO_DISABLED', 'Room bills are not switched on yet.');
+    }
+}
+
+const nightsOf = (r) => {
+    if (!r.startDatetime || !r.endDatetime) return 0;
+    const a = new Date(r.startDatetime);
+    const b = new Date(r.endDatetime);
+    const day = (d) => Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    return Math.max(0, Math.round((day(b) - day(a)) / 86400000));
+};
+
+/** The stay with what the bill needs: its room, escrow and business. */
+async function loadStay(client, reservationId) {
+    const reservation = await client.reservation.findUnique({
+        where: { id: String(reservationId || '') },
+        include: { escrow: { select: { status: true } } },
+    });
+    if (!reservation) return null;
+    const room = reservation.serviceItemId
+        ? await client.hotelRoom.findFirst({
+            where: { id: reservation.serviceItemId, businessProfileId: reservation.businessProfileId },
+            select: { id: true, roomNumber: true, floor: true, locationId: true },
+        })
+        : null;
+    return { reservation, room };
+}
+
+const roomLabel = (room) => (room?.roomNumber ? `Room ${room.roomNumber}` : 'Your room');
+
+/**
+ * Inside the caller's transaction: the stay's room bill, opened on first use
+ * for a checked-in stay. A stay paid at the hotel and priced in cedis gets
+ * its nights as the first line. `actorId` is who opened it (staff), or the
+ * guest; a line needs an author, so the hotel's owner is used when no staff
+ * member is involved.
+ */
+async function ensureRoomBill(tx, { reservation, room, actorId = null }) {
+    const existing = await tx.dineInTab.findUnique({ where: { reservationId: reservation.id } });
+    if (existing) return existing;
+    if (reservation.status !== 'CHECKED_IN') {
+        throw fail(409, 'STAY_NOT_CHECKED_IN', 'The room bill opens when the guest checks in.');
+    }
+    // One open room bill per stay: the unique index arbitrates a race; the
+    // loser reads the winner's bill.
+    let tab;
+    try {
+        tab = await tx.dineInTab.create({
+            data: {
+                businessProfileId: reservation.businessProfileId,
+                locationId: room?.locationId || null,
+                customerId: reservation.customerId,
+                guestLabel: roomLabel(room),
+                status: 'OPEN',
+                currency: 'GHS',
+                reservationId: reservation.id,
+            },
+        });
+    } catch (err) {
+        if (err?.code !== 'P2002') throw err;
+        return tx.dineInTab.findUnique({ where: { reservationId: reservation.id } });
+    }
+
+    const paidInApp = reservation.escrow && PAID_IN_APP.includes(reservation.escrow.status);
+    const amount = reservation.currency === 'GHS' && reservation.amountGhs != null ? D(reservation.amountGhs) : null;
+    if (!paidInApp && amount && amount.gt(0)) {
+        const nights = nightsOf(reservation);
+        let author = actorId;
+        if (author == null) {
+            const business = await tx.businessProfile.findUnique({
+                where: { id: reservation.businessProfileId },
+                select: { userId: true },
+            });
+            author = business?.userId ?? reservation.customerId;
+        }
+        const pesewas = BigInt(amount.times(100).toFixed(0));
+        await tx.dineInTabItem.create({
+            data: {
+                dineInTabId: tab.id,
+                productId: null,
+                name: `${roomLabel(room)} · ${nights} ${nights === 1 ? 'night' : 'nights'}`.slice(0, 200),
+                quantity: 1,
+                ...ghsLineData(pesewas, 1),
+                addedBy: author,
+            },
+        });
+    }
+    return tab;
+}
+
+/** Subtotal, tax (the business's default presets, as at the till) and total. */
+async function totalsOf(client, tab, items) {
+    const unpriced = items.filter((i) => i.lineTotalGhs == null);
+    if (unpriced.length) return null;
+    const subtotal = items.reduce((sum, i) => sum.plus(D(i.lineTotalGhs)), new Prisma.Decimal(0));
+    const tax = await saleTax.computeDefaultSaleTax(client, tab.businessProfileId, subtotal, 'GHS');
+    const taxTotal = D(tax.taxTotal).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+    return {
+        subtotalGhs: money(subtotal),
+        taxTotalGhs: money(taxTotal),
+        totalGhs: money(subtotal.plus(taxTotal)),
+    };
+}
+
+async function billView(client, { reservation, room, tab }) {
+    const base = {
+        reservationId: reservation.id,
+        reservationStatus: reservation.status,
+        room: room ? { id: room.id, roomNumber: room.roomNumber, floor: room.floor ?? null } : null,
+        label: roomLabel(room),
+    };
+    if (!tab) return { ...base, status: 'NONE', tabId: null, items: [], totals: null, settled: false };
+    const items = await client.dineInTabItem.findMany({
+        where: { dineInTabId: tab.id },
+        orderBy: { addedAt: 'asc' },
+    });
+    const guests = client.dineInTabGuest
+        ? await client.dineInTabGuest.findMany({ where: { dineInTabId: tab.id, status: 'ACTIVE' }, select: { userId: true } })
+        : [];
+    const people = [tab.customerId, ...guests.map((g) => g.userId)].filter((id) => id != null);
+    const users = people.length || items.length
+        ? await client.user.findMany({
+            where: { id: { in: [...new Set([...people, ...items.map((i) => i.addedBy)])] } },
+            select: { id: true, username: true, profilePictureUrl: true },
+        })
+        : [];
+    const byId = new Map(users.map((u) => [u.id, u]));
+    const person = (id) => (id == null ? null : {
+        id,
+        username: byId.get(id)?.username || null,
+        profilePictureUrl: byId.get(id)?.profilePictureUrl || null,
+    });
+    const peopleSet = new Set(people);
+    const totals = await totalsOf(client, tab, items);
+    return {
+        ...base,
+        tabId: tab.id,
+        status: tab.status,
+        // Paid in full (in the app: CLOSED; in cash at the desk: PAID).
+        settled: !OPEN_STATES.includes(tab.status),
+        paymentMethod: tab.paymentMethod || null,
+        host: person(tab.customerId),
+        companions: guests.map((g) => person(g.userId)),
+        items: items.map((i) => ({
+            id: i.id,
+            name: i.name,
+            quantity: i.quantity,
+            unitPriceGhs: i.unitPriceGhs != null ? money(i.unitPriceGhs) : null,
+            lineTotalGhs: i.lineTotalGhs != null ? money(i.lineTotalGhs) : null,
+            addedAt: i.addedAt,
+            // A guest's own order (room service); otherwise the hotel posted it.
+            orderedBy: peopleSet.has(i.addedBy) ? person(i.addedBy) : null,
+            postedByHotel: !peopleSet.has(i.addedBy),
+        })),
+        totals,
+    };
+}
+
+/** Is `userId` the stay's guest, or a companion on its room bill? */
+async function guestRole(client, reservation, tab, userId) {
+    if (reservation.customerId === userId) return 'HOST';
+    if (tab && (await sharedBills.isActiveGuest(client, tab.id, userId))) return 'GUEST';
+    return null;
+}
+
+/**
+ * GET /api/stays/:reservationId/bill — the guest's live room bill. Opens it
+ * for a checked-in stay that has none yet; before check-in (or with the
+ * switch off) answers status NONE, so the app shows nothing.
+ */
+async function getGuestBill(prisma, { reservationId, userId }) {
+    const stay = await loadStay(prisma, reservationId);
+    if (!stay) throw fail(404, 'RESERVATION_NOT_FOUND', 'Stay not found.');
+    let tab = await prisma.dineInTab.findUnique({ where: { reservationId: stay.reservation.id } });
+    const role = await guestRole(prisma, stay.reservation, tab, userId);
+    if (!role) throw fail(404, 'RESERVATION_NOT_FOUND', 'Stay not found.');
+    const enabled = await isEnabled(prisma);
+    if (!tab && enabled && stay.reservation.status === 'CHECKED_IN') {
+        tab = await prisma.$transaction((tx) => ensureRoomBill(tx, stay));
+    }
+    const view = await billView(prisma, { ...stay, tab });
+    return {
+        ...view,
+        enabled,
+        viewer: {
+            role,
+            // The host adds companions while the bill is being run up.
+            canAddCompanion: role === 'HOST' && view.status === 'OPEN',
+            // Room service from the hotel's menu goes on an open bill.
+            canOrder: view.status === 'OPEN',
+            // Once the desk brings the bill, it is paid through the shared bill.
+            canPay: view.status === 'FINALIZED',
+        },
+    };
+}
+
+/**
+ * POST /api/stays/:reservationId/companions { userId } — the person who
+ * booked adds an Azaman friend staying with them to the room bill: they can
+ * then order on it, see it and pay their part.
+ */
+async function addCompanion(prisma, { reservationId, hostId, companionId }) {
+    await assertEnabled(prisma);
+    const friendId = Number(companionId);
+    if (!Number.isInteger(friendId) || friendId <= 0) throw fail(400, 'INVALID_INPUT', 'Say who is staying with you.');
+    if (friendId === hostId) throw fail(400, 'INVALID_INPUT', 'You are already on this bill.');
+    return prisma.$transaction(async (tx) => {
+        const stay = await loadStay(tx, reservationId);
+        if (!stay || stay.reservation.customerId !== hostId) throw fail(404, 'RESERVATION_NOT_FOUND', 'Stay not found.');
+        const tab = await ensureRoomBill(tx, stay);
+        await sharedBills.lockTabRow(tx, tab.id);
+        const locked = await tx.dineInTab.findUnique({ where: { id: tab.id } });
+        if (locked.status !== 'OPEN') throw fail(409, 'BILL_CLOSED', 'The bill has been brought; companions are added before that.');
+        const friendship = await tx.friendship.findFirst({
+            where: {
+                status: 'ACCEPTED',
+                OR: [{ requesterId: hostId, addresseeId: friendId }, { requesterId: friendId, addresseeId: hostId }],
+            },
+            select: { id: true },
+        });
+        if (!friendship) throw fail(403, 'NOT_FRIENDS', 'You can add Azaman friends only.');
+        const existing = await tx.dineInTabGuest.findUnique({
+            where: { dineInTabId_userId: { dineInTabId: tab.id, userId: friendId } },
+        });
+        if (existing) {
+            await tx.dineInTabGuest.update({
+                where: { id: existing.id },
+                data: { status: 'ACTIVE', endedAt: null, endedBy: null },
+            });
+        } else {
+            await tx.dineInTabGuest.create({ data: { dineInTabId: tab.id, userId: friendId } });
+        }
+        return billView(tx, { ...stay, tab: locked });
+    });
+}
+
+// ── The hotel's side ─────────────────────────────────────────────────────────
+
+async function staffStay(client, { reservationId, businessProfileId }) {
+    const stay = await loadStay(client, reservationId);
+    if (!stay || !businessProfileId || stay.reservation.businessProfileId !== businessProfileId) {
+        throw fail(404, 'RESERVATION_NOT_FOUND', 'Stay not found.');
+    }
+    return stay;
+}
+
+/** GET /api/business-os/hotel/stays/:reservationId/bill (hotel.folio.view). */
+async function getStaffBill(prisma, { reservationId, businessProfileId }) {
+    const stay = await staffStay(prisma, { reservationId, businessProfileId });
+    const tab = await prisma.dineInTab.findUnique({ where: { reservationId: stay.reservation.id } });
+    return { ...(await billView(prisma, { ...stay, tab })), enabled: await isEnabled(prisma) };
+}
+
+/**
+ * POST /api/business-os/hotel/stays/:reservationId/charges (hotel.folio.post)
+ * { productId } (the menu's confirmed cedi price) or { name, priceGhs }, and
+ * quantity. Posts a line to the open room bill (opening it for a checked-in
+ * stay). A posting is not a kitchen order: room service the guest orders
+ * from the menu goes to the kitchen; what the hotel posts does not.
+ */
+async function postCharge(prisma, { reservationId, businessProfileId, actorId, productId = null, name = null, priceGhs = null, quantity = 1 }) {
+    await assertEnabled(prisma);
+    const qty = Number(quantity);
+    if (!Number.isInteger(qty) || qty < 1 || qty > 99) throw fail(400, 'INVALID_INPUT', 'Quantity must be a whole number from 1 to 99.');
+    return prisma.$transaction(async (tx) => {
+        const stay = await staffStay(tx, { reservationId, businessProfileId });
+        const tab = await ensureRoomBill(tx, { ...stay, actorId });
+        await sharedBills.lockTabRow(tx, tab.id);
+        const locked = await tx.dineInTab.findUnique({ where: { id: tab.id } });
+        if (locked.status !== 'OPEN') throw fail(409, 'BILL_CLOSED', 'This room bill has been brought or settled.');
+        let lineName = name == null ? '' : String(name).trim();
+        let unit;
+        if (productId) {
+            const product = await tx.businessProduct.findFirst({
+                where: { id: String(productId), businessProfileId },
+                select: { id: true, name: true },
+            });
+            if (!product) throw fail(404, 'PRODUCT_NOT_FOUND', 'That item is not on this business\'s menu.');
+            lineName = product.name;
+            try {
+                unit = await confirmedGhsPesewas(tx, product.id);
+            } catch (err) {
+                throw fail(409, err.code || 'GHS_PRICE_UNAVAILABLE', err.message);
+            }
+        } else {
+            if (!lineName) throw fail(400, 'INVALID_INPUT', 'Say what the charge is for.');
+            try {
+                unit = customGhsPesewas(priceGhs);
+            } catch (err) {
+                throw fail(400, 'INVALID_INPUT', err.message);
+            }
+        }
+        const item = await tx.dineInTabItem.create({
+            data: {
+                dineInTabId: tab.id,
+                productId: productId ? String(productId) : null,
+                name: lineName.slice(0, 200),
+                quantity: qty,
+                ...ghsLineData(unit, qty),
+                addedBy: actorId,
+            },
+        });
+        return { item, tabId: tab.id, customerId: locked.customerId };
+    });
+}
+
+/**
+ * POST /api/business-os/hotel/stays/:reservationId/charge-table
+ * (hotel.folio.post) { tabId } — a restaurant table's open tab is charged to
+ * the room: its lines move onto the room bill and the table's tab closes
+ * (paymentMethod ROOM). Only a cedi tab the bill has not been brought for,
+ * at this business.
+ */
+async function chargeTableToRoom(prisma, { reservationId, businessProfileId, actorId, tabId }) {
+    await assertEnabled(prisma);
+    return prisma.$transaction(async (tx) => {
+        const stay = await staffStay(tx, { reservationId, businessProfileId });
+        const room = await ensureRoomBill(tx, { ...stay, actorId });
+        // Locks in one order (the table's tab, then the room bill).
+        const [first, second] = [String(tabId || ''), room.id].sort();
+        await sharedBills.lockTabRow(tx, first);
+        await sharedBills.lockTabRow(tx, second);
+        if (String(tabId || '') === room.id) throw fail(400, 'INVALID_INPUT', 'That is the room bill itself.');
+        const source = await tx.dineInTab.findUnique({ where: { id: String(tabId || '') } });
+        if (!source || source.businessProfileId !== businessProfileId || source.reservationId) {
+            throw fail(404, 'TAB_NOT_FOUND', 'Tab not found.');
+        }
+        if (source.status !== 'OPEN') {
+            throw fail(409, 'TAB_NOT_OPEN', 'Only a table whose bill has not been brought can be charged to a room.');
+        }
+        if (source.currency !== 'GHS') throw fail(409, 'BILL_NOT_IN_CEDIS', 'Only a cedi tab can be charged to a room.');
+        const target = await tx.dineInTab.findUnique({ where: { id: room.id } });
+        if (target.status !== 'OPEN') throw fail(409, 'BILL_CLOSED', 'This room bill has been brought or settled.');
+        const moved = await tx.dineInTabItem.updateMany({
+            where: { dineInTabId: source.id },
+            data: { dineInTabId: room.id },
+        });
+        if (tx.dineInTabLineSplit) await tx.dineInTabLineSplit.deleteMany({ where: { dineInTabId: source.id } });
+        await tx.dineInTab.update({
+            where: { id: source.id },
+            data: { status: 'CLOSED', closedAt: new Date(), paymentMethod: 'ROOM' },
+        });
+        return { moved: moved.count, tabId: room.id, fromTabId: source.id, customerId: target.customerId };
+    });
+}
+
+/** The stay's room bill for its hotel, or 404 ROOM_BILL_NOT_FOUND. */
+async function staffRoomBill(client, { reservationId, businessProfileId }) {
+    const stay = await staffStay(client, { reservationId, businessProfileId });
+    const tab = await client.dineInTab.findUnique({ where: { reservationId: stay.reservation.id } });
+    if (!tab) throw fail(404, 'ROOM_BILL_NOT_FOUND', 'This stay has no room bill.');
+    return { stay, tab };
+}
+
+/**
+ * POST /api/business-os/hotel/stays/:reservationId/finalize
+ * (hotel.folio.settle) — the desk brings the bill: the room bill is
+ * finalized exactly as a table's bill is (services/dineInTabService), and
+ * the guests then pay it in the app, together or split (the shared bill).
+ */
+async function finalizeRoomBill(prisma, { reservationId, businessProfileId, actorId, io }) {
+    await assertEnabled(prisma);
+    const { tab } = await staffRoomBill(prisma, { reservationId, businessProfileId });
+    if (tab.status !== 'OPEN') throw fail(409, 'BILL_CLOSED', 'This room bill has already been brought or settled.');
+    const result = await require('./dineInTabService').finalizeTab(prisma, {
+        tabId: tab.id,
+        businessProfileId,
+        userId: actorId,
+        io,
+    });
+    return { tabId: tab.id, result };
+}
+
+/**
+ * POST /api/business-os/hotel/stays/:reservationId/settle-cash
+ * (hotel.folio.settle) { cashReceived, tipAmount, idempotencyKey } — the
+ * guest pays the room bill in cash at the desk. The till's own cash close
+ * (DineInCashCloseService) does it, in cedis: the bill must not have been
+ * brought for payment in the app (OPEN), and it ends PAID.
+ */
+async function settleRoomBillCash(prisma, { reservationId, businessProfileId, actorId, cashReceived, tipAmount, idempotencyKey }) {
+    await assertEnabled(prisma);
+    const { tab } = await staffRoomBill(prisma, { reservationId, businessProfileId });
+    const { DineInCashCloseService } = require('./businessOS/dineInCashCloseService');
+    const result = await new DineInCashCloseService(prisma).closeTab({
+        businessProfileId,
+        actorId,
+        tabId: tab.id,
+        cashReceived,
+        tipAmount,
+        idempotencyKey,
+        currency: 'GHS',
+    });
+    return { tabId: tab.id, result };
+}
+
+/**
+ * Tells everyone on a room bill (the guest who booked and their companions)
+ * that it changed, with the dine-in event the app already listens for.
+ */
+async function announceBillChange(prisma, io, { tabId, item = null }) {
+    if (!io || !tabId) return;
+    try {
+        const tab = await prisma.dineInTab.findUnique({ where: { id: tabId }, select: { customerId: true } });
+        const guests = prisma.dineInTabGuest
+            ? await prisma.dineInTabGuest.findMany({ where: { dineInTabId: tabId, status: 'ACTIVE' }, select: { userId: true } })
+            : [];
+        const people = new Set([tab?.customerId, ...guests.map((g) => g.userId)].filter((id) => id != null));
+        for (const id of people) io.to(`user_${id}`).emit('dine_in_item_added', { tabId, item });
+    } catch (_) {
+        // A missed live update is caught up by the next read of the bill.
+    }
+}
+
+/**
+ * Inside the checkout transaction: refuse while the room bill is open. A
+ * room bill with nothing on it is closed here (there is nothing to pay).
+ */
+async function assertSettledForCheckout(tx, reservationId) {
+    if (!tx?.dineInTab || typeof tx.dineInTab.findUnique !== 'function') return;
+    const tab = await tx.dineInTab.findUnique({
+        where: { reservationId },
+        select: { id: true, status: true },
+    });
+    if (!tab || !OPEN_STATES.includes(tab.status)) return;
+    const count = await tx.dineInTabItem.count({ where: { dineInTabId: tab.id } });
+    if (count === 0) {
+        await tx.dineInTab.update({ where: { id: tab.id }, data: { status: 'CLOSED', closedAt: new Date() } });
+        return;
+    }
+    throw fail(409, 'ROOM_BILL_OPEN', 'The room bill is not settled yet. Bring the bill, or settle it at the desk, before checking out.', {
+        tabId: tab.id,
+        billStatus: tab.status,
+    });
+}
+
+module.exports = {
+    OPEN_STATES,
+    isEnabled,
+    assertEnabled,
+    loadStay,
+    ensureRoomBill,
+    getGuestBill,
+    addCompanion,
+    getStaffBill,
+    postCharge,
+    chargeTableToRoom,
+    finalizeRoomBill,
+    settleRoomBillCash,
+    announceBillChange,
+    assertSettledForCheckout,
+    roomLabel,
+};

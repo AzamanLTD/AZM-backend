@@ -301,4 +301,8 @@ module.exports = {
     addItem,
     addCustomerItem,
     removeItem,
+    // The room bill (services/stayFolioService) prices its postings the same way.
+    confirmedGhsPesewas,
+    customGhsPesewas,
+    ghsLineData,
 };
