@@ -21,6 +21,40 @@ const { findOrderRefusal, sendOrderRefusal } = require('../services/menuAvailabi
 // Promotions: chosen (code or automatic) before the order is written, applied
 // atomically once its line prices are final (services/promotionService).
 const promotionService = require('../services/promotionService');
+// Holiday closures the owner recorded refuse an online order while every
+// branch is closed (services/storeClosureService).
+const { findClosureRefusal, sendClosureRefusal } = require('../services/storeClosureService');
+const { priceConfiguredGhsLine } = require('../services/storefrontCheckoutLines');
+const priceService = require('../services/businessPriceService');
+const ghsStoreEscrow = require('../services/ghsStoreEscrowService');
+
+// A cedi cart paid under ESCROW gets its cedi escrow once the order's final
+// (discounted) amount is known. Returns { order } or { refusal }; a refusal
+// withdraws the unpaid order (its stock hold is given back by the release
+// trigger) so nothing is left half-made.
+async function attachCediEscrow(prisma, order, { customerId, paymentMode, logger }) {
+  if (!order || order.currency !== 'GHS' || order.escrowId) return { order };
+  if (String(paymentMode || 'DIRECT').toUpperCase() !== 'ESCROW') return { order };
+  if (order.status !== 'AWAITING_PAYMENT') return { order };
+  try {
+    const { escrow, ticketId } = await ghsStoreEscrow.createGhsEscrowForOrder(prisma, { orderId: order.id, customerId });
+    order.escrowId = escrow.id;
+    order.ticketId = ticketId;
+    order.escrow = escrow;
+    return { order };
+  } catch (err) {
+    logger?.warn?.({ err, orderId: order.id }, 'Cedi escrow could not be created; unpaid order withdrawn');
+    // Withdrawn whether or not a promotion was applied (the customer has not
+    // paid; the promotion's use stays counted, as for any cancelled order).
+    // The idempotency key is released so a retry is a fresh checkout.
+    await prisma.businessOrder.updateMany({
+      where: { id: order.id, status: 'AWAITING_PAYMENT', escrowId: null },
+      data: { status: 'CANCELLED', cancelledAt: new Date(), idempotencyKey: null, idempotencyRequestHash: null },
+    });
+    const status = err?.code === 'NATIVE_GHS_PURCHASE_DISABLED' ? 503 : 409;
+    return { refusal: { status, code: err?.code || 'CEDI_ESCROW_FAILED', message: err?.message || 'The cedi payment could not be prepared. Nothing was charged.' } };
+  }
+}
 
 const ORDER_STATUSES = new Set([
   'AWAITING_PAYMENT', 'PAID', 'DELIVERED', 'COMPLETED', 'DISPUTED', 'REFUNDED', 'CANCELLED',
@@ -133,6 +167,13 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
           if (promoted.refusal) {
             return res.status(promoted.refusal.status).json({ success: false, code: promoted.refusal.code, message: promoted.refusal.message });
           }
+          // A replay of a cedi cart whose escrow step did not finish.
+          const paid = await attachCediEscrow(prisma, promoted.order || order, {
+            customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
+          });
+          if (paid.refusal) {
+            return res.status(paid.refusal.status).json({ success: false, code: paid.refusal.code, message: paid.refusal.message });
+          }
           await attachVariantSnapshots(prisma, order);
           return res.status(200).json({ success: true, data: { order, idempotent: true } });
         } catch (err) {
@@ -142,7 +183,9 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
     }
 
     if (sendOrderRefusal(res, await findOrderRefusal(prisma, { businessProfileId, productIds }))) return undefined;
+    if (sendClosureRefusal(res, await findClosureRefusal(prisma, { businessProfileId }))) return undefined;
 
+    const cedi = body.currency != null && String(body.currency).trim().toUpperCase() === 'GHS';
     const products = await prisma.businessProduct.findMany({
       where: { id: { in: productIds }, businessProfileId, isActive: true, isAvailable: true },
       select: { id: true, name: true, priceUsdc: true, variants: true, modifierGroups: true },
@@ -152,7 +195,12 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
     // checkout charges USDC, so it refuses such an item with a typed code
     // rather than charging 0, its options alone, or a converted figure. The
     // select above always returns the column, so a missing price is NULL.
-    const noUsdc = products.filter(product => product.priceUsdc === null);
+    // A cedi cart (currency 'GHS') is priced in cedis instead; the handler
+    // (routes/storefrontRoutes.js) refuses any line with no cedi figure.
+    const ghsPrices = cedi
+      ? await priceService.resolveEffectiveGhsPrices(prisma, products.map(product => product.id))
+      : null;
+    const noUsdc = cedi ? [] : products.filter(product => product.priceUsdc === null);
     if (noUsdc.length > 0) {
       return res.status(422).json({
         success: false,
@@ -180,6 +228,15 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
       // Priced exactly as the order's own lines will be (base price plus the
       // chosen options, Decimal), so the promotion chosen here is judged on
       // the figures the customer is charged.
+      if (cedi) {
+        const base = ghsPrices.get(product.id);
+        // No cedi price: left to the handler, which names every such product.
+        if (!base) continue;
+        const ghsLine = priceConfiguredGhsLine(product, item.variants, quantity, base.amountExact);
+        if (ghsLine.error) continue;
+        preparedItems.push({ productId: product.id, quantity, unitPrice: ghsLine.unitPriceGhs });
+        continue;
+      }
       const line = priceConfiguredLine(product, item.variants, quantity);
       if (line.error) return res.status(400).json({ success: false, code: line.code, message: line.error });
       preparedItems.push({ productId: product.id, quantity, unitPrice: line.unitPrice });
@@ -190,6 +247,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
     try {
       promotionChoice = await promotionService.selectPromotion(prisma, {
         businessProfileId, customerId: userId, code: body.promotionCode, items: preparedItems,
+        currency: cedi ? 'GHS' : 'USDC',
       });
     } catch (err) {
       if (!(err instanceof promotionService.PromotionError)) throw err;
@@ -222,6 +280,13 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
               if (promoted.refusal) {
                 originalStatus(promoted.refusal.status);
                 return originalJson({ success: false, code: promoted.refusal.code, message: promoted.refusal.message });
+              }
+              const paid = await attachCediEscrow(prisma, promoted.order || order, {
+                customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
+              });
+              if (paid.refusal) {
+                originalStatus(paid.refusal.status);
+                return originalJson({ success: false, code: paid.refusal.code, message: paid.refusal.message });
               }
               await attachVariantSnapshots(prisma, order);
               originalStatus(200);
@@ -264,6 +329,13 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
             return originalJson({ success: false, code: promoted.refusal.code, message: promoted.refusal.message });
           }
           if (promoted.order) payload.data.order = promoted.order;
+          const paid = await attachCediEscrow(prisma, payload.data.order, {
+            customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
+          });
+          if (paid.refusal) {
+            originalStatus(paid.refusal.status);
+            return originalJson({ success: false, code: paid.refusal.code, message: paid.refusal.message });
+          }
         }
       } catch (err) {
         return persistenceFailure(res, originalStatus, originalJson, req.app.get('logger'), err);
@@ -316,6 +388,7 @@ router.post('/:businessProfileId/order', protect, protectActive, async (req, res
     }
 
     if (sendOrderRefusal(res, await findOrderRefusal(prisma, { businessProfileId, productIds: [body.productId] }))) return undefined;
+    if (sendClosureRefusal(res, await findClosureRefusal(prisma, { businessProfileId }))) return undefined;
 
     req.body = { ...body, ...(idempotencyKey ? { idempotencyKey } : {}) };
 

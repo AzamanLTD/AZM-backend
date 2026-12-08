@@ -96,7 +96,10 @@ describe('GET /api/business/:bizId/products: a bad cursor is the caller\'s mista
         const res = await request(app).get(`${URL}?cursor=p1&limit=5`);
         expect(res.status).toBe(200);
         expect(calls[0]).toMatchObject({ cursor: { id: 'p1' }, skip: 1, take: 6 });
-        expect(res.body.products).toEqual([{ id: 'p2', name: 'Waakye', businessProfileId: 'biz-1', priceGhs: null, soldOut: false }]);
+        expect(res.body.products).toEqual([{
+            id: 'p2', name: 'Waakye', businessProfileId: 'biz-1', priceGhs: null, soldOut: false,
+            stockState: 'UNTRACKED', stockLeft: null, restockExpected: null, restockEta: null,
+        }]);
     });
 });
 

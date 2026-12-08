@@ -39,12 +39,13 @@ const { saveDraftSchema, applyTemplateSchema, revertSchema } = require('../servi
 const { selectionChangesPrice } = require('../services/storefrontProductConfigurationService');
 const {
   priceConfiguredLine,
+  priceConfiguredGhsLine,
   stockShortfalls,
   insufficientStockFromError,
   insufficientStockResponse,
   recordLineSelections,
 } = require('../services/storefrontCheckoutLines');
-const { shelfVisibleWhere, isSoldOut } = require('../services/productStockDisplay');
+const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
 
 
 // §r42 storefront durable identity (docs/retail-checkout-integrity.md).
@@ -213,11 +214,15 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
       modifierGroups: true,
       slug: true,
       stockQty: true,
+      isAvailable: true,
     },
     orderBy: [{ catalogSectionId: 'asc' }, { name: 'asc' }],
     take,
   });
-  for (const p of products) p.soldOut = isSoldOut(p);
+  // soldOut, stockState ("only 2 left"), restock ("back soon"):
+  // services/productStockDisplay.publicStockFields.
+  const restock = await restockFor(prisma, products, req.app.get('logger'));
+  for (const p of products) Object.assign(p, publicStockFields(p, restock));
 
   // Authoritative GHS listing price per product — the same shared resolver
   // and serialization as the business-detail route (priceService is the
@@ -540,6 +545,22 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     return res.status(400).json({ success: false, message: 'Maximum 50 items per order.' });
   }
 
+  // ── Currency ────────────────────────────────────────────────────────────────
+  // currency 'GHS': a cedi cart. Every line is priced from the merchant's own
+  // confirmed cedi price (BusinessPrice) plus the picked options' own cedi
+  // price changes (priceConfiguredGhsLine); a line with no cedi figure is
+  // refused, never converted. The order is kept in cedis (currency 'GHS',
+  // amountGhs, the lines' unitPriceGhs / lineTotalGhs) and, under ESCROW, is
+  // paid through a cedi escrow funded from the cedi wallet (created by the
+  // identity boundary once any promotion has been applied:
+  // routes/storefrontCheckoutIntegrityRoutes.js). Omitted or 'USDC': the
+  // USDC cart exactly as before.
+  const requestedCurrency = req.body.currency == null ? null : String(req.body.currency).trim().toUpperCase();
+  if (requestedCurrency && !['GHS', 'USDC'].includes(requestedCurrency)) {
+    return res.status(400).json({ success: false, code: 'INVALID_CURRENCY', message: 'currency must be GHS or USDC.' });
+  }
+  const cedi = requestedCurrency === 'GHS';
+
   // §r42 scoped + fingerprint-aware replay (docs/retail-checkout-integrity.md):
   // the mounted boundary scopes the key upstream; scoped to the authenticated
   // customer + business here, exact fingerprint verified before any replay.
@@ -585,6 +606,17 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
       });
     }
   }
+  if (cedi && mode === 'ESCROW') {
+    // Paying from the cedi wallet is behind the admin switch
+    // (GlobalSettings.nativeGhsPurchaseEnabled). Checked before anything is
+    // written, so a refused cart holds no stock.
+    try {
+      await require('../services/escrowService').assertNativeGhsPurchaseEnabled(prisma);
+    } catch (err) {
+      if (err?.code !== 'NATIVE_GHS_PURCHASE_DISABLED') throw err;
+      return res.status(503).json({ success: false, code: err.code, message: err.message });
+    }
+  }
 
   // Fetch all products in one query
   const productIds = items.map(i => i.productId).filter(Boolean);
@@ -603,10 +635,26 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
       return res.status(404).json({ success: false, message: `Product ${item.productId} not available.` });
     }
   }
+  // Cedi cart: the merchant's confirmed cedi price per product, or a refusal
+  // naming every product that has none (no conversion, no 0).
+  const ghsPrices = cedi
+    ? await priceService.resolveEffectiveGhsPrices(prisma, products.map(p => p.id))
+    : null;
+  if (cedi) {
+    const noGhs = products.filter(p => !ghsPrices.get(p.id));
+    if (noGhs.length > 0) {
+      return res.status(422).json({
+        success: false,
+        code: 'GHS_PRICE_UNAVAILABLE',
+        message: 'Some items have no confirmed price in cedis yet.',
+        productIds: noGhs.map(p => p.id),
+      });
+    }
+  }
   // A product priced only in cedis has no USDC price (priceUsdc NULL). This
   // checkout charges USDC, so it refuses such an item with a typed code
   // rather than charging 0, its options alone, or a converted figure.
-  const noUsdc = products.filter(p => p.priceUsdc === null || p.priceUsdc === undefined);
+  const noUsdc = cedi ? [] : products.filter(p => p.priceUsdc === null || p.priceUsdc === undefined);
   if (noUsdc.length > 0) {
     return res.status(422).json({
       success: false,
@@ -627,11 +675,14 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     if (!Number.isInteger(qty) || qty < 1 || qty > 1000) {
       return res.status(400).json({ success: false, message: `Invalid quantity for product ${item.productId}.` });
     }
-    const line = priceConfiguredLine(product, item.variants, qty);
+    const line = cedi
+      ? priceConfiguredGhsLine(product, item.variants, qty, ghsPrices.get(product.id).amountExact)
+      : priceConfiguredLine(product, item.variants, qty);
     if (line.error) {
-      return res.status(400).json({ success: false, code: line.code, message: line.error });
+      const status = line.code === 'INVALID_PRODUCT_OPTIONS' ? 400 : 422;
+      return res.status(status).json({ success: false, code: line.code, message: line.error, productId: item.productId });
     }
-    totalAmount = totalAmount.plus(line.lineTotal);
+    totalAmount = totalAmount.plus(cedi ? line.lineTotalGhs : line.lineTotal);
     pricedLines.push({ ...line, productId: item.productId, notes: item.notes ? String(item.notes).slice(0, 500) : null });
   }
 
@@ -647,6 +698,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     quantity: line.quantity,
     notes: line.notes,
     lineTotal: line.lineTotal,
+    ...(cedi ? { unitPriceGhs: line.unitPriceGhs, lineTotalGhs: line.lineTotalGhs } : {}),
   }));
   // Display-only copies (analytics, notification metadata, socket): the order
   // row itself holds the exact Decimal.
@@ -670,7 +722,9 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     let escrowId = null;
     let ticketId = null;
 
-    if (mode === 'ESCROW') {
+    // A cedi cart's escrow is a cedi escrow, created after the promotion step
+    // (see the Currency note above); only the USDC cart builds one here.
+    if (mode === 'ESCROW' && !cedi) {
       const merchantId = business.userId;
 
       // Fee resolution (same as escrowService / bookingEscrowService)
@@ -721,7 +775,9 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         orderRef,
         title: orderTitle,
         description: `Multi-item storefront order: ${orderItemsData.map(i => i.name + ' x' + i.quantity).join(', ')}`.slice(0, 500),
-        amountUsdc: totalAmount,
+        ...(cedi
+          ? { currency: 'GHS', amountGhs: totalAmount, amountUsdc: null }
+          : { amountUsdc: totalAmount }),
         customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null,
         deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
         idempotencyKey: idempotencyKey || null,
@@ -738,13 +794,16 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     // The chosen size/colour/add-ons, on each line, in the same transaction.
     await recordLineSelections(tx, order, pricedLines);
 
-    // Update product order counts
+    // Update product order counts. totalRevenue is the product's USDC
+    // revenue (its historical meaning); a cedi line does not add to it. A
+    // promotion applied afterwards takes its share back off
+    // (services/promotionService.applyPromotionToOrder).
     for (const item of orderItemsData) {
       await tx.businessProduct.update({
         where: { id: item.productId },
         data: {
           totalOrders: { increment: item.quantity },
-          totalRevenue: { increment: item.lineTotal },
+          ...(cedi ? {} : { totalRevenue: { increment: item.lineTotal } }),
         },
       });
     }
@@ -807,7 +866,10 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         businessProfileId,
         eventType: 'order_placed',
         visitorId: `user_${userId}`,
-        metadata: { orderId: result.id, orderRef, itemCount: items.length, amount: totalAmountNumber, source: 'cart_checkout' },
+        metadata: {
+          orderId: result.id, orderRef, itemCount: items.length, source: 'cart_checkout',
+          ...(cedi ? { currency: 'GHS', amount: totalAmount.toFixed(2) } : { amount: totalAmountNumber }),
+        },
       },
     });
   } catch (_) { /* analytics is best-effort */ }
@@ -826,10 +888,13 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         // In cedis only (services/merchantCediText.js): this order is kept in
         // USDC, so its cedi value at the current rate, or no amount.
         body: await (async () => {
-          const amountText = await cediTextFor(prisma, { usdc: totalAmount });
+          const amountText = await cediTextFor(prisma, cedi ? { ghs: totalAmount } : { usdc: totalAmount });
           return `${customer?.displayName || 'A customer'} ordered ${itemSummary}${amountText ? ` (${amountText})` : ''}. Status: Awaiting Payment.`;
         })(),
-        metadata: { orderId: result.id, orderRef, amount: totalAmountNumber, itemCount: items.length, source: 'cart_checkout' },
+        metadata: {
+          orderId: result.id, orderRef, itemCount: items.length, source: 'cart_checkout',
+          ...(cedi ? { currency: 'GHS', amount: totalAmount.toFixed(2) } : { amount: totalAmountNumber }),
+        },
       },
     });
   } catch (_) { /* notification is best-effort */ }
