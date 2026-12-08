@@ -194,6 +194,7 @@ describe('applyPromotionToOrder', () => {
             businessOrder: { count: jest.fn(async () => 0), updateMany: jest.fn(async () => ({ count: repriced })) },
             smartEscrow: { updateMany: jest.fn(async () => ({ count: 1 })) },
             ticket: { updateMany: jest.fn(async () => ({ count: 1 })) },
+            businessProduct: { updateMany: jest.fn(async () => ({ count: 1 })) },
             globalSettings: { findUnique: jest.fn(async () => ({ smartEscrowFeePct: new Prisma.Decimal('0.01') })) },
         };
         return { tx, prisma: { $transaction: async (fn) => fn(tx) } };
@@ -204,7 +205,10 @@ describe('applyPromotionToOrder', () => {
     test('counts the use atomically and reprices the order and its draft escrow', async () => {
         const { tx, prisma } = txFor({ promotion: promo() });
         const r = await svc.applyPromotionToOrder(prisma, { order, promotionId: 'promo-1', customerId: 7, items, paymentMode: 'ESCROW', now: NOW });
-        expect(r).toEqual({ promotionId: 'promo-1', promotionCode: 'SAVE10', discountAmount: '2.5', amountUsdc: '22.5', escrowFeeUsdc: '0.225' });
+        expect(r).toEqual({ currency: 'USDC', promotionId: 'promo-1', promotionCode: 'SAVE10', discountAmount: '2.5', amountUsdc: '22.5', amountGhs: null, escrowFeeUsdc: '0.225' });
+        // The product's revenue gives the discount back.
+        expect(tx.businessProduct.updateMany.mock.calls[0][0]).toMatchObject({ where: { id: 'a' } });
+        expect(tx.businessProduct.updateMany.mock.calls[0][0].data.totalRevenue.decrement.toString()).toBe('2.5');
         // The usage update is conditional on the limit.
         expect(tx.$executeRaw.mock.calls[0][0].join('?')).toMatch(/"usageLimit" IS NULL OR "usageCount" < "usageLimit"/);
         // The row was locked first.
@@ -222,10 +226,19 @@ describe('applyPromotionToOrder', () => {
             .rejects.toMatchObject({ code: 'PROMOTION_LIMIT_REACHED' });
     });
 
-    test('a cedi order is not discounted', async () => {
+    test('a cedi order is discounted in cedis, before its escrow exists, and leaves the USDC revenue alone', async () => {
+        const { tx, prisma } = txFor({ promotion: promo() });
+        const r = await svc.applyPromotionToOrder(prisma, { order: { ...order, currency: 'GHS', escrowId: null }, promotionId: 'promo-1', customerId: 7, items, paymentMode: 'ESCROW', now: NOW });
+        expect(r).toMatchObject({ currency: 'GHS', amountGhs: '22.50', amountUsdc: null, escrowFeeUsdc: null });
+        expect(tx.businessOrder.updateMany.mock.calls[0][0].data.amountGhs.toFixed(2)).toBe('22.50');
+        expect(tx.smartEscrow.updateMany).not.toHaveBeenCalled();
+        expect(tx.businessProduct.updateMany).not.toHaveBeenCalled();
+    });
+
+    test('a cedi order that already has an escrow is not repriced', async () => {
         const { prisma } = txFor({ promotion: promo() });
         await expect(svc.applyPromotionToOrder(prisma, { order: { ...order, currency: 'GHS' }, promotionId: 'promo-1', customerId: 7, items, now: NOW }))
-            .rejects.toMatchObject({ code: 'PROMOTION_CURRENCY_UNSUPPORTED' });
+            .rejects.toMatchObject({ code: 'PROMOTION_ORDER_NOT_OPEN' });
     });
 });
 

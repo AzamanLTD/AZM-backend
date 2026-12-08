@@ -39,7 +39,9 @@ const {
   configuredUnitPriceExact,
   normalizedSelection,
   selectionLabel,
+  selectedGhsDeltas,
 } = require('./storefrontProductConfigurationService');
+const { Prisma } = require('@prisma/client');
 
 const INSUFFICIENT_STOCK_CODE = 'INSUFFICIENT_STOCK';
 const NAME_MAX = 200;
@@ -64,6 +66,46 @@ function priceConfiguredLine(product, selected, quantity) {
     quantity,
     unitPrice,
     lineTotal: unitPrice.times(quantity),
+  };
+}
+
+// The same line priced in cedis, for a cedi order (currency 'GHS'). The base is
+// the merchant's own confirmed cedi price (BusinessPrice, resolved by the
+// caller; never a conversion of priceUsdc), plus each picked option's own cedi
+// price change (selectedGhsDeltas). Exact 2dp Decimals.
+// Returns { error, code } or the priced line with unitPriceGhs / lineTotalGhs
+// (unitPrice / lineTotal are null: the USDC columns stay empty on a cedi line).
+function priceConfiguredGhsLine(product, selected, quantity, baseGhs) {
+  const validation = validateConfiguredProduct(product, selected);
+  if (validation.error) return { error: validation.error, code: 'INVALID_PRODUCT_OPTIONS' };
+  if (baseGhs === null || baseGhs === undefined) {
+    return { error: `${product.name} has no confirmed price in cedis yet.`, code: 'GHS_PRICE_UNAVAILABLE' };
+  }
+  const selection = normalizedSelection(product, selected);
+  const options = selectedGhsDeltas(product, selection);
+  if (options.error) {
+    return {
+      error: `The option ${options.option} on ${product.name} has no price in cedis yet.`,
+      code: options.error,
+    };
+  }
+  const unitPriceGhs = options.deltas
+    .reduce((sum, d) => sum.plus(d), new Prisma.Decimal(String(baseGhs)))
+    .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+  if (unitPriceGhs.lte(0)) {
+    return { error: `The options chosen for ${product.name} leave nothing to pay.`, code: 'INVALID_PRODUCT_OPTIONS' };
+  }
+  const label = selectionLabel(selection);
+  return {
+    error: null,
+    selection,
+    label,
+    name: String(label ? `${product.name} — ${label}` : product.name).slice(0, NAME_MAX),
+    quantity,
+    unitPrice: null,
+    lineTotal: null,
+    unitPriceGhs,
+    lineTotalGhs: unitPriceGhs.times(quantity),
   };
 }
 
@@ -133,6 +175,7 @@ async function recordLineSelections(tx, order, lines) {
 module.exports = {
   INSUFFICIENT_STOCK_CODE,
   priceConfiguredLine,
+  priceConfiguredGhsLine,
   stockShortfalls,
   insufficientStockFromError,
   insufficientStockResponse,

@@ -24,9 +24,12 @@
 //   • One promotion per order; promotions never stack. A sent code is the
 //     only promotion considered; with no code, the automatic promotion giving
 //     the largest discount is applied, if any.
-//   • Amounts are USDC: the cart checkout charges USDC and the model's FLAT
-//     value and minSpendUsdc are USDC. An order in another currency is not
-//     discounted (PROMOTION_CURRENCY_UNSUPPORTED); nothing is converted.
+//   • The model's FLAT value and minSpendUsdc are USDC amounts. A cedi cart
+//     (currency 'GHS') takes the promotions that need no amount of money:
+//     PERCENT and BUY_X_GET_Y without a minimum spend. A FLAT or minimum-
+//     spend promotion is not applied to a cedi cart
+//     (PROMOTION_CURRENCY_UNSUPPORTED); nothing is converted. A cedi discount
+//     is rounded half-up to the pesewa.
 //   • The discount is computed with exact decimals on the authoritative
 //     configured line prices, rounded half-up to 6 places (USDC precision),
 //     and never exceeds the eligible subtotal. A promotion that would make
@@ -238,9 +241,12 @@ async function listActivePromotions(prisma, { businessProfileId, now = new Date(
 // ── Discount maths (pure) ────────────────────────────────────────────────────
 
 // lines: [{ productId, unitPrice (number|string|Decimal), quantity }]
-function cartLines(items) {
+const GHS_DP = 2;
+const dpFor = (currency) => (currency === 'GHS' ? GHS_DP : USDC_DP);
+
+function cartLines(items, currency) {
     return (items || []).map((item) => {
-        const unit = D(item.unitPrice).toDecimalPlaces(USDC_DP, Prisma.Decimal.ROUND_HALF_UP);
+        const unit = D(item.unitPrice).toDecimalPlaces(dpFor(currency), Prisma.Decimal.ROUND_HALF_UP);
         return { productId: item.productId, unit, quantity: Number(item.quantity), total: unit.times(item.quantity) };
     });
 }
@@ -249,8 +255,11 @@ const sumLines = (lines) => lines.reduce((s, l) => s.plus(l.total), ZERO);
 
 // Returns the discount (Decimal) or throws PromotionError. Does not look at
 // dates, limits or the customer: see checkEligibility.
-function computeDiscount(promotion, items) {
-    const lines = cartLines(items);
+function computeDiscount(promotion, items, { currency = 'USDC' } = {}) {
+    if (currency === 'GHS' && (promotion.discountType === 'FLAT' || promotion.minSpendUsdc != null)) {
+        throw new PromotionError('PROMOTION_CURRENCY_UNSUPPORTED', 'This promotion cannot be used on a cedi order.');
+    }
+    const lines = cartLines(items, currency);
     const subtotal = sumLines(lines);
     if (promotion.minSpendUsdc != null && subtotal.lt(D(promotion.minSpendUsdc))) {
         throw new PromotionError('PROMOTION_MIN_SPEND_NOT_MET', `This promotion needs an order of at least ${D(promotion.minSpendUsdc).toString()} USDC.`);
@@ -281,7 +290,7 @@ function computeDiscount(promotion, items) {
     } else {
         throw new PromotionError('PROMOTION_NOT_APPLICABLE', 'This promotion is not set up correctly.');
     }
-    discount = Prisma.Decimal.min(discount, eligibleSubtotal).toDecimalPlaces(USDC_DP, Prisma.Decimal.ROUND_HALF_UP);
+    discount = Prisma.Decimal.min(discount, eligibleSubtotal).toDecimalPlaces(dpFor(currency), Prisma.Decimal.ROUND_HALF_UP);
     if (discount.lte(0)) throw new PromotionError('PROMOTION_NOT_APPLICABLE', 'This promotion gives no discount on your cart.');
     if (discount.gte(subtotal)) {
         throw new PromotionError('PROMOTION_TOTAL_TOO_LOW', 'This promotion would make the order free, which cannot be paid.');
@@ -323,7 +332,7 @@ async function checkEligibility(db, promotion, { customerId, now = new Date(), e
 // Returns { promotion, discount, subtotal, total } or null (no code sent and
 // no automatic promotion fits). Throws PromotionError when a sent code cannot
 // be used. items carry the authoritative configured unit prices.
-async function selectPromotion(prisma, { businessProfileId, customerId, code, items, now = new Date(), excludeOrderId = null }) {
+async function selectPromotion(prisma, { businessProfileId, customerId, code, items, now = new Date(), excludeOrderId = null, currency = 'USDC' }) {
     if (code != null && String(code).trim() !== '') {
         const wanted = normalizeCode(code);
         const promotion = await prisma.businessPromotion.findFirst({
@@ -332,7 +341,7 @@ async function selectPromotion(prisma, { businessProfileId, customerId, code, it
         });
         if (!promotion) throw new PromotionError('PROMOTION_NOT_FOUND', 'This promotion code is not valid.', 404);
         await checkEligibility(prisma, promotion, { customerId, now, excludeOrderId });
-        return { promotion, ...computeDiscount(promotion, items) };
+        return { promotion, ...computeDiscount(promotion, items, { currency }) };
     }
     const automatic = await prisma.businessPromotion.findMany({
         where: { ...runningWhere(businessProfileId, now), code: null },
@@ -341,7 +350,7 @@ async function selectPromotion(prisma, { businessProfileId, customerId, code, it
     for (const promotion of automatic) {
         try {
             await checkEligibility(prisma, promotion, { customerId, now, excludeOrderId });
-            const result = computeDiscount(promotion, items);
+            const result = computeDiscount(promotion, items, { currency });
             if (!best || result.discount.gt(best.discount)) best = { promotion, ...result };
         } catch (err) {
             if (!(err instanceof PromotionError)) throw err;
@@ -367,8 +376,14 @@ const escrowFeePct = async (tx) => {
 // for the order. Returns the applied { promotionId, promotionCode,
 // discountAmount, amountUsdc } as Decimal-safe strings.
 async function applyPromotionToOrder(prisma, { order, promotionId, customerId, items, paymentMode, now = new Date() }) {
-    if (order.currency != null && order.currency !== 'USDC') {
-        throw new PromotionError('PROMOTION_CURRENCY_UNSUPPORTED', 'Promotions apply to USDC orders only.');
+    const currency = order.currency === 'GHS' ? 'GHS' : 'USDC';
+    if (order.currency != null && !['USDC', 'GHS'].includes(order.currency)) {
+        throw new PromotionError('PROMOTION_CURRENCY_UNSUPPORTED', 'Promotions apply to USDC and cedi orders only.');
+    }
+    // A cedi order's escrow is created after its promotion step; one that
+    // already has an escrow is not repriced here.
+    if (currency === 'GHS' && order.escrowId) {
+        throw new PromotionError('PROMOTION_ORDER_NOT_OPEN', 'The order can no longer be discounted.', 409);
     }
     return prisma.$transaction(async (tx) => {
         const locked = await tx.$queryRaw`
@@ -379,7 +394,7 @@ async function applyPromotionToOrder(prisma, { order, promotionId, customerId, i
         if (!locked.length) throw new PromotionError('PROMOTION_NOT_FOUND', 'This promotion code is not valid.', 404);
         const promotion = await tx.businessPromotion.findUnique({ where: { id: promotionId } });
         await checkEligibility(tx, promotion, { customerId, now, excludeOrderId: order.id });
-        const { discount, total } = computeDiscount(promotion, items);
+        const { discount, total } = computeDiscount(promotion, items, { currency });
 
         const counted = await tx.$executeRaw`
             UPDATE "BusinessPromotion"
@@ -392,7 +407,7 @@ async function applyPromotionToOrder(prisma, { order, promotionId, customerId, i
         const repriced = await tx.businessOrder.updateMany({
             where: { id: order.id, status: 'AWAITING_PAYMENT', promotionId: null },
             data: {
-                amountUsdc: total,
+                ...(currency === 'GHS' ? { amountGhs: total } : { amountUsdc: total }),
                 promotionId: promotion.id,
                 promotionCode: promotion.code ?? null,
                 discountAmount: discount,
@@ -402,8 +417,15 @@ async function applyPromotionToOrder(prisma, { order, promotionId, customerId, i
             throw new PromotionError('PROMOTION_ORDER_NOT_OPEN', 'The order can no longer be discounted.', 409);
         }
 
+        // The product's revenue (totalRevenue, USDC) was counted at the full
+        // line price when the order was written; take each discounted line's
+        // share of the discount back off, so it counts what was charged.
+        if (currency === 'USDC') {
+            await takeDiscountOffRevenue(tx, promotion, items, discount);
+        }
+
         let escrowFee = null;
-        if (String(paymentMode || 'DIRECT').toUpperCase() === 'ESCROW' && order.escrowId) {
+        if (currency === 'USDC' && String(paymentMode || 'DIRECT').toUpperCase() === 'ESCROW' && order.escrowId) {
             const fee = total.times(await escrowFeePct(tx)).toDecimalPlaces(USDC_DP, Prisma.Decimal.ROUND_HALF_UP);
             const escrowRepriced = await tx.smartEscrow.updateMany({
                 where: { id: order.escrowId, status: 'DRAFT' },
@@ -419,10 +441,12 @@ async function applyPromotionToOrder(prisma, { order, promotionId, customerId, i
         }
 
         return {
+            currency,
             promotionId: promotion.id,
             promotionCode: promotion.code ?? null,
             discountAmount: discount.toString(),
-            amountUsdc: total.toString(),
+            amountUsdc: currency === 'USDC' ? total.toString() : null,
+            amountGhs: currency === 'GHS' ? total.toFixed(2) : null,
             escrowFeeUsdc: escrowFee == null ? null : escrowFee.toString(),
         };
     });
@@ -441,7 +465,8 @@ async function applyCheckoutPromotion(prisma, { order, choice, codeSent, custome
         const applied = await applyPromotionToOrder(prisma, {
             order, promotionId: choice.promotion.id, customerId, items, paymentMode,
         });
-        order.amountUsdc = applied.amountUsdc;
+        if (applied.currency === 'GHS') order.amountGhs = applied.amountGhs;
+        else order.amountUsdc = applied.amountUsdc;
         order.promotionId = applied.promotionId;
         order.promotionCode = applied.promotionCode;
         order.discountAmount = applied.discountAmount;
@@ -486,9 +511,39 @@ async function withdrawUnpaidOrder(prisma, order) {
 // unit price (a cedi line) are left out; such an order is refused a promotion
 // anyway (see applyPromotionToOrder).
 function orderPromotionLines(order) {
+    const cedi = order?.currency === 'GHS';
     return (order?.items || [])
-        .filter((line) => line && line.productId && line.unitPrice != null)
-        .map((line) => ({ productId: line.productId, unitPrice: line.unitPrice, quantity: Number(line.quantity) }));
+        .filter((line) => line && line.productId && (cedi ? line.unitPriceGhs != null : line.unitPrice != null))
+        .map((line) => ({
+            productId: line.productId,
+            unitPrice: cedi ? line.unitPriceGhs : line.unitPrice,
+            quantity: Number(line.quantity),
+        }));
+}
+
+// The discount spread over the lines it applies to, in proportion to each
+// line's total; the last line takes the rounding remainder so the shares add
+// up to the discount exactly. Each product's totalRevenue goes down by its
+// share (never below what was added: the share is at most the line total).
+async function takeDiscountOffRevenue(tx, promotion, items, discount) {
+    const lines = cartLines(items, 'USDC');
+    const only = promotion.applicableProductIds || [];
+    const eligible = only.length ? lines.filter((l) => only.includes(l.productId)) : lines;
+    const base = sumLines(eligible);
+    if (eligible.length === 0 || base.lte(0) || D(discount).lte(0)) return;
+    let left = D(discount);
+    for (let i = 0; i < eligible.length; i += 1) {
+        const line = eligible[i];
+        const share = i === eligible.length - 1
+            ? left
+            : D(discount).times(line.total).dividedBy(base).toDecimalPlaces(USDC_DP, Prisma.Decimal.ROUND_DOWN);
+        left = left.minus(share);
+        if (share.lte(0)) continue;
+        await tx.businessProduct.updateMany({
+            where: { id: line.productId },
+            data: { totalRevenue: { decrement: share } },
+        });
+    }
 }
 
 // A replayed checkout (same idempotency key, same request) whose order is
@@ -505,6 +560,7 @@ async function completeReplayedPromotion(prisma, { order, code, customerId, paym
     try {
         choice = await selectPromotion(prisma, {
             businessProfileId: order.businessProfileId, customerId, code, items, excludeOrderId: order.id,
+            currency: order.currency === 'GHS' ? 'GHS' : 'USDC',
         });
     } catch (err) {
         if (!(err instanceof PromotionError)) throw err;

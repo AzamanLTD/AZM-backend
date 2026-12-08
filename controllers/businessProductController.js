@@ -25,7 +25,7 @@ const {
     PRODUCT_PHOTO_RIGHT, PRODUCT_PHOTO_WORK, PRODUCT_FULL_READ,
     isPhotoOnlyActor, photoWorkView, publicProductView,
 } = require('../services/productMedia');
-const { isSoldOut } = require('../services/productStockDisplay');
+const { publicStockFields, restockFor } = require('../services/productStockDisplay');
 const PRODUCT_READ = [...PRODUCT_FULL_READ, PRODUCT_PHOTO_RIGHT];
 const PRODUCT_WORK = ['restaurant.menu.manage', 'retail.manage'];
 async function _ownedProfile(prisma, user, anyOf) {
@@ -270,7 +270,9 @@ exports.listProductsByBizId = async (req, res) => {
         });
         // soldOut: tracked stock has run out (or the kitchen 86'd it) and the
         // owner keeps it listed. services/productStockDisplay.
-        result.products = result.products.map((p) => ({ ...publicProductView(p), soldOut: isSoldOut(p) }));   // PUBLIC: the public view
+        // stockState / stockLeft / restock: services/productStockDisplay.
+        const restock = await restockFor(prisma, result.products, logger);
+        result.products = result.products.map((p) => ({ ...publicProductView(p), ...publicStockFields(p, restock) }));   // PUBLIC: the public view
 
         return res.status(200).json({ success: true, ...result });
     } catch (err) {

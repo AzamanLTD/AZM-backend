@@ -212,7 +212,25 @@ function selectionLabel(selection) {
     .join(' · ');
 }
 
+// The cedi price change of each picked option, for a cedi order. An option
+// with its own cedi price change (priceDeltaGhs, exact 2dp, validated when the
+// business saved it) adds that. An option with no cedi figure but a USDC price
+// change cannot be priced honestly in cedis: { error: 'GHS_OPTION_PRICE_UNAVAILABLE' }.
+// An option that changes neither adds nothing. Returns { error } or { deltas }.
+function selectedGhsDeltas(product, selected) {
+  const deltas = [];
+  for (const option of selectedOptions(product, selected)) {
+    if (option.priceDeltaGhs != null) {
+      deltas.push(dec(option.priceDeltaGhs));
+    } else if (!dec(option.priceDeltaText ?? option.priceDelta).isZero()) {
+      return { error: 'GHS_OPTION_PRICE_UNAVAILABLE', option: option.name };
+    }
+  }
+  return { error: null, deltas };
+}
+
 module.exports = {
+  selectedGhsDeltas,
   validateConfiguredProduct,
   selectionChangesPrice,
   selectionLabel,

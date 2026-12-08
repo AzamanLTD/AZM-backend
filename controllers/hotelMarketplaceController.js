@@ -17,7 +17,7 @@ const { startOfUtcDay, findNightlyRates } = require('../services/hotelPricingSer
 const { bookingEscrowFee } = require('../services/bookingEscrowService');
 const priceService = require('../services/businessPriceService');
 const { publicProductView } = require('../services/productMedia');
-const { shelfVisibleWhere, isSoldOut } = require('../services/productStockDisplay');
+const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
 // A room is sold for its dates, not for today's housekeeping status.
 const roomAvailability = require('../services/hotelRoomAvailability');
 const { withPublicFeatured } = require('../services/marketplace/featuredBusiness');
@@ -136,7 +136,9 @@ async function businessDetail(req, res) {
     const isHotel = business.category === 'HOSPITALITY';
     // Tracked stock at zero: listed as sold out unless the owner chose HIDE
     // (those were left out by the query). services/productStockDisplay.
-    for (const p of business.products) p.soldOut = isSoldOut(p);
+    // stockState / stockLeft / restock ride beside soldOut.
+    const restock = await restockFor(prisma, business.products, req.app.get('logger'));
+    for (const p of business.products) Object.assign(p, publicStockFields(p, restock));
     // PUBLIC: no cost, supplier, sales, reorder level or media.studio
     // (services/productMedia publicProductView).
     const products = business.products.map(publicProductView).map((product) => ({
