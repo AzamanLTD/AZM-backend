@@ -21,6 +21,7 @@ owner's business, or the active employment); a client never names it.
 | `join_dinein_tab` | `{ tabId }` | the tab's customer, or staff of its business with `restaurant.dinein.manage`, `restaurant.kitchen.view` or `restaurant.floor.serve` | `dinein_tab_<tabId>` |
 | `join_dinein_table` | `{ tableId }` | staff of the table's business with `restaurant.dinein.manage`, `restaurant.tables.manage` or `restaurant.floor.serve` | `dinein_table_<tableId>` |
 | `join_transit_trip` | `{ tripId }` | a passenger with a booking on the trip, or staff with `transit.trips.view` or `transit.trips.manage` | `transit_trip_<tripId>` |
+| `join_business_orders` | `{}` | owner, or staff with `orders.view` or `orders.manage`, for their own business | `biz_<bp>_orders` |
 
 `leave_business_kitchen { locationId? }` (no location leaves every kitchen
 room), `leave_dinein_tab { tabId }`, `leave_dinein_table { tableId }`,
@@ -50,6 +51,8 @@ and `businessOrder { id, orderRef, status, customer { id, username } }`.
 | `device_paired` | `{ pairing }` | the `user_<id>` of the portal user who showed the code | a staff phone claimed the pairing code |
 | `device_ended` | `{ pairing }` | that portal user's `user_<id>`, and the phone user's `user_<id>` | the portal or the phone ended the pairing |
 | `device_scan` | `{ pairingId, label, kind: 'BARCODE'\|'QR', value, staffUserId, staffName, at }` | that portal user's `user_<id>` | the paired phone scanned something; the scan itself is not stored |
+| `shop_order_new` (also `storefront:order:new`) | `{ orderId, orderRef, itemCount, fulfilment, currency, amount }` (cedi amount only; null for a USDC-kept order) | `biz_<bp>_orders` | a customer placed a store order: the staff buzz |
+| `shop_order_updated` | `{ orderId, orderRef, fulfilment, stage, stageAt, status }` | `biz_<bp>_orders` and the customer's `user_<id>` | staff moved the order a step, or handed it over |
 
 Earlier events (`order_*`, `balance_update`, trade, chat, `biz_notification`,
 `transit_booking_update`, ...) are unchanged.

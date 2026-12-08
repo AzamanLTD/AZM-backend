@@ -47,6 +47,17 @@ const {
   recordLineSelections,
 } = require('../services/storefrontCheckoutLines');
 const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
+const shopFulfilment = require('../services/shopFulfilmentService');
+const liveChannels = require('../src/sockets/liveChannels');
+
+// A new store order, to the staff of the store. Merchants see cedis only, so
+// a USDC-kept order carries no amount here. Never throws.
+function emitNewShopOrder(businessProfileId, payload) {
+  const room = [liveChannels.ROOMS.businessOrders(businessProfileId)];
+  liveChannels.emitToRooms(room, liveChannels.EVENTS.SHOP_ORDER_NEW, payload);
+  // The older event name, for any client still listening for it.
+  liveChannels.emitToRooms(room, 'storefront:order:new', payload);
+}
 
 
 // §r42 storefront durable identity (docs/retail-checkout-integrity.md).
@@ -648,6 +659,19 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     }
   }
 
+  // Pickup or delivery (services/shopFulfilmentService). Omitted is a
+  // pickup; a delivery copies one of the customer's own saved addresses onto
+  // the order. Checked before anything is written.
+  let fulfilmentFields;
+  try {
+    fulfilmentFields = await shopFulfilment.fulfilmentForCheckout(prisma, {
+      userId, business, fulfilment: req.body.fulfilment, addressId: req.body.addressId,
+    });
+  } catch (err) {
+    if (!(err instanceof shopFulfilment.ShopFulfilmentError)) throw err;
+    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+  }
+
   // Fetch all products in one query
   const productIds = items.map(i => i.productId).filter(Boolean);
   if (productIds.length !== items.length) {
@@ -810,6 +834,8 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
           : { amountUsdc: totalAmount }),
         customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null,
         deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
+        fulfilment: fulfilmentFields.fulfilment,
+        ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
         idempotencyKey: idempotencyKey || null,
         idempotencyRequestHash: idempotencyKey ? checkoutRequestHash : null,
         escrowId,
@@ -929,18 +955,16 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     });
   } catch (_) { /* notification is best-effort */ }
 
-  // Emit real-time event to the business
-  try {
-    const io = req.app.get('socketio');
-    if (io) {
-      io.to(`business:${businessProfileId}`).emit('storefront:order:new', {
-        orderId: result.id,
-        orderRef,
-        amount: totalAmountNumber,
-        itemCount: items.length,
-      });
-    }
-  } catch (_) { /* socket is best-effort */ }
+  // The staff buzz: into the business's orders room, which the portal and
+  // the app's orders screen join (join_business_orders). It used to go to a
+  // room nobody joined.
+  emitNewShopOrder(businessProfileId, {
+    orderId: result.id,
+    orderRef,
+    itemCount: items.length,
+    fulfilment: fulfilmentFields.fulfilment,
+    ...(cedi ? { currency: 'GHS', amount: totalAmount.toFixed(2) } : { currency: null, amount: null }),
+  });
 
   res.status(201).json({ success: true, data: { order: result } });
 }));
@@ -1178,6 +1202,16 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
       },
     });
   } catch (_) { /* notification is best-effort */ }
+
+  emitNewShopOrder(businessProfileId, {
+    orderId: order.id,
+    orderRef,
+    itemCount: 1,
+    fulfilment: null,
+    ...(order.currency === 'GHS'
+      ? { currency: 'GHS', amount: new Prisma.Decimal(String(order.amountGhs)).toFixed(2) }
+      : { currency: null, amount: null }),
+  });
 
   res.status(201).json({ success: true, data: { order } });
 }));

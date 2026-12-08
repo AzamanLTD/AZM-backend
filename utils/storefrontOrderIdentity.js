@@ -62,6 +62,11 @@ function checkoutFingerprint(body) {
   // to before (an in-flight retry still converges).
   const promotionCode = body.promotionCode == null ? '' : String(body.promotionCode).trim().toUpperCase();
   if (promotionCode !== '') material.promotionCode = promotionCode;
+  // Pickup or delivery, and which saved address, decide what is handed over
+  // and where. Same rule: only when sent, so older requests keep their hash.
+  const fulfilment = body.fulfilment == null ? '' : String(body.fulfilment).trim().toUpperCase();
+  if (fulfilment !== '') material.fulfilment = fulfilment;
+  if (body.addressId != null && String(body.addressId) !== '') material.addressId = String(body.addressId);
   return sha256(stableJson(material));
 }
 

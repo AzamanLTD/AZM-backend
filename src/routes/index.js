@@ -63,6 +63,8 @@ function mountRoutes(app, {
     // §WP-H G: action-bound step-up capability (challenge + grant issuance).
     app.use('/api/step-up', financialLimiter, require('../../routes/stepUpRoutes'));
     app.use('/api/users', generalLimiter, require('../../routes/userRoutes'));
+    // A customer's saved delivery addresses and their shop orders' steps.
+    app.use('/api/me', generalLimiter, require('../../routes/shopFulfilmentRoutes').customerRouter);
     app.use('/api/stories', generalLimiter, require('../../routes/storyRoutes'));
     app.use('/api/stories', generalLimiter, require('../../routes/storyHighlightRoutes'));
     app.use('/api/loyalty', generalLimiter, require('../../routes/loyaltyRoutes'));
@@ -242,6 +244,10 @@ const BUSINESS_OS_MONEY_ROUTES = Object.freeze([
     ['post', '/orders/:id/refund'],        // refund through the order's escrow
     ['post', '/finance/payout'],           // payout request
     ['post', '/transit/trips/:id/cancel'], // refunds every paid booking on the trip
+    // Shop handover: completes the order (an escrow order's store side), and
+    // the limiter also caps guesses at a customer's six-digit pickup code.
+    ['post', '/shop/orders/handover'],
+    ['post', '/shop/orders/:orderId/handover'],
 ]);
 
 /**
@@ -364,6 +370,7 @@ function mountBusinessOS(app, { businessMoneyLimiter, generalLimiter }) {
     app.use('/api/business-os', require('../../routes/businessOSFinanceRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSInventoryRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSPosRoutes'));
+    app.use('/api/business-os', require('../../routes/shopFulfilmentRoutes').staffRouter);
     app.use('/api/business-os', require('../../routes/businessOSKioskRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSPresenceRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSStayFolioRoutes'));
