@@ -368,6 +368,11 @@ function buildWhere({ category, q, taxonomies, city, region, key }) {
         ],
     });
 
+    // The feed advertises things to buy now: a tracked product with no stock
+    // left is not in it, whatever its shelf setting
+    // (services/productStockDisplay).
+    AND.push(require('../productStockDisplay').inStockWhere());
+
     const after = afterKeyWhere(key);
     if (after) AND.push(after);
 

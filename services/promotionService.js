@@ -480,6 +480,17 @@ async function withdrawUnpaidOrder(prisma, order) {
     });
 }
 
+// The lines a committed order was charged for, as discount input: each
+// line's own unit price (the server's price for the product and its chosen
+// options, set when the order was written) and quantity. Lines with no USDC
+// unit price (a cedi line) are left out; such an order is refused a promotion
+// anyway (see applyPromotionToOrder).
+function orderPromotionLines(order) {
+    return (order?.items || [])
+        .filter((line) => line && line.productId && line.unitPrice != null)
+        .map((line) => ({ productId: line.productId, unitPrice: line.unitPrice, quantity: Number(line.quantity) }));
+}
+
 // A replayed checkout (same idempotency key, same request) whose order is
 // still unpaid and carries no promotion: the first attempt wrote the order but
 // its discount step did not finish (a database error answered 503 "retry
@@ -489,9 +500,7 @@ async function withdrawUnpaidOrder(prisma, order) {
 async function completeReplayedPromotion(prisma, { order, code, customerId, paymentMode, logger }) {
     if (!order?.id || order.status !== 'AWAITING_PAYMENT' || order.promotionId) return { order };
     const codeSent = code != null && String(code).trim() !== '';
-    const items = (order.items || []).map((line) => ({
-        productId: line.productId, unitPrice: line.unitPrice, quantity: line.quantity,
-    }));
+    const items = orderPromotionLines(order);
     let choice;
     try {
         choice = await selectPromotion(prisma, {
@@ -507,6 +516,7 @@ async function completeReplayedPromotion(prisma, { order, code, customerId, paym
 }
 
 module.exports = {
+    orderPromotionLines,
     DISCOUNT_TYPES,
     SCOPES,
     PromotionError,

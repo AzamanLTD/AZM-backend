@@ -453,10 +453,10 @@ describe('USDC charging paths refuse a product with no USDC price', () => {
         const store = read('routes/storefrontRoutes.js');
         expect(store.match(/code: 'USDC_PRICE_UNAVAILABLE'/g)).toHaveLength(2);
         expect(store.indexOf("code: 'USDC_PRICE_UNAVAILABLE'", store.indexOf("router.post('/:businessProfileId/order'")))
-            .toBeLessThan(store.indexOf('amountUsdc: new Prisma.Decimal(String(product.priceUsdc))'));
+            .toBeLessThan(store.indexOf('amountUsdc: line.lineTotal'));
         const integrity = read('routes/storefrontCheckoutIntegrityRoutes.js');
         expect(integrity.indexOf("code: 'USDC_PRICE_UNAVAILABLE'")).toBeGreaterThan(-1);
-        expect(integrity.indexOf("code: 'USDC_PRICE_UNAVAILABLE'")).toBeLessThan(integrity.indexOf('unitPrice: configuredUnitPrice('));
+        expect(integrity.indexOf("code: 'USDC_PRICE_UNAVAILABLE'")).toBeLessThan(integrity.indexOf('validateConfiguredProduct(product, item.variants)'));
     });
 });
 

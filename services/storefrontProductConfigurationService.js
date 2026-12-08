@@ -33,6 +33,9 @@ function normalizedOptionList(options) {
     priceDelta: numeric(option && typeof option === 'object' ? option.priceDelta : 0),
     // The exact path reads this rather than re-widening the rounded Number.
     priceDeltaText: String((option && typeof option === 'object' ? option.priceDelta : 0) ?? 0),
+    // The option's cedi price change, when the business set one. Read only to
+    // tell whether a selection changes a cedi price; nothing here charges it.
+    priceDeltaGhs: option && typeof option === 'object' && option.priceDeltaGhs != null ? String(option.priceDeltaGhs) : null,
   })).filter(option => option.name);
 }
 
@@ -169,8 +172,50 @@ function normalizedSelection(product, selected) {
   return result;
 }
 
+// The options a selection actually picks, each once, in catalogue order.
+function selectedOptions(product, selected) {
+  const selection = selected && typeof selected === 'object' ? selected : {};
+  const picked = [];
+  for (const group of normalizeVariantGroups(product.variants)) {
+    const isSizeGroup = group.name.toLowerCase() === 'size';
+    const chosen = selectionNames(selection[group.name] ?? (isSizeGroup ? selection.size : selection.variant));
+    if (!chosen.length) continue;
+    const option = group.options.find(candidate => candidate.name === chosen[0]);
+    if (option) picked.push(option);
+  }
+  for (const group of normalizeModifierGroups(product.modifierGroups)) {
+    const chosen = new Set(selectionNames(selection[group.name]));
+    for (const option of group.options) {
+      if (chosen.has(option.name)) picked.push(option);
+    }
+  }
+  return picked;
+}
+
+// True when any picked option changes the price, in either currency. A cedi
+// order uses this to refuse a selection it cannot price honestly: option
+// deltas are USDC numbers, and a cedi delta (priceDeltaGhs) is not charged by
+// any checkout yet.
+function selectionChangesPrice(product, selected) {
+  return selectedOptions(product, selected).some(option => (
+    !dec(option.priceDeltaText ?? option.priceDelta).isZero()
+    || (option.priceDeltaGhs != null && !dec(option.priceDeltaGhs).isZero())
+  ));
+}
+
+// "Size: Large · Sauce: Pepper, Chilli" from a normalized selection. Put on the
+// order line's name so every reader (merchant orders, receipts, notifications)
+// shows what was chosen, not only readers of the variants snapshot.
+function selectionLabel(selection) {
+  return Object.entries(selection || {})
+    .map(([group, value]) => `${group}: ${(Array.isArray(value) ? value : [value]).join(', ')}`)
+    .join(' · ');
+}
+
 module.exports = {
   validateConfiguredProduct,
+  selectionChangesPrice,
+  selectionLabel,
   configuredUnitPrice,
   configuredUnitPriceExact,
   normalizedSelection,
