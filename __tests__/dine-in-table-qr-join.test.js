@@ -321,7 +321,12 @@ describe('a customer-opened tab takes customer items', () => {
         const tab = { id: 'tab-qr', businessProfileId: 'bp-1', locationId: 'loc-1', customerId: CUSTOMER, status: 'OPEN', currency: 'GHS' };
         const tx = {
             $queryRawUnsafe: jest.fn(async () => [{ ...tab }]),
-            businessProduct: { findFirst: jest.fn(async () => ({ id: 'p1', name: 'Jollof', priceUsdc: '2', variants: null, modifierGroups: null })) },
+            businessProduct: {
+                findFirst: jest.fn(async () => ({ id: 'p1', name: 'Jollof', priceUsdc: '2', variants: null, modifierGroups: null })),
+                // The sold-out and serving-window check (menuAvailabilityService):
+                // the dish is available, in a section with no serving window.
+                findMany: jest.fn(async () => [{ id: 'p1', isAvailable: true, catalogSection: null }]),
+            },
             dineInTabItem: { create: jest.fn(async ({ data }) => ({ id: 'line-1', ...data })) },
         };
         const prisma = { $transaction: async (fn) => fn(tx) };

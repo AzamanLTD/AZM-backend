@@ -130,6 +130,20 @@ router.post('/locations/:locationId/tables', protect, protectActive, locationCtr
 router.get('/locations/:locationId/tables',  protect,              locationCtrl.listTables);
 router.delete('/tables/:tableId',          protect, protectActive, locationCtrl.deleteTable);
 router.get('/:bizId/locations',                       locationCtrl.getPublicLocations); // public
+// Public: the business's promotions running now (services/promotionService
+// publicPromotionView — no usage counts, usage limits or notes).
+router.get('/:bizId/promotions', async (req, res) => {
+  const prisma = req.app.get('prisma');
+  try {
+    const biz = await prisma.businessProfile.findUnique({ where: { bizId: req.params.bizId }, select: { id: true, isSuspended: true } });
+    if (!biz || biz.isSuspended) return res.status(404).json({ success: false, message: 'Business not found.' });
+    const promotions = await require('../services/promotionService').listActivePromotions(prisma, { businessProfileId: biz.id });
+    return res.json({ success: true, promotions });
+  } catch (err) {
+    logger.error({ err }, '[getPublicPromotions]');
+    return res.status(500).json({ success: false, message: 'We could not load the promotions. Try again.' });
+  }
+});
 router.get('/:bizId/products',                        productCtrl.listProductsByBizId); // public
 
 // ── INVOICE ROUTES ────────────────────────────────────────────────────────────

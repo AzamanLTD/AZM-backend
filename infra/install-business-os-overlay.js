@@ -614,6 +614,15 @@ STATEMENTS.push(`DO $$ BEGIN
 // ── Module 06: BusinessProfile.allowOverbooking ─────────────────────────────
 STATEMENTS.push('ALTER TABLE "BusinessProfile" ADD COLUMN IF NOT EXISTS "allowOverbooking" BOOLEAN NOT NULL DEFAULT false;');
 
+// ── Module 08: promotion applied to a storefront checkout order ─────────────
+// Mirrors prisma/migrations/20261207130000_business_order_promotion and the
+// BusinessOrder.promotionId / promotionCode / discountAmount fields
+// (services/promotionService). Additive and nullable; rerun is a no-op.
+STATEMENTS.push('ALTER TABLE "BusinessOrder" ADD COLUMN IF NOT EXISTS "promotionId" TEXT;');
+STATEMENTS.push('ALTER TABLE "BusinessOrder" ADD COLUMN IF NOT EXISTS "promotionCode" VARCHAR(50);');
+STATEMENTS.push('ALTER TABLE "BusinessOrder" ADD COLUMN IF NOT EXISTS "discountAmount" DECIMAL(20,8);');
+STATEMENTS.push('CREATE INDEX IF NOT EXISTS "BusinessOrder_promotionId_customerId_idx" ON "BusinessOrder"("promotionId", "customerId");');
+
 
 main()
   .catch((e) => {

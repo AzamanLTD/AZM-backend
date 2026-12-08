@@ -110,6 +110,11 @@ const saveVehicleSeatMap = async (prisma, { vehicleId, layout, rows, cols, tierF
         // their counters; holding the rows serializes the two. Locked in id
         // order so two saves cannot deadlock.
         await tx.$executeRaw`SELECT id FROM "TransitTrip" WHERE "vehicleId" = ${vehicleId} ORDER BY id FOR UPDATE`;
+        // A trip reassignment onto this vehicle (services/transitTripReassign)
+        // creates the replacement trip and moves seats onto it while holding
+        // the seat-map row; that trip did not exist for the lock above. Wait
+        // for it here, so the booked-seat check below sees the moved seats.
+        await tx.$executeRaw`SELECT id FROM "TransitSeatMap" WHERE "vehicleId" = ${vehicleId} FOR UPDATE`;
         const lost = await bookedSeatsLost(tx, { vehicleId, layout: clean.layout });
         if (lost.length) {
             throw _err('SEAT_MAP_BOOKED_SEATS',

@@ -21,7 +21,8 @@ function prismaFor({ currency, product, ghsPrice }) {
     const created = [];
     const tx = {
         $queryRawUnsafe: jest.fn(async () => [{ id: 'tab-1', businessProfileId: 'biz-1', locationId: null, customerId: 42, status: 'OPEN', currency }]),
-        businessProduct: { findFirst: jest.fn(async () => product) },
+        // findMany answers the sold-out / serving-window check (nothing refused).
+        businessProduct: { findFirst: jest.fn(async () => product), findMany: jest.fn(async () => []) },
         dineInTabItem: { create: jest.fn(async ({ data }) => { created.push(data); return { id: 'item-1', ...data }; }) },
     };
     jest.spyOn(priceService, 'resolveEffectiveGhsPrices').mockImplementation(async (_c, ids) => {
