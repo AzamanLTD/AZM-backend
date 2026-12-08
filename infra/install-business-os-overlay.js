@@ -356,6 +356,11 @@ STATEMENTS.push(...require('./lib/stayFolioDdl').STAY_FOLIO_DDL);
 // Catalogue-guarded. See infra/lib/shopShelvesDdl.js.
 STATEMENTS.push(...require('./lib/shopShelvesDdl').SHOP_SHELVES_DDL);
 
+// ── The waiter's floor (2026-12-08) ──────────────────────────────────────────
+// DineInTab.waiterUserId / waiterAssignedAt: the waiter looking after a table.
+// Catalogue-guarded. See infra/lib/waiterFloorDdl.js.
+STATEMENTS.push(...require('./lib/waiterFloorDdl').WAITER_FLOOR_DDL);
+
 // ── Phone pairing (2026-12-08) ───────────────────────────────────────────────
 // DevicePairing: a staff phone paired to a portal session for a shift.
 // Catalogue-guarded. See infra/lib/devicePairingDdl.js.
