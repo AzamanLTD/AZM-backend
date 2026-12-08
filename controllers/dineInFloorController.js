@@ -1,0 +1,178 @@
+// controllers/dineInFloorController.js
+// =============================================================================
+// The waiter's phone: /api/dine-in/floor (services/dineInFloorService.js).
+//
+// Every route runs after requirePermission, which resolved the caller's own
+// business (req.businessProfileId: the owner's business or the active
+// employment, never a value the client sends) and rights
+// (req.resolvedPermissions). Refusals carry a code.
+// =============================================================================
+'use strict';
+
+const floor = require('../services/dineInFloorService');
+const dineInTabService = require('../services/dineInTabService');
+const logger = require('../src/config/logger');
+
+const prismaOf = (req) => req.prisma || req.app.get('prisma');
+const ioOf = (req) => (req.app && typeof req.app.get === 'function' ? (req.app.get('socketio') || req.app.get('io')) : undefined);
+
+function refuse(res, err, where) {
+    if (err && err.code && err.statusCode) {
+        return res.status(err.statusCode).json({
+            success: false,
+            code: err.code,
+            message: err.message,
+            ...(err.waiter !== undefined ? { waiter: err.waiter } : {}),
+        });
+    }
+    logger.error({ err }, `[dineInFloor.${where}] failed`);
+    return res.status(500).json({ success: false, message: 'The floor could not be reached just now. Try again.' });
+}
+
+const handle = (where, fn) => async (req, res) => {
+    try {
+        await fn(req, res, prismaOf(req));
+    } catch (err) {
+        refuse(res, err, where);
+    }
+};
+
+exports.getFloor = handle('getFloor', async (req, res, prisma) => {
+    const out = await floor.readFloor(prisma, {
+        businessProfileId: req.businessProfileId,
+        userId: req.user.id,
+        permissions: req.resolvedPermissions || [],
+        locationId: typeof req.query.locationId === 'string' ? req.query.locationId : null,
+    });
+    res.json({ success: true, floor: out });
+});
+
+exports.getMenu = handle('getMenu', async (req, res, prisma) => {
+    const menu = await floor.readMenu(prisma, {
+        businessProfileId: req.businessProfileId,
+        locationId: typeof req.query.locationId === 'string' ? req.query.locationId : null,
+    });
+    res.json({ success: true, menu });
+});
+
+exports.getTable = handle('getTable', async (req, res, prisma) => {
+    const table = await floor.readTable(prisma, req.businessProfileId, req.params.tabId, req.user.id);
+    res.json({ success: true, table });
+});
+
+// Seat guests from the waiter's phone: opens a cedi tab at a table (or a
+// walk-in tab) and makes the caller its waiter.
+exports.openTable = handle('openTable', async (req, res, prisma) => {
+    const body = req.body || {};
+    // The phone names the table; its branch is the table's own.
+    let locationId = typeof body.locationId === 'string' ? body.locationId : undefined;
+    if (!locationId && typeof body.tableId === 'string' && body.tableId) {
+        const table = await prisma.businessTable.findFirst({
+            where: { id: body.tableId, location: { businessProfileId: req.businessProfileId } },
+            select: { locationId: true },
+        });
+        if (!table) return res.status(404).json({ success: false, code: 'TABLE_NOT_FOUND', message: 'Table not found.' });
+        locationId = table.locationId;
+    }
+    let opened;
+    try {
+        opened = await dineInTabService.openTab(prisma, {
+            businessProfileId: req.businessProfileId,
+            customerAzamanId: body.customerAzamanId,
+            locationId,
+            tableId: body.tableId,
+            currency: 'GHS',
+            walkIn: body.walkIn === true ? true : undefined,
+            guestLabel: body.guestLabel,
+            io: ioOf(req),
+        });
+    } catch (err) {
+        const status = err.code === 'TABLE_NOT_CLEARED' ? 409 : 400;
+        return res.status(status).json({ success: false, code: err.code || 'TAB_NOT_OPENED', message: err.message });
+    }
+    const tabId = opened?.id || opened?.tab?.id;
+    if (!tabId) return res.status(201).json({ success: true, table: null });
+    const table = await floor.claim(prisma, { businessProfileId: req.businessProfileId, tabId, userId: req.user.id });
+    res.status(201).json({ success: true, table });
+});
+
+exports.claim = handle('claim', async (req, res, prisma) => {
+    const table = await floor.claim(prisma, { businessProfileId: req.businessProfileId, tabId: req.params.tabId, userId: req.user.id });
+    res.json({ success: true, table });
+});
+
+exports.release = handle('release', async (req, res, prisma) => {
+    const table = await floor.release(prisma, { businessProfileId: req.businessProfileId, tabId: req.params.tabId, userId: req.user.id });
+    res.json({ success: true, table });
+});
+
+exports.assign = handle('assign', async (req, res, prisma) => {
+    const body = req.body || {};
+    if (!Object.prototype.hasOwnProperty.call(body, 'waiterUserId')) {
+        return res.status(400).json({ success: false, code: 'INVALID_INPUT', message: 'waiterUserId is required (a user id, or null for nobody).' });
+    }
+    const table = await floor.assign(prisma, {
+        businessProfileId: req.businessProfileId,
+        tabId: req.params.tabId,
+        waiterUserId: body.waiterUserId,
+        actorId: req.user.id,
+    });
+    res.json({ success: true, table });
+});
+
+// Add a dish for the table (the waiter takes the order). Cedi tabs price it
+// from the dish's confirmed cedi price; the kitchen routing then applies.
+exports.addItem = handle('addItem', async (req, res, prisma) => {
+    const body = req.body || {};
+    if (typeof body.productId !== 'string' || !body.productId) {
+        return res.status(400).json({ success: false, code: 'INVALID_INPUT', message: 'productId is required.' });
+    }
+    try {
+        await dineInTabService.addItem(prisma, {
+            businessProfileId: req.businessProfileId,
+            tabId: req.params.tabId,
+            userId: req.user.id,
+            productId: body.productId,
+            quantity: body.quantity,
+            io: ioOf(req),
+        });
+    } catch (err) {
+        const code = err.code || (/not found/i.test(err.message) ? 'TAB_NOT_FOUND' : 'ITEM_NOT_ADDED');
+        const status = code === 'TAB_NOT_FOUND' ? 404
+            : (code === 'GHS_PRICE_UNAVAILABLE' || code === 'GHS_OPTION_PRICE_UNAVAILABLE') ? 422
+                : (err.statusCode || 400);
+        return res.status(status).json({ success: false, code, message: err.message });
+    }
+    const table = await floor.readTable(prisma, req.businessProfileId, req.params.tabId, req.user.id);
+    res.status(201).json({ success: true, table });
+});
+
+exports.confirm = handle('confirm', async (req, res, prisma) => {
+    const out = await floor.confirmToKitchen(prisma, {
+        businessProfileId: req.businessProfileId,
+        tabId: req.params.tabId,
+        orderIds: req.body?.orderIds,
+        actorId: req.user.id,
+    });
+    res.json({ success: true, ...out });
+});
+
+exports.decline = handle('decline', async (req, res, prisma) => {
+    const out = await floor.declineTicket(prisma, {
+        businessProfileId: req.businessProfileId,
+        tabId: req.params.tabId,
+        orderId: req.params.orderId,
+        actorId: req.user.id,
+    });
+    res.json({ success: true, ...out });
+});
+
+exports.serve = handle('serve', async (req, res, prisma) => {
+    const out = await floor.serve(prisma, {
+        businessProfileId: req.businessProfileId,
+        tabId: req.params.tabId,
+        items: req.body?.items,
+        actorId: req.user.id,
+    });
+    res.json({ success: true, ...out });
+});

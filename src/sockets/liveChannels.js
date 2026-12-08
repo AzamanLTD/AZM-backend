@@ -52,11 +52,18 @@ const EVENTS = Object.freeze({
     TAB_KITCHEN_UPDATED: 'tab_kitchen_updated',
     DINE_IN_ITEM_ADDED: 'dine_in_item_added',
     TRIP_UPDATED: 'trip_updated',
+    // The waiter's phone (services/dineInFloorService.js): sent to the
+    // waiter's own user_<id> room, and FLOOR_TAB_UPDATED to the kitchen rooms.
+    WAITER_PASS_READY: 'waiter_pass_ready',
+    WAITER_CONFIRM_NEEDED: 'waiter_confirm_needed',
+    FLOOR_TAB_UPDATED: 'floor_tab_updated',
 });
 
-const KITCHEN_RIGHTS = ['restaurant.kitchen.view', 'restaurant.dinein.manage'];
-const TAB_RIGHTS = ['restaurant.dinein.manage', 'restaurant.kitchen.view'];
-const TABLE_RIGHTS = ['restaurant.dinein.manage', 'restaurant.tables.manage'];
+// restaurant.floor.serve: a waiter's phone follows the kitchen, its tabs and
+// its tables like the counter does.
+const KITCHEN_RIGHTS = ['restaurant.kitchen.view', 'restaurant.dinein.manage', 'restaurant.floor.serve'];
+const TAB_RIGHTS = ['restaurant.dinein.manage', 'restaurant.kitchen.view', 'restaurant.floor.serve'];
+const TABLE_RIGHTS = ['restaurant.dinein.manage', 'restaurant.tables.manage', 'restaurant.floor.serve'];
 const TRIP_RIGHTS = ['transit.trips.view', 'transit.trips.manage'];
 
 const safeEmit = (target, event, payload) => {
@@ -109,6 +116,12 @@ function emitTab(tab, event, payload) {
         tab.tableId ? ROOMS.table(tab.tableId) : null,
         tab.customerId != null ? ROOMS.user(tab.customerId) : null,
     ], event, payload);
+}
+
+// One person's own room (the waiter's buzz).
+function emitUser(userId, event, payload) {
+    if (userId == null) return;
+    emitToRooms([ROOMS.user(userId)], event, payload);
 }
 
 function emitTrip(tripId, payload) {
@@ -251,6 +264,7 @@ module.exports = {
     emitKitchen,
     emitKitchenEverywhere,
     emitTab,
+    emitUser,
     emitTrip,
     registerLiveChannelHandlers,
     _internal: { authorizeKitchen, authorizeTab, authorizeTable, authorizeTrip, kitchenRooms },

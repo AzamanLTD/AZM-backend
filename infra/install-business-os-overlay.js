@@ -356,6 +356,11 @@ STATEMENTS.push(...require('./lib/stayFolioDdl').STAY_FOLIO_DDL);
 // Catalogue-guarded. See infra/lib/shopShelvesDdl.js.
 STATEMENTS.push(...require('./lib/shopShelvesDdl').SHOP_SHELVES_DDL);
 
+// ── The waiter's floor (2026-12-08) ──────────────────────────────────────────
+// DineInTab.waiterUserId / waiterAssignedAt: the waiter looking after a table.
+// Catalogue-guarded. See infra/lib/waiterFloorDdl.js.
+STATEMENTS.push(...require('./lib/waiterFloorDdl').WAITER_FLOOR_DDL);
+
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction
 //  because ALTER TYPE ADD VALUE must not be in a transaction block, and DO
