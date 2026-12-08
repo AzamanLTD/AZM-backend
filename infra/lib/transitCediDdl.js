@@ -17,6 +17,8 @@
 //     not negative.
 //   • TransitSeatHold: a seat held for a passenger while they pay, unique per
 //     trip + seat, counted only until it expires.
+//   • TransitSeatHoldTally: how many fresh holds a passenger has started on a
+//     trip (capped), keyed by trip + passenger.
 //
 // Applied by infra/install-business-os-overlay.js, which runs in the release
 // chain AND at every boot (src/boot/businessOS.js). As in tableScanDdl.js,
@@ -98,6 +100,15 @@ const TRANSIT_CEDI_DDL = Object.freeze([
     'CREATE INDEX IF NOT EXISTS "TransitSeatHold_holdGroup_idx" ON "TransitSeatHold"("holdGroup");',
     'CREATE INDEX IF NOT EXISTS "TransitSeatHold_customerId_idx" ON "TransitSeatHold"("customerId");',
     'CREATE INDEX IF NOT EXISTS "TransitSeatHold_expiresAt_idx" ON "TransitSeatHold"("expiresAt");',
+    `CREATE TABLE IF NOT EXISTS "TransitSeatHoldTally" (
+    "tripId" TEXT NOT NULL,
+    "customerId" INTEGER NOT NULL,
+    "holds" INTEGER NOT NULL DEFAULT 0,
+    "firstHeldAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "lastHeldAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "TransitSeatHoldTally_pkey" PRIMARY KEY ("tripId","customerId"),
+    CONSTRAINT "TransitSeatHoldTally_tripId_fkey" FOREIGN KEY ("tripId") REFERENCES "TransitTrip"("id") ON DELETE CASCADE ON UPDATE CASCADE
+  );`,
 ]);
 
 module.exports = { TRANSIT_CEDI_DDL };

@@ -5097,6 +5097,7 @@ model TransitTrip {
   bookings          TransitBooking[]
   seats             TransitBookingSeat[]
   seatHolds         TransitSeatHold[]
+  seatHoldTallies   TransitSeatHoldTally[]
   cargoParcels      CargoParcel[]
   driverAssignments DriverAssignment[]
 
@@ -5138,6 +5139,22 @@ model TransitSeatHold {
   @@index([holdGroup])
   @@index([customerId])
   @@index([expiresAt])
+}
+
+/// How many fresh seat holds a passenger has started on a trip. A hold that is
+/// still live is changed in place and keeps its expiry; only a hold started
+/// after the last one ended counts. Capped per passenger per trip, so nobody
+/// keeps seats blocked by holding again and again; a booking clears it.
+model TransitSeatHoldTally {
+  tripId      String
+  customerId  Int
+  holds       Int      @default(0)
+  firstHeldAt DateTime @default(now())
+  lastHeldAt  DateTime @default(now())
+
+  trip TransitTrip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@id([tripId, customerId])
 }
 
 model TransitBookingSeat {

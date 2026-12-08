@@ -133,6 +133,35 @@ describe('seat hold input', () => {
     });
 });
 
+describe('the hold route', () => {
+    test('is rate-limited per person before the controller runs', () => {
+        const { seatHoldLimiter } = require('../middleware/rateLimitMiddleware');
+        const router = require('../routes/marketplaceRoutes');
+        const layer = router.stack.find((l) => l.route && l.route.path === '/transit/trips/:id/holds' && l.route.methods.post);
+        const handles = layer.route.stack.map((l) => l.handle);
+        const ctrl = require('../controllers/marketplaceController');
+        expect(handles).toContain(seatHoldLimiter);
+        expect(handles.indexOf(seatHoldLimiter)).toBeLessThan(handles.indexOf(ctrl.holdTripSeats));
+    });
+
+    test('allows a handful of holds per person and refuses the rest', async () => {
+        const limits = require('../middleware/rateLimitMiddleware');
+        expect(limits.TIERS).toContain('seatHold');
+        const express = require('express');
+        const request = require('supertest');
+        const app = express();
+        app.set('trust proxy', false);
+        app.post('/h', (req, res, next) => { req.user = { id: 424242 }; next(); }, limits.seatHoldLimiter, (req, res) => res.json({ ok: true }));
+        const codes = [];
+        for (let i = 0; i < 21; i += 1) {
+            // eslint-disable-next-line no-await-in-loop
+            codes.push((await request(app).post('/h')).status);
+        }
+        expect(codes.slice(0, 20).every((c) => c === 200)).toBe(true);
+        expect(codes[20]).toBe(429);
+    });
+});
+
 describe('one trip', () => {
     const ctrl = require('../controllers/marketplaceController');
     const call = async (trip) => {

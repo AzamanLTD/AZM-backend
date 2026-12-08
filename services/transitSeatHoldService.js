@@ -19,6 +19,14 @@
 //     passenger's live hold.
 //   • An expired row is ignored everywhere and removed by the next hold on
 //     that seat, inside the same lock, so no sweeper is needed for safety.
+//
+// How seats cannot be kept blocked by holding again and again:
+//   • A passenger who changes seats while their hold is live keeps the hold's
+//     id and its expiry: picking again never adds time.
+//   • A fresh hold (none live) is counted per passenger per trip
+//     (TransitSeatHoldTally); after MAX_FRESH_HOLDS_PER_TRIP the passenger can
+//     still book, but not hold again. Booking clears the count.
+//   • The hold route is rate-limited per person (seatHoldLimiter).
 // =============================================================================
 'use strict';
 
@@ -27,6 +35,7 @@ const { bookableSeatIds } = require('./transitSeatLayout');
 
 const HOLD_MINUTES = 8;
 const MAX_SEATS_PER_HOLD = 10;
+const MAX_FRESH_HOLDS_PER_TRIP = 3;
 const CLOSED_TRIP_STATUSES = ['CANCELLED', 'DEPARTED', 'COMPLETED', 'ARRIVED'];
 
 const _err = (code, message, httpStatus = 409, extra = {}) =>
@@ -69,12 +78,15 @@ const assertSeatsFree = async (db, { tripId, seatIds, customerId, now = new Date
 const consumeForBookingTx = async (tx, { tripId, seatIds, customerId, now = new Date() }) => {
     await assertSeatsFree(tx, { tripId, seatIds, customerId, now });
     await tx.transitSeatHold.deleteMany({ where: { tripId, customerId } });
+    await tx.transitSeatHoldTally.deleteMany({ where: { tripId, customerId } });
 };
 
 /**
  * Hold seats for a passenger. Replaces the passenger's earlier hold on this
- * trip (one hold per passenger per trip). Returns { id, tripId, seatIds,
- * expiresAt, minutes }.
+ * trip (one hold per passenger per trip); while that hold is live the new
+ * seats keep its id and its expiry. A fresh hold is refused with HOLD_LIMIT
+ * (429) after MAX_FRESH_HOLDS_PER_TRIP on this trip. Returns { id, tripId,
+ * seatIds, expiresAt, minutes }.
  */
 const holdSeats = async (prisma, { tripId, customerId, seatIds, now = () => new Date() }) => {
     if (!tripId) throw _err('BAD_REQUEST', 'tripId is required.', 400);
@@ -114,16 +126,47 @@ const holdSeats = async (prisma, { tripId, customerId, seatIds, now = () => new 
             }
             await assertSeatsFree(tx, { tripId, seatIds, customerId, now: at });
 
+            // A live hold of this passenger's: the new seats take its place
+            // with the same id and expiry (picking again never adds time).
+            const current = await tx.transitSeatHold.findFirst({
+                where: { tripId, customerId, ..._live(at) },
+                orderBy: { expiresAt: 'asc' },
+                select: { holdGroup: true, expiresAt: true },
+            });
+            let holdGroup;
+            let expiresAt;
+            if (current) {
+                holdGroup = current.holdGroup;
+                expiresAt = current.expiresAt;
+            } else {
+                // A fresh hold: counted, and capped per passenger per trip.
+                const tally = await tx.transitSeatHoldTally.findUnique({
+                    where: { tripId_customerId: { tripId, customerId } },
+                    select: { holds: true },
+                });
+                if (tally && tally.holds >= MAX_FRESH_HOLDS_PER_TRIP) {
+                    throw _err('HOLD_LIMIT',
+                        `You have held seats on this coach ${tally.holds} times. Book the seats now, or pick another departure.`,
+                        429);
+                }
+                await tx.transitSeatHoldTally.upsert({
+                    where: { tripId_customerId: { tripId, customerId } },
+                    create: { tripId, customerId, holds: 1, firstHeldAt: at, lastHeldAt: at },
+                    update: { holds: { increment: 1 }, lastHeldAt: at },
+                });
+                holdGroup = randomUUID();
+                expiresAt = new Date(at.getTime() + HOLD_MINUTES * 60 * 1000);
+            }
+
             // The passenger's earlier hold on this trip, and dead holds on these seats.
             await tx.transitSeatHold.deleteMany({ where: { tripId, customerId } });
             await tx.transitSeatHold.deleteMany({ where: { tripId, seatId: { in: seatIds }, expiresAt: { lte: at } } });
 
-            const holdGroup = randomUUID();
-            const expiresAt = new Date(at.getTime() + HOLD_MINUTES * 60 * 1000);
             await tx.transitSeatHold.createMany({
                 data: seatIds.map((seatId) => ({ tripId, seatId, customerId, holdGroup, expiresAt })),
             });
-            return { id: holdGroup, tripId, seatIds: [...seatIds], expiresAt, minutes: HOLD_MINUTES };
+            const minutes = Math.max(0, Math.ceil((expiresAt.getTime() - at.getTime()) / 60000));
+            return { id: holdGroup, tripId, seatIds: [...seatIds], expiresAt, minutes };
         });
     } catch (err) {
         if (err && err.code === 'P2002') {
@@ -147,6 +190,6 @@ const sweepExpiredHolds = async (prisma, { now = new Date() } = {}) => {
 };
 
 module.exports = {
-    HOLD_MINUTES, MAX_SEATS_PER_HOLD, liveHolds, assertSeatsFree, consumeForBookingTx,
+    HOLD_MINUTES, MAX_SEATS_PER_HOLD, MAX_FRESH_HOLDS_PER_TRIP, liveHolds, assertSeatsFree, consumeForBookingTx,
     holdSeats, releaseHold, sweepExpiredHolds,
 };

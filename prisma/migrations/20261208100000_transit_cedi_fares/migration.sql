@@ -44,3 +44,15 @@ CREATE INDEX "TransitSeatHold_holdGroup_idx" ON "TransitSeatHold"("holdGroup");
 CREATE INDEX "TransitSeatHold_customerId_idx" ON "TransitSeatHold"("customerId");
 CREATE INDEX "TransitSeatHold_expiresAt_idx" ON "TransitSeatHold"("expiresAt");
 ALTER TABLE "TransitSeatHold" ADD CONSTRAINT "TransitSeatHold_tripId_fkey" FOREIGN KEY ("tripId") REFERENCES "TransitTrip"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- TransitSeatHoldTally: how many fresh holds a passenger has started on a
+-- trip (capped per passenger per trip; a booking clears it).
+CREATE TABLE "TransitSeatHoldTally" (
+    "tripId" TEXT NOT NULL,
+    "customerId" INTEGER NOT NULL,
+    "holds" INTEGER NOT NULL DEFAULT 0,
+    "firstHeldAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "lastHeldAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "TransitSeatHoldTally_pkey" PRIMARY KEY ("tripId","customerId")
+);
+ALTER TABLE "TransitSeatHoldTally" ADD CONSTRAINT "TransitSeatHoldTally_tripId_fkey" FOREIGN KEY ("tripId") REFERENCES "TransitTrip"("id") ON DELETE CASCADE ON UPDATE CASCADE;

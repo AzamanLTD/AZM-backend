@@ -9,6 +9,7 @@ const logger = require('../src/config/logger');
 const express = require('express');
 const router = express.Router();
 const { protect } = require('../middleware/authMiddleware');
+const { seatHoldLimiter } = require('../middleware/rateLimitMiddleware');
 const ctrl = require('../controllers/marketplaceController');
 const hotelCtrl = require('../controllers/hotelMarketplaceController');
 const { require2FA } = require('../middleware/require2FA');
@@ -70,7 +71,9 @@ router.get('/transit/trips', protect, ctrl.listTransitTrips);
 router.get('/transit/search', protect, ctrl.searchTransitDepartures);
 router.get('/transit/search/days', protect, ctrl.transitSearchDays);
 router.get('/transit/places', protect, ctrl.transitPlaces);
-router.post('/transit/trips/:id/holds', protect, ctrl.holdTripSeats);
+// Rate-limited per person; fresh holds are also capped per trip
+// (services/transitSeatHoldService).
+router.post('/transit/trips/:id/holds', protect, seatHoldLimiter, ctrl.holdTripSeats);
 router.delete('/transit/holds/:holdId', protect, ctrl.releaseTripSeatHold);
 router.get('/transit/trips/:id/seats', protect, ctrl.getTripSeats);
 router.get('/transit/trips/:id', protect, ctrl.getTransitTrip);

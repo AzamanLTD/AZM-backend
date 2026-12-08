@@ -18,6 +18,8 @@
 //   H2. A booking is refused for a seat another passenger holds; the
 //       holder's own booking uses up their hold.
 //   H3. An expired hold no longer counts; releasing frees the seat.
+//   H4. Holding again while a hold is live keeps its id and expiry; fresh
+//       holds are capped per passenger per trip; booking clears the count.
 //   S1. Search: past departures hidden, nearly full flagged, cedi "from".
 // Every cedi wallet and hold is reconciled against the ledger.
 // =============================================================================
@@ -256,6 +258,44 @@ run('ride cedi fares, holds and search (PostgreSQL)', () => {
         expect(await holds.releaseHold(db, { holdId: taken.id, customerId: other.id })).toEqual({ released: 1 });
         const again = await holds.holdSeats(db, { tripId: trip.id, customerId: customer.id, seatIds: ['2D'] });
         expect(again.seatIds).toEqual(['2D']);
+    });
+
+    test('H4: re-holding never adds time; fresh holds are capped per trip; a booking clears the count', async () => {
+        const { trip, customer, other } = await seed();
+        const first = await holds.holdSeats(db, { tripId: trip.id, customerId: customer.id, seatIds: ['2A'] });
+        const t0 = new Date(first.expiresAt).getTime();
+        // Changing seats while the hold is live: same hold, same expiry.
+        const moved = await holds.holdSeats(db, { tripId: trip.id, customerId: customer.id, seatIds: ['2B', '2C'] });
+        expect(moved.id).toBe(first.id);
+        expect(new Date(moved.expiresAt).getTime()).toBe(t0);
+        const later = await holds.holdSeats(db, { tripId: trip.id, customerId: customer.id, seatIds: ['2B'] });
+        expect(new Date(later.expiresAt).getTime()).toBe(t0);
+        expect(await db.transitSeatHold.count({ where: { tripId: trip.id, customerId: customer.id } })).toBe(1);
+        expect((await db.transitSeatHoldTally.findUnique({ where: { tripId_customerId: { tripId: trip.id, customerId: customer.id } } })).holds).toBe(1);
+
+        // Each time the hold runs out and a fresh one starts, it counts.
+        const expire = () => db.transitSeatHold.updateMany({ where: { tripId: trip.id, customerId: customer.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
+        for (let n = 2; n <= holds.MAX_FRESH_HOLDS_PER_TRIP; n += 1) {
+            // eslint-disable-next-line no-await-in-loop
+            await expire();
+            // eslint-disable-next-line no-await-in-loop
+            const fresh = await holds.holdSeats(db, { tripId: trip.id, customerId: customer.id, seatIds: ['2B'] });
+            expect(fresh.id).not.toBe(first.id);
+        }
+        await expire();
+        await expect(holds.holdSeats(db, { tripId: trip.id, customerId: customer.id, seatIds: ['2B'] }))
+            .rejects.toMatchObject({ code: 'HOLD_LIMIT', httpStatus: 429 });
+        // The cap is this passenger's on this trip only: the seat is free for others.
+        const theirs = await holds.holdSeats(db, { tripId: trip.id, customerId: other.id, seatIds: ['2B'] });
+        expect(theirs.seatIds).toEqual(['2B']);
+        await holds.releaseHold(db, { holdId: theirs.id, customerId: other.id });
+
+        // Holding is capped, booking is not; a booking clears the count.
+        const res = await payGhs(trip.id, customer.id, ['2D']);
+        expect(res.booking.status).toBe('CONFIRMED');
+        expect(await db.transitSeatHoldTally.count({ where: { tripId: trip.id, customerId: customer.id } })).toBe(0);
+        const after = await holds.holdSeats(db, { tripId: trip.id, customerId: customer.id, seatIds: ['2B'] });
+        expect(after.seatIds).toEqual(['2B']);
     });
 
     test('S1: search hides departures that have left and flags nearly full trips', async () => {
