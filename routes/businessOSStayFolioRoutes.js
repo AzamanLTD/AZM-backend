@@ -13,6 +13,14 @@
 //   POST /hotel/stays/:reservationId/settle-cash   hotel.folio.settle
 //        { cashReceived, tipAmount, idempotencyKey } paid in cash at the desk
 //
+//   GET  /hotel/stay-extras    hotel.rates.manage or hotel.front_desk.manage
+//   PUT  /hotel/stay-extras    hotel.rates.manage
+//        { lateCheckout: { priceGhs, until } | null,
+//          earlyCheckIn: { priceGhs, from } | null }
+//        the hotel's own prices for late checkout and early check-in, which
+//        guests take in the app (services/stayRequestService). null stops
+//        offering one.
+//
 // Every right here can be given to any member of staff (Team), within the
 // giver's own rights. Writes refuse with STAY_FOLIO_DISABLED while
 // GlobalSettings.stayFolioEnabled is off; the read answers enabled: false.
@@ -26,11 +34,13 @@ const { requirePermission } = require('../middleware/requirePermission');
 const { audit } = require('../utils/audit');
 const logger = require('../src/config/logger');
 const folio = require('../services/stayFolioService');
+const stayRequests = require('../services/stayRequestService');
 
 const router = express.Router();
 
 // Signed in and an active account, as every Business OS router.
 router.use('/hotel/stays', protect, protectActive);
+router.use('/hotel/stay-extras', protect, protectActive);
 
 const getPrisma = (req) => req.app.get('prisma');
 const getIo = (req) => (req.app && typeof req.app.get === 'function' ? (req.app.get('socketio') || req.app.get('io')) : undefined);
@@ -146,6 +156,29 @@ router.post('/hotel/stays/:reservationId/settle-cash', requirePermission('hotel.
         ...(result.duplicate ? { message: 'Duplicate (idempotent)' } : {}),
         data: await folio.getStaffBill(prisma, { reservationId: req.params.reservationId, businessProfileId: bpId }),
     });
+}));
+
+router.get('/hotel/stay-extras', requirePermission(['hotel.rates.manage', 'hotel.front_desk.manage']), handle(async (req, res, prisma, bpId) => {
+    const extras = await stayRequests.getHotelExtras(prisma, bpId);
+    return res.json({ success: true, data: extras });
+}));
+
+router.put('/hotel/stay-extras', requirePermission('hotel.rates.manage'), handle(async (req, res, prisma, bpId) => {
+    const before = await stayRequests.getHotelExtras(prisma, bpId);
+    const extras = await stayRequests.setHotelExtras(prisma, {
+        businessProfileId: bpId,
+        lateCheckout: req.body?.lateCheckout ?? null,
+        earlyCheckIn: req.body?.earlyCheckIn ?? null,
+    });
+    await audit(prisma, {
+        actorId: req.user.id,
+        action: 'HOTEL_STAY_EXTRAS_SET',
+        targetType: 'BusinessProfile',
+        targetId: bpId,
+        metadata: { businessProfileId: bpId, before, after: extras },
+        ipAddress: req.ip || null,
+    }).catch(() => null);
+    return res.json({ success: true, data: extras });
 }));
 
 module.exports = router;

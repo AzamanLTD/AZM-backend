@@ -144,6 +144,30 @@ async function ensureRoomBill(tx, { reservation, room, actorId = null }) {
             },
         });
     }
+    // Early check-in the guest asked for before arriving, at the hotel's
+    // price then (services/stayRequestService): it goes on the bill now.
+    const meta = reservation.metadata && typeof reservation.metadata === 'object' ? reservation.metadata : {};
+    const early = meta.earlyCheckIn;
+    if (early && early.status === 'REQUESTED' && typeof early.priceGhs === 'string' && D(early.priceGhs).gt(0)) {
+        const business = await tx.businessProfile.findUnique({
+            where: { id: reservation.businessProfileId },
+            select: { userId: true },
+        });
+        await tx.dineInTabItem.create({
+            data: {
+                dineInTabId: tab.id,
+                productId: null,
+                name: `Early check-in from ${early.from}`.slice(0, 200),
+                quantity: 1,
+                ...ghsLineData(BigInt(D(early.priceGhs).times(100).toFixed(0)), 1),
+                addedBy: actorId ?? business?.userId ?? reservation.customerId,
+            },
+        });
+        await tx.reservation.update({
+            where: { id: reservation.id },
+            data: { metadata: { ...meta, earlyCheckIn: { ...early, status: 'POSTED', postedAt: new Date().toISOString() } } },
+        });
+    }
     return tab;
 }
 
