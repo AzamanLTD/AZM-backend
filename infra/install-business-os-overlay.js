@@ -361,6 +361,11 @@ STATEMENTS.push(...require('./lib/shopShelvesDdl').SHOP_SHELVES_DDL);
 // Catalogue-guarded. See infra/lib/waiterFloorDdl.js.
 STATEMENTS.push(...require('./lib/waiterFloorDdl').WAITER_FLOOR_DDL);
 
+// ── Phone pairing (2026-12-08) ───────────────────────────────────────────────
+// DevicePairing: a staff phone paired to a portal session for a shift.
+// Catalogue-guarded. See infra/lib/devicePairingDdl.js.
+STATEMENTS.push(...require('./lib/devicePairingDdl').DEVICE_PAIRING_DDL);
+
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction
 //  because ALTER TYPE ADD VALUE must not be in a transaction block, and DO

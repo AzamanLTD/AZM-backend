@@ -8391,3 +8391,33 @@ model PresenceEvent {
   @@unique([userId, dedupeKey])
   @@index([locationId, occurredAt])
 }
+
+// A phone paired to a portal session as its companion for a shift
+// (2026-12-08). The portal shows a QR (the token, stored only as its SHA-256);
+// a staff member of the same business scans it in the app and the phone then
+// sends what it scans (barcodes, customers' QR codes) straight into that
+// portal page. PENDING lasts two minutes; PAIRED lasts until endsAt (a shift,
+// at most 12 hours) or until the portal or the phone ends it. Plain columns,
+// no foreign keys, like the other business-os overlay tables.
+model DevicePairing {
+  id                String    @id @default(uuid())
+  businessProfileId String
+  createdById       Int
+  label             String    @db.VarChar(60)
+  tokenHash         String    @unique @db.VarChar(64)
+  status            String    @default("PENDING") @db.VarChar(16)
+  expiresAt         DateTime
+  staffUserId       Int?
+  deviceName        String?   @db.VarChar(60)
+  pairedAt          DateTime?
+  endsAt            DateTime?
+  endedAt           DateTime?
+  endedById         Int?
+  lastScanAt        DateTime?
+  scanCount         Int       @default(0)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([businessProfileId, status])
+  @@index([staffUserId, status])
+}

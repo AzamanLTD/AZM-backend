@@ -47,6 +47,9 @@ and `businessOrder { id, orderRef, status, customer { id, username } }`.
 | `waiter_confirm_needed` | same as `waiter_pass_ready` | the table's waiter's `user_<id>` | a new PENDING ticket waits for their confirmation (routing CONFIRM); also a push notification |
 | `floor_tab_updated` | `{ businessProfileId, locationId, tabId, waiter: { id, username } \| null }` | kitchen | a table was taken, given back or given to another waiter |
 | `trip_updated` | `{ tripId, status, departureAt, arrivalAt }` | `transit_trip_<id>` | the operator changed the trip |
+| `device_paired` | `{ pairing }` | the `user_<id>` of the portal user who showed the code | a staff phone claimed the pairing code |
+| `device_ended` | `{ pairing }` | that portal user's `user_<id>`, and the phone user's `user_<id>` | the portal or the phone ended the pairing |
+| `device_scan` | `{ pairingId, label, kind: 'BARCODE'\|'QR', value, staffUserId, staffName, at }` | that portal user's `user_<id>` | the paired phone scanned something; the scan itself is not stored |
 
 Earlier events (`order_*`, `balance_update`, trade, chat, `biz_notification`,
 `transit_booking_update`, ...) are unchanged.

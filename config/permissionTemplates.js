@@ -17,6 +17,7 @@ const PERMISSION_KEYS = {
     { key: 'settings.manage',        label: 'Manage business settings',  module: 'Governance' },
     { key: 'locations.manage',        label: 'Manage locations',          module: 'Governance' },
     { key: 'audit.view',              label: 'View activity log',         module: 'Governance' },
+    { key: 'devices.manage',          label: 'Pair staff phones to the portal and end them', module: 'Governance' },
   ],
   employees: [
     { key: 'employees.view',          label: 'View employees',            module: 'Workforce' },
@@ -156,7 +157,7 @@ const ROLE_TEMPLATES = {
     label: 'General Manager',
     description: 'Full operational access across all locations, except business deletion and billing changes.',
     permissions: [
-      'locations.manage', 'audit.view',
+      'locations.manage', 'audit.view', 'devices.manage',
       'employees.view', 'employees.create', 'employees.update', 'employees.terminate',
       'employees.permissions',
       'shifts.view', 'shifts.create', 'shifts.publish', 'shifts.update', 'shifts.delete',
@@ -194,6 +195,7 @@ const ROLE_TEMPLATES = {
     label: 'Branch Manager',
     description: 'Operational management scoped to their assigned location.',
     permissions: [
+      'devices.manage',
       'employees.view', 'employees.create', 'employees.update',
       'shifts.view', 'shifts.create', 'shifts.publish', 'shifts.update',
       'shifts.approve_swap', 'shifts.approve_timeoff',
