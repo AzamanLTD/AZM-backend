@@ -13,6 +13,7 @@
 
 const logger = require('../src/config/logger');
 const { Prisma } = require('@prisma/client');
+const chatPreferenceService = require('./chatPreferenceService');
 
 class GroupChatService {
     constructor(prisma, io, notificationService) {
@@ -69,7 +70,7 @@ class GroupChatService {
     }
 
     async listForUser(userId) {
-        return this.prisma.groupChat.findMany({
+        const groups = await this.prisma.groupChat.findMany({
             where: { members: { some: { userId, removedAt: null } } },
             include: {
                 members: {
@@ -79,6 +80,14 @@ class GroupChatService {
                 _count: { select: { messages: true } },
             },
             orderBy: { updatedAt: 'desc' },
+        });
+        // The caller's own mute / archive per group (2026-12-08): one query.
+        const preferences = await chatPreferenceService.preferencesFor(
+            this.prisma, userId, 'groupId', groups.map((g) => g.id),
+        );
+        return groups.map((g) => {
+            const flags = preferences.get(g.id) || chatPreferenceService.NONE;
+            return { ...g, muted: flags.muted, archived: flags.archived };
         });
     }
 

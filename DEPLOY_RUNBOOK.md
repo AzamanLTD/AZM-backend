@@ -408,6 +408,19 @@ on is a database change the owner makes
 (`UPDATE "GlobalSettings" SET "presenceEnabled" = true`), after the app and
 portal builds that use it are out.
 
+Since 2026-12-08 the Business OS overlay also installs chat mute and archive
+(`infra/lib/chatPreferenceDdl.js`, same DDL as
+`prisma/migrations/20261208100000_chat_preferences`): one new table,
+`ChatPreference` (unique indexes `ChatPreference_userId_friendshipId_key` and
+`ChatPreference_userId_groupId_key`, index `ChatPreference_userId_idx`,
+foreign keys to `User`, `Friendship` and `GroupChat` with ON DELETE CASCADE,
+and the CHECK `ck_chatpreference_one_conversation`). Each foreign key reads the
+catalogue first, so a converged database takes no lock. No release step and no
+switch are added. Until the overlay has run, `GET /api/friends` and
+`GET /api/group-chats` report every chat as not muted and not archived and
+chat pushes are sent as before; only the two `PUT .../chat-preferences`
+routes fail.
+
 Two consequences of that split:
 
 - An installer added ONLY to the release chain (e.g. a future

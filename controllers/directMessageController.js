@@ -9,6 +9,7 @@
 
 const logger = require('../src/config/logger');
 const { sendPushNotification } = require('../utils/firebaseService');
+const { mutedUserIds } = require('../services/chatPreferenceService');
 
 // Phase UI-3 helper: render a one-line preview body for FCM pushes when the
 // message is a media artifact (no text content).
@@ -257,7 +258,9 @@ exports.sendMessage = async (req, res) => {
         try {
             if (io) {
                 const receiverSockets = await io.in(`user_${receiverId}`).allSockets();
-                if (receiverSockets.size === 0) {
+                // No push to a receiver who muted this chat (2026-12-08).
+                if (receiverSockets.size === 0
+                    && !(await mutedUserIds(prisma, { friendshipId }, [receiverId])).has(receiverId)) {
                     const receiver = await prisma.user.findUnique({
                         where: { id: receiverId },
                         select: { fcmToken: true }
