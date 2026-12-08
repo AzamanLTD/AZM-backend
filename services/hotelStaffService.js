@@ -1,0 +1,178 @@
+// services/hotelStaffService.js
+// =============================================================================
+// A hotel's staff on their phones (the app's work space for staff).
+//
+//   My rooms — a housekeeper's own tasks today: the ones given to them, the
+//     ones they took, and the ones nobody has yet that they can take. Taking
+//     one starts it, as the board's "assign" does. Finishing one adds the
+//     housekeeper's note to the task (a guest's request keeps its words) and
+//     an "after" photo, and frees a cleaned room as the board does.
+//   A problem with a room — anyone holding hotel.housekeeping.manage or
+//     hotel.front_desk.manage reports it with their words and, if they took
+//     one, a photo. It becomes a repair task for the room (MAINTENANCE,
+//     priority 2), with the photo as its "before" picture, on the same board
+//     as everything else, and tied to the stay of a guest who is in the room.
+//
+// Front desk work on the phone (arrivals, departures, check-in by scan or by
+// hand, checkout, room moves) uses the routes the portal already uses; their
+// rights and refusals are the same in both places.
+// =============================================================================
+'use strict';
+
+const fail = (httpStatus, code, message) => Object.assign(new Error(message), { httpStatus, statusCode: httpStatus, code });
+
+const OPEN = Object.freeze(['PENDING', 'IN_PROGRESS']);
+const MAX_NOTE = 300;
+const ROOM_SELECT = Object.freeze({ id: true, roomNumber: true, floor: true, status: true, roomType: true, currentReservationId: true });
+
+/** The caller's place on this business's team, or a 403. */
+async function myEmployee(prisma, { userId, businessProfileId }) {
+    const employee = await prisma.businessEmployee.findFirst({
+        where: { userId, businessProfileId, status: 'ACTIVE' },
+        select: { id: true, role: true, userId: true },
+    });
+    if (!employee) throw fail(403, 'NOT_ON_THE_TEAM', 'Only a member of this hotel\'s team has rooms to look after.');
+    return employee;
+}
+
+const startOfToday = (now) => {
+    const d = new Date(now);
+    d.setUTCHours(0, 0, 0, 0);
+    return d;
+};
+
+function taskView(t, employeeId) {
+    return {
+        id: t.id,
+        taskType: t.taskType,
+        status: t.status,
+        priority: t.priority,
+        description: t.description || null,
+        checklistItems: Array.isArray(t.checklistItems) ? t.checklistItems : [],
+        beforePhotoUrl: t.beforePhotoUrl || null,
+        afterPhotoUrl: t.afterPhotoUrl || null,
+        createdAt: t.createdAt,
+        startedAt: t.startedAt || null,
+        completedAt: t.completedAt || null,
+        mine: t.employeeId === employeeId,
+        forGuest: Boolean(t.reservationId),
+        room: t.room ? { id: t.room.id, roomNumber: t.room.roomNumber, floor: t.room.floor, status: t.room.status, roomType: t.room.roomType } : null,
+    };
+}
+
+/**
+ * GET /api/business-os/hotel/housekeeping/mine — { mine, open, doneToday }:
+ * mine (given to me, not finished), open (nobody's yet, to take), and what I
+ * finished today. Most urgent first.
+ */
+async function myRooms(prisma, { userId, businessProfileId, now = new Date() }) {
+    const me = await myEmployee(prisma, { userId, businessProfileId });
+    const include = { room: { select: ROOM_SELECT } };
+    const order = [{ priority: 'asc' }, { createdAt: 'asc' }];
+    const [mine, open, done] = await Promise.all([
+        prisma.hotelHousekeepingTask.findMany({ where: { businessProfileId, employeeId: me.id, status: { in: OPEN } }, include, orderBy: order, take: 50 }),
+        prisma.hotelHousekeepingTask.findMany({ where: { businessProfileId, employeeId: null, status: 'PENDING' }, include, orderBy: order, take: 50 }),
+        prisma.hotelHousekeepingTask.findMany({
+            where: { businessProfileId, employeeId: me.id, status: { in: ['COMPLETED', 'INSPECTED', 'FAILED'] }, completedAt: { gte: startOfToday(now) } },
+            include, orderBy: { completedAt: 'desc' }, take: 50,
+        }),
+    ]);
+    return {
+        mine: mine.map((t) => taskView(t, me.id)),
+        open: open.map((t) => taskView(t, me.id)),
+        doneToday: done.map((t) => taskView(t, me.id)),
+    };
+}
+
+/**
+ * POST /api/business-os/hotel/housekeeping/:id/take — a housekeeper takes a
+ * task nobody has, and starts it. Two taking it at once: one wins, the other
+ * is told it is taken.
+ */
+async function takeTask(prisma, { taskId, userId, businessProfileId, now = new Date() }) {
+    const me = await myEmployee(prisma, { userId, businessProfileId });
+    const taken = await prisma.hotelHousekeepingTask.updateMany({
+        where: { id: String(taskId), businessProfileId, status: 'PENDING', OR: [{ employeeId: null }, { employeeId: me.id }] },
+        data: { employeeId: me.id, userId: me.userId, status: 'IN_PROGRESS', assignedAt: now, startedAt: now },
+    });
+    if (taken.count === 0) {
+        const task = await prisma.hotelHousekeepingTask.findFirst({ where: { id: String(taskId), businessProfileId }, select: { id: true } });
+        if (!task) throw fail(404, 'TASK_NOT_FOUND', 'Task not found.');
+        throw fail(409, 'TASK_TAKEN', 'Someone else has this one, or it is done already.');
+    }
+    const task = await prisma.hotelHousekeepingTask.findFirst({ where: { id: String(taskId), businessProfileId }, include: { room: { select: ROOM_SELECT } } });
+    return taskView(task, me.id);
+}
+
+/**
+ * POST /api/business-os/hotel/housekeeping/:id/done { note, photoUrl } — I
+ * finished my task. Only a task of mine that is under way; the note is added
+ * to what the task already says, never in its place.
+ */
+async function finishTask(prisma, { taskId, userId, businessProfileId, note, photoUrl, now = new Date() }) {
+    const me = await myEmployee(prisma, { userId, businessProfileId });
+    const words = note == null ? '' : String(note).replace(/\s+/g, ' ').trim();
+    if (words.length > MAX_NOTE) throw fail(400, 'NOTE_TOO_LONG', `Keep it under ${MAX_NOTE} characters.`);
+    const photo = readPhoto(photoUrl);
+    const task = await prisma.hotelHousekeepingTask.findFirst({ where: { id: String(taskId), businessProfileId } });
+    if (!task) throw fail(404, 'TASK_NOT_FOUND', 'Task not found.');
+    if (task.employeeId !== me.id || task.status !== 'IN_PROGRESS') {
+        throw fail(409, 'NOT_YOUR_TASK', 'Only a task you have started can be finished here.');
+    }
+    const description = words ? [task.description, words].filter(Boolean).join(' · ').slice(0, 500) : task.description;
+    const done = await prisma.hotelHousekeepingTask.updateMany({
+        where: { id: task.id, businessProfileId, employeeId: me.id, status: 'IN_PROGRESS' },
+        data: { status: 'COMPLETED', completedAt: now, description, ...(photo ? { afterPhotoUrl: photo } : {}) },
+    });
+    if (done.count === 0) throw fail(409, 'NOT_YOUR_TASK', 'Only a task you have started can be finished here.');
+    const { HotelOpsService } = require('./businessOS/hotelOpsService');
+    await new HotelOpsService(prisma)._freeCleanedRoom(task.roomId, businessProfileId, now);
+    const fresh = await prisma.hotelHousekeepingTask.findFirst({ where: { id: task.id, businessProfileId }, include: { room: { select: ROOM_SELECT } } });
+    return taskView(fresh, me.id);
+}
+
+/** A photo from the app's upload: an https address, or nothing. */
+function readPhoto(photoUrl) {
+    if (photoUrl == null || photoUrl === '') return null;
+    if (typeof photoUrl !== 'string' || photoUrl.length > 1000) throw fail(400, 'INVALID_PHOTO', 'The photo address is not valid.');
+    let u;
+    try {
+        u = new URL(photoUrl);
+    } catch (_) {
+        throw fail(400, 'INVALID_PHOTO', 'The photo address is not valid.');
+    }
+    if (u.protocol !== 'https:') throw fail(400, 'INVALID_PHOTO', 'The photo must be uploaded first.');
+    return u.toString();
+}
+
+/**
+ * POST /api/business-os/hotel/rooms/:id/problem { note, photoUrl } — a repair
+ * task for the room, with the photo as its "before" picture.
+ */
+async function reportProblem(prisma, { roomId, userId, username = null, businessProfileId, note, photoUrl, io = null }) {
+    const words = note == null ? '' : String(note).replace(/\s+/g, ' ').trim();
+    if (!words) throw fail(400, 'NOTE_REQUIRED', 'Say what is wrong.');
+    if (words.length > MAX_NOTE) throw fail(400, 'NOTE_TOO_LONG', `Keep it under ${MAX_NOTE} characters.`);
+    const photo = readPhoto(photoUrl);
+    const room = await prisma.hotelRoom.findFirst({ where: { id: String(roomId), businessProfileId }, select: ROOM_SELECT });
+    if (!room) throw fail(404, 'ROOM_NOT_FOUND', 'Room not found.');
+    const by = username ? ` · reported by ${username}` : '';
+    const task = await prisma.hotelHousekeepingTask.create({
+        data: {
+            businessProfileId,
+            roomId: room.id,
+            taskType: 'MAINTENANCE',
+            priority: 2,
+            description: `${words}${by}`.slice(0, 500),
+            beforePhotoUrl: photo,
+            reservationId: room.currentReservationId || null,
+        },
+        include: { room: { select: ROOM_SELECT } },
+    });
+    try {
+        if (io) io.to(`business:${businessProfileId}`).emit('hotel:room_problem', { taskId: task.id, roomNumber: room.roomNumber });
+    } catch (_) { /* the board's refresh catches up */ }
+    return taskView(task, null);
+}
+
+module.exports = { myRooms, takeTask, finishTask, reportProblem, readPhoto };
