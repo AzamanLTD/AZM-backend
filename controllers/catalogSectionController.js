@@ -5,7 +5,7 @@
 
 const logger = require('../src/config/logger');
 const priceService = require('../services/businessPriceService');
-const { shelfVisibleWhere, isSoldOut } = require('../services/productStockDisplay');
+const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
 const { normalizeWindowValue } = require('../services/menuAvailabilityService');
 
 // ── Owner: create section ─────────────────────────────────────────────────────
@@ -206,7 +206,11 @@ exports.getPublicMenu = async (req, res) => {
         // customers see the full menu; ordering it is refused (ITEM_SOLD_OUT
         // from services/menuAvailabilityService, INSUFFICIENT_STOCK from the
         // stock hold). See services/productStockDisplay.isSoldOut.
-        const menuItemView = (p) => ({ ...publicProductView(p), soldOut: isSoldOut(p) });
+        // stockState / stockLeft ("only 2 left") and restockExpected /
+        // restockEta ("back soon") ride beside it (publicStockFields).
+        const restock = await restockFor(
+            prisma, [...sections.flatMap((s) => s.products || []), ...uncategorised], logger);
+        const menuItemView = (p) => ({ ...publicProductView(p), ...publicStockFields(p, restock) });
         // availableNow: is the section inside its serving window right now
         // (availableFrom/availableTo, "HH:mm" in Africa/Accra time)? A
         // section with no window is always serving. Ordering a dish from a

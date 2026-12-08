@@ -25,6 +25,7 @@
 
 const { Prisma } = require('@prisma/client');
 const priceService = require('../businessPriceService');
+const { publicStockFields, isSoldOut } = require('../productStockDisplay');
 const logger = require('../../src/config/logger');
 
 // ─── configuration (pre-calibration honesty: §5.2 labels/scores are
@@ -368,10 +369,11 @@ function buildWhere({ category, q, taxonomies, city, region, key }) {
         ],
     });
 
-    // The feed advertises things to buy now: a tracked product with no stock
-    // left is not in it, whatever its shelf setting
-    // (services/productStockDisplay).
-    AND.push(require('../productStockDisplay').inStockWhere());
+    // A tracked product with no stock left follows the owner's own setting
+    // (services/productStockDisplay): SHOW_SOLD_OUT keeps it in the feed,
+    // flagged sold out (availability.stockState, capabilities.orderable
+    // false); HIDE takes it out until stock returns.
+    AND.push(require('../productStockDisplay').shelfVisibleWhere());
 
     const after = afterKeyWhere(key);
     if (after) AND.push(after);
@@ -738,6 +740,10 @@ function buildItemDto(product, priceRow, windowOpenBySection) {
         modifierGroups: variantData?.modifierGroups ?? null,
         availability: {
             isAvailable: product.isAvailable, // where-enforced true; stored truth reported
+            // soldOut, stockState, stockLeft, restockExpected, restockEta
+            // (services/productStockDisplay.publicStockFields). The feed does
+            // not look up purchase orders: restockExpected is null (unknown).
+            ...publicStockFields(product, null),
             sectionWindowOpen,
             preparationMins: product.preparationMins,
             deliveryTerms: product.deliveryTerms,
@@ -749,7 +755,9 @@ function buildItemDto(product, priceRow, windowOpenBySection) {
             : null,
         action,
         capabilities: {
-            orderable: true, // active product of an eligible business (single-item order path exists)
+            // Active product of an eligible business, unless its counted stock
+            // has run out (it stays listed as sold out).
+            orderable: !isSoldOut(product),
             bookable: businessCategory === 'HOSPITALITY',
             deliverable: Boolean(product.deliveryTerms), // declared per-item delivery support
             dineIn: false, // P1: dine-in capability detection not wired — never claim it

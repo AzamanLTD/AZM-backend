@@ -576,7 +576,7 @@ describe("the guest's list and the hotel's integrations", () => {
             app: { get: () => db }, user: { id: 10 }, query: {},
         }, { status() { return this; }, json(p) { payload = p; return this; } });
         expect(db.reservation.findMany).toHaveBeenCalledWith(expect.objectContaining({
-            include: expect.objectContaining({ escrow: { select: { status: true, amountUsdc: true, feeUsdc: true } } }),
+            include: expect.objectContaining({ escrow: { select: { status: true, amountUsdc: true, feeUsdc: true, currency: true, amountGhs: true, feeGhs: true } } }),
         }));
         expect(payload.reservations).toHaveLength(1);
     });
