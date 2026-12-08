@@ -328,6 +328,41 @@ function storeFulfilmentOptions(business) {
     return pickup || delivery ? { pickup, delivery } : { pickup: true, delivery: false };
 }
 
+/** The store's own pickup/delivery switches, for the public and staff reads. */
+async function readStoreOptions(prisma, businessProfileId) {
+    const business = await prisma.businessProfile.findUnique({
+        where: { id: String(businessProfileId) },
+        select: { id: true, isSuspended: true, businessMeta: true },
+    });
+    if (!business || business.isSuspended) fail(404, 'STORE_NOT_FOUND', 'Store not found.');
+    return storeFulfilmentOptions(business);
+}
+
+/** Staff turn pickup or delivery on or off. At least one stays on. */
+async function writeStoreOptions(prisma, businessProfileId, body) {
+    const want = {};
+    for (const key of ['pickup', 'delivery']) {
+        if (body && Object.prototype.hasOwnProperty.call(body, key)) {
+            if (typeof body[key] !== 'boolean') fail(400, 'INVALID_OPTION', `${key} must be true or false.`);
+            want[key] = body[key];
+        }
+    }
+    return prisma.$transaction(async (tx) => {
+        // businessMeta holds other settings too: lock, re-read, merge.
+        const [row] = await tx.$queryRaw`SELECT "businessMeta" FROM "BusinessProfile" WHERE "id" = ${businessProfileId} FOR UPDATE`;
+        if (!row) fail(404, 'STORE_NOT_FOUND', 'Store not found.');
+        const meta = row.businessMeta && typeof row.businessMeta === 'object' ? row.businessMeta : {};
+        const current = storeFulfilmentOptions({ businessMeta: meta });
+        const next = { ...current, ...want };
+        if (!next.pickup && !next.delivery) fail(409, 'FULFILMENT_NEEDS_ONE', 'Keep pickup or delivery on.');
+        await tx.businessProfile.update({
+            where: { id: businessProfileId },
+            data: { businessMeta: { ...meta, shopFulfilment: { pickup: next.pickup, delivery: next.delivery, updatedAt: new Date().toISOString() } } },
+        });
+        return next;
+    });
+}
+
 // ── Staff: list, step, hand over ─────────────────────────────────────────────
 
 const OPEN_WHERE = Object.freeze({
@@ -504,6 +539,8 @@ module.exports = {
     nextStagesFor,
     paymentOf,
     storeFulfilmentOptions,
+    readStoreOptions,
+    writeStoreOptions,
     fulfilmentForCheckout,
     listAddresses,
     createAddress,

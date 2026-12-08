@@ -202,6 +202,7 @@ function mountRoutes(app, {
     app.use('/api/storefront', generalLimiter, require('../../routes/storefrontSaveDraftSafeRoutes'));
     // CAS-protected draft mutations must precede the legacy handlers at the same paths.
     app.use('/api/storefront', generalLimiter, require('../../routes/storefrontDraftMutationRoutes'));
+    app.use('/api/storefront', generalLimiter, require('../../routes/shopFulfilmentRoutes').publicRouter);
     app.use('/api/storefront', generalLimiter, require('../../routes/storefrontRoutes'));
     app.use('/api/azm-stake', generalLimiter, require('../../routes/azmStakeRoutes'));
     app.use('/api/admin/storefront', generalLimiter, require('../../routes/adminStorefrontRoutes'));

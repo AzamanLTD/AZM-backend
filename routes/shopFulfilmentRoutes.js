@@ -9,6 +9,13 @@
 //                                               orders.manage
 //   POST /shop/orders/handover {code, collected}
 //        the scanned QR names the order        orders.manage
+//   GET  /shop/fulfilment-settings              orders.view | orders.manage |
+//                                               retail.manage | storefront.manage
+//   PATCH /shop/fulfilment-settings {pickup?, delivery?}
+//                                               retail.manage | storefront.manage
+//
+// Public, mounted at /api/storefront:
+//   GET /:businessProfileId/fulfilment-options   { pickup, delivery }
 //
 // Customer, mounted at /api/me:
 //   GET    /addresses, POST /addresses, PATCH /addresses/:id,
@@ -76,6 +83,23 @@ staff.post('/shop/orders/:orderId/handover', requirePermission(ORDER_WORK), hand
     res.json({ success: true, order });
 }));
 
+const SETTINGS_READ = ['orders.view', 'orders.manage', 'retail.manage', 'storefront.manage'];
+const SETTINGS_WRITE = ['retail.manage', 'storefront.manage'];
+
+staff.get('/shop/fulfilment-settings', requirePermission(SETTINGS_READ), handle(async (req, res) => {
+    res.json({ success: true, options: await service.readStoreOptions(prismaOf(req), req.businessProfileId) });
+}));
+
+staff.patch('/shop/fulfilment-settings', requirePermission(SETTINGS_WRITE), handle(async (req, res) => {
+    res.json({ success: true, options: await service.writeStoreOptions(prismaOf(req), req.businessProfileId, req.body) });
+}));
+
+// ── Public ───────────────────────────────────────────────────────────────────
+const publicRouter = express.Router();
+publicRouter.get('/:businessProfileId/fulfilment-options', handle(async (req, res) => {
+    res.json({ success: true, options: await service.readStoreOptions(prismaOf(req), req.params.businessProfileId) });
+}));
+
 // ── Customer ─────────────────────────────────────────────────────────────────
 const customer = express.Router();
 customer.use(protect, protectActive);
@@ -99,4 +123,4 @@ customer.get('/shop-orders/:orderId', handle(async (req, res) => {
     res.json({ success: true, order: await service.customerOrder(prismaOf(req), { userId: req.user.id, orderId: req.params.orderId }) });
 }));
 
-module.exports = { staffRouter: staff, customerRouter: customer };
+module.exports = { staffRouter: staff, customerRouter: customer, publicRouter };

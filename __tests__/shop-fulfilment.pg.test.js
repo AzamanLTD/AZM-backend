@@ -17,6 +17,7 @@
 //      completes the order and records who handed it over.
 //   5. Staff reads never carry the pickup code; the customer's read does,
 //      only while the order is open.
+//   6. The store's own pickup/delivery switches merge into businessMeta.
 // =============================================================================
 
 jest.mock('uuid', () => ({
@@ -212,6 +213,19 @@ run('shop fulfilment (PostgreSQL)', () => {
         expect(after.pickupQr).toBeNull();
         expect((await service.listStaffOrders(prisma, { businessProfileId: biz.id, view: 'done' })).map(o => o.id)).toContain(orderId);
         expect((await service.listStaffOrders(prisma, { businessProfileId: biz.id })).map(o => o.id)).not.toContain(orderId);
+    });
+
+    it('the store turns pickup or delivery off, never both, keeping its other settings', async () => {
+        await prisma.businessProfile.update({ where: { id: biz.id }, data: { businessMeta: { stayCheckIn: { allowIdCheck: true } } } });
+        expect(await service.readStoreOptions(prisma, biz.id)).toEqual({ pickup: true, delivery: true });
+        expect(await service.writeStoreOptions(prisma, biz.id, { delivery: false })).toEqual({ pickup: true, delivery: false });
+        await expectRefusal(service.writeStoreOptions(prisma, biz.id, { pickup: false }), 409, 'FULFILMENT_NEEDS_ONE');
+        await expectRefusal(service.writeStoreOptions(prisma, biz.id, { pickup: 'no' }), 400, 'INVALID_OPTION');
+        const meta = (await prisma.businessProfile.findUnique({ where: { id: biz.id }, select: { businessMeta: true } })).businessMeta;
+        expect(meta.stayCheckIn).toEqual({ allowIdCheck: true });
+        expect(meta.shopFulfilment).toMatchObject({ pickup: true, delivery: false });
+        await service.writeStoreOptions(prisma, biz.id, { delivery: true });
+        await expectRefusal(service.readStoreOptions(prisma, 'no-such-store'), 404, 'STORE_NOT_FOUND');
     });
 
     it('a QR for one order does not open another', async () => {
