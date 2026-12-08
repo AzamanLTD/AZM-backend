@@ -25,15 +25,25 @@ const OPEN = Object.freeze(['PENDING', 'IN_PROGRESS']);
 const MAX_NOTE = 300;
 const ROOM_SELECT = Object.freeze({ id: true, roomNumber: true, floor: true, status: true, roomType: true, currentReservationId: true });
 
-/** The caller's place on this business's team, or a 403. */
+/**
+ * Who is working: a member of this hotel's team ({ id: their employee id }),
+ * or the hotel's owner, who has no employee row ({ id: null }; the owner's
+ * tasks are the ones they took, held by their user id). Anyone else: a 403.
+ */
 async function myEmployee(prisma, { userId, businessProfileId }) {
     const employee = await prisma.businessEmployee.findFirst({
         where: { userId, businessProfileId, status: 'ACTIVE' },
         select: { id: true, role: true, userId: true },
     });
-    if (!employee) throw fail(403, 'NOT_ON_THE_TEAM', 'Only a member of this hotel\'s team has rooms to look after.');
-    return employee;
+    if (employee) return employee;
+    const owned = await prisma.businessProfile.findFirst({ where: { id: businessProfileId, userId }, select: { id: true } });
+    if (owned) return { id: null, role: 'OWNER', userId };
+    throw fail(403, 'NOT_ON_THE_TEAM', 'Only a member of this hotel\'s team has rooms to look after.');
 }
+
+/** The tasks that are mine: given to my employee row, or (the owner) taken by me. */
+const mineWhere = (me) => (me.id ? { employeeId: me.id } : { employeeId: null, userId: me.userId });
+const isMine = (t, me) => (me.id ? t.employeeId === me.id : t.employeeId == null && t.userId === me.userId);
 
 const startOfToday = (now) => {
     const d = new Date(now);
@@ -41,7 +51,7 @@ const startOfToday = (now) => {
     return d;
 };
 
-function taskView(t, employeeId) {
+function taskView(t, me) {
     return {
         id: t.id,
         taskType: t.taskType,
@@ -54,7 +64,7 @@ function taskView(t, employeeId) {
         createdAt: t.createdAt,
         startedAt: t.startedAt || null,
         completedAt: t.completedAt || null,
-        mine: t.employeeId === employeeId,
+        mine: Boolean(me) && isMine(t, me),
         forGuest: Boolean(t.reservationId),
         room: t.room ? { id: t.room.id, roomNumber: t.room.roomNumber, floor: t.room.floor, status: t.room.status, roomType: t.room.roomType } : null,
     };
@@ -70,17 +80,17 @@ async function myRooms(prisma, { userId, businessProfileId, now = new Date() }) 
     const include = { room: { select: ROOM_SELECT } };
     const order = [{ priority: 'asc' }, { createdAt: 'asc' }];
     const [mine, open, done] = await Promise.all([
-        prisma.hotelHousekeepingTask.findMany({ where: { businessProfileId, employeeId: me.id, status: { in: OPEN } }, include, orderBy: order, take: 50 }),
-        prisma.hotelHousekeepingTask.findMany({ where: { businessProfileId, employeeId: null, status: 'PENDING' }, include, orderBy: order, take: 50 }),
+        prisma.hotelHousekeepingTask.findMany({ where: { businessProfileId, ...mineWhere(me), status: { in: OPEN } }, include, orderBy: order, take: 50 }),
+        prisma.hotelHousekeepingTask.findMany({ where: { businessProfileId, employeeId: null, userId: null, status: 'PENDING' }, include, orderBy: order, take: 50 }),
         prisma.hotelHousekeepingTask.findMany({
-            where: { businessProfileId, employeeId: me.id, status: { in: ['COMPLETED', 'INSPECTED', 'FAILED'] }, completedAt: { gte: startOfToday(now) } },
+            where: { businessProfileId, ...mineWhere(me), status: { in: ['COMPLETED', 'INSPECTED', 'FAILED'] }, completedAt: { gte: startOfToday(now) } },
             include, orderBy: { completedAt: 'desc' }, take: 50,
         }),
     ]);
     return {
-        mine: mine.map((t) => taskView(t, me.id)),
-        open: open.map((t) => taskView(t, me.id)),
-        doneToday: done.map((t) => taskView(t, me.id)),
+        mine: mine.map((t) => taskView(t, me)),
+        open: open.map((t) => taskView(t, me)),
+        doneToday: done.map((t) => taskView(t, me)),
     };
 }
 
@@ -92,7 +102,7 @@ async function myRooms(prisma, { userId, businessProfileId, now = new Date() }) 
 async function takeTask(prisma, { taskId, userId, businessProfileId, now = new Date() }) {
     const me = await myEmployee(prisma, { userId, businessProfileId });
     const taken = await prisma.hotelHousekeepingTask.updateMany({
-        where: { id: String(taskId), businessProfileId, status: 'PENDING', OR: [{ employeeId: null }, { employeeId: me.id }] },
+        where: { id: String(taskId), businessProfileId, status: 'PENDING', OR: [{ employeeId: null, userId: null }, mineWhere(me)] },
         data: { employeeId: me.id, userId: me.userId, status: 'IN_PROGRESS', assignedAt: now, startedAt: now },
     });
     if (taken.count === 0) {
@@ -101,7 +111,7 @@ async function takeTask(prisma, { taskId, userId, businessProfileId, now = new D
         throw fail(409, 'TASK_TAKEN', 'Someone else has this one, or it is done already.');
     }
     const task = await prisma.hotelHousekeepingTask.findFirst({ where: { id: String(taskId), businessProfileId }, include: { room: { select: ROOM_SELECT } } });
-    return taskView(task, me.id);
+    return taskView(task, me);
 }
 
 /**
@@ -116,22 +126,42 @@ async function finishTask(prisma, { taskId, userId, businessProfileId, note, pho
     const photo = readPhoto(photoUrl);
     const task = await prisma.hotelHousekeepingTask.findFirst({ where: { id: String(taskId), businessProfileId } });
     if (!task) throw fail(404, 'TASK_NOT_FOUND', 'Task not found.');
-    if (task.employeeId !== me.id || task.status !== 'IN_PROGRESS') {
+    if (!isMine(task, me) || task.status !== 'IN_PROGRESS') {
         throw fail(409, 'NOT_YOUR_TASK', 'Only a task you have started can be finished here.');
     }
     const description = words ? [task.description, words].filter(Boolean).join(' · ').slice(0, 500) : task.description;
     const done = await prisma.hotelHousekeepingTask.updateMany({
-        where: { id: task.id, businessProfileId, employeeId: me.id, status: 'IN_PROGRESS' },
+        where: { id: task.id, businessProfileId, ...mineWhere(me), status: 'IN_PROGRESS' },
         data: { status: 'COMPLETED', completedAt: now, description, ...(photo ? { afterPhotoUrl: photo } : {}) },
     });
     if (done.count === 0) throw fail(409, 'NOT_YOUR_TASK', 'Only a task you have started can be finished here.');
     const { HotelOpsService } = require('./businessOS/hotelOpsService');
-    await new HotelOpsService(prisma)._freeCleanedRoom(task.roomId, businessProfileId, now);
+    // Only a clean, and only the room's last open one, puts it back on sale.
+    await new HotelOpsService(prisma)._freeAfterTask(task, businessProfileId, now);
     const fresh = await prisma.hotelHousekeepingTask.findFirst({ where: { id: task.id, businessProfileId }, include: { room: { select: ROOM_SELECT } } });
-    return taskView(fresh, me.id);
+    return taskView(fresh, me);
 }
 
-/** A photo from the app's upload: an https address, or nothing. */
+/**
+ * Our own uploads only: Azaman's Cloudinary account over https
+ * (res.cloudinary.com/<our cloud>/...), or this server's own /uploads/ (the
+ * base URL services/cloudinaryService writes when Cloudinary is not set up).
+ */
+function isOwnUpload(u) {
+    const cloud = process.env.CLOUDINARY_CLOUD_NAME;
+    if (cloud && u.protocol === 'https:' && u.hostname === 'res.cloudinary.com' && u.pathname.startsWith(`/${cloud}/`)) return true;
+    const base = process.env.SERVER_BASE_URL || process.env.RENDER_EXTERNAL_URL || null;
+    if (!base) return false;
+    let own;
+    try {
+        own = new URL(base);
+    } catch (_) {
+        return false;
+    }
+    return u.origin === own.origin && u.pathname.startsWith('/uploads/');
+}
+
+/** A photo from the app's upload (our own upload host only), or nothing. */
 function readPhoto(photoUrl) {
     if (photoUrl == null || photoUrl === '') return null;
     if (typeof photoUrl !== 'string' || photoUrl.length > 1000) throw fail(400, 'INVALID_PHOTO', 'The photo address is not valid.');
@@ -141,7 +171,7 @@ function readPhoto(photoUrl) {
     } catch (_) {
         throw fail(400, 'INVALID_PHOTO', 'The photo address is not valid.');
     }
-    if (u.protocol !== 'https:') throw fail(400, 'INVALID_PHOTO', 'The photo must be uploaded first.');
+    if (!isOwnUpload(u)) throw fail(400, 'INVALID_PHOTO', 'The photo must be uploaded in the app first.');
     return u.toString();
 }
 
