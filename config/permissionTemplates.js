@@ -53,6 +53,10 @@ const PERMISSION_KEYS = {
     { key: 'hotel.housekeeping.manage', label: 'Manage housekeeping',   module: 'Hotels' },
     { key: 'hotel.housekeeping.inspect', label: 'Inspect housekeeping',  module: 'Hotels' },
     { key: 'hotel.guests.view',       label: 'View guests',              module: 'Hotels' },
+    // The room bill (services/stayFolioService).
+    { key: 'hotel.folio.view',        label: 'View room bills',          module: 'Hotels' },
+    { key: 'hotel.folio.post',        label: 'Charge to a room',         module: 'Hotels' },
+    { key: 'hotel.folio.settle',      label: 'Bring and settle room bills', module: 'Hotels' },
   ],
   restaurants: [
     { key: 'restaurant.menu.view',   label: 'View menu',                module: 'Restaurants' },
@@ -164,6 +168,7 @@ const ROLE_TEMPLATES = {
       'hotel.rooms.view', 'hotel.rooms.manage', 'hotel.rates.manage',
       'hotel.front_desk.manage', 'hotel.housekeeping.manage', 'hotel.housekeeping.inspect',
       'hotel.guests.view',
+      'hotel.folio.view', 'hotel.folio.post', 'hotel.folio.settle',
       'restaurant.menu.view', 'restaurant.menu.manage', 'restaurant.tables.manage',
       'restaurant.kitchen.view', 'restaurant.kitchen.manage',
       'restaurant.inventory.view', 'restaurant.inventory.manage', 'restaurant.dinein.manage',
@@ -198,6 +203,7 @@ const ROLE_TEMPLATES = {
       'hotel.rooms.view', 'hotel.rooms.manage',
       'hotel.front_desk.manage', 'hotel.housekeeping.manage',
       'hotel.guests.view',
+      'hotel.folio.view', 'hotel.folio.post', 'hotel.folio.settle',
       'restaurant.menu.view', 'restaurant.tables.manage',
       'restaurant.kitchen.view', 'restaurant.inventory.view',
       'restaurant.floor.serve', 'restaurant.floor.assign', 'restaurant.reports.view',
@@ -223,6 +229,7 @@ const ROLE_TEMPLATES = {
       'hotel.rooms.view',
       'hotel.front_desk.manage',
       'hotel.guests.view',
+      'hotel.folio.view', 'hotel.folio.post', 'hotel.folio.settle',
       'orders.view', 'orders.manage',
       'invoices.view',
       'customers.messages',
@@ -431,13 +438,15 @@ const EMPLOYEE_ROLE_TEMPLATES = {
   CASHIER: {
     label: 'Cashier',
     description: 'Restaurant till: settles tabs, takes counter sales, confirms dishes to the kitchen.',
-    permissions: ['shifts.view', 'restaurant.menu.view', 'restaurant.dinein.manage', 'restaurant.kitchen.view', 'orders.view', 'orders.manage', 'invoices.view', 'notifications.view', 'feedback.give', 'feedback.view'],
+    // hotel.folio.post: at a hotel's restaurant, the till charges a table
+    // to a guest's room.
+    permissions: ['shifts.view', 'restaurant.menu.view', 'restaurant.dinein.manage', 'restaurant.kitchen.view', 'orders.view', 'orders.manage', 'invoices.view', 'notifications.view', 'feedback.give', 'feedback.view', 'hotel.folio.post'],
     system: true,
   },
   RECEPTIONIST: {
     label: 'Receptionist',
     description: 'Front desk: reservations, check-in, guest view.',
-    permissions: ['shifts.view', 'reservations.view', 'reservations.manage', 'hotel.front_desk.manage', 'hotel.guests.view', 'customers.messages', 'feedback.give', 'feedback.view', 'presence.view'],
+    permissions: ['shifts.view', 'reservations.view', 'reservations.manage', 'hotel.front_desk.manage', 'hotel.guests.view', 'hotel.folio.view', 'hotel.folio.post', 'hotel.folio.settle', 'customers.messages', 'feedback.give', 'feedback.view', 'presence.view'],
     system: true,
   },
   CONCIERGE: {

@@ -30,10 +30,14 @@
 //     SharedBillPayRequest, DirectMessageType BILL_PAY_REQUEST and
 //     GlobalSettings.sharedBillsEnabled  (shared bills and "pay for me",
 //     infra/lib/sharedBillDdl.js)
+//   • CatalogSection.isFeatured  (the shop's featured shelf,
+//     infra/lib/shopShelvesDdl.js)
 //   • GlobalSettings.presenceEnabled and the Presence tables
 //     (infra/lib/presenceDdl.js)
 //   • ChatPreference: each person's own mute / archive of a direct or group
 //     chat  (infra/lib/chatPreferenceDdl.js)
+//   • DineInTab.reservationId and GlobalSettings.stayFolioEnabled (the room
+//     bill, infra/lib/stayFolioDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -340,6 +344,17 @@ STATEMENTS.push(...require('./lib/kitchenRoutingDdl').KITCHEN_ROUTING_DDL);
 // Catalogue-guarded, because this installer also runs at boot. See
 // infra/lib/stayCediDdl.js.
 STATEMENTS.push(...require('./lib/stayCediDdl').STAY_CEDI_DDL);
+
+// ── The room bill (2026-12-08) ──────────────────────────────────────────────
+// DineInTab.reservationId (unique, FK to Reservation, ON DELETE SET NULL): a
+// checked-in stay's bill is a cedi tab tied to the stay. And the admin switch
+// GlobalSettings.stayFolioEnabled (off). See infra/lib/stayFolioDdl.js.
+STATEMENTS.push(...require('./lib/stayFolioDdl').STAY_FOLIO_DDL);
+
+// ── Shop shelves (2026-12-08) ───────────────────────────────────────────────
+// CatalogSection.isFeatured (the shop's featured shelf, default false).
+// Catalogue-guarded. See infra/lib/shopShelvesDdl.js.
+STATEMENTS.push(...require('./lib/shopShelvesDdl').SHOP_SHELVES_DDL);
 
 // ── The waiter's floor (2026-12-08) ──────────────────────────────────────────
 // DineInTab.waiterUserId / waiterAssignedAt: the waiter looking after a table.
