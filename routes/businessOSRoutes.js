@@ -4250,8 +4250,19 @@ router.get('/marketing/promotions', requirePermission(['marketing.view', 'market
 router.post('/marketing/promotions', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
+    // Only whitelisted, validated fields are written (services/promotionService):
+    // a client can never set businessProfileId, usageCount or anything else.
+    const promotionService = require('../services/promotionService');
+    let data;
+    try {
+        data = promotionService.promotionWriteData(req.body);
+        await promotionService.assertPromotionReferences(svc.prisma, { businessProfileId: bpId, data });
+    } catch (err) {
+        if (!(err instanceof promotionService.PromotionError)) throw err;
+        return res.status(err.status).json({ code: err.code, message: err.message });
+    }
     const promo = await svc.prisma.businessPromotion.create({
-        data: { ...req.body, businessProfileId: bpId, discountValue: parseFloat(req.body.discountValue) },
+        data: { ...data, businessProfileId: bpId },
     });
     res.json({ data: promo });
 }));
@@ -4260,27 +4271,28 @@ router.patch('/marketing/promotions/:id', requirePermission(['marketing.publish'
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     // r34/B — the permission proves the caller may manage promotions in their
     // effective business; the RESOURCE boundary must still hold. The update
-    // is a conditional mutation on { id, businessProfileId } and, unlike the
-    // previous { ...req.body } spread, only whitelisted fields can change —
-    // a caller-supplied businessProfileId can no longer ride the patch.
+    // is a conditional mutation on { id, businessProfileId }, and only
+    // whitelisted, validated fields can change (services/promotionService) —
+    // a caller-supplied businessProfileId or usageCount can never ride it.
     const bpId = req.businessProfileId;
-    const b = req.body;
-    const data = {};
-    if (b.name !== undefined) data.name = b.name;
-    if (b.code !== undefined) data.code = b.code;
-    if (b.discountType !== undefined) data.discountType = b.discountType;
-    if (b.discountValue !== undefined) data.discountValue = parseFloat(b.discountValue);
-    if (b.buyQuantity !== undefined) data.buyQuantity = b.buyQuantity;
-    if (b.getQuantity !== undefined) data.getQuantity = b.getQuantity;
-    if (b.scope !== undefined) data.scope = b.scope;
-    if (b.minSpendUsdc !== undefined) data.minSpendUsdc = b.minSpendUsdc;
-    if (b.applicableProductIds !== undefined) data.applicableProductIds = b.applicableProductIds;
-    if (b.startDate !== undefined) data.startDate = b.startDate;
-    if (b.endDate !== undefined) data.endDate = b.endDate;
-    if (b.usageLimit !== undefined) data.usageLimit = b.usageLimit;
-    if (b.perCustomerLimit !== undefined) data.perCustomerLimit = b.perCustomerLimit;
-    if (b.isActive !== undefined) data.isActive = b.isActive;
-    if (b.notes !== undefined) data.notes = b.notes;
+    const promotionService = require('../services/promotionService');
+    const existing = await svc.prisma.businessPromotion.findFirst({
+        where: { id: req.params.id, businessProfileId: bpId },
+    });
+    if (!existing) return res.status(404).json({ message: 'Promotion not found' });
+    let data;
+    try {
+        data = promotionService.promotionWriteData(req.body, { partial: true, existing });
+        await promotionService.assertPromotionReferences(svc.prisma, {
+            businessProfileId: bpId,
+            // A code only clashes if this promotion will be active with it.
+            data: { ...data, code: (data.isActive ?? existing.isActive) ? (data.code !== undefined ? data.code : existing.code) : null },
+            excludeId: existing.id,
+        });
+    } catch (err) {
+        if (!(err instanceof promotionService.PromotionError)) throw err;
+        return res.status(err.status).json({ code: err.code, message: err.message });
+    }
     const updated = await svc.prisma.businessPromotion.updateMany({
         where: { id: req.params.id, businessProfileId: bpId },
         data,

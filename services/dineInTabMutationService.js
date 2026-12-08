@@ -7,6 +7,7 @@ const {
 } = require('./storefrontProductConfigurationService');
 // Who added a line; a walk-in tab (no customer) needs the staff member.
 const { lineAuthor } = require('./dineInWalkIn');
+const { findOrderRefusal } = require('./menuAvailabilityService');
 
 const selectionLabel = (selection) => {
     const entries = Object.entries(selection || {});
@@ -189,6 +190,10 @@ const addCustomerItem = async (prisma, { tabId, customerId, productId, selection
     return prisma.$transaction(async (tx) => {
         const tab = await lockOpenTab(tx, tabId);
         if (tab.customerId !== customerId) throw new Error('Not authorized to add items to this tab.');
+        // A sold-out dish or one outside its section's serving window is
+        // refused with a typed 409 (ITEM_SOLD_OUT / ITEM_OUTSIDE_SERVING_HOURS).
+        const refusal = await findOrderRefusal(tx, { businessProfileId: tab.businessProfileId, productIds: [productId] });
+        if (refusal) throw refusal;
 
         const product = await tx.businessProduct.findFirst({
             where: productWhereForTab(tab, productId),
