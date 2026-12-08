@@ -204,7 +204,9 @@ const joinTable = async (prisma, { token, customerId }) => {
         // business; so does this one, and it says where the open tab is.
         const elsewhere = await tx.dineInTab.findFirst({
             // Any tab of theirs that is not closed, floor-plan states included.
-            where: { businessProfileId, customerId, status: { not: 'CLOSED' } },
+            // A room bill (a hotel stay's tab) is not a table: a guest can
+            // sit at the hotel's restaurant while their room bill is open.
+            where: { businessProfileId, customerId, status: { not: 'CLOSED' }, reservationId: null },
             select: { id: true, tableId: true },
         });
         if (elsewhere) {

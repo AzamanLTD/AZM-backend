@@ -34,6 +34,10 @@
 //     (infra/lib/presenceDdl.js)
 //   • ChatPreference: each person's own mute / archive of a direct or group
 //     chat  (infra/lib/chatPreferenceDdl.js)
+//   • DineInTab.reservationId and GlobalSettings.stayFolioEnabled (the room
+//     bill, infra/lib/stayFolioDdl.js)
+//   • TransitTrip.fareGhs, TransitRouteTemplate.typicalFareGhs and the cedi
+//     amounts of a TransitBooking  (infra/lib/transitCediDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -339,6 +343,19 @@ STATEMENTS.push(...require('./lib/kitchenRoutingDdl').KITCHEN_ROUTING_DDL);
 // amounts of a TransitBooking. Each step reads the catalogue first. See
 // infra/lib/transitCediDdl.js.
 STATEMENTS.push(...require('./lib/transitCediDdl').TRANSIT_CEDI_DDL);
+
+// ── Hotel stays in cedis (2026-12-08) ───────────────────────────────────────
+// HotelRoom cedi rates, HotelRateOverride.priceGhs (priceUsdc nullable) and
+// Reservation.currency / amountGhs / penaltyAmountGhs, with their CHECKs.
+// Catalogue-guarded, because this installer also runs at boot. See
+// infra/lib/stayCediDdl.js.
+STATEMENTS.push(...require('./lib/stayCediDdl').STAY_CEDI_DDL);
+
+// ── The room bill (2026-12-08) ──────────────────────────────────────────────
+// DineInTab.reservationId (unique, FK to Reservation, ON DELETE SET NULL): a
+// checked-in stay's bill is a cedi tab tied to the stay. And the admin switch
+// GlobalSettings.stayFolioEnabled (off). See infra/lib/stayFolioDdl.js.
+STATEMENTS.push(...require('./lib/stayFolioDdl').STAY_FOLIO_DDL);
 
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction

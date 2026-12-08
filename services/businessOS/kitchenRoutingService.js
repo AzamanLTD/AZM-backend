@@ -295,6 +295,15 @@ async function nextTicketNumber(tx, businessProfileId, locationId) {
     return count + 1;
 }
 
+// A room bill (DineInTab.reservationId) has no table: its ticket carries the
+// room ("Room 204"), so room service knows where to go.
+async function roomLabelFor(tx, tab) {
+    if (tab.tableId || !tx?.dineInTab || typeof tx.dineInTab.findUnique !== 'function') return null;
+    const row = await tx.dineInTab.findUnique({ where: { id: tab.id }, select: { reservationId: true, guestLabel: true } });
+    const label = row?.reservationId && row.guestLabel ? String(row.guestLabel).trim() : '';
+    return label ? label.slice(0, TABLE_NUMBER_MAX) : null;
+}
+
 async function tableLabel(tx, tableId) {
     if (!tableId) return null;
     const table = await tx.businessTable.findUnique({ where: { id: tableId }, select: { label: true } });
@@ -318,7 +327,7 @@ async function ticketForTabLine(tx, { tab, item }) {
             locationId: tab.locationId || null,
             dineInTabId: tab.id,
             ticketNumber: await nextTicketNumber(tx, tab.businessProfileId, tab.locationId),
-            tableNumber: await tableLabel(tx, tab.tableId),
+            tableNumber: (await tableLabel(tx, tab.tableId)) ?? (await roomLabelFor(tx, tab)),
             station,
             status,
             allergyAlerts: [],

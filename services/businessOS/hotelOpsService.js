@@ -17,7 +17,15 @@ class HotelOpsService {
 
     // ═══ ROOM MANAGEMENT ═══════════════════════════════════════════════════
 
-    async createRoom({ businessProfileId, locationId, roomNumber, floor, roomType, basePrice, capacity, amenities = [], description }) {
+    // Cedis first (2026-12-08): basePriceGhs / weekendPriceGhs are the
+    // hotel's nightly rates. The older USDC rate (basePrice) is optional; a
+    // room with neither is stored with basePriceUsdc 0, which every reader
+    // treats as "no USDC price" (unknown), never as free.
+    async createRoom({ businessProfileId, locationId, roomNumber, floor, roomType, basePrice, basePriceGhs, weekendPriceGhs, capacity, amenities = [], description }) {
+        const { parseGhsRate } = require('../hotelPricingService');
+        const ghs = parseGhsRate(basePriceGhs, 'basePriceGhs');
+        const weekendGhs = parseGhsRate(weekendPriceGhs, 'weekendPriceGhs');
+        const usdc = Number.parseFloat(basePrice);
         return this.prisma.hotelRoom.create({
             data: {
                 businessProfileId,
@@ -25,7 +33,9 @@ class HotelOpsService {
                 roomNumber,
                 floor,
                 roomType,
-                basePriceUsdc: parseFloat(basePrice),
+                basePriceUsdc: Number.isFinite(usdc) && usdc > 0 ? usdc : 0,
+                ...(ghs ? { basePriceGhs: ghs } : {}),
+                ...(weekendGhs ? { weekendPriceGhs: weekendGhs } : {}),
                 capacity,
                 amenities,
                 description,
@@ -503,7 +513,7 @@ HotelOpsService.prototype.getRateCalendar = async function(businessProfileId, da
     const [rooms, overrides] = await Promise.all([
         this.prisma.hotelRoom.findMany({
             where: { businessProfileId },
-            select: { roomType: true, basePriceUsdc: true, weekendPriceUsdc: true },
+            select: { roomType: true, basePriceUsdc: true, weekendPriceUsdc: true, basePriceGhs: true, weekendPriceGhs: true },
             distinct: ['roomType'],
         }),
         this.prisma.hotelRateOverride.findMany({
@@ -517,7 +527,8 @@ HotelOpsService.prototype.getRateCalendar = async function(businessProfileId, da
     }
 
     const roomTypes = [...new Set(rooms.map(r => r.roomType).filter(Boolean))];
-    const baseMap = Object.fromEntries(rooms.map(r => [r.roomType, { base: r.basePriceUsdc, weekend: r.weekendPriceUsdc }]));
+    const baseMap = Object.fromEntries(rooms.map(r => [r.roomType, { base: r.basePriceUsdc, weekend: r.weekendPriceUsdc, baseGhs: r.basePriceGhs, weekendGhs: r.weekendPriceGhs }]));
+    const ghsText = (v) => (v == null ? null : new Prisma.Decimal(String(v)).toFixed(2));
 
     const calendar = dates.map(date => {
         const dow = new Date(date).getDay();
@@ -526,7 +537,14 @@ HotelOpsService.prototype.getRateCalendar = async function(businessProfileId, da
         roomTypes.forEach(rt => {
             const override = overrides.find(o => o.date.toISOString().split('T')[0] === date && (o.roomType === rt || o.roomType === null));
             const base = baseMap[rt];
+            // The night's cedi price by the booking rule (hotelPricingService):
+            // an override's own cedi price, else the weekend or base cedi
+            // rate; null when there is none (never a converted USDC price).
+            const priceGhs = override
+                ? ghsText(override.priceGhs)
+                : ghsText(isWeekend && base?.weekendGhs != null ? base.weekendGhs : base?.baseGhs);
             cells[rt] = {
+                priceGhs,
                 price: override ? override.priceUsdc : (isWeekend && base?.weekend ? base.weekend : base?.base),
                 hasOverride: !!override,
                 overrideNote: override?.note || null,
@@ -539,19 +557,30 @@ HotelOpsService.prototype.getRateCalendar = async function(businessProfileId, da
     return { roomTypes, calendar };
 };
 
-HotelOpsService.prototype.upsertRateOverride = async function(businessProfileId, { roomType, date, priceUsdc, note }) {
+// A night's price: priceGhs (cedis, the hotel's own) and/or the older
+// priceUsdc. At least one is needed; a cedi-only override leaves priceUsdc
+// NULL (2026-12-08).
+HotelOpsService.prototype.upsertRateOverride = async function(businessProfileId, { roomType, date, priceUsdc, priceGhs, note }) {
+    const { parseGhsRate } = require('../hotelPricingService');
+    const ghs = parseGhsRate(priceGhs, 'priceGhs');
+    const usdcRaw = Number.parseFloat(priceUsdc);
+    const usdc = Number.isFinite(usdcRaw) && usdcRaw > 0 ? usdcRaw : null;
+    if (!ghs && usdc == null) {
+        throw Object.assign(new Error('Set the price for that night in cedis.'), { code: 'PRICE_REQUIRED', statusCode: 400 });
+    }
     const dateObj = new Date(date);
+    const data = { priceUsdc: usdc, priceGhs: ghs || null, note };
     const existing = await this.prisma.hotelRateOverride.findFirst({
         where: { businessProfileId, roomType: roomType || null, roomId: null, date: dateObj },
     });
     if (existing) {
         return this.prisma.hotelRateOverride.update({
             where: { id: existing.id },
-            data: { priceUsdc: parseFloat(priceUsdc), note },
+            data,
         });
     }
     return this.prisma.hotelRateOverride.create({
-        data: { businessProfileId, roomType: roomType || null, date: dateObj, priceUsdc: parseFloat(priceUsdc), note },
+        data: { businessProfileId, roomType: roomType || null, date: dateObj, ...data },
     });
 };
 
@@ -578,7 +607,9 @@ HotelOpsService.prototype.deleteRoomBlock = async function(blockId, businessProf
     return this.prisma.hotelRoomBlock.delete({ where: { id: blockId } });
 };
 
-HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { customerId, phone, roomId, nights, depositUsdc, notes }) {
+HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { customerId, phone, roomId, nights, depositUsdc, depositGhs, notes }) {
+    // A deposit the desk took in cedis (positive, at most 2 decimals); validated before anything is read.
+    const depositCedis = require('../hotelPricingService').parseGhsRate(depositGhs, 'depositGhs') || null;
     if (!businessProfileId) throw new Error('Business profile context is required.');
     if (!customerId) throw new Error('A registered Azaman customer is required for a walk-in booking.');
     const [room, customer] = await Promise.all([
@@ -609,10 +640,18 @@ HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { cus
     const booked = await roomAvailability.findOverlappingStay(this.prisma, { businessProfileId, roomId, start: startDatetime, end: endDatetime });
     if (booked) throw new Error('Room is booked by another guest for part of those nights.');
 
+    // Cedis first: nights with the hotel's cedi rates make a cedi stay.
+    const { findNightlyRates, nightlyGhsTotal, startOfUtcDay } = require('../hotelPricingService');
+    const nightCount = Math.max(1, parseInt(nights, 10) || 1);
+    const firstNight = startOfUtcDay(startDatetime);
+    const lastNight = new Date(firstNight); lastNight.setUTCDate(lastNight.getUTCDate() + nightCount);
+    const cediTotal = nightlyGhsTotal(await findNightlyRates(this.prisma, room, firstNight, lastNight));
+
     return this.prisma.$transaction(async (tx) => {
         const reservation = await tx.reservation.create({
             data: {
                 reservationRef: `RES-${randomBytes(8).toString('hex').toUpperCase()}`,
+                ...(cediTotal ? { currency: 'GHS', amountGhs: cediTotal } : {}),
                 businessProfileId,
                 serviceItemId: roomId,
                 customerId,
@@ -626,7 +665,8 @@ HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { cus
                 startDatetime,
                 endDatetime,
                 depositUsdc: depositUsdc ? new Prisma.Decimal(depositUsdc) : new Prisma.Decimal(0),
-                amountUsdc: new Prisma.Decimal(room.basePriceUsdc).mul(Math.max(1, parseInt(nights, 10) || 1)),
+                ...(depositCedis ? { depositGhs: depositCedis } : {}),
+                amountUsdc: cediTotal ? new Prisma.Decimal(0) : new Prisma.Decimal(room.basePriceUsdc).mul(nightCount),
                 metadata: { channel: 'FRONT_DESK', phone },
             },
         });
@@ -732,7 +772,7 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                 // only produces an accurate error message.
                 const targetRoom = await tx.hotelRoom.findFirst({
                     where: { id: newRoomId, businessProfileId },
-                    select: { status: true },
+                    select: { status: true, roomNumber: true },
                 });
                 if (!targetRoom) throw new Error('New room not found');
                 if (targetRoom.status !== 'AVAILABLE') throw new Error('New room is not available');
@@ -776,6 +816,15 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                     });
                 }
 
+                // 5. The room bill follows the guest: it is labelled with the
+                //    new room, so room service goes to the right door.
+                if (tx.dineInTab && typeof tx.dineInTab.updateMany === 'function') {
+                    await tx.dineInTab.updateMany({
+                        where: { reservationId, businessProfileId },
+                        data: { guestLabel: require('../stayFolioService').roomLabel(targetRoom) },
+                    });
+                }
+
                 const updatedReservation = await tx.reservation.findUnique({
                     where: { id: reservationId },
                 });
@@ -791,8 +840,11 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
     throw new Error('Room move failed after retries.');
 };
 
-HotelOpsService.prototype.bulkCreateRooms = async function(businessProfileId, { startNumber, endNumber, roomType, floor, basePrice, weekendPrice, capacity, locationId }) {
+HotelOpsService.prototype.bulkCreateRooms = async function(businessProfileId, { startNumber, endNumber, roomType, floor, basePrice, weekendPrice, basePriceGhs, weekendPriceGhs, capacity, locationId }) {
     if (!businessProfileId) throw new Error('Business profile context is required.');
+    const { parseGhsRate } = require('../hotelPricingService');
+    const ghs = parseGhsRate(basePriceGhs, 'basePriceGhs');
+    const weekendGhs = parseGhsRate(weekendPriceGhs, 'weekendPriceGhs');
     const start = Number.parseInt(startNumber, 10);
     const end = Number.parseInt(endNumber, 10);
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) {
@@ -818,6 +870,8 @@ HotelOpsService.prototype.bulkCreateRooms = async function(businessProfileId, { 
             floor: floor ? parseInt(floor) : null,
             basePriceUsdc: parseFloat(basePrice) || 0,
             weekendPriceUsdc: weekendPrice ? parseFloat(weekendPrice) : null,
+            basePriceGhs: ghs || null,
+            weekendPriceGhs: weekendGhs || null,
             capacity: parseInt(capacity) || 2,
             status: 'AVAILABLE',
         });
@@ -852,6 +906,12 @@ HotelOpsService.prototype.updateRoom = async function(roomId, data, businessProf
     allowed.forEach(k => { if (data[k] !== undefined) update[k] = data[k]; });
     if (data.basePrice) update.basePriceUsdc = parseFloat(data.basePrice);
     if (data.weekendPrice) update.weekendPriceUsdc = parseFloat(data.weekendPrice);
+    // Cedi rates: undefined leaves them, null or '' clears them.
+    const { parseGhsRate } = require('../hotelPricingService');
+    const ghs = parseGhsRate(data.basePriceGhs, 'basePriceGhs');
+    const weekendGhs = parseGhsRate(data.weekendPriceGhs, 'weekendPriceGhs');
+    if (ghs !== undefined) update.basePriceGhs = ghs;
+    if (weekendGhs !== undefined) update.weekendPriceGhs = weekendGhs;
 
     // Tenant-constrained mutation: exactly this business's room or nothing.
     const result = await this.prisma.hotelRoom.updateMany({

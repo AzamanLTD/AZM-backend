@@ -113,8 +113,10 @@ const bookingEscrowFee = (settings, amountUsdc) => {
 // _fundBookingEscrowTx, so the seats, the escrow and the money commit or
 // roll back together.
 //
-// currency 'GHS' (a coach seat at a cedi fare): amountGhs/feeGhs are the
-// money, exact cedis; the escrow holds no USDC (amountUsdc/feeUsdc NULL).
+// currency 'GHS' (a cedi stay, or a coach seat at a cedi fare): amountGhs
+// and feeGhs are the money, exact pesewas; the escrow is a GHS SmartEscrow
+// (amountUsdc/feeUsdc NULL, the database's currency-shape CHECK), funded,
+// released, refunded and split in cedis through services/ghsEscrowPostings.
 const _createBookingEscrowTx = async (tx, {
     bookingType, bookingId, payerId, payeeId,
     amount, feeUsdc, businessProfileId, deliveryTerms, expiresAt,
@@ -129,7 +131,7 @@ const _createBookingEscrowTx = async (tx, {
         data: {
             creatorId: payerId, counterpartyId: payeeId,
             name: bookingType === 'RESERVATION' ? 'Reservation Chat' : 'Transit Booking Chat',
-            type: 'ESCROW', targetAmount: cedi ? amountGhs : amount, targetCurrency: cedi ? GHS : 'USDC',
+            type: 'ESCROW', targetAmount: cedi ? amountGhs : amount, targetCurrency: cedi ? 'GHS' : 'USDC',
             status: 'OPEN', businessProfileId, lastActivityAt: new Date(),
         }
     });
@@ -138,7 +140,7 @@ const _createBookingEscrowTx = async (tx, {
         data: {
             ticketId: ticket.id, payerId, payeeId,
             ...(cedi
-                ? { currency: GHS, amountGhs, feeGhs, amountUsdc: null, feeUsdc: null }
+                ? { currency: 'GHS', amountUsdc: null, feeUsdc: null, amountGhs: new Prisma.Decimal(String(amountGhs)), feeGhs: new Prisma.Decimal(String(feeGhs)) }
                 : { amountUsdc: amount, feeUsdc }),
             status: 'DRAFT',
             deliveryTerms: deliveryTerms || `Booking deposit for ${bookingType}`,
@@ -211,7 +213,7 @@ const _fundBookingEscrowTx = async (tx, {
     if (!escrow) throw new Error('Escrow not found.');
     if (escrow.payerId !== payerId) throw new Error('Only the payer can fund this escrow.');
     if (escrow.status !== 'DRAFT') throw new Error(`Escrow cannot be funded from status ${escrow.status}.`);
-    if (isGhsEscrow(escrow)) {
+    if (isGhsEscrow(escrow) && bookingType === 'TRANSIT') {
         return _fundGhsBookingEscrowTx(tx, escrow, {
             escrowId, payerId, bookingType, bookingId, fundedExpiryDays, reference, fundedExpiresAt,
         });
@@ -221,14 +223,16 @@ const _fundBookingEscrowTx = async (tx, {
     // reservation terminal operation serialize on the escrow row first.
     // A loser cannot debit money, confirm a terminal reservation, or leave
     // a partial economic mutation. Any later failure rolls the claim back.
-    const amount = Number(escrow.amountUsdc);
-    const fee = Number(escrow.feeUsdc);
+    const cedi = escrow.currency === 'GHS';
+    const amount = cedi ? 0 : Number(escrow.amountUsdc);
+    const fee = cedi ? 0 : Number(escrow.feeUsdc);
     const total = _round6(amount + fee);
 
     const claim = await tx.smartEscrow.updateMany({
         where: { id: escrowId, status: 'DRAFT', payerId },
         data: {
             status: 'FUNDED',
+            ...(cedi ? { fundingSource: ghsPostings.FUNDING_SOURCE.GHS_WALLET } : {}),
             fundedAt: new Date(),
             // A booking escrow must outlive the trip it pays for: the caller may
             // pin the funded expiry past departure (transit wallet pay).
@@ -252,6 +256,20 @@ const _fundBookingEscrowTx = async (tx, {
     }
     if (bookingType === 'TRANSIT' && bookingId) {
         await _claimTransitBookingForFundingTx(tx, { bookingId, escrowId });
+    }
+
+    if (cedi) {
+        // The guest's cedi wallet into the cedi hold, fee realized in cedis
+        // (one balanced GHS posting and the wallet change, ghsEscrowPostings).
+        const funded = await ghsPostings.fundGhsEscrowTx(tx, { ...escrow, fundingSource: ghsPostings.FUNDING_SOURCE.GHS_WALLET }, { reference });
+        return {
+            escrow: await tx.smartEscrow.findUnique({ where: { id: escrowId } }),
+            amount: 0,
+            fee: 0,
+            amountGhs: funded.amount,
+            feeGhs: funded.fee,
+            ticketId: escrow.ticketId,
+        };
     }
 
     const payer = await tx.user.findUnique({ where: { id: payerId }, select: { availableBalance: true } });
@@ -444,9 +462,9 @@ const _releaseBookingEscrowTx = async (tx, { escrowId, reference }) => {
         data: { status: 'SETTLED', settledAt: new Date(), releaseTxHash: reference }
     });
     if (claim.count === 0) throw _escrowError('ESCROW_ALREADY_FINALIZED');
-    if (isGhsEscrow(escrow)) {
-        // The held cedis go to the operator's cedi wallet.
-        await _ghs().releaseGhsEscrowTx(tx, escrow, { fromDispute: false, finalStatus: 'SETTLED', reference });
+    if (escrow.currency === 'GHS') {
+        // The cedi hold to the hotel's cedi wallet.
+        await ghsPostings.releaseGhsEscrowTx(tx, escrow, { fromDispute: false, finalStatus: 'SETTLED', reference });
         return await tx.smartEscrow.findUnique({ where: { id: escrowId } });
     }
 
@@ -515,20 +533,10 @@ const _refundBookingEscrowTx = async (tx, { escrowId, reference, refundFee = fal
             data: { status: 'REFUNDED', refundedAt: new Date(), refundTxHash: reference }
         });
         if (claim.count === 0) throw _escrowError('ESCROW_ALREADY_FINALIZED');
-        if (isGhsEscrow(escrow)) {
-            // Back to the payer's cedi wallet; the fee too when refundFee
-            // (the caller already applied feeRefundPolicy).
-            const postings = _ghs();
-            postings.assertRefundableFundingSource(escrow);
-            const out = await postings.refundGhsEscrowTx(tx, escrow, {
-                fromDispute: false, finalStatus: 'REFUNDED', reference, refundFee: !!refundFee,
-            });
+        if (escrow.currency === 'GHS') {
+            const out = await _refundGhsBookingTx(tx, escrow, { reference, refundFee });
             const refunded = await tx.smartEscrow.findUnique({ where: { id: escrowId } });
-            return refunded && Object.assign(refunded, {
-                feeRefundedUsdc: 0, feeRefundOwedUsdc: 0,
-                feeRefundedGhs: out.feeBack.toFixed(2), feeRefundOwedGhs: out.feeOwed.toFixed(2),
-                creditedGhs: out.credited.toFixed(2),
-            });
+            return refunded && Object.assign(refunded, out);
         }
 
         // Guarded, atomic refund of the price: the locked principal moves to
@@ -652,13 +660,19 @@ const _splitReleaseFundedEscrowTx = async (tx, {
     };
     const escrow = await tx.smartEscrow.findUnique({ where: { id: escrowId } });
     if (!escrow) throw new Error('Escrow not found.');
-    if (isGhsEscrow(escrow)) {
+    if (isGhsEscrow(escrow) && bookingType === 'TRANSIT') {
         return _splitGhsFundedEscrowTx(tx, escrow, {
             penaltyPct, maxPct, reason, bookingType, bookingId, releaseRef, refundRef, lateCancel,
         });
     }
     const config = penaltyConfig();
 
+    if (escrow.currency === 'GHS') {
+        return _splitGhsBookingTx(tx, {
+            escrow, config, reason, bookingType, bookingId, releaseRef, refundRef,
+            reservationClaimWhere, lateCancel, claimable,
+        });
+    }
     const principal = Number(escrow.amountUsdc);
     const penaltyAmountRaw = config.source === 'flat'
         ? Math.min(config.value, principal)
@@ -763,8 +777,8 @@ const _splitReleaseFundedEscrowTx = async (tx, {
 // The cedi no-show split: a percentage of the held cedis to the operator, the
 // rest back to the passenger, from the funded hold, in one posting. A flat
 // penalty is a USDC amount and never applies to a cedi seat; only a
-// percentage does (capped like the USDC path). Only transit bookings pay in
-// cedis today.
+// percentage does (capped like the USDC path). A cedi stay splits through
+// _splitGhsBookingTx below.
 const _splitGhsFundedEscrowTx = async (tx, escrow, {
     penaltyPct, maxPct, reason, bookingType, bookingId, releaseRef, refundRef, lateCancel,
 }) => {
@@ -813,6 +827,143 @@ const processBusinessNoShow = async (prisma, {
     return _processBusinessNoShow(prisma, {
         escrowId, bookingType, bookingId, businessProfileId, reason
     });
+};
+
+
+// ── Cedi stays (2026-12-08) ──────────────────────────────────────────────────
+const ghsPostings = require('./ghsEscrowPostings');
+const _ghsWallet = (userId) => `ghs:user:${userId}:liability`;
+
+// REFUND of a cedi booking hold, the claim already taken. The fee comes back
+// when the caller's policy says so (refundFee) and the cedi fee revenue
+// covers it; otherwise it is recorded as owed (as for USDC).
+const _refundGhsBookingTx = async (tx, escrow, { reference, refundFee }) => {
+    const { amount, fee } = ghsPostings.ghsAmountsOf(escrow);
+    const hold = ghsPostings.GHS_HOLD_LOCKED(escrow.id);
+    const held = await ledger.accountBalance(tx, hold);
+    if (!new Prisma.Decimal(held.balance).eq(amount)) throw _escrowError('ESCROW_BALANCE_INSUFFICIENT');
+    let feeBack = new Prisma.Decimal(0);
+    let feeOwed = new Prisma.Decimal(0);
+    if (refundFee && fee.gt(0)) {
+        const revenue = await ledger.accountBalance(tx, ghsPostings.GHS_FEE_REVENUE);
+        if (new Prisma.Decimal(revenue.balance).gte(fee)) feeBack = fee; else feeOwed = fee;
+    }
+    const credited = amount.add(feeBack);
+    const posted = await ledger.post(tx, {
+        idempotencyKey: `ledger:escrow:refund:${escrow.id}:REFUNDED`,
+        entryType: 'ESCROW_REFUND',
+        description: feeBack.gt(0)
+            ? 'Cedi booking refunded to the customer with the Azaman fee (the business cancelled)'
+            : 'Cedi booking refunded to the customer on cancellation',
+        reference,
+        userId: escrow.payerId,
+        relatedEntity: 'smartEscrow',
+        relatedEntityId: escrow.id,
+        metadata: { currency: 'GHS' },
+        lines: [
+            { account: hold, debit: amount.toFixed(2) },
+            ...(feeBack.gt(0) ? [{ account: ghsPostings.GHS_FEE_REVENUE, debit: feeBack.toFixed(2) }] : []),
+            { account: _ghsWallet(escrow.payerId), credit: credited.toFixed(2) },
+        ],
+    });
+    if (posted && posted.replayed) throw _escrowError('LEDGER_REPLAY_IN_CLAIMED_OPERATION');
+    await tx.user.update({ where: { id: escrow.payerId }, data: { nativeGhsBalance: { increment: credited } } });
+    await tx.transactionHistory.create({
+        data: {
+            userId: escrow.payerId, type: 'TICKET_ESCROW_REFUND', amountUsdc: 0, feeUsdc: 0,
+            amountGhs: credited, settlementCurrency: 'GHS', txHash: reference, status: 'COMPLETED',
+            metadata: { asset: 'GHS', escrowId: escrow.id, priceGhs: amount.toFixed(2), feeRefundedGhs: feeBack.toFixed(2), feeRefundOwedGhs: feeOwed.toFixed(2) },
+        },
+    });
+    if (feeOwed.gt(0)) {
+        const { recordReconciliationExceptionLoud } = require('./reconciliationExceptionService');
+        await recordReconciliationExceptionLoud(tx, {
+            entityType: 'BOOKING_FEE_REFUND',
+            entityId: escrow.id,
+            reference,
+            reason: 'FEE_REFUND_OWED',
+            details: {
+                payerId: escrow.payerId,
+                currency: 'GHS',
+                feeGhs: feeOwed.toFixed(2),
+                action: 'The business cancelled a cedi booking and the cedi fee revenue could not cover the fee. Pay the guest the fee in cedis, then resolve this.',
+            },
+        });
+    }
+    return { feeRefundedGhs: feeBack.toFixed(2), feeRefundOwedGhs: feeOwed.toFixed(2), creditedGhs: credited.toFixed(2), feeRefundedUsdc: 0, feeRefundOwedUsdc: 0 };
+};
+
+// The no-show or late-cancel split of a cedi stay, from the held cedis: the
+// hotel's share (the agreed percentage of the price, half up to the pesewa)
+// to its cedi wallet, the rest back to the guest's. The two add up to the
+// price exactly. The fee was realized at funding and stays realized.
+const _splitGhsBookingTx = async (tx, {
+    escrow, config, reason, bookingType, bookingId, releaseRef, refundRef,
+    reservationClaimWhere, lateCancel, claimable,
+}) => {
+    if (config.source === 'flat') throw new Error('A cedi stay takes a percentage penalty only.');
+    const { amount } = ghsPostings.ghsAmountsOf(escrow);
+    const penalty = amount.times(new Prisma.Decimal(String(config.value))).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+    const penaltyGhs = penalty.gt(amount) ? amount : penalty;
+    const refundGhs = amount.minus(penaltyGhs);
+
+    const claim = await tx.smartEscrow.updateMany({
+        where: { id: escrow.id, status: { in: claimable } },
+        data: { status: 'RELEASED', settledAt: new Date(), releaseTxHash: releaseRef, refundTxHash: refundRef },
+    });
+    if (claim.count === 0) throw _escrowError('ESCROW_ALREADY_FINALIZED');
+    const hold = ghsPostings.GHS_HOLD_LOCKED(escrow.id);
+    const held = await ledger.accountBalance(tx, hold);
+    if (!new Prisma.Decimal(held.balance).eq(amount)) throw _escrowError('ESCROW_BALANCE_INSUFFICIENT');
+    const lines = [{ account: hold, debit: amount.toFixed(2) }];
+    if (penaltyGhs.gt(0)) lines.push({ account: _ghsWallet(escrow.payeeId), credit: penaltyGhs.toFixed(2) });
+    if (refundGhs.gt(0)) lines.push({ account: _ghsWallet(escrow.payerId), credit: refundGhs.toFixed(2) });
+    const posted = await ledger.post(tx, {
+        idempotencyKey: `ledger:escrow:split-release:${escrow.id}`,
+        entryType: 'ESCROW_RELEASE',
+        description: `${lateCancel ? 'Late cancellation' : 'No-show penalty'} split of a cedi stay — GHS ${penaltyGhs.toFixed(2)} to the hotel, GHS ${refundGhs.toFixed(2)} back to the guest`,
+        reference: releaseRef,
+        userId: escrow.payerId,
+        relatedEntity: 'smartEscrow',
+        relatedEntityId: escrow.id,
+        metadata: { reason: reason || null, currency: 'GHS', penaltyGhs: penaltyGhs.toFixed(2), refundGhs: refundGhs.toFixed(2), bookingType: bookingType || null, bookingId: bookingId ?? null },
+        lines,
+    });
+    if (posted && posted.replayed) throw _escrowError('LEDGER_REPLAY_IN_CLAIMED_OPERATION');
+    const history = (userId, type, amountGhs, txHash) => tx.transactionHistory.create({
+        data: { userId, type, amountUsdc: 0, feeUsdc: 0, amountGhs, settlementCurrency: 'GHS', txHash, status: 'COMPLETED', metadata: { asset: 'GHS', escrowId: escrow.id } },
+    });
+    if (penaltyGhs.gt(0)) {
+        await tx.user.update({ where: { id: escrow.payeeId }, data: { nativeGhsBalance: { increment: penaltyGhs } } });
+        await history(escrow.payeeId, 'TICKET_ESCROW_RELEASE', penaltyGhs, releaseRef);
+    }
+    if (refundGhs.gt(0)) {
+        await tx.user.update({ where: { id: escrow.payerId }, data: { nativeGhsBalance: { increment: refundGhs } } });
+        await history(escrow.payerId, 'TICKET_ESCROW_REFUND', refundGhs, refundRef);
+    }
+    if (bookingType === 'RESERVATION' && bookingId) {
+        const now = new Date();
+        const bookingClaim = lateCancel
+            ? await tx.reservation.updateMany({
+                where: { ...reservationClaimWhere, id: bookingId, status: { in: ['PENDING', 'CONFIRMED'] } },
+                data: { status: 'CANCELLED_CUSTOMER', cancelledAt: now, penaltyChargedAt: now, penaltyAmountGhs: penaltyGhs },
+            })
+            : await tx.reservation.updateMany({
+                where: { ...reservationClaimWhere, id: bookingId, status: 'CONFIRMED' },
+                data: { status: 'NO_SHOW', penaltyChargedAt: now, penaltyAmountGhs: penaltyGhs },
+            });
+        if (bookingClaim.count === 0) {
+            if (lateCancel) throw Object.assign(new Error('BOOKING_NO_LONGER_CANCELLABLE'), { code: 'RESERVATION_STATE_CONFLICT' });
+            throw new Error('BOOKING_NO_LONGER_CONFIRMED');
+        }
+    }
+    return {
+        escrow: await tx.smartEscrow.findUnique({ where: { id: escrow.id } }),
+        penaltyAmount: 0,
+        refundAmount: 0,
+        penaltyAmountGhs: penaltyGhs.toFixed(2),
+        refundAmountGhs: refundGhs.toFixed(2),
+    };
 };
 
 module.exports = {

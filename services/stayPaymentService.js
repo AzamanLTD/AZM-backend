@@ -37,7 +37,7 @@
 const crypto = require('crypto');
 const logger = require('../src/config/logger');
 const { Prisma } = require('@prisma/client');
-const { startOfUtcDay, findNightlyRates } = require('./hotelPricingService');
+const { startOfUtcDay, findNightlyRates, nightlyGhsTotal } = require('./hotelPricingService');
 const {
     bookingEscrowFee, _createBookingEscrowTx, _fundBookingEscrowTx, notifyBookingFunded,
 } = require('./bookingEscrowService');
@@ -72,6 +72,37 @@ const _approvedMicros = (value) => {
 };
 const _microsText = (m) => `${m / 1000000n}.${(m % 1000000n).toString().padStart(6, '0')}`;
 
+// ── Cedis first (2026-12-08) ─────────────────────────────────────────────────
+//
+// A stay whose every night has a cedi price (HotelRoom.basePriceGhs and the
+// rest, hotelPricingService) is priced, paid and held in cedis: the guest's
+// cedi wallet funds a GHS booking escrow (services/ghsEscrowPostings through
+// bookingEscrowService), released to the hotel's cedi wallet at check-in and
+// refunded in cedis. Paying in cedis needs GlobalSettings.nativeGhsPurchaseEnabled
+// (the admin's switch for paying a business from the cedi wallet into a
+// held escrow). A stay with no cedi price keeps the older USDC rate.
+
+/** 'GHS', 'USDC' or null: how a stay with these totals is paid in the app. */
+const stayPayCurrency = ({ totalGhs, totalUsdc, settings }) => {
+    if (totalGhs && settings && settings.nativeGhsPurchaseEnabled === true) return 'GHS';
+    if (totalUsdc != null && new Prisma.Decimal(String(totalUsdc)).gt(0)) return 'USDC';
+    return null;
+};
+
+/** The Azaman fee on a cedi stay: the cedi escrow percentage, half up to the pesewa. */
+const stayFeeGhs = (settings, totalGhs) => {
+    const { resolveGhsEscrowFeePct } = require('./escrowService');
+    const pct = resolveGhsEscrowFeePct(settings);
+    return new Prisma.Decimal(String(totalGhs)).times(pct).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+};
+
+/** An approved cedi total: an exact amount with at most 2 decimals, as a Decimal, or null. */
+const _approvedGhs = (value) => {
+    const text = typeof value === 'number' && Number.isFinite(value) ? String(value) : (typeof value === 'string' ? value.trim() : null);
+    if (text == null || !/^\d{1,16}(\.\d{1,2})?$/.test(text)) return null;
+    return new Prisma.Decimal(text);
+};
+
 /**
  * Price a stay the way the paid booking will charge it.
  * @returns {{ business, room, checkInDay, checkOutDay, guests, nightly, amountUsdc, feeUsdc, totalUsdc, settings }}
@@ -105,20 +136,38 @@ const priceStay = async (prisma, { bizId, roomId, checkInDate, checkOutDate, par
     }
     const nightly = await findNightlyRates(prisma, room, checkInDay, checkOutDay);
     const total = nightly.reduce((sum, n) => sum.add(n.priceUsdc), new Prisma.Decimal(0));
-    if (total.lte(0)) throw _err('NO_PRICE', 'Room pricing is not configured.', 409);
     const settings = await prisma.globalSettings.findUnique({ where: { id: 1 } });
-    const amountUsdc = _round6(Number(total));
-    const feeUsdc = bookingEscrowFee(settings, amountUsdc).feeUsdc;
+    const totalGhs = nightlyGhsTotal(nightly);
+    const currency = stayPayCurrency({ totalGhs, totalUsdc: total, settings });
+    if (!currency) {
+        throw _err('NO_PRICE', totalGhs
+            ? 'This stay is priced in cedis, and paying a hotel from the cedi wallet is not switched on yet. Book it and pay at the hotel.'
+            : 'Room pricing is not configured.', 409);
+    }
+    const amountUsdc = currency === 'USDC' ? _round6(Number(total)) : 0;
+    const feeUsdc = currency === 'USDC' ? bookingEscrowFee(settings, amountUsdc).feeUsdc : 0;
+    const amountGhs = currency === 'GHS' ? totalGhs : null;
+    const feeGhs = currency === 'GHS' ? stayFeeGhs(settings, totalGhs) : null;
     // The hotel's cancellation and no-show terms, within Azaman's limits.
     const terms = await require('./stayPenaltyTerms').termsForBooking(prisma, business, new Date(now), { startDatetime: checkInDay });
     return {
         business, room, checkInDay, checkOutDay, guests, nightly, settings,
-        amountUsdc, feeUsdc, totalUsdc: _round6(amountUsdc + feeUsdc), terms,
+        currency, amountUsdc, feeUsdc, totalUsdc: _round6(amountUsdc + feeUsdc), terms,
+        amountGhs, feeGhs, totalGhsWithFee: amountGhs ? amountGhs.add(feeGhs) : null,
     };
 };
 
-const _paymentOf = (escrow) => ({
+const _paymentOf = (escrow) => (escrow.currency === 'GHS' ? {
     method: 'WALLET',
+    currency: 'GHS',
+    escrowId: escrow.id,
+    amountGhs: new Prisma.Decimal(String(escrow.amountGhs)).toFixed(2),
+    feeGhs: new Prisma.Decimal(String(escrow.feeGhs)).toFixed(2),
+    totalGhs: new Prisma.Decimal(String(escrow.amountGhs)).add(new Prisma.Decimal(String(escrow.feeGhs))).toFixed(2),
+    heldUntil: 'CHECK_IN',
+} : {
+    method: 'WALLET',
+    currency: 'USDC',
     escrowId: escrow.id,
     amountUsdc: Number(escrow.amountUsdc),
     feeUsdc: Number(escrow.feeUsdc),
@@ -128,17 +177,22 @@ const _paymentOf = (escrow) => ({
 
 const bookPaidStay = async (prisma, {
     bizId, roomId, customerId, checkInDate, checkOutDate, partySize, customerNotes,
-    expectedTotalUsdc, clientRequestKey, financialOperation = null, now = Date.now(),
+    expectedTotalUsdc, expectedTotalGhs = null, clientRequestKey, financialOperation = null, now = Date.now(),
     expectedTerms = null,
 }) => {
     if (!customerId) throw _err('BAD_REQUEST', 'customerId is required.');
     if (!clientRequestKey || typeof clientRequestKey !== 'string' || clientRequestKey.length > 128) {
         throw _err('IDEMPOTENCY_KEY_REQUIRED', 'Paying requires an Idempotency-Key header (at most 128 characters).');
     }
-    if (expectedTotalUsdc == null || expectedTotalUsdc === '') {
+    // A cedi stay is approved in cedis (expectedTotalGhs, the quote's
+    // payTotalGhs); an older USDC stay in USDC. One of the two is needed.
+    const cediApproval = expectedTotalGhs != null && expectedTotalGhs !== '';
+    if (!cediApproval && (expectedTotalUsdc == null || expectedTotalUsdc === '')) {
         throw _err('EXPECTED_TOTAL_REQUIRED', 'Send the total you are paying (from the quote).');
     }
-    const approved = _approvedMicros(expectedTotalUsdc);
+    const approvedGhs = cediApproval ? _approvedGhs(expectedTotalGhs) : null;
+    if (cediApproval && approvedGhs == null) throw _err('EXPECTED_TOTAL_INVALID', 'The cedi total must be an amount with at most 2 decimals.');
+    const approved = cediApproval ? 0n : _approvedMicros(expectedTotalUsdc);
     if (approved == null) throw _err('EXPECTED_TOTAL_INVALID', 'The total must be a decimal amount with at most 6 decimals.');
 
     // The request's identity: everything the guest asked for, with the total
@@ -150,7 +204,7 @@ const bookPaidStay = async (prisma, {
     const fingerprintFor = (businessProfileId) => crypto.createHash('sha256').update(JSON.stringify({
         kind: 'PAID_STAY', businessProfileId, customerId, roomId: String(roomId || ''),
         start: startDay.toISOString(), end: endDay.toISOString(), guests,
-        total: _microsText(approved), notes,
+        total: cediApproval ? `GHS:${approvedGhs.toFixed(2)}` : _microsText(approved), notes,
     })).digest('hex');
 
     // A retried request (same key) returns the stay it already paid for.
@@ -184,8 +238,15 @@ const bookPaidStay = async (prisma, {
     const p = await priceStay(prisma, { bizId, roomId, checkInDate, checkOutDate, partySize, now });
     if (!p.business.userId) throw _err('PAYEE_UNAVAILABLE', 'This hotel cannot receive payments yet.', 409);
     if (p.business.userId === customerId) throw _err('SELF_PAYMENT', 'You cannot pay for a stay at your own hotel.', 409);
-    if (approved !== _micros(p.totalUsdc)) {
-        throw _err('PRICE_CHANGED', `The price changed: the total is now ${p.totalUsdc.toFixed(6)} USDC. Nothing was charged.`, 409);
+    if (p.currency === 'GHS') {
+        // The guest pays exactly the cedi price they were shown, fee included.
+        if (!cediApproval || !approvedGhs.eq(p.totalGhsWithFee)) {
+            throw Object.assign(_err('PRICE_CHANGED', `The price is GH₵ ${p.totalGhsWithFee.toFixed(2)} with the fee. Check it and pay again. Nothing was charged.`, 409),
+                { payTotalGhs: p.totalGhsWithFee.toFixed(2), payCurrency: 'GHS' });
+        }
+    } else if (cediApproval || approved !== _micros(p.totalUsdc)) {
+        throw Object.assign(_err('PRICE_CHANGED', `The price changed: the total is now ${p.totalUsdc.toFixed(6)} USDC. Nothing was charged.`, 409),
+            { payTotalUsdc: p.totalUsdc, payCurrency: 'USDC' });
     }
     // The guest pays under the cancellation and no-show terms they were shown.
     const stayTerms = require('./stayPenaltyTerms');
@@ -245,6 +306,7 @@ const bookPaidStay = async (prisma, {
                     partySize: p.guests,
                     amountUsdc: p.amountUsdc,
                     depositUsdc: 0,
+                    ...(p.currency === 'GHS' ? { currency: 'GHS', amountGhs: p.amountGhs } : {}),
                     customerNotes: notes,
                     status: 'PENDING',
                     // Check-in window and no-show timing (paidStayPolicy), and
@@ -263,6 +325,7 @@ const bookPaidStay = async (prisma, {
                 payeeId: p.business.userId,
                 amount: p.amountUsdc,
                 feeUsdc: p.feeUsdc,
+                ...(p.currency === 'GHS' ? { currency: 'GHS', amountGhs: p.amountGhs, feeGhs: p.feeGhs } : {}),
                 businessProfileId: p.business.id,
                 deliveryTerms: `Stay ${reservationRef}: room ${p.room.roomNumber}, `
                     + `${p.checkInDay.toISOString().slice(0, 10)} to ${p.checkOutDay.toISOString().slice(0, 10)}`,
@@ -324,7 +387,8 @@ const bookPaidStay = async (prisma, {
             startDatetime: p.checkInDay.toISOString(),
             endDatetime: p.checkOutDay.toISOString(),
             partySize: p.guests,
-            amountUsdc: r.amountUsdc,
+            amountUsdc: r.currency === 'GHS' ? null : r.amountUsdc,
+            ...(r.currency === 'GHS' ? { currency: 'GHS', amountGhs: r.amountGhs } : {}),
             paid: true,
             escrowId: response.payment.escrowId,
         })).catch(() => {});
@@ -367,6 +431,7 @@ const qrCheckInRequiredError = () => _err(
 );
 
 module.exports = {
+    stayPayCurrency, stayFeeGhs,
     priceStay, bookPaidStay, isPaidReservation, qrCheckInRequiredError, assertDatesMovableTx,
     STAY_ESCROW_GRACE_DAYS, MAX_STAY_NIGHTS, HELD_ESCROW_STATUSES,
 };
