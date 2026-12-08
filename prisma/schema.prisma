@@ -4057,6 +4057,13 @@ model Reservation {
   partySize          Int?              @default(1)
   amountUsdc         Decimal           @db.Decimal(20, 8)
   depositUsdc        Decimal           @default(0) @db.Decimal(20, 8)
+  // A stay priced in cedis (2026-12-08): currency 'GHS' and the price in
+  // amountGhs (exact pesewas); amountUsdc is then 0 and means nothing.
+  // NULL currency: the older USDC price. infra/lib/stayCediDdl.js.
+  currency           String?           @db.VarChar(8)
+  amountGhs          Decimal?          @db.Decimal(20, 2)
+  penaltyAmountGhs   Decimal?          @db.Decimal(20, 2)
+  depositGhs         Decimal?          @db.Decimal(20, 2)
   cancellationPolicy String?           @db.VarChar(500)
   customerNotes      String?           @db.VarChar(500)
   businessNotes      String?           @db.VarChar(500)
@@ -5965,6 +5972,12 @@ model HotelRoom {
   // Pricing (per night in USDC)
   basePriceUsdc    Decimal  @db.Decimal(20, 8)
   weekendPriceUsdc Decimal? @db.Decimal(20, 8)
+  // The hotel's own nightly rates in cedis (2026-12-08), exact pesewas.
+  // Authoritative when set: a stay whose every night has a cedi price is
+  // quoted and paid in cedis. NULL is unknown, never 0. Installed by
+  // infra/lib/stayCediDdl.js.
+  basePriceGhs     Decimal? @db.Decimal(20, 2)
+  weekendPriceGhs  Decimal? @db.Decimal(20, 2)
 
   // Amenities
   amenities String[] // ["AC", "WIFI", "TV", "MINIBAR", "BALCONY", "OCEAN_VIEW"]
@@ -6069,7 +6082,10 @@ model HotelRateOverride {
   roomType          String?  @db.VarChar(50) // null = applies to all types
   roomId            String? // null = applies to whole room type
   date              DateTime @db.Date
-  priceUsdc         Decimal  @db.Decimal(20, 8)
+  // NULL on an override set in cedis only (2026-12-08).
+  priceUsdc         Decimal? @db.Decimal(20, 8)
+  // The night's cedi price, exact pesewas. NULL: no cedi price that night.
+  priceGhs          Decimal? @db.Decimal(20, 2)
   note              String?  @db.VarChar(255) // "Christmas Eve", "Event weekend"
 
   businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)

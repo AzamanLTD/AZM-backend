@@ -56,6 +56,85 @@ function isSoldOut(product) {
     return product.isAvailable === false || isOutOfStock(product);
 }
 
+// ── What a customer is told about stock ─────────────────────────────────────
+// Every public product read adds these fields beside soldOut:
+//   stockState  'UNTRACKED' - the owner does not count it; nothing is said
+//               'IN_STOCK'  - counted, more than PUBLIC_LOW_STOCK_MAX left
+//               'LOW'       - counted, 1..PUBLIC_LOW_STOCK_MAX left
+//               'SOLD_OUT'  - counted at zero, or marked unavailable
+//   stockLeft   the exact count, only when LOW ("only 2 left"); otherwise null
+//   restockExpected / restockEta
+//               only when SOLD_OUT: true when the business has a submitted
+//               purchase order for it that has not arrived ("back soon"), and
+//               the order's expected date (YYYY-MM-DD) when it is today or
+//               later; null otherwise. Never guessed.
+// The public cap is fixed, not the owner's reorder alert level
+// (lowStockThreshold, which stays private).
+const PUBLIC_LOW_STOCK_MAX = 5;
+
+function stockState(product) {
+    if (!product) return 'UNTRACKED';
+    if (product.isAvailable === false) return 'SOLD_OUT';
+    const qty = product.stockQty;
+    if (qty === null || qty === undefined) return 'UNTRACKED';
+    const n = Number(qty);
+    if (n <= 0) return 'SOLD_OUT';
+    if (n <= PUBLIC_LOW_STOCK_MAX) return 'LOW';
+    return 'IN_STOCK';
+}
+
+function publicStockFields(product, restockByProduct) {
+    const state = stockState(product);
+    const restock = state === 'SOLD_OUT' && restockByProduct ? restockByProduct.get(product.id) : null;
+    return {
+        soldOut: isSoldOut(product),
+        stockState: state,
+        stockLeft: state === 'LOW' ? Number(product.stockQty) : null,
+        // null when the purchase-order read failed: unknown, not "no".
+        restockExpected: state === 'SOLD_OUT' && restockByProduct ? Boolean(restock) : null,
+        restockEta: restock && restock.eta ? restock.eta : null,
+    };
+}
+
+// Sold-out products that have stock on the way: a SUBMITTED purchase order
+// (not received, not cancelled) with a line for the product. Map of
+// productId -> { eta: 'YYYY-MM-DD' | null }, the earliest expected date that
+// is today or later. One query for the whole page. Public reads call it
+// through restockFor, which never lets it take the shelf down.
+async function restockByProduct(prisma, products, now = new Date()) {
+    const ids = [...new Set((products || [])
+        .filter(p => p && stockState(p) === 'SOLD_OUT')
+        .map(p => p.id))];
+    const out = new Map();
+    if (ids.length === 0 || !prisma?.purchaseOrderItem?.findMany) return out;
+    const today = new Date(`${now.toISOString().slice(0, 10)}T00:00:00.000Z`);
+    const lines = await prisma.purchaseOrderItem.findMany({
+        where: { productId: { in: ids }, purchaseOrder: { status: 'SUBMITTED' } },
+        select: { productId: true, quantity: true, receivedQty: true, purchaseOrder: { select: { expectedDate: true } } },
+    });
+    for (const line of lines) {
+        if (Number(line.receivedQty || 0) >= Number(line.quantity || 0)) continue;
+        const when = line.purchaseOrder?.expectedDate ? new Date(line.purchaseOrder.expectedDate) : null;
+        const eta = when && when >= today ? when.toISOString().slice(0, 10) : null;
+        const prev = out.get(line.productId);
+        if (!prev) out.set(line.productId, { eta });
+        else if (eta && (!prev.eta || eta < prev.eta)) prev.eta = eta;
+    }
+    return out;
+}
+
+// Best-effort wrapper for public reads: a failed purchase-order read answers
+// null, and publicStockFields then sends restockExpected null (unknown), not
+// false.
+async function restockFor(prisma, products, logger) {
+    try {
+        return await restockByProduct(prisma, products);
+    } catch (err) {
+        logger?.warn?.({ err }, 'restock lookup failed; shelf served without back-soon hints');
+        return null;
+    }
+}
+
 // Owner input for the stock settings. Returns { data } or { error }.
 // stockQty: null turns tracking off; a whole number 0..MAX turns it on.
 function cleanStockSettings({ stockQty, outOfStockDisplay } = {}) {
@@ -89,4 +168,9 @@ module.exports = {
     isOutOfStock,
     isSoldOut,
     cleanStockSettings,
+    PUBLIC_LOW_STOCK_MAX,
+    stockState,
+    publicStockFields,
+    restockByProduct,
+    restockFor,
 };
