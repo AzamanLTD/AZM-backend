@@ -3496,6 +3496,10 @@ model CatalogSection {
   // discoverable in the category's general feed but never under a specific
   // taxonomy chip.
   taxonomy          String  @default("UNMAPPED")
+  // The shop's featured shelf, shown first on the store page. At most one
+  // per business (services/shopShelvesService.featureSection switches it in
+  // one transaction). Installed by infra/lib/shopShelvesDdl.js.
+  isFeatured        Boolean @default(false)
 
   businessProfile BusinessProfile   @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location        BusinessLocation? @relation(fields: [locationId], references: [id])

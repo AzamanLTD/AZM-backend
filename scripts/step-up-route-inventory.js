@@ -157,6 +157,7 @@ const REGISTRY = {
     'businessOSRoutes.js|POST|/employees/shifts/:shiftId/request-swap': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|PATCH|/restaurant/tables/:id/metadata': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|PATCH|/restaurant/sections/reorder': R(CLASS.NON_VALUE, NON_VALUE_REASON),
+    'businessOSRoutes.js|PATCH|/catalog/sections/reorder': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|POST|/feedback': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|POST|/restaurant/inventory': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|PATCH|/restaurant/inventory/:id': R(CLASS.NON_VALUE, NON_VALUE_REASON),
