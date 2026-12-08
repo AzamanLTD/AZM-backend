@@ -60,6 +60,7 @@ function hotel({ serviceItemId = 'room-1', roomOfBusiness = true, room: roomOver
         },
         hotelHousekeepingTask: {
             findFirst: async ({ where }) => tasks.find((t) => matches(t, where)) || null,
+            findMany: async ({ where }) => tasks.filter((t) => matches(t, where)),
             create: async ({ data }) => { const t = { id: `t${tasks.length + 1}`, status: 'PENDING', ...data }; tasks.push(t); return t; },
             update: async ({ where, data }) => { const t = tasks.find((x) => x.id === where.id); Object.assign(t, data); return { ...t }; },
         },

@@ -13,7 +13,14 @@
  *       address or no words is refused; a room of another hotel is not found.
  *   H4. Done: only the housekeeper whose task is under way finishes it; the
  *       note is added to the guest's words (never swapped in), the "after"
- *       photo kept, and a cleaned room with nobody in it is free again.
+ *       photo kept. Towels are not a clean: the room stays as it was.
+ *   H5. Only a clean frees a CLEANING room, and only the room's last open
+ *       clean: a repair finished leaves it CLEANING; with two cleans open the
+ *       room is freed by the second, not the first.
+ *   H6. The hotel's owner (no employee row) sees, takes and finishes tasks.
+ *   H7. Photos only from our own upload host (our Cloudinary account, or this
+ *       server's /uploads/); another host, or another Cloudinary account, is
+ *       refused.
  *   H3. Rights: a waiter (no housekeeping right) is refused; front desk staff
  *       can report a problem but have no rooms of their own to clean.
  */
@@ -43,11 +50,17 @@ run('hotel staff on their phones (real PostgreSQL)', () => {
     let db;
     let app;
     let seq = 0;
+    const savedEnv = {};
+    const ENV_KEYS = ['CLOUDINARY_CLOUD_NAME', 'SERVER_BASE_URL', 'RENDER_EXTERNAL_URL'];
     const NAME = 'HotelStaff Test';
     const USER = 'hotelstaff-user';
     const as = (u) => { global.__HS_USER__ = u ? { id: u.id, username: u.username } : null; };
 
     beforeAll(() => {
+        for (const k of ENV_KEYS) savedEnv[k] = process.env[k];
+        process.env.CLOUDINARY_CLOUD_NAME = 'demo';
+        process.env.SERVER_BASE_URL = 'https://api.azaman.test';
+        delete process.env.RENDER_EXTERNAL_URL;
         db = new PrismaClient();
         app = express();
         app.use(express.json());
@@ -69,7 +82,14 @@ run('hotel staff on their phones (real PostgreSQL)', () => {
         await db.user.deleteMany({ where: { username: { startsWith: USER } } });
     }
     beforeEach(cleanup);
-    afterAll(async () => { await cleanup(); await db.$disconnect(); });
+    afterAll(async () => {
+        await cleanup();
+        await db.$disconnect();
+        for (const k of ENV_KEYS) {
+            if (savedEnv[k] === undefined) delete process.env[k];
+            else process.env[k] = savedEnv[k];
+        }
+    });
 
     async function seedUser(role) {
         seq += 1;
@@ -175,8 +195,91 @@ run('hotel staff on their phones (real PostgreSQL)', () => {
         expect(done.status).toBe(200);
         expect(done.body.data).toMatchObject({ status: 'COMPLETED', mine: true, afterPhotoUrl: 'https://res.cloudinary.com/demo/image/upload/towels.jpg' });
         expect(done.body.data.description).toBe('Fresh towels — two bath towels · asked by ama · Left at the door');
-        expect((await db.hotelRoom.findUnique({ where: { id: h.r305.id } })).status).toBe('AVAILABLE');
+        // Towels are not a clean: the room waiting for its clean stays CLEANING.
+        expect((await db.hotelRoom.findUnique({ where: { id: h.r305.id } })).status).toBe('CLEANING');
         expect((await request(app).post(`/api/business-os/hotel/housekeeping/${towels.id}/done`).send({})).status).toBe(409);
+    });
+
+    test('H5: only a clean frees the room, and only its last open clean', async () => {
+        const h = await seedHotel();
+        const efua = await h.staffOf('HOUSEKEEPER');
+        await db.hotelRoom.update({ where: { id: h.r204.id }, data: { status: 'CLEANING' } });
+        const repair = await task(h, h.r204.id, { type: 'MAINTENANCE', employeeId: efua.employee.id, status: 'IN_PROGRESS' });
+        const clean = await task(h, h.r204.id, { type: 'CHECKOUT_CLEAN', employeeId: efua.employee.id, status: 'IN_PROGRESS' });
+        const deep = await task(h, h.r204.id, { type: 'DEEP_CLEAN', employeeId: efua.employee.id, status: 'IN_PROGRESS' });
+        const roomNow = async () => (await db.hotelRoom.findUnique({ where: { id: h.r204.id } })).status;
+
+        as(efua.user);
+        expect((await request(app).post(`/api/business-os/hotel/housekeeping/${repair.id}/done`).send({ note: 'Fixed the tap' })).status).toBe(200);
+        expect(await roomNow()).toBe('CLEANING');
+        expect((await request(app).post(`/api/business-os/hotel/housekeeping/${clean.id}/done`).send({})).status).toBe(200);
+        expect(await roomNow()).toBe('CLEANING'); // the deep clean is still under way
+        expect((await request(app).post(`/api/business-os/hotel/housekeeping/${deep.id}/done`).send({})).status).toBe(200);
+        expect(await roomNow()).toBe('AVAILABLE');
+    });
+
+    test('H6: the hotel owner sees, takes and finishes tasks', async () => {
+        const h = await seedHotel();
+        await db.hotelRoom.update({ where: { id: h.r305.id }, data: { status: 'CLEANING' } });
+        const free = await task(h, h.r305.id, { type: 'CHECKOUT_CLEAN' });
+
+        as(h.owner);
+        const mine = await request(app).get('/api/business-os/hotel/housekeeping/mine');
+        expect(mine.status).toBe(200);
+        expect(mine.body.data.mine).toEqual([]);
+        expect(mine.body.data.open.map((t) => t.id)).toEqual([free.id]);
+
+        const took = await request(app).post(`/api/business-os/hotel/housekeeping/${free.id}/take`).send({});
+        expect(took.status).toBe(200);
+        expect(took.body.data).toMatchObject({ id: free.id, status: 'IN_PROGRESS', mine: true });
+        const row = await db.hotelHousekeepingTask.findUnique({ where: { id: free.id } });
+        expect(row).toMatchObject({ employeeId: null, userId: h.owner.id });
+
+        const after = await request(app).get('/api/business-os/hotel/housekeeping/mine');
+        expect(after.body.data.mine.map((t) => t.id)).toEqual([free.id]);
+        expect(after.body.data.open).toEqual([]); // the owner's task is nobody else's to take
+
+        const efua = await h.staffOf('HOUSEKEEPER');
+        as(efua.user);
+        expect((await request(app).get('/api/business-os/hotel/housekeeping/mine')).body.data.open).toEqual([]);
+        expect((await request(app).post(`/api/business-os/hotel/housekeeping/${free.id}/done`).send({})).status).toBe(409);
+
+        as(h.owner);
+        const done = await request(app).post(`/api/business-os/hotel/housekeeping/${free.id}/done`).send({ note: 'Done myself' });
+        expect(done.status).toBe(200);
+        expect(done.body.data).toMatchObject({ status: 'COMPLETED', mine: true });
+        expect((await db.hotelRoom.findUnique({ where: { id: h.r305.id } })).status).toBe('AVAILABLE');
+        expect((await request(app).get('/api/business-os/hotel/housekeeping/mine')).body.data.doneToday).toHaveLength(1);
+
+        // Another hotel's owner works in their own hotel: this task is not there.
+        const other = await seedHotel();
+        const late = await task(h, h.r204.id, { type: 'CHECKOUT_CLEAN' });
+        as(other.owner);
+        expect((await request(app).post(`/api/business-os/hotel/housekeeping/${late.id}/take`).send({})).status).toBe(404);
+        expect(await db.hotelHousekeepingTask.findUnique({ where: { id: late.id } })).toMatchObject({ status: 'PENDING', userId: null });
+        // Someone with no hotel and no team is refused.
+        as(await seedUser('nobody'));
+        expect((await request(app).get('/api/business-os/hotel/housekeeping/mine')).status).toBe(403);
+    });
+
+    test('H7: photos only from our own upload host', async () => {
+        const h = await seedHotel();
+        const efua = await h.staffOf('HOUSEKEEPER');
+        as(efua.user);
+        const report = (photoUrl) => request(app).post(`/api/business-os/hotel/rooms/${h.r204.id}/problem`).send({ note: 'Cracked mirror', photoUrl });
+        for (const bad of [
+            'https://evil.test/a.jpg',
+            'https://res.cloudinary.com/someone-else/image/upload/a.jpg',
+            'http://res.cloudinary.com/demo/image/upload/a.jpg',
+            'https://res.cloudinary.com.evil.test/demo/a.jpg',
+            'https://api.azaman.test/api/whatever.jpg',
+            'https://api.azaman.test.evil.test/uploads/a.jpg',
+        ]) {
+            const r = await report(bad);
+            expect([bad, r.status, r.body.code]).toEqual([bad, 400, 'INVALID_PHOTO']);
+        }
+        expect((await report('https://res.cloudinary.com/demo/image/upload/v1/mirror.jpg')).status).toBe(201);
+        expect((await report('https://api.azaman.test/uploads/hotel/mirror.jpg')).status).toBe(201);
     });
 
     test('H3: rights', async () => {
