@@ -31,9 +31,6 @@ const { protectActive } = require('../middleware/banGuardMiddleware');
 const { requirePermission } = require('../middleware/requirePermission');
 const service = require('../services/shopFulfilmentService');
 
-const ORDER_READ = ['orders.view', 'orders.manage'];
-const ORDER_WORK = 'orders.manage';
-
 const prismaOf = (req) => req.app.get('prisma');
 const handle = (fn) => async (req, res) => {
     try { await fn(req, res); } catch (err) { service.sendError(res, err); }
@@ -43,7 +40,7 @@ const handle = (fn) => async (req, res) => {
 const staff = express.Router();
 staff.use('/shop', protect, protectActive);
 
-staff.get('/shop/orders', requirePermission(ORDER_READ), handle(async (req, res) => {
+staff.get('/shop/orders', requirePermission(['orders.view', 'orders.manage']), handle(async (req, res) => {
     const orders = await service.listStaffOrders(prismaOf(req), {
         businessProfileId: req.businessProfileId,
         view: req.query.view === 'done' ? 'done' : 'open',
@@ -52,7 +49,7 @@ staff.get('/shop/orders', requirePermission(ORDER_READ), handle(async (req, res)
     res.json({ success: true, orders });
 }));
 
-staff.post('/shop/orders/handover', requirePermission(ORDER_WORK), handle(async (req, res) => {
+staff.post('/shop/orders/handover', requirePermission(['orders.manage']), handle(async (req, res) => {
     const order = await service.handOver(prismaOf(req), {
         businessProfileId: req.businessProfileId,
         orderId: null,
@@ -63,7 +60,7 @@ staff.post('/shop/orders/handover', requirePermission(ORDER_WORK), handle(async 
     res.json({ success: true, order });
 }));
 
-staff.post('/shop/orders/:orderId/stage', requirePermission(ORDER_WORK), handle(async (req, res) => {
+staff.post('/shop/orders/:orderId/stage', requirePermission(['orders.manage']), handle(async (req, res) => {
     const order = await service.moveStage(prismaOf(req), {
         businessProfileId: req.businessProfileId,
         orderId: req.params.orderId,
@@ -72,7 +69,7 @@ staff.post('/shop/orders/:orderId/stage', requirePermission(ORDER_WORK), handle(
     res.json({ success: true, order });
 }));
 
-staff.post('/shop/orders/:orderId/handover', requirePermission(ORDER_WORK), handle(async (req, res) => {
+staff.post('/shop/orders/:orderId/handover', requirePermission(['orders.manage']), handle(async (req, res) => {
     const order = await service.handOver(prismaOf(req), {
         businessProfileId: req.businessProfileId,
         orderId: req.params.orderId,
@@ -83,14 +80,12 @@ staff.post('/shop/orders/:orderId/handover', requirePermission(ORDER_WORK), hand
     res.json({ success: true, order });
 }));
 
-const SETTINGS_READ = ['orders.view', 'orders.manage', 'retail.manage', 'storefront.manage'];
-const SETTINGS_WRITE = ['retail.manage', 'storefront.manage'];
 
-staff.get('/shop/fulfilment-settings', requirePermission(SETTINGS_READ), handle(async (req, res) => {
+staff.get('/shop/fulfilment-settings', requirePermission(['orders.view', 'orders.manage', 'retail.manage', 'storefront.manage']), handle(async (req, res) => {
     res.json({ success: true, options: await service.readStoreOptions(prismaOf(req), req.businessProfileId) });
 }));
 
-staff.patch('/shop/fulfilment-settings', requirePermission(SETTINGS_WRITE), handle(async (req, res) => {
+staff.patch('/shop/fulfilment-settings', requirePermission(['retail.manage', 'storefront.manage']), handle(async (req, res) => {
     res.json({ success: true, options: await service.writeStoreOptions(prismaOf(req), req.businessProfileId, req.body) });
 }));
 
