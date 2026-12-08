@@ -42,7 +42,10 @@ const { bookableSeats } = require('./transitSeatLayout');
 const { _rescheduleTripBookingsTx } = require('./transitBookingService');
 
 const MOVABLE_BOOKING_STATUSES = ['IN_PROGRESS', 'CONFIRMED', 'PENDING'];
-const NOT_REASSIGNABLE_TRIP_STATUSES = ['CANCELLED', 'COMPLETED'];
+// A trip that has left (DEPARTED, ARRIVED) or ended cannot be reassigned: its
+// passengers are on the road, and moving them to a new trip would reopen
+// boarding windows and payout holds for a journey already under way.
+const NOT_REASSIGNABLE_TRIP_STATUSES = ['CANCELLED', 'COMPLETED', 'DEPARTED', 'ARRIVED'];
 const MOVABLE_CARGO_STATUSES = ['PENDING', 'LOADED'];
 
 const _err = (code, message, httpStatus = 409, detail) =>
@@ -115,7 +118,16 @@ const reassignTripTx = async (tx, { businessProfileId, sourceTripId, targetVehic
         data: { status: 'CANCELLED' },
     });
     if (closed.count !== 1) {
-        throw _err('TRIP_NOT_REASSIGNABLE', 'This trip is already cancelled or completed. Nothing was changed.');
+        throw _err('TRIP_NOT_REASSIGNABLE', 'This trip has already left, or is cancelled or completed. Nothing was changed.');
+    }
+    // Passengers already marked on the road (a boarded trip whose departure
+    // has passed) mean the coach has left, whatever its status says.
+    const underway = await tx.transitTrip.findUnique({ where: { id: sourceTripId }, select: { departureAt: true } });
+    if (underway && new Date(underway.departureAt).getTime() < Date.now() - 15 * 60 * 1000) {
+        const onBoard = await tx.transitBooking.count({ where: { tripId: sourceTripId, status: 'IN_PROGRESS' } });
+        if (onBoard > 0) {
+            throw _err('TRIP_NOT_REASSIGNABLE', 'This trip has already left with passengers on board. Nothing was changed.');
+        }
     }
     const sourceTrip = await tx.transitTrip.findUnique({
         where: { id: sourceTripId },
@@ -146,18 +158,23 @@ const reassignTripTx = async (tx, { businessProfileId, sourceTripId, targetVehic
     const newTrip = await tx.transitTrip.create({
         data: {
             businessProfileId, vehicleId: targetVehicle.id,
-            routeName: `${sourceTrip.routeName} [REPLACEMENT]`,
+            // Passengers see the same route; metadata.replacementFor marks it.
+            routeName: sourceTrip.routeName,
             origin: sourceTrip.origin, destination: sourceTrip.destination,
             // The replacement leaves when the passengers expect to leave: the
             // source trip's departure unless the operator sets a new one.
             departureAt: departureAt ? new Date(departureAt) : sourceTrip.departureAt,
             fareUsdc: sourceTrip.fareUsdc,
+            fareGhs: sourceTrip.fareGhs ?? null,
             availableSeats: Math.max(0, bookable - moves.length),
-            status: 'ACTIVE',
+            // An open, upcoming trip like any other (it was 'ACTIVE', which
+            // no list or search treats as upcoming).
+            status: 'SCHEDULED',
             // Tier prices travel with the trip, so later bookings on the
             // replacement pay what the original trip charged.
             metadata: {
                 ...(sourceMeta.tierFares ? { tierFares: sourceMeta.tierFares } : {}),
+                ...(sourceMeta.tierFaresGhs ? { tierFaresGhs: sourceMeta.tierFaresGhs } : {}),
                 replacementFor: sourceTripId,
                 ...(reason ? { reassignReason: String(reason).slice(0, 500) } : {}),
             },
@@ -182,6 +199,16 @@ const reassignTripTx = async (tx, { businessProfileId, sourceTripId, targetVehic
             throw _err('BOOKINGS_CHANGED', 'Bookings on this trip changed during the reassignment. Try again. Nothing was changed.');
         }
         passengerCount = moved.count;
+        // Each moved booking remembers the change: its passenger may cancel
+        // with everything back, fee included, until departure
+        // (transitBookingService.cancelTransitBooking), whatever the
+        // operator's cancellation rules say.
+        const reassigned = { fromTripId: sourceTripId, at: new Date().toISOString(), ...(reason ? { reason: String(reason).slice(0, 500) } : {}) };
+        const metas = await tx.transitBooking.findMany({ where: { id: { in: bookings.map((b) => b.id) } }, select: { id: true, metadata: true } });
+        for (const m of metas) {
+            const meta = m.metadata && typeof m.metadata === 'object' && !Array.isArray(m.metadata) ? m.metadata : {};
+            await tx.transitBooking.update({ where: { id: m.id }, data: { metadata: { ...meta, reassigned } } });
+        }
         await _rescheduleTripBookingsTx(tx, { tripId: newTrip.id, departureAt: newTrip.departureAt });
     }
 

@@ -334,6 +334,12 @@ STATEMENTS.push('CREATE UNIQUE INDEX IF NOT EXISTS "BusinessConversation_custome
 // ALTER TABLE reads the catalogue first. See infra/lib/kitchenRoutingDdl.js.
 STATEMENTS.push(...require('./lib/kitchenRoutingDdl').KITCHEN_ROUTING_DDL);
 
+// ── Ride: cedi fares (2026-12-08) ───────────────────────────────────────────
+// TransitTrip.fareGhs, TransitRouteTemplate.typicalFareGhs and the cedi
+// amounts of a TransitBooking. Each step reads the catalogue first. See
+// infra/lib/transitCediDdl.js.
+STATEMENTS.push(...require('./lib/transitCediDdl').TRANSIT_CEDI_DDL);
+
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction
 //  because ALTER TYPE ADD VALUE must not be in a transaction block, and DO
