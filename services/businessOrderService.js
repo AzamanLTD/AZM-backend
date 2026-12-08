@@ -50,7 +50,10 @@ const _generateOrderRef = async (prisma) => {
 const ORDER_INCLUDE = {
     customer: { select: { id: true, username: true, profilePictureUrl: true, azamanId: true } },
     product: { select: { id: true, name: true, slug: true, imageUrls: true } },
-    escrow: { select: { id: true, status: true, amountUsdc: true, feeUsdc: true, fundedAt: true, settledAt: true, payerSatisfied: true, payeeSatisfied: true } },
+    // A cedi escrow (currency 'GHS') holds its money and Azaman's fee in
+    // amountGhs / feeGhs, with the USDC pair NULL. Without them the portal
+    // could not show the fee on a cedi sale. They are NULL on a USDC escrow.
+    escrow: { select: { id: true, status: true, currency: true, amountUsdc: true, feeUsdc: true, amountGhs: true, feeGhs: true, fundedAt: true, settledAt: true, payerSatisfied: true, payeeSatisfied: true } },
     ticket: { select: { id: true, name: true, status: true } },
     // The order's lines (cart checkout writes one BusinessOrderItem per
     // product). Order reads left them out, so a multi-item order showed no
