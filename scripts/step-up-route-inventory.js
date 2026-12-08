@@ -254,6 +254,15 @@ const REGISTRY = {
     'storefrontCheckoutIntegrityRoutes.js|POST|/:businessProfileId/order': R(CLASS.CUSTOMER_GAP, 'storefront checkout (integrity variant); no action-bound step-up'),
     'dineInRoutes.js|POST|/tabs/:tabId/request-bill': R(CLASS.NON_VALUE, 'asks the restaurant for the bill (a notification); no value moves'),
     'dineInRoutes.js|POST|/tabs/:tabId/pay': R(CLASS.CUSTOMER_GAP, 'customer pays a dine-in tab; KYC(pay) + 2FA, no action-bound step-up'),
+    // Shared bills (2026-12-07): the same protections as paying a tab (KYC pay,
+    // 2FA, Idempotency-Key committed in the payment transaction), behind the
+    // sharedBillsEnabled switch. Added to the recorded gap on purpose; an
+    // action-bound step-up for them is an owner decision.
+    'sharedBillRoutes.js|POST|/dine-in/:tabId/pay': R(CLASS.CUSTOMER_GAP, 'pays a part of a shared bill from the cedi wallet; KYC(pay) + 2FA + idempotent, no action-bound step-up'),
+    'sharedBillRoutes.js|POST|/dine-in/:tabId/pay-rest': R(CLASS.CUSTOMER_GAP, 'pays every unpaid part of a shared bill from the cedi wallet, each in the name of its person; KYC(pay) + 2FA + idempotent, no action-bound step-up'),
+    'sharedBillRoutes.js|POST|/requests/:requestId/pay': R(CLASS.CUSTOMER_GAP, 'a friend pays a part of a bill sent to them in chat, from the cedi wallet; KYC(pay) + 2FA + idempotent, no action-bound step-up'),
+    'sharedBillRoutes.js|POST|/requests/:requestId/decline': R(CLASS.NON_VALUE, 'the friend declines a bill sent to them; no value moves'),
+    'sharedBillRoutes.js|POST|/requests/:requestId/cancel': R(CLASS.NON_VALUE, 'the sender takes back a bill sent to a friend; no value moves'),
 };
 
 // ── scanner ──────────────────────────────────────────────────────────────────

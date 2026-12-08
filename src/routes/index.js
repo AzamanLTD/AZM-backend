@@ -116,6 +116,12 @@ function mountRoutes(app, {
     // businessMoneyLimit above).
     const dineInMoneyLimit = limitRoutes(financialLimiter, DINE_IN_MONEY_ROUTES);
     app.use('/api/dine-in', generalLimiter, dineInMoneyLimit, require('../../routes/dineInRoutes'));
+    // Shared bills and "pay for me": paying a part of a bill (yours, or one a
+    // friend sent you) debits the payer's cedi wallet and carries the money
+    // limiter; reading the bill, splitting it and sending it to a friend do
+    // not. Built on its own line for scripts/route-checker.
+    const sharedBillMoneyLimit = limitRoutes(financialLimiter, SHARED_BILL_MONEY_ROUTES);
+    app.use('/api/shared-bills', generalLimiter, sharedBillMoneyLimit, require('../../routes/sharedBillRoutes'));
     // Presence ("You're at <venue>"): challenge/resolve, the person's session
     // and choices. Behind GlobalSettings.presenceEnabled (off); see
     // routes/presenceRoutes.js.
@@ -247,6 +253,17 @@ const BUSINESS_MONEY_ROUTES = Object.freeze([
  */
 const DINE_IN_MONEY_ROUTES = Object.freeze([
     ['post', '/tabs/:tabId/pay'],
+]);
+
+/**
+ * /api/shared-bills: paying a part of a bill, or the rest of it, debits the
+ * payer's cedi wallet (the financial limiter). Splitting, saying who had a
+ * line, asking a friend, declining and reading move no money.
+ */
+const SHARED_BILL_MONEY_ROUTES = Object.freeze([
+    ['post', '/dine-in/:tabId/pay'],
+    ['post', '/dine-in/:tabId/pay-rest'],
+    ['post', '/requests/:requestId/pay'],
 ]);
 
 /**
@@ -390,5 +407,6 @@ module.exports = {
     BUSINESS_OS_MONEY_ROUTES,
     BUSINESS_MONEY_ROUTES,
     DINE_IN_MONEY_ROUTES,
+    SHARED_BILL_MONEY_ROUTES,
     limitRoutes,
 };

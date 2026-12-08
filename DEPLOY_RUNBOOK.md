@@ -384,6 +384,7 @@ Since 2026-12-07 the Business OS overlay also installs table QR dine-in
 database takes no lock. No release step is added. Prisma selects every declared
 column of these three tables, so the columns must exist before code that
 declares them serves traffic.
+
 Since 2026-12-07 the Business OS overlay also installs Presence
 (`infra/lib/presenceDdl.js`, same DDL as
 `prisma/migrations/20261207200000_presence`): `GlobalSettings."presenceEnabled"`
