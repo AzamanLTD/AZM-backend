@@ -379,7 +379,12 @@ describe('USDC charging paths refuse a product with no USDC price', () => {
         const created = [];
         const tx = {
             $queryRawUnsafe: async () => [tab],
-            businessProduct: { findFirst: async () => ({ ...product }) },
+            // The sold-out / serving-window check (menuAvailabilityService) sees the
+            // product as orderable, so these tests exercise only the currency rules.
+            businessProduct: {
+                findFirst: async () => ({ ...product }),
+                findMany: async () => [{ id: product.id, isAvailable: true, catalogSection: null }],
+            },
             businessPrice: { findMany: async () => prices },
             dineInTabItem: { create: async ({ data }) => { created.push(data); return data; } },
         };
