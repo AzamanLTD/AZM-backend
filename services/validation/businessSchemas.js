@@ -97,6 +97,10 @@ const businessUpdateSchema = z.object({
   address: freeString,
   country: freeString,
   offerEscrowProtection: z.boolean().optional(),
+  // Table QR dine-in: the owner's opt-ins (booleans; the service refuses
+  // anything else too).
+  selfServiceDineIn: z.boolean().optional(),
+  acceptsReservations: z.boolean().optional(),
 });
 
 module.exports = {

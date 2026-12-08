@@ -40,7 +40,6 @@ describe('public catalog menu location boundary', () => {
         products: {
           where: {
             isActive: true,
-            isAvailable: true,
             OR: [{ locationId: null }, { locationId: 'loc-1' }],
           },
           orderBy: { totalOrders: 'desc' },

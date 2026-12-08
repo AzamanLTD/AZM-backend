@@ -234,6 +234,9 @@ enum DirectMessageType {
   TICKET_LINK
   // B-1 (2026-06-28): sticker message support
   STICKER
+  // Shared bills (2026-12-07): "pay for me" — a bill or share sent to a friend
+  // in chat for them to pay from their wallet (SharedBillPayRequest).
+  BILL_PAY_REQUEST
 }
 
 enum VendorLevel {
@@ -1004,6 +1007,11 @@ model User {
   onchainSweeps          OnchainSweep[]
   savedBankBeneficiaries SavedBankBeneficiary[]
 
+  presenceChallenges  PresenceChallenge[]
+  presenceSessions    PresenceSession[]
+  presencePreference  PresencePreference?
+  presenceEvents      PresenceEvent[]
+
   @@index([phoneHash])
 }
 
@@ -1536,6 +1544,11 @@ model GlobalSettings {
   // sale, so the till can be closed while the service runs.
   posCashTillEnabled Boolean @default(false)
 
+  // Shared bills and "pay for me" (2026-12-07). OFF (default): a second
+  // person scanning an occupied table is refused as before, and every
+  // shared-bill route refuses with SHARED_BILLS_DISABLED, nothing written.
+  // Set by an admin through PUT /api/admin/settings; read on every request.
+  sharedBillsEnabled Boolean @default(false)
   // Cedi store purchases paid from the native cedi wallet into a GHS escrow.
   // OFF (default): creating or funding a GHS escrow is refused with 503
   // NATIVE_GHS_PURCHASE_DISABLED and nothing is written. Release, refund and
@@ -1545,6 +1558,19 @@ model GlobalSettings {
   // The escrow fee on a cedi sale. NULL: the same percentage as USDC
   // (smartEscrowFeePct). Range [0..1]. Set through PUT /api/admin/settings.
   smartEscrowFeePctGhs Decimal? @db.Decimal(6, 4)
+
+  // Presence (2026-12-07): venue presence from Bluetooth beacons, with GPS
+  // and recent venue signals (an open dine-in tab, a checked-in stay, a
+  // clocked-in shift) as fallbacks. OFF (default): every /api/presence route
+  // except GET /api/presence/status answers 404 PRESENCE_DISABLED, business
+  // presence writes are refused and business reads say enabled:false. Like
+  // the other rollout flags it has no writer in the API.
+  //
+  // @ignore: the Prisma client never selects this column, so GlobalSettings
+  // reads keep working on a database where infra/lib/presenceDdl.js has not
+  // run yet. services/presence/presenceFlag.js reads it with raw SQL and
+  // treats a missing column as OFF. `prisma db push` still creates it.
+  presenceEnabled Boolean @default(false) @ignore
 
   // Phase Q15: App Version Gate
   minAppVersion  String @default("1.0.0") // Minimum supported app version (semver)
@@ -2996,6 +3022,15 @@ model BusinessProfile {
   // infra/install-marketplace-discovery-overlay.js.
   isFeatured             Boolean        @default(false)
   featuredUntil          DateTime?
+  // Table QR dine-in (2026-12-07). selfServiceDineIn: the restaurant lets a
+  // customer open (or rejoin) a cedi tab by scanning the QR code on a table
+  // and order to it from the app (POST /api/dine-in/tables/:token/join).
+  // acceptsReservations: the app shows Book for this business. Both default
+  // false (a restaurant opts in), are set through PATCH /api/business/profile
+  // and are published on the public profile reads. Installed by
+  // infra/install-business-os-overlay.js (infra/lib/tableScanDdl.js).
+  selfServiceDineIn      Boolean        @default(false)
+  acceptsReservations    Boolean        @default(false)
 
   // Public contact info
   phoneNumber  String? @db.VarChar(20)
@@ -3091,6 +3126,9 @@ model BusinessProfile {
   storefrontAnalyticsEvents StorefrontAnalyticsEvent[]
   ewaWithdrawalIntents      EwaWithdrawalIntent[] // issue #330: server-owned intent lifecycle
 
+  presenceBeacons            PresenceBeacon[]
+  presenceSessions           PresenceSession[]
+
   @@index([bizId])
   @@index([category])
   @@index([kybStatus])
@@ -3184,6 +3222,8 @@ model BusinessLocation {
   reviews         BusinessReview[]
   sections        CatalogSection[] // catalog sections scoped to this branch (2026-06-24)
   hoursExceptions BusinessLocationHoursException[]
+  presenceBeacons  PresenceBeacon[]
+  presenceSessions PresenceSession[]
 
   createdAt       DateTime                  @default(now())
   updatedAt       DateTime                  @updatedAt
@@ -3202,6 +3242,11 @@ model BusinessTable {
   label      String  @db.VarChar(50) // e.g. "Table 4", "Counter 1", "VIP Room"
   isActive   Boolean @default(true)
   metadata   Json? // floor-plan layout: { positionX, positionY, shape, seats, rotation }
+  // Table QR dine-in (2026-12-07): the random token printed in the table's QR
+  // code (https://azaman.app/t/<token>). Never derived from the id; created on
+  // first read of the QR payload and replaced when staff rotate it, which
+  // retires the old code at once. Installed by infra/lib/tableScanDdl.js.
+  scanToken  String? @unique @db.VarChar(64)
 
   location BusinessLocation  @relation(fields: [locationId], references: [id], onDelete: Cascade)
   invoices BusinessInvoice[]
@@ -3813,6 +3858,15 @@ model BusinessOrder {
   // The deduction route claims it atomically; a retry or concurrent duplicate
   // can never double-reduce stock.
   inventoryDeductedAt    DateTime?
+  // The promotion applied at storefront checkout (services/promotionService),
+  // if any: its id, the code the customer used (null for an automatic one),
+  // and the discount taken off, in the order's own currency (only USDC
+  // orders are discounted today). amountUsdc is already net of the discount.
+  // Plain columns, not a relation: a promotion is soft-deleted, never removed.
+  // Installed in production by infra/install-business-os-overlay.js.
+  promotionId            String?
+  promotionCode          String?   @db.VarChar(50)
+  discountAmount         Decimal?  @db.Decimal(20, 8)
 
   updatedAt DateTime @updatedAt
 
@@ -3851,6 +3905,8 @@ model BusinessOrder {
   // the paginated list read straight from the index.
   @@index([businessProfileId, status, createdAt(sort: Desc)])
   @@index([customerId, status, createdAt(sort: Desc)])
+  // Per-customer promotion limits count a customer's orders under a promotion.
+  @@index([promotionId, customerId])
   @@index([customerId, createdAt(sort: Desc)])
 }
 
@@ -5104,6 +5160,11 @@ model DineInTab {
   customerId        Int?
   // What staff call a walk-in: a display name ("Ama") or the table label.
   guestLabel        String?   @db.VarChar(100)
+  // Who opened the tab: NULL for staff (every tab before 2026-12-07), or
+  // 'TABLE_QR' when the customer opened it by scanning the table's QR code.
+  // A TABLE_QR tab always has a customer and a table (CHECK in
+  // infra/lib/tableScanDdl.js).
+  openedVia         String?   @db.VarChar(20)
   status            String    @default("OPEN")
   openedAt          DateTime  @default(now())
   closedAt          DateTime?
@@ -5134,6 +5195,7 @@ model DineInTab {
   escrow          SmartEscrow?      @relation(fields: [escrowId], references: [id])
   items           DineInTabItem[]
   kitchenOrders   KitchenOrder[]
+  guests          DineInTabGuest[]
 
   @@index([businessProfileId, status])
   @@index([customerId, status])
@@ -5160,6 +5222,158 @@ model DineInTabItem {
   kitchenItems KitchenOrderItem[]
 
   @@index([dineInTabId])
+}
+
+// =============================================================================
+// SHARED BILLS AND "PAY FOR ME" (2026-12-07)
+//
+// One mechanism for any bill several Azaman users share or that one user asks
+// a friend to pay: a restaurant table's tab today (subjectType DINE_IN_TAB),
+// later a hotel room bill or a business invoice. Cedis only. Installed by
+// infra/lib/sharedBillDdl.js (business-os overlay) and
+// prisma/migrations/20261207200000_shared_bills. Behind
+// GlobalSettings.sharedBillsEnabled (off).
+// =============================================================================
+
+/// A guest at someone else's table: the second (third...) Azaman user who
+/// scanned the table QR code while the host's tab was open. The host is the
+/// tab's customer and has no row here.
+model DineInTabGuest {
+  id          String    @id @default(uuid())
+  dineInTabId String
+  userId      Int
+  /// ACTIVE | REMOVED (by the host) | LEFT (by the guest)
+  status      String    @default("ACTIVE") @db.VarChar(16)
+  joinedAt    DateTime  @default(now())
+  endedAt     DateTime?
+  endedBy     Int?
+
+  dineInTab DineInTab @relation(fields: [dineInTabId], references: [id], onDelete: Cascade)
+
+  @@unique([dineInTabId, userId])
+  @@index([userId, status])
+}
+
+/// The bill of one subject (one tab), in cedis, with how it is split.
+model SharedBill {
+  id                String    @id @default(uuid())
+  /// DINE_IN_TAB (later HOTEL_FOLIO, BUSINESS_INVOICE)
+  subjectType       String    @db.VarChar(32)
+  subjectId         String
+  businessProfileId String
+  /// The bill is in this user's name (the tab's customer). Every payment,
+  /// whoever makes it, is recorded against this bill.
+  ownerId           Int
+  currency          String    @default("GHS") @db.VarChar(8)
+  subtotalGhs       Decimal   @db.Decimal(20, 2)
+  taxTotalGhs       Decimal   @default(0) @db.Decimal(20, 2)
+  totalGhs          Decimal   @db.Decimal(20, 2)
+  paidGhs           Decimal   @default(0) @db.Decimal(20, 2)
+  /// BY_ITEM (default: each pays what they ordered) | EVEN | CUSTOM.
+  /// WHOLE is an older value, read as BY_ITEM.
+  splitMode         String    @default("BY_ITEM") @db.VarChar(16)
+  /// OPEN | PAID
+  status            String    @default("OPEN") @db.VarChar(16)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  paidAt            DateTime?
+
+  shares   SharedBillShare[]
+  payments SharedBillPayment[]
+  requests SharedBillPayRequest[]
+
+  @@unique([subjectType, subjectId])
+  @@index([businessProfileId, status])
+  @@index([ownerId])
+}
+
+/// Who had a line on a shared table bill, when someone at the table said so
+/// ("I had that", "I didn't", "we all shared it"). Without a row a line is its
+/// orderer's. ownerIds empty: the whole table shares it. Fixed once money has
+/// been paid on the line.
+model DineInTabLineSplit {
+  id          String   @id @default(uuid())
+  dineInTabId String
+  /// DineInTabItem.id (one row per line).
+  itemId      String   @unique
+  ownerIds    Int[]
+  updatedById Int
+  updatedAt   DateTime @updatedAt
+
+  @@index([dineInTabId])
+}
+
+/// One person's part of a bill. Paid once, in full, by that person or by a
+/// friend they asked.
+model SharedBillShare {
+  id        String    @id @default(uuid())
+  billId    String
+  /// Whose part this is (the bill owner or a guest).
+  userId    Int
+  amountGhs Decimal   @db.Decimal(20, 2)
+  /// UNPAID | PAID
+  status    String    @default("UNPAID") @db.VarChar(16)
+  /// The item lines behind a by-item share: [{ itemId, name, amountGhs }].
+  breakdown Json?
+  paidById  Int?
+  paidAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  bill     SharedBill             @relation(fields: [billId], references: [id], onDelete: Cascade)
+  payment  SharedBillPayment?
+  requests SharedBillPayRequest[]
+
+  @@unique([billId, userId])
+  @@index([billId, status])
+}
+
+/// Money that moved for a share: from the payer's cedi wallet to the
+/// business, "paid by <payer> for <onBehalfOf>" when they differ.
+model SharedBillPayment {
+  id                  String   @id @default(uuid())
+  billId              String
+  /// One payment per share: the database refuses a second.
+  shareId             String   @unique
+  payerId             Int
+  onBehalfOfId        Int
+  amountGhs           Decimal  @db.Decimal(20, 2)
+  feeGhs              Decimal  @default(0) @db.Decimal(20, 2)
+  businessReceivesGhs Decimal  @db.Decimal(20, 2)
+  payRequestId        String?  @unique
+  receiptRef          String   @unique @db.VarChar(32)
+  ledgerKey           String   @unique
+  createdAt           DateTime @default(now())
+
+  bill  SharedBill      @relation(fields: [billId], references: [id], onDelete: Restrict)
+  share SharedBillShare @relation(fields: [shareId], references: [id], onDelete: Restrict)
+
+  @@index([billId])
+  @@index([payerId])
+  @@index([onBehalfOfId])
+}
+
+/// "Pay for me": a share sent to a friend in chat (a BILL_PAY_REQUEST
+/// message). Azaman users only; there is no outside link.
+model SharedBillPayRequest {
+  id           String    @id @default(uuid())
+  billId       String
+  shareId      String
+  requesterId  Int
+  payerId      Int
+  friendshipId String
+  messageId    String?   @unique
+  amountGhs    Decimal   @db.Decimal(20, 2)
+  /// PENDING | PAID | DECLINED | CANCELLED | EXPIRED
+  status       String    @default("PENDING") @db.VarChar(16)
+  createdAt    DateTime  @default(now())
+  respondedAt  DateTime?
+
+  bill  SharedBill      @relation(fields: [billId], references: [id], onDelete: Cascade)
+  share SharedBillShare @relation(fields: [shareId], references: [id], onDelete: Cascade)
+
+  @@index([shareId, status])
+  @@index([payerId, status])
+  @@index([requesterId])
 }
 
 model PenaltyPolicy {
@@ -7965,4 +8179,133 @@ model AdminMoneySettingRevision {
 
   @@index([key, effectiveAt(sort: Desc), createdAt(sort: Desc)])
   @@index([createdAt(sort: Desc)])
+}
+
+// =============================================================================
+// PRESENCE (2026-12-07)
+//
+// "You're at <venue>": the app proves it is near a business location and the
+// server opens a short presence session there. The primary signal is a
+// Bluetooth beacon registered to the location (iBeacon UUID/major/minor or
+// Eddystone-UID namespace/instance); until the beacons are installed the
+// server falls back to recent venue signals and to GPS near the location.
+// Nothing here moves money: a presence token is context, never payment
+// authority. Everything sits behind GlobalSettings.presenceEnabled (off).
+// Installed by infra/install-business-os-overlay.js (infra/lib/presenceDdl.js),
+// same DDL as prisma/migrations/20261207200000_presence.
+// =============================================================================
+
+// A beacon registered to a business location. beaconKey is the canonical
+// identity the app reports (services/presence/beaconKey.js, mirrored by the
+// app's beacon_key.dart): IBEACON:<uuid32>:<major>:<minor> or
+// EDDYSTONE_UID:<namespace20>:<instance12>. A live key (retiredAt NULL) is
+// unique across the platform (partial index PresenceBeacon_live_beaconKey_key,
+// SQL only). Rotating a beacon retires the row and creates a new one with
+// rotatedFromId, so the old identifiers stop matching at once.
+model PresenceBeacon {
+  id                 String    @id @default(uuid())
+  businessProfileId  String
+  locationId         String
+  label              String    @db.VarChar(80)
+  frameType          String    @db.VarChar(16)
+  beaconKey          String    @db.VarChar(80)
+  ibeaconUuid        String?   @db.VarChar(32)
+  major              Int?
+  minor              Int?
+  eddystoneNamespace String?   @db.VarChar(20)
+  eddystoneInstance  String?   @db.VarChar(12)
+  zone               String?   @db.VarChar(60)
+  floor              String?   @db.VarChar(20)
+  isActive           Boolean   @default(true)
+  lastSeenAt         DateTime?
+  retiredAt          DateTime?
+  rotatedFromId      String?   @db.VarChar(36)
+  createdById        Int?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  businessProfile BusinessProfile  @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  location        BusinessLocation @relation(fields: [locationId], references: [id], onDelete: Cascade)
+
+  @@index([businessProfileId, locationId])
+  @@index([beaconKey])
+}
+
+// One issued presence challenge. The nonce goes to the app once; only its
+// SHA-256 is kept. A resolve consumes the challenge atomically (one use, the
+// same user, before expiresAt).
+model PresenceChallenge {
+  id         String    @id @default(uuid())
+  userId     Int
+  nonceHash  String    @db.VarChar(64)
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+// A person at a business location for a while. role CUSTOMER or STAFF;
+// method BEACON, VENUE_SIGNAL or GPS; signal names the exact evidence
+// (BEACON, DINE_IN_TAB, STAY_CHECKIN, SHIFT, GPS). Open while endedAt is NULL
+// and expiresAt is ahead. A person has at most one open session: a new one
+// ends the others.
+model PresenceSession {
+  id                String    @id @default(uuid())
+  userId            Int
+  businessProfileId String
+  locationId        String
+  role              String    @db.VarChar(16)
+  method            String    @db.VarChar(16)
+  signal            String    @db.VarChar(20)
+  beaconId          String?   @db.VarChar(36)
+  employeeId        String?   @db.VarChar(36)
+  tokenHash         String?   @db.VarChar(64)
+  startedAt         DateTime  @default(now())
+  lastSeenAt        DateTime  @default(now())
+  expiresAt         DateTime
+  endedAt           DateTime?
+
+  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  businessProfile BusinessProfile  @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  location        BusinessLocation @relation(fields: [locationId], references: [id], onDelete: Cascade)
+
+  @@index([userId, endedAt])
+  @@index([businessProfileId, locationId, expiresAt])
+}
+
+// A person's presence choices. All off until they agree (consentVersion and
+// consentedAt are stamped by the server). shareWithVenue lets the business
+// they are at see them in its "Present now" list.
+model PresencePreference {
+  userId          Int       @id
+  nearbyDiscovery Boolean   @default(false)
+  notifications   Boolean   @default(false)
+  personalisation Boolean   @default(false)
+  shareWithVenue  Boolean   @default(false)
+  consentVersion  Int       @default(0)
+  consentedAt     DateTime?
+  updatedAt       DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// What the app reports about discovery (candidate shown, storefront opened).
+// dedupeKey = eventType|occurredAt|locationId, unique per user, so a retried
+// batch is safe.
+model PresenceEvent {
+  id         String   @id @default(uuid())
+  userId     Int
+  eventType  String   @db.VarChar(40)
+  locationId String?  @db.VarChar(36)
+  occurredAt DateTime
+  dedupeKey  String   @db.VarChar(160)
+  createdAt  DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, dedupeKey])
+  @@index([locationId, occurredAt])
 }

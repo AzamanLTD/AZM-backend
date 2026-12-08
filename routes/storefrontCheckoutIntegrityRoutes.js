@@ -18,6 +18,12 @@ const {
   orderFingerprint,
   findExistingByScopedKey,
 } = require('../utils/storefrontOrderIdentity');
+// Sold-out (86'd) dishes and dishes outside their section's serving window
+// are refused with a typed code before any order is written.
+const { findOrderRefusal, sendOrderRefusal } = require('../services/menuAvailabilityService');
+// Promotions: chosen (code or automatic) before the order is written, applied
+// atomically once its line prices are final (services/promotionService).
+const promotionService = require('../services/promotionService');
 
 const ORDER_STATUSES = new Set([
   'AWAITING_PAYMENT', 'PAID', 'DELIVERED', 'COMPLETED', 'DISPUTED', 'REFUNDED', 'CANCELLED',
@@ -190,6 +196,37 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
       return res.status(400).json({ success: false, message: 'All items must have a productId.' });
     }
 
+    // A replay is answered before the menu checks: a retry of a checkout
+    // that already succeeded must get its order back even if a dish has
+    // since sold out or its serving window closed.
+    const clientKey = body.idempotencyKey == null ? null : String(body.idempotencyKey).trim();
+    const idempotencyKey = clientKey ? scopedIdempotencyKey(businessProfileId, userId, clientKey) : null;
+    const requestHash = checkoutFingerprint(body);
+
+    if (idempotencyKey) {
+      const existing = await findExistingByScopedKey(prisma, businessProfileId, userId, idempotencyKey);
+      if (existing) {
+        if (existing.idempotencyRequestHash && existing.idempotencyRequestHash !== requestHash) {
+          return res.status(409).json({ success: false, message: 'This checkout idempotency key was already used for different cart contents.' });
+        }
+        try {
+          const order = await prisma.businessOrder.findUnique({ where: { id: existing.id }, include: { items: true, escrow: true } });
+          const promoted = await promotionService.completeReplayedPromotion(prisma, {
+            order, code: body.promotionCode, customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
+          });
+          if (promoted.refusal) {
+            return res.status(promoted.refusal.status).json({ success: false, code: promoted.refusal.code, message: promoted.refusal.message });
+          }
+          await attachVariantSnapshots(prisma, order);
+          return res.status(200).json({ success: true, data: { order, idempotent: true } });
+        } catch (err) {
+          return persistenceFailure(res, res.status.bind(res), res.json.bind(res), req.app.get('logger'), err);
+        }
+      }
+    }
+
+    if (sendOrderRefusal(res, await findOrderRefusal(prisma, { businessProfileId, productIds }))) return undefined;
+
     const products = await prisma.businessProduct.findMany({
       where: { id: { in: productIds }, businessProfileId, isActive: true, isAvailable: true },
       select: { id: true, priceUsdc: true, variants: true, modifierGroups: true },
@@ -232,24 +269,15 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
       });
     }
 
-    const clientKey = body.idempotencyKey == null ? null : String(body.idempotencyKey).trim();
-    const idempotencyKey = clientKey ? scopedIdempotencyKey(businessProfileId, userId, clientKey) : null;
-    const requestHash = checkoutFingerprint(body);
-
-    if (idempotencyKey) {
-      const existing = await findExistingByScopedKey(prisma, businessProfileId, userId, idempotencyKey);
-      if (existing) {
-        if (existing.idempotencyRequestHash && existing.idempotencyRequestHash !== requestHash) {
-          return res.status(409).json({ success: false, message: 'This checkout idempotency key was already used for different cart contents.' });
-        }
-        try {
-          const order = await prisma.businessOrder.findUnique({ where: { id: existing.id }, include: { items: true, escrow: true } });
-          await attachVariantSnapshots(prisma, order);
-          return res.status(200).json({ success: true, data: { order, idempotent: true } });
-        } catch (err) {
-          return persistenceFailure(res, res.status.bind(res), res.json.bind(res), req.app.get('logger'), err);
-        }
-      }
+    const promotionCodeSent = body.promotionCode != null && String(body.promotionCode).trim() !== '';
+    let promotionChoice = null;
+    try {
+      promotionChoice = await promotionService.selectPromotion(prisma, {
+        businessProfileId, customerId: userId, code: body.promotionCode, items: preparedItems,
+      });
+    } catch (err) {
+      if (!(err instanceof promotionService.PromotionError)) throw err;
+      return res.status(err.status).json({ success: false, code: err.code, message: err.message });
     }
 
     req.body = { ...body, ...(idempotencyKey ? { idempotencyKey } : {}) };
@@ -273,6 +301,13 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
             }
             try {
               const order = await prisma.businessOrder.findUnique({ where: { id: existing.id }, include: { items: true, escrow: true } });
+              const promoted = await promotionService.completeReplayedPromotion(prisma, {
+                order, code: body.promotionCode, customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
+              });
+              if (promoted.refusal) {
+                originalStatus(promoted.refusal.status);
+                return originalJson({ success: false, code: promoted.refusal.code, message: promoted.refusal.message });
+              }
               await attachVariantSnapshots(prisma, order);
               originalStatus(200);
               return originalJson({ success: true, data: { order, idempotent: true } });
@@ -304,6 +339,20 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
           );
 
           if (configuredOrder?.items) payload.data.order = configuredOrder;
+
+          const promoted = await promotionService.applyCheckoutPromotion(prisma, {
+            order: payload.data.order,
+            choice: promotionChoice,
+            codeSent: promotionCodeSent,
+            customerId: userId,
+            items: preparedItems,
+            paymentMode: body.paymentMode,
+            logger: req.app.get('logger'),
+          });
+          if (promoted.refusal) {
+            originalStatus(promoted.refusal.status);
+            return originalJson({ success: false, code: promoted.refusal.code, message: promoted.refusal.message });
+          }
         }
       } catch (err) {
         return persistenceFailure(res, originalStatus, originalJson, req.app.get('logger'), err);
@@ -354,6 +403,8 @@ router.post('/:businessProfileId/order', protect, protectActive, async (req, res
         return res.status(200).json({ success: true, data: { order, idempotent: true } });
       }
     }
+
+    if (sendOrderRefusal(res, await findOrderRefusal(prisma, { businessProfileId, productIds: [body.productId] }))) return undefined;
 
     req.body = { ...body, ...(idempotencyKey ? { idempotencyKey } : {}) };
 

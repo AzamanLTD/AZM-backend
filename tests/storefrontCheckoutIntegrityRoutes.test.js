@@ -31,7 +31,8 @@ describe('storefront checkout integrity boundary', () => {
           { id: 'product-1', variants: { Size: ['Small', 'Large'] } },
         ]),
       },
-      $queryRaw: jest.fn(),
+      // No earlier order under this key (the replay lookup runs first).
+      $queryRaw: jest.fn().mockResolvedValue([]),
     };
 
     const response = await request(makeApp(prisma))
@@ -112,6 +113,8 @@ describe('storefront checkout integrity boundary', () => {
           },
         ]),
       },
+      // No automatic promotion runs for this business.
+      businessPromotion: { findMany: jest.fn().mockResolvedValue([]) },
       $queryRaw: jest.fn().mockResolvedValue([]),
       $executeRaw: jest.fn().mockResolvedValue(1),
       $transaction: jest.fn(async callback => callback({
@@ -160,6 +163,7 @@ describe('storefront checkout integrity boundary', () => {
           { id: 'product-1', variants: {} },
         ]),
       },
+      businessPromotion: { findMany: jest.fn().mockResolvedValue([]) },
       $queryRaw: jest.fn()
         .mockResolvedValueOnce([])
         .mockResolvedValueOnce([{

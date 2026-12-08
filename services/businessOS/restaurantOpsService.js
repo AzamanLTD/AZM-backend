@@ -704,6 +704,9 @@ class RestaurantOpsService {
                 locationId: table.locationId,
                 isActive: table.isActive,
                 metadata: table.metadata,
+                // Whether a QR code has been issued for the table (the token
+                // itself comes only from GET /restaurant/tables/:id/qr).
+                hasQrCode: Boolean(table.scanToken),
                 status: activeTab?.status || 'OPEN',
                 dineInTabs: table.dineInTabs || [],
                 currentTab: activeTab ? {

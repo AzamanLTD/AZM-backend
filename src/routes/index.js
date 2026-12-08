@@ -116,6 +116,16 @@ function mountRoutes(app, {
     // businessMoneyLimit above).
     const dineInMoneyLimit = limitRoutes(financialLimiter, DINE_IN_MONEY_ROUTES);
     app.use('/api/dine-in', generalLimiter, dineInMoneyLimit, require('../../routes/dineInRoutes'));
+    // Shared bills and "pay for me": paying a part of a bill (yours, or one a
+    // friend sent you) debits the payer's cedi wallet and carries the money
+    // limiter; reading the bill, splitting it and sending it to a friend do
+    // not. Built on its own line for scripts/route-checker.
+    const sharedBillMoneyLimit = limitRoutes(financialLimiter, SHARED_BILL_MONEY_ROUTES);
+    app.use('/api/shared-bills', generalLimiter, sharedBillMoneyLimit, require('../../routes/sharedBillRoutes'));
+    // Presence ("You're at <venue>"): challenge/resolve, the person's session
+    // and choices. Behind GlobalSettings.presenceEnabled (off); see
+    // routes/presenceRoutes.js.
+    app.use('/api/presence', generalLimiter, require('../../routes/presenceRoutes'));
     app.use('/api/showcases', generalLimiter, require('../../routes/showcaseRoutes'));
     app.use('/api/marketplace-finance', financialLimiter, require('../../routes/marketplaceFinanceRoutes'));
     app.use('/api/marketplace-seat-map', generalLimiter, require('../../routes/marketplaceSeatMapRoutes'));
@@ -246,6 +256,17 @@ const DINE_IN_MONEY_ROUTES = Object.freeze([
 ]);
 
 /**
+ * /api/shared-bills: paying a part of a bill, or the rest of it, debits the
+ * payer's cedi wallet (the financial limiter). Splitting, saying who had a
+ * line, asking a friend, declining and reading move no money.
+ */
+const SHARED_BILL_MONEY_ROUTES = Object.freeze([
+    ['post', '/dine-in/:tabId/pay'],
+    ['post', '/dine-in/:tabId/pay-rest'],
+    ['post', '/requests/:requestId/pay'],
+]);
+
+/**
  * A router that applies `limiter` to the listed routes and passes every
  * request on to the routers mounted after it. Express matches the paths the
  * same way it matches them in the routers that serve them.
@@ -338,6 +359,7 @@ function mountBusinessOS(app, { businessMoneyLimiter, generalLimiter }) {
     app.use('/api/business-os', require('../../routes/businessOSInventoryRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSPosRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSKioskRoutes'));
+    app.use('/api/business-os', require('../../routes/businessOSPresenceRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSProductPriceRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSRoutes'));
 }
@@ -385,5 +407,6 @@ module.exports = {
     BUSINESS_OS_MONEY_ROUTES,
     BUSINESS_MONEY_ROUTES,
     DINE_IN_MONEY_ROUTES,
+    SHARED_BILL_MONEY_ROUTES,
     limitRoutes,
 };

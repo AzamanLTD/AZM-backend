@@ -54,7 +54,10 @@ describe('release-declaration recovery evidence', () => {
         const on4xxOnly = decls.filter((d) => d.policy === 'RELEASE_4XX_ONLY');
         // 20: POST /business/:bizId/reservations (a hotel stay paid from the
         // wallet) declares a releasing claim, with evidence in releaseEvidence.
-        expect(releasing.length).toBe(20);
+        // 23: the three shared-bill pay routes (my part of a table's bill,
+        // the rest of it, and a part a friend sent in chat) commit their
+        // claim in the payment.
+        expect(releasing.length).toBe(23);
         expect(on4xxOnly.length).toBe(7); // AZM conversion retired (was the 8th)
     });
 

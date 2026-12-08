@@ -154,6 +154,11 @@ async function authorizeTab(prisma, userId, { tabId } = {}) {
     });
     if (!tab) return deny('NOT_FOUND');
     if (tab.customerId != null && tab.customerId === userId) return { ok: true, rooms: [ROOMS.tab(tab.id)] };
+    // A friend sharing the host's table bill (an ACTIVE guest) follows the
+    // same tab live. Required here, not at the top, to keep the socket layer
+    // free of a load-order cycle with the services.
+    const { isActiveGuest } = require('../../services/sharedBillService');
+    if (await isActiveGuest(prisma, tab.id, userId)) return { ok: true, rooms: [ROOMS.tab(tab.id)] };
     const staff = await staffContext(prisma, userId);
     if (staff && staff.businessProfileId === tab.businessProfileId && holdsAny(staff.permissions, TAB_RIGHTS)) {
         return { ok: true, rooms: [ROOMS.tab(tab.id)] };

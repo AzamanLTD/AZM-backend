@@ -139,6 +139,35 @@ describe('join handlers', () => {
         await expect(socket.handlers.join_dinein_tab('t1')).resolves.toBeUndefined();
     });
 
+    test('an active guest sharing the bill joins the tab room; a removed guest or a stranger is not found', async () => {
+        const tab = { id: 't1', businessProfileId: 'b', customerId: 1 };
+        const guests = new Map([[2, 'ACTIVE'], [3, 'REMOVED']]);
+        const prisma = {
+            dineInTab: { findUnique: jest.fn(async () => tab) },
+            dineInTabGuest: {
+                findUnique: jest.fn(async ({ where }) => {
+                    const status = guests.get(where.dineInTabId_userId.userId);
+                    return where.dineInTabId_userId.dineInTabId === 't1' && status ? { status } : null;
+                }),
+            },
+            // No staff record for any of these users.
+            businessEmployee: { findFirst: jest.fn(async () => null) },
+            businessProfile: { findFirst: jest.fn(async () => null), findUnique: jest.fn(async () => null) },
+        };
+        for (const [userId, expected] of [
+            [2, { ok: true, rooms: ['dinein_tab_t1'] }],
+            [3, { ok: false, code: 'NOT_FOUND' }],
+            [4, { ok: false, code: 'NOT_FOUND' }],
+        ]) {
+            const socket = fakeSocket();
+            live.registerLiveChannelHandlers(socket, { prisma, userId });
+            const ack = jest.fn();
+            await socket.handlers.join_dinein_tab('t1', ack);
+            expect([userId, ack.mock.calls[0][0]]).toEqual([userId, expected]);
+            expect(socket.rooms.has('dinein_tab_t1')).toBe(expected.ok);
+        }
+    });
+
     test('leaving the kitchen leaves only kitchen rooms', () => {
         const socket = fakeSocket();
         live.registerLiveChannelHandlers(socket, { prisma: {}, userId: 1 });

@@ -23,6 +23,15 @@
 //   • BusinessNotificationPreference   table + indexes + FK
 //   • HotelRateOverride                 table + indexes + FK
 //   • HotelRoomBlock                    table + indexes + FK
+//   • BusinessTable.scanToken, BusinessProfile.selfServiceDineIn /
+//     acceptsReservations, DineInTab.openedVia  (table QR dine-in,
+//     infra/lib/tableScanDdl.js)
+//   • DineInTabGuest, DineInTabLineSplit, SharedBill, SharedBillShare, SharedBillPayment,
+//     SharedBillPayRequest, DirectMessageType BILL_PAY_REQUEST and
+//     GlobalSettings.sharedBillsEnabled  (shared bills and "pay for me",
+//     infra/lib/sharedBillDdl.js)
+//   • GlobalSettings.presenceEnabled and the Presence tables
+//     (infra/lib/presenceDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -251,6 +260,31 @@ STATEMENTS.push('CREATE UNIQUE INDEX IF NOT EXISTS "DineInTab_idempotencyKey_key
 // reads the catalogue before it alters anything, because this installer also
 // runs at boot. See infra/lib/walkInTabDdl.js.
 STATEMENTS.push(...require('./lib/walkInTabDdl').WALK_IN_TAB_DDL);
+
+// ── Table QR dine-in (2026-12-07) ───────────────────────────────────────────
+// BusinessTable.scanToken (unique, the token in a table's QR code),
+// BusinessProfile.selfServiceDineIn / acceptsReservations (owner opt-ins,
+// default false) and DineInTab.openedVia ('TABLE_QR' for a customer-opened
+// tab, with its CHECK). Catalogue-guarded like the walk-in DDL above, because
+// this installer also runs at boot. See infra/lib/tableScanDdl.js.
+STATEMENTS.push(...require('./lib/tableScanDdl').TABLE_SCAN_DDL);
+
+// ── Shared bills and "pay for me" (2026-12-07) ──────────────────────────────
+// DineInTabGuest (other Azaman users at a host's table), SharedBill /
+// SharedBillShare / SharedBillPayment / SharedBillPayRequest, the
+// BILL_PAY_REQUEST chat message type and GlobalSettings.sharedBillsEnabled
+// (the admin switch, default off). Catalogue-guarded where it touches an
+// existing table, because this installer also runs at boot. See
+// infra/lib/sharedBillDdl.js.
+STATEMENTS.push(...require('./lib/sharedBillDdl').SHARED_BILL_DDL);
+
+// ── Presence (2026-12-07) ───────────────────────────────────────────────────
+// GlobalSettings.presenceEnabled (the rollout switch, default false) and the
+// five Presence tables (beacons, challenges, sessions, preferences, events),
+// with the live-beacon-key unique index and the frame CHECK. Catalogue-guarded
+// like the walk-in DDL above, because this installer also runs at boot. See
+// infra/lib/presenceDdl.js.
+STATEMENTS.push(...require('./lib/presenceDdl').PRESENCE_DDL);
 
 // BusinessInvoice payment method + idempotency
 STATEMENTS.push('ALTER TABLE "BusinessInvoice" ADD COLUMN IF NOT EXISTS "paymentMethod" VARCHAR(20);');
@@ -585,6 +619,15 @@ STATEMENTS.push(`DO $$ BEGIN
 
 // ── Module 06: BusinessProfile.allowOverbooking ─────────────────────────────
 STATEMENTS.push('ALTER TABLE "BusinessProfile" ADD COLUMN IF NOT EXISTS "allowOverbooking" BOOLEAN NOT NULL DEFAULT false;');
+
+// ── Module 08: promotion applied to a storefront checkout order ─────────────
+// Mirrors prisma/migrations/20261207130000_business_order_promotion and the
+// BusinessOrder.promotionId / promotionCode / discountAmount fields
+// (services/promotionService). Additive and nullable; rerun is a no-op.
+STATEMENTS.push('ALTER TABLE "BusinessOrder" ADD COLUMN IF NOT EXISTS "promotionId" TEXT;');
+STATEMENTS.push('ALTER TABLE "BusinessOrder" ADD COLUMN IF NOT EXISTS "promotionCode" VARCHAR(50);');
+STATEMENTS.push('ALTER TABLE "BusinessOrder" ADD COLUMN IF NOT EXISTS "discountAmount" DECIMAL(20,8);');
+STATEMENTS.push('CREATE INDEX IF NOT EXISTS "BusinessOrder_promotionId_customerId_idx" ON "BusinessOrder"("promotionId", "customerId");');
 
 
 main()

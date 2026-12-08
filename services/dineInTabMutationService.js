@@ -12,6 +12,8 @@ const { lineAuthor } = require('./dineInWalkIn');
 // (services/businessOS/kitchenRoutingService.js).
 const kitchenRouting = require('./businessOS/kitchenRoutingService');
 const live = require('../src/sockets/liveChannels');
+const sharedBills = require('./sharedBillService');
+const { findOrderRefusal } = require('./menuAvailabilityService');
 
 const selectionLabel = (selection) => {
     const entries = Object.entries(selection || {});
@@ -207,7 +209,15 @@ const addItem = async (prisma, { tabId, businessProfileId, productId, name, pric
 const addCustomerItem = async (prisma, { tabId, customerId, productId, selection, quantity, io }) => {
     const added = await prisma.$transaction(async (tx) => {
         const tab = await lockOpenTab(tx, tabId);
-        if (tab.customerId !== customerId) throw new Error('Not authorized to add items to this tab.');
+        // The host, or a guest at the host's table (shared bills). The line
+        // records who ordered it (addedBy), which a by-item split reads.
+        if (tab.customerId !== customerId && !(await sharedBills.isActiveGuest(tx, tab.id, customerId))) {
+            throw new Error('Not authorized to add items to this tab.');
+        }
+        // A sold-out dish or one outside its section's serving window is
+        // refused with a typed 409 (ITEM_SOLD_OUT / ITEM_OUTSIDE_SERVING_HOURS).
+        const refusal = await findOrderRefusal(tx, { businessProfileId: tab.businessProfileId, productIds: [productId] });
+        if (refusal) throw refusal;
 
         const product = await tx.businessProduct.findFirst({
             where: productWhereForTab(tab, productId),
@@ -241,6 +251,7 @@ const addCustomerItem = async (prisma, { tabId, customerId, productId, selection
                 },
             });
             io?.to(`user_${tab.customerId}`).emit('dine_in_item_added', { tabId, item });
+            if (customerId !== tab.customerId) io?.to(`user_${customerId}`).emit('dine_in_item_added', { tabId, item });
             return withKitchenTicket(tx, tab, item);
         }
 
