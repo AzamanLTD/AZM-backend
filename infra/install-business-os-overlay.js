@@ -26,6 +26,8 @@
 //   • BusinessTable.scanToken, BusinessProfile.selfServiceDineIn /
 //     acceptsReservations, DineInTab.openedVia  (table QR dine-in,
 //     infra/lib/tableScanDdl.js)
+//   • GlobalSettings.presenceEnabled and the Presence tables
+//     (infra/lib/presenceDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -262,6 +264,13 @@ STATEMENTS.push(...require('./lib/walkInTabDdl').WALK_IN_TAB_DDL);
 // tab, with its CHECK). Catalogue-guarded like the walk-in DDL above, because
 // this installer also runs at boot. See infra/lib/tableScanDdl.js.
 STATEMENTS.push(...require('./lib/tableScanDdl').TABLE_SCAN_DDL);
+// ── Presence (2026-12-07) ───────────────────────────────────────────────────
+// GlobalSettings.presenceEnabled (the rollout switch, default false) and the
+// five Presence tables (beacons, challenges, sessions, preferences, events),
+// with the live-beacon-key unique index and the frame CHECK. Catalogue-guarded
+// like the walk-in DDL above, because this installer also runs at boot. See
+// infra/lib/presenceDdl.js.
+STATEMENTS.push(...require('./lib/presenceDdl').PRESENCE_DDL);
 
 // BusinessInvoice payment method + idempotency
 STATEMENTS.push('ALTER TABLE "BusinessInvoice" ADD COLUMN IF NOT EXISTS "paymentMethod" VARCHAR(20);');

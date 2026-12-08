@@ -96,6 +96,10 @@ function assertReplayBelongsToIntent(invoice, args) {
   if (String(invoice.customerId) !== String(args.customerId)) mismatches.push('customerId');
   if ((invoice.locationId || null) !== (args.locationId || null)) mismatches.push('locationId');
   if ((invoice.tableId || null) !== (args.tableId || null)) mismatches.push('tableId');
+  // A cedi bill and a USDC bill with the same figures are different bills.
+  // Untagged (null) and 'USDC' are both the USDC bill.
+  const billCurrency = (value) => (String(value || '').trim().toUpperCase() === 'GHS' ? 'GHS' : 'USDC');
+  if (billCurrency(invoice.currency) !== billCurrency(args.currency)) mismatches.push('currency');
 
   // Exact canonical decimal strings on BOTH sides — never JS Number coercion.
   const cleanItems = Array.isArray(args.lineItems)

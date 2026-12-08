@@ -1004,6 +1004,11 @@ model User {
   onchainSweeps          OnchainSweep[]
   savedBankBeneficiaries SavedBankBeneficiary[]
 
+  presenceChallenges  PresenceChallenge[]
+  presenceSessions    PresenceSession[]
+  presencePreference  PresencePreference?
+  presenceEvents      PresenceEvent[]
+
   @@index([phoneHash])
 }
 
@@ -1535,6 +1540,29 @@ model GlobalSettings {
   // other rollout flags it has no writer in the API. It is read on every
   // sale, so the till can be closed while the service runs.
   posCashTillEnabled Boolean @default(false)
+
+  // Cedi store purchases paid from the native cedi wallet into a GHS escrow.
+  // OFF (default): creating or funding a GHS escrow is refused with 503
+  // NATIVE_GHS_PURCHASE_DISABLED and nothing is written. Release, refund and
+  // dispute of a GHS escrow that is already funded keep working, so held
+  // cedis are never stranded. Set through PUT /api/admin/settings (audited).
+  nativeGhsPurchaseEnabled Boolean @default(false)
+  // The escrow fee on a cedi sale. NULL: the same percentage as USDC
+  // (smartEscrowFeePct). Range [0..1]. Set through PUT /api/admin/settings.
+  smartEscrowFeePctGhs Decimal? @db.Decimal(6, 4)
+
+  // Presence (2026-12-07): venue presence from Bluetooth beacons, with GPS
+  // and recent venue signals (an open dine-in tab, a checked-in stay, a
+  // clocked-in shift) as fallbacks. OFF (default): every /api/presence route
+  // except GET /api/presence/status answers 404 PRESENCE_DISABLED, business
+  // presence writes are refused and business reads say enabled:false. Like
+  // the other rollout flags it has no writer in the API.
+  //
+  // @ignore: the Prisma client never selects this column, so GlobalSettings
+  // reads keep working on a database where infra/lib/presenceDdl.js has not
+  // run yet. services/presence/presenceFlag.js reads it with raw SQL and
+  // treats a missing column as OFF. `prisma db push` still creates it.
+  presenceEnabled Boolean @default(false) @ignore
 
   // Phase Q15: App Version Gate
   minAppVersion  String @default("1.0.0") // Minimum supported app version (semver)
@@ -2792,9 +2820,36 @@ model SmartEscrow {
   ticketId   String       @unique
   payerId    Int
   payeeId    Int
-  amountUsdc Decimal      @db.Decimal(20, 8)
-  feeUsdc    Decimal      @default(0.0) @db.Decimal(20, 8)
+  // amountUsdc/feeUsdc admit NULL for a native-GHS escrow, which holds no
+  // USDC at all (never a fake 0). The pairing is a CHECK in
+  // prisma/sql/2026-12-07-smart-escrow-currency-contract.sql.
+  amountUsdc Decimal?     @db.Decimal(20, 8)
+  feeUsdc    Decimal?     @default(0.0) @db.Decimal(20, 8)
   status     EscrowStatus @default(DRAFT)
+
+  /// NULL (every row written before this column) or 'USDC': a USDC escrow,
+  /// exactly as before. 'GHS': a cedi escrow funded from the payer's native
+  /// cedi wallet; the money is amountGhs/feeGhs and the hold lives in the
+  /// ledger (ghs:escrow:escrow-<id>:locked or :dispute), not in a User column.
+  currency String?  @db.VarChar(8)
+  /// Exact cedis, 2dp pesewas. Only on a GHS escrow.
+  amountGhs Decimal? @db.Decimal(20, 2)
+  feeGhs    Decimal? @db.Decimal(20, 2)
+  /// How the payer funded a GHS escrow (set at funding, NULL before it and on
+  /// every USDC escrow). The escrow itself is always cedis: the merchant is
+  /// released cedis whatever the source, and a refund goes back to this source.
+  ///   'GHS_WALLET'     — the payer's native cedi wallet (the only source today)
+  ///   'USDC_CONVERTED' — reserved: USDC converted at a server-locked rate. Not
+  ///                      accepted yet. For it the three fields below record the
+  ///                      exact USDC debited, the locked GHS-per-USDC rate and the
+  ///                      quote id (CHECK in 2026-12-07-smart-escrow-currency-contract.sql),
+  ///                      because its refund returns that original USDC (pro rata
+  ///                      for a partial refund or split) while the merchant side
+  ///                      unwinds in cedis.
+  fundingSource         String?  @db.VarChar(16)
+  fundingUsdc           Decimal? @db.Decimal(20, 8)
+  fundingRateGhsPerUsdc Decimal? @db.Decimal(20, 8)
+  fundingQuoteId        String?  @db.VarChar(64)
 
   // Satisfaction tracking — BOTH must be true for auto-settlement
   payerSatisfied Boolean @default(false)
@@ -3062,6 +3117,9 @@ model BusinessProfile {
   storefrontAnalyticsEvents StorefrontAnalyticsEvent[]
   ewaWithdrawalIntents      EwaWithdrawalIntent[] // issue #330: server-owned intent lifecycle
 
+  presenceBeacons            PresenceBeacon[]
+  presenceSessions           PresenceSession[]
+
   @@index([bizId])
   @@index([category])
   @@index([kybStatus])
@@ -3155,6 +3213,8 @@ model BusinessLocation {
   reviews         BusinessReview[]
   sections        CatalogSection[] // catalog sections scoped to this branch (2026-06-24)
   hoursExceptions BusinessLocationHoursException[]
+  presenceBeacons  PresenceBeacon[]
+  presenceSessions PresenceSession[]
 
   createdAt       DateTime                  @default(now())
   updatedAt       DateTime                  @updatedAt
@@ -3464,7 +3524,12 @@ model BusinessProduct {
   businessProfileId String
   name              String            @db.VarChar(200)
   description       String?           @db.VarChar(1000)
-  priceUsdc         Decimal           @db.Decimal(20, 8)
+  // The optional USDC list price. NULL for a product priced only in cedis
+  // (BusinessPrice holds the merchant's cedi price); never 0 and never a
+  // conversion. Every USDC charging path refuses a NULL price
+  // (USDC_PRICE_UNAVAILABLE). Nullable since 2026-12-07 (installer:
+  // infra/install-marketplace-discovery-overlay.js).
+  priceUsdc         Decimal?          @db.Decimal(20, 8)
   imageUrls         Json? // String[] of Cloudinary URLs
   // Product Photo Studio: { cutoutUrl, studio }. cutoutUrl is the product
   // alone on a transparent background; studio is the edit that made the
@@ -7892,4 +7957,133 @@ model AdminMoneySettingRevision {
 
   @@index([key, effectiveAt(sort: Desc), createdAt(sort: Desc)])
   @@index([createdAt(sort: Desc)])
+}
+
+// =============================================================================
+// PRESENCE (2026-12-07)
+//
+// "You're at <venue>": the app proves it is near a business location and the
+// server opens a short presence session there. The primary signal is a
+// Bluetooth beacon registered to the location (iBeacon UUID/major/minor or
+// Eddystone-UID namespace/instance); until the beacons are installed the
+// server falls back to recent venue signals and to GPS near the location.
+// Nothing here moves money: a presence token is context, never payment
+// authority. Everything sits behind GlobalSettings.presenceEnabled (off).
+// Installed by infra/install-business-os-overlay.js (infra/lib/presenceDdl.js),
+// same DDL as prisma/migrations/20261207200000_presence.
+// =============================================================================
+
+// A beacon registered to a business location. beaconKey is the canonical
+// identity the app reports (services/presence/beaconKey.js, mirrored by the
+// app's beacon_key.dart): IBEACON:<uuid32>:<major>:<minor> or
+// EDDYSTONE_UID:<namespace20>:<instance12>. A live key (retiredAt NULL) is
+// unique across the platform (partial index PresenceBeacon_live_beaconKey_key,
+// SQL only). Rotating a beacon retires the row and creates a new one with
+// rotatedFromId, so the old identifiers stop matching at once.
+model PresenceBeacon {
+  id                 String    @id @default(uuid())
+  businessProfileId  String
+  locationId         String
+  label              String    @db.VarChar(80)
+  frameType          String    @db.VarChar(16)
+  beaconKey          String    @db.VarChar(80)
+  ibeaconUuid        String?   @db.VarChar(32)
+  major              Int?
+  minor              Int?
+  eddystoneNamespace String?   @db.VarChar(20)
+  eddystoneInstance  String?   @db.VarChar(12)
+  zone               String?   @db.VarChar(60)
+  floor              String?   @db.VarChar(20)
+  isActive           Boolean   @default(true)
+  lastSeenAt         DateTime?
+  retiredAt          DateTime?
+  rotatedFromId      String?   @db.VarChar(36)
+  createdById        Int?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  businessProfile BusinessProfile  @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  location        BusinessLocation @relation(fields: [locationId], references: [id], onDelete: Cascade)
+
+  @@index([businessProfileId, locationId])
+  @@index([beaconKey])
+}
+
+// One issued presence challenge. The nonce goes to the app once; only its
+// SHA-256 is kept. A resolve consumes the challenge atomically (one use, the
+// same user, before expiresAt).
+model PresenceChallenge {
+  id         String    @id @default(uuid())
+  userId     Int
+  nonceHash  String    @db.VarChar(64)
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+// A person at a business location for a while. role CUSTOMER or STAFF;
+// method BEACON, VENUE_SIGNAL or GPS; signal names the exact evidence
+// (BEACON, DINE_IN_TAB, STAY_CHECKIN, SHIFT, GPS). Open while endedAt is NULL
+// and expiresAt is ahead. A person has at most one open session: a new one
+// ends the others.
+model PresenceSession {
+  id                String    @id @default(uuid())
+  userId            Int
+  businessProfileId String
+  locationId        String
+  role              String    @db.VarChar(16)
+  method            String    @db.VarChar(16)
+  signal            String    @db.VarChar(20)
+  beaconId          String?   @db.VarChar(36)
+  employeeId        String?   @db.VarChar(36)
+  tokenHash         String?   @db.VarChar(64)
+  startedAt         DateTime  @default(now())
+  lastSeenAt        DateTime  @default(now())
+  expiresAt         DateTime
+  endedAt           DateTime?
+
+  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  businessProfile BusinessProfile  @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  location        BusinessLocation @relation(fields: [locationId], references: [id], onDelete: Cascade)
+
+  @@index([userId, endedAt])
+  @@index([businessProfileId, locationId, expiresAt])
+}
+
+// A person's presence choices. All off until they agree (consentVersion and
+// consentedAt are stamped by the server). shareWithVenue lets the business
+// they are at see them in its "Present now" list.
+model PresencePreference {
+  userId          Int       @id
+  nearbyDiscovery Boolean   @default(false)
+  notifications   Boolean   @default(false)
+  personalisation Boolean   @default(false)
+  shareWithVenue  Boolean   @default(false)
+  consentVersion  Int       @default(0)
+  consentedAt     DateTime?
+  updatedAt       DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// What the app reports about discovery (candidate shown, storefront opened).
+// dedupeKey = eventType|occurredAt|locationId, unique per user, so a retried
+// batch is safe.
+model PresenceEvent {
+  id         String   @id @default(uuid())
+  userId     Int
+  eventType  String   @db.VarChar(40)
+  locationId String?  @db.VarChar(36)
+  occurredAt DateTime
+  dedupeKey  String   @db.VarChar(160)
+  createdAt  DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, dedupeKey])
+  @@index([locationId, occurredAt])
 }

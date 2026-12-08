@@ -163,6 +163,8 @@ run('native-GHS money boundaries (real PostgreSQL)', () => {
             totalIncome: '51.00',
             totalExpenses: '0.00',
             netProfit: '51.00',
+            incomeByCategory: expect.any(Object),
+            expenseByCategory: {},
         });
 
         const cashFlow = await ledger.getCashFlow(profile.id);

@@ -8,6 +8,7 @@
 const { Prisma } = require('@prisma/client');
 const { randomBytes } = require('crypto');
 const { EMPLOYEE_PEER_SELECT } = require('./employeeFields');
+const roomAvailability = require('../hotelRoomAvailability');
 
 class HotelOpsService {
     constructor(prisma) {
@@ -586,7 +587,9 @@ HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { cus
     ]);
     if (!room) throw new Error('Room not found');
     if (!customer) throw new Error('Customer not found.');
-    if (room.status !== 'AVAILABLE') throw new Error('Room is not available');
+    // The guest moves in now, so the room must be ready now: not occupied,
+    // not being cleaned, not out of service.
+    if (room.status !== 'AVAILABLE') throw new Error('Room is not available: it is not ready for a guest now.');
     // r34/F — the availability check above is only a friendly pre-read. The
     // authoritative claim is the CONDITIONAL updateMany inside the
     // transaction below ({ status: 'AVAILABLE' }): a concurrent walk-in or
@@ -596,6 +599,15 @@ HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { cus
     const startDatetime = new Date();
     const endDatetime = new Date(startDatetime);
     endDatetime.setDate(endDatetime.getDate() + (parseInt(nights) || 1));
+
+    // The nights asked for must be free, like any booking
+    // (hotelRoomAvailability): a closure or another guest's booking inside
+    // them is refused with a clear reason. The capacity trigger stays the
+    // authority under a race; this is the friendly answer.
+    const block = await roomAvailability.findBlock(this.prisma, roomId, startDatetime, endDatetime);
+    if (block) throw new Error(`Room is closed for part of those nights${block.reason ? ` (${block.reason})` : ''}.`);
+    const booked = await roomAvailability.findOverlappingStay(this.prisma, { businessProfileId, roomId, start: startDatetime, end: endDatetime });
+    if (booked) throw new Error('Room is booked by another guest for part of those nights.');
 
     return this.prisma.$transaction(async (tx) => {
         const reservation = await tx.reservation.create({

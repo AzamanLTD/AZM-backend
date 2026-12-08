@@ -114,7 +114,9 @@ beforeEach(() => jest.clearAllMocks());
 describe('the contract files, as the runner applies them', () => {
     test('every statement in both files has a shape the runner can ask the catalogue about', () => {
         const kinds = allStatements().map(({ sql }) => overlay.shapeOf(sql).shape.kind);
-        expect(kinds).toHaveLength(18);
+        // 18 for the order and its lines, 18 for the cedi escrow contract
+        // (prisma/sql/2026-12-07-smart-escrow-currency-contract.sql).
+        expect(kinds).toHaveLength(36);
         expect(new Set(kinds)).toEqual(new Set(['add-column', 'column-type', 'drop-not-null', 'drop-constraint', 'add-check']));
     });
 
@@ -153,6 +155,8 @@ describe('the contract files, as the runner applies them', () => {
         // nothing of the contract exists.
         const db = catalogue({
             columns: {
+                'SmartEscrow.amountUsdc': { data_type: 'numeric', is_nullable: 'NO' },
+                'SmartEscrow.feeUsdc': { data_type: 'numeric', is_nullable: 'NO' },
                 'BusinessOrder.amountUsdc': { data_type: 'numeric', is_nullable: 'NO' },
                 'BusinessOrderItem.unitPrice': { data_type: 'numeric', is_nullable: 'NO' },
                 'BusinessOrderItem.lineTotal': { data_type: 'numeric', is_nullable: 'NO' },
@@ -164,7 +168,8 @@ describe('the contract files, as the runner applies them', () => {
         }
         const expected = allStatements().map(({ sql }) => sql).filter((sql) => !/DROP CONSTRAINT/i.test(sql));
         expect(db.executed).toEqual(expected);
-        expect(db.executed.filter((sql) => /ADD CONSTRAINT/i.test(sql))).toHaveLength(5);
+        // 5 for the order and its lines, 4 for the cedi escrow contract.
+        expect(db.executed.filter((sql) => /ADD CONSTRAINT/i.test(sql))).toHaveLength(9);
     });
 
     test('a constraint already in place with the same body is kept, not dropped and re-added', async () => {

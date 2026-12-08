@@ -57,6 +57,15 @@
 // boot-time autoRelease can converge the same surface without a subprocess,
 // and runs as a CLI when invoked directly (`node infra/install-...`).
 //
+// Cedi-only products (2026-12-07): this installer also makes
+// BusinessProduct."priceUsdc" nullable, so a product priced only in cedis
+// (BusinessPrice) keeps NULL there instead of a made-up USDC price. Same DDL
+// as prisma/migrations/20261207140000_business_product_price_usdc_optional.
+// DROP NOT NULL changes no row and scans nothing; the catalogue is asked
+// first, so a re-run takes no lock. It lives here, not in the BusinessPrice
+// installer, because this one also runs at boot (infra/autoRelease.js) and
+// code that writes a NULL priceUsdc must never meet a NOT NULL column.
+//
 // LIVE-SERVICE PROVISIONING PATH (DEPLOY_RUNBOOK.md, read before
 // enabling anything): on the Render Free plan the release chain
 // (`npm run release`, 18 installers) is configured as the Pre-Deploy
@@ -118,6 +127,20 @@ const STATEMENTS = [
   // 1. Marketplace-visibility flag (§9 D-5) — additive column, default true.
   `ALTER TABLE "BusinessProfile"
      ADD COLUMN IF NOT EXISTS "isPubliclyDiscoverable" BOOLEAN NOT NULL DEFAULT true;`,
+
+  // Cedi-only products: priceUsdc becomes optional (see the header). Only
+  // when the column is still NOT NULL, so a re-run is a catalogue read.
+  `DO $$ BEGIN
+     IF EXISTS (
+       SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'BusinessProduct'
+          AND column_name = 'priceUsdc'
+          AND is_nullable = 'NO'
+     ) THEN
+       ALTER TABLE "BusinessProduct" ALTER COLUMN "priceUsdc" DROP NOT NULL;
+     END IF;
+   END $$;`,
 
   // 2. Canonical taxonomy id on the section (D-2) — additive, default UNMAPPED.
   `ALTER TABLE "CatalogSection"
