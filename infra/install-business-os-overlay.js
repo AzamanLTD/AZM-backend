@@ -40,6 +40,8 @@
 //     bill, infra/lib/stayFolioDdl.js)
 //   • TransitTrip.fareGhs, TransitRouteTemplate.typicalFareGhs and the cedi
 //     amounts of a TransitBooking  (infra/lib/transitCediDdl.js)
+//   • BusinessOrder fulfilment columns and CustomerAddress  (shop pickup,
+//     delivery and order steps, infra/lib/shopFulfilmentDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -381,6 +383,12 @@ STATEMENTS.push(...require('./lib/devicePairingDdl').DEVICE_PAIRING_DDL);
 // HotelHousekeepingTask.guestNote: the guest's own words for a request, kept
 // apart from the description staff add to. See infra/lib/stayRequestDdl.js.
 STATEMENTS.push(...require('./lib/stayRequestDdl').STAY_REQUEST_DDL);
+
+// ── Shop fulfilment (2026-12-08) ────────────────────────────────────────────
+// BusinessOrder fulfilment / shopStage / shopStageAt / deliveryAddress /
+// handedOverById (nullable) and the CustomerAddress table. Catalogue-guarded.
+// See infra/lib/shopFulfilmentDdl.js.
+STATEMENTS.push(...require('./lib/shopFulfilmentDdl').SHOP_FULFILMENT_DDL);
 
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction

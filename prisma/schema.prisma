@@ -639,6 +639,7 @@ enum AzmBidStatus {
 
 model User {
   id       Int    @id @default(autoincrement())
+  savedAddresses CustomerAddress[] @relation("CustomerAddresses")
   username String @unique
   email    String @unique
   password String
@@ -3886,6 +3887,19 @@ model BusinessOrder {
   promotionId            String?
   promotionCode          String?   @db.VarChar(50)
   discountAmount         Decimal?  @db.Decimal(20, 8)
+  // Shop fulfilment (services/shopFulfilmentService). fulfilment is PICKUP or
+  // DELIVERY, chosen at checkout (NULL for older and non-shop orders).
+  // shopStage is the step the customer sees: ACCEPTED, PACKED, READY (pickup)
+  // or OUT_FOR_DELIVERY (delivery), then HANDED_OVER; NULL until staff act.
+  // deliveryAddress is a copy of the customer's saved address at checkout.
+  // The pickup code is never stored: it is derived from the order id with a
+  // server secret and shown only to the customer. Installed by
+  // infra/lib/shopFulfilmentDdl.js.
+  fulfilment             String?   @db.VarChar(10)
+  shopStage              String?   @db.VarChar(24)
+  shopStageAt            DateTime?
+  deliveryAddress        Json?
+  handedOverById         Int?
 
   updatedAt DateTime @updatedAt
 
@@ -8481,4 +8495,28 @@ model DevicePairing {
 
   @@index([businessProfileId, status])
   @@index([staffUserId, status])
+}
+
+// A customer's saved delivery address (shop delivery at checkout). Owned by
+// the user; an order keeps its own copy (BusinessOrder.deliveryAddress), so
+// editing or deleting an address never changes a past order. Installed by
+// infra/lib/shopFulfilmentDdl.js.
+model CustomerAddress {
+  id        String   @id @default(uuid())
+  userId    Int
+  label     String?  @db.VarChar(40)
+  line1     String   @db.VarChar(200)
+  area      String?  @db.VarChar(100)
+  city      String?  @db.VarChar(100)
+  landmark  String?  @db.VarChar(200)
+  phone     String?  @db.VarChar(20)
+  latitude  Float?
+  longitude Float?
+  isDefault Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation("CustomerAddresses", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
 }
