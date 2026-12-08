@@ -179,10 +179,19 @@ describe('the store escrow fee fallback is the schema default 0.005 everywhere',
         expect(escrowService.SMART_ESCROW_FEE_PCT_DEFAULT).toBe(0.005);
     });
 
-    test.each([['routes/storefrontRoutes.js'], ['routes/storefrontCheckoutIntegrityRoutes.js']])('%s falls back to the service constant, not 1%%', (rel) => {
-        const src = read(rel);
+    test('routes/storefrontRoutes.js falls back to the service constant, not 1%', () => {
+        const src = read('routes/storefrontRoutes.js');
         expect(src).toContain('SMART_ESCROW_FEE_PCT_DEFAULT');
         expect(src).not.toMatch(/:\s*0\.01;\s*\/\/\s*fallback 1%/);
+        expect(src).not.toMatch(/Decimal\('0\.01'\)/);
         expect(src).not.toMatch(/feePct\s*=\s*0\.01;/);
+    });
+
+    // The checkout boundary no longer re-prices a committed order, so it sets
+    // no escrow fee of its own: the fee is written once, in the cart
+    // checkout's transaction above.
+    test('routes/storefrontCheckoutIntegrityRoutes.js sets no escrow fee of its own', () => {
+        const src = read('routes/storefrontCheckoutIntegrityRoutes.js');
+        expect(src).not.toMatch(/feeUsdc|smartEscrowFeePct|0\.01/);
     });
 });
