@@ -1678,10 +1678,7 @@ router.post('/transit/irops/reassign', requirePermission('transit.trips.manage')
     }
     const sourceTrip = await prisma.transitTrip.findFirst({
         where: { id: sourceTripId, businessProfileId: bpId },
-        include: {
-            bookings: { where: { status: { in: ['CONFIRMED'] } } },
-            cargoParcels: { where: { status: { in: ['PENDING', 'LOADED'] } } },
-        },
+        select: { id: true },
     });
     if (!sourceTrip) return res.status(404).json({ success: false, message: 'Source trip not found' });
     const targetVehicle = await prisma.transitVehicle.findFirst({
@@ -1689,56 +1686,29 @@ router.post('/transit/irops/reassign', requirePermission('transit.trips.manage')
     });
     if (!targetVehicle) return res.status(404).json({ success: false, message: 'Target vehicle not found or not active' });
 
-    const result = await prisma.$transaction(async (tx) => {
-        const newTrip = await tx.transitTrip.create({
-            data: {
-                businessProfileId: bpId, vehicleId: targetVehicleId,
-                routeName: `${sourceTrip.routeName} [REPLACEMENT]`,
-                origin: sourceTrip.origin, destination: sourceTrip.destination,
-                // The replacement leaves when the passengers expect to leave:
-                // the source trip's departure unless the operator sets a new
-                // one. ("now" used to be written here, which put every moved
-                // passenger's boarding window and no-show sweep at the
-                // moment of the swap.)
-                departureAt: departureAt ? new Date(departureAt) : sourceTrip.departureAt,
-                fareUsdc: sourceTrip.fareUsdc,
-                availableSeats: targetVehicle.capacity ?? sourceTrip.availableSeats,
-                status: 'ACTIVE',
-            },
-        });
-        await tx.transitTrip.update({
-            where: { id: sourceTripId },
-            data: { status: 'CANCELLED' },
-        });
-
-        let passengerCount = 0;
-        if (sourceTrip.bookings.length > 0) {
-            const moved = await tx.transitBooking.updateMany({
-                where: { tripId: sourceTripId, status: { in: ['CONFIRMED'] } },
-                data: { tripId: newTrip.id },
-            });
-            passengerCount = moved.count;
-            // The moved passengers depart with the replacement: bookings and
-            // paid escrows follow its departure, in this same transaction.
-            const { _rescheduleTripBookingsTx } = require('../services/transitBookingService');
-            await _rescheduleTripBookingsTx(tx, { tripId: newTrip.id, departureAt: newTrip.departureAt });
+    // Seats, bookings (PENDING, CONFIRMED and boarded), vehicle, departures,
+    // escrows, cargo and both seat counters move together, or nothing does
+    // (services/transitTripReassign documents every rule).
+    const { reassignTripTx } = require('../services/transitTripReassign');
+    let result;
+    try {
+        result = await prisma.$transaction((tx) => reassignTripTx(tx, {
+            businessProfileId: bpId, sourceTripId, targetVehicle, departureAt, reason,
+        }));
+    } catch (err) {
+        if (err && err.code && err.httpStatus) {
+            return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message, ...(err.detail ? { detail: err.detail } : {}) });
         }
-        let cargoCount = 0;
-        if (sourceTrip.cargoParcels.length > 0) {
-            const movedCargo = await tx.cargoParcel.updateMany({
-                where: { transitTripId: sourceTripId, status: { in: ['PENDING', 'LOADED'] } },
-                data: { transitTripId: newTrip.id },
-            });
-            cargoCount = movedCargo.count;
-        }
-        return { newTrip, passengerCount, cargoCount };
-    });
+        throw err;
+    }
 
     res.json({
         success: true,
         message: `Reassigned ${result.passengerCount} passengers and ${result.cargoCount} cargo items to replacement vehicle`,
         newTripId: result.newTrip.id,
         passengerCount: result.passengerCount, cargoCount: result.cargoCount,
+        // Passengers who now sit somewhere else, so the operator can tell them.
+        seatChanges: result.seatChanges,
     });
 }));
 
