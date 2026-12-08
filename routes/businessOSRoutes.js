@@ -1521,21 +1521,39 @@ router.patch('/restaurant/tables/:id/metadata', requirePermission('restaurant.ta
 
 // ── Catalog section reorder (Module 04) ───────────────────────────────────────
 
-// PATCH /api/business-os/restaurant/sections/reorder — reorder catalog sections
-router.patch('/restaurant/sections/reorder', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { orderedIds } = req.body;
-    if (!Array.isArray(orderedIds)) return res.status(400).json({ success: false, message: 'orderedIds must be an array' });
+// Arranging the catalogue's sections is arranging the menu or the shop's
+// shelves: the menu or retail right, not the floor plan's. The old floor-plan
+// right is still accepted so nobody who could do it before loses it.
+const SECTION_ARRANGE_RIGHTS = ['restaurant.menu.manage', 'retail.manage', 'restaurant.tables.manage'];
+const SECTION_FEATURE_RIGHTS = ['restaurant.menu.manage', 'retail.manage', 'storefront.manage'];
 
-    for (let i = 0; i < orderedIds.length; i++) {
-        await prisma.catalogSection.updateMany({
-            where: { id: orderedIds[i], businessProfileId: bpId },
-            data: { displayOrder: i },
-        });
-    }
-    res.json({ success: true });
-}))
+// PATCH /api/business-os/restaurant/sections/reorder (the menu) and
+// PATCH /api/business-os/catalog/sections/reorder (the shop's shelves):
+// { orderedIds }. Every id must be the business's (404 SECTION_NOT_FOUND
+// names the others); sections left out follow in their current order; all
+// in one transaction.
+const arrangeSectionsHandler = wrap(async (req, res) => {
+    const out = await require('../services/shopShelvesService').arrangeSections(getPrisma(req), {
+        businessProfileId: await getBusinessProfileId(req),
+        orderedIds: req.body?.orderedIds,
+    });
+    if (out.status !== 200) return res.status(out.status).json({ success: false, code: out.code, message: out.message, sectionIds: out.sectionIds });
+    return res.json(out.body);
+});
+router.patch('/restaurant/sections/reorder', requirePermission(SECTION_ARRANGE_RIGHTS), arrangeSectionsHandler);
+router.patch('/catalog/sections/reorder', requirePermission(SECTION_ARRANGE_RIGHTS), arrangeSectionsHandler);
+
+// PATCH /api/business-os/catalog/sections/:id/featured { featured } — the
+// shop's featured shelf, shown first on the store page. At most one.
+router.patch('/catalog/sections/:id/featured', requirePermission(SECTION_FEATURE_RIGHTS), wrap(async (req, res) => {
+    const out = await require('../services/shopShelvesService').featureSection(getPrisma(req), {
+        businessProfileId: await getBusinessProfileId(req),
+        sectionId: req.params.id,
+        featured: req.body?.featured,
+    });
+    if (out.status !== 200) return res.status(out.status).json({ success: false, code: out.code, message: out.message });
+    return res.json(out.body);
+}));
 
 
 // ═══════════════════════════════════════════════════════════════════════════
