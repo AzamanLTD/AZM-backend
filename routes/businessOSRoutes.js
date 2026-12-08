@@ -1343,6 +1343,52 @@ router.delete('/restaurant/waitlist/:id', requirePermission('restaurant.tables.m
     res.json({ success: true });
 }));
 
+// ── Table QR codes (table QR dine-in) ─────────────────────────────────────────
+// The code printed on a table encodes https://azaman.app/t/<token>; a customer
+// who scans it opens or rejoins their tab there when the business has switched
+// on selfServiceDineIn (POST /api/dine-in/tables/:token/join). The token is
+// random, stored on the table, and issued on the first read here.
+
+// GET /api/business-os/restaurant/tables/:id/qr — { tableId, label, token, url }
+router.get('/restaurant/tables/:id/qr', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
+    const tableScan = require('../services/dineInTableScanService');
+    const bpId = await getBusinessProfileId(req);
+    try {
+        const qr = await tableScan.getTableQr(getPrisma(req), { businessProfileId: bpId, tableId: req.params.id });
+        return res.json({ success: true, qr });
+    } catch (err) {
+        if (!err.httpStatus) throw err;
+        return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+    }
+}));
+
+// POST /api/business-os/restaurant/tables/:id/qr/rotate — a new token; the
+// code printed before stops working at once. A tab already open at the table
+// is not touched.
+router.post('/restaurant/tables/:id/qr/rotate', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
+    const tableScan = require('../services/dineInTableScanService');
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    let qr;
+    try {
+        qr = await tableScan.rotateTableQr(prisma, { businessProfileId: bpId, tableId: req.params.id });
+    } catch (err) {
+        if (!err.httpStatus) throw err;
+        return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+    }
+    // Who retired a printed code, and when. The token itself is not logged.
+    await audit(prisma, {
+        actorId: req.user?.id || null,
+        actorName: req.user?.username || null,
+        action: 'TABLE_QR_ROTATED',
+        targetType: 'BUSINESS_TABLE',
+        targetId: qr.tableId,
+        metadata: { businessProfileId: bpId, previousTokenRetired: qr.previousTokenRetired },
+        ipAddress: req.ip,
+    });
+    return res.json({ success: true, qr });
+}));
+
 // ── Table metadata / floor plan (Module 04) ───────────────────────────────────
 
 // PATCH /api/business-os/restaurant/tables/:id/metadata — update table floor-plan metadata
@@ -1632,10 +1678,7 @@ router.post('/transit/irops/reassign', requirePermission('transit.trips.manage')
     }
     const sourceTrip = await prisma.transitTrip.findFirst({
         where: { id: sourceTripId, businessProfileId: bpId },
-        include: {
-            bookings: { where: { status: { in: ['CONFIRMED'] } } },
-            cargoParcels: { where: { status: { in: ['PENDING', 'LOADED'] } } },
-        },
+        select: { id: true },
     });
     if (!sourceTrip) return res.status(404).json({ success: false, message: 'Source trip not found' });
     const targetVehicle = await prisma.transitVehicle.findFirst({
@@ -1643,56 +1686,29 @@ router.post('/transit/irops/reassign', requirePermission('transit.trips.manage')
     });
     if (!targetVehicle) return res.status(404).json({ success: false, message: 'Target vehicle not found or not active' });
 
-    const result = await prisma.$transaction(async (tx) => {
-        const newTrip = await tx.transitTrip.create({
-            data: {
-                businessProfileId: bpId, vehicleId: targetVehicleId,
-                routeName: `${sourceTrip.routeName} [REPLACEMENT]`,
-                origin: sourceTrip.origin, destination: sourceTrip.destination,
-                // The replacement leaves when the passengers expect to leave:
-                // the source trip's departure unless the operator sets a new
-                // one. ("now" used to be written here, which put every moved
-                // passenger's boarding window and no-show sweep at the
-                // moment of the swap.)
-                departureAt: departureAt ? new Date(departureAt) : sourceTrip.departureAt,
-                fareUsdc: sourceTrip.fareUsdc,
-                availableSeats: targetVehicle.capacity ?? sourceTrip.availableSeats,
-                status: 'ACTIVE',
-            },
-        });
-        await tx.transitTrip.update({
-            where: { id: sourceTripId },
-            data: { status: 'CANCELLED' },
-        });
-
-        let passengerCount = 0;
-        if (sourceTrip.bookings.length > 0) {
-            const moved = await tx.transitBooking.updateMany({
-                where: { tripId: sourceTripId, status: { in: ['CONFIRMED'] } },
-                data: { tripId: newTrip.id },
-            });
-            passengerCount = moved.count;
-            // The moved passengers depart with the replacement: bookings and
-            // paid escrows follow its departure, in this same transaction.
-            const { _rescheduleTripBookingsTx } = require('../services/transitBookingService');
-            await _rescheduleTripBookingsTx(tx, { tripId: newTrip.id, departureAt: newTrip.departureAt });
+    // Seats, bookings (PENDING, CONFIRMED and boarded), vehicle, departures,
+    // escrows, cargo and both seat counters move together, or nothing does
+    // (services/transitTripReassign documents every rule).
+    const { reassignTripTx } = require('../services/transitTripReassign');
+    let result;
+    try {
+        result = await prisma.$transaction((tx) => reassignTripTx(tx, {
+            businessProfileId: bpId, sourceTripId, targetVehicle, departureAt, reason,
+        }));
+    } catch (err) {
+        if (err && err.code && err.httpStatus) {
+            return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message, ...(err.detail ? { detail: err.detail } : {}) });
         }
-        let cargoCount = 0;
-        if (sourceTrip.cargoParcels.length > 0) {
-            const movedCargo = await tx.cargoParcel.updateMany({
-                where: { transitTripId: sourceTripId, status: { in: ['PENDING', 'LOADED'] } },
-                data: { transitTripId: newTrip.id },
-            });
-            cargoCount = movedCargo.count;
-        }
-        return { newTrip, passengerCount, cargoCount };
-    });
+        throw err;
+    }
 
     res.json({
         success: true,
         message: `Reassigned ${result.passengerCount} passengers and ${result.cargoCount} cargo items to replacement vehicle`,
         newTripId: result.newTrip.id,
         passengerCount: result.passengerCount, cargoCount: result.cargoCount,
+        // Passengers who now sit somewhere else, so the operator can tell them.
+        seatChanges: result.seatChanges,
     });
 }));
 
@@ -4234,8 +4250,19 @@ router.get('/marketing/promotions', requirePermission(['marketing.view', 'market
 router.post('/marketing/promotions', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
+    // Only whitelisted, validated fields are written (services/promotionService):
+    // a client can never set businessProfileId, usageCount or anything else.
+    const promotionService = require('../services/promotionService');
+    let data;
+    try {
+        data = promotionService.promotionWriteData(req.body);
+        await promotionService.assertPromotionReferences(svc.prisma, { businessProfileId: bpId, data });
+    } catch (err) {
+        if (!(err instanceof promotionService.PromotionError)) throw err;
+        return res.status(err.status).json({ code: err.code, message: err.message });
+    }
     const promo = await svc.prisma.businessPromotion.create({
-        data: { ...req.body, businessProfileId: bpId, discountValue: parseFloat(req.body.discountValue) },
+        data: { ...data, businessProfileId: bpId },
     });
     res.json({ data: promo });
 }));
@@ -4244,27 +4271,28 @@ router.patch('/marketing/promotions/:id', requirePermission(['marketing.publish'
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     // r34/B — the permission proves the caller may manage promotions in their
     // effective business; the RESOURCE boundary must still hold. The update
-    // is a conditional mutation on { id, businessProfileId } and, unlike the
-    // previous { ...req.body } spread, only whitelisted fields can change —
-    // a caller-supplied businessProfileId can no longer ride the patch.
+    // is a conditional mutation on { id, businessProfileId }, and only
+    // whitelisted, validated fields can change (services/promotionService) —
+    // a caller-supplied businessProfileId or usageCount can never ride it.
     const bpId = req.businessProfileId;
-    const b = req.body;
-    const data = {};
-    if (b.name !== undefined) data.name = b.name;
-    if (b.code !== undefined) data.code = b.code;
-    if (b.discountType !== undefined) data.discountType = b.discountType;
-    if (b.discountValue !== undefined) data.discountValue = parseFloat(b.discountValue);
-    if (b.buyQuantity !== undefined) data.buyQuantity = b.buyQuantity;
-    if (b.getQuantity !== undefined) data.getQuantity = b.getQuantity;
-    if (b.scope !== undefined) data.scope = b.scope;
-    if (b.minSpendUsdc !== undefined) data.minSpendUsdc = b.minSpendUsdc;
-    if (b.applicableProductIds !== undefined) data.applicableProductIds = b.applicableProductIds;
-    if (b.startDate !== undefined) data.startDate = b.startDate;
-    if (b.endDate !== undefined) data.endDate = b.endDate;
-    if (b.usageLimit !== undefined) data.usageLimit = b.usageLimit;
-    if (b.perCustomerLimit !== undefined) data.perCustomerLimit = b.perCustomerLimit;
-    if (b.isActive !== undefined) data.isActive = b.isActive;
-    if (b.notes !== undefined) data.notes = b.notes;
+    const promotionService = require('../services/promotionService');
+    const existing = await svc.prisma.businessPromotion.findFirst({
+        where: { id: req.params.id, businessProfileId: bpId },
+    });
+    if (!existing) return res.status(404).json({ message: 'Promotion not found' });
+    let data;
+    try {
+        data = promotionService.promotionWriteData(req.body, { partial: true, existing });
+        await promotionService.assertPromotionReferences(svc.prisma, {
+            businessProfileId: bpId,
+            // A code only clashes if this promotion will be active with it.
+            data: { ...data, code: (data.isActive ?? existing.isActive) ? (data.code !== undefined ? data.code : existing.code) : null },
+            excludeId: existing.id,
+        });
+    } catch (err) {
+        if (!(err instanceof promotionService.PromotionError)) throw err;
+        return res.status(err.status).json({ code: err.code, message: err.message });
+    }
     const updated = await svc.prisma.businessPromotion.updateMany({
         where: { id: req.params.id, businessProfileId: bpId },
         data,

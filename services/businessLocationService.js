@@ -10,6 +10,10 @@
 
 const MAX_GALLERY_URLS = 10;
 const MAX_LOCATIONS_PER_BUSINESS = 20;
+// A table's QR token (BusinessTable.scanToken) opens tabs at that table. It
+// is read only through GET /api/business-os/restaurant/tables/:id/qr, which
+// needs restaurant.tables.manage; table lists leave it out.
+const TABLE_TOKEN_OMIT = Object.freeze({ scanToken: true });
 
 // ── Create Location ──────────────────────────────────────────────────────────
 const createLocation = async (prisma, { businessProfileId, label, address, city,
@@ -56,23 +60,57 @@ const createLocation = async (prisma, { businessProfileId, label, address, city,
 const listMyLocations = async (prisma, { businessProfileId }) => {
   return prisma.businessLocation.findMany({
     where: { businessProfileId },
-    include: { tables: { where: { isActive: true }, orderBy: { label: "asc" } } },
+    // The table QR token is served only by the QR route (tables.manage).
+    include: { tables: { where: { isActive: true }, omit: TABLE_TOKEN_OMIT, orderBy: { label: "asc" } } },
     orderBy: [{ isPrimary: "desc" }, { createdAt: "asc" }],
   });
 };
 
 // ── Get Public Locations (for a business page) ───────────────────────────────
-const getPublicLocations = async (prisma, { businessProfileId }) => {
-  return prisma.businessLocation.findMany({
+// Holiday and special hours (BusinessLocationHoursException) for the next
+// PUBLIC_HOURS_EXCEPTION_DAYS days, starting today in Ghana (Africa/Accra,
+// UTC+0), go out read-only as upcomingHoursExceptions:
+//   [{ date: 'YYYY-MM-DD', isClosed, openTime, closeTime }]
+// The business's own note on an exception is not published: it is written
+// in the portal for staff and may hold internal text.
+const PUBLIC_HOURS_EXCEPTION_DAYS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// Midnight UTC of today's date in Accra; @db.Date values compare against it.
+const accraToday = (now = new Date()) => {
+  const ymd = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Accra', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+  return new Date(`${ymd}T00:00:00.000Z`);
+};
+
+const publicHoursException = (e) => ({
+  date: e.date instanceof Date ? e.date.toISOString().slice(0, 10) : String(e.date).slice(0, 10),
+  isClosed: !!e.isClosed,
+  openTime: e.isClosed ? null : (e.openTime ?? null),
+  closeTime: e.isClosed ? null : (e.closeTime ?? null),
+});
+
+const getPublicLocations = async (prisma, { businessProfileId, now = new Date() }) => {
+  const from = accraToday(now);
+  const until = new Date(from.getTime() + PUBLIC_HOURS_EXCEPTION_DAYS * DAY_MS);
+  const locations = await prisma.businessLocation.findMany({
     where: { businessProfileId, isActive: true },
     select: {
       id: true, label: true, address: true, city: true, region: true,
       country: true, latitude: true, longitude: true, phoneNumber: true,
       operatingHours: true, galleryUrls: true, isPrimary: true,
       tables: { where: { isActive: true }, select: { id: true, label: true } },
+      hoursExceptions: {
+        where: { date: { gte: from, lt: until } },
+        select: { date: true, isClosed: true, openTime: true, closeTime: true },
+        orderBy: { date: 'asc' },
+      },
     },
     orderBy: [{ isPrimary: "desc" }, { createdAt: "asc" }],
   });
+  return locations.map(({ hoursExceptions, ...location }) => ({
+    ...location,
+    upcomingHoursExceptions: (hoursExceptions || []).map(publicHoursException),
+  }));
 };
 
 // ── Update Location ──────────────────────────────────────────────────────────
@@ -132,7 +170,7 @@ const createTable = async (prisma, { businessProfileId, locationId, label }) => 
   if (!cleanLabel) throw new Error("Table label is required.");
   // @@unique([locationId, label]) enforces no duplicates at DB level.
   // Catch P2002 in the controller and return a clear 409 message.
-  return prisma.businessTable.create({ data: { locationId, label: cleanLabel } });
+  return prisma.businessTable.create({ data: { locationId, label: cleanLabel }, omit: TABLE_TOKEN_OMIT });
 };
 
 // ── List Tables ──────────────────────────────────────────────────────────────
@@ -141,6 +179,7 @@ const listTables = async (prisma, { businessProfileId, locationId }) => {
   if (!loc) throw new Error('Location not found.');
   return prisma.businessTable.findMany({
     where: { locationId, isActive: true },
+    omit: TABLE_TOKEN_OMIT,
     orderBy: { label: 'asc' },
   });
 };
@@ -152,7 +191,7 @@ const deleteTable = async (prisma, { businessProfileId, tableId }) => {
     include: { location: { select: { businessProfileId: true } } },
   });
   if (!table || table.location.businessProfileId !== businessProfileId) throw new Error('Table not found.');
-  return prisma.businessTable.update({ where: { id: tableId }, data: { isActive: false } });
+  return prisma.businessTable.update({ where: { id: tableId }, data: { isActive: false }, omit: TABLE_TOKEN_OMIT });
 };
 
 // ── Nearby Search ─────────────────────────────────────────────────────────────
@@ -219,5 +258,5 @@ const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, veri
   };
 };
 
-module.exports = { createLocation, listMyLocations, getPublicLocations, updateLocation,
+module.exports = { PUBLIC_HOURS_EXCEPTION_DAYS, createLocation, listMyLocations, getPublicLocations, updateLocation,
   deleteLocation, createTable, listTables, deleteTable, searchNearby };

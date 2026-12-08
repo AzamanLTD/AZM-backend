@@ -46,7 +46,7 @@ function scopedIdempotencyKey(businessProfileId, userId, clientKey) {
 // variants, notes, payment mode). Byte-identical to the original boundary
 // implementation (docs/retail-checkout-integrity.md).
 function checkoutFingerprint(body) {
-  return sha256(stableJson({
+  const material = {
     items: (body.items || []).map(item => ({
       productId: item.productId,
       quantity: item.quantity,
@@ -56,7 +56,13 @@ function checkoutFingerprint(body) {
     customerNotes: body.customerNotes ?? null,
     deliveryNotes: body.deliveryNotes ?? null,
     paymentMode: String(body.paymentMode || 'DIRECT').toUpperCase(),
-  }));
+  };
+  // A promotion code changes the money, so it belongs to the identity. Only
+  // when one was sent, which keeps a code-less request's hash byte-identical
+  // to before (an in-flight retry still converges).
+  const promotionCode = body.promotionCode == null ? '' : String(body.promotionCode).trim().toUpperCase();
+  if (promotionCode !== '') material.promotionCode = promotionCode;
+  return sha256(stableJson(material));
 }
 
 // Single-item /order fingerprint — same discipline as the cart fingerprint:

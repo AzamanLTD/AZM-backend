@@ -20,6 +20,10 @@
 //      products are never hidden.
 //   9. The installer's one-time switch: products still at 0 that no stock
 //      count counted become untracked; counts are kept; a re-run is a no-op.
+//  10. A promotion is chosen and applied on the server's line prices, options
+//      included, never on the bare product price.
+//  11. The public menu flags a dish the kitchen marked unavailable soldOut,
+//      the same as one whose tracked stock ran out.
 // =============================================================================
 
 jest.mock('uuid', () => ({
@@ -111,6 +115,7 @@ run('online order options and stock (PostgreSQL)', () => {
                 await prisma.businessOrderItem.deleteMany({ where: { orderId: { in: rows.map(r => r.id) } } });
                 await prisma.businessOrder.deleteMany({ where: { id: { in: rows.map(r => r.id) } } });
             }
+            await prisma.businessPromotion.deleteMany({ where: { businessProfileId: biz.id } });
             await prisma.businessProduct.deleteMany({ where: { businessProfileId: biz.id } });
         }
         await prisma?.$disconnect();
@@ -136,6 +141,41 @@ run('online order options and stock (PostgreSQL)', () => {
         const [row] = await prisma.$queryRaw`SELECT "amountUsdc"::text AS amount FROM "BusinessOrder" WHERE id = ${orderId}`;
         expect(row.amount).toBe('31.20000000');
         expect(await stockOf(product.id)).toBe(7);
+    });
+
+    it('a promotion is chosen and applied on the line prices with options, not the bare price', async () => {
+        // Spend at least 31.00 for 10% off. Three at the bare price (10.10) is
+        // 30.30 and would not qualify; three Large with gift wrap (10.40) is
+        // 31.20, which does, and 10% of it is 3.12.
+        const promo = await prisma.businessPromotion.create({
+            data: {
+                businessProfileId: biz.id, code: 'OPTSPEND', name: 'Spend 31', discountType: 'PERCENT', discountValue: '10',
+                scope: 'MIN_SPEND', minSpendUsdc: '31', applicableProductIds: [],
+                startDate: new Date(Date.now() - 86400000), endDate: new Date(Date.now() + 86400000),
+            },
+        });
+        const product = await makeProduct({ stockQty: null });
+
+        const bare = await checkout(bob.id, {
+            items: [{ productId: product.id, quantity: 3, variants: { Size: 'Small' } }],
+            promotionCode: 'OPTSPEND',
+        });
+        expect(bare.status).toBe(422);
+        expect(bare.body.code).toBe('PROMOTION_MIN_SPEND_NOT_MET');
+
+        const res = await checkout(alice.id, {
+            idempotencyKey: `promo-${Date.now()}`,
+            items: [{ productId: product.id, quantity: 3, variants: { Size: 'Large', Extras: ['Gift wrap'] } }],
+            promotionCode: 'OPTSPEND',
+        });
+        expect(res.status).toBe(201);
+        const [row] = await prisma.$queryRaw`
+            SELECT "amountUsdc"::text AS amount, "discountAmount"::text AS discount, "promotionId"
+            FROM "BusinessOrder" WHERE id = ${res.body.data.order.id}`;
+        expect(Number(row.discount)).toBeCloseTo(3.12, 8);
+        expect(Number(row.amount)).toBeCloseTo(28.08, 8);
+        expect(row.promotionId).toBe(promo.id);
+        expect(Number(res.body.data.order.amountUsdc)).toBeCloseTo(28.08, 8);
     });
 
     it('refuses more than is on hand with 409 and writes nothing', async () => {
@@ -271,6 +311,19 @@ run('online order options and stock (PostgreSQL)', () => {
             const res = await call(getPublicMenu, { params: { bizId: biz.bizId } });
             expect(res.status).toBe(200);
             expectShelf([...res.body.sections.flatMap(sec => sec.products), ...res.body.uncategorised]);
+        });
+
+        it('public menu: a dish the kitchen marked unavailable stays listed, soldOut', async () => {
+            const kitchenOff = await makeProduct({ name: 'Kitchen off', stockQty: null, isAvailable: false });
+            const offInStock = await makeProduct({ name: 'Off with stock', stockQty: 5, isAvailable: false });
+            const { getPublicMenu } = require('../controllers/catalogSectionController');
+            const res = await call(getPublicMenu, { params: { bizId: biz.bizId } });
+            expect(res.status).toBe(200);
+            const m = byId([...res.body.sections.flatMap(sec => sec.products), ...res.body.uncategorised]);
+            expect(m.get(kitchenOff.id).soldOut).toBe(true);
+            expect(m.get(offInStock.id).soldOut).toBe(true);
+            expect(m.get(inStockHide.id).soldOut).toBe(false);
+            await prisma.businessProduct.deleteMany({ where: { id: { in: [kitchenOff.id, offInStock.id] } } });
         });
 
         it('public product list and the marketplace business page', async () => {

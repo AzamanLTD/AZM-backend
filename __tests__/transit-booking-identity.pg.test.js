@@ -273,8 +273,17 @@ run('transit booking identity (PostgreSQL)', () => {
             book({ user: customer, tripId: trip.id, key: 'key-T3', body }),
             book({ user: customer, tripId: trip.id, key: 'key-T3', body }),
         ]);
+        // The contract allows two outcomes for the loser: a 409 while the
+        // winner's claim is still in flight, or (when the scheduler lets the
+        // winner commit first) a replay of the SAME committed booking. A
+        // second booking is the only failure.
         const statuses = [a.statusCode, b.statusCode].sort();
-        expect(statuses).toEqual([201, 409]);
+        if (statuses[1] === 409) {
+            expect(statuses).toEqual([201, 409]);
+        } else {
+            expect(statuses).toEqual([201, 201]);
+            expect(b.jsonPayload.booking.id).toBe(a.jsonPayload.booking.id);
+        }
         expect(await countBookings()).toBe(1);
         expect(await countSeats()).toBe(2);
 
