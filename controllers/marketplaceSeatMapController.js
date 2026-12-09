@@ -56,6 +56,10 @@ exports.getSeatMap = async (req, res) => {
             vehicleCapacity: trip.vehicle?.capacity || 0,
             fareUsdc: trip.fareUsdc,
             tierFares,
+            // Cedi fares (services/transitFares): the trip fare and the tier
+            // fares in cedis, as 2dp strings; null / {} on a USDC-only trip.
+            fareGhs: trip.fareGhs != null ? require('../services/transitFares').ghsOrNull(trip.fareGhs).toFixed(2) : null,
+            tierFaresGhs: Object.fromEntries(Object.entries(require('../services/transitFares').tierFaresGhsOf(trip)).map(([k, v]) => [k, v.toFixed(2)])),
             seatTiers: SEAT_TIERS,
             tripId: trip.id,
             routeName: trip.routeName,

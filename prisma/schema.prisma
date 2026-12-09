@@ -4176,6 +4176,13 @@ model TransitBooking {
   dropoffTime       DateTime?
   amountUsdc        Decimal              @db.Decimal(20, 8)
   feeUsdc           Decimal              @default(0) @db.Decimal(20, 8)
+  /// 'GHS' for a seat booked at a cedi fare (amountGhs/feeGhs are the money,
+  /// amountUsdc/feeUsdc are 0); NULL or 'USDC' for a USDC booking.
+  currency          String?              @db.VarChar(8)
+  amountGhs         Decimal?             @db.Decimal(20, 2)
+  feeGhs            Decimal?             @db.Decimal(20, 2)
+  /// The cedi no-show penalty kept by the operator (a cedi booking only).
+  penaltyAmountGhs  Decimal?             @db.Decimal(20, 2)
   customerNote      String?              @db.VarChar(500)
   driverNote        String?              @db.VarChar(500)
   rating            Int? // 1–5 customer rating after completion
@@ -5079,6 +5086,10 @@ model TransitTrip {
   departureAt       DateTime
   arrivalAt         DateTime?
   fareUsdc          Decimal   @db.Decimal(20, 8)
+  /// The authoritative fare in cedis (2dp). NULL on a trip priced only in
+  /// USDC (every trip made before cedi fares); fareUsdc is then the fare.
+  /// Tier fares in cedis live in metadata.tierFaresGhs.
+  fareGhs           Decimal?  @db.Decimal(20, 2)
   availableSeats    Int       @default(0)
   status            String    @default("SCHEDULED")
   metadata          Json?
@@ -5089,6 +5100,8 @@ model TransitTrip {
   vehicle           TransitVehicle       @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
   bookings          TransitBooking[]
   seats             TransitBookingSeat[]
+  seatHolds         TransitSeatHold[]
+  seatHoldTallies   TransitSeatHoldTally[]
   cargoParcels      CargoParcel[]
   driverAssignments DriverAssignment[]
 
@@ -5108,6 +5121,44 @@ model TransitSeatMap {
   updatedAt DateTime @updatedAt
 
   vehicle TransitVehicle @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+}
+
+// A seat held for a passenger while they pay (Ride R2). One row per held
+// seat; a seat is held by one passenger at a time (unique trip + seat). A
+// hold counts only until expiresAt: an expired row is ignored and removed by
+// the next hold on that seat. A booking uses up the passenger's own hold.
+model TransitSeatHold {
+  id         String   @id @default(uuid())
+  tripId     String
+  seatId     String   @db.VarChar(16)
+  customerId Int
+  /// The seats held together share one holdGroup (the hold id the app sees).
+  holdGroup  String   @db.VarChar(36)
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+
+  trip TransitTrip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@unique([tripId, seatId])
+  @@index([holdGroup])
+  @@index([customerId])
+  @@index([expiresAt])
+}
+
+/// How many fresh seat holds a passenger has started on a trip. A hold that is
+/// still live is changed in place and keeps its expiry; only a hold started
+/// after the last one ended counts. Capped per passenger per trip, so nobody
+/// keeps seats blocked by holding again and again; a booking clears it.
+model TransitSeatHoldTally {
+  tripId      String
+  customerId  Int
+  holds       Int      @default(0)
+  firstHeldAt DateTime @default(now())
+  lastHeldAt  DateTime @default(now())
+
+  trip TransitTrip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@id([tripId, customerId])
 }
 
 model TransitBookingSeat {
@@ -5250,6 +5301,17 @@ model DineInTab {
   // The room bill (2026-12-08): the checked-in stay this tab is the bill of.
   // NULL for every restaurant tab. infra/lib/stayFolioDdl.js.
   reservationId     String?   @unique
+  // The waiter looking after this table (a User id: the owner or an
+  // employee), NULL while nobody has taken it. Set from the waiter's phone
+  // (claim, or opening the tab from the floor) or by a manager holding
+  // restaurant.floor.assign. Plain column, no foreign key, like
+  // KitchenOrder.confirmedById. Installed by infra/lib/waiterFloorDdl.js.
+  waiterUserId      Int?
+  waiterAssignedAt  DateTime?
+  // How many people sit at the table (covers), as the waiter or counter
+  // entered it; NULL when nobody said. Reports fall back to the Azaman
+  // guests on the tab. Installed by infra/lib/restaurantReportsDdl.js.
+  partySize         Int?
 
   businessProfile BusinessProfile   @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location        BusinessLocation? @relation(fields: [locationId], references: [id])
@@ -5264,6 +5326,7 @@ model DineInTab {
 
   @@index([businessProfileId, status])
   @@index([customerId, status])
+  @@index([businessProfileId, waiterUserId])
 }
 
 model DineInTabItem {
@@ -6368,6 +6431,8 @@ model TransitRouteTemplate {
   origin                String   @db.VarChar(255)
   destination           String   @db.VarChar(255)
   typicalFareUsdc       Decimal  @default(0) @db.Decimal(20, 8)
+  /// The route's fare in cedis (2dp); trips generated from it are priced in cedis.
+  typicalFareGhs        Decimal? @db.Decimal(20, 2)
   typicalDurationMins   Int?
   vehicleId             String?
   defaultDepartureTimes Json? // e.g. ["07:00", "14:00"]
@@ -8382,4 +8447,34 @@ model PresenceEvent {
 
   @@unique([userId, dedupeKey])
   @@index([locationId, occurredAt])
+}
+
+// A phone paired to a portal session as its companion for a shift
+// (2026-12-08). The portal shows a QR (the token, stored only as its SHA-256);
+// a staff member of the same business scans it in the app and the phone then
+// sends what it scans (barcodes, customers' QR codes) straight into that
+// portal page. PENDING lasts two minutes; PAIRED lasts until endsAt (a shift,
+// at most 12 hours) or until the portal or the phone ends it. Plain columns,
+// no foreign keys, like the other business-os overlay tables.
+model DevicePairing {
+  id                String    @id @default(uuid())
+  businessProfileId String
+  createdById       Int
+  label             String    @db.VarChar(60)
+  tokenHash         String    @unique @db.VarChar(64)
+  status            String    @default("PENDING") @db.VarChar(16)
+  expiresAt         DateTime
+  staffUserId       Int?
+  deviceName        String?   @db.VarChar(60)
+  pairedAt          DateTime?
+  endsAt            DateTime?
+  endedAt           DateTime?
+  endedById         Int?
+  lastScanAt        DateTime?
+  scanCount         Int       @default(0)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([businessProfileId, status])
+  @@index([staffUserId, status])
 }

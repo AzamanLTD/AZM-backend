@@ -38,6 +38,8 @@
 //     chat  (infra/lib/chatPreferenceDdl.js)
 //   • DineInTab.reservationId and GlobalSettings.stayFolioEnabled (the room
 //     bill, infra/lib/stayFolioDdl.js)
+//   • TransitTrip.fareGhs, TransitRouteTemplate.typicalFareGhs and the cedi
+//     amounts of a TransitBooking  (infra/lib/transitCediDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -338,6 +340,12 @@ STATEMENTS.push('CREATE UNIQUE INDEX IF NOT EXISTS "BusinessConversation_custome
 // ALTER TABLE reads the catalogue first. See infra/lib/kitchenRoutingDdl.js.
 STATEMENTS.push(...require('./lib/kitchenRoutingDdl').KITCHEN_ROUTING_DDL);
 
+// ── Ride: cedi fares (2026-12-08) ───────────────────────────────────────────
+// TransitTrip.fareGhs, TransitRouteTemplate.typicalFareGhs and the cedi
+// amounts of a TransitBooking. Each step reads the catalogue first. See
+// infra/lib/transitCediDdl.js.
+STATEMENTS.push(...require('./lib/transitCediDdl').TRANSIT_CEDI_DDL);
+
 // ── Hotel stays in cedis (2026-12-08) ───────────────────────────────────────
 // HotelRoom cedi rates, HotelRateOverride.priceGhs (priceUsdc nullable) and
 // Reservation.currency / amountGhs / penaltyAmountGhs, with their CHECKs.
@@ -355,6 +363,19 @@ STATEMENTS.push(...require('./lib/stayFolioDdl').STAY_FOLIO_DDL);
 // CatalogSection.isFeatured (the shop's featured shelf, default false).
 // Catalogue-guarded. See infra/lib/shopShelvesDdl.js.
 STATEMENTS.push(...require('./lib/shopShelvesDdl').SHOP_SHELVES_DDL);
+
+// ── The waiter's floor (2026-12-08) ──────────────────────────────────────────
+// DineInTab.waiterUserId / waiterAssignedAt: the waiter looking after a table.
+// Catalogue-guarded. See infra/lib/waiterFloorDdl.js.
+STATEMENTS.push(...require('./lib/waiterFloorDdl').WAITER_FLOOR_DDL);
+// DineInTab.partySize: covers for the restaurant reports. Catalogue-guarded.
+// See infra/lib/restaurantReportsDdl.js.
+STATEMENTS.push(...require('./lib/restaurantReportsDdl').RESTAURANT_REPORTS_DDL);
+
+// ── Phone pairing (2026-12-08) ───────────────────────────────────────────────
+// DevicePairing: a staff phone paired to a portal session for a shift.
+// Catalogue-guarded. See infra/lib/devicePairingDdl.js.
+STATEMENTS.push(...require('./lib/devicePairingDdl').DEVICE_PAIRING_DDL);
 
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction

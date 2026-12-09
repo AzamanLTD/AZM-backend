@@ -17,6 +17,7 @@ const PERMISSION_KEYS = {
     { key: 'settings.manage',        label: 'Manage business settings',  module: 'Governance' },
     { key: 'locations.manage',        label: 'Manage locations',          module: 'Governance' },
     { key: 'audit.view',              label: 'View activity log',         module: 'Governance' },
+    { key: 'devices.manage',          label: 'Pair staff phones to the portal and end them', module: 'Governance' },
   ],
   employees: [
     { key: 'employees.view',          label: 'View employees',            module: 'Workforce' },
@@ -67,6 +68,12 @@ const PERMISSION_KEYS = {
     { key: 'restaurant.inventory.view', label: 'View inventory',       module: 'Restaurants' },
     { key: 'restaurant.inventory.manage', label: 'Manage inventory',   module: 'Restaurants' },
     { key: 'restaurant.dinein.manage', label: 'Manage dine-in tabs',    module: 'Restaurants' },
+    // The waiter's phone (2026-12-08): their tables, adding dishes, confirming
+    // them to the kitchen and serving from the pass. Holders of
+    // restaurant.dinein.manage keep doing all of this too.
+    { key: 'restaurant.floor.serve',  label: 'Wait tables (my tables, confirm to kitchen, serve)', module: 'Restaurants' },
+    { key: 'restaurant.floor.assign', label: 'Give tables to waiters',  module: 'Restaurants' },
+    { key: 'restaurant.reports.view', label: 'See restaurant reports (covers, table turns, sellers, waiters)', module: 'Restaurants' },
   ],
   transit: [
     { key: 'transit.fleet.view',     label: 'View fleet',               module: 'Transit' },
@@ -151,7 +158,7 @@ const ROLE_TEMPLATES = {
     label: 'General Manager',
     description: 'Full operational access across all locations, except business deletion and billing changes.',
     permissions: [
-      'locations.manage', 'audit.view',
+      'locations.manage', 'audit.view', 'devices.manage',
       'employees.view', 'employees.create', 'employees.update', 'employees.terminate',
       'employees.permissions',
       'shifts.view', 'shifts.create', 'shifts.publish', 'shifts.update', 'shifts.delete',
@@ -166,6 +173,7 @@ const ROLE_TEMPLATES = {
       'restaurant.menu.view', 'restaurant.menu.manage', 'restaurant.tables.manage',
       'restaurant.kitchen.view', 'restaurant.kitchen.manage',
       'restaurant.inventory.view', 'restaurant.inventory.manage', 'restaurant.dinein.manage',
+      'restaurant.floor.serve', 'restaurant.floor.assign', 'restaurant.reports.view',
       'transit.fleet.view', 'transit.fleet.manage', 'transit.trips.view', 'transit.trips.manage',
       'transit.drivers.manage', 'transit.manifests.view', 'transit.manifests.manage',
       'transit.cargo.view', 'transit.cargo.manage', 'transit.maintenance.manage',
@@ -188,6 +196,7 @@ const ROLE_TEMPLATES = {
     label: 'Branch Manager',
     description: 'Operational management scoped to their assigned location.',
     permissions: [
+      'devices.manage',
       'employees.view', 'employees.create', 'employees.update',
       'shifts.view', 'shifts.create', 'shifts.publish', 'shifts.update',
       'shifts.approve_swap', 'shifts.approve_timeoff',
@@ -199,6 +208,7 @@ const ROLE_TEMPLATES = {
       'hotel.folio.view', 'hotel.folio.post', 'hotel.folio.settle',
       'restaurant.menu.view', 'restaurant.tables.manage',
       'restaurant.kitchen.view', 'restaurant.inventory.view',
+      'restaurant.floor.serve', 'restaurant.floor.assign', 'restaurant.reports.view',
       'transit.fleet.view', 'transit.trips.view', 'transit.manifests.view',
       'transit.cargo.view',
       'reservations.view', 'reservations.manage',
@@ -260,6 +270,7 @@ const ROLE_TEMPLATES = {
       'shifts.view',
       'restaurant.menu.view',
       'restaurant.dinein.manage',
+      'restaurant.floor.serve',
       // Sees the kitchen board: dishes waiting for confirmation, and dishes
       // ready on the pass.
       'restaurant.kitchen.view',
@@ -413,7 +424,8 @@ const EMPLOYEE_ROLE_TEMPLATES = {
     // restaurant.kitchen.view: the kitchen board, so a waiter sees the dishes
     // waiting for their confirmation and the dishes ready on the pass
     // (confirming and serving need only restaurant.dinein.manage).
-    permissions: ['shifts.view', 'restaurant.menu.view', 'orders.view', 'orders.manage', 'restaurant.dinein.manage', 'restaurant.tables.manage', 'restaurant.kitchen.view', 'feedback.give', 'feedback.view', 'presence.view'],
+    // restaurant.floor.serve: the waiter's phone (my tables, confirm, serve).
+    permissions: ['shifts.view', 'restaurant.menu.view', 'orders.view', 'orders.manage', 'restaurant.dinein.manage', 'restaurant.floor.serve', 'restaurant.tables.manage', 'restaurant.kitchen.view', 'feedback.give', 'feedback.view', 'presence.view'],
     system: true,
   },
   CHEF: {

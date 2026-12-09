@@ -172,7 +172,12 @@ describe('reassignment moves seats, bookings, vehicle and counters together', ()
 
         // Counters: 6 bookable less 4 moved; the source gets its 4 back.
         const trips = Object.fromEntries(db.transitTrip.map((t) => [t.id, t]));
-        expect(trips[newTripId]).toMatchObject({ vehicleId: 'bus-new', availableSeats: 2, status: 'ACTIVE', departureAt: FUTURE });
+        expect(trips[newTripId]).toMatchObject({ vehicleId: 'bus-new', availableSeats: 2, status: 'SCHEDULED', departureAt: FUTURE });
+        // The replacement keeps the route name and the cedi prices; every moved
+        // booking remembers the change (a full refund route until departure).
+        expect(trips[newTripId].routeName).toBe('Accra - Kumasi');
+        expect(trips[newTripId].metadata.replacementFor).toBe('trip-1');
+        expect(byId['bk-paid'].metadata.reassigned).toMatchObject({ fromTripId: 'trip-1' });
         expect(trips[newTripId].metadata).toMatchObject({ tierFares: { VIP: 20 }, replacementFor: 'trip-1' });
         expect(trips['trip-1']).toMatchObject({ status: 'CANCELLED', availableSeats: 5 });
 
@@ -244,6 +249,15 @@ describe('a reassignment that cannot seat everyone changes nothing', () => {
 
     test('a trip already cancelled is not reassigned again', async () => {
         const db = world({ targetLayout: [seat('1A', 'VIP')], sourceStatus: 'CANCELLED' });
+        const { a } = app(db);
+        const res = await reassign(a, OWNER);
+        expect(res.status).toBe(409);
+        expect(res.body.code).toBe('TRIP_NOT_REASSIGNABLE');
+        expect(db.transitTrip).toHaveLength(1);
+    });
+
+    test.each(['DEPARTED', 'ARRIVED', 'COMPLETED'])('a %s trip is not reassigned', async (status) => {
+        const db = world({ targetLayout: [seat('1A', 'VIP')], sourceStatus: status });
         const { a } = app(db);
         const res = await reassign(a, OWNER);
         expect(res.status).toBe(409);

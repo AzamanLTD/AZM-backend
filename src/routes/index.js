@@ -116,6 +116,8 @@ function mountRoutes(app, {
     // businessMoneyLimit above).
     const dineInMoneyLimit = limitRoutes(financialLimiter, DINE_IN_MONEY_ROUTES);
     app.use('/api/dine-in', generalLimiter, dineInMoneyLimit, require('../../routes/dineInRoutes'));
+    // A staff phone paired to a portal session (scans into the open page).
+    app.use('/api/devices', generalLimiter, require('../../routes/devicePairingRoutes'));
     // Shared bills and "pay for me": paying a part of a bill (yours, or one a
     // friend sent you) debits the payer's cedi wallet and carries the money
     // limiter; reading the bill, splitting it and sending it to a friend do
