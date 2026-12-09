@@ -94,6 +94,10 @@ function orderFingerprint(body) {
   if (body.variants && typeof body.variants === 'object' && Object.keys(body.variants).length > 0) {
     material.variants = body.variants;
   }
+  // Pickup or delivery and the saved address, only when sent (as for the cart).
+  const fulfilment = body.fulfilment == null ? '' : String(body.fulfilment).trim().toUpperCase();
+  if (fulfilment !== '') material.fulfilment = fulfilment;
+  if (body.addressId != null && String(body.addressId) !== '') material.addressId = String(body.addressId);
   return sha256(stableJson(material));
 }
 

@@ -12,13 +12,18 @@
 //     and finally HANDED_OVER, which only the handover call sets. Steps only
 //     go forward; a step may be skipped.
 //   • Handover needs the customer's pickup code (six digits, or the QR the
-//     app shows). The code is never stored: it is an HMAC of the order id
-//     under a server secret, so a staff read can never leak it and a database
-//     copy cannot produce it. Only the customer's own read returns it.
-//   • An escrow order must be PAID to be worked on, and its handover goes
-//     through businessOrderService.markDelivered (the escrow's store side).
-//     A pay-at-the-store order (no escrow, still AWAITING_PAYMENT) can be
-//     worked on at once; at handover staff confirm the money was collected,
+//     app shows). The code is never stored: it is an HMAC of the order id and
+//     its code version under a server secret, so a staff read can never leak
+//     it and a database copy cannot produce it. Only the customer's own read
+//     returns it. Five wrong codes lock the order's handover (each failure is
+//     logged); the customer asking for a new code (version + 1) unlocks it.
+//   • Only shop orders are worked on here: an order with a fulfilment, made
+//     by the storefront checkout, never a till sale. A PAID order's handover
+//     goes through businessOrderService.markDelivered (the escrow's store
+//     side) and sets the handover step in that same write. An unpaid order
+//     is pay-at-the-store only when checkout stored paymentMode DIRECT on it;
+//     a cedi ESCROW order waiting for its escrow is never treated as one.
+//     At a pay-at-the-store handover staff confirm the money was collected,
 //     and the order completes.
 //
 // Rights (routes/shopFulfilmentRoutes.js): reading the orders list needs
@@ -30,13 +35,15 @@
 const crypto = require('crypto');
 const { Prisma } = require('@prisma/client');
 const { excludingTillOrders } = require('../src/lib/tillOrder');
-const { emitBusinessOrder, EVENTS } = require('../src/sockets/liveChannels');
+const liveChannels = require('../src/sockets/liveChannels');
+const { emitBusinessOrder, EVENTS } = liveChannels;
 const logger = require('../src/config/logger');
 
 const FULFILMENTS = Object.freeze(['PICKUP', 'DELIVERY']);
 const STAGES = Object.freeze(['ACCEPTED', 'PACKED', 'READY', 'OUT_FOR_DELIVERY', 'HANDED_OVER']);
 const STAGE_RANK = Object.freeze({ ACCEPTED: 1, PACKED: 2, READY: 3, OUT_FOR_DELIVERY: 3, HANDED_OVER: 4 });
 const MAX_ADDRESSES = 10;
+const MAX_PICKUP_ATTEMPTS = 5;
 const QR_PREFIX = 'azaman-pickup:v1:';
 
 class ShopFulfilmentError extends Error {
@@ -56,15 +63,19 @@ function codeSecret() {
     return secret;
 }
 
-/** The order's six-digit pickup code. Derived, never stored. */
-function pickupCodeFor(orderId) {
-    const digest = crypto.createHmac('sha256', codeSecret()).update(`pickup:${orderId}`).digest();
+/**
+ * The order's six-digit pickup code. Derived, never stored. A new version
+ * (the customer asked for a new code) gives a different code.
+ */
+function pickupCodeFor(orderId, version = 0) {
+    const material = version ? `pickup:${orderId}:${version}` : `pickup:${orderId}`;
+    const digest = crypto.createHmac('sha256', codeSecret()).update(material).digest();
     return String(digest.readUInt32BE(0) % 1000000).padStart(6, '0');
 }
 
 /** What the customer's QR carries: the order and its code. */
-function pickupQrFor(orderId) {
-    return `${QR_PREFIX}${orderId}:${pickupCodeFor(orderId)}`;
+function pickupQrFor(orderId, version = 0) {
+    return `${QR_PREFIX}${orderId}:${pickupCodeFor(orderId, version)}`;
 }
 
 /** A scanned QR or a typed code -> { orderId?, code }. Null when neither. */
@@ -83,8 +94,8 @@ function readPickupInput(raw) {
     return /^\d{6}$/.test(digits) ? { code: digits } : null;
 }
 
-function codeMatches(orderId, code) {
-    const expected = Buffer.from(pickupCodeFor(orderId));
+function codeMatches(order, code) {
+    const expected = Buffer.from(pickupCodeFor(order.id, order.pickupCodeVersion || 0));
     const given = Buffer.from(String(code));
     return expected.length === given.length && crypto.timingSafeEqual(expected, given);
 }
@@ -114,17 +125,25 @@ function nextStagesFor(order) {
     return ['ACCEPTED', 'PACKED', third].filter((stage) => STAGE_RANK[stage] > reached);
 }
 
+/**
+ * Paid at the store: checkout said DIRECT and nothing is held. Read from the
+ * stored paymentMode, never from a missing escrowId: a cedi ESCROW order has
+ * no escrow for a moment after it is written.
+ */
+const paysAtStore = (order) =>
+    order.status === 'AWAITING_PAYMENT' && order.paymentMode === 'DIRECT' && !order.escrowId;
+
 /** Who pays where: 'PAID' (held by Azaman), 'AT_STORE' or 'WAITING'. */
 function paymentOf(order) {
     if (order.status === 'PAID') return 'PAID';
-    if (order.status === 'AWAITING_PAYMENT' && !order.escrowId) return 'AT_STORE';
+    if (paysAtStore(order)) return 'AT_STORE';
     return 'WAITING';
 }
 
 const workable = (order) =>
     !order.isSuspendedStore &&
     order.shopStage !== 'HANDED_OVER' &&
-    (order.status === 'PAID' || (order.status === 'AWAITING_PAYMENT' && !order.escrowId));
+    (order.status === 'PAID' || paysAtStore(order));
 
 function moneyOf(order) {
     // Merchants see cedis only. A USDC-kept order shows no amount here; the
@@ -146,6 +165,9 @@ const ORDER_SELECT = Object.freeze({
     customerId: true,
     businessProfileId: true,
     fulfilment: true,
+    paymentMode: true,
+    pickupCodeVersion: true,
+    pickupLockedAt: true,
     shopStage: true,
     shopStageAt: true,
     deliveryAddress: true,
@@ -169,6 +191,8 @@ function staffView(order) {
         steps: stepsFor(order),
         nextStages: workable(order) ? nextStagesFor(order) : [],
         canHandOver: workable(order),
+        // Five wrong codes: the customer must ask for a new code first.
+        pickupLocked: Boolean(order.pickupLockedAt),
         deliveryAddress: order.deliveryAddress || null,
         deliveryNotes: order.deliveryNotes || null,
         customerNotes: order.customerNotes || null,
@@ -187,11 +211,12 @@ function customerView(order) {
     delete view.canHandOver;
     const handedOver = order.shopStage === 'HANDED_OVER';
     const open = !handedOver && ['PAID', 'AWAITING_PAYMENT'].includes(order.status);
+    const version = order.pickupCodeVersion || 0;
     return {
         ...view,
         // Only while there is something to collect.
-        pickupCode: open ? pickupCodeFor(order.id) : null,
-        pickupQr: open ? pickupQrFor(order.id) : null,
+        pickupCode: open ? pickupCodeFor(order.id, version) : null,
+        pickupQr: open ? pickupQrFor(order.id, version) : null,
     };
 }
 
@@ -365,20 +390,24 @@ async function writeStoreOptions(prisma, businessProfileId, body) {
 
 // ── Staff: list, step, hand over ─────────────────────────────────────────────
 
+// Shop orders only: made by the storefront checkout with a fulfilment, never
+// a till sale.
+const shopOrders = () => ({ fulfilment: { not: null }, ...excludingTillOrders() });
+
 const OPEN_WHERE = Object.freeze({
     OR: [
         { status: 'PAID' },
-        { status: 'AWAITING_PAYMENT', escrowId: null },
+        { status: 'AWAITING_PAYMENT', paymentMode: 'DIRECT', escrowId: null },
     ],
 });
 
 async function listStaffOrders(prisma, { businessProfileId, view = 'open', limit = 50 }) {
     const take = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 100);
     const where = view === 'done'
-        ? { businessProfileId, shopStage: 'HANDED_OVER', ...excludingTillOrders() }
+        ? { businessProfileId, shopStage: 'HANDED_OVER', ...shopOrders() }
         : {
             businessProfileId,
-            ...excludingTillOrders(),
+            ...shopOrders(),
             AND: [OPEN_WHERE, { OR: [{ shopStage: null }, { shopStage: { not: 'HANDED_OVER' } }] }],
         };
     const rows = await prisma.businessOrder.findMany({
@@ -393,7 +422,7 @@ async function listStaffOrders(prisma, { businessProfileId, view = 'open', limit
 async function loadOwnOrder(prisma, businessProfileId, orderId) {
     if (typeof orderId !== 'string' || !orderId || orderId.length > 64) fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
     const order = await prisma.businessOrder.findFirst({
-        where: { id: orderId, businessProfileId, ...excludingTillOrders() },
+        where: { id: orderId, businessProfileId, ...shopOrders() },
         select: { ...ORDER_SELECT, businessProfile: { select: { isSuspended: true } } },
     });
     if (!order) fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
@@ -404,11 +433,11 @@ async function loadOwnOrder(prisma, businessProfileId, orderId) {
 function assertWorkable(order) {
     if (order.isSuspendedStore) fail(409, 'STORE_SUSPENDED', 'This store is suspended.');
     if (order.shopStage === 'HANDED_OVER') fail(409, 'ALREADY_HANDED_OVER', 'This order was already handed over.');
-    if (order.status === 'AWAITING_PAYMENT' && order.escrowId) {
-        fail(409, 'ORDER_NOT_PAID', 'This order is not paid yet.');
-    }
     if (!['PAID', 'AWAITING_PAYMENT'].includes(order.status)) {
         fail(409, 'ORDER_CLOSED', 'This order is no longer open.');
+    }
+    if (order.status === 'AWAITING_PAYMENT' && !paysAtStore(order)) {
+        fail(409, 'ORDER_NOT_PAID', 'This order is not paid yet.');
     }
 }
 
@@ -421,9 +450,64 @@ function notify(order, event) {
             stage: order.shopStage || null,
             stageAt: order.shopStageAt || null,
             status: order.status,
+            pickupLocked: Boolean(order.pickupLockedAt),
         });
     } catch (err) {
         logger.warn({ err: err && err.message }, '[shopFulfilment] emit failed');
+    }
+}
+
+function pickupLocked() {
+    fail(423, 'PICKUP_LOCKED', 'Too many wrong codes. Ask the customer to get a new code in the app.');
+}
+
+/**
+ * A wrong code: counted, logged, and the fifth locks the handover until the
+ * customer gets a new code. Counted in one statement, so two staff typing at
+ * once cannot both get a fifth try. Always throws.
+ */
+async function wrongCode(prisma, order, { businessProfileId, actorId }) {
+    const rows = await prisma.$queryRaw`
+        UPDATE "BusinessOrder"
+        SET "pickupFailedAttempts" = "pickupFailedAttempts" + 1,
+            "pickupLockedAt" = CASE WHEN "pickupFailedAttempts" + 1 >= ${MAX_PICKUP_ATTEMPTS} THEN NOW() ELSE NULL END
+        WHERE "id" = ${order.id} AND "businessProfileId" = ${businessProfileId} AND "pickupLockedAt" IS NULL
+        RETURNING "pickupFailedAttempts" AS attempts, "pickupLockedAt" AS "lockedAt"`;
+    const row = rows && rows[0];
+    const attempts = row ? Number(row.attempts) : MAX_PICKUP_ATTEMPTS;
+    const locked = !row || Boolean(row.lockedAt);
+    logger.warn({ orderId: order.id, businessProfileId, actorId: actorId ?? null, attempts, locked },
+        '[shopFulfilment] wrong pickup code');
+    if (locked) {
+        if (row) notify({ ...order, pickupLockedAt: row.lockedAt }, EVENTS.SHOP_ORDER_UPDATED);
+        pickupLocked();
+    }
+    const left = MAX_PICKUP_ATTEMPTS - attempts;
+    fail(409, 'PICKUP_CODE_MISMATCH', `That code does not match this order. ${left} ${left === 1 ? 'try' : 'tries'} left.`);
+}
+
+/**
+ * The new-order buzz, to the store's staff (the business's orders room).
+ * Sent once the order's money is final (after any promotion), so the amount
+ * is what the customer pays. Merchants see cedis only: a USDC-kept order
+ * carries no amount. Never throws.
+ */
+function announceNewOrder(order) {
+    if (!order || !order.id || !order.businessProfileId) return;
+    try {
+        const payload = {
+            orderId: order.id,
+            orderRef: order.orderRef,
+            itemCount: Array.isArray(order.items) ? order.items.length : 1,
+            fulfilment: order.fulfilment || null,
+            ...moneyOf(order),
+        };
+        const room = [liveChannels.ROOMS.businessOrders(order.businessProfileId)];
+        liveChannels.emitToRooms(room, EVENTS.SHOP_ORDER_NEW, payload);
+        // The older event name, for any client still listening for it.
+        liveChannels.emitToRooms(room, 'storefront:order:new', payload);
+    } catch (err) {
+        logger.warn({ err: err && err.message }, '[shopFulfilment] new-order emit failed');
     }
 }
 
@@ -463,20 +547,19 @@ async function handOver(prisma, { businessProfileId, orderId, code, collected, a
     if (input.orderId && orderId && input.orderId !== orderId) fail(409, 'PICKUP_CODE_WRONG_ORDER', 'That code is for a different order.');
     const order = await loadOwnOrder(prisma, businessProfileId, id);
     assertWorkable(order);
-    if (!codeMatches(order.id, input.code)) fail(409, 'PICKUP_CODE_MISMATCH', 'That code does not match this order.');
+    if (order.pickupLockedAt) pickupLocked();
+    if (!codeMatches(order, input.code)) await wrongCode(prisma, order, { businessProfileId, actorId });
 
     const now = new Date();
+    const handedOver = { shopStage: 'HANDED_OVER', shopStageAt: now, handedOverById: actorId ?? null };
     if (order.status === 'PAID') {
+        // One write: the store's side of the escrow and the handover step.
         const { markDelivered } = require('./businessOrderService');
-        await markDelivered(prisma, { orderId: order.id, businessProfileId, deliveryNotes: order.deliveryNotes });
-        await prisma.businessOrder.updateMany({
-            where: { id: order.id, businessProfileId },
-            data: { shopStage: 'HANDED_OVER', shopStageAt: now, handedOverById: actorId ?? null },
-        });
+        await markDelivered(prisma, { orderId: order.id, businessProfileId, deliveryNotes: order.deliveryNotes, extraData: handedOver });
     } else {
         if (collected !== true) fail(409, 'PAYMENT_NOT_COLLECTED', 'This order is paid at the store. Take the payment, then confirm.');
         const claimed = await prisma.businessOrder.updateMany({
-            where: { id: order.id, businessProfileId, status: 'AWAITING_PAYMENT', escrowId: null },
+            where: { id: order.id, businessProfileId, status: 'AWAITING_PAYMENT', paymentMode: 'DIRECT', escrowId: null, pickupLockedAt: null },
             data: {
                 status: 'COMPLETED',
                 completedAt: now,
@@ -498,17 +581,34 @@ async function handOver(prisma, { businessProfileId, orderId, code, collected, a
 async function customerOrder(prisma, { userId, orderId }) {
     if (typeof orderId !== 'string' || !orderId || orderId.length > 64) fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
     const order = await prisma.businessOrder.findFirst({
-        where: { id: orderId, customerId: userId, ...excludingTillOrders() },
+        where: { id: orderId, customerId: userId, ...shopOrders() },
         select: { ...ORDER_SELECT, businessProfile: { select: { id: true, businessName: true } } },
     });
     if (!order) fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
     return { ...customerView(order), store: { id: order.businessProfile.id, name: order.businessProfile.businessName } };
 }
 
+/**
+ * The customer gets a new pickup code: the old one stops working, and a
+ * handover locked by wrong codes opens again.
+ */
+async function refreshPickupCode(prisma, { userId, orderId }) {
+    const current = await customerOrder(prisma, { userId, orderId });
+    if (!current.pickupCode) fail(409, 'ORDER_CLOSED', 'There is nothing left to collect on this order.');
+    const changed = await prisma.businessOrder.updateMany({
+        where: { id: orderId, customerId: userId, ...shopOrders(), status: { in: ['PAID', 'AWAITING_PAYMENT'] },
+            OR: [{ shopStage: null }, { shopStage: { not: 'HANDED_OVER' } }] },
+        data: { pickupCodeVersion: { increment: 1 }, pickupFailedAttempts: 0, pickupLockedAt: null },
+    });
+    if (changed.count === 0) fail(409, 'ORDER_CHANGED', 'This order just changed. Refresh and try again.');
+    logger.info({ orderId, userId }, '[shopFulfilment] pickup code renewed');
+    return customerOrder(prisma, { userId, orderId });
+}
+
 async function customerOrders(prisma, { userId, limit = 20 }) {
     const take = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
     const rows = await prisma.businessOrder.findMany({
-        where: { customerId: userId, fulfilment: { not: null }, ...excludingTillOrders() },
+        where: { customerId: userId, ...shopOrders() },
         orderBy: { createdAt: 'desc' },
         take,
         select: { ...ORDER_SELECT, businessProfile: { select: { id: true, businessName: true } } },
@@ -531,6 +631,7 @@ module.exports = {
     FULFILMENTS,
     STAGES,
     MAX_ADDRESSES,
+    MAX_PICKUP_ATTEMPTS,
     ShopFulfilmentError,
     pickupCodeFor,
     pickupQrFor,
@@ -551,5 +652,7 @@ module.exports = {
     handOver,
     customerOrder,
     customerOrders,
+    refreshPickupCode,
+    announceNewOrder,
     sendError,
 };

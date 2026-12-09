@@ -4,8 +4,10 @@
 //
 //   • BusinessOrder."fulfilment" VARCHAR(10), "shopStage" VARCHAR(24),
 //     "shopStageAt" TIMESTAMP(3), "deliveryAddress" JSONB,
-//     "handedOverById" INTEGER: all nullable, so existing orders are untouched
-//     and adding them rewrites nothing.
+//     "handedOverById" INTEGER, "paymentMode" VARCHAR(10), "pickupLockedAt"
+//     TIMESTAMP(3): nullable; "pickupCodeVersion" and "pickupFailedAttempts"
+//     INTEGER NOT NULL DEFAULT 0 (a constant default, so adding them rewrites
+//     nothing either). Existing orders are untouched.
 //   • "CustomerAddress": a customer's saved delivery addresses, with its
 //     userId index and a cascading foreign key to "User".
 //
@@ -30,6 +32,10 @@ const ORDER_COLUMNS = [
     ['shopStageAt', 'TIMESTAMP(3)'],
     ['deliveryAddress', 'JSONB'],
     ['handedOverById', 'INTEGER'],
+    ['paymentMode', 'VARCHAR(10)'],
+    ['pickupCodeVersion', 'INTEGER NOT NULL DEFAULT 0'],
+    ['pickupFailedAttempts', 'INTEGER NOT NULL DEFAULT 0'],
+    ['pickupLockedAt', 'TIMESTAMP(3)'],
 ];
 
 const SHOP_FULFILMENT_DDL = Object.freeze([

@@ -18,6 +18,16 @@
 //   5. Staff reads never carry the pickup code; the customer's read does,
 //      only while the order is open.
 //   6. The store's own pickup/delivery switches merge into businessMeta.
+//   7. Only shop orders with a stored paymentMode DIRECT are pay-at-the-store:
+//      a cedi ESCROW order before its escrow attaches, and an order with no
+//      fulfilment, are never worked on or handed over.
+//   8. Five wrong codes lock the handover (even to the right code) until the
+//      customer gets a new code; the old code then stops working.
+//   9. A paid handover is one write: DELIVERED and HANDED_OVER together.
+//  10. The single-item order sets fulfilment and DIRECT, and shows in the
+//      customer's shop orders.
+//  11. The new-order buzz is sent once, after the promotion, with the cedi
+//      amount the customer pays.
 // =============================================================================
 
 jest.mock('uuid', () => ({
@@ -25,6 +35,8 @@ jest.mock('uuid', () => ({
 }));
 
 const { PrismaClient } = require('@prisma/client');
+const live = require('../src/sockets/liveChannels');
+const priceSvc = require('../services/businessPriceService');
 const { seedUser, seedBusiness } = require('./helpers/factories');
 
 const url = process.env.TEST_DATABASE_URL;
@@ -44,13 +56,15 @@ run('shop fulfilment (PostgreSQL)', () => {
     };
     const checkoutBoundary = handlerOf(integrityRouter, '/:businessProfileId/checkout');
     const checkoutLegacy = handlerOf(legacyRouter, '/:businessProfileId/checkout');
+    const orderBoundary = handlerOf(integrityRouter, '/:businessProfileId/order');
+    const orderLegacy = handlerOf(legacyRouter, '/:businessProfileId/order');
 
     const app = {
         settings: {},
         get(k) { return this.settings[k]; },
         set(k, v) { this.settings[k] = v; },
     };
-    const checkout = (userId, body, bizId = biz.id) => new Promise((resolve, reject) => {
+    const checkout = (userId, body, bizId = biz.id, [boundary, legacy] = [checkoutBoundary, checkoutLegacy]) => new Promise((resolve, reject) => {
         const req = {
             method: 'POST', headers: {}, params: { businessProfileId: bizId }, query: {}, body,
             app, get: (k) => app.get(k), user: { id: userId },
@@ -66,10 +80,19 @@ run('shop fulfilment (PostgreSQL)', () => {
             setHeader() {},
             end() { this.headersSent = true; return this; },
         };
-        Promise.resolve(checkoutBoundary(req, res, (err) => {
+        Promise.resolve(boundary(req, res, (err) => {
             if (err) return reject(err);
-            return Promise.resolve(checkoutLegacy(req, res)).catch(reject);
+            return Promise.resolve(legacy(req, res)).catch(reject);
         })).catch(reject);
+    });
+    const singleOrder = (userId, body) => checkout(userId, body, biz.id, [orderBoundary, orderLegacy]);
+    // An order written straight to the table, as another path would leave it.
+    const rawOrder = (data) => prisma.businessOrder.create({
+        data: {
+            businessProfileId: biz.id, customerId: kofi.id, status: 'AWAITING_PAYMENT',
+            orderRef: `ORD-RAW-${Math.random().toString(36).slice(2, 10)}`, title: 'Raw', amountUsdc: '10',
+            ...data,
+        },
     });
 
     let product;
@@ -103,6 +126,8 @@ run('shop fulfilment (PostgreSQL)', () => {
                 await prisma.businessOrderItem.deleteMany({ where: { orderId: { in: rows.map(r => r.id) } } });
                 await prisma.businessOrder.deleteMany({ where: { id: { in: rows.map(r => r.id) } } });
             }
+            await prisma.businessPromotion.deleteMany({ where: { businessProfileId: { in: ids } } });
+            await prisma.businessPrice.deleteMany({ where: { businessProductId: product?.id } }).catch(() => {});
             await prisma.businessProduct.deleteMany({ where: { businessProfileId: { in: ids } } });
             await prisma.customerAddress.deleteMany({ where: { userId: { in: [ama?.id, kofi?.id].filter(Boolean) } } });
             await prisma.$disconnect();
@@ -226,6 +251,132 @@ run('shop fulfilment (PostgreSQL)', () => {
         expect(meta.shopFulfilment).toMatchObject({ pickup: true, delivery: false });
         await service.writeStoreOptions(prisma, biz.id, { delivery: true });
         await expectRefusal(service.readStoreOptions(prisma, 'no-such-store'), 404, 'STORE_NOT_FOUND');
+    });
+
+    it('works on pay-at-the-store orders only when checkout stored DIRECT', async () => {
+        const direct = (await checkout(kofi.id, cart())).body.data.order.id;
+        expect((await prisma.businessOrder.findUnique({ where: { id: direct } })).paymentMode).toBe('DIRECT');
+
+        // A cedi ESCROW order in the moment before its escrow attaches.
+        const gap = await rawOrder({ fulfilment: 'PICKUP', paymentMode: 'ESCROW', currency: 'GHS', amountGhs: '50', amountUsdc: null });
+        // An older order: no stored mode.
+        const legacyRow = await rawOrder({ fulfilment: 'PICKUP', paymentMode: null });
+        // Not a shop order at all (no fulfilment).
+        const plain = await rawOrder({ paymentMode: 'DIRECT' });
+
+        const open = (await service.listStaffOrders(prisma, { businessProfileId: biz.id })).map(o => o.id);
+        expect(open).toContain(direct);
+        for (const o of [gap, legacyRow, plain]) expect(open).not.toContain(o.id);
+
+        for (const o of [gap, legacyRow]) {
+            const code = service.pickupCodeFor(o.id);
+            await expectRefusal(service.handOver(prisma, { businessProfileId: biz.id, orderId: o.id, code, collected: true }), 409, 'ORDER_NOT_PAID');
+            await expectRefusal(service.moveStage(prisma, { businessProfileId: biz.id, orderId: o.id, stage: 'PACKED' }), 409, 'ORDER_NOT_PAID');
+            expect((await prisma.businessOrder.findUnique({ where: { id: o.id } })).status).toBe('AWAITING_PAYMENT');
+        }
+        await expectRefusal(service.handOver(prisma, { businessProfileId: biz.id, orderId: plain.id, code: service.pickupCodeFor(plain.id), collected: true }), 404, 'ORDER_NOT_FOUND');
+        await expectRefusal(service.customerOrder(prisma, { userId: kofi.id, orderId: plain.id }), 404, 'ORDER_NOT_FOUND');
+    });
+
+    it('locks the handover after five wrong codes until the customer gets a new code', async () => {
+        const orderId = (await checkout(kofi.id, cart())).body.data.order.id;
+        const mine = await service.customerOrder(prisma, { userId: kofi.id, orderId });
+        const wrong = mine.pickupCode === '000000' ? '111111' : '000000';
+        const logger = require('../src/config/logger');
+        const warn = jest.spyOn(logger, 'warn');
+        try {
+            for (let i = 1; i <= 4; i += 1) {
+                await expect(service.handOver(prisma, { businessProfileId: biz.id, orderId, code: wrong, collected: true }))
+                    .rejects.toMatchObject({ status: 409, code: 'PICKUP_CODE_MISMATCH', message: expect.stringContaining(`${5 - i} tr`) });
+            }
+            await expectRefusal(service.handOver(prisma, { businessProfileId: biz.id, orderId, code: wrong, collected: true }), 423, 'PICKUP_LOCKED');
+            const failures = warn.mock.calls.filter(([, msg]) => msg === '[shopFulfilment] wrong pickup code');
+            expect(failures).toHaveLength(5);
+            expect(failures[4][0]).toMatchObject({ orderId, businessProfileId: biz.id, attempts: 5, locked: true });
+        } finally {
+            warn.mockRestore();
+        }
+        // Locked even to the right code, and the staff read says so.
+        await expectRefusal(service.handOver(prisma, { businessProfileId: biz.id, orderId, code: mine.pickupCode, collected: true }), 423, 'PICKUP_LOCKED');
+        expect((await service.listStaffOrders(prisma, { businessProfileId: biz.id })).find(o => o.id === orderId).pickupLocked).toBe(true);
+
+        // Only the customer, and only their own order, gets a new code.
+        await expectRefusal(service.refreshPickupCode(prisma, { userId: ama.id, orderId }), 404, 'ORDER_NOT_FOUND');
+        const fresh = await service.refreshPickupCode(prisma, { userId: kofi.id, orderId });
+        expect(fresh.pickupCode).toMatch(/^\d{6}$/);
+        expect(fresh.pickupCode).not.toBe(mine.pickupCode);
+        expect(fresh.pickupLocked).toBe(false);
+        const row = await prisma.businessOrder.findUnique({ where: { id: orderId } });
+        expect(row).toMatchObject({ pickupCodeVersion: 1, pickupFailedAttempts: 0, pickupLockedAt: null });
+
+        // The old code no longer works; the new one does.
+        await expectRefusal(service.handOver(prisma, { businessProfileId: biz.id, orderId, code: mine.pickupCode, collected: true }), 409, 'PICKUP_CODE_MISMATCH');
+        const done = await service.handOver(prisma, { businessProfileId: biz.id, orderId: null, code: fresh.pickupQr, collected: true, actorId: owner.id });
+        expect(done).toMatchObject({ status: 'COMPLETED', stage: 'HANDED_OVER' });
+        await expectRefusal(service.refreshPickupCode(prisma, { userId: kofi.id, orderId }), 409, 'ORDER_CLOSED');
+    });
+
+    it('hands a paid order over in one write: delivered and handed over together', async () => {
+        const paid = await rawOrder({ fulfilment: 'PICKUP', paymentMode: 'DIRECT', status: 'PAID' });
+        const code = service.pickupCodeFor(paid.id);
+        const done = await service.handOver(prisma, { businessProfileId: biz.id, orderId: paid.id, code, actorId: owner.id });
+        expect(done).toMatchObject({ status: 'DELIVERED', stage: 'HANDED_OVER' });
+        const row = await prisma.businessOrder.findUnique({ where: { id: paid.id } });
+        expect(row).toMatchObject({ status: 'DELIVERED', shopStage: 'HANDED_OVER', handedOverById: owner.id });
+        expect(row.deliveredAt).not.toBeNull();
+        expect(row.shopStageAt).not.toBeNull();
+        expect((await service.listStaffOrders(prisma, { businessProfileId: biz.id, view: 'done' })).map(o => o.id)).toContain(paid.id);
+
+        // If the delivered claim fails, the handover step is not written either.
+        const stale = await rawOrder({ fulfilment: 'PICKUP', paymentMode: 'DIRECT', status: 'PAID' });
+        const { markDelivered } = require('../services/businessOrderService');
+        await prisma.businessOrder.update({ where: { id: stale.id }, data: { status: 'REFUNDED' } });
+        await expect(markDelivered(prisma, {
+            orderId: stale.id, businessProfileId: biz.id, extraData: { shopStage: 'HANDED_OVER', shopStageAt: new Date() },
+        })).rejects.toThrow(/PAID status/);
+        expect((await prisma.businessOrder.findUnique({ where: { id: stale.id } })).shopStage).toBeNull();
+    });
+
+    it('the single-item order is a shop order too', async () => {
+        const res = await singleOrder(kofi.id, { productId: product.id, quantity: 1, fulfilment: 'PICKUP' });
+        expect(res.status).toBe(201);
+        const id = res.body.data.order.id;
+        const row = await prisma.businessOrder.findUnique({ where: { id } });
+        expect(row).toMatchObject({ fulfilment: 'PICKUP', paymentMode: 'DIRECT' });
+        expect((await service.customerOrders(prisma, { userId: kofi.id })).map(o => o.id)).toContain(id);
+
+        const omitted = await singleOrder(kofi.id, { productId: product.id, quantity: 1 });
+        expect((await prisma.businessOrder.findUnique({ where: { id: omitted.body.data.order.id } })).fulfilment).toBe('PICKUP');
+        const bad = await singleOrder(kofi.id, { productId: product.id, quantity: 1, fulfilment: 'DELIVERY' });
+        expect(bad).toMatchObject({ status: 400, body: { code: 'ADDRESS_REQUIRED' } });
+    });
+
+    it('buzzes the staff once, after the promotion, with the cedi amount paid', async () => {
+        await prisma.$transaction((tx) => priceSvc.setPrice(tx, {
+            businessProductId: product.id, amountGhs: '100.00', confirmedByType: 'BUSINESS', confirmedById: 'owner', confirm: true,
+        }));
+        await prisma.businessPromotion.create({
+            data: {
+                businessProfileId: biz.id, code: 'SHOPTEN', name: 'Ten off', discountType: 'PERCENT', discountValue: '10',
+                scope: 'ORDER', applicableProductIds: [], startDate: new Date(Date.now() - 86400000),
+                endDate: new Date(Date.now() + 86400000), usageLimit: 5,
+            },
+        });
+        const sent = [];
+        const target = { to() { return target; }, emit: (event, payload) => sent.push([event, payload]) };
+        live.setLiveIO({ to: () => target });
+        let res;
+        try {
+            res = await checkout(kofi.id, cart({ currency: 'GHS', promotionCode: 'SHOPTEN' }));
+        } finally {
+            live.setLiveIO(null);
+        }
+        expect(res.status).toBe(201);
+        const order = await prisma.businessOrder.findUnique({ where: { id: res.body.data.order.id } });
+        expect(order.amountGhs.toFixed(2)).toBe('90.00');
+        const buzzes = sent.filter(([event]) => event === 'shop_order_new');
+        expect(buzzes).toHaveLength(1);
+        expect(buzzes[0][1]).toMatchObject({ orderId: order.id, currency: 'GHS', amount: '90.00', fulfilment: 'PICKUP' });
     });
 
     it('a QR for one order does not open another', async () => {

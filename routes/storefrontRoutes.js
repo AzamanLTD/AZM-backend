@@ -48,16 +48,6 @@ const {
 } = require('../services/storefrontCheckoutLines');
 const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
 const shopFulfilment = require('../services/shopFulfilmentService');
-const liveChannels = require('../src/sockets/liveChannels');
-
-// A new store order, to the staff of the store. Merchants see cedis only, so
-// a USDC-kept order carries no amount here. Never throws.
-function emitNewShopOrder(businessProfileId, payload) {
-  const room = [liveChannels.ROOMS.businessOrders(businessProfileId)];
-  liveChannels.emitToRooms(room, liveChannels.EVENTS.SHOP_ORDER_NEW, payload);
-  // The older event name, for any client still listening for it.
-  liveChannels.emitToRooms(room, 'storefront:order:new', payload);
-}
 
 
 // §r42 storefront durable identity (docs/retail-checkout-integrity.md).
@@ -836,6 +826,9 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
         fulfilment: fulfilmentFields.fulfilment,
         ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
+        // How checkout said it is paid. Staff treat an unpaid order as
+        // pay-at-the-store only when this says DIRECT (shopFulfilmentService).
+        paymentMode: mode === 'ESCROW' ? 'ESCROW' : 'DIRECT',
         idempotencyKey: idempotencyKey || null,
         idempotencyRequestHash: idempotencyKey ? checkoutRequestHash : null,
         escrowId,
@@ -955,16 +948,9 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     });
   } catch (_) { /* notification is best-effort */ }
 
-  // The staff buzz: into the business's orders room, which the portal and
-  // the app's orders screen join (join_business_orders). It used to go to a
-  // room nobody joined.
-  emitNewShopOrder(businessProfileId, {
-    orderId: result.id,
-    orderRef,
-    itemCount: items.length,
-    fulfilment: fulfilmentFields.fulfilment,
-    ...(cedi ? { currency: 'GHS', amount: totalAmount.toFixed(2) } : { currency: null, amount: null }),
-  });
+  // The staff buzz (shopFulfilment.announceNewOrder) is sent by the checkout
+  // boundary (routes/storefrontCheckoutIntegrityRoutes.js) once any
+  // promotion has been applied, so its amount is what the customer pays.
 
   res.status(201).json({ success: true, data: { order: result } });
 }));
@@ -995,13 +981,25 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   // Verify business exists and is active
   const business = await prisma.businessProfile.findUnique({
     where: { id: businessProfileId },
-    select: { id: true, isSuspended: true, isPausedByOwner: true },
+    select: { id: true, isSuspended: true, isPausedByOwner: true, businessMeta: true },
   });
   if (!business || business.isSuspended) {
     return res.status(404).json({ success: false, message: 'Business not available.' });
   }
   if (business.isPausedByOwner) {
     return res.status(400).json({ success: false, message: 'This business is currently not accepting orders.' });
+  }
+
+  // Pickup or delivery, as at the cart checkout: omitted is a pickup. This
+  // order has no escrow, so it is paid at the store (paymentMode DIRECT).
+  let fulfilmentFields;
+  try {
+    fulfilmentFields = await shopFulfilment.fulfilmentForCheckout(prisma, {
+      userId, business, fulfilment: req.body.fulfilment, addressId: req.body.addressId,
+    });
+  } catch (err) {
+    if (!(err instanceof shopFulfilment.ShopFulfilmentError)) throw err;
+    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
   }
 
   // Get product and validate
@@ -1114,6 +1112,9 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
           ...moneyFields,
           customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null,
           deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
+          fulfilment: fulfilmentFields.fulfilment,
+          ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
+          paymentMode: 'DIRECT',
           idempotencyKey: idempotencyKey || null,
           idempotencyRequestHash: idempotencyKey ? requestHash : null,
           // The line: what was bought, with its options, in the order's own
@@ -1203,15 +1204,8 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
     });
   } catch (_) { /* notification is best-effort */ }
 
-  emitNewShopOrder(businessProfileId, {
-    orderId: order.id,
-    orderRef,
-    itemCount: 1,
-    fulfilment: null,
-    ...(order.currency === 'GHS'
-      ? { currency: 'GHS', amount: new Prisma.Decimal(String(order.amountGhs)).toFixed(2) }
-      : { currency: null, amount: null }),
-  });
+  // No promotion applies to a single-item order: its amount is final here.
+  shopFulfilment.announceNewOrder(order);
 
   res.status(201).json({ success: true, data: { order } });
 }));

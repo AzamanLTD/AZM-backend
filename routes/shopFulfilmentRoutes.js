@@ -22,6 +22,8 @@
 //   DELETE /addresses/:id                       the customer's own
 //   GET    /shop-orders, GET /shop-orders/:orderId
 //        steps, fulfilment and (while open) the pickup code and QR
+//   POST   /shop-orders/:orderId/pickup-code   a new code; unlocks a handover
+//        locked after five wrong codes
 // =============================================================================
 'use strict';
 
@@ -116,6 +118,11 @@ customer.get('/shop-orders', handle(async (req, res) => {
 }));
 customer.get('/shop-orders/:orderId', handle(async (req, res) => {
     res.json({ success: true, order: await service.customerOrder(prismaOf(req), { userId: req.user.id, orderId: req.params.orderId }) });
+}));
+// A new pickup code: the old one stops working, and a handover locked after
+// five wrong codes opens again.
+customer.post('/shop-orders/:orderId/pickup-code', handle(async (req, res) => {
+    res.json({ success: true, order: await service.refreshPickupCode(prismaOf(req), { userId: req.user.id, orderId: req.params.orderId }) });
 }));
 
 module.exports = { staffRouter: staff, customerRouter: customer, publicRouter };

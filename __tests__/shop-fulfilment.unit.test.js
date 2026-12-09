@@ -21,7 +21,7 @@ jest.mock('../middleware/requirePermission', () => ({
 const perms = require('../middleware/requirePermission');
 const live = require('../src/sockets/liveChannels');
 const service = require('../services/shopFulfilmentService');
-const { checkoutFingerprint } = require('../utils/storefrontOrderIdentity');
+const { checkoutFingerprint, orderFingerprint } = require('../utils/storefrontOrderIdentity');
 
 beforeAll(() => { process.env.PICKUP_CODE_SECRET = 'unit-secret'; });
 
@@ -53,6 +53,15 @@ describe('pickup code', () => {
         }
     });
 
+    test('a new code version gives a new code; version 0 is the original', () => {
+        const first = service.pickupCodeFor('order-a');
+        expect(service.pickupCodeFor('order-a', 0)).toBe(first);
+        const next = service.pickupCodeFor('order-a', 1);
+        expect(next).toMatch(/^\d{6}$/);
+        expect(next).not.toBe(first);
+        expect(service.pickupQrFor('order-a', 1)).toBe(`azaman-pickup:v1:order-a:${next}`);
+    });
+
     test('reads a typed code or a scanned QR, and nothing else', () => {
         expect(service.readPickupInput('123 456')).toEqual({ code: '123456' });
         expect(service.readPickupInput(service.pickupQrFor('ord-1'))).toEqual({ orderId: 'ord-1', code: service.pickupCodeFor('ord-1') });
@@ -82,8 +91,13 @@ describe('steps', () => {
 
     test('payment: held by Azaman, at the store, or still waiting', () => {
         expect(service.paymentOf({ status: 'PAID', escrowId: 'e' })).toBe('PAID');
-        expect(service.paymentOf({ status: 'AWAITING_PAYMENT', escrowId: null })).toBe('AT_STORE');
-        expect(service.paymentOf({ status: 'AWAITING_PAYMENT', escrowId: 'e' })).toBe('WAITING');
+        expect(service.paymentOf({ status: 'AWAITING_PAYMENT', paymentMode: 'DIRECT', escrowId: null })).toBe('AT_STORE');
+        expect(service.paymentOf({ status: 'AWAITING_PAYMENT', paymentMode: 'ESCROW', escrowId: 'e' })).toBe('WAITING');
+    });
+
+    test('at the store only when checkout stored DIRECT: an escrow order before its escrow attaches is waiting', () => {
+        expect(service.paymentOf({ status: 'AWAITING_PAYMENT', paymentMode: 'ESCROW', escrowId: null })).toBe('WAITING');
+        expect(service.paymentOf({ status: 'AWAITING_PAYMENT', paymentMode: null, escrowId: null })).toBe('WAITING');
     });
 });
 
@@ -130,6 +144,26 @@ describe('the orders room', () => {
         expect(() => live.emitBusinessOrder('bp1', 42, 'x', {})).not.toThrow();
     });
 
+    test('the new-order buzz carries the final cedi amount, or none for USDC', () => {
+        const emit = jest.fn();
+        const rooms = [];
+        const target = { to(room) { rooms.push(room); return target; }, emit };
+        live.setLiveIO({ to: (room) => target.to(room) });
+        service.announceNewOrder({
+            id: 'o1', orderRef: 'ORD-1', businessProfileId: 'bp1', fulfilment: 'PICKUP',
+            currency: 'GHS', amountGhs: '90.00', items: [{}, {}],
+        });
+        const payload = { orderId: 'o1', orderRef: 'ORD-1', itemCount: 2, fulfilment: 'PICKUP', currency: 'GHS', amount: '90.00' };
+        expect(emit).toHaveBeenCalledWith('shop_order_new', payload);
+        expect(emit).toHaveBeenCalledWith('storefront:order:new', payload);
+        expect(new Set(rooms)).toEqual(new Set(['biz_bp1_orders']));
+        emit.mockClear();
+        service.announceNewOrder({ id: 'o2', orderRef: 'ORD-2', businessProfileId: 'bp1', currency: 'USDC', amountUsdc: '5', items: [{}] });
+        expect(emit).toHaveBeenCalledWith('shop_order_new', expect.objectContaining({ currency: null, amount: null, fulfilment: null }));
+        live.setLiveIO(null);
+        expect(() => service.announceNewOrder({ id: 'o3', businessProfileId: 'bp1' })).not.toThrow();
+    });
+
     test('join_business_orders answers through the ack', async () => {
         staffOf('bp9', ['orders.manage']);
         const handlers = {};
@@ -156,5 +190,14 @@ describe('checkout fingerprint', () => {
         const toHome = checkoutFingerprint({ ...body, fulfilment: 'DELIVERY', addressId: 'home' });
         const toWork = checkoutFingerprint({ ...body, fulfilment: 'DELIVERY', addressId: 'work' });
         expect(toHome).not.toBe(toWork);
+    });
+
+    test('the single-item order: same rule', () => {
+        const one = { productId: 'p', quantity: 1 };
+        const plain = orderFingerprint(one);
+        expect(orderFingerprint({ ...one, fulfilment: '' })).toBe(plain);
+        expect(orderFingerprint({ ...one, fulfilment: 'PICKUP' })).not.toBe(plain);
+        expect(orderFingerprint({ ...one, fulfilment: 'DELIVERY', addressId: 'a' }))
+            .not.toBe(orderFingerprint({ ...one, fulfilment: 'DELIVERY', addressId: 'b' }));
     });
 });
