@@ -17,7 +17,11 @@
 //   • a table room: staff of the table's business holding
 //     restaurant.dinein.manage or restaurant.tables.manage;
 //   • a trip room: a passenger with a booking on the trip, or staff of the
-//     trip's business holding transit.trips.view or transit.trips.manage.
+//     trip's business holding transit.trips.view or transit.trips.manage;
+//   • a hotel room (the hotel's front desk and housekeeping): the business
+//     owner, or staff holding hotel.front_desk.manage,
+//     hotel.housekeeping.manage or hotel.guests.view. The business is the
+//     caller's own; a caller-supplied business id is never trusted.
 // A refused join is answered { ok: false, code } and changes nothing; an
 // unknown id is refused the same way as a foreign one.
 //
@@ -39,6 +43,7 @@ const ROOMS = Object.freeze({
     table: (tableId) => `dinein_table_${tableId}`,
     trip: (tripId) => `transit_trip_${tripId}`,
     user: (userId) => `user_${userId}`,
+    hotel: (businessProfileId) => `biz_${businessProfileId}_hotel`,
 });
 
 // Server -> client event names (docs/live-events.md).
@@ -52,12 +57,21 @@ const EVENTS = Object.freeze({
     TAB_KITCHEN_UPDATED: 'tab_kitchen_updated',
     DINE_IN_ITEM_ADDED: 'dine_in_item_added',
     TRIP_UPDATED: 'trip_updated',
+    // A hotel's front desk and housekeeping (services/stayRequestService,
+    // services/hotelStaffService).
+    HOTEL_GUEST_REQUEST: 'hotel:guest_request',
+    HOTEL_ROOM_PROBLEM: 'hotel:room_problem',
+    HOTEL_TASK_UPDATED: 'hotel:task_updated',
+    HOTEL_STAY_EXTENDED: 'hotel:stay_extended',
+    HOTEL_LATE_CHECKOUT: 'hotel:late_checkout',
+    HOTEL_EARLY_CHECK_IN: 'hotel:early_check_in',
 });
 
 const KITCHEN_RIGHTS = ['restaurant.kitchen.view', 'restaurant.dinein.manage'];
 const TAB_RIGHTS = ['restaurant.dinein.manage', 'restaurant.kitchen.view'];
 const TABLE_RIGHTS = ['restaurant.dinein.manage', 'restaurant.tables.manage'];
 const TRIP_RIGHTS = ['transit.trips.view', 'transit.trips.manage'];
+const HOTEL_RIGHTS = ['hotel.front_desk.manage', 'hotel.housekeeping.manage', 'hotel.guests.view'];
 
 const safeEmit = (target, event, payload) => {
     try {
@@ -109,6 +123,12 @@ function emitTab(tab, event, payload) {
         tab.tableId ? ROOMS.table(tab.tableId) : null,
         tab.customerId != null ? ROOMS.user(tab.customerId) : null,
     ], event, payload);
+}
+
+/** A hotel's front desk and housekeeping: everyone in the hotel room. */
+function emitHotel(businessProfileId, event, payload) {
+    if (!businessProfileId) return;
+    emitToRooms([ROOMS.hotel(businessProfileId)], event, payload);
 }
 
 function emitTrip(tripId, payload) {
@@ -196,6 +216,12 @@ async function authorizeTrip(prisma, userId, { tripId } = {}) {
     return deny('NOT_FOUND');
 }
 
+async function authorizeHotel(prisma, userId) {
+    const staff = await staffContext(prisma, userId);
+    if (!staff || !holdsAny(staff.permissions, HOTEL_RIGHTS)) return deny('FORBIDDEN');
+    return { ok: true, rooms: [ROOMS.hotel(staff.businessProfileId)], businessProfileId: staff.businessProfileId };
+}
+
 // Leaving needs no check: a socket can only leave rooms it is in. The room is
 // derived the same way as for a join, so a leave cannot name another room.
 const leaveRooms = {
@@ -209,6 +235,9 @@ const leaveRooms = {
     tab: (socket, data) => { if (isId(data?.tabId)) socket.leave(ROOMS.tab(data.tabId)); },
     table: (socket, data) => { if (isId(data?.tableId)) socket.leave(ROOMS.table(data.tableId)); },
     trip: (socket, data) => { if (isId(data?.tripId)) socket.leave(ROOMS.trip(data.tripId)); },
+    hotel: (socket) => {
+        for (const room of socket.rooms || []) if (room.startsWith('biz_') && room.endsWith('_hotel')) socket.leave(room);
+    },
 };
 
 const asObject = (data, key) => (data && typeof data === 'object' ? data : { [key]: data });
@@ -232,6 +261,7 @@ function registerLiveChannelHandlers(socket, { prisma, userId }) {
     join('join_dinein_tab', 'tabId', authorizeTab);
     join('join_dinein_table', 'tableId', authorizeTable);
     join('join_transit_trip', 'tripId', authorizeTrip);
+    join('join_hotel', 'businessProfileId', authorizeHotel);
 
     const leave = (event, key, fn) => socket.on(event, (data, ack) => {
         fn(socket, asObject(data, key));
@@ -241,6 +271,7 @@ function registerLiveChannelHandlers(socket, { prisma, userId }) {
     leave('leave_dinein_tab', 'tabId', leaveRooms.tab);
     leave('leave_dinein_table', 'tableId', leaveRooms.table);
     leave('leave_transit_trip', 'tripId', leaveRooms.trip);
+    leave('leave_hotel', 'businessProfileId', leaveRooms.hotel);
 }
 
 module.exports = {
@@ -252,6 +283,7 @@ module.exports = {
     emitKitchenEverywhere,
     emitTab,
     emitTrip,
+    emitHotel,
     registerLiveChannelHandlers,
-    _internal: { authorizeKitchen, authorizeTab, authorizeTable, authorizeTrip, kitchenRooms },
+    _internal: { authorizeKitchen, authorizeTab, authorizeTable, authorizeTrip, authorizeHotel, kitchenRooms },
 };

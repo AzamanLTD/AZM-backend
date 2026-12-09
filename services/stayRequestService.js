@@ -149,10 +149,14 @@ async function guestStay(client, { reservationId, userId, hostOnly = false }) {
 
 const lockStay = (tx, id) => tx.$executeRaw`SELECT id FROM "Reservation" WHERE "id" = ${id} FOR UPDATE`;
 
-function tell(io, businessProfileId, event, payload) {
+// The hotel's front desk and housekeeping hear it in the hotel room
+// (src/sockets/liveChannels: join_hotel, checked against their rights). Best
+// effort: a missed push is caught up by the screens' own refresh. `io` is
+// kept in the signatures for the callers; the live channel has its own.
+function tell(_io, businessProfileId, event, payload) {
     try {
-        if (io) io.to(`business:${businessProfileId}`).emit(event, payload);
-    } catch (_) { /* a missed push is caught up by the board's own refresh */ }
+        require('../src/sockets/liveChannels').emitHotel(businessProfileId, event, payload);
+    } catch (_) { /* best effort */ }
 }
 
 // ── Requests ────────────────────────────────────────────────────────────────
