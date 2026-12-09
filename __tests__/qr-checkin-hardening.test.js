@@ -551,6 +551,42 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
             })).rejects.toThrow(/expired|departure/i);
         });
 
+        test('E2b: a pass scanned offline counts from when it was scanned, within 12 hours', async () => {
+            const ctx = await seedTransitContext({ departureOffsetMs: 30 * 60_000 });
+            const t0 = Date.now();
+            const { token } = await qr.generateTransitCheckInToken(prisma, {
+                bookingId: ctx.booking.id, customerId: ctx.customer.id, now: t0,
+            });
+            const scanned = t0 + 5 * 60_000;
+            const synced = t0 + 3 * 3600_000; // the pass and the window have both closed by now
+
+            // Sent late without the scan time: refused, as before.
+            await expect(qr.verifyTransitTokenAndBoard(prisma, { token, businessProfileId: ctx.biz.id, now: synced }))
+                .rejects.toMatchObject({ code: expect.stringMatching(/^QR_TOKEN_(WINDOW_CLOSED|EXPIRED)$/) });
+            // A scan time in the future is no help: it is read as now.
+            await expect(qr.verifyTransitTokenAndBoard(prisma, {
+                token, businessProfileId: ctx.biz.id, now: synced, scannedAt: new Date(synced + 3600_000).toISOString(),
+            })).rejects.toMatchObject({ code: expect.stringMatching(/^QR_TOKEN_(WINDOW_CLOSED|EXPIRED)$/) });
+            // More than 12 hours after the scan: scan again.
+            await expect(qr.verifyTransitTokenAndBoard(prisma, {
+                token, businessProfileId: ctx.biz.id, now: scanned + 13 * 3600_000, scannedAt: new Date(scanned).toISOString(),
+            })).rejects.toMatchObject({ code: 'QR_SCAN_TOO_OLD' });
+
+            // With the time it was scanned: it boards, at that time, marked as synced later.
+            const ok = await qr.verifyTransitTokenAndBoard(prisma, {
+                token, businessProfileId: ctx.biz.id, now: synced, scannedAt: new Date(scanned).toISOString(),
+            });
+            expect(ok.booking.status).toBe('IN_PROGRESS');
+            expect(new Date(ok.booking.checkedInAt).getTime()).toBe(scanned);
+            expect(ok.booking.metadata.boarding).toMatchObject({
+                method: 'QR_TOKEN', at: new Date(scanned).toISOString(), offline: true, syncedAt: new Date(synced).toISOString(),
+            });
+            // The same pass synced twice (a retried queue) boards nobody again.
+            await expect(qr.verifyTransitTokenAndBoard(prisma, {
+                token, businessProfileId: ctx.biz.id, now: synced + 1000, scannedAt: new Date(scanned).toISOString(),
+            })).rejects.toMatchObject({ code: 'QR_TOKEN_ALREADY_USED' });
+        });
+
         test('E3: transit replay is refused (sequential) and arbitrated (concurrent)', async () => {
             const seqCtx = await seedTransitContext({ departureOffsetMs: 20 * 60_000 });
             const seqToken = (await qr.generateTransitCheckInToken(prisma, {

@@ -1988,6 +1988,51 @@ router.post('/transit/routes/generate-trips', requirePermission('transit.trips.m
     res.status(201).json({ success: true, count: created.length, skipped, trips: created });
 }));
 
+// POST /api/business-os/transit/trips/:id/status — the crew's taps
+// { status: BOARDING | DELAYED | DEPARTED | ARRIVED, reason?, minutes?, eventId?, at? }
+// The conductor or driver (Manage boarding) or the desk (Manage trips). Every
+// passenger is told after the change commits. A replayed eventId (an offline
+// phone syncing twice) changes nothing and tells nobody again
+// (services/transitTripStatusService documents every rule).
+router.post('/transit/trips/:id/status', requirePermission(['transit.trips.manage', 'transit.manifests.manage']), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const { applyTripStatus, tellPassengers } = require('../services/transitTripStatusService');
+    let result;
+    try {
+        result = await applyTripStatus(prisma, {
+            tripId: req.params.id, businessProfileId: bpId, body: req.body || {}, actorUserId: req.user.id,
+        });
+    } catch (err) {
+        if (err && err.code && err.httpStatus) {
+            return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message, ...(err.trip ? { trip: err.trip } : {}) });
+        }
+        throw err;
+    }
+    let told = null;
+    if (!result.replayed) {
+        try {
+            told = await tellPassengers(prisma, result, { notify: req.app.get('notificationService') });
+        } catch (err) {
+            logger.warn({ err: err.message, tripId: result.trip.id }, '[transit/status] passenger notice failed');
+        }
+    }
+    const { metadata, ...trip } = result.trip;
+    const meta = metadata && typeof metadata === 'object' ? metadata : {};
+    res.json({
+        success: true,
+        replayed: result.replayed,
+        passengersTold: told ? told.told : 0,
+        trip: {
+            ...trip,
+            delay: meta.delay || null,
+            boardingAt: meta.boardingAt || null,
+            departedAt: meta.departedAt || null,
+            arrivedAt: meta.arrivedAt || null,
+        },
+    });
+}));
+
 // POST /api/business-os/transit/trips/:id/cancel — cancel trip with refund handling
 router.post('/transit/trips/:id/cancel', requirePermission('transit.trips.manage'), wrap(async (req, res) => {
     // r27/P0-A: the cancellation orchestration (booking claims + canonical
