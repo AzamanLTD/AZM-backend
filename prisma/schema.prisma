@@ -6020,6 +6020,10 @@ model HotelHousekeepingTask {
   taskType    String  @db.VarChar(50) // "CHECKOUT_CLEAN", "DAILY_REFRESH", "DEEP_CLEAN", "INSPECTION"
   priority    Int     @default(5) // 1=urgent, 5=normal
   description String? @db.VarChar(500)
+  // A guest's request (services/stayRequestService): the guest's own words,
+  // kept apart from the description staff may add to. Only this is shown
+  // back to the guest. infra/lib/stayRequestDdl.js.
+  guestNote   String? @db.VarChar(300)
 
   // Checklist + reservation link (added for housekeeping workflow)
   checklistItems Json? // [{ task: 'Strip beds', done: false }, ...]

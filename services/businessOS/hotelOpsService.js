@@ -692,6 +692,20 @@ HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { cus
 const MOVE_ROOM_RETRY_LIMIT = 3;
 const isPgConflict = (error) => error?.code === 'P2034' || error?.code === 'P2028';
 
+/**
+ * When the room must be free: the stay's end, or, with late checkout taken
+ * (services/stayRequestService), that day at the late checkout time (UTC,
+ * Ghana time). A room move keeps it.
+ */
+function checkoutDueOf(reservation) {
+    const late = reservation?.metadata && typeof reservation.metadata === 'object' ? reservation.metadata.lateCheckout : null;
+    const m = late && typeof late.until === 'string' ? /^([01]\d|2[0-3]):([0-5]\d)$/.exec(late.until) : null;
+    if (!m || !reservation.endDatetime) return reservation.endDatetime;
+    const due = new Date(reservation.endDatetime);
+    due.setUTCHours(Number(m[1]), Number(m[2]), 0, 0);
+    return due;
+}
+
 HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, reason }, businessProfileId) {
     // r33/Wave1.2 — room-move concurrency authority.
     //
@@ -802,7 +816,7 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                         status: 'OCCUPIED',
                         currentReservationId: reservationId,
                         checkedInAt: reservation.checkedInAt || new Date(),
-                        checkoutDueAt: reservation.endDatetime,
+                        checkoutDueAt: checkoutDueOf(reservation),
                     },
                 });
                 if (claim.count === 0) throw new Error('New room is not available');

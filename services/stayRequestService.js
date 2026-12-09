@@ -149,6 +149,24 @@ async function guestStay(client, { reservationId, userId, hostOnly = false }) {
 
 const lockStay = (tx, id) => tx.$executeRaw`SELECT id FROM "Reservation" WHERE "id" = ${id} FOR UPDATE`;
 
+/**
+ * Before a stay takes more of its room's time (more nights, a later
+ * checkout): the stay's row, then the business's booking lock (the key a new
+ * booking, a walk-in and the reservation capacity trigger take:
+ * services/stayPaymentService, infra/install-reservation-capacity-overlay),
+ * then the room's row. A new booking takes the business lock before the
+ * room, as here, so it waits behind us and cannot sell the same night in
+ * between. The stay comes first because a room move or check-in locks the
+ * stay's row and only then (in the capacity trigger) the business lock; the
+ * same order here means the two cannot deadlock.
+ */
+async function lockForMoreTime(tx, { businessProfileId, reservationId, roomId }) {
+    const { BOOKING_LOCK_NAMESPACE } = require('./stayPaymentService');
+    await lockStay(tx, reservationId);
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${businessProfileId}::text, ${BOOKING_LOCK_NAMESPACE}::bigint))`;
+    if (roomId) await tx.$executeRaw`SELECT id FROM "HotelRoom" WHERE "id" = ${roomId} FOR UPDATE`;
+}
+
 function tell(io, businessProfileId, event, payload) {
     try {
         if (io) io.to(`business:${businessProfileId}`).emit(event, payload);
@@ -163,6 +181,7 @@ function requestView(task) {
         id: task.id,
         kind,
         label: REQUEST_KINDS[kind].label,
+        // The guest's own words, kept apart from what staff add later.
         note: task.guestNote ?? null,
         status: task.status,
         statusLabel: STATUS_WORDS[task.status] || task.status,
@@ -173,16 +192,10 @@ function requestView(task) {
     };
 }
 
-// The guest's own words are kept after the label in the task's description,
-// which is what the housekeeping board shows.
+// The board shows the task's description (label, the guest's words, who
+// asked); staff may add to it. The guest is only ever shown guestNote, their
+// own words, so nothing staff write reaches the guest.
 const NOTE_SEP = ' — ';
-function withNote(task) {
-    const label = REQUEST_KINDS[KIND_OF_TASK[task.taskType]]?.label;
-    const d = String(task.description || '');
-    const at = d.indexOf(NOTE_SEP);
-    const note = label && d.startsWith(label) && at >= 0 ? d.slice(at + NOTE_SEP.length).replace(/ · asked by .*$/, '') : null;
-    return { ...task, guestNote: note || null };
-}
 
 async function listRequests(prisma, { reservationId, userId }) {
     const { reservation } = await guestStay(prisma, { reservationId, userId });
@@ -191,7 +204,7 @@ async function listRequests(prisma, { reservationId, userId }) {
         orderBy: { createdAt: 'desc' },
         take: 50,
     });
-    return tasks.map((t) => requestView(withNote(t)));
+    return tasks.map((t) => requestView(t));
 }
 
 /**
@@ -231,6 +244,7 @@ async function createRequest(prisma, { reservationId, userId, username = null, k
                 taskType: spec.taskType,
                 priority: spec.priority,
                 description,
+                guestNote: words || null,
                 reservationId: reservation.id,
             },
         });
@@ -241,7 +255,7 @@ async function createRequest(prisma, { reservationId, userId, username = null, k
             taskId: result.task.id, reservationId: result.reservation.id, kind: k, roomNumber: result.room?.roomNumber ?? null,
         });
     }
-    return { request: requestView(withNote(result.task)), duplicate: result.duplicate };
+    return { request: requestView(result.task), duplicate: result.duplicate };
 }
 
 // ── Money on the room bill ──────────────────────────────────────────────────
@@ -302,6 +316,18 @@ async function quoteNights(client, { reservation, room, nights }) {
     };
 }
 
+const LATE_TAKEN_WORDS = 'You have late checkout on your last day. To stay longer, ask the front desk: they can move it to your new last day.';
+
+/**
+ * A stay with late checkout taken is not extended in the app: the late
+ * checkout was bought for the last day, and extending would leave it (and
+ * its charge) on a day that is no longer the checkout. The front desk can
+ * extend and move it by hand.
+ */
+function assertNoLateCheckout(reservation) {
+    if (_obj(reservation.metadata).lateCheckout) throw fail(409, 'LATE_CHECKOUT_TAKEN', LATE_TAKEN_WORDS);
+}
+
 async function assertCanCharge(client, reservation) {
     if (reservation.status !== 'CHECKED_IN') {
         throw fail(409, 'STAY_NOT_CHECKED_IN', 'This can be added once you have checked in.');
@@ -317,6 +343,7 @@ async function quoteExtension(prisma, { reservationId, userId, nights }) {
     const { reservation, room } = await guestStay(prisma, { reservationId, userId, hostOnly: true });
     await assertCanCharge(prisma, reservation);
     if (!room) throw fail(409, 'NO_ROOM', 'The hotel has not given this stay a room yet. Ask the front desk.');
+    assertNoLateCheckout(reservation);
     return quoteNights(prisma, { reservation, room, nights: n });
 }
 
@@ -325,16 +352,28 @@ async function quoteExtension(prisma, { reservationId, userId, nights }) {
  * stays on. The price they saw must still be the price; the nights go on the
  * room bill and the stay ends later.
  */
-async function extendStay(prisma, { reservationId, userId, nights, totalGhs, io = null }) {
+async function extendStay(prisma, { reservationId, userId, nights, totalGhs, from, io = null }) {
     const n = readNights(nights);
     const seen = typeof totalGhs === 'string' && GHS.test(totalGhs.trim()) ? money(totalGhs.trim()) : null;
     if (!seen) throw fail(400, 'PRICE_REQUIRED', 'Send the price you were shown (totalGhs), as a string.');
+    // The quote's first night: the stay must still end where it did when the
+    // guest saw the price. A second tap, or a retry after the first went
+    // through, finds the stay already longer and is refused, not charged.
+    const seenFrom = typeof from === 'string' && from.length <= 40 ? new Date(from) : null;
+    if (!seenFrom || Number.isNaN(seenFrom.getTime())) {
+        throw fail(400, 'QUOTE_REQUIRED', 'Send the quote you were shown (from, the first extra night).');
+    }
     const done = await prisma.$transaction(async (tx) => {
         const first = await guestStay(tx, { reservationId, userId, hostOnly: true });
-        await lockStay(tx, first.reservation.id);
+        await lockForMoreTime(tx, { businessProfileId: first.reservation.businessProfileId, reservationId: first.reservation.id, roomId: first.room?.id });
         const { reservation, room, business } = await guestStay(tx, { reservationId, userId, hostOnly: true });
         await assertCanCharge(tx, reservation);
         if (!room) throw fail(409, 'NO_ROOM', 'The hotel has not given this stay a room yet. Ask the front desk.');
+        assertNoLateCheckout(reservation);
+        if (new Date(reservation.endDatetime).getTime() !== seenFrom.getTime()) {
+            const fresh = await quoteNights(tx, { reservation, room, nights: n });
+            throw fail(409, 'STAY_CHANGED', `Your stay now ends ${dayLabel(reservation.endDatetime)}. Look at the price for the nights after that before you confirm.`, { quote: fresh });
+        }
         const quote = await quoteNights(tx, { reservation, room, nights: n });
         if (!quote.available || !quote.totalGhs) throw fail(409, quote.available ? 'PRICE_UNKNOWN' : 'ROOM_NOT_FREE', quote.reason, { quote });
         if (quote.totalGhs !== seen) {
@@ -344,7 +383,9 @@ async function extendStay(prisma, { reservationId, userId, nights, totalGhs, io 
         // made longer, so its first line still counts the original nights.
         const name = `${folio.roomLabel(room)} · ${n === 1 ? '1 more night' : `${n} more nights`} from ${dayLabel(quote.from)}`;
         const { tab } = await postHotelLine(tx, { reservation, room, business, name, priceGhs: quote.totalGhs, actorId: userId });
-        const meta = _obj(reservation.metadata);
+        // Read again: opening the bill may have posted an early check-in and
+        // marked it on the stay.
+        const meta = _obj((await tx.reservation.findUnique({ where: { id: reservation.id }, select: { metadata: true } })).metadata);
         const extensions = Array.isArray(meta.extensions) ? meta.extensions : [];
         const updated = await tx.reservation.update({
             where: { id: reservation.id },
@@ -423,7 +464,11 @@ async function stayExtras(prisma, { reservationId, userId }) {
     return {
         role,
         charging,
-        extend: { possible: host && charging && reservation.status === 'CHECKED_IN' && Boolean(room), maxNights: MAX_EXTRA_NIGHTS },
+        extend: {
+            possible: host && charging && reservation.status === 'CHECKED_IN' && Boolean(room) && !meta.lateCheckout,
+            maxNights: MAX_EXTRA_NIGHTS,
+            reason: meta.lateCheckout ? LATE_TAKEN_WORDS : null,
+        },
         lateCheckout: late ? {
             priceGhs: late.priceGhs,
             until: late.until,
@@ -451,7 +496,7 @@ async function takeLateCheckout(prisma, { reservationId, userId, priceGhs, io = 
     if (!seen) throw fail(400, 'PRICE_REQUIRED', 'Send the price you were shown (priceGhs), as a string.');
     const done = await prisma.$transaction(async (tx) => {
         const first = await guestStay(tx, { reservationId, userId, hostOnly: true });
-        await lockStay(tx, first.reservation.id);
+        await lockForMoreTime(tx, { businessProfileId: first.reservation.businessProfileId, reservationId: first.reservation.id, roomId: first.room?.id });
         const { reservation, room, business } = await guestStay(tx, { reservationId, userId, hostOnly: true });
         await assertCanCharge(tx, reservation);
         if (!room) throw fail(409, 'NO_ROOM', 'The hotel has not given this stay a room yet. Ask the front desk.');
@@ -465,9 +510,11 @@ async function takeLateCheckout(prisma, { reservationId, userId, priceGhs, io = 
         }
         const { tab } = await postHotelLine(tx, { reservation, room, business, name: `Late checkout until ${offer.until}`, priceGhs: offer.priceGhs, actorId: userId });
         const due = atTime(reservation.endDatetime, offer.until);
+        // Read again: opening the bill may have marked an early check-in.
+        const fresh = _obj((await tx.reservation.findUnique({ where: { id: reservation.id }, select: { metadata: true } })).metadata);
         await tx.reservation.update({
             where: { id: reservation.id },
-            data: { metadata: { ...meta, lateCheckout: { until: offer.until, priceGhs: offer.priceGhs, at: new Date().toISOString(), by: userId } } },
+            data: { metadata: { ...fresh, lateCheckout: { until: offer.until, priceGhs: offer.priceGhs, at: new Date().toISOString(), by: userId } } },
         });
         await tx.hotelRoom.updateMany({ where: { id: room.id, currentReservationId: reservation.id }, data: { checkoutDueAt: due } });
         return { tabId: tab.id, offer, due, businessProfileId: reservation.businessProfileId, reservationId: reservation.id };
@@ -538,6 +585,7 @@ async function messageFrontDesk(prisma, { reservationId, userId, text, service }
 }
 
 module.exports = {
+    lockForMoreTime,
     REQUEST_KINDS,
     GUEST_TASK_TYPES,
     MAX_OPEN_REQUESTS,

@@ -98,7 +98,7 @@ router.post('/:reservationId/requests', protect, checkBan, guest(async (prisma, 
 router.get('/:reservationId/extras', protect, guest((prisma, a) => requests.stayExtras(prisma, a)));
 router.get('/:reservationId/extension', protect, guest((prisma, a) => requests.quoteExtension(prisma, { ...a, nights: a.req.query.nights })));
 router.post('/:reservationId/extension', protect, checkBan, guest((prisma, a) => requests.extendStay(prisma, {
-    ...a, nights: a.body.nights, totalGhs: a.body.totalGhs, io: getIo(a.req),
+    ...a, nights: a.body.nights, totalGhs: a.body.totalGhs, from: a.body.from, io: getIo(a.req),
 })));
 router.post('/:reservationId/late-checkout', protect, checkBan, guest((prisma, a) => requests.takeLateCheckout(prisma, {
     ...a, priceGhs: a.body.priceGhs, io: getIo(a.req),

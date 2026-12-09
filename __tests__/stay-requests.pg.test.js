@@ -22,6 +22,16 @@
  *       opens at check-in.
  *   Q4. With the room bill switched off, requests still work and nothing is
  *       charged.
+ *   Q6. Staying on twice by accident (a double tap, or a retry after it went
+ *       through) charges once: the second is told the stay changed.
+ *   Q7. Staying on and a new booking for the same night at the same moment:
+ *       exactly one gets the night.
+ *   Q8. Staying on takes the stay, then the business's booking lock, then
+ *       the room, before it quotes.
+ *   Q9. With late checkout taken the stay is not extended in the app (the
+ *       guest is told why), and a room move keeps the late checkout time.
+ *   Q10. A bill that opens when the guest stays on keeps the early check-in
+ *       it posts marked as posted.
  */
 const request = require('supertest');
 const express = require('express');
@@ -184,14 +194,17 @@ run('what a hotel guest asks for (real PostgreSQL)', () => {
         ]);
         expect(tasks[1].description).toBe(`Something needs fixing — The shower tap drips · asked by ${kofi.username}`);
         expect(tasks[1].priority).toBeLessThan(tasks[0].priority);
+        expect(tasks[1].guestNote).toBe('The shower tap drips');
+        // Staff add to the board's words; the guests only ever see their own.
+        await db.hotelHousekeepingTask.update({ where: { id: tasks[1].id }, data: { description: `${tasks[1].description} · washer ordered, back Tuesday` } });
 
         // Housekeeping brings the towels: the guests see Done.
         await db.hotelHousekeepingTask.update({ where: { id: tasks[0].id }, data: { status: 'COMPLETED', completedAt: new Date() } });
         const list = await guestCall(kofi, 'get', `${stay.id}/requests`);
         expect(list.status).toBe(200);
-        expect(list.body.data.map((r) => [r.kind, r.statusLabel, r.done])).toEqual([
-            ['MAINTENANCE', 'Asked', false],
-            ['TOWELS', 'Done', true],
+        expect(list.body.data.map((r) => [r.kind, r.statusLabel, r.done, r.note])).toEqual([
+            ['MAINTENANCE', 'Asked', false, 'The shower tap drips'],
+            ['TOWELS', 'Done', true, null],
         ]);
 
         // Someone not on the stay sees nothing and cannot ask.
@@ -232,21 +245,22 @@ run('what a hotel guest asks for (real PostgreSQL)', () => {
 
         // The companion cannot change the stay.
         expect((await guestCall(kofi, 'get', `${stay.id}/extension?nights=1`)).body.code).toBe('HOST_ONLY');
-        expect((await guestCall(kofi, 'post', `${stay.id}/extension`, { nights: 1, totalGhs: price })).status).toBe(403);
+        expect((await guestCall(kofi, 'post', `${stay.id}/extension`, { nights: 1, totalGhs: price, from: quote.body.data.from })).status).toBe(403);
 
         // The hotel changes that night's rate between the quote and the tap.
         const night = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()));
         const override = await db.hotelRateOverride.create({
             data: { businessProfileId: h.profile.id, roomId: h.room.id, date: night, priceUsdc: 0, priceGhs: '600.00' },
         });
-        const changed = await guestCall(ama, 'post', `${stay.id}/extension`, { nights: 1, totalGhs: price });
+        const from = quote.body.data.from;
+        const changed = await guestCall(ama, 'post', `${stay.id}/extension`, { nights: 1, totalGhs: price, from });
         expect(changed.status).toBe(409);
         expect(changed.body).toMatchObject({ code: 'PRICE_CHANGED', quote: { totalGhs: '600.00' } });
         // The bill (opened when the companion was added) has the booked nights only.
         expect(await billLines(stay.id)).toEqual([{ name: 'Room 204 · 2 nights', ghs: '900.00' }]);
         await db.hotelRateOverride.delete({ where: { id: override.id } });
 
-        const ok = await guestCall(ama, 'post', `${stay.id}/extension`, { nights: 1, totalGhs: price });
+        const ok = await guestCall(ama, 'post', `${stay.id}/extension`, { nights: 1, totalGhs: price, from });
         expect(ok.status).toBe(200);
         expect(new Date(ok.body.data.endDatetime).getTime()).toBe(end.getTime() + 86400000);
         const lines = await billLines(stay.id);
@@ -269,7 +283,7 @@ run('what a hotel guest asks for (real PostgreSQL)', () => {
         });
         const q2 = await guestCall(ama, 'get', `${stay.id}/extension?nights=1`);
         expect(q2.body.data).toMatchObject({ available: false });
-        const taken = await guestCall(ama, 'post', `${stay.id}/extension`, { nights: 1, totalGhs: q2.body.data.totalGhs || price });
+        const taken = await guestCall(ama, 'post', `${stay.id}/extension`, { nights: 1, totalGhs: q2.body.data.totalGhs || price, from: q2.body.data.from });
         expect(taken.status).toBe(409);
         expect(taken.body.code).toBe('ROOM_NOT_FREE');
         expect(await billLines(stay.id)).toHaveLength(2);
@@ -355,6 +369,164 @@ run('what a hotel guest asks for (real PostgreSQL)', () => {
         expect(r.status).toBe(409);
         expect(r.body.code).toBe('ROOM_NEEDED');
         expect(await billLines(stay.id)).toEqual([]);
+    });
+
+    const extendBody = async (user, stayId) => {
+        const q = await guestCall(user, 'get', `${stayId}/extension?nights=1`);
+        expect(q.status).toBe(200);
+        return { nights: 1, totalGhs: q.body.data.totalGhs, from: q.body.data.from };
+    };
+    const extraNights = async (stayId) => (await billLines(stayId)).filter((l) => / more night/.test(l.name));
+
+    test('Q6: a double tap on stay on charges once', async () => {
+        const h = await seedHotel();
+        const ama = await seedUser('ama');
+        const stay = await walkIn(h, ama);
+        const end = new Date(stay.endDatetime).getTime();
+        const body = await extendBody(ama, stay.id);
+        expect((await guestCall(ama, 'post', `${stay.id}/extension`, { nights: 1, totalGhs: body.totalGhs })).body.code).toBe('QUOTE_REQUIRED');
+
+        as(ama);
+        const both = await Promise.all([1, 2].map(() => request(app).post(`/api/stays/${stay.id}/extension`).send(body)));
+        expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
+        const refused = both.find((r) => r.status === 409);
+        expect(refused.body.code).toBe('STAY_CHANGED');
+        expect(refused.body.quote.from).toBe(new Date(end + 86400000).toISOString());
+
+        // A retry after it went through is refused too.
+        const retry = await guestCall(ama, 'post', `${stay.id}/extension`, body);
+        expect(retry.body.code).toBe('STAY_CHANGED');
+        expect(await extraNights(stay.id)).toHaveLength(1);
+        const after = await db.reservation.findUnique({ where: { id: stay.id } });
+        expect(new Date(after.endDatetime).getTime()).toBe(end + 86400000);
+        expect(after.metadata.extensions).toHaveLength(1);
+    });
+
+    test('Q7: staying on and a new booking for the same night: one gets it', async () => {
+        const { BOOKING_LOCK_NAMESPACE } = require('../services/stayPaymentService');
+        const { findOverlappingStay } = require('../services/hotelRoomAvailability');
+        const h = await seedHotel();
+        const ama = await seedUser('ama');
+        const bea = await seedUser('bea');
+        const stay = await walkIn(h, ama);
+        const night = new Date(stay.endDatetime);
+        const body = await extendBody(ama, stay.id);
+        // A booking as services/stayPaymentService makes one: the business's
+        // booking lock, the room, then is the room free for that night.
+        const book = () => db.$transaction(async (tx) => {
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${h.profile.id}::text, ${BOOKING_LOCK_NAMESPACE}::bigint))`;
+            await tx.$executeRaw`SELECT id FROM "HotelRoom" WHERE "id" = ${h.room.id} FOR UPDATE`;
+            const end = new Date(night.getTime() + 86400000);
+            if (await findOverlappingStay(tx, { businessProfileId: h.profile.id, roomId: h.room.id, start: night, end })) return null;
+            return tx.reservation.create({
+                data: {
+                    reservationRef: `RES-SC${String(Date.now()).slice(-6)}`, businessProfileId: h.profile.id, customerId: bea.id,
+                    serviceItemId: h.room.id, startDatetime: night, endDatetime: end, amountUsdc: 0, status: 'CONFIRMED',
+                },
+            });
+        });
+        as(ama);
+        const [extended, booked] = await Promise.all([
+            request(app).post(`/api/stays/${stay.id}/extension`).send(body),
+            book().catch((err) => ({ failed: err })),
+        ]);
+        const extendedWon = extended.status === 200;
+        const bookedWon = Boolean(booked && booked.id);
+        expect(extendedWon !== bookedWon).toBe(true);
+        if (!extendedWon) expect(extended.body.code).toBe('ROOM_NOT_FREE');
+        const holders = await db.reservation.findMany({
+            where: {
+                serviceItemId: h.room.id, status: { in: ['PENDING', 'CONFIRMED', 'CHECKED_IN'] },
+                startDatetime: { lt: new Date(night.getTime() + 86400000) }, endDatetime: { gt: night },
+            },
+        });
+        expect(holders).toHaveLength(1);
+        expect(await extraNights(stay.id)).toHaveLength(extendedWon ? 1 : 0);
+    });
+
+    test('Q8: the stay, the booking lock, then the room, before the quote', async () => {
+        const requests = require('../services/stayRequestService');
+        const h = await seedHotel();
+        const ama = await seedUser('ama');
+        const stay = await walkIn(h, ama);
+        const body = await extendBody(ama, stay.id);
+        const raw = [];
+        const watched = new Proxy(db, {
+            get(target, key) {
+                if (key !== '$transaction') return target[key];
+                return (fn, opts) => target.$transaction((tx) => fn(new Proxy(tx, {
+                    get(t, k) {
+                        if (k === '$executeRaw') return (strings, ...values) => { raw.push(strings.join('?')); return t.$executeRaw(strings, ...values); };
+                        return t[k];
+                    },
+                })), opts);
+            },
+        });
+        await requests.extendStay(watched, { reservationId: stay.id, userId: ama.id, ...body });
+        const at = (re) => raw.findIndex((q) => re.test(q));
+        const stayLock = at(/FROM "Reservation".*FOR UPDATE/s);
+        const bookingLock = at(/pg_advisory_xact_lock/);
+        const roomLock = at(/FROM "HotelRoom".*FOR UPDATE/s);
+        expect(stayLock).toBeGreaterThanOrEqual(0);
+        expect(stayLock).toBeLessThan(bookingLock);
+        expect(bookingLock).toBeLessThan(roomLock);
+    });
+
+    test('Q9: late checkout taken: no extension in the app; a room move keeps the time', async () => {
+        const h = await seedHotel();
+        const ama = await seedUser('ama');
+        const stay = await walkIn(h, ama);
+        as(h.owner);
+        await request(app).put('/api/business-os/hotel/stay-extras').send({ lateCheckout: { priceGhs: '150.00', until: '14:00' } });
+        const body = await extendBody(ama, stay.id);
+        expect((await guestCall(ama, 'post', `${stay.id}/late-checkout`, { priceGhs: '150.00' })).status).toBe(200);
+
+        const quote = await guestCall(ama, 'get', `${stay.id}/extension?nights=1`);
+        expect(quote.status).toBe(409);
+        expect(quote.body.code).toBe('LATE_CHECKOUT_TAKEN');
+        expect(quote.body.message).toMatch(/front desk/);
+        const post = await guestCall(ama, 'post', `${stay.id}/extension`, body);
+        expect(post.body.code).toBe('LATE_CHECKOUT_TAKEN');
+        const extras = await guestCall(ama, 'get', `${stay.id}/extras`);
+        expect(extras.body.data.extend).toMatchObject({ possible: false, reason: expect.stringMatching(/late checkout/) });
+        expect(await extraNights(stay.id)).toHaveLength(0);
+
+        // The front desk moves the couple: the new room is due out at 14:00 too.
+        const other = await db.hotelRoom.create({
+            data: { businessProfileId: h.profile.id, locationId: h.location.id, roomNumber: '305', roomType: 'DELUXE', floor: 3, capacity: 2, basePriceUsdc: 0, basePriceGhs: '450.00', amenities: [], imageUrls: [] },
+        });
+        await new HotelOpsService(db).moveRoom(stay.id, { newRoomId: other.id, reason: 'AC broken' }, h.profile.id);
+        const moved = await db.hotelRoom.findUnique({ where: { id: other.id } });
+        const end = new Date(stay.endDatetime);
+        expect(new Date(moved.checkoutDueAt).toISOString()).toBe(new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate(), 14)).toISOString());
+    });
+
+    test('Q10: a bill opened by staying on keeps its early check-in posted', async () => {
+        const h = await seedHotel();
+        const ama = await seedUser('ama');
+        as(h.owner);
+        await request(app).put('/api/business-os/hotel/stay-extras').send({ earlyCheckIn: { priceGhs: '100.50', from: '10:00' } });
+        const start = new Date(Date.now() - 3600000);
+        const stay = await db.reservation.create({
+            data: {
+                reservationRef: `RES-SP${String(Date.now()).slice(-6)}`, businessProfileId: h.profile.id, customerId: ama.id,
+                serviceItemId: h.room.id, startDatetime: start, endDatetime: new Date(start.getTime() + 2 * 86400000), amountUsdc: 0, status: 'CONFIRMED',
+            },
+        });
+        expect((await guestCall(ama, 'post', `${stay.id}/early-check-in`, { priceGhs: '100.50' })).status).toBe(200);
+        // The room bill is off when she arrives: no bill opens at check-in.
+        await setSwitch(false);
+        await lifecycle.checkInReservation(db, { reservationId: stay.id, businessProfileId: h.profile.id });
+        expect(await db.dineInTab.findUnique({ where: { reservationId: stay.id } })).toBeNull();
+        await setSwitch(true);
+
+        const body = await extendBody(ama, stay.id);
+        expect((await guestCall(ama, 'post', `${stay.id}/extension`, body)).status).toBe(200);
+        const lines = await billLines(stay.id);
+        expect(lines.filter((l) => l.name.startsWith('Early check-in'))).toEqual([{ name: 'Early check-in from 10:00', ghs: '100.50' }]);
+        const after = await db.reservation.findUnique({ where: { id: stay.id } });
+        expect(after.metadata.earlyCheckIn.status).toBe('POSTED');
+        expect(after.metadata.extensions).toHaveLength(1);
     });
 
     test('Q5: the guest messages the front desk; the hotel answers in the same thread', async () => {
