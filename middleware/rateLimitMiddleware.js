@@ -343,6 +343,32 @@ const seatHoldOpts = _opts({
 });
 const seatHoldLimiter = _countOnce('seatHold', _failSafe('Seat hold', _tier('seatHold', rateLimit(seatHoldOpts)), seatHoldOpts));
 
+// ── RIDE COUNTER WALLET HOLDS: per agent and per passenger ───────────────────
+// A counter agent holds seats in a passenger's name (AZM-ID) and the
+// passenger is notified, so it is bounded twice: 30 per 10 minutes per agent,
+// and 5 per 10 minutes per passenger whoever the agent is. FAIL-SAFE like the
+// seat holds. The per-trip cap is in services/transitSeatHoldService.
+const counterHoldAgentOpts = _opts({
+    windowMs: 10 * 60_000,
+    max: 30,
+    prefix: 'rl:counter-hold-agent:',
+    keyGenerator: _personKey,
+    message: 'Too many seats held for passengers from this account. Please wait a few minutes.',
+});
+const counterHoldAgentLimiter = _countOnce('counterHoldAgent', _failSafe('Counter hold (agent)', _tier('counterHoldAgent', rateLimit(counterHoldAgentOpts)), counterHoldAgentOpts));
+const _passengerKey = (req) => {
+    const id = String((req.body && req.body.azamanId) || '').trim().toUpperCase().replace(/\s+/g, '');
+    return `azm_${id.slice(0, 32) || 'none'}`;
+};
+const counterHoldPassengerOpts = _opts({
+    windowMs: 10 * 60_000,
+    max: 5,
+    prefix: 'rl:counter-hold-passenger:',
+    keyGenerator: _passengerKey,
+    message: 'Seats have been held for this passenger too often just now. Please wait a few minutes, or sell for cash.',
+});
+const counterHoldPassengerLimiter = _countOnce('counterHoldPassenger', _failSafe('Counter hold (passenger)', _tier('counterHoldPassenger', rateLimit(counterHoldPassengerOpts)), counterHoldPassengerOpts));
+
 // ── WEBHOOK: 30 requests per minute per IP (payment provider callbacks) ───────
 const webhookLimiter = _countOnce('webhook', _failOpen(_tier('webhook', rateLimit(_opts({
     windowMs: 60_000,
@@ -386,4 +412,6 @@ module.exports = {
     strictLimiter,
     e2eeBundleLimiter,
     seatHoldLimiter,
+    counterHoldAgentLimiter,
+    counterHoldPassengerLimiter,
 };

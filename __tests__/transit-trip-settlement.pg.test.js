@@ -18,8 +18,9 @@
 //   P5. A no-show split pays the operator the penalty only: the report counts
 //       the penalty as paid out, never the refunded rest.
 //   P6. A booking with no cedi amount is unknown, never GH₵0: every total it
-//       belongs to is null and money.amountUnknown counts it. Counter figures
-//       are null until counter sales are recorded.
+//       belongs to is null and money.amountUnknown counts it. With no counter
+//       sale on the trip the counter figures are real zeros (counter sales
+//       are recorded; transit-counter-sales.pg.test.js covers them).
 //   P7. A conductor's arrival pays nobody: the sweep settles the trip once
 //       its wait is over, and leaves a trip a manager already settled alone.
 // =============================================================================
@@ -137,9 +138,9 @@ run('ride trip settlement and report (PostgreSQL)', () => {
         expect(await wallet(s.owner.id)).toBe('450.00');
         expect((await db.transitBooking.findUnique({ where: { id: s.gone.booking.id } })).status).toBe('CONFIRMED');
 
-        expect(r.report.seats).toMatchObject({ capacity: 8, sold: 5, app: 5, counter: null, boarded: 4, notBoarded: 1, cancelled: 0 });
-        expect(r.report.bookings).toMatchObject({ sold: 3, app: 3, counter: null, noShow: 0 });
-        expect(r.report.money).toEqual({ currency: 'GHS', sold: '750.00', released: '450.00', held: '300.00', counterCash: null, amountUnknown: 0 });
+        expect(r.report.seats).toMatchObject({ capacity: 8, sold: 5, app: 5, counter: 0, boarded: 4, notBoarded: 1, cancelled: 0 });
+        expect(r.report.bookings).toMatchObject({ sold: 3, app: 3, counter: 0, noShow: 0 });
+        expect(r.report.money).toEqual({ currency: 'GHS', sold: '750.00', released: '450.00', held: '300.00', counterCash: '0.00', amountUnknown: 0 });
         const trip = await db.transitTrip.findUnique({ where: { id: s.trip.id } });
         expect(trip.metadata.settlement).toMatchObject({ settledNow: 2, failed: 0, money: { released: '450.00' } });
         await reconciled(s.owner.id, s.mother.id, s.student.id, s.absent.id);
@@ -216,9 +217,9 @@ run('ride trip settlement and report (PostgreSQL)', () => {
         await arrive(s);
         const r = await settle.settleTrip(db, { tripId: s.trip.id, businessProfileId: s.biz.id });
         expect(r.report.money).toEqual({
-            currency: 'GHS', sold: null, released: '450.00', held: null, counterCash: null, amountUnknown: 1,
+            currency: 'GHS', sold: null, released: '450.00', held: null, counterCash: '0.00', amountUnknown: 1,
         });
-        expect(r.report.seats.counter).toBeNull();
+        expect(r.report.seats.counter).toBe(0);
         const trip = await db.transitTrip.findUnique({ where: { id: s.trip.id } });
         expect(trip.metadata.settlement.money).toMatchObject({ sold: null, amountUnknown: 1 });
     });

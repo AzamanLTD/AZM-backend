@@ -81,7 +81,7 @@ describe('telling passengers', () => {
         const r = await notifyTripPassengers(prisma, {
             tripId: 't1', title: 'Boarding now', bodyFor: () => 'Go', action: 'TRANSIT_TRIP_BOARDING', notify,
         });
-        expect(r).toEqual({ told: 1, failed: 1 });
+        expect(r).toEqual({ told: 1, failed: 1, bySms: 0, notReached: 0 });
         expect(prisma.notification.create).not.toHaveBeenCalled();
         expect(sent[0]).toMatchObject({
             userId: 7, title: 'Boarding now', body: 'Go', category: 'GENERAL',

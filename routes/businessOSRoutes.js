@@ -1848,12 +1848,9 @@ router.post('/transit/irops/reassign', requirePermission('transit.trips.manage')
             title: 'Your coach has changed',
             action: 'TRANSIT_TRIP_REASSIGNED',
             extra: { fromTripId: sourceTripId, newTripId: result.newTrip.id, departureAt: result.newTrip.departureAt, ...(reason ? { reason: String(reason).slice(0, 200) } : {}) },
-            bodyFor: (b) => {
-                const moved = seatMoves.get(b.id);
-                const seatLine = moved ? ` Your seat is now ${moved.to} (was ${moved.from}).` : '';
-                return `${result.newTrip.origin} to ${result.newTrip.destination}: you now travel on another coach${plate}, leaving at ${when} (GMT).${seatLine}`
-                    + ' If this no longer suits you, cancel in the app before departure and you get everything back, fee included.';
-            },
+            bodyFor: (b) => require('../services/transitPassengerNotice').reassignedBody(b, {
+                trip: result.newTrip, plate, when, moved: seatMoves.get(b.id),
+            }),
         });
     } catch (err) {
         logger.warn({ err: err.message, newTripId: result.newTrip.id }, '[irops/reassign] passenger notice failed');
@@ -1861,6 +1858,9 @@ router.post('/transit/irops/reassign', requirePermission('transit.trips.manage')
     res.json({
         success: true,
         passengersTold: told ? told.told : null,
+        // Counter tickets without the app: told by SMS, or not reachable.
+        passengersToldBySms: told ? (told.bySms || 0) : null,
+        passengersNotReached: told ? (told.notReached || 0) : null,
         message: `Reassigned ${result.passengerCount} passengers and ${result.cargoCount} cargo items to replacement vehicle`,
         newTripId: result.newTrip.id,
         passengerCount: result.passengerCount, cargoCount: result.cargoCount,
@@ -2048,6 +2048,9 @@ router.post('/transit/trips/:id/status', requirePermission(['transit.trips.manag
         success: true,
         replayed: result.replayed,
         passengersTold: told ? told.told : 0,
+        // Counter tickets without the app: told by SMS, or not reachable.
+        passengersToldBySms: told ? (told.bySms || 0) : 0,
+        passengersNotReached: told ? (told.notReached || 0) : 0,
         settlement,
         trip: {
             ...trip,
@@ -2106,6 +2109,204 @@ router.get('/transit/manifests/:tripId/export', requirePermission('transit.manif
         if (status) return res.status(status).json({ success: false, code: err.code, message: err.message });
         throw err;
     }
+}));
+
+// ═══════════════════════════════════════════════════════════════════════════
+// RIDE: THE STATION COUNTER (services/transitCounterSaleService.js)
+// An agent with 'transit.counter.sell' sells seats on the same seat map and
+// holds as the app: cash at the counter, or held in the passenger's name for
+// them to pay from their own wallet in the app.
+// ═══════════════════════════════════════════════════════════════════════════
+const _counterFail = (res, err) => {
+    const status = err && (err.httpStatus || err.status);
+    if (!status || !err.code) throw err;
+    return res.status(status).json({
+        success: false, code: err.code, message: err.message,
+        ...(err.seats ? { seats: err.seats } : {}),
+        ...(err.totalGhs ? { totalGhs: err.totalGhs } : {}),
+    });
+};
+const _counterSvc = () => require('../services/transitCounterSaleService');
+
+// GET /api/business-os/transit/counter/setup — what the counter can do here:
+// whether tickets can go by SMS (the admin switch AND this business's SMS
+// channel).
+router.get('/transit/counter/setup', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const [settings, config] = await Promise.all([
+        prisma.globalSettings.findUnique({ where: { id: 1 }, select: { rideCounterSmsEnabled: true } }),
+        prisma.businessMessagingConfig.findUnique({ where: { businessProfileId: bpId }, select: { smsConnected: true } }),
+    ]);
+    const smsSwitch = !!(settings && settings.rideCounterSmsEnabled);
+    const smsConnected = !!(config && config.smsConnected);
+    res.json({
+        success: true,
+        currency: 'GHS',
+        paidBy: ['CASH', 'WALLET'],
+        sms: { available: smsSwitch && smsConnected, adminSwitch: smsSwitch, channelConnected: smsConnected },
+    });
+}));
+
+// GET /api/business-os/transit/counter/trips?date=YYYY-MM-DD — this
+// business's departures still on sale that day (default: today), in cedis.
+router.get('/transit/counter/trips', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const raw = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date) ? req.query.date : null;
+    const day = raw ? new Date(`${raw}T00:00:00.000Z`) : new Date(new Date().toISOString().slice(0, 10) + 'T00:00:00.000Z');
+    if (Number.isNaN(day.getTime())) return res.status(400).json({ success: false, code: 'BAD_DATE', message: 'Use a date like 2026-12-24.' });
+    const next = new Date(day.getTime() + 24 * 60 * 60 * 1000);
+    const now = new Date();
+    const trips = await prisma.transitTrip.findMany({
+        where: {
+            businessProfileId: bpId,
+            departureAt: { gte: day > now ? day : now, lt: next },
+            status: { notIn: ['CANCELLED', 'DEPARTED', 'ARRIVED', 'COMPLETED'] },
+        },
+        orderBy: { departureAt: 'asc' },
+        select: {
+            id: true, routeName: true, origin: true, destination: true, departureAt: true, status: true,
+            availableSeats: true, fareGhs: true,
+            vehicle: { select: { capacity: true, licensePlate: true, type: true } },
+        },
+    });
+    const fares = require('../services/transitFares');
+    res.json({
+        success: true,
+        trips: trips.map((t) => {
+            const fareGhs = fares.ghsOrNull(t.fareGhs);
+            return {
+                id: t.id, routeName: t.routeName || null, origin: t.origin, destination: t.destination,
+                departureAt: t.departureAt, status: t.status, availableSeats: t.availableSeats,
+                capacity: t.vehicle ? t.vehicle.capacity : null,
+                vehicle: t.vehicle ? { licensePlate: t.vehicle.licensePlate || null, type: t.vehicle.type || null } : null,
+                // A trip with no cedi fare cannot be sold at the counter.
+                fareGhs: fareGhs ? fareGhs.toFixed(2) : null,
+                sellable: !!fareGhs,
+            };
+        }),
+    });
+}));
+
+// GET /api/business-os/transit/counter/trips/:id/seats — the seat map as the
+// app sees it (taken, held, free), the agent's own hold marked, cedi fares.
+router.get('/transit/counter/trips/:id/seats', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const trip = await prisma.transitTrip.findUnique({ where: { id: String(req.params.id) }, select: { businessProfileId: true } });
+    if (!trip || trip.businessProfileId !== bpId) return res.status(404).json({ success: false, code: 'NOT_FOUND', message: 'Trip not found.' });
+    const { getTripSeatAvailability } = require('../services/transitBookingService');
+    const out = await getTripSeatAvailability(prisma, { tripId: String(req.params.id), viewerId: req.user.id });
+    // Cedi only at the counter: the USDC figures are left out.
+    const seats = out.seats.map(({ fare, ...seat }) => seat);
+    res.json({
+        success: true,
+        tripId: out.tripId,
+        tripStatus: out.tripStatus || null,
+        currency: 'GHS',
+        availableCount: out.availableCount,
+        totalSeats: out.totalSeats,
+        seats,
+    });
+}));
+
+// POST /api/business-os/transit/counter/holds — hold seats while the buyer
+// pays cash. Body { tripId, seatIds }.
+router.post('/transit/counter/holds', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    try {
+        const hold = await _counterSvc().holdAtCounter(prisma, {
+            tripId: req.body && req.body.tripId, businessProfileId: bpId, sellerUserId: req.user.id, seatIds: req.body && req.body.seatIds,
+        });
+        res.status(201).json({ success: true, hold });
+    } catch (err) { _counterFail(res, err); }
+}));
+
+// DELETE /api/business-os/transit/counter/holds/:holdId — the agent lets
+// their own counter hold go.
+router.delete('/transit/counter/holds/:holdId', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    try {
+        const out = await _counterSvc().releaseCounterHold(prisma, { holdId: req.params.holdId, sellerUserId: req.user.id });
+        res.json({ success: true, ...out });
+    } catch (err) { _counterFail(res, err); }
+}));
+
+// POST /api/business-os/transit/counter/sales — sell seats for cash.
+// Body { tripId, seatIds, passengerNames?, buyerName, buyerPhone?, sendSms?,
+// expectedTotalGhs? }. Returns the booking, the printable ticket and the SMS
+// status.
+router.post('/transit/counter/sales', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const b = req.body || {};
+    try {
+        const out = await _counterSvc().sellForCash(prisma, {
+            tripId: b.tripId, businessProfileId: bpId, sellerUserId: req.user.id, seatIds: b.seatIds,
+            passengerNames: b.passengerNames, buyerName: b.buyerName, buyerPhone: b.buyerPhone,
+            sendSms: b.sendSms === true, expectedTotalGhs: b.expectedTotalGhs,
+        });
+        try {
+            require('../src/sockets/liveChannels').emitTrip(out.booking.tripId, { tripId: out.booking.tripId, seatsChanged: true });
+        } catch (_) { /* the live channel is best effort */ }
+        res.status(201).json({ success: true, booking: { id: out.booking.id, bookingRef: out.booking.bookingRef, status: out.booking.status }, ticket: out.ticket, sms: out.sms });
+    } catch (err) { _counterFail(res, err); }
+}));
+
+// POST /api/business-os/transit/counter/wallet-holds — hold seats in a
+// passenger's name (AZM-ID) for them to pay from their own wallet in the
+// app. Body { tripId, seatIds, azamanId }.
+router.post('/transit/counter/wallet-holds', requirePermission('transit.counter.sell'),
+    require('../middleware/rateLimitMiddleware').counterHoldAgentLimiter,
+    require('../middleware/rateLimitMiddleware').counterHoldPassengerLimiter, wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const b = req.body || {};
+    try {
+        const out = await _counterSvc().holdForPassenger(prisma, {
+            tripId: b.tripId, businessProfileId: bpId, sellerUserId: req.user.id, seatIds: b.seatIds, azamanId: b.azamanId,
+            notify: req.app.get('notificationService'),
+        });
+        res.status(201).json({ success: true, ...out });
+    } catch (err) { _counterFail(res, err); }
+}));
+
+// GET /api/business-os/transit/counter/sales/:bookingId/ticket — the ticket
+// again, to reprint. POST …/ticket/sms sends it by SMS again.
+router.get('/transit/counter/sales/:bookingId/ticket', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    try {
+        const out = await _counterSvc().counterTicket(prisma, { bookingId: req.params.bookingId, businessProfileId: bpId });
+        res.json({ success: true, ticket: out.ticket });
+    } catch (err) { _counterFail(res, err); }
+}));
+
+router.post('/transit/counter/sales/:bookingId/ticket/sms', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    try {
+        const out = await _counterSvc().counterTicket(prisma, { bookingId: req.params.bookingId, businessProfileId: bpId, sendSms: true });
+        res.json({ success: true, ticket: out.ticket, sms: out.sms });
+    } catch (err) { _counterFail(res, err); }
+}));
+
+// POST /api/business-os/transit/manifests/board-ticket — the conductor boards
+// a counter ticket by its QR or its booking ref and code. Body { ticket } or
+// { bookingRef, code }, with scannedAt when a phone scanned it offline.
+router.post('/transit/manifests/board-ticket', requirePermission('transit.manifests.manage'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const b = req.body || {};
+    try {
+        const out = await _counterSvc().boardCounterTicket(prisma, {
+            businessProfileId: bpId, ticket: b.ticket, bookingRef: b.bookingRef, code: b.code, actorUserId: req.user.id,
+            scannedAt: b.scannedAt,
+        });
+        res.json(out);
+    } catch (err) { _counterFail(res, err); }
 }));
 
 // POST /api/business-os/transit/trips/:id/cancel — cancel trip with refund handling

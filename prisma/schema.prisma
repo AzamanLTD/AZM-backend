@@ -1561,6 +1561,10 @@ model GlobalSettings {
   /// Ride: a conductor's Arrived settles the trip this many minutes after the
   /// arrival, unless a manager settles it sooner (admin-settable).
   rideSettleDelayMinutes Int @default(60)
+  /// Ride: tickets sold at the station counter can be sent by SMS. OFF
+  /// (default): the ticket is printed only. ON: the SMS is queued in the
+  /// business's message log; no provider is called from the sale.
+  rideCounterSmsEnabled  Boolean @default(false)
   // Cedi store purchases paid from the native cedi wallet into a GHS escrow.
   // OFF (default): creating or funding a GHS escrow is refused with 503
   // NATIVE_GHS_PURCHASE_DISABLED and nothing is written. Release, refund and
@@ -4252,7 +4256,10 @@ model TransitBooking {
   id                String               @id @default(uuid())
   businessProfileId String
   vehicleId         String?
-  customerId        Int
+  /// The passenger's account. NULL for a ticket sold at the station counter
+  /// to someone without the app (metadata.channel = 'COUNTER'; the buyer's
+  /// name and phone are in metadata.buyer).
+  customerId        Int?
   status            TransitBookingStatus @default(PENDING)
   pickupAddress     String               @db.VarChar(255)
   dropoffAddress    String               @db.VarChar(255)
@@ -4281,7 +4288,7 @@ model TransitBooking {
 
   businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   vehicle         TransitVehicle? @relation(fields: [vehicleId], references: [id], onDelete: SetNull)
-  customer        User            @relation("TransitBookingCustomer", fields: [customerId], references: [id])
+  customer        User?           @relation("TransitBookingCustomer", fields: [customerId], references: [id], onDelete: Restrict)
 
   createdAt         DateTime             @default(now())
   updatedAt         DateTime             @updatedAt
@@ -5224,6 +5231,10 @@ model TransitSeatHold {
   /// The seats held together share one holdGroup (the hold id the app sees).
   holdGroup  String   @db.VarChar(36)
   expiresAt  DateTime
+  /// A counter agent who held these seats in the passenger's name for the
+  /// passenger to pay from their own wallet: the booking that uses the hold
+  /// is a counter sale (metadata.channel = 'COUNTER', soldBy).
+  soldById   Int?
   createdAt  DateTime @default(now())
 
   trip TransitTrip @relation(fields: [tripId], references: [id], onDelete: Cascade)
@@ -5242,6 +5253,9 @@ model TransitSeatHoldTally {
   tripId      String
   customerId  Int
   holds       Int      @default(0)
+  // Holds a counter agent made in this passenger's name for wallet pay
+  // (capped per trip apart from the passenger's own). rideCounterDdl.js.
+  counterHolds Int     @default(0)
   firstHeldAt DateTime @default(now())
   lastHeldAt  DateTime @default(now())
 

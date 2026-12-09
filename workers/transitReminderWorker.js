@@ -47,6 +47,9 @@ const sweepTransitReminders = async (prisma) => {
             status: 'CONFIRMED',
             trip: { departureAt: { gte: windowStart, lte: windowEnd } },
             reminderSentAt: null, // haven't sent a reminder yet
+            // A counter ticket sold to someone without the app has no
+            // account to remind (they hold a printed or SMS ticket).
+            customerId: { not: null },
         },
         include: {
             trip: {

@@ -292,10 +292,10 @@ const sweepNoShowTransitBookings = async (prisma) => {
             if (outcome.action === 'PENALTY_CHARGED' || outcome.action === 'NO_SHOW_NO_PENALTY') {
                 try {
                     const { recordBookingOutcome } = require('../services/customerTrustScoreService');
-                    await recordBookingOutcome(prisma, {
-                        customerId: outcome.customerId || (await prisma.transitBooking.findUnique({ where: { id: booking.id }, select: { customerId: true } })).customerId,
-                        outcome: 'NO_SHOW'
-                    });
+                    const cid = outcome.customerId || (await prisma.transitBooking.findUnique({ where: { id: booking.id }, select: { customerId: true } })).customerId;
+                    // A counter ticket sold to someone without the app has no
+                    // account to score.
+                    if (cid != null) await recordBookingOutcome(prisma, { customerId: cid, outcome: 'NO_SHOW' });
                 } catch (e) {
                     logger.error(`[noShowWorker] Trust score update failed for transit booking ${booking.id}:`, e.message);
                 }

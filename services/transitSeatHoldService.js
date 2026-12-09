@@ -27,6 +27,15 @@
 //     (TransitSeatHoldTally); after MAX_FRESH_HOLDS_PER_TRIP the passenger can
 //     still book, but not hold again. Booking clears the count.
 //   • The hold route is rate-limited per person (seatHoldLimiter).
+//
+// The station counter (services/transitCounterSaleService) uses the same
+// holds, so a seat held or sold at the counter is held or sold in the app too:
+//   • An agent holds seats in their own name while the buyer pays cash. The
+//     fresh-hold cap is for passengers and does not apply to staff selling
+//     (`counter`); each agent still has one hold per trip at a time.
+//   • An agent can hold seats in a passenger's name for the passenger to pay
+//     from their own wallet in the app (`soldById` = the agent). The booking
+//     that uses that hold is recorded as a counter sale.
 // =============================================================================
 'use strict';
 
@@ -36,6 +45,9 @@ const { bookableSeatIds } = require('./transitSeatLayout');
 const HOLD_MINUTES = 8;
 const MAX_SEATS_PER_HOLD = 10;
 const MAX_FRESH_HOLDS_PER_TRIP = 3;
+// Holds a counter agent may make in one passenger's name on one trip (wallet
+// pay at the counter), counted apart from the passenger's own.
+const MAX_COUNTER_HOLDS_PER_PASSENGER_PER_TRIP = 3;
 const CLOSED_TRIP_STATUSES = ['CANCELLED', 'DEPARTED', 'COMPLETED', 'ARRIVED'];
 
 const _err = (code, message, httpStatus = 409, extra = {}) =>
@@ -74,11 +86,22 @@ const assertSeatsFree = async (db, { tripId, seatIds, customerId, now = new Date
 /**
  * Inside a booking's transaction, AFTER it holds the trip row: refuse seats
  * another passenger holds; use up this passenger's holds on the trip.
+ * Returns { soldById }: the counter agent who held these seats for the
+ * passenger (a live hold covering every booked seat), or null.
  */
 const consumeForBookingTx = async (tx, { tripId, seatIds, customerId, now = new Date() }) => {
     await assertSeatsFree(tx, { tripId, seatIds, customerId, now });
+    const mine = await tx.transitSeatHold.findMany({
+        where: { tripId, customerId, ..._live(now) },
+        select: { seatId: true, soldById: true },
+    });
+    const bySeat = new Map(mine.map((h) => [h.seatId, h.soldById]));
+    const agents = new Set(seatIds.map((id) => (bySeat.has(id) ? bySeat.get(id) : null)));
+    const [only] = [...agents];
+    const soldById = agents.size === 1 && only != null ? only : null;
     await tx.transitSeatHold.deleteMany({ where: { tripId, customerId } });
     await tx.transitSeatHoldTally.deleteMany({ where: { tripId, customerId } });
+    return { soldById };
 };
 
 /**
@@ -88,7 +111,8 @@ const consumeForBookingTx = async (tx, { tripId, seatIds, customerId, now = new 
  * (429) after MAX_FRESH_HOLDS_PER_TRIP on this trip. Returns { id, tripId,
  * seatIds, expiresAt, minutes }.
  */
-const holdSeats = async (prisma, { tripId, customerId, seatIds, now = () => new Date() }) => {
+const holdSeats = async (prisma, { tripId, customerId, seatIds, now = () => new Date(), counter = false, soldById = null }) => {
+    if (!customerId) throw _err('BAD_REQUEST', 'A holder is required.', 400);
     if (!tripId) throw _err('BAD_REQUEST', 'tripId is required.', 400);
     if (!Array.isArray(seatIds) || seatIds.length === 0) throw _err('BAD_REQUEST', 'Pick at least one seat.', 400);
     if (seatIds.some((s) => typeof s !== 'string' || !s.trim())) throw _err('BAD_REQUEST', 'Seat ids must be text.', 400);
@@ -131,13 +155,43 @@ const holdSeats = async (prisma, { tripId, customerId, seatIds, now = () => new 
             const current = await tx.transitSeatHold.findFirst({
                 where: { tripId, customerId, ..._live(at) },
                 orderBy: { expiresAt: 'asc' },
-                select: { holdGroup: true, expiresAt: true },
+                select: { holdGroup: true, expiresAt: true, soldById: true },
             });
+            // An agent holding in a passenger's name replaces only an earlier
+            // counter hold: the passenger's own hold in the app is theirs.
+            if (soldById != null && current && current.soldById == null) {
+                throw _err('SEATS_HELD',
+                    'This passenger is holding seats on this coach in their app. Ask them to book or let those go first.',
+                    409, { seats: [] });
+            }
             let holdGroup;
             let expiresAt;
-            if (current) {
+            if (current && soldById == null) {
                 holdGroup = current.holdGroup;
                 expiresAt = current.expiresAt;
+            } else if (counter && soldById != null) {
+                // An agent in a passenger's name: capped per passenger per trip.
+                const tally = await tx.transitSeatHoldTally.findUnique({
+                    where: { tripId_customerId: { tripId, customerId } },
+                    select: { counterHolds: true },
+                });
+                if (tally && tally.counterHolds >= MAX_COUNTER_HOLDS_PER_PASSENGER_PER_TRIP) {
+                    throw _err('HOLD_LIMIT',
+                        `Seats on this coach have been held for this passenger ${tally.counterHolds} times. They can book in the app, or pay cash.`,
+                        429);
+                }
+                await tx.transitSeatHoldTally.upsert({
+                    where: { tripId_customerId: { tripId, customerId } },
+                    create: { tripId, customerId, holds: 0, counterHolds: 1, firstHeldAt: at, lastHeldAt: at },
+                    update: { counterHolds: { increment: 1 }, lastHeldAt: at },
+                });
+                holdGroup = randomUUID();
+                expiresAt = new Date(at.getTime() + HOLD_MINUTES * 60 * 1000);
+            } else if (counter) {
+                // Staff at the counter: a fresh hold each time, never counted
+                // against a passenger's cap.
+                holdGroup = randomUUID();
+                expiresAt = new Date(at.getTime() + HOLD_MINUTES * 60 * 1000);
             } else {
                 // A fresh hold: counted, and capped per passenger per trip.
                 const tally = await tx.transitSeatHoldTally.findUnique({
@@ -163,7 +217,7 @@ const holdSeats = async (prisma, { tripId, customerId, seatIds, now = () => new 
             await tx.transitSeatHold.deleteMany({ where: { tripId, seatId: { in: seatIds }, expiresAt: { lte: at } } });
 
             await tx.transitSeatHold.createMany({
-                data: seatIds.map((seatId) => ({ tripId, seatId, customerId, holdGroup, expiresAt })),
+                data: seatIds.map((seatId) => ({ tripId, seatId, customerId, holdGroup, expiresAt, ...(soldById != null ? { soldById } : {}) })),
             });
             const minutes = Math.max(0, Math.ceil((expiresAt.getTime() - at.getTime()) / 60000));
             return { id: holdGroup, tripId, seatIds: [...seatIds], expiresAt, minutes };
@@ -190,6 +244,6 @@ const sweepExpiredHolds = async (prisma, { now = new Date() } = {}) => {
 };
 
 module.exports = {
-    HOLD_MINUTES, MAX_SEATS_PER_HOLD, MAX_FRESH_HOLDS_PER_TRIP, liveHolds, assertSeatsFree, consumeForBookingTx,
+    HOLD_MINUTES, MAX_SEATS_PER_HOLD, MAX_FRESH_HOLDS_PER_TRIP, MAX_COUNTER_HOLDS_PER_PASSENGER_PER_TRIP, liveHolds, assertSeatsFree, consumeForBookingTx,
     holdSeats, releaseHold, sweepExpiredHolds,
 };

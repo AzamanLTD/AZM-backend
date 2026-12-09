@@ -97,7 +97,11 @@ const _bookingView = (booking, { trip, customer, seats, escrowStatus, policy, no
     const boarding = meta.boarding ? _obj(meta.boarding) : null;
     const payout = meta.payout ? _obj(meta.payout) : null;
     const inWindow = dep != null && now >= dep - TRANSIT_WINDOW_MS && now <= dep + TRANSIT_WINDOW_MS;
-    const payment = paymentOf(escrowStatus);
+    const counterCash = meta.channel === 'COUNTER' && meta.paidBy === 'CASH';
+    // A counter ticket paid in cash: the operator holds the money, there is
+    // no Azaman fare to hold or release.
+    const payment = counterCash ? 'CASH' : paymentOf(escrowStatus);
+    const buyer = _obj(meta.buyer);
     return {
         id: booking.id,
         bookingRef: booking.bookingRef,
@@ -108,8 +112,15 @@ const _bookingView = (booking, { trip, customer, seats, escrowStatus, policy, no
         departureAt: dep != null ? new Date(dep) : null,
         seats: (seats || []).map((s) => ({ seatId: s.seatId, passengerName: s.passengerName || null })),
         amountUsdc: Number(booking.amountUsdc),
+        // The cedi fare (a cedi booking, a counter ticket); null when the
+        // booking has none, never 0.
+        amountGhs: booking.amountGhs != null ? Number(booking.amountGhs).toFixed(2) : null,
         payment,
-        paid: payment === 'HELD' || payment === 'PAID_OUT' || payment === 'REPORTED',
+        paid: payment === 'HELD' || payment === 'PAID_OUT' || payment === 'REPORTED' || payment === 'CASH',
+        channel: meta.channel === 'COUNTER' ? 'COUNTER' : 'APP',
+        // A walk-up buyer without the app: their name (and nothing else) for
+        // the conductor; they board by the ticket code.
+        buyerName: booking.customerId == null ? (buyer.name || null) : null,
         passenger: passengerCard(customer, { withDetails: true }),
         boarding: boarding ? {
             method: boarding.method || null,
@@ -120,7 +131,8 @@ const _bookingView = (booking, { trip, customer, seats, escrowStatus, policy, no
         boardingWindow: dep != null
             ? { opensAt: new Date(dep - TRANSIT_WINDOW_MS), closesAt: new Date(dep + TRANSIT_WINDOW_MS) }
             : null,
-        canBoardById: booking.status === 'CONFIRMED' && inWindow && policy.allowIdCheck,
+        canBoardById: booking.status === 'CONFIRMED' && inWindow && policy.allowIdCheck && booking.customerId != null,
+        canBoardByTicket: booking.status === 'CONFIRMED' && inWindow && counterCash,
     };
 };
 
@@ -128,11 +140,12 @@ const _bookingView = (booking, { trip, customer, seats, escrowStatus, policy, no
 const _views = async (prisma, bookings, { policy, now, trip: knownTrip = null }) => {
     if (bookings.length === 0) return [];
     const ids = bookings.map((b) => b.id);
-    const customerIds = [...new Set(bookings.map((b) => b.customerId))];
+    // A counter ticket sold to someone without the app has no account.
+    const customerIds = [...new Set(bookings.map((b) => b.customerId).filter((id) => id != null))];
     const escrowIds = bookings.map((b) => b.escrowId).filter(Boolean);
     const tripIds = knownTrip ? [] : [...new Set(bookings.map((b) => b.tripId).filter(Boolean))];
     const [customers, seats, escrows, trips] = await Promise.all([
-        prisma.user.findMany({ where: { id: { in: customerIds } }, select: PASSENGER_SELECT }),
+        customerIds.length ? prisma.user.findMany({ where: { id: { in: customerIds } }, select: PASSENGER_SELECT }) : [],
         prisma.transitBookingSeat.findMany({ where: { bookingId: { in: ids } }, select: { bookingId: true, seatId: true, passengerName: true } }),
         escrowIds.length
             ? prisma.smartEscrow.findMany({ where: { id: { in: escrowIds } }, select: { id: true, status: true } })
@@ -195,7 +208,8 @@ const buildTripManifest = async (prisma, { tripId, businessProfileId, now = Date
             bookingRef: p.bookingRef,
             status: p.status,
             azamanId: p.passenger ? p.passenger.azamanId : null,
-            displayName: p.passenger ? (p.passenger.displayName || p.passenger.username) : null,
+            displayName: p.passenger ? (p.passenger.displayName || p.passenger.username) : (p.buyerName || null),
+            channel: p.channel,
         })))
         .sort(_seatOrder);
     const count = (...st) => passengers.filter((p) => st.includes(p.status)).length;
@@ -289,6 +303,9 @@ const boardByIdCheck = async (prisma, { bookingId, businessProfileId, actorUserI
         if (!profile) throw notFound();
         if (!transitBoardingPolicy(profile).allowIdCheck) {
             throw _err('ID_CHECK_DISABLED', 'Your business boards by QR code only. You can change this in boarding settings.', 409);
+        }
+        if (booking.customerId == null) {
+            throw _err('COUNTER_TICKET', 'This ticket was sold at the counter. Board it by scanning the ticket code.', 409);
         }
         const customer = await tx.user.findUnique({ where: { id: booking.customerId }, select: { id: true, azamanId: true } });
         if (!customer || normalizeAzamanId(customer.azamanId || '') !== given) {

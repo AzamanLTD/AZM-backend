@@ -240,7 +240,7 @@ const noticeText = (trip, notice) => {
 
 /** After the commit: tells every passenger with a live booking. Never throws. */
 const tellPassengers = async (prisma, result, { notify } = {}) => {
-    if (!result || !result.notice) return { told: 0, failed: 0 };
+    if (!result || !result.notice) return { told: 0, failed: 0, bySms: 0, notReached: 0 };
     const { title, body } = noticeText(result.trip, result.notice);
     const { notifyTripPassengers } = require('./transitPassengerNotice');
     return notifyTripPassengers(prisma, {
