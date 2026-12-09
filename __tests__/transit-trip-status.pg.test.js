@@ -15,6 +15,12 @@
 //   T4. A departed or arrived coach takes no hold and no booking.
 //   T5. Two phones tapping "departed" at once: one applies, one is refused.
 //   T6. Another business cannot tap this trip.
+//   T8. Arrived is refused sooner than the set minimum after the coach left
+//       (admin-settable); an arrival records when the trip settles.
+//
+// Arrived needs the coach to have left at least
+// GlobalSettings.rideArrivalMinMinutes ago (10 by default), so the journeys
+// here leave half an hour before they arrive.
 // =============================================================================
 
 const { PrismaClient, Prisma } = require('@prisma/client');
@@ -81,6 +87,7 @@ run('ride trip status taps (PostgreSQL)', () => {
 
     const notes = (userId, tripId) => db.notification.findMany({ where: { userId }, orderBy: { createdAt: 'asc' } })
         .then((rows) => rows.filter((n) => n.actionPayload && n.actionPayload.tripId === tripId));
+    const HALF_AN_HOUR_AGO = () => new Date(Date.now() - 30 * 60000).toISOString();
     const tap = (s, body, now) => status.applyTripStatus(db, {
         tripId: s.trip.id, businessProfileId: s.biz.id, body, actorUserId: s.owner.id, ...(now ? { now } : {}),
     });
@@ -135,7 +142,7 @@ run('ride trip status taps (PostgreSQL)', () => {
         // Boarding under way stays boarding when it runs late.
         const late = await tap(s, { status: 'DELAYED', minutes: 10, reason: 'Waiting for a passenger', eventId: `ev-${s.tag}-2` });
         expect(late.trip.status).toBe('BOARDING');
-        const dep = await tap(s, { status: 'DEPARTED', eventId: `ev-${s.tag}-3`, at: new Date(Date.now() - 60000).toISOString() });
+        const dep = await tap(s, { status: 'DEPARTED', eventId: `ev-${s.tag}-3`, at: HALF_AN_HOUR_AGO() });
         expect(dep.trip.status).toBe('DEPARTED');
         expect(dep.trip.metadata.departedAt).toBeTruthy();
         await status.tellPassengers(db, dep);
@@ -165,7 +172,7 @@ run('ride trip status taps (PostgreSQL)', () => {
     test('T4: a coach that has left or arrived takes no hold and no booking', async () => {
         const s = await seed();
         await db.transitBookingSeat.deleteMany({ where: { bookingId: s.solo.id } });
-        await tap(s, { status: 'DEPARTED' });
+        await tap(s, { status: 'DEPARTED', at: HALF_AN_HOUR_AGO() });
         await expect(holds.holdSeats(db, { tripId: s.trip.id, customerId: s.student.id, seatIds: ['1D'] }))
             .rejects.toMatchObject({ httpStatus: 409 });
         await tap(s, { status: 'ARRIVED' });
@@ -215,7 +222,7 @@ run('ride trip status taps (PostgreSQL)', () => {
         });
         expect(late.delay.expectedDepartureAt).toBe(late.departureAt);
 
-        await tap(s, { status: 'DEPARTED', eventId: `ev-${s.tag}-j2` });
+        await tap(s, { status: 'DEPARTED', eventId: `ev-${s.tag}-j2`, at: HALF_AN_HOUR_AGO() });
         const left = await mine();
         expect(left.status).toBe('DEPARTED');
         expect(left.departedAt).toEqual(expect.any(String));
@@ -224,5 +231,29 @@ run('ride trip status taps (PostgreSQL)', () => {
         const done = await mine();
         expect(done).toMatchObject({ status: 'ARRIVED', delay: null });
         expect(done.arrivedAt).toEqual(expect.any(String));
+    });
+    test('T8: arrived too soon after leaving is refused; the minimum and the settle wait are admin-settable', async () => {
+        const gs = await db.globalSettings.upsert({ where: { id: 1 }, update: {}, create: { id: 1 } });
+        const previous = { min: gs.rideArrivalMinMinutes, delay: gs.rideSettleDelayMinutes };
+        expect(previous).toEqual({ min: 10, delay: 60 });
+        try {
+            const s = await seed();
+            const leftAt = new Date(Date.now() - 5 * 60000);
+            await tap(s, { status: 'DEPARTED', eventId: `ev-${s.tag}-m1`, at: leftAt.toISOString() });
+            const tooSoon = await tap(s, { status: 'ARRIVED', eventId: `ev-${s.tag}-m2` }).catch((e) => e);
+            expect(tooSoon).toMatchObject({ code: 'ARRIVED_TOO_SOON', httpStatus: 409, trip: { id: s.trip.id, status: 'DEPARTED' } });
+            expect(tooSoon.earliestAt).toBe(new Date(leftAt.getTime() + 10 * 60000).toISOString());
+            const still = await db.transitTrip.findUnique({ where: { id: s.trip.id } });
+            expect(still.status).toBe('DEPARTED');
+            expect(still.metadata.statusLog.map((e) => e.event)).toEqual(['DEPARTED']);
+
+            await db.globalSettings.update({ where: { id: 1 }, data: { rideArrivalMinMinutes: 3, rideSettleDelayMinutes: 15 } });
+            const arr = await tap(s, { status: 'ARRIVED', eventId: `ev-${s.tag}-m3` });
+            expect(arr.trip.status).toBe('ARRIVED');
+            const arrivedAt = new Date(arr.trip.metadata.arrivedAt).getTime();
+            expect(new Date(arr.trip.metadata.settleAfter).getTime()).toBe(arrivedAt + 15 * 60000);
+        } finally {
+            await db.globalSettings.update({ where: { id: 1 }, data: { rideArrivalMinMinutes: previous.min, rideSettleDelayMinutes: previous.delay } });
+        }
     });
 });

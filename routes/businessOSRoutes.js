@@ -2005,7 +2005,11 @@ router.post('/transit/trips/:id/status', requirePermission(['transit.trips.manag
         });
     } catch (err) {
         if (err && err.code && err.httpStatus) {
-            return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message, ...(err.trip ? { trip: err.trip } : {}) });
+            return res.status(err.httpStatus).json({
+                success: false, code: err.code, message: err.message,
+                ...(err.trip ? { trip: err.trip } : {}),
+                ...(err.earliestAt ? { earliestAt: err.earliestAt } : {}),
+            });
         }
         throw err;
     }
@@ -2017,20 +2021,90 @@ router.post('/transit/trips/:id/status', requirePermission(['transit.trips.manag
             logger.warn({ err: err.message, tripId: result.trip.id }, '[transit/status] passenger notice failed');
         }
     }
+    // Arrived: the operator's money for the trip settles in one go
+    // (services/transitTripSettlement). Straight away only for someone who
+    // manages trips; a conductor's Arrived settles at metadata.settleAfter
+    // (workers/transitSettlementWorker), unless a manager settles sooner. A
+    // failure here never undoes the arrival; Settle trip runs it again.
+    let settlement = null;
+    const perms = Array.isArray(req.resolvedPermissions) ? req.resolvedPermissions : [];
+    const managesTrips = perms.includes('*') || perms.includes('transit.trips.manage');
+    if (!result.replayed && result.event === 'ARRIVED' && !managesTrips) {
+        const after = result.trip.metadata && result.trip.metadata.settleAfter;
+        settlement = { scheduled: true, settleAfter: after || null };
+    } else if (!result.replayed && result.event === 'ARRIVED') {
+        try {
+            const { settleTrip } = require('../services/transitTripSettlement');
+            const s = await settleTrip(prisma, { tripId: result.trip.id, businessProfileId: bpId, actorUserId: req.user.id });
+            settlement = { settled: s.settled.length, failed: s.settled.filter((x) => x.outcome === 'FAILED').length, money: s.report.money };
+        } catch (err) {
+            logger.warn({ err: err.message, tripId: result.trip.id }, '[transit/status] settlement on arrival failed');
+        }
+    }
     const { metadata, ...trip } = result.trip;
     const meta = metadata && typeof metadata === 'object' ? metadata : {};
     res.json({
         success: true,
         replayed: result.replayed,
         passengersTold: told ? told.told : 0,
+        settlement,
         trip: {
             ...trip,
             delay: meta.delay || null,
             boardingAt: meta.boardingAt || null,
             departedAt: meta.departedAt || null,
             arrivedAt: meta.arrivedAt || null,
+            settleAfter: meta.settleAfter || null,
         },
     });
+}));
+
+// POST /api/business-os/transit/trips/:id/settle — settle an arrived trip
+// again (bookings boarded or fixed after the first run). Safe to repeat.
+router.post('/transit/trips/:id/settle', requirePermission('transit.trips.manage'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const { settleTrip } = require('../services/transitTripSettlement');
+    try {
+        const result = await settleTrip(prisma, { tripId: req.params.id, businessProfileId: bpId, actorUserId: req.user.id });
+        res.json({ success: true, ...result });
+    } catch (err) {
+        if (err && err.code && err.httpStatus) return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+        throw err;
+    }
+}));
+
+// GET /api/business-os/transit/trips/:id/report — seats filled, app vs
+// counter, boarded and not, and the trip's money in cedis.
+router.get('/transit/trips/:id/report', requirePermission(['transit.trips.view', 'transit.trips.manage']), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const { tripReport } = require('../services/transitTripSettlement');
+    try {
+        res.json({ success: true, report: await tripReport(prisma, { tripId: req.params.id, businessProfileId: bpId }) });
+    } catch (err) {
+        if (err && err.code && err.httpStatus) return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+        throw err;
+    }
+}));
+
+// GET /api/business-os/transit/manifests/:tripId/export — the passenger list
+// as CSV (one row per seat), to print or open in a spreadsheet.
+router.get('/transit/manifests/:tripId/export', requirePermission('transit.manifests.view'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const { manifestCsv } = require('../services/transitTripSettlement');
+    try {
+        const csv = await manifestCsv(prisma, { tripId: req.params.tripId, businessProfileId: bpId });
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="passengers-${String(req.params.tripId).replace(/[^A-Za-z0-9_-]/g, '')}.csv"`);
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(csv);
+    } catch (err) {
+        const status = err && (err.httpStatus || err.status);
+        if (status) return res.status(status).json({ success: false, code: err.code, message: err.message });
+        throw err;
+    }
 }));
 
 // POST /api/business-os/transit/trips/:id/cancel — cancel trip with refund handling
