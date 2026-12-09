@@ -138,7 +138,11 @@ const sweepNoShowTransitBookings = async (prisma) => {
                     const escrow = fresh.escrow;
                     const penaltyPct = fresh.noShowPenaltyPct != null ? Number(fresh.noShowPenaltyPct) : null;
                     const penaltyFlatUsdc = fresh.noShowPenaltyUsdc != null ? Number(fresh.noShowPenaltyUsdc) : null;
-                    const hasPenalty = (penaltyPct != null && penaltyPct > 0) || (penaltyFlatUsdc != null && penaltyFlatUsdc > 0);
+                    // A cedi seat (currency GHS escrow) takes only a percentage
+                    // penalty: a flat penalty is a USDC amount.
+                    const cediSeat = !!(fresh.escrow && fresh.escrow.currency === 'GHS');
+                    const hasPenalty = (penaltyPct != null && penaltyPct > 0)
+                        || (!cediSeat && penaltyFlatUsdc != null && penaltyFlatUsdc > 0);
 
                     if (escrow && CUSTODY_STATES.has(escrow.status)) {
                         // Funds are in dispute custody — a human owns this escrow.

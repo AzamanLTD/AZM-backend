@@ -10,6 +10,14 @@ const { randomBytes } = require('crypto');
 const { EMPLOYEE_PEER_SELECT } = require('./employeeFields');
 const roomAvailability = require('../hotelRoomAvailability');
 
+// The housekeeping tasks that clean a room (and the inspection of a clean):
+// only these put a CLEANING room back on sale (_freeAfterTask).
+// The task type is free text: any "..._CLEAN" a hotel uses (STAYOVER_CLEAN)
+// is a clean too. A repair (MAINTENANCE) or something brought to the room
+// (GUEST_TOWELS, GUEST_AMENITY) is not.
+const ROOM_CLEAN_TASKS = Object.freeze(['CHECKOUT_CLEAN', 'DAILY_REFRESH', 'DEEP_CLEAN', 'GUEST_HOUSEKEEPING', 'INSPECTION']);
+const isRoomClean = (taskType) => typeof taskType === 'string' && (ROOM_CLEAN_TASKS.includes(taskType) || /_CLEAN$/.test(taskType));
+
 class HotelOpsService {
     constructor(prisma) {
         this.prisma = prisma;
@@ -284,7 +292,7 @@ class HotelOpsService {
         });
         // Ticking the last item completes the task: the room moves on as
         // when /complete is used. It used to stay CLEANING, off sale.
-        if (completesNow) await this._freeCleanedRoom(task.roomId, businessProfileId, at);
+        if (completesNow) await this._freeAfterTask(task, businessProfileId, at);
         return updated;
     }
 
@@ -300,6 +308,20 @@ class HotelOpsService {
     // room's updatedAt: the room then records that this task's clean is what
     // put it on sale, until anything else writes to the room (a failed
     // inspection relies on it; see inspectHousekeeping).
+    // Only a clean puts a room back on sale: finishing a repair, towels or
+    // something brought to the room leaves the room as it is. And only the
+    // last open clean of the room does: with another clean still waiting or
+    // under way, the room stays CLEANING.
+    async _freeAfterTask(task, businessProfileId, completedAt = null) {
+        if (!task || !isRoomClean(task.taskType)) return { count: 0 };
+        const open = await this.prisma.hotelHousekeepingTask.findMany({
+            where: { businessProfileId, roomId: task.roomId, id: { not: task.id }, status: { in: ['PENDING', 'IN_PROGRESS'] } },
+            select: { id: true, taskType: true },
+        });
+        if (open.some((t) => isRoomClean(t.taskType))) return { count: 0 };
+        return this._freeCleanedRoom(task.roomId, businessProfileId, completedAt);
+    }
+
     async _freeCleanedRoom(roomId, businessProfileId, completedAt = null) {
         return this.prisma.hotelRoom.updateMany({
             where: { id: roomId, businessProfileId, status: 'CLEANING', currentReservationId: null },
@@ -328,7 +350,7 @@ class HotelOpsService {
             },
         });
 
-        await this._freeCleanedRoom(room.id, businessProfileId, at);
+        await this._freeAfterTask(task, businessProfileId, at);
 
         return updated;
     }
@@ -357,7 +379,7 @@ class HotelOpsService {
             // A passed inspection finishes the clean however the task got
             // here (an inspector may pass a task nobody marked complete): the
             // room moves on as with /complete. It used to stay CLEANING.
-            await this._freeCleanedRoom(task.roomId, businessProfileId);
+            await this._freeAfterTask(task, businessProfileId);
         } else {
             // If failed, reopen the task. The room comes off sale (back to
             // CLEANING) only when this task's clean is what put it on sale:
@@ -499,7 +521,7 @@ class HotelOpsService {
     }
 }
 
-module.exports = { HotelOpsService };
+module.exports = { HotelOpsService, ROOM_CLEAN_TASKS, isRoomClean };
 
 
 // ═══ RATE OVERRIDES (injected at module level) ═════════════════════════════
@@ -692,6 +714,20 @@ HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { cus
 const MOVE_ROOM_RETRY_LIMIT = 3;
 const isPgConflict = (error) => error?.code === 'P2034' || error?.code === 'P2028';
 
+/**
+ * When the room must be free: the stay's end, or, with late checkout taken
+ * (services/stayRequestService), that day at the late checkout time (UTC,
+ * Ghana time). A room move keeps it.
+ */
+function checkoutDueOf(reservation) {
+    const late = reservation?.metadata && typeof reservation.metadata === 'object' ? reservation.metadata.lateCheckout : null;
+    const m = late && typeof late.until === 'string' ? /^([01]\d|2[0-3]):([0-5]\d)$/.exec(late.until) : null;
+    if (!m || !reservation.endDatetime) return reservation.endDatetime;
+    const due = new Date(reservation.endDatetime);
+    due.setUTCHours(Number(m[1]), Number(m[2]), 0, 0);
+    return due;
+}
+
 HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, reason }, businessProfileId) {
     // r33/Wave1.2 — room-move concurrency authority.
     //
@@ -802,7 +838,7 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                         status: 'OCCUPIED',
                         currentReservationId: reservationId,
                         checkedInAt: reservation.checkedInAt || new Date(),
-                        checkoutDueAt: reservation.endDatetime,
+                        checkoutDueAt: checkoutDueOf(reservation),
                     },
                 });
                 if (claim.count === 0) throw new Error('New room is not available');

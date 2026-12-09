@@ -170,6 +170,19 @@ exports.listBookings = async (req, res) => {
             slice.forEach((b) => { b.payment = 'UNPAID'; });
         }
 
+        // Where each coach is (My trips): status, the crew's taps and a live
+        // delay, from the trip itself (transitTripStatusService.journeyOf).
+        const tripIds = [...new Set(slice.map(b => b.tripId).filter(Boolean))];
+        if (tripIds.length > 0) {
+            const { journeyOf } = require('../services/transitTripStatusService');
+            const trips = await prisma.transitTrip.findMany({
+                where: { id: { in: tripIds } },
+                select: { id: true, status: true, departureAt: true, arrivalAt: true, metadata: true },
+            });
+            const tripOf = new Map(trips.map(t => [t.id, t]));
+            slice.forEach((b) => { b.journey = b.tripId ? journeyOf(tripOf.get(b.tripId)) : null; });
+        }
+
         return res.status(200).json({ success: true, bookings: slice, hasMore, nextCursor });
     } catch (err) {
         logger.error({ err: err }, '[transit.listBookings] error');

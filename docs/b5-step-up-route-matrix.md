@@ -10,16 +10,16 @@ every mutation route (POST/PUT/PATCH/DELETE) in `routes/*.js` whose path
 matches a money term, plus an explicit list of value-moving routes whose paths
 carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 
-**Measured population: 146 in-scope routes.**
+**Measured population: 150 in-scope routes.**
 
 | class | count | meaning |
 |---|---|---|
 | GATED | 8 | carries `whenStepUpEnforced(requireActionStepUp(...))` |
 | CUSTOMER_GAP | 33 | moves customer value, no gate — recorded gap, may only shrink |
 | CUSTOMER_EXEMPT | 3 | moves value; step-up not required, economic reason recorded |
-| BUSINESS | 14 | KYB-scoped business operator on their own business |
+| BUSINESS | 15 | KYB-scoped business operator on their own business |
 | OPERATOR | 21 | admin/operator action — separate operator authorisation, never customer step-up |
-| NON_VALUE | 63 | matches a money term, moves no value |
+| NON_VALUE | 66 | matches a money term, moves no value |
 | WEBHOOK | 4 | provider callback; never customer-gated |
 
 `whenStepUpEnforced(...)` is a no-op unless `STEP_UP_ENFORCEMENT=on`.
@@ -94,7 +94,7 @@ economic reason it is still open.
 | `azm POST /spend/card-skin/purchase` | spends non-redeemable internal AZM reward points; no fiat/USDC exit rail exists |
 | `azm POST /spend/fee-discount` | spends non-redeemable internal AZM reward points; no fiat/USDC exit rail exists, so the economic loss is bounded to the reward balance |
 
-## 4. Business-operator routes (14)
+## 4. Business-operator routes (15)
 
 KYB-scoped business operators acting on their own business; membership and KYB
 are the boundary, not customer step-up.
@@ -112,6 +112,7 @@ are the boundary, not customer step-up.
 | `businessOS POST /pos/cash-sale` | KYB-scoped business operator acting on their own business; membership + KYB gated |
 | `businessOS POST /retail/purchase-orders` | KYB-scoped business operator acting on their own business; membership + KYB gated |
 | `businessOS PATCH /retail/purchase-orders/:id` | KYB-scoped business operator acting on their own business; membership + KYB gated |
+| `businessOS POST /transit/trips/:id/settle` | settles an arrived trip of the operator's own business: releases the fares already held for it to the operator (transit.trips.manage permission) |
 | `businessOSStayFolio POST /hotel/stays/:reservationId/charge-table` | KYB-scoped business operator acting on their own business; membership + KYB gated |
 | `businessOSStayFolio POST /hotel/stays/:reservationId/charges` | KYB-scoped business operator acting on their own business; membership + KYB gated |
 | `businessOSStayFolio POST /hotel/stays/:reservationId/settle-cash` | KYB-scoped business operator acting on their own business; membership + KYB gated |
@@ -145,13 +146,14 @@ separate operator authorisation.
 | `admin POST /withdrawals/:id/reject` | operator/admin action — needs separate operator authorisation, never customer step-up |
 | `admin POST /withdrawals/:id/resolve-review` | operator/admin action — needs separate operator authorisation, never customer step-up |
 
-## 6. Non-value matches (63)
+## 6. Non-value matches (66)
 
 | route | reason |
 |---|---|
 | `azm POST /spend/card-skin/equip` | equips an owned cosmetic; no balance change |
 | `bills POST /saved-accounts` | saves a bill account record; no funds move |
 | `businessDirectMessage POST /send` | does not move value |
+| `businessOS PATCH /catalog/sections/reorder` | does not move value |
 | `businessOS POST /employees/my-ewa-request` | creates an EWA request record; the payout is POST /ewa/withdraw |
 | `businessOS POST /employees/shifts/:shiftId/request-swap` | does not move value |
 | `businessOS POST /feedback` | does not move value |
@@ -177,6 +179,7 @@ separate operator authorisation.
 | `conversation POST /:conversationId/messages/:messageId/dispute-escrow` | flags a dispute; no balance change |
 | `deposit POST /fiat/initiate/moolre/otp` | OTP confirmation for the initiate above |
 | `deposit POST /validate-name` | name validation |
+| `dineIn POST /floor/tabs/:tabId/tickets/:orderId/decline` | a waiter declines an unconfirmed kitchen ticket on an open tab; nothing is charged, no value moves |
 | `dineIn POST /tabs/:tabId/request-bill` | asks the restaurant for the bill (a notification); no value moves |
 | `friend POST /request` | does not move value |
 | `friend PUT /request/:id/accept` | does not move value |
@@ -205,6 +208,7 @@ separate operator authorisation.
 | `sharedBill POST /requests/:requestId/cancel` | the sender takes back a bill sent to a friend; no value moves |
 | `sharedBill POST /requests/:requestId/decline` | the friend declines a bill sent to them; no value moves |
 | `showcase POST /reorder` | does not move value |
+| `stay POST /:reservationId/requests` | creates a housekeeping task for the room of the stay; no money |
 | `susu POST /:id/contract/accept` | accepts a contract |
 | `susu POST /groups` | creates a susu group record |
 | `susu POST /groups/:id/cancel` | does not move value |

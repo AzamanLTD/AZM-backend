@@ -434,4 +434,7 @@ module.exports = {
     stayPayCurrency, stayFeeGhs,
     priceStay, bookPaidStay, isPaidReservation, qrCheckInRequiredError, assertDatesMovableTx,
     STAY_ESCROW_GRACE_DAYS, MAX_STAY_NIGHTS, HELD_ESCROW_STATUSES,
+    // The business's booking lock key namespace: anything that gives a room
+    // more nights takes the same lock (services/stayRequestService).
+    BOOKING_LOCK_NAMESPACE,
 };

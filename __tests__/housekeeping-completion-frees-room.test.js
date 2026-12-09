@@ -23,11 +23,12 @@ const BIZ = 'biz-hotel';
 function hotel({ room = {}, task = {}, more = [] } = {}) {
     const rooms = [{ id: 'room-101', businessProfileId: BIZ, status: 'CLEANING', currentReservationId: null, updatedAt: new Date('2026-01-01'), ...room }];
     const items = [{ task: 'Beds', done: true }, { task: 'Bathroom', done: true }, { task: 'Floor', done: false }];
-    const tasks = [{ id: 'task-1', businessProfileId: BIZ, roomId: 'room-101', status: 'IN_PROGRESS', checklistItems: items, completedAt: null, ...task }]
-        .concat(more.map((t) => ({ businessProfileId: BIZ, roomId: 'room-101', status: 'IN_PROGRESS', checklistItems: items, completedAt: null, ...t })));
+    const tasks = [{ id: 'task-1', businessProfileId: BIZ, roomId: 'room-101', taskType: 'CHECKOUT_CLEAN', status: 'IN_PROGRESS', checklistItems: items, completedAt: null, ...task }]
+        .concat(more.map((t) => ({ businessProfileId: BIZ, roomId: 'room-101', taskType: 'CHECKOUT_CLEAN', status: 'IN_PROGRESS', checklistItems: items, completedAt: null, ...t })));
     const same = (a, b) => (a instanceof Date && b instanceof Date ? a.getTime() === b.getTime() : a === b);
     const matches = (row, where = {}) => Object.entries(where).every(([k, v]) => {
         if (v && typeof v === 'object' && !(v instanceof Date) && 'not' in v) return row[k] !== v.not;
+        if (v && typeof v === 'object' && !(v instanceof Date) && 'in' in v) return v.in.includes(row[k]);
         return same(row[k], v);
     });
     const prisma = {
@@ -42,6 +43,7 @@ function hotel({ room = {}, task = {}, more = [] } = {}) {
         },
         hotelHousekeepingTask: {
             findFirst: jest.fn(async ({ where } = {}) => { const t = tasks.find((x) => matches(x, where)); return t ? { ...t, checklistItems: [...t.checklistItems] } : null; }),
+            findMany: jest.fn(async ({ where } = {}) => tasks.filter((x) => matches(x, where)).map((t) => ({ ...t }))),
             update: jest.fn(async ({ where, data }) => { const t = tasks.find((x) => x.id === where.id); Object.assign(t, data); return { ...t }; }),
         },
     };
@@ -119,11 +121,14 @@ describe('inspection', () => {
     test('a stale task: the room a later clean put on sale stays on sale', async () => {
         jest.useFakeTimers({ now: new Date('2026-11-30T08:00:00Z') });
         try {
-            const { svc, rooms } = hotel({ more: [{ id: 'task-2' }] });
+            // task-2 is the later clean: it does not exist yet (CANCELLED stands
+            // in for "not there") when task-1 finishes.
+            const { svc, rooms, tasks } = hotel({ more: [{ id: 'task-2', status: 'CANCELLED' }] });
             await svc.completeHousekeeping('task-1', { photoProofUrl: null, notes: null }, BIZ);
             // The room is taken again and cleaned again (task-2) later on.
             jest.setSystemTime(new Date('2026-11-30T12:00:00Z'));
             await svc.prisma.hotelRoom.updateMany({ where: { id: 'room-101' }, data: { status: 'CLEANING' } });
+            tasks[1].status = 'IN_PROGRESS';
             jest.setSystemTime(new Date('2026-11-30T13:00:00Z'));
             await svc.completeHousekeeping('task-2', { photoProofUrl: null, notes: null }, BIZ);
             expect(rooms[0].status).toBe('AVAILABLE');
@@ -166,6 +171,40 @@ describe('/complete', () => {
         const { svc, rooms, tasks } = hotel();
         await svc.completeHousekeeping('task-1', { photoProofUrl: null, notes: null }, BIZ);
         expect(tasks[0].status).toBe('COMPLETED');
+        expect(rooms[0].status).toBe('AVAILABLE');
+    });
+});
+
+// Only a clean puts the room back on sale, and only the room's last open one.
+describe('which finished task frees the room', () => {
+    test('a repair finished leaves the room CLEANING', async () => {
+        const { svc, rooms, tasks } = hotel({ task: { taskType: 'MAINTENANCE' } });
+        await svc.completeHousekeeping('task-1', { photoProofUrl: null, notes: null }, BIZ);
+        expect(tasks[0].status).toBe('COMPLETED');
+        expect(rooms[0].status).toBe('CLEANING');
+    });
+
+    test.each(['GUEST_TOWELS', 'GUEST_AMENITY', null])('so does %s', async (taskType) => {
+        const { svc, rooms } = hotel({ task: { taskType } });
+        await svc.completeHousekeeping('task-1', { photoProofUrl: null, notes: null }, BIZ);
+        expect(rooms[0].status).toBe('CLEANING');
+    });
+
+    test("a hotel's own ..._CLEAN type is a clean", async () => {
+        const { svc, rooms } = hotel({ task: { taskType: 'STAYOVER_CLEAN' } });
+        await svc.completeHousekeeping('task-1', { photoProofUrl: null, notes: null }, BIZ);
+        expect(rooms[0].status).toBe('AVAILABLE');
+    });
+
+    test.each(['PENDING', 'IN_PROGRESS'])('with another clean %s for the room, it stays CLEANING', async (status) => {
+        const { svc, rooms } = hotel({ more: [{ id: 'task-2', taskType: 'DEEP_CLEAN', status }] });
+        await svc.completeHousekeeping('task-1', { photoProofUrl: null, notes: null }, BIZ);
+        expect(rooms[0].status).toBe('CLEANING');
+    });
+
+    test('an open repair does not hold the room back', async () => {
+        const { svc, rooms } = hotel({ more: [{ id: 'task-2', taskType: 'MAINTENANCE', status: 'PENDING' }] });
+        await svc.completeHousekeeping('task-1', { photoProofUrl: null, notes: null }, BIZ);
         expect(rooms[0].status).toBe('AVAILABLE');
     });
 });

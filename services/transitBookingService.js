@@ -32,6 +32,26 @@ const {
     bookingEscrowFee, notifyBookingFunded,
 } = require('./bookingEscrowService');
 const { runDoubleCheck } = require('../utils/securityCheck');
+const { Prisma } = require('@prisma/client');
+const fares = require('./transitFares');
+const seatHolds = require('./transitSeatHoldService');
+
+// The Azaman fee on a cedi seat: the cedi escrow fee percentage
+// (escrowService.resolveGhsEscrowFeePct), rounded to the pesewa half up, the
+// same rule a cedi escrow applies. One function, so a quote and the booking
+// it describes always agree.
+const cediFee = (settings, fareGhs) => {
+    const { resolveGhsEscrowFeePct } = require('./escrowService');
+    const pct = resolveGhsEscrowFeePct(settings);
+    return { feePct: Number(pct), feeGhs: fareGhs.times(pct).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP) };
+};
+// An approved cedi total: a plain decimal with at most 2 decimals.
+const _ghsApproval = (value) => {
+    const text = typeof value === 'number' && Number.isFinite(value) ? value.toFixed(2)
+        : (typeof value === 'string' ? value.trim() : null);
+    if (!text || !/^\d+(\.\d{1,2})?$/.test(text)) return null;
+    return new Prisma.Decimal(text);
+};
 
 // How a booking may be paid at the moment it is made. Only the wallet today;
 // MoMo collection is a separate, later rail.
@@ -41,7 +61,7 @@ const FUNDED_EXPIRY_DAYS_DEFAULT = 30;
 // operator can complete the trip (and be paid) before any expiry refund.
 const COMPLETION_GRACE_DAYS = 7;
 const DAY_MS = 24 * 60 * 60 * 1000;
-const UNBOOKABLE_TRIP_STATUSES = ['CANCELLED', 'DEPARTED', 'COMPLETED'];
+const UNBOOKABLE_TRIP_STATUSES = ['CANCELLED', 'DEPARTED', 'ARRIVED', 'COMPLETED'];
 
 // The exact total a passenger approved: a plain decimal string (or number)
 // with at most 6 decimals, compared as integer micro-units. Anything else
@@ -73,6 +93,10 @@ const _boardingOf = (booking) => {
     const meta = booking && booking.metadata;
     const b = meta && typeof meta === 'object' && !Array.isArray(meta) ? meta.boarding : null;
     return b && typeof b === 'object' ? b : null;
+};
+const _reassignedOf = (booking) => {
+    const meta = booking && booking.metadata;
+    return !!(meta && typeof meta === 'object' && !Array.isArray(meta) && meta.reassigned);
 };
 const _metaObject = (m) => (m && typeof m === 'object' && !Array.isArray(m) ? m : {});
 /**
@@ -128,7 +152,7 @@ const _genRef = () => 'TRN-' + crypto.randomBytes(4).toString('hex').toUpperCase
 const bookSeats = async (prisma, {
     tripId, customerId, seatIds, passengerNames,
     customerNote, businessProfileId, financialOperation = null,
-    payWith = null, expectedTotalUsdc = null,
+    payWith = null, expectedTotalUsdc = null, expectedTotalGhs = null, holdId = null,
 }) => {
     if (payWith != null && payWith !== PAY_WITH.WALLET) {
         throw _bookingError('UNSUPPORTED_PAYMENT_METHOD', `Unsupported payment method: ${payWith}.`);
@@ -153,7 +177,7 @@ const bookSeats = async (prisma, {
     });
     if (!trip) throw new Error('Trip not found.');
     if (trip.status === 'CANCELLED') throw new Error('This trip has been cancelled.');
-    if (trip.status === 'DEPARTED' || trip.status === 'COMPLETED') throw new Error('This trip has already departed.');
+    if (['DEPARTED', 'ARRIVED', 'COMPLETED'].includes(trip.status)) throw new Error('This trip has already departed.');
     if (trip.businessProfile.isSuspended) throw new Error('Business is suspended.');
 
     // 2. Validate seat IDs against the seat map
@@ -177,20 +201,30 @@ const bookSeats = async (prisma, {
         throw new Error(`Seats already booked: ${alreadyBooked.map(s => s.seatId).join(', ')}.`);
     }
 
+    // 3b. Seats another passenger is holding while they pay are not for sale
+    //     (services/transitSeatHoldService). The authoritative check runs
+    //     again inside the transaction, under the trip row lock.
+    await seatHolds.assertSeatsFree(prisma, { tripId, seatIds, customerId, holdId });
+
     // 4. Check trip has enough available seats
     if (trip.availableSeats < seatIds.length) {
         throw new Error(`Only ${trip.availableSeats} seats available, requested ${seatIds.length}.`);
     }
 
-    // 5. Calculate total fare — tier-aware (see _priceSeats).
-    const totalFare = _priceSeats(trip, seatIds);
+    // 5. Calculate total fare — tier-aware (see _priceSeats). A cedi trip
+    //    (transitFares) is priced and charged in cedis.
+    const cedi = fares.isCediTrip(trip);
+    const fareGhs = cedi ? fares.priceSeatsGhs(trip, seatIds) : null;
+    const totalFare = cedi ? 0 : _priceSeats(trip, seatIds);
 
     // 5b. Wallet pay: the operator is paid through a booking escrow (locked at
     //     booking, released to them when the trip completes). The fee comes
     //     from the same function the quote uses. The pre-flight ledger audit
     //     runs before the transaction, as on every other funding path.
     let walletPay = null;
-    if (payByWallet) {
+    if (payByWallet && cedi) {
+        walletPay = await _cediWalletPay(prisma, { trip, customerId, fareGhs, expectedTotalGhs });
+    } else if (payByWallet) {
         const payeeId = trip.businessProfile.userId;
         if (!payeeId) throw _bookingError('PAYEE_UNAVAILABLE', 'This operator cannot receive payments yet.', 409);
         if (payeeId === customerId) {
@@ -262,6 +296,7 @@ const bookSeats = async (prisma, {
                     dropoffAddress: trip.destination,
                     scheduledAt: trip.departureAt,
                     amountUsdc: totalFare,
+                    ...(cedi ? { currency: 'GHS', amountGhs: fareGhs } : {}),
                     customerNote: customerNote || null,
                     bookingRef,
                 }
@@ -304,6 +339,10 @@ const bookSeats = async (prisma, {
             if (seatIds.some((id) => !stillValid.has(id))) {
                 throw _bookingError('SEAT_MAP_CHANGED', 'The operator just changed the seat map. Pick your seats again. Nothing was charged.', 409);
             }
+            // Holds, under the trip row lock: another passenger's live hold
+            // refuses the booking; the passenger's own hold on these seats
+            // is used up by it.
+            await seatHolds.consumeForBookingTx(tx, { tripId, seatIds, customerId, holdId });
 
             // Wallet pay, in this same transaction: create the booking
             // escrow, fund it from the customer's wallet (debit fare + fee,
@@ -313,7 +352,44 @@ const bookSeats = async (prisma, {
             // booking or a stray unpaid hold.
             let booking = b;
             let payment;
-            if (walletPay) {
+            if (walletPay && walletPay.currency === 'GHS') {
+                const { escrow } = await _createBookingEscrowTx(tx, {
+                    bookingType: 'TRANSIT',
+                    bookingId: b.id,
+                    payerId: customerId,
+                    payeeId: walletPay.payeeId,
+                    amount: 0,
+                    feeUsdc: 0,
+                    currency: 'GHS',
+                    amountGhs: fareGhs,
+                    feeGhs: walletPay.feeGhs,
+                    businessProfileId: trip.businessProfileId,
+                    deliveryTerms: `Transit seats ${seatIds.join(', ')} on ${bookingRef}`,
+                    expiresAt: walletPay.fundedExpiresAt,
+                });
+                const funded = await _fundBookingEscrowTx(tx, {
+                    escrowId: escrow.id,
+                    payerId: customerId,
+                    bookingType: 'TRANSIT',
+                    bookingId: b.id,
+                    fundedExpiryDays: walletPay.fundedExpiryDays,
+                    fundedExpiresAt: walletPay.fundedExpiresAt,
+                    reference: walletPay.reference,
+                });
+                booking = await tx.transitBooking.update({
+                    where: { id: b.id },
+                    data: { feeGhs: funded.fee },
+                });
+                payment = {
+                    method: PAY_WITH.WALLET,
+                    currency: 'GHS',
+                    escrowId: escrow.id,
+                    amountGhs: funded.amount.toFixed(2),
+                    feeGhs: funded.fee.toFixed(2),
+                    totalGhs: funded.amount.plus(funded.fee).toFixed(2),
+                    reference: walletPay.reference,
+                };
+            } else if (walletPay) {
                 const { escrow } = await _createBookingEscrowTx(tx, {
                     bookingType: 'TRANSIT',
                     bookingId: b.id,
@@ -357,9 +433,10 @@ const bookSeats = async (prisma, {
             // The stored responseBody is the serialized WIRE text of the
             // object the controller res.json()s — the replay is byte-identical
             // (key order preserved; Prisma Decimal via toJSON → string).
+            const priced = cedi ? { currency: 'GHS', totalFareGhs: fareGhs.toFixed(2) } : {};
             const response = payment
-                ? { success: true, booking, seatIds, totalFare, payment }
-                : { success: true, booking, seatIds, totalFare };
+                ? { success: true, booking, seatIds, totalFare, ...priced, payment }
+                : { success: true, booking, seatIds, totalFare, ...priced };
             if (financialOperation) {
                 const committed = await tx.financialOperation.updateMany({
                     where: { id: financialOperation.id, status: 'IN_PROGRESS' },
@@ -404,6 +481,48 @@ const bookSeats = async (prisma, {
     return response;
 };
 
+// The checks and amounts of a cedi wallet payment, before the transaction:
+// the cedi purchase switch, the operator, the departure, the approved total
+// (refused when the fare or the fee changed since the quote) and the cedi
+// wallet reconciliation pre-flight (the cedi twin of runDoubleCheck).
+const _cediWalletPay = async (prisma, { trip, customerId, fareGhs, expectedTotalGhs }) => {
+    const { assertNativeGhsPurchaseEnabled } = require('./escrowService');
+    await assertNativeGhsPurchaseEnabled(prisma);
+    const payeeId = trip.businessProfile.userId;
+    if (!payeeId) throw _bookingError('PAYEE_UNAVAILABLE', 'This operator cannot receive payments yet.', 409);
+    if (payeeId === customerId) throw _bookingError('SELF_PAYMENT', 'You cannot pay for seats on your own trip.', 409);
+    if (!fareGhs.gt(0)) throw _bookingError('NOTHING_TO_PAY', 'This trip has no fare to pay.', 409);
+    const departure = _departureOf(trip);
+    if (departure && departure.getTime() <= Date.now()) {
+        throw _bookingError('TRIP_DEPARTED', 'This trip has already left.', 409);
+    }
+    const settings = await prisma.globalSettings.findUnique({ where: { id: 1 } });
+    const { feeGhs } = cediFee(settings, fareGhs);
+    if (expectedTotalGhs == null || expectedTotalGhs === '') {
+        throw _bookingError('EXPECTED_TOTAL_REQUIRED', 'Send the total you are paying in cedis (from the quote).');
+    }
+    const approved = _ghsApproval(expectedTotalGhs);
+    if (approved == null) {
+        throw _bookingError('EXPECTED_TOTAL_INVALID', 'The total must be an amount in cedis with at most 2 decimals.');
+    }
+    const total = fareGhs.plus(feeGhs);
+    if (!approved.eq(total)) {
+        throw _bookingError('PRICE_CHANGED', `The price changed: the total is now GH₵${total.toFixed(2)}. Nothing was charged.`, 409);
+    }
+    const { ghsWalletReconciliation } = require('../src/services/nativeGhsWalletService');
+    const preflight = await ghsWalletReconciliation({ db: prisma, userId: customerId });
+    if (!preflight.reconciled) {
+        throw _bookingError('GHS_WALLET_UNRECONCILED', 'Your cedi wallet is being checked and cannot pay right now. Nothing was charged.', 409);
+    }
+    const fundedExpiryDays = settings && settings.escrowFundedExpiryDays != null
+        ? Number(settings.escrowFundedExpiryDays) : FUNDED_EXPIRY_DAYS_DEFAULT;
+    const fundedExpiresAt = new Date(Math.max(
+        Date.now() + fundedExpiryDays * DAY_MS,
+        (departure ? departure.getTime() : Date.now()) + COMPLETION_GRACE_DAYS * DAY_MS,
+    ));
+    return { currency: 'GHS', payeeId, feeGhs, fundedExpiryDays, fundedExpiresAt, reference: randomUUID() };
+};
+
 // =============================================================================
 // 1b. QUOTE SEATS — what bookSeats(payWith: WALLET) would charge, read-only.
 //     Same validation, same pricing (_priceSeats), same fee function
@@ -430,8 +549,36 @@ const quoteSeats = async (prisma, { tripId, customerId, seatIds }) => {
     const invalid = seatIds.filter(id => !validSeatIds.has(id));
     if (invalid.length > 0) throw _bookingError('BAD_SEATS', `Invalid seat IDs: ${invalid.join(', ')}.`);
 
-    const fareUsdc = _priceSeats(trip, seatIds);
     const settings = await prisma.globalSettings.findUnique({ where: { id: 1 } });
+    const open = !trip.businessProfile.isSuspended
+        && !UNBOOKABLE_TRIP_STATUSES.includes(trip.status)
+        && !(_departureOf(trip) && _departureOf(trip).getTime() <= Date.now())
+        && trip.availableSeats >= seatIds.length
+        && trip.businessProfile.userId !== customerId;
+    if (fares.isCediTrip(trip)) {
+        // A cedi trip: everything in cedis, from the payer's cedi wallet. The
+        // balance is unknown (null), never 0, when the wallet has no figure.
+        const fareGhs = fares.priceSeatsGhs(trip, seatIds);
+        const { feePct, feeGhs } = cediFee(settings, fareGhs);
+        const totalGhs = fareGhs.plus(feeGhs);
+        const payer = await prisma.user.findUnique({ where: { id: customerId }, select: { nativeGhsBalance: true } });
+        const available = payer && payer.nativeGhsBalance != null ? fares.ghsOrNull(payer.nativeGhsBalance) : null;
+        const cediPayOn = !!(settings && settings.nativeGhsPurchaseEnabled === true);
+        return {
+            success: true,
+            tripId,
+            seatIds,
+            currency: 'GHS',
+            fareGhs: fareGhs.toFixed(2),
+            feeGhs: feeGhs.toFixed(2),
+            feePct,
+            totalGhs: totalGhs.toFixed(2),
+            availableGhs: available == null ? null : available.toFixed(2),
+            cediPayEnabled: cediPayOn,
+            canPay: open && cediPayOn && available != null && available.gte(totalGhs),
+        };
+    }
+    const fareUsdc = _priceSeats(trip, seatIds);
     const { feePct, feeUsdc } = bookingEscrowFee(settings, fareUsdc);
     const payer = await prisma.user.findUnique({ where: { id: customerId }, select: { availableBalance: true } });
     const availableUsdc = payer ? Number(payer.availableBalance) : 0;
@@ -458,7 +605,7 @@ const quoteSeats = async (prisma, { tripId, customerId, seatIds }) => {
 // =============================================================================
 // 2. GET TRIP SEAT AVAILABILITY — returns occupied + available seats.
 // =============================================================================
-const getTripSeatAvailability = async (prisma, { tripId }) => {
+const getTripSeatAvailability = async (prisma, { tripId, viewerId = null }) => {
     const trip = await prisma.transitTrip.findUnique({
         where: { id: tripId },
         include: { vehicle: { include: { seatMap: true } } }
@@ -478,16 +625,27 @@ const getTripSeatAvailability = async (prisma, { tripId }) => {
     });
     const bookedSet = new Set(bookedSeats.map(s => s.seatId));
     const tierFares = (trip.metadata && trip.metadata.tierFares) || {};
+    const cedi = fares.isCediTrip(trip);
+    // Seats someone is holding while they pay show as HELD; the viewer's own
+    // hold shows as theirs (heldByYou), so their screen keeps the selection.
+    const holds = await seatHolds.liveHolds(prisma, { tripId });
 
     // Empty cells stay in the list (the app draws the space) but are never
     // available or counted.
-    const seats = layout.map(seat => (isSeatCell(seat)
-        ? {
+    const seats = layout.map((seat) => {
+        if (!isSeatCell(seat)) return { ...seat, status: 'SPACE' };
+        const hold = holds.get(seat.seatId);
+        const mine = !!(hold && viewerId != null && hold.customerId === viewerId);
+        const status = bookedSet.has(seat.seatId) ? 'OCCUPIED'
+            : (isBlocked(seat) ? 'BLOCKED' : (hold && !mine ? 'HELD' : 'AVAILABLE'));
+        return {
             ...seat,
-            status: bookedSet.has(seat.seatId) ? 'OCCUPIED' : (isBlocked(seat) ? 'BLOCKED' : 'AVAILABLE'),
+            status,
+            ...(mine ? { heldByYou: true, holdExpiresAt: hold.expiresAt } : {}),
             fare: seat.tier && tierFares[seat.tier] != null ? Number(tierFares[seat.tier]) : Number(trip.fareUsdc),
-        }
-        : { ...seat, status: 'SPACE' }));
+            ...(cedi ? { fareGhs: fares.seatFareGhs(trip, seat).toFixed(2) } : {}),
+        };
+    });
 
     return {
         tripId,
@@ -497,6 +655,11 @@ const getTripSeatAvailability = async (prisma, { tripId }) => {
         tripStatus: trip.status,
         fareUsdc: trip.fareUsdc,
         tierFares,
+        currency: cedi ? 'GHS' : 'USDC',
+        ...(cedi ? {
+            fareGhs: fares.ghsOrNull(trip.fareGhs).toFixed(2),
+            tierFaresGhs: Object.fromEntries(Object.entries(fares.tierFaresGhsOf(trip)).map(([k, v]) => [k, v.toFixed(2)])),
+        } : {}),
     };
 };
 
@@ -718,11 +881,18 @@ const cancelTransitBooking = async (prisma, { bookingId, cancelledBy, note, only
                 const refunded = await _refundBookingEscrowTx(tx, {
                     escrowId: escrow.id,
                     reference,
-                    refundFee: await refundsFeeNow(tx, isOwner && !isCustomer
+                    // A passenger whose coach the operator changed
+                    // (metadata.reassigned) cancels as if the operator had.
+                    refundFee: await refundsFeeNow(tx, (isOwner && !isCustomer) || _reassignedOf(booking)
                         ? REFUND_CAUSE.BUSINESS_CANCELLED
                         : REFUND_CAUSE.CUSTOMER_CANCELLED),
                 });
-                refund = {
+                refund = escrow.currency === 'GHS' ? {
+                    outcome: 'REFUNDED', reference, currency: 'GHS',
+                    amountGhs: refunded ? refunded.creditedGhs : null,
+                    feeRefundedGhs: refunded ? refunded.feeRefundedGhs : '0.00',
+                    feeRefundOwedGhs: refunded ? refunded.feeRefundOwedGhs : '0.00',
+                } : {
                     outcome: 'REFUNDED', reference, amountUsdc: Number(escrow.amountUsdc),
                     feeRefundedUsdc: refunded ? refunded.feeRefundedUsdc : 0,
                     feeRefundOwedUsdc: refunded ? refunded.feeRefundOwedUsdc : 0,
@@ -866,7 +1036,9 @@ const completeTransitBooking = async (prisma, { bookingId, now = Date.now() } = 
             if (escrow && RELEASE_CLAIMABLE.includes(escrow.status)) {
                 const reference = randomUUID();
                 await _releaseBookingEscrowTx(tx, { escrowId, reference });
-                release = { escrowId, amountUsdc: Number(escrow.amountUsdc), reference };
+                release = escrow.currency === 'GHS'
+                    ? { escrowId, currency: 'GHS', amountGhs: fares.ghsOrNull(escrow.amountGhs).toFixed(2), reference }
+                    : { escrowId, amountUsdc: Number(escrow.amountUsdc), reference };
             } else if (escrow && escrow.status !== 'DRAFT') {
                 // Refunded, expired or in dispute: the trip is complete but
                 // the fare was not released here. Said, never a silent success.
@@ -1112,5 +1284,5 @@ module.exports = {
     rescheduleTripBookings, _rescheduleTripBookingsTx, assertNoShowWindowClosed, NO_SHOW_GRACE_MS,
     BOARDED_METHODS, ID_CHECK_PAYOUT_HOLD_MS, payoutReadyAt,
     releaseHeldTransitPayout, _releaseHeldPayoutTx, sweepHeldTransitPayouts,
-    CANCELLABLE_STATUSES, TransitCancellationError, PAY_WITH,
+    CANCELLABLE_STATUSES, TransitCancellationError, PAY_WITH, cediFee,
 };

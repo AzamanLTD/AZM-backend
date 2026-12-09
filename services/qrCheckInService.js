@@ -519,8 +519,31 @@ const generateTransitCheckInToken = async (prisma, { bookingId, customerId, now 
 // =============================================================================
 // 6. VERIFY TRANSIT TOKEN AND BOARD — business-side QR path.
 // =============================================================================
-const verifyTransitTokenAndBoard = async (prisma, { token, businessProfileId, now = Date.now() }) => {
+/**
+ * When a scan made offline counts from. A conductor in a yard with no signal
+ * scans the pass while it is valid; the phone sends it later with the time it
+ * was scanned. The pass, its expiry and the boarding window are then judged
+ * at that time, never in the future, and never more than OFFLINE_SCAN_MAX_MS
+ * ago (a phone that stays offline longer must scan again). Only the business's
+ * own crew can send it, for that business's own booking, and the booking is
+ * still claimed once (CONFIRMED -> IN_PROGRESS), so a pass boards one person.
+ */
+const OFFLINE_SCAN_MAX_MS = 12 * 60 * 60 * 1000;
+const scanTimeOf = (scannedAt, now) => {
+    if (scannedAt === undefined || scannedAt === null || scannedAt === '') return { at: now, offline: false };
+    const t = new Date(scannedAt).getTime();
+    if (!Number.isFinite(t)) throw new QrTokenError('QR_SCAN_TIME_INVALID', 'scannedAt is not a valid time.');
+    if (t > now) return { at: now, offline: false };
+    if (now - t > OFFLINE_SCAN_MAX_MS) {
+        throw new QrTokenError('QR_SCAN_TOO_OLD', 'This scan was made more than 12 hours ago. Scan the passenger again.');
+    }
+    return { at: t, offline: now - t > 60 * 1000 };
+};
+
+const verifyTransitTokenAndBoard = async (prisma, { token, businessProfileId, now: received = Date.now(), scannedAt = null }) => {
     if (!businessProfileId) throw new Error('businessProfileId is required.');
+    const scan = scanTimeOf(scannedAt, received);
+    const now = scan.at;
 
     const payload = _verifyToken(token, 'TRANSIT_CHECKIN', { now });
     if (!payload.bid || !payload.cid || !Number.isFinite(payload.dep)) {
@@ -580,6 +603,7 @@ const verifyTransitTokenAndBoard = async (prisma, { token, businessProfileId, no
                 method: BOARDING_METHOD.QR_TOKEN,
                 at: new Date(now).toISOString(),
                 jti: payload.jti,
+                ...(scan.offline ? { offline: true, syncedAt: new Date(received).toISOString() } : {}),
             }),
         },
     });
