@@ -292,6 +292,23 @@ const ROLE_TEMPLATES = {
     ],
     system: true,
   },
+  // The shop counter (2026-12-08): rings up walk-in sales at the till, cash
+  // or Azaman QR, scanning barcodes. retail.view lets the till load the stock
+  // list (and the barcode lookup needs only orders.view). No refunds, no
+  // settings, no stock changes. A portal template only: the person's
+  // EmployeeRole stays what it is (e.g. STAFF or CASHIER). The restaurant
+  // CASHIER template above is unchanged.
+  SHOP_CASHIER: {
+    label: 'Shop cashier',
+    description: 'Shop till: scans items and takes counter sales in cash or by Azaman QR.',
+    permissions: [
+      'shifts.view',
+      'retail.view',
+      'orders.view', 'orders.manage',
+      'notifications.view',
+    ],
+    system: true,
+  },
   DRIVER: {
     label: 'Driver',
     description: 'Views trip assignments and manages manifests.',

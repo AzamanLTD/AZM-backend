@@ -512,6 +512,9 @@ router.post('/businesses/:bizId/unsuspend',  requireEffectivePermission('busines
 // back-office right as suspending a business, audit-logged.
 router.put('/businesses/:bizId/featured',    requireEffectivePermission('business.manage'), businessAdminCtrl.setBusinessFeatured);
 router.delete('/businesses/:bizId',          requireEffectivePermission('business.manage'), businessAdminCtrl.deleteBusiness);
+// Cash at the till for one business (businessMeta.adminTill.cashAllowed): the
+// same back-office right as suspending a business, audit-logged.
+router.patch('/businesses/:bizId/till',      requireEffectivePermission('business.manage'), businessAdminCtrl.setBusinessTill);
 router.delete('/ad-posts/:id',               requireEffectivePermission('business.manage'), businessAdminCtrl.deleteAdPost);
 
 // ─── GENERAL AUDIT LOG (append-only ledger of privileged actions) ────────────

@@ -1539,11 +1539,19 @@ model GlobalSettings {
 
   nativeGhsWithdrawalEnabled Boolean @default(false)
 
-  // The till's cedi cash sales (#419). OFF (default): every new sale is
-  // refused with POS_SETTLEMENT_NOT_ENABLED and nothing is written. Like the
-  // other rollout flags it has no writer in the API. It is read on every
-  // sale, so the till can be closed while the service runs.
+  // The till's cedi cash sales (#419). OFF (default): every new cash sale is
+  // refused with POS_CASH_OFF and nothing is written. Set by an admin through
+  // PUT /api/admin/settings (audited). It is read on every sale, so the till
+  // can be closed while the service runs. An admin can also stop cash for one
+  // business (businessMeta.adminTill.cashAllowed), and the business itself
+  // can turn it off (businessMeta.till.cash).
   posCashTillEnabled Boolean @default(false)
+  // Azaman pay by QR at the till (2026-12-08): the till shows a QR, the
+  // customer scans it with the app and pays from their cedi wallet into a
+  // cedi escrow. OFF (default): POST /api/business-os/pos/qr-sale is refused
+  // with POS_QR_OFF and nothing is written. Paying also needs
+  // nativeGhsPurchaseEnabled. Set through PUT /api/admin/settings (audited).
+  tillQrPayEnabled Boolean @default(false)
 
   // Shared bills and "pay for me" (2026-12-07). OFF (default): a second
   // person scanning an occupied table is refused as before, and every
@@ -5325,6 +5333,43 @@ model DineInTabGuest {
 
   @@unique([dineInTabId, userId])
   @@index([userId, status])
+}
+
+/// A counter sale waiting to be paid by Azaman QR (2026-12-08). The till
+/// creates it; the customer scans `azaman-till:v1:<token>` and pays from the
+/// cedi wallet. Only then is a BusinessOrder written (orderId), so a sale that
+/// is never paid is in no report and no customer history. Stock is taken at
+/// payment. Same DDL as infra/lib/tillQrSaleDdl.js.
+model TillQrSale {
+  id                String    @id @default(uuid())
+  businessProfileId String
+  orderRef          String    @unique
+  /// Random, 256 bits, base64url. Shown on the till as the QR; never logged.
+  token             String    @unique @db.VarChar(64)
+  /// WAITING | PAID | EXPIRED | CANCELLED
+  status            String    @default("WAITING") @db.VarChar(16)
+  currency          String    @default("GHS") @db.VarChar(8)
+  subtotalGhs       Decimal   @db.Decimal(20, 2)
+  taxGhs            Decimal   @default(0) @db.Decimal(20, 2)
+  amountGhs         Decimal   @db.Decimal(20, 2)
+  /// [{productId, name, quantity, unitPriceGhs, lineTotalGhs}] priced when the sale was rung up
+  lines             Json
+  taxLines          Json?
+  locationId        String?
+  idempotencyKey    String    @db.VarChar(128)
+  createdById       Int
+  expiresAt         DateTime
+  paidAt            DateTime?
+  paidById          Int?
+  orderId           String?   @unique
+  escrowId          String?   @unique
+  cancelledAt       DateTime?
+  cancelledById     Int?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@unique([businessProfileId, idempotencyKey])
+  @@index([businessProfileId, status])
 }
 
 /// The bill of one subject (one tab), in cedis, with how it is split.

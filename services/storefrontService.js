@@ -10,7 +10,10 @@
 
 const logger = require('../src/config/logger');
 const { Prisma } = require('@prisma/client');
-const { excludingTillOrders } = require('../src/lib/tillOrder');
+const { isTillOrder } = require('../src/lib/tillOrder');
+
+// The orders the store was paid for (the Business OS reports count the same).
+const PAID_ORDER_STATUSES = Object.freeze(['PAID', 'DELIVERED', 'COMPLETED']);
 const { migrateLayout, generateEmptyLayout } = require('./storefrontSchemaMigration');
 const { validateStudioDocument } = require('./storefrontStudioValidation');
 
@@ -646,22 +649,29 @@ async function getAnalytics(prisma, businessProfileId, options = {}) {
     if (ev.metadata?.visitorId) visitorIds.add(ev.metadata.visitorId);
   }
 
-  // Order stats: count orders placed from the storefront in the date range.
-  // totalOrderValue is the USDC figure it always was; a cedi order carries no
-  // USDC amount, so the cedis are their own exact figure beside it, never added in.
-  // Till sales were not placed from the storefront and are left out: every
-  // cedi till sale would otherwise land in the storefront's cedi figure.
-  // BusinessOrder has no field that names the storefront itself, so "not a
-  // till sale" is the limit that can be stated (src/lib/tillOrder.js).
-  const orderStats = { totalOrders: 0, totalOrderValue: 0, totalOrderValueByCurrency: { USDC: '0.00000000', GHS: '0.00' }, pendingOrders: 0 };
+  // Order stats: the store's sales in the date range, online orders and
+  // counter (till) sales together, with the split. The owner reads one sales
+  // figure for the store, the same as the Business OS reports
+  // (/analytics/customer), so a cash or Azaman QR sale at the counter counts
+  // like an online order. Till sales are marked by orderRef 'POS-'
+  // (src/lib/tillOrder.js). An unpaid Azaman QR sale is not an order yet
+  // (TillQrSale), so it is never counted.
+  //   totalOrders / totalOrderValue (USDC, as it always was) /
+  //   totalOrderValueByCurrency / pendingOrders: every order, both channels.
+  //   onlineOrders / counterOrders: the split of totalOrders.
+  //   revenueGhs = onlineRevenueGhs + counterRevenueGhs: cedis of the orders
+  //   the store was paid for (PAID, DELIVERED, COMPLETED), as the reports count.
+  const orderStats = {
+    totalOrders: 0, totalOrderValue: 0, totalOrderValueByCurrency: { USDC: '0.00000000', GHS: '0.00' }, pendingOrders: 0,
+    onlineOrders: 0, counterOrders: 0, revenueGhs: '0.00', onlineRevenueGhs: '0.00', counterRevenueGhs: '0.00',
+  };
   try {
     const orders = await prisma.businessOrder.findMany({
       where: {
         businessProfileId,
         createdAt: { gte: startDate },
-        ...excludingTillOrders(),
       },
-      select: { id: true, status: true, amountUsdc: true, amountGhs: true, currency: true },
+      select: { id: true, orderRef: true, status: true, amountUsdc: true, amountGhs: true, currency: true },
     });
     orderStats.totalOrders = orders.length;
     orderStats.totalOrderValue = orders.reduce((sum, o) => sum + (parseFloat(o.amountUsdc) || 0), 0);
@@ -671,6 +681,16 @@ async function getAnalytics(prisma, businessProfileId, options = {}) {
       GHS: exactSum(orders.filter((o) => o.currency === 'GHS'), 'amountGhs').toFixed(2),
     };
     orderStats.pendingOrders = orders.filter(o => o.status === 'AWAITING_PAYMENT').length;
+    const counter = orders.filter(isTillOrder);
+    const online = orders.filter((o) => !isTillOrder(o));
+    orderStats.onlineOrders = online.length;
+    orderStats.counterOrders = counter.length;
+    const paidGhs = (rows) => exactSum(rows.filter((o) => o.currency === 'GHS' && PAID_ORDER_STATUSES.includes(o.status)), 'amountGhs');
+    const onlineGhs = paidGhs(online);
+    const counterGhs = paidGhs(counter);
+    orderStats.onlineRevenueGhs = onlineGhs.toFixed(2);
+    orderStats.counterRevenueGhs = counterGhs.toFixed(2);
+    orderStats.revenueGhs = onlineGhs.plus(counterGhs).toFixed(2);
   } catch (_) { /* order stats are best-effort */ }
 
   return {

@@ -10,23 +10,23 @@ every mutation route (POST/PUT/PATCH/DELETE) in `routes/*.js` whose path
 matches a money term, plus an explicit list of value-moving routes whose paths
 carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 
-**Measured population: 148 in-scope routes.**
+**Measured population: 152 in-scope routes.**
 
 | class | count | meaning |
 |---|---|---|
-| GATED | 8 | carries `whenStepUpEnforced(requireActionStepUp(...))` |
+| GATED | 9 | carries `whenStepUpEnforced(requireActionStepUp(...))` |
 | CUSTOMER_GAP | 33 | moves customer value, no gate — recorded gap, may only shrink |
 | CUSTOMER_EXEMPT | 3 | moves value; step-up not required, economic reason recorded |
-| BUSINESS | 14 | KYB-scoped business operator on their own business |
+| BUSINESS | 15 | KYB-scoped business operator on their own business |
 | OPERATOR | 21 | admin/operator action — separate operator authorisation, never customer step-up |
-| NON_VALUE | 65 | matches a money term, moves no value |
+| NON_VALUE | 67 | matches a money term, moves no value |
 | WEBHOOK | 4 | provider callback; never customer-gated |
 
 `whenStepUpEnforced(...)` is a no-op unless `STEP_UP_ENFORCEMENT=on`.
 **`STEP_UP_ENFORCEMENT` is OFF**, so every gate below is dormant in production
 today. This document does not change that flag and must not.
 
-## 1. Gated today (8)
+## 1. Gated today (9)
 
 | route | action |
 |---|---|
@@ -34,6 +34,7 @@ today. This document does not change that flag and must not.
 | `escrow POST /fund` | ESCROW_FUND |
 | `escrow POST /satisfy` | ESCROW_RELEASE |
 | `p2p POST /complete` | P2P_TRADE_COMPLETE |
+| `tillPay POST /:token/pay` | TILL_PAY — funds a cedi store escrow from the cedi wallet, as ESCROW_FUND does |
 | `trade POST /accept` | TRADE_ACCEPT |
 | `trade POST /initiate` | TRADE_INITIATE |
 | `wallet POST /internal-transfer` | INTERNAL_TRANSFER |
@@ -94,7 +95,7 @@ economic reason it is still open.
 | `azm POST /spend/card-skin/purchase` | spends non-redeemable internal AZM reward points; no fiat/USDC exit rail exists |
 | `azm POST /spend/fee-discount` | spends non-redeemable internal AZM reward points; no fiat/USDC exit rail exists, so the economic loss is bounded to the reward balance |
 
-## 4. Business-operator routes (14)
+## 4. Business-operator routes (15)
 
 KYB-scoped business operators acting on their own business; membership and KYB
 are the boundary, not customer step-up.
@@ -106,6 +107,7 @@ are the boundary, not customer step-up.
 | `businessOSInventory POST /restaurant/inventory/restock-intents/:id/ack` | KYB-scoped business operator acting on their own business; membership + KYB gated |
 | `businessOSInventory POST /restaurant/inventory/restock-intents/:id/cancel` | KYB-scoped business operator acting on their own business; membership + KYB gated |
 | `businessOSPos POST /pos/order` | KYB-scoped business operator acting on their own business; membership + KYB gated |
+| `businessOSPos POST /pos/qr-sale` | KYB-scoped business operator acting on their own business; membership + KYB gated; rings up a sale for the customer to pay by QR, no value moves until the customer pays (tillPayRoutes) |
 | `businessOS POST /payroll/disburse` | disburses the operator's own business payroll (payroll.disburse permission) |
 | `businessOS POST /payroll/process` | runs a payroll batch for the operator's own business (payroll.process permission) |
 | `businessOS POST /pos/cash-close-tab` | KYB-scoped business operator acting on their own business; membership + KYB gated |
@@ -145,13 +147,15 @@ separate operator authorisation.
 | `admin POST /withdrawals/:id/reject` | operator/admin action — needs separate operator authorisation, never customer step-up |
 | `admin POST /withdrawals/:id/resolve-review` | operator/admin action — needs separate operator authorisation, never customer step-up |
 
-## 6. Non-value matches (65)
+## 6. Non-value matches (67)
 
 | route | reason |
 |---|---|
 | `azm POST /spend/card-skin/equip` | equips an owned cosmetic; no balance change |
 | `bills POST /saved-accounts` | saves a bill account record; no funds move |
 | `businessDirectMessage POST /send` | does not move value |
+| `businessOSPos POST /pos/qr-sale/:id/cancel` | the cashier cancels an unpaid QR sale; nothing was charged, no value moves |
+| `businessOSPos PATCH /pos/settings` | the business turns cash / Azaman QR at its own till on or off; no value moves |
 | `businessOS PATCH /catalog/sections/reorder` | does not move value |
 | `businessOS POST /employees/my-ewa-request` | creates an EWA request record; the payout is POST /ewa/withdraw |
 | `businessOS POST /employees/shifts/:shiftId/request-swap` | does not move value |

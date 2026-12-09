@@ -68,9 +68,11 @@ const POS_SETTLEMENT_CONTRACT = Object.freeze({
     orderCurrency: 'GHS',
 });
 
-// The only way to pay at the till. Not configuration: adding a method means
-// writing a truthful settlement for it first.
-const POS_SETTLEMENT_METHODS = Object.freeze(['CASH']);
+// The ways to pay at the till, each with a truthful settlement: CASH
+// (createOrder below) and AZAMAN_QR (services/businessOS/tillQrSaleService:
+// the customer pays from their cedi wallet into a cedi escrow). Which of them a
+// till offers is decided per business by services/businessOS/tillSettings.
+const POS_SETTLEMENT_METHODS = Object.freeze(['CASH', 'AZAMAN_QR']);
 
 const POS_SETTLEMENT_REFUSAL_CODE = 'POS_SETTLEMENT_NOT_ENABLED';
 const POS_PAYMENT_METHOD_UNSUPPORTED_CODE = 'POS_PAYMENT_METHOD_UNSUPPORTED';
@@ -81,6 +83,7 @@ const POS_OPTION_PRICE_UNAVAILABLE_CODE = 'GHS_OPTION_PRICE_UNAVAILABLE';
 const POS_TIP_UNSUPPORTED_CODE = 'POS_TIP_UNSUPPORTED';
 const POS_INSUFFICIENT_CASH_CODE = 'POS_INSUFFICIENT_CASH';
 const POS_INSUFFICIENT_STOCK_CODE = 'POS_INSUFFICIENT_STOCK';
+const POS_CASH_OFF_CODE = 'POS_CASH_OFF';
 
 /**
  * A typed, client-safe POS refusal. Carries the status the API must return and,
@@ -200,6 +203,22 @@ class PosInsufficientStockError extends PosOrderError {
     constructor(message, details) {
         super(message, POS_INSUFFICIENT_STOCK_CODE, 409, details);
         this.name = 'PosInsufficientStockError';
+    }
+}
+
+/**
+ * Cash is not a way to pay at this till: switched off by Azaman, by an admin
+ * for this business, or by the business itself. `why` says which.
+ */
+class PosCashOffError extends PosOrderError {
+    constructor(why) {
+        const words = {
+            OFF_PLATFORM: 'Cash at the till is not switched on by Azaman yet.',
+            OFF_ADMIN: 'Azaman has turned off cash at the till for this business.',
+            OFF_BUSINESS: 'Cash is turned off in the settings of this till.',
+        };
+        super(`${words[why] || 'Cash is not available at this till.'} Nothing was recorded.`, POS_CASH_OFF_CODE, 409, { why });
+        this.name = 'PosCashOffError';
     }
 }
 
@@ -325,6 +344,22 @@ async function tillOpen(client) {
         && await cediLineSchemaInstalled(client);
 }
 
+/** The code and the schema can record a cedi till sale (any method). */
+async function tillSchemaReady(client) {
+    return settlementContractOpen() && await cediLineSchemaInstalled(client);
+}
+
+/**
+ * The ways this business's till can take payment now, and why one is off
+ * (services/businessOS/tillSettings). Cash also needs the code and schema
+ * gates above; QR needs the schema too.
+ */
+async function tillMethodsFor(client, businessProfileId) {
+    const ready = await tillSchemaReady(client);
+    const platformCashOpen = ready && await tillOpenedByOwner(client);
+    return require('./tillSettings').resolveTill(client, businessProfileId, { platformCashOpen, platformReady: ready });
+}
+
 function buildIdempotencyFingerprint({ businessProfileId, actorId, normalizedItems, paymentMethod, cash, requestedAzm, source, locationId, tableId, requestedCustomerId, tipAmount }) {
     // r39/P0 — money fields enter the fingerprint as their EXACT 8dp decimal
     // string forms, so one idempotency key can never be replayed against a
@@ -355,16 +390,23 @@ class PosOrderService {
     constructor(prisma) { this.prisma = prisma; }
 
     /**
-     * Whether the till can record a sale right now, and in what. This is what
-     * a client asks instead of assuming: `available` is false while the
-     * contract is closed OR the cedi line columns have not been installed, and
-     * then no currency and no method is offered.
+     * Whether this business's till can record a sale right now, how, and why
+     * a way to pay is off. This is what a client asks instead of assuming:
+     *   { available, currency: 'GHS', methods: ['CASH'?, 'AZAMAN_QR'?],
+     *     why: { cash: 'OFF_PLATFORM'|'OFF_ADMIN'|'OFF_BUSINESS'|null,
+     *            qr:   'OFF_PLATFORM'|'OFF_BUSINESS'|null } }
+     * `available` is true when at least one method is on. While the contract
+     * is closed or the cedi line columns are not installed, every method is
+     * OFF_PLATFORM. A till sale is only ever in cedis.
      */
-    async getSettlement() {
-        const open = await tillOpen(this.prisma);
-        return open
-            ? { available: true, currency: POS_SETTLEMENT_CONTRACT.orderCurrency, methods: [...POS_SETTLEMENT_METHODS] }
-            : { available: false, currency: null, methods: [] };
+    async getSettlement(businessProfileId = null) {
+        const till = await tillMethodsFor(this.prisma, businessProfileId);
+        return {
+            available: till.methods.length > 0,
+            currency: POS_SETTLEMENT_CONTRACT.orderCurrency,
+            methods: till.methods,
+            why: till.why,
+        };
     }
 
     async createOrder(args) {
@@ -625,14 +667,19 @@ class PosOrderService {
      * in progress.
      */
     async _refuseNewSettlement({ businessProfileId, idempotencyKey, idempotencyFingerprint }) {
-        if (await tillOpen(this.prisma)) {
+        const ready = await tillSchemaReady(this.prisma);
+        const till = ready ? await tillMethodsFor(this.prisma, businessProfileId) : null;
+        if (till && till.why.cash === null) {
             return null;
         }
         if (idempotencyKey) {
             const committedMeanwhile = await this._findIdempotentOrder(businessProfileId, idempotencyKey, idempotencyFingerprint);
             if (committedMeanwhile) return committedMeanwhile;
         }
-        throw new PosSettlementNotEnabledError();
+        // The code or the schema cannot record a cedi sale at all: the old
+        // refusal. Otherwise cash is switched off somewhere, and `why` says where.
+        if (!till) throw new PosSettlementNotEnabledError();
+        throw new PosCashOffError(till.why.cash);
     }
 
     /**
@@ -796,7 +843,11 @@ module.exports = {
     POS_TIP_UNSUPPORTED_CODE,
     POS_INSUFFICIENT_CASH_CODE,
     POS_INSUFFICIENT_STOCK_CODE,
+    POS_CASH_OFF_CODE,
     PosOrderError,
+    PosCashOffError,
+    tillSchemaReady,
+    tillMethodsFor,
     PosOrderValidationError,
     PosSettlementNotEnabledError,
     PosPaymentMethodUnsupportedError,

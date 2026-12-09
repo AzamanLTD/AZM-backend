@@ -5739,18 +5739,27 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
 }));
 
 
-// GET /api/business-os/retail/products/lookup?barcode=XXX or ?sku=XXX
-// Quick lookup product by barcode or SKU — used by barcode scanner
+// GET /api/business-os/retail/products/lookup?barcode=XXX or ?sku=XXX[&locationId=]
+// Quick lookup product by barcode or SKU — used by barcode scanner (the
+// portal's USB scanner when the code is not in the loaded catalogue, and the
+// app's camera). With locationId, only the business-wide items and that
+// branch's own are matched, as the till prices them. `isAvailable` says
+// whether the item can be sold now (switched on, not out of tracked stock).
 router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     const { barcode, sku } = req.query;
+    const locationId = typeof req.query.locationId === 'string' && req.query.locationId ? req.query.locationId : null;
 
-    if (!barcode && !sku) return res.status(400).json({ error: 'Provide barcode or sku query param' });
+    if (!barcode && !sku) return res.status(400).json({ success: false, code: 'LOOKUP_CODE_REQUIRED', error: 'Provide barcode or sku query param', message: 'Provide barcode or sku query param' });
+    if ((barcode && typeof barcode !== 'string') || (sku && typeof sku !== 'string')) {
+        return res.status(400).json({ success: false, code: 'LOOKUP_CODE_REQUIRED', error: 'Provide one barcode or sku', message: 'Provide one barcode or sku' });
+    }
 
     const where = { businessProfileId: bpId, isActive: true };
     if (barcode) where.barcode = barcode;
     else if (sku) where.sku = sku;
+    if (locationId) where.OR = [{ locationId: null }, { locationId }];
 
     const product = await prisma.businessProduct.findFirst({
         where,
@@ -5762,7 +5771,7 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
         },
     });
 
-    if (!product) return res.status(404).json({ error: 'No product matches that barcode/SKU' });
+    if (!product) return res.status(404).json({ success: false, code: 'PRODUCT_NOT_FOUND', error: 'No product matches that barcode/SKU', message: 'No product matches that barcode/SKU' });
 
     // The price the till will charge: the merchant's confirmed cedi price, as
     // an exact 2dp string, through the same resolver the sale itself uses
@@ -5774,7 +5783,9 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
     const priceGhs = ghsRow ? priceService.pesewasToGhsString(priceService.toPesewas(ghsRow.amountExact)) : null;
 
     const isLowStock = product.stockQty !== null && product.stockQty <= (product.lowStockThreshold || 5);
-    res.json({ ...product, priceGhs, isLowStock });
+    // Sellable now: switched on and, when stock is counted, at least one left.
+    const isAvailable = product.isAvailable !== false && (product.stockQty == null || product.stockQty > 0);
+    res.json({ success: true, ...product, priceGhs, isLowStock, isAvailable });
 }));
 
 module.exports = router;

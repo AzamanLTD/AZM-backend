@@ -36,7 +36,7 @@ describe('§B5 step-up route coverage', () => {
         expect(result.registryMisses).toEqual([]);
     });
 
-    test('the gated set is exactly the recorded eight, and each is behind whenStepUpEnforced', () => {
+    test('the gated set is exactly the recorded nine, and each is behind whenStepUpEnforced', () => {
         const gated = result.byClass[CLASS.GATED].map(keyOf).sort();
         expect(gated).toEqual([
             // The queue entry point creates trades through the same handler as
@@ -45,6 +45,8 @@ describe('§B5 step-up route coverage', () => {
             'escrowRoutes.js|POST|/fund',
             'escrowRoutes.js|POST|/satisfy',
             'p2pRoutes.js|POST|/complete',
+            // Azaman pay by QR at the till funds a cedi store escrow, as /fund does.
+            'tillPayRoutes.js|POST|/:token/pay',
             'tradeRoutes.js|POST|/accept',
             'tradeRoutes.js|POST|/initiate',
             'walletRoutes.js|POST|/internal-transfer',

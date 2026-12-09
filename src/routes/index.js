@@ -122,6 +122,12 @@ function mountRoutes(app, {
     // not. Built on its own line for scripts/route-checker.
     const sharedBillMoneyLimit = limitRoutes(financialLimiter, SHARED_BILL_MONEY_ROUTES);
     app.use('/api/shared-bills', generalLimiter, sharedBillMoneyLimit, require('../../routes/sharedBillRoutes'));
+    // Azaman pay by QR at the till: the customer reads the sale they scanned
+    // and pays it from their cedi wallet (routes/tillPayRoutes.js). Paying
+    // carries the money limiter; reading does not. Built on its own line for
+    // scripts/route-checker.
+    const tillPayMoneyLimit = limitRoutes(financialLimiter, TILL_PAY_MONEY_ROUTES);
+    app.use('/api/till-pay', generalLimiter, tillPayMoneyLimit, require('../../routes/tillPayRoutes'));
     // A hotel guest's room bill (services/stayFolioService). Reads and adding
     // a companion only: paying goes through /api/shared-bills and /api/dine-in.
     app.use('/api/stays', generalLimiter, require('../../routes/stayRoutes'));
@@ -233,6 +239,7 @@ const BUSINESS_OS_MONEY_ROUTES = Object.freeze([
     ['post', '/pos/order'],                // POS sale (routes/businessOSPosRoutes)
     ['post', '/pos/cash-sale'],            // POS sale, legacy cash alias
     ['post', '/pos/cash-close-tab'],       // dine-in tab paid in cash at the till
+    ['post', '/pos/qr-sale'],              // a till sale the customer pays by Azaman QR
     ['post', '/hotel/stays/:reservationId/settle-cash'], // room bill paid in cash at the desk
     ['post', '/payroll/disburse'],         // pays staff from the owner's balance
     ['post', '/ewa/withdraw'],             // earned wage access, paid by the operator
@@ -268,6 +275,14 @@ const SHARED_BILL_MONEY_ROUTES = Object.freeze([
     ['post', '/dine-in/:tabId/pay'],
     ['post', '/dine-in/:tabId/pay-rest'],
     ['post', '/requests/:requestId/pay'],
+]);
+
+/**
+ * /api/till-pay: paying a till sale by Azaman QR debits the customer's cedi
+ * wallet (the financial limiter). Reading the sale moves no money.
+ */
+const TILL_PAY_MONEY_ROUTES = Object.freeze([
+    ['post', '/:token/pay'],
 ]);
 
 /**
@@ -413,5 +428,6 @@ module.exports = {
     BUSINESS_MONEY_ROUTES,
     DINE_IN_MONEY_ROUTES,
     SHARED_BILL_MONEY_ROUTES,
+    TILL_PAY_MONEY_ROUTES,
     limitRoutes,
 };

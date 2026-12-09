@@ -61,14 +61,14 @@ describe('PosOrderService — the settlement contract', () => {
     test('the contract is open for cedis, in code, and cannot be changed at runtime', () => {
         expect(POS_SETTLEMENT_CONTRACT).toEqual({ enabled: true, orderCurrency: 'GHS' });
         expect(Object.isFrozen(POS_SETTLEMENT_CONTRACT)).toBe(true);
-        expect(POS_SETTLEMENT_METHODS).toEqual(['CASH']);
+        expect(POS_SETTLEMENT_METHODS).toEqual(['CASH', 'AZAMAN_QR']);
         expect(Object.isFrozen(POS_SETTLEMENT_METHODS)).toBe(true);
     });
 
     test('getSettlement offers cedis and cash once the cedi line columns exist', async () => {
         const prisma = { $queryRawUnsafe: schemaInstalled(), globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) }, };
         await expect(new PosOrderService(prisma).getSettlement())
-            .resolves.toEqual({ available: true, currency: 'GHS', methods: ['CASH'] });
+            .resolves.toEqual({ available: true, currency: 'GHS', methods: ['CASH'], why: { cash: null, qr: 'OFF_PLATFORM' } });
     });
 
     test('without the cedi line columns the till is unavailable and a sale is refused before any write', async () => {
@@ -85,7 +85,7 @@ describe('PosOrderService — the settlement contract', () => {
         };
         const service = new isolated.PosOrderService(prisma);
 
-        await expect(service.getSettlement()).resolves.toEqual({ available: false, currency: null, methods: [] });
+        await expect(service.getSettlement()).resolves.toEqual({ available: false, currency: 'GHS', methods: [], why: { cash: 'OFF_PLATFORM', qr: 'OFF_PLATFORM' } });
         await expect(service.createOrder({
             businessProfileId: 'biz-1', actorId: 7,
             items: [{ productId: 'prod-1', quantity: 2 }],
@@ -123,8 +123,10 @@ describe('PosOrderService — the settlement contract', () => {
         ])('the till is closed when %s, and a sale is refused before any write', async (_, findUnique) => {
             const { prisma, tx } = tillWith(findUnique);
             const service = new PosOrderService(prisma);
-            await expect(service.getSettlement()).resolves.toEqual({ available: false, currency: null, methods: [] });
-            await expect(service.createOrder(sale)).rejects.toMatchObject({ code: POS_SETTLEMENT_REFUSAL_CODE });
+            await expect(service.getSettlement()).resolves.toEqual({ available: false, currency: 'GHS', methods: [], why: { cash: 'OFF_PLATFORM', qr: 'OFF_PLATFORM' } });
+            // The code and schema can record a sale; cash is switched off by the
+            // platform, so the refusal says so (409 POS_CASH_OFF, why OFF_PLATFORM).
+            await expect(service.createOrder({ ...sale, idempotencyKey: 'cash-off-1' })).rejects.toMatchObject({ code: 'POS_CASH_OFF', statusCode: 409, details: { why: 'OFF_PLATFORM' } });
             expect(prisma.$transaction).not.toHaveBeenCalled();
             expect(tx.businessOrder.create).not.toHaveBeenCalled();
             expect(tx.businessLedgerEntry.create).not.toHaveBeenCalled();
@@ -145,7 +147,7 @@ describe('PosOrderService — the settlement contract', () => {
         let isolated;
         jest.isolateModules(() => { isolated = require('../services/businessOS/posOrderService'); });
         await expect(new isolated.PosOrderService({}).getSettlement())
-            .resolves.toEqual({ available: false, currency: null, methods: [] });
+            .resolves.toEqual({ available: false, currency: 'GHS', methods: [], why: { cash: 'OFF_PLATFORM', qr: 'OFF_PLATFORM' } });
     });
 });
 

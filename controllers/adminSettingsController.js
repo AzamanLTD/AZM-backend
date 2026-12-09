@@ -100,6 +100,11 @@ exports.getSettings = async (req, res) => {
                 smartEscrowFeePctGhs: settings.smartEscrowFeePctGhs == null ? null : Number(settings.smartEscrowFeePctGhs),
                 // The room bill for hotel stays (off by default).
                 stayFolioEnabled: settings.stayFolioEnabled === true,
+                // The counter till (off by default): cash sales at the till,
+                // and Azaman pay by QR at the till (the customer scans and
+                // pays from their cedi wallet).
+                posCashTillEnabled: settings.posCashTillEnabled === true,
+                tillQrPayEnabled: settings.tillQrPayEnabled === true,
             }
         });
     } catch (error) {
@@ -200,6 +205,7 @@ exports.updateSettings = async (req, res) => {
             'sharedBillsEnabled',
             'nativeGhsPurchaseEnabled', 'smartEscrowFeePctGhs',
             'stayFolioEnabled',
+            'posCashTillEnabled', 'tillQrPayEnabled',
         ];
 
         const updateData = {};
@@ -239,7 +245,10 @@ exports.updateSettings = async (req, res) => {
             // audited like every other field below. sharedBillsEnabled is
             // shared bills and "pay for me"; nativeGhsPurchaseEnabled is the
             // cedi purchase kill switch; stayFolioEnabled is the room bill.
-            if (field === 'sharedBillsEnabled' || field === 'nativeGhsPurchaseEnabled' || field === 'stayFolioEnabled') {
+            // posCashTillEnabled is cash at the till; tillQrPayEnabled is
+            // Azaman pay by QR at the till.
+            if (field === 'sharedBillsEnabled' || field === 'nativeGhsPurchaseEnabled' || field === 'stayFolioEnabled'
+                || field === 'posCashTillEnabled' || field === 'tillQrPayEnabled') {
                 if (typeof newValue !== 'boolean') {
                     return res.status(400).json({
                         success: false,

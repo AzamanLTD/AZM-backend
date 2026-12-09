@@ -170,6 +170,53 @@ exports.setBusinessFeatured = async (req, res) => {
     }
 };
 
+// PATCH /api/admin/businesses/:bizId/till { cashAllowed: true|false }
+// Stop (or allow again) cash at the till for one business. Stored in
+// businessMeta.adminTill.cashAllowed (absent means allowed), with its audit
+// row in the same transaction: if the audit row cannot be written, nothing
+// changes. :bizId is the BIZ-… id; the profile id is accepted too.
+// Answers { success, business: { id, bizId, businessName, adminTill: { cashAllowed } } }.
+exports.setBusinessTill = async (req, res) => {
+    const prisma = req.app.get('prisma');
+    const { mergeBusinessMeta, readBusinessTill } = require('../services/businessOS/tillSettings');
+    const { audit } = require('../utils/audit');
+    const cashAllowed = req.body ? req.body.cashAllowed : undefined;
+    if (typeof cashAllowed !== 'boolean') {
+        return res.status(400).json({ success: false, code: 'VALIDATION_ERROR', message: 'cashAllowed must be true or false.' });
+    }
+    try {
+        const key = String(req.params.bizId || '');
+        const business = await prisma.$transaction(async (tx) => {
+            const before = await tx.businessProfile.findFirst({
+                where: { OR: [{ bizId: key }, { id: key }] },
+                select: { id: true, bizId: true, businessName: true },
+            });
+            if (!before) return null;
+            const { adminTill: was } = await readBusinessTill(tx, before.id);
+            await mergeBusinessMeta(tx, before.id, 'adminTill', { cashAllowed });
+            await audit(tx, {
+                actorId: req.user && req.user.id,
+                actorName: req.user && req.user.username,
+                action: cashAllowed ? 'BUSINESS_TILL_CASH_ALLOWED' : 'BUSINESS_TILL_CASH_STOPPED',
+                targetType: 'BUSINESS_PROFILE',
+                targetId: before.id,
+                metadata: {
+                    bizId: before.bizId,
+                    before: { cashAllowed: was.cashAllowed !== false },
+                    after: { cashAllowed },
+                },
+                ipAddress: req.ip || null,
+            }, { throwOnError: true });
+            return { ...before, adminTill: { cashAllowed } };
+        });
+        if (!business) return res.status(404).json({ success: false, code: 'BUSINESS_NOT_FOUND', message: 'Business not found.' });
+        return res.status(200).json({ success: true, business });
+    } catch (error) {
+        logger.error({ err: error }, '[setBusinessTill] error');
+        return res.status(500).json({ success: false, message: 'Cash at the till could not be changed. Try again.' });
+    }
+};
+
 // POST /api/admin/businesses/:bizId/unsuspend
 exports.unsuspendBusiness = async (req, res) => {
     const prisma = req.app.get('prisma');

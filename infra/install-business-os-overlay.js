@@ -38,6 +38,8 @@
 //     chat  (infra/lib/chatPreferenceDdl.js)
 //   • DineInTab.reservationId and GlobalSettings.stayFolioEnabled (the room
 //     bill, infra/lib/stayFolioDdl.js)
+//   • GlobalSettings.tillQrPayEnabled and TillQrSale (Azaman pay by QR at
+//     the till, infra/lib/tillQrSaleDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -360,6 +362,12 @@ STATEMENTS.push(...require('./lib/shopShelvesDdl').SHOP_SHELVES_DDL);
 // DineInTab.waiterUserId / waiterAssignedAt: the waiter looking after a table.
 // Catalogue-guarded. See infra/lib/waiterFloorDdl.js.
 STATEMENTS.push(...require('./lib/waiterFloorDdl').WAITER_FLOOR_DDL);
+
+// ── Azaman pay by QR at the till (2026-12-08) ───────────────────────────────
+// GlobalSettings.tillQrPayEnabled (off) and TillQrSale, the counter sale that
+// waits for the customer to scan and pay. Catalogue-guarded. See
+// infra/lib/tillQrSaleDdl.js.
+STATEMENTS.push(...require('./lib/tillQrSaleDdl').TILL_QR_SALE_DDL);
 
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction
