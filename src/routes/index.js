@@ -367,6 +367,7 @@ function mountBusinessOS(app, { businessMoneyLimiter, generalLimiter }) {
     app.use('/api/business-os', require('../../routes/businessOSKioskRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSPresenceRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSStayFolioRoutes'));
+    app.use('/api/business-os', require('../../routes/businessOSHotelStaffRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSProductPriceRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSRoutes'));
 }
