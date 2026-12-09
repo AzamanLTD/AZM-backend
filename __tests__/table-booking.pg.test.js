@@ -160,8 +160,13 @@ run('booking a table (real PostgreSQL)', () => {
         expect(b.body.booking.ref).toMatch(/^TB-[0-9A-F]{8}$/);
         expect(b.body.booking.endsAt).toBe(AT('20:30'));
 
-        // The owner hears of it.
-        const note = await db.notification.findFirst({ where: { userId: r.owner.id } });
+        // The owner hears of it. The notice is sent after the reply, so wait for it.
+        let note = null;
+        for (let i = 0; i < 50 && !note; i += 1) {
+            note = await db.notification.findFirst({ where: { userId: r.owner.id } });
+            if (!note) await new Promise((res) => setTimeout(res, 100));
+        }
+        expect(note).not.toBeNull();
         expect(note.body).toMatch(/A table for 2 at .* 19:00 \(T2\)/);
 
         // A second pair at 19:00 gets the six-seat table; a third pair, nothing.
