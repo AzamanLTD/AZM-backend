@@ -54,7 +54,7 @@ const STUDIO = { frame: 'square', engine: 'on-device-subject' };
 
 const product = (over = {}) => ({
     id: 'p1', businessProfileId: BIZ, name: 'Jollof', slug: 'jollof', description: 'Spicy', category: 'FOOD_BEVERAGE',
-    priceUsdc: '2.50000000', costPrice: '1.10000000', supplierId: 'sup-1', stockQty: 40, lowStockThreshold: 5,
+    priceUsdc: '2.50000000', costPrice: '1.10000000', costPriceGhs: '13.20', supplierId: 'sup-1', stockQty: 40, lowStockThreshold: 5,
     sku: 'SKU-1', barcode: '123', totalOrders: 9, totalRevenue: '22.5', isActive: true, isAvailable: true,
     imageUrls: ['https://cdn.example/a.jpg'],
     media: { cutoutUrl: 'https://cdn.example/a-cutout.png', studio: STUDIO },
@@ -416,7 +416,7 @@ describe('GET /api/business/products: what each reader is sent', () => {
         expect(res.body.products).toHaveLength(2);
         for (const p of res.body.products) {
             expect(Object.keys(p).sort()).toEqual(PHOTO_FIELDS);
-            for (const field of ['costPrice', 'supplierId', 'stockQty', 'priceUsdc', 'priceGhs', 'totalRevenue', 'sku', 'barcode']) {
+            for (const field of ['costPrice', 'costPriceGhs', 'supplierId', 'stockQty', 'priceUsdc', 'priceGhs', 'totalRevenue', 'sku', 'barcode']) {
                 expect(p).not.toHaveProperty(field);
             }
         }
@@ -444,7 +444,7 @@ describe('public product reads leave out cost, supplier, sales, reorder level an
     // and the selling price stay.
     const noStudio = (p) => {
         expect(p.media).toEqual({ cutoutUrl: 'https://cdn.example/a-cutout.png' });
-        for (const hidden of ['costPrice', 'supplierId', 'totalRevenue', 'lowStockThreshold']) {
+        for (const hidden of ['costPrice', 'costPriceGhs', 'supplierId', 'totalRevenue', 'lowStockThreshold']) {
             expect([hidden, hidden in p]).toEqual([hidden, false]);
         }
         expect(p).toMatchObject({ stockQty: 40, sku: 'SKU-1', barcode: '123' });
@@ -461,7 +461,7 @@ describe('public product reads leave out cost, supplier, sales, reorder level an
         }
         const own = await request(app).get('/api/business/products').set('Authorization', token(OWNER));
         expect(own.body.products.find((p) => p.id === 'p1')).toMatchObject({
-            costPrice: '1.10000000', supplierId: 'sup-1', totalRevenue: '22.5', lowStockThreshold: 5,
+            costPrice: '1.10000000', costPriceGhs: '13.20', supplierId: 'sup-1', totalRevenue: '22.5', lowStockThreshold: 5,
         });
     });
 
