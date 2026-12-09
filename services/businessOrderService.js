@@ -343,9 +343,14 @@ const listOrdersForCustomer = async (prisma, { customerId, status, limit, cursor
 
 const _handOverError = (code, message) => Object.assign(new Error(message), { code });
 
-const markDelivered = async (prisma, { orderId, businessProfileId, deliveryNotes }) => {
+// extraData: more columns written in the same claim (the shop handover step,
+// services/shopFulfilmentService), so the hand-over is one write.
+const markDelivered = async (prisma, { orderId, businessProfileId, deliveryNotes, extraData }) => {
     const pre = await prisma.businessOrder.findUnique({ where: { id: orderId }, select: { escrowId: true } });
-    const data = { status: 'DELIVERED', deliveredAt: new Date(), deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null };
+    const data = {
+        ...(extraData || {}),
+        status: 'DELIVERED', deliveredAt: new Date(), deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
+    };
     // A suspended store cannot hand orders over (the claim fails for it).
     const claimWhere = { id: orderId, businessProfileId, status: 'PAID', businessProfile: { is: { isSuspended: false } } };
     let updated;

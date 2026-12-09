@@ -1,0 +1,128 @@
+// routes/shopFulfilmentRoutes.js
+// =============================================================================
+// Shop fulfilment (services/shopFulfilmentService.js).
+//
+// Staff, mounted at /api/business-os (the caller's own business only):
+//   GET  /shop/orders?view=open|done            orders.view | orders.manage
+//   POST /shop/orders/:orderId/stage {stage}    orders.manage
+//   POST /shop/orders/:orderId/handover {code, collected}
+//                                               orders.manage
+//   POST /shop/orders/handover {code, collected}
+//        the scanned QR names the order        orders.manage
+//   GET  /shop/fulfilment-settings              orders.view | orders.manage |
+//                                               retail.manage | storefront.manage
+//   PATCH /shop/fulfilment-settings {pickup?, delivery?}
+//                                               retail.manage | storefront.manage
+//
+// Public, mounted at /api/storefront:
+//   GET /:businessProfileId/fulfilment-options   { pickup, delivery }
+//
+// Customer, mounted at /api/me:
+//   GET    /addresses, POST /addresses, PATCH /addresses/:id,
+//   DELETE /addresses/:id                       the customer's own
+//   GET    /shop-orders, GET /shop-orders/:orderId
+//        steps, fulfilment and (while open) the pickup code and QR
+//   POST   /shop-orders/:orderId/pickup-code   a new code; unlocks a handover
+//        locked after five wrong codes
+// =============================================================================
+'use strict';
+
+const express = require('express');
+const { protect } = require('../middleware/authMiddleware');
+const { protectActive } = require('../middleware/banGuardMiddleware');
+const { requirePermission } = require('../middleware/requirePermission');
+const service = require('../services/shopFulfilmentService');
+
+const prismaOf = (req) => req.app.get('prisma');
+const handle = (fn) => async (req, res) => {
+    try { await fn(req, res); } catch (err) { service.sendError(res, err); }
+};
+
+// ── Staff ────────────────────────────────────────────────────────────────────
+const staff = express.Router();
+staff.use('/shop', protect, protectActive);
+
+staff.get('/shop/orders', requirePermission(['orders.view', 'orders.manage']), handle(async (req, res) => {
+    const orders = await service.listStaffOrders(prismaOf(req), {
+        businessProfileId: req.businessProfileId,
+        view: req.query.view === 'done' ? 'done' : 'open',
+        limit: req.query.limit,
+    });
+    res.json({ success: true, orders });
+}));
+
+staff.post('/shop/orders/handover', requirePermission(['orders.manage']), handle(async (req, res) => {
+    const order = await service.handOver(prismaOf(req), {
+        businessProfileId: req.businessProfileId,
+        orderId: null,
+        code: req.body?.code,
+        collected: req.body?.collected,
+        actorId: req.user.id,
+    });
+    res.json({ success: true, order });
+}));
+
+staff.post('/shop/orders/:orderId/stage', requirePermission(['orders.manage']), handle(async (req, res) => {
+    const order = await service.moveStage(prismaOf(req), {
+        businessProfileId: req.businessProfileId,
+        orderId: req.params.orderId,
+        stage: req.body?.stage,
+    });
+    res.json({ success: true, order });
+}));
+
+staff.post('/shop/orders/:orderId/handover', requirePermission(['orders.manage']), handle(async (req, res) => {
+    const order = await service.handOver(prismaOf(req), {
+        businessProfileId: req.businessProfileId,
+        orderId: req.params.orderId,
+        code: req.body?.code,
+        collected: req.body?.collected,
+        actorId: req.user.id,
+    });
+    res.json({ success: true, order });
+}));
+
+
+staff.get('/shop/fulfilment-settings', requirePermission(['orders.view', 'orders.manage', 'retail.manage', 'storefront.manage']), handle(async (req, res) => {
+    res.json({ success: true, options: await service.readStoreOptions(prismaOf(req), req.businessProfileId) });
+}));
+
+staff.patch('/shop/fulfilment-settings', requirePermission(['retail.manage', 'storefront.manage']), handle(async (req, res) => {
+    res.json({ success: true, options: await service.writeStoreOptions(prismaOf(req), req.businessProfileId, req.body) });
+}));
+
+// ── Public ───────────────────────────────────────────────────────────────────
+const publicRouter = express.Router();
+publicRouter.get('/:businessProfileId/fulfilment-options', handle(async (req, res) => {
+    res.json({ success: true, options: await service.readStoreOptions(prismaOf(req), req.params.businessProfileId) });
+}));
+
+// ── Customer ─────────────────────────────────────────────────────────────────
+const customer = express.Router();
+customer.use(protect, protectActive);
+
+customer.get('/addresses', handle(async (req, res) => {
+    res.json({ success: true, addresses: await service.listAddresses(prismaOf(req), req.user.id) });
+}));
+customer.post('/addresses', handle(async (req, res) => {
+    res.status(201).json({ success: true, address: await service.createAddress(prismaOf(req), req.user.id, req.body) });
+}));
+customer.patch('/addresses/:id', handle(async (req, res) => {
+    res.json({ success: true, address: await service.updateAddress(prismaOf(req), req.user.id, req.params.id, req.body) });
+}));
+customer.delete('/addresses/:id', handle(async (req, res) => {
+    res.json({ success: true, ...(await service.deleteAddress(prismaOf(req), req.user.id, req.params.id)) });
+}));
+customer.get('/shop-orders', handle(async (req, res) => {
+    res.json({ success: true, orders: await service.customerOrders(prismaOf(req), { userId: req.user.id, limit: req.query.limit }) });
+}));
+customer.get('/shop-orders/:orderId', handle(async (req, res) => {
+    res.json({ success: true, order: await service.customerOrder(prismaOf(req), { userId: req.user.id, orderId: req.params.orderId }) });
+}));
+// A new pickup code: the old one stops working, and a handover locked after
+// five wrong codes opens again.
+customer.post('/shop-orders/:orderId/pickup-code', handle(async (req, res) => {
+    res.json({ success: true, order: await service.refreshPickupCode(prismaOf(req), { userId: req.user.id, orderId: req.params.orderId }) });
+}));
+
+module.exports = { staffRouter: staff, customerRouter: customer, publicRouter };

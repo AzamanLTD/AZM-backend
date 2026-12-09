@@ -47,6 +47,7 @@ const {
   recordLineSelections,
 } = require('../services/storefrontCheckoutLines');
 const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
+const shopFulfilment = require('../services/shopFulfilmentService');
 
 
 // §r42 storefront durable identity (docs/retail-checkout-integrity.md).
@@ -648,6 +649,19 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     }
   }
 
+  // Pickup or delivery (services/shopFulfilmentService). Omitted is a
+  // pickup; a delivery copies one of the customer's own saved addresses onto
+  // the order. Checked before anything is written.
+  let fulfilmentFields;
+  try {
+    fulfilmentFields = await shopFulfilment.fulfilmentForCheckout(prisma, {
+      userId, business, fulfilment: req.body.fulfilment, addressId: req.body.addressId,
+    });
+  } catch (err) {
+    if (!(err instanceof shopFulfilment.ShopFulfilmentError)) throw err;
+    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+  }
+
   // Fetch all products in one query
   const productIds = items.map(i => i.productId).filter(Boolean);
   if (productIds.length !== items.length) {
@@ -810,6 +824,11 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
           : { amountUsdc: totalAmount }),
         customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null,
         deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
+        fulfilment: fulfilmentFields.fulfilment,
+        ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
+        // How checkout said it is paid. Staff treat an unpaid order as
+        // pay-at-the-store only when this says DIRECT (shopFulfilmentService).
+        paymentMode: mode === 'ESCROW' ? 'ESCROW' : 'DIRECT',
         idempotencyKey: idempotencyKey || null,
         idempotencyRequestHash: idempotencyKey ? checkoutRequestHash : null,
         escrowId,
@@ -929,18 +948,9 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     });
   } catch (_) { /* notification is best-effort */ }
 
-  // Emit real-time event to the business
-  try {
-    const io = req.app.get('socketio');
-    if (io) {
-      io.to(`business:${businessProfileId}`).emit('storefront:order:new', {
-        orderId: result.id,
-        orderRef,
-        amount: totalAmountNumber,
-        itemCount: items.length,
-      });
-    }
-  } catch (_) { /* socket is best-effort */ }
+  // The staff buzz (shopFulfilment.announceNewOrder) is sent by the checkout
+  // boundary (routes/storefrontCheckoutIntegrityRoutes.js) once any
+  // promotion has been applied, so its amount is what the customer pays.
 
   res.status(201).json({ success: true, data: { order: result } });
 }));
@@ -971,13 +981,25 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   // Verify business exists and is active
   const business = await prisma.businessProfile.findUnique({
     where: { id: businessProfileId },
-    select: { id: true, isSuspended: true, isPausedByOwner: true },
+    select: { id: true, isSuspended: true, isPausedByOwner: true, businessMeta: true },
   });
   if (!business || business.isSuspended) {
     return res.status(404).json({ success: false, message: 'Business not available.' });
   }
   if (business.isPausedByOwner) {
     return res.status(400).json({ success: false, message: 'This business is currently not accepting orders.' });
+  }
+
+  // Pickup or delivery, as at the cart checkout: omitted is a pickup. This
+  // order has no escrow, so it is paid at the store (paymentMode DIRECT).
+  let fulfilmentFields;
+  try {
+    fulfilmentFields = await shopFulfilment.fulfilmentForCheckout(prisma, {
+      userId, business, fulfilment: req.body.fulfilment, addressId: req.body.addressId,
+    });
+  } catch (err) {
+    if (!(err instanceof shopFulfilment.ShopFulfilmentError)) throw err;
+    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
   }
 
   // Get product and validate
@@ -1090,6 +1112,9 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
           ...moneyFields,
           customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null,
           deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
+          fulfilment: fulfilmentFields.fulfilment,
+          ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
+          paymentMode: 'DIRECT',
           idempotencyKey: idempotencyKey || null,
           idempotencyRequestHash: idempotencyKey ? requestHash : null,
           // The line: what was bought, with its options, in the order's own
@@ -1178,6 +1203,9 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
       },
     });
   } catch (_) { /* notification is best-effort */ }
+
+  // No promotion applies to a single-item order: its amount is final here.
+  shopFulfilment.announceNewOrder(order);
 
   res.status(201).json({ success: true, data: { order } });
 }));

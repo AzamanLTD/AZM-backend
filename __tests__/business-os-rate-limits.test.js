@@ -125,7 +125,7 @@ describe('routes that move money', () => {
         expect((await read(app, OWNER)).headers['ratelimit-remaining']).toBe('58');
     });
 
-    test('the money routes are POS sales, payroll, EWA, refunds, payouts, trip refunds and room bills paid in cash', () => {
+    test('the money routes are POS sales, payroll, EWA, refunds, payouts, trip refunds, room bills paid in cash and shop handovers', () => {
         const { registry } = build();
         expect(registry.BUSINESS_OS_MONEY_ROUTES.map(([m, p]) => `${m.toUpperCase()} ${p}`).sort()).toEqual([
             'POST /employees/my-ewa-request',
@@ -137,6 +137,8 @@ describe('routes that move money', () => {
             'POST /pos/cash-close-tab',
             'POST /pos/cash-sale',
             'POST /pos/order',
+            'POST /shop/orders/:orderId/handover',
+            'POST /shop/orders/handover',
             'POST /transit/trips/:id/cancel',
         ]);
         expect(registry.BUSINESS_MONEY_ROUTES.map(([m, p]) => `${m.toUpperCase()} ${p}`)).toEqual(['POST /invoices/:invoiceId/pay']);
@@ -155,7 +157,8 @@ describe('routes that move money', () => {
             return out;
         };
         const businessOS = served(['businessOSFinanceRoutes', 'businessOSInventoryRoutes', 'businessOSPosRoutes', 'businessOSKioskRoutes', 'businessOSStayFolioRoutes', 'businessOSRoutes']
-            .map((name) => require(`../routes/${name}`)));
+            .map((name) => require(`../routes/${name}`))
+            .concat(require('../routes/shopFulfilmentRoutes').staffRouter));
         for (const [m, p] of registry.BUSINESS_OS_MONEY_ROUTES) expect([m, p, businessOS.has(`${m} ${p}`)]).toEqual([m, p, true]);
         const business = served([require('../routes/businessRoutes')]);
         for (const [m, p] of registry.BUSINESS_MONEY_ROUTES) expect([m, p, business.has(`${m} ${p}`)]).toEqual([m, p, true]);

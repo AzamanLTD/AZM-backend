@@ -39,6 +39,7 @@ const passRouter = () => {
     // The shapes the registry reads off some route modules.
     Object.assign(r, {
         router: r, userRouter: r, adminRouter: r, publicRouter: r,
+        customerRouter: r, staffRouter: r,
         imageUpload: { single: () => pass },
         vendorDocsUpload: { fields: () => pass },
     });
