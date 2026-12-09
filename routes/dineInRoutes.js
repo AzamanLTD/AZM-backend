@@ -2,6 +2,7 @@ const express = require('express');
 const { requireKyc } = require('../middleware/requireKyc');
 const router = express.Router();
 const { protect } = require('../middleware/authMiddleware');
+const { protectActive } = require('../middleware/banGuardMiddleware');
 const ctrl = require('../controllers/dineInController');
 const { kybGate } = require('../middleware/kybGateMiddleware');
 const { require2FA } = require('../middleware/require2FA');
@@ -46,6 +47,28 @@ router.post('/floor/tabs/:tabId/party',                  protect, kybGate, floor
 // Restaurant reports (2026-12-08): restaurant.reports.view, or the general
 // analytics right.
 router.get('/reports', protect, kybGate, requirePermission(['restaurant.reports.view', 'analytics.view']), floor.getReport);
+
+// Table bookings (2026-12-08): controllers/tableBookingController.js.
+// Business side first: the day's bookings, a booking taken by phone, seating
+// the party (opens the tab), cancelling and no-shows. Reading needs a
+// reservations or tables right (waiters see them too); changing them needs
+// reservations.manage or restaurant.tables.manage.
+const bookingCtrl = require('../controllers/tableBookingController');
+const bookingsRead = requirePermission(['reservations.view', 'reservations.manage', 'restaurant.tables.manage', 'restaurant.floor.serve']);
+const bookingsWrite = requirePermission(['reservations.manage', 'restaurant.tables.manage']);
+router.get('/bookings/business',                 protect, kybGate, bookingsRead,  bookingCtrl.forDay);
+router.post('/bookings/business',                protect, kybGate, bookingsWrite, bookingCtrl.bookForGuest);
+router.post('/bookings/business/:id/arrive',     protect, kybGate, bookingsWrite, bookingCtrl.arrive);
+router.post('/bookings/business/:id/cancel',     protect, kybGate, bookingsWrite, bookingCtrl.cancel);
+router.post('/bookings/business/:id/no-show',    protect, kybGate, bookingsWrite, bookingCtrl.noShow);
+// Guest side: the free times, booking, my bookings, and the app waitlist.
+router.get('/bookings/slots',                    protect, bookingCtrl.slots);
+router.get('/bookings/me',                       protect, bookingCtrl.mine);
+router.post('/bookings',                         protectActive, bookingCtrl.book);
+router.post('/bookings/:id/cancel',              protectActive, bookingCtrl.cancelMine);
+router.get('/bookings/waitlist/me',              protect, bookingCtrl.myWaitlist);
+router.post('/bookings/waitlist',                protectActive, bookingCtrl.joinWaitlist);
+router.post('/bookings/waitlist/:id/leave',      protectActive, bookingCtrl.leaveWaitlist);
 
 // Customer-side. This deliberately uses a distinct path from the KYB-gated
 // business item endpoint so a customer can never be granted business access

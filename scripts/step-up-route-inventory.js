@@ -143,6 +143,7 @@ const REGISTRY = {
     'businessOSStayFolioRoutes.js|POST|/hotel/stays/:reservationId/settle-cash': R(CLASS.BUSINESS, BUSINESS_REASON),
     'businessOSRoutes.js|POST|/retail/purchase-orders': R(CLASS.BUSINESS, BUSINESS_REASON),
     'businessOSRoutes.js|PATCH|/retail/purchase-orders/:id': R(CLASS.BUSINESS, BUSINESS_REASON),
+    'businessOSRoutes.js|POST|/transit/trips/:id/settle': R(CLASS.BUSINESS, 'settles an arrived trip of the operator\'s own business: releases the fares already held for it to the operator (transit.trips.manage permission)'),
 
     // ── provider webhooks (never customer-gated) ─────────────────────────────
     'financeRoutes.js|POST|/webhook/deposit': R(CLASS.WEBHOOK, 'provider deposit callback; settlement must not depend on a customer action'),

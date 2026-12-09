@@ -25,6 +25,13 @@
 // longer fits (BOARDING after the coach has left) is refused with
 // STATUS_NOT_ALLOWED and the trip as it is now, so the phone can drop it.
 //
+// Arrived is refused sooner than a set time after the coach left
+// (GlobalSettings.rideArrivalMinMinutes, admin-settable, 10 by default), so a
+// tap made in the yard cannot pay the trip out. The arrival records when the
+// trip's money settles (metadata.settleAfter: the arrival plus
+// GlobalSettings.rideSettleDelayMinutes, 60 by default); a manager may settle
+// sooner (services/transitTripSettlement, workers/transitSettlementWorker).
+//
 // One transaction holds the trip row (SELECT … FOR UPDATE), so two phones
 // tapping at once are applied one after the other. Passengers are told after
 // the commit (transitPassengerNotice): a notice never announces a change that
@@ -48,6 +55,21 @@ const LOG_KEEP = 50;
 // An offline tap may be replayed late, but not from another day; a phone
 // clock a little ahead is trusted up to two minutes.
 const MAX_AT_AGE_MS = 24 * 60 * 60 * 1000;
+// The defaults when the settings row says nothing (admin-settable).
+const ARRIVAL_MIN_MINUTES_DEFAULT = 10;
+const SETTLE_DELAY_MINUTES_DEFAULT = 60;
+
+const _minutes = (v, fallback) => (Number.isInteger(v) && v >= 0 ? v : fallback);
+/** The arrival timings from GlobalSettings, with their defaults. */
+const rideTimings = async (db) => {
+    const gs = await db.globalSettings.findUnique({
+        where: { id: 1 }, select: { rideArrivalMinMinutes: true, rideSettleDelayMinutes: true },
+    });
+    return {
+        arrivalMinMinutes: _minutes(gs && gs.rideArrivalMinMinutes, ARRIVAL_MIN_MINUTES_DEFAULT),
+        settleDelayMinutes: _minutes(gs && gs.rideSettleDelayMinutes, SETTLE_DELAY_MINUTES_DEFAULT),
+    };
+};
 const MAX_AT_AHEAD_MS = 2 * 60 * 1000;
 
 const _err = (code, message, httpStatus = 400, extra = {}) =>
@@ -127,8 +149,18 @@ const applyTripStatus = async (prisma, {
             next.departedAt = at.toISOString();
             notice = { event: 'DEPARTED' };
         } else if (tap.event === 'ARRIVED') {
+            const timings = await rideTimings(tx);
+            const leftAt = meta.departedAt ? new Date(meta.departedAt) : new Date(trip.departureAt);
+            const earliest = new Date(leftAt.getTime() + timings.arrivalMinMinutes * 60000);
+            if (Number.isFinite(earliest.getTime()) && at.getTime() < earliest.getTime()) {
+                throw _err('ARRIVED_TOO_SOON',
+                    `The coach left at ${_clock(leftAt)} (GMT). It can be marked arrived from ${_clock(earliest)}.`,
+                    409, { trip: { id: trip.id, status: trip.status }, earliestAt: earliest.toISOString() });
+            }
             data.status = 'ARRIVED';
             next.arrivedAt = at.toISOString();
+            // When the trip's money settles unless a manager settles sooner.
+            next.settleAfter = new Date(at.getTime() + timings.settleDelayMinutes * 60000).toISOString();
             notice = { event: 'ARRIVED' };
         } else {
             const prev = _meta(meta.delay);
@@ -255,4 +287,7 @@ const journeyOf = (trip) => {
     };
 };
 
-module.exports = { applyTripStatus, tellPassengers, noticeText, parseTap, journeyOf, EVENTS, FROM };
+module.exports = {
+    applyTripStatus, tellPassengers, noticeText, parseTap, journeyOf, rideTimings, EVENTS, FROM,
+    ARRIVAL_MIN_MINUTES_DEFAULT, SETTLE_DELAY_MINUTES_DEFAULT,
+};

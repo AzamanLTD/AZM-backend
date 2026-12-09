@@ -42,6 +42,8 @@
 //     amounts of a TransitBooking  (infra/lib/transitCediDdl.js)
 //   • BusinessOrder fulfilment columns and CustomerAddress  (shop pickup,
 //     delivery and order steps, infra/lib/shopFulfilmentDdl.js)
+//   • GlobalSettings.rideArrivalMinMinutes and rideSettleDelayMinutes (when an
+//     arrived trip pays out, infra/lib/rideSettlementDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -373,6 +375,9 @@ STATEMENTS.push(...require('./lib/waiterFloorDdl').WAITER_FLOOR_DDL);
 // DineInTab.partySize: covers for the restaurant reports. Catalogue-guarded.
 // See infra/lib/restaurantReportsDdl.js.
 STATEMENTS.push(...require('./lib/restaurantReportsDdl').RESTAURANT_REPORTS_DDL);
+// TableBooking and RestaurantWaitlistEntry.customerId: booking a table.
+// Catalogue-guarded. See infra/lib/tableBookingDdl.js.
+STATEMENTS.push(...require('./lib/tableBookingDdl').TABLE_BOOKING_DDL);
 
 // ── Phone pairing (2026-12-08) ───────────────────────────────────────────────
 // DevicePairing: a staff phone paired to a portal session for a shift.
@@ -389,6 +394,11 @@ STATEMENTS.push(...require('./lib/stayRequestDdl').STAY_REQUEST_DDL);
 // handedOverById (nullable) and the CustomerAddress table. Catalogue-guarded.
 // See infra/lib/shopFulfilmentDdl.js.
 STATEMENTS.push(...require('./lib/shopFulfilmentDdl').SHOP_FULFILMENT_DDL);
+
+// ── Ride: when an arrived trip pays out (2026-12-08) ────────────────────────
+// GlobalSettings.rideArrivalMinMinutes (10) and rideSettleDelayMinutes (60),
+// both admin-settable. See infra/lib/rideSettlementDdl.js.
+STATEMENTS.push(...require('./lib/rideSettlementDdl').RIDE_SETTLEMENT_DDL);
 
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction

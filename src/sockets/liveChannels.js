@@ -63,6 +63,9 @@ const EVENTS = Object.freeze({
     FLOOR_TAB_UPDATED: 'floor_tab_updated',
     SHOP_ORDER_NEW: 'shop_order_new',
     SHOP_ORDER_UPDATED: 'shop_order_updated',
+    // A table booking or the app waitlist changed (2026-12-08): to the
+    // kitchen rooms, where the counter and waiters listen.
+    TABLE_BOOKING_UPDATED: 'table_booking_updated',
 });
 
 // restaurant.floor.serve: a waiter's phone follows the kitchen, its tabs and

@@ -1555,6 +1555,12 @@ model GlobalSettings {
   // stay, nothing is posted to a room, and checkout is not held for one.
   // Set through PUT /api/admin/settings (audited).
   stayFolioEnabled Boolean @default(false)
+  /// Ride: a coach cannot be marked arrived sooner than this many minutes
+  /// after it left (admin-settable).
+  rideArrivalMinMinutes  Int @default(10)
+  /// Ride: a conductor's Arrived settles the trip this many minutes after the
+  /// arrival, unless a manager settles it sooner (admin-settable).
+  rideSettleDelayMinutes Int @default(60)
   // Cedi store purchases paid from the native cedi wallet into a GHS escrow.
   // OFF (default): creating or funding a GHS escrow is refused with 503
   // NATIVE_GHS_PURCHASE_DISABLED and nothing is written. Release, refund and
@@ -3281,6 +3287,10 @@ model RestaurantWaitlistEntry {
   notifiedAt        DateTime?
   seatedAt          DateTime?
   tableId           String? // which table they were seated at
+  // The Azaman user who joined the waitlist from the app (2026-12-08); NULL
+  // for a party staff added by name. Plain column, no foreign key. Installed
+  // by infra/lib/tableBookingDdl.js.
+  customerId        Int?
 
   businessProfile BusinessProfile   @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location        BusinessLocation? @relation(fields: [locationId], references: [id])
@@ -3291,6 +3301,50 @@ model RestaurantWaitlistEntry {
 
   @@index([businessProfileId, status])
   @@index([locationId, status])
+}
+
+// =============================================================================
+// TABLE BOOKINGS (2026-12-08)
+//
+// A guest books a table at a restaurant for a time and a party size. The
+// server picks the table: the smallest free table with enough seats
+// (BusinessTable.metadata.seats) that no other booking holds over the same
+// time, so bookings never exceed what the floor can seat. When the party
+// arrives, staff seat it: a cedi dine-in tab opens at the booked table and
+// the booking points to it. Only for businesses that switched on
+// BusinessProfile.acceptsReservations. Plain columns, no foreign keys
+// (KitchenOrder.confirmedById style). Installed by infra/lib/tableBookingDdl.js
+// and prisma/migrations/20261208140000_table_bookings.
+// =============================================================================
+model TableBooking {
+  id                String    @id @default(uuid())
+  bookingRef        String    @unique @db.VarChar(16)
+  businessProfileId String
+  locationId        String?
+  tableId           String?
+  /// The Azaman user who booked; NULL for a booking staff took by phone.
+  customerId        Int?
+  guestName         String?   @db.VarChar(100)
+  phone             String?   @db.VarChar(20)
+  partySize         Int
+  startsAt          DateTime
+  endsAt            DateTime
+  /// BOOKED | SEATED | CANCELLED | NO_SHOW
+  status            String    @default("BOOKED") @db.VarChar(16)
+  note              String?   @db.VarChar(300)
+  /// The tab opened when the party was seated.
+  dineInTabId       String?   @unique
+  createdById       Int?
+  seatedAt          DateTime?
+  cancelledAt       DateTime?
+  /// GUEST | STAFF
+  cancelledBy       String?   @db.VarChar(16)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([businessProfileId, startsAt])
+  @@index([tableId, startsAt])
+  @@index([customerId, startsAt])
 }
 
 model BusinessInvoice {

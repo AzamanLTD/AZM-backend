@@ -132,6 +132,10 @@ async function startWorkers(app, {
     const { sweepTransitReminders } = require('../../workers/transitReminderWorker');
     const { sweepExpiredAds } = require('../../workers/businessAdExpiryWorker');
     await register('transit-reminders', '*/15 * * * *', () => sweepTransitReminders(prisma));
+    // Ride: an arrived trip settles once its wait is over (a conductor's
+    // Arrived pays nobody straight away).
+    const { sweepDueTripSettlements } = require('../../workers/transitSettlementWorker');
+    await register('transit-settlements', '*/5 * * * *', () => sweepDueTripSettlements(prisma));
     await register('expired-ads', '*/30 * * * *', () => sweepExpiredAds(prisma));
 
     const TransitBookingExpiryWorker = require('../../workers/transitBookingExpiryWorker');
