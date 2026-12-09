@@ -248,7 +248,14 @@ class BusinessDirectMessageService {
         }
 
         // Staff path — serialize conversation creation per business.
-        const conv = await this.prisma.$transaction(async (tx) => {
+        const conv = await this._ensureSupportThread(bizId, targetUserId, { openerId: user.id, createdById: user.id });
+        return this._appendMessage({ conv, senderId: user.id, content, viewerIsStaff: true, notifyIds: [targetUserId] });
+    }
+
+    // The one support thread between a business and a customer, created if
+    // there is none. Serialized per business: concurrent creators converge.
+    async _ensureSupportThread(bizId, targetUserId, { openerId, createdById }) {
+        return this.prisma.$transaction(async (tx) => {
             // Row lock on the business: concurrent creators converge.
             const locked = await tx.$queryRawUnsafe(
                 'SELECT "id" FROM "BusinessProfile" WHERE "id" = $1 FOR UPDATE',
@@ -292,9 +299,9 @@ class BusinessDirectMessageService {
                         data: {
                             businessProfileId: bizId,
                             conversationId: conversation.id,
-                            participantAId: user.id, // the authenticated staff member
+                            participantAId: openerId, // the staff member, or the owner for a guest
                             participantBId: targetUserId, // the customer (durable slot)
-                            createdBy: user.id,
+                            createdBy: createdById,
                             // Canonical channel — the partial unique index on
                             // (businessProfileId, participantBId) makes the
                             // one-thread-per-(business, customer) invariant a
@@ -321,8 +328,23 @@ class BusinessDirectMessageService {
             }
             return existing;
         });
+    }
 
-        return this._appendMessage({ conv, senderId: user.id, content, viewerIsStaff: true, notifyIds: [targetUserId] });
+    // A hotel guest messages the front desk (routes/stayRoutes.js, which has
+    // already checked the caller has a stay there). The guest may open the
+    // support thread with that business, as staff can; the business side of
+    // it is the owner, and every member of staff with customers.messages
+    // reads and answers it in the portal as any other customer thread.
+    async guestOpensThread({ user, businessProfileId, ownerId, text }) {
+        if (!text || typeof text !== 'string' || !text.trim()) {
+            throw fail(400, 'INVALID_INPUT', 'Message text required');
+        }
+        const content = text.trim().slice(0, 4000);
+        const conv = await this._ensureSupportThread(businessProfileId, user.id, { openerId: ownerId, createdById: user.id });
+        if (!this._supportThreadAccess(conv, user, false)) {
+            throw fail(403, 'FORBIDDEN', 'Not authorized to message this business conversation.');
+        }
+        return this._appendMessage({ conv, senderId: user.id, content, viewerIsStaff: false });
     }
 
     // One transaction: the message AND the conversation preview commit together.

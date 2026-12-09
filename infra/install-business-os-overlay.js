@@ -377,6 +377,11 @@ STATEMENTS.push(...require('./lib/restaurantReportsDdl').RESTAURANT_REPORTS_DDL)
 // Catalogue-guarded. See infra/lib/devicePairingDdl.js.
 STATEMENTS.push(...require('./lib/devicePairingDdl').DEVICE_PAIRING_DDL);
 
+// ── A hotel guest's requests (2026-12-08) ───────────────────────────────────
+// HotelHousekeepingTask.guestNote: the guest's own words for a request, kept
+// apart from the description staff add to. See infra/lib/stayRequestDdl.js.
+STATEMENTS.push(...require('./lib/stayRequestDdl').STAY_REQUEST_DDL);
+
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction
 //  because ALTER TYPE ADD VALUE must not be in a transaction block, and DO
