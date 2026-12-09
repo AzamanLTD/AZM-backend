@@ -433,6 +433,15 @@ const transitCheckIn = async (prisma, { bookingId, businessProfileId }) => {
         throw new Error(`Booking is ${booking.status}, cannot check in.`);
     }
     if (await isPaidTransitBooking(prisma, booking)) throw _boardingRequiredError();
+    // A ticket sold at the counter boards with its own code (the ticket is
+    // the evidence a cash fare was paid), never by a bare booking id.
+    const meta = booking.metadata && typeof booking.metadata === 'object' ? booking.metadata : {};
+    if (meta.channel === 'COUNTER') {
+        throw Object.assign(
+            new Error('This is a counter ticket. Board it by scanning the ticket or typing its booking ref and code.'),
+            { code: 'COUNTER_TICKET', httpStatus: 409 },
+        );
+    }
 
     const claimed = await prisma.transitBooking.updateMany({
         where: { id: bookingId, status: 'CONFIRMED', escrowId: booking.escrowId ?? null },

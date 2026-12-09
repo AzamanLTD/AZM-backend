@@ -27,8 +27,10 @@
 //   • A booking with no cedi amount (sold before cedi fares, or priced in
 //     USDC) is never counted as GH₵0 and never converted: a total it belongs
 //     to is null (unknown), and money.amountUnknown says how many bookings.
-//   • Counter sales are not recorded yet (they arrive with counter sales,
-//     metadata.channel = 'COUNTER'), so the counter figures are null, not 0.
+//   • Counter sales are bookings with metadata.channel = 'COUNTER'
+//     (services/transitCounterSaleService). Cash taken at the counter is the
+//     operator's and never passes through Azaman: it is reported as
+//     counterCash, never as released or held.
 // =============================================================================
 
 const { Prisma } = require('@prisma/client');
@@ -48,10 +50,11 @@ const _total = () => ({ sum: D0(), unknown: 0 });
 const _add = (t, amount) => { if (amount == null) t.unknown += 1; else t.sum = t.sum.plus(amount); };
 const _out = (t) => (t.unknown > 0 ? null : _money(t.sum));
 
-// Counter sales are recorded from counter sales on (metadata.channel =
-// 'COUNTER'). Until then nothing is a counter sale, and the counter figures
-// are unknown rather than 0.
-const COUNTER_SALES_RECORDED = false;
+// Counter sales are recorded (metadata.channel = 'COUNTER', from
+// services/transitCounterSaleService), so the counter figures are real
+// counts. Kept as a switch: a report built without counter sales recorded
+// must show the counter figures as unknown, never 0.
+const COUNTER_SALES_RECORDED = true;
 
 const SETTLE_FROM = ['ARRIVED', 'COMPLETED'];
 const LIVE = ['CONFIRMED', 'IN_PROGRESS', 'COMPLETED', 'NO_SHOW'];

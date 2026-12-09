@@ -103,6 +103,8 @@ exports.getSettings = async (req, res) => {
                 // Ride: when an arrived trip pays out (whole minutes).
                 rideArrivalMinMinutes: settings.rideArrivalMinMinutes ?? null,
                 rideSettleDelayMinutes: settings.rideSettleDelayMinutes ?? null,
+                // Ride: counter tickets may go by SMS (off by default).
+                rideCounterSmsEnabled: settings.rideCounterSmsEnabled === true,
             }
         });
     } catch (error) {
@@ -207,6 +209,7 @@ exports.updateSettings = async (req, res) => {
             'nativeGhsPurchaseEnabled', 'smartEscrowFeePctGhs',
             'stayFolioEnabled',
             'rideArrivalMinMinutes', 'rideSettleDelayMinutes',
+            'rideCounterSmsEnabled',
         ];
 
         const updateData = {};
@@ -245,8 +248,10 @@ exports.updateSettings = async (req, res) => {
             // On/off switches: a real boolean only (never "true" or 1),
             // audited like every other field below. sharedBillsEnabled is
             // shared bills and "pay for me"; nativeGhsPurchaseEnabled is the
-            // cedi purchase kill switch; stayFolioEnabled is the room bill.
-            if (field === 'sharedBillsEnabled' || field === 'nativeGhsPurchaseEnabled' || field === 'stayFolioEnabled') {
+            // cedi purchase kill switch; stayFolioEnabled is the room bill;
+            // rideCounterSmsEnabled lets counter tickets go by SMS.
+            if (field === 'sharedBillsEnabled' || field === 'nativeGhsPurchaseEnabled' || field === 'stayFolioEnabled'
+                || field === 'rideCounterSmsEnabled') {
                 if (typeof newValue !== 'boolean') {
                     return res.status(400).json({
                         success: false,

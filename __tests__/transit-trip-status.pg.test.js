@@ -108,7 +108,7 @@ run('ride trip status taps (PostgreSQL)', () => {
         moved.forEach((b) => expect(b.scheduledAt.toISOString()).toBe(want.toISOString()));
 
         const told = await status.tellPassengers(db, r);
-        expect(told).toEqual({ told: 2, failed: 0 });
+        expect(told).toEqual({ told: 2, failed: 0, bySms: 0, notReached: 0 });
         const [m] = await notes(s.mother.id, s.trip.id);
         expect(m.title).toBe('Running 20 min late');
         expect(m.body).toContain('running 20 minutes late: Tyre change.');
@@ -123,7 +123,7 @@ run('ride trip status taps (PostgreSQL)', () => {
         await status.tellPassengers(db, first);
         const again = await tap(s, { status: 'DELAYED', minutes: 30, reason: 'Loading luggage', eventId: `ev-${s.tag}-a` });
         expect(again.replayed).toBe(true);
-        expect(await status.tellPassengers(db, again)).toEqual({ told: 0, failed: 0 });
+        expect(await status.tellPassengers(db, again)).toEqual({ told: 0, failed: 0, bySms: 0, notReached: 0 });
         expect(await notes(s.mother.id, s.trip.id)).toHaveLength(1);
         expect(again.trip.metadata.statusLog).toHaveLength(1);
 

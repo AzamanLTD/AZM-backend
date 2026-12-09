@@ -63,6 +63,9 @@ const _summary = (outcomes) => {
         escrowDisputed: by('ESCROW_DISPUTED'),
         alreadyResolved: by('ALREADY_RESOLVED'),
         failed: by('FAILED'),
+        // Counter tickets paid in cash: the operator gives that cash back at
+        // the counter (Azaman never held it).
+        counterCashToRefund: outcomes.filter((o) => o.counterCash && o.outcome === 'CANCELLED_NO_ESCROW').length,
     };
 };
 
@@ -75,6 +78,7 @@ const _resolveBookings = async (prisma, bookings) => {
             bookingId: booking.id,
             customerId: booking.customerId,
             amountUsdc: Number(booking.amountUsdc),
+            counterCash: !!(booking.metadata && booking.metadata.channel === 'COUNTER' && booking.metadata.paidBy === 'CASH'),
         };
         try {
             const result = await prisma.$transaction(async (tx) => {

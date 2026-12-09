@@ -83,6 +83,9 @@ const PERMISSION_KEYS = {
     { key: 'transit.drivers.manage',  label: 'Manage drivers',           module: 'Transit' },
     { key: 'transit.manifests.view',  label: 'View manifests',           module: 'Transit' },
     { key: 'transit.manifests.manage', label: 'Manage boarding',        module: 'Transit' },
+    // The station counter (2026-12-08): sell seats for cash, or hold them in
+    // a passenger's name for them to pay in the app; print or SMS the ticket.
+    { key: 'transit.counter.sell',   label: 'Sell tickets at the counter', module: 'Transit' },
     { key: 'transit.cargo.view',     label: 'View cargo',               module: 'Transit' },
     { key: 'transit.cargo.manage',   label: 'Manage cargo',             module: 'Transit' },
     { key: 'transit.maintenance.manage', label: 'Manage maintenance',   module: 'Transit' },
@@ -176,6 +179,7 @@ const ROLE_TEMPLATES = {
       'restaurant.floor.serve', 'restaurant.floor.assign', 'restaurant.reports.view',
       'transit.fleet.view', 'transit.fleet.manage', 'transit.trips.view', 'transit.trips.manage',
       'transit.drivers.manage', 'transit.manifests.view', 'transit.manifests.manage',
+      'transit.counter.sell',
       'transit.cargo.view', 'transit.cargo.manage', 'transit.maintenance.manage',
       'reservations.view', 'reservations.manage', 'reservations.override_price',
       'orders.view', 'orders.manage', 'orders.refund',

@@ -42,6 +42,9 @@
 //     amounts of a TransitBooking  (infra/lib/transitCediDdl.js)
 //   • GlobalSettings.rideArrivalMinMinutes and rideSettleDelayMinutes (when an
 //     arrived trip pays out, infra/lib/rideSettlementDdl.js)
+//   • TransitBooking.customerId nullable, TransitSeatHold.soldById and
+//     GlobalSettings.rideCounterSmsEnabled (the station counter,
+//     infra/lib/rideCounterDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -391,6 +394,12 @@ STATEMENTS.push(...require('./lib/stayRequestDdl').STAY_REQUEST_DDL);
 // GlobalSettings.rideArrivalMinMinutes (10) and rideSettleDelayMinutes (60),
 // both admin-settable. See infra/lib/rideSettlementDdl.js.
 STATEMENTS.push(...require('./lib/rideSettlementDdl').RIDE_SETTLEMENT_DDL);
+
+// ── Ride: the station counter (2026-12-08) ──────────────────────────────────
+// TransitBooking.customerId nullable (a walk-up ticket has no account),
+// TransitSeatHold.soldById, GlobalSettings.rideCounterSmsEnabled (false).
+// See infra/lib/rideCounterDdl.js.
+STATEMENTS.push(...require('./lib/rideCounterDdl').RIDE_COUNTER_DDL);
 
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction

@@ -285,7 +285,7 @@ const bookSeats = async (prisma, {
     try {
         response = await prisma.$transaction(async (tx) => {
             // Create the booking
-            const b = await tx.transitBooking.create({
+            let b = await tx.transitBooking.create({
                 data: {
                     businessProfileId: trip.businessProfileId,
                     vehicleId: trip.vehicleId,
@@ -342,7 +342,22 @@ const bookSeats = async (prisma, {
             // Holds, under the trip row lock: another passenger's live hold
             // refuses the booking; the passenger's own hold on these seats
             // is used up by it.
-            await seatHolds.consumeForBookingTx(tx, { tripId, seatIds, customerId, holdId });
+            const { soldById } = await seatHolds.consumeForBookingTx(tx, { tripId, seatIds, customerId, holdId });
+            // Seats a station agent held in this passenger's name: the sale
+            // is the counter's (the passenger pays from their own wallet).
+            if (soldById != null) {
+                b = await tx.transitBooking.update({
+                    where: { id: b.id },
+                    data: {
+                        metadata: {
+                            channel: 'COUNTER',
+                            paidBy: payByWallet ? 'WALLET' : null,
+                            soldBy: soldById,
+                            soldAt: new Date().toISOString(),
+                        },
+                    },
+                });
+            }
 
             // Wallet pay, in this same transaction: create the booking
             // escrow, fund it from the customer's wallet (debit fare + fee,
