@@ -568,7 +568,7 @@ exports.listMyTransitTrips = async (req, res) => {
             }
         }
         const now = cursor && cursor.now !== undefined ? new Date(cursor.now) : new Date();
-        const UPCOMING = ['SCHEDULED', 'BOARDING'];
+        const UPCOMING = ['SCHEDULED', 'BOARDING', 'DELAYED'];
         const include = {
             vehicle: { select: { id: true, type: true, make: true, model: true, imageUrl: true, licensePlate: true, capacity: true, driverName: true, driverPhotoUrl: true } },
             _count: { select: { bookings: true, seats: true } }
@@ -680,7 +680,33 @@ exports.updateTransitTrip = async (req, res) => {
                 return res.status(400).json({ success: false, code: e.code, message: e.message });
             }
         }
-        if (normalizedStatus !== undefined && !cancelling) data.status = normalizedStatus;
+        // Boarding, a delay, departure and arrival go through the crew taps
+        // (services/transitTripStatusService): they follow the trip's order
+        // and every passenger is told. Any other status is not set by hand.
+        let statusTap = null;
+        if (normalizedStatus !== undefined && !cancelling && normalizedStatus !== trip.status) {
+            const { EVENTS } = require('../services/transitTripStatusService');
+            if (!EVENTS.includes(normalizedStatus)) {
+                return res.status(400).json({
+                    success: false,
+                    code: 'STATUS_INVALID',
+                    message: `A trip's status is changed by cancelling it or by ${EVENTS.join(', ').toLowerCase()}.`,
+                });
+            }
+            statusTap = { status: normalizedStatus, reason: req.body.reason, minutes: req.body.minutes, eventId: req.body.eventId };
+            // The portal's older "Mark delayed" sends only a new arrival: the
+            // delay is how much later that is than the arrival on the
+            // timetable, and the tap moves the arrival itself.
+            if (normalizedStatus === 'DELAYED' && statusTap.minutes == null && data.arrivalAt && trip.arrivalAt) {
+                const late = Math.round((data.arrivalAt.getTime() - new Date(trip.arrivalAt).getTime()) / 60000);
+                if (!(late > 0)) {
+                    return res.status(400).json({ success: false, code: 'DELAY_MINUTES_INVALID', message: 'The new arrival must be later than the one on the timetable.' });
+                }
+                statusTap.minutes = late;
+                if (!statusTap.reason) statusTap.reason = 'Running late';
+                delete data.arrivalAt;
+            }
+        }
 
         // A changed departure moves boarding windows, no-show sweeps and
         // payout holds. It may not be set in the past, and once a passenger
@@ -720,6 +746,22 @@ exports.updateTransitTrip = async (req, res) => {
                 return t;
             })
             : trip;
+        if (statusTap) {
+            const { applyTripStatus, tellPassengers } = require('../services/transitTripStatusService');
+            let applied;
+            try {
+                applied = await applyTripStatus(prisma, { tripId: id, businessProfileId: profile.id, body: statusTap, actorUserId: userId });
+            } catch (e) {
+                if (e && e.code && e.httpStatus) {
+                    return res.status(e.httpStatus).json({ success: false, code: e.code, message: e.message, trip: updated });
+                }
+                throw e;
+            }
+            updated = applied.trip;
+            try {
+                await tellPassengers(prisma, applied, { notify: req.app.get('notificationService') });
+            } catch (_) { /* best effort: the change has committed */ }
+        }
         if (cancelling) {
             const { cancelTripWithRefunds } = require('../services/transitTripCancellationService');
             const result = await cancelTripWithRefunds(prisma, { tripId: id, businessProfileId: profile.id });
@@ -838,8 +880,10 @@ exports.transitBoarding = async (req, res) => {
         const boardingActor = await resolveBusinessActor(prisma, req, { anyOf: ['transit.manifests.manage'] });
         if (!boardingActor) return _notBoarding(res);
         const { verifyTransitTokenAndBoard } = require('../services/qrCheckInService');
+        // scannedAt: a pass scanned offline and sent later is judged at the
+        // time it was scanned (qrCheckInService scanTimeOf bounds it).
         const result = await verifyTransitTokenAndBoard(prisma, {
-            token, businessProfileId: boardingActor.businessProfileId,
+            token, businessProfileId: boardingActor.businessProfileId, scannedAt: req.body.scannedAt,
         });
         res.json(result);
     } catch (err) {

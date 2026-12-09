@@ -61,7 +61,7 @@ const FUNDED_EXPIRY_DAYS_DEFAULT = 30;
 // operator can complete the trip (and be paid) before any expiry refund.
 const COMPLETION_GRACE_DAYS = 7;
 const DAY_MS = 24 * 60 * 60 * 1000;
-const UNBOOKABLE_TRIP_STATUSES = ['CANCELLED', 'DEPARTED', 'COMPLETED'];
+const UNBOOKABLE_TRIP_STATUSES = ['CANCELLED', 'DEPARTED', 'ARRIVED', 'COMPLETED'];
 
 // The exact total a passenger approved: a plain decimal string (or number)
 // with at most 6 decimals, compared as integer micro-units. Anything else
@@ -177,7 +177,7 @@ const bookSeats = async (prisma, {
     });
     if (!trip) throw new Error('Trip not found.');
     if (trip.status === 'CANCELLED') throw new Error('This trip has been cancelled.');
-    if (trip.status === 'DEPARTED' || trip.status === 'COMPLETED') throw new Error('This trip has already departed.');
+    if (['DEPARTED', 'ARRIVED', 'COMPLETED'].includes(trip.status)) throw new Error('This trip has already departed.');
     if (trip.businessProfile.isSuspended) throw new Error('Business is suspended.');
 
     // 2. Validate seat IDs against the seat map
