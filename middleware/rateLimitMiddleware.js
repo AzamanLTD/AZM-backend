@@ -328,6 +328,21 @@ const e2eeBundleOpts = _opts({
 });
 const e2eeBundleLimiter = _countOnce('e2eeBundle', _failSafe('E2EE bundle', _tier('e2eeBundle', rateLimit(e2eeBundleOpts)), e2eeBundleOpts));
 
+// ── RIDE SEAT HOLDS: 20 per 10 minutes per person ─────────────────────────────
+// A seat hold keeps seats from everyone else for a few minutes, so holding
+// is bounded per person (a passenger picking seats needs a handful). FAIL-SAFE
+// like the money tiers: a store error degrades to an in-process limiter with
+// the same bound instead of unlimited holds. The per-trip cap on fresh holds
+// is in services/transitSeatHoldService.
+const seatHoldOpts = _opts({
+    windowMs: 10 * 60_000,
+    max: 20,
+    prefix: 'rl:seat-hold:',
+    keyGenerator: _personKey,
+    message: 'Too many seat holds. Please wait a few minutes, or book the seats you have.',
+});
+const seatHoldLimiter = _countOnce('seatHold', _failSafe('Seat hold', _tier('seatHold', rateLimit(seatHoldOpts)), seatHoldOpts));
+
 // ── WEBHOOK: 30 requests per minute per IP (payment provider callbacks) ───────
 const webhookLimiter = _countOnce('webhook', _failOpen(_tier('webhook', rateLimit(_opts({
     windowMs: 60_000,
@@ -370,4 +385,5 @@ module.exports = {
     webhookLimiter,
     strictLimiter,
     e2eeBundleLimiter,
+    seatHoldLimiter,
 };

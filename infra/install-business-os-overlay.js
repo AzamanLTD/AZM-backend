@@ -38,6 +38,8 @@
 //     chat  (infra/lib/chatPreferenceDdl.js)
 //   • DineInTab.reservationId and GlobalSettings.stayFolioEnabled (the room
 //     bill, infra/lib/stayFolioDdl.js)
+//   • TransitTrip.fareGhs, TransitRouteTemplate.typicalFareGhs and the cedi
+//     amounts of a TransitBooking  (infra/lib/transitCediDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -337,6 +339,12 @@ STATEMENTS.push('CREATE UNIQUE INDEX IF NOT EXISTS "BusinessConversation_custome
 // table, CatalogSection.station and who confirmed/released a ticket. Each
 // ALTER TABLE reads the catalogue first. See infra/lib/kitchenRoutingDdl.js.
 STATEMENTS.push(...require('./lib/kitchenRoutingDdl').KITCHEN_ROUTING_DDL);
+
+// ── Ride: cedi fares (2026-12-08) ───────────────────────────────────────────
+// TransitTrip.fareGhs, TransitRouteTemplate.typicalFareGhs and the cedi
+// amounts of a TransitBooking. Each step reads the catalogue first. See
+// infra/lib/transitCediDdl.js.
+STATEMENTS.push(...require('./lib/transitCediDdl').TRANSIT_CEDI_DDL);
 
 // ── Hotel stays in cedis (2026-12-08) ───────────────────────────────────────
 // HotelRoom cedi rates, HotelRateOverride.priceGhs (priceUsdc nullable) and
