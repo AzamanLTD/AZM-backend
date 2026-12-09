@@ -100,6 +100,9 @@ exports.getSettings = async (req, res) => {
                 smartEscrowFeePctGhs: settings.smartEscrowFeePctGhs == null ? null : Number(settings.smartEscrowFeePctGhs),
                 // The room bill for hotel stays (off by default).
                 stayFolioEnabled: settings.stayFolioEnabled === true,
+                // Ride: when an arrived trip pays out (whole minutes).
+                rideArrivalMinMinutes: settings.rideArrivalMinMinutes ?? null,
+                rideSettleDelayMinutes: settings.rideSettleDelayMinutes ?? null,
             }
         });
     } catch (error) {
@@ -122,6 +125,9 @@ exports.getSettings = async (req, res) => {
 // and entries of a rate map the Fee Lab does not list (a new payment
 // method) can still be set here.
 const feeLabCatalog = require('../src/lib/feeLabCatalog');
+// Ride timings (minutes): at most four hours before arrival counts, and at
+// most a day's wait before an arrived trip settles.
+const RIDE_MINUTE_LIMITS = Object.freeze({ rideArrivalMinMinutes: 240, rideSettleDelayMinutes: 1440 });
 const FEE_LAB_OWNED = (() => {
     const scalars = new Set();
     const maps = {};
@@ -200,6 +206,7 @@ exports.updateSettings = async (req, res) => {
             'sharedBillsEnabled',
             'nativeGhsPurchaseEnabled', 'smartEscrowFeePctGhs',
             'stayFolioEnabled',
+            'rideArrivalMinMinutes', 'rideSettleDelayMinutes',
         ];
 
         const updateData = {};
@@ -244,6 +251,22 @@ exports.updateSettings = async (req, res) => {
                     return res.status(400).json({
                         success: false,
                         message: `${field} must be true or false.`
+                    });
+                }
+                updateData[field] = newValue;
+                changes[field] = { old: oldValue, new: newValue };
+                continue;
+            }
+
+            // Ride timings, whole minutes: how soon after leaving a coach may
+            // be marked arrived, and how long a conductor's arrival waits
+            // before the trip settles. A real whole number only.
+            if (field === 'rideArrivalMinMinutes' || field === 'rideSettleDelayMinutes') {
+                const max = RIDE_MINUTE_LIMITS[field];
+                if (!Number.isInteger(newValue) || newValue < 0 || newValue > max) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `${field} must be a whole number of minutes from 0 to ${max} (got ${newValue}).`
                     });
                 }
                 updateData[field] = newValue;

@@ -40,6 +40,8 @@
 //     bill, infra/lib/stayFolioDdl.js)
 //   • TransitTrip.fareGhs, TransitRouteTemplate.typicalFareGhs and the cedi
 //     amounts of a TransitBooking  (infra/lib/transitCediDdl.js)
+//   • GlobalSettings.rideArrivalMinMinutes and rideSettleDelayMinutes (when an
+//     arrived trip pays out, infra/lib/rideSettlementDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -381,6 +383,11 @@ STATEMENTS.push(...require('./lib/devicePairingDdl').DEVICE_PAIRING_DDL);
 // HotelHousekeepingTask.guestNote: the guest's own words for a request, kept
 // apart from the description staff add to. See infra/lib/stayRequestDdl.js.
 STATEMENTS.push(...require('./lib/stayRequestDdl').STAY_REQUEST_DDL);
+
+// ── Ride: when an arrived trip pays out (2026-12-08) ────────────────────────
+// GlobalSettings.rideArrivalMinMinutes (10) and rideSettleDelayMinutes (60),
+// both admin-settable. See infra/lib/rideSettlementDdl.js.
+STATEMENTS.push(...require('./lib/rideSettlementDdl').RIDE_SETTLEMENT_DDL);
 
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction

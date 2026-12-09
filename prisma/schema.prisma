@@ -1554,6 +1554,12 @@ model GlobalSettings {
   // stay, nothing is posted to a room, and checkout is not held for one.
   // Set through PUT /api/admin/settings (audited).
   stayFolioEnabled Boolean @default(false)
+  /// Ride: a coach cannot be marked arrived sooner than this many minutes
+  /// after it left (admin-settable).
+  rideArrivalMinMinutes  Int @default(10)
+  /// Ride: a conductor's Arrived settles the trip this many minutes after the
+  /// arrival, unless a manager settles it sooner (admin-settable).
+  rideSettleDelayMinutes Int @default(60)
   // Cedi store purchases paid from the native cedi wallet into a GHS escrow.
   // OFF (default): creating or funding a GHS escrow is refused with 503
   // NATIVE_GHS_PURCHASE_DISABLED and nothing is written. Release, refund and
