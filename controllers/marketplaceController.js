@@ -157,12 +157,101 @@ exports.listTransitTrips = async (req, res) => {
     }
 };
 
+// GET /api/marketplace/transit/trips/:id — one trip, for the seat screen and
+// the receipt (the app used to download every trip to find one). Public
+// fields only; the cedi fare as an exact 2-decimal string.
+exports.getTransitTrip = async (req, res) => {
+    const prisma = req.app.get('prisma');
+    try {
+        const trip = await prisma.transitTrip.findUnique({
+            where: { id: String(req.params.id) },
+            include: {
+                vehicle: { select: { id: true, type: true, make: true, model: true, imageUrl: true, driverName: true, driverPhotoUrl: true } },
+                businessProfile: { select: { id: true, businessName: true, logoUrl: true } },
+                _count: { select: { bookings: true } },
+            },
+        });
+        if (!trip) return res.status(404).json({ success: false, code: 'NOT_FOUND', message: 'Trip not found.' });
+        const fares = require('../services/transitFares');
+        const cedi = fares.ghsOrNull(trip.fareGhs);
+        return res.status(200).json({
+            success: true,
+            trip: { ...trip, metadata: undefined, fareGhs: cedi ? cedi.toFixed(2) : null, fare: fares.fareSummary(trip) },
+        });
+    } catch (err) {
+        logger.error({ err }, '[getTransitTrip]');
+        return res.status(500).json({ success: false, message: 'Could not load the trip.' });
+    }
+};
+
+// ── Ride search (R1) ─────────────────────────────────────────────────────────
+// GET /api/marketplace/transit/search?from=&to=&date=YYYY-MM-DD[&businessProfileId=]
+// GET /api/marketplace/transit/search/days?from=&to=&start=&days=14[&businessProfileId=]
+// (businessProfileId: one operator's departures, for its own page in the app)
+// GET /api/marketplace/transit/places?q=
+const _searchError = (res, err) => {
+    if (err && err.httpStatus && err.code) {
+        return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+    }
+    logger.error({ err }, '[transitSearch]');
+    return res.status(500).json({ success: false, message: 'Could not search departures.' });
+};
+exports.searchTransitDepartures = async (req, res) => {
+    try {
+        const svc = require('../services/transitSearchService');
+        const out = await svc.search(req.app.get('prisma'), { from: req.query.from, to: req.query.to, date: req.query.date, businessProfileId: req.query.businessProfileId || null });
+        return res.status(200).json({ success: true, ...out });
+    } catch (err) { return _searchError(res, err); }
+};
+exports.transitSearchDays = async (req, res) => {
+    try {
+        const svc = require('../services/transitSearchService');
+        const out = await svc.days(req.app.get('prisma'), { from: req.query.from, to: req.query.to, start: req.query.start, days: req.query.days, businessProfileId: req.query.businessProfileId || null });
+        return res.status(200).json({ success: true, ...out });
+    } catch (err) { return _searchError(res, err); }
+};
+exports.transitPlaces = async (req, res) => {
+    try {
+        const svc = require('../services/transitSearchService');
+        const out = await svc.places(req.app.get('prisma'), { q: req.query.q });
+        return res.status(200).json({ success: true, ...out });
+    } catch (err) { return _searchError(res, err); }
+};
+
+// ── Seat holds while paying (R2) ─────────────────────────────────────────────
+// POST /api/marketplace/transit/trips/:id/holds { seatIds } → { hold }
+// DELETE /api/marketplace/transit/holds/:holdId
+exports.holdTripSeats = async (req, res) => {
+    try {
+        const holds = require('../services/transitSeatHoldService');
+        const hold = await holds.holdSeats(req.app.get('prisma'), {
+            tripId: req.params.id, customerId: req.user.id, seatIds: req.body && req.body.seatIds,
+        });
+        return res.status(201).json({ success: true, hold });
+    } catch (err) {
+        if (err && err.httpStatus && err.code) {
+            return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message, ...(err.seats ? { seats: err.seats } : {}) });
+        }
+        logger.error({ err }, '[holdTripSeats]');
+        return res.status(500).json({ success: false, message: 'Could not hold the seats.' });
+    }
+};
+exports.releaseTripSeatHold = async (req, res) => {
+    try {
+        const holds = require('../services/transitSeatHoldService');
+        const out = await holds.releaseHold(req.app.get('prisma'), { holdId: req.params.holdId, customerId: req.user.id });
+        return res.status(200).json({ success: true, ...out });
+    } catch (err) {
+        return res.status(err.httpStatus || 500).json({ success: false, code: err.code, message: err.message });
+    }
+};
+
 // GET /api/marketplace/transit/trips/:id/seats — seat availability for a trip
 exports.getTripSeats = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const transitSvc = require('../services/transitBookingService');
-        const result = await transitSvc.getTripSeatAvailability(prisma, { tripId: req.params.id });
+        const result = await transitSvc.getTripSeatAvailability(prisma, { tripId: req.params.id, viewerId: req.user ? req.user.id : null });
         return res.status(200).json({ success: true, ...result });
     } catch (err) {
         return res.status(400).json({ success: false, message: err.message });
@@ -174,7 +263,7 @@ exports.bookTripSeats = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const transitSvc = require('../services/transitBookingService');
-        const { seatIds, passengerNames, customerNote, payWith, expectedTotalUsdc } = req.body;
+        const { seatIds, passengerNames, customerNote, payWith, expectedTotalUsdc, expectedTotalGhs, holdId } = req.body;
 
         const result = await transitSvc.bookSeats(prisma, {
             tripId: req.params.id,
@@ -184,6 +273,8 @@ exports.bookTripSeats = async (req, res) => {
             customerNote,
             payWith: payWith || null,
             expectedTotalUsdc: expectedTotalUsdc ?? null,
+            expectedTotalGhs: expectedTotalGhs ?? null,
+            holdId: holdId || null,
             businessProfileId: req.body.businessProfileId,
             // §r42 wired claim (2026-10-01): present only when the caller sent
             // an Idempotency-Key (idempotency authority mounted on the route).
@@ -200,7 +291,8 @@ exports.bookTripSeats = async (req, res) => {
         // policy frees the key for a corrected retry. A short balance is 402
         // so the app can offer a top-up. bookSeats swallows its post-commit
         // work, so a committed booking never reaches this branch.
-        const status = err.code === 'INSUFFICIENT_BALANCE' ? 402 : (err.httpStatus || 400);
+        const status = (err.code === 'INSUFFICIENT_BALANCE' || err.code === 'GHS_INSUFFICIENT_BALANCE') ? 402
+            : (err.code === 'NATIVE_GHS_PURCHASE_DISABLED' ? 503 : (err.httpStatus || 400));
         return res.status(status).json({
             success: false,
             // Our own codes reach the app; Prisma's (P2002 …) stay internal.
@@ -388,9 +480,27 @@ exports.createTransitTrip = async (req, res) => {
         const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.trips.manage']);
         if (!profile) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
-        const { vehicleId, routeName, origin, destination, departureAt, arrivalAt, fareUsdc } = req.body;
-        if (!vehicleId || !routeName || !origin || !destination || !departureAt || !fareUsdc) {
+        const { vehicleId, routeName, origin, destination, departureAt, arrivalAt, fareUsdc, fareGhs, tierFaresGhs } = req.body;
+        // Cedi first: a new trip is priced in cedis (fareGhs). A USDC-only
+        // fare (fareUsdc) is still accepted from older portal builds.
+        if (!vehicleId || !routeName || !origin || !destination || !departureAt || (fareGhs == null && !fareUsdc)) {
             return res.status(400).json({ success: false, message: 'Missing required fields.' });
+        }
+        const fares = require('../services/transitFares');
+        let cediFare = null;
+        let cediTiers = null;
+        try {
+            cediFare = fareGhs != null ? fares.parseFareGhs(fareGhs) : null;
+            cediTiers = tierFaresGhs != null ? fares.parseTierFaresGhs(tierFaresGhs) : null;
+        } catch (e) {
+            return res.status(400).json({ success: false, code: e.code, message: e.message });
+        }
+        const departure = new Date(departureAt);
+        if (Number.isNaN(departure.getTime())) {
+            return res.status(400).json({ success: false, code: 'DEPARTURE_INVALID', message: 'departureAt is not a valid date.' });
+        }
+        if (departure.getTime() < Date.now() - DEPARTURE_EDIT_SKEW_MS) {
+            return res.status(400).json({ success: false, code: 'DEPARTURE_IN_PAST', message: 'A trip cannot leave in the past.' });
         }
 
         const vehicle = await prisma.transitVehicle.findUnique({ where: { id: vehicleId } });
@@ -406,10 +516,12 @@ exports.createTransitTrip = async (req, res) => {
             data: {
                 businessProfileId: profile.id, vehicleId,
                 routeName, origin, destination,
-                departureAt: new Date(departureAt),
+                departureAt: departure,
                 arrivalAt: arrivalAt ? new Date(arrivalAt) : null,
-                fareUsdc: parseFloat(fareUsdc),
+                fareUsdc: fareUsdc ? parseFloat(fareUsdc) : 0,
+                fareGhs: cediFare,
                 availableSeats,
+                ...(cediTiers && Object.keys(cediTiers).length ? { metadata: { tierFaresGhs: cediTiers } } : {}),
             }
         });
         return res.status(201).json({ success: true, trip });
@@ -541,7 +653,7 @@ exports.updateTransitTrip = async (req, res) => {
         if (trip.businessProfileId !== profile.id)
             return res.status(403).json({ success: false, message: 'This trip does not belong to your business.' });
 
-        const { routeName, origin, destination, departureAt, arrivalAt, fareUsdc, status } = req.body;
+        const { routeName, origin, destination, departureAt, arrivalAt, fareUsdc, fareGhs, tierFaresGhs, status } = req.body;
         // Cancelling a trip refunds its paid bookings: route it through the
         // canonical cancellation (never a bare status write, which stranded
         // every funded escrow on a CANCELLED trip).
@@ -554,6 +666,20 @@ exports.updateTransitTrip = async (req, res) => {
         if (departureAt !== undefined) data.departureAt = new Date(departureAt);
         if (arrivalAt !== undefined) data.arrivalAt = arrivalAt ? new Date(arrivalAt) : null;
         if (fareUsdc !== undefined) data.fareUsdc = parseFloat(fareUsdc);
+        // Cedi fares: a fare change applies to seats booked from now on; a
+        // booked seat keeps the price it was charged.
+        if (fareGhs !== undefined || tierFaresGhs !== undefined) {
+            const fares = require('../services/transitFares');
+            try {
+                if (fareGhs !== undefined) data.fareGhs = fares.parseFareGhs(fareGhs);
+                if (tierFaresGhs !== undefined) {
+                    const meta = trip.metadata && typeof trip.metadata === 'object' && !Array.isArray(trip.metadata) ? trip.metadata : {};
+                    data.metadata = { ...meta, tierFaresGhs: fares.parseTierFaresGhs(tierFaresGhs) || {} };
+                }
+            } catch (e) {
+                return res.status(400).json({ success: false, code: e.code, message: e.message });
+            }
+        }
         if (normalizedStatus !== undefined && !cancelling) data.status = normalizedStatus;
 
         // A changed departure moves boarding windows, no-show sweeps and

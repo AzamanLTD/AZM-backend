@@ -1521,21 +1521,41 @@ router.patch('/restaurant/tables/:id/metadata', requirePermission('restaurant.ta
 
 // ── Catalog section reorder (Module 04) ───────────────────────────────────────
 
-// PATCH /api/business-os/restaurant/sections/reorder — reorder catalog sections
-router.patch('/restaurant/sections/reorder', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { orderedIds } = req.body;
-    if (!Array.isArray(orderedIds)) return res.status(400).json({ success: false, message: 'orderedIds must be an array' });
+// Arranging the catalogue's sections is arranging the menu or the shop's
+// shelves: the menu or retail right, not the floor plan's. The old floor-plan
+// right is still accepted so nobody who could do it before loses it.
+// The rights are written inline on each route (not a shared constant) so the
+// route-coverage guards (__tests__/module01-route-coverage.test.js) can read
+// them: arranging takes the menu, retail or floor-plan right; featuring a
+// shelf takes the menu, retail or storefront right.
 
-    for (let i = 0; i < orderedIds.length; i++) {
-        await prisma.catalogSection.updateMany({
-            where: { id: orderedIds[i], businessProfileId: bpId },
-            data: { displayOrder: i },
-        });
-    }
-    res.json({ success: true });
-}))
+// PATCH /api/business-os/restaurant/sections/reorder (the menu) and
+// PATCH /api/business-os/catalog/sections/reorder (the shop's shelves):
+// { orderedIds }. Every id must be the business's (404 SECTION_NOT_FOUND
+// names the others); sections left out follow in their current order; all
+// in one transaction.
+const arrangeSectionsHandler = wrap(async (req, res) => {
+    const out = await require('../services/shopShelvesService').arrangeSections(getPrisma(req), {
+        businessProfileId: await getBusinessProfileId(req),
+        orderedIds: req.body?.orderedIds,
+    });
+    if (out.status !== 200) return res.status(out.status).json({ success: false, code: out.code, message: out.message, sectionIds: out.sectionIds });
+    return res.json(out.body);
+});
+router.patch('/restaurant/sections/reorder', requirePermission(['restaurant.menu.manage', 'retail.manage', 'restaurant.tables.manage']), arrangeSectionsHandler);
+router.patch('/catalog/sections/reorder', requirePermission(['restaurant.menu.manage', 'retail.manage', 'restaurant.tables.manage']), arrangeSectionsHandler);
+
+// PATCH /api/business-os/catalog/sections/:id/featured { featured } — the
+// shop's featured shelf, shown first on the store page. At most one.
+router.patch('/catalog/sections/:id/featured', requirePermission(['restaurant.menu.manage', 'retail.manage', 'storefront.manage']), wrap(async (req, res) => {
+    const out = await require('../services/shopShelvesService').featureSection(getPrisma(req), {
+        businessProfileId: await getBusinessProfileId(req),
+        sectionId: req.params.id,
+        featured: req.body?.featured,
+    });
+    if (out.status !== 200) return res.status(out.status).json({ success: false, code: out.code, message: out.message });
+    return res.json(out.body);
+}));
 
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1814,8 +1834,32 @@ router.post('/transit/irops/reassign', requirePermission('transit.trips.manage')
         throw err;
     }
 
+    // After the commit: every moved passenger is told the coach changed, their
+    // seat (if it moved), the departure, and that they may cancel with
+    // everything back. Never rolls the reassignment back.
+    let told = null;
+    try {
+        const seatMoves = new Map(result.seatChanges.map((c) => [c.bookingId, c]));
+        const plate = targetVehicle.licensePlate ? ` (${targetVehicle.licensePlate})` : '';
+        const when = new Date(result.newTrip.departureAt).toISOString().slice(11, 16);
+        told = await require('../services/transitPassengerNotice').notifyTripPassengers(prisma, {
+            tripId: result.newTrip.id,
+            title: 'Your coach has changed',
+            action: 'TRANSIT_TRIP_REASSIGNED',
+            extra: { fromTripId: sourceTripId, newTripId: result.newTrip.id, departureAt: result.newTrip.departureAt, ...(reason ? { reason: String(reason).slice(0, 200) } : {}) },
+            bodyFor: (b) => {
+                const moved = seatMoves.get(b.id);
+                const seatLine = moved ? ` Your seat is now ${moved.to} (was ${moved.from}).` : '';
+                return `${result.newTrip.origin} to ${result.newTrip.destination}: you now travel on another coach${plate}, leaving at ${when} (GMT).${seatLine}`
+                    + ' If this no longer suits you, cancel in the app before departure and you get everything back, fee included.';
+            },
+        });
+    } catch (err) {
+        logger.warn({ err: err.message, newTripId: result.newTrip.id }, '[irops/reassign] passenger notice failed');
+    }
     res.json({
         success: true,
+        passengersTold: told ? told.told : null,
         message: `Reassigned ${result.passengerCount} passengers and ${result.cargoCount} cargo items to replacement vehicle`,
         newTripId: result.newTrip.id,
         passengerCount: result.passengerCount, cargoCount: result.cargoCount,
@@ -1843,6 +1887,15 @@ router.get('/transit/routes', requirePermission('transit.trips.view'), wrap(asyn
 router.post('/transit/routes', requirePermission('transit.trips.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
+    // Cedi first: a route's fare is entered in cedis (typicalFareGhs).
+    let typicalFareGhs = null;
+    if (req.body.typicalFareGhs != null && req.body.typicalFareGhs !== '') {
+        try {
+            typicalFareGhs = require('../services/transitFares').parseFareGhs(req.body.typicalFareGhs, 'The route fare');
+        } catch (e) {
+            return res.status(400).json({ success: false, code: e.code, message: e.message });
+        }
+    }
     const tpl = await prisma.transitRouteTemplate.create({
         data: {
             businessProfileId: bpId,
@@ -1850,6 +1903,7 @@ router.post('/transit/routes', requirePermission('transit.trips.manage'), wrap(a
             origin: req.body.origin,
             destination: req.body.destination,
             typicalFareUsdc: req.body.typicalFareUsdc || 0,
+            typicalFareGhs,
             typicalDurationMins: req.body.typicalDurationMins || null,
             vehicleId: req.body.vehicleId || null,
             defaultDepartureTimes: req.body.defaultDepartureTimes || null,
@@ -1885,32 +1939,53 @@ router.post('/transit/routes/generate-trips', requirePermission('transit.trips.m
         where: { id: templateId, businessProfileId: bpId },
     });
     if (!tpl) return res.status(404).json({ success: false, message: 'Route template not found' });
-    const start = new Date(startDate);
-    const days = daysAhead || 30;
+    // A trip needs a coach: a template without one cannot make trips.
+    if (!tpl.vehicleId) {
+        return res.status(409).json({ success: false, code: 'TEMPLATE_NO_VEHICLE', message: 'Pick a vehicle for this route first, then make its trips.' });
+    }
+    if (tpl.typicalFareGhs == null && !(Number(tpl.typicalFareUsdc) > 0)) {
+        return res.status(409).json({ success: false, code: 'TEMPLATE_NO_FARE', message: 'Set this route fare in cedis first, then make its trips.' });
+    }
+    // Days are Ghana days (UTC all year): times are HH:MM in Accra.
+    const start = /^\d{4}-\d{2}-\d{2}$/.test(String(startDate)) ? new Date(`${startDate}T00:00:00.000Z`) : new Date(startDate);
+    if (Number.isNaN(start.getTime())) return res.status(400).json({ success: false, code: 'DATE_INVALID', message: 'startDate is not a valid day.' });
+    const days = Math.min(Math.max(parseInt(daysAhead, 10) || 30, 1), 90);
+    const departureTimes = (Array.isArray(tpl.defaultDepartureTimes) && tpl.defaultDepartureTimes.length)
+        ? tpl.defaultDepartureTimes : ['07:00'];
+    // Seats from the coach's seat map (real seats only), as for a single trip.
+    const vehicle = await prisma.transitVehicle.findUnique({ where: { id: tpl.vehicleId }, include: { seatMap: true } });
+    const seatsPerTrip = vehicle && vehicle.seatMap
+        ? require('../services/transitSeatLayout').bookableSeats(vehicle.seatMap.layout).length
+        : (vehicle ? vehicle.capacity : 0);
     const created = [];
-    const departureTimes = tpl.defaultDepartureTimes || ['07:00'];
+    let skipped = 0;
+    const now = Date.now();
     for (let d = 0; d < days; d++) {
-        const day = new Date(start);
-        day.setDate(day.getDate() + d);
         for (const timeStr of departureTimes) {
-            const [hh, mm] = timeStr.split(':').map(Number);
-            const departureAt = new Date(day);
-            departureAt.setHours(hh, mm || 0, 0, 0);
+            const m = /^(\d{1,2}):(\d{2})$/.exec(String(timeStr));
+            if (!m) { skipped++; continue; }
+            const departureAt = new Date(start.getTime() + d * 86400000 + (Number(m[1]) * 60 + Number(m[2])) * 60000);
+            // A departure that has passed, or one the coach already makes, is skipped.
+            if (departureAt.getTime() <= now) { skipped++; continue; }
+            const exists = await prisma.transitTrip.findFirst({
+                where: { vehicleId: tpl.vehicleId, departureAt, status: { not: 'CANCELLED' } }, select: { id: true },
+            });
+            if (exists) { skipped++; continue; }
             const arrivalAt = tpl.typicalDurationMins
                 ? new Date(departureAt.getTime() + tpl.typicalDurationMins * 60000) : null;
             const trip = await prisma.transitTrip.create({
                 data: {
                     businessProfileId: bpId, vehicleId: tpl.vehicleId,
                     routeName: tpl.name, origin: tpl.origin, destination: tpl.destination,
-                    departureAt, arrivalAt, fareUsdc: tpl.typicalFareUsdc,
-                    availableSeats: tpl.vehicleId ? (await prisma.transitVehicle.findUnique({ where: { id: tpl.vehicleId }, select: { capacity: true } }))?.capacity || 0 : 0,
+                    departureAt, arrivalAt, fareUsdc: tpl.typicalFareUsdc, fareGhs: tpl.typicalFareGhs,
+                    availableSeats: seatsPerTrip,
                     status: 'SCHEDULED',
                 },
             });
             created.push(trip);
         }
     }
-    res.status(201).json({ success: true, count: created.length, trips: created });
+    res.status(201).json({ success: true, count: created.length, skipped, trips: created });
 }));
 
 // POST /api/business-os/transit/trips/:id/cancel — cancel trip with refund handling

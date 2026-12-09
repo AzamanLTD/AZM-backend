@@ -291,16 +291,20 @@ async function releaseGhsEscrowTx(tx, escrow, { fromDispute, finalStatus, refere
  * account covers it; otherwise the fee is recorded as owed on the
  * reconciliation queue and the refund still goes through.
  */
-async function refundGhsEscrowTx(tx, escrow, { fromDispute, finalStatus, reference, feeCause = null }) {
+//
+// refundFee (boolean), when given, is a decision the caller already took from
+// the same policy (booking escrows: services/bookingEscrowService); it is used
+// instead of looking feeCause up again.
+async function refundGhsEscrowTx(tx, escrow, { fromDispute, finalStatus, reference, feeCause = null, refundFee = null }) {
     const { amount, fee } = ghsAmountsOf(escrow);
     const source = fromDispute ? GHS_HOLD_DISPUTE(escrow.id) : GHS_HOLD_LOCKED(escrow.id);
     await _assertHold(tx, source, amount, escrow.id);
 
     let feeBack = ZERO();
     let feeOwed = ZERO();
-    if (feeCause && fee.gt(0)) {
+    if ((refundFee === true || (refundFee == null && feeCause)) && fee.gt(0)) {
         const { refundsFeeNow } = require('./feeRefundPolicy');
-        if (await refundsFeeNow(tx, feeCause)) {
+        if (refundFee === true || await refundsFeeNow(tx, feeCause)) {
             const revenue = await ledger.accountBalance(tx, GHS_FEE_REVENUE);
             if (new Prisma.Decimal(revenue.balance).gte(fee)) feeBack = fee;
             else feeOwed = fee;
@@ -409,7 +413,55 @@ async function splitGhsEscrowTx(tx, escrow, { payerPct, payeePct, releaseRef, re
     return { amount, payerAmount, payeeAmount };
 }
 
+/**
+ * NO-SHOW SPLIT of a FUNDED cedi hold (a coach seat): penaltyPct of the held
+ * cedis to the payee (rounded to the pesewa, half up), the rest back to the
+ * payer, in one balanced posting from the locked hold. Caller claimed the
+ * escrow status. Returns exact Decimals { amount, penaltyAmount, refundAmount }.
+ */
+async function splitLockedGhsEscrowTx(tx, escrow, { penaltyPct, releaseRef, refundRef, reason = null, bookingId = null }) {
+    const { amount } = ghsAmountsOf(escrow);
+    await _assertHold(tx, GHS_HOLD_LOCKED(escrow.id), amount, escrow.id);
+    const pct = new Prisma.Decimal(String(penaltyPct));
+    if (!pct.isFinite() || pct.lte(0) || pct.gt(1)) {
+        throw _error('GHS_SPLIT_INVALID', `penalty share must be more than 0 and at most 1 (got ${penaltyPct})`);
+    }
+    const penaltyAmount = amount.times(pct).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+    const refundAmount = amount.minus(penaltyAmount);
+    await _post(tx, {
+        idempotencyKey: `ledger:escrow:split-release:${escrow.id}`,
+        entryType: 'ESCROW_RELEASE',
+        description: `No-show penalty split — GHS ${_ghs(penaltyAmount)} to payee, GHS ${_ghs(refundAmount)} refunded to payer`,
+        reference: releaseRef,
+        userId: escrow.payerId,
+        relatedEntity: 'smartEscrow',
+        relatedEntityId: escrow.id,
+        metadata: { reason, bookingId, currency: SETTLEMENT_CURRENCY, penaltyGhs: _ghs(penaltyAmount), refundGhs: _ghs(refundAmount) },
+        lines: [
+            { account: GHS_HOLD_LOCKED(escrow.id), debit: _ghs(amount) },
+            ...(penaltyAmount.gt(0) ? [{ account: GHS_WALLET_CODE(escrow.payeeId), credit: _ghs(penaltyAmount) }] : []),
+            ...(refundAmount.gt(0) ? [{ account: GHS_WALLET_CODE(escrow.payerId), credit: _ghs(refundAmount) }] : []),
+        ],
+    });
+    if (penaltyAmount.gt(0)) {
+        await _credit(tx, escrow.payeeId, penaltyAmount);
+        await _history(tx, {
+            userId: escrow.payeeId, type: 'TICKET_ESCROW_RELEASE', amountGhs: penaltyAmount, reference: releaseRef,
+            metadata: { amountGhs: _ghs(penaltyAmount), escrowId: escrow.id, ruling: 'NO_SHOW' },
+        });
+    }
+    if (refundAmount.gt(0)) {
+        await _credit(tx, escrow.payerId, refundAmount);
+        await _history(tx, {
+            userId: escrow.payerId, type: 'TICKET_ESCROW_REFUND', amountGhs: refundAmount, reference: refundRef,
+            metadata: { amountGhs: _ghs(refundAmount), escrowId: escrow.id, ruling: 'NO_SHOW' },
+        });
+    }
+    return { amount, penaltyAmount, refundAmount };
+}
+
 module.exports = {
+    splitLockedGhsEscrowTx,
     SETTLEMENT_CURRENCY,
     FUNDING_SOURCE,
     ACCEPTED_FUNDING_SOURCES,

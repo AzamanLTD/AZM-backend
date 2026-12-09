@@ -100,10 +100,29 @@ run('trip reassignment (PostgreSQL)', () => {
         const source = await prisma.transitTrip.findUnique({ where: { id: s.trip.id } });
         const replacement = await prisma.transitTrip.findUnique({ where: { id: out.newTrip.id } });
         expect(source).toMatchObject({ status: 'CANCELLED', availableSeats: 4 });
-        expect(replacement).toMatchObject({ status: 'ACTIVE', vehicleId: s.newBus.id, availableSeats: 2 });
+        // The replacement goes on as the source was: here, still scheduled.
+        expect(replacement).toMatchObject({ status: 'SCHEDULED', vehicleId: s.newBus.id, availableSeats: 2 });
         expect(replacement.departureAt.getTime()).toBe(s.trip.departureAt.getTime());
         expect((await prisma.cargoParcel.findFirst()).transitTripId).toBe(out.newTrip.id);
         expect(out.cargoCount).toBe(1);
+    });
+
+    test('a coach already boarding or running late stays so on its replacement, with the delay passengers were told', async () => {
+        for (const [status, meta] of [
+            ['BOARDING', { boardingAt: '2026-12-24T05:40:00.000Z' }],
+            ['DELAYED', { delay: { minutes: 20, reason: 'Tyre change', onRoad: false } }],
+        ]) {
+            // eslint-disable-next-line no-await-in-loop
+            const s = await seed({ targetLayout: [cell('1A', 'VIP'), cell('2A'), cell('4A'), cell('4B'), cell('5A')] });
+            // eslint-disable-next-line no-await-in-loop
+            await prisma.transitTrip.update({ where: { id: s.trip.id }, data: { status, metadata: meta } });
+            // eslint-disable-next-line no-await-in-loop
+            const out = await reassign(s);
+            // eslint-disable-next-line no-await-in-loop
+            const replacement = await prisma.transitTrip.findUnique({ where: { id: out.newTrip.id } });
+            expect(replacement.status).toBe(status);
+            expect(replacement.metadata).toMatchObject({ ...meta, replacementFor: s.trip.id });
+        }
     });
 
     test('no free seat of the tier: refused, nothing changed', async () => {

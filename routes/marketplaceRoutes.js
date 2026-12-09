@@ -9,6 +9,7 @@ const logger = require('../src/config/logger');
 const express = require('express');
 const router = express.Router();
 const { protect } = require('../middleware/authMiddleware');
+const { seatHoldLimiter } = require('../middleware/rateLimitMiddleware');
 const ctrl = require('../controllers/marketplaceController');
 const hotelCtrl = require('../controllers/hotelMarketplaceController');
 const { require2FA } = require('../middleware/require2FA');
@@ -65,7 +66,17 @@ router.get('/business/:bizId/stay-quote', hotelCtrl.getStayQuote);
 
 // ── Transit Trips + Seat Booking ─────────────────────────────────────────────
 router.get('/transit/trips', protect, ctrl.listTransitTrips);
+// Ride search: departures between two places on a day, the date strip, the
+// towns (R1). Seat holds while paying (R2).
+router.get('/transit/search', protect, ctrl.searchTransitDepartures);
+router.get('/transit/search/days', protect, ctrl.transitSearchDays);
+router.get('/transit/places', protect, ctrl.transitPlaces);
+// Rate-limited per person; fresh holds are also capped per trip
+// (services/transitSeatHoldService).
+router.post('/transit/trips/:id/holds', protect, seatHoldLimiter, ctrl.holdTripSeats);
+router.delete('/transit/holds/:holdId', protect, ctrl.releaseTripSeatHold);
 router.get('/transit/trips/:id/seats', protect, ctrl.getTripSeats);
+router.get('/transit/trips/:id', protect, ctrl.getTransitTrip);
 // §r42 WIRING (transit booking identity, 2026-10-01): the shared financial
 // idempotency authority gives ONE logical seat-booking intent ONE durable
 // identity per (user, endpoint, key) — claim-before-execute, exact replay of

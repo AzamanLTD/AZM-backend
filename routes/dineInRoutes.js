@@ -24,6 +24,29 @@ router.post('/tabs/:tabId/default',   protect, kybGate, dineInManage, ctrl.repor
 router.get('/guests',                 protect, kybGate, dineInManage, ctrl.getGuests);
 router.get('/guests/search',          protect, kybGate, dineInManage, ctrl.searchGuests);
 
+// The waiter's phone (2026-12-08): the floor, my tables, confirm to the
+// kitchen, serve from the pass. A waiter holds restaurant.floor.serve (or
+// restaurant.dinein.manage); giving a table to another waiter needs
+// restaurant.floor.assign. controllers/dineInFloorController.js.
+const floor = require('../controllers/dineInFloorController');
+const floorServe = requirePermission(['restaurant.floor.serve', 'restaurant.dinein.manage']);
+const floorAssign = requirePermission('restaurant.floor.assign');
+router.get('/floor',                                     protect, kybGate, floorServe, floor.getFloor);
+router.get('/floor/menu',                                protect, kybGate, floorServe, floor.getMenu);
+router.post('/floor/tabs',                               protect, kybGate, floorServe, floor.openTable);
+router.get('/floor/tabs/:tabId',                         protect, kybGate, floorServe, floor.getTable);
+router.post('/floor/tabs/:tabId/claim',                  protect, kybGate, floorServe, floor.claim);
+router.post('/floor/tabs/:tabId/release',                protect, kybGate, floorServe, floor.release);
+router.post('/floor/tabs/:tabId/assign',                 protect, kybGate, floorAssign, floor.assign);
+router.post('/floor/tabs/:tabId/items',                  protect, kybGate, floorServe, floor.addItem);
+router.post('/floor/tabs/:tabId/confirm',                protect, kybGate, floorServe, floor.confirm);
+router.post('/floor/tabs/:tabId/tickets/:orderId/decline', protect, kybGate, floorServe, floor.decline);
+router.post('/floor/tabs/:tabId/served',                 protect, kybGate, floorServe, floor.serve);
+router.post('/floor/tabs/:tabId/party',                  protect, kybGate, floorServe, floor.setParty);
+// Restaurant reports (2026-12-08): restaurant.reports.view, or the general
+// analytics right.
+router.get('/reports', protect, kybGate, requirePermission(['restaurant.reports.view', 'analytics.view']), floor.getReport);
+
 // Customer-side. This deliberately uses a distinct path from the KYB-gated
 // business item endpoint so a customer can never be granted business access
 // merely by reaching the same URL.
