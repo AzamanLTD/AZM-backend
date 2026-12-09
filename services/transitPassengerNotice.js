@@ -23,9 +23,12 @@ const LIVE_BOOKING_STATUSES = ['PENDING', 'CONFIRMED', 'IN_PROGRESS'];
  * @param {string} args.action  actionPayload.action / type (e.g. TRANSIT_TRIP_REASSIGNED)
  * @param {object} [args.extra] more actionPayload fields
  * @param {string[]} [args.bookingIds] only these bookings (default: every live booking)
+ * @param {object} [args.notify] the app's NotificationService: when given, each
+ *        passenger is told through it (stored, live, and a phone push when the
+ *        app is closed); without it the notice is stored and sent live only
  * @returns {Promise<{ told: number, failed: number }>}
  */
-const notifyTripPassengers = async (prisma, { tripId, title, bodyFor, action, extra = {}, bookingIds = null }) => {
+const notifyTripPassengers = async (prisma, { tripId, title, bodyFor, action, extra = {}, bookingIds = null, notify = null }) => {
     const bookings = await prisma.transitBooking.findMany({
         where: {
             tripId,
@@ -38,6 +41,20 @@ const notifyTripPassengers = async (prisma, { tripId, title, bodyFor, action, ex
     let failed = 0;
     for (const b of bookings) {
         try {
+            if (notify && typeof notify.sendNotification === 'function') {
+                await notify.sendNotification({
+                    userId: b.customerId,
+                    title: String(title).slice(0, 200),
+                    body: String(bodyFor(b)).slice(0, 1000),
+                    category: 'GENERAL',
+                    actionPayload: { route: '/marketplace/transit/my-trips', action, type: action, bookingId: b.id, tripId, ...extra },
+                });
+                if (global._io) {
+                    global._io.to(`user_${b.customerId}`).emit('transit_trip_notice', { action, bookingId: b.id, tripId, title, ...extra });
+                }
+                told++;
+                continue;
+            }
             await prisma.notification.create({
                 data: {
                     userId: b.customerId,

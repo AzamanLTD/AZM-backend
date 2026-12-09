@@ -26,7 +26,7 @@ const MAX_GRID = 40;
 const MAX_TIER_FARE_USDC = 10000;
 const ACTIVE_BOOKING_STATUSES = ['PENDING', 'CONFIRMED', 'IN_PROGRESS'];
 // Trips whose seat counter no longer matters (transitBookingService).
-const CLOSED_TRIP_STATUSES = ['CANCELLED', 'DEPARTED', 'COMPLETED'];
+const CLOSED_TRIP_STATUSES = ['CANCELLED', 'DEPARTED', 'ARRIVED', 'COMPLETED'];
 
 const isSeatCell = (cell) => Boolean(cell && cell.seatId != null
     && !NON_SEAT_TYPES.has(String(cell.type || '').toUpperCase()));
