@@ -80,6 +80,10 @@ run('ride station counter (PostgreSQL)', () => {
                     rideCounterSmsEnabled: previous.sms === true,
                 },
             });
+            // Cash bookings have no customer, so other suites' "User" truncation
+            // can't clear them: remove ours here.
+            // Best effort: suites that count bookings also wipe on start.
+            await db.$executeRawUnsafe('TRUNCATE TABLE "TransitBooking" CASCADE').catch(() => {});
             await db.$disconnect();
         }
     });

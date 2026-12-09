@@ -76,6 +76,15 @@ run('transit booking identity (PostgreSQL)', () => {
 
     afterAll(async () => { await prisma.$disconnect(); });
 
+    // Counter (cash) bookings have no customer, so another suite truncating
+    // "User" no longer sweeps them away. Start from empty tables too.
+    const wipe = () => prisma.$executeRawUnsafe(
+        'TRUNCATE TABLE "User", "BusinessProfile", "BusinessProduct", "TransitVehicle", ' +
+        '"TransitTrip", "TransitSeatMap", "TransitBooking", "TransitBookingSeat", ' +
+        '"FinancialOperation" RESTART IDENTITY CASCADE'
+    );
+    beforeAll(wipe, 15000);
+
     afterEach(async () => {
         await prisma.$executeRawUnsafe(
             'TRUNCATE TABLE "User", "BusinessProfile", "BusinessProduct", "TransitVehicle", ' +
