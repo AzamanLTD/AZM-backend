@@ -420,7 +420,7 @@ router.post('/employees', requirePermission('employees.create'), wrap(async (req
     // r26/P0-A — pass the authenticated actor context: the service enforces
     // the creation delegation ceiling against the actor's EFFECTIVE set
     // (server-derived; never req.body).
-    const creationActor = { id: req.user.id, permissions: req.resolvedPermissions || [] };
+    const creationActor = { id: req.user.id, permissions: req.resolvedPermissions || [], adminScoped: Boolean(req.adminBusinessScope && req.adminBusinessScope.businessProfileId === bpId) };
     const employee = await svc.employeeService.addEmployee({ ...req.body, businessProfileId: bpId }, { actor: creationActor });
     await logBusinessAudit(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'EMPLOYEE_CREATED', targetType: 'Employee', targetId: employee.id, metadata: { name: employee.fullName, email: employee.email, role: employee.role }, ipAddress: req.ip });
     res.status(201).json({ success: true, employee });

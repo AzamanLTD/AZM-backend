@@ -189,6 +189,23 @@ class EmployeeService {
         }
         userId = resolvedUserId;
 
+        // The actor must belong to the business they are adding to: its owner,
+        // or an active member of its staff (the route has already checked the
+        // right itself). Without this, someone with rights at one business
+        // could name another business's id. This is the guarantee the removed
+        // "already employed elsewhere" refusal used to provide by accident.
+        const target = await this.prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { id: true, userId: true } });
+        if (!target) throw new Error('Business not found.');
+        if (target.userId !== actor.id && !actor.adminScoped) {
+            const actorRow = await this.prisma.businessEmployee.findUnique({
+                where: { businessProfileId_userId: { businessProfileId, userId: actor.id } },
+                select: { status: true },
+            });
+            if (!actorRow || actorRow.status !== 'ACTIVE') {
+                throw Object.assign(new Error('You can only add employees to a business you own or work for.'), { statusCode: 403, code: 'BUSINESS_NOT_ALLOWED' });
+            }
+        }
+
         // Check if user is already an employee of this business
         const existing = await this.prisma.businessEmployee.findUnique({
             where: { businessProfileId_userId: { businessProfileId, userId } },

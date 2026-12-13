@@ -499,6 +499,18 @@ describeIf('P0-6 — legacy rows and effective permissions agree', () => {
 // ═══════════════════════════════════════════════════════════════════════════
 describeIf('P0-A — creation delegation ceiling', () => {
     const ownerActor = () => ({ id: ownerUser.id, permissions: ['*'] });
+
+    // The limited creator really works at business A (creation now also checks
+    // that the actor belongs to the business they add to).
+    let creatorRow;
+    beforeAll(async () => {
+        creatorRow = await prisma.businessEmployee.create({
+            data: { businessProfileId: businessA.id, userId: employeeUser.id, role: 'STAFF', permissions: ['shifts.view'] },
+        });
+    });
+    afterAll(async () => {
+        if (creatorRow) await prisma.businessEmployee.delete({ where: { id: creatorRow.id } }).catch(() => {});
+    });
     // A realistic limited creator: can create employees, holds the STAFF-level
     // working set, but NOT the full MANAGER template (no finance.*, no
     // employees.terminate, no employees.permissions ...).

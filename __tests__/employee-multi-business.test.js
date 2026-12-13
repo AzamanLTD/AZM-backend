@@ -15,6 +15,7 @@ describe('addEmployee', () => {
         const created = [];
         const prisma = {
             user: { findUnique: jest.fn(async ({ where }) => ({ id: where.id })) },
+            businessProfile: { findUnique: jest.fn(async ({ where }) => ({ id: where.id, userId: 1 })) },
             businessEmployee: {
                 findUnique: jest.fn(async () => existingHere),
                 findFirst: jest.fn(async () => (elsewhere ? { id: 'emp-b', businessProfileId: 'biz-b' } : null)),
@@ -139,5 +140,43 @@ describe('every resolver of "the business" honours the same named business', () 
         expect(actor).toMatchObject({ businessProfileId: 'biz-b', isOwner: false, permissions: ['orders.view'] });
         const other = await resolveBusinessActor(prisma, { ...req, headers: { 'x-azaman-business': 'biz-zzz' } });
         expect(other).toBeNull();
+    });
+});
+
+describe('addEmployee: the actor must belong to the business', () => {
+    const build = ({ ownerId = 1, actorRow = null } = {}) => {
+        const prisma = {
+            user: { findUnique: jest.fn(async ({ where }) => ({ id: where.id })) },
+            businessProfile: { findUnique: jest.fn(async ({ where }) => ({ id: where.id, userId: ownerId })) },
+            businessEmployee: {
+                findUnique: jest.fn(async ({ where }) => (where.businessProfileId_userId.userId === 9 ? actorRow : null)),
+                create: jest.fn(async ({ data }) => ({ id: 'emp-new', ...data })),
+            },
+        };
+        return { prisma, svc: new EmployeeService(prisma) };
+    };
+    const add = (svc, actor) => svc.addEmployee({ businessProfileId: 'biz-a', userId: 7, role: 'STAFF' }, { actor });
+
+    test('someone with no tie to the business is refused', async () => {
+        const { prisma, svc } = build({ ownerId: 2 });
+        await expect(add(svc, { id: 1, permissions: ['*'] })).rejects.toMatchObject({ code: 'BUSINESS_NOT_ALLOWED' });
+        expect(prisma.businessEmployee.create).not.toHaveBeenCalled();
+    });
+
+    test('a suspended member of staff is refused', async () => {
+        const { svc } = build({ ownerId: 2, actorRow: { status: 'SUSPENDED' } });
+        await expect(add(svc, { id: 9, permissions: ['*'] })).rejects.toMatchObject({ code: 'BUSINESS_NOT_ALLOWED' });
+    });
+
+    test('an active member of staff and the owner are allowed', async () => {
+        const staff = build({ ownerId: 2, actorRow: { status: 'ACTIVE' } });
+        await expect(add(staff.svc, { id: 9, permissions: ['*'] })).resolves.toBeTruthy();
+        const owner = build({ ownerId: 1 });
+        await expect(add(owner.svc, { id: 1, permissions: ['*'] })).resolves.toBeTruthy();
+    });
+
+    test('an admin looking in on that business is allowed', async () => {
+        const { svc } = build({ ownerId: 2 });
+        await expect(add(svc, { id: 500, permissions: ['*'], adminScoped: true })).resolves.toBeTruthy();
     });
 });
