@@ -2,6 +2,7 @@ const dineInTabService = require('../services/dineInTabService');
 const billRequests = require('../services/dineInBillRequestService');
 const { resolvePermissions, resolveBusinessContext } = require('../middleware/requirePermission');
 const tableScan = require('../services/dineInTableScanService');
+const { requestedBusinessIdOf } = require('../services/businessSelection');
 const { notifyDineInEvent } = require('../services/bizNotificationService');
 const logger = require('../src/config/logger');
 const sharedBills = require('../services/sharedBillService');
@@ -26,6 +27,7 @@ const getEffectiveBusinessProfileId = async (req, prisma) => {
     const context = await resolveBusinessContext(prisma, req.user, {
         adminScoped: Boolean(req.adminBusinessScope),
         adminScopedBusinessId: req.adminBusinessScope?.businessProfileId ?? null,
+        requestedBusinessId: req.adminBusinessScope ? null : requestedBusinessIdOf(req),
     });
     return context ? context.businessProfileId : null;
 };

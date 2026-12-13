@@ -12,6 +12,7 @@ const ledger = require('../ledgerService');
 const logger = require('../../src/config/logger');
 const { PrismaClient, Prisma } = require('@prisma/client');
 const { EwaService } = require('./ewaService');
+const { findActiveEmployment } = require('../businessSelection');
 const { EMPLOYEE_ROLE_TEMPLATES, normalizePermissions, ASSIGNABLE_EMPLOYEE_ROLES, ALL_PERMISSION_KEYS } = require('../../config/permissionTemplates');
 const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT, employeeOmit, holdsPayRight, answerOmit } = require('./employeeFields');
 
@@ -196,13 +197,11 @@ class EmployeeService {
             throw new Error('User is already an employee of this business.');
         }
 
-        // Check if user is already an employee of ANOTHER business (cross-business guard)
-        const existingElsewhere = await this.prisma.businessEmployee.findFirst({
-            where: { userId, NOT: { businessProfileId } },
-        });
-        if (existingElsewhere) {
-            throw new Error('User is already employed at another business.');
-        }
+        // A person may work at several businesses (owner decision, 13 Dec 2026):
+        // each employment is its own row with its own pay, wage advance, PIN and
+        // rights, and every lookup of "the" employee names the business (see
+        // services/businessSelection). The one-employment-per-business rule
+        // above stays.
 
         // Verify the user exists
         const user = await this.prisma.user.findUnique({ where: { id: userId } });
@@ -720,9 +719,9 @@ class EmployeeService {
     }
 
     // ── Get Employee Dashboard Data (for worker sub-portal) ────────────────
-    async getWorkerDashboard(userId) {
-        const employee = await this.prisma.businessEmployee.findFirst({
-            where: { userId, status: 'ACTIVE' },
+    async getWorkerDashboard(userId, { requestedBusinessId = null } = {}) {
+        const employee = await findActiveEmployment(this.prisma, userId, {
+            requestedBusinessId,
             omit: OWN_EMPLOYEE_OMIT,
             include: {
                 businessProfile: {

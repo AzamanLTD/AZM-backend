@@ -120,6 +120,8 @@ function mountRoutes(app, {
     app.use('/api/dine-in', generalLimiter, dineInMoneyLimit, require('../../routes/dineInRoutes'));
     // A staff phone paired to a portal session (scans into the open page).
     app.use('/api/devices', generalLimiter, require('../../routes/devicePairingRoutes'));
+    // Who may do what, for the signed-in person (read-only; permissions and outlets).
+    app.use('/api/access', generalLimiter, require('../../routes/accessRoutes'));
     // Shared bills and "pay for me": paying a part of a bill (yours, or one a
     // friend sent you) debits the payer's cedi wallet and carries the money
     // limiter; reading the bill, splitting it and sending it to a friend do

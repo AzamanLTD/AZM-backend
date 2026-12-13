@@ -631,20 +631,32 @@ describeIf('P0-A — creation delegation ceiling', () => {
         }
     });
 
-    test('cross-business targets remain impossible (user already employed elsewhere)', async () => {
+    test('a person employed at another business can also be added here (owner decision, 13 Dec 2026)', async () => {
         const target = await mkTarget();
         let employeeId;
+        let addedId;
         try {
             // The target already works for business B.
             const bEmp = await prisma.businessEmployee.create({
                 data: { businessProfileId: businessB.id, userId: target.id, role: 'STAFF', permissions: ['shifts.view'] },
             });
             employeeId = bEmp.id;
+            const added = await service.addEmployee(
+                { businessProfileId: businessA.id, userId: target.id, role: 'STAFF' },
+                { actor: ownerActor() },
+            );
+            addedId = added.id;
+            // Two separate employments, each with its own row and rights.
+            expect(added.businessProfileId).toBe(businessA.id);
+            const rows = await prisma.businessEmployee.findMany({ where: { userId: target.id } });
+            expect(rows.map((r) => r.businessProfileId).sort()).toEqual([businessA.id, businessB.id].sort());
+            // The same business still refuses a second employment of one person.
             await expect(service.addEmployee(
                 { businessProfileId: businessA.id, userId: target.id, role: 'STAFF' },
                 { actor: ownerActor() },
-            )).rejects.toThrow(/already employed at another business/);
+            )).rejects.toThrow(/already an employee of this business/);
         } finally {
+            if (addedId) await prisma.businessEmployee.delete({ where: { id: addedId } }).catch(() => {});
             await cleanupTarget(target, employeeId);
         }
     });

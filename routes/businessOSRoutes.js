@@ -27,6 +27,7 @@ const { TransitOpsService } = require('../services/businessOS/transitOpsService'
 const { EmployeeFeedbackService } = require('../services/businessOS/employeeFeedbackService');
 const { BusinessGroupService } = require("../services/businessOS/businessGroupService");
 const { OWN_EMPLOYEE_OMIT } = require('../services/businessOS/employeeFields');
+const { findCurrentEmployment, requestedBusinessIdOf } = require('../services/businessSelection');
 
 // Auth middleware — the existing backend exports { protect, adminOnly }
 const { protect } = require('../middleware/authMiddleware');
@@ -60,6 +61,8 @@ async function getBusinessProfileId(req) {
     const context = await resolveBusinessContext(prisma, req.user, {
         adminScoped: Boolean(req.adminBusinessScope),
         adminScopedBusinessId: req.adminBusinessScope?.businessProfileId ?? null,
+        // The same business requirePermission checked the right for.
+        requestedBusinessId: req.adminBusinessScope ? null : requestedBusinessIdOf(req),
     });
     return context ? context.businessProfileId : null;
 }
@@ -145,8 +148,7 @@ router.use(protect, protectActive);
 router.get('/employees/me', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
         // The caller's own record, all but the kiosk PIN hash.
         omit: OWN_EMPLOYEE_OMIT,
         include: {
@@ -182,7 +184,7 @@ router.get('/employees/me', wrap(async (req, res) => {
 router.get('/employees/my-dashboard', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const svc = getServices(req);
-    const dashboard = await svc.employeeService.getWorkerDashboard(req.user.id);
+    const dashboard = await svc.employeeService.getWorkerDashboard(req.user.id, { requestedBusinessId: requestedBusinessIdOf(req) });
     if (!dashboard) return res.json({ success: true, dashboard: null });
     res.json({ success: true, dashboard });
 }));
@@ -203,8 +205,7 @@ router.get('/employees/my-team', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
     // Find the user's active employment
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) return res.json({ success: true, teamOnDuty: [], upcomingTeam: null });
     const svc = getServices(req);
@@ -217,8 +218,7 @@ router.get('/employees/my-team', wrap(async (req, res) => {
 router.get('/employees/my-payroll', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) return res.json({ success: true, records: [] });
     const svc = getServices(req);
@@ -233,8 +233,7 @@ router.get('/employees/my-payroll', wrap(async (req, res) => {
 router.get('/employees/my-earnings', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) return res.json({ success: true, ewaHistory: [], ewaSummary: null });
     const svc = getServices(req);
@@ -256,8 +255,7 @@ router.get('/employees/my-earnings', wrap(async (req, res) => {
 router.post('/employees/my-ewa-request', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) throw new Error('You are not an active employee.');
     const svc = getServices(req);
@@ -298,8 +296,7 @@ router.post('/employees/my-ewa-request', wrap(async (req, res) => {
 router.get('/employees/my-ewa-intents', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) throw new Error('You are not an active employee.');
     const svc = getServices(req);
@@ -311,8 +308,7 @@ router.get('/employees/my-ewa-intents', wrap(async (req, res) => {
 router.get('/employees/my-feedback', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) return res.json({ success: true, feedback: [] });
     const svc = getServices(req);
@@ -324,8 +320,7 @@ router.get('/employees/my-feedback', wrap(async (req, res) => {
 router.get('/employees/shifts/open', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) return res.json({ success: true, swaps: [] });
     const svc = getServices(req);
@@ -371,8 +366,7 @@ router.post('/employees/shifts/:shiftId/clock-out', wrap(async (req, res) => {
 router.post('/employees/shifts/:shiftId/request-swap', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) throw new Error('You are not an active employee.');
     const svc = getServices(req);
@@ -389,8 +383,7 @@ router.post('/employees/shifts/:shiftId/request-swap', wrap(async (req, res) => 
 router.post('/employees/time-off', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) throw new Error('You are not an active employee.');
     const svc = getServices(req);
