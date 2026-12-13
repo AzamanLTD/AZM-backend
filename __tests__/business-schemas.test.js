@@ -73,3 +73,12 @@ describe('businessUpdateSchema', () => {
     expect(businessUpdateSchema.safeParse({ businessName: 'Acme' }).success).toBe(true);
   });
 });
+
+describe('FUEL category (the Fuel vertical)', () => {
+  test('register and update schemas accept FUEL; REAL_ESTATE still works for old data', () => {
+    expect(businessRegisterSchema.safeParse({ businessName: 'Pump One', category: 'FUEL' }).success).toBe(true);
+    expect(businessRegisterSchema.safeParse({ businessName: 'Old Co', category: 'REAL_ESTATE' }).success).toBe(true);
+    expect(businessRegisterSchema.safeParse({ businessName: 'Pump One', offeredCategories: ['FUEL'] }).success).toBe(true);
+    expect(businessUpdateSchema.safeParse({ category: 'FUEL' }).success).toBe(true);
+  });
+});
