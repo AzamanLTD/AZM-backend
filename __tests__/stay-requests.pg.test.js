@@ -257,7 +257,16 @@ run('what a hotel guest asks for (real PostgreSQL)', () => {
         expect(changed.status).toBe(409);
         expect(changed.body).toMatchObject({ code: 'PRICE_CHANGED', quote: { totalGhs: '600.00' } });
         // The bill (opened when the companion was added) has the booked nights only.
-        expect(await billLines(stay.id)).toEqual([{ name: 'Room 204 · 2 nights', ghs: '900.00' }]);
+        // The two nights first booked start today, so their price depends on the
+        // day the test runs: a night dated Saturday or Sunday (UTC) is the
+        // weekend rate, any other is the base rate.
+        const firstNight = new Date(stay.startDatetime);
+        let booked = 0;
+        for (let i = 0; i < 2; i += 1) {
+            const night = new Date(Date.UTC(firstNight.getUTCFullYear(), firstNight.getUTCMonth(), firstNight.getUTCDate() + i));
+            booked += [0, 6].includes(night.getUTCDay()) ? 520 : 450;
+        }
+        expect(await billLines(stay.id)).toEqual([{ name: 'Room 204 · 2 nights', ghs: booked.toFixed(2) }]);
         await db.hotelRateOverride.delete({ where: { id: override.id } });
 
         const ok = await guestCall(ama, 'post', `${stay.id}/extension`, { nights: 1, totalGhs: price, from });
