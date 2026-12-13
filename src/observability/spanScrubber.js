@@ -84,6 +84,11 @@ function scrubAttributes(attributes) {
         if (HEADER_KEY.test(lower)) continue;
         // Route templates and SQL keep their key even though "location"/"address"
         // style patterns might otherwise match nearby words.
+        // A bare query string or fragment is never safe to keep.
+        if (lower === 'url.query' || lower === 'url.fragment' || lower === 'http.query') {
+            out[key] = REDACTED;
+            continue;
+        }
         if (URL_KEYS.has(lower) || SQL_KEYS.has(lower)) {
             out[key] = scrubValue(lower, attributes[key]);
             continue;

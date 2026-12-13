@@ -31,6 +31,11 @@ describe('span scrubber: values', () => {
         expect(scrubAttributes({ 'http.target': '/a?pin=1234' })['http.target']).toBe(`/a?${REDACTED}`);
     });
 
+    test('bare query strings and fragments are fully redacted', () => {
+        const out = scrubAttributes({ 'url.query': 'token=abc&x=1', 'url.fragment': 'section', 'url.path': '/a/b' });
+        expect(out).toEqual({ 'url.query': REDACTED, 'url.fragment': REDACTED, 'url.path': '/a/b' });
+    });
+
     test('SQL keeps its shape but loses literals', () => {
         const out = scrubAttributes({ 'db.statement': "UPDATE \"Wallet\" SET balance = 1500.50 WHERE phone = '0244123456' AND id = 7" });
         expect(out['db.statement']).toBe('UPDATE "Wallet" SET balance = ? WHERE phone = \'?\' AND id = ?');
