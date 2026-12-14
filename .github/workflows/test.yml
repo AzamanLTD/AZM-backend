@@ -299,6 +299,10 @@ jobs:
         # Marketplace personalisation (Backend D): per-user "Show less"
         # feedback table. Mirrors the release chain (npm run release).
         run: node infra/install-business-recommendation-feedback-overlay.js
+      - name: Install store rewards overlay
+        # Store rewards (phase A): the eight StoreReward* tables. Mirrors the
+        # release chain (npm run release); after db push every statement no-ops.
+        run: node infra/install-store-rewards-overlay.js
 
       - name: Install provider-observation claim (§WP-I cross-path single use)
         run: node infra/install-provider-observation-claim.js

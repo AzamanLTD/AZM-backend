@@ -10,7 +10,7 @@ every mutation route (POST/PUT/PATCH/DELETE) in `routes/*.js` whose path
 matches a money term, plus an explicit list of value-moving routes whose paths
 carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 
-**Measured population: 150 in-scope routes.**
+**Measured population: 151 in-scope routes.**
 
 | class | count | meaning |
 |---|---|---|
@@ -19,7 +19,7 @@ carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 | CUSTOMER_EXEMPT | 3 | moves value; step-up not required, economic reason recorded |
 | BUSINESS | 15 | KYB-scoped business operator on their own business |
 | OPERATOR | 21 | admin/operator action — separate operator authorisation, never customer step-up |
-| NON_VALUE | 66 | matches a money term, moves no value |
+| NON_VALUE | 67 | matches a money term, moves no value |
 | WEBHOOK | 4 | provider callback; never customer-gated |
 
 `whenStepUpEnforced(...)` is a no-op unless `STEP_UP_ENFORCEMENT=on`.
@@ -146,7 +146,7 @@ separate operator authorisation.
 | `admin POST /withdrawals/:id/reject` | operator/admin action — needs separate operator authorisation, never customer step-up |
 | `admin POST /withdrawals/:id/resolve-review` | operator/admin action — needs separate operator authorisation, never customer step-up |
 
-## 6. Non-value matches (66)
+## 6. Non-value matches (67)
 
 | route | reason |
 |---|---|
@@ -209,6 +209,7 @@ separate operator authorisation.
 | `sharedBill POST /requests/:requestId/decline` | the friend declines a bill sent to them; no value moves |
 | `showcase POST /reorder` | does not move value |
 | `stay POST /:reservationId/requests` | creates a housekeeping task for the room of the stay; no money |
+| `storeRewards DELETE /business/:businessId/rewards/:rewardId` | archives a reward definition; a voucher is a discount entitlement, never money |
 | `susu POST /:id/contract/accept` | accepts a contract |
 | `susu POST /groups` | creates a susu group record |
 | `susu POST /groups/:id/cancel` | does not move value |

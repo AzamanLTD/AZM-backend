@@ -175,6 +175,7 @@ const REGISTRY = {
     'businessOSRoutes.js|PATCH|/retail/stock-counts/:id/items/:itemId': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|POST|/retail/stock-counts/:id/reconcile': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|PATCH|/retail/products/:id/barcode': R(CLASS.NON_VALUE, NON_VALUE_REASON),
+    'storeRewardsRoutes.js|DELETE|/business/:businessId/rewards/:rewardId': R(CLASS.NON_VALUE, 'archives a reward definition; a voucher is a discount entitlement, never money'),
     'businessRoutes.js|PATCH|/orders/:orderId/delivered': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessRoutes.js|POST|/invoices/:invoiceId/send': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'chatRoutes.js|POST|/send': R(CLASS.NON_VALUE, NON_VALUE_REASON),

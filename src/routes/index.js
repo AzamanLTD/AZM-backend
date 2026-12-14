@@ -71,6 +71,8 @@ function mountRoutes(app, {
     app.use('/api/stories', generalLimiter, require('../../routes/storyRoutes'));
     app.use('/api/stories', generalLimiter, require('../../routes/storyHighlightRoutes'));
     app.use('/api/loyalty', generalLimiter, require('../../routes/loyaltyRoutes'));
+    // Store rewards (phase A): per-store programs, vouchers, the till and the weekly draw.
+    app.use('/api/store-rewards', generalLimiter, require('../../routes/storeRewardsRoutes'));
     app.use('/api/contacts', generalLimiter, require('../../routes/contactRoutes'));
     app.use('/api/war-room', generalLimiter, require('../../routes/warRoomRoutes'));
     app.use('/api/ai', generalLimiter, require('../../routes/aiRoutes'));

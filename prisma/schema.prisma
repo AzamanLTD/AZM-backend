@@ -3147,6 +3147,7 @@ model BusinessProfile {
   housekeepingTemplates      HotelHousekeepingTemplate[]
   hotelRateOverrides         HotelRateOverride[]
   promotions                 BusinessPromotion[]
+  storeRewardProgram         StoreRewardProgram?
   recurringExpenses          RecurringExpenseTemplate[]
   waitlistEntries            RestaurantWaitlistEntry[]
   kitchenOrders              KitchenOrder[]
@@ -8767,6 +8768,209 @@ model AccessChangeLog {
 
   @@index([businessProfileId, createdAt(sort: Desc)])
   @@index([subjectUserId, createdAt(sort: Desc)])
+}
+
+// ─── Store rewards (14 Dec 2026) ─────────────────────────────────────────────
+// Design note: AZM-Planning/design-notes/2026-12-14_store-rewards.md
+// A business rewards customers who keep coming back to it. Cedi only; a reward
+// is a discount voucher, never stored money. Progress is never stored: it is
+// computed from the business's PAID orders. Installed by
+// infra/install-store-rewards-overlay.js (and prisma/migrations/
+// 20261214140000_store_rewards). Users are plain integer columns (no relation
+// back to User), so deleting an account never cascades into the audit trail.
+
+/// The platform limits that bound every program. One row (id 1), edited by an
+/// admin with an AuditLog row; a missing row means the code defaults apply.
+model StoreRewardLimits {
+  id                              Int      @id @default(1)
+  killSwitch                      Boolean  @default(false)
+  requireKybVerified              Boolean  @default(true)
+  maxPercentOff                   Decimal  @default(30) @db.Decimal(5, 2)
+  maxRewardValueCedi              Decimal  @default(200) @db.Decimal(12, 2)
+  minOrderCedi                    Decimal  @default(1) @db.Decimal(12, 2)
+  minThreshold                    Int      @default(2)
+  maxThreshold                    Int      @default(100)
+  maxGraceUnits                   Int      @default(1)
+  minValidDays                    Int      @default(1)
+  maxValidDays                    Int      @default(14)
+  maxRewardsPerProgram            Int      @default(10)
+  maxRulesPerProgram              Int      @default(5)
+  maxGrantsPerCustomerPerWeek     Int      @default(2)
+  maxRedemptionsPerCustomerPerDay Int      @default(2)
+  drawEntryCapPerCustomer         Int      @default(10)
+  drawCooloffDays                 Int      @default(7)
+  drawMonthlyWinCap               Int      @default(2)
+  maxDrawWinnersPerWeek           Int      @default(3)
+  maxDrawWeeklyBudgetCedi         Decimal  @default(300) @db.Decimal(12, 2)
+  codeTtlMinutes                  Int      @default(10)
+  updatedById                     Int?
+  updatedAt                       DateTime @updatedAt
+}
+
+model StoreRewardProgram {
+  id                   String    @id @default(uuid())
+  businessProfileId    String    @unique
+  enabled              Boolean   @default(false)
+  timezone             String    @default("Africa/Accra") @db.VarChar(60)
+  startsAt             DateTime?
+  endsAt               DateTime?
+  termsText            String?   @db.VarChar(1000)
+  /// Bumped on every edit, so a grant can be traced to the rules that were live.
+  version              Int       @default(1)
+  drawEnabled          Boolean   @default(false)
+  drawWeeklyBudgetCedi Decimal   @default(0) @db.Decimal(12, 2)
+  drawWinnersPerWeek   Int       @default(1)
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  businessProfile BusinessProfile    @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  rules           StoreRewardRule[]
+  rewards         StoreReward[]
+  grants          StoreRewardGrant[]
+}
+
+/// kind: ORDER_COUNT | SPEND_CEDI | ORDER_STREAK. status: ACTIVE | ARCHIVED.
+model StoreRewardRule {
+  id            String   @id @default(uuid())
+  programId     String
+  kind          String   @db.VarChar(20)
+  /// Orders (ORDER_COUNT) or consecutive periods (ORDER_STREAK). Unused for SPEND_CEDI.
+  threshold     Int      @default(0)
+  thresholdCedi Decimal? @db.Decimal(12, 2)
+  /// DAY | WEEK, for ORDER_STREAK.
+  streakUnit    String   @default("WEEK") @db.VarChar(5)
+  graceUnits    Int      @default(0)
+  rewardId      String
+  repeatable    Boolean  @default(false)
+  cooldownDays  Int      @default(0)
+  /// Only paid orders from this moment count, so switching a rule on never
+  /// pays out for history. Set by the server when the rule is created.
+  countFrom     DateTime @default(now())
+  status        String   @default("ACTIVE") @db.VarChar(10)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  program StoreRewardProgram @relation(fields: [programId], references: [id], onDelete: Cascade)
+
+  @@index([programId, status])
+}
+
+/// type: DISCOUNT_PERCENT | DISCOUNT_FIXED | FREE_ITEM | BUNDLE. status: ACTIVE | ARCHIVED.
+model StoreReward {
+  id              String   @id @default(uuid())
+  programId       String
+  type            String   @db.VarChar(20)
+  title           String   @db.VarChar(120)
+  description     String?  @db.VarChar(300)
+  percentOff      Decimal? @db.Decimal(5, 2)
+  amountOffCedi   Decimal? @db.Decimal(12, 2)
+  minSpendCedi    Decimal? @db.Decimal(12, 2)
+  productId       String?
+  itemName        String?  @db.VarChar(120)
+  bundleItems     Json?
+  bundlePriceCedi Decimal? @db.Decimal(12, 2)
+  /// What the reward costs the business at face value, in cedi.
+  faceValueCedi   Decimal  @db.Decimal(12, 2)
+  validDays       Int
+  totalIssueCap   Int?
+  perCustomerCap  Int?
+  issuedCount     Int      @default(0)
+  /// May be used as the prize of the weekly draw.
+  drawPrize       Boolean  @default(false)
+  status          String   @default("ACTIVE") @db.VarChar(10)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  program StoreRewardProgram @relation(fields: [programId], references: [id], onDelete: Cascade)
+
+  @@index([programId, status])
+}
+
+/// A voucher a customer holds. status: AVAILABLE | REDEEMED | EXPIRED | REVOKED.
+/// source: RULE | DRAW. The redemption code is never stored, only its hash.
+model StoreRewardGrant {
+  id                String    @id @default(uuid())
+  programId         String
+  businessProfileId String
+  userId            Int
+  rewardId          String
+  ruleId            String?
+  drawId            String?
+  source            String    @default("RULE") @db.VarChar(10)
+  /// One issuance per qualifying event: a replay hits this unique key.
+  idempotencyKey    String    @unique @db.VarChar(200)
+  programVersion    Int
+  faceValueCedi     Decimal   @db.Decimal(12, 2)
+  status            String    @default("AVAILABLE") @db.VarChar(10)
+  grantedAt         DateTime  @default(now())
+  expiresAt         DateTime
+  codeHash          String?   @unique @db.VarChar(64)
+  codeExpiresAt     DateTime?
+  redeemedAt        DateTime?
+  redeemedByUserId  Int?
+  redeemedOrderId   String?
+  redemptionKey     String?   @db.VarChar(100)
+  discountCedi      Decimal?  @db.Decimal(12, 2)
+  revokedAt         DateTime?
+  revokedReason     String?   @db.VarChar(300)
+  createdAt         DateTime  @default(now())
+
+  program StoreRewardProgram @relation(fields: [programId], references: [id], onDelete: Cascade)
+
+  @@unique([businessProfileId, redemptionKey])
+  @@index([userId, status])
+  @@index([businessProfileId, status])
+  @@index([businessProfileId, userId, grantedAt])
+}
+
+/// Append-only audit trail: GRANTED, REDEEMED, REDEEM_FAILED, REVOKED,
+/// EXPIRED, DRAW_RUN, DRAW_SKIPPED, PROGRAM_CHANGED.
+model StoreRewardEvent {
+  id                String   @id @default(uuid())
+  businessProfileId String?
+  userId            Int?
+  actorUserId       Int?
+  type              String   @db.VarChar(30)
+  grantId           String?
+  drawId            String?
+  detail            Json     @default("{}")
+  createdAt         DateTime @default(now())
+
+  @@index([businessProfileId, createdAt])
+  @@index([actorUserId, type, createdAt])
+  @@index([grantId])
+}
+
+/// One draw per business per week. The seed and the full entry list are kept,
+/// so any draw can be re-run and checked. status: DONE | SKIPPED.
+model StoreRewardDraw {
+  id                String   @id @default(uuid())
+  businessProfileId String
+  weekKey           String   @db.VarChar(10)
+  weekStart         DateTime
+  weekEnd           DateTime
+  status            String   @db.VarChar(10)
+  skipReason        String?  @db.VarChar(100)
+  algorithm         String   @db.VarChar(30)
+  seed              String   @db.VarChar(64)
+  seedCommitment    String   @db.VarChar(64)
+  entries           Json     @default("[]")
+  winners           Json     @default("[]")
+  budgetCedi        Decimal  @default(0) @db.Decimal(12, 2)
+  spentCedi         Decimal  @default(0) @db.Decimal(12, 2)
+  triggeredById     Int?
+  createdAt         DateTime @default(now())
+
+  @@unique([businessProfileId, weekKey])
+  @@index([businessProfileId, createdAt])
+}
+
+/// A customer's own reward choices.
+model StoreRewardPreference {
+  userId     Int      @id
+  nameInDraw Boolean  @default(false)
+  notify     Boolean  @default(true)
+  updatedAt  DateTime @updatedAt
 }
 
 // A handle held for a person who has not finished signing up (14 Dec 2026).
