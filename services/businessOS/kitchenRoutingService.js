@@ -185,6 +185,21 @@ async function loadTickets(db, ids) {
 const LINE_FLOW = ['PENDING', 'HELD', 'NEW', 'PREPARING', 'READY', 'SERVED'];
 const LINE_STATE = { PENDING: 'AWAITING_CONFIRMATION', HELD: 'HELD', NEW: 'SENT', PREPARING: 'PREPARING', READY: 'READY', SERVED: 'SERVED' };
 
+// When the ticket reached the state it is shown in: null when the server did
+// not store that moment (never a guess, never "now").
+function sinceOf(ticket, state) {
+    const t = ticket || {};
+    const at = {
+        SERVED: t.servedAt,
+        READY: t.readyAt,
+        PREPARING: t.startedAt,
+        SENT: t.releasedAt || t.confirmedAt || t.sentAt,
+        AWAITING_CONFIRMATION: t.sentAt,
+        HELD: t.sentAt,
+    }[state];
+    return at || null;
+}
+
 function lineKitchenStates(tabItems, kitchenOrders) {
     const parts = new Map();
     for (const ticket of kitchenOrders || []) {
@@ -196,13 +211,14 @@ function lineKitchenStates(tabItems, kitchenOrders) {
             const status = cancelled ? 'CANCELLED'
                 : LINE_FLOW[Math.max(LINE_FLOW.indexOf(item.status), LINE_FLOW.indexOf(ticket.status))];
             if (!parts.has(item.dineInTabItemId)) parts.set(item.dineInTabItemId, []);
-            parts.get(item.dineInTabItemId).push({ status, quantity: item.quantity || 0 });
+            parts.get(item.dineInTabItemId).push({ status, quantity: item.quantity || 0, ticket });
         }
     }
     return (tabItems || []).map((line) => {
         const mine = parts.get(line.id) || [];
         const live = mine.filter((p) => p.status !== 'CANCELLED');
         let kitchenState;
+        let since = null;
         if (!live.length) {
             kitchenState = mine.length ? 'UNAVAILABLE' : 'NOT_SENT';
         } else {
@@ -213,9 +229,11 @@ function lineKitchenStates(tabItems, kitchenOrders) {
             } else {
                 const least = live.reduce((min, p) => Math.min(min, LINE_FLOW.indexOf(p.status)), LINE_FLOW.length - 1);
                 kitchenState = LINE_STATE[LINE_FLOW[least]] || 'SENT';
+                const slowest = live.find((p) => LINE_FLOW.indexOf(p.status) === least);
+                since = sinceOf(slowest && slowest.ticket, kitchenState);
             }
         }
-        return { tabItemId: line.id, name: line.name, quantity: line.quantity, kitchenState };
+        return { tabItemId: line.id, name: line.name, quantity: line.quantity, kitchenState, kitchenStateSince: since };
     });
 }
 
@@ -225,7 +243,7 @@ async function tabKitchenPicture(db, tabId) {
         select: {
             id: true, tableId: true, customerId: true,
             items: { select: { id: true, name: true, quantity: true }, orderBy: { addedAt: 'asc' } },
-            kitchenOrders: { select: { status: true, items: { select: { dineInTabItemId: true, quantity: true, status: true } } } },
+            kitchenOrders: { select: { status: true, sentAt: true, startedAt: true, readyAt: true, servedAt: true, confirmedAt: true, releasedAt: true, items: { select: { dineInTabItemId: true, quantity: true, status: true } } } },
         },
     });
     if (!tab) return null;

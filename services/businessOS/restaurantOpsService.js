@@ -380,7 +380,7 @@ class RestaurantOpsService {
     // The board shows every live ticket: waiting for a waiter (PENDING),
     // queued on hold (HELD), in the kitchen (NEW, PREPARING) and on the pass
     // (READY). ?status= narrows it to one of them.
-    async getKDSBoard(businessProfileId, { locationId, status } = {}) {
+    async getKDSBoard(businessProfileId, { locationId, status, since, limit } = {}) {
         const { ACTIVE_STATUSES, DEFAULT_STATION } = routing();
         if (status != null && status !== '' && !['PENDING', 'HELD', 'NEW', 'PREPARING', 'READY', 'SERVED', 'CANCELLED'].includes(status)) {
             throw ticketFail('INVALID_INPUT', 'Unknown kitchen status: ' + status);
@@ -391,17 +391,53 @@ class RestaurantOpsService {
         };
         if (locationId) where.locationId = locationId;
 
+        // ?since= (a timestamp) and ?limit= (1..200) trim a long list, mostly
+        // for ?status=SERVED, which otherwise holds every ticket ever handed
+        // over. A served list is newest handed-over first.
+        const served = status === 'SERVED';
+        let take;
+        if (since != null && since !== '') {
+            const from = new Date(since);
+            if (Number.isNaN(from.getTime())) throw ticketFail('INVALID_INPUT', 'since must be a date and time.');
+            where[served ? 'servedAt' : 'sentAt'] = { gte: from };
+        }
+        if (limit != null && limit !== '') {
+            const n = Number(limit);
+            if (!Number.isInteger(n) || n < 1 || n > 200) throw ticketFail('INVALID_INPUT', 'limit must be a whole number from 1 to 200.');
+            take = n;
+        }
+
         const orders = await this.prisma.kitchenOrder.findMany({
             where,
-            orderBy: { ticketNumber: 'asc' },
-            include: { items: true, businessOrder: { select: KDS_ORDER_SELECT }, dineInTab: { select: KDS_TAB_SELECT } },
+            orderBy: served ? [{ servedAt: { sort: 'desc', nulls: 'last' } }, { ticketNumber: 'desc' }] : { ticketNumber: 'asc' },
+            ...(take ? { take } : {}),
+            include: {
+                items: { include: { product: { select: { preparationMins: true } } } },
+                businessOrder: { select: KDS_ORDER_SELECT },
+                dineInTab: { select: KDS_TAB_SELECT },
+            },
         });
 
-        orders.sort((a, b) => {
-            if (a.isRush && !b.isRush) return -1;
-            if (!a.isRush && b.isRush) return 1;
-            return a.ticketNumber - b.ticketNumber;
-        });
+        // The ticket's own target time. A ticket with no prepTimeMinutes takes
+        // the slowest dish's preparationMins; with neither it stays null (the
+        // rail then shows the age alone). Stored values are never overwritten.
+        for (const order of orders) {
+            const dishMins = (order.items || [])
+                .map((i) => i.product && i.product.preparationMins)
+                .filter((m) => Number.isInteger(m) && m > 0);
+            order.targetPrepMinutes = order.prepTimeMinutes != null
+                ? order.prepTimeMinutes
+                : (dishMins.length ? Math.max(...dishMins) : null);
+            for (const i of order.items || []) delete i.product;
+        }
+
+        if (!served) {
+            orders.sort((a, b) => {
+                if (a.isRush && !b.isRush) return -1;
+                if (!a.isRush && b.isRush) return 1;
+                return a.ticketNumber - b.ticketNumber;
+            });
+        }
 
         const byStation = {};
         orders.forEach(order => {

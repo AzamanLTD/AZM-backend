@@ -53,6 +53,7 @@ const ledger = require('./ledgerService');
 const saleTax = require('./businessOS/saleTax');
 const { commitOperation } = require('../middleware/idempotency');
 const logger = require('../src/config/logger');
+const { lineKitchenStates } = require('./businessOS/kitchenRoutingService');
 
 const SUBJECT_DINE_IN_TAB = 'DINE_IN_TAB';
 const SPLIT_MODES = Object.freeze(['BY_ITEM', 'EVEN', 'CUSTOM']);
@@ -208,6 +209,29 @@ async function lineSplits(client, tabId) {
     if (!client?.dineInTabLineSplit) return new Map();
     const rows = await client.dineInTabLineSplit.findMany({ where: { dineInTabId: tabId } });
     return new Map(rows.map((r) => [r.itemId, (r.ownerIds || []).map(Number)]));
+}
+
+/**
+ * Per line, the parts of it that are paid: whose part, and who paid it (a
+ * friend may have). A line nobody paid on is absent. Unknown names stay null.
+ */
+function paidPartsByLine(bill, users) {
+    const out = new Map();
+    for (const s of bill?.shares || []) {
+        if (s.status !== 'PAID' || !Array.isArray(s.breakdown)) continue;
+        for (const b of s.breakdown) {
+            if (!b || !b.itemId) continue;
+            if (!out.has(b.itemId)) out.set(b.itemId, []);
+            out.get(b.itemId).push({
+                person: personOf(users, s.userId),
+                payer: personOf(users, s.paidById),
+                paidByFriend: s.paidById != null && s.paidById !== s.userId,
+                amountGhs: b.amountGhs != null ? money(b.amountGhs) : null,
+                paidAt: s.paidAt || null,
+            });
+        }
+    }
+    return out;
 }
 
 /** Lines some money has already been paid on: their owners can no longer change. */
@@ -540,6 +564,8 @@ async function buildDineInView(client, tab, { viewerId = null, role = null } = {
     const paidUsers = new Set(paidShares.map((s) => s.userId));
     const unpaid = everyone.filter((id) => !paidUsers.has(id));
     const locked = paidLineIds(bill);
+    const paidParts = paidPartsByLine(bill, users);
+    const kitchen = new Map(lineKitchenStates(tab.items, tab.kitchenOrders).map((l) => [l.tabItemId, l]));
     const open = !bill || bill.status === 'OPEN';
     const lineOpen = ['OPEN', 'FINALIZED'].includes(tab.status) && open && mode === 'BY_ITEM';
 
@@ -598,6 +624,11 @@ async function buildDineInView(client, tab, { viewerId = null, role = null } = {
                 sharedByTable: shared,
                 chosen: claims.has(item.id),
                 locked: isLocked,
+                // Who has paid their part of this line (empty when none yet).
+                paidBy: paidParts.get(item.id) || [],
+                // How far the kitchen got with it, and since when (null when not stored).
+                kitchenState: kitchen.get(item.id)?.kitchenState || 'NOT_SENT',
+                kitchenStateSince: kitchen.get(item.id)?.kitchenStateSince || null,
                 mine,
                 canClaim: lineOpen && !isLocked && !viewerPaid && !(mine && owners.length === 1 && !shared),
                 canUnclaim: lineOpen && !isLocked && mine && !shared,
@@ -641,6 +672,12 @@ const tabForView = (client, tabId) => client.dineInTab.findUnique({
         items: { orderBy: { addedAt: 'asc' } },
         businessProfile: { select: { id: true, businessName: true, logoUrl: true, userId: true } },
         table: { select: { id: true, label: true } },
+        kitchenOrders: {
+            select: {
+                status: true, sentAt: true, startedAt: true, readyAt: true, servedAt: true, confirmedAt: true, releasedAt: true,
+                items: { select: { dineInTabItemId: true, quantity: true, status: true } },
+            },
+        },
     },
 });
 
@@ -1830,6 +1867,8 @@ module.exports = {
     byItemParts,
     lineOwners,
     getDineInBill,
+    buildDineInView,
+    paidPartsByLine,
     setDineInSplit,
     setLineSplit,
     payShare,

@@ -540,7 +540,7 @@ class DineInService {
                 // read side by side: which lines went, and how far each got.
                 kitchenOrders: {
                     select: {
-                        id: true, ticketNumber: true, status: true, sentAt: true, readyAt: true, servedAt: true,
+                        id: true, ticketNumber: true, status: true, sentAt: true, startedAt: true, readyAt: true, servedAt: true, confirmedAt: true, releasedAt: true,
                         items: { select: { id: true, dineInTabItemId: true, name: true, quantity: true, status: true } },
                     },
                     orderBy: { sentAt: 'asc' },
