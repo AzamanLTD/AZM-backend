@@ -105,6 +105,8 @@ exports.getSettings = async (req, res) => {
                 rideSettleDelayMinutes: settings.rideSettleDelayMinutes ?? null,
                 // Ride: counter tickets may go by SMS (off by default).
                 rideCounterSmsEnabled: settings.rideCounterSmsEnabled === true,
+                // Referral: days after sign-up a customer may still add a code.
+                referralApplyWindowDays: settings.referralApplyWindowDays ?? null,
             }
         });
     } catch (error) {
@@ -210,6 +212,7 @@ exports.updateSettings = async (req, res) => {
             'stayFolioEnabled',
             'rideArrivalMinMinutes', 'rideSettleDelayMinutes',
             'rideCounterSmsEnabled',
+            'referralApplyWindowDays',
         ];
 
         const updateData = {};
@@ -256,6 +259,19 @@ exports.updateSettings = async (req, res) => {
                     return res.status(400).json({
                         success: false,
                         message: `${field} must be true or false.`
+                    });
+                }
+                updateData[field] = newValue;
+                changes[field] = { old: oldValue, new: newValue };
+                continue;
+            }
+
+            // Referral apply window, whole days: a real number from 1 to 60.
+            if (field === 'referralApplyWindowDays') {
+                if (!Number.isInteger(newValue) || newValue < 1 || newValue > 60) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `referralApplyWindowDays must be a whole number of days from 1 to 60 (got ${newValue}).`
                     });
                 }
                 updateData[field] = newValue;

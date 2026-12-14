@@ -425,6 +425,12 @@ STATEMENTS.push(...require('./lib/fuelCategoryDdl').FUEL_CATEGORY_DDL);
 // Catalogue-guarded. See infra/lib/brandColoursDdl.js.
 STATEMENTS.push(...require('./lib/brandColoursDdl').BRAND_COLOURS_DDL);
 
+// ── Onboarding endpoints (2026-12-14) ───────────────────────────────────────
+// User: howHeard, howHeardDetail, onboardingInterests, referredByUserId,
+// referralAppliedAt; GlobalSettings.referralApplyWindowDays; table HandleHold.
+// Catalogue-guarded. See infra/lib/onboardingEndpointsDdl.js.
+STATEMENTS.push(...require('./lib/onboardingEndpointsDdl').ONBOARDING_ENDPOINTS_DDL);
+
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction
 //  because ALTER TYPE ADD VALUE must not be in a transaction block, and DO

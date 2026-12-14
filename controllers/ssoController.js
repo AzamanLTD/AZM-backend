@@ -155,10 +155,12 @@ exports.ssoLogin = async (req, res) => {
             if (sentCode) {
                 const influencer = await prisma.user.findFirst({
                     where: { influencerCode: { equals: sentCode, mode: 'insensitive' } },
-                    select: { influencerCode: true },
+                    select: { id: true, influencerCode: true },
                 });
                 if (influencer && influencer.influencerCode) {
                     createData.referredByCode = influencer.influencerCode;
+                    createData.referredByUserId = influencer.id;
+                    createData.referralAppliedAt = new Date();
                     referral = { code: influencer.influencerCode, applied: true };
                 } else {
                     referral = { code: sentCode, applied: false, reason: 'UNKNOWN_CODE' };

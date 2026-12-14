@@ -801,6 +801,22 @@ model User {
   // backfill; null until the user verifies a phone.
   phoneHash    String?
 
+  // --- ONBOARDING ANSWERS + REFERRAL LINK (14 Dec 2026) ---
+  // All nullable, no default: null means "never answered" and nothing
+  // substitutes a value. Plain columns, no foreign key (like the other overlay
+  // tables), so the DDL is additive and takes no table rewrite.
+  // howHeard is one of the codes in services/onboarding/onboardingAnswers.js;
+  // howHeardDetail is the optional one-line free text (only with OTHER).
+  howHeard            String?   @db.VarChar(24)
+  howHeardDetail      String?   @db.VarChar(80)
+  // The verticals the person picked, in order, e.g. ["EAT","RIDE"]. The first is
+  // the primary use case. Only EAT, SHOP, STAY, RIDE, FUEL are ever stored.
+  onboardingInterests Json?
+  // The referral link: the account whose influencerCode was applied, and when.
+  // referredByCode (above) stays the field fee profiles read.
+  referredByUserId    Int?
+  referralAppliedAt   DateTime?
+
   // ==========================================================================
   // RELATIONSHIPS
   // ==========================================================================
@@ -1566,6 +1582,9 @@ model GlobalSettings {
   /// (default): the ticket is printed only. ON: the SMS is queued in the
   /// business's message log; no provider is called from the sale.
   rideCounterSmsEnabled  Boolean @default(false)
+  // Referral (14 Dec 2026): how many days after sign-up a customer may still
+  // add a referral code. Admin-settable (PUT /api/admin/settings).
+  referralApplyWindowDays Int @default(7)
   // Cedi store purchases paid from the native cedi wallet into a GHS escrow.
   // OFF (default): creating or funding a GHS escrow is refused with 503
   // NATIVE_GHS_PURCHASE_DISABLED and nothing is written. Release, refund and
@@ -8744,4 +8763,23 @@ model AccessChangeLog {
 
   @@index([businessProfileId, createdAt(sort: Desc)])
   @@index([subjectUserId, createdAt(sort: Desc)])
+}
+
+// A handle held for a person who has not finished signing up (14 Dec 2026).
+// POST /api/handles/hold writes one for 10 minutes; registration claims it by
+// holdId and deletes it. Anonymous: bound to a random device nonce the app
+// makes, not to an account. One hold per device (deviceId unique) so a device
+// cannot hoard names, and one hold per handle (handleKey unique, the handle
+// lower-cased), so two people cannot hold the same name. Expired rows are
+// replaced on the next hold for the same handle or device. Plain columns, no
+// foreign keys.
+model HandleHold {
+  id        String   @id @default(uuid())
+  handle    String   @db.VarChar(30)
+  handleKey String   @unique @db.VarChar(30)
+  deviceId  String   @unique @db.VarChar(64)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([expiresAt])
 }

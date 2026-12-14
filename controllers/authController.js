@@ -13,6 +13,9 @@ const logger = require('../src/config/logger');
 const bcrypt = require('bcryptjs');
 const { checkLockout, recordFailedAttempt, resetFailedAttempts } = require('../middleware/accountLockout');
 const { issueTokenPair } = require('../services/authTokenService');
+const { validateHandle } = require('../services/onboarding/handlePolicy');
+const handleService = require('../services/onboarding/handleService');
+const { referralForNewAccount } = require('../services/onboarding/referralService');
 
 // Who signed in, as the login answer tells the client (the app stores role,
 // id and balances from it; the admin portal's session login refuses anyone
@@ -120,7 +123,9 @@ exports.register = async (req, res) => {
     const prisma = req.app.get('prisma');
 
     try {
-        const { username, email, password, phoneNumber } = req.body;
+        // handleHoldId: the hold POST /api/handles/hold gave for this name.
+        // referredByCode: an influencer's code, applied the same way as on /sso.
+        const { username, email, password, phoneNumber, handleHoldId, referredByCode } = req.body;
 
         const validationErrors = validateRegisterInput(username, email, password);
         if (validationErrors.length > 0) {
@@ -134,12 +139,22 @@ exports.register = async (req, res) => {
         const normalizedEmail = email.trim().toLowerCase();
         const trimmedUsername = username.trim();
 
-        // Check if user exists
+        // Names the platform keeps for itself (admin, support, the verticals...).
+        if (!validateHandle(trimmedUsername).ok) {
+            return res.status(400).json({
+                success: false,
+                message: "Validation failed",
+                errors: ['That username is not available']
+            });
+        }
+
+        // Check if user exists. A username is unique without regard to letter
+        // case ("Kofi" and "kofi" are the same name).
         const userExists = await prisma.user.findFirst({
             where: {
                 OR: [
                     { email: normalizedEmail },
-                    { username: trimmedUsername }
+                    { username: { equals: trimmedUsername, mode: 'insensitive' } }
                 ]
             }
         });
@@ -153,6 +168,20 @@ exports.register = async (req, res) => {
             });
         }
 
+        // Another person's unexpired hold on this name is a reason to refuse; the
+        // person's own hold (handleHoldId) is not.
+        const heldByOther = await handleService.holdBlocksHandle(
+            prisma,
+            trimmedUsername,
+            typeof handleHoldId === 'string' ? handleHoldId : null
+        );
+        if (heldByOther) {
+            return res.status(400).json({
+                success: false,
+                message: "Username already taken"
+            });
+        }
+
         const salt = await bcrypt.genSalt(12);
         const hashedPassword = await bcrypt.hash(password, salt);
 
@@ -163,16 +192,20 @@ exports.register = async (req, res) => {
         const azamanId = await identitySvc.generateUniqueAzamanId();
         const trimmedPhone = phoneNumber ? String(phoneNumber).trim() : null;
 
-        let phoneHash = null;
-        if (trimmedPhone) {
-            const normalizedPhone = trimmedPhone.replace(/\D/g, '');
-            if (normalizedPhone) {
-                phoneHash = crypto.createHash('sha256').update(normalizedPhone).digest('hex');
-            }
-        }
+        // phoneHash stays null until the number is OTP-verified (it is the
+        // peppered hash contact discovery compares, set on verification). This
+        // block used to call crypto.createHash without importing crypto, so a
+        // sign-up that sent a phone number failed with a 500; and an unverified
+        // number must not become a discovery hash anyway.
+        const phoneHash = null;
+
+        // A referral code counts only when an influencer holds it; the account is
+        // created either way and the answer says what happened.
+        const { data: referralData, referral } = await referralForNewAccount(prisma, referredByCode, { phoneNumber: trimmedPhone });
 
         const newUser = await prisma.user.create({
             data: {
+                ...referralData,
                 username: trimmedUsername,
                 email: normalizedEmail,
                 password: hashedPassword,
@@ -187,6 +220,10 @@ exports.register = async (req, res) => {
                 phoneNumber: trimmedPhone,
             }
         });
+
+        // The name is the person's now: drop the hold on it (best effort).
+        handleService.releaseHold(prisma, trimmedUsername)
+            .catch((err) => logger.warn({ err: err }, '[auth.register] hold release error'));
 
         // ── Master Sprint (2026-05-27): Pre-registration Vouch Hook ─────
         // Scan VouchRecord for any rows that targeted this user via phone
@@ -244,6 +281,7 @@ exports.register = async (req, res) => {
             accessToken,                    // Phase K — explicit name
             refreshToken,
             refreshExpiresAt: refreshExpiresAt.toISOString(),
+            ...(referral ? { referral } : {}),
             user: {
                 id: newUser.id,
                 username: newUser.username,

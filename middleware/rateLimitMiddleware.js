@@ -305,6 +305,38 @@ const generalLimiter = _countOnce('general', (req, res, next) => generalAddressC
     return generalPerPerson(req, res, next);
 }));
 
+// ── ONBOARDING: handle check, handle hold, referral code tries (14 Dec 2026) ──
+// Handle check and hold are called before anyone has an account, so they are
+// counted by network address. The check is called as a person types (after a
+// pause), so it gets room; the hold is one call per name chosen. Both stop
+// someone walking the whole name space to learn which handles exist.
+const handleCheckLimiter = _countOnce('handleCheck', _failOpen(_tier('handleCheck', rateLimit(_opts({
+    windowMs: 60_000,
+    max: 30,
+    prefix: 'rl:handle-check:',
+    keyGenerator: _addressKey,
+    message: 'One moment, then try again.',
+})))));
+const handleHoldLimiter = _countOnce('handleHold', _failOpen(_tier('handleHold', rateLimit(_opts({
+    windowMs: 60_000,
+    max: 10,
+    prefix: 'rl:handle-hold:',
+    keyGenerator: _addressKey,
+    message: 'One moment, then try again.',
+})))));
+// A referral code: 5 FAILED tries per person in 10 minutes (a try that is
+// accepted is not counted), so a code cannot be guessed.
+const referralAttemptLimiter = _countOnce('referralAttempt', _failOpen(_tier('referralAttempt', rateLimit({
+    ..._opts({
+        windowMs: 10 * 60_000,
+        max: 5,
+        prefix: 'rl:referral-try:',
+        keyGenerator: _personKey,
+        message: 'Too many tries. Please wait a few minutes and try again.',
+    }),
+    skipSuccessfulRequests: true,
+}))));
+
 // ── E2EE BUNDLE CLAIM: 10 claims per 15 min per (claimant, target) pair ──────
 // r40.3 (audit P1 — OPK exhaustion): every successful GET /api/e2ee/keys/:userId
 // consumes one of the target's one-time prekeys. The relationship gate in
@@ -408,6 +440,9 @@ module.exports = {
     financialLimiter,
     businessMoneyLimiter,
     generalLimiter,
+    handleCheckLimiter,
+    handleHoldLimiter,
+    referralAttemptLimiter,
     webhookLimiter,
     strictLimiter,
     e2eeBundleLimiter,
