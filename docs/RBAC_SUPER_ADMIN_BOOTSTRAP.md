@@ -224,6 +224,7 @@ from the codebase:
 - `routes/proofOfReservesRoutes.js`
 - `routes/proofOfResidencyRoutes.js`
 - `routes/qrRoutes.js`
+- `routes/storeRewardsRoutes.js`
 - `routes/tradeRoutes.js`
 - `routes/vendorStatsRoutes.js`
 - `routes/warRoomRoutes.js`

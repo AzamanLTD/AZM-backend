@@ -8971,6 +8971,7 @@ model StoreRewardPreference {
   nameInDraw Boolean  @default(false)
   notify     Boolean  @default(true)
   updatedAt  DateTime @updatedAt
+}
 
 // A handle held for a person who has not finished signing up (14 Dec 2026).
 // POST /api/handles/hold writes one for 10 minutes; registration claims it by
