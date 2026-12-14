@@ -174,7 +174,7 @@ const ORDER_SELECT = Object.freeze({
     deliveryNotes: true,
     customerNotes: true,
     createdAt: true,
-    items: { select: { id: true, name: true, quantity: true, productId: true } },
+    items: { select: { id: true, name: true, quantity: true, productId: true, unitPriceGhs: true, lineTotalGhs: true } },
     customer: { select: { id: true, displayName: true } },
 });
 
@@ -204,11 +204,36 @@ function staffView(order) {
     };
 }
 
+// A cedi amount as the exact 2dp text, or null when the line has none. Only a
+// cedi order carries line prices: a USDC-kept order shows none here (never a
+// conversion, never a USDC figure), so its lines read as unknown.
+const cediText = (value) => (value == null ? null : new Prisma.Decimal(String(value)).toFixed(2));
+
+/**
+ * What the customer's own order read says about the store besides its name: the
+ * store's colour, so a receipt the customer shares can wear it. It is the
+ * colour the store set for its card (adAccentColor); null when the store never
+ * chose one, and no colour is substituted. Nothing else of the profile goes out.
+ */
+function storeOf(profile) {
+    return { id: profile.id, name: profile.businessName, accentColor: profile.adAccentColor || null };
+}
+
+const STORE_SELECT = Object.freeze({ id: true, businessName: true, adAccentColor: true });
+
 function customerView(order) {
     const view = staffView(order);
     delete view.customer;
     delete view.nextStages;
     delete view.canHandOver;
+    // The customer's own lines carry their cedi prices (the app's receipt shows
+    // them). Staff and portal reads of the same order are unchanged.
+    const cedis = order.currency === 'GHS';
+    view.items = (order.items || []).map((i) => ({
+        id: i.id, name: i.name, quantity: i.quantity, productId: i.productId,
+        unitPriceGhs: cedis ? cediText(i.unitPriceGhs) : null,
+        lineTotalGhs: cedis ? cediText(i.lineTotalGhs) : null,
+    }));
     const handedOver = order.shopStage === 'HANDED_OVER';
     const open = !handedOver && ['PAID', 'AWAITING_PAYMENT'].includes(order.status);
     const version = order.pickupCodeVersion || 0;
@@ -582,10 +607,10 @@ async function customerOrder(prisma, { userId, orderId }) {
     if (typeof orderId !== 'string' || !orderId || orderId.length > 64) fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
     const order = await prisma.businessOrder.findFirst({
         where: { id: orderId, customerId: userId, ...shopOrders() },
-        select: { ...ORDER_SELECT, businessProfile: { select: { id: true, businessName: true } } },
+        select: { ...ORDER_SELECT, businessProfile: { select: STORE_SELECT } },
     });
     if (!order) fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
-    return { ...customerView(order), store: { id: order.businessProfile.id, name: order.businessProfile.businessName } };
+    return { ...customerView(order), store: storeOf(order.businessProfile) };
 }
 
 /**
@@ -611,9 +636,9 @@ async function customerOrders(prisma, { userId, limit = 20 }) {
         where: { customerId: userId, ...shopOrders() },
         orderBy: { createdAt: 'desc' },
         take,
-        select: { ...ORDER_SELECT, businessProfile: { select: { id: true, businessName: true } } },
+        select: { ...ORDER_SELECT, businessProfile: { select: STORE_SELECT } },
     });
-    return rows.map((o) => ({ ...customerView(o), store: { id: o.businessProfile.id, name: o.businessProfile.businessName } }));
+    return rows.map((o) => ({ ...customerView(o), store: storeOf(o.businessProfile) }));
 }
 
 function sendError(res, err) {
