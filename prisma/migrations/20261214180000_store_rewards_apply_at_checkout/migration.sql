@@ -8,7 +8,9 @@
 -- run by infra/install-store-rewards-apply-overlay.js.
 -- It needs 20261214140000_store_rewards to be applied first (that migration
 -- creates "StoreRewardGrant"). The owner applies this BEFORE deploying the code
--- that reads the columns; until then applying a voucher at checkout answers 503.
+-- that reads the columns. Until it is applied the wallet, till, revoke, expiry job and quote
+-- reads of "StoreRewardGrant" fail (they select or filter on the new columns), so the order
+-- is: apply this migration, then deploy.
 
 ALTER TABLE "StoreRewardGrant" ADD COLUMN IF NOT EXISTS "reservedOrderId" TEXT;
 

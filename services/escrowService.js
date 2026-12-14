@@ -533,6 +533,10 @@ const _fundGhsEscrow = async (prisma, escrow, { escrowId, payerId, financialOper
         });
         if (claim.count !== 1) {
             const current = await tx.smartEscrow.findUnique({ where: { id: escrowId }, select: { status: true } });
+            if (current?.status === 'DRAFT') {
+                // Still unpaid, so the price moved under the payer (a voucher was applied or let go).
+                throw _typedError('ESCROW_PRICE_CHANGED', 'The price of this order changed. Check the new total and pay again. Nothing was charged.');
+            }
             throw _typedError(
                 current?.status === 'FUNDED' ? 'ESCROW_ALREADY_FUNDED' : 'ESCROW_STATE_CHANGED',
                 `Escrow cannot be funded from status ${current?.status || 'UNKNOWN'}.`);

@@ -78,6 +78,9 @@ function matchValue(actual, cond) {
             if (op === 'gte') return actual !== null && actual !== undefined && cmp(actual, v) >= 0;
             if (op === 'lt') return actual !== null && actual !== undefined && cmp(actual, v) < 0;
             if (op === 'lte') return actual !== null && actual !== undefined && cmp(actual, v) <= 0;
+            // Prisma's JSON filter: { path: ['key'], equals: value }
+            if (op === 'path') return true;
+            if (op === 'equals' && Array.isArray(cond.path)) return cond.path.reduce((o, k) => (o === null || o === undefined ? o : o[k]), actual) === v;
             throw new Error(`stub: unsupported operator ${op}`);
         });
     }
@@ -146,7 +149,7 @@ function createStore(seed = {}) {
             const vals = cols.map((c) => candidate[c]);
             if (vals.some((v) => v === null || v === undefined)) continue; // NULLs never collide
             const hit = rows.find((r) => r !== ignore && cols.every((c, i) => r[c] !== null && r[c] !== undefined && same(r[c], vals[i])));
-            if (hit) throw Object.assign(new Error(`Unique constraint failed on the fields: (${cols.join(',')})`), { code: 'P2002' });
+            if (hit) throw Object.assign(new Error(`Unique constraint failed on the fields: (${cols.join(',')})`), { code: 'P2002', meta: { target: cols } });
         }
     }
 

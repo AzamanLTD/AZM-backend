@@ -188,11 +188,17 @@ async function redeem(prisma, { businessProfileId, actorUserId, code, orderId = 
         discountPesewas = engine.discountFor(reward, amount, null);
     }
 
-    const redeemed = await prisma.$transaction(async (tx) => {
+    let redeemed;
+    try {
+      redeemed = await prisma.$transaction(async (tx) => {
         const res = await tx.storeRewardGrant.updateMany({
             where: { id: grant.id, status: 'AVAILABLE', expiresAt: { gt: now }, reservedOrderId: null },
             data: {
                 status: 'REDEEMED', redeemedAt: now, redeemedByUserId: actorUserId, redeemedOrderId: order ? order.id : null,
+                // The till voucher also takes the order's single voucher slot (the unique reservedOrderId), so
+                // it and a checkout voucher on the same order exclude each other in the database, not by a
+                // check that two requests could both pass. No checkout discount is recorded: reservedDiscountGhs stays null.
+                ...(order ? { reservedOrderId: order.id, reservedAt: now } : {}),
                 redemptionKey: redemptionKey || null, discountCedi: discountPesewas === null ? null : engine.fromPesewas(discountPesewas),
                 codeHash: null, codeExpiresAt: null,
             },
@@ -205,7 +211,11 @@ async function redeem(prisma, { businessProfileId, actorUserId, code, orderId = 
             },
         });
         return tx.storeRewardGrant.findUnique({ where: { id: grant.id } });
-    });
+      });
+    } catch (err) {
+        if (err && err.code === 'P2002') throw new StoreRewardsError('ORDER_HAS_VOUCHER', 'That order already has a voucher applied.', 409);
+        throw err;
+    }
     return { ...(await presentRedemption(prisma, redeemed, now)), replayed: false };
 }
 

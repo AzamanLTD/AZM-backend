@@ -402,6 +402,14 @@ async function applyPromotionToOrder(prisma, { order, promotionId, customerId, i
         // One discount per order: a store-rewards voucher already applied to this
         // order owns its price, and a promotion repricing it from the lines would
         // wipe the voucher's discount while the voucher stayed spent.
+        // The cedi total is read BEFORE the voucher check and carried into the order claim
+        // below: a voucher applied in between changes the total, so the claim misses and
+        // the promotion is refused instead of overwriting the voucher's discount.
+        let seenGhs = null;
+        if (currency === 'GHS' && typeof tx.businessOrder?.findUnique === 'function') {
+            const cur = await tx.businessOrder.findUnique({ where: { id: order.id }, select: { amountGhs: true } });
+            seenGhs = cur?.amountGhs ?? null;
+        }
         if (await orderHasRewardVoucher(tx, order.id)) {
             throw new PromotionError('PROMOTION_ORDER_NOT_OPEN', 'The order already has a voucher applied.', 409);
         }
@@ -424,7 +432,7 @@ async function applyPromotionToOrder(prisma, { order, promotionId, customerId, i
         if (counted !== 1) throw new PromotionError('PROMOTION_LIMIT_REACHED', 'This promotion has been fully used.', 409);
 
         const repriced = await tx.businessOrder.updateMany({
-            where: { id: order.id, status: 'AWAITING_PAYMENT', promotionId: null },
+            where: { id: order.id, status: 'AWAITING_PAYMENT', promotionId: null, ...(seenGhs !== null ? { amountGhs: seenGhs } : {}) },
             data: {
                 ...(currency === 'GHS' ? { amountGhs: total } : { amountUsdc: total }),
                 promotionId: promotion.id,

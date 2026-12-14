@@ -37,6 +37,7 @@ const DAY_MS = 86400000;
 const KEY_PATTERN = /^[A-Za-z0-9._:-]{8,100}$/;
 const DEAD_STATUSES = Object.freeze(['CANCELLED', 'REFUNDED']);
 const RESTORE_WINDOW_DAYS = 45;
+const MAX_SWEEP_PAGES = 40;
 
 const text = (v) => (v === null || v === undefined ? null : String(v));
 const pesewasOf = (v) => engine.toPesewas(text(v));
@@ -45,7 +46,13 @@ function lazyDecimal() {
     return require('@prisma/client').Prisma.Decimal;
 }
 
-/** The escrow fee on a cedi price, exactly as escrowService.createGhsEscrow works it out. */
+/**
+ * The escrow fee on a cedi price, exactly as escrowService.createGhsEscrow works it
+ * out, with the percentage as it stands NOW. The escrow does not record the
+ * percentage it was created with, so if an admin changes the cedi fee setting while
+ * a voucher is held, applying or letting go re-prices the fee at the new setting
+ * (the payer is only ever charged the fee of the escrow row they fund).
+ */
 async function escrowFeeFor(tx, totalPesewas) {
     const escrowService = require('../escrowService');
     const Decimal = lazyDecimal();
@@ -62,7 +69,9 @@ async function escrowFeeFor(tx, totalPesewas) {
  */
 async function reprice(tx, { order, userId, fromPesewas, toPesewas }) {
     const moved = await tx.businessOrder.updateMany({
-        where: { id: order.id, customerId: userId, status: 'AWAITING_PAYMENT', currency: 'GHS', amountGhs: order.amountGhs, promotionId: null },
+        // escrowId is part of the claim: an escrow linked after this order was read (so
+        // that "no escrow to reprice" is stale) makes the claim miss and rolls back.
+        where: { id: order.id, customerId: userId, status: 'AWAITING_PAYMENT', currency: 'GHS', amountGhs: order.amountGhs, promotionId: null, escrowId: order.escrowId || null },
         data: { amountGhs: engine.fromPesewas(toPesewas) },
     });
     if (moved.count !== 1) throw new StoreRewardsError('ORDER_NOT_OPEN', 'The order changed while the voucher was being applied. Nothing was changed.', 409);
@@ -78,7 +87,10 @@ async function reprice(tx, { order, userId, fromPesewas, toPesewas }) {
         data: { amountGhs: engine.fromPesewas(toPesewas), feeGhs: fee.toFixed(2) },
     });
     if (repriced.count !== 1) throw new StoreRewardsError('ORDER_NOT_OPEN', 'This order\'s payment has already started, so a voucher can no longer be applied or let go.', 409);
-    if (order.ticketId) await tx.ticket.updateMany({ where: { id: order.ticketId }, data: { targetAmount: engine.fromPesewas(toPesewas) } });
+    if (order.ticketId) {
+        const t = await tx.ticket.updateMany({ where: { id: order.ticketId }, data: { targetAmount: engine.fromPesewas(toPesewas) } });
+        if (t.count !== 1) throw new StoreRewardsError('ORDER_NOT_OPEN', 'The order\'s ticket could not be updated. Nothing was changed.', 409);
+    }
     return { feeCedi: fee.toFixed(2) };
 }
 
@@ -122,6 +134,13 @@ async function applyToOrder(prisma, { userId, grantId, orderId, idempotencyKey, 
         if (prior.id === grantId && prior.reservedOrderId === orderId) return replay(prior);
         throw new StoreRewardsError('IDEMPOTENCY_KEY_REUSED', 'That Idempotency-Key was already used for a different voucher or order.', 409);
     }
+    // A key is single-use: once it has applied a voucher, even one the customer then let
+    // go, a late retry of it is refused, never a silent second apply. The APPLIED event
+    // is the tombstone (it outlives the release, which clears the grant's own copy).
+    const spent = await prisma.storeRewardEvent.findFirst({
+        where: { actorUserId: userId, type: 'APPLIED', detail: { path: ['idempotencyKey'], equals: idempotencyKey } },
+    });
+    if (spent) throw new StoreRewardsError('IDEMPOTENCY_KEY_REUSED', 'That Idempotency-Key was already used. Send a new one to apply the voucher again.', 409);
 
     const grant0 = await prisma.storeRewardGrant.findFirst({ where: { id: grantId, userId } });
     if (!grant0) throw new StoreRewardsError('GRANT_NOT_FOUND', 'Voucher not found.', 404);
@@ -187,12 +206,14 @@ async function applyToOrder(prisma, { userId, grantId, orderId, idempotencyKey, 
             return presentApplied(fresh, reward, { ...order, amountGhs: engine.fromPesewas(after) }, { replayed: false, feeCedi });
         });
     } catch (err) {
+        const target = err && err.meta && err.meta.target ? [].concat(err.meta.target).join(',') : '';
         const lostRace = err && (err.code === 'P2002' || err.code === 'VOUCHER_UNAVAILABLE');
         if (lostRace) {
             // A racing request with the same key may have won: then this is its replay.
             const again = await prisma.storeRewardGrant.findFirst({ where: { userId, reservationKey: idempotencyKey } });
             if (again && again.id === grantId && again.reservedOrderId === orderId) return replay(again);
             // Otherwise another voucher holds this order.
+            if (err.code === 'P2002' && /reservationKey/.test(target)) throw new StoreRewardsError('IDEMPOTENCY_KEY_REUSED', 'That Idempotency-Key was already used for a different voucher or order.', 409);
             if (err.code === 'P2002') throw new StoreRewardsError('ORDER_HAS_VOUCHER', 'That order already has a voucher applied.', 409);
         }
         throw err;
@@ -281,7 +302,10 @@ async function settleForOrder(prisma, orderId, { now = new Date() } = {}) {
 async function freeForReversedOrder(prisma, orderId, { now = new Date() } = {}) {
     const order = await prisma.businessOrder.findUnique({ where: { id: orderId }, select: { id: true, status: true } });
     if (!order || !DEAD_STATUSES.includes(order.status)) return [];
-    const grants = await prisma.storeRewardGrant.findMany({ where: { reservedOrderId: orderId, status: { in: ['AVAILABLE', 'EXPIRED', 'REDEEMED'] } } });
+    const found = await prisma.storeRewardGrant.findMany({ where: { reservedOrderId: orderId, status: { in: ['AVAILABLE', 'EXPIRED', 'REDEEMED'] } } });
+    // A voucher the till used on this order holds the order id too (so the unique index keeps
+    // one discount per order) but carries no checkout discount: the till's use is not undone here.
+    const grants = found.filter((g) => g.reservedDiscountGhs !== null && g.reservedDiscountGhs !== undefined);
     const freed = [];
     for (const g of grants) {
         const wasUsed = g.status === 'REDEEMED';
@@ -315,22 +339,30 @@ async function freeForReversedOrder(prisma, orderId, { now = new Date() } = {}) 
  * RESTORE_WINDOW_DAYS after use.
  */
 async function reconcileReservations(prisma, { now = new Date(), limit = 500 } = {}) {
-    const pending = await prisma.storeRewardGrant.findMany({
-        where: { reservedOrderId: { not: null }, status: { in: ['AVAILABLE', 'EXPIRED'] } }, select: { id: true, reservedOrderId: true }, take: limit,
-    });
-    const recentlyUsed = await prisma.storeRewardGrant.findMany({
-        where: { reservedOrderId: { not: null }, status: 'REDEEMED', redeemedAt: { gte: new Date(now.getTime() - RESTORE_WINDOW_DAYS * DAY_MS) } },
-        select: { id: true, reservedOrderId: true }, take: limit,
-    });
+    // Every held voucher is visited, oldest first, a page at a time by id cursor, so a pile of
+    // vouchers on live unpaid orders can never starve the ones behind them.
+    const pages = async (where, fn) => {
+        let after = null;
+        for (let i = 0; i < MAX_SWEEP_PAGES; i += 1) {
+            const rows = await prisma.storeRewardGrant.findMany({
+                where: { ...where, ...(after ? { id: { gt: after } } : {}) }, select: { id: true, reservedOrderId: true }, orderBy: { id: 'asc' }, take: limit,
+            });
+            if (!rows.length) break;
+            for (const orderId of new Set(rows.map((g) => g.reservedOrderId))) await fn(orderId);
+            after = rows[rows.length - 1].id;
+            if (rows.length < limit) break;
+        }
+    };
     let settled = 0;
     let freed = 0;
-    for (const orderId of new Set(pending.map((g) => g.reservedOrderId))) {
+    await pages({ reservedOrderId: { not: null }, status: { in: ['AVAILABLE', 'EXPIRED'] } }, async (orderId) => {
         settled += (await settleForOrder(prisma, orderId, { now })).length;
         freed += (await freeForReversedOrder(prisma, orderId, { now })).length;
-    }
-    for (const orderId of new Set(recentlyUsed.map((g) => g.reservedOrderId))) {
-        freed += (await freeForReversedOrder(prisma, orderId, { now })).length;
-    }
+    });
+    await pages(
+        { reservedOrderId: { not: null }, status: 'REDEEMED', redeemedAt: { gte: new Date(now.getTime() - RESTORE_WINDOW_DAYS * DAY_MS) } },
+        async (orderId) => { freed += (await freeForReversedOrder(prisma, orderId, { now })).length; },
+    );
     return { settled, freed };
 }
 
@@ -345,12 +377,12 @@ async function rewardOnOrder(prisma, { businessProfileId, orderId }) {
     const total = pesewasOf(order.amountGhs);
     const offP = pesewasOf(off);
     return {
-        orderId: order.id, orderRef: order.orderRef || null, applied: true, source: grant.reservedOrderId ? 'CHECKOUT' : 'TILL',
+        orderId: order.id, orderRef: order.orderRef || null, applied: true, source: grant.reservedDiscountGhs !== null && grant.reservedDiscountGhs !== undefined ? 'CHECKOUT' : 'TILL',
         status: grant.status === 'REDEEMED' ? 'USED' : 'RESERVED',
         discountCedi: offP === null ? null : engine.fromPesewas(offP),
         // A checkout voucher is already out of the order total, so that total is what the store is paid (merchant-funded).
         // A till voucher is taken off at the counter and the order total is not changed by it: unknown here, so null.
-        orderTotalCedi: grant.reservedOrderId && total !== null ? engine.fromPesewas(total) : null,
+        orderTotalCedi: grant.reservedDiscountGhs !== null && grant.reservedDiscountGhs !== undefined && total !== null ? engine.fromPesewas(total) : null,
         reward: redemption.presentReward(reward),
     };
 }

@@ -90,12 +90,17 @@ async function createGhsEscrowForOrder(prisma, { orderId, customerId }) {
         });
 
         const linked = await tx.businessOrder.updateMany({
-            where: { id: order.id, status: 'AWAITING_PAYMENT', escrowId: null },
+            // The price the escrow and ticket were built from is part of the claim: a
+            // voucher applied or let go in between changes the order total, and an escrow
+            // at a different price must never be linked to it.
+            where: { id: order.id, status: 'AWAITING_PAYMENT', escrowId: null, amountGhs: order.amountGhs },
             data: { escrowId: escrow.id, ticketId: ticket.id },
         });
         if (linked.count !== 1) {
             // Lost to a concurrent call: roll everything back.
-            throw _error('ORDER_ALREADY_HAS_ESCROW', 'This order already has a payment.');
+            const now = await tx.businessOrder.findUnique({ where: { id: order.id }, select: { escrowId: true } });
+            if (now && now.escrowId) throw _error('ORDER_ALREADY_HAS_ESCROW', 'This order already has a payment.');
+            throw _error('ORDER_PRICE_CHANGED', 'The order total changed while its payment was being prepared. Try again.');
         }
         return { orderId: order.id, escrow, ticketId: ticket.id };
     });

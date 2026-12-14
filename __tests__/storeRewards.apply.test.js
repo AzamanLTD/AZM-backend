@@ -406,9 +406,10 @@ describe('letting a voucher go from an unpaid order', () => {
         expect(String(w.tkt(id).targetAmount)).toBe('33.33');
         expect(grantRow()).toMatchObject({ reservedOrderId: null, reservedAt: null, reservationKey: null, reservedDiscountGhs: null, status: 'AVAILABLE' });
         expect(events(w, 'RELEASED')).toHaveLength(1);
-        // it can be applied to another order now, with the key it used before
+        // it can be applied to another order now, with a new key (the old key is spent for good)
         const next = w.order(ANA, { amount: '20.00' });
-        expect((await apply(next, `key-${id}-0001`)).discountCedi).toBe('4.00');
+        await expect(apply(next, `key-${id}-0001`)).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+        expect((await apply(next, 'fresh-key-0001')).discountCedi).toBe('4.00');
     });
 
     test('not once the payment has started, and not for someone else or a voucher that is not applied', async () => {
@@ -686,5 +687,190 @@ describe('schema, migration and installer for phase C agree', () => {
             const text = fs.readFileSync(path.join(ROOT, '.github', 'workflows', wf), 'utf8');
             expect(text.indexOf('node infra/install-store-rewards-apply-overlay.js')).toBeGreaterThan(text.indexOf('node infra/install-store-rewards-overlay.js'));
         }
+    });
+});
+
+// Review of #493: the interleavings. Each test places the competing commit BETWEEN the read and the
+// write of the request under test, which is the order a real database can produce.
+describe('review fixes: interleavings', () => {
+    // Run `during` once, right after the named read inside the transaction has returned.
+    const racing = (w, table, method, during) => {
+        const prisma = w.prisma;
+        let fired = false;
+        const wrap = (tx) => ({
+            ...tx,
+            [table]: { ...tx[table], [method]: async (args) => {
+                const out = await tx[table][method](args);
+                if (!fired) { fired = true; during(); }
+                return out;
+            } },
+        });
+        return { ...prisma, $transaction: (fn) => prisma.$transaction((tx) => fn(wrap(tx))) };
+    };
+    const linkEscrow = (w, id, amount) => {
+        const row = w.o(id);
+        row.escrowId = `late-esc-${id}`; row.ticketId = `late-tkt-${id}`;
+        w.prisma.tables.smartEscrow.push({ id: row.escrowId, ticketId: row.ticketId, payerId: ANA, payeeId: OWNER, currency: 'GHS', amountGhs: amount, feeGhs: '0.50', status: 'DRAFT' });
+        w.prisma.tables.ticket.push({ id: row.ticketId, targetAmount: amount });
+    };
+
+    test('B1: an escrow linked after apply read the order makes apply miss, so order, escrow and ticket never disagree', async () => {
+        const { w, grant, grantRow } = await held();
+        const id = w.order(ANA, { amount: '100.00', escrow: false });
+        const racy = racing(w, 'businessOrder', 'findFirst', () => linkEscrow(w, id, '100.00'));
+        await expect(checkout.applyToOrder(racy, { userId: ANA, grantId: grant.id, orderId: id, idempotencyKey: 'b1-key-00001', now: NOW }))
+            .rejects.toMatchObject({ code: 'ORDER_NOT_OPEN', status: 409 });
+        // the whole transaction rolled back: price untouched, nothing held, no half-repriced escrow
+        expect(String(w.o(id).amountGhs)).toBe('100.00');
+        expect(grantRow().reservedOrderId).toBeNull();
+        expect(events(w, 'APPLIED')).toHaveLength(0);
+    });
+
+    test('B1: an escrow linked after release read the order makes release miss, and the voucher stays held at the held price', async () => {
+        const { w, grant, apply, grantRow } = await held();
+        const id = w.order(ANA, { amount: '100.00', escrow: false });
+        await apply(id);
+        expect(String(w.o(id).amountGhs)).toBe('90.00');
+        const racy = racing(w, 'businessOrder', 'findFirst', () => linkEscrow(w, id, '90.00'));
+        await expect(checkout.releaseFromOrder(racy, { userId: ANA, grantId: grant.id, now: NOW })).rejects.toMatchObject({ code: 'ORDER_NOT_OPEN' });
+        expect(String(w.o(id).amountGhs)).toBe('90.00');
+        expect(grantRow().reservedOrderId).toBe(id);
+        expect(events(w, 'RELEASED')).toHaveLength(0);
+    });
+
+    test('M1: a promotion that reads the order before a voucher lands does not overwrite the voucher discount', async () => {
+        const promotionService = require('../services/promotionService');
+        const { w, grant, apply } = await held();
+        const id = w.order(ANA, { amount: '100.00', escrow: false });
+        w.prisma.tables.businessPromotion.push({
+            id: 'promo-1', businessProfileId: BIZ, code: 'TEN', isActive: true, startDate: new Date('2026-01-01'), endDate: new Date('2027-01-01'),
+            discountType: 'PERCENT', discountValue: '10', minSpendUsdc: null, applicableProductIds: [], usageLimit: null, usageCount: 0, perCustomerLimit: null, scope: 'ALL',
+        });
+        const base = { ...w.prisma, $queryRaw: async () => [{ id: 'promo-1' }], $executeRaw: async () => 1 };
+        const wrapTx = (tx) => ({
+            ...tx, $queryRaw: base.$queryRaw, $executeRaw: base.$executeRaw,
+            storeRewardGrant: { ...tx.storeRewardGrant, count: async (args) => {
+                const n = await tx.storeRewardGrant.count(args);
+                // the voucher is applied and commits right after the promotion looked
+                if (n === 0 && !w.o(id).promotionId && String(w.o(id).amountGhs) === '100.00') {
+                    const g = w.prisma.tables.storeRewardGrant.find((x) => x.id === grant.id);
+                    Object.assign(g, { reservedOrderId: id, reservedAt: NOW, reservedDiscountGhs: '10.00', reservationKey: 'm1-key-000001' });
+                    w.o(id).amountGhs = '90.00';
+                }
+                return n;
+            } },
+        });
+        const prisma = { ...base, $transaction: (fn) => w.prisma.$transaction((tx) => fn(wrapTx(tx))) };
+        await expect(promotionService.applyPromotionToOrder(prisma, {
+            order: { id, currency: 'GHS', escrowId: null, businessProfileId: BIZ }, promotionId: 'promo-1', customerId: ANA,
+            items: [{ productId: 'p1', unitPrice: '50.00', quantity: 2 }],
+        })).rejects.toMatchObject({ code: 'PROMOTION_ORDER_NOT_OPEN' });
+        expect(w.o(id).promotionId).toBeNull();
+        void apply;
+    });
+
+    test('M2: a late retry of the key that applied a voucher the customer then let go is refused, not re-applied', async () => {
+        const { w, grant, apply, grantRow } = await held();
+        const id = w.order(ANA);
+        await apply(id, 'late-retry-key1');
+        await checkout.releaseFromOrder(w.prisma, { userId: ANA, grantId: grant.id, now: NOW });
+        await expect(apply(id, 'late-retry-key1')).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED', status: 409 });
+        expect(String(w.o(id).amountGhs)).toBe('50.00');
+        expect(grantRow().reservedOrderId).toBeNull();
+        // and the key stays spent even after the voucher is applied again under another key and let go again
+        await apply(id, 'second-key-0001');
+        await checkout.releaseFromOrder(w.prisma, { userId: ANA, grantId: grant.id, now: NOW });
+        await expect(apply(id, 'late-retry-key1')).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+        // another customer may use the same text of a key
+        expect(events(w, 'APPLIED')).toHaveLength(2);
+    });
+
+    test('M3: a till voucher and a checkout voucher on one order exclude each other, whichever commits second', async () => {
+        // till first: the checkout apply is refused and the order total is untouched
+        const a = await held();
+        const idA = a.w.order(ANA);
+        const twoA = await secondVoucher(a.w);
+        const { code } = await redemptionSvc.requestCode(a.w.prisma, { userId: ANA, grantId: twoA.id, now: NOW });
+        await redemptionSvc.redeem(a.w.prisma, { businessProfileId: BIZ, actorUserId: 99, code, orderId: idA, now: NOW });
+        await expect(a.apply(idA)).rejects.toMatchObject({ code: expect.stringMatching(/ORDER_HAS_VOUCHER/) });
+        expect(String(a.w.o(idA).amountGhs)).toBe('50.00');
+
+        // checkout apply commits between the till's check and its claim: the till is refused by the unique order id
+        const b = await held();
+        const idB = b.w.order(ANA);
+        const twoB = await secondVoucher(b.w);
+        const codeB = (await redemptionSvc.requestCode(b.w.prisma, { userId: ANA, grantId: twoB.id, now: NOW })).code;
+        const prisma = b.w.prisma;
+        let fired = false;
+        const racy = { ...prisma, $transaction: (fn) => prisma.$transaction(fn),
+            storeRewardGrant: { ...prisma.storeRewardGrant, count: async (args) => {
+                const n = await prisma.storeRewardGrant.count(args);
+                if (!fired && args && args.where && args.where.reservedOrderId === idB) { fired = true; await b.apply(idB, 'm3-key-000001'); }
+                return n;
+            } } };
+        await expect(redemptionSvc.redeem(racy, { businessProfileId: BIZ, actorUserId: 99, code: codeB, orderId: idB, now: NOW })).rejects.toMatchObject({ code: 'ORDER_HAS_VOUCHER' });
+        expect(prisma.tables.storeRewardGrant.find((g) => g.id === twoB.id).status).toBe('AVAILABLE');
+        expect(String(b.w.o(idB).amountGhs)).toBe('40.00');
+    });
+
+    test('M3: a till voucher on a refunded order is not handed back by the checkout sweep', async () => {
+        const { w, grant } = await held();
+        const id = w.order(ANA, { escrow: false });
+        const { code } = await redemptionSvc.requestCode(w.prisma, { userId: ANA, grantId: grant.id, now: NOW });
+        await redemptionSvc.redeem(w.prisma, { businessProfileId: BIZ, actorUserId: 99, code, orderId: id, now: NOW });
+        w.o(id).status = 'REFUNDED';
+        expect(await checkout.freeForReversedOrder(w.prisma, id, { now: NOW })).toEqual([]);
+        expect(w.prisma.tables.storeRewardGrant.find((g) => g.id === grant.id).status).toBe('REDEEMED');
+        expect(await checkout.rewardOnOrder(w.prisma, { businessProfileId: BIZ, orderId: id })).toMatchObject({ source: 'TILL', orderTotalCedi: null });
+    });
+
+    test('m3: a reused key on a different voucher is reported as a key problem, not as an order that has a voucher', async () => {
+        const { w, apply } = await held();
+        const two = await secondVoucher(w);
+        await apply(w.order(ANA), 'shared-key-0001');
+        const other = w.order(ANA);
+        // the prior-key check is bypassed to reach the unique index, as a racing request would
+        const prisma = w.prisma;
+        const racy = { ...prisma, storeRewardGrant: { ...prisma.storeRewardGrant, findFirst: async (args) => (args.where && args.where.reservationKey ? null : prisma.storeRewardGrant.findFirst(args)) },
+            storeRewardEvent: { ...prisma.storeRewardEvent, findFirst: async () => null } };
+        await expect(checkout.applyToOrder(racy, { userId: ANA, grantId: two.id, orderId: other, idempotencyKey: 'shared-key-0001', now: NOW }))
+            .rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    });
+
+    test('m4: the sweep reaches every held voucher, not just the first page', async () => {
+        const { w, apply } = await held();
+        const live = w.order(ANA);
+        await apply(live);
+        // more held vouchers on live orders than one page, then a paid one behind them
+        const program = w.prisma.tables.storeRewardProgram[0];
+        const reward = w.prisma.tables.storeReward[0];
+        const ids = [];
+        for (let i = 0; i < 5; i += 1) {
+            seq += 1;
+            const g = await progressSvc.issueGrant(w.prisma, { program, reward, ruleId: null, userId: BEN, key: `sweep:${seq}`, source: 'DRAW', drawId: null, now: NOW });
+            const oid = w.order(BEN, { escrow: false });
+            Object.assign(w.prisma.tables.storeRewardGrant.find((x) => x.id === g.id), { reservedOrderId: oid, reservedAt: NOW, reservedDiscountGhs: '5.00', reservationKey: `sw-${seq}-00000` });
+            ids.push(oid);
+        }
+        w.o(ids[4]).status = 'PAID';
+        w.o(ids[0]).status = 'CANCELLED';
+        const out = await checkout.reconcileReservations(w.prisma, { now: NOW, limit: 2 });
+        expect(out).toEqual({ settled: 1, freed: 1 });
+    });
+
+    test('m6: a ticket that cannot be updated rolls the apply back', async () => {
+        const { w, apply, grantRow } = await held();
+        const id = w.order(ANA);
+        w.prisma.tables.ticket.splice(0, w.prisma.tables.ticket.length);
+        await expect(apply(id)).rejects.toMatchObject({ code: 'ORDER_NOT_OPEN' });
+        expect(String(w.o(id).amountGhs)).toBe('50.00');
+        expect(String(w.esc(id).amountGhs)).toBe('50.00');
+        expect(grantRow().reservedOrderId).toBeNull();
+    });
+
+    test('m6: the migration header says what really happens before it is applied', () => {
+        const text = fs.readFileSync(path.join(__dirname, '..', 'prisma', 'migrations', '20261214180000_store_rewards_apply_at_checkout', 'migration.sql'), 'utf8');
+        expect(text).not.toMatch(/answers 503/);
+        expect(text).toMatch(/apply this migration, then deploy/);
     });
 });
