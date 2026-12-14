@@ -361,6 +361,19 @@ async function selectPromotion(prisma, { businessProfileId, customerId, code, it
 
 // ── Checkout: apply after the order is written ───────────────────────────────
 
+// True when a store-rewards voucher is applied to (reserved for or used on) the
+// order. A database without the store rewards columns, or a client without the
+// model, answers false: promotions work exactly as before there.
+async function orderHasRewardVoucher(db, orderId) {
+    if (!db?.storeRewardGrant?.count) return false;
+    try {
+        return (await db.storeRewardGrant.count({ where: { reservedOrderId: orderId } })) > 0;
+    } catch (err) {
+        if (err && (err.code === 'P2021' || err.code === 'P2022')) return false;
+        throw err;
+    }
+}
+
 const escrowFeePct = async (tx) => {
     const settings = await tx.globalSettings.findUnique({ where: { id: 1 }, select: { smartEscrowFeePct: true } });
     const pct = settings?.smartEscrowFeePct != null ? Number(settings.smartEscrowFeePct) : NaN;
@@ -386,6 +399,20 @@ async function applyPromotionToOrder(prisma, { order, promotionId, customerId, i
         throw new PromotionError('PROMOTION_ORDER_NOT_OPEN', 'The order can no longer be discounted.', 409);
     }
     return prisma.$transaction(async (tx) => {
+        // One discount per order: a store-rewards voucher already applied to this
+        // order owns its price, and a promotion repricing it from the lines would
+        // wipe the voucher's discount while the voucher stayed spent.
+        // The cedi total is read BEFORE the voucher check and carried into the order claim
+        // below: a voucher applied in between changes the total, so the claim misses and
+        // the promotion is refused instead of overwriting the voucher's discount.
+        let seenGhs = null;
+        if (currency === 'GHS' && typeof tx.businessOrder?.findUnique === 'function') {
+            const cur = await tx.businessOrder.findUnique({ where: { id: order.id }, select: { amountGhs: true } });
+            seenGhs = cur?.amountGhs ?? null;
+        }
+        if (await orderHasRewardVoucher(tx, order.id)) {
+            throw new PromotionError('PROMOTION_ORDER_NOT_OPEN', 'The order already has a voucher applied.', 409);
+        }
         const locked = await tx.$queryRaw`
             SELECT id FROM "BusinessPromotion"
             WHERE id = ${promotionId} AND "businessProfileId" = ${order.businessProfileId}
@@ -405,7 +432,7 @@ async function applyPromotionToOrder(prisma, { order, promotionId, customerId, i
         if (counted !== 1) throw new PromotionError('PROMOTION_LIMIT_REACHED', 'This promotion has been fully used.', 409);
 
         const repriced = await tx.businessOrder.updateMany({
-            where: { id: order.id, status: 'AWAITING_PAYMENT', promotionId: null },
+            where: { id: order.id, status: 'AWAITING_PAYMENT', promotionId: null, ...(seenGhs !== null ? { amountGhs: seenGhs } : {}) },
             data: {
                 ...(currency === 'GHS' ? { amountGhs: total } : { amountUsdc: total }),
                 promotionId: promotion.id,

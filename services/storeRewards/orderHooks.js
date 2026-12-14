@@ -13,6 +13,9 @@
 //                                        vouchers that ONLY that order earned,
 //                                        if they are still unused.
 //
+// Each also looks after the voucher APPLIED to that order at checkout (phase
+// C): paid marks it used, cancelled or refunded lets it go.
+//
 // Both are fail-soft by contract: they never throw, and a database that has
 // not had the store rewards migration applied (P2021/P2022) is a quiet no-op.
 // Only cedi orders count (the progress service reads amountGhs), so USDC never
@@ -24,6 +27,7 @@ const logger = require('../../src/config/logger');
 const { getLimits } = require('./limits');
 const engine = require('./engine');
 const progress = require('./progressService');
+const checkout = require('./checkoutService');
 
 const notInstalled = (err) => Boolean(err && (err.code === 'P2021' || err.code === 'P2022'));
 
@@ -35,6 +39,13 @@ function hasModels(prisma) {
 async function afterOrderPaid(prisma, orderId, { now = new Date() } = {}) {
     try {
         if (!orderId || !hasModels(prisma)) return [];
+        // A voucher applied at checkout is used up now that the order is paid. Its own
+        // fault never stops the earning below, and the sweep settles it if this missed.
+        try {
+            await checkout.settleForOrder(prisma, orderId, { now });
+        } catch (err) {
+            if (!notInstalled(err)) logger.warn({ err: err && err.message, orderId }, '[storeRewards] settling the applied voucher failed');
+        }
         return await progress.onOrderPaid(prisma, orderId, { now, logger });
     } catch (err) {
         if (!notInstalled(err)) logger.warn({ err: err && err.message, orderId }, '[storeRewards] afterOrderPaid failed');
@@ -86,7 +97,7 @@ async function revokeGrantsEarnedFromOrder(prisma, orderId, { now = new Date() }
         for (const key of keysWith) {
             if (keysWithout.has(key)) continue;
             const grant = await prisma.storeRewardGrant.findUnique({ where: { idempotencyKey: key } });
-            if (!grant || grant.status !== 'AVAILABLE' || grant.source !== 'RULE') continue;
+            if (!grant || grant.status !== 'AVAILABLE' || grant.source !== 'RULE' || grant.reservedOrderId) continue;
             const done = await prisma.$transaction(async (tx) => {
                 // Free the cycle's key so the customer can earn it again with a new order,
                 // and give the reward's issue cap back: it was never used.
@@ -117,6 +128,12 @@ async function revokeGrantsEarnedFromOrder(prisma, orderId, { now = new Date() }
 async function afterOrderReversed(prisma, orderId, { now = new Date() } = {}) {
     try {
         if (!orderId || !hasModels(prisma) || typeof prisma.$transaction !== 'function') return [];
+        // A voucher applied to this order is let go (or given back) first, then what the order earned is taken back.
+        try {
+            await checkout.freeForReversedOrder(prisma, orderId, { now });
+        } catch (err) {
+            if (!notInstalled(err)) logger.warn({ err: err && err.message, orderId }, '[storeRewards] freeing the applied voucher failed');
+        }
         return await revokeGrantsEarnedFromOrder(prisma, orderId, { now });
     } catch (err) {
         if (!notInstalled(err)) logger.warn({ err: err && err.message, orderId }, '[storeRewards] afterOrderReversed failed');

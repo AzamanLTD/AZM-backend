@@ -78,6 +78,9 @@ function matchValue(actual, cond) {
             if (op === 'gte') return actual !== null && actual !== undefined && cmp(actual, v) >= 0;
             if (op === 'lt') return actual !== null && actual !== undefined && cmp(actual, v) < 0;
             if (op === 'lte') return actual !== null && actual !== undefined && cmp(actual, v) <= 0;
+            // Prisma's JSON filter: { path: ['key'], equals: value }
+            if (op === 'path') return true;
+            if (op === 'equals' && Array.isArray(cond.path)) return cond.path.reduce((o, k) => (o === null || o === undefined ? o : o[k]), actual) === v;
             throw new Error(`stub: unsupported operator ${op}`);
         });
     }
@@ -146,7 +149,7 @@ function createStore(seed = {}) {
             const vals = cols.map((c) => candidate[c]);
             if (vals.some((v) => v === null || v === undefined)) continue; // NULLs never collide
             const hit = rows.find((r) => r !== ignore && cols.every((c, i) => r[c] !== null && r[c] !== undefined && same(r[c], vals[i])));
-            if (hit) throw Object.assign(new Error(`Unique constraint failed on the fields: (${cols.join(',')})`), { code: 'P2002' });
+            if (hit) throw Object.assign(new Error(`Unique constraint failed on the fields: (${cols.join(',')})`), { code: 'P2002', meta: { target: cols } });
         }
     }
 
@@ -235,7 +238,13 @@ function createStore(seed = {}) {
             updateMany: async ({ where, data }) => {
                 checkColumns(table, Object.keys(data), 'updateMany');
                 const rows = find({ where });
-                for (const row of rows) applyData(table, row, data);
+                for (const row of rows) {
+                    // As the database does: a unique index is enforced on every row an updateMany touches.
+                    const next = { ...row };
+                    applyData(table, next, data);
+                    assertUnique(table, list(), next, row);
+                    Object.assign(row, next);
+                }
                 return { count: rows.length };
             },
             upsert: async ({ where, create, update }) => {

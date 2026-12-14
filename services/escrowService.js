@@ -518,7 +518,11 @@ const _fundGhsEscrow = async (prisma, escrow, { escrowId, payerId, financialOper
         await assertNativeGhsPurchaseEnabled(tx);
 
         const claim = await tx.smartEscrow.updateMany({
-            where: { id: escrowId, status: 'DRAFT', payerId, currency: ghsPostings.SETTLEMENT_CURRENCY },
+            // The amount and fee read before this transaction are part of the claim: a
+            // voucher applied to the order in between (which reprices a DRAFT cedi
+            // escrow) makes this claim miss, so the payer is never charged a price
+            // they were not shown. They simply fund again at the new price.
+            where: { id: escrowId, status: 'DRAFT', payerId, currency: ghsPostings.SETTLEMENT_CURRENCY, amountGhs: escrow.amountGhs, feeGhs: escrow.feeGhs },
             data: {
                 status: 'FUNDED',
                 fundedAt: new Date(),
@@ -529,6 +533,10 @@ const _fundGhsEscrow = async (prisma, escrow, { escrowId, payerId, financialOper
         });
         if (claim.count !== 1) {
             const current = await tx.smartEscrow.findUnique({ where: { id: escrowId }, select: { status: true } });
+            if (current?.status === 'DRAFT') {
+                // Still unpaid, so the price moved under the payer (a voucher was applied or let go).
+                throw _typedError('ESCROW_PRICE_CHANGED', 'The price of this order changed. Check the new total and pay again. Nothing was charged.');
+            }
             throw _typedError(
                 current?.status === 'FUNDED' ? 'ESCROW_ALREADY_FUNDED' : 'ESCROW_STATE_CHANGED',
                 `Escrow cannot be funded from status ${current?.status || 'UNKNOWN'}.`);

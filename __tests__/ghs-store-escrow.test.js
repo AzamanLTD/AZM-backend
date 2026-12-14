@@ -551,3 +551,53 @@ describe('the ledger chart', () => {
 test('Prisma Decimal sanity for the fake', () => {
     expect(new Prisma.Decimal('0.1').plus('0.2').toFixed(2)).toBe('0.30');
 });
+
+// =============================================================================
+// A voucher (store rewards) reprices an unpaid order, and its DRAFT escrow with
+// it. Two interleavings must never leave the order, escrow and ticket at
+// different prices, and a payer must never be charged a price they were not shown.
+// =============================================================================
+describe('the order total moving while its cedi escrow is being made or funded', () => {
+    const orderRow = (db, overrides = {}) => db.businessOrder.rows.push({
+        id: 'o-1', orderRef: 'ORD-1', title: 'Kente scarf', status: 'AWAITING_PAYMENT', currency: 'GHS',
+        amountGhs: D('120.00'), amountUsdc: null, customerId: BUYER, escrowId: null, businessProfileId: 'bp-1', ...overrides,
+    });
+
+    test('an escrow built at the old price is never linked to an order whose total changed in between', async () => {
+        const db = await world();
+        orderRow(db);
+        const real = db.businessOrder.findUnique;
+        let reads = 0;
+        db.businessOrder.findUnique = jest.fn(async (args) => {
+            const out = await real(args);
+            // after the escrow read the price (120.00) a voucher takes 20.00 off and commits
+            if (reads++ === 0) db.businessOrder.rows[0].amountGhs = D('100.00');
+            return out;
+        });
+        await expect(ghsStore.createGhsEscrowForOrder(db, { orderId: 'o-1', customerId: BUYER })).rejects.toMatchObject({ code: 'ORDER_PRICE_CHANGED' });
+        expect(db.businessOrder.rows[0].escrowId).toBeNull();
+        expect(db.smartEscrow.rows).toHaveLength(0);
+        // (the voucher's commit was inside the rolled-back transaction in this fake, so make it durable)
+        db.businessOrder.rows[0].amountGhs = D('100.00');
+        // a fresh attempt now builds the escrow at the new price
+        db.businessOrder.findUnique = real;
+        const out = await ghsStore.createGhsEscrowForOrder(db, { orderId: 'o-1', customerId: BUYER });
+        expect(D(out.escrow.amountGhs).toFixed(2)).toBe('100.00');
+    });
+
+    test('a payer who read the old price is not charged: funding misses, says the price changed, and moves nothing', async () => {
+        const db = await world({ wallet: '200.00' });
+        const esc = await create(db, '120.00');
+        const real = db.smartEscrow.findUnique;
+        let reads = 0;
+        db.smartEscrow.findUnique = jest.fn(async (args) => {
+            const out = await real(args);
+            if (reads++ === 0) { const r = db.smartEscrow.rows.find((e) => e.id === esc.id); r.amountGhs = D('100.00'); r.feeGhs = D('0.50'); }
+            return out;
+        });
+        const before = bal(db, BUYER);
+        await expect(fund(db, esc.id)).rejects.toMatchObject({ code: 'ESCROW_PRICE_CHANGED' });
+        expect(bal(db, BUYER)).toBe(before);
+        expect(escrowRow(db, esc.id).status).toBe('DRAFT');
+    });
+});

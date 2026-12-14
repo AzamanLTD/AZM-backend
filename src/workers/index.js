@@ -149,6 +149,7 @@ async function startWorkers(app, {
     const storeRewardsWorker = new StoreRewardsWorker(prisma);
     await register('store-rewards-expiry', '*/15 * * * *', () => storeRewardsWorker._expiryTick());
     await register('store-rewards-draw', '5 * * * *', () => storeRewardsWorker._drawTick());
+    await register('store-rewards-reconcile', '*/10 * * * *', () => storeRewardsWorker._reconcileTick());
 
     const webhookDispatcher = require('../../services/webhookDispatcher');
     await register('webhook-retry', '*/2 * * * *', async () => {
