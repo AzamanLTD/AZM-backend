@@ -63,6 +63,9 @@ function mountRoutes(app, {
     // §WP-H G: action-bound step-up capability (challenge + grant issuance).
     app.use('/api/step-up', financialLimiter, require('../../routes/stepUpRoutes'));
     app.use('/api/users', generalLimiter, require('../../routes/userRoutes'));
+    // Onboarding (14 Dec 2026): handle check and hold (public), referral code (signed in).
+    app.use('/api/handles', generalLimiter, require('../../routes/handleRoutes'));
+    app.use('/api/referrals', generalLimiter, require('../../routes/referralRoutes'));
     // A customer's saved delivery addresses and their shop orders' steps.
     app.use('/api/me', generalLimiter, require('../../routes/shopFulfilmentRoutes').customerRouter);
     app.use('/api/stories', generalLimiter, require('../../routes/storyRoutes'));
