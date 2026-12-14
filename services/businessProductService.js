@@ -649,6 +649,11 @@ const listProducts = async (prisma, { businessProfileId, isActive, locationId, l
     const products = hasMore ? rows.slice(0, take) : rows;
     const nextCursor = hasMore ? products[products.length - 1].id : null;
     await _attachGhsPrices(prisma, products);
+    if (!publicShelf) {
+        // The merchant's own list carries the server's stock verdict (additive).
+        const { merchantStockFields } = require('./productStockDisplay');
+        for (const product of products) Object.assign(product, merchantStockFields(product));
+    }
     return { products, hasMore, nextCursor };
 };
 

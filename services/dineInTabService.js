@@ -151,8 +151,16 @@ exports.getTab = async (prisma, { tabId, customerId, businessProfileId, io }) =>
     if (!isBusinessReader && !isCustomerReader && !isGuestReader) throw new Error('Not authorized to view this tab.');
     // Each line says how far it got in the kitchen (kitchenRoutingService
     // lineKitchenStates): the customer's bill shows it, live over the tab room.
-    const states = new Map(lineKitchenStates(tab.items, tab.kitchenOrders).map((l) => [l.tabItemId, l.kitchenState]));
-    return { ...tab, items: (tab.items || []).map((item) => ({ ...item, kitchenState: states.get(item.id) || 'NOT_SENT' })) };
+    const states = new Map(lineKitchenStates(tab.items, tab.kitchenOrders).map((l) => [l.tabItemId, l]));
+    return {
+        ...tab,
+        items: (tab.items || []).map((item) => ({
+            ...item,
+            kitchenState: states.get(item.id)?.kitchenState || 'NOT_SENT',
+            // When the line reached that state; null when the server did not store the moment.
+            kitchenStateSince: states.get(item.id)?.kitchenStateSince || null,
+        })),
+    };
 };
 
 exports.confirmTab = async (prisma, { tabId, customerId, io }) => service(prisma, { io }).confirmTab(tabId, customerId);
