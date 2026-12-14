@@ -98,6 +98,29 @@ function refusalFor(kycStatus, action) {
 }
 
 /**
+ * True when this request carries an Idempotency-Key that already has a claim
+ * for the same user and endpoint. The idempotency middleware runs after this
+ * gate and never executes a request whose claim exists, so letting it through
+ * moves no money. Any read failure answers false (the cap is then checked).
+ */
+async function idempotencyAlreadyOwns(req) {
+    try {
+        const key = req.headers && req.headers['idempotency-key'];
+        const prisma = req.app && req.app.get('prisma');
+        if (!key || !prisma || !prisma.financialOperation || typeof prisma.financialOperation.findUnique !== 'function') return false;
+        const { endpointOf } = require('./idempotency');
+        const existing = await prisma.financialOperation.findUnique({
+            where: { userId_endpoint_key: { userId: req.user.id, endpoint: endpointOf(req), key } },
+            select: { id: true },
+        });
+        return Boolean(existing);
+    } catch (err) {
+        logger.warn({ err: err && err.message }, '[requireKyc] idempotency peek failed; checking the cap');
+        return false;
+    }
+}
+
+/**
  * @param {string} action - the gated action this route performs, e.g. 'withdraw'
  * @param {object} [opts]
  * @param {object} [opts.limit] - LIMIT-BASED KYC (owner decision, 14 Dec 2026).
@@ -167,6 +190,12 @@ function requireKyc(action, opts = {}) {
         }
 
         if (limitOpts && kycLimit.LIMITED_STATUSES.includes(status)) {
+            // A retry of a request the idempotency layer already knows is never
+            // executed again (it replays the stored answer or refuses 409), so
+            // the cap must not refuse it first: the first call's own spend is
+            // already in the used total, and a payment that landed exactly on
+            // the cap would otherwise answer "over the limit" to its own retry.
+            if (await idempotencyAlreadyOwns(req)) return next();
             let target = null;
             try {
                 target = await limitOpts.resolve(req, req.app.get('prisma'));

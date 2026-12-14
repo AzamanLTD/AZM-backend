@@ -317,11 +317,80 @@ describe('enforced inside the cedi funding transaction', () => {
     test('the lock is taken for a limited account before the used total is read', async () => {
         const db = await world();
         const calls = [];
-        db.$queryRaw.mockImplementation(async () => { calls.push('lock'); return []; });
+        db.$queryRawUnsafe.mockImplementation(async (sql, key) => { calls.push('lock'); calls.push(sql, key); return []; });
         const aggregate = db.journalEntry.aggregate;
         db.journalEntry.aggregate = jest.fn(async (...a) => { calls.push('read'); return aggregate(...a); });
         await db.$transaction((tx) => kyc.assertFundingAllowedTx(tx, { userId: BUYER, currency: 'GHS', amountGhs: '1.00' }));
+        expect(calls[0]).toBe('lock');
+        // The lock is selected FROM, so Prisma gets a real column back (void cannot be deserialized).
+        expect(calls[1]).toBe('SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext($1))');
+        expect(calls[2]).toBe(`kyc-limit:${BUYER}`);
+        expect(calls[3]).toBe('read');
+    });
+});
+
+describe('deposits are checked and recorded under the same per-account lock', () => {
+    const initiate = (db, n, amount = '200.00') => db.$transaction(async (tx) => {
+        await kyc.assertDepositAllowedTx(tx, { userId: BUYER, amountGhs: amount });
+        await tx.transactionHistory.create({ data: { userId: BUYER, type: 'DEPOSIT_FIAT', status: 'PENDING', amountUsdc: D('10'), txHash: `DEP_${n}_${Math.random()}`, metadata: { amountGhsExact: amount } } });
+    });
+
+    test('six parallel initiations of 200.00 against a 1000.00 cap: five pass, one is refused', async () => {
+        const db = await world();
+        const results = await Promise.allSettled([1, 2, 3, 4, 5, 6].map((n) => initiate(db, n)));
+        expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(5);
+        const lost = results.find((r) => r.status === 'rejected');
+        expect(lost.reason).toMatchObject({ code: 'KYC_LIMIT_EXCEEDED', kycLimit: expect.objectContaining({ requiredFor: 'deposit', reason: 'ROLLING_30_DAY' }) });
+        expect(db.transactionHistory.rows.filter((r) => r.type === 'DEPOSIT_FIAT')).toHaveLength(5);
+    });
+
+    test('the lock is taken before the pending deposits are totalled', async () => {
+        const db = await world();
+        const calls = [];
+        db.$queryRawUnsafe.mockImplementation(async () => { calls.push('lock'); return []; });
+        const findMany = db.transactionHistory.findMany;
+        db.transactionHistory.findMany = jest.fn(async (...a) => { calls.push('read'); return findMany(...a); });
+        await initiate(db, 1, '10.00');
         expect(calls).toEqual(['lock', 'read']);
+    });
+
+    test('a verified account and an admin are not limited; a rejected one is refused; one pesewa over the per-deposit cap is refused', async () => {
+        const verified = await world({ kycStatus: 'VERIFIED' });
+        await expect(initiate(verified, 1, '999999.00')).resolves.toBeUndefined();
+        const rejected = await world({ kycStatus: 'REJECTED' });
+        await expect(initiate(rejected, 1, '1.00')).rejects.toMatchObject({ code: 'KYC_REJECTED' });
+        const db = await world();
+        await expect(initiate(db, 1, '200.00')).resolves.toBeUndefined();
+        await expect(initiate(db, 2, '200.01')).rejects.toMatchObject({ kycLimit: expect.objectContaining({ reason: 'PER_TRANSACTION' }) });
+    });
+
+    test('both deposit controllers run the check inside the transaction that records the pending row', () => {
+        const fs = require('fs');
+        for (const f of ['quoteFiatDepositController', 'moolreQuoteDepositController']) {
+            const src = fs.readFileSync(require('path').join(__dirname, '..', 'controllers', `${f}.js`), 'utf-8');
+            const check = src.indexOf('assertDepositAllowedTx');
+            const create = src.indexOf('transactionHistory.create', check);
+            expect(check).toBeGreaterThan(-1);
+            expect(create).toBeGreaterThan(check);
+            expect(src).toMatch(/KycLimitError[\s\S]{0,200}refusalBody/);
+        }
+    });
+});
+
+describe('pay-the-rest is one payment: the per-transaction cap applies to the whole request', () => {
+    test('the request-level check sits before the shares settle, on the total still owed', () => {
+        const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'services', 'sharedBillService.js'), 'utf-8');
+        const rest = src.slice(src.indexOf('settleShare(tx, { tab, bill: current, share, payerId, business, pct })') - 1500);
+        const at = rest.indexOf("assertFundingAllowedTx(tx, { userId: payerId, currency: 'GHS', amountGhs: owed.toFixed(2) })");
+        expect(at).toBeGreaterThan(-1);
+        expect(at).toBeLessThan(rest.indexOf('settleShare(tx, { tab, bill: current'));
+    });
+
+    test('three shares of 150.00 each (450.00 to pay in one request) are refused by a 200.00 per-payment cap, though each share fits', async () => {
+        const db = await world();
+        await expect(db.$transaction((tx) => kyc.assertFundingAllowedTx(tx, { userId: BUYER, currency: 'GHS', amountGhs: '450.00' })))
+            .rejects.toMatchObject({ kycLimit: expect.objectContaining({ reason: 'PER_TRANSACTION', cap: '200.00' }) });
+        await expect(db.$transaction((tx) => kyc.assertFundingAllowedTx(tx, { userId: BUYER, currency: 'GHS', amountGhs: '150.00' }))).resolves.toMatchObject({ limited: true });
     });
 });
 

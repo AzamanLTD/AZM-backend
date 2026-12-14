@@ -43,8 +43,8 @@ function makePrisma({ user, used = '0', deposits = [], escrow = null, caps = {},
     };
 }
 
-async function run(mw, { prisma, body = {}, userId = 7 } = {}) {
-    const req = { user: { id: userId }, body, app: { get: () => prisma } };
+async function run(mw, { prisma, body = {}, userId = 7, headers = {}, route = '/fund' } = {}) {
+    const req = { user: { id: userId }, body, headers, method: 'POST', baseUrl: '/api/escrow', route: { path: route }, params: {}, app: { get: () => prisma } };
     const res = { statusCode: 200, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; } };
     let nexted = false;
     await mw(req, res, () => { nexted = true; });
@@ -182,6 +182,91 @@ describe('the cedi limit route', () => {
         const noTotal = await run(requireKyc('pay', cedi('1.00')), { prisma });
         expect(noTotal.nexted).toBe(false);
         expect(noTotal.res.statusCode).toBe(503);
+    });
+});
+
+describe('a retry of a payment that already went through is replayed, not refused (idempotency)', () => {
+    const { idempotency, fingerprintOf } = require('../middleware/idempotency');
+
+    // The payment landed exactly on the cap: used 1000.00 now includes it.
+    const atCap = () => makePrisma({ user: unverified, used: '1000.00' });
+
+    function withClaims(prisma, rows) {
+        prisma.financialOperation = {
+            findUnique: jest.fn(async ({ where }) => rows.find((r) => r.userId === where.userId_endpoint_key.userId
+                && r.endpoint === where.userId_endpoint_key.endpoint && r.key === where.userId_endpoint_key.key) || null),
+            create: jest.fn(async ({ data }) => {
+                if (rows.some((r) => r.userId === data.userId && r.endpoint === data.endpoint && r.key === data.key)) {
+                    throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
+                }
+                const row = { id: `op-${rows.length}`, ...data };
+                rows.push(row);
+                return row;
+            }),
+            updateMany: jest.fn(async () => ({ count: 1 })),
+            deleteMany: jest.fn(async () => ({ count: 1 })),
+        };
+        return prisma;
+    }
+
+    test('the retry of a payment that landed exactly on the cap gets the stored 200, not KYC_LIMIT_EXCEEDED', async () => {
+        const body = { escrowId: 'e1' };
+        const prisma = withClaims(atCap(), []);
+        prisma.smartEscrow.findUnique = jest.fn(async () => ({ currency: 'GHS', amountGhs: D('199.25'), feeGhs: D('0.75'), payerId: 7 }));
+        const stored = { success: true, escrow: { id: 'e1', status: 'FUNDED' } };
+        const req = { user: { id: 7 }, body, headers: { 'idempotency-key': 'k-1' }, method: 'POST', baseUrl: '/api/escrow', route: { path: '/fund' }, params: {}, app: { get: () => prisma } };
+        const rows = [];
+        withClaims(prisma, rows);
+        rows.push({ id: 'op-0', userId: 7, endpoint: 'POST /api/escrow/fund', key: 'k-1', status: 'COMMITTED', fingerprint: fingerprintOf(req), statusCode: 200, responseBody: JSON.stringify(stored) });
+
+        const res = { statusCode: 200, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; } };
+        let executed = false;
+        const gate = requireKyc('pay', { limit: { kind: 'pay', resolve: targets.escrowFundTarget } });
+        await gate(req, res, async () => {
+            await idempotency({ releaseOn4xx: true })(req, res, () => { executed = true; });
+        });
+        expect(executed).toBe(false); // never executed a second time
+        expect(res.statusCode).toBe(200);
+        expect(res.body).toEqual(stored);
+        expect(prisma.journalEntry.aggregate).not.toHaveBeenCalled();
+    });
+
+    test('a fresh key on the same full account is still refused (the cap still applies to a new payment)', async () => {
+        const prisma = withClaims(atCap(), []);
+        const { res, nexted } = await run(requireKyc('pay', cedi('200.00')), { prisma, headers: { 'idempotency-key': 'k-new' } });
+        expect(nexted).toBe(false);
+        expect(res.body.code).toBe('KYC_LIMIT_EXCEEDED');
+        expect(prisma.financialOperation.findUnique).toHaveBeenCalledWith({
+            where: { userId_endpoint_key: { userId: 7, endpoint: 'POST /api/escrow/fund', key: 'k-new' } },
+            select: { id: true },
+        });
+    });
+
+    test('a claim of someone else, or on another endpoint, does not skip the cap', async () => {
+        const rows = [{ id: 'op-0', userId: 8, endpoint: 'POST /api/escrow/fund', key: 'k-1', status: 'COMMITTED' },
+            { id: 'op-1', userId: 7, endpoint: 'POST /api/other', key: 'k-1', status: 'COMMITTED' }];
+        const { res, nexted } = await run(requireKyc('pay', cedi('200.00')), { prisma: withClaims(atCap(), rows), headers: { 'idempotency-key': 'k-1' } });
+        expect(nexted).toBe(false);
+        expect(res.body.code).toBe('KYC_LIMIT_EXCEEDED');
+    });
+
+    test('no key, or an unreadable claim table, checks the cap as before', async () => {
+        const none = await run(requireKyc('pay', cedi('200.00')), { prisma: withClaims(atCap(), []) });
+        expect(none.res.body.code).toBe('KYC_LIMIT_EXCEEDED');
+        const prisma = withClaims(atCap(), []);
+        prisma.financialOperation.findUnique = jest.fn(async () => { throw new Error('db down'); });
+        const broken = await run(requireKyc('pay', cedi('200.00')), { prisma, headers: { 'idempotency-key': 'k-1' } });
+        expect(broken.nexted).toBe(false);
+        expect(broken.res.body.code).toBe('KYC_LIMIT_EXCEEDED');
+    });
+
+    test('a replay never skips the HARD refusals (REJECTED, USDC) or a limit-less route', async () => {
+        const rows = [{ id: 'op-0', userId: 7, endpoint: 'POST /api/escrow/fund', key: 'k-1', status: 'COMMITTED' }];
+        const rejected = await run(requireKyc('pay', cedi('1.00')), { prisma: withClaims(makePrisma({ user: { kycStatus: 'REJECTED', role: 'USER' } }), rows), headers: { 'idempotency-key': 'k-1' } });
+        expect(rejected.nexted).toBe(false);
+        const hard = await run(requireKyc('pay'), { prisma: withClaims(makePrisma({ user: unverified }), rows), headers: { 'idempotency-key': 'k-1' } });
+        expect(hard.nexted).toBe(false);
+        expect(hard.res.body.code).toBe('KYC_REQUIRED');
     });
 });
 

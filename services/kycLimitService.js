@@ -286,10 +286,47 @@ async function assertFundingAllowedTx(tx, { userId, currency, amountGhs = null, 
             { detail: { kycStatus, requiredFor: 'pay' } },
         );
     }
-    // Serialise this account's payments: the second waits here until the first
-    // commits, then reads a total that includes it.
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock(${LOCK_CLASS}::int, ${Number(userId)}::int)`;
+    await lockAccountTx(tx, userId);
     return { limited: true, verdict: await checkLimit(tx, { userId, kind: 'pay', amountGhs, kycStatus, now }) };
+}
+
+/**
+ * Serialise one account's limited payments and deposits: the second waits here
+ * until the first commits, then reads a total that includes it.
+ *
+ * pg_advisory_xact_lock() returns void, which Prisma cannot deserialize, so the
+ * lock is selected FROM (the repo's established pattern, see
+ * services/businessOS/shiftService and moneySettingsService).
+ *
+ * LOCK ORDER: this is the only advisory lock these transactions take (never
+ * nested with another), and it is taken before this transaction's first write
+ * to the payer's User row (the wallet debit) and before the journal posting.
+ * It therefore adds no new wait cycle. The row-lock order between two
+ * different payers that pay each other's business at the same instant (debit
+ * own row, then credit the other) is older than this check and unchanged.
+ */
+async function lockAccountTx(tx, userId) {
+    await tx.$queryRawUnsafe('SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext($1))', `kyc-limit:${Number(userId)}`);
+}
+
+/**
+ * The authoritative deposit check, run INSIDE the transaction that records the
+ * pending deposit: it takes the same per-account lock, so parallel initiations
+ * run one after the other and each sees the pending rows of those before it.
+ */
+async function assertDepositAllowedTx(tx, { userId, amountGhs, now = new Date() }) {
+    const user = await tx.user.findUnique({ where: { id: userId }, select: { kycStatus: true, role: true } });
+    const standing = standingOf(user);
+    if (standing === 'VERIFIED' || standing === 'EXEMPT') return { limited: false };
+    if (standing === null) {
+        throw new KycLimitError('USER_GONE', 'Not authorized: User no longer exists.', { httpStatus: 401 });
+    }
+    const kycStatus = (user && user.kycStatus) || 'UNVERIFIED';
+    if (standing === 'BLOCKED') {
+        throw new KycLimitError(kycStatus === 'REJECTED' ? 'KYC_REJECTED' : 'KYC_REQUIRED', 'Your identity check needs attention before you can add money.', { detail: { kycStatus, requiredFor: 'deposit' } });
+    }
+    await lockAccountTx(tx, userId);
+    return { limited: true, verdict: await checkLimit(tx, { userId, kind: 'deposit', amountGhs, kycStatus, now }) };
 }
 
 /**
@@ -338,5 +375,6 @@ module.exports = {
     checkLimit,
     standingOf,
     assertFundingAllowedTx,
+    assertDepositAllowedTx,
     describeForUser,
 };

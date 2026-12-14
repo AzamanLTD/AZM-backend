@@ -170,10 +170,11 @@ function makeDb(seed = {}) {
     const db = { ...tables };
     db.$executeRaw = jest.fn(async () => 0);
     db.$queryRaw = jest.fn(async () => []);
+    db.$queryRawUnsafe = jest.fn(async () => []);
     db.$transaction = jest.fn((fn) => {
         const run = chain.then(async () => {
             const snapshot = Object.fromEntries(Object.entries(tables).map(([n, t]) => [n, t.rows.map((r) => ({ ...r }))]));
-            const tx = { ...tables, $executeRaw: db.$executeRaw, $queryRaw: db.$queryRaw };
+            const tx = { ...tables, $executeRaw: db.$executeRaw, $queryRaw: db.$queryRaw, $queryRawUnsafe: db.$queryRawUnsafe };
             try {
                 return await fn(tx);
             } catch (err) {

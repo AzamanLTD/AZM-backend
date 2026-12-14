@@ -100,6 +100,39 @@ run('limit-based KYC concurrency (real PostgreSQL)', () => {
         await expect(pay(user, tag, 2, '200.00')).resolves.toBeUndefined();
     });
 
+    test('six parallel deposit initiations of 200.00 against a 1000.00 cap: exactly five are recorded, one is refused', async () => {
+        const { user, tag } = await seedUser('UNVERIFIED');
+        const initiate = (n) => db.$transaction(async (tx) => {
+            await kyc.assertDepositAllowedTx(tx, { userId: user.id, amountGhs: '200.00' });
+            await tx.transactionHistory.create({
+                data: {
+                    userId: user.id, type: 'DEPOSIT_FIAT', status: 'PENDING', amountUsdc: D('10'), feeUsdc: 0,
+                    txHash: `KYC_DEP_${tag}_${n}`, initiatedByUserId: user.id,
+                    metadata: { provider: 'MTN_MOMO', amountGhs: 200, amountGhsExact: '200.00' },
+                },
+            });
+        }, { maxWait: 60000, timeout: 60000 });
+        const results = await Promise.allSettled([1, 2, 3, 4, 5, 6].map(initiate));
+        expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(5);
+        const refused = results.filter((r) => r.status === 'rejected');
+        expect(refused).toHaveLength(1);
+        expect(refused[0].reason).toMatchObject({ code: 'KYC_LIMIT_EXCEEDED', kycLimit: expect.objectContaining({ requiredFor: 'deposit' }) });
+        expect(await db.transactionHistory.count({ where: { userId: user.id, type: 'DEPOSIT_FIAT' } })).toBe(5);
+        expect((await kyc.usedDepositGhs(db, user.id)).toFixed(2)).toBe('1000.00');
+    });
+
+    test('two different limited payers paying at the same instant do not deadlock on the limit lock', async () => {
+        // Each payer takes only their OWN per-account lock, before any write, and
+        // never a second one, so the limit lock adds no wait cycle.
+        const a = await seedUser('UNVERIFIED');
+        const b = await seedUser('UNVERIFIED');
+        const results = await Promise.allSettled([
+            pay(a.user, a.tag, 1, '50.00'), pay(b.user, b.tag, 1, '50.00'),
+            pay(a.user, a.tag, 2, '50.00'), pay(b.user, b.tag, 2, '50.00'),
+        ]);
+        expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled', 'fulfilled', 'fulfilled']);
+    });
+
     test('USDC is refused for an unverified account inside the transaction', async () => {
         const { user } = await seedUser('UNVERIFIED');
         await expect(db.$transaction((tx) => kyc.assertFundingAllowedTx(tx, { userId: user.id, currency: 'USDC' })))

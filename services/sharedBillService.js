@@ -1271,6 +1271,9 @@ async function payRest(prisma, { tabId, payerId, expectedAmountGhs = null, finan
         if (!wallet || D(wallet.nativeGhsBalance).lt(owed)) {
             throw fail(402, 'INSUFFICIENT_FUNDS', `You need ${cedis(owed)} in your cedi wallet to pay the rest.`);
         }
+        // "Per payment" for limited accounts means per request: the whole rest is
+        // checked as one payment first (each share is then checked as it settles).
+        await require('./kycLimitService').assertFundingAllowedTx(tx, { userId: payerId, currency: 'GHS', amountGhs: owed.toFixed(2) });
         const pct = await feePct(tx);
         let current = bill;
         const settledAll = [];
