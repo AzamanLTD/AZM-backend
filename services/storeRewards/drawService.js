@@ -13,8 +13,9 @@
 // money. Nobody is ranked, and a winner is named to others by username only
 // if they chose to be.
 //
-// This is a service function and an admin route. A scheduled job that calls it
-// at the week boundary is a later step.
+// This is a service function, an admin route, and the hourly job in
+// workers/storeRewardsWorker.js (a repeat for a closed week returns the stored
+// draw, so running it hourly is safe).
 // =============================================================================
 'use strict';
 
@@ -192,9 +193,25 @@ async function getCustomerDrawStatus(prisma, { userId, businessProfileId, now = 
     return { drawActive: true, weekKey, closesAt: end, myEntries, excluded, lastDraw };
 }
 
+/**
+ * ADMIN AUDIT ONLY. Each winner gets their `username` (null if the account is
+ * gone) so the audit page can name them. The stored draw and its verification
+ * are untouched; this adds a field to the copy being returned. Never call this
+ * for a customer or business response: a customer sees winners only through
+ * getCustomerDrawStatus, which names a winner only if they opted in.
+ */
+async function withWinnerUsernames(prisma, presented) {
+    const list = Array.isArray(presented) ? presented : [presented];
+    const ids = [...new Set(list.flatMap((d) => (Array.isArray(d.winners) ? d.winners : []).map((w) => w.userId)).filter((id) => id !== null && id !== undefined))];
+    const users = ids.length ? await prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, username: true } }) : [];
+    const nameOf = new Map(users.map((u) => [u.id, u.username]));
+    const out = list.map((d) => ({ ...d, winners: (Array.isArray(d.winners) ? d.winners : []).map((w) => ({ ...w, username: nameOf.has(w.userId) ? nameOf.get(w.userId) : null })) }));
+    return Array.isArray(presented) ? out : out[0];
+}
+
 async function listDraws(prisma, { businessProfileId = null, limit = 50 }) {
     const rows = await prisma.storeRewardDraw.findMany({ where: businessProfileId ? { businessProfileId } : {}, orderBy: { createdAt: 'desc' }, take: Math.min(limit, 200) });
     return rows.map(presentDraw);
 }
 
-module.exports = { runWeeklyDraw, presentDraw, getCustomerDrawStatus, listDraws };
+module.exports = { runWeeklyDraw, presentDraw, getCustomerDrawStatus, listDraws, withWinnerUsernames };

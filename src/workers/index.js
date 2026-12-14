@@ -142,6 +142,14 @@ async function startWorkers(app, {
     const transitBookingExpiryWorker = new TransitBookingExpiryWorker(prisma, io, notificationService);
     await register('transit-booking-expiry', String(5 * 60 * 1000), () => transitBookingExpiryWorker._tick());
 
+    // Store rewards: lapsed vouchers are marked expired, and each business that
+    // has the weekly draw on gets it for the week that just closed. Both stop
+    // under the platform kill switch; a repeat draw for a week changes nothing.
+    const StoreRewardsWorker = require('../../workers/storeRewardsWorker');
+    const storeRewardsWorker = new StoreRewardsWorker(prisma);
+    await register('store-rewards-expiry', '*/15 * * * *', () => storeRewardsWorker._expiryTick());
+    await register('store-rewards-draw', '5 * * * *', () => storeRewardsWorker._drawTick());
+
     const webhookDispatcher = require('../../services/webhookDispatcher');
     await register('webhook-retry', '*/2 * * * *', async () => {
         const count = await webhookDispatcher.processRetryQueue();
@@ -218,6 +226,7 @@ async function startWorkers(app, {
         azmAuctionWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         onchainSweepWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         disappearingMessageWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
+        storeRewardsWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         proofOfReservesWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         // transit-reminders is registered below on the same scheduler as the
         // workers above; surfaced here so /health can observe the job at all

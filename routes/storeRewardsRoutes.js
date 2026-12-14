@@ -5,7 +5,10 @@
 //   Business side   /business/:businessId/...   the caller must act for THAT
 //                   business (owner, ACTIVE staff holding the right, or an admin
 //                   looking in), through the same check the loyalty routes use.
-//   Customer side   /me/...                      always the caller's own data.
+//   Customer side   /me/...                      always the caller's own data. GET
+//                   /me/grants/:grantId/quote?orderId= prices a voucher against
+//                   the caller's own unpaid cedi order (a quote: it reserves and
+//                   writes nothing; the till uses the voucher up).
 //   Admin side      /admin/...                   an admin with platform.settings.
 //
 // Rights reuse the existing keys (the delegation model has no rewards key
@@ -43,6 +46,7 @@ router.get   ('/me/stores/:businessId/progress',  protect, ctrl.myProgress);
 router.get   ('/me/stores/:businessId/draw',      protect, ctrl.myDraw);
 router.get   ('/me/grants',                       protect, ctrl.myGrants);
 router.post  ('/me/grants/:grantId/code',         protect, ctrl.myGrantCode);
+router.get   ('/me/grants/:grantId/quote',        protect, ctrl.myGrantQuote);
 router.get   ('/me/preferences',                  protect, ctrl.getPreferences);
 router.put   ('/me/preferences',                  protect, ctrl.savePreferences);
 
