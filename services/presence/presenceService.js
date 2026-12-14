@@ -252,7 +252,11 @@ function distanceMetres(a, b) {
 }
 
 const usableGps = (gps) => gps && (gps.accuracyM === null || gps.accuracyM <= GPS_MAX_ACCURACY_M);
-const locationPoint = (loc) => ({ lat: Number(loc.latitude), lng: Number(loc.longitude) });
+// An outlet without GPS has no point: null, never (0, 0).
+const locationPoint = (loc) => (loc.latitude === null || loc.latitude === undefined
+    || loc.longitude === null || loc.longitude === undefined
+    ? null
+    : { lat: Number(loc.latitude), lng: Number(loc.longitude) });
 
 // ── Who is this person to a business? ───────────────────────────────────────
 
@@ -362,7 +366,8 @@ async function beaconCandidates(prisma, observations, gps, now) {
         .sort((a, b) => b.score - a.score)
         .map(({ beacon, bucket, score }) => {
             const loc = beacon.location;
-            const corroborated = usableGps(gps) && distanceMetres(gps, locationPoint(loc)) <= GPS_RADIUS_M * 2;
+            const point = locationPoint(loc);
+            const corroborated = usableGps(gps) && point !== null && distanceMetres(gps, point) <= GPS_RADIUS_M * 2;
             return {
                 score,
                 view: candidateView(loc, {
@@ -458,7 +463,9 @@ async function gpsCandidates(prisma, gps) {
         take: 50,
     });
     return rows
-        .map((loc) => ({ loc, d: distanceMetres(gps, locationPoint(loc)) }))
+        .map((loc) => ({ loc, point: locationPoint(loc) }))
+        .filter((x) => x.point !== null)
+        .map((x) => ({ loc: x.loc, d: distanceMetres(gps, x.point) }))
         .filter((x) => x.d <= GPS_RADIUS_M && servesPresence(x.loc))
         .sort((a, b) => a.d - b.d)
         .map(({ loc }) => ({
@@ -671,6 +678,7 @@ module.exports = {
     PresenceError,
     sha256,
     distanceMetres,
+    locationPoint,
     parseObservations,
     parseGps,
     getPreferences,

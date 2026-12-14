@@ -15,14 +15,26 @@ const MAX_LOCATIONS_PER_BUSINESS = 20;
 // needs restaurant.tables.manage; table lists leave it out.
 const TABLE_TOKEN_OMIT = Object.freeze({ scanToken: true });
 
+// GPS is optional on an outlet (an online-only shop or a route office has
+// none). Both or neither: a half pair is refused. Empty (undefined, null, "")
+// means no coordinates. Returns { latitude, longitude } as numbers or nulls.
+const isBlank = (v) => v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
+const parseCoordinates = (latitude, longitude) => {
+  const noLat = isBlank(latitude); const noLng = isBlank(longitude);
+  if (noLat && noLng) return { latitude: null, longitude: null };
+  if (noLat || noLng) throw new Error('Give both latitude and longitude, or neither.');
+  const lat = parseFloat(latitude); const lng = parseFloat(longitude);
+  if (isNaN(lat) || lat < -90 || lat > 90) throw new Error("Invalid latitude.");
+  if (isNaN(lng) || lng < -180 || lng > 180) throw new Error("Invalid longitude.");
+  return { latitude: lat, longitude: lng };
+};
+
 // ── Create Location ──────────────────────────────────────────────────────────
 const createLocation = async (prisma, { businessProfileId, label, address, city,
     region, country, latitude, longitude, phoneNumber, operatingHours,
     galleryUrls, isPrimary }) => {
 
-  const lat = parseFloat(latitude); const lng = parseFloat(longitude);
-  if (isNaN(lat) || lat < -90 || lat > 90) throw new Error("Invalid latitude.");
-  if (isNaN(lng) || lng < -180 || lng > 180) throw new Error("Invalid longitude.");
+  const { latitude: lat, longitude: lng } = parseCoordinates(latitude, longitude);
 
   const count = await prisma.businessLocation.count({ where: { businessProfileId } });
   if (count >= MAX_LOCATIONS_PER_BUSINESS) throw new Error(`Max ${MAX_LOCATIONS_PER_BUSINESS} locations per business.`);
@@ -118,6 +130,8 @@ const UPDATABLE_LOCATION_FIELDS = new Set([
   'label','address','city','region','country','phoneNumber',
   'operatingHours','galleryUrls','isPrimary','isActive'
 ]);
+// Coordinates are updated as a pair (both numbers, or both empty to clear).
+const COORDINATE_FIELDS = ['latitude', 'longitude'];
 
 const updateLocation = async (prisma, { businessProfileId, locationId, updates }) => {
   const location = await prisma.businessLocation.findFirst({
@@ -126,6 +140,11 @@ const updateLocation = async (prisma, { businessProfileId, locationId, updates }
   if (!location) throw new Error('Location not found or not owned by this business.');
 
   const data = {};
+  const touchesCoordinates = COORDINATE_FIELDS.some((k) => updates && Object.prototype.hasOwnProperty.call(updates, k));
+  if (touchesCoordinates) {
+    // Changing one coordinate alone would leave a half pair: both must be said.
+    Object.assign(data, parseCoordinates(updates.latitude, updates.longitude));
+  }
   for (const [key, value] of Object.entries(updates || {})) {
     if (!UPDATABLE_LOCATION_FIELDS.has(key)) continue;
     if (key === 'galleryUrls') {
@@ -208,6 +227,8 @@ const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, veri
 
   const locationWhere = {
     isActive: true,
+    // A range test never matches a null, so outlets without GPS are left out
+    // of a nearby search without any extra condition.
     latitude:  { gte: minLat, lte: maxLat },
     longitude: { gte: minLng, lte: maxLng },
     businessProfile: {
@@ -238,7 +259,7 @@ const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, veri
 
   // Phase 2 — compute actual haversine distance for every candidate, then sort
   // ascending so pagination operates on a globally-ordered list.
-  const allSorted = locations.map(loc => {
+  const allSorted = locations.filter(loc => loc.latitude !== null && loc.longitude !== null).map(loc => {
     const dLat = (Number(loc.latitude) - lat) * (Math.PI/180);
     const dLng = (Number(loc.longitude) - lng) * (Math.PI/180);
     const a = Math.sin(dLat/2)**2 + Math.cos(lat*Math.PI/180)*Math.cos(Number(loc.latitude)*Math.PI/180)*Math.sin(dLng/2)**2;
@@ -259,4 +280,4 @@ const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, veri
 };
 
 module.exports = { PUBLIC_HOURS_EXCEPTION_DAYS, createLocation, listMyLocations, getPublicLocations, updateLocation,
-  deleteLocation, createTable, listTables, deleteTable, searchNearby };
+  deleteLocation, createTable, listTables, deleteTable, searchNearby, parseCoordinates };

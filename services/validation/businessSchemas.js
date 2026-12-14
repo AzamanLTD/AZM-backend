@@ -31,10 +31,12 @@ const { z } = require('zod');
 const BUSINESS_CATEGORIES = [
   'FREELANCE_SERVICES', 'RETAIL', 'FOOD_BEVERAGE', 'TECHNOLOGY', 'REAL_ESTATE',
   'EDUCATION', 'HEALTH_WELLNESS', 'ENTERTAINMENT', 'LOGISTICS',
-  'FINANCIAL_SERVICES', 'OTHER', 'HOSPITALITY', // Workstream D: restores parity
+  'FINANCIAL_SERVICES', 'OTHER', 'HOSPITALITY', 'FUEL', // Workstream D: restores parity
   // with the Prisma BusinessCategory enum — HOSPITALITY was added to the
   // enum in the 2026-06-24 marketplace-hierarchy work but these validation
   // lists were never updated, so hotel registration/category-change 400'd.
+  // FUEL (the Fuel vertical) is a valid name here; whether the database can
+  // store it yet is checked by services/businessCategoryAvailability.js.
 ];
 
 // businessName: trimmed, 2–100 chars (controller 25-27 + service 43-44).

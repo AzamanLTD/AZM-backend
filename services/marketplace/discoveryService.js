@@ -27,6 +27,7 @@ const { Prisma } = require('@prisma/client');
 const priceService = require('../businessPriceService');
 const { publicStockFields, isSoldOut } = require('../productStockDisplay');
 const logger = require('../../src/config/logger');
+const categoryAvailability = require('../businessCategoryAvailability');
 
 // ─── configuration (pre-calibration honesty: §5.2 labels/scores are
 // "proposed" until the P3 engagement rollups + A/B calibration land) ─────────
@@ -78,7 +79,7 @@ const RANK_TOTAL_ORDERS_NORM = 1000;
 const VALID_CATEGORIES = new Set([
     'FREELANCE_SERVICES', 'RETAIL', 'FOOD_BEVERAGE', 'TECHNOLOGY', 'REAL_ESTATE',
     'EDUCATION', 'HEALTH_WELLNESS', 'ENTERTAINMENT', 'LOGISTICS',
-    'FINANCIAL_SERVICES', 'OTHER', 'HOSPITALITY',
+    'FINANCIAL_SERVICES', 'OTHER', 'HOSPITALITY', 'FUEL',
 ]);
 
 // Action/capability truth (§5.3): computed server-side from what the business
@@ -92,6 +93,7 @@ const ACTION_BY_CATEGORY = {
     RETAIL: 'ADD_TO_CART',
     HOSPITALITY: 'BOOK',
     LOGISTICS: 'VIEW_SEATS',
+    FUEL: 'ENQUIRE', // its own vertical; fuel actions come with the Fuel features
 };
 const DEFAULT_ACTION = 'ENQUIRE';
 const PAYABLE_IN = ['USDC'];
@@ -835,6 +837,13 @@ class DiscoveryParamError extends Error {
 
 async function searchDiscoveryItems(prisma, rawParams, { useCache = true } = {}) {
     const params = parseParams(rawParams);
+
+    // A category the database cannot store yet (FUEL before its enum value is
+    // installed) is refused like an unknown category, a 422, rather than sent
+    // to Postgres as an enum it rejects. See businessCategoryAvailability.js.
+    if (params.category && !(await categoryAvailability.isCategoryAvailable(prisma, params.category))) {
+        throw new DiscoveryParamError('category', `category not available yet: ${params.category}`);
+    }
 
     // Taxonomy chips are validated against the canonical mapping table so a
     // typo never silently degrades to an empty feed, and an unknown chip is

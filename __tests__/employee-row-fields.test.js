@@ -217,6 +217,7 @@ describe('the team list, the employee page and create/update answers', () => {
         const fresh = fakePrisma();
         // Not yet employed anywhere.
         fresh.businessEmployee.findFirst = jest.fn(async () => null);
+        fresh.businessProfile = { findUnique: jest.fn(async () => ({ id: 'biz', userId: OWNER.id })) };
         const answers = [
             await new EmployeeService(fresh).addEmployee({ businessProfileId: 'biz', userId: 40, role: 'WAITER', permissions: ['shifts.view'] }, { actor: OWNER }),
             await svc().updateEmployee('emp-1', 'biz', { title: 'Head waiter' }, { actor: MANAGER }),
