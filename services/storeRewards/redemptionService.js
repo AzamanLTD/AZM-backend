@@ -19,6 +19,7 @@ const crypto = require('crypto');
 const { StoreRewardsError, getLimits } = require('./limits');
 const engine = require('./engine');
 const { PAID_STATUSES } = require('./progressService');
+const { priceVoucher } = require('./voucherPricing');
 
 const DAY_MS = 86400000;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O, 1/I
@@ -70,6 +71,9 @@ function presentGrant(g, reward, now, { business = null } = {}) {
         redeemedAt: g.redeemedAt || null, revokedAt: g.revokedAt || null,
         daysLeft: effectiveStatus(g, now) === 'AVAILABLE' ? Math.max(0, Math.ceil((g.expiresAt.getTime() - now.getTime()) / DAY_MS)) : null,
         codeActive: Boolean(g.codeHash && g.codeExpiresAt && g.codeExpiresAt > now && g.status === 'AVAILABLE'),
+        // Applied to one unpaid order at checkout (phase C): held for that order until it is paid or let go.
+        appliedOrderId: g.reservedOrderId || null,
+        inUse: Boolean(g.reservedOrderId && g.status === 'AVAILABLE'),
     };
 }
 
@@ -98,6 +102,7 @@ async function requestCode(prisma, { userId, grantId, now = new Date() }) {
     if (!grant) throw new StoreRewardsError('GRANT_NOT_FOUND', 'Voucher not found.', 404);
     const status = effectiveStatus(grant, now);
     if (status !== 'AVAILABLE') throw new StoreRewardsError(`VOUCHER_${status}`, `This voucher is ${status.toLowerCase()}.`, 409);
+    if (grant.reservedOrderId) throw new StoreRewardsError('VOUCHER_IN_USE', 'This voucher is already applied to an order.', 409);
     const ttlMs = limits.codeTtlMinutes * 60 * 1000;
     const codeExpiresAt = new Date(Math.min(now.getTime() + ttlMs, grant.expiresAt.getTime()));
     // A collision on the unique hash is as unlikely as a guess; a second try settles it.
@@ -105,7 +110,7 @@ async function requestCode(prisma, { userId, grantId, now = new Date() }) {
         const code = newCode();
         try {
             const res = await prisma.storeRewardGrant.updateMany({
-                where: { id: grant.id, userId, status: 'AVAILABLE' }, data: { codeHash: hashCode(code), codeExpiresAt },
+                where: { id: grant.id, userId, status: 'AVAILABLE', reservedOrderId: null }, data: { codeHash: hashCode(code), codeExpiresAt },
             });
             if (res.count !== 1) throw new StoreRewardsError('VOUCHER_UNAVAILABLE', 'This voucher can no longer be used.', 409);
             return { grantId: grant.id, code, codeExpiresAt };
@@ -154,6 +159,7 @@ async function redeem(prisma, { businessProfileId, actorUserId, code, orderId = 
     if (status === 'REDEEMED') throw new StoreRewardsError('ALREADY_REDEEMED', 'This voucher has already been used.', 409);
     if (status === 'REVOKED') throw new StoreRewardsError('VOUCHER_REVOKED', 'This voucher was cancelled.', 410);
     if (status === 'EXPIRED') throw new StoreRewardsError('VOUCHER_EXPIRED', 'This voucher has expired.', 410);
+    if (grant.reservedOrderId) throw new StoreRewardsError('VOUCHER_IN_USE', 'This voucher is already applied to an online order.', 409);
     if (!grant.codeExpiresAt || grant.codeExpiresAt <= now) throw new StoreRewardsError('CODE_EXPIRED', 'This code has expired. Ask the customer for a new one.', 410);
 
     const limits = await getLimits(prisma);
@@ -174,13 +180,17 @@ async function redeem(prisma, { businessProfileId, actorUserId, code, orderId = 
         });
         if (!order) throw new StoreRewardsError('ORDER_MISMATCH', 'That order is not this customer\'s order at this store.', 409);
         if (['CANCELLED', 'REFUNDED'].includes(order.status)) throw new StoreRewardsError('ORDER_NOT_OPEN', 'That order is cancelled or refunded.', 409);
+        // One voucher per order: an order that already carries a checkout voucher takes no second one at the till.
+        if (await prisma.storeRewardGrant.count({ where: { reservedOrderId: order.id } })) {
+            throw new StoreRewardsError('ORDER_HAS_VOUCHER', 'That order already has a voucher applied.', 409);
+        }
         const amount = engine.toPesewas(order.amountGhs === null || order.amountGhs === undefined ? null : String(order.amountGhs));
         discountPesewas = engine.discountFor(reward, amount, null);
     }
 
     const redeemed = await prisma.$transaction(async (tx) => {
         const res = await tx.storeRewardGrant.updateMany({
-            where: { id: grant.id, status: 'AVAILABLE', expiresAt: { gt: now } },
+            where: { id: grant.id, status: 'AVAILABLE', expiresAt: { gt: now }, reservedOrderId: null },
             data: {
                 status: 'REDEEMED', redeemedAt: now, redeemedByUserId: actorUserId, redeemedOrderId: order ? order.id : null,
                 redemptionKey: redemptionKey || null, discountCedi: discountPesewas === null ? null : engine.fromPesewas(discountPesewas),
@@ -226,6 +236,9 @@ async function quoteForOrder(prisma, { userId, grantId, orderId, now = new Date(
     if (!grant) throw new StoreRewardsError('GRANT_NOT_FOUND', 'Voucher not found.', 404);
     const status = effectiveStatus(grant, now);
     if (status !== 'AVAILABLE') throw new StoreRewardsError(`VOUCHER_${status}`, `This voucher is ${status.toLowerCase()}.`, 409);
+    if (grant.reservedOrderId && grant.reservedOrderId !== orderId) {
+        throw new StoreRewardsError('VOUCHER_IN_USE', 'This voucher is already applied to another order.', 409);
+    }
     const order = await prisma.businessOrder.findFirst({
         where: { id: orderId, customerId: userId, businessProfileId: grant.businessProfileId },
         select: { id: true, status: true, currency: true, amountGhs: true, orderRef: true },
@@ -236,19 +249,17 @@ async function quoteForOrder(prisma, { userId, grantId, orderId, now = new Date(
     if (order.currency !== 'GHS' || total === null) throw new StoreRewardsError('ORDER_NOT_CEDI', 'Vouchers apply to cedi orders only.', 409);
     const reward = await prisma.storeReward.findUnique({ where: { id: grant.rewardId } });
     if (!reward) throw new StoreRewardsError('GRANT_NOT_FOUND', 'Voucher not found.', 404);
+    if (grant.reservedOrderId === order.id) {
+        // Already applied to this order: the total on the order is the discounted one.
+        const off = engine.toPesewas(String(grant.reservedDiscountGhs));
+        return {
+            grantId: grant.id, orderId: order.id, orderRef: order.orderRef || null, currency: 'GHS', applicable: false, reason: 'ALREADY_APPLIED', applied: true,
+            orderTotalCedi: engine.fromPesewas(total + off), discountCedi: engine.fromPesewas(off), totalAfterCedi: engine.fromPesewas(total),
+            minSpendCedi: presentReward(reward).minSpendCedi, expiresAt: grant.expiresAt, reward: presentReward(reward),
+        };
+    }
 
-    // The cap is the voucher's face value as granted and the platform maximum as
-    // it stands today, and a percentage is held to today's platform percentage.
-    const caps = [engine.toPesewas(String(grant.faceValueCedi)), engine.toPesewas(limits.maxRewardValueCedi)].filter((v) => v !== null);
-    const maxOff = caps.length ? Math.min(...caps) : null;
-    const percent = reward.percentOff === null || reward.percentOff === undefined ? null
-        : Math.min(Number(reward.percentOff), Number(limits.maxPercentOff));
-    const off = engine.discountFor({ ...reward, percentOff: percent }, total, maxOff);
-    let applicable = false;
-    let reason = null;
-    if (off === null) reason = 'AT_THE_TILL'; // a free item or similar: the till works it out
-    else if (off === 0) reason = 'BELOW_MINIMUM';
-    else applicable = true;
+    const { off, applicable, reason } = priceVoucher({ reward, grant, limits, totalPesewas: total });
     return {
         grantId: grant.id, orderId: order.id, orderRef: order.orderRef || null, currency: 'GHS', applicable, reason,
         orderTotalCedi: engine.fromPesewas(total),
@@ -266,9 +277,11 @@ async function revokeGrant(prisma, { grantId, businessProfileId = null, actorUse
     const grant = await prisma.storeRewardGrant.findFirst({ where: { id: grantId, ...(businessProfileId ? { businessProfileId } : {}) } });
     if (!grant) throw new StoreRewardsError('GRANT_NOT_FOUND', 'Voucher not found.', 404);
     if (grant.status === 'REDEEMED') throw new StoreRewardsError('ALREADY_REDEEMED', 'A used voucher cannot be cancelled.', 409);
+    // Applied to an unpaid order: the customer's total already carries it. It is let go (or used) when that order is.
+    if (grant.reservedOrderId) throw new StoreRewardsError('VOUCHER_IN_USE', 'This voucher is applied to an order and cannot be cancelled until that order is paid or let go.', 409);
     return prisma.$transaction(async (tx) => {
         const res = await tx.storeRewardGrant.updateMany({
-            where: { id: grant.id, status: { in: ['AVAILABLE', 'EXPIRED'] } },
+            where: { id: grant.id, status: { in: ['AVAILABLE', 'EXPIRED'] }, reservedOrderId: null },
             data: { status: 'REVOKED', revokedAt: now, revokedReason: why, codeHash: null, codeExpiresAt: null },
         });
         if (res.count !== 1) throw new StoreRewardsError('VOUCHER_UNAVAILABLE', 'This voucher can no longer be cancelled.', 409);
@@ -298,10 +311,10 @@ async function listForBusiness(prisma, { businessProfileId, status = null, now =
 
 /** For a job: write EXPIRED onto vouchers whose date has passed. Reads never depend on this. */
 async function expireDueGrants(prisma, { now = new Date(), limit = 500 } = {}) {
-    const due = await prisma.storeRewardGrant.findMany({ where: { status: 'AVAILABLE', expiresAt: { lte: now } }, select: { id: true, businessProfileId: true, userId: true }, take: limit });
+    const due = await prisma.storeRewardGrant.findMany({ where: { status: 'AVAILABLE', expiresAt: { lte: now }, reservedOrderId: null }, select: { id: true, businessProfileId: true, userId: true }, take: limit });
     let expired = 0;
     for (const g of due) {
-        const res = await prisma.storeRewardGrant.updateMany({ where: { id: g.id, status: 'AVAILABLE', expiresAt: { lte: now } }, data: { status: 'EXPIRED', codeHash: null, codeExpiresAt: null } });
+        const res = await prisma.storeRewardGrant.updateMany({ where: { id: g.id, status: 'AVAILABLE', expiresAt: { lte: now }, reservedOrderId: null }, data: { status: 'EXPIRED', codeHash: null, codeExpiresAt: null } });
         if (res.count === 1) {
             expired += 1;
             await prisma.storeRewardEvent.create({ data: { businessProfileId: g.businessProfileId, userId: g.userId, type: 'EXPIRED', grantId: g.id, detail: {}, createdAt: now } });

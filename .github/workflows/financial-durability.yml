@@ -256,6 +256,8 @@ jobs:
         run: node infra/install-business-recommendation-feedback-overlay.js
       - name: Install store rewards overlay
         run: node infra/install-store-rewards-overlay.js
+      - name: Install store rewards apply-at-checkout overlay
+        run: node infra/install-store-rewards-apply-overlay.js
 
       - name: Install inventory restock authority
         run: node infra/install-inventory-restock-overlay.js

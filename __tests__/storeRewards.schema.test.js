@@ -9,6 +9,8 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const { STORE_REWARDS_DDL, STORE_REWARDS_TABLES } = require('../infra/lib/storeRewardsDdl');
 const { EXPECTED_COLUMNS, REQUIRED_INDEXES } = require('../infra/install-store-rewards-overlay');
+const { STORE_REWARDS_APPLY_COLUMNS, STORE_REWARDS_APPLY_TABLE } = require('../infra/lib/storeRewardsApplyDdl');
+const { REQUIRED_INDEXES: APPLY_INDEXES } = require('../infra/install-store-rewards-apply-overlay');
 const limitsSvc = require('../services/storeRewards/limits');
 const { SCHEMA } = require('../test-support/storeRewardsPrismaStub');
 
@@ -16,11 +18,13 @@ const ROOT = path.join(__dirname, '..');
 const MIGRATION = fs.readFileSync(path.join(ROOT, 'prisma', 'migrations', '20261214140000_store_rewards', 'migration.sql'), 'utf8');
 const norm = (s) => s.replace(/\s+/g, ' ').trim();
 const scalarColumns = (model) => Object.entries(SCHEMA[model].fields).filter(([, f]) => !f.relation).map(([n]) => n);
+// Phase C (a later installer and migration) adds four columns to one phase A table, at the end.
+const phaseColumns = (table) => [...EXPECTED_COLUMNS[table], ...(table === STORE_REWARDS_APPLY_TABLE ? STORE_REWARDS_APPLY_COLUMNS : [])];
 
 describe('schema, migration and installer agree', () => {
     test('the installer expects exactly the columns the Prisma models have, in order', () => {
         for (const table of STORE_REWARDS_TABLES) {
-            expect(EXPECTED_COLUMNS[table]).toEqual(scalarColumns(table));
+            expect(phaseColumns(table)).toEqual(scalarColumns(table));
         }
         expect(Object.keys(EXPECTED_COLUMNS).sort()).toEqual([...STORE_REWARDS_TABLES].sort());
     });
@@ -89,7 +93,7 @@ describe('the migration on a real PostgreSQL engine (PGlite)', () => {
     });
 
     test('the unique indexes and the one foreign key to an existing table are there', () => {
-        for (const name of REQUIRED_INDEXES) expect(seen.uniqueIndexes).toContain(name);
+        for (const name of [...REQUIRED_INDEXES, ...APPLY_INDEXES]) expect(seen.uniqueIndexes).toContain(name);
         expect(seen.foreignKeys).toContain('StoreRewardProgram_businessProfileId_fkey');
         expect(seen.foreignKeys).toEqual(expect.arrayContaining(['StoreRewardRule_programId_fkey', 'StoreReward_programId_fkey', 'StoreRewardGrant_programId_fkey']));
     });
@@ -111,6 +115,14 @@ describe('the migration on a real PostgreSQL engine (PGlite)', () => {
         expect(seen.twoNullRedemptions).toBe('accepted');
         expect(seen.secondProgramSameBusiness).toMatch(/duplicate key|unique/i);
         expect(seen.orphanProgram).toMatch(/foreign key/i);
+    });
+
+    test('phase C: one voucher per order, a key once per customer, unreserved vouchers never collide, money stays exact', () => {
+        expect(seen.sameOrderTwice).toMatch(/duplicate key|unique/i);
+        expect(seen.sameKeySameUser).toMatch(/duplicate key|unique/i);
+        expect(seen.sameKeyOtherUser).toBe('accepted');
+        expect(seen.twoUnreserved).toBe('accepted');
+        expect(seen.reservedMoney).toBe('2.50');
     });
 
     test('deleting a business removes its program and vouchers with it (cascade)', () => {

@@ -235,7 +235,13 @@ function createStore(seed = {}) {
             updateMany: async ({ where, data }) => {
                 checkColumns(table, Object.keys(data), 'updateMany');
                 const rows = find({ where });
-                for (const row of rows) applyData(table, row, data);
+                for (const row of rows) {
+                    // As the database does: a unique index is enforced on every row an updateMany touches.
+                    const next = { ...row };
+                    applyData(table, next, data);
+                    assertUnique(table, list(), next, row);
+                    Object.assign(row, next);
+                }
                 return { count: rows.length };
             },
             upsert: async ({ where, create, update }) => {

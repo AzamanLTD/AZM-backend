@@ -6,6 +6,9 @@
 //   _expiryTick()  writes EXPIRED onto vouchers whose date has passed. Reads
 //                  never depend on it (a voucher is expired by its date the
 //                  moment it passes); it only keeps the stored status honest.
+//   _reconcileTick()  settles or lets go the vouchers applied at checkout whose
+//                  order has since been paid or has died (a safety net for the
+//                  paid-order hooks; not stopped by the kill switch).
 //   _drawTick()    runs the weekly draw for every business that has it on, for
 //                  the last closed week in that business's own timezone. A
 //                  second run for the same week returns the stored draw and
@@ -20,6 +23,7 @@
 const logger = require('../src/config/logger');
 const { getLimits, StoreRewardsError } = require('../services/storeRewards/limits');
 const { expireDueGrants } = require('../services/storeRewards/redemptionService');
+const { reconcileReservations } = require('../services/storeRewards/checkoutService');
 const { runWeeklyDraw } = require('../services/storeRewards/drawService');
 
 const PAGE = 100;
@@ -31,7 +35,7 @@ class StoreRewardsWorker {
     constructor(prisma, { clock = () => new Date() } = {}) {
         this.prisma = prisma;
         this.clock = clock;
-        this.running = { expiry: false, draw: false };
+        this.running = { expiry: false, draw: false, reconcile: false };
     }
 
     async _guard(name, fn) {
@@ -62,6 +66,28 @@ class StoreRewardsWorker {
             if (expired) logger.info({ expired }, '[StoreRewardsWorker] vouchers expired');
             return { expired };
         });
+    }
+
+    /**
+     * The safety net for vouchers applied at checkout: settle the ones whose
+     * order is paid and let go the ones whose order was cancelled, expired or
+     * refunded, in case a paid-order hook missed. It does NOT stop for the
+     * platform kill switch: it only finishes what orders already did.
+     */
+    async _reconcileTick() {
+        if (this.running.reconcile) return { skipped: 'ALREADY_RUNNING' };
+        this.running.reconcile = true;
+        try {
+            const r = await reconcileReservations(this.prisma, { now: this.clock(), limit: 500 });
+            if (r.settled || r.freed) logger.info(r, '[StoreRewardsWorker] applied vouchers reconciled');
+            return r;
+        } catch (err) {
+            if (notInstalled(err)) return { skipped: 'NOT_INSTALLED' };
+            logger.error({ err: err && err.message }, '[StoreRewardsWorker] reconcile tick failed');
+            return { failed: true };
+        } finally {
+            this.running.reconcile = false;
+        }
     }
 
     /** Run the draw for every business that has it switched on. */

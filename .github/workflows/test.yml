@@ -303,6 +303,10 @@ jobs:
         # Store rewards (phase A): the eight StoreReward* tables. Mirrors the
         # release chain (npm run release); after db push every statement no-ops.
         run: node infra/install-store-rewards-overlay.js
+      - name: Install store rewards apply-at-checkout overlay
+        # Store rewards (phase C): the voucher reservation columns on
+        # StoreRewardGrant. Mirrors the release chain, after the overlay above.
+        run: node infra/install-store-rewards-apply-overlay.js
 
       - name: Install provider-observation claim (§WP-I cross-path single use)
         run: node infra/install-provider-observation-claim.js

@@ -12,6 +12,7 @@ const { StoreRewardsError, getLimits, updateLimits } = require('../services/stor
 const program = require('../services/storeRewards/programService');
 const progress = require('../services/storeRewards/progressService');
 const redemption = require('../services/storeRewards/redemptionService');
+const checkout = require('../services/storeRewards/checkoutService');
 const draws = require('../services/storeRewards/drawService');
 const engine = require('../services/storeRewards/engine');
 
@@ -186,6 +187,31 @@ const myGrantQuote = wrap('myGrantQuote', async (req, res) => {
     res.json({ success: true, quote });
 });
 
+/**
+ * Apply one of the caller's vouchers to one of the caller's unpaid cedi orders.
+ * Body: { orderId }. Header: Idempotency-Key. No amount is read from the client:
+ * the server works the discount out and changes the order total itself.
+ */
+const myGrantApply = wrap('myGrantApply', async (req, res) => {
+    const orderId = req.body && typeof req.body.orderId === 'string' ? req.body.orderId.trim() : '';
+    if (!orderId || orderId.length > 64) return res.status(400).json({ success: false, code: 'INVALID_VALUE', message: 'orderId is required.' });
+    const key = req.get('Idempotency-Key');
+    const applied = await checkout.applyToOrder(prismaOf(req), { userId: req.user.id, grantId: req.params.grantId, orderId, idempotencyKey: key ? key.trim() : '' });
+    res.status(applied.replayed ? 200 : 201).json({ success: true, applied });
+});
+
+/** Let a voucher go from an order that is still unpaid. */
+const myGrantRelease = wrap('myGrantRelease', async (req, res) => {
+    const released = await checkout.releaseFromOrder(prismaOf(req), { userId: req.user.id, grantId: req.params.grantId });
+    res.json({ success: true, released });
+});
+
+/** The store's view of the voucher on one of its orders. */
+const businessOrderReward = wrap('businessOrderReward', async (req, res) => {
+    const out = await checkout.rewardOnOrder(prismaOf(req), { businessProfileId: req.params.businessId, orderId: req.params.orderId });
+    res.json({ success: true, orderReward: out });
+});
+
 const myDraw = wrap('myDraw', async (req, res) => {
     const draw = await draws.getCustomerDrawStatus(prismaOf(req), { userId: req.user.id, businessProfileId: req.params.businessId });
     res.json({ success: true, draw });
@@ -246,7 +272,7 @@ const adminRevokeGrant = wrap('adminRevokeGrant', async (req, res) => {
 module.exports = {
     getProgram, saveProgram, createReward, updateReward, archiveReward, createRule, updateRule, archiveRule,
     redeem, listBusinessGrants, revokeBusinessGrant, listCustomers,
-    myProgress, myStores, myGrants, myGrantCode, myGrantQuote, myDraw, getPreferences, savePreferences,
+    myProgress, myStores, myGrants, myGrantCode, myGrantQuote, myGrantApply, myGrantRelease, businessOrderReward, myDraw, getPreferences, savePreferences,
     adminGetLimits, adminUpdateLimits, adminRunDraw, adminListDraws, adminRevokeGrant,
     intParam,
 };

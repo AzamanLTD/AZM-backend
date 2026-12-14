@@ -8,7 +8,11 @@
 //   Customer side   /me/...                      always the caller's own data. GET
 //                   /me/grants/:grantId/quote?orderId= prices a voucher against
 //                   the caller's own unpaid cedi order (a quote: it reserves and
-//                   writes nothing; the till uses the voucher up).
+//                   writes nothing). POST /me/grants/:grantId/apply {orderId}
+//                   with an Idempotency-Key applies it: the server reserves the
+//                   voucher and takes the discount off the order total before
+//                   payment; DELETE the same path lets it go while unpaid. The
+//                   order being paid uses it up; the till can also use it up.
 //   Admin side      /admin/...                   an admin with platform.settings.
 //
 // Rights reuse the existing keys (the delegation model has no rewards key
@@ -39,6 +43,7 @@ router.post  ('/business/:businessId/redeem',                    protect, requir
 router.get   ('/business/:businessId/grants',                    protect, requireLoyaltyStaff(VIEW_RIGHTS),   ctrl.listBusinessGrants);
 router.post  ('/business/:businessId/grants/:grantId/revoke',    protect, requireLoyaltyStaff(MANAGE_RIGHTS), ctrl.revokeBusinessGrant);
 router.get   ('/business/:businessId/customers',                 protect, requireLoyaltyStaff(VIEW_RIGHTS),   ctrl.listCustomers);
+router.get   ('/business/:businessId/orders/:orderId/reward',    protect, requireLoyaltyStaff(REDEEM_RIGHTS), ctrl.businessOrderReward);
 
 // ── Customer side ───────────────────────────────────────────────────────────
 router.get   ('/me/stores',                       protect, ctrl.myStores);
@@ -47,6 +52,8 @@ router.get   ('/me/stores/:businessId/draw',      protect, ctrl.myDraw);
 router.get   ('/me/grants',                       protect, ctrl.myGrants);
 router.post  ('/me/grants/:grantId/code',         protect, ctrl.myGrantCode);
 router.get   ('/me/grants/:grantId/quote',        protect, ctrl.myGrantQuote);
+router.post  ('/me/grants/:grantId/apply',        protect, ctrl.myGrantApply);
+router.delete('/me/grants/:grantId/apply',        protect, ctrl.myGrantRelease);
 router.get   ('/me/preferences',                  protect, ctrl.getPreferences);
 router.put   ('/me/preferences',                  protect, ctrl.savePreferences);
 

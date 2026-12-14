@@ -128,6 +128,7 @@ describe('WP-D packaging — the claim table is installed by the real release pa
             'infra/install-business-bookmark-overlay.js',
             'infra/install-business-recommendation-feedback-overlay.js',
             'infra/install-store-rewards-overlay.js',
+            'infra/install-store-rewards-apply-overlay.js',
         ];
         expect(chain.slice(0, expectedExact.length)).toEqual(expectedExact);
         // Additions are inserted BETWEEN the overlays and the auth installer:
