@@ -50,6 +50,7 @@
 //   • TransitBooking.customerId nullable, TransitSeatHold.soldById and
 //     GlobalSettings.rideCounterSmsEnabled (the station counter,
 //     infra/lib/rideCounterDdl.js)
+//   • BusinessCategory value FUEL (the Fuel vertical, infra/lib/fuelCategoryDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -411,6 +412,11 @@ STATEMENTS.push(...require('./lib/rideSettlementDdl').RIDE_SETTLEMENT_DDL);
 // TransitSeatHold.soldById, GlobalSettings.rideCounterSmsEnabled (false).
 // See infra/lib/rideCounterDdl.js.
 STATEMENTS.push(...require('./lib/rideCounterDdl').RIDE_COUNTER_DDL);
+
+// ── Fuel: the fifth vertical (2026-12-13) ───────────────────────────────────
+// BusinessCategory gains FUEL. One autocommitted ALTER TYPE ... ADD VALUE IF
+// NOT EXISTS (never inside a transaction block). See infra/lib/fuelCategoryDdl.js.
+STATEMENTS.push(...require('./lib/fuelCategoryDdl').FUEL_CATEGORY_DDL);
 
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction

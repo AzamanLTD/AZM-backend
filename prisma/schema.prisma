@@ -314,6 +314,7 @@ enum BusinessCategory {
   FINANCIAL_SERVICES
   OTHER
   HOSPITALITY
+  FUEL
 }
 
 // B-14 (2026-06-28): category image lookup — one image URL per category

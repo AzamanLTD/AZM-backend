@@ -9,11 +9,13 @@
 // =============================================================================
 
 const { findOwnedBusiness } = require('./ownedBusiness');
+const categoryAvailability = require('./businessCategoryAvailability');
 
 const VALID_CATEGORIES = new Set([
     'FREELANCE_SERVICES', 'RETAIL', 'FOOD_BEVERAGE', 'TECHNOLOGY', 'REAL_ESTATE',
     'EDUCATION', 'HEALTH_WELLNESS', 'ENTERTAINMENT', 'LOGISTICS',
-    'FINANCIAL_SERVICES', 'OTHER', 'HOSPITALITY' // Workstream D: Prisma-enum parity (see businessSchemas.js note)
+    'FINANCIAL_SERVICES', 'OTHER', 'HOSPITALITY', // Workstream D: Prisma-enum parity (see businessSchemas.js note)
+    'FUEL' // the Fuel vertical; storable only once the enum value exists (businessCategoryAvailability.js)
 ]);
 
 // Fields a business owner may self-edit after registration.
@@ -46,10 +48,21 @@ const MAX_OFFERED_CATEGORIES = 8;
 // plain message-regex classifier silently misses new validation messages
 // (exactly how the primary/offering overlap error leaked out as a 500).
 class ProfileValidationError extends Error {
-    constructor(message) {
+    constructor(message, code) {
         super(message);
         this.name = 'ProfileValidationError';
         this.statusCode = 400;
+        if (code) this.code = code;
+    }
+}
+
+// A category the code knows but the database cannot store yet (FUEL before its
+// enum value is installed) is refused here with a clear 400, never sent to
+// Postgres where it would fail as a 500. See businessCategoryAvailability.js.
+async function _assertStorable(prisma, categories) {
+    const missing = await categoryAvailability.unavailableCategories(prisma, categories.filter(Boolean));
+    if (missing.length) {
+        throw new ProfileValidationError(categoryAvailability.unavailableMessage(missing[0]), 'CATEGORY_NOT_AVAILABLE');
     }
 }
 
@@ -143,6 +156,7 @@ const registerBusiness = async (prisma, {
     // registration (never a silent drop); deduped; never repeats the
     // effective primary category; [] is a valid no-offerings state.
     const offered = _validateOfferedCategories(offeredCategories, cat);
+    await _assertStorable(prisma, [cat, ...offered]);
     const businessProfile = await prisma.businessProfile.create({
         data: {
             userId,
@@ -189,6 +203,13 @@ const getBusinessProfile = async (prisma, { bizId, userId, businessProfileId }) 
 // =============================================================================
 const searchBusinesses = async (prisma, { query, category, verified, limit, cursor, subcategory, priceRange, minRating, sort, viewerId }) => {
     const take = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
+
+    // A category filter the database cannot store yet matches nothing; asking
+    // Postgres for it would be an error. See businessCategoryAvailability.js.
+    if (category && VALID_CATEGORIES.has(category)
+        && !(await categoryAvailability.isCategoryAvailable(prisma, category))) {
+        return { rows: [], hasMore: false, nextCursor: null };
+    }
 
     // Names that must never appear in the public marketplace feed (test/seed accounts).
     const EXCLUDED_NAMES = ['test portal biz', 'azaman', 'test chop bar', 'az-qa transit test co'];
@@ -318,6 +339,12 @@ const getSubcategories = async (prisma, { parentWire } = {}) => {
 // (services/ownedBusiness: oldest by createdAt, then id). The lock used to
 // take whichever of the owner's rows PostgreSQL read first.
 const updateBusinessProfile = async (prisma, { businessProfileId = null, userId, updates }) => {
+    // A category the database cannot store yet is refused before any lock is taken.
+    await _assertStorable(prisma, [
+        VALID_CATEGORIES.has(updates && updates.category) ? updates.category : null,
+        ...(updates && Array.isArray(updates.offeredCategories)
+            ? updates.offeredCategories.filter((c) => VALID_CATEGORIES.has(c)) : []),
+    ]);
     // CONCURRENCY CONTRACT (review pass on 46d0b5d): two concurrent PATCHes
     // can each read the OLD row, each pass the final-profile validation,
     // and each commit its own column — leaving the stored profile with
