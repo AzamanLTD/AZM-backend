@@ -17,6 +17,14 @@ const _withStatus = async (fn) => {
     }
 };
 
+// A typed cedi amount that fails to parse is a 400, not a 500.
+const _cedi = (fn) => {
+    try { return fn(); } catch (err) {
+        if (err && Number.isInteger(err.httpStatus) && !err.statusCode) err.statusCode = err.httpStatus;
+        throw err;
+    }
+};
+
 class TransitOpsService {
     constructor(prisma) {
         this.prisma = prisma;
@@ -165,12 +173,16 @@ class TransitOpsService {
 
     // ═══ FLEET MANAGEMENT ═════════════════════════════════════════════════════
 
-    async createMaintenanceRecord({ businessProfileId, vehicleId, type, scheduledDate, description, cost, odometer, serviceProvider, notes }) {
+    async createMaintenanceRecord({ businessProfileId, vehicleId, type, scheduledDate, description, cost, costGhs, odometer, serviceProvider, notes }) {
         const vehicle = await this.prisma.transitVehicle.findFirst({
             where: { id: vehicleId, businessProfileId },
             select: { id: true },
         });
         if (!vehicle) throw new Error('Vehicle not found for this business.');
+
+        // The cost in cedis (authoritative), stored as typed; never converted.
+        const { parseCediAmount, isSent } = require('../cediAmount');
+        const cediCost = isSent(costGhs) ? _cedi(() => parseCediAmount(costGhs, 'The cost', { allowZero: true })) : null;
 
         // VehicleMaintenance uses `description` not `notes`; merge if both provided
         const finalDescription = description || notes;
@@ -182,6 +194,7 @@ class TransitOpsService {
                 scheduledDate: new Date(scheduledDate),
                 description: finalDescription,
                 cost: parseFloat(cost) || 0,
+                costGhs: cediCost,
                 odometerAtService: odometer ? parseInt(odometer) : null,
                 serviceProvider,
                 status: 'SCHEDULED',
@@ -202,7 +215,7 @@ class TransitOpsService {
         });
     }
 
-    async updateMaintenanceStatus(maintenanceId, { status, completedDate, actualCost, notes, performedBy }, businessProfileId) {
+    async updateMaintenanceStatus(maintenanceId, { status, completedDate, actualCost, costGhs, notes, performedBy }, businessProfileId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         const maintenance = await this.prisma.vehicleMaintenance.findFirst({
             where: { id: maintenanceId, businessProfileId },
@@ -210,7 +223,10 @@ class TransitOpsService {
         });
         if (!maintenance) throw new Error('Maintenance record not found.');
 
+        const { parseCediAmount, isSent } = require('../cediAmount');
         const updates = { status };
+        // The cost in cedis can be set or corrected at any status.
+        if (isSent(costGhs)) updates.costGhs = _cedi(() => parseCediAmount(costGhs, 'The cost', { allowZero: true }));
         if (status === 'COMPLETED') {
             updates.completedDate = completedDate ? new Date(completedDate) : new Date();
             if (actualCost) updates.cost = parseFloat(actualCost);

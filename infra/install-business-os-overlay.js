@@ -53,6 +53,8 @@
 //   • BusinessCategory value FUEL (the Fuel vertical, infra/lib/fuelCategoryDdl.js)
 //   • BusinessProfile.brandAccentColor and brandNeutralColor, nullable hex
 //     (the Studio brand kit, infra/lib/brandColoursDdl.js)
+//   • CargoParcel.priceGhs and CargoParcel.priceUsdc nullable (parcel prices in
+//     cedis, infra/lib/cargoCediDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -697,6 +699,11 @@ STATEMENTS.push(`DO $$ BEGIN
       ALTER TABLE "TransitRouteTemplate" ADD CONSTRAINT "TransitRouteTemplate_vehicleId_fkey" FOREIGN KEY ("vehicleId") REFERENCES "TransitVehicle"("id") ON DELETE SET NULL;
     END IF;
   END $$;`);
+
+// ── Ride: parcel prices in cedis (2026-12-14) ───────────────────────────────
+// CargoParcel.priceGhs (nullable) and CargoParcel.priceUsdc nullable. Each
+// step reads the catalogue first. See infra/lib/cargoCediDdl.js.
+STATEMENTS.push(...require('./lib/cargoCediDdl').CARGO_CEDI_DDL);
 
 // ── Module 05: CargoParcel.proofOfDeliveryUrl ────────────────────────────────
 STATEMENTS.push('ALTER TABLE "CargoParcel" ADD COLUMN IF NOT EXISTS "proofOfDeliveryUrl" TEXT;');

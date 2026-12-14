@@ -1737,8 +1737,26 @@ router.post('/transit/cargo', requirePermission('transit.cargo.manage'), wrap(as
     const bpId = await getBusinessProfileId(req);
     const {
         transitTripId, senderName, senderPhone, receiverName, receiverPhone,
-        receiverAddress, description, weightKg, priceUsdc, fragile, notes,
+        receiverAddress, description, weightKg, priceUsdc, priceGhs, fragile, notes,
     } = req.body;
+    // Cedi first: a parcel's price is entered in cedis (priceGhs). priceUsdc is
+    // the legacy figure and is only stored when sent; nothing is converted.
+    const { parseCediAmount, isSent } = require('../services/cediAmount');
+    let parcelPriceGhs = null;
+    if (isSent(priceGhs)) {
+        try {
+            parcelPriceGhs = parseCediAmount(priceGhs, 'The parcel price', { allowZero: true });
+        } catch (e) {
+            return res.status(400).json({ success: false, code: e.code, message: e.message });
+        }
+    }
+    const legacyUsdc = isSent(priceUsdc) ? parseFloat(priceUsdc) : null;
+    if (legacyUsdc !== null && !Number.isFinite(legacyUsdc)) {
+        return res.status(400).json({ success: false, message: 'priceUsdc must be a number' });
+    }
+    if (parcelPriceGhs === null && legacyUsdc === null) {
+        return res.status(400).json({ success: false, code: 'CEDI_AMOUNT_INVALID', message: 'The parcel price is required, in cedis.' });
+    }
     const trip = await prisma.transitTrip.findFirst({
         where: { id: transitTripId, businessProfileId: bpId },
     });
@@ -1748,10 +1766,34 @@ router.post('/transit/cargo', requirePermission('transit.cargo.manage'), wrap(as
             transitTripId, businessProfileId: bpId,
             senderName, senderPhone, receiverName, receiverPhone,
             receiverAddress, description,
-            weightKg: parseFloat(weightKg), priceUsdc: parseFloat(priceUsdc),
+            weightKg: parseFloat(weightKg), priceUsdc: legacyUsdc, priceGhs: parcelPriceGhs,
             fragile: fragile === true || fragile === 'true', notes,
         },
     });
+    res.json({ success: true, parcel });
+}));
+
+// PATCH /api/business-os/transit/cargo/:id — set the parcel's price in cedis
+// (also clears the dash on a parcel entered before cedi prices).
+router.patch('/transit/cargo/:id', requirePermission('transit.cargo.manage'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const { parseCediAmount, isSent } = require('../services/cediAmount');
+    if (!isSent(req.body.priceGhs)) {
+        return res.status(400).json({ success: false, code: 'CEDI_AMOUNT_INVALID', message: 'priceGhs is required.' });
+    }
+    let priceGhs;
+    try {
+        priceGhs = parseCediAmount(req.body.priceGhs, 'The parcel price', { allowZero: true });
+    } catch (e) {
+        return res.status(400).json({ success: false, code: e.code, message: e.message });
+    }
+    const result = await prisma.cargoParcel.updateMany({
+        where: { id: req.params.id, businessProfileId: bpId },
+        data: { priceGhs },
+    });
+    if (!result.count) return res.status(404).json({ success: false, message: 'Parcel not found' });
+    const parcel = await prisma.cargoParcel.findFirst({ where: { id: req.params.id, businessProfileId: bpId } });
     res.json({ success: true, parcel });
 }));
 
@@ -2483,8 +2525,16 @@ router.get('/restaurant/recipes', requirePermission('restaurant.inventory.view')
         where: { businessProfileId: bpId },
         include: { recipeIngredients: { include: { inventoryItem: true } } },
     });
+    // The dish's price in cedis: the merchant's confirmed cedi price, an exact
+    // 2dp string through the same resolver the till uses. null when the dish has
+    // no cedi price (shown as a dash); never derived from priceUsdc.
+    const priceService = require('../services/businessPriceService');
+    const resolvedGhs = await priceService.resolveEffectiveGhsPrices(prisma, products.map(p => p.id));
     const withCost = products.map(p => ({
         id: p.id, name: p.name, priceUsdc: p.priceUsdc,
+        priceGhs: resolvedGhs.get(p.id)
+            ? priceService.pesewasToGhsString(priceService.toPesewas(resolvedGhs.get(p.id).amountExact))
+            : null,
         ingredients: p.recipeIngredients.map(ri => ({
             id: ri.id, inventoryItemId: ri.inventoryItemId,
             inventoryItemName: ri.inventoryItem.name, unit: ri.inventoryItem.unit,

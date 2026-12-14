@@ -6528,7 +6528,11 @@ model CargoParcel {
   receiverAddress    String?
   description        String
   weightKg           Float
-  priceUsdc          Decimal     @db.Decimal(20, 8)
+  // Legacy USDC price; NULL on a parcel priced only in cedis (never 0).
+  priceUsdc          Decimal?    @db.Decimal(20, 8)
+  // The parcel's price in cedis, exact 2dp, authoritative. NULL on a parcel
+  // entered before cedi prices. Installer: infra/lib/cargoCediDdl.js.
+  priceGhs           Decimal?    @db.Decimal(20, 2)
   fragile            Boolean     @default(false)
   notes              String?
   status             CargoStatus @default(PENDING)
