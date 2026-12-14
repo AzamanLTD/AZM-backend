@@ -34,6 +34,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const kycLimit = require('../services/kycLimitService');
 
 // The BASELINE the product requires: identity is not demanded at first login,
 // but it IS required the moment a user starts a money-moving action - funding
@@ -98,8 +99,23 @@ function refusalFor(kycStatus, action) {
 
 /**
  * @param {string} action - the gated action this route performs, e.g. 'withdraw'
+ * @param {object} [opts]
+ * @param {object} [opts.limit] - LIMIT-BASED KYC (owner decision, 14 Dec 2026).
+ *   Present only on the cedi routes the owner opened to unverified accounts:
+ *   an UNVERIFIED or PENDING account is let through while it stays inside the
+ *   admin-set caps (services/kycLimitService), instead of being refused.
+ *     kind     'pay' | 'deposit'  which running total the request adds to
+ *     resolve  async (req, prisma) => { currency, amountGhs } | null
+ *              The cedi amount as the SERVER knows it (a stored order or
+ *              escrow row; for a deposit, the amount being asked for). null
+ *              amountGhs = not known before the transaction, so only "some
+ *              room left" is checked here and the transaction checks the
+ *              exact figure. A currency other than 'GHS', or null, keeps the
+ *              route's hard KYC refusal: USDC is never opened by a cap.
+ *   Without opts.limit the route is hard-gated exactly as before.
  */
-function requireKyc(action) {
+function requireKyc(action, opts = {}) {
+    const limitOpts = opts && opts.limit ? opts.limit : null;
     const actionName = String(action || '').toLowerCase();
 
     return async function kycGate(req, res, next) {
@@ -148,6 +164,46 @@ function requireKyc(action) {
         const status = liveUser.kycStatus || 'UNVERIFIED';
         if (status === 'VERIFIED') {
             return next();
+        }
+
+        if (limitOpts && kycLimit.LIMITED_STATUSES.includes(status)) {
+            let target = null;
+            try {
+                target = await limitOpts.resolve(req, req.app.get('prisma'));
+            } catch (err) {
+                logger.error({ err }, '[requireKyc] limit target lookup failed');
+                return res.status(503).json({
+                    success: false,
+                    message: 'Identity check unavailable. Try again.',
+                });
+            }
+            if (target && target.currency === 'GHS') {
+                try {
+                    await kycLimit.checkLimit(req.app.get('prisma'), {
+                        userId: req.user.id,
+                        kind: limitOpts.kind,
+                        amountGhs: target.amountGhs === undefined ? null : target.amountGhs,
+                        kycStatus: status,
+                    });
+                    return next();
+                } catch (err) {
+                    if (err instanceof kycLimit.KycLimitError) {
+                        logger.info(
+                            { userId: req.user.id, action: actionName, code: err.code },
+                            '[requireKyc] refused: outside the unverified limit',
+                        );
+                        return res.status(err.httpStatus).json({
+                            ...kycLimit.refusalBody(err),
+                            requiredFor: actionName,
+                        });
+                    }
+                    logger.error({ err }, '[requireKyc] limit check failed');
+                    return res.status(503).json({
+                        success: false,
+                        message: 'Identity check unavailable. Try again.',
+                    });
+                }
+            }
         }
 
         const refusal = refusalFor(status, actionName);

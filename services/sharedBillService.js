@@ -940,6 +940,12 @@ async function settleShare(tx, { tab, bill, share, payerId, request = null, busi
     const fee = q2(amount.times(pct));
     const businessReceives = amount.minus(fee);
 
+    // LIMIT-BASED KYC: an account whose identity is not verified may pay only
+    // inside the admin-set caps, checked here under a per-account lock.
+    await require('./kycLimitService').assertFundingAllowedTx(tx, {
+        userId: payerId, currency: 'GHS', amountGhs: amount.toFixed(2),
+    });
+
     const debited = await tx.user.updateMany({
         where: { id: payerId, nativeGhsBalance: { gte: amount } },
         data: { nativeGhsBalance: { decrement: amount } },

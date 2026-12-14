@@ -1035,6 +1035,29 @@ The audit row surfaces in **Account Activity** via
 Returns `{ kyc: { kycStatus, legalName } }`. `kycStatus ∈ {UNVERIFIED,
 PENDING, VERIFIED, REJECTED}`.
 
+Limit-based KYC (14 Dec 2026) adds, to the same `kyc` object, the cedi
+limit state of the account. All are decimal strings, or `null` when not
+known (never `0` for unknown):
+`limitApplies` (`true` for UNVERIFIED and PENDING; `false` for VERIFIED
+and REJECTED; `null` unknown), `limit` (rolling 30-day cap), `used`
+(paid in the last 30 days, from the server journal), `remaining` (the
+most that can be paid now: the smaller of the per-payment cap and what is
+left of the 30 days), `perTransactionLimit`, `limitWindowDays` (30),
+`limitCurrency` (`GHS`).
+
+**Who may do what.** A VERIFIED account (and an ADMIN) is never limited.
+An UNVERIFIED or PENDING account may pay and deposit in CEDIS inside two
+admin-set caps (money settings `kycUnverifiedPerTransactionGhs`, default
+`200.00`, and `kycUnverifiedRolling30DayGhs`, default `1000.00`); payments
+and deposits are totalled separately. Over a cap the request is refused
+`403` with `code: "KYC_LIMIT_EXCEEDED"` and `reason`
+(`PER_TRANSACTION` | `ROLLING_30_DAY`), `cap`, `used`, `remaining`,
+`perTransactionLimit`, `rolling30DayLimit`, `windowDays`, `currency`,
+`kycStatus`, `requiredFor` and `kycUrl` (an app link hint). Still
+VERIFIED-only, exactly as before: withdrawals and payouts, P2P, trades,
+susu, every USDC payment, and the seller flows. REJECTED stays refused
+(`KYC_REJECTED`).
+
 ### `POST /kyc/submit` (auth, multipart)
 Form: `legalName`, `idType`, `idNumber`, plus up to 2 image files
 under the `idImages` key (front + optional back). Files pass through

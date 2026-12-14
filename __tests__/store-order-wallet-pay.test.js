@@ -32,7 +32,7 @@ const flush = async () => { for (let i = 0; i < 4; i++) await new Promise((r) =>
 function makeDb() {
     const db = {
         user: table([
-            { id: 10, availableBalance: 100, escrowLockedBalance: 0, disputeEscrowBalance: 0, banStatus: 'ACTIVE' },
+            { id: 10, kycStatus: 'VERIFIED', availableBalance: 100, escrowLockedBalance: 0, disputeEscrowBalance: 0, banStatus: 'ACTIVE' },
             { id: 20, availableBalance: 0, escrowLockedBalance: 0, disputeEscrowBalance: 0, banStatus: 'ACTIVE' },
         ]),
         businessProfile: table([{ id: 'bp-1', userId: 20, businessName: 'Kofi Bakery', isSuspended: false }]),

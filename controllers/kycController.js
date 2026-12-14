@@ -7,8 +7,10 @@
 //   GET  /api/kyc/status           — Current KYC status for authenticated user
 //   POST /api/kyc/admin/override   — Admin manual approve/reject (admin-only)
 
-/**
 const logger = require('../src/config/logger');
+const kycLimit = require('../services/kycLimitService');
+
+/**
  * 1. INITIALIZE KYC SESSION
  * Creates a Dojah verification session and returns the widget URL
  * for the frontend to open in a WebView.
@@ -119,6 +121,12 @@ exports.getKycStatus = async (req, res) => {
             return res.status(404).json({ success: false, message: result.message });
         }
 
+        // Limit-based KYC (additive): what an unverified account may still pay.
+        // Every figure is null when it is not known, never 0; `limitApplies`
+        // says whether a cap governs the account at all (false: verified, or
+        // blocked). Cedi decimal strings.
+        const standing = await kycLimit.describeForUser(req.app.get('prisma'), userId);
+
         res.status(200).json({
             success: true,
             kyc: {
@@ -126,7 +134,14 @@ exports.getKycStatus = async (req, res) => {
                 legalName: result.legalName,
                 idType: result.idType,
                 idNumber: result.idNumber,
-                canReinitialize: result.canReinitialize
+                canReinitialize: result.canReinitialize,
+                limitApplies: standing.applies,
+                limit: standing.limit,
+                used: standing.used,
+                remaining: standing.remaining,
+                perTransactionLimit: standing.perTransactionLimit,
+                limitWindowDays: standing.windowDays,
+                limitCurrency: standing.currency,
             }
         });
     } catch (error) {

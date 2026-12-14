@@ -515,6 +515,8 @@ describe('a USDC escrow is untouched by all of this', () => {
     test('a row with no currency funds from USDC exactly as before (no cedi postings)', async () => {
         const db = await world({ wallet: '50.00' });
         user(db, BUYER).availableBalance = D('100');
+        // Paying in USDC needs a verified identity (limit-based KYC opens cedi only).
+        user(db, BUYER).kycStatus = 'VERIFIED';
         db.systemProfitFees.rows.push({ id: 1, balance: D(0) });
         db.smartEscrow.rows.push({ id: 'usdc-1', ticketId: 'tk-u', payerId: BUYER, payeeId: MERCHANT, amountUsdc: D('40'), feeUsdc: D('0.2'), status: 'DRAFT', currency: null });
         await fund(db, 'usdc-1');

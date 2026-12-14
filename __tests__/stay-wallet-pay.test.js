@@ -63,7 +63,7 @@ function makeDb({ balance = 500 } = {}) {
         hotelRateOverride: table([]),
         reservation: table([]),
         user: table([
-            { id: 10, availableBalance: balance, escrowLockedBalance: 0, disputeEscrowBalance: 0, banStatus: 'ACTIVE' },
+            { id: 10, kycStatus: 'VERIFIED', availableBalance: balance, escrowLockedBalance: 0, disputeEscrowBalance: 0, banStatus: 'ACTIVE' },
             { id: 20, availableBalance: 0, escrowLockedBalance: 0, disputeEscrowBalance: 0, banStatus: 'ACTIVE' },
         ]),
         ticket: table([]),

@@ -272,6 +272,10 @@ const _fundBookingEscrowTx = async (tx, {
         };
     }
 
+    // LIMIT-BASED KYC: paying in USDC needs a verified identity; the cap only
+    // opens cedi payments, so a limited account is refused here.
+    await require('./kycLimitService').assertFundingAllowedTx(tx, { userId: payerId, currency: 'USDC' });
+
     const payer = await tx.user.findUnique({ where: { id: payerId }, select: { availableBalance: true } });
     if (!payer) throw new Error('Payer not found.');
     const debit = await tx.user.updateMany({

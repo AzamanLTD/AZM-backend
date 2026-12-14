@@ -15,6 +15,7 @@ const hotelCtrl = require('../controllers/hotelMarketplaceController');
 const { require2FA } = require('../middleware/require2FA');
 const { checkBan } = require('../middleware/banGuardMiddleware');
 const { requireKyc } = require('../middleware/requireKyc');
+const kycTargets = require('../middleware/kycLimitTargets');
 
 // Wallet pay at booking (payWith: 'WALLET') moves money, so it also needs an
 // active (unbanned) account and the KYC 'pay' gate — the same gates as escrow
@@ -37,7 +38,7 @@ const requireIdempotencyKey = (req, res, next) => {
 };
 const walletPayGates = [
     whenPayingWithWallet(checkBan),
-    whenPayingWithWallet(requireKyc('pay')),
+    whenPayingWithWallet(requireKyc('pay', { limit: { kind: 'pay', resolve: kycTargets.cediPaymentTarget } })),
     whenPayingWithWallet(requireIdempotencyKey),
 ];
 const { idempotency } = require('../middleware/idempotency');

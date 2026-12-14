@@ -190,6 +190,11 @@ exports.fundEscrow = async (req, res) => {
         if (err.code === 'ESCROW_ALREADY_FUNDED' || err.code === 'ESCROW_STATE_CHANGED') {
             return res.status(409).json({ success: false, code: err.code, message: err.message });
         }
+        // Limit-based KYC: refused inside the funding transaction, so nothing
+        // was committed. 4xx releases the idempotency key.
+        if (err && err.name === 'KycLimitError') {
+            return res.status(err.httpStatus).json(require('../services/kycLimitService').refusalBody(err));
+        }
         // Cedi escrows. Each of these provably committed nothing (refused
         // before the transaction, or rolled back inside it).
         if (err.code === escrowService.NATIVE_GHS_PURCHASE_DISABLED) {

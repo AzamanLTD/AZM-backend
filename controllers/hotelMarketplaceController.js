@@ -404,7 +404,7 @@ exports.createHotelReservation = async (req, res) => {
             // Our own refusals carry a code and an HTTP status.
             if (code && !/^P\d{4}$/.test(code) && Number.isInteger(err.httpStatus) && err.httpStatus >= 400 && err.httpStatus < 500) {
                 // STAY_TERMS_CHANGED / _NOT_SHOWN carry the terms in force, to show.
-                return res.status(err.httpStatus).json({ success: false, code, message: err.message, ...(err.terms ? { terms: err.terms } : {}) });
+                return res.status(err.httpStatus).json({ success: false, code, message: err.message, ...(err.terms ? { terms: err.terms } : {}), ...(err.kycLimit ? err.kycLimit : {}) });
             }
             // Anything else: never a raw database message, and no claim that
             // nothing was charged (the outcome is not proven). A retry with

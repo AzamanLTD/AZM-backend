@@ -334,6 +334,10 @@ const fundEscrow = async (prisma, { escrowId, payerId, financialOperation = null
             throw err;
         }
 
+        // LIMIT-BASED KYC: paying in USDC needs a verified identity. The cap
+        // only opens cedi payments, so a limited account is refused here.
+        await require('./kycLimitService').assertFundingAllowedTx(tx, { userId: payerId, currency: 'USDC' });
+
         // r25 — ATOMIC BALANCE CLAIM: a conditional decrement on the payer
         // row makes the insufficient-balance race deterministic (the DB
         // nonneg CHECK is a secondary invariant, never the guard). Losing

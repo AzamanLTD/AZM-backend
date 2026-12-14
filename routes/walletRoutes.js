@@ -7,6 +7,7 @@
 
 const logger = require('../src/config/logger');
 const { requireKyc } = require('../middleware/requireKyc');
+const kycTargets = require('../middleware/kycLimitTargets');
 const { Prisma } = require('@prisma/client');
 const ledger = require('../services/ledgerService');
 const _exact = (n) => (n instanceof Prisma.Decimal ? n.toFixed(8) : Number(n).toFixed(8));
@@ -182,7 +183,7 @@ router.get('/saved',           protect,       walletController.getSavedWallets);
 router.delete('/saved/:id',    protectActive, walletController.deleteSavedWallet);
 
 // Fiat deposit gateway (initialize)
-router.post('/deposit/initialize', protectActive, requireKyc('deposit'), idempotency(), walletController.initializeFiatDeposit);
+router.post('/deposit/initialize', protectActive, requireKyc('deposit', { limit: { kind: 'deposit', resolve: kycTargets.depositTarget({ amountFields: ['amount'], currencyField: 'currency' }) } }), idempotency(), walletController.initializeFiatDeposit);
 
 // Polygon deposit address (Phase C: Tatum HD wallet derivation)
 router.get('/deposit-address/polygon', protect, walletController.getPolygonDepositAddress);
