@@ -142,6 +142,8 @@ router.get('/discover', wrap(async (req, res) => {
             category: true,
             logoUrl: true,
             coverPhotoUrl: true,
+            brandAccentColor: true,
+            brandNeutralColor: true,
             averageRating: true,
             reviewCount: true,
             description: true,

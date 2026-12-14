@@ -22,7 +22,8 @@ const VALID_CATEGORIES = new Set([
 const UPDATABLE_FIELDS = new Set([
     'businessName', 'description', 'website', 'logoUrl', 'phoneNumber',
     'contactEmail', 'address', 'country', 'category', 'coverPhotoUrl',
-    'adAccentColor', 'offerEscrowProtection', 'offeredCategories',
+    'adAccentColor', 'brandAccentColor', 'brandNeutralColor',
+    'offerEscrowProtection', 'offeredCategories',
     // Table QR dine-in (2026-12-07): owner opt-ins, booleans only.
     'selfServiceDineIn', 'acceptsReservations'
 ]);
@@ -94,6 +95,7 @@ function _validateOfferedCategories(value, primaryCategory) {
 // with leading '#', or null/empty string to clear the override and fall
 // back to the category-default tint.
 const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+const BRAND_COLOUR_FIELDS = new Set(['brandAccentColor', 'brandNeutralColor']);
 
 /** Generate a BIZ-XXXXXXXXX id (literal prefix + 9 digits). */
 const _generateBizId = () =>
@@ -396,6 +398,20 @@ const updateBusinessProfile = async (prisma, { businessProfileId = null, userId,
                     throw new ProfileValidationError('adAccentColor must be a 6-digit hex color like "#FFAA00".');
                 }
                 data.adAccentColor = value;
+                continue;
+            }
+            if (BRAND_COLOUR_FIELDS.has(key)) {
+                // The Studio brand kit's colours. null or '' clears (back to
+                // "never chosen"); anything else must be a six-digit hex and is
+                // stored upper-case. There is no default colour to fall back to.
+                if (value === null || value === '') {
+                    data[key] = null;
+                    continue;
+                }
+                if (typeof value !== 'string' || !HEX_COLOR_RE.test(value)) {
+                    throw new ProfileValidationError(`${key} must be a 6-digit hex color like "#1E6FD9".`);
+                }
+                data[key] = value.toUpperCase();
                 continue;
             }
             if (key === 'offeredCategories') {

@@ -3004,6 +3004,11 @@ model BusinessProfile {
   // inheriting the category-default tint. Hex string e.g. "#FFAA00", null
   // falls back to category tint (existing behavior in collapsible_business_bar.dart).
   adAccentColor     String?            @db.VarChar(7)
+  // Brand colours (14 Dec 2026): the Studio brand kit's two colours, shown on
+  // the storefront and on shared receipts. Six-digit hex such as "#1E6FD9".
+  // null = the owner never chose one; nothing substitutes a default.
+  brandAccentColor  String?            @db.VarChar(7)
+  brandNeutralColor String?            @db.VarChar(7)
 
   // Business stake balance (2026-09-14): the reserable security deposit a
   // business posts; business no-show penalties are deducted from it with a
