@@ -401,6 +401,11 @@ const shutdown = async (signal) => {
         logger.error({ err }, 'Shutdown: pool close error');
     }
 
+    // Send any trace spans still waiting (no-op when tracing is off; never throws).
+    try {
+        await require('./src/observability/tracing').shutdownTracing();
+    } catch (_e) { /* ignore */ }
+
     process.exit(0);
 };
 

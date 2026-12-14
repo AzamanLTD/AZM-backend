@@ -22,6 +22,15 @@ try {
     // dotenv not installed (shouldn't happen, but be safe)
 }
 
+// OpenTelemetry tracing: off unless OTEL_ENABLED is set. Must start before any
+// instrumented module loads, so it sits here with Sentry. It cannot throw.
+let tracing = { enabled: false, spanProcessors: [] };
+try {
+    tracing = require('./src/observability/tracing').startTracing();
+} catch (_e) {
+    // Tracing is optional and must never stop the server from booting.
+}
+
 const Sentry = require('@sentry/node');
 
 if (process.env.SENTRY_DSN) {
@@ -33,6 +42,8 @@ if (process.env.SENTRY_DSN) {
         dsn: process.env.SENTRY_DSN,
         environment: process.env.NODE_ENV || 'production',
         tracesSampleRate,
+        // When OTEL_ENABLED is on, Sentry's spans are also sent to the OTLP collector.
+        ...(tracing.spanProcessors.length ? { openTelemetrySpanProcessors: tracing.spanProcessors } : {}),
     });
     console.log('[Sentry] Initialized for environment:', process.env.NODE_ENV || 'production');
 } else {
