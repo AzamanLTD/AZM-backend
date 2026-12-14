@@ -211,6 +211,54 @@ async function presentRedemption(prisma, grant, now) {
     };
 }
 
+/**
+ * What this voucher would take off one of the customer's own unpaid orders.
+ * A quote only: it reserves nothing and writes nothing, and the voucher is not
+ * used until the till redeems it. Everything is worked out here from the
+ * server's own records (the order's cedi total, the voucher as it was granted,
+ * the platform limits as they are now); the caller sends two ids and no amount.
+ * Cedi only: an order with no cedi total cannot be quoted.
+ */
+async function quoteForOrder(prisma, { userId, grantId, orderId, now = new Date() }) {
+    const limits = await getLimits(prisma);
+    if (limits.killSwitch) throw new StoreRewardsError('REWARDS_DISABLED', 'Rewards are switched off at the moment.', 409);
+    const grant = await prisma.storeRewardGrant.findFirst({ where: { id: grantId, userId } });
+    if (!grant) throw new StoreRewardsError('GRANT_NOT_FOUND', 'Voucher not found.', 404);
+    const status = effectiveStatus(grant, now);
+    if (status !== 'AVAILABLE') throw new StoreRewardsError(`VOUCHER_${status}`, `This voucher is ${status.toLowerCase()}.`, 409);
+    const order = await prisma.businessOrder.findFirst({
+        where: { id: orderId, customerId: userId, businessProfileId: grant.businessProfileId },
+        select: { id: true, status: true, currency: true, amountGhs: true, orderRef: true },
+    });
+    if (!order) throw new StoreRewardsError('ORDER_MISMATCH', 'That order is not yours at the store this voucher is for.', 409);
+    if (order.status !== 'AWAITING_PAYMENT') throw new StoreRewardsError('ORDER_NOT_OPEN', 'A voucher can only be quoted on an order that is waiting for payment.', 409);
+    const total = engine.toPesewas(order.amountGhs === null || order.amountGhs === undefined ? null : String(order.amountGhs));
+    if (order.currency !== 'GHS' || total === null) throw new StoreRewardsError('ORDER_NOT_CEDI', 'Vouchers apply to cedi orders only.', 409);
+    const reward = await prisma.storeReward.findUnique({ where: { id: grant.rewardId } });
+    if (!reward) throw new StoreRewardsError('GRANT_NOT_FOUND', 'Voucher not found.', 404);
+
+    // The cap is the voucher's face value as granted and the platform maximum as
+    // it stands today, and a percentage is held to today's platform percentage.
+    const caps = [engine.toPesewas(String(grant.faceValueCedi)), engine.toPesewas(limits.maxRewardValueCedi)].filter((v) => v !== null);
+    const maxOff = caps.length ? Math.min(...caps) : null;
+    const percent = reward.percentOff === null || reward.percentOff === undefined ? null
+        : Math.min(Number(reward.percentOff), Number(limits.maxPercentOff));
+    const off = engine.discountFor({ ...reward, percentOff: percent }, total, maxOff);
+    let applicable = false;
+    let reason = null;
+    if (off === null) reason = 'AT_THE_TILL'; // a free item or similar: the till works it out
+    else if (off === 0) reason = 'BELOW_MINIMUM';
+    else applicable = true;
+    return {
+        grantId: grant.id, orderId: order.id, orderRef: order.orderRef || null, currency: 'GHS', applicable, reason,
+        orderTotalCedi: engine.fromPesewas(total),
+        discountCedi: off === null ? null : engine.fromPesewas(off),
+        totalAfterCedi: off === null ? null : engine.fromPesewas(total - off),
+        minSpendCedi: presentReward(reward).minSpendCedi, expiresAt: grant.expiresAt,
+        reward: presentReward(reward),
+    };
+}
+
 /** Cancel a voucher (business or admin), with a reason. A used voucher cannot be cancelled. */
 async function revokeGrant(prisma, { grantId, businessProfileId = null, actorUserId, reason, now = new Date() }) {
     const why = String(reason || '').trim();
@@ -263,6 +311,6 @@ async function expireDueGrants(prisma, { now = new Date(), limit = 500 } = {}) {
 }
 
 module.exports = {
-    effectiveStatus, presentGrant, presentReward, listWallet, requestCode, redeem, revokeGrant, listForBusiness, expireDueGrants,
+    effectiveStatus, presentGrant, presentReward, listWallet, requestCode, quoteForOrder, redeem, revokeGrant, listForBusiness, expireDueGrants,
     hashCode, normaliseCode, CODE_LENGTH, PAID_STATUSES,
 };

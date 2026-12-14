@@ -595,6 +595,9 @@ async function handOver(prisma, { businessProfileId, orderId, code, collected, a
             },
         });
         if (claimed.count === 0) fail(409, 'ORDER_CHANGED', 'This order just changed. Refresh and try again.');
+        // Paid at the store and handed over: the order is now a paid one for
+        // store rewards (an escrow order is counted when its payment is held).
+        await require('./storeRewards/orderHooks').afterOrderPaid(prisma, order.id);
     }
     const fresh = await loadOwnOrder(prisma, businessProfileId, order.id);
     notify(fresh, EVENTS.SHOP_ORDER_UPDATED);

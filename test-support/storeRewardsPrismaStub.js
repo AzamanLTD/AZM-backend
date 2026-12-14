@@ -9,7 +9,7 @@
 //   - applies the schema's defaults (uuid, now, literals);
 //   - enforces every @unique and @@unique (P2002, as Prisma does);
 //   - understands the operators the feature uses (in, not, gt/gte/lt/lte,
-//     increment, distinct, orderBy, take/skip);
+//     increment, decrement, distinct, orderBy, take/skip);
 //   - runs a transaction on a snapshot and rolls back when it throws.
 // =============================================================================
 'use strict';
@@ -134,6 +134,7 @@ function createStore(seed = {}) {
     function applyData(table, row, data) {
         for (const [k, v] of Object.entries(data)) {
             if (v && typeof v === 'object' && !isDate(v) && !Array.isArray(v) && 'increment' in v) row[k] = (row[k] || 0) + v.increment;
+            else if (v && typeof v === 'object' && !isDate(v) && !Array.isArray(v) && 'decrement' in v) row[k] = (row[k] || 0) - v.decrement;
             else if (v !== undefined) row[k] = v;
         }
     }

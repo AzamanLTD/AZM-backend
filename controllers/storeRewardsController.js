@@ -178,6 +178,14 @@ const myGrantCode = wrap('myGrantCode', async (req, res) => {
     res.json({ success: true, ...result });
 });
 
+/** What a voucher would take off one of the caller's own unpaid orders. Reads only; the till uses it up. */
+const myGrantQuote = wrap('myGrantQuote', async (req, res) => {
+    const orderId = typeof req.query.orderId === 'string' ? req.query.orderId.trim() : '';
+    if (!orderId || orderId.length > 64) return res.status(400).json({ success: false, code: 'INVALID_VALUE', message: 'orderId is required.' });
+    const quote = await redemption.quoteForOrder(prismaOf(req), { userId: req.user.id, grantId: req.params.grantId, orderId });
+    res.json({ success: true, quote });
+});
+
 const myDraw = wrap('myDraw', async (req, res) => {
     const draw = await draws.getCustomerDrawStatus(prismaOf(req), { userId: req.user.id, businessProfileId: req.params.businessId });
     res.json({ success: true, draw });
@@ -219,12 +227,13 @@ const adminRunDraw = wrap('adminRunDraw', async (req, res) => {
     if (!result.alreadyRun) {
         await audit(prisma, { actorId: req.user.id, actorName: req.user.username, action: 'STORE_REWARD_DRAW_RUN', targetType: 'BUSINESS', targetId: String(businessProfileId), metadata: { weekKey: result.draw.weekKey, status: result.draw.status, skipReason: result.draw.skipReason }, ipAddress: req.ip });
     }
-    res.status(result.alreadyRun ? 200 : 201).json({ success: true, ...result });
+    res.status(result.alreadyRun ? 200 : 201).json({ success: true, ...result, draw: await draws.withWinnerUsernames(prisma, result.draw) });
 });
 
 const adminListDraws = wrap('adminListDraws', async (req, res) => {
-    const list = await draws.listDraws(prismaOf(req), { businessProfileId: req.query.businessProfileId || null });
-    res.json({ success: true, draws: list });
+    const prisma = prismaOf(req);
+    const list = await draws.listDraws(prisma, { businessProfileId: req.query.businessProfileId || null });
+    res.json({ success: true, draws: await draws.withWinnerUsernames(prisma, list) });
 });
 
 const adminRevokeGrant = wrap('adminRevokeGrant', async (req, res) => {
@@ -237,7 +246,7 @@ const adminRevokeGrant = wrap('adminRevokeGrant', async (req, res) => {
 module.exports = {
     getProgram, saveProgram, createReward, updateReward, archiveReward, createRule, updateRule, archiveRule,
     redeem, listBusinessGrants, revokeBusinessGrant, listCustomers,
-    myProgress, myStores, myGrants, myGrantCode, myDraw, getPreferences, savePreferences,
+    myProgress, myStores, myGrants, myGrantCode, myGrantQuote, myDraw, getPreferences, savePreferences,
     adminGetLimits, adminUpdateLimits, adminRunDraw, adminListDraws, adminRevokeGrant,
     intParam,
 };

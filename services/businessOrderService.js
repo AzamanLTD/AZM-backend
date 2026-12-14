@@ -410,6 +410,8 @@ const markDelivered = async (prisma, { orderId, businessProfileId, deliveryNotes
     return order;
 };
 
+const _rewards = () => require('./storeRewards/orderHooks');
+
 const updateOrderStatusFromEscrow = async (prisma, escrowId, escrowStatus) => {
     if (!_ESCROW_TO_ORDER[escrowStatus]) return null;
     const order = await prisma.businessOrder.findFirst({
@@ -424,6 +426,11 @@ const updateOrderStatusFromEscrow = async (prisma, escrowId, escrowStatus) => {
     const transitioned = await prisma.businessOrder.updateMany({ where: { id: order.id, status: order.status }, data });
     if (transitioned.count === 0) return prisma.businessOrder.findUnique({ where: { id: order.id }, select: { id: true, status: true, completedAt: true, cancelledAt: true } });
     const updated = await prisma.businessOrder.findUnique({ where: { id: order.id }, select: { id: true, status: true, completedAt: true, cancelledAt: true, orderRef: true, amountUsdc: true, amountGhs: true, currency: true } });
+    // Store rewards: a paid order may earn the customer a voucher; a refunded
+    // one takes back what only it earned. Fail-soft and idempotent: it can
+    // neither fail nor repeat the order's own transition.
+    if (mapped === 'PAID' || mapped === 'COMPLETED') await _rewards().afterOrderPaid(prisma, order.id);
+    else if (mapped === 'REFUNDED') await _rewards().afterOrderReversed(prisma, order.id);
     if (mapped === 'COMPLETED' && updated?.status === 'COMPLETED') {
         emitWebhookEvent(order.businessProfileId, 'order.completed', {
             orderId: updated.id,

@@ -3375,6 +3375,23 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
         });
     }
 
+    // Store rewards: a paid order may earn a voucher, a cancelled one takes back
+    // what only it earned. Run for the orders now in the requested status (one
+    // already there was handled before, and the keys make a repeat do nothing).
+    // Fail-soft: a rewards problem never changes this response.
+    if (result.count > 0 && ['PAID', 'DELIVERED', 'COMPLETED', 'CANCELLED'].includes(status)) {
+        try {
+            const hooks = require('../services/storeRewards/orderHooks');
+            const moved = await prisma.businessOrder.findMany({ where: { id: { in: orderIds }, businessProfileId: bpId, status, escrowId: null }, select: { id: true }, take: 500 });
+            for (const m of moved) {
+                if (status === 'CANCELLED') await hooks.afterOrderReversed(prisma, m.id);
+                else await hooks.afterOrderPaid(prisma, m.id);
+            }
+        } catch (err) {
+            logger.warn({ err: err && err.message }, '[storeRewards] bulk-status hook failed');
+        }
+    }
+
     // Audit log
     const { logBusinessAudit } = require('../utils/businessAudit');
     await logBusinessAudit(prisma, {
