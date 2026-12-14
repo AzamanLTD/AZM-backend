@@ -22,6 +22,7 @@ const { shelfVisibleWhere, publicStockFields, restockFor } = require('../service
 const roomAvailability = require('../services/hotelRoomAvailability');
 const { withPublicFeatured } = require('../services/marketplace/featuredBusiness');
 const { withPublicDineInSwitches } = require('../services/marketplace/dineInSwitches');
+const { toPublicBusinessMeta } = require('../services/marketplace/publicBusinessProfile');
 
 const usdcOrNull = (value) => {
     if (value == null) return null;
@@ -58,24 +59,6 @@ function toPublicRoom(room) {
     };
 }
 
-function toPublicBusinessMeta(meta) {
-    if (!meta || typeof meta !== 'object') return null;
-    const publicMeta = {};
-    if (Array.isArray(meta.showcaseUrls)) {
-        publicMeta.showcaseUrls = meta.showcaseUrls.filter((url) => typeof url === 'string').slice(0, 20);
-    }
-    if (meta.penaltyPolicy && typeof meta.penaltyPolicy === 'object') {
-        const penaltyPct = Number(meta.penaltyPolicy.penaltyPct);
-        const gracePeriodMins = Number(meta.penaltyPolicy.gracePeriodMins);
-        if (Number.isFinite(penaltyPct) || Number.isFinite(gracePeriodMins)) {
-            publicMeta.penaltyPolicy = {
-                ...(Number.isFinite(penaltyPct) ? { penaltyPct } : {}),
-                ...(Number.isFinite(gracePeriodMins) ? { gracePeriodMins } : {}),
-            };
-        }
-    }
-    return Object.keys(publicMeta).length ? publicMeta : null;
-}
 
 
 // PUBLIC: a failure is logged and answered with a generic message. Without
@@ -112,10 +95,8 @@ async function businessDetail(req, res) {
             isVerified: true,
             isSuspended: true,
             isPausedByOwner: true,
-            kybStatus: true,
             totalEscrows: true,
             completedEscrows: true,
-            totalVolume: true,
             averageRating: true,
             reviewCount: true,
             businessMeta: true,
@@ -187,7 +168,6 @@ async function businessDetail(req, res) {
                 // not published (services/marketplace/featuredBusiness).
                 ...withPublicDineInSwitches(withPublicFeatured(business)),
                 businessMeta: toPublicBusinessMeta(business.businessMeta),
-                totalVolume: Number(business.totalVolume),
                 averageRating: Number(business.averageRating),
                 products,
                 locations: business.locations,

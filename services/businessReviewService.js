@@ -86,10 +86,8 @@ const createReview = async (prisma, {
                 update: {},
                 create: { businessProfileId, customerId: reviewerId }
             });
-            await tx.businessProfile.update({
-                where: { id: businessProfileId },
-                data: { followerCount: { increment: 1 } }
-            });
+            // No counter to bump: BusinessProfile has no followerCount column.
+            // The count is read from BusinessFollower rows.
         } catch (e) {
             // Non-blocking — don't fail the review if the follow fails
         }

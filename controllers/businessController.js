@@ -13,6 +13,7 @@ const businessService = require('../services/businessService');
 const { attachStoryState } = require('../services/marketplace/businessStoryStateService');
 const { withPublicFeatured } = require('../services/marketplace/featuredBusiness');
 const { withPublicDineInSwitches } = require('../services/marketplace/dineInSwitches');
+const { toPublicBusinessProfile } = require('../services/marketplace/publicBusinessProfile');
 const storefrontRenderService = require('../services/storefrontRenderService');
 
 // =============================================================================
@@ -93,7 +94,7 @@ exports.getBusinessByBizId = async (req, res) => {
         // columns (services/marketplace/featuredBusiness).
         // Table QR dine-in: whether the app offers table scanning and Book
         // for this store. Always booleans (false when not switched on).
-        return res.status(200).json({ success: true, business: withPublicDineInSwitches(withPublicFeatured(business)) });
+        return res.status(200).json({ success: true, business: toPublicBusinessProfile(withPublicDineInSwitches(withPublicFeatured(business))) });
     } catch (err) {
         logger.error({ err: err }, '[getBusinessByBizId] error');
         return res.status(500).json({ success: false, message: err.message });
