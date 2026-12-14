@@ -29,6 +29,7 @@
 
 const logger = require('../src/config/logger');
 const { resolveBusinessContext, resolvePermissions, authorizeAdminImpersonation } = require('../middleware/requirePermission');
+const { requestedBusinessIdOf } = require('./businessSelection');
 
 const has = (permissions, keys) => Boolean(permissions && (permissions.includes('*')
     || (keys || []).some((k) => permissions.includes(k))));
@@ -38,8 +39,8 @@ const has = (permissions, keys) => Boolean(permissions && (permissions.includes(
 const isRequest = (who) => Boolean(who && typeof who === 'object'
     && (typeof who.method === 'string' || (who.user && typeof who.user === 'object' && who.id === undefined)));
 const callerOf = (who) => (isRequest(who)
-    ? { user: who.user, scope: who.adminBusinessScope || null, method: who.method, path: who.originalUrl }
-    : { user: who, scope: null, method: null, path: null });
+    ? { user: who.user, scope: who.adminBusinessScope || null, method: who.method, path: who.originalUrl, requestedBusinessId: requestedBusinessIdOf(who) }
+    : { user: who, scope: null, method: null, path: null, requestedBusinessId: null });
 
 // An admin scoped to a business: the same checks requirePermission makes.
 const resolveAdminActor = async (prisma, user, scope, method, path, anyOf) => {
@@ -85,12 +86,12 @@ const resolveAdminActor = async (prisma, user, scope, method, path, anyOf) => {
 };
 
 const resolveBusinessActor = async (prisma, who, { anyOf = [] } = {}) => {
-    const { user, scope, method, path } = callerOf(who);
+    const { user, scope, method, path, requestedBusinessId } = callerOf(who);
     if (!user || !user.id) return null;
     if (scope && scope.businessProfileId && String(user.role || '').toUpperCase() === 'ADMIN') {
         return resolveAdminActor(prisma, user, scope, method, path, anyOf);
     }
-    const context = await resolveBusinessContext(prisma, user);
+    const context = await resolveBusinessContext(prisma, user, { requestedBusinessId });
     if (!context || !context.businessProfileId) return null;
     const business = await prisma.businessProfile.findUnique({
         where: { id: context.businessProfileId },

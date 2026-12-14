@@ -13,6 +13,7 @@
 
 const logger = require('../src/config/logger');
 const { resolveBusinessContext } = require('./requirePermission');
+const { requestedBusinessIdOf } = require('../services/businessSelection');
 
 const kybGate = async (req, res, next) => {
     try {
@@ -43,6 +44,7 @@ const kybGate = async (req, res, next) => {
         const context = await resolveBusinessContext(prisma, req.user, {
             adminScoped: Boolean(req.adminBusinessScope),
             adminScopedBusinessId: (req.adminBusinessScope && req.adminBusinessScope.businessProfileId) || null,
+            requestedBusinessId: req.adminBusinessScope ? null : requestedBusinessIdOf(req),
         });
         const business = context && context.businessProfileId
             ? await prisma.businessProfile.findFirst({

@@ -21,8 +21,10 @@ function service() {
     const created = [];
     const prisma = {
         user: { findUnique: jest.fn(async () => ({ id: 77, username: 'yaw' })) },
+        businessProfile: { findUnique: jest.fn(async () => ({ id: 'biz', userId: 1 })) },
         businessEmployee: {
-            findUnique: jest.fn(async () => null),
+            // The actor holding the hiring right works at this business; nobody else does yet.
+            findUnique: jest.fn(async ({ where }) => (where.businessProfileId_userId && where.businessProfileId_userId.userId === 9 ? { status: 'ACTIVE' } : null)),
             findFirst: jest.fn(async () => null),
             create: jest.fn(async ({ data }) => { created.push(data); return { id: 'emp-new', ...data }; }),
         },

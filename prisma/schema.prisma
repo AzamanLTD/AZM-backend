@@ -3049,6 +3049,9 @@ model BusinessProfile {
   // infra/install-business-os-overlay.js (infra/lib/tableScanDdl.js).
   selfServiceDineIn      Boolean        @default(false)
   acceptsReservations    Boolean        @default(false)
+  // Permissions and outlets (13 Dec 2026): bumped on every rights write so a
+  // client's cached access can tell it is out of date. See AccessChangeLog.
+  accessEpoch            Int            @default(0)
 
   // Public contact info
   phoneNumber  String? @db.VarChar(20)
@@ -3223,8 +3226,8 @@ model BusinessLocation {
   city              String? @db.VarChar(100)
   region            String? @db.VarChar(100)
   country           String? @db.VarChar(2)
-  latitude          Decimal @db.Decimal(10, 7) // GPS lat — required for nearby search
-  longitude         Decimal @db.Decimal(10, 7) // GPS lng — required for nearby search
+  latitude          Decimal? @db.Decimal(10, 7) // GPS lat — optional (an online-only shop or a route office has none); nearby search skips outlets without it
+  longitude         Decimal? @db.Decimal(10, 7) // GPS lng — optional, set together with latitude
   phoneNumber       String? @db.VarChar(20)
   operatingHours    Json? // { mon:"8:00-22:00", tue:"8:00-22:00", ... sun:"closed" }
   galleryUrls       Json? // String[] of Cloudinary URLs — ambiance/storefront photos
@@ -3242,6 +3245,11 @@ model BusinessLocation {
   hoursExceptions BusinessLocationHoursException[]
   presenceBeacons  PresenceBeacon[]
   presenceSessions PresenceSession[]
+
+  // Outlets and permissions (13 Dec 2026): the outlet's vertical, and the
+  // role assignments that are limited to this outlet. Additive, nullable.
+  vertical        OutletVertical?
+  roleAssignments EmployeeRoleAssignment[]
 
   createdAt       DateTime                  @default(now())
   updatedAt       DateTime                  @updatedAt
@@ -5882,6 +5890,7 @@ model BusinessEmployee {
   housekeepingTasks HotelHousekeepingTask[]
   kitchenOrders     KitchenOrder[]          @relation("KitchenChefEmployee")
   driverAssignments DriverAssignment[]
+  roleAssignments   EmployeeRoleAssignment[]
 
   createdAt DateTime @default(now())
 
@@ -8572,6 +8581,8 @@ model DevicePairing {
   status            String    @default("PENDING") @db.VarChar(16)
   expiresAt         DateTime
   staffUserId       Int?
+  // The outlet this phone or terminal is paired to (13 Dec 2026). Optional.
+  locationId        String?
   deviceName        String?   @db.VarChar(60)
   pairedAt          DateTime?
   endsAt            DateTime?
@@ -8608,4 +8619,123 @@ model CustomerAddress {
   user User @relation("CustomerAddresses", fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+}
+
+// =============================================================================
+// Permissions, custom roles and outlets (13 Dec 2026), step one: additive only.
+// Design note: AZM-Planning/design-notes/2026-12-13_permissions-and-outlets.md
+// Nothing reads these tables to decide a request until ACCESS_MODEL is turned
+// on. The stored BusinessEmployee.permissions[] stays authoritative.
+// Migration: prisma/migrations/20261213120000_access_model_foundation.
+// =============================================================================
+
+enum OutletVertical {
+  EAT
+  SHOP
+  STAY
+  RIDE
+  FUEL
+}
+
+// A bundle of permission keys. businessProfileId null = a built-in (system)
+// role, read-only, copied from config/permissionTemplates.js. A custom role
+// belongs to one business. Partial unique indexes (SQL only, see the migration):
+// one built-in per key; one custom role per key per business.
+model BusinessRole {
+  id                String          @id @default(uuid())
+  businessProfileId String?
+  key               String          @db.VarChar(60)
+  label             String          @db.VarChar(80)
+  description       String?         @db.VarChar(300)
+  vertical          OutletVertical?
+  permissions       String[]
+  limits            Json            @default("{}")
+  isSystem          Boolean         @default(false)
+  basedOnRoleId     String?
+  archivedAt        DateTime?
+  createdById       Int?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  assignments   EmployeeRoleAssignment[]
+  collaborators BusinessCollaborator[]
+
+  @@index([businessProfileId, archivedAt])
+}
+
+// One person holding one role, at the whole business (locationId null) or at
+// one outlet. grants and revokes are that person's differences from the role.
+// Unique (employeeId, roleId, outlet) is SQL only, see the migration.
+model EmployeeRoleAssignment {
+  id                String    @id @default(uuid())
+  employeeId        String
+  businessProfileId String
+  roleId            String
+  locationId        String?
+  grants            String[]  @default([])
+  revokes           String[]  @default([])
+  limits            Json      @default("{}")
+  startsAt          DateTime?
+  expiresAt         DateTime?
+  createdById       Int?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  employee BusinessEmployee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  role     BusinessRole      @relation(fields: [roleId], references: [id])
+  location BusinessLocation? @relation(fields: [locationId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId])
+  @@index([businessProfileId, locationId])
+  @@index([roleId])
+}
+
+// A person who works on a business without being an employee (a Designer):
+// no pay, no wage advance, no kiosk. Access ends at expiresAt or revokedAt.
+model BusinessCollaborator {
+  id                String    @id @default(uuid())
+  businessProfileId String
+  userId            Int
+  roleId            String
+  status            String    @default("INVITED") @db.VarChar(16) // INVITED | REQUESTED | ACTIVE | REVOKED | EXPIRED
+  locationIds       String[]  @default([])                       // empty = all outlets
+  inviteCodeHash    String?   @db.VarChar(64)
+  invitedById       Int?
+  approvedById      Int?
+  approvedAt        DateTime?
+  expiresAt         DateTime?
+  revokedAt         DateTime?
+  revokedById       Int?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  role BusinessRole @relation(fields: [roleId], references: [id])
+
+  @@unique([businessProfileId, userId])
+  @@index([userId, status])
+}
+
+// Append-only record of every rights change. Written in the same database
+// transaction as the change (services/access/accessAuditService.js), so a
+// rights change without its row cannot commit. UPDATE and DELETE are refused
+// by a trigger created in the migration.
+model AccessChangeLog {
+  id                String   @id @default(uuid())
+  businessProfileId String
+  locationId        String?
+  actorId           Int?
+  actorKind         String   @db.VarChar(16) // OWNER | EMPLOYEE | COLLABORATOR | ADMIN | SYSTEM
+  subjectUserId     Int?
+  subjectEmployeeId String?
+  action            String   @db.VarChar(40)
+  before            Json?
+  after             Json?
+  reason            String?  @db.VarChar(300)
+  ipAddress         String?
+  deviceId          String?
+  requestId         String?
+  createdAt         DateTime @default(now())
+
+  @@index([businessProfileId, createdAt(sort: Desc)])
+  @@index([subjectUserId, createdAt(sort: Desc)])
 }

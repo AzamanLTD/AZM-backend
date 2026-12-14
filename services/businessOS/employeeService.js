@@ -12,6 +12,7 @@ const ledger = require('../ledgerService');
 const logger = require('../../src/config/logger');
 const { PrismaClient, Prisma } = require('@prisma/client');
 const { EwaService } = require('./ewaService');
+const { findActiveEmployment } = require('../businessSelection');
 const { EMPLOYEE_ROLE_TEMPLATES, normalizePermissions, ASSIGNABLE_EMPLOYEE_ROLES, ALL_PERMISSION_KEYS } = require('../../config/permissionTemplates');
 const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT, employeeOmit, holdsPayRight, answerOmit } = require('./employeeFields');
 
@@ -188,6 +189,23 @@ class EmployeeService {
         }
         userId = resolvedUserId;
 
+        // The actor must belong to the business they are adding to: its owner,
+        // or an active member of its staff (the route has already checked the
+        // right itself). Without this, someone with rights at one business
+        // could name another business's id. This is the guarantee the removed
+        // "already employed elsewhere" refusal used to provide by accident.
+        const target = await this.prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { id: true, userId: true } });
+        if (!target) throw new Error('Business not found.');
+        if (target.userId !== actor.id && !actor.adminScoped) {
+            const actorRow = await this.prisma.businessEmployee.findUnique({
+                where: { businessProfileId_userId: { businessProfileId, userId: actor.id } },
+                select: { status: true },
+            });
+            if (!actorRow || actorRow.status !== 'ACTIVE') {
+                throw Object.assign(new Error('You can only add employees to a business you own or work for.'), { statusCode: 403, code: 'BUSINESS_NOT_ALLOWED' });
+            }
+        }
+
         // Check if user is already an employee of this business
         const existing = await this.prisma.businessEmployee.findUnique({
             where: { businessProfileId_userId: { businessProfileId, userId } },
@@ -196,13 +214,11 @@ class EmployeeService {
             throw new Error('User is already an employee of this business.');
         }
 
-        // Check if user is already an employee of ANOTHER business (cross-business guard)
-        const existingElsewhere = await this.prisma.businessEmployee.findFirst({
-            where: { userId, NOT: { businessProfileId } },
-        });
-        if (existingElsewhere) {
-            throw new Error('User is already employed at another business.');
-        }
+        // A person may work at several businesses (owner decision, 13 Dec 2026):
+        // each employment is its own row with its own pay, wage advance, PIN and
+        // rights, and every lookup of "the" employee names the business (see
+        // services/businessSelection). The one-employment-per-business rule
+        // above stays.
 
         // Verify the user exists
         const user = await this.prisma.user.findUnique({ where: { id: userId } });
@@ -720,9 +736,9 @@ class EmployeeService {
     }
 
     // ── Get Employee Dashboard Data (for worker sub-portal) ────────────────
-    async getWorkerDashboard(userId) {
-        const employee = await this.prisma.businessEmployee.findFirst({
-            where: { userId, status: 'ACTIVE' },
+    async getWorkerDashboard(userId, { requestedBusinessId = null } = {}) {
+        const employee = await findActiveEmployment(this.prisma, userId, {
+            requestedBusinessId,
             omit: OWN_EMPLOYEE_OMIT,
             include: {
                 businessProfile: {

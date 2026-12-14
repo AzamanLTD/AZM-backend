@@ -233,6 +233,7 @@ describe('Module 01 — EmployeeService permission storage', () => {
     const { EmployeeService } = require('../services/businessOS/employeeService');
 
     const makePrisma = () => ({
+        businessProfile: { findUnique: jest.fn(async ({ where }) => ({ id: where.id, userId: 1 })) },
         businessEmployee: {
             findUnique: jest.fn().mockResolvedValue(null),
             findFirst: jest.fn().mockResolvedValue(null),
