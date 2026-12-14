@@ -51,6 +51,8 @@
 //     GlobalSettings.rideCounterSmsEnabled (the station counter,
 //     infra/lib/rideCounterDdl.js)
 //   • BusinessCategory value FUEL (the Fuel vertical, infra/lib/fuelCategoryDdl.js)
+//   • BusinessProfile.brandAccentColor and brandNeutralColor, nullable hex
+//     (the Studio brand kit, infra/lib/brandColoursDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -417,6 +419,11 @@ STATEMENTS.push(...require('./lib/rideCounterDdl').RIDE_COUNTER_DDL);
 // BusinessCategory gains FUEL. One autocommitted ALTER TYPE ... ADD VALUE IF
 // NOT EXISTS (never inside a transaction block). See infra/lib/fuelCategoryDdl.js.
 STATEMENTS.push(...require('./lib/fuelCategoryDdl').FUEL_CATEGORY_DDL);
+
+// ── Brand colours (2026-12-14) ──────────────────────────────────────────────
+// BusinessProfile.brandAccentColor and brandNeutralColor, nullable, no default.
+// Catalogue-guarded. See infra/lib/brandColoursDdl.js.
+STATEMENTS.push(...require('./lib/brandColoursDdl').BRAND_COLOURS_DDL);
 
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction

@@ -95,6 +95,16 @@ function _escrowProtectionAvailable(business) {
 }
 
 /**
+ * The theme's colours with the owner's brand accent laid over `accent` when the
+ * owner chose one. Never mutates the theme row; with no brand accent the theme's
+ * own tokens go out untouched (no default colour is invented).
+ */
+function withBrandAccent(tokenSet, brandAccentColor) {
+  if (!brandAccentColor) return tokenSet;
+  return { ...(tokenSet || {}), accent: brandAccentColor };
+}
+
+/**
  * Render a storefront layout for public consumption.
  * Returns a single JSON object with the layout, theme tokens, widget catalog,
  * and the category-native experience blueprint.
@@ -119,6 +129,8 @@ async function renderStorefront(prisma, businessProfileId) {
       category: true,
       logoUrl: true,
       coverPhotoUrl: true,
+      brandAccentColor: true,
+      brandNeutralColor: true,
       averageRating: true,
       phoneNumber: true,
       businessMeta: true,
@@ -194,6 +206,9 @@ async function renderStorefront(prisma, businessProfileId) {
       category: business.category,
       logoUrl: business.logoUrl,
       coverPhotoUrl: business.coverPhotoUrl || null,
+      // The owner's brand kit colours; null when never chosen (no default).
+      brandAccentColor: business.brandAccentColor || null,
+      brandNeutralColor: business.brandNeutralColor || null,
       averageRating: business.averageRating != null ? Number(business.averageRating) : null,
       phoneNumber: business.phoneNumber || null,
       escrowProtectionAvailable: _escrowProtectionAvailable(business),
@@ -203,7 +218,7 @@ async function renderStorefront(prisma, businessProfileId) {
       id: themeOverride.id,
       key: themeOverride.key,
       name: themeOverride.name,
-      tokenSet: themeOverride.tokenSet,
+      tokenSet: withBrandAccent(themeOverride.tokenSet, business.brandAccentColor),
       typography: themeOverride.typography,
       borderRadius: themeOverride.borderRadius,
       spacingScale: themeOverride.spacingScale,
@@ -211,7 +226,7 @@ async function renderStorefront(prisma, businessProfileId) {
       id: layout.theme.id,
       key: layout.theme.key,
       name: layout.theme.name,
-      tokenSet: layout.theme.tokenSet,
+      tokenSet: withBrandAccent(layout.theme.tokenSet, business.brandAccentColor),
       typography: layout.theme.typography,
       borderRadius: layout.theme.borderRadius,
       spacingScale: layout.theme.spacingScale,
