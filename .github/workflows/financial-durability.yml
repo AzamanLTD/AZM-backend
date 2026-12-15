@@ -260,6 +260,8 @@ jobs:
         run: node infra/install-store-rewards-apply-overlay.js
       - name: Install early access overlay
         run: node infra/install-early-access-overlay.js
+      - name: Install account deletion overlay
+        run: node infra/install-account-deletion-overlay.js
 
       - name: Install inventory restock authority
         run: node infra/install-inventory-restock-overlay.js

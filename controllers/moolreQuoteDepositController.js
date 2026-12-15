@@ -24,6 +24,7 @@ const { trustedCollectionWallet } = require('../src/services/moolreTrustedWallet
 const modelBSettlement = require('../services/modelBSettlementService'); // §P.5-E
 const routePolicy = require('../src/services/routePolicyService');
 const { Prisma } = require('@prisma/client');
+const { isClosedAccountRefusal, flagClosedAccount } = require('../services/accountDeletion/lateMoney');
 const Decimal = Prisma.Decimal;
 
 // §P.5-C: rails are owned by the versioned route policy — this set mirrors
@@ -646,6 +647,13 @@ exports.webhook = async (req, res) => {
     // upsert) gives ops the record; the response names the condition. The
     // economics stay the quote's own — reconciliation settles at the SAME
     // original terms, never at the current oracle.
+    // Account deletion: the person closed the account before the provider settled. Nothing was
+    // credited (the database refuses it). Hold it for a person and answer 200, so the provider
+    // does not retry for ever.
+    if (isClosedAccountRefusal(err) && existing) {
+      await flagClosedAccount(prisma, { userId: existing.userId, source: 'MOOLRE_DEPOSIT', ref: externalRef, amount: settledGhs != null ? Number(settledGhs).toFixed(2) : 0, currency: 'GHS', note: 'A Moolre deposit settled for a closed account; not credited.' });
+      return res.status(200).json({ success: true, message: 'Deposit received for a closed account; held for review, not credited.', data: { reference: externalRef, held: true } });
+    }
     if (err instanceof QuoteConsumptionError && err.code === 'QUOTE_EXPIRED') {
       let flagged = false;
       try {

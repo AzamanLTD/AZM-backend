@@ -8,6 +8,7 @@
 // Accountability mandate).
 // =============================================================================
 const logger = require('../src/config/logger');
+const { isClosedAccountRefusal, flagClosedAccount, isFlagged } = require('../services/accountDeletion/lateMoney');
 
 class SusuWorker {
     constructor(prisma, susuService) {
@@ -60,9 +61,11 @@ class SusuWorker {
                 orderBy: { collectionDate: 'asc' },
             });
             for (const cycle of due) {
+                if (await isFlagged(this.prisma, 'SUSU_CYCLE', cycle.id)) continue;
                 try {
                     await this.susuService.processCycle(cycle.id);
                 } catch (err) {
+                    if (isClosedAccountRefusal(err)) await flagClosedAccount(this.prisma, { userId: 0, source: 'SUSU_CYCLE', ref: cycle.id, amount: 0, currency: 'USDC', note: 'A group cycle payout could not credit a closed account; skipped for a person to settle.' });
                     logger.error(`[SusuWorker] cycle ${cycle.id} failed:`, err.message);
                 }
             }

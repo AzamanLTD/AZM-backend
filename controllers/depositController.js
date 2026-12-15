@@ -31,6 +31,7 @@ function _getNotificationService(req) {
 }
 const { audit } = require('../utils/audit');
 const logger = require('../src/config/logger');
+const { parkIfErased } = require('../services/accountDeletion/lateMoney');
 const custodyAccounting = require('../services/custodyAccountingService');
 // §P.4 authoritative ledger — the journalIntegration shadow helpers are NO
 // LONGER used on this migrated path; the posting is created INSIDE the
@@ -204,6 +205,9 @@ exports.tatumCryptoWebhook = async (req, res) => {
         const targetUserId = owner.userId;
 
         // ── Step 4: Idempotency check ────────────────────────────────────────
+        // This replay lookup runs BEFORE the closed-account hold below: a deposit that was
+        // already credited (and perhaps spent) and is then redelivered must be answered as
+        // processed, never held a second time as if it were new money.
         const existingTx = await prisma.transactionHistory.findUnique({
             where: { txHash }
         });
@@ -212,6 +216,19 @@ exports.tatumCryptoWebhook = async (req, res) => {
                 success: true,
                 message: 'Transaction already processed (idempotent).',
                 data:    { txHash, alreadyProcessed: true }
+            });
+        }
+
+        // Account deletion: an address that belongs to an erased account must never credit it.
+        // The money is held for a person to refund (services/accountDeletion/lateMoney.js) and
+        // the provider is told it was received, so it does not retry for ever. One hold per
+        // output: the payload's log or output index when it carries one, else the receiving address.
+        const outputRef = String(body.logIndex ?? body.outputIndex ?? body.index ?? address).slice(0, 80);
+        if (await parkIfErased(prisma, { userId: targetUserId, source: 'TATUM_CRYPTO', providerRef: txHash, outputRef, amount: Number(amount).toFixed(6), currency: 'USDC' })) {
+            return res.status(200).json({
+                success: true,
+                message: 'Deposit received for a closed account; held for review, not credited.',
+                data:    { txHash, address, held: true }
             });
         }
 

@@ -21,6 +21,21 @@ exports.deleteAccount = async (req, res) => {
     const prisma = req.app.get('prisma');
 
     try {
+        // Once the in-app deletion (POST /api/users/me/deletion-request) is switched on,
+        // this older route is closed: it needs no password or code, has a single step
+        // and no grace period. When the switch is off or cannot be read, it behaves
+        // exactly as before.
+        try {
+            const { getSetting } = require('../services/accountDeletion/setting');
+            if ((await getSetting(prisma)).enabled) {
+                return res.status(409).json({
+                    success: false,
+                    code: 'USE_DELETION_REQUEST',
+                    message: 'Delete your account from Settings. It asks for your password and gives you time to change your mind.',
+                });
+            }
+        } catch (_unreadable) { /* the switch could not be read: the old behaviour stands */ }
+
         const userId = req.user.id;
         const { textReason, audioFileUrl } = req.body;
 

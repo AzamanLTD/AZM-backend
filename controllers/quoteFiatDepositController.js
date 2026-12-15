@@ -20,6 +20,7 @@ const { recordReconciliationException } = require('../services/reconciliationExc
 const modelBSettlement = require('../services/modelBSettlementService'); // §P.5-E
 const routePolicy = require('../src/services/routePolicyService');
 const { Prisma } = require('@prisma/client');
+const { isClosedAccountRefusal, flagClosedAccount } = require('../services/accountDeletion/lateMoney');
 const Decimal = Prisma.Decimal;
 
 const FIAT_REF_PREFIX = 'FIAT_DEPOSIT_';
@@ -549,6 +550,13 @@ exports.webhook = async (req, res) => {
     // gives ops the record; the response names the exact condition. The
     // economics stay the quote's own — reconciliation settles at the SAME
     // original terms, never at the current oracle.
+    // Account deletion: the person closed the account before the provider settled. Nothing was
+    // credited (the database refuses it). Hold it for a person and answer 200, so the provider
+    // does not retry for ever.
+    if (isClosedAccountRefusal(error) && existing) {
+      await flagClosedAccount(prisma, { userId: existing.userId, source: 'FIAT_DEPOSIT', ref: reference, amount: settledGhs != null ? Number(settledGhs).toFixed(2) : 0, currency: 'GHS', note: 'A mobile-money deposit settled for a closed account; not credited.' });
+      return res.status(200).json({ success: true, message: 'Deposit received for a closed account; held for review, not credited.', data: { reference, held: true } });
+    }
     if (error instanceof QuoteConsumptionError && error.code === 'QUOTE_EXPIRED') {
       let flagged = false;
       try {

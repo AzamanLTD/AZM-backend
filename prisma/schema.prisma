@@ -9036,3 +9036,91 @@ model LaunchEditionSetting {
   updatedById    Int?
   updatedAt      DateTime @updatedAt
 }
+
+// A person's request to delete their account (15 Dec 2026), the store-required
+// in-app deletion. One row per request. The account stays fully usable for the
+// grace period (scheduledFor, 30 days by default) and the person can cancel; the
+// scheduled worker then erases personal data and keeps the money records, keyed
+// to the same user id, which by then identifies nobody. The User row itself is
+// never deleted, so no financial table loses a row. userId is a plain column,
+// no foreign key (like the other overlay tables), so the DDL takes no lock on
+// "User".
+// activeKey is the user id as text while the request is open (PENDING or
+// PROCESSING) and NULL after, so the unique index allows one open request per
+// person and any number of closed ones.
+// erasureRef is the opaque reference that replaces the username and email once
+// the account is erased. reasonCode is one of a short list, never free text.
+// lastBlockers and dryRunReport hold codes and counts only, never personal data.
+model AccountDeletionRequest {
+  id                  String    @id @default(uuid())
+  userId              Int
+  activeKey           String?   @unique @db.VarChar(20)
+  erasureRef          String    @unique @db.VarChar(40)
+  status              String    @default("PENDING") @db.VarChar(16)
+  reasonCode          String?   @db.VarChar(30)
+  requestedAt         DateTime  @default(now())
+  scheduledFor        DateTime
+  nextAttemptAt       DateTime?
+  attempts            Int       @default(0)
+  lastError           String?   @db.VarChar(300)
+  lastBlockers        Json?
+  lastCheckedAt       DateTime?
+  dryRunReport        Json?
+  processingStartedAt DateTime?
+  cancelledAt         DateTime?
+  completedAt         DateTime?
+  summary             Json?
+  // The person agreed that points and discount credit are lost with the account.
+  forfeitAcknowledgedAt DateTime?
+  forfeitSnapshot       Json?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  @@index([userId, requestedAt])
+  @@index([status, scheduledFor])
+}
+
+// The account-deletion switch, one row (id 1), edited by an admin with
+// platform.settings and audited. enabled false (the default, and what a missing
+// row means) refuses new requests and stops the worker. dryRun true (the
+// default) lets the worker check and report what it would erase without
+// erasing anything: an admin turns it off on purpose, after reading a report.
+// graceDays is the wait between a request and the erasure.
+model AccountDeletionSetting {
+  id          Int      @id @default(1)
+  enabled     Boolean  @default(false)
+  dryRun      Boolean  @default(true)
+  graceDays   Int      @default(30)
+  // Two-person rule for real erasure: one admin arms it, a different admin confirms.
+  armedById   Int?
+  armedAt     DateTime?
+  armedHash   String?  @db.VarChar(64)
+  updatedById Int?
+  updatedAt   DateTime @updatedAt
+}
+
+// Money that arrived for an account that has been erased (a late deposit to its
+// old address or reference). It is NOT credited: it waits here for a person at
+// Azaman to refund or dismiss it. The (source, providerRef, outputRef) key makes a
+// provider retry land on the same row while keeping every output of a multi-output
+// transaction.
+model UnresolvedInboundFund {
+  id           String    @id @default(uuid())
+  userId       Int
+  source       String    @db.VarChar(24)
+  providerRef  String    @db.VarChar(120)
+  outputRef    String    @default("") @db.VarChar(80)
+  amount       Decimal   @db.Decimal(20, 8)
+  currency     String    @db.VarChar(8)
+  status       String    @default("OPEN") @db.VarChar(16)
+  note         String?   @db.VarChar(300)
+  resolvedAt   DateTime?
+  resolvedById Int?
+  resolutionNote  String? @db.VarChar(300)
+  refundReference String? @db.VarChar(120)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@unique([source, providerRef, outputRef])
+  @@index([status, createdAt])
+}

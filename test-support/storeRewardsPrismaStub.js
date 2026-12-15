@@ -74,6 +74,7 @@ function matchValue(actual, cond) {
     if (cond && typeof cond === 'object' && !isDate(cond) && !Array.isArray(cond)) {
         return Object.entries(cond).every(([op, v]) => {
             if (op === 'in') return v.some((x) => actual !== null && actual !== undefined && same(actual, x));
+            if (op === 'notIn') return actual !== null && actual !== undefined && !v.some((x) => same(actual, x));
             if (op === 'not') return v === null ? actual !== null && actual !== undefined : !(actual !== null && actual !== undefined && same(actual, v));
             if (op === 'gt') return actual !== null && actual !== undefined && cmp(actual, v) > 0;
             if (op === 'gte') return actual !== null && actual !== undefined && cmp(actual, v) >= 0;

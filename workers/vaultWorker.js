@@ -9,6 +9,7 @@
 //      Calls vaultService.runAutoRule(vault). When the call returns
 //      `{ ok: false, status: 'INSUFFICIENT' }`, we check the user's
 const logger = require('../src/config/logger');
+const { isClosedAccountRefusal, flagClosedAccount, isFlagged } = require('../services/accountDeletion/lateMoney');
 //      idle availableBalance: if it's >= the shortfall we fire the
 //      Duolingo-style "streak at risk" push so the user can move idle
 //      funds before the streak resets.
@@ -109,9 +110,11 @@ class VaultWorker {
             take: 50,
         });
         for (const v of matured) {
+            if (await isFlagged(this.prisma, 'VAULT_MATURITY', v.id)) continue;
             try {
                 await this.vaultService.completeMatured(v);
             } catch (err) {
+                if (isClosedAccountRefusal(err)) await flagClosedAccount(this.prisma, { userId: v.userId, source: 'VAULT_MATURITY', ref: v.id, amount: 0, currency: 'USDC', note: 'A matured vault could not pay out to a closed account; skipped.' });
                 logger.error(`[VaultWorker] complete failed vault=${v.id}:`, err.message);
             }
         }

@@ -54,7 +54,7 @@ it is not one.
 | Build Command | `npm install && npm run build && npm run release` |
 | Pre-Deploy Command | none (the Free plan does not execute one) |
 | Deploy trigger | manual only |
-| Chain position | the full 38-step release chain (`npm run release`) runs in the Build Command, after `npm run build` and before the new version receives traffic |
+| Chain position | the full 39-step release chain (`npm run release`) runs in the Build Command, after `npm run build` and before the new version receives traffic |
 | Guard | `npm run release` begins with `infra/verify-release-target.js` |
 
 Nothing in this section is live. `render.yaml` is **proposed** configuration
@@ -193,10 +193,30 @@ operator authorization, the key lives outside the repository and outside any
 agent workspace, and rotation is a reviewed change to the public key pinned in
 `infra/lib/releaseTargetGuard.js`.
 
-### The release chain is 39 `&&` segments: the guard, then 38 commands
+### Account deletion: run its release step in a quiet window
 
-`package.json` `scripts.release` contains 39 `&&` segments — 1 guard
-(`infra/verify-release-target.js`) followed by **38 commands** — so any
+`infra/install-account-deletion-overlay.js` creates three new tables and one trigger on `"User"`
+(`accountDeletionRefuseCredit`, which refuses any update that would raise the balance of an account that is already
+deleted). The tables take no lock on existing data. Creating the trigger needs a short lock on `"User"`, the busiest
+table; if a long transaction is open, anything that writes `"User"` queues behind the install. So the installer runs the
+trigger statement in its own transaction with `SET LOCAL lock_timeout = '5s'` and `statement_timeout = '30s'`. If the
+lock is not free in time, the step stops with nothing changed and says to run it again; it is safe to re-run. Deploy
+it at a quiet time (no settlement run, no payout batch, no deposit backlog), and if it stops on the lock, re-run it
+rather than raising the timeouts.
+
+Before the first release that installs it, run `scripts/closed-accounts-report.js` against the production database with a
+read-only connection (`node scripts/closed-accounts-report.js --url <read-only url>`). It lists accounts already closed
+(including by the old one-step delete route) that still hold a balance or an open item. The trigger applies to those
+accounts the moment it exists, so each one needs a decision first: return the money or finish the item.
+
+Money held for a closed account is listed at `GET /api/account-deletions/admin/inbound-funds`. A person returns it by
+hand through the provider, then records it with `POST /api/account-deletions/admin/inbound-funds/:id/resolve`
+(`REFUNDED` with the provider reference, or `DISMISSED` with a reason). A held amount can be settled once.
+
+### The release chain is 40 `&&` segments: the guard, then 39 commands
+
+`package.json` `scripts.release` contains 40 `&&` segments — 1 guard
+(`infra/verify-release-target.js`) followed by **39 commands** — so any
 non-zero exit stops the chain before the next step. The last command is
 `infra/verify-authority-boundary.js`; nothing may be appended after it. Every
 document in this repository describes the same count and the same ordering.
@@ -213,13 +233,13 @@ to accommodate it.
 
 | Path | Installers | Barrier? |
 | --- | --- | --- |
-| Build (manual deploy of `main`) | target guard + all 38 release steps | YES — completes before traffic |
+| Build (manual deploy of `main`) | target guard + all 39 release steps | YES — completes before traffic |
 | Pre-Deploy | none (Free plan) | n/a |
 | Boot (`infra/autoRelease.js`) | its own smaller subset, non-fatal | NO |
 
 **Not provisioned at boot, ever:** `ProviderSettlementWitness` (release step 12),
-`ProviderObservationClaim` (step 36), `AppUnlockTotpClaim` (step 37) and
-`ActionStepUpGrant` (step 35). These exist only if a release chain ran. The boot
+`ProviderObservationClaim` (step 37), `AppUnlockTotpClaim` (step 38) and
+`ActionStepUpGrant` (step 36). These exist only if a release chain ran. The boot
 path must not be given them: `server.js` calls `bootTreasury` without awaiting
 it and every boot installer failure is non-fatal, so it cannot be the barrier
 money paths depend on.
@@ -239,14 +259,14 @@ quoted without saying which convention it uses is ambiguous — say which.
 3. `infra/install-wp-i-observation-wallet-overlay.js` (step 14) — adds
    `FiatProviderEvent.walletAccount`. It must follow step 13
    (`install-fiat-liquidity-overlay.js`, which creates the table). No step reads
-   this column yet: the backfill at step 36 reads `walletAccount` from
+   this column yet: the backfill at step 37 reads `walletAccount` from
    `ProviderSettlementWitness`, a different table. Keeping the column ahead of
-   step 36 reserves the slot a wallet-scoped reader will need, and that
+   step 37 reserves the slot a wallet-scoped reader will need, and that
    wallet-scoped identity is a separate all-or-nothing cut-over, not this change.
-4. `infra/install-provider-observation-claim.js` (step 36) — creates
+4. `infra/install-provider-observation-claim.js` (step 37) — creates
    `ProviderObservationClaim` and backfills it, so it must follow step 12.
-5. `infra/install-app-unlock-totp-claim.js` (step 37).
-6. `infra/verify-authority-boundary.js` (step 38) — the final gate; nothing may
+5. `infra/install-app-unlock-totp-claim.js` (step 38).
+6. `infra/verify-authority-boundary.js` (step 39) — the final gate; nothing may
    be appended after it.
 
 Schema provisioning activates no authority and starts no provider
@@ -335,7 +355,7 @@ paths are:
   — `prisma generate` plus three overlays. It does NOT include the release
   chain, so no release-provisioned table exists because of a deploy.
 - **Build Command — PROPOSED (not applied):** `npm install && npm run build && npm run release`
-  — the full 38-step chain, once, after the build. Until an operator applies
+  — the full 39-step chain, once, after the build. Until an operator applies
   this, production schema comes from nothing automatic.
 - **Pre-Deploy Command:** configured as `npm run release` but NOT executed on
   the Free plan, so it is dead configuration today and must be removed rather

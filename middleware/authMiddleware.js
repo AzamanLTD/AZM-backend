@@ -32,6 +32,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const { deletionFreeze } = require('../services/accountDeletion/freeze');
 const jwt = require('jsonwebtoken');
 
 // CRITICAL-2: No fallback. If JWT_SECRET is missing, authController.js will
@@ -153,6 +154,14 @@ const protect = async (req, res, next) => {
                     code: 'TOKEN_STALE',
                 });
             }
+        }
+
+        // Account deletion: while a deletion request is open, money-moving writes are paused so no
+        // new order, booking or payment can slip in between the final check and the erasure.
+        // See services/accountDeletion/freeze.js.
+        const hold = await deletionFreeze(prisma, { userId: decoded.id, method: req.method, path: String(req.originalUrl || req.url || '').split('?')[0] });
+        if (hold) {
+            return res.status(423).json({ success: false, ...hold });
         }
     } catch (dbErr) {
         logger.error({ err: dbErr }, '[authMiddleware] live-user lookup failed');
