@@ -80,7 +80,8 @@ function extractBackendRoutes(mounts) {
         if (!fs.existsSync(filePath)) continue;
         const code = fs.readFileSync(filePath, 'utf8');
 
-        const routeRegex = /router\.(get|post|put|patch|delete)\(\s*['"`]([^'"`]+)['"`]/g;
+        // `staff` is the staff router of routes/shopFulfilmentRoutes.js, mounted at /api/business-os.
+        const routeRegex = /(?:router|staff)\.(get|post|put|patch|delete)\(\s*['"`]([^'"`]+)['"`]/g;
         let m;
         while ((m = routeRegex.exec(code)) !== null) {
             const method = m[1].toUpperCase();

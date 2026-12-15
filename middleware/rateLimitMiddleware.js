@@ -324,6 +324,17 @@ const handleHoldLimiter = _countOnce('handleHold', _failOpen(_tier('handleHold',
     keyGenerator: _addressKey,
     message: 'One moment, then try again.',
 })))));
+// ── EARLY ACCESS: asking to be told when a locked feature opens (15 Dec 2026) ──
+// Called signed in or not, so it is counted by person when a valid token is
+// sent and by network address otherwise. 10 a minute is room for a person
+// choosing several features and not for filling the list with made-up contacts.
+const earlyAccessLimiter = _countOnce('earlyAccess', _failOpen(_tier('earlyAccess', rateLimit(_opts({
+    windowMs: 60_000,
+    max: 10,
+    prefix: 'rl:early-access:',
+    keyGenerator: _personKey,
+    message: 'One moment, then try again.',
+})))));
 // A referral code: 5 FAILED tries per person in 10 minutes (a try that is
 // accepted is not counted), so a code cannot be guessed.
 const referralAttemptLimiter = _countOnce('referralAttempt', _failOpen(_tier('referralAttempt', rateLimit({
@@ -442,6 +453,7 @@ module.exports = {
     generalLimiter,
     handleCheckLimiter,
     handleHoldLimiter,
+    earlyAccessLimiter,
     referralAttemptLimiter,
     webhookLimiter,
     strictLimiter,

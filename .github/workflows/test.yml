@@ -307,6 +307,10 @@ jobs:
         # Store rewards (phase C): the voucher reservation columns on
         # StoreRewardGrant. Mirrors the release chain, after the overlay above.
         run: node infra/install-store-rewards-apply-overlay.js
+      - name: Install early access overlay
+        # Early access: the EarlyAccessSignup and LaunchEditionSetting tables.
+        # Mirrors the release chain, after the overlays above.
+        run: node infra/install-early-access-overlay.js
 
       - name: Install provider-observation claim (§WP-I cross-path single use)
         run: node infra/install-provider-observation-claim.js
