@@ -323,7 +323,7 @@ describe('route wiring', () => {
         expect(line).toBeTruthy();
         expect(line.indexOf('...walletPayGates')).toBeGreaterThan(-1);
         expect(line.indexOf('...walletPayGates')).toBeLessThan(line.indexOf('require2FA()'));
-        expect(src).toContain("whenPayingWithWallet(requireKyc('pay'))");
+        expect(src).toContain("whenPayingWithWallet(requireKyc('pay', { limit: { kind: 'pay', resolve: kycTargets.cediPaymentTarget } }))");
         expect(src).toContain('whenPayingWithWallet(checkBan)');
         expect(src).toContain('whenPayingWithWallet(requireIdempotencyKey)');
     });

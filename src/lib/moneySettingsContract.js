@@ -30,6 +30,8 @@ const MONEY_SETTING_KEYS = Object.freeze([
     'stepUpThresholdGhs',
     'balanceHeadlineMode',
     'bankPayoutFeeGhs',
+    'kycUnverifiedPerTransactionGhs',
+    'kycUnverifiedRolling30DayGhs',
 ]);
 
 /**
@@ -84,6 +86,30 @@ const BANK_PAYOUT_FEE = Object.freeze({
     maxInclusive: true,
 });
 
+/**
+ * LIMIT-BASED KYC (owner decision, 14 Dec 2026). An account whose identity is
+ * not VERIFIED may pay and deposit in cedis up to these two caps; verification
+ * lifts them. Read by services/kycLimitService.
+ *
+ *   kycUnverifiedPerTransactionGhs  the most one payment or deposit may be.
+ *   kycUnverifiedRolling30DayGhs    the most an account may pay (and, counted
+ *                                   separately, deposit) in any rolling 30 days.
+ *
+ * 0.00 is meaningful ("an unverified account may not pay or deposit at all"),
+ * so the floor is 0.00. The ceiling stops a typo becoming a cap nobody chose.
+ * The documented defaults are deliberately conservative; the owner sets the
+ * real figures through /api/admin/money-settings.
+ */
+const KYC_LIMIT = Object.freeze({
+    min: '0.00',
+    max: '1000000.00',
+    maxInclusive: true,
+});
+const KYC_LIMIT_DEFAULTS = Object.freeze({
+    kycUnverifiedPerTransactionGhs: '200.00',
+    kycUnverifiedRolling30DayGhs: '1000.00',
+});
+
 const HEADLINE_MODES = Object.freeze(['COMBINED_ESTIMATE', 'NATIVE_ONLY']);
 
 /**
@@ -126,6 +152,8 @@ const SETTING_KINDS = Object.freeze({
     stepUpThresholdGhs: 'ghs',
     balanceHeadlineMode: 'enum',
     bankPayoutFeeGhs: 'ghs',
+    kycUnverifiedPerTransactionGhs: 'ghs',
+    kycUnverifiedRolling30DayGhs: 'ghs',
 });
 
 const BOUNDS = Object.freeze({
@@ -138,6 +166,8 @@ const BOUNDS = Object.freeze({
     stepUpThresholdGhs: STEP_UP_THRESHOLD,
     balanceHeadlineMode: { values: HEADLINE_MODES },
     bankPayoutFeeGhs: BANK_PAYOUT_FEE,
+    kycUnverifiedPerTransactionGhs: KYC_LIMIT,
+    kycUnverifiedRolling30DayGhs: KYC_LIMIT,
 });
 
 /** Read-only rollout flags. There is no writer for these anywhere in this API. */
@@ -325,6 +355,14 @@ function defaultValueFor(key) {
             source: 'default',
         };
     }
+    if (Object.prototype.hasOwnProperty.call(KYC_LIMIT_DEFAULTS, key)) {
+        return {
+            kind: 'ghs',
+            canonical: KYC_LIMIT_DEFAULTS[key],
+            valueText: KYC_LIMIT_DEFAULTS[key],
+            source: 'default',
+        };
+    }
     if (key === OWNER_RESOLVED_KEY) {
         return {
             kind: 'enum',
@@ -350,6 +388,8 @@ module.exports = {
     FX_SPREAD,
     STEP_UP_THRESHOLD,
     BANK_PAYOUT_FEE,
+    KYC_LIMIT,
+    KYC_LIMIT_DEFAULTS,
     HEADLINE_MODES,
     OWNER_RESOLVED_KEY,
     SUPERSEDED_HEADLINE_MODES,

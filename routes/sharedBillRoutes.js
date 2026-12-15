@@ -22,6 +22,7 @@ const express = require('express');
 const router = express.Router();
 const { protect } = require('../middleware/authMiddleware');
 const { requireKyc } = require('../middleware/requireKyc');
+const kycTargets = require('../middleware/kycLimitTargets');
 const { require2FA } = require('../middleware/require2FA');
 const { idempotency } = require('../middleware/idempotency');
 const ctrl = require('../controllers/sharedBillController');
@@ -29,7 +30,7 @@ const ctrl = require('../controllers/sharedBillController');
 // The claim is released on a refusal (nothing was written) and on a 5xx
 // (the transaction rolled back with it); evidence in
 // src/idempotency/releaseEvidence.js.
-const payGates = [protect, requireKyc('pay'), require2FA()];
+const payGates = [protect, requireKyc('pay', { limit: { kind: 'pay', resolve: kycTargets.cediPaymentTarget } }), require2FA()];
 
 // A restaurant table's bill (subject DINE_IN_TAB).
 router.get('/dine-in/:tabId', protect, ctrl.getDineInBill);

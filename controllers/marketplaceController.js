@@ -298,6 +298,7 @@ exports.bookTripSeats = async (req, res) => {
             // Our own codes reach the app; Prisma's (P2002 …) stay internal.
             ...(typeof err.code === 'string' && !/^P\d{4}$/.test(err.code) ? { code: err.code } : {}),
             message: err.message,
+            ...(err.kycLimit ? err.kycLimit : {}),
         });
     }
 };

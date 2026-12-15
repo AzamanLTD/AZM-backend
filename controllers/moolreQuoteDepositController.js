@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const { verifyMoolreCallback } = require('../src/services/moolreWebhookAuth');
 const { audit } = require('../utils/audit');
 const logger = require('../src/config/logger');
+const kycLimit = require('../services/kycLimitService');
 const ledger = require('../services/ledgerService'); // §P.4 authoritative ledger (shadow journalIntegration no longer used on this path)
 const settlementCore = require('../src/services/moolreDepositSettlement');
 const { QuoteConsumptionError } = require('../src/services/transactionQuoteService');
@@ -129,6 +130,9 @@ exports.initiate = async (req, res) => {
     // quote. Avoid a second, non-atomic lookup that could select an unrelated
     // pending deposit if multiple deposits are created concurrently.
     const pending = await prisma.$transaction(async (tx) => {
+      // Limit-based KYC: checked and recorded under the per-account lock, so
+      // parallel initiations cannot all pass one cap.
+      await kycLimit.assertDepositAllowedTx(tx, { userId, amountGhs: amountGhsCanonical });
       await persistTransactionQuote(tx, quote);
       return tx.transactionHistory.create({
         data: {
@@ -313,6 +317,9 @@ exports.initiate = async (req, res) => {
     // deposit). Closes the middleware response-cache fail-open hole at the DB.
     if (err instanceof QuoteIdentityConflictError) {
       return res.status(409).json({ success: false, message: 'This idempotency key is already bound to a deposit initiation.', code: 'DEPOSIT_IDEMPOTENCY_CONFLICT' });
+    }
+    if (err && err.name === 'KycLimitError') {
+      return res.status(err.httpStatus).json(kycLimit.refusalBody(err));
     }
     logger.error({ err }, '[moolreQuoteDeposit] initiation error');
     return res.status(500).json({ success: false, message: 'An unexpected error occurred.' });

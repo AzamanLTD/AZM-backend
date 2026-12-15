@@ -94,7 +94,7 @@ run('ride station counter (PostgreSQL)', () => {
         seq += 1;
         const tag = `${stamp}-${seq}`;
         const n = String(seq).padStart(3, '0');
-        const user = (p, extra = {}) => db.user.create({ data: { username: `ct-${p}-${tag}`, email: `ct-${p}-${tag}@t.test`, password: 'x', ...extra } });
+        const user = (p, extra = {}) => db.user.create({ data: { username: `ct-${p}-${tag}`, email: `ct-${p}-${tag}@t.test`, password: 'x', kycStatus: 'VERIFIED', ...extra } });
         const owner = await user('o');
         const agent = await user('g');
         const agent2 = await user('h');

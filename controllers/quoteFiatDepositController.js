@@ -3,6 +3,7 @@
 const crypto = require('crypto');
 const { audit } = require('../utils/audit');
 const logger = require('../src/config/logger');
+const kycLimit = require('../services/kycLimitService');
 const ledger = require('../services/ledgerService'); // §P.4 authoritative ledger (shadow journalIntegration no longer used on this path)
 const {
   createServerTransactionQuote,
@@ -101,6 +102,9 @@ exports.initiate = async (req, res) => {
 
     const { quote, tx } = await prisma.$transaction(async (db) => {
       const quote = await createServerTransactionQuote({ prisma: db, marketOracle: req.app.get('marketOracle'), userId, purpose: 'deposit', amountGhs, ttlSeconds: QUOTE_TTL_SECONDS, routeIdentity, quoteIdentity });
+      // Limit-based KYC: checked and recorded under the per-account lock, so
+      // parallel initiations cannot all pass one cap.
+      await kycLimit.assertDepositAllowedTx(db, { userId, amountGhs: quote._amountGhsExact ?? String(quote.amountGhs) });
       const reference = `${FIAT_REF_PREFIX}${userId}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
       const tx = await db.transactionHistory.create({
         data: {
@@ -133,6 +137,9 @@ exports.initiate = async (req, res) => {
     // retries first; this closes its fail-open hole at the database.
     if (error instanceof QuoteIdentityConflictError) {
       return res.status(409).json({ success: false, message: 'This idempotency key is already bound to a deposit initiation.', code: 'DEPOSIT_IDEMPOTENCY_CONFLICT' });
+    }
+    if (error && error.name === 'KycLimitError') {
+      return res.status(error.httpStatus).json(kycLimit.refusalBody(error));
     }
     logger.error({ err: error }, '[quoteFiatDeposit] initiation error');
     return res.status(500).json({ success: false, message: 'Unable to create deposit quote.' });

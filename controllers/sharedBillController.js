@@ -25,6 +25,7 @@ const refuse = (res, err, where) => {
             ...(requestStatus ? { requestStatus } : {}),
             ...(tabId ? { tabId } : {}),
             ...(amountGhs !== undefined ? { amountGhs } : {}),
+            ...(err.kycLimit ? err.kycLimit : {}),
         });
     }
     logger.error({ err }, `[sharedBill.${where}] failed`);

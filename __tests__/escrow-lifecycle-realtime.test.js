@@ -30,7 +30,7 @@ describe('escrowService fundEscrow realtime convergence', () => {
         const escrow = { ...updatedEscrow, status: 'DRAFT', feeUsdc: 5 };
         const tx = {
             user: {
-                findUnique: jest.fn().mockResolvedValue({ availableBalance: 200 }),
+                findUnique: jest.fn().mockResolvedValue({ kycStatus: 'VERIFIED', availableBalance: 200 }),
                 update: jest.fn().mockResolvedValue({}),
                 updateMany: jest.fn().mockResolvedValue({ count: 1 }),
             },

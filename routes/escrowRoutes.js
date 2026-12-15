@@ -8,6 +8,7 @@
 const { requireActionStepUp, whenStepUpEnforced, exclusiveSecondFactor } = require('../middleware/requireActionStepUp');
 const logger = require('../src/config/logger');
 const { requireKyc } = require('../middleware/requireKyc');
+const kycTargets = require('../middleware/kycLimitTargets');
 const router = require('express').Router();
 const ctrl = require('../controllers/escrowController');
 const { protect } = require('../middleware/authMiddleware');
@@ -58,7 +59,7 @@ const escrowSatisfyStepUp = whenStepUpEnforced(requireActionStepUp({
     amount: () => null,
     resource: (req) => (req.body && req.body.escrowId) || null,
 }));
-router.post('/fund', protectActive, requireKyc('pay'), exclusiveSecondFactor(require2FA), idempotency({ releaseOn4xx: true }), escrowCurrencyForStepUp, escrowFundStepUp, validate(fundEscrowSchema), ctrl.fundEscrow);
+router.post('/fund', protectActive, requireKyc('pay', { limit: { kind: 'pay', resolve: kycTargets.escrowFundTarget } }), exclusiveSecondFactor(require2FA), idempotency({ releaseOn4xx: true }), escrowCurrencyForStepUp, escrowFundStepUp, validate(fundEscrowSchema), ctrl.fundEscrow);
 router.post('/satisfy', protectActive, exclusiveSecondFactor(require2FA), idempotency(), escrowSatisfyStepUp, ctrl.markSatisfied);
 router.post('/dispute', protectActive, idempotency(), validate(raiseDisputeSchema), ctrl.raiseDispute);
 router.post('/update-terms', protect, ctrl.updateTerms);

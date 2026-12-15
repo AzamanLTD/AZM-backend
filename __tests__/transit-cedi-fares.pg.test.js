@@ -73,9 +73,9 @@ run('ride cedi fares, holds and search (PostgreSQL)', () => {
     async function seed({ walletGhs = '500.00', fareGhs = '120.00', departInMs = 6 * 3600_000, origin = 'Accra (Circle)', destination = 'Kumasi' } = {}) {
         seq += 1;
         const tag = `${stamp}-${seq}`;
-        const owner = await db.user.create({ data: { username: `ride-o-${tag}`, email: `ride-o-${tag}@t.test`, password: 'x' } });
-        const customer = await db.user.create({ data: { username: `ride-c-${tag}`, email: `ride-c-${tag}@t.test`, password: 'x' } });
-        const other = await db.user.create({ data: { username: `ride-x-${tag}`, email: `ride-x-${tag}@t.test`, password: 'x' } });
+        const owner = await db.user.create({ data: { username: `ride-o-${tag}`, email: `ride-o-${tag}@t.test`, password: 'x', kycStatus: 'VERIFIED' } });
+        const customer = await db.user.create({ data: { username: `ride-c-${tag}`, email: `ride-c-${tag}@t.test`, password: 'x', kycStatus: 'VERIFIED' } });
+        const other = await db.user.create({ data: { username: `ride-x-${tag}`, email: `ride-x-${tag}@t.test`, password: 'x', kycStatus: 'VERIFIED' } });
         const biz = await db.businessProfile.create({
             data: { userId: owner.id, businessName: `Ride Test ${tag}`, bizId: `BIZ-RIDE-${tag}`, category: 'LOGISTICS' },
         });

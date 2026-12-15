@@ -74,7 +74,7 @@ run('ride trip settlement and report (PostgreSQL)', () => {
     async function seed() {
         seq += 1;
         const tag = `${stamp}-${seq}`;
-        const user = (p) => db.user.create({ data: { username: `st-${p}-${tag}`, email: `st-${p}-${tag}@t.test`, password: 'x' } });
+        const user = (p) => db.user.create({ data: { username: `st-${p}-${tag}`, email: `st-${p}-${tag}@t.test`, password: 'x', kycStatus: 'VERIFIED' } });
         const owner = await user('o');
         const mother = await user('m');
         const student = await user('s');

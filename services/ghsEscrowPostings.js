@@ -194,6 +194,13 @@ async function fundGhsEscrowTx(tx, escrow, { reference }) {
     const { amount, fee } = ghsAmountsOf(escrow);
     const total = amount.plus(fee);
 
+    // LIMIT-BASED KYC: an account whose identity is not verified may pay only
+    // inside the admin-set caps. Checked here, in the money transaction, under a
+    // per-account lock, so two concurrent payments cannot both fit one cap.
+    await require('./kycLimitService').assertFundingAllowedTx(tx, {
+        userId: escrow.payerId, currency: 'GHS', amountGhs: total.toFixed(2),
+    });
+
     // Floor-guarded compare-and-set on the projection: a racing debit can never
     // overdraw. Losing it rolls back the caller's claim too (escrow stays DRAFT).
     const debit = await tx.user.updateMany({

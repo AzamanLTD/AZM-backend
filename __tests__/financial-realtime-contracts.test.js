@@ -70,7 +70,7 @@ describe('financial realtime event contracts', () => {
         };
         const tx = {
             user: {
-                findUnique: jest.fn().mockResolvedValue({ availableBalance: 500 }),
+                findUnique: jest.fn().mockResolvedValue({ kycStatus: 'VERIFIED', availableBalance: 500 }),
                 update: jest.fn().mockResolvedValue({}),
                 updateMany: jest.fn().mockResolvedValue({ count: 1 }),
             },

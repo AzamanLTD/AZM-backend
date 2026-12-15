@@ -47,7 +47,7 @@ function makeTx(overrides = {}) {
             updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         },
         user: {
-            findUnique: jest.fn().mockResolvedValue({ availableBalance: 250, phoneNumber: '+233000000000' }),
+            findUnique: jest.fn().mockResolvedValue({ kycStatus: 'VERIFIED', availableBalance: 250, phoneNumber: '+233000000000' }),
             updateMany: jest.fn().mockResolvedValue({ count: 1 }),
             update: jest.fn().mockResolvedValue({}),
         },
@@ -163,7 +163,7 @@ describe('booking escrow financial integrity', () => {
     test('does not execute economic side effects when the conditional balance claim loses', async () => {
         const tx = makeTx({
             user: {
-                findUnique: jest.fn().mockResolvedValue({ availableBalance: 1000 }),
+                findUnique: jest.fn().mockResolvedValue({ kycStatus: 'VERIFIED', availableBalance: 1000 }),
                 updateMany: jest.fn().mockResolvedValue({ count: 0 }),
                 update: jest.fn().mockResolvedValue({}),
             },
