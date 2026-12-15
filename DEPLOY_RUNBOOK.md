@@ -193,6 +193,26 @@ operator authorization, the key lives outside the repository and outside any
 agent workspace, and rotation is a reviewed change to the public key pinned in
 `infra/lib/releaseTargetGuard.js`.
 
+### Account deletion: run its release step in a quiet window
+
+`infra/install-account-deletion-overlay.js` creates three new tables and one trigger on `"User"`
+(`accountDeletionRefuseCredit`, which refuses any update that would raise the balance of an account that is already
+deleted). The tables take no lock on existing data. Creating the trigger needs a short lock on `"User"`, the busiest
+table; if a long transaction is open, anything that writes `"User"` queues behind the install. So the installer runs the
+trigger statement in its own transaction with `SET LOCAL lock_timeout = '5s'` and `statement_timeout = '30s'`. If the
+lock is not free in time, the step stops with nothing changed and says to run it again; it is safe to re-run. Deploy
+it at a quiet time (no settlement run, no payout batch, no deposit backlog), and if it stops on the lock, re-run it
+rather than raising the timeouts.
+
+Before the first release that installs it, run `scripts/closed-accounts-report.js` against the production database with a
+read-only connection (`node scripts/closed-accounts-report.js --url <read-only url>`). It lists accounts already closed
+(including by the old one-step delete route) that still hold a balance or an open item. The trigger applies to those
+accounts the moment it exists, so each one needs a decision first: return the money or finish the item.
+
+Money held for a closed account is listed at `GET /api/account-deletions/admin/inbound-funds`. A person returns it by
+hand through the provider, then records it with `POST /api/account-deletions/admin/inbound-funds/:id/resolve`
+(`REFUNDED` with the provider reference, or `DISMISSED` with a reason). A held amount can be settled once.
+
 ### The release chain is 40 `&&` segments: the guard, then 39 commands
 
 `package.json` `scripts.release` contains 40 `&&` segments — 1 guard

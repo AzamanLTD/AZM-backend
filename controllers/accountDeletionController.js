@@ -7,8 +7,11 @@
 //   POST /api/users/me/deletion-request          ask (re-auth and 2FA required)
 //   GET  /api/users/me/deletion-request          status; ?blockers=1 adds the live list
 //   POST /api/users/me/deletion-request/cancel   cancel during the grace period
+//   POST /api/users/me/deletion-request/acknowledge-forfeit   agree again after earning more points
 //   GET  /api/account-deletions/admin/requests          list (users.view)
 //   GET  /api/account-deletions/admin/requests/:id      one request, with live blockers and the last dry-run report
+//   GET  /api/account-deletions/admin/inbound-funds     money held for a closed account (users.view)
+//   POST /api/account-deletions/admin/inbound-funds/:id/resolve   record a manual refund or a dismissal, once (platform.settings, 2FA)
 //   GET|PUT /api/account-deletions/admin/settings       the switch (platform.settings)
 // =============================================================================
 'use strict';
@@ -16,6 +19,7 @@
 const logger = require('../src/config/logger');
 const { AccountDeletionError, getSetting, updateSetting } = require('../services/accountDeletion/setting');
 const requests = require('../services/accountDeletion/requestService');
+const { resolveFund } = require('../services/accountDeletion/inboundFunds');
 const { computeBlockers } = require('../services/accountDeletion/blockers');
 const { createNotifier } = require('../services/accountDeletion/notices');
 const { STATUS, REASON_CODES } = require('../services/accountDeletion/constants');
@@ -103,6 +107,14 @@ const cancel = wrap('cancel', async (req, res) => {
     res.json({ success: true, message: 'Your account deletion was cancelled.', request: requests.present(row) });
 });
 
+const acknowledgeForfeit = wrap('acknowledgeForfeit', async (req, res) => {
+    if (req.body && req.body.acknowledgeForfeit !== true) {
+        return res.status(400).json({ success: false, code: 'ACK_REQUIRED', message: 'Send acknowledgeForfeit: true to agree to lose the points and discount credit you hold.' });
+    }
+    const out = await requests.acknowledgeForfeit(prismaOf(req), { userId: req.user.id });
+    res.json({ success: true, message: 'Noted. The points and discount credit you hold now will be lost when the account is deleted.', forfeits: out.forfeits, request: requests.present(out.request) });
+});
+
 // ── admin: read, and the switch ─────────────────────────────────────────────
 const adminPresent = (row) => ({
     id: row.id,
@@ -155,6 +167,12 @@ const adminInboundFunds = wrap('adminInboundFunds', async (req, res) => {
     res.json({ success: true, funds: rows });
 });
 
+// Record that a held amount was refunded by hand or dismissed. Moves no money; settles the hold once.
+const adminResolveFund = wrap('adminResolveFund', async (req, res) => {
+    const out = await resolveFund(prismaOf(req), { id: req.params.id, adminId: req.user.id, adminName: req.user.username, body: req.body, ipAddress: req.ip });
+    res.json({ success: true, replayed: out.replayed, fund: out.fund });
+});
+
 const adminGetSettings = wrap('adminGetSettings', async (req, res) => {
     res.json({ success: true, setting: await getSetting(prismaOf(req)) });
 });
@@ -168,4 +186,4 @@ const adminUpdateSettings = wrap('adminUpdateSettings', async (req, res) => {
     res.json({ success: true, armed: false, setting });
 });
 
-module.exports = { gate, create, status, cancel, adminList, adminGet, adminGetSettings, adminUpdateSettings, adminInboundFunds };
+module.exports = { gate, create, status, cancel, acknowledgeForfeit, adminList, adminGet, adminGetSettings, adminUpdateSettings, adminInboundFunds, adminResolveFund };

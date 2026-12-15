@@ -225,8 +225,25 @@ describe('forfeited points and a switch turned off mid-way', () => {
         expect(JSON.stringify(prisma.tables.user)).toBe(before);
     });
 
-    test('with the agreement, both are zeroed and the amounts are in the audit row', async () => {
+    test('points earned after the agreement need a fresh one: the erasure waits and changes nothing', async () => {
+        // They agreed to lose 12 points; they now hold 12 points and 4.5 of discount credit earned since.
         const prisma = seeded({ user: [person(10, { activeDiscountCredit: '4.5' }), person(11)] });
+        const before = JSON.stringify(prisma.tables.user);
+        const out = await eraseAccount({ prisma, request: prisma.tables.accountDeletionRequest[0], now: NOW });
+        expect(out.outcome).toBe('BLOCKED');
+        expect(out.blockers).toEqual([expect.objectContaining({ code: 'FORFEIT_INCREASED', detail: { azmPoints: '12', discountCredit: '4.5' } })]);
+        expect(JSON.stringify(prisma.tables.user)).toBe(before);
+    });
+
+    test('more points than agreed to also wait; fewer or equal do not', async () => {
+        const more = seeded({ user: [person(10, { azmBalance: 20 }), person(11)] });
+        expect((await eraseAccount({ prisma: more, request: more.tables.accountDeletionRequest[0], now: NOW })).outcome).toBe('BLOCKED');
+        const fewer = seeded({ user: [person(10, { azmBalance: 5 }), person(11)] });
+        expect((await eraseAccount({ prisma: fewer, request: fewer.tables.accountDeletionRequest[0], now: NOW })).outcome).toBe('ERASED');
+    });
+
+    test('with the agreement, both are zeroed and the amounts are in the audit row', async () => {
+        const prisma = seeded({ accountDeletionRequest: [dueRequest({ forfeitSnapshot: { azmPoints: '12', discountCredit: '4.5' } })], user: [person(10, { activeDiscountCredit: '4.5' }), person(11)] });
         const out = await eraseAccount({ prisma, request: prisma.tables.accountDeletionRequest[0], now: NOW });
         expect(out.outcome).toBe('ERASED');
         expect(prisma.tables.user.find((x) => x.id === 10)).toMatchObject({ azmBalance: 0, activeDiscountCredit: 0 });

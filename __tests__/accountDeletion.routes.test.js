@@ -33,7 +33,7 @@ function users(extra = {}) {
         // azmBalance 0: points are tested on their own; they need a separate agreement
         person(ANA, { password: HASH, isTwoFactorEnabled: false, googleId: null, azmBalance: 0, ...(extra.ana || {}) }),
         person(KOFI, { password: HASH, isTwoFactorEnabled: false, googleId: null, username: 'kofi', email: 'kofi@example.com' }),
-        { ...person(ADMIN2, { password: ADMIN2_HASH, isTwoFactorEnabled: false, googleId: null, role: 'ADMIN', username: 'root2', email: 'root2@example.com', azmBalance: 0 }) },
+        { ...person(ADMIN2, { password: ADMIN2_HASH, isTwoFactorEnabled: false, googleId: null, role: 'ADMIN', username: 'root2', email: 'root2@example.com', phoneNumber: '+233200000002', azmBalance: 0 }) },
         { ...person(ADMIN, { password: ADMIN_HASH, isTwoFactorEnabled: false, googleId: null, role: 'ADMIN', username: 'root', email: 'root@example.com' }) },
     ];
 }
@@ -417,6 +417,54 @@ describe('admin', () => {
             expect(prisma.tables.auditLog.at(-1)).toMatchObject({ action: 'ACCOUNT_DELETION_SETTING_UPDATE', actorId: ADMIN2 });
         });
 
+        test('the second admin must send the SAME request: a different one only re-arms', async () => {
+            const { a, prisma } = build();
+            await first(a);
+            const res = await second(a, { ...erase, graceDays: 10 });
+            expect(res.status).toBe(202);
+            expect(prisma.tables.accountDeletionSetting[0]).toMatchObject({ dryRun: true, armedById: ADMIN2 });
+        });
+
+        test('one person behind two admin accounts is not two people', async () => {
+            const { a, prisma } = build();
+            prisma.tables.user.find((u) => u.id === ADMIN2).email = prisma.tables.user.find((u) => u.id === ADMIN).email;
+            await first(a);
+            const res = await second(a);
+            expect(res.status).toBe(403);
+            expect(res.body.code).toBe('SECOND_ADMIN_REQUIRED');
+            expect(prisma.tables.accountDeletionSetting[0]).toMatchObject({ dryRun: true, armedById: ADMIN });
+        });
+
+        test('a spent arm cannot be used again: a second admin call after completion does not re-arm or re-apply', async () => {
+            const { a, prisma } = build();
+            await first(a);
+            expect((await second(a)).status).toBe(200);
+            // it is on now: sending the same request again changes nothing and arms nothing
+            const again = await second(a);
+            expect(again.status).toBe(200);
+            expect(prisma.tables.accountDeletionSetting[0]).toMatchObject({ dryRun: false, armedById: null });
+        });
+
+        test('two second calls that both read the arm before either wrote: only one spends it', async () => {
+            // The in-memory store runs calls one after the other, so the race is made by hand: both calls
+            // are given the same stale read of the armed row, as two simultaneous requests would see it.
+            const { a, prisma } = build();
+            await first(a);
+            const armed = { ...prisma.tables.accountDeletionSetting[0] };
+            const realFind = prisma.accountDeletionSetting.findUnique;
+            let stale = true;
+            prisma.accountDeletionSetting.findUnique = async (q) => (stale ? { ...armed } : realFind(q));
+            const { updateSetting } = require('../services/accountDeletion/setting');
+            const run = () => updateSetting(prisma, { adminId: ADMIN2, adminName: 'root2', body: erase, ipAddress: '10.0.0.2' });
+            const results = await Promise.allSettled([run(), run()]);
+            stale = false;
+            expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+            const lost = results.find((r) => r.status === 'rejected');
+            expect(lost.reason).toMatchObject({ code: 'ARM_ALREADY_USED', status: 409 });
+            expect(prisma.tables.accountDeletionSetting[0]).toMatchObject({ dryRun: false, armedById: null });
+            expect(prisma.tables.auditLog.filter((r) => r.action === 'ACCOUNT_DELETION_SETTING_UPDATE' && r.metadata && r.metadata.armedBy === ADMIN)).toHaveLength(1);
+        });
+
         test('an arm older than 24 hours is stale: the second admin only re-arms', async () => {
             const { a, prisma } = build();
             await first(a);
@@ -460,6 +508,48 @@ describe('admin', () => {
         expect(res.body.funds).toEqual([expect.objectContaining({ id: 'f1', source: 'TATUM_CRYPTO' })]);
         expect((await request(a).get('/api/account-deletions/admin/inbound-funds').set('Authorization', token(ANA))).status).toBe(403);
         void prisma;
+    });
+});
+
+describe('settling a held amount over HTTP', () => {
+    const fund = { id: 'f1', userId: ANA, source: 'TATUM_CRYPTO', providerRef: '0xabc', outputRef: '', amount: '5', currency: 'USDC', status: 'OPEN', note: null, resolvedAt: null, resolvedById: null, resolutionNote: null, refundReference: null, createdAt: NOW, updatedAt: NOW };
+    const post = (a, id, body, tok = adminToken()) => request(a).post(`/api/account-deletions/admin/inbound-funds/${id}/resolve`).set('Authorization', tok).send(body);
+
+    test('an admin with the admin password records a refund once; a second try is 409 and a repeat is the same record', async () => {
+        const { a, prisma } = build({ seed: { unresolvedInboundFund: [{ ...fund }] } });
+        const ok = await post(a, 'f1', { password: 'admin pw', resolution: 'REFUNDED', refundReference: 'MOOLRE-1' });
+        expect(ok.status).toBe(200);
+        expect(ok.body).toMatchObject({ success: true, replayed: false, fund: { status: 'REFUNDED', refundReference: 'MOOLRE-1', resolvedById: ADMIN } });
+        expect(prisma.tables.auditLog.at(-1)).toMatchObject({ action: 'ACCOUNT_DELETION_FUND_RESOLVED', actorId: ADMIN });
+        const again = await post(a, 'f1', { password: 'admin pw', resolution: 'REFUNDED', refundReference: 'MOOLRE-1' });
+        expect(again.status).toBe(200);
+        expect(again.body.replayed).toBe(true);
+        const other = await post(a, 'f1', { password: 'admin pw', resolution: 'REFUNDED', refundReference: 'MOOLRE-2' });
+        expect(other.status).toBe(409);
+        expect(other.body.code).toBe('ALREADY_RESOLVED');
+        expect(prisma.tables.unresolvedInboundFund[0].refundReference).toBe('MOOLRE-1');
+    });
+
+    test('it needs the admin password or code, the platform.settings right, and a known hold', async () => {
+        const { a, prisma } = build({ seed: { unresolvedInboundFund: [{ ...fund }] } });
+        expect((await post(a, 'f1', { resolution: 'REFUNDED', refundReference: 'X' })).status).toBeGreaterThanOrEqual(400);
+        expect((await post(a, 'f1', { password: 'admin pw', resolution: 'REFUNDED', refundReference: 'X' }, token(ANA))).status).toBe(403);
+        expect((await post(a, 'nope', { password: 'admin pw', resolution: 'DISMISSED', note: 'x' })).status).toBe(404);
+        expect(prisma.tables.unresolvedInboundFund[0].status).toBe('OPEN');
+    });
+});
+
+describe('agreeing again to lose points earned after the first agreement', () => {
+    test('stores the new amounts; a person with no open request gets 404; the body must say acknowledgeForfeit: true', async () => {
+        const req = { id: 'r1', userId: ANA, activeKey: String(ANA), erasureRef: 'ER-aaaaaaaaaaaaaaaaaaaaaaaa', status: 'PENDING', reasonCode: null, requestedAt: NOW, scheduledFor: NOW, forfeitAcknowledgedAt: NOW, forfeitSnapshot: { azmPoints: '1' }, createdAt: NOW, updatedAt: NOW };
+        const { a, prisma } = build({ ana: { azmBalance: '9' }, seed: { accountDeletionRequest: [req] } });
+        expect((await as(a, ANA).post('/api/users/me/deletion-request/acknowledge-forfeit', { acknowledgeForfeit: false })).status).toBe(400);
+        const ok = await as(a, ANA).post('/api/users/me/deletion-request/acknowledge-forfeit', { acknowledgeForfeit: true });
+        expect(ok.status).toBe(200);
+        expect(ok.body.forfeits).toEqual({ azmPoints: '9' });
+        expect(prisma.tables.accountDeletionRequest[0].forfeitSnapshot).toEqual({ azmPoints: '9' });
+        const none = build({});
+        expect((await as(none.a, ANA).post('/api/users/me/deletion-request/acknowledge-forfeit', { acknowledgeForfeit: true })).status).toBe(404);
     });
 });
 

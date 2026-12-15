@@ -18,6 +18,7 @@
 
 const logger = require('../src/config/logger');
 const escrowService = require('../services/escrowService');
+const { isClosedAccountRefusal, flagClosedAccount, isFlagged } = require('../services/accountDeletion/lateMoney');
 
 const THIRTY_MIN_MS = 30 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -79,6 +80,7 @@ class EscrowExpiryWorker {
         });
 
         for (const escrow of drafts) {
+            if (await isFlagged(this.prisma, 'ESCROW_EXPIRY', escrow.id)) continue;
             try {
                 // §r41 — AUTHORITATIVE DRAFT CLAIM (final-audit: stale unfunded
                 // expiry worker). The scan above is a stale snapshot; a racing
@@ -125,6 +127,7 @@ class EscrowExpiryWorker {
                 }
                 logger.info(`[EscrowExpiryWorker] expired unfunded escrow ${escrow.id}`);
             } catch (err) {
+                if (isClosedAccountRefusal(err)) await flagClosedAccount(this.prisma, { userId: escrow.payerId, source: 'ESCROW_EXPIRY', ref: escrow.id, amount: escrow.amountUsdc != null ? String(escrow.amountUsdc) : 0, currency: 'USDC', note: 'Escrow expiry could not credit a closed account; skipped.' });
                 logger.error(`[EscrowExpiryWorker] expire-unfunded ${escrow.id} failed:`, err.message);
             }
         }
@@ -174,6 +177,8 @@ class EscrowExpiryWorker {
         });
 
         for (const escrow of expired) {
+            // A refund to a closed account was refused earlier and flagged for a person: skip it, do not loop.
+            if (await isFlagged(this.prisma, 'ESCROW_EXPIRY', escrow.id)) continue;
             try {
                 // A transit fare whose passenger was boarded (their QR, or an
                 // ID check they never reported) was carried: complete the
@@ -250,6 +255,7 @@ class EscrowExpiryWorker {
                 }
                 logger.info(`[EscrowExpiryWorker] expired+refunded funded escrow ${escrow.id}`);
             } catch (err) {
+                if (isClosedAccountRefusal(err)) await flagClosedAccount(this.prisma, { userId: escrow.payerId, source: 'ESCROW_EXPIRY', ref: escrow.id, amount: escrow.amountUsdc != null ? String(escrow.amountUsdc) : 0, currency: 'USDC', note: 'Escrow expiry could not credit a closed account; skipped.' });
                 logger.error(`[EscrowExpiryWorker] expire-funded ${escrow.id} failed:`, err.message);
             }
         }

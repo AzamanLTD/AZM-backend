@@ -56,6 +56,7 @@ const TABLE_DDL = Object.freeze([
     "graceDays" INTEGER NOT NULL DEFAULT 30,
     "armedById" INTEGER,
     "armedAt" TIMESTAMP(3),
+    "armedHash" VARCHAR(64),
     "updatedById" INTEGER,
     "updatedAt" TIMESTAMP(3) NOT NULL,
 
@@ -66,18 +67,21 @@ const TABLE_DDL = Object.freeze([
     "userId" INTEGER NOT NULL,
     "source" VARCHAR(24) NOT NULL,
     "providerRef" VARCHAR(120) NOT NULL,
+    "outputRef" VARCHAR(80) NOT NULL DEFAULT '',
     "amount" DECIMAL(20,8) NOT NULL,
     "currency" VARCHAR(8) NOT NULL,
     "status" VARCHAR(16) NOT NULL DEFAULT 'OPEN',
     "note" VARCHAR(300),
     "resolvedAt" TIMESTAMP(3),
     "resolvedById" INTEGER,
+    "resolutionNote" VARCHAR(300),
+    "refundReference" VARCHAR(120),
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,
 
     CONSTRAINT "UnresolvedInboundFund_pkey" PRIMARY KEY ("id")
 );`,
-    `CREATE UNIQUE INDEX IF NOT EXISTS "UnresolvedInboundFund_source_providerRef_key" ON "UnresolvedInboundFund"("source", "providerRef");`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS "UnresolvedInboundFund_source_providerRef_outputRef_key" ON "UnresolvedInboundFund"("source", "providerRef", "outputRef");`,
     `CREATE INDEX IF NOT EXISTS "UnresolvedInboundFund_status_createdAt_idx" ON "UnresolvedInboundFund"("status", "createdAt");`,
     `CREATE UNIQUE INDEX IF NOT EXISTS "AccountDeletionRequest_activeKey_key" ON "AccountDeletionRequest"("activeKey");`,
     `CREATE UNIQUE INDEX IF NOT EXISTS "AccountDeletionRequest_erasureRef_key" ON "AccountDeletionRequest"("erasureRef");`,
@@ -116,4 +120,21 @@ $$;`,
 
 const ACCOUNT_DELETION_DDL = Object.freeze([...TABLE_DDL, ...GUARD_DDL]);
 
-module.exports = { ACCOUNT_DELETION_DDL, ACCOUNT_DELETION_TABLES, TABLE_DDL, GUARD_DDL };
+// Columns each table must have, in table order (the db-push render).
+const EXPECTED_COLUMNS = Object.freeze({
+    AccountDeletionRequest: [
+        'id', 'userId', 'activeKey', 'erasureRef', 'status', 'reasonCode', 'requestedAt', 'scheduledFor',
+        'nextAttemptAt', 'attempts', 'lastError', 'lastBlockers', 'lastCheckedAt', 'dryRunReport',
+        'processingStartedAt', 'cancelledAt', 'completedAt', 'summary', 'forfeitAcknowledgedAt', 'forfeitSnapshot', 'createdAt', 'updatedAt',
+    ],
+    AccountDeletionSetting: ['id', 'enabled', 'dryRun', 'graceDays', 'armedById', 'armedAt', 'armedHash', 'updatedById', 'updatedAt'],
+    UnresolvedInboundFund: ['id', 'userId', 'source', 'providerRef', 'outputRef', 'amount', 'currency', 'status', 'note', 'resolvedAt', 'resolvedById', 'resolutionNote', 'refundReference', 'createdAt', 'updatedAt'],
+});
+
+const REQUIRED_INDEXES = Object.freeze([
+    'AccountDeletionRequest_activeKey_key',
+    'AccountDeletionRequest_erasureRef_key',
+    'UnresolvedInboundFund_source_providerRef_outputRef_key',
+]);
+
+module.exports = { ACCOUNT_DELETION_DDL, ACCOUNT_DELETION_TABLES, TABLE_DDL, GUARD_DDL, EXPECTED_COLUMNS, REQUIRED_INDEXES };

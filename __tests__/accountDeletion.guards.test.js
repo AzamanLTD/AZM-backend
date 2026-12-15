@@ -34,9 +34,11 @@ const bearer = (id) => `Bearer ${jwt.sign({ id, role: 'USER', tokenVersion: 3 },
 
 describe('the freeze', () => {
     test.each([
-        ['POST', '/api/orders'], ['POST', '/api/business-orders/5/pay'], ['POST', '/api/transit/book'], ['POST', '/api/reservations'],
-        ['POST', '/api/tabs/3/items'], ['POST', '/api/wallet/withdraw'], ['POST', '/api/p2p/transfer'], ['PUT', '/api/vaults/4'],
-        ['DELETE', '/api/orders/9'], ['PATCH', '/api/susu/2/join'], ['POST', '/api/trades'], ['POST', '/api/deposits/quote'],
+        ['POST', '/api/storefront/7/checkout'], ['POST', '/api/storefront/7/order'], ['POST', '/api/transit/bookings'], ['POST', '/api/reservations'],
+        ['POST', '/api/dine-in/tabs'], ['POST', '/api/dine-in/tables/abc/join'], ['POST', '/api/p2p/ping/accept'], ['POST', '/api/vaults/4/deposit'],
+        ['POST', '/api/shared-vaults/4/deposit'], ['POST', '/api/azm-auction/bid'], ['POST', '/api/azm-convert'], ['POST', '/api/cross-border-susu'],
+        ['POST', '/api/azm/spend/ad-boost'], ['POST', '/api/store-rewards/business/3/redeem'], ['POST', '/api/trades/accept'], ['POST', '/api/susu/groups'],
+        ['POST', '/api/v1/trades/initiate'], ['POST', '/api/wallet/deposit/initialize'],
     ])('%s %s is paused while a request is open', async (method, path) => {
         const { a } = app([openRequest('PENDING')]);
         const res = await request(a)[method.toLowerCase()](path).set('Authorization', bearer(10)).send({});
@@ -46,12 +48,15 @@ describe('the freeze', () => {
 
     test('a request the worker has claimed also freezes', async () => {
         const { a } = app([openRequest('PROCESSING')]);
-        expect((await request(a).post('/api/orders').set('Authorization', bearer(10)).send({})).status).toBe(423);
+        expect((await request(a).post('/api/trades/accept').set('Authorization', bearer(10)).send({})).status).toBe(423);
     });
 
     test.each([
         ['GET', '/api/orders'], ['GET', '/api/wallet/balance'], ['POST', '/api/auth/logout'], ['POST', '/api/auth/refresh'],
-        ['POST', '/api/chat/hello'], ['PUT', '/api/users/me/profile'], ['POST', '/api/users/me/deletion-request/cancel'], ['POST', '/api/users/me/deletion-request'],
+        ['POST', '/api/chat/send'], ['POST', '/api/direct-messages/send'], ['POST', '/api/wallet/withdraw'], ['POST', '/api/withdraw/fiat'],
+        ['POST', '/api/trades/dispute'], ['POST', '/api/trades/decline'], ['POST', '/api/p2p/complete'], ['POST', '/api/escrow/satisfy'],
+        ['POST', '/api/reservations/5/cancel'], ['POST', '/api/business-os/orders/5/refund'], ['PATCH', '/api/orders/5/status'],
+        ['POST', '/api/payment-requests/5/decline'], ['POST', '/api/vaults/5/break'], ['POST', '/api/azm-stake/unstake'], ['PUT', '/api/users/me/profile'], ['POST', '/api/users/me/deletion-request/cancel'], ['POST', '/api/users/me/deletion-request'],
     ])('%s %s is not paused: reading, chatting, signing out and cancelling always work', async (method, path) => {
         const { a } = app([openRequest('PENDING')]);
         const res = await request(a)[method.toLowerCase()](path).set('Authorization', bearer(10)).send({});
@@ -61,32 +66,34 @@ describe('the freeze', () => {
     test('nothing is paused without an open request: none, cancelled or completed', async () => {
         for (const requests of [[], [openRequest('CANCELLED')], [openRequest('COMPLETED')]]) {
             const { a } = app(requests);
-            expect((await request(a).post('/api/orders').set('Authorization', bearer(10)).send({})).status).toBe(200);
+            expect((await request(a).post('/api/trades/accept').set('Authorization', bearer(10)).send({})).status).toBe(200);
         }
     });
 
     test('it is per person: someone else\'s request freezes nobody else', async () => {
         const { a } = app([openRequest('PENDING')]);
-        expect((await request(a).post('/api/orders').set('Authorization', bearer(11)).send({})).status).toBe(200);
+        expect((await request(a).post('/api/trades/accept').set('Authorization', bearer(11)).send({})).status).toBe(200);
     });
 
     test('a database without the table is not frozen; any other failure is refused, never waved through', async () => {
         const { a, prisma } = app([openRequest('PENDING')]);
         prisma.accountDeletionRequest.findFirst = async () => { throw Object.assign(new Error('missing'), { code: 'P2021' }); };
-        expect((await request(a).post('/api/orders').set('Authorization', bearer(10)).send({})).status).toBe(200);
+        expect((await request(a).post('/api/trades/accept').set('Authorization', bearer(10)).send({})).status).toBe(200);
         prisma.accountDeletionRequest.findFirst = async () => { throw new Error('db down'); };
-        expect((await request(a).post('/api/orders').set('Authorization', bearer(10)).send({})).status).toBe(503);
+        expect((await request(a).post('/api/trades/accept').set('Authorization', bearer(10)).send({})).status).toBe(503);
     });
 
     test('a store with no deletion table at all (older stubs, a client not yet regenerated) is unaffected', async () => {
-        expect(await deletionFreeze({}, { userId: 1, method: 'POST', path: '/api/orders' })).toBeNull();
+        expect(await deletionFreeze({}, { userId: 1, method: 'POST', path: '/api/trades/accept' })).toBeNull();
     });
 
     test('the path rule', () => {
-        expect(isFrozenRequest('POST', '/api/orders')).toBe(true);
-        expect(isFrozenRequest('get', '/api/orders')).toBe(false);
+        expect(isFrozenRequest('POST', '/api/trades/accept')).toBe(true);
+        expect(isFrozenRequest('post', '/api/v1/trades/accept?x=1')).toBe(true);
+        expect(isFrozenRequest('get', '/api/trades/accept')).toBe(false);
         expect(isFrozenRequest('POST', '/api/users/me/deletion-request/cancel')).toBe(false);
-        expect(isFrozenRequest('POST', '/api/chat/send-hello')).toBe(false);
+        expect(isFrozenRequest('POST', '/api/chat/send')).toBe(false);
+        expect(isFrozenRequest('POST', '/api/not-a-known-mount/thing')).toBe(false);
     });
 });
 
@@ -143,6 +150,35 @@ describe('late money', () => {
             // the provider retries: still one held row, still nothing credited
             await call(prisma, hook);
             expect(prisma.tables.unresolvedInboundFund).toHaveLength(1);
+        });
+
+        test('a redelivery of a deposit that was already credited (and then spent) is not held a second time', async () => {
+            // The credit happened while the account was live; the person spent it, asked to be
+            // deleted and was erased. The provider now redelivers the same webhook.
+            const prisma = createStore({ user: [erased()], transactionHistory: [{ id: 501, userId: 10, txHash: '0xhash9', type: 'DEPOSIT', status: 'COMPLETED', amountUsdc: 12.5 }] });
+            resolveOwner.mockResolvedValue({ userId: 10, walletAddress: '0xabc' });
+            const res = await call(prisma, hook);
+            expect(res.statusCode).toBe(200);
+            expect(res.body.data).toMatchObject({ alreadyProcessed: true });
+            expect(prisma.tables.unresolvedInboundFund).toHaveLength(0);
+            expect(prisma.tables.user.find((u) => u.id === 10).availableBalance).toBe(0);
+        });
+
+        test('a transaction paying two outputs keeps a hold for each, and a retry of either lands on the same row', async () => {
+            const prisma = createStore({ user: [erased()] });
+            resolveOwner.mockResolvedValue({ userId: 10, walletAddress: '0xabc' });
+            await call(prisma, { ...hook, logIndex: 0 });
+            await call(prisma, { ...hook, logIndex: 1, amount: '3' });
+            await call(prisma, { ...hook, logIndex: 1, amount: '3' });
+            const rows = prisma.tables.unresolvedInboundFund;
+            expect(rows).toHaveLength(2);
+            expect(rows.map((r) => r.outputRef).sort()).toEqual(['0', '1']);
+            expect(rows.map((r) => r.amount).sort()).toEqual(['12.500000', '3.000000']);
+        });
+
+        test('the replay lookup runs before the hold in the source', () => {
+            const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'controllers', 'depositController.js'), 'utf8');
+            expect(src.indexOf('transactionHistory.findUnique')).toBeLessThan(src.indexOf('parkIfErased(prisma'));
         });
 
         test('the guard is in front of the credit in the source, so no later edit can slip a credit before it', () => {

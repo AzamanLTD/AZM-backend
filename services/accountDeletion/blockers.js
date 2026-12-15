@@ -75,6 +75,16 @@ const openOrderWhere = (now) => ({
  * discount credit are not withdrawable, so they do not block, they are forfeited.
  * Returns null when there is nothing to forfeit.
  */
+/**
+ * True when the loyalty value held now is MORE than the person agreed to lose. Anything earned after
+ * the acknowledgement needs a fresh one. A missing snapshot counts as nothing agreed.
+ */
+function forfeitsIncreased(current, snapshot) {
+    if (!current) return false;
+    const seen = snapshot && typeof snapshot === 'object' ? snapshot : {};
+    return ['azmPoints', 'discountCredit'].some((k) => Number(current[k] || 0) > Number(seen[k] || 0));
+}
+
 async function computeForfeits(db, userId) {
     const u = await db.user.findUnique({ where: { id: userId }, select: { azmBalance: true, activeDiscountCredit: true } });
     if (!u) throw new Error('ACCOUNT_NOT_FOUND');
@@ -219,6 +229,10 @@ async function computeBlockers(db, userId, { now = new Date() } = {}) {
     await count('transactionHistory', { userId, status: 'PENDING', createdAt: { gt: new Date(now.getTime() - RULES.PENDING_DEPOSIT_DAYS * DAY) } },
         BLOCKER.PENDING_DEPOSITS, 'A deposit or payment of yours is still on its way.');
 
+    // A transaction frozen for a dispute is not finished until staff decide it, however old it is.
+    await count('transactionHistory', { userId, status: 'FROZEN_DISPUTE' },
+        BLOCKER.DISPUTED_TRANSACTIONS, 'A payment of yours is frozen while a dispute is decided.');
+
     // ── A business the person owns ──────────────────────────────────────────
     // The business is not deleted: it is paused. But nothing it owes or is owed
     // may be open, and no money may sit in its stake.
@@ -241,4 +255,4 @@ async function computeBlockers(db, userId, { now = new Date() } = {}) {
     return out;
 }
 
-module.exports = { computeBlockers, computeForfeits, FINISHED };
+module.exports = { computeBlockers, computeForfeits, forfeitsIncreased, FINISHED };

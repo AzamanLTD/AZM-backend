@@ -16,24 +16,35 @@
 // index aborts with a clear error.
 
 const { PrismaClient } = require('@prisma/client');
-const { ACCOUNT_DELETION_DDL, ACCOUNT_DELETION_TABLES } = require('./lib/accountDeletionDdl');
+const { TABLE_DDL, GUARD_DDL, ACCOUNT_DELETION_TABLES, EXPECTED_COLUMNS, REQUIRED_INDEXES } = require('./lib/accountDeletionDdl');
 
-// Columns each table must have, in table order (the db-push render).
-const EXPECTED_COLUMNS = Object.freeze({
-    AccountDeletionRequest: [
-        'id', 'userId', 'activeKey', 'erasureRef', 'status', 'reasonCode', 'requestedAt', 'scheduledFor',
-        'nextAttemptAt', 'attempts', 'lastError', 'lastBlockers', 'lastCheckedAt', 'dryRunReport',
-        'processingStartedAt', 'cancelledAt', 'completedAt', 'summary', 'forfeitAcknowledgedAt', 'forfeitSnapshot', 'createdAt', 'updatedAt',
-    ],
-    AccountDeletionSetting: ['id', 'enabled', 'dryRun', 'graceDays', 'armedById', 'armedAt', 'updatedById', 'updatedAt'],
-    UnresolvedInboundFund: ['id', 'userId', 'source', 'providerRef', 'amount', 'currency', 'status', 'note', 'resolvedAt', 'resolvedById', 'createdAt', 'updatedAt'],
-});
+// The guard trigger needs a lock on "User", the busiest table. Waiting for it would queue every login
+// and balance write behind the install, so each guard statement runs in its OWN transaction with
+// SET LOCAL timeouts (a plain SET would not follow the next statement onto another pooled connection).
+// If the lock is not free in time the install stops with nothing changed and a message saying to run it
+// again at a quiet moment. Nothing is retried in a loop: a person re-runs it (it is safe to re-run).
+const LOCK_TIMEOUT = '5s';
+const STATEMENT_TIMEOUT = '30s';
 
-const REQUIRED_INDEXES = Object.freeze([
-    'AccountDeletionRequest_activeKey_key',
-    'AccountDeletionRequest_erasureRef_key',
-    'UnresolvedInboundFund_source_providerRef_key',
-]);
+function isLockFailure(err) {
+    const text = [err && err.message, err && err.code, err && err.meta && err.meta.code, err && err.meta && err.meta.message].filter(Boolean).join(' ');
+    return /55P03|57014|lock timeout|could not obtain lock|canceling statement due to (lock|statement) timeout/i.test(text);
+}
+
+async function runGuardStatement(prisma, statement) {
+    try {
+        await prisma.$transaction(async (tx) => {
+            await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${LOCK_TIMEOUT}'`);
+            await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT}'`);
+            await tx.$executeRawUnsafe(statement);
+        }, { timeout: 60000, maxWait: 10000 });
+    } catch (err) {
+        if (isLockFailure(err)) {
+            throw new Error('the account-deletion guard could not get its lock on "User" within ' + LOCK_TIMEOUT + ' (a long transaction is open). Nothing was changed. Run the release step again at a quiet moment; it is safe to re-run.');
+        }
+        throw err;
+    }
+}
 
 const COLUMNS_SQL = `
   SELECT table_name, column_name
@@ -46,8 +57,11 @@ const INDEXES_SQL = `
    WHERE schemaname = current_schema() AND indexname = ANY($1::text[]) AND indexdef LIKE '%UNIQUE%'`;
 
 async function installAccountDeletionOverlay(prisma) {
-    for (const statement of ACCOUNT_DELETION_DDL) {
+    for (const statement of TABLE_DDL) {
         await prisma.$executeRawUnsafe(statement);
+    }
+    for (const statement of GUARD_DDL) {
+        await runGuardStatement(prisma, statement);
     }
 
     const problems = [];
@@ -87,4 +101,4 @@ if (require.main === module) main().catch((err) => {
     process.exit(1);
 });
 
-module.exports = { installAccountDeletionOverlay, EXPECTED_COLUMNS, REQUIRED_INDEXES };
+module.exports = { installAccountDeletionOverlay, EXPECTED_COLUMNS, REQUIRED_INDEXES, isLockFailure, LOCK_TIMEOUT, STATEMENT_TIMEOUT };

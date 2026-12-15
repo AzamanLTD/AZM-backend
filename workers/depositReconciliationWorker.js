@@ -24,6 +24,7 @@
 
 const logger = require('../src/config/logger');
 const { resolvePendingDeposit } = require('../src/services/moolreCollectionRecoveryService');
+const { isClosedAccountRefusal, flagClosedAccount, isFlagged } = require('../services/accountDeletion/lateMoney');
 const {
     readParking, recordAttempt, TRANSIENT_OUTCOMES, CONTRADICTORY_OUTCOMES,
 } = require('../src/services/depositReconciliationParking');
@@ -79,6 +80,8 @@ class DepositReconciliationWorker {
                 take: MAX_BATCH_SIZE,
             });
             for (const row of stale) {
+                // A settlement for a closed account was refused earlier and flagged: do not ask again.
+                if (await isFlagged(this.prisma, 'DEPOSIT_RECON', row.txHash)) continue;
                 try {
                     // §6 — a deposit with an open blocking case, or one still inside
                     // its durable backoff window, is not asked again on this tick.
@@ -124,6 +127,10 @@ class DepositReconciliationWorker {
                     // error is logged and the row remains PENDING for the
                     // next pass / ops triage (contradictions are already
                     // quarantined durably by the recovery service).
+                    if (isClosedAccountRefusal(err)) {
+                        const owner = await this.prisma.transactionHistory.findUnique({ where: { id: row.id }, select: { userId: true } }).catch(() => null);
+                        await flagClosedAccount(this.prisma, { userId: owner ? owner.userId : 0, source: 'DEPOSIT_RECON', ref: row.txHash, amount: 0, currency: 'GHS', note: 'A pending deposit settled for a closed account; skipped for a person to refund.' });
+                    }
                     logger.error({ err, reference: row.txHash }, '[DepositReconciliation] recovery pass failed');
                 }
             }

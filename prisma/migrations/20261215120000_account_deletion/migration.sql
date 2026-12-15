@@ -15,6 +15,7 @@
 -- No rows are inserted: the setting row (id 1) is created the first time an admin
 -- saves it. Until then the code defaults apply: deletion OFF, dry run ON, 30 days.
 
+
 SET lock_timeout = '5s';
 
 CREATE TABLE IF NOT EXISTS "AccountDeletionRequest" (
@@ -51,6 +52,7 @@ CREATE TABLE IF NOT EXISTS "AccountDeletionSetting" (
     "graceDays" INTEGER NOT NULL DEFAULT 30,
     "armedById" INTEGER,
     "armedAt" TIMESTAMP(3),
+    "armedHash" VARCHAR(64),
     "updatedById" INTEGER,
     "updatedAt" TIMESTAMP(3) NOT NULL,
 
@@ -62,19 +64,22 @@ CREATE TABLE IF NOT EXISTS "UnresolvedInboundFund" (
     "userId" INTEGER NOT NULL,
     "source" VARCHAR(24) NOT NULL,
     "providerRef" VARCHAR(120) NOT NULL,
+    "outputRef" VARCHAR(80) NOT NULL DEFAULT '',
     "amount" DECIMAL(20,8) NOT NULL,
     "currency" VARCHAR(8) NOT NULL,
     "status" VARCHAR(16) NOT NULL DEFAULT 'OPEN',
     "note" VARCHAR(300),
     "resolvedAt" TIMESTAMP(3),
     "resolvedById" INTEGER,
+    "resolutionNote" VARCHAR(300),
+    "refundReference" VARCHAR(120),
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,
 
     CONSTRAINT "UnresolvedInboundFund_pkey" PRIMARY KEY ("id")
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS "UnresolvedInboundFund_source_providerRef_key" ON "UnresolvedInboundFund"("source", "providerRef");
+CREATE UNIQUE INDEX IF NOT EXISTS "UnresolvedInboundFund_source_providerRef_outputRef_key" ON "UnresolvedInboundFund"("source", "providerRef", "outputRef");
 
 CREATE INDEX IF NOT EXISTS "UnresolvedInboundFund_status_createdAt_idx" ON "UnresolvedInboundFund"("status", "createdAt");
 

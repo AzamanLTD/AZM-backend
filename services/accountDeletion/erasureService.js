@@ -28,7 +28,7 @@
 'use strict';
 
 const { audit } = require('../../utils/audit');
-const { computeBlockers, computeForfeits } = require('./blockers');
+const { computeBlockers, computeForfeits, forfeitsIncreased } = require('./blockers');
 const { getSetting } = require('./setting');
 const { STATEMENTS, PROTECTED_MODELS, SCRUB_COLUMNS, userStatement, resolveWhere } = require('./erasurePlan');
 const { STATUS, BLOCKER } = require('./constants');
@@ -103,7 +103,10 @@ async function eraseAccount({ prisma, request, now = new Date() }) {
         // asked; if they have earned some since and not agreed, the erasure waits (they can cancel and ask again).
         const forfeits = await computeForfeits(tx, userId);
         if (forfeits && !request.forfeitAcknowledgedAt) {
-            blockers.push({ code: BLOCKER.FORFEIT_NOT_ACKNOWLEDGED, message: 'You hold points or discount credit that are lost when the account is deleted. Cancel and ask again to agree to that.', detail: forfeits });
+            blockers.push({ code: BLOCKER.FORFEIT_NOT_ACKNOWLEDGED, message: 'You hold points or discount credit that are lost when the account is deleted. Agree to that in the app to continue.', detail: forfeits });
+        } else if (forfeitsIncreased(forfeits, request.forfeitSnapshot)) {
+            // They agreed to lose a smaller amount. Earned since: it needs a fresh agreement.
+            blockers.push({ code: BLOCKER.FORFEIT_INCREASED, message: 'You have earned more points or discount credit since you agreed to lose them. Agree again in the app to continue.', detail: forfeits });
         }
         if (blockers.length) return { outcome: 'BLOCKED', blockers };
 

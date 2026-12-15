@@ -199,7 +199,12 @@ run('Account deletion (real PostgreSQL)', () => {
         expect(held.outcome).toBe('BLOCKED');
         expect(held.blockers.map((b) => b.code)).toEqual(['FORFEIT_NOT_ACKNOWLEDGED']);
         expect(Number((await db.user.findUnique({ where: { id: user.id } })).azmBalance)).toBe(120.5);
-        const agreed = await db.accountDeletionRequest.update({ where: { id: request.id }, data: { forfeitAcknowledgedAt: new Date() } });
+        // agreed to lose less than is now held: earned since, so it waits for a fresh agreement
+        const stale = await db.accountDeletionRequest.update({ where: { id: request.id }, data: { forfeitAcknowledgedAt: new Date(), forfeitSnapshot: { azmPoints: '100', discountCredit: '3' } } });
+        const increased = await eraseAccount({ prisma: db, request: stale });
+        expect(increased.outcome).toBe('BLOCKED');
+        expect(increased.blockers.map((b) => b.code)).toEqual(['FORFEIT_INCREASED']);
+        const agreed = await db.accountDeletionRequest.update({ where: { id: request.id }, data: { forfeitAcknowledgedAt: new Date(), forfeitSnapshot: { azmPoints: '120.5', discountCredit: '3' } } });
         expect((await eraseAccount({ prisma: db, request: agreed })).outcome).toBe('ERASED');
         const after = await db.user.findUnique({ where: { id: user.id } });
         expect(Number(after.azmBalance)).toBe(0);
@@ -223,7 +228,28 @@ run('Account deletion (real PostgreSQL)', () => {
         expect(await parkIfErased(db, { userId: user.id, source: 'TATUM_CRYPTO', providerRef: ref, amount: '7.500000', currency: 'USDC' })).toBe(true);
         expect(await parkIfErased(db, { userId: user.id, source: 'TATUM_CRYPTO', providerRef: ref, amount: '7.500000', currency: 'USDC' })).toBe(true);
         expect(await db.unresolvedInboundFund.count({ where: { providerRef: ref } })).toBe(1);
-        await db.unresolvedInboundFund.deleteMany({ where: { providerRef: ref } });
+        // a second output of the same transaction is its own hold; a retry of either lands on the same row
+        expect(await parkIfErased(db, { userId: user.id, source: 'TATUM_CRYPTO', providerRef: ref, outputRef: '1', amount: '2.000000', currency: 'USDC' })).toBe(true);
+        expect(await parkIfErased(db, { userId: user.id, source: 'TATUM_CRYPTO', providerRef: ref, outputRef: '1', amount: '2.000000', currency: 'USDC' })).toBe(true);
+        expect(await db.unresolvedInboundFund.count({ where: { providerRef: ref } })).toBe(2);
+        // a refused credit from a worker is flagged once, and the hold is settled once
+        const { flagClosedAccount, isFlagged } = require('../services/accountDeletion/lateMoney');
+        expect(await flagClosedAccount(db, { userId: user.id, source: 'ESCROW_EXPIRY', ref: `esc${user.id}`, amount: '5', currency: 'USDC' })).toBe(true);
+        expect(await flagClosedAccount(db, { userId: user.id, source: 'ESCROW_EXPIRY', ref: `esc${user.id}`, amount: '5', currency: 'USDC' })).toBe(true);
+        expect(await isFlagged(db, 'ESCROW_EXPIRY', `esc${user.id}`)).toBe(true);
+        const { resolveFund } = require('../services/accountDeletion/inboundFunds');
+        const held = await db.unresolvedInboundFund.findFirst({ where: { providerRef: `esc${user.id}` } });
+        await resolveFund(db, { id: held.id, adminId: user.id, adminName: 'pg', body: { resolution: 'DISMISSED', note: 'test' } });
+        await expect(resolveFund(db, { id: held.id, adminId: user.id, adminName: 'pg', body: { resolution: 'REFUNDED', refundReference: 'x' } })).rejects.toMatchObject({ code: 'ALREADY_RESOLVED' });
+        await db.auditLog.deleteMany({ where: { action: 'ACCOUNT_DELETION_FUND_RESOLVED', targetId: held.id } });
+        await db.unresolvedInboundFund.deleteMany({ where: { OR: [{ providerRef: ref }, { providerRef: `esc${user.id}` }] } });
+    });
+
+    test('a transaction frozen for a dispute blocks the deletion', async () => {
+        const user = await seedUser();
+        const row = await db.transactionHistory.create({ data: { userId: user.id, type: 'DEPOSIT', amountUsdc: 1, status: 'FROZEN_DISPUTE', txHash: `frozen-${user.id}` } });
+        expect((await computeBlockers(db, user.id)).map((b) => b.code)).toContain('DISPUTED_TRANSACTIONS');
+        await db.transactionHistory.delete({ where: { id: row.id } });
     });
 
     test('a live account is credited as always, and the freeze check reads the real table', async () => {
@@ -232,9 +258,9 @@ run('Account deletion (real PostgreSQL)', () => {
         expect(Number((await db.user.findUnique({ where: { id: live.id } })).availableBalance)).toBe(2);
         await db.user.update({ where: { id: live.id }, data: { availableBalance: 0 } });
         const { deletionFreeze } = require('../services/accountDeletion/freeze');
-        expect(await deletionFreeze(db, { userId: live.id, method: 'POST', path: '/api/orders' })).toBeNull();
+        expect(await deletionFreeze(db, { userId: live.id, method: 'POST', path: '/api/trades/accept' })).toBeNull();
         await dueRequest(live, `ER-pgf${live.id}`);
-        expect(await deletionFreeze(db, { userId: live.id, method: 'POST', path: '/api/orders' })).toMatchObject({ code: 'ACCOUNT_DELETION_PENDING' });
+        expect(await deletionFreeze(db, { userId: live.id, method: 'POST', path: '/api/trades/accept' })).toMatchObject({ code: 'ACCOUNT_DELETION_PENDING' });
         expect(await deletionFreeze(db, { userId: live.id, method: 'GET', path: '/api/orders' })).toBeNull();
     });
 

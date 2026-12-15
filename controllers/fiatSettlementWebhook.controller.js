@@ -32,6 +32,7 @@ const constantTimeEqual = (left, right) => {
 // documented X-Moolre-Signature, or the legacy data.secret until Moolre's
 // sunset; the undocumented static header is accepted outside production only.
 const { verifyMoolreCallback } = require('../src/services/moolreWebhookAuth');
+const { isClosedAccountRefusal, flagClosedAccount } = require('../services/accountDeletion/lateMoney');
 const authenticateMoolre = (req) => {
     const verdict = verifyMoolreCallback({
         headers: req.headers,
@@ -260,6 +261,14 @@ const handleSettlement = (provider, authenticate, normalize) => async (req, res)
         });
     } catch (error) {
         logger.error({ err: error, provider, reference: normalized.reference }, '[fiatSettlementWebhook] processing failed');
+        // Account deletion: a failed payout would be returned to a closed account. The database
+        // refuses the credit; hold the return for a person and acknowledge the provider.
+        if (isClosedAccountRefusal(error)) {
+            const prismaForHold = req.app.get('prisma');
+            const row = await prismaForHold.transactionHistory.findUnique({ where: { txHash: normalized.reference } }).catch(() => null);
+            await flagClosedAccount(prismaForHold, { userId: row ? row.userId : 0, source: 'PAYOUT_RETURN', ref: normalized.reference, amount: normalized.amountGhs != null ? Number(normalized.amountGhs).toFixed(2) : 0, currency: 'GHS', note: 'A failed payout was due back to a closed account; not credited.' });
+            return res.status(200).json({ success: true, message: 'Payout return for a closed account; held for review, not credited.', data: { reference: normalized.reference, held: true } });
+        }
         const status = error.code === 'UNKNOWN_REFERENCE' ? 404
             : (error.code === 'WRONG_TRANSACTION_TYPE' || error.code === 'SETTLEMENT_EVIDENCE_REJECTED') ? 409
             : 500;

@@ -134,6 +134,25 @@ async function cancelRequest(prisma, { userId, now = new Date() }) {
     });
 }
 
+/**
+ * Agree again to lose what is held now. Needed when points or discount credit were earned after the
+ * first agreement (the erasure waits until the agreement covers what is held). Only an open request
+ * the worker has not claimed can be re-agreed.
+ */
+async function acknowledgeForfeit(prisma, { userId, now = new Date() }) {
+    return prisma.$transaction(async (tx) => {
+        const open = await tx.accountDeletionRequest.findFirst({ where: { userId, status: STATUS.PENDING } });
+        if (!open) throw new AccountDeletionError('NO_OPEN_REQUEST', 'There is no deletion request waiting to start.', 404);
+        const forfeits = await computeForfeits(tx, userId);
+        await tx.accountDeletionRequest.update({ where: { id: open.id }, data: { forfeitAcknowledgedAt: forfeits ? now : null, forfeitSnapshot: forfeits || undefined } });
+        await audit(tx, {
+            actorId: userId, actorName: null, action: 'ACCOUNT_DELETION_FORFEIT_ACKNOWLEDGED', targetType: 'USER', targetId: String(userId),
+            metadata: { requestId: open.id, forfeits: forfeits || null },
+        }, { throwOnError: true });
+        return { request: await tx.accountDeletionRequest.findUnique({ where: { id: open.id } }), forfeits };
+    });
+}
+
 async function getStatus(prisma, { userId, withBlockers = false }) {
     const setting = await getSetting(prisma);
     const latest = await prisma.accountDeletionRequest.findFirst({ where: { userId }, orderBy: { requestedAt: 'desc' } });
@@ -146,4 +165,4 @@ async function getStatus(prisma, { userId, withBlockers = false }) {
     return out;
 }
 
-module.exports = { createRequest, cancelRequest, getStatus, present, newErasureRef, normaliseReason };
+module.exports = { createRequest, cancelRequest, acknowledgeForfeit, getStatus, present, newErasureRef, normaliseReason };

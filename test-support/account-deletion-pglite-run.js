@@ -77,6 +77,7 @@ const MIGRATION = path.join(__dirname, '..', 'prisma', 'migrations', '2026121512
     const fundIns = (ref) => db.query(`INSERT INTO "UnresolvedInboundFund" ("id","userId","source","providerRef","amount","currency","updatedAt") VALUES ($1, 8, 'TATUM_CRYPTO', $2, 5, 'USDC', now())`, [`f-${ref}-${Math.random()}`, ref]);
     await fundIns('0xa');
     out.sameProviderRef = await fundIns('0xa').then(() => 'accepted', (e) => e.message);
+    out.otherOutput = await db.query(`INSERT INTO "UnresolvedInboundFund" ("id","userId","source","providerRef","outputRef","amount","currency","updatedAt") VALUES ('f-out-1', 8, 'TATUM_CRYPTO', '0xa', '1', 5, 'USDC', now())`).then(() => 'accepted', (e) => e.message);
     out.otherProviderRef = await fundIns('0xb').then(() => 'accepted', (e) => e.message);
     out.fundDefaults = (await db.query(`SELECT "status", "note", "resolvedAt" FROM "UnresolvedInboundFund" LIMIT 1`)).rows[0];
     out.counts = (await db.query(`SELECT count(*)::int AS n FROM "AccountDeletionRequest"`)).rows[0].n;

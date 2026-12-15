@@ -48,7 +48,7 @@ const dueRequest = (extra = {}) => ({
     id: 'req-1', userId: 10, activeKey: '10', erasureRef: 'ER-aaaaaaaaaaaaaaaaaaaaaaaa', status: 'PENDING', reasonCode: null,
     requestedAt: new Date(NOW.getTime() - 31 * DAY), scheduledFor: new Date(NOW.getTime() - DAY), nextAttemptAt: null, attempts: 0,
     lastError: null, lastBlockers: null, lastCheckedAt: null, dryRunReport: null, processingStartedAt: null, cancelledAt: null,
-    completedAt: null, summary: null, forfeitAcknowledgedAt: new Date(NOW.getTime() - 31 * DAY), forfeitSnapshot: null, createdAt: new Date(NOW.getTime() - 31 * DAY), updatedAt: new Date(NOW.getTime() - 31 * DAY),
+    completedAt: null, summary: null, forfeitAcknowledgedAt: new Date(NOW.getTime() - 31 * DAY), forfeitSnapshot: { azmPoints: '12' }, createdAt: new Date(NOW.getTime() - 31 * DAY), updatedAt: new Date(NOW.getTime() - 31 * DAY),
     ...extra,
 });
 

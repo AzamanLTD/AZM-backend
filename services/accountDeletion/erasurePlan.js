@@ -107,7 +107,7 @@ const CLASSIFICATION = Object.freeze({
     TableBooking: L(ACTION.SCRUB, 'the guest name, phone and note given to a restaurant are removed'),
 
     // ── Money and obligations: kept untouched ────────────────────────────────
-    Trade: LS(['vendorPaymentDetails', 'buyerPaymentDetails', 'proofUrl', 'senderFiatName'], 'bank or mobile money details, a proof picture and a payer name are blanked; the trade, its amounts, status and times stay'),
+    Trade: LS(['vendorPaymentDetails', 'buyerPaymentDetails', 'proofUrl', 'senderFiatName'], 'bank or mobile money details, the buyer proof picture and a payer name are blanked; the trade, its amounts, status, times and ids stay. The proof picture is a payment screenshot that can show a bank name and number, so blanking it is deliberate. A trade in dispute blocks the erasure, so a decided dispute has already used it; a later compliance request is answered from the amounts, status, times and ids that stay. Compliance should confirm this retention choice.'),
     TradeQueue: L(ACTION.RETAIN_FINANCIAL, FIN),
     Withdrawal: L(ACTION.RETAIN_FINANCIAL, FIN),
     TransactionHistory: L(ACTION.RETAIN_FINANCIAL, FIN),

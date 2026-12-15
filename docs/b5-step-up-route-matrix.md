@@ -10,7 +10,7 @@ every mutation route (POST/PUT/PATCH/DELETE) in `routes/*.js` whose path
 matches a money term, plus an explicit list of value-moving routes whose paths
 carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 
-**Measured population: 153 in-scope routes.**
+**Measured population: 154 in-scope routes.**
 
 | class | count | meaning |
 |---|---|---|
@@ -19,7 +19,7 @@ carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 | CUSTOMER_EXEMPT | 3 | moves value; step-up not required, economic reason recorded |
 | BUSINESS | 15 | KYB-scoped business operator on their own business |
 | OPERATOR | 21 | admin/operator action — separate operator authorisation, never customer step-up |
-| NON_VALUE | 69 | matches a money term, moves no value |
+| NON_VALUE | 70 | matches a money term, moves no value |
 | WEBHOOK | 4 | provider callback; never customer-gated |
 
 `whenStepUpEnforced(...)` is a no-op unless `STEP_UP_ENFORCEMENT=on`.
@@ -146,11 +146,12 @@ separate operator authorisation.
 | `admin POST /withdrawals/:id/reject` | operator/admin action — needs separate operator authorisation, never customer step-up |
 | `admin POST /withdrawals/:id/resolve-review` | operator/admin action — needs separate operator authorisation, never customer step-up |
 
-## 6. Non-value matches (69)
+## 6. Non-value matches (70)
 
 | route | reason |
 |---|---|
 | `accountDeletion POST /deletion-request` | starts a 30-day account deletion that refuses while any money, open order, booking or payout stands in the way; the erasure keeps every money record; own re-auth (password or fresh provider sign-in) plus the authenticator code |
+| `accountDeletion POST /deletion-request/acknowledge-forfeit` | records that the person agrees to lose the points and discount credit they hold; moves no value |
 | `accountDeletion POST /deletion-request/cancel` | cancels a pending account deletion; moves no value |
 | `azm POST /spend/card-skin/equip` | equips an owned cosmetic; no balance change |
 | `bills POST /saved-accounts` | saves a bill account record; no funds move |

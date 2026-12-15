@@ -7,8 +7,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { ACCOUNT_DELETION_DDL, ACCOUNT_DELETION_TABLES, TABLE_DDL, GUARD_DDL } = require('../infra/lib/accountDeletionDdl');
-const { EXPECTED_COLUMNS, REQUIRED_INDEXES } = require('../infra/install-account-deletion-overlay');
+const { ACCOUNT_DELETION_DDL, ACCOUNT_DELETION_TABLES, TABLE_DDL, GUARD_DDL, EXPECTED_COLUMNS, REQUIRED_INDEXES } = require('../infra/lib/accountDeletionDdl');
 const { DEFAULTS } = require('../services/accountDeletion/setting');
 const { STATUS, OPEN_STATUSES } = require('../services/accountDeletion/constants');
 const { SCHEMA } = require('../test-support/storeRewardsPrismaStub');
@@ -129,6 +128,7 @@ describe('the migration on a real PostgreSQL engine (PGlite)', () => {
     test('held inbound money: one row per provider reference, open by default', () => {
         expect(seen.sameProviderRef).toMatch(/duplicate key|unique/i);
         expect(seen.otherProviderRef).toBe('accepted');
+        expect(seen.otherOutput).toBe('accepted'); // a second output of the same transaction is its own hold
         expect(seen.fundDefaults).toEqual({ status: 'OPEN', note: null, resolvedAt: null });
     });
 
@@ -146,5 +146,37 @@ describe('the migration on a real PostgreSQL engine (PGlite)', () => {
 
     test('a new request starts PENDING with no attempts, no next attempt and no report', () => {
         expect(seen.rowDefaults).toEqual({ status: 'PENDING', attempts: 0, nextAttemptAt: null, lastBlockers: null, summary: null });
+    });
+});
+
+describe('the installer takes its lock on "User" safely', () => {
+    const installer = fs.readFileSync(path.join(ROOT, 'infra', 'install-account-deletion-overlay.js'), 'utf8');
+    const runbook = fs.readFileSync(path.join(ROOT, 'DEPLOY_RUNBOOK.md'), 'utf8');
+
+    test('the trigger statement runs in its own transaction with local timeouts, and a lock failure says to re-run', () => {
+        expect(installer).toMatch(/SET LOCAL lock_timeout/);
+        expect(installer).toMatch(/SET LOCAL statement_timeout/);
+        expect(installer).toMatch(/\$transaction\(/);
+        expect(installer).toMatch(/Run the release step again at a quiet moment/);
+        // the guard statements go through the guarded runner; the tables do not need it
+        expect(installer).toMatch(/for \(const statement of GUARD_DDL\)\s*\{\s*await runGuardStatement\(prisma, statement\)/);
+        expect(installer).not.toMatch(/ACCOUNT_DELETION_DDL\)\s*\{\s*await prisma\.\$executeRawUnsafe/);
+    });
+
+    test('the runbook tells the operator to use a quiet window and to run the report first', () => {
+        expect(runbook).toMatch(/Account deletion: run its release step in a quiet window/);
+        expect(runbook).toMatch(/closed-accounts-report\.js/);
+        expect(runbook).toMatch(/inbound-funds\/:id\/resolve/);
+    });
+
+    test('a lock failure is recognised by its SQLSTATE and by its message', () => {
+        const { isLockFailure } = (() => {
+            const m = installer.match(/function isLockFailure[\s\S]*?\r?\n\}\r?\n/)[0];
+            // eslint-disable-next-line no-new-func
+            return { isLockFailure: new Function(`${m}; return isLockFailure;`)() };
+        })();
+        expect(isLockFailure({ message: 'canceling statement due to lock timeout' })).toBe(true);
+        expect(isLockFailure({ meta: { code: '55P03' } })).toBe(true);
+        expect(isLockFailure({ message: 'syntax error at or near' })).toBe(false);
     });
 });

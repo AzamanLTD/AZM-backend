@@ -9,12 +9,14 @@
 // Where it runs: authMiddleware.protect, the one path every signed-in request
 // takes. A request is refused with 423 ACCOUNT_DELETION_PENDING when ALL of:
 //   - the method changes something (POST, PUT, PATCH, DELETE),
-//   - the path names something that creates or moves an obligation (orders,
-//     bookings, tabs, rides, transfers, withdrawals, trades, vaults, payments...),
-//   - the person has an open (PENDING or PROCESSING) deletion request,
-//   - and the path is not the deletion route itself, so they can always cancel.
-// Reading, chatting, signing out and refreshing a session are untouched. To use
-// the money paths again the person cancels the request (which needs no password).
+//   - the route is listed as one that CREATES an obligation or adds money in flight
+//     (services/accountDeletion/freezeRoutes.js: an explicit list, checked by a test
+//     that every mutating route has been classified, never a guess from a path word),
+//   - and the person has an open (PENDING or PROCESSING) deletion request.
+// Reading, chatting, signing out, cancelling the deletion, and every action that
+// CLEARS something already open (cancel, confirm, fulfil, release, refund, dispute,
+// withdraw) are untouched, so the blockers can always be cleared. To take on new
+// obligations again the person cancels the request (which needs no password).
 //
 // A database that does not have the table yet (the migration is not applied) is
 // the same as no request: nothing is frozen. Any other error propagates, and
@@ -24,11 +26,9 @@
 
 const { OPEN_STATUSES } = require('./constants');
 
-const CHANGING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-const OBLIGATION_PATH = /\/(orders?|order-?book|bookings?|reservations?|tabs?|rides?|transit|stays?|withdraw\w*|transfers?|peer\w*|deposits?|trades?|escrows?|vaults?|savings|susu|stak\w*|invoices?|pay\w*|checkout|cart|send|exchange|convert\w*|azm|bills?|split\w*|quotes?|wallet\w*|money|fiat|crypto|smart-?route\w*|round-?up)(\/|$)/i;
-const ALLOWED_PATH = /\/deletion-request(\/|$)/i;
+const { isFrozenRoute } = require('./freezeRoutes');
 
-const isFrozenRequest = (method, path) => CHANGING.has(String(method).toUpperCase()) && OBLIGATION_PATH.test(path) && !ALLOWED_PATH.test(path);
+const isFrozenRequest = isFrozenRoute;
 
 async function deletionFreeze(prisma, { userId, method, path }) {
     if (!isFrozenRequest(method, path)) return null;
@@ -42,4 +42,4 @@ async function deletionFreeze(prisma, { userId, method, path }) {
     }
 }
 
-module.exports = { deletionFreeze, isFrozenRequest, OBLIGATION_PATH };
+module.exports = { deletionFreeze, isFrozenRequest };
