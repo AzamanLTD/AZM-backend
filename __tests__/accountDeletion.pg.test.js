@@ -247,7 +247,7 @@ run('Account deletion (real PostgreSQL)', () => {
 
     test('a transaction frozen for a dispute blocks the deletion', async () => {
         const user = await seedUser();
-        const row = await db.transactionHistory.create({ data: { userId: user.id, type: 'DEPOSIT', amountUsdc: 1, status: 'FROZEN_DISPUTE', txHash: `frozen-${user.id}` } });
+        const row = await db.transactionHistory.create({ data: { userId: user.id, type: 'DEPOSIT_FIAT', amountUsdc: 1, status: 'FROZEN_DISPUTE', txHash: `frozen-${user.id}` } });
         expect((await computeBlockers(db, user.id)).map((b) => b.code)).toContain('DISPUTED_TRANSACTIONS');
         await db.transactionHistory.delete({ where: { id: row.id } });
     });
