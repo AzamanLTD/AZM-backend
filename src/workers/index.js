@@ -147,6 +147,11 @@ async function startWorkers(app, {
     // under the platform kill switch; a repeat draw for a week changes nothing.
     const StoreRewardsWorker = require('../../workers/storeRewardsWorker');
     const storeRewardsWorker = new StoreRewardsWorker(prisma);
+    // Account deletion (15 Dec 2026): hourly. Does nothing until an admin switches deletion on, and only checks and reports until the dry run is switched off.
+    const AccountDeletionWorker = require('../../workers/accountDeletionWorker');
+    const { createNotifier: createDeletionNotifier } = require('../../services/accountDeletion/notices');
+    const accountDeletionWorker = new AccountDeletionWorker(prisma, { notifier: createDeletionNotifier({ notificationService, emailService: require('../../services/emailService') }) });
+    await register('account-deletion', '17 * * * *', () => accountDeletionWorker.tick());
     await register('store-rewards-expiry', '*/15 * * * *', () => storeRewardsWorker._expiryTick());
     await register('store-rewards-draw', '5 * * * *', () => storeRewardsWorker._drawTick());
     await register('store-rewards-reconcile', '*/10 * * * *', () => storeRewardsWorker._reconcileTick());
@@ -228,6 +233,7 @@ async function startWorkers(app, {
         onchainSweepWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         disappearingMessageWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         storeRewardsWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
+        accountDeletionWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         proofOfReservesWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         // transit-reminders is registered below on the same scheduler as the
         // workers above; surfaced here so /health can observe the job at all

@@ -203,6 +203,7 @@ this runbook, and a regression test
 (`__tests__/r272-bootstrap-runbook-doc-contract.test.js`) fails if it drifts
 from the codebase:
 
+- `routes/accountDeletionRoutes.js`
 - `routes/adminChatRoutes.js`
 - `routes/adminDineInRoutes.js`
 - `routes/adminStatsRoutes.js`

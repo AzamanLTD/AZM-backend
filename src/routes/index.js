@@ -69,6 +69,9 @@ function mountRoutes(app, {
     // Early access (15 Dec 2026): ask to be told when a locked feature opens, and the launch-edition setting the app reads before sign-in.
     app.use('/api/early-access', generalLimiter, require('../../routes/earlyAccessRoutes'));
     app.use('/api/config', generalLimiter, require('../../routes/configRoutes'));
+    // Account deletion (15 Dec 2026): the person's own request, status and cancel; admin read and the switch.
+    app.use('/api/users/me', generalLimiter, require('../../routes/accountDeletionRoutes'));
+    app.use('/api/account-deletions', generalLimiter, require('../../routes/accountDeletionRoutes').adminRouter);
     // A customer's saved delivery addresses and their shop orders' steps.
     app.use('/api/me', generalLimiter, require('../../routes/shopFulfilmentRoutes').customerRouter);
     app.use('/api/stories', generalLimiter, require('../../routes/storyRoutes'));

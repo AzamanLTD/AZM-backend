@@ -335,6 +335,16 @@ const earlyAccessLimiter = _countOnce('earlyAccess', _failOpen(_tier('earlyAcces
     keyGenerator: _personKey,
     message: 'One moment, then try again.',
 })))));
+// ── ACCOUNT DELETION: the one action that cannot be taken back (15 Dec 2026) ──
+// Every try counts, the password and code checks included, so the password
+// behind it cannot be guessed: 8 tries per person in 15 minutes.
+const accountDeletionLimiter = _countOnce('accountDeletion', _failOpen(_tier('accountDeletion', rateLimit(_opts({
+    windowMs: 15 * 60_000,
+    max: 8,
+    prefix: 'rl:account-deletion:',
+    keyGenerator: _personKey,
+    message: 'Too many tries. Please wait a few minutes.',
+})))));
 // A referral code: 5 FAILED tries per person in 10 minutes (a try that is
 // accepted is not counted), so a code cannot be guessed.
 const referralAttemptLimiter = _countOnce('referralAttempt', _failOpen(_tier('referralAttempt', rateLimit({
@@ -454,6 +464,7 @@ module.exports = {
     handleCheckLimiter,
     handleHoldLimiter,
     earlyAccessLimiter,
+    accountDeletionLimiter,
     referralAttemptLimiter,
     webhookLimiter,
     strictLimiter,

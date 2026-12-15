@@ -162,6 +162,8 @@ const REGISTRY = {
     'businessOSRoutes.js|PATCH|/restaurant/sections/reorder': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|PATCH|/catalog/sections/reorder': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|POST|/feedback': R(CLASS.NON_VALUE, NON_VALUE_REASON),
+    'accountDeletionRoutes.js|POST|/deletion-request': R(CLASS.NON_VALUE, 'starts a 30-day account deletion that refuses while any money, open order, booking or payout stands in the way; the erasure keeps every money record; own re-auth (password or fresh provider sign-in) plus the authenticator code'),
+    'accountDeletionRoutes.js|POST|/deletion-request/cancel': R(CLASS.NON_VALUE, 'cancels a pending account deletion; moves no value'),
     'businessOSRoutes.js|POST|/restaurant/inventory': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|PATCH|/restaurant/inventory/:id': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|POST|/restaurant/inventory/deduct/:orderId': R(CLASS.NON_VALUE, NON_VALUE_REASON),
