@@ -127,6 +127,8 @@ run('the room bill (real PostgreSQL)', () => {
                 password: 'x',
                 azamanId: `AZM-${String(600000000 + (Date.now() % 100000000) + seq).slice(-9)}`,
                 nativeGhsBalance: ghs,
+                // The bill shares here are above the unverified cap; payers are verified, as the live pay routes require.
+                kycStatus: 'VERIFIED',
             },
         });
     }

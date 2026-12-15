@@ -38,9 +38,23 @@ run('limit-based KYC concurrency (real PostgreSQL)', () => {
     });
 
     async function seedUser(kycStatus) {
-        seq += 1;
-        const tag = `${stamp}-${seq}`;
-        const user = await db.user.create({ data: { username: `kyc-lim-${tag}`, email: `kyc-lim-${tag}@t.test`, password: 'x', kycStatus } });
+        // A fresh account must start at nothing paid. The journal is append-only and
+        // keyed by account name, so on a database another run already used, an
+        // account name built from a new user id could meet rows a suite wrote for
+        // that id before the user existed. Such an id is skipped, never counted.
+        let user;
+        let tag;
+        for (let attempt = 0; attempt < 25; attempt += 1) {
+            seq += 1;
+            tag = `${stamp}-${seq}`;
+            // eslint-disable-next-line no-await-in-loop
+            user = await db.user.create({ data: { username: `kyc-lim-${tag}`, email: `kyc-lim-${tag}@t.test`, password: 'x', kycStatus } });
+            // eslint-disable-next-line no-await-in-loop
+            const stale = await kyc.usedPayGhs(db, user.id);
+            if (stale.isZero()) break;
+            user = null;
+        }
+        if (!user) throw new Error('could not find a user id with an empty ledger account');
         await db.$transaction((tx) => creditNativeGhs({ tx, userId: user.id, amountGhs: '5000.00', idempotencyKey: `test:kyc-limit:seed:${tag}` }));
         return { user, tag };
     }

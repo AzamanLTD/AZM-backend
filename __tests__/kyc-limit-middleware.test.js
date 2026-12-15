@@ -410,3 +410,32 @@ describe('GET /kyc/status carries the limit state', () => {
         expect(res.body.kyc).toMatchObject({ status: 'UNVERIFIED', limitApplies: null, limit: null, used: null, remaining: null });
     });
 });
+
+// Route-order pins elsewhere (fx-transaction-gate, route-specific-fx-authorization-gate,
+// wp-h-step-up-six-routes) find the replay layer in a route stack by the word
+// "idempotency" in a handler's source. The KYC gate must never carry that word,
+// or it is mistaken for the replay layer and every "gate before replay" pin fails.
+describe('the KYC gate stays out of the replay-layer search', () => {
+    const { requireKyc } = require('../middleware/requireKyc');
+    const kycTargets = require('../middleware/kycLimitTargets');
+
+    test('neither form of the gate mentions the replay layer in its source', () => {
+        const plain = String(requireKyc('withdraw'));
+        const limited = String(requireKyc('pay', { limit: { kind: 'pay', resolve: kycTargets.cediPaymentTarget } }));
+        expect(plain).not.toMatch(/idempotency/i);
+        expect(limited).not.toMatch(/idempotency/i);
+    });
+
+    test('on /api/wallet/withdraw the first handler that looks like the replay layer comes after the KYC gate and the USDC gate', () => {
+        const router = require('../routes/walletRoutes');
+        const layer = router.stack.find((l) => l.route && l.route.path === '/withdraw' && l.route.methods && l.route.methods.post);
+        const stack = layer.route.stack;
+        const idem = stack.findIndex((l) => /Idempotency-Key|idempotency/i.test(String(l.handle)));
+        const kyc = stack.findIndex((l) => l.handle && l.handle.name === 'kycGate');
+        const usdcGate = stack.findIndex((l) => String(l.handle).includes('freshFxRate') || String(l.handle).includes('usdcTransactionGate'));
+        expect(kyc).toBeGreaterThanOrEqual(0);
+        expect(usdcGate).toBeGreaterThanOrEqual(0);
+        expect(idem).toBeGreaterThan(usdcGate);
+        expect(usdcGate).toBeGreaterThan(kyc);
+    });
+});

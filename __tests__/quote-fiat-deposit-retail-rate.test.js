@@ -44,6 +44,9 @@ describe('moolreQuoteDeposit canonical retail FX contract', () => {
   test('uses liveRetailRate before the legacy headline rate and records the canonical rail metadata', async () => {
     const transaction = { id: 'tx-1', txHash: 'MOOLRE-1' };
     const tx = {
+      // The in-transaction limit guard re-reads the depositor's identity state;
+      // a verified account is never limited, so it returns without a lock.
+      user: { findUnique: jest.fn().mockResolvedValue({ kycStatus: 'VERIFIED', role: 'USER' }) },
       transactionHistory: {
         create: jest.fn().mockResolvedValue(transaction),
       },

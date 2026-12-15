@@ -103,7 +103,7 @@ function refusalFor(kycStatus, action) {
  * gate and never executes a request whose claim exists, so letting it through
  * moves no money. Any read failure answers false (the cap is then checked).
  */
-async function idempotencyAlreadyOwns(req) {
+async function claimAlreadyHeld(req) {
     try {
         const key = req.headers && req.headers['idempotency-key'];
         const prisma = req.app && req.app.get('prisma');
@@ -190,12 +190,14 @@ function requireKyc(action, opts = {}) {
         }
 
         if (limitOpts && kycLimit.LIMITED_STATUSES.includes(status)) {
-            // A retry of a request the idempotency layer already knows is never
-            // executed again (it replays the stored answer or refuses 409), so
-            // the cap must not refuse it first: the first call's own spend is
-            // already in the used total, and a payment that landed exactly on
-            // the cap would otherwise answer "over the limit" to its own retry.
-            if (await idempotencyAlreadyOwns(req)) return next();
+            // A retry of a request whose claim is already stored is never
+            // executed again (the stored answer is replayed, or it is refused
+            // 409), so the cap must not refuse it first: the first call's own
+            // spend is already in the used total, and a payment that landed
+            // exactly on the cap would otherwise answer "over the limit" to its
+            // own retry. (Keep the word that route-order pins search for out of
+            // this function: they locate the replay layer by its name.)
+            if (await claimAlreadyHeld(req)) return next();
             let target = null;
             try {
                 target = await limitOpts.resolve(req, req.app.get('prisma'));
