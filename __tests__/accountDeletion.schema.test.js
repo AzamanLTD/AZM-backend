@@ -7,7 +7,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { ACCOUNT_DELETION_DDL, ACCOUNT_DELETION_TABLES } = require('../infra/lib/accountDeletionDdl');
+const { ACCOUNT_DELETION_DDL, ACCOUNT_DELETION_TABLES, TABLE_DDL, GUARD_DDL } = require('../infra/lib/accountDeletionDdl');
 const { EXPECTED_COLUMNS, REQUIRED_INDEXES } = require('../infra/install-account-deletion-overlay');
 const { DEFAULTS } = require('../services/accountDeletion/setting');
 const { STATUS, OPEN_STATUSES } = require('../services/accountDeletion/constants');
@@ -29,14 +29,31 @@ describe('schema, migration and installer agree', () => {
         for (const statement of ACCOUNT_DELETION_DDL) expect(body).toContain(norm(statement));
     });
 
-    test('everything is additive and guarded, and no existing table is touched, not even by a foreign key', () => {
-        const all = ACCOUNT_DELETION_DDL.join('\n');
+    test('the tables are additive and guarded, and touch no existing table, not even by a foreign key', () => {
+        const all = TABLE_DDL.join('\n');
         const code = MIGRATION.replace(/^--.*$/gm, '');
         for (const text of [all, code]) {
-            expect(text).not.toMatch(/\b(DROP|DELETE\s+FROM|TRUNCATE|RENAME|ALTER\s+TABLE|REFERENCES)\b|\bUPDATE\s+"|\bINSERT\b/i);
+            expect(text).not.toMatch(/\b(DROP|DELETE\s+FROM|TRUNCATE|RENAME|REFERENCES)\b|\bUPDATE\s+"|\bINSERT\b/i);
         }
-        for (const s of ACCOUNT_DELETION_DDL) expect(s).toMatch(/IF NOT EXISTS/i);
+        for (const s of TABLE_DDL) expect(s).toMatch(/IF NOT EXISTS/i);
         expect(all).not.toMatch(/"User"/);
+        expect(all).not.toMatch(/ALTER\s+TABLE/i);
+    });
+
+    test('the one statement set that touches an existing table is the refuse-credit guard on "User", and nothing else', () => {
+        expect(GUARD_DDL).toHaveLength(2);
+        const [fn, trg] = GUARD_DDL;
+        expect(fn).toMatch(/^CREATE OR REPLACE FUNCTION "accountDeletionRefuseCredit"\(\) RETURNS trigger/);
+        expect(trg).toMatch(/^DO \$\$/);
+        expect(trg).toMatch(/IF NOT EXISTS \(SELECT 1 FROM pg_trigger WHERE tgname = 'accountDeletionRefuseCredit'/);
+        expect(trg).toMatch(/BEFORE UPDATE OF [^\n]*\n\s*ON "User" FOR EACH ROW WHEN \(OLD\."isDeleted"\)/);
+        // it never adds a column, changes a row, drops or deletes anything, or adds a foreign key
+        for (const text of GUARD_DDL) expect(text).not.toMatch(/\b(DROP|DELETE|TRUNCATE|RENAME|REFERENCES|ALTER\s+TABLE|INSERT|UPDATE\s+")/i);
+        // and it is in the migration a person applies, after the lock timeout
+        const body = norm(MIGRATION);
+        expect(body.indexOf("SET lock_timeout = '5s'")).toBeGreaterThan(-1);
+        expect(body.indexOf(norm(fn))).toBeGreaterThan(body.indexOf("SET lock_timeout"));
+        expect(ACCOUNT_DELETION_DDL).toEqual([...TABLE_DDL, ...GUARD_DDL]);
     });
 
     test('the release chain and both CI lanes run the installer, after the early-access installer, before the final gate', () => {
@@ -49,7 +66,7 @@ describe('schema, migration and installer agree', () => {
         for (const wf of ['test.yml', 'financial-durability.yml']) {
             expect(fs.readFileSync(path.join(ROOT, '.github', 'workflows', wf), 'utf8')).toContain('node infra/install-account-deletion-overlay.js');
         }
-        expect(REQUIRED_INDEXES).toHaveLength(2);
+        expect(REQUIRED_INDEXES).toHaveLength(3);
     });
 
     test('the installer is not wired into boot', () => {
@@ -90,10 +107,29 @@ describe('the migration on a real PostgreSQL engine (PGlite)', () => {
         expect(seen.indexes).toEqual(expect.arrayContaining(['AccountDeletionRequest_userId_requestedAt_idx', 'AccountDeletionRequest_status_scheduledFor_idx', ...REQUIRED_INDEXES]));
     });
 
-    test('it leaves "User" alone: no foreign key, no new constraint, no row changed', () => {
+    test('"User" gets no foreign key, no new constraint, no column and no row changed: only the guard trigger', () => {
         expect(seen.foreignKeys).toEqual([]);
         expect(seen.userConstraintsUnchanged).toBe(true);
         expect(seen.userRowsUnchanged).toBe(true);
+    });
+
+    test('the guard: one trigger however often it is applied; a live account is unaffected; an erased one cannot be credited in any of the six balances', () => {
+        expect(seen.triggerCount).toBe(1);
+        for (const r of Object.values(seen.guard.liveCredit)) expect(r).toBe('ok');
+        expect(seen.guard.liveStillWorks).toBe('ok');
+        expect(Object.keys(seen.guard.erasedCredit)).toHaveLength(6);
+        for (const r of Object.values(seen.guard.erasedCredit)) expect(r).toMatch(/ACCOUNT_ERASED/);
+        // not a figure going up: a no-op, a debit and a change to another column are all fine, and the balance never moved
+        expect(seen.guard.erasedSameValue).toBe('ok');
+        expect(seen.guard.erasedDebit).toBe('ok');
+        expect(seen.guard.erasedOtherColumn).toBe('ok');
+        expect(seen.guard.erasedBalanceAfter).toBe('0.00000000');
+    });
+
+    test('held inbound money: one row per provider reference, open by default', () => {
+        expect(seen.sameProviderRef).toMatch(/duplicate key|unique/i);
+        expect(seen.otherProviderRef).toBe('accepted');
+        expect(seen.fundDefaults).toEqual({ status: 'OPEN', note: null, resolvedAt: null });
     });
 
     test('the database defaults for the setting equal the defaults in code', () => {

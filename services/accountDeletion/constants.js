@@ -33,6 +33,26 @@ const STALE_PROCESSING_MS = 30 * 60 * 1000;
 const RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
 const MAX_BATCH = 20;
 
+// Rules that decide when something no longer holds an account back. Each is a
+// number of days, so support can quote it.
+const RULES = Object.freeze({
+    // A delivered order the customer never confirmed counts as finished after this long
+    // (the same window the order's own auto-confirmation allows for a dispute).
+    DELIVERED_AUTO_CONFIRM_DAYS: 14,
+    // A partly paid payroll record blocks while it is recent; the unpaid remainder stays owed
+    // on the retained record, and is the business's to settle.
+    PARTIAL_PAYROLL_DAYS: 60,
+    // A deposit that has been pending longer than this is treated as abandoned by its provider.
+    PENDING_DEPOSIT_DAYS: 7,
+    // A money request nobody answered in this long no longer holds the account.
+    STALE_MONEY_REQUEST_DAYS: 30,
+});
+
+// A failing request is looked at daily. After ALERT_AFTER_FAILURES it is reported to
+// the people who run the platform; after MAX_FAILURES it stops retrying by itself.
+const ALERT_AFTER_FAILURES = 5;
+const MAX_FAILURES = 30;
+
 const BLOCKER = Object.freeze({
     STAFF_ACCOUNT: 'STAFF_ACCOUNT',
     ACCOUNT_RESTRICTED: 'ACCOUNT_RESTRICTED',
@@ -51,9 +71,15 @@ const BLOCKER = Object.freeze({
     AZM_STAKED: 'AZM_STAKED',
     OPEN_EXCHANGE_ORDERS: 'OPEN_EXCHANGE_ORDERS',
     BUSINESS_OBLIGATIONS: 'BUSINESS_OBLIGATIONS',
+    OPEN_SHARED_VAULTS: 'OPEN_SHARED_VAULTS',
+    OPEN_SPLIT_BILLS: 'OPEN_SPLIT_BILLS',
+    OPEN_MONEY_TICKETS: 'OPEN_MONEY_TICKETS',
+    OPEN_TRADE_QUEUE: 'OPEN_TRADE_QUEUE',
+    PENDING_DEPOSITS: 'PENDING_DEPOSITS',
+    FORFEIT_NOT_ACKNOWLEDGED: 'FORFEIT_NOT_ACKNOWLEDGED',
 });
 
 module.exports = {
     STATUS, OPEN_STATUSES, REASON_CODES, DEFAULT_GRACE_DAYS, MIN_GRACE_DAYS, MAX_GRACE_DAYS,
-    STALE_PROCESSING_MS, RETRY_AFTER_MS, MAX_BATCH, BLOCKER,
+    STALE_PROCESSING_MS, RETRY_AFTER_MS, MAX_BATCH, BLOCKER, RULES, ALERT_AFTER_FAILURES, MAX_FAILURES,
 };

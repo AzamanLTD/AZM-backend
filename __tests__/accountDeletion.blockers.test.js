@@ -133,3 +133,116 @@ describe('failing closed', () => {
         }
     });
 });
+
+// ── Added after the independent review: shared money, split bills, queues, rules for stale items ──
+const { RULES } = require('../services/accountDeletion/constants');
+const { computeForfeits } = require('../services/accountDeletion/blockers');
+
+const DAYMS = 24 * 60 * 60 * 1000;
+const NOW = new Date('2026-12-20T10:00:00Z');
+const ago = (days) => new Date(NOW.getTime() - days * DAYMS);
+const codesAt = async (seed, user = person(U)) => (await computeBlockers(createStore({ user: [user, person(11)], ...seed }), U, { now: NOW })).map((b) => b.code);
+
+describe('shared vaults', () => {
+    test('a creator of an unfinished vault blocks; a finished one does not', async () => {
+        expect(await codesAt({ sharedVault: [{ id: 'sv', creatorId: U, status: 'ACTIVE' }] })).toEqual(['OPEN_SHARED_VAULTS']);
+        for (const status of FINISHED.sharedVault) expect(await codesAt({ sharedVault: [{ id: 'sv', creatorId: U, status }] })).toEqual([]);
+        expect(await codesAt({ sharedVault: [{ id: 'sv', creatorId: U, status: 'SOMETHING_NEW' }] })).toEqual(['OPEN_SHARED_VAULTS']); // unknown blocks
+    });
+
+    test('a contributor with money in an unfinished vault blocks; one with nothing, or in a finished vault, does not', async () => {
+        const vault = (status) => ({ id: 'sv', creatorId: 11, status });
+        const member = (contributedUsdc) => ({ id: 'm', sharedVaultId: 'sv', userId: U, role: 'CONTRIBUTOR', contributedUsdc });
+        expect(await codesAt({ sharedVault: [vault('ACTIVE')], sharedVaultMember: [member('5')] })).toEqual(['OPEN_SHARED_VAULTS']);
+        expect(await codesAt({ sharedVault: [vault('ACTIVE')], sharedVaultMember: [member('0')] })).toEqual([]);
+        expect(await codesAt({ sharedVault: [vault('COMPLETED')], sharedVaultMember: [member('5')] })).toEqual([]);
+    });
+});
+
+describe('split bills', () => {
+    test('an open bill I own, an unpaid share, and a pay request to or from me each block', async () => {
+        expect(await codesAt({ sharedBill: [{ id: 'b', ownerId: U, status: 'OPEN' }] })).toEqual(['OPEN_SPLIT_BILLS']);
+        expect(await codesAt({ sharedBillShare: [{ id: 's', billId: 'b', userId: U, status: 'UNPAID' }] })).toEqual(['OPEN_SPLIT_BILLS']);
+        expect(await codesAt({ sharedBillPayRequest: [{ id: 'r', requesterId: U, payerId: 11, status: 'PENDING' }] })).toEqual(['OPEN_SPLIT_BILLS']);
+        expect(await codesAt({ sharedBillPayRequest: [{ id: 'r', requesterId: 11, payerId: U, status: 'PENDING' }] })).toEqual(['OPEN_SPLIT_BILLS']);
+    });
+
+    test('paid bills and settled requests do not', async () => {
+        expect(await codesAt({ sharedBill: [{ id: 'b', ownerId: U, status: 'PAID' }], sharedBillShare: [{ id: 's', billId: 'b', userId: U, status: 'PAID' }] })).toEqual([]);
+        for (const status of FINISHED.payRequest) expect(await codesAt({ sharedBillPayRequest: [{ id: 'r', requesterId: U, payerId: 11, status }] })).toEqual([]);
+    });
+});
+
+describe('money in chat', () => {
+    const ticket = (over) => ({ id: 't', requesterId: U, counterpartyId: 11, kind: 'MONEY_REQUEST', status: 'sent', createdAt: ago(1), ...over });
+    test('an unanswered recent money request blocks, on either side', async () => {
+        expect(await codesAt({ conversationMoneyTicket: [ticket()] })).toEqual(['OPEN_MONEY_TICKETS']);
+        expect(await codesAt({ conversationMoneyTicket: [ticket({ requesterId: 11, counterpartyId: U })] })).toEqual(['OPEN_MONEY_TICKETS']);
+    });
+
+    test(`a money request nobody answered for ${RULES.STALE_MONEY_REQUEST_DAYS} days no longer blocks`, async () => {
+        expect(await codesAt({ conversationMoneyTicket: [ticket({ createdAt: ago(RULES.STALE_MONEY_REQUEST_DAYS + 1) })] })).toEqual([]);
+    });
+
+    test('an escrow ticket blocks at any age until it is released or declined', async () => {
+        expect(await codesAt({ conversationMoneyTicket: [ticket({ kind: 'ESCROW_TICKET', status: 'ESCROW_FUNDED', createdAt: ago(200) })] })).toEqual(['OPEN_MONEY_TICKETS']);
+        for (const status of ['ESCROW_RELEASED', 'DECLINED', 'COMPLETED']) {
+            expect(await codesAt({ conversationMoneyTicket: [ticket({ kind: 'ESCROW_TICKET', status })] })).toEqual([]);
+        }
+    });
+
+    test('a money send is done the moment it is sent', async () => {
+        expect(await codesAt({ conversationMoneyTicket: [ticket({ kind: 'MONEY_SEND', status: 'sent' })] })).toEqual([]);
+    });
+});
+
+describe('trade queue, deposits on the way, vendor payouts', () => {
+    test('waiting in a trade queue blocks; a processed or cancelled entry does not', async () => {
+        expect(await codesAt({ tradeQueue: [{ id: 'q', buyerId: U, adId: 1, status: 'WAITING' }] })).toEqual(['OPEN_TRADE_QUEUE']);
+        for (const status of FINISHED.tradeQueue) expect(await codesAt({ tradeQueue: [{ id: 'q', buyerId: U, adId: 1, status }] })).toEqual([]);
+    });
+
+    test(`a deposit pending for under ${RULES.PENDING_DEPOSIT_DAYS} days blocks; an older one is treated as abandoned; a finished one never blocks`, async () => {
+        const row = (status, days) => ({ id: 't', userId: U, status, createdAt: ago(days) });
+        expect(await codesAt({ transactionHistory: [row('PENDING', 1)] })).toEqual(['PENDING_DEPOSITS']);
+        expect(await codesAt({ transactionHistory: [row('PENDING', RULES.PENDING_DEPOSIT_DAYS + 1)] })).toEqual([]);
+        expect(await codesAt({ transactionHistory: [row('COMPLETED', 1)] })).toEqual([]);
+    });
+
+    test('a payout the person requested for a business blocks, whoever owns the business', async () => {
+        const row = (status) => ({ id: 'p', businessProfileId: 'other', requestedById: U, status });
+        expect(await codesAt({ businessPayoutRequest: [row('REQUESTED')] })).toEqual(['UNSETTLED_PAYOUTS']);
+        expect(await codesAt({ businessPayoutRequest: [row('COMPLETED')] })).toEqual([]);
+    });
+});
+
+describe('rules that stop an old item holding an account for ever', () => {
+    test(`a partly paid payroll blocks for ${RULES.PARTIAL_PAYROLL_DAYS} days, then no longer; PENDING never expires`, async () => {
+        const row = (status, days) => ({ id: 'p', userId: U, status, updatedAt: ago(days) });
+        expect(await codesAt({ payrollRecord: [row('PARTIAL', 5)] })).toEqual(['UNSETTLED_PAYOUTS']);
+        expect(await codesAt({ payrollRecord: [row('PARTIAL', RULES.PARTIAL_PAYROLL_DAYS + 1)] })).toEqual([]);
+        expect(await codesAt({ payrollRecord: [row('PENDING', 500)] })).toEqual(['UNSETTLED_PAYOUTS']);
+    });
+
+    test(`a delivered order the customer never confirmed counts as finished after ${RULES.DELIVERED_AUTO_CONFIRM_DAYS} days`, async () => {
+        const row = (over) => ({ id: 'o', customerId: U, businessProfileId: 'b', status: 'DELIVERED', ...over });
+        expect(await codesAt({ businessOrder: [row({ deliveredAt: ago(3) })] })).toEqual(['OPEN_ORDERS']);
+        expect(await codesAt({ businessOrder: [row({ deliveredAt: ago(RULES.DELIVERED_AUTO_CONFIRM_DAYS + 1) })] })).toEqual([]);
+        // an unknown delivery time is not assumed old
+        expect(await codesAt({ businessOrder: [row({ deliveredAt: null })] })).toEqual(['OPEN_ORDERS']);
+        // the rule is for DELIVERED only: a paid, undelivered order always blocks
+        expect(await codesAt({ businessOrder: [row({ status: 'PAID', deliveredAt: null, createdAt: ago(400) })] })).toEqual(['OPEN_ORDERS']);
+    });
+});
+
+describe('points and discount credit are forfeits, not blockers', () => {
+    test('they are reported as exact amounts, and never appear in the blockers', async () => {
+        const prisma = createStore({ user: [person(U, { azmBalance: '0.00000001', activeDiscountCredit: '2.5' })] });
+        expect(await computeForfeits(prisma, U)).toEqual({ azmPoints: '0.00000001', discountCredit: '2.5' });
+        expect(await computeBlockers(prisma, U, { now: NOW })).toEqual([]);
+    });
+
+    test('nothing to forfeit is null', async () => {
+        expect(await computeForfeits(createStore({ user: [person(U, { azmBalance: 0, activeDiscountCredit: 0 })] }), U)).toBeNull();
+    });
+});

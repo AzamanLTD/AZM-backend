@@ -17,13 +17,17 @@
 
 const logger = require('../src/config/logger');
 const { getSetting } = require('../services/accountDeletion/setting');
-const { computeBlockers } = require('../services/accountDeletion/blockers');
+const { computeBlockers, computeForfeits } = require('../services/accountDeletion/blockers');
+const { audit } = require('../utils/audit');
 const { previewErasure, eraseAccount } = require('../services/accountDeletion/erasureService');
-const { STATUS, STALE_PROCESSING_MS, RETRY_AFTER_MS, MAX_BATCH } = require('../services/accountDeletion/constants');
+const { STATUS, STALE_PROCESSING_MS, RETRY_AFTER_MS, MAX_BATCH, ALERT_AFTER_FAILURES, MAX_FAILURES } = require('../services/accountDeletion/constants');
 
 class AccountDeletionWorker {
-    constructor(prisma, { notifier = null, now = () => new Date() } = {}) {
+    // disconnectUser(userId) closes the person's live sockets once they are erased; it is given by the
+    // server (it holds the socket server) and is optional.
+    constructor(prisma, { notifier = null, now = () => new Date(), disconnectUser = null } = {}) {
         this.prisma = prisma;
+        this.disconnectUser = disconnectUser;
         this.notifier = notifier;
         this.now = now;
         this._running = false;
@@ -49,13 +53,15 @@ class AccountDeletionWorker {
                 where: {
                     status: STATUS.PENDING,
                     scheduledFor: { lte: now },
+                    // A request that has failed MAX_FAILURES times stops retrying by itself; an admin sees it.
+                    attempts: { lt: MAX_FAILURES },
                     OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }],
                 },
                 orderBy: { scheduledFor: 'asc' },
                 take: MAX_BATCH,
             });
 
-            const result = { dryRun: setting.dryRun, looked: due.length, erased: 0, blocked: 0, failed: 0, reported: 0 };
+            const result = { dryRun: setting.dryRun, looked: due.length, erased: 0, blocked: 0, failed: 0, reported: 0, held: 0 };
             for (const request of due) {
                 const outcome = setting.dryRun ? await this._dryRun(request, now) : await this._erase(request, now);
                 result[outcome] += 1;
@@ -77,17 +83,22 @@ class AccountDeletionWorker {
 
     async _dryRun(request, now) {
         try {
-            const blockers = await computeBlockers(this.prisma, request.userId);
+            const blockers = await computeBlockers(this.prisma, request.userId, { now });
+            const forfeits = await computeForfeits(this.prisma, request.userId);
             const steps = await previewErasure(this.prisma, request.userId);
             const report = {
                 at: now.toISOString(),
                 wouldErase: blockers.length === 0,
                 blockers: blockers.map((b) => ({ code: b.code, count: b.count || null })),
+                forfeits: forfeits ? Object.keys(forfeits) : null,
+                forfeitAcknowledged: Boolean(request.forfeitAcknowledgedAt),
                 statements: Object.fromEntries(steps.map((s) => [s.id, s.count])),
             };
             await this.prisma.accountDeletionRequest.update({
                 where: { id: request.id },
-                data: { dryRunReport: report, lastBlockers: blockers, lastCheckedAt: now, nextAttemptAt: new Date(now.getTime() + RETRY_AFTER_MS), lastError: null },
+                // lastBlockers is NOT set here: it is what the person was last told about, so a dry run
+                // must not make the first real run think they were already told.
+                data: { dryRunReport: report, lastCheckedAt: now, nextAttemptAt: new Date(now.getTime() + RETRY_AFTER_MS), lastError: null },
             });
             return 'reported';
         } catch (err) {
@@ -112,13 +123,18 @@ class AccountDeletionWorker {
             return 'failed';
         }
 
+        if (result.outcome === 'HELD') {
+            // The switch was turned off (or the dry run back on) while this waited: nothing was done.
+            await this.prisma.accountDeletionRequest.update({ where: { id: request.id }, data: { status: STATUS.PENDING, processingStartedAt: null } });
+            return 'held';
+        }
         if (result.outcome === 'BLOCKED') {
             const firstTime = !Array.isArray(request.lastBlockers) || request.lastBlockers.length === 0;
             await this.prisma.accountDeletionRequest.update({
                 where: { id: request.id },
                 data: {
                     status: STATUS.PENDING, processingStartedAt: null, lastBlockers: result.blockers, lastCheckedAt: now,
-                    nextAttemptAt: new Date(now.getTime() + RETRY_AFTER_MS), attempts: { increment: 1 }, lastError: null,
+                    nextAttemptAt: new Date(now.getTime() + RETRY_AFTER_MS), lastError: null,
                 },
             });
             if (firstTime) await this._tell('blocked', { userId: request.userId, email: await this._emailOf(request.userId), blockers: result.blockers });
@@ -126,6 +142,9 @@ class AccountDeletionWorker {
         }
         if (result.outcome === 'ERASED') {
             await this._tell('erased', { email: result.contact && result.contact.email });
+            if (this.disconnectUser) {
+                try { await this.disconnectUser(request.userId); } catch (err) { logger.warn({ err }, '[accountDeletion] could not close live sockets'); }
+            }
         }
         return 'erased';
     }
@@ -140,6 +159,7 @@ class AccountDeletionWorker {
         const reason = String((err && (err.code || err.name)) || 'ERROR').slice(0, 60);
         logger.error({ err, requestId: request.id }, '[accountDeletion] request failed');
         try {
+            const failures = (request.attempts || 0) + 1;
             await this.prisma.accountDeletionRequest.update({
                 where: { id: request.id },
                 data: {
@@ -147,6 +167,16 @@ class AccountDeletionWorker {
                     lastError: reason, attempts: { increment: 1 }, nextAttemptAt: new Date(now.getTime() + RETRY_AFTER_MS),
                 },
             });
+            // attempts counts FAILURES only (a request held back by a blocker is not a failure). It is
+            // reported once at ALERT_AFTER_FAILURES, and stops retrying at MAX_FAILURES.
+            if (failures === ALERT_AFTER_FAILURES || failures === MAX_FAILURES) {
+                const limit = failures === MAX_FAILURES;
+                logger.error({ requestId: request.id, failures, reason }, `[accountDeletion] ALERT: a deletion request keeps failing${limit ? ' and has stopped retrying' : ''}`);
+                await audit(this.prisma, {
+                    actorId: null, actorName: 'account-deletion-worker', action: limit ? 'ACCOUNT_DELETION_RETRY_LIMIT' : 'ACCOUNT_DELETION_RETRY_ALERT',
+                    targetType: 'SYSTEM', targetId: request.id, metadata: { requestId: request.id, failures, reason },
+                });
+            }
         } catch (inner) {
             logger.error({ err: inner, requestId: request.id }, '[accountDeletion] could not record the failure');
         }

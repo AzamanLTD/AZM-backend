@@ -13,6 +13,11 @@
 //      PROTECTED_MODELS. They stay keyed to the same user id, which by then
 //      identifies nobody. Statements that name a protected model are refused when
 //      this file loads, and again when a statement runs.
+//      One narrow exception, RETAIN_SCRUB: a money row that ALSO carries free text
+//      or payment details that finance does not need (a delivery address, a note,
+//      a bank number, a proof picture). Such a row stays, with its amounts, ids,
+//      statuses and times untouched, and only the columns named in its
+//      classification are blanked. A column that could be a figure is refused.
 //   3. A statement is either DELETE (the row is personal and nobody else needs it
 //      or a financial record does not depend on it) or UPDATE (the row belongs
 //      partly to someone else, such as a message in another person's inbox, so
@@ -37,11 +42,16 @@ const ACTION = Object.freeze({
     ERASE: 'ERASE',                       // rows are deleted
     SCRUB: 'SCRUB',                       // rows stay, personal columns are blanked
     RETAIN_FINANCIAL: 'RETAIN_FINANCIAL', // money, ledger or obligation record: kept untouched
+    RETAIN_SCRUB: 'RETAIN_SCRUB',         // money row kept; only its named free-text / payment-detail columns are blanked
     RETAIN_SHARED: 'RETAIN_SHARED',       // shared with other people: kept, now linked to an anonymous account
     RETAIN_ADMIN: 'RETAIN_ADMIN',         // staff or audit record: kept
 });
 
 const L = (action, why) => ({ action, why });
+// A retained money row with named personal columns to blank; nothing else may be written.
+const LS = (columns, why) => ({ action: ACTION.RETAIN_SCRUB, why, columns: Object.freeze([...columns]) });
+// Never allowed in a RETAIN_SCRUB column list: anything that looks like a figure, a state, a key or a time.
+const FIGURE_LIKE = /(amount|fee|price|rate|total|balance|status|hash|quantity|At$|Id$)/i;
 const FIN = 'a money, ledger or obligation record; kept as the law requires, keyed to the user id, which identifies nobody after erasure';
 const SHARED = 'also belongs to another person or a business; kept, and now points at an anonymous account';
 
@@ -84,7 +94,7 @@ const CLASSIFICATION = Object.freeze({
     Ad: L(ACTION.SCRUB, 'exchange ads are archived and their free text removed; trades that used them are untouched'),
     TradeAccount: L(ACTION.SCRUB, 'payment-method details and the verification picture are removed and the account archived'),
     VendorApplication: L(ACTION.SCRUB, 'identity details, address and document pictures are removed; the decision stays'),
-    Message: L(ACTION.SCRUB, 'the person\'s messages outside a trade are blanked; trade chat stays as evidence of that trade'),
+    Message: L(ACTION.SCRUB, 'the person\'s messages are blanked, trade chat included: free text can hold names and numbers, and the trade record itself keeps what finance and disputes need'),
     DirectMessage: L(ACTION.SCRUB, 'the person\'s sent messages are blanked'),
     GroupMessage: L(ACTION.SCRUB, 'the person\'s group messages are blanked'),
     TicketMessage: L(ACTION.SCRUB, 'the person\'s messages in a ticket are blanked'),
@@ -97,18 +107,18 @@ const CLASSIFICATION = Object.freeze({
     TableBooking: L(ACTION.SCRUB, 'the guest name, phone and note given to a restaurant are removed'),
 
     // ── Money and obligations: kept untouched ────────────────────────────────
-    Trade: L(ACTION.RETAIN_FINANCIAL, FIN),
+    Trade: LS(['vendorPaymentDetails', 'buyerPaymentDetails', 'proofUrl', 'senderFiatName'], 'bank or mobile money details, a proof picture and a payer name are blanked; the trade, its amounts, status and times stay'),
     TradeQueue: L(ACTION.RETAIN_FINANCIAL, FIN),
     Withdrawal: L(ACTION.RETAIN_FINANCIAL, FIN),
     TransactionHistory: L(ACTION.RETAIN_FINANCIAL, FIN),
-    PeerTransfer: L(ACTION.RETAIN_FINANCIAL, FIN),
+    PeerTransfer: LS(['reference'], 'the free-text note on a transfer is blanked; the transfer, its amounts, status and times stay'),
     PaymentRequest: L(ACTION.RETAIN_FINANCIAL, FIN),
     SmartEscrow: L(ACTION.RETAIN_FINANCIAL, FIN),
     EscrowDispute: L(ACTION.RETAIN_FINANCIAL, FIN),
-    BusinessOrder: L(ACTION.RETAIN_FINANCIAL, FIN),
+    BusinessOrder: LS(['deliveryAddress', 'customerNotes', 'deliveryNotes'], 'the delivery address and notes are blanked; the order, its amounts, status and times stay'),
     BusinessInvoice: L(ACTION.RETAIN_FINANCIAL, FIN),
-    Reservation: L(ACTION.RETAIN_FINANCIAL, FIN),
-    TransitBooking: L(ACTION.RETAIN_FINANCIAL, FIN),
+    Reservation: LS(['customerNotes'], 'the guest note is blanked; the booking, its amounts, status and times stay'),
+    TransitBooking: LS(['pickupAddress', 'dropoffAddress', 'customerNote'], 'pickup and drop-off text and the note are blanked; the booking, its amounts, status and times stay'),
     DineInTab: L(ACTION.RETAIN_FINANCIAL, FIN),
     DineInTabItem: L(ACTION.RETAIN_FINANCIAL, FIN),
     DineInTabGuest: L(ACTION.RETAIN_FINANCIAL, FIN),
@@ -162,6 +172,18 @@ const CLASSIFICATION = Object.freeze({
     TransitSeatHoldTally: L(ACTION.RETAIN_FINANCIAL, FIN),
     StoreRewardPreference: L(ACTION.ERASE, 'rewards draw preferences'),
 
+    SharedVault: L(ACTION.RETAIN_FINANCIAL, FIN),
+    SharedBillPayment: L(ACTION.RETAIN_FINANCIAL, FIN),
+    SharedBillPayRequest: L(ACTION.RETAIN_FINANCIAL, FIN),
+    ConversationMoneyTicket: L(ACTION.RETAIN_FINANCIAL, FIN),
+    BusinessPayoutRequest: L(ACTION.RETAIN_FINANCIAL, FIN),
+    SusuGroup: L(ACTION.RETAIN_FINANCIAL, FIN),
+    UnresolvedInboundFund: L(ACTION.RETAIN_FINANCIAL, 'money that arrived for a closed account and is waiting for a refund decision'),
+
+    // ── Money rows with personal text: kept, the text is blanked ─────────────
+    OrderTracking: LS(['deliveryAddress'], 'the delivery address on a tracking record is blanked; the tracking and its times stay'),
+    AuditLog: LS(['actorName', 'ipAddress'], 'the audit trail stays; the name and network address of the person who acted are replaced by the opaque reference'),
+
     // ── Shared with other people or businesses: kept ─────────────────────────
     Friendship: L(ACTION.RETAIN_SHARED, SHARED),
     Conversation: L(ACTION.RETAIN_SHARED, SHARED),
@@ -184,9 +206,28 @@ const CLASSIFICATION = Object.freeze({
     HotelHousekeepingTask: L(ACTION.RETAIN_SHARED, SHARED),
     DriverAssignment: L(ACTION.RETAIN_SHARED, SHARED),
     BusinessCollaborator: L(ACTION.RETAIN_SHARED, SHARED),
+    PurchaseOrder: L(ACTION.RETAIN_SHARED, SHARED),
+    StockCount: L(ACTION.RETAIN_SHARED, SHARED),
+    DineInTabLineSplit: L(ACTION.RETAIN_SHARED, SHARED),
+    KitchenOrder: L(ACTION.RETAIN_SHARED, SHARED),
+    KitchenControl: L(ACTION.RETAIN_SHARED, SHARED),
+    PresenceBeacon: L(ACTION.RETAIN_SHARED, SHARED),
+    DevicePairing: L(ACTION.RETAIN_SHARED, 'a business device pairing; the account cannot sign in, so it grants nothing'),
+    BusinessRole: L(ACTION.RETAIN_SHARED, SHARED),
+    EmployeeRoleAssignment: L(ACTION.RETAIN_SHARED, SHARED),
     BusinessVerificationDocument: L(ACTION.RETAIN_SHARED, 'a business\'s verification file; the person appears only as the reviewer'),
 
-    // ── Staff and audit: kept ────────────────────────────────────────────────
+    // ── Staff and audit: kept ──────────────────────────────────────────────
+    AdminSettingsAuditLog: L(ACTION.RETAIN_ADMIN, 'a staff action record; staff accounts are blocked from this route'),
+    ColdStorageLog: L(ACTION.RETAIN_ADMIN, 'a staff action record'),
+    CorporatePurchaseLog: L(ACTION.RETAIN_ADMIN, 'a staff action record'),
+    ProfitWithdrawalLog: L(ACTION.RETAIN_ADMIN, 'a staff action record'),
+    AdminMoneySettingRevision: L(ACTION.RETAIN_ADMIN, 'a staff action record'),
+    AccessChangeLog: L(ACTION.RETAIN_ADMIN, 'a staff access-change record'),
+    StoreRewardLimits: L(ACTION.RETAIN_ADMIN, 'a staff setting; the person appears only as the last editor'),
+    StoreRewardDraw: L(ACTION.RETAIN_ADMIN, 'a staff-triggered draw record'),
+    LaunchEditionSetting: L(ACTION.RETAIN_ADMIN, 'a staff setting; the person appears only as the last editor'),
+    AccountDeletionSetting: L(ACTION.RETAIN_ADMIN, 'the deletion switch; the person appears only as the last editor'),
     DisputeResolution: L(ACTION.RETAIN_ADMIN, 'a staff decision record'),
     AdminApprovalRequest: L(ACTION.RETAIN_ADMIN, 'a staff approval record'),
     AdminWarRoomAlert: L(ACTION.RETAIN_ADMIN, 'a staff alert record'),
@@ -204,8 +245,17 @@ const PROTECTED_MODELS = Object.freeze(
         .map(([name]) => name[0].toLowerCase() + name.slice(1)),
 );
 
+// Models whose rows may never be deleted by any statement (everything but ERASE),
+// and the columns a RETAIN_SCRUB model allows to be written.
+const SCRUB_COLUMNS = Object.freeze(Object.fromEntries(
+    Object.entries(CLASSIFICATION).filter(([, v]) => v.action === ACTION.RETAIN_SCRUB).map(([n, v]) => [n[0].toLowerCase() + n.slice(1), v.columns]),
+));
+
 const del = (id, model, where) => ({ id, kind: 'DELETE', model, where });
 const upd = (id, model, where, data) => ({ id, kind: 'UPDATE', model, where, data });
+// Reaches a row through another the person owns (a tracking record through its order). The ids are
+// looked up first, scoped by the user, then the update is scoped to those ids.
+const updVia = (id, model, scope, into, data) => ({ id, kind: 'UPDATE', model, where: scope.where, scope: { ...scope, into }, data });
 const byUser = (col) => (u) => ({ [col]: u });
 
 // The statements, in the order they run. `where` is a function of the user id.
@@ -252,7 +302,7 @@ const STATEMENTS = Object.freeze([
         idImageFront: null, idImageBack: null, selfieWithId: null, proofOfAddress: null,
         sourceOfFundsOther: null, previousPlatforms: null, adminNotes: null,
     })),
-    upd('message', 'message', (u) => ({ senderId: u, tradeId: null }), (now) => ({ content: '', mediaUrl: null, editedContent: null, replyToText: null, deletedAt: now })),
+    upd('message', 'message', byUser('senderId'), (now) => ({ content: '', mediaUrl: null, editedContent: null, replyToText: null, deletedAt: now })),
     upd('directMessage', 'directMessage', byUser('senderId'), (now) => ({ content: '', mediaUrl: null, editedContent: null, replyToText: null, deletedAt: now })),
     upd('groupMessage', 'groupMessage', byUser('senderId'), (now) => ({ content: null, mediaUrl: null, editedContent: null, replyToText: null, deletedAt: now })),
     upd('ticketMessage', 'ticketMessage', byUser('senderId'), (now) => ({ content: null, mediaUrl: null, editedContent: null, replyToText: null, deletedAt: now })),
@@ -263,12 +313,33 @@ const STATEMENTS = Object.freeze([
     upd('businessEmployee', 'businessEmployee', byUser('userId'), () => ({ pinCode: null, notes: null, status: 'TERMINATED' })),
     upd('restaurantWaitlistEntry', 'restaurantWaitlistEntry', byUser('customerId'), () => ({ partyName: GONE, phone: '' })),
     upd('tableBooking', 'tableBooking', byUser('customerId'), () => ({ guestName: GONE, phone: '', note: null })),
+
+    // ── retained money rows: only the personal text is blanked ──
+    upd('trade.asBuyer', 'trade', byUser('userId'), () => ({ buyerPaymentDetails: JSON_NULL, proofUrl: null, senderFiatName: null })),
+    upd('trade.asVendor', 'trade', byUser('vendorId'), () => ({ vendorPaymentDetails: JSON_NULL })),
+    upd('businessOrder', 'businessOrder', byUser('customerId'), () => ({ deliveryAddress: JSON_NULL, customerNotes: null, deliveryNotes: null })),
+    updVia('orderTracking', 'orderTracking', { model: 'businessOrder', where: byUser('customerId'), pick: 'id' }, 'orderId', () => ({ deliveryAddress: null })),
+    upd('transitBooking', 'transitBooking', byUser('customerId'), () => ({ pickupAddress: '', dropoffAddress: '', customerNote: null })),
+    upd('reservation', 'reservation', byUser('customerId'), () => ({ customerNotes: null })),
+    upd('peerTransfer.sent', 'peerTransfer', byUser('senderId'), () => ({ reference: null })),
+    upd('peerTransfer.received', 'peerTransfer', byUser('receiverId'), () => ({ reference: null })),
+    // The audit trail stays; who acted is replaced by the opaque reference.
+    upd('auditLog', 'auditLog', byUser('actorId'), (now, ctx) => ({ actorName: ctx.ref, ipAddress: null })),
 ]);
+
+/** The filter for a statement: direct, or through the rows the person owns. */
+async function resolveWhere(db, statement, userId) {
+    if (!statement.scope) return statement.where(userId);
+    const { model, where, pick, into } = statement.scope;
+    const rows = await db[model].findMany({ where: where(userId), select: { [pick]: true } });
+    return { [into]: { in: rows.map((r) => r[pick]) } };
+}
 
 /**
  * The one rewrite of the User row. `ref` is the request's opaque erasureRef.
- * Kept on purpose: id, role, kycStatus (a status, not a document), referredByCode,
- * moolrePaymentId, tatumPolygonAddress and the balances (all zero, checked first).
+ * Kept on purpose: id, role, kycStatus (a status, not a document), referredByCode and
+ * the money balances (all zero, checked first). Loyalty points and discount credit are
+ * set to zero here (forfeited, acknowledged by the person and audited).
  */
 function userStatement(ref, now) {
     return {
@@ -292,6 +363,12 @@ function userStatement(ref, now) {
         howHeard: null, howHeardDetail: null, onboardingInterests: JSON_NULL,
         referredByUserId: null, referralAppliedAt: null,
         proofOfResidencyUrl: null, proofOfResidencyRejectionReason: null,
+        // Closes the routes money used to find this account by. WalletAddress rows stay (they are
+        // money records); a deposit that still arrives is refused by the guard in
+        // services/accountDeletion/lateMoney.js and by the database trigger.
+        moolrePaymentId: null, tatumPolygonAddress: null,
+        // Loyalty value, not withdrawable: forfeited, with the amounts audited by the caller.
+        azmBalance: 0, activeDiscountCredit: 0, ownedCardSkins: [], equippedCardSkin: 'classic',
     };
 }
 
@@ -301,9 +378,17 @@ function assertPlanSafe(statements = STATEMENTS) {
         const cls = CLASSIFICATION[s.model[0].toUpperCase() + s.model.slice(1)];
         if (!cls) throw new Error(`erasure plan: ${s.id} targets an unclassified model (${s.model})`);
         if (s.kind === 'DELETE' && cls.action !== ACTION.ERASE) throw new Error(`erasure plan: ${s.id} deletes rows of a ${cls.action} model`);
-        if (s.kind === 'UPDATE' && cls.action !== ACTION.SCRUB) throw new Error(`erasure plan: ${s.id} updates rows of a ${cls.action} model`);
+        if (s.kind === 'UPDATE' && cls.action !== ACTION.SCRUB && cls.action !== ACTION.RETAIN_SCRUB) throw new Error(`erasure plan: ${s.id} updates rows of a ${cls.action} model`);
+        if (cls.action === ACTION.RETAIN_SCRUB) {
+            const written = Object.keys(s.data({ now: 0 }, { ref: 'x' }) || {});
+            const allowed = cls.columns || [];
+            const outside = written.filter((c) => !allowed.includes(c));
+            if (outside.length) throw new Error(`erasure plan: ${s.id} writes column(s) ${outside.join(', ')} that ${s.model} does not allow`);
+            const figureLike = allowed.filter((c) => FIGURE_LIKE.test(c));
+            if (figureLike.length) throw new Error(`erasure plan: ${s.model} allows figure-like column(s) ${figureLike.join(', ')}`);
+        }
     }
 }
 assertPlanSafe();
 
-module.exports = { ACTION, CLASSIFICATION, PROTECTED_MODELS, STATEMENTS, GONE, JSON_NULL, userStatement, assertPlanSafe };
+module.exports = { ACTION, CLASSIFICATION, PROTECTED_MODELS, SCRUB_COLUMNS, FIGURE_LIKE, STATEMENTS, GONE, JSON_NULL, userStatement, resolveWhere, assertPlanSafe };

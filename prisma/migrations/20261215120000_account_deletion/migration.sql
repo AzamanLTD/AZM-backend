@@ -1,8 +1,14 @@
 -- Account deletion (15 Dec 2026): the store-required in-app deletion.
 --
--- ADDITIVE ONLY: two new tables and their indexes. Nothing existing is altered,
--- renamed, dropped or backfilled, and no foreign key is added, so "User" is not
--- locked. Safe to run twice (every statement checks first). The same DDL is in
+-- THREE NEW TABLES and their indexes, plus ONE GUARD on "User". Nothing existing
+-- is altered, renamed, dropped or backfilled; no foreign key is added.
+-- The guard is a BEFORE UPDATE trigger that fires only for a row that is already
+-- deleted or erased (WHEN OLD."isDeleted") and only when a balance would go UP,
+-- and refuses that update, so no late webhook, refund or transfer can credit a
+-- closed account. A live account never fires it. CREATE TRIGGER takes a short
+-- lock on "User", hence the lock_timeout below: if it cannot get the lock in
+-- 5 seconds it stops with nothing changed, and can be run again.
+-- Safe to run twice (every statement checks first). The same DDL is in
 -- infra/lib/accountDeletionDdl.js, run by infra/install-account-deletion-overlay.js.
 -- The owner applies this BEFORE deploying the code that reads the tables.
 --
@@ -30,6 +36,8 @@ CREATE TABLE IF NOT EXISTS "AccountDeletionRequest" (
     "cancelledAt" TIMESTAMP(3),
     "completedAt" TIMESTAMP(3),
     "summary" JSONB,
+    "forfeitAcknowledgedAt" TIMESTAMP(3),
+    "forfeitSnapshot" JSONB,
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,
 
@@ -41,11 +49,34 @@ CREATE TABLE IF NOT EXISTS "AccountDeletionSetting" (
     "enabled" BOOLEAN NOT NULL DEFAULT false,
     "dryRun" BOOLEAN NOT NULL DEFAULT true,
     "graceDays" INTEGER NOT NULL DEFAULT 30,
+    "armedById" INTEGER,
+    "armedAt" TIMESTAMP(3),
     "updatedById" INTEGER,
     "updatedAt" TIMESTAMP(3) NOT NULL,
 
     CONSTRAINT "AccountDeletionSetting_pkey" PRIMARY KEY ("id")
 );
+
+CREATE TABLE IF NOT EXISTS "UnresolvedInboundFund" (
+    "id" TEXT NOT NULL,
+    "userId" INTEGER NOT NULL,
+    "source" VARCHAR(24) NOT NULL,
+    "providerRef" VARCHAR(120) NOT NULL,
+    "amount" DECIMAL(20,8) NOT NULL,
+    "currency" VARCHAR(8) NOT NULL,
+    "status" VARCHAR(16) NOT NULL DEFAULT 'OPEN',
+    "note" VARCHAR(300),
+    "resolvedAt" TIMESTAMP(3),
+    "resolvedById" INTEGER,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" TIMESTAMP(3) NOT NULL,
+
+    CONSTRAINT "UnresolvedInboundFund_pkey" PRIMARY KEY ("id")
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS "UnresolvedInboundFund_source_providerRef_key" ON "UnresolvedInboundFund"("source", "providerRef");
+
+CREATE INDEX IF NOT EXISTS "UnresolvedInboundFund_status_createdAt_idx" ON "UnresolvedInboundFund"("status", "createdAt");
 
 CREATE UNIQUE INDEX IF NOT EXISTS "AccountDeletionRequest_activeKey_key" ON "AccountDeletionRequest"("activeKey");
 
@@ -54,3 +85,28 @@ CREATE UNIQUE INDEX IF NOT EXISTS "AccountDeletionRequest_erasureRef_key" ON "Ac
 CREATE INDEX IF NOT EXISTS "AccountDeletionRequest_userId_requestedAt_idx" ON "AccountDeletionRequest"("userId", "requestedAt");
 
 CREATE INDEX IF NOT EXISTS "AccountDeletionRequest_status_scheduledFor_idx" ON "AccountDeletionRequest"("status", "scheduledFor");
+
+CREATE OR REPLACE FUNCTION "accountDeletionRefuseCredit"() RETURNS trigger AS $$
+BEGIN
+    IF NEW."availableBalance" > OLD."availableBalance"
+       OR NEW."vendorUnallocatedBalance" > OLD."vendorUnallocatedBalance"
+       OR NEW."escrowLockedBalance" > OLD."escrowLockedBalance"
+       OR NEW."disputeEscrowBalance" > OLD."disputeEscrowBalance"
+       OR NEW."nativeGhsBalance" > OLD."nativeGhsBalance"
+       OR NEW."azmBalance" > OLD."azmBalance" THEN
+        RAISE EXCEPTION 'ACCOUNT_ERASED: a closed account cannot be credited' USING ERRCODE = 'P0001';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'accountDeletionRefuseCredit' AND NOT tgisinternal) THEN
+        CREATE TRIGGER "accountDeletionRefuseCredit"
+            BEFORE UPDATE OF "availableBalance", "vendorUnallocatedBalance", "escrowLockedBalance", "disputeEscrowBalance", "nativeGhsBalance", "azmBalance"
+            ON "User" FOR EACH ROW WHEN (OLD."isDeleted")
+            EXECUTE FUNCTION "accountDeletionRefuseCredit"();
+    END IF;
+END
+$$;

@@ -12,7 +12,8 @@
 //   adminRouter  at /api/account-deletions
 //     GET  /admin/requests            list (users.view)
 //     GET  /admin/requests/:id        one, with live blockers (users.view)
-//     GET|PUT /admin/settings         the switch (platform.settings)
+//     GET  /admin/inbound-funds       money held for an erased account (users.view)
+//     GET|PUT /admin/settings         the switch (platform.settings); real erasure needs two admins
 // =============================================================================
 const express = require('express');
 const router = express.Router();
@@ -31,6 +32,7 @@ router.post('/deletion-request/cancel', protect, ctrl.cancel);
 adminRouter.get('/admin/requests',     protect, adminOnly, requireEffectivePermission('users.view'), ctrl.adminList);
 adminRouter.get('/admin/requests/:id', protect, adminOnly, requireEffectivePermission('users.view'), ctrl.adminGet);
 adminRouter.get('/admin/settings',     protect, adminOnly, requireEffectivePermission('platform.settings'), ctrl.adminGetSettings);
+adminRouter.get('/admin/inbound-funds', protect, adminOnly, requireEffectivePermission('users.view'), ctrl.adminInboundFunds);
 // The switch decides whether accounts are erased: it needs the admin's own fresh password or code, as the fee and money settings do.
 adminRouter.put('/admin/settings',     protect, adminOnly, requireEffectivePermission('platform.settings'), require2FA(), ctrl.adminUpdateSettings);
 

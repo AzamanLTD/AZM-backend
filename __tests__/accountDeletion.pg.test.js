@@ -33,6 +33,7 @@ run('Account deletion (real PostgreSQL)', () => {
     afterAll(async () => {
         if (userIds.length) {
             await db.accountDeletionRequest.deleteMany({ where: { userId: { in: userIds } } });
+            await db.auditLog.deleteMany({ where: { targetId: { in: userIds.map(String) }, action: { startsWith: 'ACCOUNT_DELETION' } } });
             await db.withdrawal.deleteMany({ where: { userId: { in: userIds } } });
             await db.notification.deleteMany({ where: { userId: { in: userIds } } });
             await db.refreshToken.deleteMany({ where: { userId: { in: userIds } } });
@@ -126,6 +127,7 @@ run('Account deletion (real PostgreSQL)', () => {
     });
 
     test('erasing removes the personal rows and the identity, keeps the money rows and the user id, and is audited', async () => {
+        await turnOn({ dryRun: false });
         const user = await seedUser();
         const other = await seedUser();
         const ref = `ER-pg${user.id}`;
@@ -170,6 +172,7 @@ run('Account deletion (real PostgreSQL)', () => {
     });
 
     test('a balance that arrives during the grace period stops the erasure and changes nothing', async () => {
+        await turnOn({ dryRun: false });
         const user = await seedUser({ availableBalance: '2' });
         await db.notification.create({ data: { userId: user.id, title: 'hi', body: 'hello', category: 'GENERAL', actionPayload: {} } });
         const request = await dueRequest(user, `ER-pg${user.id}`);
@@ -177,6 +180,62 @@ run('Account deletion (real PostgreSQL)', () => {
         expect(result.outcome).toBe('BLOCKED');
         expect((await db.user.findUnique({ where: { id: user.id } })).isDeleted).toBe(false);
         expect(await db.notification.count({ where: { userId: user.id } })).toBe(1);
+    });
+
+    test('the switch is read again inside the erasure: with deletion off, or the dry run on, nothing is erased', async () => {
+        const user = await seedUser();
+        const request = await dueRequest(user, `ER-pg${user.id}`);
+        expect((await eraseAccount({ prisma: db, request })).outcome).toBe('HELD'); // no setting row at all
+        await turnOn({ dryRun: true });
+        expect((await eraseAccount({ prisma: db, request })).outcome).toBe('HELD');
+        expect((await db.user.findUnique({ where: { id: user.id } })).isDeleted).toBe(false);
+    });
+
+    test('points are forfeited only with the person\'s agreement, are zeroed, and the amounts are audited', async () => {
+        await turnOn({ dryRun: false });
+        const user = await seedUser({ azmBalance: '120.5', activeDiscountCredit: '3' });
+        const request = await dueRequest(user, `ER-pg${user.id}`);
+        const held = await eraseAccount({ prisma: db, request });
+        expect(held.outcome).toBe('BLOCKED');
+        expect(held.blockers.map((b) => b.code)).toEqual(['FORFEIT_NOT_ACKNOWLEDGED']);
+        expect(Number((await db.user.findUnique({ where: { id: user.id } })).azmBalance)).toBe(120.5);
+        const agreed = await db.accountDeletionRequest.update({ where: { id: request.id }, data: { forfeitAcknowledgedAt: new Date() } });
+        expect((await eraseAccount({ prisma: db, request: agreed })).outcome).toBe('ERASED');
+        const after = await db.user.findUnique({ where: { id: user.id } });
+        expect(Number(after.azmBalance)).toBe(0);
+        expect(Number(after.activeDiscountCredit)).toBe(0);
+        const audit = await db.auditLog.findFirst({ where: { action: 'ACCOUNT_DELETION_ERASED', targetId: String(user.id) } });
+        expect(audit.metadata.forfeited).toEqual({ azmPoints: '120.5', discountCredit: '3' });
+    });
+
+    test('an erased account cannot be credited: the database refuses it in every balance, and money for it is held, not credited', async () => {
+        await turnOn({ dryRun: false });
+        const user = await seedUser();
+        const request = await dueRequest(user, `ER-pg${user.id}`);
+        expect((await eraseAccount({ prisma: db, request })).outcome).toBe('ERASED');
+        for (const col of ['availableBalance', 'vendorUnallocatedBalance', 'escrowLockedBalance', 'disputeEscrowBalance', 'nativeGhsBalance', 'azmBalance']) {
+            await expect(db.user.update({ where: { id: user.id }, data: { [col]: { increment: 1 } } })).rejects.toThrow(/ACCOUNT_ERASED/);
+        }
+        expect(Number((await db.user.findUnique({ where: { id: user.id } })).availableBalance)).toBe(0);
+        // the on-chain webhook path parks it instead
+        const { parkIfErased } = require('../services/accountDeletion/lateMoney');
+        const ref = `0xpg${user.id}`;
+        expect(await parkIfErased(db, { userId: user.id, source: 'TATUM_CRYPTO', providerRef: ref, amount: '7.500000', currency: 'USDC' })).toBe(true);
+        expect(await parkIfErased(db, { userId: user.id, source: 'TATUM_CRYPTO', providerRef: ref, amount: '7.500000', currency: 'USDC' })).toBe(true);
+        expect(await db.unresolvedInboundFund.count({ where: { providerRef: ref } })).toBe(1);
+        await db.unresolvedInboundFund.deleteMany({ where: { providerRef: ref } });
+    });
+
+    test('a live account is credited as always, and the freeze check reads the real table', async () => {
+        const live = await seedUser();
+        await db.user.update({ where: { id: live.id }, data: { availableBalance: { increment: 2 } } });
+        expect(Number((await db.user.findUnique({ where: { id: live.id } })).availableBalance)).toBe(2);
+        await db.user.update({ where: { id: live.id }, data: { availableBalance: 0 } });
+        const { deletionFreeze } = require('../services/accountDeletion/freeze');
+        expect(await deletionFreeze(db, { userId: live.id, method: 'POST', path: '/api/orders' })).toBeNull();
+        await dueRequest(live, `ER-pgf${live.id}`);
+        expect(await deletionFreeze(db, { userId: live.id, method: 'POST', path: '/api/orders' })).toMatchObject({ code: 'ACCOUNT_DELETION_PENDING' });
+        expect(await deletionFreeze(db, { userId: live.id, method: 'GET', path: '/api/orders' })).toBeNull();
     });
 
     test('the worker: off does nothing, dry run reports, live erases', async () => {

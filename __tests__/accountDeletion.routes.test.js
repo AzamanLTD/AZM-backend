@@ -23,14 +23,17 @@ const fbApp = require('firebase-admin/app');
 const fbAuth = require('firebase-admin/auth');
 const { createStore, person, NOW } = require('../test-support/accountDeletionFixtures');
 
-const ANA = 10; const KOFI = 11; const ADMIN = 1;
+const ANA = 10; const KOFI = 11; const ADMIN = 1; const ADMIN2 = 2;
 const HASH = bcrypt.hashSync('correct horse', 4);
 const ADMIN_HASH = bcrypt.hashSync('admin pw', 4);
+const ADMIN2_HASH = bcrypt.hashSync('admin2 pw', 4);
 
 function users(extra = {}) {
     return [
-        person(ANA, { password: HASH, isTwoFactorEnabled: false, googleId: null, ...(extra.ana || {}) }),
+        // azmBalance 0: points are tested on their own; they need a separate agreement
+        person(ANA, { password: HASH, isTwoFactorEnabled: false, googleId: null, azmBalance: 0, ...(extra.ana || {}) }),
         person(KOFI, { password: HASH, isTwoFactorEnabled: false, googleId: null, username: 'kofi', email: 'kofi@example.com' }),
+        { ...person(ADMIN2, { password: ADMIN2_HASH, isTwoFactorEnabled: false, googleId: null, role: 'ADMIN', username: 'root2', email: 'root2@example.com', azmBalance: 0 }) },
         { ...person(ADMIN, { password: ADMIN_HASH, isTwoFactorEnabled: false, googleId: null, role: 'ADMIN', username: 'root', email: 'root@example.com' }) },
     ];
 }
@@ -59,6 +62,8 @@ const as = (a, id) => ({
     get: (u) => request(a).get(u).set('Authorization', token(id)),
     post: (u, b = {}) => request(a).post(u).set('Authorization', token(id)).send(b),
 });
+const adminToken2 = () => `Bearer ${jwt.sign({ id: ADMIN2, role: 'ADMIN', tokenVersion: 3 }, process.env.JWT_SECRET)}`;
+const admin2 = (a) => ({ put: (u, b = {}) => request(a).put(u).set('Authorization', adminToken2()).send(b) });
 const admin = (a) => ({
     get: (u) => request(a).get(u).set('Authorization', adminToken()),
     put: (u, b = {}) => request(a).put(u).set('Authorization', adminToken()).send(b),
@@ -355,14 +360,14 @@ describe('admin', () => {
     test('the switch: read, save with the admin\'s own password, audit it', async () => {
         const { a, prisma } = build({ setting: null });
         const before = await admin(a).get('/api/account-deletions/admin/settings');
-        expect(before.body.setting).toEqual({ enabled: false, dryRun: true, graceDays: 30, configured: false });
+        expect(before.body.setting).toMatchObject({ enabled: false, dryRun: true, graceDays: 30, configured: false, erasureArmedById: null });
 
         expect((await admin(a).put('/api/account-deletions/admin/settings', { enabled: true })).status).toBe(401); // no password
         expect(prisma.tables.accountDeletionSetting).toHaveLength(0);
 
         const on = await admin(a).put('/api/account-deletions/admin/settings', { enabled: true, graceDays: 21, password: 'admin pw' });
         expect(on.status).toBe(200);
-        expect(on.body.setting).toEqual({ enabled: true, dryRun: true, graceDays: 21, configured: true });
+        expect(on.body.setting).toMatchObject({ enabled: true, dryRun: true, graceDays: 21, configured: true });
         expect(prisma.tables.accountDeletionSetting[0]).toMatchObject({ enabled: true, dryRun: true, graceDays: 21, updatedById: ADMIN });
         expect(prisma.tables.auditLog.at(-1)).toMatchObject({ action: 'ACCOUNT_DELETION_SETTING_UPDATE', actorId: ADMIN, targetId: 'account-deletion' });
         expect(JSON.stringify(prisma.tables.auditLog)).not.toMatch(/admin pw/);
@@ -376,17 +381,156 @@ describe('admin', () => {
         expect(refused.body.code).toBe('CONFIRMATION_REQUIRED');
         expect(prisma.tables.accountDeletionSetting[0].dryRun).toBe(true);
         expect((await put({ dryRun: false, confirmErase: 'erase' })).status).toBe(400);
-        expect((await put({ dryRun: false, confirmErase: 'ERASE' })).status).toBe(200);
-        expect(prisma.tables.accountDeletionSetting[0].dryRun).toBe(false);
         for (const bad of [{ enabled: 'yes' }, { graceDays: 3 }, { graceDays: 400 }, { graceDays: 30.5 }, {}]) {
             expect((await put(bad)).status).toBe(400);
         }
+    });
+
+    describe('real erasure needs two different admins', () => {
+        const erase = { dryRun: false, confirmErase: 'ERASE' };
+        const first = (a) => admin(a).put('/api/account-deletions/admin/settings', { password: 'admin pw', ...erase });
+        const second = (a, body = erase) => admin2(a).put('/api/account-deletions/admin/settings', { password: 'admin2 pw', ...body });
+
+        test('the first admin only arms it: 202, the dry run stays on, and it is audited as an arm', async () => {
+            const { a, prisma } = build();
+            const res = await first(a);
+            expect(res.status).toBe(202);
+            expect(res.body).toMatchObject({ success: true, armed: true, needsSecondAdmin: true });
+            expect(prisma.tables.accountDeletionSetting[0]).toMatchObject({ dryRun: true, armedById: ADMIN });
+            expect(prisma.tables.auditLog.at(-1)).toMatchObject({ action: 'ACCOUNT_DELETION_ERASURE_ARMED', actorId: ADMIN });
+        });
+
+        test('the same admin again does not complete it', async () => {
+            const { a, prisma } = build();
+            await first(a);
+            expect((await first(a)).status).toBe(202);
+            expect(prisma.tables.accountDeletionSetting[0].dryRun).toBe(true);
+        });
+
+        test('a different admin within 24 hours completes it, and the arm is spent', async () => {
+            const { a, prisma } = build();
+            await first(a);
+            const res = await second(a);
+            expect(res.status).toBe(200);
+            expect(res.body).toMatchObject({ armed: false, setting: { dryRun: false } });
+            expect(prisma.tables.accountDeletionSetting[0]).toMatchObject({ dryRun: false, armedById: null, armedAt: null, updatedById: ADMIN2 });
+            expect(prisma.tables.auditLog.at(-1)).toMatchObject({ action: 'ACCOUNT_DELETION_SETTING_UPDATE', actorId: ADMIN2 });
+        });
+
+        test('an arm older than 24 hours is stale: the second admin only re-arms', async () => {
+            const { a, prisma } = build();
+            await first(a);
+            prisma.tables.accountDeletionSetting[0].armedAt = new Date(Date.now() - 25 * 3600 * 1000);
+            const res = await second(a);
+            expect(res.status).toBe(202);
+            expect(prisma.tables.accountDeletionSetting[0]).toMatchObject({ dryRun: true, armedById: ADMIN2 });
+        });
+
+        test('putting the dry run back on, or saving anything else, clears an arm', async () => {
+            const { a, prisma } = build();
+            await first(a);
+            await admin(a).put('/api/account-deletions/admin/settings', { password: 'admin pw', graceDays: 14 });
+            expect(prisma.tables.accountDeletionSetting[0]).toMatchObject({ armedById: null, graceDays: 14 });
+            expect((await second(a)).status).toBe(202); // nothing was armed any more
+        });
+
+        test('turning it on needs no second admin once it is on: switching back to a dry run is immediate', async () => {
+            const { a, prisma } = build();
+            await first(a); await second(a);
+            const back = await admin(a).put('/api/account-deletions/admin/settings', { password: 'admin pw', dryRun: true });
+            expect(back.status).toBe(200);
+            expect(prisma.tables.accountDeletionSetting[0].dryRun).toBe(true);
+        });
     });
 
     test('the audit row for the setting carries the change and the previous value, never the confirmation or password', async () => {
         const { a, prisma } = build();
         await admin(a).put('/api/account-deletions/admin/settings', { password: 'admin pw', dryRun: false, confirmErase: 'ERASE' });
         const row = prisma.tables.auditLog.at(-1);
-        expect(row.metadata).toEqual({ changed: { dryRun: false }, previous: { enabled: true, dryRun: true, graceDays: 30 } });
+        // the first admin only armed it: the audit row says what it was armed for, and that nothing changed
+        expect(row.action).toBe('ACCOUNT_DELETION_ERASURE_ARMED');
+        expect(row.metadata).toEqual({ changed: {}, armedFor: { dryRun: false }, previous: { enabled: true, dryRun: true, graceDays: 30 } });
+        expect(JSON.stringify(row)).not.toMatch(/ERASE"|admin pw/);
+    });
+
+    test('money held for an erased account is listed for an admin, and only for an admin', async () => {
+        const { a, prisma } = build({ seed: { unresolvedInboundFund: [{ id: 'f1', userId: ANA, source: 'TATUM_CRYPTO', providerRef: '0xabc', amount: '5', currency: 'USDC', status: 'OPEN', note: null, resolvedAt: null, resolvedById: null, createdAt: NOW, updatedAt: NOW }] } });
+        const res = await admin(a).get('/api/account-deletions/admin/inbound-funds?status=open');
+        expect(res.status).toBe(200);
+        expect(res.body.funds).toEqual([expect.objectContaining({ id: 'f1', source: 'TATUM_CRYPTO' })]);
+        expect((await request(a).get('/api/account-deletions/admin/inbound-funds').set('Authorization', token(ANA))).status).toBe(403);
+        void prisma;
+    });
+});
+
+describe('points and discount credit: not a blocker, but the person must agree to lose them', () => {
+    test('without the agreement the request is refused with the amounts, and nothing is stored', async () => {
+        const { a, prisma } = build({ ana: { azmBalance: '120.5', activeDiscountCredit: '3' } });
+        const res = await ask(a);
+        expect(res.status).toBe(409);
+        expect(res.body).toMatchObject({ success: false, code: 'FORFEIT_ACK_REQUIRED', forfeits: { azmPoints: '120.5', discountCredit: '3' } });
+        expect(prisma.tables.accountDeletionRequest).toHaveLength(0);
+        const status = await as(a, ANA).get('/api/users/me/deletion-request?blockers=1');
+        expect(status.body.forfeits).toEqual({ azmPoints: '120.5', discountCredit: '3' });
+        expect(status.body.blockers).toEqual([]); // not a blocker
+    });
+
+    test('with acknowledgeForfeit: true the request is stored with the agreement and the amounts, and the audit row has them', async () => {
+        const { a, prisma } = build({ ana: { azmBalance: '120.5' } });
+        const res = await ask(a, { password: 'correct horse', acknowledgeForfeit: true });
+        expect(res.status).toBe(201);
+        expect(res.body.forfeited).toEqual({ azmPoints: '120.5' });
+        expect(prisma.tables.accountDeletionRequest[0]).toMatchObject({ forfeitSnapshot: { azmPoints: '120.5' } });
+        expect(prisma.tables.accountDeletionRequest[0].forfeitAcknowledgedAt).toBeInstanceOf(Date);
+        expect(prisma.tables.auditLog[0].metadata).toMatchObject({ forfeitAcknowledged: true, forfeits: { azmPoints: '120.5' } });
+    });
+
+    test('anything but a real true is not an agreement', async () => {
+        const { a } = build({ ana: { azmBalance: '1' } });
+        for (const v of ['true', 1, 'yes']) expect((await ask(a, { password: 'correct horse', acknowledgeForfeit: v })).status).toBe(409);
+    });
+
+    test('a person with none needs no agreement, and the answer says nothing was forfeited', async () => {
+        const { a } = build();
+        const res = await ask(a);
+        expect(res.status).toBe(201);
+        expect(res.body.forfeited).toBeNull();
+    });
+});
+
+describe('what the person is told while the dry run is on', () => {
+    test('the request is recorded, no date is promised, and the status says erasure is not active', async () => {
+        const { a, notifier } = build(); // dry run on
+        const res = await ask(a);
+        expect(res.status).toBe(201);
+        expect(res.body.erasureActive).toBe(false);
+        expect(res.body.message).not.toMatch(/\d{4}-\d{2}-\d{2}/);
+        expect(res.body.message).toMatch(/not switched on yet/);
+        expect(notifier.requested).toHaveBeenCalledWith(expect.objectContaining({ scheduledFor: null }));
+        expect((await as(a, ANA).get('/api/users/me/deletion-request')).body.erasureActive).toBe(false);
+    });
+
+    test('with it off the date is promised', async () => {
+        const { a, notifier } = build({ setting: { id: 1, enabled: true, dryRun: false, graceDays: 30, armedById: null, armedAt: null, updatedById: null, updatedAt: NOW } });
+        const res = await ask(a);
+        expect(res.body.erasureActive).toBe(true);
+        expect(res.body.message).toMatch(/will be deleted on \d{4}-\d{2}-\d{2}/);
+        expect(notifier.requested.mock.calls[0][0].scheduledFor).toBeInstanceOf(Date);
+    });
+});
+
+describe('the audit trail names the person only by id', () => {
+    test('no username and no network address are written when a request is made or cancelled', async () => {
+        const { a, prisma } = build();
+        await request(a).post('/api/users/me/deletion-request').set('Authorization', token(ANA)).set('X-Forwarded-For', '203.0.113.9').send({ password: 'correct horse' });
+        await as(a, ANA).post('/api/users/me/deletion-request/cancel');
+        const rows = prisma.tables.auditLog.filter((r) => /^ACCOUNT_DELETION_(REQUESTED|CANCELLED)$/.test(r.action));
+        expect(rows).toHaveLength(2);
+        for (const r of rows) {
+            expect(r.actorId).toBe(ANA);
+            expect(r.actorName).toBeNull();
+            expect(r.ipAddress == null).toBe(true);
+            expect(JSON.stringify(r)).not.toMatch(/ama10|203\.0\.113/);
+        }
     });
 });

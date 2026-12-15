@@ -42,8 +42,10 @@ function createNotifier({ notificationService, emailService } = {}) {
 
     return {
         async requested({ userId, email, scheduledFor }) {
-            const when = day(scheduledFor);
-            const body = `Your Azaman account will be deleted on ${when}. Until then you can cancel in Settings. If this was not you, cancel it now and change your password.`;
+            // No scheduledFor while the dry run is on: nobody is erased yet, so no date is promised.
+            const body = scheduledFor
+                ? `Your Azaman account will be deleted on ${day(scheduledFor)}. Until then you can cancel in Settings. While a deletion is requested, new orders, bookings and payments are paused. If this was not you, cancel it now and change your password.`
+                : 'We have recorded your request to delete your Azaman account. Deletion is not switched on yet, so nothing will happen until it is; we will tell you first. You can cancel in Settings. If this was not you, cancel it now and change your password.';
             await push(userId, 'Account deletion requested', body, 'ACCOUNT_DELETION_REQUESTED');
             await mail(email, 'Your Azaman account will be deleted', `${body}\n\nMoney records are kept as the law requires, without your name or contact details.`);
         },

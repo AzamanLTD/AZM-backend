@@ -32,6 +32,9 @@ function present(row, { configured }) {
         enabled: row.enabled === true,
         dryRun: row.dryRun !== false,
         graceDays: Number.isInteger(row.graceDays) ? row.graceDays : DEFAULT_GRACE_DAYS,
+        // Real erasure needs two different admins: one arms it, another confirms within ARM_WINDOW_MS.
+        erasureArmedById: row.armedById || null,
+        erasureArmedAt: row.armedAt || null,
         configured,
     };
 }
@@ -73,22 +76,45 @@ function validateUpdate(body) {
     return data;
 }
 
-async function updateSetting(prisma, { adminId, adminName, body, ipAddress }) {
+const ARM_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Save the switch. Turning the dry run OFF (real erasure) is a two-person step: the first admin
+ * to ask arms it and nothing changes; a DIFFERENT admin repeating the request within 24 hours
+ * switches it on. Turning the dry run back ON, or any request that does not touch it, clears an arm.
+ * Returns { setting, armed } where armed is true when this call only armed it.
+ */
+async function updateSetting(prisma, { adminId, adminName, body, ipAddress, now = new Date() }) {
     const data = validateUpdate(body);
     const before = await getSetting(prisma);
+    let armed = false;
+    const write = { ...data };
+    if (data.dryRun === false) {
+        const fresh = before.erasureArmedAt && now.getTime() - new Date(before.erasureArmedAt).getTime() <= ARM_WINDOW_MS;
+        if (before.erasureArmedById && before.erasureArmedById !== adminId && fresh) {
+            write.armedById = null; write.armedAt = null; // second admin: applies, and the arm is spent
+        } else {
+            armed = true;
+            delete write.dryRun; // first admin, the same admin again, or a stale arm: arm only
+            write.armedById = adminId; write.armedAt = now;
+        }
+    } else {
+        write.armedById = null; write.armedAt = null;
+    }
     const row = await prisma.$transaction(async (tx) => {
         const saved = await tx.accountDeletionSetting.upsert({
             where: { id: 1 },
-            create: { id: 1, enabled: DEFAULTS.enabled, dryRun: DEFAULTS.dryRun, graceDays: DEFAULTS.graceDays, ...data, updatedById: adminId },
-            update: { ...data, updatedById: adminId },
+            create: { id: 1, enabled: DEFAULTS.enabled, dryRun: DEFAULTS.dryRun, graceDays: DEFAULTS.graceDays, ...write, updatedById: adminId },
+            update: { ...write, updatedById: adminId },
         });
+        const { armedById, armedAt, ...changed } = write; // eslint-disable-line no-unused-vars
         await audit(tx, {
-            actorId: adminId, actorName: adminName, action: 'ACCOUNT_DELETION_SETTING_UPDATE', targetType: 'SYSTEM', targetId: 'account-deletion',
-            metadata: { changed: data, previous: { enabled: before.enabled, dryRun: before.dryRun, graceDays: before.graceDays } }, ipAddress,
+            actorId: adminId, actorName: adminName, action: armed ? 'ACCOUNT_DELETION_ERASURE_ARMED' : 'ACCOUNT_DELETION_SETTING_UPDATE', targetType: 'SYSTEM', targetId: 'account-deletion',
+            metadata: { changed, ...(armed ? { armedFor: { dryRun: false } } : {}), previous: { enabled: before.enabled, dryRun: before.dryRun, graceDays: before.graceDays } }, ipAddress,
         }, { throwOnError: true });
         return saved;
     });
-    return present(row, { configured: true });
+    return { setting: present(row, { configured: true }), armed };
 }
 
-module.exports = { AccountDeletionError, DEFAULTS, getSetting, updateSetting, validateUpdate, isMissingTable };
+module.exports = { AccountDeletionError, DEFAULTS, ARM_WINDOW_MS, getSetting, updateSetting, validateUpdate, isMissingTable };

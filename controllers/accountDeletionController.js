@@ -72,14 +72,20 @@ const gate = (req, res, next) => requireEnabled(req, res).then((r) => { if (r ==
 
 const create = wrap('create', async (req, res) => {
     const userId = req.user.id;
-    const { request, graceDays } = await requests.createRequest(prismaOf(req), {
-        userId, reasonCode: (req.body || {}).reasonCode, ipAddress: req.ip, actorName: req.user.username,
+    const body = req.body || {};
+    const { request, graceDays, dryRun, forfeits } = await requests.createRequest(prismaOf(req), {
+        userId, reasonCode: body.reasonCode, acknowledgeForfeit: body.acknowledgeForfeit,
     });
-    notifierOf(req).requested({ userId, email: await emailOf(req, userId), scheduledFor: request.scheduledFor }).catch(() => {});
+    notifierOf(req).requested({ userId, email: await emailOf(req, userId), scheduledFor: dryRun ? null : request.scheduledFor }).catch(() => {});
     res.status(201).json({
         success: true,
-        message: `Your account will be deleted on ${request.scheduledFor.toISOString().slice(0, 10)}. You can cancel until then.`,
+        // While the dry run is on nobody is erased yet, so no date is promised.
+        message: dryRun
+            ? 'Your request is recorded. Account deletion is not switched on yet, so nothing will happen until it is; we will tell you when it is. You can cancel at any time.'
+            : `Your account will be deleted on ${request.scheduledFor.toISOString().slice(0, 10)}. You can cancel until then.`,
         graceDays,
+        erasureActive: !dryRun,
+        forfeited: forfeits || null,
         request: requests.present(request),
     });
 });
@@ -92,7 +98,7 @@ const status = wrap('status', async (req, res) => {
 
 const cancel = wrap('cancel', async (req, res) => {
     const userId = req.user.id;
-    const row = await requests.cancelRequest(prismaOf(req), { userId, ipAddress: req.ip, actorName: req.user.username });
+    const row = await requests.cancelRequest(prismaOf(req), { userId });
     notifierOf(req).cancelled({ userId, email: await emailOf(req, userId) }).catch(() => {});
     res.json({ success: true, message: 'Your account deletion was cancelled.', request: requests.present(row) });
 });
@@ -115,6 +121,8 @@ const adminPresent = (row) => ({
     cancelledAt: row.cancelledAt,
     completedAt: row.completedAt,
     summary: row.summary,
+    forfeitAcknowledgedAt: row.forfeitAcknowledgedAt || null,
+    forfeitSnapshot: row.forfeitSnapshot || null,
 });
 
 const adminList = wrap('adminList', async (req, res) => {
@@ -139,13 +147,25 @@ const adminGet = wrap('adminGet', async (req, res) => {
     res.json({ success: true, request: adminPresent(row), liveBlockers: live });
 });
 
+// Money that arrived for an erased account and was held instead of credited.
+const adminInboundFunds = wrap('adminInboundFunds', async (req, res) => {
+    const where = {};
+    if (req.query.status) where.status = String(req.query.status).toUpperCase();
+    const rows = await prismaOf(req).unresolvedInboundFund.findMany({ where, orderBy: { createdAt: 'desc' }, take: 200 });
+    res.json({ success: true, funds: rows });
+});
+
 const adminGetSettings = wrap('adminGetSettings', async (req, res) => {
     res.json({ success: true, setting: await getSetting(prismaOf(req)) });
 });
 
 const adminUpdateSettings = wrap('adminUpdateSettings', async (req, res) => {
-    const setting = await updateSetting(prismaOf(req), { adminId: req.user.id, adminName: req.user.username, body: req.body, ipAddress: req.ip });
-    res.json({ success: true, setting });
+    const { setting, armed } = await updateSetting(prismaOf(req), { adminId: req.user.id, adminName: req.user.username, body: req.body, ipAddress: req.ip });
+    if (armed) {
+        // Real erasure needs a second, different admin. Nothing has changed except the arm.
+        return res.status(202).json({ success: true, armed: true, needsSecondAdmin: true, message: 'Real erasure is armed. A different admin must send the same request within 24 hours to switch it on. Nothing is erased until then.', setting });
+    }
+    res.json({ success: true, armed: false, setting });
 });
 
-module.exports = { gate, create, status, cancel, adminList, adminGet, adminGetSettings, adminUpdateSettings };
+module.exports = { gate, create, status, cancel, adminList, adminGet, adminGetSettings, adminUpdateSettings, adminInboundFunds };

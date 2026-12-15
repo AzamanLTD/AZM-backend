@@ -23,14 +23,16 @@ const EXPECTED_COLUMNS = Object.freeze({
     AccountDeletionRequest: [
         'id', 'userId', 'activeKey', 'erasureRef', 'status', 'reasonCode', 'requestedAt', 'scheduledFor',
         'nextAttemptAt', 'attempts', 'lastError', 'lastBlockers', 'lastCheckedAt', 'dryRunReport',
-        'processingStartedAt', 'cancelledAt', 'completedAt', 'summary', 'createdAt', 'updatedAt',
+        'processingStartedAt', 'cancelledAt', 'completedAt', 'summary', 'forfeitAcknowledgedAt', 'forfeitSnapshot', 'createdAt', 'updatedAt',
     ],
-    AccountDeletionSetting: ['id', 'enabled', 'dryRun', 'graceDays', 'updatedById', 'updatedAt'],
+    AccountDeletionSetting: ['id', 'enabled', 'dryRun', 'graceDays', 'armedById', 'armedAt', 'updatedById', 'updatedAt'],
+    UnresolvedInboundFund: ['id', 'userId', 'source', 'providerRef', 'amount', 'currency', 'status', 'note', 'resolvedAt', 'resolvedById', 'createdAt', 'updatedAt'],
 });
 
 const REQUIRED_INDEXES = Object.freeze([
     'AccountDeletionRequest_activeKey_key',
     'AccountDeletionRequest_erasureRef_key',
+    'UnresolvedInboundFund_source_providerRef_key',
 ]);
 
 const COLUMNS_SQL = `

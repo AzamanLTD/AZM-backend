@@ -53,7 +53,10 @@ describe('eraseAccount', () => {
             expect(u[col]).toBe(JSON_NULL); // the database NULL, never the old value
         }
         // kept on purpose: the money reference points and the status
-        expect(u).toMatchObject({ moolrePaymentId: 'mp-10', tatumPolygonAddress: '0xabc', kycStatus: 'VERIFIED', referredByCode: 'KOFI1', availableBalance: 0 });
+        // the routes money used to find this account by are closed, and loyalty value is forfeited
+        expect(u).toMatchObject({ moolrePaymentId: null, tatumPolygonAddress: null, azmBalance: 0, activeDiscountCredit: 0, ownedCardSkins: [], equippedCardSkin: 'classic' });
+        // kept on purpose: the status and the money
+        expect(u).toMatchObject({ kycStatus: 'VERIFIED', referredByCode: 'KOFI1', availableBalance: 0 });
         // the other person is untouched
         expect(prisma.tables.user.find((x) => x.id === 11)).toMatchObject({ username: 'kofi', email: 'kofi@example.com', isDeleted: false });
     });
@@ -72,7 +75,7 @@ describe('eraseAccount', () => {
         expect(dms.d2.content).toBe('hi Ama'); // the other person's words stay
         const msgs = Object.fromEntries(prisma.tables.message.map((m) => [m.id, m]));
         expect(msgs.m1.content).toBe('');
-        expect(msgs.m2.content).toBe('trade evidence'); // a trade's chat is evidence of that trade
+        expect(msgs.m2.content).toBe(''); // trade chat is free text too: blanked; the trade record keeps what disputes need
         expect(prisma.tables.ad[0]).toMatchObject({ status: 'ARCHIVED', terms: null, isBoosted: false, archivedAt: NOW });
         expect(prisma.tables.businessProfile[0].isPausedByOwner).toBe(true);
     });
@@ -97,6 +100,8 @@ describe('eraseAccount', () => {
         expect(audits).toHaveLength(1);
         expect(audits[0]).toMatchObject({ action: 'ACCOUNT_DELETION_ERASED', targetType: 'USER', targetId: '10' });
         expect(JSON.stringify(audits[0])).not.toMatch(/ama10|Ama|0200000000|example\.com/);
+        // the points that were lost are on the record, as amounts
+        expect(audits[0].metadata.forfeited).toEqual({ azmPoints: '12' });
     });
 
     test('a blocker that arrived during the grace period stops it and changes nothing', async () => {
@@ -157,6 +162,90 @@ describe('eraseAccount', () => {
     });
 });
 
+describe('money rows that are kept: only personal text is blanked', () => {
+    const rows = () => ({
+        trade: [
+            { id: 1, userId: 10, vendorId: 11, status: 'COMPLETED', proofUrl: 'proof.png', senderFiatName: 'Ama K', buyerPaymentDetails: { momo: '0200000000' }, vendorPaymentDetails: { bank: 'vendor-bank' } },
+            { id: 2, userId: 11, vendorId: 10, status: 'COMPLETED', proofUrl: 'other.png', senderFiatName: 'Kofi', buyerPaymentDetails: { momo: '0244' }, vendorPaymentDetails: { bank: 'my-bank' } },
+        ],
+        businessOrder: [{ id: 'o1', customerId: 10, status: 'COMPLETED', deliveryAddress: { street: '1 Test St' }, customerNotes: 'gate code 1234', deliveryNotes: 'leave at door' }],
+        orderTracking: [{ id: 'ot1', orderId: 'o1', deliveryAddress: '1 Test St' }, { id: 'ot2', orderId: 'o9', deliveryAddress: 'someone else' }],
+        transitBooking: [{ id: 'tb1', customerId: 10, status: 'COMPLETED', pickupAddress: 'Home', dropoffAddress: 'Work', customerNote: 'call me' }],
+        reservation: [{ id: 'rv1', customerId: 10, status: 'CHECKED_OUT', customerNotes: 'allergic' }],
+        peerTransfer: [{ id: 'pt1', senderId: 10, receiverId: 11, status: 'COMPLETED', reference: 'rent for Kofi' }, { id: 'pt2', senderId: 11, receiverId: 10, status: 'COMPLETED', reference: 'lunch' }, { id: 'pt3', senderId: 11, receiverId: 11, status: 'COMPLETED', reference: 'mine' }],
+        auditLog: [
+            { id: 'al1', actorId: 10, actorName: 'ama10', ipAddress: '10.0.0.1', action: 'LOGIN', targetType: 'USER', targetId: '10', metadata: {} },
+            { id: 'al2', actorId: 11, actorName: 'kofi', ipAddress: '10.0.0.2', action: 'LOGIN', targetType: 'USER', targetId: '11', metadata: {} },
+        ],
+    });
+    const run = async () => {
+        const prisma = seeded(rows());
+        await eraseAccount({ prisma, request: prisma.tables.accountDeletionRequest[0], now: NOW });
+        return prisma;
+    };
+
+    test('trade payment details and proofs go on the side of the person; the trade and the other side stay', async () => {
+        const t = Object.fromEntries((await run()).tables.trade.map((x) => [x.id, x]));
+        expect(t[1]).toMatchObject({ proofUrl: null, senderFiatName: null, buyerPaymentDetails: JSON_NULL, status: 'COMPLETED', userId: 10, vendorId: 11 });
+        expect(t[1].vendorPaymentDetails).toEqual({ bank: 'vendor-bank' }); // the other person's bank details are not this person's to erase
+        expect(t[2].vendorPaymentDetails).toBe(JSON_NULL); // this person was the vendor on trade 2
+        expect(t[2]).toMatchObject({ proofUrl: 'other.png', senderFiatName: 'Kofi', buyerPaymentDetails: { momo: '0244' } });
+    });
+
+    test('order, tracking, ride, stay and transfer text goes; ids, status and links stay', async () => {
+        const p = await run();
+        expect(p.tables.businessOrder[0]).toMatchObject({ id: 'o1', status: 'COMPLETED', customerId: 10, deliveryAddress: JSON_NULL, customerNotes: null, deliveryNotes: null });
+        const ot = Object.fromEntries(p.tables.orderTracking.map((x) => [x.id, x]));
+        expect(ot.ot1.deliveryAddress).toBeNull();
+        expect(ot.ot2.deliveryAddress).toBe('someone else'); // reached only through this person's own orders
+        expect(p.tables.transitBooking[0]).toMatchObject({ status: 'COMPLETED', pickupAddress: '', dropoffAddress: '', customerNote: null });
+        expect(p.tables.reservation[0]).toMatchObject({ status: 'CHECKED_OUT', customerNotes: null });
+        const pt = Object.fromEntries(p.tables.peerTransfer.map((x) => [x.id, x.reference]));
+        expect(pt).toEqual({ pt1: null, pt2: null, pt3: 'mine' });
+    });
+
+    test('the audit trail stays but no longer names the person: only the opaque reference', async () => {
+        const p = await run();
+        const al = Object.fromEntries(p.tables.auditLog.map((x) => [x.id, x]));
+        expect(al.al1).toMatchObject({ actorId: 10, actorName: 'ER-aaaaaaaaaaaaaaaaaaaaaaaa', ipAddress: null, action: 'LOGIN' });
+        expect(al.al2).toMatchObject({ actorName: 'kofi', ipAddress: '10.0.0.2' });
+        expect(p.tables.auditLog.filter((x) => x.action === 'ACCOUNT_DELETION_ERASED')).toHaveLength(1);
+    });
+});
+
+describe('forfeited points and a switch turned off mid-way', () => {
+    const { person } = require('../test-support/accountDeletionFixtures');
+
+    test('points and discount credit the person never agreed to lose stop the erasure', async () => {
+        const prisma = seeded({ accountDeletionRequest: [dueRequest({ forfeitAcknowledgedAt: null })], user: [person(10, { activeDiscountCredit: '4.5' }), person(11)] });
+        const before = JSON.stringify(prisma.tables.user);
+        const out = await eraseAccount({ prisma, request: prisma.tables.accountDeletionRequest[0], now: NOW });
+        expect(out.outcome).toBe('BLOCKED');
+        expect(out.blockers).toEqual([expect.objectContaining({ code: 'FORFEIT_NOT_ACKNOWLEDGED', detail: { azmPoints: '12', discountCredit: '4.5' } })]);
+        expect(JSON.stringify(prisma.tables.user)).toBe(before);
+    });
+
+    test('with the agreement, both are zeroed and the amounts are in the audit row', async () => {
+        const prisma = seeded({ user: [person(10, { activeDiscountCredit: '4.5' }), person(11)] });
+        const out = await eraseAccount({ prisma, request: prisma.tables.accountDeletionRequest[0], now: NOW });
+        expect(out.outcome).toBe('ERASED');
+        expect(prisma.tables.user.find((x) => x.id === 10)).toMatchObject({ azmBalance: 0, activeDiscountCredit: 0 });
+        expect(prisma.tables.auditLog.find((a) => a.action === 'ACCOUNT_DELETION_ERASED').metadata.forfeited).toEqual({ azmPoints: '12', discountCredit: '4.5' });
+    });
+
+    test.each([
+        ['the switch was turned off', { enabled: false, dryRun: false }],
+        ['the dry run was put back on', { enabled: true, dryRun: true }],
+        ['the setting row is gone', null],
+    ])('%s while it waited: nothing is erased', async (_n, setting) => {
+        const prisma = seeded({ accountDeletionSetting: setting ? [{ id: 1, graceDays: 30, armedById: null, armedAt: null, updatedById: 1, updatedAt: NOW, ...setting }] : [] });
+        const before = JSON.stringify(prisma.tables);
+        const out = await eraseAccount({ prisma, request: prisma.tables.accountDeletionRequest[0], now: NOW });
+        expect(out.outcome).toBe('HELD');
+        expect(JSON.stringify(prisma.tables)).toBe(before);
+    });
+});
+
 describe('previewErasure (the dry run)', () => {
     test('counts what would be touched and writes nothing at all', async () => {
         const prisma = seeded();
@@ -168,7 +257,7 @@ describe('previewErasure (the dry run)', () => {
         expect(byId['contact.owner']).toBe(1);
         expect(byId['contact.saved']).toBe(1);
         expect(byId.directMessage).toBe(1);
-        expect(byId.message).toBe(1);
+        expect(byId.message).toBe(2); // trade chat too
         expect(steps).toHaveLength(STATEMENTS.length);
     });
 });

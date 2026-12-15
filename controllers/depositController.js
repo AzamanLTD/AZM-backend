@@ -31,6 +31,7 @@ function _getNotificationService(req) {
 }
 const { audit } = require('../utils/audit');
 const logger = require('../src/config/logger');
+const { parkIfErased } = require('../services/accountDeletion/lateMoney');
 const custodyAccounting = require('../services/custodyAccountingService');
 // §P.4 authoritative ledger — the journalIntegration shadow helpers are NO
 // LONGER used on this migrated path; the posting is created INSIDE the
@@ -202,6 +203,17 @@ exports.tatumCryptoWebhook = async (req, res) => {
             });
         }
         const targetUserId = owner.userId;
+
+        // Account deletion: an address that belongs to an erased account must never credit it.
+        // The money is held for a person to refund (services/accountDeletion/lateMoney.js) and
+        // the provider is told it was received, so it does not retry for ever.
+        if (await parkIfErased(prisma, { userId: targetUserId, source: 'TATUM_CRYPTO', providerRef: txHash, amount: Number(amount).toFixed(6), currency: 'USDC' })) {
+            return res.status(200).json({
+                success: true,
+                message: 'Deposit received for a closed account; held for review, not credited.',
+                data:    { txHash, address, held: true }
+            });
+        }
 
         // ── Step 4: Idempotency check ────────────────────────────────────────
         const existingTx = await prisma.transactionHistory.findUnique({

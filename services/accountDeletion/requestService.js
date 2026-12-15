@@ -19,7 +19,7 @@
 const crypto = require('crypto');
 const { audit } = require('../../utils/audit');
 const { AccountDeletionError, getSetting } = require('./setting');
-const { computeBlockers } = require('./blockers');
+const { computeBlockers, computeForfeits } = require('./blockers');
 const { STATUS, OPEN_STATUSES, REASON_CODES } = require('./constants');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -66,7 +66,7 @@ async function createRequest(prisma, args) {
     }
 }
 
-async function createRequestOnce(prisma, { userId, reasonCode, now = new Date(), ipAddress, actorName }) {
+async function createRequestOnce(prisma, { userId, reasonCode, acknowledgeForfeit, now = new Date() }) {
     const reason = normaliseReason(reasonCode);
     const setting = await getSetting(prisma);
     if (!setting.enabled) {
@@ -79,9 +79,15 @@ async function createRequestOnce(prisma, { userId, reasonCode, now = new Date(),
         if (existing) {
             throw new AccountDeletionError('ALREADY_REQUESTED', 'You have already asked to delete this account.', 409, { request: present(existing) });
         }
-        const blockers = await computeBlockers(tx, userId);
+        const blockers = await computeBlockers(tx, userId, { now });
+        const forfeits = await computeForfeits(tx, userId);
         if (blockers.length) {
-            throw new AccountDeletionError('DELETION_BLOCKED', 'Your account cannot be deleted yet. Resolve the items listed, then ask again.', 409, { blockers });
+            throw new AccountDeletionError('DELETION_BLOCKED', 'Your account cannot be deleted yet. Resolve the items listed, then ask again.', 409, { blockers, forfeits });
+        }
+        // Points and discount credit are not withdrawable, so they do not block: the person must
+        // say, in the request, that they are lost with the account. The amounts are shown first.
+        if (forfeits && acknowledgeForfeit !== true) {
+            throw new AccountDeletionError('FORFEIT_ACK_REQUIRED', 'You hold points or discount credit that are lost when the account is deleted. Send acknowledgeForfeit: true to agree.', 409, { forfeits });
         }
         const row = await tx.accountDeletionRequest.create({
             data: {
@@ -93,17 +99,21 @@ async function createRequestOnce(prisma, { userId, reasonCode, now = new Date(),
                 requestedAt: now,
                 scheduledFor: new Date(now.getTime() + setting.graceDays * DAY_MS),
                 lastCheckedAt: now,
+                forfeitAcknowledgedAt: forfeits ? now : null,
+                forfeitSnapshot: forfeits || undefined,
             },
         });
         await audit(tx, {
-            actorId: userId, actorName: actorName || null, action: 'ACCOUNT_DELETION_REQUESTED', targetType: 'USER', targetId: String(userId),
-            metadata: { requestId: row.id, scheduledFor: row.scheduledFor.toISOString(), graceDays: setting.graceDays, reasonCode: reason }, ipAddress,
+            // The person is named only by id: no username and no network address go into the audit trail,
+            // so the row holds nothing that has to be scrubbed when the account is erased.
+            actorId: userId, actorName: null, action: 'ACCOUNT_DELETION_REQUESTED', targetType: 'USER', targetId: String(userId),
+            metadata: { requestId: row.id, scheduledFor: row.scheduledFor.toISOString(), graceDays: setting.graceDays, reasonCode: reason, dryRun: setting.dryRun, forfeitAcknowledged: Boolean(forfeits), forfeits: forfeits || null },
         }, { throwOnError: true });
-        return { request: row, graceDays: setting.graceDays };
+        return { request: row, graceDays: setting.graceDays, dryRun: setting.dryRun, forfeits };
     });
 }
 
-async function cancelRequest(prisma, { userId, now = new Date(), ipAddress, actorName }) {
+async function cancelRequest(prisma, { userId, now = new Date() }) {
     return prisma.$transaction(async (tx) => {
         const open = await tx.accountDeletionRequest.findFirst({ where: { userId, status: { in: OPEN_STATUSES } } });
         if (!open) throw new AccountDeletionError('NO_OPEN_REQUEST', 'There is no deletion request to cancel.', 404);
@@ -117,8 +127,8 @@ async function cancelRequest(prisma, { userId, now = new Date(), ipAddress, acto
         }
         const row = await tx.accountDeletionRequest.findUnique({ where: { id: open.id } });
         await audit(tx, {
-            actorId: userId, actorName: actorName || null, action: 'ACCOUNT_DELETION_CANCELLED', targetType: 'USER', targetId: String(userId),
-            metadata: { requestId: open.id }, ipAddress,
+            actorId: userId, actorName: null, action: 'ACCOUNT_DELETION_CANCELLED', targetType: 'USER', targetId: String(userId),
+            metadata: { requestId: open.id },
         }, { throwOnError: true });
         return row;
     });
@@ -127,8 +137,12 @@ async function cancelRequest(prisma, { userId, now = new Date(), ipAddress, acto
 async function getStatus(prisma, { userId, withBlockers = false }) {
     const setting = await getSetting(prisma);
     const latest = await prisma.accountDeletionRequest.findFirst({ where: { userId }, orderBy: { requestedAt: 'desc' } });
-    const out = { enabled: setting.enabled, graceDays: setting.graceDays, request: present(latest) };
-    if (withBlockers) out.blockers = await computeBlockers(prisma, userId);
+    // erasureActive: false while the dry run is on. Requests are recorded, but nobody is erased, so no date is promised.
+    const out = { enabled: setting.enabled, graceDays: setting.graceDays, erasureActive: setting.enabled && !setting.dryRun, request: present(latest) };
+    if (withBlockers) {
+        out.blockers = await computeBlockers(prisma, userId);
+        out.forfeits = await computeForfeits(prisma, userId);
+    }
     return out;
 }
 

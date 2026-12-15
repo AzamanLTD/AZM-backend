@@ -30,8 +30,12 @@ function person(id, extra = {}) {
     };
 }
 
+// The switch is ON with the dry run OFF unless a test says otherwise: it is what the erasure re-reads.
+const liveSetting = (extra = {}) => ({ id: 1, enabled: true, dryRun: false, graceDays: 30, armedById: null, armedAt: null, updatedById: 1, updatedAt: NOW, ...extra });
+
 const base = (extra = {}) => ({
     user: [person(10), person(11, { username: 'kofi', email: 'kofi@example.com', googleId: null, isTwoFactorEnabled: false })],
+    accountDeletionSetting: [liveSetting()],
     ...extra,
 });
 
@@ -44,7 +48,7 @@ const dueRequest = (extra = {}) => ({
     id: 'req-1', userId: 10, activeKey: '10', erasureRef: 'ER-aaaaaaaaaaaaaaaaaaaaaaaa', status: 'PENDING', reasonCode: null,
     requestedAt: new Date(NOW.getTime() - 31 * DAY), scheduledFor: new Date(NOW.getTime() - DAY), nextAttemptAt: null, attempts: 0,
     lastError: null, lastBlockers: null, lastCheckedAt: null, dryRunReport: null, processingStartedAt: null, cancelledAt: null,
-    completedAt: null, summary: null, createdAt: new Date(NOW.getTime() - 31 * DAY), updatedAt: new Date(NOW.getTime() - 31 * DAY),
+    completedAt: null, summary: null, forfeitAcknowledgedAt: new Date(NOW.getTime() - 31 * DAY), forfeitSnapshot: null, createdAt: new Date(NOW.getTime() - 31 * DAY), updatedAt: new Date(NOW.getTime() - 31 * DAY),
     ...extra,
 });
 
@@ -52,10 +56,10 @@ const dueRequest = (extra = {}) => ({
 const financialRows = () => ({
     withdrawal: [{ id: 1, amount: 5, payoutMethod: 'MOMO', network: null, destination: '+233200000000', status: 'COMPLETED', userId: 10, totalGasFee: 0, vendorGasShare: 0, adminGasShare: 0, createdAt: new Date(), updatedAt: new Date() }],
     transactionHistory: [{ id: 't1', userId: 10, type: 'DEPOSIT', amountUsdc: 5, feeUsdc: 0, payerMsisdn: '+233200000000', status: 'COMPLETED', createdAt: new Date() }],
-    trade: [{ id: 1, userId: 10, vendorId: 11, status: 'COMPLETED' }],
+    
     savingsDeposit: [{ id: 's1', userId: 10 }],
     azmRewardLog: [{ id: 'a1', userId: 10 }],
     walletAddress: [{ id: 'w1', userId: 10, address: '0xabc' }],
 });
 
-module.exports = { NOW, DAY, person, base, store, dueRequest, financialRows, createStore };
+module.exports = { NOW, DAY, person, base, store, dueRequest, financialRows, liveSetting, createStore };

@@ -9,11 +9,11 @@ const AccountDeletionWorker = require('../workers/accountDeletionWorker');
 const { NOW, DAY, store, dueRequest, person, financialRows } = require('../test-support/accountDeletionFixtures');
 const { createNotifier } = require('../services/accountDeletion/notices');
 
-const setting = (over = {}) => ({ id: 1, enabled: true, dryRun: false, graceDays: 30, updatedById: 1, updatedAt: NOW, ...over });
+const setting = (over = {}) => ({ id: 1, enabled: true, dryRun: false, graceDays: 30, armedById: null, armedAt: null, updatedById: 1, updatedAt: NOW, ...over });
 
 function build({ s = setting(), requests = [dueRequest()], seed = {} } = {}) {
     const prisma = store({
-        ...(s ? { accountDeletionSetting: [s] } : {}),
+        accountDeletionSetting: s ? [s] : [],
         accountDeletionRequest: requests,
         refreshToken: [{ id: 'r1', userId: 10 }],
         ...financialRows(),
@@ -62,7 +62,9 @@ describe('dry run on (the default): checks and reports, erases nothing', () => {
         const r = prisma.tables.accountDeletionRequest[0];
         expect(r.status).toBe('PENDING');
         expect(r.activeKey).toBe('10');
-        expect(r.dryRunReport).toMatchObject({ wouldErase: true, blockers: [], statements: { refreshToken: 1 } });
+        expect(r.dryRunReport).toMatchObject({ wouldErase: true, blockers: [], statements: { refreshToken: 1 }, forfeits: ['azmPoints'], forfeitAcknowledged: true });
+        // what the person was last told is not touched by a dry run
+        expect(r.lastBlockers).toBeNull();
         expect(r.nextAttemptAt).toEqual(new Date(NOW.getTime() + DAY));
         expect(notifier.erased).not.toHaveBeenCalled();
         expect(prisma.tables.auditLog).toHaveLength(0);
@@ -134,7 +136,7 @@ describe('dry run off: erases', () => {
         expect(res).toMatchObject({ blocked: 1, erased: 0 });
         expect(JSON.stringify(prisma.tables.user)).toBe(before);
         const r = prisma.tables.accountDeletionRequest[0];
-        expect(r).toMatchObject({ status: 'PENDING', activeKey: '10', attempts: 1, processingStartedAt: null });
+        expect(r).toMatchObject({ status: 'PENDING', activeKey: '10', attempts: 0, processingStartedAt: null }); // a blocker is not a failure
         expect(r.lastBlockers.map((b) => b.code)).toEqual(['WALLET_BALANCE']);
         expect(r.nextAttemptAt).toEqual(new Date(NOW.getTime() + DAY));
         expect(notifier.blocked).toHaveBeenCalledTimes(1);
@@ -191,11 +193,92 @@ describe('dry run off: erases', () => {
     });
 });
 
+describe('after a dry run, the first real run still tells a blocked person once', () => {
+    test('the dry run leaves lastBlockers alone, so the real run announces the block', async () => {
+        const { prisma, notifier } = build({ s: setting({ dryRun: true }), seed: { user: [person(10, { availableBalance: '9' }), person(11)] } });
+        await new AccountDeletionWorker(prisma, { notifier, now: () => NOW }).tick();
+        expect(notifier.blocked).not.toHaveBeenCalled();
+        prisma.tables.accountDeletionSetting[0].dryRun = false;
+        await new AccountDeletionWorker(prisma, { notifier, now: () => new Date(NOW.getTime() + DAY + 1000) }).tick();
+        expect(notifier.blocked).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('a request that keeps failing', () => {
+    const failing = (n) => {
+        const b = build({ requests: [dueRequest({ attempts: n })] });
+        b.prisma.businessBookmark.deleteMany = async () => { throw Object.assign(new Error('x'), { code: 'P2003' }); };
+        return b;
+    };
+
+    test('is reported once when it reaches the alert count, and again at the limit', async () => {
+        const logger = require('../src/config/logger');
+        const alert = failing(4);
+        await alert.worker.tick();
+        expect(alert.prisma.tables.auditLog.map((a) => a.action)).toEqual(['ACCOUNT_DELETION_RETRY_ALERT']);
+        expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({ failures: 5 }), expect.stringContaining('ALERT'));
+        const limit = failing(29);
+        await limit.worker.tick();
+        expect(limit.prisma.tables.auditLog.map((a) => a.action)).toEqual(['ACCOUNT_DELETION_RETRY_LIMIT']);
+        const quiet = failing(1);
+        await quiet.worker.tick();
+        expect(quiet.prisma.tables.auditLog).toHaveLength(0);
+    });
+
+    test('stops being picked up after the limit: an admin has to look', async () => {
+        const { prisma, worker } = build({ requests: [dueRequest({ attempts: 30, lastError: 'P2003' })] });
+        expect((await worker.tick()).looked).toBe(0);
+        expect(prisma.tables.user.find((u) => u.id === 10).isDeleted).toBe(false);
+    });
+});
+
+describe('a switch changed while the worker was mid-way', () => {
+    test('the erasure re-reads it: held, the claim released, nothing erased, no failure counted', async () => {
+        const { prisma, worker } = build();
+        // The tick read the switch as live; an admin turned it off before the transaction began.
+        const real = prisma.accountDeletionSetting.findUnique.bind(prisma.accountDeletionSetting);
+        let reads = 0;
+        prisma.accountDeletionSetting.findUnique = async (a) => { reads += 1; const row = await real(a); return reads > 1 ? { ...row, enabled: false } : row; };
+        const res = await worker.tick();
+        expect(res).toMatchObject({ held: 1, erased: 0 });
+        expect(prisma.tables.user.find((u) => u.id === 10).isDeleted).toBe(false);
+        expect(prisma.tables.accountDeletionRequest[0]).toMatchObject({ status: 'PENDING', processingStartedAt: null, attempts: 0 });
+    });
+});
+
+describe('sessions end at erasure', () => {
+    test('the live sockets of an erased person are closed, and a failing close never undoes the erasure', async () => {
+        const { prisma } = build();
+        const disconnectUser = jest.fn(async () => { throw new Error('socket server away'); });
+        const worker = new AccountDeletionWorker(prisma, { now: () => NOW, disconnectUser });
+        expect((await worker.tick()).erased).toBe(1);
+        expect(disconnectUser).toHaveBeenCalledWith(10);
+        expect(prisma.tables.user.find((u) => u.id === 10).isDeleted).toBe(true);
+        expect(prisma.tables.refreshToken.filter((t) => t.userId === 10)).toHaveLength(0);
+        expect(prisma.tables.user.find((u) => u.id === 10).tokenVersion).toBe(4);
+    });
+
+    test('the server wires the closer to the socket rooms', () => {
+        const fs = require('fs'); const path = require('path');
+        const index = fs.readFileSync(path.join(__dirname, '..', 'src', 'workers', 'index.js'), 'utf8');
+        expect(index).toMatch(/disconnectUser:[^\n]*io\.in\(`user_\$\{userId\}`\)\.disconnectSockets\(true\)/);
+    });
+});
+
 describe('the notices go through the existing services', () => {
     test('asked: an in-app notice and an email; erased: email only; a failing service is swallowed', async () => {
         const notificationService = { sendNotification: jest.fn(async () => {}) };
         const emailService = { send: jest.fn(async () => ({ success: true, provider: 'mock' })) };
         const n = createNotifier({ notificationService, emailService });
+        await n.requested({ userId: 10, email: 'a@example.com', scheduledFor: NOW });
+        // dry run on: no date is promised
+        await n.requested({ userId: 10, email: 'a@example.com', scheduledFor: null });
+        const bodies = emailService.send.mock.calls.map((c) => c[0].text);
+        expect(bodies[0]).toMatch(/will be deleted on 2026-12-20/);
+        expect(bodies[1]).not.toMatch(/\d{4}-\d{2}-\d{2}/);
+        expect(bodies[1]).toMatch(/not switched on yet/);
+        notificationService.sendNotification.mockClear();
+        emailService.send.mockClear();
         await n.requested({ userId: 10, email: 'a@example.com', scheduledFor: NOW });
         expect(notificationService.sendNotification).toHaveBeenCalledWith(expect.objectContaining({ userId: 10, category: 'SECURITY_ACCOUNT', actionPayload: expect.objectContaining({ route: '/settings/delete-account' }) }));
         expect(emailService.send).toHaveBeenCalledWith(expect.objectContaining({ to: 'a@example.com' }));

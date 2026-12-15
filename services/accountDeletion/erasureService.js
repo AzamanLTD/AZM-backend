@@ -20,20 +20,31 @@
 //   - A request is erased once: the worker claims it (PENDING -> PROCESSING) with
 //     a conditional update, and the erasure only runs for the claimer. A request
 //     whose user is already erased is closed, not erased again.
+//   - Loyalty points and discount credit are set to zero with the person's agreement on the
+//     request, and the amounts that were lost go into the audit row.
 //   - The AuditLog row is written in the same transaction (strict), with the
 //     counts and the opaque reference, never with a name or a contact.
 // =============================================================================
 'use strict';
 
 const { audit } = require('../../utils/audit');
-const { computeBlockers } = require('./blockers');
-const { STATEMENTS, PROTECTED_MODELS, userStatement } = require('./erasurePlan');
-const { STATUS } = require('./constants');
+const { computeBlockers, computeForfeits } = require('./blockers');
+const { getSetting } = require('./setting');
+const { STATEMENTS, PROTECTED_MODELS, SCRUB_COLUMNS, userStatement, resolveWhere } = require('./erasurePlan');
+const { STATUS, BLOCKER } = require('./constants');
 
 function guard(statement) {
     if (PROTECTED_MODELS.includes(statement.model)) throw new Error(`refused: ${statement.id} targets a protected model`);
     if (statement.kind !== 'DELETE' && statement.kind !== 'UPDATE') throw new Error(`refused: ${statement.id} has no kind`);
     if (typeof statement.where !== 'function') throw new Error(`refused: ${statement.id} is not scoped to a user`);
+    // A money row that is kept (RETAIN_SCRUB) is never deleted, and only its named personal columns may be written.
+    const allowed = SCRUB_COLUMNS[statement.model];
+    if (allowed) {
+        if (statement.kind !== 'UPDATE') throw new Error(`refused: ${statement.id} deletes from a retained money table`);
+        const written = Object.keys(statement.data(new Date(0), { ref: 'x' }));
+        const outside = written.filter((c) => !allowed.includes(c));
+        if (outside.length) throw new Error(`refused: ${statement.id} writes ${outside.join(', ')}, which ${statement.model} does not allow`);
+    }
 }
 
 /** What the plan would touch for this user. Reads only. */
@@ -41,7 +52,7 @@ async function previewErasure(db, userId) {
     const steps = [];
     for (const s of STATEMENTS) {
         guard(s);
-        const count = await db[s.model].count({ where: s.where(userId) });
+        const count = await db[s.model].count({ where: await resolveWhere(db, s, userId) });
         steps.push({ id: s.id, kind: s.kind, model: s.model, count });
     }
     return steps;
@@ -66,7 +77,12 @@ async function eraseAccount({ prisma, request, now = new Date() }) {
     const userId = request.userId;
     return prisma.$transaction(async (tx) => {
         await lockUserRow(tx, userId);
-        const user = await tx.user.findUnique({ where: { id: userId }, select: { id: true, isDeleted: true, email: true, fcmToken: true } });
+        // The switch is read again here, inside the transaction: an admin who turns deletion off, or
+        // puts the dry run back on, stops an erasure that is already waiting on its turn.
+        const setting = await getSetting(tx);
+        if (!setting.enabled || setting.dryRun) return { outcome: 'HELD' };
+
+        const user = await tx.user.findUnique({ where: { id: userId }, select: { id: true, isDeleted: true, email: true, fcmToken: true, azmBalance: true, activeDiscountCredit: true } });
         if (!user) throw new Error('ACCOUNT_NOT_FOUND');
 
         // Erased by THIS plan: the email carries this request's opaque reference. An
@@ -82,16 +98,22 @@ async function eraseAccount({ prisma, request, now = new Date() }) {
         }
 
         // Late blockers: anything that arrived during the grace period.
-        const blockers = await computeBlockers(tx, userId);
+        const blockers = await computeBlockers(tx, userId, { now });
+        // Points and discount credit are lost with the account. The person agreed to that when they
+        // asked; if they have earned some since and not agreed, the erasure waits (they can cancel and ask again).
+        const forfeits = await computeForfeits(tx, userId);
+        if (forfeits && !request.forfeitAcknowledgedAt) {
+            blockers.push({ code: BLOCKER.FORFEIT_NOT_ACKNOWLEDGED, message: 'You hold points or discount credit that are lost when the account is deleted. Cancel and ask again to agree to that.', detail: forfeits });
+        }
         if (blockers.length) return { outcome: 'BLOCKED', blockers };
 
         const counts = {};
         for (const s of STATEMENTS) {
             guard(s);
-            const where = s.where(userId);
+            const where = await resolveWhere(tx, s, userId);
             const result = s.kind === 'DELETE'
                 ? await tx[s.model].deleteMany({ where })
-                : await tx[s.model].updateMany({ where, data: s.data(now) });
+                : await tx[s.model].updateMany({ where, data: s.data(now, { ref: request.erasureRef }) });
             counts[s.id] = result.count;
         }
         await tx.user.update({ where: { id: userId }, data: userStatement(request.erasureRef, now) });
@@ -103,7 +125,7 @@ async function eraseAccount({ prisma, request, now = new Date() }) {
         });
         await audit(tx, {
             actorId: null, actorName: 'account-deletion-worker', action: 'ACCOUNT_DELETION_ERASED', targetType: 'USER', targetId: String(userId),
-            metadata: { requestId: request.id, erasureRef: request.erasureRef, statements: counts },
+            metadata: { requestId: request.id, erasureRef: request.erasureRef, statements: counts, forfeited: forfeits || null },
         }, { throwOnError: true });
 
         return { outcome: 'ERASED', summary, contact: { email: user.email, fcmToken: user.fcmToken } };

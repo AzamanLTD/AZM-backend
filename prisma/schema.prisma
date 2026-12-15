@@ -9070,6 +9070,9 @@ model AccountDeletionRequest {
   cancelledAt         DateTime?
   completedAt         DateTime?
   summary             Json?
+  // The person agreed that points and discount credit are lost with the account.
+  forfeitAcknowledgedAt DateTime?
+  forfeitSnapshot       Json?
   createdAt           DateTime  @default(now())
   updatedAt           DateTime  @updatedAt
 
@@ -9088,6 +9091,31 @@ model AccountDeletionSetting {
   enabled     Boolean  @default(false)
   dryRun      Boolean  @default(true)
   graceDays   Int      @default(30)
+  // Two-person rule for real erasure: one admin arms it, a different admin confirms.
+  armedById   Int?
+  armedAt     DateTime?
   updatedById Int?
   updatedAt   DateTime @updatedAt
+}
+
+// Money that arrived for an account that has been erased (a late deposit to its
+// old address or reference). It is NOT credited: it waits here for a person at
+// Azaman to refund or dismiss it. The (source, providerRef) key makes a provider
+// retry land on the same row.
+model UnresolvedInboundFund {
+  id           String    @id @default(uuid())
+  userId       Int
+  source       String    @db.VarChar(24)
+  providerRef  String    @db.VarChar(120)
+  amount       Decimal   @db.Decimal(20, 8)
+  currency     String    @db.VarChar(8)
+  status       String    @default("OPEN") @db.VarChar(16)
+  note         String?   @db.VarChar(300)
+  resolvedAt   DateTime?
+  resolvedById Int?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@unique([source, providerRef])
+  @@index([status, createdAt])
 }

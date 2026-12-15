@@ -150,7 +150,11 @@ async function startWorkers(app, {
     // Account deletion (15 Dec 2026): hourly. Does nothing until an admin switches deletion on, and only checks and reports until the dry run is switched off.
     const AccountDeletionWorker = require('../../workers/accountDeletionWorker');
     const { createNotifier: createDeletionNotifier } = require('../../services/accountDeletion/notices');
-    const accountDeletionWorker = new AccountDeletionWorker(prisma, { notifier: createDeletionNotifier({ notificationService, emailService: require('../../services/emailService') }) });
+    const accountDeletionWorker = new AccountDeletionWorker(prisma, {
+        notifier: createDeletionNotifier({ notificationService, emailService: require('../../services/emailService') }),
+        // An erased person's live sockets are closed at once (the room is joined at connect and only checks isDeleted then).
+        disconnectUser: async (userId) => { const io = app.get('socketio'); if (io) io.in(`user_${userId}`).disconnectSockets(true); },
+    });
     await register('account-deletion', '17 * * * *', () => accountDeletionWorker.tick());
     await register('store-rewards-expiry', '*/15 * * * *', () => storeRewardsWorker._expiryTick());
     await register('store-rewards-draw', '5 * * * *', () => storeRewardsWorker._drawTick());
