@@ -130,8 +130,8 @@ run('Account deletion (real PostgreSQL)', () => {
         const other = await seedUser();
         const ref = `ER-pg${user.id}`;
         await db.refreshToken.create({ data: { id: `acctdel-rt-${user.id}`, userId: user.id, expiresAt: new Date(Date.now() + 86400000) } });
-        await db.notification.create({ data: { userId: user.id, title: 'hi', body: 'hello', category: 'GENERAL' } });
-        await db.notification.create({ data: { userId: other.id, title: 'hi', body: 'hello', category: 'GENERAL' } });
+        await db.notification.create({ data: { userId: user.id, title: 'hi', body: 'hello', category: 'GENERAL', actionPayload: {} } });
+        await db.notification.create({ data: { userId: other.id, title: 'hi', body: 'hello', category: 'GENERAL', actionPayload: {} } });
         await db.savedMomoAccount.create({ data: { userId: user.id, nickname: 'mine', provider: 'MTN', phoneNumber: '+233200000000' } });
         await db.customerAddress.create({ data: { userId: user.id, line1: '1 Test Street' } });
         await db.accountFeedback.create({ data: { userId: user.id, textReason: 'leaving' } });
@@ -171,7 +171,7 @@ run('Account deletion (real PostgreSQL)', () => {
 
     test('a balance that arrives during the grace period stops the erasure and changes nothing', async () => {
         const user = await seedUser({ availableBalance: '2' });
-        await db.notification.create({ data: { userId: user.id, title: 'hi', body: 'hello', category: 'GENERAL' } });
+        await db.notification.create({ data: { userId: user.id, title: 'hi', body: 'hello', category: 'GENERAL', actionPayload: {} } });
         const request = await dueRequest(user, `ER-pg${user.id}`);
         const result = await eraseAccount({ prisma: db, request });
         expect(result.outcome).toBe('BLOCKED');
@@ -181,7 +181,7 @@ run('Account deletion (real PostgreSQL)', () => {
 
     test('the worker: off does nothing, dry run reports, live erases', async () => {
         const user = await seedUser();
-        await db.notification.create({ data: { userId: user.id, title: 'hi', body: 'hello', category: 'GENERAL' } });
+        await db.notification.create({ data: { userId: user.id, title: 'hi', body: 'hello', category: 'GENERAL', actionPayload: {} } });
         const request = await dueRequest(user, `ER-pg${user.id}`);
         const worker = new AccountDeletionWorker(db);
 
