@@ -640,6 +640,7 @@ enum AzmBidStatus {
 
 model User {
   id       Int    @id @default(autoincrement())
+  earlyAccessSignups EarlyAccessSignup[] @relation("EarlyAccessSignups")
   savedAddresses CustomerAddress[] @relation("CustomerAddresses")
   username String @unique
   email    String @unique
@@ -8999,4 +9000,39 @@ model HandleHold {
   createdAt DateTime @default(now())
 
   @@index([expiresAt])
+}
+
+// A person asking to be told when a locked launch feature opens (15 Dec 2026).
+// One row per (signed-in user, feature), or per (contact, feature) when the
+// person has no account yet. A signed-in row keeps only the user id: the email
+// or phone is read from the account when the feature opens, never copied here.
+// An anonymous row keeps the one contact the person gave (email or phone) and
+// contactKey, its normalised form, so the same contact cannot join twice.
+// feature is one of services/earlyAccess/features.js (checked in code, so a new
+// feature needs no migration). The row goes with the user.
+model EarlyAccessSignup {
+  id         String   @id @default(uuid())
+  feature    String   @db.VarChar(30)
+  userId     Int?
+  contactKey String?  @db.VarChar(260)
+  email      String?  @db.VarChar(254)
+  phone      String?  @db.VarChar(20)
+  createdAt  DateTime @default(now())
+  user       User?    @relation("EarlyAccessSignups", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, feature])
+  @@unique([contactKey, feature])
+  @@index([feature, createdAt])
+}
+
+// The launch-edition switch, one row (id 1), edited by an admin with
+// platform.settings and audited. launchEdition false is the instant off switch:
+// every feature is open. A missing row means the defaults here: launch edition
+// on, the five early-access features locked.
+model LaunchEditionSetting {
+  id             Int      @id @default(1)
+  launchEdition  Boolean  @default(true)
+  lockedFeatures String[] @default(["save", "susu", "bills", "send", "wallet_tools"])
+  updatedById    Int?
+  updatedAt      DateTime @updatedAt
 }

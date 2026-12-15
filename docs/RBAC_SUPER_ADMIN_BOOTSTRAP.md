@@ -215,6 +215,7 @@ from the codebase:
 - `routes/changelogRoutes.js`
 - `routes/creditScoreRoutes.js`
 - `routes/custodyRoutes.js`
+- `routes/earlyAccessRoutes.js`
 - `routes/financeRoutes.js`
 - `routes/fraudRoutes.js`
 - `routes/journalRoutes.js`

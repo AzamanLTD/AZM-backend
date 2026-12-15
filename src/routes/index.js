@@ -66,6 +66,9 @@ function mountRoutes(app, {
     // Onboarding (14 Dec 2026): handle check and hold (public), referral code (signed in).
     app.use('/api/handles', generalLimiter, require('../../routes/handleRoutes'));
     app.use('/api/referrals', generalLimiter, require('../../routes/referralRoutes'));
+    // Early access (15 Dec 2026): ask to be told when a locked feature opens, and the launch-edition setting the app reads before sign-in.
+    app.use('/api/early-access', generalLimiter, require('../../routes/earlyAccessRoutes'));
+    app.use('/api/config', generalLimiter, require('../../routes/configRoutes'));
     // A customer's saved delivery addresses and their shop orders' steps.
     app.use('/api/me', generalLimiter, require('../../routes/shopFulfilmentRoutes').customerRouter);
     app.use('/api/stories', generalLimiter, require('../../routes/storyRoutes'));

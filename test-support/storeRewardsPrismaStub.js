@@ -61,6 +61,7 @@ function defaultOf(field) {
     if (/^-?\d+(\.\d+)?$/.test(v)) return Number(v);
     if (/^"(.*)"$/.test(v)) return v.slice(1, -1);
     if (v === '"[]"' || v === '[]') return [];
+    if (/^\[.*\]$/.test(v)) { try { return JSON.parse(v); } catch (_e) { return undefined; } }
     if (v === '"{}"' || v === '{}') return {};
     return undefined;
 }
@@ -246,6 +247,21 @@ function createStore(seed = {}) {
                     Object.assign(row, next);
                 }
                 return { count: rows.length };
+            },
+            deleteMany: async ({ where } = {}) => {
+                const rows = find({ where });
+                for (const row of rows) list().splice(list().indexOf(row), 1);
+                return { count: rows.length };
+            },
+            // groupBy({ by, where, _count: { _all: true } }): one row per distinct combination of the `by` columns.
+            groupBy: async ({ by, where }) => {
+                const groups = new Map();
+                for (const row of find({ where })) {
+                    const key = by.map((c) => String(row[c])).join('|');
+                    if (!groups.has(key)) groups.set(key, { ...Object.fromEntries(by.map((c) => [c, row[c]])), _count: { _all: 0 } });
+                    groups.get(key)._count._all += 1;
+                }
+                return [...groups.values()];
             },
             upsert: async ({ where, create, update }) => {
                 const row = find({ where })[0];
