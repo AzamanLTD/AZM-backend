@@ -24,6 +24,7 @@ const { trustedCollectionWallet } = require('../src/services/moolreTrustedWallet
 const modelBSettlement = require('../services/modelBSettlementService'); // §P.5-E
 const routePolicy = require('../src/services/routePolicyService');
 const { Prisma } = require('@prisma/client');
+const { isClosedAccountRefusal, flagClosedAccount } = require('../services/accountDeletion/lateMoney');
 const Decimal = Prisma.Decimal;
 
 // §P.5-C: rails are owned by the versioned route policy — this set mirrors
@@ -60,7 +61,6 @@ function getNotificationService(req) {
   const existing = req.app.get('notificationService');
   if (existing) return existing;
   const NotificationService = require('../services/notificationService');
-const { isClosedAccountRefusal, flagClosedAccount } = require('../services/accountDeletion/lateMoney');
   return new NotificationService(req.app.get('prisma'), req.app.get('socketio'));
 }
 

@@ -236,3 +236,29 @@ describe('the report of closed accounts that still hold something', () => {
         expect(src.replace(/\/\/.*$/gm, '')).not.toMatch(/\.(create|update|upsert|delete|deleteMany|updateMany|createMany|\$executeRaw\w*)\s*\(/);
     });
 });
+
+describe('every file that uses the closed-account helpers imports them at the top level', () => {
+    // The helpers are used inside error handlers that tests rarely reach, so an import placed inside a
+    // function (or missing) would only show up as a ReferenceError in production. Check the source.
+    const fs = require('fs');
+    const path = require('path');
+    const root = path.join(__dirname, '..');
+    const files = [
+        'controllers/quoteFiatDepositController.js', 'controllers/moolreQuoteDepositController.js', 'controllers/fiatSettlementWebhook.controller.js',
+        'controllers/depositController.js', 'workers/escrowExpiryWorker.js', 'workers/tradeWorker.js', 'workers/vaultWorker.js', 'workers/susuWorker.js',
+        'workers/depositReconciliationWorker.js',
+    ];
+    test.each(files)('%s', (file) => {
+        const src = fs.readFileSync(path.join(root, file), 'utf8');
+        const used = ['isClosedAccountRefusal', 'flagClosedAccount', 'isFlagged', 'parkIfErased'].filter((n) => new RegExp(`\\b${n}\\(`).test(src));
+        expect(used.length).toBeGreaterThan(0);
+        const top = src.split(/\r?\n/).filter((l) => /^const \{[^}]*\} = require\('\.\.\/services\/accountDeletion\/lateMoney'\);/.test(l)).join(' ');
+        for (const n of used) expect(top).toMatch(new RegExp(`\\b${n}\\b`));
+        // and before the first function or export, so it is not inside a function body
+        const lines = src.split(/\r?\n/);
+        const at = lines.findIndex((l) => /lateMoney'\);/.test(l) && /^const \{/.test(l));
+        const firstBody = lines.findIndex((l) => /^(async )?function |^exports\.|^module\.exports|^class /.test(l));
+        expect(at).toBeGreaterThan(-1);
+        if (firstBody > -1 && file !== 'controllers/depositController.js') expect(at).toBeLessThan(firstBody); // that file has helpers above its imports
+    });
+});

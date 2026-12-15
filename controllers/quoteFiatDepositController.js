@@ -20,6 +20,7 @@ const { recordReconciliationException } = require('../services/reconciliationExc
 const modelBSettlement = require('../services/modelBSettlementService'); // §P.5-E
 const routePolicy = require('../src/services/routePolicyService');
 const { Prisma } = require('@prisma/client');
+const { isClosedAccountRefusal, flagClosedAccount } = require('../services/accountDeletion/lateMoney');
 const Decimal = Prisma.Decimal;
 
 const FIAT_REF_PREFIX = 'FIAT_DEPOSIT_';
@@ -79,7 +80,6 @@ function getNotificationService(req) {
   const existing = req.app.get('notificationService');
   if (existing) return existing;
   const NotificationService = require('../services/notificationService');
-const { isClosedAccountRefusal, flagClosedAccount } = require('../services/accountDeletion/lateMoney');
   return new NotificationService(req.app.get('prisma'), req.app.get('socketio'));
 }
 
