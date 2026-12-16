@@ -311,6 +311,10 @@ jobs:
         # Early access: the EarlyAccessSignup and LaunchEditionSetting tables.
         # Mirrors the release chain, after the overlays above.
         run: node infra/install-early-access-overlay.js
+      - name: Install order expiry overlay
+        # Order expiry: BusinessOrder.expiresAt and cancelReason, and the OrderExpirySetting table.
+        # Mirrors the release chain, after the overlays above.
+        run: node infra/install-order-expiry-overlay.js
       - name: Install account deletion overlay
         # Account deletion: the AccountDeletionRequest and AccountDeletionSetting tables.
         # Mirrors the release chain, after the overlays above.
