@@ -84,6 +84,9 @@
     "yauzl": "^3.4.0"
   },
   "overrides": {
+    "bullmq": {
+      "semver": "7.8.6"
+    },
     "deepmerge-ts": "^8.0.1",
     "gaxios": {
       "uuid": "^11.1.1"
