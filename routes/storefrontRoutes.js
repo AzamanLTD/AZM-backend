@@ -611,7 +611,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   // Verify business exists and is active
   const business = await prisma.businessProfile.findUnique({
     where: { id: businessProfileId },
-    select: { id: true, businessName: true, userId: true, isSuspended: true, isPausedByOwner: true, businessMeta: true },
+    select: { id: true, businessName: true, userId: true, isSuspended: true, isPausedByOwner: true, businessMeta: true, category: true },
   });
   if (!business || business.isSuspended) {
     return res.status(404).json({ success: false, message: 'Business not available.' });
@@ -663,6 +663,13 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     if (!(err instanceof shopFulfilment.ShopFulfilmentError)) throw err;
     return res.status(err.status).json({ success: false, code: err.code, message: err.message });
   }
+
+  // The instant an unpaid order is cancelled automatically (settings:
+  // services/orderExpirySettingsService). Null when settings cannot be read;
+  // the sweep then falls back to createdAt plus the window.
+  const orderExpiresAt = await require('../services/orderExpiryService').deadlineOrNull(prisma, {
+    businessProfileId, category: business.category, paymentMode: mode === 'ESCROW' ? 'ESCROW' : 'DIRECT',
+  });
 
   // Fetch all products in one query
   const productIds = items.map(i => i.productId).filter(Boolean);
@@ -831,6 +838,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         // How checkout said it is paid. Staff treat an unpaid order as
         // pay-at-the-store only when this says DIRECT (shopFulfilmentService).
         paymentMode: mode === 'ESCROW' ? 'ESCROW' : 'DIRECT',
+        expiresAt: orderExpiresAt,
         idempotencyKey: idempotencyKey || null,
         idempotencyRequestHash: idempotencyKey ? checkoutRequestHash : null,
         escrowId,
@@ -983,7 +991,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   // Verify business exists and is active
   const business = await prisma.businessProfile.findUnique({
     where: { id: businessProfileId },
-    select: { id: true, isSuspended: true, isPausedByOwner: true, businessMeta: true },
+    select: { id: true, isSuspended: true, isPausedByOwner: true, businessMeta: true, category: true },
   });
   if (!business || business.isSuspended) {
     return res.status(404).json({ success: false, message: 'Business not available.' });
@@ -1003,6 +1011,13 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
     if (!(err instanceof shopFulfilment.ShopFulfilmentError)) throw err;
     return res.status(err.status).json({ success: false, code: err.code, message: err.message });
   }
+
+  // The instant an unpaid order is cancelled automatically (settings:
+  // services/orderExpirySettingsService). Null when settings cannot be read;
+  // the sweep then falls back to createdAt plus the window.
+  const orderExpiresAt = await require('../services/orderExpiryService').deadlineOrNull(prisma, {
+    businessProfileId, category: business.category, paymentMode: 'DIRECT',
+  });
 
   // Get product and validate
   const product = await prisma.businessProduct.findFirst({
@@ -1117,6 +1132,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
           fulfilment: fulfilmentFields.fulfilment,
           ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
           paymentMode: 'DIRECT',
+          expiresAt: orderExpiresAt,
           idempotencyKey: idempotencyKey || null,
           idempotencyRequestHash: idempotencyKey ? requestHash : null,
           // The line: what was bought, with its options, in the order's own

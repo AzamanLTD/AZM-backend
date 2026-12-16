@@ -4015,6 +4015,14 @@ model BusinessOrder {
   pickupFailedAttempts   Int       @default(0)
   pickupLockedAt         DateTime?
 
+  // Order expiry (17 Dec 2026): the instant after which an unpaid order is
+  // cancelled automatically, and why a cancelled order was cancelled
+  // ('UNPAID_TIMEOUT' | 'NOT_ACCEPTED_TIMEOUT'; null for a manual cancel).
+  // Both nullable: legacy rows fall back to createdAt + the window.
+  // Installed by infra/lib/orderExpiryDdl.js.
+  expiresAt              DateTime?
+  cancelReason           String?   @db.VarChar(40)
+
   updatedAt DateTime @updatedAt
 
   businessProfile BusinessProfile     @relation(fields: [businessProfileId], references: [id])
@@ -9123,4 +9131,23 @@ model UnresolvedInboundFund {
 
   @@unique([source, providerRef, outputRef])
   @@index([status, createdAt])
+}
+
+
+// Order expiry windows (17 Dec 2026). One row per (windowKey, scope). scopeKey
+// is 'PLATFORM' for the platform default or a BusinessProfile id for a
+// per-business override; a sentinel string instead of a nullable column so the
+// unique constraint really is unique. minutes is always clamped to the code
+// bounds at read time (services/orderExpirySettingsService.js).
+model OrderExpirySetting {
+  id          String   @id @default(uuid())
+  windowKey   String   @db.VarChar(60)
+  scopeKey    String   @db.VarChar(64)
+  minutes     Int
+  updatedById Int?
+  updatedAt   DateTime @updatedAt
+  createdAt   DateTime @default(now())
+
+  @@unique([windowKey, scopeKey])
+  @@index([scopeKey])
 }
