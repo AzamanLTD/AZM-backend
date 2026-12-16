@@ -10,6 +10,7 @@
 
 const { findOwnedBusiness } = require('./ownedBusiness');
 const categoryAvailability = require('./businessCategoryAvailability');
+const { attachCardFacts } = require('./businessCardFactsService');
 
 const VALID_CATEGORIES = new Set([
     'FREELANCE_SERVICES', 'RETAIL', 'FOOD_BEVERAGE', 'TECHNOLOGY', 'REAL_ESTATE',
@@ -307,6 +308,9 @@ const searchBusinesses = async (prisma, { query, category, verified, limit, curs
             rows.push(...demoted);
         }
     }
+
+    // Per-vertical place-card facts (additive `cardFacts`; omitted when unknown).
+    await attachCardFacts(prisma, rows, { logger: require('../src/config/logger') });
 
     // Marketplace banner: `featured` from the one read rule (flag on, and no
     // end or an end still ahead); the stored columns are not published.
