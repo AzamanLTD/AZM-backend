@@ -118,7 +118,11 @@ class BusinessDirectMessageService {
     }
 
     _conversationSummary(conv, viewerId) {
-        const other = conv.participantAId === viewerId ? conv.participantB : conv.participantA;
+        // A colleague opening this inbox may be neither participant. A support
+        // thread always addresses the customer in B, including when the owner
+        // opened it on the shop's behalf. Legacy rows have no fixed ordering.
+        const other = conv.channel === 'CUSTOMER_SUPPORT' || conv.participantAId === viewerId
+            ? conv.participantB : conv.participantA;
         return {
             id: conv.conversationId,
             user: {
@@ -151,7 +155,10 @@ class BusinessDirectMessageService {
             throw fail(403, 'NO_BUSINESS_CONTEXT', 'No business context found for this account.');
         }
         const conversations = await this.prisma.businessConversation.findMany({
-            where: { businessProfileId: context.businessProfileId },
+            where: {
+                businessProfileId: context.businessProfileId,
+                OR: [{ channel: 'CUSTOMER_SUPPORT' }, { channel: null }],
+            },
             include: {
                 // NOTE: User has profilePictureUrl — the legacy code selected a
                 // nonexistent avatarUrl, which made the inbox 500 at runtime.
