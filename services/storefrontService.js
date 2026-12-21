@@ -165,8 +165,31 @@ function generateDefaultLayout(businessProfileId, category = 'UNIVERSAL') {
 const noThemesError = (message) => Object.assign(new Error(message), { noThemes: true });
 const isNoThemesError = (err) => Boolean(err && err.noThemes === true);
 
+// A deep copy, so the reopened draft never shares nested objects with the
+// published row the caller may still hold.
+function cloneLayoutJson(layoutJson) {
+  if (layoutJson === null || layoutJson === undefined) return layoutJson;
+  return JSON.parse(JSON.stringify(layoutJson));
+}
+
 /**
  * Get or create a draft layout for a business.
+ *
+ * Publishing deletes the draft (publishLayout), so the next editor load finds
+ * no DRAFT row. When the business already has a PUBLISHED layout, the new
+ * draft reopens it exactly: the same themeId and a verbatim copy of its
+ * layoutJson, which carries the tile grid with its tile ids, the Experience
+ * blueprint (`layoutJson.experience`) and any stored page document with its
+ * page ids. It used to fall through to the category default, so the editor
+ * showed a blank starter store after every publish and the next publish
+ * replaced the live storefront with it. The category default is used only for
+ * a business that has never published.
+ *
+ * The published row is only read, never written, and an existing draft is
+ * returned as it is. Callers that can race on first creation run this through
+ * withDraftMutation (storefrontDraftBootstrapSafeService), whose advisory lock
+ * makes the absent-draft check and the create one step per business.
+ *
  * @param {object} prisma - Prisma client instance (req.app.get('prisma'))
  * @param {string} businessProfileId
  * @param {string} [category]
@@ -176,6 +199,24 @@ async function getOrCreateDraft(prisma, businessProfileId, category) {
     where: { businessProfileId_status: { businessProfileId, status: 'DRAFT' } },
     include: { theme: true },
   });
+
+  if (draft) return draft;
+
+  const published = await prisma.businessStorefrontLayout.findUnique({
+    where: { businessProfileId_status: { businessProfileId, status: 'PUBLISHED' } },
+  });
+
+  if (published) {
+    return prisma.businessStorefrontLayout.create({
+      data: {
+        businessProfileId,
+        status: 'DRAFT',
+        themeId: published.themeId,
+        layoutJson: cloneLayoutJson(published.layoutJson),
+      },
+      include: { theme: true },
+    });
+  }
 
   if (!draft) {
     // Get the default theme
