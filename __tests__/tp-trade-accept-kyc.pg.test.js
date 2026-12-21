@@ -15,6 +15,10 @@
 // =============================================================================
 'use strict';
 
+// Exercise the retained handler and all its original checks behind the
+// Phase 1 refusal. The launch registry is tested separately with that refusal on.
+jest.mock('../middleware/phaseOnePayments', () => (req, res, next) => next());
+
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 

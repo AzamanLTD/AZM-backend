@@ -26,4 +26,9 @@ const STORE_REWARDS_APPLY_DDL = Object.freeze([
     `CREATE UNIQUE INDEX IF NOT EXISTS "StoreRewardGrant_userId_reservationKey_key" ON "StoreRewardGrant"("userId", "reservationKey")`,
 ]);
 
-module.exports = { STORE_REWARDS_APPLY_DDL, STORE_REWARDS_APPLY_TABLE, STORE_REWARDS_APPLY_COLUMNS };
+const REQUIRED_INDEXES = Object.freeze([
+    'StoreRewardGrant_reservedOrderId_key',
+    'StoreRewardGrant_userId_reservationKey_key',
+]);
+
+module.exports = { REQUIRED_INDEXES, STORE_REWARDS_APPLY_DDL, STORE_REWARDS_APPLY_TABLE, STORE_REWARDS_APPLY_COLUMNS };

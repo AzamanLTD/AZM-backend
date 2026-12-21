@@ -57,6 +57,7 @@ staff.post('/shop/orders/handover', requirePermission(['orders.manage']), handle
         orderId: null,
         code: req.body?.code,
         collected: req.body?.collected,
+        requireExternalReceipt: true,
         actorId: req.user.id,
     });
     res.json({ success: true, order });
@@ -77,6 +78,7 @@ staff.post('/shop/orders/:orderId/handover', requirePermission(['orders.manage']
         orderId: req.params.orderId,
         code: req.body?.code,
         collected: req.body?.collected,
+        requireExternalReceipt: true,
         actorId: req.user.id,
     });
     res.json({ success: true, order });

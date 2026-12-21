@@ -50,7 +50,11 @@ for (const mod of ROUTE_MODULES) jest.doMock(path.join(ROOT, 'routes', mod), () 
 jest.doMock(path.join(ROOT, 'middleware', 'authMiddleware'), () => ({ protect: pass, protectActive: pass, adminOnly: pass }));
 jest.doMock(path.join(ROOT, 'services', 'productMedia'), () => ({ requireProductPhotoUploader: pass, isAllowedPhotoMime: () => true }));
 
-function buildRegistry() {
+// The limiter contract covers retained handlers even while Phase 1 refuses
+// those requests before they reach a limiter. Exercise both registry modes.
+function buildRegistry({ launch = false } = {}) {
+    jest.doMock('../middleware/phaseOnePayments', () => launch
+        ? jest.requireActual('../middleware/phaseOnePayments') : pass);
     let built;
     jest.isolateModules(() => {
         const limiters = require('../middleware/rateLimitMiddleware');
@@ -65,6 +69,21 @@ function buildRegistry() {
     });
     return built;
 }
+
+describe('Phase 1 production registry', () => {
+    let app;
+    beforeAll(() => { ({ app } = buildRegistry({ launch: true })); });
+
+    test.each([
+        '/wallet/withdraw', '/wallet/internal-transfer', '/escrow/fund', '/escrow/satisfy',
+        '/trades/initiate', '/trades/accept', '/p2p/complete', '/business-os/payroll/disburse',
+        '/business-os/finance/payout', '/business-os/orders/1/refund',
+        '/dine-in/tabs/1/pay', '/business/invoices/1/pay',
+    ])('refuses POST %s before it reaches a retained handler', async url => {
+        const result = await request(app).post('/api' + url).send({}).expect(403);
+        expect(result.body.code).toBe('EXTERNAL_PAYMENT_REQUIRED');
+    });
+});
 
 const token = (id) => `Bearer ${jwt.sign({ id, tokenVersion: 0 }, process.env.JWT_SECRET)}`;
 let personSeq = 0;

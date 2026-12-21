@@ -26,8 +26,16 @@ const UPDATABLE_FIELDS = new Set([
     'adAccentColor', 'brandAccentColor', 'brandNeutralColor',
     'offerEscrowProtection', 'offeredCategories',
     // Table QR dine-in (2026-12-07): owner opt-ins, booleans only.
-    'selfServiceDineIn', 'acceptsReservations'
+    'selfServiceDineIn', 'acceptsReservations',
+    // Ride livery (2026-12-21): the short name printed on a generic vehicle.
+    // Stored inside businessMeta (no new column); see the handler below.
+    'rideLiveryName'
 ]);
+
+// Ride livery name — the short text an operator's vehicles carry when the app
+// paints a generic silhouette (no operator photo). Kept short because it is
+// printed on a vehicle body; businessName is the fallback when it is unset.
+const MAX_RIDE_LIVERY_NAME = 24;
 
 // Owner switches stored as their own BusinessProfile columns. Only a real
 // boolean is accepted: "true", 1 or null would otherwise be coerced or
@@ -115,11 +123,20 @@ const _generateBizId = () =>
 const _escrowProtectionAvailable = (profile) =>
     profile?.businessMeta?.escrowProtection?.enabled !== false;
 
+// The short Ride livery name, read back from businessMeta as a plain top-level
+// field so the portal and the profile responses do not have to dig through the
+// JSON. Unset reads as null (never an invented value, never businessName).
+const _rideLiveryName = (profile) => {
+    const name = profile?.businessMeta?.rideLivery?.name;
+    return typeof name === 'string' && name.length ? name : null;
+};
+
 const _withEscrowProtectionCapability = (profile) => {
     if (!profile) return profile;
     return {
         ...profile,
-        escrowProtectionAvailable: _escrowProtectionAvailable(profile)
+        escrowProtectionAvailable: _escrowProtectionAvailable(profile),
+        rideLiveryName: _rideLiveryName(profile)
     };
 };
 
@@ -439,18 +456,48 @@ const updateBusinessProfile = async (prisma, { businessProfileId = null, userId,
                 if (typeof value !== 'boolean') {
                     throw new ProfileValidationError('offerEscrowProtection must be a boolean.');
                 }
-                const existingMeta = profile.businessMeta && typeof profile.businessMeta === 'object'
-                    ? profile.businessMeta
-                    : {};
+                // Chain from data.businessMeta so a PATCH that also sets another
+                // businessMeta-backed field (e.g. rideLiveryName) keeps both.
+                const base = (data.businessMeta && typeof data.businessMeta === 'object')
+                    ? data.businessMeta
+                    : (profile.businessMeta && typeof profile.businessMeta === 'object' ? profile.businessMeta : {});
                 data.businessMeta = {
-                    ...existingMeta,
+                    ...base,
                     escrowProtection: {
-                        ...(existingMeta.escrowProtection && typeof existingMeta.escrowProtection === 'object'
-                            ? existingMeta.escrowProtection
+                        ...(base.escrowProtection && typeof base.escrowProtection === 'object'
+                            ? base.escrowProtection
                             : {}),
                         enabled: value
                     }
                 };
+                continue;
+            }
+            if (key === 'rideLiveryName') {
+                // The short name printed on a generic Ride vehicle. Stored at
+                // businessMeta.rideLivery.name (no new column). null or '' (or
+                // whitespace) clears it back to "unset"; businessName is then the
+                // printed fallback. Anything else must be a short string.
+                const base = (data.businessMeta && typeof data.businessMeta === 'object')
+                    ? data.businessMeta
+                    : (profile.businessMeta && typeof profile.businessMeta === 'object' ? profile.businessMeta : {});
+                let clean;
+                if (value === null) {
+                    clean = '';
+                } else if (typeof value === 'string') {
+                    clean = value.trim();
+                } else {
+                    throw new ProfileValidationError('rideLiveryName must be a string, or null to clear it.');
+                }
+                if (clean.length > MAX_RIDE_LIVERY_NAME) {
+                    throw new ProfileValidationError(`rideLiveryName must be at most ${MAX_RIDE_LIVERY_NAME} characters.`);
+                }
+                const rideLivery = { ...(base.rideLivery && typeof base.rideLivery === 'object' ? base.rideLivery : {}) };
+                if (clean.length) rideLivery.name = clean;
+                else delete rideLivery.name;
+                const nextMeta = { ...base };
+                if (Object.keys(rideLivery).length) nextMeta.rideLivery = rideLivery;
+                else delete nextMeta.rideLivery;
+                data.businessMeta = nextMeta;
                 continue;
             }
             data[key] = value;

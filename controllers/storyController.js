@@ -4,6 +4,23 @@ const { uploadToCloudinary } = require('../services/cloudinaryService');
 exports.createStory = async (req, res) => {
     const storyService = req.app.get('storyService');
     try {
+        // Share a public marketplace product to the author's own story: no
+        // media upload, the product's public photo becomes the story media.
+        // Public-product validation lives in the service; a bad/private
+        // product is a 400, never a server error.
+        if (!req.file && req.body && req.body.productId) {
+            try {
+                const story = await storyService.createFromProduct({
+                    authorId: req.user.id,
+                    productId: req.body.productId,
+                    caption: req.body.caption,
+                });
+                return res.status(201).json({ success: true, story });
+            } catch (err) {
+                if (err.code !== 'PRODUCT_STORY_UNAVAILABLE') throw err;
+                return res.status(400).json({ success: false, message: err.message });
+            }
+        }
         if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
         const mediaType = req.file.mimetype.startsWith('video') ? 'VIDEO' : 'IMAGE';
         
@@ -19,7 +36,7 @@ exports.createStory = async (req, res) => {
         res.status(201).json({ success: true, story });
     } catch (err) {
         logger.error({ err: err }, '[createStory]');
-        res.status(500).json({ success: false, message: err.message });
+        res.status(500).json({ success: false, message: 'Could not confirm story publication.' });
     }
 };
  

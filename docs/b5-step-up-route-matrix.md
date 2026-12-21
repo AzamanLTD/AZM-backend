@@ -10,7 +10,7 @@ every mutation route (POST/PUT/PATCH/DELETE) in `routes/*.js` whose path
 matches a money term, plus an explicit list of value-moving routes whose paths
 carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 
-**Measured population: 154 in-scope routes.**
+**Measured population: 159 in-scope routes.**
 
 | class | count | meaning |
 |---|---|---|
@@ -19,7 +19,7 @@ carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 | CUSTOMER_EXEMPT | 3 | moves value; step-up not required, economic reason recorded |
 | BUSINESS | 15 | KYB-scoped business operator on their own business |
 | OPERATOR | 21 | admin/operator action — separate operator authorisation, never customer step-up |
-| NON_VALUE | 70 | matches a money term, moves no value |
+| NON_VALUE | 75 | matches a money term, moves no value |
 | WEBHOOK | 4 | provider callback; never customer-gated |
 
 `whenStepUpEnforced(...)` is a no-op unless `STEP_UP_ENFORCEMENT=on`.
@@ -146,7 +146,7 @@ separate operator authorisation.
 | `admin POST /withdrawals/:id/reject` | operator/admin action — needs separate operator authorisation, never customer step-up |
 | `admin POST /withdrawals/:id/resolve-review` | operator/admin action — needs separate operator authorisation, never customer step-up |
 
-## 6. Non-value matches (70)
+## 6. Non-value matches (75)
 
 | route | reason |
 |---|---|
@@ -184,6 +184,11 @@ separate operator authorisation.
 | `deposit POST /validate-name` | name validation |
 | `dineIn POST /floor/tabs/:tabId/tickets/:orderId/decline` | a waiter declines an unconfirmed kitchen ticket on an open tab; nothing is charged, no value moves |
 | `dineIn POST /tabs/:tabId/request-bill` | asks the restaurant for the bill (a notification); no value moves |
+| `externalPayment POST /shop/orders/:id/accept` | confirms the order amount and receiving instructions for external payment |
+| `externalPayment POST /shop/orders/:id/proof` | submits evidence for manual review without settling the order |
+| `externalPayment POST /shop/orders/:id/quote` | offers an order-specific price without initiating a payment |
+| `externalPayment POST /shop/orders/:id/quote/decision` | records the customer decision on the quoted price without a debit |
+| `externalPayment POST /shop/orders/:id/review` | records the merchant review of an external receipt without moving funds |
 | `friend POST /request` | does not move value |
 | `friend PUT /request/:id/accept` | does not move value |
 | `friend PUT /request/:id/reject` | does not move value |

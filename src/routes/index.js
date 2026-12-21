@@ -21,6 +21,7 @@ function mountRoutes(app, {
 
     const prismaInjector = require('../../src/middleware/prismaInjector');
     app.use('/api', prismaInjector);
+    app.use('/api', require('../../middleware/phaseOnePayments'));
 
     app.use('/api/public', generalLimiter, require('../../routes/publicRoutes'));
     const { adminBusinessScope } = require('../../middleware/adminBusinessScope');
@@ -86,6 +87,7 @@ function mountRoutes(app, {
     app.use('/api/finance', financialLimiter, require('../../routes/financeRoutes'));
     app.use('/api/p2p', financialLimiter, require('../../routes/p2pRoutes'));
     app.use('/api/friends', generalLimiter, require('../../routes/friendRoutes'));
+    app.use('/api/external-payments', generalLimiter, require('../../routes/externalPaymentRoutes'));
     app.use('/api/vendor', generalLimiter, require('../../routes/vendorStatsRoutes'));
     app.use('/api/savings', financialLimiter, require('../../routes/savingsRoutes'));
     app.use('/api/oracle', generalLimiter, require('../../routes/oracleRoutes'));

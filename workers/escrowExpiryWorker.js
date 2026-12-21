@@ -105,7 +105,7 @@ class EscrowExpiryWorker {
                     if (tx.businessOrder && typeof tx.businessOrder.updateMany === 'function') {
                         await tx.businessOrder.updateMany({
                             where: { escrowId: escrow.id, status: 'AWAITING_PAYMENT' },
-                            data: { status: 'CANCELLED', cancelledAt: now }
+                            data: { status: 'CANCELLED', cancelledAt: now, cancelReason: 'UNPAID_TIMEOUT' }
                         });
                     }
                     if (escrow.ticket && escrow.ticket.status !== 'CANCELLED') {

@@ -19,6 +19,12 @@
 // shared idempotency middleware over HTTP; only the provider port is a fake.
 // =============================================================================
 
+// This suite tests the retained transfer handler behind the launch refusal.
+// Keep authentication, KYC, step-up, idempotency and settlement intact.
+jest.mock('../middleware/externalPaymentsOnly', () => ({
+    externalPaymentsOnly: (req, res, next) => next(),
+}));
+
 const hasDb = !!process.env.TEST_DATABASE_URL;
 if (!hasDb) console.warn('[release-evidence-route-behaviour] TEST_DATABASE_URL not set — skipping.');
 

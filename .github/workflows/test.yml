@@ -21,16 +21,9 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    # Budget must cover the worst case: one full suite run PLUS the single
-    # retry-on-failure. Measured full run with tuned Postgres: minutes, not
-    # tens of minutes on a healthy runner. But observed 2026-09-20: a noisy
-    # GitHub runner executed the same 236-suite battery ~4x slower (32.5 min
-    # for attempt one) — a retry on such a runner needs ~70 min, which the
-    # previous 45-min budget cut off mid-suite, converting a transient
-    # slow-runner retry into a hard job timeout. 90 min covers the observed
-    # slow-runner full+retry case with margin; on healthy runners the job
-    # finishes in ~10 min regardless.
-    timeout-minutes: 90
+    # Run 50790471896 needed 44 minutes for the first 808-suite pass.
+    # Allow two full passes plus database setup and the portal route check.
+    timeout-minutes: 120
 
     # The database guard authenticates the runner with an OIDC token. This is a
     # job-level block: it ADDS id-token: write to whatever the workflow grants.
@@ -311,6 +304,14 @@ jobs:
         # Early access: the EarlyAccessSignup and LaunchEditionSetting tables.
         # Mirrors the release chain, after the overlays above.
         run: node infra/install-early-access-overlay.js
+      - name: Install order expiry overlay
+        # Order expiry: BusinessOrder.expiresAt and cancelReason, and the OrderExpirySetting table.
+        # Mirrors the release chain, after the overlays above.
+        run: node infra/install-order-expiry-overlay.js
+      - name: Install booking expiry overlay
+        # Booking expiry: Reservation and TransitBooking expiresAt and cancelReason.
+        # Mirrors the release chain, after the order expiry overlay.
+        run: node infra/install-booking-expiry-overlay.js
       - name: Install account deletion overlay
         # Account deletion: the AccountDeletionRequest and AccountDeletionSetting tables.
         # Mirrors the release chain, after the overlays above.

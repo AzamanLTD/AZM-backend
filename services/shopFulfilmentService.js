@@ -185,6 +185,7 @@ function staffView(order) {
         title: order.title,
         status: order.status,
         payment: paymentOf(order),
+        externalReceiptRequired: order.currency === 'GHS' && paysAtStore(order),
         fulfilment: fulfilmentOf(order),
         stage: order.shopStage || null,
         stageAt: order.shopStageAt || null,
@@ -565,7 +566,7 @@ async function moveStage(prisma, { businessProfileId, orderId, stage }) {
  * Hand the order over. `code` is the six digits or the scanned QR; for a
  * pay-at-the-store order `collected` must be true (staff took the money).
  */
-async function handOver(prisma, { businessProfileId, orderId, code, collected, actorId }) {
+async function handOver(prisma, { businessProfileId, orderId, code, collected, actorId, requireExternalReceipt = false }) {
     const input = readPickupInput(code);
     if (!input) fail(400, 'PICKUP_CODE_REQUIRED', 'Enter the customer’s six-digit code or scan their QR.');
     const id = orderId || input.orderId;
@@ -582,9 +583,21 @@ async function handOver(prisma, { businessProfileId, orderId, code, collected, a
         const { markDelivered } = require('./businessOrderService');
         await markDelivered(prisma, { orderId: order.id, businessProfileId, deliveryNotes: order.deliveryNotes, extraData: handedOver });
     } else {
-        if (collected !== true) fail(409, 'PAYMENT_NOT_COLLECTED', 'This order is paid at the store. Take the payment, then confirm.');
+        if (requireExternalReceipt && order.currency === 'GHS') {
+            const receipt = await prisma.shopReceipt.findUnique({
+                where: { orderId: order.id },
+                select: { business: true, buyer: true, version: true, payload: true },
+            });
+            const evidence = receipt?.payload && require('./externalPaymentStore').read(receipt.payload);
+            if (!evidence || receipt.business !== businessProfileId || receipt.buyer !== order.customerId ||
+                receipt.version !== 3 || evidence.id !== order.id || evidence.status !== 'RECIPIENT_CONFIRMED' ||
+                evidence.received !== moneyOf(order).amount) {
+                fail(409, 'RECEIPT_REQUIRED', 'An authorised reviewer must verify receipt before handover.');
+            }
+        } else if (collected !== true) fail(409, 'PAYMENT_NOT_COLLECTED', 'This order is paid at the store. Take the payment, then confirm.');
         const claimed = await prisma.businessOrder.updateMany({
-            where: { id: order.id, businessProfileId, status: 'AWAITING_PAYMENT', paymentMode: 'DIRECT', escrowId: null, pickupLockedAt: null },
+            where: { id: order.id, businessProfileId, status: 'AWAITING_PAYMENT', paymentMode: 'DIRECT', escrowId: null, pickupLockedAt: null,
+                ...(requireExternalReceipt ? { amountGhs: order.amountGhs, customerId: order.customerId, currency: order.currency } : {}) },
             data: {
                 status: 'COMPLETED',
                 completedAt: now,

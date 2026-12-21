@@ -492,6 +492,24 @@ router.post('/escrow-disputes/:id/resolve', requireEffectivePermission('disputes
 // BUSINESS KYB REVIEW (2026-06-16)
 // protect + adminOnly are already applied globally via router.use at the top.
 const businessKybCtrl = require('../controllers/businessKybController');
+const shopReview = require('../services/shopReceipts');
+function reviewAccount(action) {
+    return async (req,res) => {
+        res.set('Cache-Control','private, no-store');
+        try {
+            const result = await req.app.get('prisma').$transaction(tx => action === 'list'
+                ? shopReview.queue(tx,/^[0-9]{1,6}$/.test(req.query.page) ? Number(req.query.page) : 0)
+                : shopReview.approve(tx,Number(req.user.id),req.params.business,req.params.revision,action==='approve'));
+            res.json({success:true,...result});
+        } catch (err) {
+            res.status([403,409].includes(err.status)?err.status:503).json({success:false,message:'Refresh the receiving account before continuing.'});
+        }
+    };
+}
+router.get('/shop-accounts', requireEffectivePermission('users.kyc_approve'), reviewAccount('list'));
+router.post('/shop-accounts/:business/:revision/approve', requireEffectivePermission('users.kyc_approve'), reviewAccount('approve'));
+router.post('/shop-accounts/:business/:revision/revoke', requireEffectivePermission('users.kyc_reject'), reviewAccount('revoke'));
+
 router.get('/business-kyb',                            requireEffectivePermission('users.view'), businessKybCtrl.getKybQueue);
 router.post('/business-kyb/:documentId/review',        requireEffectivePermission('users.kyc_approve'), businessKybCtrl.reviewKybDocument);
 router.post('/business-kyb/:bizId/approve',            requireEffectivePermission('users.kyc_approve'), businessKybCtrl.approveBusinessKyb);

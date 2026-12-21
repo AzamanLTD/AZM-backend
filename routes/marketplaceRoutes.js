@@ -72,6 +72,10 @@ router.get('/transit/trips', protect, ctrl.listTransitTrips);
 router.get('/transit/search', protect, ctrl.searchTransitDepartures);
 router.get('/transit/search/days', protect, ctrl.transitSearchDays);
 router.get('/transit/places', protect, ctrl.transitPlaces);
+const rideHistory = require('../controllers/rideSearchHistory');
+router.get('/transit/recent', protect, rideHistory);
+router.post('/transit/recent', protect, rideHistory);
+router.delete('/transit/recent', protect, rideHistory);
 // Rate-limited per person; fresh holds are also capped per trip
 // (services/transitSeatHoldService).
 router.post('/transit/trips/:id/holds', protect, seatHoldLimiter, ctrl.holdTripSeats);

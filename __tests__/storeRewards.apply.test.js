@@ -33,6 +33,14 @@ const OWNER = 1; const ANA = 10; const BEN = 11; const ADMIN = 30;
 const BIZ = 'biz-1';
 const SET_UP_AT = new Date('2026-12-01T00:00:00Z');
 const NOW = new Date('2026-12-16T12:00:00Z');
+
+// HTTP handlers and refund hooks read the system clock. Give them the same
+// date as the three-day voucher fixtures and leave I/O timers running.
+beforeEach(() => jest.useFakeTimers({
+    now: NOW,
+    doNotFake: ['nextTick', 'setImmediate', 'clearImmediate', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'performance', 'hrtime'],
+}));
+afterEach(() => jest.useRealTimers());
 const days = (n) => n * 86400000;
 
 let seq = 0;
@@ -657,7 +665,7 @@ describe('the neighbours of the order total', () => {
 // 10. the migration
 describe('schema, migration and installer for phase C agree', () => {
     const { STORE_REWARDS_APPLY_DDL, STORE_REWARDS_APPLY_COLUMNS, STORE_REWARDS_APPLY_TABLE } = require('../infra/lib/storeRewardsApplyDdl');
-    const { REQUIRED_INDEXES } = require('../infra/install-store-rewards-apply-overlay');
+    const { REQUIRED_INDEXES } = require('../infra/lib/storeRewardsApplyDdl');
     const { SCHEMA } = require('../test-support/storeRewardsPrismaStub');
     const ROOT = path.join(__dirname, '..');
     const MIGRATION = fs.readFileSync(path.join(ROOT, 'prisma', 'migrations', '20261214180000_store_rewards_apply_at_checkout', 'migration.sql'), 'utf8');
@@ -675,6 +683,9 @@ describe('schema, migration and installer for phase C agree', () => {
         const all = STORE_REWARDS_APPLY_DDL.join('\n');
         expect(all).not.toMatch(/\b(DROP|DELETE|TRUNCATE|RENAME|UPDATE|NOT NULL)\b/i);
         for (const s of STORE_REWARDS_APPLY_DDL) expect(s).toMatch(/ADD COLUMN IF NOT EXISTS|CREATE UNIQUE INDEX IF NOT EXISTS/);
+        const installer = fs.readFileSync(path.join(ROOT, 'infra', 'install-store-rewards-apply-overlay.js'), 'utf8');
+        expect(installer).toMatch(/const \{ REQUIRED_INDEXES, [^}]+\} = require\('\.\/lib\/storeRewardsApplyDdl'\)/);
+        expect(installer).toContain('for (const name of REQUIRED_INDEXES)');
         expect(REQUIRED_INDEXES).toEqual(['StoreRewardGrant_reservedOrderId_key', 'StoreRewardGrant_userId_reservationKey_key']);
     });
 

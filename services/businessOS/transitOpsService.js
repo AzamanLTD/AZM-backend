@@ -59,12 +59,16 @@ class TransitOpsService {
             throw new Error('Only drivers or managers can be assigned to trips.');
         }
 
+        const closedTripStatuses = ['CANCELLED', 'ARRIVED', 'COMPLETED'];
         let trip = null;
         if (tripId) {
             trip = await this.prisma.transitTrip.findFirst({
                 where: { id: tripId, businessProfileId },
             });
             if (!trip) throw new Error('Trip not found for this business.');
+            if (closedTripStatuses.includes(trip.status)) {
+                throw _status(new Error('Cannot assign a driver to a closed trip.'), 409);
+            }
         }
 
         if (vehicleId) {
@@ -74,23 +78,23 @@ class TransitOpsService {
             if (!vehicle) throw new Error('Vehicle not found for this business.');
         }
 
-        // Check for conflicts — same date, overlapping trips
-        if (tripId && trip) {
-            const existing = await this.prisma.driverAssignment.findFirst({
+        // Match the intervals in the database so an earlier, non-overlapping
+        // assignment cannot mask a conflict, including one across midnight.
+        if (trip?.departureAt && trip.arrivalAt) {
+            const conflict = await this.prisma.driverAssignment.findFirst({
                 where: {
                     businessProfileId,
                     employeeId,
-                    assignmentDate: new Date(assignmentDate),
                     status: { in: ['ASSIGNED', 'CHECKED_IN', 'ON_DUTY'] },
+                    trip: { is: {
+                        status: { notIn: closedTripStatuses },
+                        departureAt: { lt: trip.arrivalAt },
+                        arrivalAt: { gt: trip.departureAt },
+                    } },
                 },
-                include: { trip: true },
+                select: { id: true },
             });
-            if (existing && existing.trip) {
-                // Check time overlap
-                if (existing.trip.departureAt < trip.arrivalTime && existing.trip.arrivalTime > trip.departureAt) {
-                    throw new Error('Driver has a conflicting trip at this time.');
-                }
-            }
+            if (conflict) throw _status(new Error('Driver has a conflicting trip at this time.'), 409);
         }
 
         return this.prisma.driverAssignment.create({

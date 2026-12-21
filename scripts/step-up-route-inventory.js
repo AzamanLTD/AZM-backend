@@ -153,6 +153,11 @@ const REGISTRY = {
 
     // ── non-value matches ────────────────────────────────────────────────────
     'azmRoutes.js|POST|/spend/card-skin/equip': R(CLASS.NON_VALUE, 'equips an owned cosmetic; no balance change'),
+    'externalPaymentRoutes.js|POST|/shop/orders/:id/quote': R(CLASS.NON_VALUE, 'offers an order-specific price without initiating a payment'),
+    'externalPaymentRoutes.js|POST|/shop/orders/:id/quote/decision': R(CLASS.NON_VALUE, 'records the customer decision on the quoted price without a debit'),
+    'externalPaymentRoutes.js|POST|/shop/orders/:id/accept': R(CLASS.NON_VALUE, 'confirms the order amount and receiving instructions for external payment'),
+    'externalPaymentRoutes.js|POST|/shop/orders/:id/proof': R(CLASS.NON_VALUE, 'submits evidence for manual review without settling the order'),
+    'externalPaymentRoutes.js|POST|/shop/orders/:id/review': R(CLASS.NON_VALUE, 'records the merchant review of an external receipt without moving funds'),
     'businessDirectMessageRoutes.js|POST|/send': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|POST|/employees/my-ewa-request': R(CLASS.NON_VALUE, 'creates an EWA request record; the payout is POST /ewa/withdraw'),
     'businessOSRoutes.js|POST|/employees/shifts/:shiftId/request-swap': R(CLASS.NON_VALUE, NON_VALUE_REASON),

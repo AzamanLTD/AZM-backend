@@ -27,7 +27,7 @@ const { TransitOpsService } = require('../services/businessOS/transitOpsService'
 const { EmployeeFeedbackService } = require('../services/businessOS/employeeFeedbackService');
 const { BusinessGroupService } = require("../services/businessOS/businessGroupService");
 const { OWN_EMPLOYEE_OMIT } = require('../services/businessOS/employeeFields');
-const { findCurrentEmployment, requestedBusinessIdOf } = require('../services/businessSelection');
+const { findCurrentEmployment, requestedBusinessIdOf, listWorkplaces } = require('../services/businessSelection');
 
 // Auth middleware — the existing backend exports { protect, adminOnly }
 const { protect } = require('../middleware/authMiddleware');
@@ -143,6 +143,13 @@ router.use(protect, protectActive);
 // These endpoints power the Worker Sub-Portal in the Flutter app.
 // A user tagged as an active employee can access these without owning a business.
 // ═══════════════════════════════════════════════════════════════════════════
+
+router.get('/employees/my-workplaces', wrap(async (req, res) => {
+    if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
+    const workplaces = await listWorkplaces(getPrisma(req), req.user.id);
+    res.set('Cache-Control', 'private, no-store');
+    res.json({ success: true, workplaces });
+}));
 
 // GET /api/business-os/employees/me — get current user's employee record
 router.get('/employees/me', wrap(async (req, res) => {

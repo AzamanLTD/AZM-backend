@@ -71,6 +71,46 @@ const _where = ({ from, to, gte, lt, businessProfileId = null }) => ({
     ],
 });
 
+/**
+ * The short name printed on a generic vehicle, read from the operator's
+ * businessMeta.rideLivery.name. Unset (or not a non-empty string) reads as
+ * null; the app then falls back to the operator's businessName.
+ */
+const operatorLiveryName = (businessProfile) => {
+    const meta = businessProfile && businessProfile.businessMeta;
+    const name = meta && typeof meta === 'object' && !Array.isArray(meta)
+        ? meta.rideLivery && meta.rideLivery.name
+        : null;
+    return typeof name === 'string' && name.length ? name : null;
+};
+
+const operatorSelect = { id: true, businessName: true, logoUrl: true, brandAccentColor: true, adAccentColor: true, businessMeta: true };
+
+const tripBranding = (trip) => ({
+    operator: trip.businessProfile ? {
+        id: trip.businessProfile.id,
+        name: trip.businessProfile.businessName,
+        logoUrl: trip.businessProfile.logoUrl || null,
+        // The livery colour painted on a generic vehicle (brand accent, else
+        // the ad tint); null when the operator has chosen neither.
+        accentColor: trip.businessProfile.brandAccentColor || trip.businessProfile.adAccentColor || null,
+        // The short name printed on a generic vehicle; null when unset — the
+        // app then prints `name`. Stored at businessMeta.rideLivery.name.
+        liveryName: operatorLiveryName(trip.businessProfile),
+    } : null,
+    vehicle: trip.vehicle ? {
+        type: trip.vehicle.type || null,
+        make: trip.vehicle.make || null,
+        model: trip.vehicle.model || null,
+        imageUrl: trip.vehicle.imageUrl || null,
+        // The operator's declared body colour (free text, may be null).
+        color: trip.vehicle.color || null,
+        // true when the operator supplied no vehicle photo: the app paints a
+        // generic silhouette in the operator's livery colour and name.
+        generic: !trip.vehicle.imageUrl,
+    } : null,
+});
+
 /** One departure as the app shows it. */
 const departureView = (trip, now) => {
     const seats = seatState(trip);
@@ -84,11 +124,7 @@ const departureView = (trip, now) => {
     return {
         id: trip.id,
         businessProfileId: trip.businessProfileId,
-        operator: trip.businessProfile ? {
-            id: trip.businessProfile.id,
-            name: trip.businessProfile.businessName,
-            logoUrl: trip.businessProfile.logoUrl || null,
-        } : null,
+        ...tripBranding(trip),
         routeName: trip.routeName,
         origin: trip.origin,
         destination: trip.destination,
@@ -99,12 +135,6 @@ const departureView = (trip, now) => {
         status: trip.status,
         delayReason: meta.delay && meta.delay.reason ? String(meta.delay.reason) : null,
         departsInMins: Math.round((dep.getTime() - now.getTime()) / 60000),
-        vehicle: trip.vehicle ? {
-            type: trip.vehicle.type || null,
-            make: trip.vehicle.make || null,
-            model: trip.vehicle.model || null,
-            imageUrl: trip.vehicle.imageUrl || null,
-        } : null,
         seats,
         fare: fares.fareSummary(trip),
         bookable,
@@ -113,8 +143,8 @@ const departureView = (trip, now) => {
 };
 
 const _include = {
-    businessProfile: { select: { id: true, businessName: true, logoUrl: true } },
-    vehicle: { select: { type: true, make: true, model: true, imageUrl: true, capacity: true, seatMap: { select: { layout: true } } } },
+    businessProfile: { select: operatorSelect },
+    vehicle: { select: { type: true, make: true, model: true, imageUrl: true, color: true, capacity: true, seatMap: { select: { layout: true } } } },
 };
 
 /**
@@ -207,4 +237,4 @@ const places = async (prisma, { q, now = new Date() }) => {
     return { places: list };
 };
 
-module.exports = { search, days, places, seatState, departureView, dayStart, OPEN_STATUSES, MAX_STRIP_DAYS };
+module.exports = { tripBranding, operatorSelect, search, days, places, seatState, departureView, dayStart, OPEN_STATUSES, MAX_STRIP_DAYS };

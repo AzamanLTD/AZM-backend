@@ -14,12 +14,7 @@
 // column or index aborts with a clear error.
 
 const { PrismaClient } = require('@prisma/client');
-const { STORE_REWARDS_APPLY_DDL, STORE_REWARDS_APPLY_TABLE, STORE_REWARDS_APPLY_COLUMNS } = require('./lib/storeRewardsApplyDdl');
-
-const REQUIRED_INDEXES = Object.freeze([
-    'StoreRewardGrant_reservedOrderId_key',
-    'StoreRewardGrant_userId_reservationKey_key',
-]);
+const { REQUIRED_INDEXES, STORE_REWARDS_APPLY_DDL, STORE_REWARDS_APPLY_TABLE, STORE_REWARDS_APPLY_COLUMNS } = require('./lib/storeRewardsApplyDdl');
 
 const COLUMNS_SQL = `
   SELECT column_name
