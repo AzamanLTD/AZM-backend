@@ -33,6 +33,8 @@ const hit = (value, cond) => {
             if (op === 'in') return x.includes(value);
             if (op === 'notIn') return !x.includes(value);
             if (op === 'not') return !hit(value, x);
+            if (op === 'lt') return value < x;
+            if (op === 'lte') return value <= x;
             throw new Error(`stub: unsupported operator ${op}`);
         });
     }
@@ -83,10 +85,19 @@ function world() {
         businessTeamMessage: {
             findUnique: jest.fn(async ({ where }) => db.messages.find((m) => match(m, where.senderId_requestId)) || null),
             findMany: jest.fn(async ({ where, take }) => db.messages.filter((m) => match(m, where)).sort((a, b) => b.createdAt - a.createdAt).slice(0, take)),
+            findFirst: jest.fn(async ({ where }) => db.messages.find((m) => match(m, where)) || null),
+            count: jest.fn(async ({ where }) => db.messages.filter((m) => match(m, where)).length),
+            updateMany: jest.fn(async ({ where, data }) => {
+                const rows = db.messages.filter((m) => match(m, where));
+                rows.forEach((m) => Object.assign(m, data));
+                return { count: rows.length };
+            }),
             groupBy: jest.fn(async ({ by: [key], where }) => {
+                const count = {};
+                for (const m of db.messages.filter((x) => match(x, where))) count[m[key]] = (count[m[key]] || 0) + 1;
                 const max = new Map();
                 for (const m of db.messages.filter((x) => match(x, where))) if (!max.has(m[key]) || m.createdAt > max.get(m[key])) max.set(m[key], m.createdAt);
-                return [...max].map(([id, createdAt]) => ({ [key]: id, _max: { createdAt } }));
+                return [...max].map(([id, createdAt]) => ({ [key]: id, _max: { createdAt }, _count: { _all: count[id] } }));
             }),
             create: jest.fn(async ({ data }) => {
                 if (db.messages.some((m) => m.senderId === data.senderId && m.requestId === data.requestId)) throw Object.assign(new Error('unique'), { code: 'P2002' });
@@ -145,9 +156,9 @@ describe('the list of people', () => {
             success: true,
             canChat: true,
             members: [
-                { id: 'emp-kofi', name: 'kofi', username: 'kofi', azamanId: 'AZM-000000003', avatarUrl: 'https://img.example/kofi.jpg', role: 'Staff', onDuty: true, lastMessageAt: sent.body.message.createdAt },
-                { id: 'emp-esi', name: 'esi', username: 'esi', azamanId: null, avatarUrl: null, role: 'Staff', onDuty: false, lastMessageAt: null },
-                { id: 'owner', name: 'Nana Owusu', username: 'nana', azamanId: 'AZM-000000001', avatarUrl: null, role: 'Owner', onDuty: false, lastMessageAt: null },
+                { id: 'emp-kofi', name: 'kofi', username: 'kofi', azamanId: 'AZM-000000003', avatarUrl: 'https://img.example/kofi.jpg', role: 'Staff', onDuty: true, lastMessageAt: sent.body.message.createdAt, unreadCount: 1 },
+                { id: 'emp-esi', name: 'esi', username: 'esi', azamanId: null, avatarUrl: null, role: 'Staff', onDuty: false, lastMessageAt: null, unreadCount: 0 },
+                { id: 'owner', name: 'Nana Owusu', username: 'nana', azamanId: 'AZM-000000001', avatarUrl: null, role: 'Owner', onDuty: false, lastMessageAt: null, unreadCount: 0 },
             ],
         });
     });
@@ -342,11 +353,13 @@ describe('the inbox across businesses', () => {
                     businessId: 'biz-b', businessName: 'Yaw Stores',
                     member: { id: 'owner', name: 'yaw', username: 'yaw', azamanId: 'AZM-000000005', avatarUrl: null, role: 'Owner', onDuty: false, lastMessageAt: '2026-12-21T09:00:03.000Z' },
                     lastMessage: { id: 'msg-3', text: 'about B', mine: false, createdAt: '2026-12-21T09:00:03.000Z' },
+                    unreadCount: 1,
                 },
                 {
                     businessId: 'biz-a', businessName: 'Osu Grill',
                     member: { id: 'emp-kofi', name: 'kofi', username: 'kofi', azamanId: 'AZM-000000003', avatarUrl: null, role: 'Staff', onDuty: true, lastMessageAt: '2026-12-21T09:00:02.000Z' },
                     lastMessage: { id: 'msg-2', text: 'about A', mine: false, createdAt: '2026-12-21T09:00:02.000Z' },
+                    unreadCount: 1,
                 },
             ],
         });
@@ -373,6 +386,121 @@ describe('the inbox across businesses', () => {
         expect((await request(app).get(`${TEAM}/inbox`)).status).toBe(401);
         adminScope = { businessProfileId: 'biz-a' };
         expect((await inbox(OWNER)).body.code).toBe('TEAM_CHAT_PRIVATE');
+    });
+});
+
+describe('unread counts and saying a message was read', () => {
+    const unread = (userId) => as(request(app).get(`${TEAM}/unread`), userId, null);
+    const markRead = (userId, member, messageId, biz) => as(request(app).post(`${TEAM}/${member}/read`), userId, biz).send({ messageId });
+    const waiting = async (userId, member, biz) => (await team(userId, biz)).body.members.find((m) => m.id === member).unreadCount;
+    let k1; let k2;
+    beforeEach(async () => {
+        k1 = (await send(KOFI, 'emp-ama', { text: 'first secret', requestId: 'k1' })).body.message.id;
+        k2 = (await send(KOFI, 'emp-ama', { text: 'second secret', requestId: 'k2' })).body.message.id;
+        await send(ESI, 'emp-ama', { text: 'third secret', requestId: 'e1' });
+    });
+
+    test('only messages to the caller count, and reading or answering marks nothing', async () => {
+        await read(AMA, 'emp-kofi');
+        await inbox(AMA);
+        await send(AMA, 'emp-kofi', { text: 'ok', requestId: 'a1' });
+        expect(await waiting(AMA, 'emp-kofi')).toBe(2);
+        expect(await waiting(KOFI, 'emp-ama')).toBe(1);
+        expect(await waiting(KOFI, 'emp-esi')).toBe(0);
+        expect((await unread(OWNER)).body.unreadCount).toBe(0);
+        expect(prisma.businessTeamMessage.updateMany).not.toHaveBeenCalled();
+    });
+
+    test('naming a message marks it and those before it, in that conversation only, once', async () => {
+        const first = await markRead(AMA, 'emp-kofi', k1);
+        expect(first.status).toBe(200);
+        expect(first.headers['cache-control']).toBe('private, no-store');
+        expect(first.body).toEqual({ success: true, unreadCount: 1 });
+        const { readAt } = prisma.db.messages.find((m) => m.id === k1);
+        expect(readAt).toBeInstanceOf(Date);
+        expect((await markRead(AMA, 'emp-kofi', k2)).body.unreadCount).toBe(0);
+        // An older one named late does not move it back or change when it was read.
+        expect((await markRead(AMA, 'emp-kofi', k1)).body.unreadCount).toBe(0);
+        expect(prisma.db.messages.find((m) => m.id === k1).readAt).toBe(readAt);
+        expect(await waiting(AMA, 'emp-esi')).toBe(1);
+    });
+
+    test('messages stored at the same instant are told apart by id, as the conversation orders them', async () => {
+        const [a, b] = [k1, k2].map((id) => prisma.db.messages.find((m) => m.id === id));
+        b.createdAt = a.createdAt;
+        expect((await markRead(AMA, 'emp-kofi', a.id)).body.unreadCount).toBe(1);
+        expect((await markRead(AMA, 'emp-kofi', b.id)).body.unreadCount).toBe(0);
+    });
+
+    test('a message that came after the one named stays unread', async () => {
+        await send(KOFI, 'emp-ama', { text: 'late', requestId: 'k3' });
+        expect((await markRead(AMA, 'emp-kofi', k2)).body.unreadCount).toBe(1);
+    });
+
+    test('the sender is never told', async () => {
+        const before = [(await read(KOFI, 'emp-ama')).body, (await team(KOFI)).body, (await inbox(KOFI)).body];
+        await markRead(AMA, 'emp-kofi', k2);
+        const after = [(await read(KOFI, 'emp-ama')).body, (await team(KOFI)).body, (await inbox(KOFI)).body];
+        expect(after).toEqual(before);
+        expect(JSON.stringify([after, (await read(AMA, 'emp-kofi')).body])).not.toMatch(/readAt/);
+    });
+
+    test('one\'s own message, another conversation\'s and an unknown one are refused alike and mark nothing', async () => {
+        const mine = (await send(AMA, 'emp-kofi', { text: 'mine', requestId: 'a1' })).body.message.id;
+        const others = (await send(KOFI, 'emp-esi', { text: 'not for Ama', requestId: 'k9' })).body.message.id;
+        const refused = [
+            await markRead(AMA, 'emp-kofi', mine), await markRead(AMA, 'emp-kofi', others), await markRead(AMA, 'emp-esi', k1),
+            await markRead(AMA, 'emp-kofi', 'nothing'), await markRead(OWNER, 'emp-ama', k1),
+        ];
+        for (const res of refused) {
+            expect(res.status).toBe(404);
+            expect(res.body).toEqual({ success: false, code: 'TEAM_MESSAGE_NOT_FOUND', message: 'That message is not in this conversation.' });
+        }
+        expect(prisma.businessTeamMessage.updateMany).not.toHaveBeenCalled();
+    });
+
+    test.each([undefined, '', 7, { not: '' }, 'x'.repeat(65), 'a\0b'])('messageId %p is refused', async (messageId) => {
+        const res = await markRead(AMA, 'emp-kofi', messageId);
+        expect(res.status).toBe(400);
+        expect(res.body.code).toBe('INVALID_MESSAGE_ID');
+    });
+
+    test('off duty no figure is given and nothing can be marked; both come back on clocking in', async () => {
+        clockOut(AMA);
+        expect((await unread(AMA)).body).toEqual({ success: true, canChat: false, unreadCount: null, businesses: [] });
+        expect((await team(AMA)).body.members.every((m) => m.unreadCount === null)).toBe(true);
+        const res = await markRead(AMA, 'emp-kofi', k2);
+        expect([res.status, res.body.code]).toEqual([403, 'NOT_ON_DUTY']);
+        expect(prisma.businessTeamMessage.updateMany).not.toHaveBeenCalled();
+        prisma.clockIn(AMA);
+        expect((await unread(AMA)).body.unreadCount).toBe(3);
+    });
+
+    test('the total is told apart by business, leaves out one not clocked in at, and holds numbers only', async () => {
+        prisma.hire('emp-ama-b', 'biz-b', AMA, { hireDate: new Date('2026-06-01') });
+        await send(YAW, 'emp-ama-b', { text: 'about B', requestId: 'y1' }, 'biz-b');
+        expect((await unread(AMA)).body.businesses).toEqual([{ businessId: 'biz-a', unreadCount: 3 }]);
+        prisma.clockIn(AMA, 'biz-b');
+        const res = await unread(AMA);
+        expect(res.headers['cache-control']).toBe('private, no-store');
+        expect(res.body).toEqual({
+            success: true, canChat: true, unreadCount: 4,
+            businesses: [{ businessId: 'biz-a', unreadCount: 3 }, { businessId: 'biz-b', unreadCount: 1 }],
+        });
+    });
+
+    test('someone who can no longer be reached is not counted, so no figure is left that cannot be cleared', async () => {
+        employee('emp-kofi').status = 'TERMINATED';
+        expect((await unread(AMA)).body.unreadCount).toBe(1);
+        expect((await markRead(AMA, 'emp-kofi', k2)).body.code).toBe('TEAM_MEMBER_NOT_FOUND');
+    });
+
+    test('an admin looking in, a signed-out person and a restricted account are refused', async () => {
+        expect((await request(app).get(`${TEAM}/unread`)).status).toBe(401);
+        prisma.db.users.find((u) => u.id === AMA).banStatus = 'BANNED';
+        expect((await markRead(AMA, 'emp-kofi', k1)).status).toBe(403);
+        adminScope = { businessProfileId: 'biz-a' };
+        for (const res of [await unread(OWNER), await markRead(OWNER, 'emp-ama', k1)]) expect(res.body.code).toBe('TEAM_CHAT_PRIVATE');
     });
 });
 

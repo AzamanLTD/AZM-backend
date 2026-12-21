@@ -25,6 +25,11 @@
 // personal chat (DirectMessage, Conversation). Messages are stored by
 // user id, so if a business changes hands the new owner does not inherit the
 // previous owner's conversations.
+//
+// Unread counts are the caller's own and are given on duty only: off duty they
+// are null (not known), never 0. Reading a conversation marks nothing; the
+// client names the newest incoming message it has shown (markRead). The sender
+// is never told that a message was read.
 // =============================================================================
 'use strict';
 
@@ -35,6 +40,7 @@ const PAGE = 50;
 const MAX_CONVERSATIONS = 50;
 const MAX_TEXT = 1000;
 const MAX_REQUEST_ID = 100;
+const MAX_MESSAGE_ID = 64;
 
 const USER_SELECT = { select: { username: true, displayName: true, azamanId: true, profilePictureUrl: true, isDeleted: true } };
 const EMPLOYEE_SELECT = {
@@ -162,7 +168,7 @@ class TeamChatService {
         const people = [ownerPerson(business), ...rows.map((r) => employeePerson(r, now))]
             .filter((p) => isLive(p) && canReach(me, p));
         const ids = people.map((p) => p.userId);
-        const [shifts, sent, received] = await Promise.all([
+        const [shifts, sent, received, waiting] = await Promise.all([
             this.prisma.shift.findMany({
                 where: { businessProfileId, userId: { in: [userId, ...ids] }, ...OPEN_SHIFT },
                 select: { userId: true },
@@ -177,8 +183,15 @@ class TeamChatService {
                 where: { businessProfileId, recipientId: userId, senderId: { in: ids } },
                 _max: { createdAt: true },
             }),
+            this.prisma.businessTeamMessage.groupBy({
+                by: ['senderId'],
+                where: { businessProfileId, recipientId: userId, senderId: { in: ids }, readAt: null },
+                _count: { _all: true },
+            }),
         ]);
         const onDuty = new Set(shifts.map((s) => s.userId));
+        const canChat = me.id === OWNER_ID || onDuty.has(userId);
+        const unread = new Map(waiting.map((g) => [g.senderId, g._count._all]));
         const last = new Map();
         const note = (id, at) => {
             if (at && (!last.has(id) || at > last.get(id))) last.set(id, at);
@@ -198,9 +211,10 @@ class TeamChatService {
                 role: p.label,
                 onDuty: onDuty.has(p.userId),
                 lastMessageAt: last.has(p.userId) ? new Date(last.get(p.userId)).toISOString() : null,
+                unreadCount: canChat ? unread.get(p.userId) || 0 : null,
             },
         }));
-        return { canChat: me.id === OWNER_ID || onDuty.has(userId), entries };
+        return { canChat, entries };
     }
 
     async listMembers({ businessProfileId, userId }) {
@@ -211,8 +225,8 @@ class TeamChatService {
         return { canChat, members };
     }
 
-    // The caller's conversations at every business they own or are clocked in at.
-    async listInbox({ userId }) {
+    // Every business the caller owns or is clocked in at, with the people they may reach there.
+    async _openPlaces(userId) {
         const [owned, jobs, shifts] = await Promise.all([
             this.prisma.businessProfile.findMany({ where: { userId }, select: { id: true, businessName: true } }),
             this.prisma.businessEmployee.findMany({
@@ -225,20 +239,33 @@ class TeamChatService {
         const places = new Map(owned.map((b) => [b.id, b]));
         for (const { businessProfile: b } of jobs) if (onDutyAt.has(b.id)) places.set(b.id, b);
 
-        let canChat = false;
-        const found = [];
-        await Promise.all([...places.values()].map(async (business) => {
-            let roster;
+        const open = await Promise.all([...places.values()].map(async (business) => {
             try {
-                roster = await this._roster(business.id, userId);
+                const { canChat, entries } = await this._roster(business.id, userId);
+                return canChat ? { business, entries } : null; // null: clocked out since
             } catch (err) {
-                if (err instanceof TeamChatError) return; // the job ended since it was listed
+                if (err instanceof TeamChatError) return null; // the job ended since it was listed
                 throw err;
             }
-            if (!roster.canChat) return; // clocked out since
-            canChat = true;
-            roster.entries.filter((e) => e.lastAt).forEach((e) => found.push({ ...e, business }));
         }));
+        return open.filter(Boolean);
+    }
+
+    // How many messages wait for the caller: numbers only, nobody's name or words.
+    async unreadCounts({ userId }) {
+        const businesses = (await this._openPlaces(userId)).map(({ business, entries }) => ({
+            businessId: business.id,
+            unreadCount: entries.reduce((sum, e) => sum + e.view.unreadCount, 0),
+        }));
+        const canChat = businesses.length > 0;
+        return { canChat, unreadCount: canChat ? businesses.reduce((sum, b) => sum + b.unreadCount, 0) : null, businesses };
+    }
+
+    // The caller's conversations at every business they own or are clocked in at.
+    async listInbox({ userId }) {
+        const open = await this._openPlaces(userId);
+        const canChat = open.length > 0;
+        const found = open.flatMap(({ business, entries }) => entries.filter((e) => e.lastAt).map((e) => ({ ...e, business })));
         found.sort((a, b) => b.lastAt - a.lastAt);
         const shown = found.slice(0, MAX_CONVERSATIONS);
         if (!shown.length) return { canChat, conversations: [] };
@@ -256,8 +283,9 @@ class TeamChatService {
         const conversations = shown.flatMap((c) => {
             const row = rows.find((r) => r.businessProfileId === c.business.id
                 && (r.senderId === c.userId || r.recipientId === c.userId));
+            const { unreadCount, ...member } = c.view;
             return row ? [{
-                businessId: c.business.id, businessName: c.business.businessName, member: c.view, lastMessage: messageView(row, userId),
+                businessId: c.business.id, businessName: c.business.businessName, member, lastMessage: messageView(row, userId), unreadCount,
             }] : [];
         });
         return { canChat, conversations };
@@ -278,6 +306,29 @@ class TeamChatService {
             select: MESSAGE_SELECT,
         });
         return rows.reverse().map((r) => messageView(r, userId));
+    }
+
+    // Marks the named incoming message and those before it as read by the caller.
+    async markRead({ businessProfileId, userId, memberId, messageId }) {
+        if (typeof messageId !== 'string' || !messageId || messageId.length > MAX_MESSAGE_ID || messageId.includes('\0')) {
+            throw new TeamChatError(400, 'INVALID_MESSAGE_ID', 'Name the newest message that was read.');
+        }
+        const { me, other } = await this._pair(businessProfileId, userId, memberId);
+        const incoming = { businessProfileId, senderId: other.userId, recipientId: me.userId };
+        const upTo = await this.prisma.businessTeamMessage.findFirst({
+            where: { id: messageId, ...incoming }, select: { id: true, createdAt: true },
+        });
+        if (!upTo) throw new TeamChatError(404, 'TEAM_MESSAGE_NOT_FOUND', 'That message is not in this conversation.');
+        // The same order the conversation is shown in: by time, then by id.
+        await this.prisma.businessTeamMessage.updateMany({
+            where: {
+                ...incoming,
+                readAt: null,
+                OR: [{ createdAt: { lt: upTo.createdAt } }, { createdAt: upTo.createdAt, id: { lte: upTo.id } }],
+            },
+            data: { readAt: this.now() },
+        });
+        return { unreadCount: await this.prisma.businessTeamMessage.count({ where: { ...incoming, readAt: null } }) };
     }
 
     async sendMessage({ businessProfileId, userId, memberId, text, requestId }) {

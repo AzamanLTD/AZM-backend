@@ -1321,6 +1321,7 @@ model BusinessTeamMessage {
   requestId         String   @db.VarChar(100)
   text              String   @db.VarChar(1000)
   createdAt         DateTime @default(now()) @db.Timestamptz(3)
+  readAt            DateTime? @db.Timestamptz(3) // when the recipient said they read it; never shown to the sender
 
   businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   sender          User            @relation("TeamMessageSender", fields: [senderId], references: [id], onDelete: Cascade)
