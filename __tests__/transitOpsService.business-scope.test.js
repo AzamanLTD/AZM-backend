@@ -153,6 +153,17 @@ describe('TransitOpsService business scoping', () => {
 });
 
 describe('Driver schedule', () => {
+    test.each(['CANCELLED', 'ARRIVED', 'COMPLETED'])('refuses a new assignment on a %s trip', async status => {
+        const prisma = {
+            businessEmployee: { findUnique: jest.fn().mockResolvedValue({ businessProfileId: 'shop', userId: 'u', role: 'DRIVER' }) },
+            transitTrip: { findFirst: jest.fn().mockResolvedValue({ status }) },
+            driverAssignment: { create: jest.fn() },
+        };
+        await expect(new TransitOpsService(prisma).assignDriver({
+            businessProfileId: 'shop', employeeId: 'driver', tripId: 'closed', assignmentDate: '2026-12-21',
+        })).rejects.toThrow('Cannot assign a driver to a closed trip.');
+        expect(prisma.driverAssignment.create).not.toHaveBeenCalled();
+    });
     const departureAt = new Date('2026-12-21T23:00:00Z');
     const arrivalAt = new Date('2026-12-22T03:00:00Z');
     test.each([true, false])('uses all active intervals across midnight (conflict %s)', async conflict => {
@@ -177,7 +188,7 @@ describe('Driver schedule', () => {
             where: {
                 businessProfileId: 'shop', employeeId: 'driver',
                 status: { in: ['ASSIGNED', 'CHECKED_IN', 'ON_DUTY'] },
-                trip: { is: { departureAt: { lt: arrivalAt }, arrivalAt: { gt: departureAt } } },
+                trip: { is: { status: { notIn: ['CANCELLED', 'ARRIVED', 'COMPLETED'] }, departureAt: { lt: arrivalAt }, arrivalAt: { gt: departureAt } } },
             },
             select: { id: true },
         });

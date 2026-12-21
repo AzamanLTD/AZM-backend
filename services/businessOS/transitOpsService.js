@@ -59,12 +59,16 @@ class TransitOpsService {
             throw new Error('Only drivers or managers can be assigned to trips.');
         }
 
+        const closedTripStatuses = ['CANCELLED', 'ARRIVED', 'COMPLETED'];
         let trip = null;
         if (tripId) {
             trip = await this.prisma.transitTrip.findFirst({
                 where: { id: tripId, businessProfileId },
             });
             if (!trip) throw new Error('Trip not found for this business.');
+            if (closedTripStatuses.includes(trip.status)) {
+                throw _status(new Error('Cannot assign a driver to a closed trip.'), 409);
+            }
         }
 
         if (vehicleId) {
@@ -83,6 +87,7 @@ class TransitOpsService {
                     employeeId,
                     status: { in: ['ASSIGNED', 'CHECKED_IN', 'ON_DUTY'] },
                     trip: { is: {
+                        status: { notIn: closedTripStatuses },
                         departureAt: { lt: trip.arrivalAt },
                         arrivalAt: { gt: trip.departureAt },
                     } },
