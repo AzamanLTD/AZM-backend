@@ -10,7 +10,6 @@ const REFUSALS = [
 const whole = (text) => (/^[1-9]\d{0,9}$/.test(text) ? Number(text) : 0);
 
 module.exports = function register(router, requirePermission, getBusinessProfileId, getPrisma) {
-    const path = '/transit/fleet/maintenance/:id/journal/:revision/receipt';
     const guard = [
         (req, res, next) => {
             res.set('Cache-Control', 'private, no-store');
@@ -34,11 +33,11 @@ module.exports = function register(router, requirePermission, getBusinessProfile
             return res.status(500).json({ success: false, message: 'Could not confirm the receipt. Refresh the journal.' });
         }
     };
-    router.get(path, ...guard, handle(view, req => ({
+    router.get('/transit/fleet/maintenance/:id/journal/:revision/receipt', ...guard, handle(view, req => ({
         version: req.query.version === undefined ? undefined : whole(req.query.version),
     })));
-    router.post(path, ...guard, uploadReceipt, handle(attach, req => ({ file: req.file })));
-    router.post(`${path}/correction`, ...guard, uploadReceipt, handle(correct, req => ({
+    router.post('/transit/fleet/maintenance/:id/journal/:revision/receipt', ...guard, uploadReceipt, handle(attach, req => ({ file: req.file })));
+    router.post('/transit/fleet/maintenance/:id/journal/:revision/receipt/correction', ...guard, uploadReceipt, handle(correct, req => ({
         file: req.file, username: req.user.username,
         expectedVersion: whole(req.body.expectedVersion), reason: req.body.reason,
     })));

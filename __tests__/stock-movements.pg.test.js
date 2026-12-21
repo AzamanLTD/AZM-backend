@@ -53,11 +53,15 @@ run('shop stock movements (PostgreSQL)', () => {
         await db.$transaction((tx) => priceService.setPrice(tx, { businessProductId: p.id, amountGhs: '20.00', confirmedByType: 'BUSINESS', confirmedById: String(owner.id) }));
         return p;
     };
-    const appOrder = (customer, product, quantity) => db.businessOrder.create({ data: {
-        businessProfileId: A.biz.id, customerId: customer.id, status: 'AWAITING_PAYMENT', orderRef: `ORD-MV-${Date.now()}-${++seq}`,
-        title: 'Rice', currency: 'GHS', amountGhs: '40.00',
-        items: { create: [{ productId: product.id, name: product.name, quantity, unitPriceGhs: '20.00', lineTotalGhs: '40.00' }] },
-    } });
+    const appOrder = (customer, product, quantity) => {
+        const unitPriceGhs = 20;
+        const total = (unitPriceGhs * quantity).toFixed(2);
+        return db.businessOrder.create({ data: {
+            businessProfileId: A.biz.id, customerId: customer.id, status: 'AWAITING_PAYMENT', orderRef: `ORD-MV-${Date.now()}-${++seq}`,
+            title: 'Rice', currency: 'GHS', amountGhs: total,
+            items: { create: [{ productId: product.id, name: product.name, quantity, unitPriceGhs: unitPriceGhs.toFixed(2), lineTotalGhs: total }] },
+        } });
+    };
     const makePO = async (items) => (await api('post', '/purchase-orders', { supplierId: supplier.id, items })).body.purchaseOrder;
     const setPO = (id, status) => api('patch', `/purchase-orders/${id}`, { status });
 
@@ -129,7 +133,7 @@ run('shop stock movements (PostgreSQL)', () => {
         expect(movements.map((m) => [m.kind, m.ref, m.lines[0].change]).sort()).toEqual([
             ['ORDER_RETURN', dropped.orderRef, 5], ['SALE_APP', dropped.orderRef, -5], ['SALE_APP', kept.orderRef, -2],
         ].sort());
-        expect(JSON.stringify(movements)).not.toMatch(new RegExp(`${buyer.username}|40\\.00|customer`, 'i'));
+        expect(JSON.stringify(movements)).not.toMatch(new RegExp(`${buyer.username}|40\\.00|100\\.00|customer`, 'i'));
     });
 
     test('3. a receipt adds its units once and says who, before and after', async () => {
