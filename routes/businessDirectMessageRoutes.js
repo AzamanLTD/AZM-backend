@@ -74,4 +74,20 @@ router.post('/send', protect, protectActive, wrap(async (req, res) => {
     res.json({ success: true, message: result.message });
 }));
 
+// POST /api/direct-messages/product-question { businessId, productId, text }
+// The signed-in customer asks a shop about a product on its public shelf.
+// The customer is always the caller; a userId in the body is not read.
+router.post('/product-question', protect, protectActive, wrap(async (req, res) => {
+    const { businessId, productId, text } = req.body || {};
+    const result = await getService(req).askAboutProduct({ user: req.user, businessId, productId, text });
+    res.json({ success: true, message: result.message });
+}));
+
+// GET /api/direct-messages/my-thread?businessId=...
+// The signed-in customer's own support thread with a business.
+router.get('/my-thread', protect, protectActive, wrap(async (req, res) => {
+    const result = await getService(req).myThread({ user: req.user, businessId: req.query.businessId });
+    res.json({ success: true, messages: result.messages });
+}));
+
 module.exports = router;
