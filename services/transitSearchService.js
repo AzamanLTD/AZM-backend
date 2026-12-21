@@ -88,6 +88,7 @@ const departureView = (trip, now) => {
             id: trip.businessProfile.id,
             name: trip.businessProfile.businessName,
             logoUrl: trip.businessProfile.logoUrl || null,
+            accentColor: trip.businessProfile.brandAccentColor || trip.businessProfile.adAccentColor || null,
         } : null,
         routeName: trip.routeName,
         origin: trip.origin,
@@ -113,7 +114,7 @@ const departureView = (trip, now) => {
 };
 
 const _include = {
-    businessProfile: { select: { id: true, businessName: true, logoUrl: true } },
+    businessProfile: { select: { id: true, businessName: true, logoUrl: true, brandAccentColor: true, adAccentColor: true } },
     vehicle: { select: { type: true, make: true, model: true, imageUrl: true, capacity: true, seatMap: { select: { layout: true } } } },
 };
 

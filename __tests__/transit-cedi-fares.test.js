@@ -19,7 +19,7 @@ const trip = (over = {}) => ({
     departureAt: new Date('2026-12-24T06:00:00Z'), arrivalAt: new Date('2026-12-24T10:30:00Z'),
     metadata: { tierFaresGhs: { VIP: '180', ECONOMY: '95.5' } },
     vehicle: { type: 'BUS', capacity: 4, seatMap: { layout: LAYOUT } },
-    businessProfile: { id: 'bp', businessName: 'VIP Jeoun', logoUrl: null },
+    businessProfile: { id: 'bp', businessName: 'VIP Jeoun', logoUrl: null, brandAccentColor: '#126495' },
     ...over,
 });
 
@@ -74,7 +74,7 @@ describe('search shapes', () => {
         const now = new Date('2026-12-24T05:00:00Z');
         const view = search.departureView(trip(), now);
         expect(view).toMatchObject({
-            operator: { name: 'VIP Jeoun' }, durationMins: 270, departsInMins: 60,
+            operator: { name: 'VIP Jeoun', accentColor: '#126495' }, durationMins: 270, departsInMins: 60,
             fare: { currency: 'GHS', fromGhs: '95.50' }, bookable: true,
         });
         expect(search.departureView(trip({ arrivalAt: null }), now).durationMins).toBeNull();
