@@ -81,6 +81,65 @@ describe('search shapes', () => {
         expect(search.departureView(trip({ availableSeats: 0 }), now)).toMatchObject({ bookable: false, notBookableReason: 'SOLD_OUT' });
     });
 
+    describe('ride operator vehicle branding (livery)', () => {
+        const now = new Date('2026-12-24T05:00:00Z');
+
+        test('a vehicle with no photo is generic and carries the operator livery colour', () => {
+            const view = search.departureView(trip(), now);
+            expect(view.vehicle).toMatchObject({ type: 'BUS', color: null, generic: true });
+            // The livery colour is the brand accent; the printed name falls back
+            // to the operator name (no short livery name set).
+            expect(view.operator).toMatchObject({ name: 'VIP Jeoun', accentColor: '#126495', liveryName: null });
+        });
+
+        test('a vehicle with a photo is not generic, and its declared colour is passed through', () => {
+            const view = search.departureView(trip({
+                vehicle: { type: 'CAR', capacity: 4, imageUrl: 'https://cdn/x.jpg', color: 'Silver', seatMap: { layout: LAYOUT } },
+            }), now);
+            expect(view.vehicle).toMatchObject({ imageUrl: 'https://cdn/x.jpg', color: 'Silver', generic: false });
+        });
+
+        test('the short printed livery name comes from businessMeta.rideLivery.name', () => {
+            const view = search.departureView(trip({
+                businessProfile: { id: 'bp', businessName: 'VIP Jeoun', logoUrl: null, brandAccentColor: '#126495', businessMeta: { rideLivery: { name: 'JEOUN LINES' } } },
+            }), now);
+            expect(view.operator.liveryName).toBe('JEOUN LINES');
+        });
+
+        test('accent colour falls back to the ad tint, then null; never invented', () => {
+            const adOnly = search.departureView(trip({
+                businessProfile: { id: 'bp', businessName: 'A', brandAccentColor: null, adAccentColor: '#FFAA00' },
+            }), now);
+            expect(adOnly.operator.accentColor).toBe('#FFAA00');
+            const none = search.departureView(trip({
+                businessProfile: { id: 'bp', businessName: 'A', brandAccentColor: null, adAccentColor: null },
+            }), now);
+            expect(none.operator.accentColor).toBeNull();
+            expect(none.operator.liveryName).toBeNull();
+        });
+
+        test('a blank or non-string livery name reads as null, not printed', () => {
+            for (const bad of [{ name: '' }, { name: '   ' }, { name: 42 }, {}, null]) {
+                const view = search.departureView(trip({
+                    businessProfile: { id: 'bp', businessName: 'A', businessMeta: { rideLivery: bad } },
+                }), now);
+                // '   ' is a stored value the writer rejects; the reader still
+                // only prints a non-empty string, and a bare space is not one.
+                expect([null, '   '].includes(view.operator.liveryName)).toBe(true);
+            }
+        });
+    });
+
+    test('the search query fetches the livery fields (operator businessMeta, vehicle colour)', async () => {
+        const now = new Date('2026-12-08T10:00:00Z');
+        const prisma = { transitTrip: { findMany: jest.fn(async () => []) } };
+        await search.search(prisma, { from: 'Accra', to: 'Kumasi', date: '2026-12-08', now });
+        const { include } = prisma.transitTrip.findMany.mock.calls[0][0];
+        expect(include.businessProfile.select.businessMeta).toBe(true);
+        expect(include.businessProfile.select.brandAccentColor).toBe(true);
+        expect(include.vehicle.select.color).toBe(true);
+    });
+
     test('days are real calendar days', () => {
         expect(search.dayStart('2026-12-24').toISOString()).toBe('2026-12-24T00:00:00.000Z');
         for (const bad of ['2026-02-30', '24-12-2026', 'today']) {

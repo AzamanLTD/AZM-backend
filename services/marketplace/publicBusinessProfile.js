@@ -20,6 +20,9 @@ function toPublicBusinessMeta(meta) {
     if (Array.isArray(meta.showcaseUrls)) {
         publicMeta.showcaseUrls = meta.showcaseUrls.filter((url) => typeof url === 'string').slice(0, 20);
     }
+    if (meta.rideLivery && typeof meta.rideLivery === 'object' && typeof meta.rideLivery.name === 'string' && meta.rideLivery.name.length) {
+        publicMeta.rideLivery = { name: meta.rideLivery.name };
+    }
     if (meta.penaltyPolicy && typeof meta.penaltyPolicy === 'object') {
         const penaltyPct = Number(meta.penaltyPolicy.penaltyPct);
         const gracePeriodMins = Number(meta.penaltyPolicy.gracePeriodMins);

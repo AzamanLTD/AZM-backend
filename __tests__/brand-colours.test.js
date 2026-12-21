@@ -69,6 +69,47 @@ describe('businessService.updateBusinessProfile: brand colours', () => {
   });
 });
 
+describe('businessService.updateBusinessProfile: Ride livery name', () => {
+    test('stores a trimmed short name inside businessMeta and surfaces it as rideLiveryName', async () => {
+        const out = await patch(fakePrisma({}), { rideLiveryName: '  Jeoun Lines  ' });
+        expect(out.businessMeta.rideLivery).toEqual({ name: 'Jeoun Lines' });
+        expect(out.rideLiveryName).toBe('Jeoun Lines');
+    });
+
+    test('null or an empty/whitespace name clears it back to unset', async () => {
+        for (const blank of [null, '', '   ']) {
+            const out = await patch(fakePrisma({ businessMeta: { rideLivery: { name: 'Old' } } }), { rideLiveryName: blank });
+            expect(out.businessMeta.rideLivery).toBeUndefined();
+            expect(out.rideLiveryName).toBeNull();
+        }
+    });
+
+    test('a name over 24 characters is a 400 and nothing is written', async () => {
+        const prisma = fakePrisma({ businessName: 'Keep' });
+        await expect(patch(prisma, { rideLiveryName: 'x'.repeat(25) })).rejects.toMatchObject({ name: 'ProfileValidationError', statusCode: 400 });
+        expect((await prisma.businessProfile.findUnique()).businessName).toBe('Keep');
+    });
+
+    test.each([42, true, {}, []])('a non-string %p is refused with a 400', async (bad) => {
+        await expect(patch(fakePrisma({}), { rideLiveryName: bad })).rejects.toMatchObject({ name: 'ProfileValidationError', statusCode: 400 });
+    });
+
+    test('it coexists with escrow and brand colours in one PATCH without dropping either', async () => {
+        const out = await patch(fakePrisma({ businessMeta: { escrowProtection: { enabled: true } } }), {
+            rideLiveryName: 'Metro', offerEscrowProtection: false, brandAccentColor: '#1E6FD9',
+        });
+        expect(out.businessMeta.rideLivery).toEqual({ name: 'Metro' });
+        expect(out.businessMeta.escrowProtection).toEqual({ enabled: false });
+        expect(out.brandAccentColor).toBe('#1E6FD9');
+    });
+
+    test('other businessMeta content is preserved when the livery name changes', async () => {
+        const out = await patch(fakePrisma({ businessMeta: { showcaseUrls: ['a'], rideLivery: { name: 'Old' } } }), { rideLiveryName: 'New' });
+        expect(out.businessMeta.showcaseUrls).toEqual(['a']);
+        expect(out.businessMeta.rideLivery).toEqual({ name: 'New' });
+    });
+});
+
 describe('PATCH /api/business/profile controller', () => {
   const ctrl = require('../controllers/businessController');
   const actorModule = require('../services/businessActor');
