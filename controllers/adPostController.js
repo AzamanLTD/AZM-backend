@@ -1,6 +1,7 @@
 const logger = require('../src/config/logger');
 const { createAdPost, removeAdPost, getActiveAds, getFeedAds } = require('../services/businessAdService');
 const { kybGate } = require('../middleware/kybGateMiddleware');
+const { AdPostError } = require('../services/marketplace/adPostService');
 
 // Posting an ad is publishing marketing for the business.
 const AD_WORK = ['marketing.publish'];
@@ -34,7 +35,16 @@ exports.create = async (req, res) => {
             durationHours: req.body.durationHours,
         });
         res.status(201).json(result);
-    } catch (err) { res.status(400).json({ success: false, message: err.message }); }
+    } catch (err) {
+        // A refusal the business can fix carries its own status and code;
+        // nothing was written. Anything else is ours: the transaction rolled
+        // back, so nothing was saved, and the internal message stays here.
+        if (err instanceof AdPostError) {
+            return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        }
+        logger.error({ err }, 'Ad post creation failed');
+        res.status(500).json({ success: false, code: 'AD_POST_FAILED', message: 'The ad could not be posted. Nothing was saved.' });
+    }
 };
 
 exports.remove = async (req, res) => {

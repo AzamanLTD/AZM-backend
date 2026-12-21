@@ -30,8 +30,8 @@ const VICTIMS_BIZ = 'biz-victim';
 
 function app({ staffPermissions = ['marketing.publish'], victim = {} } = {}) {
     const businesses = [
-        { id: ATTACKERS_BIZ, userId: ATTACKER, businessName: 'Attacker Ltd', kybStatus: 'VERIFIED', isSuspended: false, logoUrl: null, createdAt: new Date('2026-01-01') },
-        { id: VICTIMS_BIZ, userId: VICTIM, businessName: 'Victim Ltd', kybStatus: 'VERIFIED', isSuspended: false, logoUrl: null, createdAt: new Date('2026-01-01'), ...victim },
+        { id: ATTACKERS_BIZ, userId: ATTACKER, businessName: 'Attacker Ltd', kybStatus: 'VERIFIED', isSuspended: false, logoUrl: 'https://res.cloudinary.com/azaman/image/upload/business/logos/logo.png', createdAt: new Date('2026-01-01') },
+        { id: VICTIMS_BIZ, userId: VICTIM, businessName: 'Victim Ltd', kybStatus: 'VERIFIED', isSuspended: false, logoUrl: 'https://res.cloudinary.com/azaman/image/upload/business/logos/logo.png', createdAt: new Date('2026-01-01'), ...victim },
     ];
     const created = [];
     const pick = (row, select) => (row && select ? Object.fromEntries(Object.keys(select).map((k) => [k, row[k]])) : row || null);

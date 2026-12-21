@@ -272,7 +272,8 @@ exports.deleteAdPost = async (req, res) => {
         });
         if (!post) return res.status(404).json({ success: false, message: 'Ad post not found.' });
 
-        await prisma.businessAdPost.delete({ where: { id } });
+        const AdPostService = require('../services/marketplace/adPostService');
+        await new AdPostService(prisma).deleteAdPost(id, post.businessProfileId);
 
         return res.status(200).json({
             success: true,
