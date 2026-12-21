@@ -78,7 +78,29 @@ async function resolveSelectedBusiness(prisma, userId, businessProfileId) {
     return null;
 }
 
+// The picker exposes public workplace labels only. Shift state stays on
+// my-dashboard and is resolved again for the selected employment.
+async function listWorkplaces(prisma, userId) {
+    const jobs = await prisma.businessEmployee.findMany({
+        where: { userId, status: 'ACTIVE' },
+        orderBy: employmentOrder(),
+        select: {
+            role: true, title: true,
+            businessProfile: { select: { id: true, businessName: true, category: true } },
+        },
+    });
+    const verticals = { FOOD_BEVERAGE: 'Eat', RETAIL: 'Shop', HOSPITALITY: 'Stay',
+        LOGISTICS: 'Ride', FUEL: 'Fuel' };
+    return jobs.map(({ role, title, businessProfile: profile }) => ({
+        id: profile.id, businessName: profile.businessName,
+        vertical: verticals[profile.category] ?? '\u2014',
+        highestRole: role === 'MANAGER',
+        roleLabel: title?.trim() || role.charAt(0) + role.slice(1).toLowerCase(),
+    }));
+}
+
 module.exports = {
+    listWorkplaces,
     BUSINESS_HEADER,
     employmentOrder,
     requestedBusinessIdOf,

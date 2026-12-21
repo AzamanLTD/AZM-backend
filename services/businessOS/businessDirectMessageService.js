@@ -27,6 +27,8 @@
 'use strict';
 
 const { resolveBusinessContext, resolvePermissions } = require('../../middleware/requirePermission');
+const { PROFILE_SELECT, resolveExperience } = require('../marketplace/merchantExperience');
+const { onShelfWhere } = require('../shopShelvesService');
 
 // Customer chats are private. The owner and full-access admins read them;
 // an employee needs this right (every active employee could read every chat).
@@ -45,6 +47,18 @@ const parseUserId = (value, field = 'userId') => {
     if (!Number.isInteger(n) || n < 1) throw fail(400, 'INVALID_INPUT', `${field} must be a valid user id.`);
     return n;
 };
+
+const requireId = (value, field) => {
+    if (typeof value !== 'string' || !value.trim()) throw fail(400, 'INVALID_INPUT', `${field} required`);
+    return value.trim();
+};
+
+// A product name can be 200 characters, the length of the inbox preview.
+// Shortened so the start of the question still shows there.
+const PRODUCT_LABEL_MAX = 80;
+
+// What the customer app receives: no user ids.
+const customerMessage = ({ id, text, senderType, createdAt }) => ({ id, text, senderType, createdAt });
 
 class BusinessDirectMessageService {
     constructor(prisma, io = null) {
@@ -104,7 +118,11 @@ class BusinessDirectMessageService {
     }
 
     _conversationSummary(conv, viewerId) {
-        const other = conv.participantAId === viewerId ? conv.participantB : conv.participantA;
+        // A colleague opening this inbox may be neither participant. A support
+        // thread always addresses the customer in B, including when the owner
+        // opened it on the shop's behalf. Legacy rows have no fixed ordering.
+        const other = conv.channel === 'CUSTOMER_SUPPORT' || conv.participantAId === viewerId
+            ? conv.participantB : conv.participantA;
         return {
             id: conv.conversationId,
             user: {
@@ -137,7 +155,10 @@ class BusinessDirectMessageService {
             throw fail(403, 'NO_BUSINESS_CONTEXT', 'No business context found for this account.');
         }
         const conversations = await this.prisma.businessConversation.findMany({
-            where: { businessProfileId: context.businessProfileId },
+            where: {
+                businessProfileId: context.businessProfileId,
+                OR: [{ channel: 'CUSTOMER_SUPPORT' }, { channel: null }],
+            },
             include: {
                 // NOTE: User has profilePictureUrl — the legacy code selected a
                 // nonexistent avatarUrl, which made the inbox 500 at runtime.
@@ -254,7 +275,8 @@ class BusinessDirectMessageService {
 
     // The one support thread between a business and a customer, created if
     // there is none. Serialized per business: concurrent creators converge.
-    async _ensureSupportThread(bizId, targetUserId, { openerId, createdById }) {
+    // supportOnly: never attach to a legacy (channel NULL) row; refuse instead.
+    async _ensureSupportThread(bizId, targetUserId, { openerId, createdById, supportOnly = false }) {
         return this.prisma.$transaction(async (tx) => {
             // Row lock on the business: concurrent creators converge.
             const locked = await tx.$queryRawUnsafe(
@@ -280,7 +302,9 @@ class BusinessDirectMessageService {
                 },
                 orderBy: { createdAt: 'asc' },
             });
-            if (!existing) {
+            if (!existing && supportOnly) {
+                await this._refuseLegacyThread(tx, bizId, targetUserId);
+            } else if (!existing) {
                 existing = await tx.businessConversation.findFirst({
                     where: {
                         businessProfileId: bizId,
@@ -345,6 +369,86 @@ class BusinessDirectMessageService {
             throw fail(403, 'FORBIDDEN', 'Not authorized to message this business conversation.');
         }
         return this._appendMessage({ conv, senderId: user.id, content, viewerIsStaff: false });
+    }
+
+    // A legacy row (channel NULL) does not say whether it is a customer or a
+    // staff conversation. The customer product surface neither reads it nor
+    // opens a second thread beside it, which would hide its history from the
+    // portal (the staff read is canonical-first).
+    async _refuseLegacyThread(db, businessProfileId, userId) {
+        const legacy = await db.businessConversation.findFirst({
+            where: {
+                businessProfileId,
+                channel: null,
+                OR: [{ participantAId: userId }, { participantBId: userId }],
+            },
+            select: { id: true },
+        });
+        if (legacy) {
+            throw fail(409, 'SUPPORT_THREAD_AMBIGUOUS', 'You have an older conversation with this store that cannot be continued here.');
+        }
+    }
+
+    // POST /product-question: a customer asks a shop about a product on its
+    // public shelf. The caller is always the customer. This is the customer
+    // counterpart of guestOpensThread: the product is the reason the caller
+    // may open the support thread, and the business side of it is the owner.
+    async askAboutProduct({ user, businessId, productId, text }) {
+        const bizId = requireId(businessId, 'businessId');
+        const itemId = requireId(productId, 'productId');
+        const question = requireId(text, 'Message text').slice(0, 4000);
+
+        const business = await this.prisma.businessProfile.findUnique({
+            where: { id: bizId },
+            select: { ...PROFILE_SELECT, userId: true, isSuspended: true },
+        });
+        // A shop is a business the app opens into the Shop experience.
+        if (!business || business.isSuspended || resolveExperience(business).vertical !== 'RETAIL') {
+            throw fail(404, 'STORE_NOT_FOUND', 'Store not found.');
+        }
+        if (business.userId === user.id) {
+            throw fail(403, 'OWN_STORE', 'You cannot send a question to your own store.');
+        }
+        const product = await this.prisma.businessProduct.findFirst({
+            where: onShelfWhere(bizId, { id: itemId }),
+            select: { name: true },
+        });
+        if (!product) throw fail(404, 'PRODUCT_NOT_FOUND', 'This product is not in the shop.');
+
+        const conv = await this._ensureSupportThread(bizId, user.id, {
+            openerId: business.userId, createdById: user.id, supportOnly: true,
+        });
+        // The portal shows only the text, so the text names the product.
+        const label = product.name.length > PRODUCT_LABEL_MAX
+            ? `${product.name.slice(0, PRODUCT_LABEL_MAX - 1).trimEnd()}…`
+            : product.name;
+        const { message } = await this._appendMessage({
+            conv, senderId: user.id, content: `About ${label}: ${question}`, viewerIsStaff: false,
+        });
+        return { message: customerMessage(message) };
+    }
+
+    // GET /my-thread: the caller's own support thread with a business. It
+    // stays readable after a product is unlisted or the store is suspended.
+    async myThread({ user, businessId }) {
+        const bizId = requireId(businessId, 'businessId');
+        const business = await this.prisma.businessProfile.findUnique({ where: { id: bizId }, select: { userId: true } });
+        if (!business) throw fail(404, 'STORE_NOT_FOUND', 'Store not found.');
+        if (business.userId === user.id) throw fail(403, 'OWN_STORE', 'Read your store messages in the business inbox.');
+
+        const conv = await this.prisma.businessConversation.findFirst({
+            where: { businessProfileId: bizId, channel: 'CUSTOMER_SUPPORT', participantBId: user.id },
+            orderBy: { createdAt: 'asc' },
+        });
+        if (!conv) {
+            await this._refuseLegacyThread(this.prisma, bizId, user.id);
+            return { messages: [] };
+        }
+        const messages = await this.prisma.message.findMany({
+            where: { conversationId: conv.conversationId },
+            orderBy: { createdAt: 'asc' },
+        });
+        return { messages: messages.map((msg) => customerMessage(this._messageSummary(msg, user.id, false))) };
     }
 
     // One transaction: the message AND the conversation preview commit together.

@@ -90,6 +90,10 @@ describe('the decisions the owner named', () => {
         ['POST', '/api/susu/groups/5/contract', DENY],
         ['POST', '/api/chat/send', ALLOW], ['POST', '/api/auth/logout', ALLOW], ['POST', '/api/users/me/deletion-request/cancel', ALLOW],
         ['POST', '/api/business-os/orders/5/refund', ALLOW], ['POST', '/api/reservations/5/cancel', ALLOW], ['POST', '/api/reservations/5/confirm', ALLOW],
+        ['POST', '/api/external-payments', DENY], ['PUT', '/api/external-payments/method', DENY],
+        ['PUT', '/api/external-payments/shop/business/b1/grant', DENY], ['POST', '/api/external-payments/shop/orders/o1/accept', DENY],
+        ['POST', '/api/external-payments/p1/proof', ALLOW], ['POST', '/api/external-payments/p1/review', ALLOW],
+        ['POST', '/api/external-payments/shop/orders/o1/proof', ALLOW], ['POST', '/api/external-payments/shop/orders/o1/review', ALLOW],
         ['POST', '/api/trades/dispute', ALLOW], ['POST', '/api/p2p/complete', ALLOW], ['POST', '/api/escrow/satisfy', ALLOW],
         ['PATCH', '/api/orders/5/status', ALLOW], ['POST', '/api/wallet/withdraw', ALLOW], ['POST', '/api/payment-requests/5/decline', ALLOW],
     ])('%s %s is %s', (method, p, expected) => {

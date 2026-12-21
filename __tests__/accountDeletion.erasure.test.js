@@ -17,6 +17,7 @@ function seeded(extra = {}) {
         refreshToken: [{ id: 'r1', userId: 10 }, { id: 'r2', userId: 11 }],
         notification: [{ id: 'n1', userId: 10 }, { id: 'n2', userId: 11 }],
         contact: [{ id: 'c1', userId: 10, savedUserId: 11 }, { id: 'c2', userId: 11, savedUserId: 10 }, { id: 'c3', userId: 11, savedUserId: 11 }],
+        rideSearchHistory: [{ ownerId: 10, routes: [{ from: 'Ho' }] }, { ownerId: 11, routes: [{ to: 'Accra' }] }],
         savedMomoAccount: [{ id: 'm1', userId: 10, phoneNumber: '+233200000000' }],
         directMessage: [
             { id: 'd1', senderId: 10, receiverId: 11, content: 'hello Kofi', mediaUrl: 'x.png', deletedAt: null },
@@ -68,6 +69,7 @@ describe('eraseAccount', () => {
         expect(prisma.tables.notification.map((r) => r.id)).toEqual(['n2']);
         expect(prisma.tables.contact.map((r) => r.id)).toEqual(['c3']); // theirs and the ones that saved them, not an unrelated one
         expect(prisma.tables.savedMomoAccount).toHaveLength(0);
+        expect(prisma.tables.rideSearchHistory).toEqual([{ ownerId: 11, routes: [{ to: 'Accra' }] }]);
         const dms = Object.fromEntries(prisma.tables.directMessage.map((m) => [m.id, m]));
         expect(dms.d1.content).toBe('');
         expect(dms.d1.mediaUrl).toBeNull();

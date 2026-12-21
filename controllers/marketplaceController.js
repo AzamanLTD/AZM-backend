@@ -132,6 +132,28 @@ exports.businessCheckIn = async (req, res) => {
 
 // ── TRANSIT TRIPS + SEAT BOOKING ─────────────────────────────────────────────
 
+const { operatorSelect, tripBranding } = require('../services/transitSearchService');
+const transitTripInclude = {
+    vehicle: { select: { id: true, type: true, make: true, model: true, imageUrl: true, color: true, driverName: true, driverPhotoUrl: true } },
+    businessProfile: { select: operatorSelect },
+    _count: { select: { bookings: true } },
+};
+
+function publicTransitTrip(trip) {
+    const fares = require('../services/transitFares');
+    const cedi = fares.ghsOrNull(trip.fareGhs);
+    const { operator, vehicle } = tripBranding(trip);
+    // Older clients read businessProfile. Never serialize the settings used to build the livery.
+    const businessProfile = operator && { id: operator.id, businessName: operator.name, logoUrl: operator.logoUrl };
+    return {
+        ...trip, metadata: undefined, businessProfile, operator,
+        vehicle: vehicle && {
+            ...vehicle, id: trip.vehicle.id, driverName: trip.vehicle.driverName, driverPhotoUrl: trip.vehicle.driverPhotoUrl,
+        },
+        fareGhs: cedi ? cedi.toFixed(2) : null, fare: fares.fareSummary(trip),
+    };
+}
+
 // GET /api/marketplace/transit/trips — list trips for a business
 exports.listTransitTrips = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -146,12 +168,9 @@ exports.listTransitTrips = async (req, res) => {
             where,
             orderBy: { departureAt: 'asc' },
             take: 50,
-            include: {
-                vehicle: { select: { id: true, type: true, make: true, model: true, imageUrl: true, driverName: true, driverPhotoUrl: true } },
-                _count: { select: { bookings: true } }
-            }
+            include: transitTripInclude,
         });
-        return res.status(200).json({ success: true, trips });
+        return res.status(200).json({ success: true, trips: trips.map(publicTransitTrip) });
     } catch (err) {
         return res.status(500).json({ success: false, message: err.message });
     }
@@ -165,19 +184,10 @@ exports.getTransitTrip = async (req, res) => {
     try {
         const trip = await prisma.transitTrip.findUnique({
             where: { id: String(req.params.id) },
-            include: {
-                vehicle: { select: { id: true, type: true, make: true, model: true, imageUrl: true, driverName: true, driverPhotoUrl: true } },
-                businessProfile: { select: { id: true, businessName: true, logoUrl: true } },
-                _count: { select: { bookings: true } },
-            },
+            include: transitTripInclude,
         });
         if (!trip) return res.status(404).json({ success: false, code: 'NOT_FOUND', message: 'Trip not found.' });
-        const fares = require('../services/transitFares');
-        const cedi = fares.ghsOrNull(trip.fareGhs);
-        return res.status(200).json({
-            success: true,
-            trip: { ...trip, metadata: undefined, fareGhs: cedi ? cedi.toFixed(2) : null, fare: fares.fareSummary(trip) },
-        });
+        return res.status(200).json({ success: true, trip: publicTransitTrip(trip) });
     } catch (err) {
         logger.error({ err }, '[getTransitTrip]');
         return res.status(500).json({ success: false, message: 'Could not load the trip.' });

@@ -160,6 +160,23 @@ async function startWorkers(app, {
     await register('store-rewards-draw', '5 * * * *', () => storeRewardsWorker._drawTick());
     await register('store-rewards-reconcile', '*/10 * * * *', () => storeRewardsWorker._reconcileTick());
 
+    // Unpaid orders past their window are cancelled and the customer told why
+    // (services/orderExpiryService; windows are settings). Every minute is cheap:
+    // the scan is indexed on status and each cancel is a conditional claim.
+    const { sweepUnpaidOrders } = require('../../services/orderExpiryService');
+    await register('order-expiry', String(60 * 1000), async () => {
+        const r = await sweepUnpaidOrders(prisma, { io, notificationService });
+        if (r.cancelled || r.errors) logger.info({ r }, 'OrderExpiry: sweep complete');
+    });
+
+    // Stay requests the hotel did not answer, or guests who did not pay, in time
+    // (services/bookingExpiryService; windows are settings).
+    const { sweepPendingStays } = require('../../services/bookingExpiryService');
+    await register('stay-expiry', String(60 * 1000), async () => {
+        const r = await sweepPendingStays(prisma, { notificationService });
+        if (r.released || r.errors) logger.info({ r }, 'StayExpiry: sweep complete');
+    });
+
     const webhookDispatcher = require('../../services/webhookDispatcher');
     await register('webhook-retry', '*/2 * * * *', async () => {
         const count = await webhookDispatcher.processRetryQueue();

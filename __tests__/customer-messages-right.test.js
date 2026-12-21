@@ -64,3 +64,18 @@ test('roles that talk to customers get it by default; kitchen and housekeeping d
     expect(ROLE_TEMPLATES.MARKETER.permissions).toContain('customers.messages');
     expect(ROLE_TEMPLATES.FRONT_DESK.permissions).toContain('customers.messages');
 });
+
+test('a colleague answering a product question sees the customer, not the owner who opened the thread', async () => {
+    employeeOf('bp-1');
+    resolvePermissions.mockResolvedValue(['customers.messages']);
+    prisma.businessConversation.findMany.mockResolvedValueOnce([{
+        conversationId: 'c', channel: 'CUSTOMER_SUPPORT', participantAId: 7, participantBId: 42,
+        participantA: { id: 7, username: 'Owner' }, participantB: { id: 42, username: 'Customer' },
+        lastMessagePreview: 'About Tee: Size?',
+    }]);
+    const inbox = await svc().businessInbox({ user: { id: 31 } });
+    expect(inbox.conversations[0].user).toMatchObject({ id: 42, name: 'Customer' });
+    expect(prisma.businessConversation.findMany.mock.calls[0][0].where).toEqual({
+        businessProfileId: 'bp-1', OR: [{ channel: 'CUSTOMER_SUPPORT' }, { channel: null }],
+    });
+});

@@ -260,6 +260,10 @@ jobs:
         run: node infra/install-store-rewards-apply-overlay.js
       - name: Install early access overlay
         run: node infra/install-early-access-overlay.js
+      - name: Install order expiry overlay
+        run: node infra/install-order-expiry-overlay.js
+      - name: Install booking expiry overlay
+        run: node infra/install-booking-expiry-overlay.js
       - name: Install account deletion overlay
         run: node infra/install-account-deletion-overlay.js
 

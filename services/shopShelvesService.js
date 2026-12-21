@@ -380,6 +380,7 @@ module.exports = {
     SHELF_DEFAULT,
     SHELF_MAX,
     MORE_SHELF_NAME,
+    onShelfWhere,
     optionNames,
     shelfProduct,
     wallFilters,
