@@ -24,7 +24,7 @@ const { TimeOffService } = require('../services/businessOS/timeOffService');
 const { HotelOpsService } = require('../services/businessOS/hotelOpsService');
 const { RestaurantOpsService } = require('../services/businessOS/restaurantOpsService');
 const { TransitOpsService } = require('../services/businessOS/transitOpsService');
-const { EmployeeFeedbackService } = require('../services/businessOS/employeeFeedbackService');
+const { EmployeeFeedbackService, withoutHiddenGiver } = require('../services/businessOS/employeeFeedbackService');
 const { BusinessGroupService } = require("../services/businessOS/businessGroupService");
 const { OWN_EMPLOYEE_OMIT } = require('../services/businessOS/employeeFields');
 const { findCurrentEmployment, requestedBusinessIdOf, listWorkplaces } = require('../services/businessSelection');
@@ -1747,7 +1747,8 @@ router.get('/feedback', requirePermission('feedback.view'), wrap(async (req, res
 // anyone with feedback.give could file feedback as a colleague. A body
 // naming someone else is refused; a caller with no staff record here (the
 // owner, an admin looking in) cannot give staff feedback, since a giver must
-// be a member of staff (EmployeeFeedback.giverEmployeeId).
+// be a member of staff (EmployeeFeedback.giverEmployeeId). isAnonymous (true or
+// false, false when left out) keeps that name out of every answer.
 router.post('/feedback', requirePermission('feedback.give'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
@@ -1763,7 +1764,7 @@ router.post('/feedback', requirePermission('feedback.give'), wrap(async (req, re
         return res.status(403).json({ success: false, code: 'FEEDBACK_GIVER_NOT_YOU', message: 'You can only give feedback as yourself.' });
     }
     const feedback = await svc.feedbackService.createFeedback({ ...req.body, fromEmployeeId: own.id, businessProfileId: bpId });
-    res.status(201).json({ success: true, feedback });
+    res.status(201).json({ success: true, feedback: withoutHiddenGiver(feedback) });
 }));
 
 router.get('/feedback/for/:employeeId', requirePermission('feedback.view'), wrap(async (req, res) => {
@@ -1776,7 +1777,7 @@ router.get('/feedback/for/:employeeId', requirePermission('feedback.view'), wrap
 router.get('/feedback/by/:employeeId', requirePermission('feedback.view'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const feedback = await svc.feedbackService.getFeedbackByEmployee(req.params.employeeId, bpId);
+    const feedback = await svc.feedbackService.getFeedbackByEmployee(req.params.employeeId, bpId, req.user.id);
     res.json({ success: true, feedback });
 }));
 

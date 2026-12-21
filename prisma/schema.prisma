@@ -6199,6 +6199,10 @@ model EmployeeFeedback {
   tags    FeedbackTag[]
   comment String?       @db.VarChar(500)
 
+  // true: the giver asked not to be named. null: given before the choice was
+  // stored, so unknown; only false may name the giver.
+  isAnonymous Boolean?
+
   // Period this feedback covers
   periodStart DateTime
   periodEnd   DateTime

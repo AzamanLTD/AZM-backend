@@ -12,6 +12,7 @@ const ledger = require('../ledgerService');
 const logger = require('../../src/config/logger');
 const { PrismaClient, Prisma } = require('@prisma/client');
 const { EwaService } = require('./ewaService');
+const { withoutHiddenGiver } = require('./employeeFeedbackService');
 const { findActiveEmployment } = require('../businessSelection');
 const { EMPLOYEE_ROLE_TEMPLATES, normalizePermissions, ASSIGNABLE_EMPLOYEE_ROLES, ALL_PERMISSION_KEYS } = require('../../config/permissionTemplates');
 const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT, employeeOmit, holdsPayRight, answerOmit } = require('./employeeFields');
@@ -831,7 +832,7 @@ class EmployeeService {
             } : null,
             salaryInfo,
             ewaAvailable: Math.max(0, ewaAvailable),
-            recentFeedback,
+            recentFeedback: recentFeedback.map(withoutHiddenGiver),
         };
     }
 
