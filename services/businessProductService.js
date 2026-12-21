@@ -183,10 +183,12 @@ const UPDATABLE_FIELDS = new Set([
     'media',
 ]);
 
+// arm runs from the shoulder point over the bent elbow to the wrist; shoulder
+// is the breadth across the back; upperArm and thigh are circumferences.
 const BODY_POINTS = new Map([
-    ['shirts', ['chest', 'waist']],
-    ['trousers', ['waist', 'hips', 'inseam']],
-    ['dresses', ['chest', 'waist', 'hips']],
+    ['shirts', ['chest', 'waist', 'shoulder', 'arm', 'upperArm']],
+    ['trousers', ['waist', 'hips', 'inseam', 'thigh']],
+    ['dresses', ['chest', 'waist', 'hips', 'shoulder', 'arm', 'upperArm']],
     ['shoes', ['length', 'width']],
 ]);
 

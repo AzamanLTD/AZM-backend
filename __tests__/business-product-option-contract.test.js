@@ -139,6 +139,23 @@ describe('merchant body ranges', () => {
         const size = { kind: 'shoes', mm: { length: [250, 264], width: [100, 110] } };
         await expect(save({ ...size, unused: true })).resolves.toEqual(size);
     });
+    test.each([
+        { kind: 'shirts', mm: { chest: [905, 990], shoulder: [400, 440], arm: [580, 620], upperArm: [280, 330] } },
+        { kind: 'dresses', mm: { hips: [950, 1010], shoulder: [370, 400], arm: [550, 590], upperArm: [260, 300] } },
+        { kind: 'trousers', mm: { waist: [760, 810], thigh: [540, 590] } },
+        { kind: 'shirts', mm: { chest: [905, 990], waist: [760, 810] } },
+    ])('keeps every supported clothing range %j', async size => {
+        await expect(save(size)).resolves.toEqual(size);
+    });
+    test.each([
+        { kind: 'shirts', mm: { thigh: [540, 590] } },
+        { kind: 'trousers', mm: { arm: [580, 620] } },
+        { kind: 'dresses', mm: { thigh: [540, 590] } },
+        { kind: 'shoes', mm: { upperArm: [280, 330] } },
+        { kind: 'shirts', mm: { shoulder: [440, 400] } },
+    ])('rejects a measurement that does not fit the category %j', async size => {
+        await expect(save(size)).rejects.toThrow(/measurement range/);
+    });
     test.each([{ length: [262, 240] }, { length: [0, 268] }, { chest: [100, 210] }, { width: [22.5, 100] }])(
         'rejects an invalid shoe range %j', async mm => {
             await expect(save({ kind: 'shoes', mm })).rejects.toThrow(/measurement range/);
