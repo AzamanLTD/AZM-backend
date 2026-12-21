@@ -639,6 +639,7 @@ enum AzmBidStatus {
 // =============================================================================
 
 model User {
+  externalReceivingMethod ExternalReceivingMethod?
   id       Int    @id @default(autoincrement())
   earlyAccessSignups EarlyAccessSignup[] @relation("EarlyAccessSignups")
   savedAddresses CustomerAddress[] @relation("CustomerAddresses")
@@ -2257,6 +2258,7 @@ model OperationalExpense {
 // =============================================================================
 
 model Friendship {
+  externalPayments ExternalPayment[]
   id          String           @id @default(uuid())
   requesterId Int
   addresseeId Int
@@ -9123,4 +9125,45 @@ model UnresolvedInboundFund {
 
   @@unique([source, providerRef, outputRef])
   @@index([status, createdAt])
+}
+
+model ExternalReceivingMethod {
+  ownerId   Int      @id
+  owner     User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  revision  String   @unique
+  details   String
+  updatedAt DateTime @default(now()) @db.Timestamptz(3)
+}
+
+model ExternalPayment {
+  id           String                 @id
+  sequence     BigInt                 @unique @default(autoincrement())
+  friendshipId String
+  friendship   Friendship             @relation(fields: [friendshipId], references: [id], onDelete: Cascade)
+  creatorId    Int
+  requestId    String
+  version      Int
+  payload      String?
+  createdAt    DateTime               @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime               @default(now()) @db.Timestamptz(3)
+  events       ExternalPaymentEvent[]
+
+  @@unique([creatorId, requestId])
+  @@index([friendshipId, sequence])
+}
+
+model ExternalPaymentEvent {
+  recordId  String
+  record    ExternalPayment @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  version   Int
+  actorId   Int
+  status    String
+  friendshipId String
+  figures   String
+  receipt   String?
+  createdAt DateTime        @default(now()) @db.Timestamptz(3)
+
+  @@id([recordId, version])
+  @@index([actorId, version, createdAt])
+  @@index([friendshipId])
 }

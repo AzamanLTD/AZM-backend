@@ -63,6 +63,9 @@ const CLASSIFICATION = Object.freeze({
     WebAuthnCredential: L(ACTION.ERASE, 'passkeys'),
     TotpStepClaim: L(ACTION.ERASE, 'spent authenticator codes of this person'),
     Contact: L(ACTION.ERASE, 'the person\'s address book, and entries other people saved of them'),
+    ExternalReceivingMethod: L(ACTION.ERASE, 'private bank or mobile money details'),
+    ExternalPayment: LS(['payload'], 'remove personal descriptions, sender and reference, keeping the encrypted figures in the events'),
+    ExternalPaymentEvent: LS(['receipt'], 'remove private proof pictures for both sides of a closed account'),
     Notification: L(ACTION.ERASE, 'the person\'s inbox'),
     CustomerAddress: L(ACTION.ERASE, 'saved delivery addresses'),
     E2eeDevice: L(ACTION.ERASE, 'chat encryption device keys'),
@@ -266,6 +269,14 @@ const STATEMENTS = Object.freeze([
     del('totpStepClaim', 'totpStepClaim', byUser('userId')),
     del('contact.owner', 'contact', byUser('userId')),
     del('contact.saved', 'contact', byUser('savedUserId')),
+    del('externalReceivingMethod', 'externalReceivingMethod', byUser('ownerId')),
+    ...['requesterId', 'addresseeId'].flatMap(side => {
+        const friendships = { model: 'friendship', where: byUser(side), pick: 'id' };
+        return [
+            updVia('externalPayment.' + side, 'externalPayment', friendships, 'friendshipId', () => ({ payload: null })),
+            updVia('externalPaymentEvent.' + side, 'externalPaymentEvent', friendships, 'friendshipId', () => ({ receipt: null })),
+        ];
+    }),
     del('notification', 'notification', byUser('userId')),
     del('customerAddress', 'customerAddress', byUser('userId')),
     del('e2eeDevice', 'e2eeDevice', byUser('userId')),
