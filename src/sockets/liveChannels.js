@@ -19,9 +19,12 @@
 //   • a trip room: a passenger with a booking on the trip, or staff of the
 //     trip's business holding transit.trips.view or transit.trips.manage;
 //   • a business orders room (the shop's new-order buzz): the business owner,
-//     or an active employee holding orders.view or orders.manage, for the
-//     caller's own business only.
-// A refused join is answered { ok: false, code } and changes nothing; an
+//     or an active employee holding orders.view or orders.manage. A person
+//     with several businesses may name one (businessProfileId); it is honoured
+//     only when they own it or work there (services/businessSelection), and
+//     otherwise refused, never swapped for their default business. A socket
+//     follows one store's orders at a time.
+// A refused join is answered { ok: false, code } and joins nothing; an
 // unknown id is refused the same way as a foreign one.
 //
 // Emitting is best effort and never throws: a socket failure must not undo or
@@ -152,12 +155,12 @@ function emitBusinessOrder(businessProfileId, customerId, event, payload) {
 const deny = (code) => ({ ok: false, code });
 const isId = (value) => typeof value === 'string' && value.length > 0 && value.length <= 64;
 
-async function staffContext(prisma, userId) {
+async function staffContext(prisma, userId, requestedBusinessId = null) {
     const { resolveBusinessContext, resolvePermissions } = require('../../middleware/requirePermission');
-    const context = await resolveBusinessContext(prisma, { id: userId });
+    const context = await resolveBusinessContext(prisma, { id: userId }, { requestedBusinessId });
     if (!context) return null;
     const permissions = await resolvePermissions(prisma, userId, context.businessProfileId);
-    return { businessProfileId: context.businessProfileId, permissions };
+    return { businessProfileId: context.businessProfileId, permissions, isOwner: context.isBusinessOwner };
 }
 
 const holdsAny = (permissions, keys) => permissions.includes('*') || keys.some((k) => permissions.includes(k));
@@ -227,9 +230,25 @@ async function authorizeTrip(prisma, userId, { tripId } = {}) {
     return deny('NOT_FOUND');
 }
 
-async function authorizeBusinessOrders(prisma, userId) {
-    const staff = await staffContext(prisma, userId);
+// No businessProfileId: the caller's default business (the business portal and
+// older apps). Any value that is present is a selection, so null, '' or a
+// non-string is refused rather than read as "the default".
+async function authorizeBusinessOrders(prisma, userId, { businessProfileId } = {}) {
+    const named = businessProfileId !== undefined;
+    if (named && !isId(businessProfileId)) return deny('FORBIDDEN');
+    const staff = await staffContext(prisma, userId, named ? businessProfileId : null);
+    if (named && staff && staff.businessProfileId !== businessProfileId) return deny('FORBIDDEN');
     if (!staff || !holdsAny(staff.permissions, ORDER_RIGHTS)) return deny('FORBIDDEN');
+    // This room carries orders for the whole business. Apply the same
+    // outlet rule as the HTTP orders feed before subscribing.
+    const { outletScopingEnabled } = require('../../config/accessFlags');
+    if (outletScopingEnabled()) {
+        const { resolveOutletScope } = require('../../services/access/outletScope');
+        const scope = await resolveOutletScope(prisma, {
+            userId, businessProfileId: staff.businessProfileId, isOwner: staff.isOwner,
+        });
+        if (scope.limited) return deny('FORBIDDEN');
+    }
     return { ok: true, rooms: [ROOMS.businessOrders(staff.businessProfileId)], businessProfileId: staff.businessProfileId };
 }
 
@@ -246,12 +265,69 @@ const leaveRooms = {
     tab: (socket, data) => { if (isId(data?.tabId)) socket.leave(ROOMS.tab(data.tabId)); },
     table: (socket, data) => { if (isId(data?.tableId)) socket.leave(ROOMS.table(data.tableId)); },
     trip: (socket, data) => { if (isId(data?.tripId)) socket.leave(ROOMS.trip(data.tripId)); },
-    orders: (socket) => {
-        for (const room of socket.rooms || []) if (room.endsWith('_orders')) socket.leave(room);
-    },
 };
 
+// Leaves every store's orders room, except `keep` when given.
+function leaveOrderRooms(socket, keep = null) {
+    for (const room of socket.rooms || []) {
+        if (room.endsWith('_orders') && room !== keep) socket.leave(room);
+    }
+}
+
 const asObject = (data, key) => (data && typeof data === 'object' ? data : { [key]: data });
+
+// The orders room follows the socket's latest request. Authorising a join waits
+// on the database, so a slow answer for store A may arrive after the person
+// left or switched to store B; it is then dropped (SUPERSEDED), not joined.
+function registerOrdersHandlers(socket, { prisma, userId }) {
+    // The request being followed: a new object for every change of store and
+    // null after a leave. Repeated joins of one store share it, so none of
+    // them cancels another.
+    let current = null;
+
+    socket.on('join_business_orders', async (data, ack) => {
+        // emit('join_business_orders', ack) sends no payload at all.
+        const reply = [ack, data].find((arg) => typeof arg === 'function') || (() => {});
+        const selection = data == null || typeof data === 'function'
+            ? {} : asObject(data, 'businessProfileId');
+        const store = selection.businessProfileId;
+        const named = store !== undefined;
+        if (!current || current.store !== store) current = { store };
+        const request = current;
+        // Naming a store stops following any other at once, even if the named
+        // one is then refused.
+        if (named) leaveOrderRooms(socket, isId(store) ? ROOMS.businessOrders(store) : null);
+        try {
+            const decision = await authorizeBusinessOrders(prisma, userId, selection);
+            // A socket that closed meanwhile must not be put back in a room.
+            if (current !== request || socket.connected === false) return reply(deny('SUPERSEDED'));
+            if (!decision.ok) {
+                if (named) leaveOrderRooms(socket);
+                return reply(deny(decision.code));
+            }
+            const [room] = decision.rooms;
+            leaveOrderRooms(socket, room);
+            socket.join(room);
+            return reply({ ok: true, rooms: decision.rooms });
+        } catch (err) {
+            logger.warn({ err, event: 'join_business_orders' }, '[liveChannels] join failed');
+            return reply(deny('UNAVAILABLE'));
+        }
+    });
+
+    socket.on('leave_business_orders', (data, ack) => {
+        const store = data == null || typeof data === 'function'
+            ? undefined : asObject(data, 'businessProfileId').businessProfileId;
+        // A late leave for store A does not undo a newer choice of store B.
+        const stale = isId(store) && isId(current?.store) && current.store !== store;
+        if (!stale) {
+            current = null;
+            leaveOrderRooms(socket);
+        }
+        const reply = [ack, data].find((arg) => typeof arg === 'function');
+        if (reply) reply({ ok: true });
+    });
+}
 
 function registerLiveChannelHandlers(socket, { prisma, userId }) {
     const join = (event, key, authorize) => {
@@ -272,7 +348,7 @@ function registerLiveChannelHandlers(socket, { prisma, userId }) {
     join('join_dinein_tab', 'tabId', authorizeTab);
     join('join_dinein_table', 'tableId', authorizeTable);
     join('join_transit_trip', 'tripId', authorizeTrip);
-    join('join_business_orders', 'businessProfileId', authorizeBusinessOrders);
+    registerOrdersHandlers(socket, { prisma, userId });
 
     const leave = (event, key, fn) => socket.on(event, (data, ack) => {
         fn(socket, asObject(data, key));
@@ -282,7 +358,6 @@ function registerLiveChannelHandlers(socket, { prisma, userId }) {
     leave('leave_dinein_tab', 'tabId', leaveRooms.tab);
     leave('leave_dinein_table', 'tableId', leaveRooms.table);
     leave('leave_transit_trip', 'tripId', leaveRooms.trip);
-    leave('leave_business_orders', 'businessProfileId', leaveRooms.orders);
 }
 
 module.exports = {

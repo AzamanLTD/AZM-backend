@@ -119,8 +119,11 @@ describe('the orders room', () => {
 
     test('staff who can see orders join their own business room', async () => {
         staffOf('bp1', ['orders.view']);
-        await expect(authorizeBusinessOrders({}, 7, { businessProfileId: 'someone-else' }))
+        await expect(authorizeBusinessOrders({}, 7, {}))
             .resolves.toEqual({ ok: true, rooms: ['biz_bp1_orders'], businessProfileId: 'bp1' });
+        // A named store is never answered with another one.
+        await expect(authorizeBusinessOrders({}, 7, { businessProfileId: 'someone-else' }))
+            .resolves.toEqual({ ok: false, code: 'FORBIDDEN' });
         staffOf('bp1', ['*']);
         await expect(authorizeBusinessOrders({}, 7)).resolves.toMatchObject({ ok: true });
     });

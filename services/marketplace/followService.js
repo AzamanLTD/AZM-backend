@@ -63,7 +63,7 @@ class FollowService {
             include: {
                 businessProfile: {
                     select: {
-                        id: true, businessName: true, logoUrl: true,
+                        id: true, bizId: true, businessName: true, logoUrl: true, coverPhotoUrl: true,
                         category: true, isVerified: true, averageRating: true,
                     },
                 },

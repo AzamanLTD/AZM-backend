@@ -197,3 +197,37 @@ describe('wiring', () => {
         expect(EMPLOYEE_ROLE_TEMPLATES.STAFF.permissions).not.toContain('presence.view');
     });
 });
+
+describe('device discovery without check-in', () => {
+    const beaconKey = 'IBEACON:f7826da64fa24e988024bc5b71e0893e:1:2';
+    const body = { challengeId: 'fb111111-2222-4333-8444-555555555555', nonce: 'sample-test-nonce-1234',
+        observations: [{ beaconKey, rssiBucket: 'NEAR', sampleCount: 3, observedAt: new Date().toISOString() }] };
+    function db() {
+        return {
+            presencePreference: { findUnique: async () => ({ nearbyDiscovery: true, consentVersion: 1 }) },
+            presenceChallenge: { updateMany: jest.fn(async () => ({ count: 1 })) },
+            presenceBeacon: { findMany: jest.fn(async () => [{ id:'b', beaconKey, location: {
+                id:'branch', label:'East', isActive:true, businessProfile:{ id:'p', bizId:'BIZ-1', businessName:'Market', category:'RETAIL' },
+            } }]), updateMany: jest.fn() },
+        };
+    }
+    test('returns only observed branches and never opens a session', async () => {
+        const prisma = db();
+        const value = await svc.discover(prisma, 7, body);
+        expect(value).toEqual({ candidates: [expect.objectContaining({ locationId: 'branch', bizId: 'BIZ-1' })] });
+        expect(prisma.presenceBeacon.updateMany).toHaveBeenCalledTimes(1);
+    });
+    test('a single packet never falls back to a nearby place or booking', async () => {
+        const prisma = db();
+        expect(await svc.discover(prisma, 7, { ...body, observations:[{ ...body.observations[0], sampleCount:1 }] })).toEqual({ candidates: [] });
+        expect(prisma.presenceBeacon.findMany).not.toHaveBeenCalled();
+    });
+    test('consent and a fresh challenge are required before lookup', async () => {
+        const prisma = db();
+        prisma.presenceChallenge.updateMany.mockResolvedValue({ count: 0 });
+        await expect(svc.discover(prisma,7,body)).rejects.toMatchObject({ code:'CHALLENGE_INVALID' });
+        prisma.presencePreference.findUnique = async () => null;
+        await expect(svc.discover(prisma,7,body)).rejects.toMatchObject({ code:'CONSENT_REQUIRED' });
+        expect(prisma.presenceBeacon.findMany).not.toHaveBeenCalled();
+    });
+});

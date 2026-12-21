@@ -20,7 +20,7 @@ const escrowService = require('../services/escrowService');
 const ghsStore = require('../services/ghsStoreEscrowService');
 const ledger = require('../services/ledgerService');
 const {
-    creditNativeGhs, ghsWalletReconciliation, ghsEscrowHoldReconciliation,
+    GHS_WALLET_CODE, creditNativeGhs, ghsWalletReconciliation, ghsEscrowHoldReconciliation,
 } = require('../src/services/nativeGhsWalletService');
 
 const D = (v) => new Prisma.Decimal(String(v));
@@ -55,11 +55,24 @@ run('cedi store escrow lifecycle (real PostgreSQL)', () => {
 
     afterEach(flush);
 
+    // Other suites reset the User sequence without removing ledger accounts.
+    // Reserve a fresh id before funding so retries cannot inherit an old liability.
+    async function freshWalletUserId() {
+        for (let attempt = 0; attempt < 1000; attempt += 1) {
+            const [{ id }] = await db.$queryRaw`SELECT nextval(pg_get_serial_sequence('"User"', 'id'))::int AS id`;
+            const existing = await db.ledgerAccount.findUnique({
+                where: { code: GHS_WALLET_CODE(id) }, select: { id: true },
+            });
+            if (!existing) return id;
+        }
+        throw new Error('Could not reserve a fresh wallet for the escrow fixture');
+    }
+
     async function seed({ walletGhs = '100.00', priceGhs = '40.00' } = {}) {
         seq += 1;
         const tag = `${stamp}-${seq}`;
-        const owner = await db.user.create({ data: { username: `ghs-esc-owner-${tag}`, email: `ghs-esc-o-${tag}@t.test`, password: 'x' } });
-        const customer = await db.user.create({ data: { username: `ghs-esc-cust-${tag}`, email: `ghs-esc-c-${tag}@t.test`, password: 'x' } });
+        const owner = await db.user.create({ data: { id: await freshWalletUserId(), username: `ghs-esc-owner-${tag}`, email: `ghs-esc-o-${tag}@t.test`, password: 'x' } });
+        const customer = await db.user.create({ data: { id: await freshWalletUserId(), username: `ghs-esc-cust-${tag}`, email: `ghs-esc-c-${tag}@t.test`, password: 'x' } });
         const profile = await db.businessProfile.create({
             data: { userId: owner.id, businessName: `GHS Escrow Test ${tag}`, bizId: `BIZ-GHSE-${tag}`, category: 'FOOD_BEVERAGE' },
         });

@@ -225,3 +225,36 @@ describe('GET /my-thread', () => {
         expect((await read({})).status).toBe(400);
     });
 });
+
+describe('Marketplace inbox', () => {
+    test('only customer support with actual messages is listed for the signed-in customer', async () => {
+        prisma.businessConversation.findMany = jest.fn(async () => [{
+            businessProfile: { id: 'bp-1', businessName: 'Stay', logoUrl: null, isSuspended: true },
+            lastMessageAt: AT, lastMessagePreview: 'Welcome',
+        }]);
+        const result = await request(app()).get('/api/direct-messages/my-inbox?userId=9').set('x-test-user', String(CUSTOMER));
+        expect(result.status).toBe(200);
+        expect(prisma.businessConversation.findMany.mock.calls[0][0].where).toEqual({
+            participantBId: CUSTOMER, channel: 'CUSTOMER_SUPPORT', lastMessagePreview: { not: null },
+            businessProfile: { userId: { not: CUSTOMER } },
+        });
+        expect(result.body.conversations).toEqual([{ businessId: 'bp-1', businessName: 'Stay', logoUrl: null, canReply: false, lastMessageAt: AT, lastMessagePreview: 'Welcome' }]);
+    });
+    const reply = () => request(app()).post('/api/direct-messages/my-thread')
+        .set('x-test-user', String(CUSTOMER)).send({ businessId: 'bp-1', userId: 9, text: 'Thanks' });
+    test('reply cannot start a new conversation', async () => {
+        state.support = null;
+        expect((await reply()).status).toBe(404);
+        nothingWritten();
+    });
+    test('existing support replies keep customer identity and hide staff identifiers', async () => {
+        state.support = SUPPORT;
+        const result = await reply();
+        expect(result.status).toBe(200);
+        expect(findConversation.mock.calls.at(-1)[0].where).toEqual({
+            businessProfileId: 'bp-1', participantBId: CUSTOMER, channel: 'CUSTOMER_SUPPORT',
+            lastMessagePreview: { not: null }, businessProfile: { isSuspended: false, userId: { not: CUSTOMER } },
+        });
+        expect(result.body.message).toEqual({ id: 'm-1', senderType: 'user', text: 'Thanks', createdAt: AT });
+    });
+});

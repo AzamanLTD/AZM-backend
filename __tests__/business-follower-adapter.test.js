@@ -124,6 +124,8 @@ describe('businessFollowerService adapter (real API call path)', () => {
         const following = await getFollowing(prisma, { customerId: follower1.id, limit: 10, offset: 0 });
         expect(following).toHaveLength(1);
         expect(following[0].id).toBe(biz.id);
+        expect(following[0].bizId).toBe(biz.bizId);
+        expect(following[0]).toHaveProperty('coverPhotoUrl');
     });
 
     test('getFollowing/getFollowers respect limit/offset pagination', async () => {

@@ -178,13 +178,15 @@ describe('sending uses the verified user', () => {
         expect(w.created.groupMessage).toEqual([]);
     });
 
-    test('susu_event_card: only a member posts a card, as themselves', async () => {
+    test('susu_event_card: neither members nor strangers can issue transaction cards', async () => {
         const stranger = wire({ id: STRANGER, role: 'USER' });
         await stranger.fire('susu_event_card', { groupId: 'g1', type: 'SUSU_PAYOUT', senderId: BUYER, metadata: { amount: 500 } });
         expect(stranger.created.groupMessage).toEqual([]);
 
         const member = wire({ id: BUYER, role: 'USER' });
         await member.fire('susu_event_card', { groupId: 'g1', type: 'SUSU_PAYOUT', senderId: VENDOR, metadata: {} });
+        expect(member.created.groupMessage).toEqual([]);
+        await member.fire('send_group_message', { groupId: 'g1', senderId: VENDOR, content: 'hello' });
         expect(member.created.groupMessage).toHaveLength(1);
         expect(member.created.groupMessage[0].senderId).toBe(BUYER);
     });

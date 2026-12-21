@@ -23,12 +23,17 @@ function _pepper() {
 }
 
 // Normalize a raw phone string to E.164-ish (+ then 7..15 digits) or null.
+// Ghana is the launch market, so its two common written forms are read as the
+// same number: a local 024 412 3456, and +233 (0)24 412 3456 with the trunk 0
+// left in. No country code starts with 0, so any other leading 0 is refused.
 function normalizeE164(raw) {
   if (raw == null) return null;
   let s = String(raw).trim();
   if (!s) return null;
-  s = s.replace(/[^\d]/g, '');
-  if (!s) return null;
+  s = s.replace(/[^\d]/g, '').replace(/^00/, '');
+  if (/^0\d{9}$/.test(s)) s = `233${s.slice(1)}`;
+  else if (/^2330\d{9}$/.test(s)) s = `233${s.slice(4)}`;
+  if (!s || s.startsWith('0')) return null;
   const candidate = `+${s}`;
   return /^\+\d{7,15}$/.test(candidate) ? candidate : null;
 }
