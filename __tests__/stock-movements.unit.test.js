@@ -71,6 +71,19 @@ describe('what each row is said to have done', () => {
         expect(old.lines[0].effect).toBe('UNKNOWN');
     });
 
+    test('a receipt ordered in packs moves units and says how it was ordered', async () => {
+        const items = [
+            { id: 'i1', productId: 'p1', productName: 'Rice', quantity: 5, unitsPerPack: 24 },
+            { id: 'i2', productId: 'p1', productName: 'Rice', quantity: 24, unitsPerPack: null },
+        ];
+        const db = shop({
+            receipts: [{ id: 'po', poNumber: 'PO-1', receivedDate: at(1), supplier: null, _count: { items: 2 }, items }],
+            records: [{ targetId: 'po', actorName: 'ama', metadata: { lines: [{ itemId: 'i1', before: 3, after: 123 }, { itemId: 'i2', before: 123, after: 147 }] } }],
+        });
+        const { movements: [receipt] } = await list(db);
+        expect(receipt.lines.map((l) => [l.change, l.before, l.after, l.packs])).toEqual([[120, 3, 123, { count: 5, size: 24 }], [24, 123, 147, null]]);
+    });
+
     test('a count and a correction carry before and after; unknown stays null, never 0', async () => {
         const count = (id, minute) => ({ id, countNumber: `SC-${id}`, reconciledAt: at(minute), _count: { items: 1 }, items: [{ id: `ci-${id}`, productId: 'p1', countedQty: 9 }] });
         const db = shop({

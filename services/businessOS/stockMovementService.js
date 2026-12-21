@@ -31,12 +31,14 @@
 //   UNKNOWN       the row does not say (older sales and receipts, and orders
 //                 whose hold has since been closed)
 //
-// Quantities are whole units: a product has no pack size, so a purchase order
-// line of 24 is 24 units. Nothing here carries money or the customer.
+// Quantities are whole units. A purchase order line made in packs (5 packs of
+// 24) is its units, 120, and `packs` says how it was ordered; every other line
+// has `packs: null`. Nothing here carries money or the customer.
 // =============================================================================
 
 const { Prisma } = require('@prisma/client');
 const { audit } = require('../../utils/audit');
+const { unitsOf } = require('../retailCostService');
 const { TILL_ORDER_REF_PREFIX, isTillOrder, excludingTillOrders } = require('../../src/lib/tillOrder');
 
 const DEFAULT_LIMIT = 30;
@@ -143,7 +145,7 @@ const SOURCES = [
             items: {
                 ...(lineWhere ? { where: lineWhere } : {}),
                 take: MAX_LINES, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-                select: { id: true, productId: true, productName: true, quantity: true },
+                select: { id: true, productId: true, productName: true, quantity: true, unitsPerPack: true },
             },
         } }),
         shape: shapeReceipt,
@@ -277,7 +279,7 @@ async function factsFor(prisma, businessProfileId, page) {
     };
 }
 
-const line = (fields) => ({ productId: null, name: null, photoUrl: null, change: null, before: null, after: null, effect: 'UNKNOWN', ...fields });
+const line = (fields) => ({ productId: null, name: null, photoUrl: null, change: null, before: null, after: null, packs: null, effect: 'UNKNOWN', ...fields });
 const movement = (fields) => ({ ref: null, held: false, supplier: null, by: null, ...fields, at: fields.at.toISOString() });
 
 function saleLines(order, sign, effectOf) {
@@ -324,7 +326,8 @@ function shapeReceipt(po, at, facts) {
             else if (known) effect = known.before === null ? 'NOT_TRACKED' : 'APPLIED';
             return line({
                 productId: product ? item.productId : null, name: item.productName, photoUrl: photoOf(product),
-                change: item.quantity, before: known?.before ?? null, after: known?.after ?? null, effect,
+                change: unitsOf(item), packs: item.unitsPerPack ? { count: item.quantity, size: item.unitsPerPack } : null,
+                before: known?.before ?? null, after: known?.after ?? null, effect,
             });
         }),
     });

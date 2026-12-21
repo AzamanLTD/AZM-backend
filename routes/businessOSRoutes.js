@@ -6051,13 +6051,20 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage'), 
                 if (!product) continue;
                 // Increment atomically, scoped to the effective business. A
                 // product nobody counts (stockQty NULL) stays uncounted.
+                // A line ordered in packs adds packs x units per pack.
+                const units = retailCost.unitsOf(item);
                 await tx.businessProduct.updateMany({
                     where: { id: item.productId, businessProfileId: bpId },
-                    data: { stockQty: { increment: item.quantity } },
+                    data: { stockQty: { increment: units } },
                 });
                 const before = product.stockQty;
-                product.stockQty = before === null ? null : before + item.quantity;
-                received.push({ itemId: item.id, productId: item.productId, quantity: item.quantity, before, after: product.stockQty });
+                product.stockQty = before === null ? null : before + units;
+                // `quantity` is always units here; packs say how they came.
+                received.push({
+                    itemId: item.id, productId: item.productId, quantity: units,
+                    ...(item.unitsPerPack ? { packs: item.quantity, unitsPerPack: item.unitsPerPack } : {}),
+                    before, after: product.stockQty,
+                });
             }
             await stockMovements.recordStockChange(tx, 'RECEIPT', {
                 businessProfileId: bpId, actor: req.user, targetId: id, ipAddress: req.ip, metadata: { lines: received },

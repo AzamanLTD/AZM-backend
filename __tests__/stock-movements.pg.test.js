@@ -157,6 +157,22 @@ run('shop stock movements (PostgreSQL)', () => {
         expect(lines.find((l) => l.change === 100).effect).toBe('NOT_LINKED');
     });
 
+    test('3b. a receipt ordered in packs adds packs x units, once, and the history agrees', async () => {
+        const p = await addProduct(A.biz, A.owner, 4);
+        const line = { productId: p.id, productName: p.name, unitCostGhs: '100.00' };
+        const po = await makePO([{ ...line, quantity: 5, unitsPerPack: 24 }]);
+        expect(po.items[0]).toMatchObject({ quantity: 5, unitsPerPack: 24 });
+        expect(Number(po.totalCostGhs)).toBe(500);
+        expect((await setPO(po.id, 'RECEIVED')).status).toBe(200);
+        expect((await setPO(po.id, 'RECEIVED')).status).toBe(400);
+        expect(await stockOf(p.id)).toBe(124);
+        const { movements } = await history('?type=RECEIPT');
+        expect(movements).toHaveLength(1);
+        expect(movements[0].lines[0]).toMatchObject({ change: 120, before: 4, after: 124, packs: { count: 5, size: 24 }, effect: 'APPLIED' });
+        const bad = await api('post', '/purchase-orders', { supplierId: supplier.id, items: [{ ...line, quantity: 5, unitsPerPack: 1 }] });
+        expect([bad.status, bad.body.code]).toEqual([400, 'INVALID_PO_PACK']);
+    });
+
     test('4. cancelled stays cancelled and received stays received', async () => {
         const p = await addProduct(A.biz, A.owner, 1);
         const line = { productId: p.id, productName: p.name, quantity: 5, unitCostGhs: '1.00' };
