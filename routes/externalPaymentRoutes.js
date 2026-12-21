@@ -148,23 +148,22 @@ router.put('/shop/business/:id/method',shopRoute((tx,user,req)=>
     shop.configure(tx,user,req.params.id,{method:method.parse(req.body)})));
 router.put('/shop/business/:id/grant',shopRoute((tx,user,req)=>
     shop.configure(tx,user,req.params.id,z.strictObject({outlet:text(100),employee:text(100),grant:z.boolean()}).parse(req.body))));
-const path='/shop/orders/:id';
-router.get(path,shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'read')));
-router.post(path+'/accept',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'accept',
+router.get('/shop/orders/:id',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'read')));
+router.post('/shop/orders/:id/accept',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'accept',
     z.strictObject({outlet:text(100),amount:text(16)}).parse(req.body))));
-router.post(path+'/proof',uploadReceipt,shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'proof',
+router.post('/shop/orders/:id/proof',uploadReceipt,shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'proof',
     proof.extend({revision:text(100)}).parse(req.body),req.file)));
-router.get(path+'/proof',handle(async (db,user,req,res)=>{
+router.get('/shop/orders/:id/proof',handle(async (db,user,req,res)=>{
     const file=await db.$transaction(tx=>shop.payment(tx,user,req.params.id,'image'));
     res.set('Content-Security-Policy',"default-src 'none'; sandbox");
     if(req.get('Accept')==='application/json') return {file};
     res.type(file.mime).send(Buffer.from(file.bytes,'base64'));
 }));
-router.post(path+'/review',shopRoute((tx,user,req)=>{
+router.post('/shop/orders/:id/review',shopRoute((tx,user,req)=>{
     const {checkedExternally,...body}=req.body??{};
     return shop.payment(tx,user,req.params.id,'review',{...decision.parse(body),checkedExternally});
 }));
-router.get(path+'/history',shopRoute(async (tx,user,req)=>{
+router.get('/shop/orders/:id/history',shopRoute(async (tx,user,req)=>{
     const {record}=await shop.payment(tx,user,req.params.id,'read');
     if(record?.role!=='RECIPIENT') store.reject(403,'FORBIDDEN','Unavailable.');
     const history=await tx.$queryRaw`SELECT actor,employee,outlet,"orderId",action,amount::text,reason,created

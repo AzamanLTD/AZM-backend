@@ -31,6 +31,7 @@ const DENY = 'DENY';
 const MOUNT_DEFAULTS = Object.freeze({
     // ---- DENY: the whole mount creates money movement or an obligation ----
     '/api/shared-vaults': DENY, '/api/vaults': DENY, '/api/savings': DENY, '/api/susu': DENY, '/api/cross-border-susu': DENY,
+    '/api/external-payments': DENY,
     '/api/trades': DENY, '/api/p2p': DENY, '/api/escrow': DENY, '/api/payment-requests': DENY, '/api/shared-bills': DENY,
     '/api/azm': DENY, '/api/azm-auction': DENY, '/api/azm-convert': DENY, '/api/azm-stake': DENY, '/api/multi-currency': DENY,
     '/api/order-book': DENY, '/api/liability-contract': DENY, '/api/loyalty': ALLOW, '/api/store-rewards': ALLOW,
@@ -87,6 +88,11 @@ const DENY_ROUTES = Object.freeze([
 // routes in ALLOW mounts that were looked at on purpose.
 const ALLOW_ROUTES = Object.freeze([
     // -- exceptions inside DENY mounts: settling, cancelling, reporting, reading --
+    // Finish existing records during the cooling-off period. New obligations,
+    // receiving details and reviewer grants remain frozen.
+    'DELETE /api/external-payments/method',
+    'POST /api/external-payments/:id/proof', 'POST /api/external-payments/:id/review',
+    'POST /api/external-payments/shop/orders/:id/proof', 'POST /api/external-payments/shop/orders/:id/review',
     'POST /api/trades/decline', 'POST /api/trades/extend', 'POST /api/trades/extend/respond', 'POST /api/trades/upload-proof', 'POST /api/trades/dispute', 'POST /api/trades/review',
     'POST /api/p2p/complete', 'POST /api/p2p/underpayment', 'POST /api/p2p/overpayment',
     'POST /api/escrow/satisfy', 'POST /api/escrow/dispute', 'POST /api/escrow/cancel',
