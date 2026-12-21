@@ -14,6 +14,8 @@
 const logger = require('../src/config/logger');
 const { Prisma } = require('@prisma/client');
 const chatPreferenceService = require('./chatPreferenceService');
+const { checkOrdinaryMessage } = require('./ordinaryChatMessage');
+const { pushGroupMessage } = require('./chatOfflinePush');
 
 class GroupChatService {
     constructor(prisma, io, notificationService) {
@@ -248,19 +250,23 @@ class GroupChatService {
     // MESSAGES
     // =========================================================================
 
-    async sendMessage({ groupId, senderId, type = 'TEXT', content, metadata, media, replyToId, replyToText, replyToSenderName, stickerAssetPath, stickerIsAnimated }) {
+    // An ordinary message a member writes. System and Susu cards are written by
+    // the server (_systemMessage and the Susu services), never through here.
+    async sendMessage({ groupId, senderId, type, content, media, replyToId, replyToText, replyToSenderName, stickerAssetPath, stickerIsAnimated }) {
         // Validate sender is an active member
         const member = await this.prisma.groupMember.findUnique({
             where: { groupId_userId: { groupId, userId: senderId } },
         });
         if (!member || member.removedAt) throw new Error('Not a group member');
 
+        const checked = checkOrdinaryMessage({ type, content, mediaUrl: media?.url, stickerAssetPath });
+        if (!checked.ok) throw Object.assign(new Error(checked.message), { refusalCode: checked.code });
+
         const data = {
             groupId,
             senderId,
-            type,
+            type: checked.type,
             content: content ?? null,
-            metadata: metadata ?? null,
         };
         if (media) {
             data.mediaUrl = media.url;
@@ -296,8 +302,15 @@ class GroupChatService {
             data: { updatedAt: new Date() },
         });
 
-        // Socket fan-out to room
-        if (this.io) this.io.to(`group_${groupId}`).emit('group:message', msg);
+        // Live delivery, under the event the app listens for. The sender is left
+        // out: they have the message in this response, and with no client id on
+        // the REST body the app could not match an echo to its own bubble and
+        // would show the message twice.
+        if (this.io) {
+            this.io.to(`group_${groupId}`).except(`user_${senderId}`).emit('new_group_message', msg);
+        }
+        // Not awaited: the answer does not wait for the push service.
+        pushGroupMessage({ prisma: this.prisma, io: this.io, groupId, senderId });
 
         return msg;
     }
@@ -347,7 +360,7 @@ class GroupChatService {
                 metadata,
             },
         });
-        if (this.io) this.io.to(`group_${groupId}`).emit('group:message', msg);
+        if (this.io) this.io.to(`group_${groupId}`).emit('new_group_message', msg);
         return msg;
     }
 }

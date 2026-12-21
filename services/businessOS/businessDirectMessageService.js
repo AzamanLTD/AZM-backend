@@ -428,6 +428,44 @@ class BusinessDirectMessageService {
         return { message: customerMessage(message) };
     }
 
+    // The customer inbox only exposes businesses with a message on the
+    // explicit support channel. Legacy and internal conversations stay out.
+    async customerInbox({ user }) {
+        const rows = await this.prisma.businessConversation.findMany({
+            where: {
+                participantBId: user.id, channel: 'CUSTOMER_SUPPORT',
+                lastMessagePreview: { not: null }, businessProfile: { userId: { not: user.id } },
+            },
+            select: {
+                lastMessageAt: true, lastMessagePreview: true,
+                businessProfile: { select: { id: true, businessName: true, logoUrl: true, isSuspended: true } },
+            },
+            orderBy: [{ lastMessageAt: 'desc' }, { id: 'desc' }],
+            take: 50,
+        });
+        return { conversations: rows.map(({ businessProfile: b, lastMessageAt, lastMessagePreview }) => ({
+            businessId: b.id, businessName: b.businessName, logoUrl: b.logoUrl,
+            canReply: !b.isSuspended, lastMessageAt, lastMessagePreview,
+        })) };
+    }
+
+    async customerReply({ user, businessId, text }) {
+        const id = requireId(businessId, 'businessId');
+        const content = requireId(text, 'Message text');
+        if (content.length > 4000) throw fail(400, 'TOO_LONG', 'Keep messages to 4000 characters.');
+        const conv = await this.prisma.businessConversation.findFirst({
+            where: {
+                participantBId: user.id, channel: 'CUSTOMER_SUPPORT', businessProfileId: id,
+                lastMessagePreview: { not: null },
+                businessProfile: { isSuspended: false, userId: { not: user.id } },
+            },
+            orderBy: { createdAt: 'asc' },
+        });
+        if (!conv) throw fail(404, 'NO_THREAD', 'No active support conversation.');
+        const { message } = await this._appendMessage({ conv, senderId: user.id, content, viewerIsStaff: false });
+        return { message: customerMessage(message) };
+    }
+
     // GET /my-thread: the caller's own support thread with a business. It
     // stays readable after a product is unlisted or the store is suspended.
     async myThread({ user, businessId }) {

@@ -24,10 +24,11 @@ const { TimeOffService } = require('../services/businessOS/timeOffService');
 const { HotelOpsService } = require('../services/businessOS/hotelOpsService');
 const { RestaurantOpsService } = require('../services/businessOS/restaurantOpsService');
 const { TransitOpsService } = require('../services/businessOS/transitOpsService');
-const { EmployeeFeedbackService } = require('../services/businessOS/employeeFeedbackService');
+const { EmployeeFeedbackService, withoutHiddenGiver } = require('../services/businessOS/employeeFeedbackService');
 const { BusinessGroupService } = require("../services/businessOS/businessGroupService");
 const { OWN_EMPLOYEE_OMIT } = require('../services/businessOS/employeeFields');
 const { findCurrentEmployment, requestedBusinessIdOf, listWorkplaces } = require('../services/businessSelection');
+const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
 
 // Auth middleware — the existing backend exports { protect, adminOnly }
 const { protect } = require('../middleware/authMiddleware');
@@ -54,6 +55,9 @@ const { resolveBusinessContext } = require('../middleware/requirePermission');
 const { findOwnedBusiness } = require('../services/ownedBusiness');
 const { nextDocumentNumber } = require('../services/businessOS/documentNumberService');
 const retailCost = require('../services/retailCostService');
+const stockMovements = require('../services/businessOS/stockMovementService');
+const stockCounts = require('../services/businessOS/stockCountService');
+const stockReservations = require('../services/businessOS/stockReservationService');
 const { audit } = require('../utils/audit');
 async function getBusinessProfileId(req) {
     if (!req.user?.id) throw new Error('Authentication required.');
@@ -201,6 +205,7 @@ router.get('/employees/my-shifts', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const svc = getServices(req);
     const shifts = await svc.shiftService.getUserSchedule(req.user.id, {
+        businessProfileId: requestedBusinessIdOf(req),
         startDate: req.query.startDate,
         endDate: req.query.endDate,
     });
@@ -244,8 +249,8 @@ router.get('/employees/my-earnings', wrap(async (req, res) => {
     });
     if (!employee) return res.json({ success: true, ewaHistory: [], ewaSummary: null });
     const svc = getServices(req);
-    const ewaHistory = await svc.ewaService.getEwaHistory(employee.id);
-    const ewaEligible = await svc.ewaService.checkEligibility(employee.id);
+    const ewaHistory = await svc.ewaService.getEwaHistory(employee.id, employee.businessProfileId);
+    const ewaEligible = await svc.ewaService.checkEligibility(employee.id, employee.businessProfileId);
     const accrued = parseFloat(employee.accruedWages);
     const withdrawn = parseFloat(employee.withdrawnEarly);
     res.json({
@@ -290,7 +295,16 @@ router.post('/employees/my-ewa-request', wrap(async (req, res) => {
             message: 'clientRequestId is required for EWA withdrawals (send a stable UUID per withdrawal action).',
         });
     }
-    const result = await svc.employeeService.requestEWA(employee.id, req.body.amount, idempotencyKey);
+    // As an employee of that workplace: under the default context a worker who
+    // also owns a business was refused as "Employee not found."
+    const result = await asEmployee(req, employee, () => (
+        svc.employeeService.requestEWA(employee.id, req.body.amount, idempotencyKey)
+    ));
+    // The caller's own record, all but the kiosk PIN hash.
+    if (result.employee) {
+        const { pinCode: _pinCode, ...own } = result.employee;
+        result.employee = own;
+    }
     res.json({ success: true, ...result });
 }));
 
@@ -334,9 +348,33 @@ router.get('/employees/shifts/open', wrap(async (req, res) => {
     // A swap waiting to be taken is PENDING (ShiftSwapStatus has no OPEN;
     // asking for OPEN made this answer 400) and not yet claimed: a claimed
     // swap stays PENDING until a manager decides, and is not open.
-    const swaps = await svc.shiftService.getShiftSwaps(employee.businessProfileId, { status: 'PENDING', unclaimed: true });
+    const swaps = await svc.shiftService.getOpenShiftSwaps({
+        businessProfileId: employee.businessProfileId,
+        employeeId: employee.id,
+        userId: req.user.id,
+    });
     res.json({ success: true, swaps });
 }));
+
+// GET /api/business-os/employees/my-shift-swaps — the swaps the caller asked for or offered to cover
+router.get('/employees/my-shift-swaps', wrap(async (req, res) => {
+    if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
+    const svc = getServices(req);
+    const swaps = await svc.shiftService.getUserShiftSwaps(req.user.id, requestedBusinessIdOf(req));
+    res.json({ success: true, swaps });
+}));
+
+// A worker acting on their own shifts acts as an employee of the workplace
+// their session resolves to, never as the owner of another business they may
+// also have (the request context prefers an owned business).
+function asEmployee(req, employee, fn) {
+    return runWithBusinessRequestContext({
+        userId: req.user.id,
+        businessProfileId: employee.businessProfileId,
+        isBusinessOwner: false,
+        isAdmin: false,
+    }, fn);
+}
 
 // POST /api/business-os/employees/shifts/:shiftId/clock-in — worker clocks themselves in
 router.post('/employees/shifts/:shiftId/clock-in', wrap(async (req, res) => {
@@ -377,12 +415,12 @@ router.post('/employees/shifts/:shiftId/request-swap', wrap(async (req, res) => 
     });
     if (!employee) throw new Error('You are not an active employee.');
     const svc = getServices(req);
-    const swap = await svc.shiftService.requestShiftSwap({
+    const swap = await asEmployee(req, employee, () => svc.shiftService.requestShiftSwap({
         businessProfileId: employee.businessProfileId,
         shiftId: req.params.shiftId,
         requestingEmployeeId: employee.id,
-        reason: req.body.reason,
-    });
+        reason: req.body?.reason,
+    }));
     res.status(201).json({ success: true, swap });
 }));
 
@@ -593,7 +631,11 @@ router.get('/shifts/team/upcoming', requirePermission('shifts.view'), wrap(async
 // GET /api/business-os/shifts/my-schedule
 router.get('/shifts/my-schedule', wrap(async (req, res) => {
     const svc = getServices(req);
-    const shifts = await svc.shiftService.getUserSchedule(req.user.id, req.query);
+    const requested = requestedBusinessIdOf(req);
+    const shifts = await svc.shiftService.getUserSchedule(req.user.id, {
+        ...req.query,
+        ...(requested ? { businessProfileId: requested } : {}),
+    });
     res.json({ success: true, shifts });
 }));
 
@@ -606,8 +648,20 @@ router.post('/shifts/swaps', wrap(async (req, res) => {
 }));
 
 router.post('/shifts/swaps/:id/claim', wrap(async (req, res) => {
+    if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
+    // The claimer is always the caller: an employee id in the body is ignored.
+    const employee = await findCurrentEmployment(getPrisma(req), req);
+    if (!employee) {
+        return res.status(403).json({ success: false, code: 'NOT_ACTIVE_EMPLOYEE', message: 'You are not an active employee at this business.' });
+    }
     const svc = getServices(req);
-    const swap = await svc.shiftService.claimShiftSwap({ swapId: req.params.id, ...req.body });
+    const swap = await asEmployee(req, employee, () => svc.shiftService.claimShiftSwap({
+        swapId: req.params.id,
+        claimingEmployeeId: employee.id,
+        claimingShiftId: req.body?.claimingShiftId,
+        expectedStartTime: req.body?.expectedStartTime,
+        expectedEndTime: req.body?.expectedEndTime,
+    }));
     res.json({ success: true, swap });
 }));
 
@@ -699,7 +753,7 @@ router.post('/time-off/:id/reject', requirePermission('shifts.approve_timeoff'),
 
 router.get('/time-off/my-requests', wrap(async (req, res) => {
     const svc = getServices(req);
-    const requests = await svc.timeOffService.getUserTimeOffRequests(req.user.id);
+    const requests = await svc.timeOffService.getUserTimeOffRequests(req.user.id, requestedBusinessIdOf(req));
     res.json({ success: true, requests });
 }));
 
@@ -1627,6 +1681,20 @@ router.post('/transit/fleet/maintenance', requirePermission('transit.maintenance
     res.status(201).json({ success: true, record });
 }));
 
+require('./repairReceiptRoutes')(router, requirePermission, getBusinessProfileId, getPrisma);
+const repairJournal = require('../services/businessOS/repairJournal');
+const journalRoute = (write) => wrap(async (req, res) => {
+    if (req.adminBusinessScope) return res.status(403).json({ success: false, message: 'Use a workplace account.' });
+    const businessId = await getBusinessProfileId(req);
+    const journal = await repairJournal(getPrisma(req), {
+        businessId, recordId: req.params.id, user: req.user, command: write ? (req.body || {}) : null,
+    });
+    res.set('Cache-Control', 'private, no-store');
+    res.json({ success: true, journal });
+});
+router.get('/transit/fleet/maintenance/:id/journal', requirePermission('transit.maintenance.manage'), journalRoute(false));
+router.post('/transit/fleet/maintenance/:id/journal', requirePermission('transit.maintenance.manage'), journalRoute(true));
+
 router.patch('/transit/fleet/maintenance/:id', requirePermission('transit.maintenance.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
@@ -1680,7 +1748,8 @@ router.get('/feedback', requirePermission('feedback.view'), wrap(async (req, res
 // anyone with feedback.give could file feedback as a colleague. A body
 // naming someone else is refused; a caller with no staff record here (the
 // owner, an admin looking in) cannot give staff feedback, since a giver must
-// be a member of staff (EmployeeFeedback.giverEmployeeId).
+// be a member of staff (EmployeeFeedback.giverEmployeeId). isAnonymous (true or
+// false, false when left out) keeps that name out of every answer.
 router.post('/feedback', requirePermission('feedback.give'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
@@ -1696,7 +1765,7 @@ router.post('/feedback', requirePermission('feedback.give'), wrap(async (req, re
         return res.status(403).json({ success: false, code: 'FEEDBACK_GIVER_NOT_YOU', message: 'You can only give feedback as yourself.' });
     }
     const feedback = await svc.feedbackService.createFeedback({ ...req.body, fromEmployeeId: own.id, businessProfileId: bpId });
-    res.status(201).json({ success: true, feedback });
+    res.status(201).json({ success: true, feedback: withoutHiddenGiver(feedback) });
 }));
 
 router.get('/feedback/for/:employeeId', requirePermission('feedback.view'), wrap(async (req, res) => {
@@ -1709,7 +1778,7 @@ router.get('/feedback/for/:employeeId', requirePermission('feedback.view'), wrap
 router.get('/feedback/by/:employeeId', requirePermission('feedback.view'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const feedback = await svc.feedbackService.getFeedbackByEmployee(req.params.employeeId, bpId);
+    const feedback = await svc.feedbackService.getFeedbackByEmployee(req.params.employeeId, bpId, req.user.id);
     res.json({ success: true, feedback });
 }));
 
@@ -5979,26 +6048,53 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage'), 
 
     const po = await prisma.$transaction(async (tx) => {
         if (status === 'RECEIVED') {
-            // CAS: only the first receiver flips a non-RECEIVED PO to RECEIVED.
+            // CAS: only the first receiver flips an open PO to RECEIVED. Open
+            // only, so a receive can never overtake a cancellation that landed
+            // after the check above.
             const claimed = await tx.purchaseOrder.updateMany({
-                where: { id, businessProfileId: bpId, status: { not: 'RECEIVED' } },
+                where: { id, businessProfileId: bpId, status: { in: ['DRAFT', 'SUBMITTED'] } },
                 data: updateData,
             });
             if (claimed.count !== 1) {
-                throw new Error('Purchase order already received.');
+                const now = await tx.purchaseOrder.findFirst({ where: { id, businessProfileId: bpId }, select: { status: true } });
+                throw new Error(now?.status === 'CANCELLED'
+                    ? 'Purchase order was cancelled. No stock was added.'
+                    : 'Purchase order already received.');
             }
             const items = await tx.purchaseOrderItem.findMany({ where: { purchaseOrderId: id } });
+            const held = await stockMovements.lockProducts(tx, bpId, items.map((i) => i.productId));
+            const received = [];
             for (const item of items) {
-                if (item.productId) {
-                    // Increment atomically, scoped to the effective business.
-                    await tx.businessProduct.updateMany({
-                        where: { id: item.productId, businessProfileId: bpId },
-                        data: { stockQty: { increment: item.quantity } },
-                    });
-                }
+                const product = item.productId ? held.get(item.productId) : null;
+                if (!product) continue;
+                // Increment atomically, scoped to the effective business. A
+                // product nobody counts (stockQty NULL) stays uncounted.
+                // A line ordered in packs adds packs x units per pack.
+                const units = retailCost.unitsOf(item);
+                await tx.businessProduct.updateMany({
+                    where: { id: item.productId, businessProfileId: bpId },
+                    data: { stockQty: { increment: units } },
+                });
+                const before = product.stockQty;
+                product.stockQty = before === null ? null : before + units;
+                // `quantity` is always units here; packs say how they came.
+                received.push({
+                    itemId: item.id, productId: item.productId, quantity: units,
+                    ...(item.unitsPerPack ? { packs: item.quantity, unitsPerPack: item.unitsPerPack } : {}),
+                    before, after: product.stockQty,
+                });
             }
+            await stockMovements.recordStockChange(tx, 'RECEIPT', {
+                businessProfileId: bpId, actor: req.user, targetId: id, ipAddress: req.ip, metadata: { lines: received },
+            });
         } else {
-            await tx.purchaseOrder.update({ where: { id }, data: updateData });
+            // Conditional on the status checked above: a cancellation or a note
+            // that arrives late can never reopen or overwrite a received order,
+            // whose stock would then be added a second time.
+            const changed = await tx.purchaseOrder.updateMany({
+                where: { id, businessProfileId: bpId, status: existing.status }, data: updateData,
+            });
+            if (changed.count !== 1) throw new Error('Purchase order was changed by someone else. Open it again.');
         }
 
         return tx.purchaseOrder.findUnique({ where: { id }, include: { supplier: true, items: true } });
@@ -6015,13 +6111,7 @@ router.get('/retail/stock-counts', requirePermission('retail.view'), wrap(async 
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
 
-    const counts = await prisma.stockCount.findMany({
-        where: { businessProfileId: bpId },
-        include: { items: { include: { } } },
-        orderBy: { createdAt: 'desc' },
-        take: 50,
-    });
-    res.json({ success: true, stockCounts: counts });
+    res.json({ success: true, stockCounts: await stockCounts.listStockCounts(prisma, bpId) });
 }));
 
 // POST /api/business-os/retail/stock-counts — create a new count with all products
@@ -6062,91 +6152,65 @@ router.post('/retail/stock-counts', requirePermission('retail.manage'), wrap(asy
     res.json({ success: true, stockCount });
 }));
 
-// PATCH /api/business-os/retail/stock-counts/:id/items/:itemId — record counted qty
+// PATCH /api/business-os/retail/stock-counts/:id/items/:itemId — record a counted quantity.
+// { countedQty, systemQty?, notes? }: systemQty is the figure the person was
+// shown when counting. 409 STOCK_COUNT_CHANGED when the product no longer has
+// it; send the new count with the new figure. services/businessOS/stockCountService.js.
 router.patch('/retail/stock-counts/:id/items/:itemId', requirePermission('retail.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    const { id, itemId } = req.params;
-    const { countedQty, notes: itemNotes } = req.body;
-
-    const item = await prisma.stockCountItem.findFirst({
-        where: { id: itemId, stockCountId: id, stockCount: { businessProfileId: bpId } },
-        include: { stockCount: true },
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+    const { countedQty, systemQty, notes } = req.body;
+    const item = await stockCounts.recordCountLine(getPrisma(req), {
+        businessProfileId: bpId, countId: req.params.id, itemId: req.params.itemId,
+        countedQty, systemQty, notes, actor: req.user, ipAddress: req.ip,
     });
-    if (!item) return res.status(404).json({ success: false, message: 'Stock count item not found.' });
-
-    // r32/H: a reconciled count is a settled financial record — counting into
-    // it afterwards silently diverges from the stock that was applied.
-    if (item.stockCount.status === 'RECONCILED') {
-        return res.status(400).json({ success: false, message: 'This stock count has already been reconciled.' });
-    }
-
-    const discrepancy = countedQty !== null && countedQty !== undefined
-        ? parseInt(countedQty, 10) - item.systemQty
-        : null;
-
-    const updated = await prisma.stockCountItem.update({
-        where: { id: itemId },
-        data: { countedQty: countedQty !== null && countedQty !== undefined ? parseInt(countedQty, 10) : null, discrepancy, notes: itemNotes },
-    });
-    res.json({ success: true, item: updated });
+    res.json({ success: true, item });
 }));
 
-// POST /api/business-os/retail/stock-counts/:id/reconcile — apply adjustments to product stock
+// POST /api/business-os/retail/stock-counts/:id/reconcile — apply the counted figures, all or none, once.
+// 409 STOCK_COUNT_CHANGED when stock moved after a line was counted; the count
+// stays open, and GET names the lines to count again (stockState).
 router.post('/retail/stock-counts/:id/reconcile', requirePermission('retail.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    const { id } = req.params;
-
-    const stockCount = await prisma.stockCount.findFirst({
-        where: { id, businessProfileId: bpId },
-        include: { items: true },
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+    const stockCount = await stockCounts.reconcileStockCount(getPrisma(req), {
+        businessProfileId: bpId, countId: req.params.id, actor: req.user, ipAddress: req.ip,
     });
-    if (!stockCount) return res.status(404).json({ success: false, message: 'Stock count not found.' });
-    if (stockCount.status === 'RECONCILED') return res.status(400).json({ success: false, message: 'Already reconciled.' });
+    res.json({ success: true, stockCount });
+}));
 
-    // r32/H — RECONCILE-ONCE: the status flip is a CAS on a non-RECONCILED
-    // count and the product writes live in the SAME transaction, so two
-    // concurrent reconciles converge on one application, and items cannot be
-    // re-counted between the product writes and the flip.
-    await prisma.$transaction(async (tx) => {
-        // Fresh items read INSIDE the transaction.
-        const items = await tx.stockCountItem.findMany({ where: { stockCountId: id } });
-        // r36/P1: ALL-OR-NOTHING reconciliation. A product deleted after the
-        // count was opened previously made updateMany silently match 0 rows —
-        // the count then closed with PARTIAL stock application. Now every
-        // counted item must resolve to EXACTLY one business-scoped product
-        // write; a single mismatch throws and the whole transaction (and the
-        // status flip) rolls back — the count stays OPEN, stock stays intact.
-        for (const item of items) {
-            if (item.countedQty !== null && item.countedQty !== undefined) {
-                // Scoped to the effective business (defense in depth).
-                const applied = await tx.businessProduct.updateMany({
-                    where: { id: item.productId, businessProfileId: bpId },
-                    data: { stockQty: item.countedQty },
-                });
-                if (applied.count !== 1) {
-                    throw Object.assign(
-                        new Error('Product ' + item.productId + ' no longer belongs to this business — reconciliation aborted with no stock changes applied.'),
-                        { status: 400, code: 'PRODUCT_MISSING' }
-                    );
-                }
-            }
-        }
-        const claimed = await tx.stockCount.updateMany({
-            where: { id, businessProfileId: bpId, status: { not: 'RECONCILED' } },
-            data: { status: 'RECONCILED', reconciledAt: new Date() },
-        });
-        if (claimed.count !== 1) throw new Error('Already reconciled.');
-    });
+// ── Stock Movements ──────────────────────────────────────────────────────────
 
-    const updated = await prisma.stockCount.findUnique({ where: { id }, include: { items: true } });
-    res.json({ success: true, stockCount: updated });
+// GET /api/business-os/retail/stock-movements?productId=&type=SALE|RECEIPT|COUNT&limit=&cursor=
+// What went out and came in for this business, newest first: till and app
+// sales, orders that came back, receipts, counts and corrections. No money and
+// no customer. services/businessOS/stockMovementService.js.
+router.get('/retail/stock-movements', requirePermission('retail.view'), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+    const { productId, type, limit, cursor } = req.query;
+    const page = await stockMovements.listStockMovements(getPrisma(req), { businessProfileId: bpId, productId, type, limit, cursor });
+    res.json({ success: true, ...page });
+}));
+
+// ── Reserved Stock ───────────────────────────────────────────────────────────
+
+// GET /api/business-os/retail/reserved-stock
+// { items: [{ id, stockQty, reservedQty }] }, every tracked product, both
+// figures from one read. reservedQty is the units set aside for app orders
+// awaiting handover; stockQty already leaves them out.
+// services/businessOS/stockReservationService.js.
+router.get('/retail/reserved-stock', requirePermission('retail.view'), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+    res.json({ success: true, items: await stockReservations.readReservedStock(getPrisma(req), { businessProfileId: bpId }) });
 }));
 
 // ── Low Stock Alert ──────────────────────────────────────────────────────────
 
 // GET /api/business-os/retail/low-stock
+// Low is judged on stockQty, what can still be sold. reservedQty (units set
+// aside for orders awaiting handover) is already off it; null when unknown.
 router.get('/retail/low-stock', requirePermission('retail.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
@@ -6158,11 +6222,12 @@ router.get('/retail/low-stock', requirePermission('retail.view'), wrap(async (re
             isActive: true,
             stockQty: { not: null },
         },
-        select: { id: true, name: true, sku: true, stockQty: true, lowStockThreshold: true, priceUsdc: true },
+        select: { id: true, name: true, sku: true, stockQty: true, lowStockThreshold: true, priceUsdc: true, imageUrls: true },
     });
 
     const lowStockItems = products.filter(p => (p.stockQty || 0) <= (p.lowStockThreshold || 5));
-    res.json({ success: true, items: lowStockItems });
+    const reservedOf = await stockReservations.reservedLookup(prisma, { businessProfileId: bpId });
+    res.json({ success: true, items: lowStockItems.map((p) => ({ ...p, reservedQty: reservedOf(p) })) });
 }));
 
 // ── Product Barcode/SKU Update ────────────────────────────────────────────────
@@ -6200,17 +6265,33 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
     if (lowStockThreshold !== undefined) updateData.lowStockThreshold = lowStockThreshold;
     if (supplierId !== undefined) updateData.supplierId = supplierId;
 
-    const product = await prisma.businessProduct.update({
+    const write = (client) => client.businessProduct.update({
         where: { id, businessProfileId: bpId },
         data: updateData,
         select: { id: true, name: true, sku: true, barcode: true, costPrice: true, costPriceGhs: true, stockQty: true, outOfStockDisplay: true, lowStockThreshold: true, supplierId: true },
+    });
+    // A new figure is recorded with who typed it and what it replaced, in the
+    // transaction that writes it; the same figure again is not a movement.
+    const product = stock.data.stockQty === undefined ? await write(prisma) : await prisma.$transaction(async (tx) => {
+        const before = (await stockMovements.lockProducts(tx, bpId, [id])).get(id)?.stockQty ?? null;
+        stockCounts.checkCorrection(req.body, before);
+        const saved = await write(tx);
+        if (before !== saved.stockQty) {
+            await stockMovements.recordStockChange(tx, 'ADJUST', {
+                businessProfileId: bpId, actor: req.user, targetId: bpId, ipAddress: req.ip,
+                metadata: { productId: id, name: saved.name, before, after: saved.stockQty },
+            });
+        }
+        return saved;
     });
     res.json({ success: true, product });
 }));
 
 
 // GET /api/business-os/retail/products/lookup?barcode=XXX or ?sku=XXX
-// Quick lookup product by barcode or SKU — used by barcode scanner
+// Quick lookup product by barcode or SKU — used by barcode scanner.
+// reservedQty: units set aside for orders awaiting handover, already off
+// stockQty; null when the product is not tracked or the figure is unknown.
 router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
@@ -6244,7 +6325,8 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
     const priceGhs = ghsRow ? priceService.pesewasToGhsString(priceService.toPesewas(ghsRow.amountExact)) : null;
 
     const isLowStock = product.stockQty !== null && product.stockQty <= (product.lowStockThreshold || 5);
-    res.json({ ...product, priceGhs, isLowStock });
+    const reservedOf = await stockReservations.reservedLookup(prisma, { businessProfileId: bpId, productId: product.id });
+    res.json({ ...product, reservedQty: reservedOf(product), priceGhs, isLowStock });
 }));
 
 module.exports = router;

@@ -7,6 +7,8 @@
 //     one starts it, as the board's "assign" does. Finishing one adds the
 //     housekeeper's note to the task (a guest's request keeps its words) and
 //     an "after" photo, and frees a cleaned room as the board does.
+//     A clean that failed its inspection comes back to whoever has it, first
+//     in their list, with the inspector's reason; nobody else is shown it here.
 //   A problem with a room — anyone holding hotel.housekeeping.manage or
 //     hotel.front_desk.manage reports it with their words and, if they took
 //     one, a photo. It becomes a repair task for the room (MAINTENANCE,
@@ -51,6 +53,24 @@ const startOfToday = (now) => {
     return d;
 };
 
+/**
+ * What a failed inspection says to the person whose task it is. The result
+ * and note stay on the row after the task is done again (and a later pass may
+ * leave the old note), so they only speak while the task is open again or
+ * FAILED. Inspection notes are about someone's work: only they are shown them.
+ */
+function inspectionView(t, me) {
+    const failed = Boolean(me) && isMine(t, me) && t.inspectionPassed === false;
+    const needsRework = failed && OPEN.includes(t.status);
+    const note = needsRework || (failed && t.status === 'FAILED') ? String(t.inspectionNote || '').trim() : '';
+    return { needsRework, inspectionReason: note || null };
+}
+
+/** Sent back first, then most urgent, then oldest. */
+const byRework = (a, b) => Number(b.needsRework) - Number(a.needsRework)
+    || a.priority - b.priority
+    || new Date(a.createdAt) - new Date(b.createdAt);
+
 function taskView(t, me) {
     return {
         id: t.id,
@@ -65,30 +85,35 @@ function taskView(t, me) {
         startedAt: t.startedAt || null,
         completedAt: t.completedAt || null,
         mine: Boolean(me) && isMine(t, me),
+        ...inspectionView(t, me),
         forGuest: Boolean(t.reservationId),
         room: t.room ? { id: t.room.id, roomNumber: t.room.roomNumber, floor: t.room.floor, status: t.room.status, roomType: t.room.roomType } : null,
     };
 }
 
+const claimable = [{ status: 'PENDING' }, { status: 'IN_PROGRESS', inspectionPassed: false }];
+
 /**
  * GET /api/business-os/hotel/housekeeping/mine — { mine, open, doneToday }:
  * mine (given to me, not finished), open (nobody's yet, to take), and what I
- * finished today. Most urgent first.
+ * finished today. Most urgent first; in mine, cleans sent back by an
+ * inspector come before the rest (needsRework, inspectionReason).
  */
 async function myRooms(prisma, { userId, businessProfileId, now = new Date() }) {
     const me = await myEmployee(prisma, { userId, businessProfileId });
     const include = { room: { select: ROOM_SELECT } };
     const order = [{ priority: 'asc' }, { createdAt: 'asc' }];
     const [mine, open, done] = await Promise.all([
-        prisma.hotelHousekeepingTask.findMany({ where: { businessProfileId, ...mineWhere(me), status: { in: OPEN } }, include, orderBy: order, take: 50 }),
-        prisma.hotelHousekeepingTask.findMany({ where: { businessProfileId, employeeId: null, userId: null, status: 'PENDING' }, include, orderBy: order, take: 50 }),
+        // false sorts before null in PostgreSQL: sent back cleans are never cut by the limit.
+        prisma.hotelHousekeepingTask.findMany({ where: { businessProfileId, ...mineWhere(me), status: { in: OPEN } }, include, orderBy: [{ inspectionPassed: 'asc' }, ...order], take: 50 }),
+        prisma.hotelHousekeepingTask.findMany({ where: { businessProfileId, employeeId: null, userId: null, OR: claimable }, include, orderBy: [{ inspectionPassed: 'asc' }, ...order], take: 50 }),
         prisma.hotelHousekeepingTask.findMany({
             where: { businessProfileId, ...mineWhere(me), status: { in: ['COMPLETED', 'INSPECTED', 'FAILED'] }, completedAt: { gte: startOfToday(now) } },
             include, orderBy: { completedAt: 'desc' }, take: 50,
         }),
     ]);
     return {
-        mine: mine.map((t) => taskView(t, me)),
+        mine: mine.map((t) => taskView(t, me)).sort(byRework),
         open: open.map((t) => taskView(t, me)),
         doneToday: done.map((t) => taskView(t, me)),
     };
@@ -102,7 +127,7 @@ async function myRooms(prisma, { userId, businessProfileId, now = new Date() }) 
 async function takeTask(prisma, { taskId, userId, businessProfileId, now = new Date() }) {
     const me = await myEmployee(prisma, { userId, businessProfileId });
     const taken = await prisma.hotelHousekeepingTask.updateMany({
-        where: { id: String(taskId), businessProfileId, status: 'PENDING', OR: [{ employeeId: null, userId: null }, mineWhere(me)] },
+        where: { id: String(taskId), businessProfileId, OR: [{ employeeId: null, userId: null, OR: claimable }, { status: 'PENDING', ...mineWhere(me) }] },
         data: { employeeId: me.id, userId: me.userId, status: 'IN_PROGRESS', assignedAt: now, startedAt: now },
     });
     if (taken.count === 0) {

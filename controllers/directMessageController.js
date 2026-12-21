@@ -10,6 +10,7 @@
 const logger = require('../src/config/logger');
 const { sendPushNotification } = require('../utils/firebaseService');
 const { mutedUserIds } = require('../services/chatPreferenceService');
+const { checkOrdinaryMessage } = require('../services/ordinaryChatMessage');
 
 // Phase UI-3 helper: render a one-line preview body for FCM pushes when the
 // message is a media artifact (no text content).
@@ -97,8 +98,10 @@ exports.getMessages = async (req, res) => {
 // POST /api/friends/chat/:friendshipId/messages
 // Body: {
 //   content,                      // optional for media-only messages
-//   messageType?,                 // TEXT | IMAGE | VIDEO | DOCUMENT | AUDIO | LINK | STICKER | TICKET_LINK | TRANSFER_*
-//   metadata?,                    // transfer details, ticket id, etc.
+//   messageType?,                 // TEXT | IMAGE | VIDEO | DOCUMENT | AUDIO | LINK | STICKER
+//                                 // Transfer, bill, ticket and system cards are written by the
+//                                 // server only (services/ordinaryChatMessage.js); a metadata
+//                                 // field is ignored.
 //   // Phase UI-3 (2026-05-26) media fields — required when messageType is media-typed
 //   mediaUrl?, mediaType?, mediaMimeType?, mediaSize?,
 //   mediaDuration?, mediaWaveformPeaks?, linkPreview?
@@ -118,7 +121,6 @@ exports.sendMessage = async (req, res) => {
         const {
             content,
             messageType,
-            metadata,
             mediaUrl,
             mediaType,
             mediaMimeType,
@@ -134,24 +136,21 @@ exports.sendMessage = async (req, res) => {
             stickerIsAnimated
         } = req.body;
 
-        const finalType = (messageType || 'TEXT').toString().toUpperCase();
+        const checked = checkOrdinaryMessage({ type: messageType, content, mediaUrl, stickerAssetPath });
+        if (!checked.ok) {
+            return res.status(400).json({ success: false, code: checked.code, message: checked.message });
+        }
+        const finalType = checked.type;
         const isMedia = ['IMAGE', 'VIDEO', 'DOCUMENT', 'AUDIO', 'LINK'].includes(finalType);
         const isSticker = finalType === 'STICKER';
-        const isTicketLink = finalType === 'TICKET_LINK';
 
         // Validation: text messages need content; media messages need a mediaUrl;
-        // sticker needs stickerAssetPath; ticket links need metadata.ticketId.
-        if (!isMedia && !isSticker && !isTicketLink && (!content || content.trim().length === 0)) {
+        // sticker needs stickerAssetPath (checked above).
+        if (!isMedia && !isSticker && (!content || content.trim().length === 0)) {
             return res.status(400).json({ success: false, message: 'Message content is required.' });
         }
         if (isMedia && !mediaUrl) {
             return res.status(400).json({ success: false, message: 'mediaUrl required for media messages.' });
-        }
-        if (isSticker && !stickerAssetPath) {
-            return res.status(400).json({ success: false, message: 'stickerAssetPath required for sticker messages.' });
-        }
-        if (isTicketLink && (!metadata || !metadata.ticketId)) {
-            return res.status(400).json({ success: false, message: 'metadata.ticketId required for ticket-link messages.' });
         }
 
         // Verify friendship exists and user is a participant
@@ -194,7 +193,6 @@ exports.sendMessage = async (req, res) => {
                 receiverId,
                 content: (content || '').trim(),
                 messageType: finalType,
-                metadata: metadata || null,
                 mediaUrl: mediaUrl || null,
                 mediaType: mediaType || null,
                 mediaMimeType: mediaMimeType || null,

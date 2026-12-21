@@ -13,7 +13,8 @@ Every join takes an acknowledgement callback and answers
 `{ ok: true, rooms: [string] }` or `{ ok: false, code }` (`FORBIDDEN`,
 `NOT_FOUND`, `UNAVAILABLE`). An id that does not exist and one the caller may
 not see are both `NOT_FOUND`. The business is always the caller's own (the
-owner's business, or the active employment); a client never names it.
+owner's business, or the active employment); a client never names it, except
+in `join_business_orders`.
 
 | Event | Payload | Who may join | Room |
 |---|---|---|---|
@@ -21,11 +22,19 @@ owner's business, or the active employment); a client never names it.
 | `join_dinein_tab` | `{ tabId }` | the tab's customer, or staff of its business with `restaurant.dinein.manage`, `restaurant.kitchen.view` or `restaurant.floor.serve` | `dinein_tab_<tabId>` |
 | `join_dinein_table` | `{ tableId }` | staff of the table's business with `restaurant.dinein.manage`, `restaurant.tables.manage` or `restaurant.floor.serve` | `dinein_table_<tableId>` |
 | `join_transit_trip` | `{ tripId }` | a passenger with a booking on the trip, or staff with `transit.trips.view` or `transit.trips.manage` | `transit_trip_<tripId>` |
-| `join_business_orders` | `{}` | owner, or staff with `orders.view` or `orders.manage`, for their own business | `biz_<bp>_orders` |
+| `join_business_orders` | `{ businessProfileId? }` | owner, or ACTIVE staff with `orders.view` or `orders.manage`, of the named business; with none named, of their default business | `biz_<bp>_orders` |
 
 `leave_business_kitchen { locationId? }` (no location leaves every kitchen
 room), `leave_dinein_tab { tabId }`, `leave_dinein_table { tableId }`,
 `leave_transit_trip { tripId }` need no check.
+
+The orders room: a `businessProfileId` that is malformed, unknown or not the
+caller's own is `FORBIDDEN`, never answered with the default business. A socket
+follows one store at a time: naming a store leaves any other store's orders
+room at once, also when the named one is refused. A join overtaken by a leave
+or by another store before it was authorised answers `SUPERSEDED` and joins
+nothing. `leave_business_orders { businessProfileId? }` leaves the orders room,
+unless it names a store other than the one since selected.
 
 ## Events (server to client)
 

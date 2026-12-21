@@ -150,9 +150,10 @@ class TimeOffService {
         });
     }
 
-    async getUserTimeOffRequests(userId) {
+    // The caller's own requests: at one workplace when it is named, else at all.
+    async getUserTimeOffRequests(userId, businessProfileId) {
         const employees = await this.prisma.businessEmployee.findMany({
-            where: { userId },
+            where: { userId, ...(businessProfileId ? { businessProfileId } : {}) },
             select: { id: true },
         });
         const employeeIds = employees.map(e => e.id);

@@ -592,6 +592,20 @@ async function sessionView(prisma, session, now = new Date()) {
 
 // ── Resolve ─────────────────────────────────────────────────────────────────
 
+// Browsing an observed store must never establish or replace a presence
+// session. Only registered device observations qualify here, never GPS or
+// a prior booking. The separate resolve route handles explicit check-in.
+async function discover(prisma, userId, body = {}, { now = new Date() } = {}) {
+    await requireConsent(prisma, userId);
+    const { observations } = parseObservations(body.observations, now);
+    await consumeChallenge(prisma, userId, body.challengeId, body.nonce, now);
+    const beacon = await beaconCandidates(prisma, observations.filter(o => o.sampleCount >= 2), null, now);
+    if (beacon.matchedBeaconIds.length) {
+        await prisma.presenceBeacon.updateMany({ where: { id: { in: beacon.matchedBeaconIds } }, data: { lastSeenAt: now } });
+    }
+    return { candidates: beacon.candidates.slice(0, MAX_CANDIDATES).map(c => c.view) };
+}
+
 async function resolve(prisma, userId, body = {}, { now = new Date() } = {}) {
     if (!body || typeof body !== 'object') throw new PresenceError(400, 'VALIDATION', 'A JSON body is required.');
     await requireConsent(prisma, userId);
@@ -684,6 +698,7 @@ module.exports = {
     getPreferences,
     savePreferences,
     issueChallenge,
+    discover,
     resolve,
     currentSession,
     endSessions,

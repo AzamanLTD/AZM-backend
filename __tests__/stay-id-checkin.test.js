@@ -162,3 +162,43 @@ describe('the policy', () => {
         await expect(stay.setStayCheckInPolicy(db, { businessProfileId: 'bp-h', allowIdCheck: 'no' })).rejects.toMatchObject({ code: 'BAD_REQUEST' });
     });
 });
+describe('assigned rooms at check-in', () => {
+    const { checkInReservation } = require('../services/reservationLifecycleService');
+    const { occupyAssignedRoom } = require('../services/occupyAssignedRoom');
+    function assigned(status = 'AVAILABLE') {
+        const db = makeDb({ escrowStatus: null });
+        res(db).serviceItemId = 'room';
+        db.hotelRoom = table([{ id: 'room', status, businessProfileId: 'bp-h', currentReservationId: null }]);
+        return db;
+    }
+    const arrive = (db, method) => method === 'ID' ? checkIn(db) : checkInReservation(db, {
+        reservationId: 'r1', businessProfileId: 'bp-h', method, requireFreshClaim: method === 'QR',
+    });
+
+    test.each(['QR', 'MANUAL', 'ID'])('%s links the room and stay at the same time', async method => {
+        const db = assigned();
+        await arrive(db, method);
+        expect(db.hotelRoom.rows[0]).toMatchObject({
+            status: 'OCCUPIED', currentReservationId: 'r1',
+            checkedInAt: res(db).checkedInAt, checkoutDueAt: res(db).endDatetime,
+        });
+    });
+    test.each(['DIRTY', 'MAINTENANCE', 'CLEANING', 'OCCUPIED', 'RESERVED'])('refuses %s rooms', async status => {
+        const db = assigned(status);
+        await expect(arrive(db, 'MANUAL')).rejects.toMatchObject({ httpStatus: 409 });
+        expect(db.hotelRoom.rows[0].status).toBe(status);
+    });
+    test('only one conditional room claim wins when staff see the same available room', async () => {
+        const db = assigned();
+        const results = await Promise.allSettled(['r1','r2'].map(id =>
+            occupyAssignedRoom(db, { ...res(db), id }, new Date(NOW))));
+        expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+        expect(results.find(r => r.status === 'rejected').reason.httpStatus).toBe(409);
+    });
+    test('leaves non-room service bookings alone', async () => {
+        const db = assigned();
+        res(db).serviceItemId = 'activity';
+        await arrive(db, 'MANUAL');
+        expect(db.hotelRoom.rows[0].status).toBe('AVAILABLE');
+    });
+});
