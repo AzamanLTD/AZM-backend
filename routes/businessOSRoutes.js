@@ -28,6 +28,7 @@ const { EmployeeFeedbackService } = require('../services/businessOS/employeeFeed
 const { BusinessGroupService } = require("../services/businessOS/businessGroupService");
 const { OWN_EMPLOYEE_OMIT } = require('../services/businessOS/employeeFields');
 const { findCurrentEmployment, requestedBusinessIdOf, listWorkplaces } = require('../services/businessSelection');
+const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
 
 // Auth middleware — the existing backend exports { protect, adminOnly }
 const { protect } = require('../middleware/authMiddleware');
@@ -334,9 +335,33 @@ router.get('/employees/shifts/open', wrap(async (req, res) => {
     // A swap waiting to be taken is PENDING (ShiftSwapStatus has no OPEN;
     // asking for OPEN made this answer 400) and not yet claimed: a claimed
     // swap stays PENDING until a manager decides, and is not open.
-    const swaps = await svc.shiftService.getShiftSwaps(employee.businessProfileId, { status: 'PENDING', unclaimed: true });
+    const swaps = await svc.shiftService.getOpenShiftSwaps({
+        businessProfileId: employee.businessProfileId,
+        employeeId: employee.id,
+        userId: req.user.id,
+    });
     res.json({ success: true, swaps });
 }));
+
+// GET /api/business-os/employees/my-shift-swaps — the swaps the caller asked for or offered to cover
+router.get('/employees/my-shift-swaps', wrap(async (req, res) => {
+    if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
+    const svc = getServices(req);
+    const swaps = await svc.shiftService.getUserShiftSwaps(req.user.id);
+    res.json({ success: true, swaps });
+}));
+
+// A worker acting on their own shifts acts as an employee of the workplace
+// their session resolves to, never as the owner of another business they may
+// also have (the request context prefers an owned business).
+function asEmployee(req, employee, fn) {
+    return runWithBusinessRequestContext({
+        userId: req.user.id,
+        businessProfileId: employee.businessProfileId,
+        isBusinessOwner: false,
+        isAdmin: false,
+    }, fn);
+}
 
 // POST /api/business-os/employees/shifts/:shiftId/clock-in — worker clocks themselves in
 router.post('/employees/shifts/:shiftId/clock-in', wrap(async (req, res) => {
@@ -377,12 +402,12 @@ router.post('/employees/shifts/:shiftId/request-swap', wrap(async (req, res) => 
     });
     if (!employee) throw new Error('You are not an active employee.');
     const svc = getServices(req);
-    const swap = await svc.shiftService.requestShiftSwap({
+    const swap = await asEmployee(req, employee, () => svc.shiftService.requestShiftSwap({
         businessProfileId: employee.businessProfileId,
         shiftId: req.params.shiftId,
         requestingEmployeeId: employee.id,
-        reason: req.body.reason,
-    });
+        reason: req.body?.reason,
+    }));
     res.status(201).json({ success: true, swap });
 }));
 
@@ -606,8 +631,20 @@ router.post('/shifts/swaps', wrap(async (req, res) => {
 }));
 
 router.post('/shifts/swaps/:id/claim', wrap(async (req, res) => {
+    if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
+    // The claimer is always the caller: an employee id in the body is ignored.
+    const employee = await findCurrentEmployment(getPrisma(req), req);
+    if (!employee) {
+        return res.status(403).json({ success: false, code: 'NOT_ACTIVE_EMPLOYEE', message: 'You are not an active employee at this business.' });
+    }
     const svc = getServices(req);
-    const swap = await svc.shiftService.claimShiftSwap({ swapId: req.params.id, ...req.body });
+    const swap = await asEmployee(req, employee, () => svc.shiftService.claimShiftSwap({
+        swapId: req.params.id,
+        claimingEmployeeId: employee.id,
+        claimingShiftId: req.body?.claimingShiftId,
+        expectedStartTime: req.body?.expectedStartTime,
+        expectedEndTime: req.body?.expectedEndTime,
+    }));
     res.json({ success: true, swap });
 }));
 
