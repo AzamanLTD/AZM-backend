@@ -1665,6 +1665,19 @@ router.post('/transit/fleet/maintenance', requirePermission('transit.maintenance
     res.status(201).json({ success: true, record });
 }));
 
+const repairJournal = require('../services/businessOS/repairJournal');
+const journalRoute = (write) => wrap(async (req, res) => {
+    if (req.adminBusinessScope) return res.status(403).json({ success: false, message: 'Use a workplace account.' });
+    const businessId = await getBusinessProfileId(req);
+    const journal = await repairJournal(getPrisma(req), {
+        businessId, recordId: req.params.id, user: req.user, command: write ? (req.body || {}) : null,
+    });
+    res.set('Cache-Control', 'private, no-store');
+    res.json({ success: true, journal });
+});
+router.get('/transit/fleet/maintenance/:id/journal', requirePermission('transit.maintenance.manage'), journalRoute(false));
+router.post('/transit/fleet/maintenance/:id/journal', requirePermission('transit.maintenance.manage'), journalRoute(true));
+
 router.patch('/transit/fleet/maintenance/:id', requirePermission('transit.maintenance.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
