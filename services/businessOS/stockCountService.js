@@ -21,6 +21,7 @@
 // =============================================================================
 
 const stockMovements = require('./stockMovementService');
+const { reservedLookup } = require('./stockReservationService');
 const { MAX_STOCK_QTY } = require('../productStockDisplay');
 
 const refusal = (statusCode, message, code) => Object.assign(new Error(message), { statusCode, ...(code ? { code } : {}) });
@@ -53,7 +54,11 @@ function lineState(item, product) {
     return product.stockQty === item.systemQty ? 'SAME' : 'CHANGED';
 }
 
-/** The latest counts. An open count's lines also say what the product has now. */
+/**
+ * The latest counts. An open count's lines also say what the product has now,
+ * and `reservedQty`: units set aside for orders awaiting handover, already off
+ * the system figure, so they are left out of the count (null when unknown).
+ */
 async function listStockCounts(prisma, businessProfileId) {
     const counts = await prisma.stockCount.findMany({
         where: { businessProfileId }, include: { items: true }, orderBy: { createdAt: 'desc' }, take: 50,
@@ -64,11 +69,12 @@ async function listStockCounts(prisma, businessProfileId) {
     const products = new Map((await prisma.businessProduct.findMany({
         where: { businessProfileId, id: { in: ids } }, select: { id: true, stockQty: true },
     })).map((p) => [p.id, p]));
+    const reservedOf = await reservedLookup(prisma, { businessProfileId });
     return counts.map((c) => (c.status === 'RECONCILED' ? c : {
         ...c,
         items: c.items.map((item) => {
             const product = products.get(item.productId);
-            return { ...item, currentQty: product?.stockQty ?? null, stockState: lineState(item, product) };
+            return { ...item, currentQty: product?.stockQty ?? null, stockState: lineState(item, product), reservedQty: reservedOf(product) };
         }),
     }));
 }

@@ -57,6 +57,7 @@ const { nextDocumentNumber } = require('../services/businessOS/documentNumberSer
 const retailCost = require('../services/retailCostService');
 const stockMovements = require('../services/businessOS/stockMovementService');
 const stockCounts = require('../services/businessOS/stockCountService');
+const stockReservations = require('../services/businessOS/stockReservationService');
 const { audit } = require('../utils/audit');
 async function getBusinessProfileId(req) {
     if (!req.user?.id) throw new Error('Authentication required.');
@@ -6192,9 +6193,24 @@ router.get('/retail/stock-movements', requirePermission('retail.view'), wrap(asy
     res.json({ success: true, ...page });
 }));
 
+// ── Reserved Stock ───────────────────────────────────────────────────────────
+
+// GET /api/business-os/retail/reserved-stock
+// { items: [{ id, stockQty, reservedQty }] }, every tracked product, both
+// figures from one read. reservedQty is the units set aside for app orders
+// awaiting handover; stockQty already leaves them out.
+// services/businessOS/stockReservationService.js.
+router.get('/retail/reserved-stock', requirePermission('retail.view'), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+    res.json({ success: true, items: await stockReservations.readReservedStock(getPrisma(req), { businessProfileId: bpId }) });
+}));
+
 // ── Low Stock Alert ──────────────────────────────────────────────────────────
 
 // GET /api/business-os/retail/low-stock
+// Low is judged on stockQty, what can still be sold. reservedQty (units set
+// aside for orders awaiting handover) is already off it; null when unknown.
 router.get('/retail/low-stock', requirePermission('retail.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
@@ -6210,7 +6226,8 @@ router.get('/retail/low-stock', requirePermission('retail.view'), wrap(async (re
     });
 
     const lowStockItems = products.filter(p => (p.stockQty || 0) <= (p.lowStockThreshold || 5));
-    res.json({ success: true, items: lowStockItems });
+    const reservedOf = await stockReservations.reservedLookup(prisma, { businessProfileId: bpId });
+    res.json({ success: true, items: lowStockItems.map((p) => ({ ...p, reservedQty: reservedOf(p) })) });
 }));
 
 // ── Product Barcode/SKU Update ────────────────────────────────────────────────
@@ -6272,7 +6289,9 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
 
 
 // GET /api/business-os/retail/products/lookup?barcode=XXX or ?sku=XXX
-// Quick lookup product by barcode or SKU — used by barcode scanner
+// Quick lookup product by barcode or SKU — used by barcode scanner.
+// reservedQty: units set aside for orders awaiting handover, already off
+// stockQty; null when the product is not tracked or the figure is unknown.
 router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
@@ -6306,7 +6325,8 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
     const priceGhs = ghsRow ? priceService.pesewasToGhsString(priceService.toPesewas(ghsRow.amountExact)) : null;
 
     const isLowStock = product.stockQty !== null && product.stockQty <= (product.lowStockThreshold || 5);
-    res.json({ ...product, priceGhs, isLowStock });
+    const reservedOf = await stockReservations.reservedLookup(prisma, { businessProfileId: bpId, productId: product.id });
+    res.json({ ...product, reservedQty: reservedOf(product), priceGhs, isLowStock });
 }));
 
 module.exports = router;
