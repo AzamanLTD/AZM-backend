@@ -34,8 +34,8 @@ function releaseChain() {
 }
 
 /** Installer script names, in file order, from the CI workflow YAML. */
-function ciChain() {
-    return [...read(CI_WORKFLOW).matchAll(/node\s+(infra\/install-[A-Za-z0-9._-]+\.js)/g)].map((m) => m[1]);
+function ciChain(workflow = CI_WORKFLOW) {
+    return [...read(workflow).matchAll(/node\s+(infra\/install-[A-Za-z0-9._-]+\.js)/g)].map((m) => m[1]);
 }
 
 /** Normalise a DDL statement for comparison: collapse whitespace, trim. */
@@ -86,7 +86,7 @@ describe('WP-D packaging — the claim table is installed by the real release pa
         expect(scripts.release).not.toMatch(/node\s+server\.js/);
     });
 
-    test('the release chain keeps its existing order and appends only the new installer', () => {
+    test('the release chain preserves installer order and ends with the authentication claim', () => {
         const chain = releaseChain();
         // Every previously wired installer is still present, in the same order.
         const expectedExact = [
@@ -130,6 +130,8 @@ describe('WP-D packaging — the claim table is installed by the real release pa
             'infra/install-store-rewards-overlay.js',
             'infra/install-store-rewards-apply-overlay.js',
             'infra/install-early-access-overlay.js',
+            'infra/install-order-expiry-overlay.js',
+            'infra/install-booking-expiry-overlay.js',
             'infra/install-account-deletion-overlay.js',
         ];
         expect(chain.slice(0, expectedExact.length)).toEqual(expectedExact);
@@ -149,6 +151,19 @@ describe('WP-D packaging — the claim table is installed by the real release pa
         expect(chain.filter((s) => s === PROVIDER_OBSERVATION_INSTALLER)).toHaveLength(1);
         expect(chain.filter((s) => s === INSTALLER)).toHaveLength(1);
     });
+
+    test.each([CI_WORKFLOW, '.github/workflows/financial-durability.yml'])(
+        '%s applies the expiry overlays in release order before account deletion',
+        (workflow) => {
+            const sequence = ciChain(workflow);
+            const expiry = [
+                'infra/install-order-expiry-overlay.js',
+                'infra/install-booking-expiry-overlay.js',
+                'infra/install-account-deletion-overlay.js',
+            ];
+            expect(sequence.filter((step) => expiry.includes(step))).toEqual(expiry);
+        },
+    );
 
     test('the CI installer sequence runs the installer too', () => {
         const chain = ciChain();
