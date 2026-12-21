@@ -11,11 +11,18 @@
 //   - someone limited to some outlets reaches only the owner, whole-business
 //     staff, and staff who share an outlet with them (the limits come from the
 //     same rights reader as the permission middleware).
+//   - messages are read and written on duty only: staff must be clocked in at
+//     THIS business (a shift open somewhere else does not count). The owner is
+//     never clocked in, so they may always use it as the owner. The other person
+//     may be off duty: the message waits for them, and nothing is pushed to them.
+// The list of people stays open off duty, so a colleague can still be found.
 // A person the caller may not reach is answered exactly like one who does not
 // exist. Only the two people in a conversation can read it: every query is
 // keyed by the caller's own user id. There is no owner, manager or admin view.
 //
-// Clients see employee ids (or 'owner'), never user ids. Messages are stored by
+// Clients see employee ids (or 'owner') and the same public identity a friend
+// lookup shows (services/identity), never user ids. Nothing here is written to
+// personal chat (DirectMessage, Conversation). Messages are stored by
 // user id, so if a business changes hands the new owner does not inherit the
 // previous owner's conversations.
 // =============================================================================
@@ -25,10 +32,11 @@ const { employeeRights } = require('../access/effectiveRights');
 
 const OWNER_ID = 'owner';
 const PAGE = 50;
+const MAX_CONVERSATIONS = 50;
 const MAX_TEXT = 1000;
 const MAX_REQUEST_ID = 100;
 
-const USER_SELECT = { select: { username: true, displayName: true, isDeleted: true } };
+const USER_SELECT = { select: { username: true, displayName: true, azamanId: true, profilePictureUrl: true, isDeleted: true } };
 const EMPLOYEE_SELECT = {
     id: true, userId: true, businessProfileId: true, role: true, title: true, permissions: true,
     user: USER_SELECT,
@@ -46,6 +54,21 @@ class TeamChatError extends Error {
 
 const notAllowed = () => new TeamChatError(403, 'BUSINESS_NOT_ALLOWED', 'You do not work at this business.');
 const noMember = () => new TeamChatError(404, 'TEAM_MEMBER_NOT_FOUND', 'That team member is not available.');
+
+const offDuty = () => new TeamChatError(403, 'NOT_ON_DUTY', 'Clock in at this business to use team chat.');
+
+// Clocked in now. A shift can be LATE only by clocking in, but the time is asked for too.
+const OPEN_SHIFT = { status: { in: ['CLOCKED_IN', 'LATE'] }, clockInTime: { not: null }, clockOutTime: null };
+
+// The picture address is text the person can set themselves.
+function safeAvatarUrl(value) {
+    try {
+        const url = new URL(value);
+        return url.protocol === 'https:' && !url.username && !url.password ? url.href : null;
+    } catch {
+        return null;
+    }
+}
 
 const ownerPerson = (business) => ({
     id: OWNER_ID, userId: business.userId, user: business.user, label: 'Owner', outletIds: null,
@@ -107,6 +130,12 @@ class TeamChatService {
     // Both people of a conversation, or a refusal.
     async _pair(businessProfileId, userId, memberId) {
         const { business, me } = await this._caller(businessProfileId, userId);
+        if (me.id !== OWNER_ID) {
+            const open = await this.prisma.shift.findMany({
+                where: { businessProfileId, userId, ...OPEN_SHIFT }, select: { userId: true }, take: 1,
+            });
+            if (!open.length) throw offDuty();
+        }
         let other = null;
         if (memberId === OWNER_ID) {
             other = ownerPerson(business);
@@ -122,7 +151,8 @@ class TeamChatService {
         return { me, other };
     }
 
-    async listMembers({ businessProfileId, userId }) {
+    // Everyone the caller may reach, and whether the caller may write now.
+    async _roster(businessProfileId, userId) {
         const { business, me } = await this._caller(businessProfileId, userId);
         const rows = await this.prisma.businessEmployee.findMany({
             where: { businessProfileId, status: 'ACTIVE', userId: { notIn: [userId, business.userId] } },
@@ -131,13 +161,10 @@ class TeamChatService {
         const now = this.now();
         const people = [ownerPerson(business), ...rows.map((r) => employeePerson(r, now))]
             .filter((p) => isLive(p) && canReach(me, p));
-        if (!people.length) return [];
-
         const ids = people.map((p) => p.userId);
         const [shifts, sent, received] = await Promise.all([
-            // The same meaning of "on duty" as the worker's own team list.
             this.prisma.shift.findMany({
-                where: { businessProfileId, userId: { in: ids }, status: { in: ['CLOCKED_IN', 'LATE'] }, clockOutTime: null },
+                where: { businessProfileId, userId: { in: [userId, ...ids] }, ...OPEN_SHIFT },
                 select: { userId: true },
             }),
             this.prisma.businessTeamMessage.groupBy({
@@ -159,16 +186,81 @@ class TeamChatService {
         sent.forEach((g) => note(g.recipientId, g._max.createdAt));
         received.forEach((g) => note(g.senderId, g._max.createdAt));
 
-        return people
-            .map((p) => ({
+        const entries = people.map((p) => ({
+            userId: p.userId,
+            lastAt: last.get(p.userId) || null,
+            view: {
                 id: p.id,
                 name: p.user.displayName || p.user.username,
+                username: p.user.username,
+                azamanId: p.user.azamanId || null,
+                avatarUrl: safeAvatarUrl(p.user.profilePictureUrl),
                 role: p.label,
                 onDuty: onDuty.has(p.userId),
                 lastMessageAt: last.has(p.userId) ? new Date(last.get(p.userId)).toISOString() : null,
-            }))
+            },
+        }));
+        return { canChat: me.id === OWNER_ID || onDuty.has(userId), entries };
+    }
+
+    async listMembers({ businessProfileId, userId }) {
+        const { canChat, entries } = await this._roster(businessProfileId, userId);
+        const members = entries.map((e) => e.view)
             // Latest conversation first, then people not yet written to, by name.
             .sort((a, b) => (b.lastMessageAt || '').localeCompare(a.lastMessageAt || '') || a.name.localeCompare(b.name));
+        return { canChat, members };
+    }
+
+    // The caller's conversations at every business they own or are clocked in at.
+    async listInbox({ userId }) {
+        const [owned, jobs, shifts] = await Promise.all([
+            this.prisma.businessProfile.findMany({ where: { userId }, select: { id: true, businessName: true } }),
+            this.prisma.businessEmployee.findMany({
+                where: { userId, status: 'ACTIVE' },
+                select: { businessProfile: { select: { id: true, businessName: true } } },
+            }),
+            this.prisma.shift.findMany({ where: { userId, ...OPEN_SHIFT }, select: { businessProfileId: true } }),
+        ]);
+        const onDutyAt = new Set(shifts.map((s) => s.businessProfileId));
+        const places = new Map(owned.map((b) => [b.id, b]));
+        for (const { businessProfile: b } of jobs) if (onDutyAt.has(b.id)) places.set(b.id, b);
+
+        let canChat = false;
+        const found = [];
+        await Promise.all([...places.values()].map(async (business) => {
+            let roster;
+            try {
+                roster = await this._roster(business.id, userId);
+            } catch (err) {
+                if (err instanceof TeamChatError) return; // the job ended since it was listed
+                throw err;
+            }
+            if (!roster.canChat) return; // clocked out since
+            canChat = true;
+            roster.entries.filter((e) => e.lastAt).forEach((e) => found.push({ ...e, business }));
+        }));
+        found.sort((a, b) => b.lastAt - a.lastAt);
+        const shown = found.slice(0, MAX_CONVERSATIONS);
+        if (!shown.length) return { canChat, conversations: [] };
+
+        // Each conversation's newest message, by the exact time already found.
+        const rows = await this.prisma.businessTeamMessage.findMany({
+            where: {
+                OR: shown.flatMap((c) => [[userId, c.userId], [c.userId, userId]].map(([senderId, recipientId]) => ({
+                    businessProfileId: c.business.id, senderId, recipientId, createdAt: c.lastAt,
+                }))),
+            },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            select: { ...MESSAGE_SELECT, recipientId: true, businessProfileId: true },
+        });
+        const conversations = shown.flatMap((c) => {
+            const row = rows.find((r) => r.businessProfileId === c.business.id
+                && (r.senderId === c.userId || r.recipientId === c.userId));
+            return row ? [{
+                businessId: c.business.id, businessName: c.business.businessName, member: c.view, lastMessage: messageView(row, userId),
+            }] : [];
+        });
+        return { canChat, conversations };
     }
 
     async listMessages({ businessProfileId, userId, memberId }) {

@@ -32,18 +32,20 @@ const hit = (value, cond) => {
         return Object.entries(cond).every(([op, x]) => {
             if (op === 'in') return x.includes(value);
             if (op === 'notIn') return !x.includes(value);
+            if (op === 'not') return !hit(value, x);
             throw new Error(`stub: unsupported operator ${op}`);
         });
     }
+    if (cond instanceof Date) return value instanceof Date && value.getTime() === cond.getTime();
     return cond === null ? value === null || value === undefined : value === cond;
 };
 const match = (row, where = {}) => Object.entries(where).every(([k, c]) => (k === 'OR' ? c.some((w) => match(row, w)) : hit(row[k], c)));
 
 function world() {
-    const user = (id, username, extra = {}) => ({ id, username, displayName: null, isDeleted: false, banStatus: 'ACTIVE', ...extra });
+    const user = (id, username, extra = {}) => ({ id, username, displayName: null, azamanId: `AZM-00000000${id}`, profilePictureUrl: null, isDeleted: false, banStatus: 'ACTIVE', ...extra });
     const db = {
         users: [user(OWNER, 'nana', { displayName: 'Nana Owusu' }), user(AMA, 'ama'), user(KOFI, 'kofi'), user(ESI, 'esi'), user(YAW, 'yaw'), user(STRANGER, 'stranger')],
-        businesses: [{ id: 'biz-a', userId: OWNER }, { id: 'biz-b', userId: YAW }],
+        businesses: [{ id: 'biz-a', userId: OWNER, businessName: 'Osu Grill' }, { id: 'biz-b', userId: YAW, businessName: 'Yaw Stores' }],
         employees: [],
         shifts: [],
         messages: [],
@@ -55,17 +57,23 @@ function world() {
     hire('emp-ama', 'biz-a', AMA, { title: 'Head waiter' });
     hire('emp-kofi', 'biz-a', KOFI);
     hire('emp-esi', 'biz-a', ESI);
+    const clockIn = (userId, businessProfileId = 'biz-a', extra = {}) => db.shifts.push({
+        businessProfileId, userId, status: 'CLOCKED_IN', clockInTime: new Date('2026-12-21T08:00:00Z'), clockOutTime: null, ...extra,
+    });
+    [AMA, KOFI, ESI].forEach((id) => clockIn(id));
 
     const withUser = (r) => r && { ...r, user: db.users.find((u) => u.id === r.userId) };
-    const employees = (where) => db.employees.filter((e) => match(e, where)).map((e) => ({ ...withUser(e), businessProfile: { id: e.businessProfileId } }));
+    const employees = (where) => db.employees.filter((e) => match(e, where)).map((e) => ({ ...withUser(e), businessProfile: db.businesses.find((b) => b.id === e.businessProfileId) }));
     let clock = Date.parse('2026-12-21T09:00:00Z');
     const prisma = {
         db,
         hire,
+        clockIn,
         user: { findUnique: jest.fn(async ({ where }) => db.users.find((u) => u.id === where.id) || null) },
         businessProfile: {
             findUnique: jest.fn(async ({ where }) => withUser(db.businesses.find((b) => b.id === where.id)) || null),
             findFirst: jest.fn(async ({ where }) => db.businesses.find((b) => match(b, where)) || null),
+            findMany: jest.fn(async ({ where }) => db.businesses.filter((b) => match(b, where))),
         },
         businessEmployee: {
             findFirst: jest.fn(async ({ where }) => employees(where)[0] || null),
@@ -114,6 +122,10 @@ const read = (userId, member, biz) => as(request(app).get(`${TEAM}/${member}/mes
 const send = (userId, member, body, biz) => as(request(app).post(`${TEAM}/${member}/messages`), userId, biz).send(body);
 const ids = (res) => res.body.members.map((m) => m.id).sort();
 const employee = (id) => prisma.db.employees.find((e) => e.id === id);
+const clockOut = (userId, biz = 'biz-a') => prisma.db.shifts
+    .filter((s) => s.userId === userId && s.businessProfileId === biz)
+    .forEach((s) => Object.assign(s, { status: 'CLOCKED_OUT', clockOutTime: new Date() }));
+const inbox = (userId, biz = null) => as(request(app).get(`${TEAM}/inbox`), userId, biz);
 const atOutlets = (...outlets) => outlets.map((locationId) => ({
     businessProfileId: 'biz-a', locationId, grants: [], revokes: [], limits: {},
     role: { key: 'WAITER', label: 'Waiter', permissions: [], limits: {}, archivedAt: null },
@@ -121,20 +133,31 @@ const atOutlets = (...outlets) => outlets.map((locationId) => ({
 
 describe('the list of people', () => {
     test('has exactly the agreed fields, leaves out the caller, and names the owner "owner"', async () => {
-        prisma.db.shifts.push({ businessProfileId: 'biz-a', userId: KOFI, status: 'LATE', clockOutTime: null });
+        clockOut(ESI);
+        prisma.db.shifts.find((s) => s.userId === KOFI).status = 'LATE';
+        prisma.db.users.find((u) => u.id === KOFI).profilePictureUrl = 'https://img.example/kofi.jpg';
+        prisma.db.users.find((u) => u.id === ESI).azamanId = null;
         const sent = await send(KOFI, 'emp-ama', { text: 'Table 4 is ready', requestId: 'k1' });
         const res = await team(AMA);
         expect(res.status).toBe(200);
         expect(res.headers['cache-control']).toBe('private, no-store');
         expect(res.body).toEqual({
             success: true,
+            canChat: true,
             members: [
-                { id: 'emp-kofi', name: 'kofi', role: 'Staff', onDuty: true, lastMessageAt: sent.body.message.createdAt },
-                { id: 'emp-esi', name: 'esi', role: 'Staff', onDuty: false, lastMessageAt: null },
-                { id: 'owner', name: 'Nana Owusu', role: 'Owner', onDuty: false, lastMessageAt: null },
+                { id: 'emp-kofi', name: 'kofi', username: 'kofi', azamanId: 'AZM-000000003', avatarUrl: 'https://img.example/kofi.jpg', role: 'Staff', onDuty: true, lastMessageAt: sent.body.message.createdAt },
+                { id: 'emp-esi', name: 'esi', username: 'esi', azamanId: null, avatarUrl: null, role: 'Staff', onDuty: false, lastMessageAt: null },
+                { id: 'owner', name: 'Nana Owusu', username: 'nana', azamanId: 'AZM-000000001', avatarUrl: null, role: 'Owner', onDuty: false, lastMessageAt: null },
             ],
         });
     });
+
+    test.each(['javascript:alert(1)', 'http://img.example/a.jpg', '/uploads/a.jpg', 'https://me:pw@img.example/a.jpg', '', 'data:image/svg+xml,x'])(
+        'a picture address of %p is not passed on', async (profilePictureUrl) => {
+            prisma.db.users.find((u) => u.id === KOFI).profilePictureUrl = profilePictureUrl;
+            expect((await team(AMA)).body.members.find((m) => m.id === 'emp-kofi').avatarUrl).toBeNull();
+        },
+    );
 
     test('the owner sees the staff and not themselves, even with an employee row of their own', async () => {
         prisma.hire('emp-owner', 'biz-a', OWNER);
@@ -236,10 +259,135 @@ describe('both people are checked again on every request', () => {
     });
 });
 
+describe('on duty', () => {
+    const expectOffDuty = (res) => {
+        expect(res.status).toBe(403);
+        expect(res.body).toEqual({ success: false, code: 'NOT_ON_DUTY', message: 'Clock in at this business to use team chat.' });
+    };
+
+    test('clocking out closes messages at once, keeps the list of people, and clocking in opens them again', async () => {
+        await send(KOFI, 'emp-ama', { text: 'before', requestId: 'k1' });
+        await send(AMA, 'emp-kofi', { text: 'mine', requestId: 'a1' });
+        clockOut(AMA);
+        expectOffDuty(await read(AMA, 'emp-kofi'));
+        expectOffDuty(await send(AMA, 'emp-kofi', { text: 'after', requestId: 'a2' }));
+        // A replay of a stored message is refused too, and so is a person who does not exist.
+        expectOffDuty(await send(AMA, 'emp-kofi', { text: 'mine', requestId: 'a1' }));
+        expectOffDuty(await read(AMA, 'nobody'));
+        const list = await team(AMA);
+        expect(list.body.canChat).toBe(false);
+        expect(ids(list)).toEqual(['emp-esi', 'emp-kofi', 'owner']);
+        expect(JSON.stringify(list.body)).not.toContain('before');
+        prisma.clockIn(AMA);
+        expect((await team(AMA)).body.canChat).toBe(true);
+        expect((await send(AMA, 'emp-kofi', { text: 'mine', requestId: 'a1' })).status).toBe(200);
+        expect((await read(AMA, 'emp-kofi')).body.messages.map((m) => m.text)).toEqual(['before', 'mine']);
+    });
+
+    test('an off-duty colleague still receives, and reads it when back', async () => {
+        clockOut(KOFI);
+        expect((await send(AMA, 'emp-kofi', { text: 'Bring the keys', requestId: 'a1' })).status).toBe(200);
+        expectOffDuty(await read(KOFI, 'emp-ama'));
+        prisma.clockIn(KOFI);
+        expect((await read(KOFI, 'emp-ama')).body.messages).toMatchObject([{ text: 'Bring the keys', mine: false }]);
+    });
+
+    test('a shift at another business, a planned one, or one never clocked in does not count', async () => {
+        clockOut(AMA);
+        prisma.hire('emp-ama-b', 'biz-b', AMA, { hireDate: new Date('2026-06-01') });
+        prisma.clockIn(AMA, 'biz-b');
+        prisma.clockIn(AMA, 'biz-a', { status: 'SCHEDULED', clockInTime: null });
+        prisma.clockIn(AMA, 'biz-a', { status: 'LATE', clockInTime: null });
+        expectOffDuty(await read(AMA, 'emp-kofi'));
+        expect((await team(AMA)).body.canChat).toBe(false);
+        expect((await team(AMA, 'biz-b')).body.canChat).toBe(true);
+    });
+
+    test('the owner needs no shift at their own business, but does where they are staff', async () => {
+        expect((await team(OWNER)).body.canChat).toBe(true);
+        expect((await send(OWNER, 'emp-ama', { text: 'Morning', requestId: 'o1' })).status).toBe(200);
+        prisma.hire('emp-nana-b', 'biz-b', OWNER);
+        expect((await team(OWNER, 'biz-b')).body.canChat).toBe(false);
+        expectOffDuty(await send(OWNER, 'owner', { text: 'Hi', requestId: 'o2' }, 'biz-b'));
+    });
+
+    test('an open shift does not help someone who no longer works here', async () => {
+        employee('emp-ama').status = 'TERMINATED';
+        for (const res of [await team(AMA), await read(AMA, 'emp-kofi'), await send(AMA, 'emp-kofi', { text: 'x', requestId: 'a1' })]) {
+            expect(res.status).toBe(403);
+            expect(res.body.code).toBe('BUSINESS_NOT_ALLOWED');
+        }
+    });
+});
+
+describe('the inbox across businesses', () => {
+    beforeEach(async () => {
+        prisma.hire('emp-ama-b', 'biz-b', AMA, { hireDate: new Date('2026-06-01') });
+        prisma.clockIn(AMA, 'biz-b');
+        await send(AMA, 'emp-kofi', { text: 'first', requestId: 'a1' });
+        await send(KOFI, 'emp-ama', { text: 'about A', requestId: 'k1' });
+        await send(YAW, 'emp-ama-b', { text: 'about B', requestId: 'y1' }, 'biz-b');
+        await send(KOFI, 'emp-esi', { text: 'not for Ama', requestId: 'k2' });
+    });
+
+    test('has each conversation once with its newest message, newest first, and nobody else\'s', async () => {
+        const res = await inbox(AMA);
+        expect(res.status).toBe(200);
+        expect(res.headers['cache-control']).toBe('private, no-store');
+        expect(res.body).toEqual({
+            success: true,
+            canChat: true,
+            conversations: [
+                {
+                    businessId: 'biz-b', businessName: 'Yaw Stores',
+                    member: { id: 'owner', name: 'yaw', username: 'yaw', azamanId: 'AZM-000000005', avatarUrl: null, role: 'Owner', onDuty: false, lastMessageAt: '2026-12-21T09:00:03.000Z' },
+                    lastMessage: { id: 'msg-3', text: 'about B', mine: false, createdAt: '2026-12-21T09:00:03.000Z' },
+                },
+                {
+                    businessId: 'biz-a', businessName: 'Osu Grill',
+                    member: { id: 'emp-kofi', name: 'kofi', username: 'kofi', azamanId: 'AZM-000000003', avatarUrl: null, role: 'Staff', onDuty: true, lastMessageAt: '2026-12-21T09:00:02.000Z' },
+                    lastMessage: { id: 'msg-2', text: 'about A', mine: false, createdAt: '2026-12-21T09:00:02.000Z' },
+                },
+            ],
+        });
+    });
+
+    test('a business leaves it on clocking out and on losing the job', async () => {
+        const places = async (userId) => (await inbox(userId)).body.conversations.map((c) => c.businessId);
+        clockOut(AMA, 'biz-b');
+        expect(await places(AMA)).toEqual(['biz-a']);
+        employee('emp-ama').status = 'SUSPENDED';
+        expect((await inbox(AMA)).body).toEqual({ success: true, canChat: false, conversations: [] });
+        // The owner's own business is always there.
+        expect(await places(YAW)).toEqual(['biz-b']);
+    });
+
+    test('a colleague who left or is out of reach leaves it too', async () => {
+        employee('emp-kofi').status = 'TERMINATED';
+        prisma.db.users.find((u) => u.id === YAW).isDeleted = true;
+        expect((await inbox(AMA)).body).toEqual({ success: true, canChat: true, conversations: [] });
+    });
+
+    test('a stranger has an empty one; an admin looking in and a signed-out person are refused', async () => {
+        expect((await inbox(STRANGER)).body).toEqual({ success: true, canChat: false, conversations: [] });
+        expect((await request(app).get(`${TEAM}/inbox`)).status).toBe(401);
+        adminScope = { businessProfileId: 'biz-a' };
+        expect((await inbox(OWNER)).body.code).toBe('TEAM_CHAT_PRIVATE');
+    });
+});
+
+test('nothing is written to personal chat or sent as a notification', () => {
+    // The stand-in above has no other table, so any other write would fail these tests; the source has none either.
+    const src = fs.readFileSync(path.join(__dirname, '..', 'services', 'businessOS', 'teamChatService.js'), 'utf8');
+    expect(src).not.toMatch(/prisma\.(directMessage|message|conversation|friendship|notification)\b|socketio|sendNotification/);
+});
+
 describe('the selected business', () => {
     beforeEach(() => {
         prisma.hire('emp-ama-b', 'biz-b', AMA, { hireDate: new Date('2026-06-01') });
         prisma.hire('emp-kofi-b', 'biz-b', KOFI, { hireDate: new Date('2026-06-01') });
+        prisma.clockIn(AMA, 'biz-b');
+        prisma.clockIn(KOFI, 'biz-b');
     });
 
     test('the same two people have a separate conversation in each business', async () => {

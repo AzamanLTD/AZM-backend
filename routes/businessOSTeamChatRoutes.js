@@ -3,15 +3,20 @@
 // Private team chat, mounted under /api/business-os ahead of businessOSRoutes
 // (whose GET /employees/:id would otherwise answer /employees/team).
 //
-//   GET  /employees/team                      people the caller may message
+//   GET  /employees/team                      { canChat, members }: the people the caller may reach
+//   GET  /employees/team/inbox                { canChat, conversations } across the caller's businesses
 //   GET  /employees/team/:memberId/messages   the newest 50, oldest first
 //   POST /employees/team/:memberId/messages   { text, requestId }
 //
 // No permission key is needed: working at the business is the right, and
 // services/businessOS/teamChatService checks it for both people every time.
+// Staff read and write messages only while clocked in at that business (403
+// NOT_ON_DUTY); the list of people stays open off duty with canChat false.
 // The business is the one named by the x-azaman-business header (or ?workplace=),
 // else the caller's default one, resolved as everywhere else. An admin looking
 // in on a business is refused: these messages belong to the two people only.
+// The inbox covers every business the caller owns or is clocked in at, so it
+// takes no business.
 // =============================================================================
 'use strict';
 
@@ -38,20 +43,19 @@ function requestedBusiness(req) {
     return fromHeader || fromQuery;
 }
 
+async function atBusiness(req) {
+    const context = await resolveBusinessContext(req.app.get('prisma'), req.user, { requestedBusinessId: requestedBusiness(req) });
+    if (!context) throw new TeamChatError(403, 'BUSINESS_NOT_ALLOWED', 'You do not work at this business.');
+    return { businessProfileId: context.businessProfileId, userId: req.user.id, memberId: req.params.memberId };
+}
+
 const handle = (action) => async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
     try {
         if (req.adminBusinessScope) {
             throw new TeamChatError(403, 'TEAM_CHAT_PRIVATE', 'Team messages are private to the people in them.');
         }
-        const prisma = req.app.get('prisma');
-        const context = await resolveBusinessContext(prisma, req.user, { requestedBusinessId: requestedBusiness(req) });
-        if (!context) throw new TeamChatError(403, 'BUSINESS_NOT_ALLOWED', 'You do not work at this business.');
-        const body = await action(new TeamChatService(prisma), {
-            businessProfileId: context.businessProfileId,
-            userId: req.user.id,
-            memberId: req.params.memberId,
-        }, req);
+        const body = await action(new TeamChatService(req.app.get('prisma')), req);
         return res.json({ success: true, ...body });
     } catch (err) {
         if (err instanceof TeamChatError) {
@@ -63,13 +67,15 @@ const handle = (action) => async (req, res) => {
     }
 };
 
-router.get('/employees/team', protectActive, handle(async (chat, who) => ({ members: await chat.listMembers(who) })));
+router.get('/employees/team', protectActive, handle(async (chat, req) => chat.listMembers(await atBusiness(req))));
 
-router.get('/employees/team/:memberId/messages', protectActive, handle(async (chat, who) => ({ messages: await chat.listMessages(who) })));
+router.get('/employees/team/inbox', protectActive, handle((chat, req) => chat.listInbox({ userId: req.user.id })));
 
-router.post('/employees/team/:memberId/messages', protectActive, handle(async (chat, who, req) => {
+router.get('/employees/team/:memberId/messages', protectActive, handle(async (chat, req) => ({ messages: await chat.listMessages(await atBusiness(req)) })));
+
+router.post('/employees/team/:memberId/messages', protectActive, handle(async (chat, req) => {
     const { text, requestId } = req.body || {};
-    return { message: await chat.sendMessage({ ...who, text, requestId }) };
+    return { message: await chat.sendMessage({ ...(await atBusiness(req)), text, requestId }) };
 }));
 
 module.exports = router;
