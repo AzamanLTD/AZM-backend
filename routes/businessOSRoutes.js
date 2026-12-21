@@ -248,8 +248,8 @@ router.get('/employees/my-earnings', wrap(async (req, res) => {
     });
     if (!employee) return res.json({ success: true, ewaHistory: [], ewaSummary: null });
     const svc = getServices(req);
-    const ewaHistory = await svc.ewaService.getEwaHistory(employee.id);
-    const ewaEligible = await svc.ewaService.checkEligibility(employee.id);
+    const ewaHistory = await svc.ewaService.getEwaHistory(employee.id, employee.businessProfileId);
+    const ewaEligible = await svc.ewaService.checkEligibility(employee.id, employee.businessProfileId);
     const accrued = parseFloat(employee.accruedWages);
     const withdrawn = parseFloat(employee.withdrawnEarly);
     res.json({
@@ -294,7 +294,16 @@ router.post('/employees/my-ewa-request', wrap(async (req, res) => {
             message: 'clientRequestId is required for EWA withdrawals (send a stable UUID per withdrawal action).',
         });
     }
-    const result = await svc.employeeService.requestEWA(employee.id, req.body.amount, idempotencyKey);
+    // As an employee of that workplace: under the default context a worker who
+    // also owns a business was refused as "Employee not found."
+    const result = await asEmployee(req, employee, () => (
+        svc.employeeService.requestEWA(employee.id, req.body.amount, idempotencyKey)
+    ));
+    // The caller's own record, all but the kiosk PIN hash.
+    if (result.employee) {
+        const { pinCode: _pinCode, ...own } = result.employee;
+        result.employee = own;
+    }
     res.json({ success: true, ...result });
 }));
 
@@ -621,7 +630,11 @@ router.get('/shifts/team/upcoming', requirePermission('shifts.view'), wrap(async
 // GET /api/business-os/shifts/my-schedule
 router.get('/shifts/my-schedule', wrap(async (req, res) => {
     const svc = getServices(req);
-    const shifts = await svc.shiftService.getUserSchedule(req.user.id, req.query);
+    const requested = requestedBusinessIdOf(req);
+    const shifts = await svc.shiftService.getUserSchedule(req.user.id, {
+        ...req.query,
+        ...(requested ? { businessProfileId: requested } : {}),
+    });
     res.json({ success: true, shifts });
 }));
 
@@ -739,7 +752,7 @@ router.post('/time-off/:id/reject', requirePermission('shifts.approve_timeoff'),
 
 router.get('/time-off/my-requests', wrap(async (req, res) => {
     const svc = getServices(req);
-    const requests = await svc.timeOffService.getUserTimeOffRequests(req.user.id);
+    const requests = await svc.timeOffService.getUserTimeOffRequests(req.user.id, requestedBusinessIdOf(req));
     res.json({ success: true, requests });
 }));
 
