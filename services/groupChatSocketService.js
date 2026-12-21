@@ -4,6 +4,7 @@
 const logger = require('../src/config/logger');
 const crypto = require('crypto');
 const { mutedUserIds } = require('./chatPreferenceService');
+const { checkOrdinaryMessage } = require('./ordinaryChatMessage');
 
 class GroupChatSocketService {
   constructor(io, prisma) {
@@ -51,14 +52,18 @@ class GroupChatSocketService {
 
     // ── SEND GROUP MESSAGE ───────────────────────────────────────────────
     socket.on('send_group_message', async (data) => {
+      data = data || {};
       try {
-        const { groupId, content, type, localId,
+        const { groupId, content, type, messageType, localId,
                 replyToId, replyToText, replyToSenderName,
                 mediaUrl, mediaType, mediaMimeType, mediaSize,
                 mediaDuration, mediaWaveformPeaks, linkPreview,
-                metadata, disappearAfterSeconds } = data;
+                stickerAssetPath, stickerIsAnimated, disappearAfterSeconds } = data;
         const senderId = authedId;
-        if (!groupId || !senderId || (!content && !mediaUrl && !metadata)) return;
+        if (!groupId || !senderId) return;
+
+        const checked = checkOrdinaryMessage({ type: type || messageType, content, mediaUrl, stickerAssetPath });
+        if (!checked.ok) return socket.emit('message_error', { reason: checked.code, localId });
 
         const member = await this.prisma.groupMember.findFirst({
           where: { groupId, userId: parseInt(senderId), removedAt: null }
@@ -72,7 +77,7 @@ class GroupChatSocketService {
         const message = await this.prisma.groupMessage.create({
           data: {
             groupId, senderId: parseInt(senderId),
-            type: type || 'TEXT',
+            type: checked.type,
             content: content || '',
             localId: localId || crypto.randomUUID(),
             status: 'sent',
@@ -84,7 +89,8 @@ class GroupChatSocketService {
             mediaDuration: mediaDuration || null,
             mediaWaveformPeaks: mediaWaveformPeaks || null,
             linkPreview: linkPreview ? linkPreview : null,
-            metadata: metadata || null,
+            stickerAssetPath: stickerAssetPath || null,
+            stickerIsAnimated: stickerIsAnimated === true ? true : null,
             disappearAfterSeconds: disappearAfterSeconds || null,
             expiresAt,
           },
@@ -105,7 +111,8 @@ class GroupChatSocketService {
           createdAt: message.createdAt, status: 'sent',
           replyToId, replyToText, replyToSenderName,
           mediaUrl, mediaType, mediaMimeType, mediaSize,
-          mediaDuration, mediaWaveformPeaks, linkPreview, metadata,
+          mediaDuration, mediaWaveformPeaks, linkPreview,
+          stickerAssetPath, stickerIsAnimated,
           disappearAfterSeconds: disappearAfterSeconds || null,
           expiresAt,
         };
@@ -185,32 +192,9 @@ class GroupChatSocketService {
       } catch (e) {}
     });
 
-    // ── SUSU EVENT CARD ─────────────────────────────────────────────────
-    // Emitted by the susu service when a cycle completes, contribution
-    // is confirmed, or a payout is sent. Displays a special card bubble.
-    socket.on('susu_event_card', async (data) => {
-      try {
-        const { groupId, type, metadata } = data;
-        const senderId = authedId;
-        if (!groupId || !type || !senderId) return;
-        // A card is posted only by a member of the group, as themselves.
-        const member = await this.prisma.groupMember.findFirst({
-          where: { groupId, userId: parseInt(senderId), removedAt: null }
-        });
-        if (!member) return socket.emit('group_error', { reason: 'not_member' });
-        // type: SUSU_CONTRIBUTION | SUSU_PAYOUT | SUSU_CYCLE_COMPLETE
-        const msg = await this.prisma.groupMessage.create({
-          data: {
-            groupId, senderId: parseInt(senderId),
-            type: 'SUSU_EVENT', content: '',
-            metadata, localId: crypto.randomUUID(), status: 'sent'
-          }
-        });
-        this.io.to(`group_${groupId}`).emit('new_group_message', {
-          id: msg.id, groupId, type: 'SUSU_EVENT',
-          metadata, createdAt: msg.createdAt
-        });
-      } catch (e) {}
+    // Only the service recording a real transaction can publish a payout.
+    socket.on('susu_event_card', () => {
+      socket.emit('message_error', { reason: 'MESSAGE_TYPE_NOT_ALLOWED' });
     });
   }
 }
