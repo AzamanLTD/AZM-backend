@@ -183,6 +183,32 @@ const UPDATABLE_FIELDS = new Set([
     'media',
 ]);
 
+const BODY_POINTS = new Map([
+    ['shirts', ['chest', 'waist']],
+    ['trousers', ['waist', 'hips', 'inseam']],
+    ['dresses', ['chest', 'waist', 'hips']],
+    ['shoes', ['length', 'width']],
+]);
+
+// These are inclusive customer body dimensions. Never use a garment's
+// finished dimensions or convert a size label into a measurement.
+function cleanBodySize(size) {
+    const points = BODY_POINTS.get(size?.kind);
+    const mm = size?.mm;
+    if (!points || !mm || typeof mm !== 'object' || Array.isArray(mm) || !Object.keys(mm).length) {
+        throw new Error('Choose a sizing category and at least one body measurement.');
+    }
+    const ranges = {};
+    for (const [key, pair] of Object.entries(mm)) {
+        if (!points.includes(key) || !Array.isArray(pair) || pair.length !== 2 ||
+            !pair.every(n => Number.isInteger(n) && n > 0 && n < 10000) || pair[0] > pair[1]) {
+            throw new Error('Invalid body measurement range in millimetres.');
+        }
+        ranges[key] = pair;
+    }
+    return { kind: size.kind, mm: ranges };
+}
+
 const _cleanOptionRows = (value, label, max) => {
     if (value === undefined) return undefined;
     if (!Array.isArray(value)) throw new Error(`${label} must be an array.`);
@@ -200,6 +226,7 @@ const _cleanOptionRows = (value, label, max) => {
             throw new Error(`${label}[${index}].priceDelta must be finite.`);
         }
         const out = { name, priceDelta };
+        if (row.bodySize != null) out.bodySize = cleanBodySize(row.bodySize);
         if (row.priceDeltaGhs !== undefined && row.priceDeltaGhs !== null && row.priceDeltaGhs !== '') {
             out.priceDeltaGhs = _cleanGhsDelta(row.priceDeltaGhs, `${label}[${index}].priceDeltaGhs`);
         }
@@ -316,7 +343,11 @@ const _validateFields = ({
     }
 
     const normalizedVariants = _cleanOptionRows(variants, 'variants', 30);
-    if (normalizedVariants !== undefined) data.variants = normalizedVariants;
+    if (normalizedVariants !== undefined) {
+        const kinds = new Set(normalizedVariants.map(v => v.bodySize?.kind).filter(Boolean));
+        if (kinds.size > 1) throw new Error('Choose one sizing category per product.');
+        data.variants = normalizedVariants;
+    }
 
     const normalizedModifiers = _cleanModifierGroups(modifierGroups);
     if (normalizedModifiers !== undefined) data.modifierGroups = normalizedModifiers;

@@ -124,3 +124,23 @@ describe('business product option contract', () => {
         expect(prisma.businessProduct.update).not.toHaveBeenCalled();
     });
 });
+describe('merchant body ranges', () => {
+    async function save(bodySize) {
+        const prisma = prismaMock();
+        prisma.businessProfile.findUnique.mockResolvedValue({ id: 'bp-1', businessName: 'Shop' });
+        prisma.businessProduct.create.mockResolvedValue({ id: 'product-1' });
+        await businessProductService.createProduct(prisma, {
+            businessProfileId: 'bp-1', name: 'Trail shoes', category: 'RETAIL', priceUsdc: 1,
+            variants: [{ name: '42', bodySize }],
+        });
+        return prisma.businessProduct.create.mock.calls[0][0].data.variants[0].bodySize;
+    }
+    test('keeps only declared ranges with the real variant', async () => {
+        const size = { kind: 'shoes', mm: { length: [250, 264], width: [100, 110] } };
+        await expect(save({ ...size, unused: true })).resolves.toEqual(size);
+    });
+    test.each([{ length: [262, 240] }, { length: [0, 268] }, { chest: [100, 210] }, { width: [22.5, 100] }])(
+        'rejects an invalid shoe range %j', async mm => {
+            await expect(save({ kind: 'shoes', mm })).rejects.toThrow(/measurement range/);
+        });
+});
