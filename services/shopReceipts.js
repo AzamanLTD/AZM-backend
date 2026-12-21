@@ -1,7 +1,7 @@
 'use strict';
 const { randomUUID } = require('node:crypto');
 const { seal, read, checked, reject } = require('./externalPaymentStore');
-const { normalizeAmount } = require('./paymentRequestService');
+const { normalizeAmount, parseAmountToPesewas, pesewasToAmountString } = require('./paymentRequestService');
 const domain = require('./externalPaymentRecord');
 
 function requireThat(ok, status = 403) {
@@ -65,9 +65,24 @@ async function approve(tx,actor,business,revision,approved) {
     return {};
 }
 
+function publicQuote(q) {
+    const { version, original, total, outlet, status, expiresAt } = q;
+    const discount = pesewasToAmountString(parseAmountToPesewas(original) - parseAmountToPesewas(total));
+    return { version, original, total, discount, outlet, status, expiresAt };
+}
+
+// Read after the order lock, so simultaneous sends and responses cannot both
+// decide against an earlier version. Only the decision fields can change.
+async function latestQuote(tx, orderId) {
+    const [quote] = await tx.$queryRaw`SELECT version,owner,buyer,outlet,original::text,total::text,"expiresAt",
+        COALESCE(decision,CASE WHEN "expiresAt"<=clock_timestamp() THEN 'EXPIRED' ELSE 'SENT' END) AS status
+        FROM "ShopOrderQuote" WHERE "orderId"=${orderId} ORDER BY version DESC LIMIT 1`;
+    return quote;
+}
+
 async function payment(tx, actor, orderId, op, input = {}, file) {
     const [order] = await tx.$queryRaw`SELECT "businessProfileId" AS business,"customerId" AS buyer,
-        "orderRef","amountGhs"::text AS amount,status::text AS status,"productId" FROM "BusinessOrder"
+        "orderRef",title,"amountGhs"::text AS amount,status::text AS status,"productId" FROM "BusinessOrder"
         WHERE id=${orderId} AND currency='GHS' AND "paymentMode"='DIRECT' AND "escrowId" IS NULL
         AND "customerId" IS NOT NULL AND "amountGhs">0 FOR UPDATE`;
     requireThat(order,404);
@@ -80,19 +95,59 @@ async function payment(tx, actor, orderId, op, input = {}, file) {
         amount::text,version,payload,created,updated FROM "ShopReceipt" WHERE "orderId"=${orderId}`;
     if (row) requireThat(row.business===business && row.buyer===buyer && row.owner===owner && row.amount===amount,409);
     const open = order.status === 'AWAITING_PAYMENT';
-    if (op === 'accept') {
-        requireThat(actor===owner);
-        requireThat(open && !row && checked(()=>normalizeAmount(input.amount))===amount,409);
-        const outlet=input.outlet;
+    const quote = !row && open && (actor===owner || actor===buyer) ? await latestQuote(tx,orderId) : null;
+    if (quote) requireThat(quote.owner===owner && quote.buyer===buyer && quote.original===amount,409);
+    if (op === 'accept' || op === 'quote' || op === 'decision') {
+        const deciding = op==='decision';
+        requireThat(actor===(deciding ? buyer : owner));
+        requireThat(open && !row,409);
+        if (deciding) {
+            requireThat(quote?.status==='SENT' && quote.version===input.version,409);
+            requireThat(['ACCEPTED','DECLINED'].includes(input.decision),400);
+            const changed=await tx.$executeRaw`UPDATE "ShopOrderQuote"
+                SET decision=${input.decision},"decidedAt"=clock_timestamp()
+                WHERE "orderId"=${orderId} AND version=${input.version}::int
+                AND decision IS NULL AND "expiresAt">clock_timestamp()`;
+            requireThat(changed===1,409);
+            await log(tx,actor,'QUOTE_'+input.decision,{business,outlet:quote.outlet,orderId,
+                amount:quote.total,revision:String(input.version)});
+            if (input.decision==='DECLINED') return {decision:input.decision,version:input.version};
+        } else {
+            requireThat(checked(()=>normalizeAmount(input.amount))===amount,409);
+            requireThat(op==='quote' ? input.version===(quote?.version ?? 0) && quote?.status!=='ACCEPTED' : !quote,409);
+        }
+        const outlet=deciding ? quote.outlet : input.outlet;
         const [location] = await tx.$queryRaw`SELECT id FROM "BusinessLocation"
             WHERE id=${outlet} AND "businessProfileId"=${business} AND "isActive"
             AND NOT EXISTS (SELECT 1 FROM "BusinessProduct" p WHERE
               (p.id=${order.productId} OR p.id IN (SELECT "productId" FROM "BusinessOrderItem" WHERE "orderId"=${orderId}))
               AND (p."businessProfileId"<>${business} OR (p."locationId" IS NOT NULL AND p."locationId"<>${outlet}))) FOR SHARE`;
         requireThat(location);
+        if (op==='quote') {
+            const total=checked(()=>normalizeAmount(input.total));
+            requireThat(parseAmountToPesewas(total)<parseAmountToPesewas(amount),400);
+            const version=input.version+1;
+            if (quote?.status==='SENT' || quote?.status==='EXPIRED') {
+                const changed=await tx.$executeRaw`UPDATE "ShopOrderQuote" SET decision='SUPERSEDED',"decidedAt"=clock_timestamp()
+                    WHERE "orderId"=${orderId} AND version=${input.version}::int AND decision IS NULL`;
+                requireThat(changed===1,409);
+            }
+            await tx.$executeRaw`INSERT INTO "ShopOrderQuote" ("orderId",version,owner,buyer,outlet,original,total,"expiresAt")
+                VALUES (${orderId},${version}::int,${owner}::int,${buyer}::int,${outlet},${amount}::numeric,${total}::numeric,
+                clock_timestamp()+INTERVAL '24 hours')`;
+            await log(tx,actor,'QUOTE_SENT',{business,outlet,orderId,amount:total,revision:String(version)});
+            return {version,setupRequired:!account};
+        }
+        const payable=deciding ? quote.total : amount;
+        if (deciding) {
+            const changed=await tx.$executeRaw`UPDATE "BusinessOrder" SET "amountGhs"=${payable}::numeric
+                WHERE id=${orderId} AND status='AWAITING_PAYMENT' AND "amountGhs"=${amount}::numeric`;
+            requireThat(changed===1,409);
+        }
         const revision=account?.revision ?? null;
         await tx.$executeRaw`INSERT INTO "ShopReceipt" ("orderId",business,buyer,owner,outlet,amount,revision)
-            VALUES (${orderId},${business},${buyer}::int,${owner}::int,${outlet},${amount}::numeric,${revision})`;
+            VALUES (${orderId},${business},${buyer}::int,${owner}::int,${outlet},${payable}::numeric,${revision})`;
+        if (deciding) return {decision:input.decision,version:input.version,setupRequired:!account};
         await log(tx,actor,'ACCEPTED',{business,outlet,orderId,amount,revision});
         return { setupRequired: !account };
     }
@@ -109,12 +164,21 @@ async function payment(tx, actor, orderId, op, input = {}, file) {
     }
     if (!row) {
         requireThat(op==='read' && open,409);
+        if (quote) return {waiting:true,orderRef:order.orderRef,title:order.title,quote:publicQuote(quote)};
         return { waiting:true, orderRef:order.orderRef };
     }
     const active = account && row.revision === account.revision;
     const record = row.payload ? read(row.payload) : null;
     if (op==='read') {
-        if (!record && (!open || !active)) return { waiting:true, orderRef:order.orderRef };
+        if (!record && (!open || !active)) {
+            if (open && actor===buyer) {
+                const accepted=await latestQuote(tx,orderId);
+                if (accepted?.status==='ACCEPTED' && accepted.owner===owner && accepted.buyer===buyer && accepted.total===amount) {
+                    return {waiting:true,orderRef:order.orderRef,title:order.title,quote:publicQuote(accepted)};
+                }
+            }
+            return { waiting:true, orderRef:order.orderRef };
+        }
         const proof = record?.proof;
         return { record: { id:orderId, kind:'SHOP', amount, description:order.orderRef,
             role:actor===buyer ? 'PAYER':'RECIPIENT', version:row.version,
@@ -158,7 +222,11 @@ async function payment(tx, actor, orderId, op, input = {}, file) {
 async function inbox(tx,actor,business,page=0) {
     const owner=await ownerOf(tx,business);
     const mine=actor===owner;
-    const orders=await tx.$queryRaw`SELECT o.id,o."orderRef",o."amountGhs"::text amount,r.outlet,
+    const orders=await tx.$queryRaw`SELECT o.id,o."orderRef",o.title,o."amountGhs"::text amount,r.outlet,
+        (SELECT json_build_object('version',q.version,'original',q.original::text,'total',q.total::text,
+            'discount',(q.original-q.total)::text,'outlet',q.outlet,'expiresAt',q."expiresAt",
+            'status',COALESCE(q.decision,CASE WHEN q."expiresAt"<=clock_timestamp() THEN 'EXPIRED' ELSE 'SENT' END))
+            FROM "ShopOrderQuote" q WHERE q."orderId"=o.id ORDER BY q.version DESC LIMIT 1) AS quote,
         r.version,r.updated, r.revision IS NOT NULL AND NOT EXISTS
         (SELECT 1 FROM "ShopReceivingAccount" a WHERE a.business=${business} AND a.revision=r.revision AND a.approved) AS paused
         FROM "BusinessOrder" o LEFT JOIN "ShopReceipt" r ON r."orderId"=o.id

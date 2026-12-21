@@ -66,6 +66,7 @@ const CLASSIFICATION = Object.freeze({
     ShopReceivingAccount: L(ACTION.ERASE, 'owner receiving instructions'),
     ShopReceipt: LS(['payload','image'], 'private payment evidence and notes'),
     ShopPaymentActivity: L(ACTION.RETAIN_SHARED, SHARED),
+    ShopOrderQuote: L(ACTION.RETAIN_SHARED, SHARED),
     ShopReceiptGrant: L(ACTION.ERASE, 'delegated review access'),
     RideSearchHistory: L(ACTION.ERASE, 'recent Ride searches'),
     ExternalReceivingMethod: L(ACTION.ERASE, 'private bank or mobile money details'),

@@ -149,6 +149,10 @@ router.put('/shop/business/:id/method',shopRoute((tx,user,req)=>
 router.put('/shop/business/:id/grant',shopRoute((tx,user,req)=>
     shop.configure(tx,user,req.params.id,z.strictObject({outlet:text(100),employee:text(100),grant:z.boolean()}).parse(req.body))));
 router.get('/shop/orders/:id',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'read')));
+router.post('/shop/orders/:id/quote',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'quote',
+    z.strictObject({outlet:text(100),amount:text(16),total:text(16),version:z.number().int().min(0)}).parse(req.body))));
+router.post('/shop/orders/:id/quote/decision',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'decision',
+    z.strictObject({version:z.number().int().positive(),decision:z.enum(['ACCEPTED','DECLINED'])}).parse(req.body))));
 router.post('/shop/orders/:id/accept',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'accept',
     z.strictObject({outlet:text(100),amount:text(16)}).parse(req.body))));
 router.post('/shop/orders/:id/proof',uploadReceipt,shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'proof',

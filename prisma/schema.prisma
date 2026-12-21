@@ -3250,6 +3250,7 @@ model BusinessTaxPreset {
 }
 
 model BusinessLocation {
+  shopQuotes ShopOrderQuote[]
   shopReceiptGrants ShopReceiptGrant[]
   shopReceipts ShopReceipt[]
   id                String  @id @default(uuid())
@@ -3942,6 +3943,7 @@ model ConversationMoneyTicket {
 }
 
 model BusinessOrder {
+  shopQuotes ShopOrderQuote[]
   shopReceipt ShopReceipt?
   id                String              @id @default(uuid())
   businessProfileId String
@@ -9229,4 +9231,21 @@ model ShopPaymentActivity {
   reason String?
   created DateTime @default(now()) @db.Timestamptz(3)
   @@index([orderId])
+}
+
+model ShopOrderQuote {
+  orderId String
+  version Int
+  owner Int
+  buyer Int
+  outlet String
+  original Decimal @db.Decimal(20,2)
+  total Decimal @db.Decimal(20,2)
+  created DateTime @default(now()) @db.Timestamptz(3)
+  expiresAt DateTime @db.Timestamptz(3)
+  decision String?
+  decidedAt DateTime? @db.Timestamptz(3)
+  order BusinessOrder @relation(fields:[orderId], references:[id], onDelete:NoAction, onUpdate:NoAction)
+  location BusinessLocation @relation(fields:[outlet], references:[id], onDelete:NoAction, onUpdate:NoAction)
+  @@id([orderId,version])
 }

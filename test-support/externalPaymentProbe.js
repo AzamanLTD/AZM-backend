@@ -114,15 +114,16 @@ async function run(db) {
       CREATE TABLE "BusinessLocation"(id text PRIMARY KEY,"businessProfileId" text,"isActive" boolean,label text);
       CREATE TABLE "BusinessEmployee"(id text PRIMARY KEY,"userId" int,"businessProfileId" text,status text);
       CREATE TABLE "BusinessOrder"(id text PRIMARY KEY,"businessProfileId" text,"customerId" int,"orderRef" text,
-         "amountGhs" numeric(20,2),status text,"productId" text,currency text,"paymentMode" text,"escrowId" text,"createdAt" timestamp);
+         "amountGhs" numeric(20,2),status text,"productId" text,currency text,"paymentMode" text,"escrowId" text,"createdAt" timestamp,title text DEFAULT 'Shirt');
       CREATE TABLE "BusinessProduct"(id text,"businessProfileId" text,"locationId" text);
       CREATE TABLE "BusinessOrderItem"("orderId" text,"productId" text);
       INSERT INTO "BusinessProfile" VALUES ('biz',2,'Shop','B01');
       INSERT INTO "BusinessLocation" VALUES ('a','biz',true,'A'),('b','biz',true,'B');
       INSERT INTO "BusinessEmployee" VALUES ('staff',3,'biz','ACTIVE');
       INSERT INTO "BusinessOrder" SELECT x,'biz',1,x,23.40,'AWAITING_PAYMENT',NULL,'GHS','DIRECT',NULL,now()
-        FROM unnest(ARRAY['one','two','three']) x;`);
+        FROM unnest(ARRAY['one','two','three','four']) x;`);
     await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261220234000_shop_receipts/migration.sql'),'utf8'));
+    await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261221120000_shop_order_quotes/migration.sql'),'utf8'));
     const shop=require('../services/shopReceipts');
     const base='/shop/business/biz';
     const order='/shop/orders/one';
@@ -171,7 +172,44 @@ async function run(db) {
     assert.equal((await as(1,'get',thirdShop)).body.record.dispute.received,'24.00');
     await as(1,'get',thirdShop+'/history').expect(403);
     await as(3,'put',base+'/method').send(method).expect(403);
+    const fourth='/shop/orders/four';
+    const offer={...accept,version:0,total:'22.75'};
+    await as(3,'post',fourth+'/quote').send(offer).expect(403);
+    await as(2,'post',fourth+'/quote').send(offer).expect(200);
+    await as(2,'post',fourth+'/accept').send(accept).expect(409);
+    await as(2,'post',fourth+'/quote').send({...offer,version:1,total:'19.99'}).expect(200);
+    const waiting=(await as(1,'get',fourth).expect(200)).body;
+    assert.equal(waiting.quote.discount,'3.41');
+    assert.equal(waiting.record,undefined);
+    assert.equal(waiting.title,'Shirt');
+    const merchant=(await as(2,'get',base).expect(200)).body.orders.find(o=>o.id==='four');
+    assert.equal(merchant.quote.version,2);
+    assert.equal(merchant.quote.total,'19.99');
+    const reply=(version,decision)=>as(1,'post',fourth+'/quote/decision').send({version,decision});
+    await reply(1,'ACCEPTED').expect(409);
+    await reply(2,'DECLINED').expect(200);
+    await reply(2,'ACCEPTED').expect(409);
+    await as(2,'post',fourth+'/quote').send({...offer,version:2,total:'18.99'}).expect(200);
+    // An outlet can close while the customer is looking at a quote. A
+    // refused acceptance must roll back the decision and activity entry.
+    await db.query('UPDATE "BusinessLocation" SET "isActive"=false WHERE id=$1',['a']);
+    await reply(3,'ACCEPTED').expect(403);
+    assert.equal((await as(1,'get',fourth).expect(200)).body.quote.status,'SENT');
+    assert.equal((await db.query('SELECT * FROM "ShopPaymentActivity" WHERE "orderId"=$1 AND action=$2',
+        ['four','QUOTE_ACCEPTED'])).rows.length,0);
+    await db.query('UPDATE "BusinessLocation" SET "isActive"=true WHERE id=$1',['a']);
+    await reply(3,'ACCEPTED').expect(200);
+    await reply(3,'ACCEPTED').expect(409);
+    const agreed=(await as(1,'get',fourth).expect(200)).body.record;
+    assert.equal(agreed.amount,'18.99');
+    assert.deepEqual(agreed.destination,method);
+    assert.equal(agreed.status,'AWAITING_PROOF');
+    assert.deepEqual((await db.query('SELECT decision FROM "ShopOrderQuote" ORDER BY version')).rows.map(q=>q.decision),
+        ['SUPERSEDED','DECLINED','ACCEPTED']);
     await as(2,'put',base+'/method').send({...method,accountNumber:'0000000009'}).expect(200);
+    const paused=(await as(1,'get',fourth).expect(200)).body;
+    assert.equal(paused.quote.status,'ACCEPTED');
+    assert.equal(paused.record,undefined);
     assert.equal((await as(1,'get','/shop/orders/two')).body.waiting,true);
     await assert.rejects(client(db).$transaction(tx=>shop.approve(tx,4,'biz',revision,true)));
     assert.equal((await db.query('SELECT status FROM "BusinessOrder" WHERE id=\'one\'')).rows[0].status,'AWAITING_PAYMENT');
