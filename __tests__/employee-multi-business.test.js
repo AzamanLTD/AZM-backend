@@ -180,3 +180,19 @@ describe('addEmployee: the actor must belong to the business', () => {
         await expect(add(svc, { id: 500, permissions: ['*'], adminScoped: true })).resolves.toBeTruthy();
     });
 });
+
+test('worker picker uses active jobs in dashboard order and returns only display fields', async () => {
+    const findMany = jest.fn(async () => ['A', 'B'].map(id => ({
+        role: 'STAFF', title: id === 'A' ? 'Cook' : null, salaryAmount: '100',
+        businessProfile: { id, businessName: 'Shop ' + id, category: 'RETAIL' },
+    })));
+    const workplaces = await require('../services/businessSelection')
+        .listWorkplaces({ businessEmployee: { findMany } }, 7);
+    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: { userId: 7, status: 'ACTIVE' }, orderBy: employmentOrder(),
+    }));
+    expect(workplaces).toEqual([
+        { id: 'A', businessName: 'Shop A', roleLabel: 'Cook', vertical: 'Shop', highestRole: false },
+        { id: 'B', businessName: 'Shop B', roleLabel: 'Staff', vertical: 'Shop', highestRole: false },
+    ]);
+});
