@@ -43,7 +43,9 @@ exports.searchUsers = async (req, res) => {
         }
 
         const query = q.trim();
-        const isNumericQuery = /^\d+$/.test(query);
+        // A longer number (a typed phone number) is not a user id, and one
+        // past the column's range would fail the whole search.
+        const isNumericQuery = /^\d+$/.test(query) && Number(query) <= 2147483647;
 
         let users = [];
 
@@ -830,6 +832,12 @@ exports.removeFriend = async (req, res) => {
         // Only participants can remove the friendship
         if (friendship.requesterId !== userId && friendship.addresseeId !== userId) {
             return res.status(403).json({ success: false, message: 'Not authorized.' });
+        }
+
+        // The row IS the block: deleting it would let the blocked person
+        // clear it and send a new request.
+        if (friendship.status === 'BLOCKED') {
+            return res.status(403).json({ success: false, message: 'This friendship cannot be removed.' });
         }
 
         await prisma.friendship.delete({ where: { id } });

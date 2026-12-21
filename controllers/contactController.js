@@ -1,9 +1,11 @@
 const logger = require('../src/config/logger');
-const crypto = require('crypto');
+const { IdentityService } = require('../services/identity/identity.service');
  
 // POST /api/contacts/sync
 // Body: { hashedPhones: string[] } -- client computes SHA-256 BEFORE sending;
 // the server never sees a raw phone number it didn't already have.
+// Kept for older clients. Who may be found is decided by the same rule as
+// POST /api/users/discover (verified, discoverable, not deleted, not blocked).
 exports.syncContacts = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
@@ -11,10 +13,10 @@ exports.syncContacts = async (req, res) => {
         if (!Array.isArray(hashedPhones) || hashedPhones.length === 0) {
             return res.status(400).json({ success: false, message: 'hashedPhones array required' });
         }
-        const matches = await prisma.user.findMany({
-            where: { phoneHash: { in: hashedPhones }, id: { not: req.user.id } },
-            select: { id: true, azamanId: true, username: true, profilePictureUrl: true },
-        });
+        const visible = await new IdentityService(prisma).findVisibleByHashes(req.user.id, hashedPhones);
+        const matches = visible.map(({ user }) => ({
+            id: user.id, azamanId: user.azamanId, username: user.username, profilePictureUrl: user.profilePictureUrl,
+        }));
         res.json({ success: true, matches });
     } catch (err) {
         logger.error({ err: err }, '[syncContacts]');
@@ -50,7 +52,12 @@ exports.getRecent = async (req, res) => {
 // GET /api/contacts/invite -- deep link for share_plus on the client.
 exports.getInviteLink = async (req, res) => {
     try {
-        const link = `https://azaman.app/invite/${req.user.azamanId}`;
+        const person = await req.app.get('prisma').user.findUnique({
+            where: { id: req.user.id }, select: { influencerCode: true },
+        });
+        const code = person?.influencerCode;
+        const link = typeof code === 'string' && /^[a-zA-Z0-9]{4,16}$/.test(code)
+            ? 'https://azaman.me/invite/' + code : '';
         res.json({ success: true, link });
     } catch (err) {
         res.status(500).json({ success: false, message: 'Failed to build invite link' });
