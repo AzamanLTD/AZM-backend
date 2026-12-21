@@ -127,6 +127,8 @@ run('r38/P0 — overlay upgrade path + fail-closed installer', () => {
 
     // ── 2. Fail-closed installer ─────────────────────────────────────────────
 
+    // This case installs the full overlay set both before the failure and
+    // during restoration. Both passes and the final schema check must finish.
     test('UNEXPECTED DDL failure → overlay exits NON-ZERO (release/CI abort)', async () => {
         // Break the schema in a way the overlay CANNOT repair: a leaf table
         // whose reversalOfId column has an index-incompatible TYPE (JSONB).
@@ -186,5 +188,5 @@ run('r38/P0 — overlay upgrade path + fail-closed installer', () => {
             expect(runOverlay().status).toBe(0);
             expect(await columnsOf('BusinessLedgerEntry')).toEqual(beforeColumns);
         }
-    });
+    }, 120_000);
 });
