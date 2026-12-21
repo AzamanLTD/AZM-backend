@@ -109,6 +109,7 @@ describe('businessAdService adapter (real API call path)', () => {
             templateType: 'PROMO',
             title: 'Weekend Special',
             bodyText: '20% off everything this weekend.',
+            mediaUrl: 'https://res.cloudinary.com/azaman/image/upload/marketing_ads/weekend.jpg',
         });
         expect(adPost.id).toBeDefined();
         expect(adPost.title).toBe('Weekend Special');
