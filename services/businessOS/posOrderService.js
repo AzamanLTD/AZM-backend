@@ -520,6 +520,9 @@ class PosOrderService {
                             ...(taxResult.lines.some((l) => !l.applied) ? { taxLinesNotApplied: saleTax.notAppliedLinesForLedger(taxResult.lines) } : {}),
                             cashReceived: cash.toFixed(GHS_DP), cashChange: cashChange.toFixed(GHS_DP),
                             items: normalizedItems.length, locationId, tableId,
+                            // The products whose counted stock this sale took
+                            // (_consumeInventory); the rest are not counted.
+                            stockTakenFor: [...new Set(computed.items.filter((i) => i.trackedStockQty != null).map((i) => i.productId))],
                             ...(idempotencyFingerprint ? { posIdempotencyFingerprint: idempotencyFingerprint } : {}),
                         },
                     } });

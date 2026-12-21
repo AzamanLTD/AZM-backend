@@ -1,0 +1,243 @@
+// __tests__/stock-movements.pg.test.js
+// =============================================================================
+// Stock moves once and is written down once (real PostgreSQL, real routes).
+//   1. A till sale takes stock once; the same sale sent again takes nothing
+//      and adds no movement.
+//   2. An app order takes stock once through the reservation trigger; paying
+//      and handing over take no more; cancelling before that puts it back once.
+//   3. A receipt adds its units once, records who and the figures, and leaves
+//      an uncounted product uncounted.
+//   4. A cancelled purchase order cannot be received, nor a received one
+//      reopened.
+//   5. A count and a correction record before and after; the same figure
+//      typed again records nothing.
+//   6. The history is one business's own, needs retail.view, pages without a
+//      gap or a repeat, and carries no money or customer.
+// =============================================================================
+const request = require('supertest');
+const express = require('express');
+
+jest.mock('../middleware/authMiddleware', () => ({
+    protect: (req, _res, next) => { req.user = global.__STOCK_USER__; next(); },
+    adminOnly: (_req, _res, next) => next(),
+}));
+jest.mock('../middleware/banGuardMiddleware', () => {
+    const actual = jest.requireActual('../middleware/banGuardMiddleware');
+    return { ...actual, protectActive: (_req, _res, next) => next() };
+});
+
+const { PrismaClient } = require('@prisma/client');
+const { seedBusiness, seedUser } = require('./helpers/factories');
+
+const url = process.env.TEST_DATABASE_URL;
+const run = url ? describe : describe.skip;
+
+run('shop stock movements (PostgreSQL)', () => {
+    jest.setTimeout(60000);
+    const businessOSRoutes = require('../routes/businessOSRoutes');
+    const { PosOrderService } = require('../services/businessOS/posOrderService');
+    const priceService = require('../services/businessPriceService');
+    let db; let app; let A; let B; let supplier; let seq = 0;
+
+    const as = (user) => { global.__STOCK_USER__ = { id: user.id, username: user.username }; };
+    const api = (method, path, body) => request(app)[method](`/api/business-os/retail${path}`).send(body);
+    const history = async (query = '') => {
+        const res = await api('get', `/stock-movements${query}`);
+        expect([res.status, res.body.message]).toEqual([200, undefined]);
+        return res.body;
+    };
+    const stockOf = async (id) => (await db.businessProduct.findUnique({ where: { id }, select: { stockQty: true } })).stockQty;
+    const addProduct = async (biz, owner, stockQty) => {
+        seq += 1;
+        const p = await db.businessProduct.create({ data: { businessProfileId: biz.id, name: `Rice ${seq}`, slug: `stock-mv-${Date.now()}-${seq}`, stockQty, imageUrls: ['https://res.cloudinary.com/x/rice.jpg'] } });
+        await db.$transaction((tx) => priceService.setPrice(tx, { businessProductId: p.id, amountGhs: '20.00', confirmedByType: 'BUSINESS', confirmedById: String(owner.id) }));
+        return p;
+    };
+    const appOrder = (customer, product, quantity) => db.businessOrder.create({ data: {
+        businessProfileId: A.biz.id, customerId: customer.id, status: 'AWAITING_PAYMENT', orderRef: `ORD-MV-${Date.now()}-${++seq}`,
+        title: 'Rice', currency: 'GHS', amountGhs: '40.00',
+        items: { create: [{ productId: product.id, name: product.name, quantity, unitPriceGhs: '20.00', lineTotalGhs: '40.00' }] },
+    } });
+    const makePO = async (items) => (await api('post', '/purchase-orders', { supplierId: supplier.id, items })).body.purchaseOrder;
+    const setPO = (id, status) => api('patch', `/purchase-orders/${id}`, { status });
+
+    beforeAll(async () => {
+        db = new PrismaClient();
+        await db.$executeRawUnsafe('INSERT INTO "GlobalSettings" ("id", "updatedAt", "posCashTillEnabled") VALUES (1, now(), true) ON CONFLICT ("id") DO UPDATE SET "posCashTillEnabled" = true');
+        app = express();
+        app.use(express.json());
+        app.set('prisma', db);
+        app.use('/api/business-os', businessOSRoutes);
+    });
+    beforeEach(async () => {
+        A = await seedBusiness(db); B = await seedBusiness(db); as(A.owner);
+        supplier = await db.supplier.create({ data: { businessProfileId: A.biz.id, name: 'Makola Wholesale' } });
+    });
+    afterEach(async () => {
+        global.__STOCK_USER__ = null;
+        const mine = { businessProfileId: { in: [A.biz.id, B.biz.id] } };
+        await db.businessOrder.deleteMany({ where: mine });
+        await db.businessLedgerEntry.deleteMany({ where: mine });
+        await db.purchaseOrder.deleteMany({ where: mine });
+        await db.stockCount.deleteMany({ where: mine });
+        await db.supplier.deleteMany({ where: mine });
+        await db.businessProduct.deleteMany({ where: mine });
+    });
+    afterAll(async () => {
+        await db.$executeRawUnsafe('UPDATE "GlobalSettings" SET "posCashTillEnabled" = false WHERE id = 1');
+        await db.$disconnect();
+    });
+
+    test('1. a till sale takes stock once, and a repeat of it takes nothing', async () => {
+        const counted = await addProduct(A.biz, A.owner, 10);
+        const uncounted = await addProduct(A.biz, A.owner, null);
+        const sell = () => new PosOrderService(db).createOrder({
+            businessProfileId: A.biz.id, actorId: A.owner.id, paymentMethod: 'CASH', cashGiven: '100.00', idempotencyKey: `mv-${counted.id}`,
+            items: [{ productId: counted.id, quantity: 3 }, { productId: uncounted.id, quantity: 1 }],
+        });
+        expect((await sell()).duplicate).toBe(false);
+        expect((await sell()).duplicate).toBe(true);
+        expect(await stockOf(counted.id)).toBe(7);
+        expect(await stockOf(uncounted.id)).toBeNull();
+        const { movements } = await history();
+        expect(movements).toHaveLength(1);
+        expect(movements[0]).toMatchObject({ kind: 'SALE_TILL', held: false, lineCount: 2 });
+        const byProduct = new Map(movements[0].lines.map((l) => [l.productId, l]));
+        expect(byProduct.get(counted.id)).toMatchObject({ change: -3, effect: 'APPLIED', photoUrl: 'https://res.cloudinary.com/x/rice.jpg' });
+        expect(byProduct.get(uncounted.id)).toMatchObject({ change: -1, effect: 'NOT_TRACKED' });
+    });
+
+    test('2. an app order takes stock once; only one that ends before hand-over gives it back, once', async () => {
+        const p = await addProduct(A.biz, A.owner, 10);
+        const buyer = await seedUser(db);
+        const kept = await appOrder(buyer, p, 2);
+        expect(await stockOf(p.id)).toBe(8);
+        expect((await history()).movements[0]).toMatchObject({ kind: 'SALE_APP', held: true, lines: [{ change: -2, effect: 'APPLIED' }] });
+        await db.businessOrder.update({ where: { id: kept.id }, data: { status: 'PAID' } });
+        await db.businessOrder.update({ where: { id: kept.id }, data: { status: 'DELIVERED', deliveredAt: new Date() } });
+        expect(await stockOf(p.id)).toBe(8);
+        await db.businessOrder.update({ where: { id: kept.id }, data: { status: 'REFUNDED' } });
+        expect(await stockOf(p.id)).toBe(8);
+
+        const dropped = await appOrder(buyer, p, 5);
+        expect(await stockOf(p.id)).toBe(3);
+        await db.businessOrder.update({ where: { id: dropped.id }, data: { status: 'CANCELLED', cancelledAt: new Date() } });
+        await db.businessOrder.update({ where: { id: dropped.id }, data: { status: 'CANCELLED' } });
+        expect(await stockOf(p.id)).toBe(8);
+
+        const { movements } = await history('?type=SALE');
+        expect(movements.map((m) => [m.kind, m.ref, m.lines[0].change]).sort()).toEqual([
+            ['ORDER_RETURN', dropped.orderRef, 5], ['SALE_APP', dropped.orderRef, -5], ['SALE_APP', kept.orderRef, -2],
+        ].sort());
+        expect(JSON.stringify(movements)).not.toMatch(new RegExp(`${buyer.username}|40\\.00|customer`, 'i'));
+    });
+
+    test('3. a receipt adds its units once and says who, before and after', async () => {
+        const counted = await addProduct(A.biz, A.owner, 4);
+        const uncounted = await addProduct(A.biz, A.owner, null);
+        const cost = { unitCostGhs: '10.00' };
+        const po = await makePO([
+            { productId: counted.id, productName: counted.name, quantity: 24, ...cost },
+            { productId: counted.id, productName: counted.name, quantity: 6, ...cost },
+            { productId: uncounted.id, productName: uncounted.name, quantity: 12, ...cost },
+            { productName: 'Paper bags', quantity: 100, ...cost },
+        ]);
+        expect((await setPO(po.id, 'RECEIVED')).status).toBe(200);
+        const again = await setPO(po.id, 'RECEIVED');
+        expect([again.status, again.body.message]).toEqual([400, 'Purchase order already received.']);
+        expect(await stockOf(counted.id)).toBe(34);
+        expect(await stockOf(uncounted.id)).toBeNull();
+        const { movements } = await history('?type=RECEIPT');
+        expect(movements).toHaveLength(1);
+        expect(movements[0]).toMatchObject({ kind: 'RECEIPT', ref: po.poNumber, supplier: 'Makola Wholesale', by: A.owner.username, lineCount: 4 });
+        const lines = movements[0].lines;
+        expect(lines.filter((l) => l.productId === counted.id).map((l) => l.change).sort()).toEqual([24, 6]);
+        expect(Math.max(...lines.map((l) => l.after ?? 0))).toBe(34);
+        expect(lines.find((l) => l.change === 12).effect).toBe('NOT_TRACKED');
+        expect(lines.find((l) => l.change === 100).effect).toBe('NOT_LINKED');
+    });
+
+    test('4. cancelled stays cancelled and received stays received', async () => {
+        const p = await addProduct(A.biz, A.owner, 1);
+        const line = { productId: p.id, productName: p.name, quantity: 5, unitCostGhs: '1.00' };
+        const po = await makePO([line]);
+        // The race itself: both read SUBMITTED; the cancellation lands first.
+        const real = db.purchaseOrder.findFirst.bind(db.purchaseOrder);
+        const late = async (id, status, first) => {
+            const spy = jest.spyOn(db.purchaseOrder, 'findFirst').mockImplementationOnce(async (args) => {
+                const seen = await real(args);
+                await db.purchaseOrder.update({ where: { id }, data: { status: first } });
+                return seen;
+            });
+            const res = await setPO(id, status);
+            spy.mockRestore();
+            return res;
+        };
+        const received = await late(po.id, 'RECEIVED', 'CANCELLED');
+        expect([received.status, received.body.message]).toEqual([400, 'Purchase order was cancelled. No stock was added.']);
+        const other = await makePO([line]);
+        expect((await late(other.id, 'CANCELLED', 'RECEIVED')).status).toBe(400);
+        expect((await db.purchaseOrder.findUnique({ where: { id: other.id } })).status).toBe('RECEIVED');
+        expect(await stockOf(p.id)).toBe(1);
+    });
+
+    test('stock changes while counting require a fresh count and preserve the intervening movement', async () => {
+        const p = await addProduct(A.biz, A.owner, 10);
+        const { stockCount } = (await api('post', '/stock-counts', {})).body;
+        const item = stockCount.items.find((i) => i.productId === p.id);
+        await api('patch', `/stock-counts/${stockCount.id}/items/${item.id}`, { countedQty: 8 });
+        await api('patch', `/products/${p.id}/barcode`, { stockQty: 9 });
+        const attempt = await api('post', `/stock-counts/${stockCount.id}/reconcile`);
+        expect(attempt.status).toBe(409);
+        expect(attempt.body.code).toBe('STOCK_COUNT_CHANGED');
+        expect(await stockOf(p.id)).toBe(9);
+        expect((await db.stockCount.findUnique({ where: { id: stockCount.id } })).status).toBe('OPEN');
+    });
+
+    test('5. a count and a correction are recorded; the same figure again is not', async () => {
+        const p = await addProduct(A.biz, A.owner, 10);
+        const set = (stockQty) => api('patch', `/products/${p.id}/barcode`, { stockQty });
+        expect((await set(8)).body.product.stockQty).toBe(8);
+        expect((await set(8)).status).toBe(200);
+        const { stockCount } = (await api('post', '/stock-counts', {})).body;
+        const item = stockCount.items.find((i) => i.productId === p.id);
+        await api('patch', `/stock-counts/${stockCount.id}/items/${item.id}`, { countedQty: 5 });
+        expect((await api('post', `/stock-counts/${stockCount.id}/reconcile`)).status).toBe(200);
+        expect((await api('post', `/stock-counts/${stockCount.id}/reconcile`)).status).toBe(400);
+        expect(await stockOf(p.id)).toBe(5);
+        const { movements } = await history(`?type=COUNT&productId=${p.id}`);
+        expect(movements.map((m) => [m.kind, m.by, m.lines[0].before, m.lines[0].after, m.lines[0].change])).toEqual([
+            ['COUNT', A.owner.username, 8, 5, -3], ['ADJUST', A.owner.username, 10, 8, -2],
+        ]);
+    });
+
+    test('6. one business, with the right, page by page', async () => {
+        const p = await addProduct(A.biz, A.owner, 0);
+        for (let n = 1; n <= 5; n += 1) await api('patch', `/products/${p.id}/barcode`, { stockQty: n });
+        const buyer = await seedUser(db);
+        await appOrder(buyer, p, 2);
+        const whole = (await history()).movements.map((m) => m.id);
+        expect(whole).toHaveLength(6);
+        const seen = [];
+        let cursor = '';
+        do {
+            const page = await history(`?limit=2${cursor && `&cursor=${cursor}`}`);
+            seen.push(...page.movements.map((m) => m.id));
+            cursor = page.nextCursor;
+        } while (cursor);
+        expect(seen).toEqual(whole);
+
+        as(B.owner);
+        expect((await history()).movements).toEqual([]);
+        expect((await history(`?productId=${p.id}`)).movements).toEqual([]);
+
+        const cashier = await seedUser(db);
+        const job = await db.businessEmployee.create({ data: { businessProfileId: A.biz.id, userId: cashier.id, role: 'STAFF', permissions: ['orders.view'], status: 'ACTIVE' } });
+        as(cashier);
+        expect((await api('get', '/stock-movements')).status).toBe(403);
+        await db.businessEmployee.update({ where: { id: job.id }, data: { permissions: ['retail.view'] } });
+        expect((await history()).movements).toHaveLength(6);
+        expect((await api('patch', `/products/${p.id}/barcode`, { stockQty: 99 })).status).toBe(403);
+        await db.businessEmployee.delete({ where: { id: job.id } });
+    });
+});

@@ -55,6 +55,7 @@ const { resolveBusinessContext } = require('../middleware/requirePermission');
 const { findOwnedBusiness } = require('../services/ownedBusiness');
 const { nextDocumentNumber } = require('../services/businessOS/documentNumberService');
 const retailCost = require('../services/retailCostService');
+const stockMovements = require('../services/businessOS/stockMovementService');
 const { audit } = require('../utils/audit');
 async function getBusinessProfileId(req) {
     if (!req.user?.id) throw new Error('Authentication required.');
@@ -6016,26 +6017,46 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage'), 
 
     const po = await prisma.$transaction(async (tx) => {
         if (status === 'RECEIVED') {
-            // CAS: only the first receiver flips a non-RECEIVED PO to RECEIVED.
+            // CAS: only the first receiver flips an open PO to RECEIVED. Open
+            // only, so a receive can never overtake a cancellation that landed
+            // after the check above.
             const claimed = await tx.purchaseOrder.updateMany({
-                where: { id, businessProfileId: bpId, status: { not: 'RECEIVED' } },
+                where: { id, businessProfileId: bpId, status: { in: ['DRAFT', 'SUBMITTED'] } },
                 data: updateData,
             });
             if (claimed.count !== 1) {
-                throw new Error('Purchase order already received.');
+                const now = await tx.purchaseOrder.findFirst({ where: { id, businessProfileId: bpId }, select: { status: true } });
+                throw new Error(now?.status === 'CANCELLED'
+                    ? 'Purchase order was cancelled. No stock was added.'
+                    : 'Purchase order already received.');
             }
             const items = await tx.purchaseOrderItem.findMany({ where: { purchaseOrderId: id } });
+            const held = await stockMovements.lockProducts(tx, bpId, items.map((i) => i.productId));
+            const received = [];
             for (const item of items) {
-                if (item.productId) {
-                    // Increment atomically, scoped to the effective business.
-                    await tx.businessProduct.updateMany({
-                        where: { id: item.productId, businessProfileId: bpId },
-                        data: { stockQty: { increment: item.quantity } },
-                    });
-                }
+                const product = item.productId ? held.get(item.productId) : null;
+                if (!product) continue;
+                // Increment atomically, scoped to the effective business. A
+                // product nobody counts (stockQty NULL) stays uncounted.
+                await tx.businessProduct.updateMany({
+                    where: { id: item.productId, businessProfileId: bpId },
+                    data: { stockQty: { increment: item.quantity } },
+                });
+                const before = product.stockQty;
+                product.stockQty = before === null ? null : before + item.quantity;
+                received.push({ itemId: item.id, productId: item.productId, quantity: item.quantity, before, after: product.stockQty });
             }
+            await stockMovements.recordStockChange(tx, 'RECEIPT', {
+                businessProfileId: bpId, actor: req.user, targetId: id, ipAddress: req.ip, metadata: { lines: received },
+            });
         } else {
-            await tx.purchaseOrder.update({ where: { id }, data: updateData });
+            // Conditional on the status checked above: a cancellation or a note
+            // that arrives late can never reopen or overwrite a received order,
+            // whose stock would then be added a second time.
+            const changed = await tx.purchaseOrder.updateMany({
+                where: { id, businessProfileId: bpId, status: existing.status }, data: updateData,
+            });
+            if (changed.count !== 1) throw new Error('Purchase order was changed by someone else. Open it again.');
         }
 
         return tx.purchaseOrder.findUnique({ where: { id }, include: { supplier: true, items: true } });
@@ -6149,6 +6170,9 @@ router.post('/retail/stock-counts/:id/reconcile', requirePermission('retail.mana
     await prisma.$transaction(async (tx) => {
         // Fresh items read INSIDE the transaction.
         const items = await tx.stockCountItem.findMany({ where: { stockCountId: id } });
+        const isCounted = (item) => item.countedQty !== null && item.countedQty !== undefined;
+        const held = await stockMovements.lockProducts(tx, bpId, items.filter(isCounted).map((i) => i.productId));
+        stockMovements.assertCurrentCount(items, held);
         // r36/P1: ALL-OR-NOTHING reconciliation. A product deleted after the
         // count was opened previously made updateMany silently match 0 rows —
         // the count then closed with PARTIAL stock application. Now every
@@ -6156,7 +6180,7 @@ router.post('/retail/stock-counts/:id/reconcile', requirePermission('retail.mana
         // write; a single mismatch throws and the whole transaction (and the
         // status flip) rolls back — the count stays OPEN, stock stays intact.
         for (const item of items) {
-            if (item.countedQty !== null && item.countedQty !== undefined) {
+            if (isCounted(item)) {
                 // Scoped to the effective business (defense in depth).
                 const applied = await tx.businessProduct.updateMany({
                     where: { id: item.productId, businessProfileId: bpId },
@@ -6175,10 +6199,31 @@ router.post('/retail/stock-counts/:id/reconcile', requirePermission('retail.mana
             data: { status: 'RECONCILED', reconciledAt: new Date() },
         });
         if (claimed.count !== 1) throw new Error('Already reconciled.');
+        await stockMovements.recordStockChange(tx, 'COUNT', {
+            businessProfileId: bpId, actor: req.user, targetId: id, ipAddress: req.ip,
+            metadata: { lines: items.filter(isCounted).map((item) => {
+                const product = held.get(item.productId);
+                return { itemId: item.id, productId: item.productId, name: product.name, before: product.stockQty, after: item.countedQty };
+            }) },
+        });
     });
 
     const updated = await prisma.stockCount.findUnique({ where: { id }, include: { items: true } });
     res.json({ success: true, stockCount: updated });
+}));
+
+// ── Stock Movements ──────────────────────────────────────────────────────────
+
+// GET /api/business-os/retail/stock-movements?productId=&type=SALE|RECEIPT|COUNT&limit=&cursor=
+// What went out and came in for this business, newest first: till and app
+// sales, orders that came back, receipts, counts and corrections. No money and
+// no customer. services/businessOS/stockMovementService.js.
+router.get('/retail/stock-movements', requirePermission('retail.view'), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+    const { productId, type, limit, cursor } = req.query;
+    const page = await stockMovements.listStockMovements(getPrisma(req), { businessProfileId: bpId, productId, type, limit, cursor });
+    res.json({ success: true, ...page });
 }));
 
 // ── Low Stock Alert ──────────────────────────────────────────────────────────
@@ -6195,7 +6240,7 @@ router.get('/retail/low-stock', requirePermission('retail.view'), wrap(async (re
             isActive: true,
             stockQty: { not: null },
         },
-        select: { id: true, name: true, sku: true, stockQty: true, lowStockThreshold: true, priceUsdc: true },
+        select: { id: true, name: true, sku: true, stockQty: true, lowStockThreshold: true, priceUsdc: true, imageUrls: true },
     });
 
     const lowStockItems = products.filter(p => (p.stockQty || 0) <= (p.lowStockThreshold || 5));
@@ -6237,10 +6282,23 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
     if (lowStockThreshold !== undefined) updateData.lowStockThreshold = lowStockThreshold;
     if (supplierId !== undefined) updateData.supplierId = supplierId;
 
-    const product = await prisma.businessProduct.update({
+    const write = (client) => client.businessProduct.update({
         where: { id, businessProfileId: bpId },
         data: updateData,
         select: { id: true, name: true, sku: true, barcode: true, costPrice: true, costPriceGhs: true, stockQty: true, outOfStockDisplay: true, lowStockThreshold: true, supplierId: true },
+    });
+    // A new figure is recorded with who typed it and what it replaced, in the
+    // transaction that writes it; the same figure again is not a movement.
+    const product = stock.data.stockQty === undefined ? await write(prisma) : await prisma.$transaction(async (tx) => {
+        const before = (await stockMovements.lockProducts(tx, bpId, [id])).get(id)?.stockQty ?? null;
+        const saved = await write(tx);
+        if (before !== saved.stockQty) {
+            await stockMovements.recordStockChange(tx, 'ADJUST', {
+                businessProfileId: bpId, actor: req.user, targetId: bpId, ipAddress: req.ip,
+                metadata: { productId: id, name: saved.name, before, after: saved.stockQty },
+            });
+        }
+        return saved;
     });
     res.json({ success: true, product });
 }));
