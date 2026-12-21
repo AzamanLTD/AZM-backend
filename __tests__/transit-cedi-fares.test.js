@@ -240,6 +240,44 @@ describe('one trip', () => {
         expect(out.body.trip.metadata).toBeUndefined();
     });
 
+    test.each([null, 'https://example.org/coach.jpg'])('trip branding keeps the public profile and driver for %s', async (imageUrl) => {
+        const businessProfile = { id: 'b', businessName: 'Transit', logoUrl: null };
+        const out = await call({
+            id: 't-1', fareUsdc: 0, businessProfile: {
+                ...businessProfile, adAccentColor: '#345678',
+                businessMeta: { rideLivery: { name: 'Express' }, privateSetting: true },
+            },
+            vehicle: { id: 'v', imageUrl, color: 'White', driverName: 'Sam' },
+        });
+        expect(out.body.trip.businessProfile).toEqual(businessProfile);
+        expect(out.body.trip.operator).toEqual({
+            id: 'b', name: 'Transit', logoUrl: null, accentColor: '#345678', liveryName: 'Express',
+        });
+        expect(out.body.trip.vehicle).toMatchObject({ id: 'v', driverName: 'Sam', color: 'White', generic: !imageUrl, imageUrl });
+        expect(JSON.stringify(out.body)).not.toContain('privateSetting');
+    });
+
+    test('operator list, search and detail agree without exposing settings or trip metadata', async () => {
+        const source = trip({
+            businessProfile: { id: 'b', businessName: 'Express', brandAccentColor: '#234567',
+                businessMeta: { rideLivery: { name: 'EXP' }, privateSetting: true } },
+        });
+        const findMany = jest.fn(async () => [source]);
+        const res = { status: jest.fn(() => res), json: jest.fn() };
+        await ctrl.listTransitTrips({ query: { businessProfileId: 'b' }, app: { get: () => ({ transitTrip: { findMany } }) } }, res);
+        expect(findMany.mock.calls[0][0]).toMatchObject({
+            where: { businessProfileId: 'b' },
+            include: { businessProfile: { select: { businessMeta: true, brandAccentColor: true } },
+                vehicle: { select: { imageUrl: true, color: true } } },
+        });
+        const [listed] = res.json.mock.calls[0][0].trips;
+        expect(listed).toEqual((await call(source)).body.trip);
+        expect(listed.operator).toEqual(search.departureView(source, new Date()).operator);
+        expect(listed.vehicle.seatMap).toBeUndefined();
+        expect(listed.metadata).toBeUndefined();
+        expect(listed.businessProfile.businessMeta).toBeUndefined();
+    });
+
     test('a missing trip is 404', async () => {
         const out = await call(null);
         expect(out.status).toBe(404);
