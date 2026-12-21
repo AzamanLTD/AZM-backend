@@ -10,7 +10,7 @@ jest.mock('../src/services/totpStepClaimService', () => ({
 }));
 
 const ROOT = path.join(__dirname, '..');
-const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf8');
+const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf8').replace(/\r\n/g, '\n');
 
 describe('withdrawal step-up mounting', () => {
     const env = { ...process.env };
