@@ -192,6 +192,7 @@ describe('shift swaps', () => {
     const { ShiftService } = require('../services/businessOS/shiftService');
     const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
     const ctx = { businessProfileId: BIZ, userId: OWNER, isBusinessOwner: true };
+    const upcoming = { status: 'SCHEDULED', startTime: new Date(Date.now() + 864e5), endTime: new Date(Date.now() + 864e5 + 288e5) };
 
     test('a pending swap can be rejected', async () => {
         const prisma = schemaCheckedPrisma({ shiftSwap: { updateMany: async () => ({ count: 1 }), findUnique: async () => ({ id: 'sw', status: 'REJECTED' }) } });
@@ -203,12 +204,12 @@ describe('shift swaps', () => {
         const prisma = schemaCheckedPrisma({
             shiftSwap: {
                 findFirst: async () => ({ id: 'sw', status: 'PENDING', claimingEmployeeId: 'e2', requestingEmployeeId: 'e1',
-                    requestingShift: { id: 's1', businessProfileId: BIZ, employeeId: 'e1' }, claimingShift: null }),
+                    requestingShift: { id: 's1', businessProfileId: BIZ, employeeId: 'e1', ...upcoming }, claimingShift: null }),
                 updateMany: async () => ({ count: 1 }),
                 findUnique: async () => ({ id: 'sw', status: 'APPROVED' }),
             },
             businessEmployee: { findFirst: async ({ where }) => ({ id: where.id, userId: where.id === 'e1' ? 5 : 6, status: 'ACTIVE' }) },
-        });
+        }, { $queryRawUnsafe: async () => [{ locked: true }] });
         const out = await runWithBusinessRequestContext(ctx, () => new ShiftService(prisma).approveShiftSwap('sw', 'ok'));
         expect(out.status).toBe('APPROVED');
     });
@@ -217,7 +218,7 @@ describe('shift swaps', () => {
         // A claimed swap stays PENDING until a manager decides; it is not open.
         const prisma = schemaCheckedPrisma({
             businessEmployee: { findFirst: async () => ({ id: 'e1', businessProfileId: BIZ }) },
-            shiftSwap: { findMany: async () => [{ id: 'sw' }] },
+            shiftSwap: { findMany: async (args) => (args.include ? [{ id: 'sw', requestingEmployeeId: 'e2', requestingEmployee: { status: 'ACTIVE' }, requestingShift: { id: 's1', employeeId: 'e2', ...upcoming } }] : []) },
         });
         const out = await call('get', '/employees/shifts/open', prisma);
         expect(out.status).toBe(200);
@@ -228,7 +229,8 @@ describe('shift swaps', () => {
     describe('claiming a swap', () => {
         const claimCtx = { businessProfileId: BIZ, userId: 6, isBusinessOwner: false, isAdmin: false };
         function db(swap) {
-            const row = { id: 'sw', businessProfileId: BIZ, status: 'PENDING', claimingEmployeeId: null, ...swap };
+            const row = { id: 'sw', businessProfileId: BIZ, status: 'PENDING', claimingEmployeeId: null, requestingEmployeeId: 'e1', requestingEmployee: { id: 'e1', status: 'ACTIVE' },
+                requestingShift: { id: 's1', employeeId: 'e1', ...upcoming }, ...swap };
             return schemaCheckedPrisma({
                 shiftSwap: {
                     findFirst: async () => ({ ...row }),
@@ -240,7 +242,7 @@ describe('shift swaps', () => {
                     findUnique: async () => ({ ...row }),
                 },
                 businessEmployee: { findFirst: async ({ where }) => ({ id: where.id, userId: 6, businessProfileId: BIZ }) },
-            }, { row });
+            }, { row, $queryRawUnsafe: async () => [{ locked: 1 }] });
         }
         const claim = (prisma, employeeId) => runWithBusinessRequestContext(claimCtx, () => new ShiftService(prisma).claimShiftSwap({ swapId: 'sw', claimingEmployeeId: employeeId }));
 

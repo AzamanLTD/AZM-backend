@@ -641,6 +641,8 @@ enum AzmBidStatus {
 model User {
   rideSearchHistory RideSearchHistory?
   externalReceivingMethod ExternalReceivingMethod?
+  teamMessagesSent     BusinessTeamMessage[] @relation("TeamMessageSender")
+  teamMessagesReceived BusinessTeamMessage[] @relation("TeamMessageRecipient")
   id       Int    @id @default(autoincrement())
   earlyAccessSignups EarlyAccessSignup[] @relation("EarlyAccessSignups")
   savedAddresses CustomerAddress[] @relation("CustomerAddresses")
@@ -1305,6 +1307,29 @@ model BusinessConversation {
   @@index([businessProfileId])
   @@index([participantAId])
   @@index([participantBId])
+}
+
+// Private one-to-one messages between two people who work at the same business.
+// Kept apart from BusinessConversation, whose threads other staff can open.
+// Read only through services/businessOS/teamChatService.js. The database also
+// refuses a message to oneself (CHECK, SQL only, see the migration).
+model BusinessTeamMessage {
+  id                String   @id @default(uuid())
+  businessProfileId String
+  senderId          Int
+  recipientId       Int
+  requestId         String   @db.VarChar(100)
+  text              String   @db.VarChar(1000)
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
+  readAt            DateTime? @db.Timestamptz(3) // when the recipient said they read it; never shown to the sender
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  sender          User            @relation("TeamMessageSender", fields: [senderId], references: [id], onDelete: Cascade)
+  recipient       User            @relation("TeamMessageRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+
+  @@unique([senderId, requestId])
+  @@index([businessProfileId, senderId, recipientId, createdAt])
+  @@index([businessProfileId, recipientId, createdAt])
 }
 
 model Conversation {
@@ -3137,6 +3162,7 @@ model BusinessProfile {
   // Business OS relations
   employees                  BusinessEmployee[]
   businessConversations      BusinessConversation[]
+  teamMessages               BusinessTeamMessage[]
   suppliers                  Supplier[]
   purchaseOrders             PurchaseOrder[]
   stockCounts                StockCount[]
@@ -3821,11 +3847,16 @@ model PurchaseOrderItem {
   productId       String?
   productName     String        @db.VarChar(200)
   sku             String?       @db.VarChar(50)
+  // What was ordered: packs when unitsPerPack is set, single units when it is
+  // NULL (every line made before 2026-12-21). Stock always moves in units:
+  // quantity x unitsPerPack (services/retailCostService.js unitsOf).
   quantity        Int           @default(1)
+  unitsPerPack    Int?
   unitCost        Decimal       @default(0) @db.Decimal(20, 8)
   lineTotal       Decimal       @default(0) @db.Decimal(20, 8)
   // Cedi line cost (2026-12-08), exact pesewas: unitCostGhs x quantity =
-  // lineTotalGhs. Both NULL on an older USDC line; on a cedi line unitCost and
+  // lineTotalGhs; on a pack line unitCostGhs is what one pack costs. Both NULL
+  // on an older USDC line; on a cedi line unitCost and
   // lineTotal stay 0 and mean nothing.
   unitCostGhs     Decimal?      @db.Decimal(20, 2)
   lineTotalGhs    Decimal?      @db.Decimal(20, 2)
@@ -6168,6 +6199,10 @@ model EmployeeFeedback {
   tags    FeedbackTag[]
   comment String?       @db.VarChar(500)
 
+  // true: the giver asked not to be named. null: given before the choice was
+  // stored, so unknown; only false may name the giver.
+  isAnonymous Boolean?
+
   // Period this feedback covers
   periodStart DateTime
   periodEnd   DateTime
@@ -6511,7 +6546,53 @@ model DriverAssignment {
   @@index([vehicleId])
 }
 
+model VehicleRepairReceipt {
+  maintenanceId String
+  revision      Int
+  uploadedBy    Int
+  uploadedAt    DateTime @default(now())
+  sealedImage   String
+  corrections   VehicleRepairReceiptCorrection[]
+  event         VehicleRepairEvent @relation(fields: [maintenanceId, revision], references: [maintenanceId, revision], onDelete: Cascade)
+
+  @@id([maintenanceId, revision])
+}
+
+// The first receipt is version 1 and is never changed. Each correction by the
+// owner is a further row with its reason; the highest version is current.
+model VehicleRepairReceiptCorrection {
+  maintenanceId String
+  revision      Int
+  version       Int
+  reason        String   @db.VarChar(300)
+  correctedBy   Int
+  actor         String   @db.VarChar(120)
+  at            DateTime @default(now())
+  sealedImage   String
+  receipt       VehicleRepairReceipt @relation(fields: [maintenanceId, revision], references: [maintenanceId, revision], onDelete: Cascade)
+
+  @@id([maintenanceId, revision, version])
+}
+
+model VehicleRepairEvent {
+  maintenanceId String
+  revision      Int
+  action        String @db.VarChar(12)
+  actorId       Int
+  actor         String @db.VarChar(120)
+  amountGhs     Decimal? @db.Decimal(14, 2)
+  workshop      String? @db.VarChar(120)
+  note          String? @db.VarChar(300)
+  at            DateTime @default(now())
+  receipt       VehicleRepairReceipt?
+  maintenance   VehicleMaintenance @relation(fields: [maintenanceId], references: [id], onDelete: Cascade)
+
+  @@id([maintenanceId, revision])
+}
+
 model VehicleMaintenance {
+  journalVersion Int @default(0)
+  repairEvents VehicleRepairEvent[]
   id                String @id @default(uuid())
   businessProfileId String
   vehicleId         String

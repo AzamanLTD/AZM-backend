@@ -8,7 +8,11 @@ const wrap = (fn) => async (req, res) => {
     try { await fn(req, res); }
     catch (err) {
         logger.error(`[groupChatController] ${fn.name || 'h'}:`, err.message);
-        res.status(400).json({ success: false, message: err.message });
+        res.status(400).json({
+            success: false,
+            ...(err.refusalCode ? { code: err.refusalCode } : {}),
+            message: err.message,
+        });
     }
 };
 
@@ -84,10 +88,14 @@ exports.sendMessage = wrap(async function sendMessage(req, res) {
     const msg = await svc.sendMessage({
         groupId: req.params.id,
         senderId: req.user.id,
-        type: req.body.type || 'TEXT',
+        type: req.body.type || req.body.messageType,
         content: req.body.content,
-        metadata: req.body.metadata,
         media: req.body.media,
+        replyToId: req.body.replyToId,
+        replyToText: req.body.replyToText,
+        replyToSenderName: req.body.replyToSenderName,
+        stickerAssetPath: req.body.stickerAssetPath,
+        stickerIsAnimated: req.body.stickerIsAnimated,
     });
     res.status(201).json({ success: true, message: msg });
 });

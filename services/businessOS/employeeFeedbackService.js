@@ -8,6 +8,15 @@
 // The other employee beside feedback: never the PIN hash, pay or contacts.
 const { EMPLOYEE_PEER_SELECT } = require('./employeeFields');
 
+// Feedback as anyone but its giver may see it. The giver is named only when
+// they chose to be (isAnonymous false). Anonymous feedback, and older feedback
+// whose choice was never stored (null), goes out with no giver id of any kind.
+const withoutHiddenGiver = (row) => {
+    if (row.isAnonymous === false) return row;
+    const { giverEmployeeId: _employee, givenByUserId: _user, givenByUser: _account, ...rest } = row;
+    return { ...rest, isAnonymous: row.isAnonymous ?? null, giverEmployee: null };
+};
+
 const SERIALIZABLE_RETRY_LIMIT = 3;
 const SERIALIZABLE_BACKOFF_MS = 10;
 
@@ -23,6 +32,10 @@ class EmployeeFeedbackService {
     }
 
     async createFeedback({ businessProfileId, fromEmployeeId, toEmployeeId, rating, tags = [], comment, isAnonymous = false, shiftId }) {
+        // Refused rather than guessed: a misread choice would name the giver.
+        if (typeof isAnonymous !== 'boolean') {
+            throw new Error('isAnonymous must be true or false.');
+        }
         if (fromEmployeeId === toEmployeeId) {
             throw new Error('Cannot give feedback to yourself.');
         }
@@ -50,6 +63,7 @@ class EmployeeFeedbackService {
                             rating,
                             tags,
                             comment,
+                            isAnonymous,
                             periodStart: new Date(Date.now() - 30 * 86400000), // Default 30 days
                             periodEnd: new Date(),
                         },
@@ -105,24 +119,28 @@ class EmployeeFeedbackService {
             select: { id: true },
         });
         if (!employee) throw new Error('Employee not found.');
-        return this.prisma.employeeFeedback.findMany({
+        const rows = await this.prisma.employeeFeedback.findMany({
             where: { receiverEmployeeId: employeeId, businessProfileId },
             include: {
                 giverEmployee: { select: EMPLOYEE_PEER_SELECT },
             },
             orderBy: { createdAt: 'desc' },
         });
+        return rows.map(withoutHiddenGiver);
     }
 
-    async getFeedbackByEmployee(employeeId, businessProfileId) {
+    // Being on this list names the giver, so it holds only feedback given
+    // under their name. The giver alone (viewerUserId) sees all they gave.
+    async getFeedbackByEmployee(employeeId, businessProfileId, viewerUserId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         const employee = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
-            select: { id: true },
+            select: { id: true, userId: true },
         });
         if (!employee) throw new Error('Employee not found.');
+        const isGiver = viewerUserId != null && employee.userId === viewerUserId;
         return this.prisma.employeeFeedback.findMany({
-            where: { giverEmployeeId: employeeId, businessProfileId },
+            where: { giverEmployeeId: employeeId, businessProfileId, ...(isGiver ? {} : { isAnonymous: false }) },
             include: {
                 receiverEmployee: { select: EMPLOYEE_PEER_SELECT },
             },
@@ -162,4 +180,4 @@ class EmployeeFeedbackService {
     }
 }
 
-module.exports = { EmployeeFeedbackService };
+module.exports = { EmployeeFeedbackService, withoutHiddenGiver };

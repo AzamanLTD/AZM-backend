@@ -355,22 +355,23 @@ class HotelOpsService {
         return updated;
     }
 
-    async inspectHousekeeping(taskId, { passed, inspectorId, notes }, businessProfileId) {
+    async inspectHousekeeping(taskId, { passed, notes }, businessProfileId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         const task = await this.prisma.hotelHousekeepingTask.findFirst({
             where: { id: taskId, businessProfileId },
         });
         if (!task) throw new Error('Task not found.');
 
-        const newStatus = passed ? 'INSPECTED' : 'FAILED';
+        // A failed inspection reopens the task in the same write. The userId
+        // belongs to the assignee, including an owner working without a staff row.
+        const newStatus = passed ? 'INSPECTED' : 'IN_PROGRESS';
 
         const updated = await this.prisma.hotelHousekeepingTask.update({
             where: { id: taskId },
             data: {
                 status: newStatus,
-                userId: inspectorId,
                 inspectedAt: new Date(),
-                inspectionNote: notes,
+                inspectionNote: notes ?? null,
                 inspectionPassed: passed,
             },
         });
@@ -389,10 +390,6 @@ class HotelOpsService {
             // AVAILABLE room off sale: a room that was already on sale before
             // the task (a refresh of an available room), or one a later clean
             // or stay has moved on since this stale task.
-            await this.prisma.hotelHousekeepingTask.update({
-                where: { id: taskId },
-                data: { status: 'IN_PROGRESS' },
-            });
             if (task.completedAt) {
                 await this.prisma.hotelRoom.updateMany({
                     where: {

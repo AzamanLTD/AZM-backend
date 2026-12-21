@@ -17,9 +17,11 @@
 //     request, and the response never reveals which specific numbers matched
 //     beyond returning the matched public profiles.
 //
-// Privacy contract (Requirement 18): every projection here is exactly
+// Privacy contract (Requirement 18): the public projection is exactly
 // { azamanId, displayName, avatar } — no User.id, email, balances, raw phone,
-// or KYC fields ever leave this service.
+// or KYC fields. Discovery adds only the caller's OWN standing with a match
+// (see _standing); the user id and username appear there only for an accepted
+// friend, whom the caller's friend list already names.
 // =============================================================================
 
 const logger = require('../../src/config/logger');
@@ -121,11 +123,14 @@ class IdentityService {
    * users, hash-to-hash. Submitted numbers are hashed in-memory and never
    * persisted; the only stored derivative is `User.phoneHash` (set at phone
    * verification). Returns only the matched public profiles (caller cannot
-   * tell which specific numbers matched beyond receiving the profile rows).
+   * tell which specific numbers matched beyond receiving the profile rows),
+   * each with the caller's own friendship standing. A blocked pair is left
+   * out, exactly as if the person were not a member.
    *
    * @param {number} callerId
    * @param {string[]} e164List
-   * @returns {Promise<Array<{azamanId, displayName, avatar}>>}
+   * @returns {Promise<Array<{azamanId, displayName, avatar,
+   *   friendshipStatus, isFriendRequestSender, friendshipId?, friend?}>>}
    */
   async discoverByPhones(callerId, e164List) {
     if (!Array.isArray(e164List)) {
@@ -147,11 +152,28 @@ class IdentityService {
       const h = hashPhone(raw);
       if (h) hashes.add(h);
     }
-    if (hashes.size === 0) return [];
+    const matches = await this.findVisibleByHashes(callerId, Array.from(hashes));
+    // Only return users who have an azamanId (always true post-backfill).
+    return matches
+      .filter(({ user }) => user.azamanId)
+      .map(({ user, friendship }) => ({
+        ...this._project(user),
+        ...this._standing(callerId, user, friendship),
+      }));
+  }
 
-    const matches = await this.prisma.user.findMany({
+  /**
+   * The one visibility rule for finding people by phone: verified number,
+   * chose to be discoverable, not deleted, not the caller, not blocked in
+   * either direction. Every route that matches phone hashes goes through it.
+   *
+   * @returns {Promise<Array<{user: object, friendship: object|null}>>}
+   */
+  async findVisibleByHashes(callerId, hashes) {
+    if (hashes.length === 0) return [];
+    const users = await this.prisma.user.findMany({
       where: {
-        phoneHash: { in: Array.from(hashes) },
+        phoneHash: { in: hashes },
         phoneVerified: true,
         discoverable: true,
         isDeleted: false,
@@ -165,8 +187,32 @@ class IdentityService {
         profilePictureUrl: true,
       },
     });
-    // Only return users who have an azamanId (always true post-backfill).
-    return matches.filter((m) => m.azamanId).map((m) => this._project(m));
+    if (users.length === 0 || callerId == null) {
+      return users.map((user) => ({ user, friendship: null }));
+    }
+
+    const ids = users.map((u) => u.id);
+    const rows = await this.prisma.friendship.findMany({
+      where: {
+        OR: [
+          { requesterId: callerId, addresseeId: { in: ids } },
+          { addresseeId: callerId, requesterId: { in: ids } },
+        ],
+      },
+      select: { id: true, requesterId: true, addresseeId: true, status: true },
+    });
+    // A pair can hold one row in each direction. A block always wins, then an
+    // accepted friendship, then a request still waiting.
+    const rank = { BLOCKED: 3, ACCEPTED: 2, PENDING: 1, REJECTED: 0 };
+    const byUser = new Map();
+    for (const row of rows) {
+      const other = row.requesterId === callerId ? row.addresseeId : row.requesterId;
+      const held = byUser.get(other);
+      if (!held || rank[row.status] > rank[held.status]) byUser.set(other, row);
+    }
+    return users
+      .map((user) => ({ user, friendship: byUser.get(user.id) || null }))
+      .filter(({ friendship }) => friendship?.status !== 'BLOCKED');
   }
 
   // ── Discoverability toggle ────────────────────────────────────────────
@@ -180,6 +226,23 @@ class IdentityService {
   }
 
   // ── Helpers ───────────────────────────────────────────────────────────
+  // The caller's own standing with a match, in the field names people search
+  // already uses. A declined request reads as no friendship: the caller may
+  // ask again and is not told they were turned down.
+  _standing(callerId, user, friendship) {
+    if (!friendship || friendship.status === 'REJECTED') {
+      return { friendshipStatus: null, isFriendRequestSender: false };
+    }
+    return {
+      friendshipStatus: friendship.status,
+      isFriendRequestSender: friendship.requesterId === callerId,
+      friendshipId: friendship.id,
+      ...(friendship.status === 'ACCEPTED'
+        ? { friend: { id: user.id, username: user.username } }
+        : {}),
+    };
+  }
+
   _project(user) {
     return {
       azamanId: user.azamanId,

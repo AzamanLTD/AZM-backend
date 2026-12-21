@@ -1,8 +1,7 @@
 'use strict';
 
 const router = require('express').Router();
-const multer = require('multer');
-const sharp = require('sharp');
+const uploadReceipt = require('../middleware/receiptImage');
 const { z } = require('zod');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 const store = require('../services/externalPaymentStore');
@@ -31,30 +30,6 @@ const list = z.strictObject({
     friendshipId: text(100).optional(),
     cursor: z.string().regex(/^[1-9]\d{0,18}$/).refine(v => BigInt(v) <= 9223372036854775807n).optional(),
 });
-
-const upload = multer({
-    storage: multer.memoryStorage(),
-    limits: { files: 1, fileSize: 3 * 1024 * 1024, fields: 6, fieldSize: 1024 },
-}).single('receipt');
-
-// Decode and re-encode so neither private EXIF/GPS nor arbitrary appended
-// data travels with the receipt. Bake the display orientation into the pixels.
-async function cleanReceipt(file) {
-    const format = { 'image/jpeg': 'jpeg', 'image/png': 'png' }[file?.mimetype];
-    if (!format) return false;
-    try {
-        const image = sharp(file.buffer, { limitInputPixels: 16000000, failOn: 'warning' });
-        const info = await image.metadata();
-        if (info.format !== format || (info.pages ?? 1) !== 1) return false;
-        const bytes = await image.rotate().resize({ width: 3000, height: 3000,
-            fit: 'inside', withoutEnlargement: true }).toFormat(format).toBuffer();
-        if (bytes.length > 3 * 1024 * 1024) return false;
-        file.buffer = bytes;
-        return true;
-    } catch {
-        return false;
-    }
-}
 
 function fail(res, status, code, message) {
     return res.status(status).json({ success: false, code, message });
@@ -137,13 +112,6 @@ router.post('/', handle(async (db, user, req) => ({
 router.get('/:id', handle(async (db, user, req) => ({
     record: await store.detail(db, user, req.params.id),
 })));
-const uploadReceipt = (req, res, next) => upload(req, res, async err => {
-    if (err || !(await cleanReceipt(req.file))) {
-        return fail(res, err?.code === 'LIMIT_FILE_SIZE' ? 413 : 400,
-            'INVALID_RECEIPT', 'Choose a JPEG or PNG receipt up to 3 MB.');
-    }
-    next();
-});
 router.post('/:id/proof', uploadReceipt, handle(async (db, user, req) => ({
     ...await store.change(db, user, req.params.id, proof.parse(req.body), req.file),
 })));

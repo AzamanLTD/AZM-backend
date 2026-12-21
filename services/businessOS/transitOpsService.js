@@ -238,10 +238,19 @@ class TransitOpsService {
         if (notes) updates.description = notes;
         // if (performedBy) — no performedBy field in schema, skip
 
-        return this.prisma.vehicleMaintenance.update({
-            where: { id: maintenanceId },
-            data: updates,
-        });
+        // Once a quote exists the journal owns completion and actual cost.
+        // Include the version in the write so a concurrent first quote wins safely.
+        try {
+            return await this.prisma.vehicleMaintenance.update({
+                where: { id: maintenanceId, businessProfileId, journalVersion: 0 },
+                data: updates,
+            });
+        } catch (err) {
+            if (err.code !== 'P2025') throw err;
+            throw Object.assign(new Error('Open the repair journal to update this service.'), {
+                statusCode: 409, code: 'REPAIR_JOURNAL_REQUIRED',
+            });
+        }
     }
 
     async getFleetOverview(businessProfileId) {

@@ -98,6 +98,24 @@ describe('route-check gate integrity (no vacuous PASS)', () => {
         expect(output).toContain('GET /api/no/such/route/anywhere');
     });
 
+    test('receipt routes inherit the mounted business router and still require the right method', () => {
+        const receipt = '/api/business-os/transit/fleet/maintenance/m1/journal/2/receipt';
+        for (const method of ['POST', 'DELETE']) {
+            const frontendRoot = makeTempFrontend('', [
+                "request('" + receipt + "');",
+                "request('" + receipt + "', { method: 'POST' });",
+                "request('" + receipt + "/correction', { method: '" + method + "' });",
+            ].join('\n'));
+            const { code, output } = runChecker({
+                ROUTE_CHECK_REQUIRE_FRONTEND: '1',
+                ROUTE_CHECK_FRONTEND_ROOT: frontendRoot,
+            });
+            expect(output).toContain('3 frontend API calls');
+            expect(code).toBe(method === 'POST' ? 0 : 1);
+            if (method === 'DELETE') expect(output).toContain('DELETE ' + receipt + '/correction');
+        }
+    });
+
     test('LEGACY (non-gate) MODE: absent frontend sources no longer masquerade as compatibility — the vacuous run is labeled loudly as NOT a proof', () => {
         const { code, output } = runChecker({
             ROUTE_CHECK_FRONTEND_ROOT: path.join(os.tmpdir(), `azm-nonexistent-${Date.now()}`),
