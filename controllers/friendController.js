@@ -9,7 +9,7 @@
 const logger = require('../src/config/logger');
 const { getReadPrisma } = require('../src/config/readReplica');
 const NotificationService = require('../services/notificationService');
-const { parsePagination, buildPageEnvelope } = require('../utils/pagination');
+const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 
 let notificationService;
 function getNotificationService(req) {
@@ -582,7 +582,7 @@ exports.getFriends = async (req, res) => {
         const userId = req.user.id;
         const { take, cursor, mode, page } = parsePagination(req.query);
 
-        const friendships = await prisma.friendship.findMany({
+        const fetchedFriendships = await prisma.friendship.findMany({
             where: {
                 status: 'ACCEPTED',
                 OR: [
@@ -619,9 +619,10 @@ exports.getFriends = async (req, res) => {
                 }
             },
             orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
-            take,
+            take: probeTake(take),
             ...(cursor ? { cursor: { id: String(cursor) }, skip: 1 } : {})
         });
+        const { rows: friendships, more } = splitProbe(fetchedFriendships, take);
 
         // ── Two-query enrichment (was 2N before Phase I) ──────────────────
         let enriched = [];
@@ -783,7 +784,7 @@ exports.getFriends = async (req, res) => {
             });
         }
 
-        const envelope = buildPageEnvelope(enriched, take, mode, page);
+        const envelope = buildPageEnvelope(enriched, take, mode, page, undefined, { more });
 
         return res.status(200).json({
             success: true,

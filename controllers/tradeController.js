@@ -19,7 +19,7 @@ const ledger = require('../services/ledgerService');
 const _exact = (n) => (n instanceof Prisma.Decimal ? n.toFixed(8) : Number(n).toFixed(8));
 const { sendPushNotification } = require('../utils/firebaseService');
 const gamification = require('../services/vendorGamificationService');
-const { parsePagination, buildPageEnvelope } = require('../utils/pagination');
+const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 const { resolveFeeProfile } = require('../services/feeProfileService');
 const { audit } = require('../utils/audit');
 
@@ -911,7 +911,7 @@ exports.getTradeHistory = async (req, res) => {
     const userId = req.user.id;
 
     try {
-        const { take, cursor, mode, page } = parsePagination(req.query);
+        const { take, cursor, mode, page, skip } = parsePagination(req.query);
 
         const where = { OR: [{ userId }, { vendorId: userId }] };
         if (req.query.status) {
@@ -923,10 +923,13 @@ exports.getTradeHistory = async (req, res) => {
             else if (statuses.length > 1) where.status = { in: statuses };
         }
 
+        // Offset mode (?page=, no cursor) skips the pages before this one.
+        // It was not skipped, so ?page=2 answered page 1 again.
         const findArgs = {
             where,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            take,
+            take: probeTake(take),
+            ...(mode === 'offset' && skip > 0 ? { skip } : {}),
         };
         if (cursor) {
             // Phase H10 BUGFIX (2026-05-27): the previous code called
@@ -951,9 +954,9 @@ exports.getTradeHistory = async (req, res) => {
             findArgs.skip = 1;
         }
 
-        const history = await prisma.trade.findMany(findArgs);
+        const { rows: history, more } = splitProbe(await prisma.trade.findMany(findArgs), take);
 
-        const envelope = buildPageEnvelope(history, take, mode, page);
+        const envelope = buildPageEnvelope(history, take, mode, page, undefined, { more });
         // Backwards-compat: legacy callers (no pagination params at all)
         // get the bare `history` array shape. Opted-in callers get the
         // cursor envelope.

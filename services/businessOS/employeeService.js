@@ -10,7 +10,7 @@
 
 const ledger = require('../ledgerService');
 const logger = require('../../src/config/logger');
-const { PrismaClient } = require('@prisma/client');
+const { PrismaClient, Prisma } = require('@prisma/client');
 const { EwaService } = require('./ewaService');
 const { EMPLOYEE_ROLE_TEMPLATES, normalizePermissions, ASSIGNABLE_EMPLOYEE_ROLES, ALL_PERMISSION_KEYS } = require('../../config/permissionTemplates');
 const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT, employeeOmit, holdsPayRight } = require('./employeeFields');
@@ -159,6 +159,18 @@ class EmployeeService {
         // Role defaults count too: a lower-authority actor cannot select a
         // role whose template grants permissions beyond their own authority.
         assertWithinCeiling(candidatePermissions, actor, 'Employee creation');
+        // Pay is set with the payroll right (payroll.process), as on the
+        // update (EMPLOYEE_PAY_FIELDS). Creation took salary, hourly rate and
+        // pay type from anyone with employees.create, so a manager without
+        // the payroll right could hire someone at any rate. Leaving pay
+        // unset (no amount, the default SALARY type) needs no payroll right.
+        const given = (v) => v !== undefined && v !== null && v !== '' && Number(v) !== 0;
+        const setsPay = given(salaryAmount) || given(hourlyRate) || (payrollType !== undefined && payrollType !== 'SALARY');
+        const creatorPerms = Array.isArray(actor.permissions) ? actor.permissions : [];
+        if (setsPay && !creatorPerms.includes('*') && !normalizePermissions(creatorPerms).includes(PAY_AUTHORITY)) {
+            throw Object.assign(new Error('Setting pay needs the payroll permission (Process payroll). Add the employee without pay, or ask someone who holds it.'),
+                { statusCode: 403, code: 'PAY_AUTHORITY_REQUIRED' });
+        }
         // ── Module 01: resolve the worker's identity ─────────────────────────
         // The portal's "AZM-ID" field is the worker's Azaman @username (or
         // email). Accept a numeric userId as before, and additionally resolve
@@ -314,9 +326,35 @@ class EmployeeService {
 
         const existing = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
-            select: { id: true, userId: true, permissions: true },
+            select: { id: true, userId: true, permissions: true, payrollType: true, salaryAmount: true, hourlyRate: true, ewaEligible: true },
         });
         if (!existing) throw new Error('Employee not found.');
+        // A pay field sent with the value it already has is not a change: a
+        // client resending the current payrollType (the edit form sends every
+        // field) was refused PAY_AUTHORITY_REQUIRED. Unchanged pay fields are
+        // dropped; only a real change needs the payroll right.
+        //
+        // Only for a caller who may already read this pay: a payroll right
+        // (payroll.view or payroll.process), the owner or a full-access
+        // admin ('*'), or the employee on their own record. For anyone else
+        // the answer (200 when the value matched, 403 when not) let them
+        // confirm guesses of pay they are not shown; any pay field from
+        // them is a pay change and needs the pay right, as before.
+        const actorPerms = actor && Array.isArray(actor.permissions) ? actor.permissions : [];
+        const mayReadPay = !actor
+            || (existing.userId != null && existing.userId === actor.id)
+            || holdsPayRight(actorPerms)
+            || holdsPayRight(normalizePermissions(actorPerms));
+        const samePay = (a, b) => {
+            if (a == null || b == null) return a == null && b == null;
+            if (Prisma.Decimal.isDecimal(a) || Prisma.Decimal.isDecimal(b)) return new Prisma.Decimal(a).equals(new Prisma.Decimal(b));
+            return a === b;
+        };
+        if (mayReadPay) {
+            for (const key of EMPLOYEE_PAY_FIELDS) {
+                if (key in data && samePay(data[key], existing[key])) delete data[key];
+            }
+        }
         // Editing someone else: only within your own rights. Your own record
         // you may edit (pay excepted, below).
         if (actor && !(existing.userId != null && existing.userId === actor.id)) {
@@ -431,9 +469,14 @@ class EmployeeService {
 
         const existing = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
-            select: { id: true },
+            select: { id: true, userId: true, permissions: true },
         });
         if (!existing) throw new Error('Employee not found.');
+        // Whose role: only someone the actor may manage (never themselves,
+        // never someone holding a right the actor lacks), as for editing,
+        // suspending or terminating. Without it a manager could reseed a
+        // superior's rights down to a template, or change their own role.
+        assertMayManage(existing, actor, 'Changing this employee\'s role');
 
         // Single atomic write: exactly the intended role + reseeded set.
         return this.prisma.businessEmployee.update({
@@ -491,6 +534,13 @@ class EmployeeService {
             const actorPerms = Array.isArray(actor.permissions) ? actor.permissions : [];
             const actorIsUnlimited = actorPerms.includes('*');
             if (!actorIsUnlimited) {
+                // Whose rights: only someone the actor may manage, as for
+                // editing (assertMayManage): never someone who holds a right
+                // the actor lacks, whose grants they could otherwise strip.
+                // Their own record stays theirs to narrow (below).
+                if (existing.userId !== actor.id) {
+                    assertMayManage(existing, actor, 'Changing this employee\'s permissions');
+                }
                 // Delegation ceiling: NEW grants must be permissions the actor
                 // holds. PRESERVING a permission the target already holds is
                 // allowed (the actor may keep or drop an existing grant, but

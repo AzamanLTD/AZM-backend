@@ -225,7 +225,7 @@ const RESERVATION_WORK = ['reservations.manage', 'hotel.front_desk.manage'];
 const RESERVATION_READ = ['reservations.view', 'reservations.manage', 'hotel.front_desk.manage', 'hotel.guests.view'];
 const _reservationActor = async (prisma, req, anyOf) => {
     const { resolveBusinessActor } = require('../services/businessActor');
-    return resolveBusinessActor(prisma, req.user, { anyOf });
+    return resolveBusinessActor(prisma, req, { anyOf });
 };
 const _notPermitted = (res) => res.status(403).json({ success: false, code: 'NOT_PERMITTED', message: 'You do not have permission to manage reservations for this business.' });
 
@@ -379,7 +379,7 @@ exports.checkInById = async (req, res) => {
     let result;
     try {
         const { resolveBusinessActor } = require('../services/businessActor');
-        const actor = await resolveBusinessActor(prisma, req.user, { anyOf: FRONT_DESK });
+        const actor = await resolveBusinessActor(prisma, req, { anyOf: FRONT_DESK });
         if (!actor) return res.status(403).json({ success: false, code: 'NOT_PERMITTED', message: 'You cannot check guests in for this business.' });
         const { checkInByIdCheck } = require('../services/stayCheckInService');
         result = await checkInByIdCheck(prisma, {
@@ -447,7 +447,7 @@ exports.getStayPenaltyTerms = async (req, res) => {
     try {
         const prisma = req.app.get('prisma');
         const { resolveBusinessActor } = require('../services/businessActor');
-        const actor = await resolveBusinessActor(prisma, req.user);
+        const actor = await resolveBusinessActor(prisma, req);
         if (!actor) return res.status(404).json({ success: false, message: 'Business profile not found.' });
         const profile = await prisma.businessProfile.findUnique({ where: { id: actor.businessProfileId } });
         const terms = require('../services/stayPenaltyTerms');
@@ -465,7 +465,7 @@ exports.setStayPenaltyTerms = async (req, res) => {
     try {
         const prisma = req.app.get('prisma');
         const { resolveBusinessActor } = require('../services/businessActor');
-        const actor = await resolveBusinessActor(prisma, req.user, { anyOf: ['settings.manage'] });
+        const actor = await resolveBusinessActor(prisma, req, { anyOf: ['settings.manage'] });
         if (!actor) return res.status(403).json({ success: false, code: 'NOT_PERMITTED', message: 'Only the owner or a manager with settings rights can change this.' });
         const { setHotelTerms } = require('../services/stayPenaltyTerms');
         const body = req.body || {};
@@ -487,7 +487,7 @@ exports.getCheckInPolicy = async (req, res) => {
     try {
         const prisma = req.app.get('prisma');
         const { resolveBusinessActor } = require('../services/businessActor');
-        const actor = await resolveBusinessActor(prisma, req.user);
+        const actor = await resolveBusinessActor(prisma, req);
         if (!actor) return res.status(404).json({ success: false, message: 'Business profile not found.' });
         const profile = await prisma.businessProfile.findUnique({ where: { id: actor.businessProfileId } });
         const { stayCheckInPolicy } = require('../services/stayCheckInService');
@@ -500,7 +500,7 @@ exports.setCheckInPolicy = async (req, res) => {
     try {
         const prisma = req.app.get('prisma');
         const { resolveBusinessActor } = require('../services/businessActor');
-        const actor = await resolveBusinessActor(prisma, req.user, { anyOf: ['settings.manage'] });
+        const actor = await resolveBusinessActor(prisma, req, { anyOf: ['settings.manage'] });
         if (!actor) return res.status(403).json({ success: false, code: 'NOT_PERMITTED', message: 'Only the owner or a manager with settings rights can change this.' });
         const { setStayCheckInPolicy } = require('../services/stayCheckInService');
         const policy = await setStayCheckInPolicy(prisma, { businessProfileId: actor.businessProfileId, allowIdCheck: req.body && req.body.allowIdCheck });
@@ -525,7 +525,7 @@ exports.checkInReservation = async (req, res) => {
         }
         const reservation = await reservationLifecycle.checkInReservation(prisma, {
             reservationId: req.params.reservationId,
-            businessUserId: actor.ownerUserId,
+            businessProfileId: actor.businessProfileId,
         });
         return res.status(200).json({ success: true, reservation });
     } catch (err) {
@@ -548,7 +548,7 @@ exports.markNoShowReservation = async (req, res) => {
         if (!actor) return _notPermitted(res);
         const reservation = await reservationLifecycle.markNoShowReservation(prisma, {
             reservationId: req.params.reservationId,
-            businessUserId: actor.ownerUserId,
+            businessProfileId: actor.businessProfileId,
         });
         return res.status(200).json({ success: true, reservation });
     } catch (err) {
@@ -568,7 +568,7 @@ exports.checkOutReservation = async (req, res) => {
         if (!actor) return _notPermitted(res);
         const updated = await reservationLifecycle.checkOutReservation(prisma, {
             reservationId: req.params.reservationId,
-            businessUserId: actor.ownerUserId,
+            businessProfileId: actor.businessProfileId,
         });
         return res.status(200).json({ success: true, reservation: updated });
     } catch (err) {
@@ -597,7 +597,7 @@ exports.getReservation = async (req, res) => {
         if (!r) return res.status(404).json({ success: false, message: 'Reservation not found.' });
         // The business's side: the owner, or staff with a reservations right.
         const profile = r.customerId === userId ? null
-            : await require('../services/businessActor').actorProfile(prisma, req.user, RESERVATION_READ, { id: true });
+            : await require('../services/businessActor').actorProfile(prisma, req, RESERVATION_READ, { id: true });
         const isOwner = profile?.id === r.businessProfileId;
         if (r.customerId !== userId && !isOwner)
             return res.status(403).json({ success: false, message: 'Forbidden.' });

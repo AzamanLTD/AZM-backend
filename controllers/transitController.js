@@ -133,7 +133,7 @@ exports.listBookings = async (req, res) => {
         const where = {};
         if (role === 'business') {
             // The owner, or staff with a trips or manifest right.
-            const profile = await require('../services/businessActor').actorProfile(prisma, req.user, ['transit.trips.view', 'transit.trips.manage', 'transit.manifests.view', 'transit.manifests.manage'], { id: true });
+            const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.trips.view', 'transit.trips.manage', 'transit.manifests.view', 'transit.manifests.manage'], { id: true });
             if (profile) where.businessProfileId = profile.id;
             else return res.status(200).json({ success: true, bookings: [], hasMore: false });
         } else {
@@ -500,12 +500,13 @@ exports.transitBoarding = async (req, res) => {
         }
 
         // The owner, or staff with transit.manifests.manage (drivers,
-        // conductors), board for the business.
+        // conductors), board for the business they act for, and only its
+        // own bookings (compared by business, not by owner).
         const { resolveBusinessActor } = require('../services/businessActor');
-        const boardingActor = await resolveBusinessActor(prisma, req.user, { anyOf: ['transit.manifests.manage'] });
-        const boardAs = boardingActor ? boardingActor.ownerUserId : req.user.id;
+        const boardingActor = await resolveBusinessActor(prisma, req, { anyOf: ['transit.manifests.manage'] });
+        if (!boardingActor) return _notBoarding(res);
         const svc = require('../services/qrCheckInService');
-        const result = await svc.verifyTransitTokenAndBoard(prisma, { token, businessUserId: boardAs });
+        const result = await svc.verifyTransitTokenAndBoard(prisma, { token, businessProfileId: boardingActor.businessProfileId });
         return res.status(200).json(result);
     } catch (err) {
         if (err && err.code && String(err.code).startsWith('QR_SIGNING_KEY')) {
@@ -525,6 +526,17 @@ exports.transitBoarding = async (req, res) => {
 };
 
 // ── Boarding: manifest, ID check, the passenger's answer, policy ─────────────
+// The business is the one the caller acts for (services/businessActor), and
+// a trip, booking or policy is that business's own, compared by id. These
+// handlers passed the owner's user id (or the caller's own), which matched
+// every business of that owner: staff of one of an owner's businesses read
+// and boarded passengers of the others, and the policy was always read from
+// and written to the owner's oldest business.
+const _notBoarding = (res) => res.status(403).json({
+    success: false,
+    code: 'NOT_PERMITTED',
+    message: 'Only the business, or its staff with the right, can board passengers.',
+});
 const _boardingFail = (res, err, tag) => {
     if (err && err.httpStatus) {
         return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
@@ -534,11 +546,16 @@ const _boardingFail = (res, err, tag) => {
 };
 
 // GET /api/transit/trips/:id/manifest — the operator's passenger list, by seat.
+// The owner, or staff with a transit manifest right (as on the business
+// routes). Anyone else reads the trip as missing: no probing of trip ids.
 exports.tripManifest = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
+        const { resolveBusinessActor } = require('../services/businessActor');
+        const actor = await resolveBusinessActor(prisma, req, { anyOf: ['transit.manifests.view', 'transit.manifests.manage'] });
+        if (!actor) return res.status(404).json({ success: false, code: 'NOT_FOUND', message: 'Trip not found.' });
         const { buildTripManifest } = require('../services/transitBoardingService');
-        const manifest = await buildTripManifest(prisma, { tripId: req.params.id, businessUserId: req.user.id });
+        const manifest = await buildTripManifest(prisma, { tripId: req.params.id, businessProfileId: actor.businessProfileId });
         return res.status(200).json({ success: true, manifest });
     } catch (err) {
         return _boardingFail(res, err, '[transit.tripManifest] error');
@@ -554,12 +571,15 @@ exports.boardById = async (req, res) => {
         // The owner, or staff with transit.manifests.manage (drivers,
         // conductors), board for the business.
         const { resolveBusinessActor } = require('../services/businessActor');
-        const boardingActor = await resolveBusinessActor(prisma, req.user, { anyOf: ['transit.manifests.manage'] });
-        const boardAs = boardingActor ? boardingActor.ownerUserId : req.user.id;
+        const boardingActor = await resolveBusinessActor(prisma, req, { anyOf: ['transit.manifests.manage'] });
+        // Anyone else reads the booking as missing, as the service answers
+        // for another business's booking.
+        if (!boardingActor) return res.status(404).json({ success: false, code: 'NOT_FOUND', message: 'Booking not found.' });
         const { boardByIdCheck } = require('../services/transitBoardingService');
         result = await boardByIdCheck(prisma, {
             bookingId: req.params.id,
-            businessUserId: boardAs,
+            businessProfileId: boardingActor.businessProfileId,
+            actorUserId: req.user.id,
             azamanId: req.body && req.body.azamanId,
         });
     } catch (err) {
@@ -648,8 +668,9 @@ exports.getBoardingPolicy = async (req, res) => {
     try {
         const { getTransitBoardingPolicy } = require('../services/transitBoardingService');
         // Anyone acting for the business reads it (staff need to know how to board).
-        const actor = await require('../services/businessActor').resolveBusinessActor(prisma, req.user);
-        const policy = await getTransitBoardingPolicy(prisma, { businessUserId: actor ? actor.ownerUserId : req.user.id });
+        const actor = await require('../services/businessActor').resolveBusinessActor(prisma, req);
+        if (!actor) return res.status(404).json({ success: false, code: 'NOT_FOUND', message: 'Business profile not found.' });
+        const policy = await getTransitBoardingPolicy(prisma, { businessProfileId: actor.businessProfileId });
         return res.status(200).json({ success: true, policy });
     } catch (err) {
         return _boardingFail(res, err, '[transit.getBoardingPolicy] error');
@@ -662,10 +683,10 @@ exports.setBoardingPolicy = async (req, res) => {
     try {
         const { setTransitBoardingPolicy } = require('../services/transitBoardingService');
         // The owner, or a manager with settings.manage.
-        const actor = await require('../services/businessActor').resolveBusinessActor(prisma, req.user, { anyOf: ['settings.manage'] });
+        const actor = await require('../services/businessActor').resolveBusinessActor(prisma, req, { anyOf: ['settings.manage'] });
         if (!actor) return res.status(403).json({ success: false, code: 'NOT_PERMITTED', message: 'Only the owner or a manager with settings rights can change this.' });
         const policy = await setTransitBoardingPolicy(prisma, {
-            businessUserId: req.user.id,
+            businessProfileId: actor.businessProfileId,
             allowIdCheck: req.body && req.body.allowIdCheck,
         });
         return res.status(200).json({ success: true, policy });

@@ -8,6 +8,7 @@
 const { Prisma } = require('@prisma/client');
 const { getRequestContext } = require('../../utils/requestContext');
 const ledger = require('../ledgerService');
+const { findOwnedBusiness } = require('../ownedBusiness');
 
 // Typed settlement errors (fail-closed): callers can branch on .code; every
 // one leaves the payroll record PENDING — money never moves half-way.
@@ -50,7 +51,7 @@ class PayrollService {
         const req = getRequestContext();
         if (req?.businessProfileId) return req.businessProfileId;
         if (!req?.user?.id) return null;
-        const ownedBusiness = await this.prisma.businessProfile.findFirst({ where: { userId: req.user.id }, select: { id: true } });
+        const ownedBusiness = await findOwnedBusiness(this.prisma, req.user.id, { select: { id: true } });
         if (ownedBusiness?.id) return ownedBusiness.id;
         const employee = await this.prisma.businessEmployee.findFirst({ where: { userId: req.user.id, status: 'ACTIVE' }, select: { businessProfileId: true } });
         return employee?.businessProfileId || null;

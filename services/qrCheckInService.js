@@ -256,9 +256,16 @@ const generateCheckInToken = async (prisma, { reservationId, customerId, now = D
 // 2. VERIFY CHECK-IN TOKEN — business-side, after scanning the QR.
 //    Validates signature + lifetime + expiry + bindings + business ownership,
 //    then performs a ONE-USE check-in through the r29 lifecycle authority.
+//
+//    businessProfileId, here and in every business-side function below, is
+//    the business the caller acts for (services/businessActor). It was the
+//    owner's user id, compared with the reservation's or booking's business
+//    owner, so staff of one of an owner's businesses could check in guests
+//    and board passengers of the owner's other businesses. Businesses are
+//    compared by id.
 // =============================================================================
-const verifyAndCheckIn = async (prisma, { token, businessUserId, now = Date.now() }) => {
-    if (!businessUserId) throw new Error('businessUserId is required.');
+const verifyAndCheckIn = async (prisma, { token, businessProfileId, now = Date.now() }) => {
+    if (!businessProfileId) throw new Error('businessProfileId is required.');
 
     const payload = _verifyToken(token, 'RESERVATION_CHECKIN', { now });
     if (!payload.rid || !payload.cid) {
@@ -271,7 +278,7 @@ const verifyAndCheckIn = async (prisma, { token, businessUserId, now = Date.now(
     });
     if (!reservation) throw new Error('Reservation not found.');
 
-    if (!reservation.businessProfile || reservation.businessProfile.userId !== businessUserId) {
+    if (reservation.businessProfileId !== businessProfileId) {
         throw new Error('This reservation does not belong to your business.');
     }
     if (reservation.customerId !== payload.cid) {
@@ -316,7 +323,7 @@ const verifyAndCheckIn = async (prisma, { token, businessUserId, now = Date.now(
         await checkInReservation(prisma, {
             method: 'QR',
             reservationId: reservation.id,
-            businessUserId,
+            businessProfileId,
             requireFreshClaim: true,
         });
     } catch (err) {
@@ -343,11 +350,11 @@ const verifyAndCheckIn = async (prisma, { token, businessUserId, now = Date.now(
 // =============================================================================
 // 3. SEARCH BY AZAMAN-ID — manual fallback when the scanner is down.
 // =============================================================================
-const searchByAzamanId = async (prisma, { azamanId, businessUserId }) => {
+const searchByAzamanId = async (prisma, { azamanId, businessProfileId }) => {
     if (!azamanId) throw new Error('azamanId is required.');
-    if (!businessUserId) throw new Error('businessUserId is required.');
+    if (!businessProfileId) throw new Error('businessProfileId is required.');
 
-    const profile = await prisma.businessProfile.findFirst({ where: { userId: businessUserId } });
+    const profile = await prisma.businessProfile.findUnique({ where: { id: businessProfileId } });
     if (!profile) throw new Error('Business profile not found.');
 
     const customer = await prisma.user.findFirst({
@@ -405,9 +412,9 @@ const isPaidTransitBooking = async (prisma, booking) => {
 //    Business-scoped and conditionally claimed; never trusts a QR string.
 //    Refused for a paid booking: that boards only by the passenger's QR.
 // =============================================================================
-const transitCheckIn = async (prisma, { bookingId, businessUserId }) => {
+const transitCheckIn = async (prisma, { bookingId, businessProfileId }) => {
     if (!bookingId) throw new Error('bookingId is required.');
-    if (!businessUserId) throw new Error('businessUserId is required.');
+    if (!businessProfileId) throw new Error('businessProfileId is required.');
     if (typeof bookingId !== 'string' || /^[A-Za-z0-9_-]+\.[0-9a-f]{64}$/.test(bookingId)) {
         // A QR token is not an id. Refuse explicitly instead of handing the
         // token to the database and reporting "booking not found".
@@ -419,7 +426,7 @@ const transitCheckIn = async (prisma, { bookingId, businessUserId }) => {
         include: { businessProfile: true }
     });
     if (!booking) throw new Error('Transit booking not found.');
-    if (!booking.businessProfile || booking.businessProfile.userId !== businessUserId) {
+    if (booking.businessProfileId !== businessProfileId) {
         throw new Error('This booking does not belong to your business.');
     }
     if (booking.status !== 'CONFIRMED') {
@@ -512,8 +519,8 @@ const generateTransitCheckInToken = async (prisma, { bookingId, customerId, now 
 // =============================================================================
 // 6. VERIFY TRANSIT TOKEN AND BOARD — business-side QR path.
 // =============================================================================
-const verifyTransitTokenAndBoard = async (prisma, { token, businessUserId, now = Date.now() }) => {
-    if (!businessUserId) throw new Error('businessUserId is required.');
+const verifyTransitTokenAndBoard = async (prisma, { token, businessProfileId, now = Date.now() }) => {
+    if (!businessProfileId) throw new Error('businessProfileId is required.');
 
     const payload = _verifyToken(token, 'TRANSIT_CHECKIN', { now });
     if (!payload.bid || !payload.cid || !Number.isFinite(payload.dep)) {
@@ -534,7 +541,7 @@ const verifyTransitTokenAndBoard = async (prisma, { token, businessUserId, now =
         include: { businessProfile: true }
     });
     if (!booking) throw new Error('Transit booking not found.');
-    if (!booking.businessProfile || booking.businessProfile.userId !== businessUserId) {
+    if (booking.businessProfileId !== businessProfileId) {
         throw new Error('This booking does not belong to your business.');
     }
     if (booking.customerId !== payload.cid) {

@@ -157,7 +157,7 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
             });
             delete process.env.QR_CHECKIN_SIGNING_KEY;
 
-            await expect(qr.verifyAndCheckIn(prisma, { token, businessUserId: ctx.owner.id }))
+            await expect(qr.verifyAndCheckIn(prisma, { token, businessProfileId: ctx.biz.id }))
                 .rejects.toMatchObject({ code: 'QR_SIGNING_KEY_MISSING' });
 
             // Nothing moved.
@@ -203,7 +203,7 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
             const { token } = await qr.generateCheckInToken(prisma, {
                 reservationId: ctx.reservation.id, customerId: ctx.customer.id,
             });
-            const result = await qr.verifyAndCheckIn(prisma, { token, businessUserId: ctx.owner.id });
+            const result = await qr.verifyAndCheckIn(prisma, { token, businessProfileId: ctx.biz.id });
             expect(result.success).toBe(true);
             expect(result.reservation.status).toBe('CHECKED_IN');
         });
@@ -253,7 +253,7 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
             payload.rid = 'someone-elses-reservation';
             const tampered = Buffer.from(JSON.stringify(payload)).toString('base64url') + '.' + sig;
 
-            await expect(qr.verifyAndCheckIn(prisma, { token: tampered, businessUserId: ctx.owner.id }))
+            await expect(qr.verifyAndCheckIn(prisma, { token: tampered, businessProfileId: ctx.biz.id }))
                 .rejects.toMatchObject({ code: 'QR_TOKEN_SIGNATURE_INVALID' });
         });
 
@@ -266,7 +266,7 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
                 iat: Date.now(), exp: Date.now() + 60_000,
             }, 'a_completely_different_signing_key_32b');
 
-            await expect(qr.verifyAndCheckIn(prisma, { token: forged, businessUserId: ctx.owner.id }))
+            await expect(qr.verifyAndCheckIn(prisma, { token: forged, businessProfileId: ctx.biz.id }))
                 .rejects.toMatchObject({ code: 'QR_TOKEN_SIGNATURE_INVALID' });
         });
 
@@ -284,7 +284,7 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
                 `${body}`,
             ];
             for (const bad of cases) {
-                await expect(qr.verifyAndCheckIn(prisma, { token: bad, businessUserId: ctx.owner.id }))
+                await expect(qr.verifyAndCheckIn(prisma, { token: bad, businessProfileId: ctx.biz.id }))
                     .rejects.toMatchObject({ name: 'QrTokenError' });
             }
         });
@@ -296,7 +296,7 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
                 reservationId: ctx.reservation.id, customerId: ctx.customer.id, now: t0,
             });
             await expect(qr.verifyAndCheckIn(prisma, {
-                token, businessUserId: ctx.owner.id, now: t0 + 31 * 60_000,
+                token, businessProfileId: ctx.biz.id, now: t0 + 31 * 60_000,
             })).rejects.toMatchObject({ code: 'QR_TOKEN_EXPIRED' });
 
             const after = await prisma.reservation.findUnique({ where: { id: ctx.reservation.id } });
@@ -313,7 +313,7 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
                 iat: t0, exp: t0 + 31 * 60_000,
             });
             await expect(qr.verifyAndCheckIn(prisma, {
-                token: inflated, businessUserId: ctx.owner.id, now: t0 + 60_000,
+                token: inflated, businessProfileId: ctx.biz.id, now: t0 + 60_000,
             })).rejects.toMatchObject({ code: 'QR_TOKEN_TTL_INVALID' });
 
             const issued = await qr.generateCheckInToken(prisma, {
@@ -350,7 +350,7 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
             payload.ref = b.reservation.reservationRef;
             const swapped = sign(payload); // valid signature, wrong target
 
-            await expect(qr.verifyAndCheckIn(prisma, { token: swapped, businessUserId: b.owner.id }))
+            await expect(qr.verifyAndCheckIn(prisma, { token: swapped, businessProfileId: b.biz.id }))
                 .rejects.toThrow(/Token customer does not match reservation|customer/i);
 
             const after = await prisma.reservation.findUnique({ where: { id: b.reservation.id } });
@@ -367,7 +367,7 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
                 azm: 'AZM-FORGED', jti: crypto.randomUUID(),
                 iat: Date.now(), exp: Date.now() + 60_000,
             });
-            await expect(qr.verifyAndCheckIn(prisma, { token: forged, businessUserId: ctx.owner.id }))
+            await expect(qr.verifyAndCheckIn(prisma, { token: forged, businessProfileId: ctx.biz.id }))
                 .rejects.toThrow(/customer does not match/i);
         });
 
@@ -378,7 +378,7 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
                 reservationId: ctx.reservation.id, customerId: ctx.customer.id,
             });
 
-            await expect(qr.verifyAndCheckIn(prisma, { token, businessUserId: other.owner.id }))
+            await expect(qr.verifyAndCheckIn(prisma, { token, businessProfileId: other.biz.id }))
                 .rejects.toThrow(/does not belong to your business/i);
 
             const after = await prisma.reservation.findUnique({ where: { id: ctx.reservation.id } });
@@ -416,10 +416,10 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
                 reservationId: ctx.reservation.id, customerId: ctx.customer.id,
             });
 
-            const first = await qr.verifyAndCheckIn(prisma, { token, businessUserId: ctx.owner.id });
+            const first = await qr.verifyAndCheckIn(prisma, { token, businessProfileId: ctx.biz.id });
             expect(first.success).toBe(true);
 
-            await expect(qr.verifyAndCheckIn(prisma, { token, businessUserId: ctx.owner.id }))
+            await expect(qr.verifyAndCheckIn(prisma, { token, businessProfileId: ctx.biz.id }))
                 .rejects.toMatchObject({ code: 'QR_TOKEN_ALREADY_USED' });
 
             const side = await releaseSideEffects(ctx.escrowId);
@@ -435,8 +435,8 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
             });
 
             const settled = await Promise.allSettled([
-                qr.verifyAndCheckIn(prisma, { token, businessUserId: ctx.owner.id }),
-                qr.verifyAndCheckIn(prisma, { token, businessUserId: ctx.owner.id }),
+                qr.verifyAndCheckIn(prisma, { token, businessProfileId: ctx.biz.id }),
+                qr.verifyAndCheckIn(prisma, { token, businessProfileId: ctx.biz.id }),
             ]);
 
             const won = settled.filter(r => r.status === 'fulfilled');
@@ -455,12 +455,12 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
         test('D3: the convergent (non-strict) path keeps its idempotent behaviour', async () => {
             const ctx = await seedReservationContext();
             const first = await lifecycle.checkInReservation(prisma, {
-                method: 'QR', reservationId: ctx.reservation.id, businessUserId: ctx.owner.id,
+                method: 'QR', reservationId: ctx.reservation.id, businessProfileId: ctx.biz.id,
             });
             expect(first.status).toBe('CHECKED_IN');
             // A retry is a retry, not a replay: it must not error.
             const second = await lifecycle.checkInReservation(prisma, {
-                method: 'QR', reservationId: ctx.reservation.id, businessUserId: ctx.owner.id,
+                method: 'QR', reservationId: ctx.reservation.id, businessProfileId: ctx.biz.id,
             });
             expect(second.status).toBe('CHECKED_IN');
 
@@ -471,7 +471,7 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
         test('D3b: a paid reservation never checks in by hand, and nothing is paid out', async () => {
             const ctx = await seedReservationContext();
             await expect(lifecycle.checkInReservation(prisma, {
-                reservationId: ctx.reservation.id, businessUserId: ctx.owner.id,
+                reservationId: ctx.reservation.id, businessProfileId: ctx.biz.id,
             })).rejects.toMatchObject({ code: 'QR_CHECKIN_REQUIRED' });
             const side = await releaseSideEffects(ctx.escrowId);
             expect(side.releases).toBe(0);
@@ -482,10 +482,10 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
         test('D4: strict mode refuses the convergent path that a retry accepts', async () => {
             const ctx = await seedReservationContext();
             await lifecycle.checkInReservation(prisma, {
-                method: 'QR', reservationId: ctx.reservation.id, businessUserId: ctx.owner.id,
+                method: 'QR', reservationId: ctx.reservation.id, businessProfileId: ctx.biz.id,
             });
             await expect(lifecycle.checkInReservation(prisma, {
-                method: 'QR', reservationId: ctx.reservation.id, businessUserId: ctx.owner.id, requireFreshClaim: true,
+                method: 'QR', reservationId: ctx.reservation.id, businessProfileId: ctx.biz.id, requireFreshClaim: true,
             })).rejects.toMatchObject({ code: 'RESERVATION_ALREADY_CHECKED_IN' });
         });
     });
@@ -501,7 +501,7 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
 
             // Wrong business.
             const other = await seedBusiness(prisma);
-            await expect(qr.verifyTransitTokenAndBoard(prisma, { token, businessUserId: other.owner.id }))
+            await expect(qr.verifyTransitTokenAndBoard(prisma, { token, businessProfileId: other.biz.id }))
                 .rejects.toThrow(/does not belong to your business/i);
 
             // Wrong customer (valid signature, misissued binding).
@@ -511,11 +511,11 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
                 tid: ctx.trip.id, dep: new Date(ctx.trip.departureAt).getTime(),
                 jti: crypto.randomUUID(), iat: Date.now(), exp: Date.now() + 600_000,
             });
-            await expect(qr.verifyTransitTokenAndBoard(prisma, { token: forged, businessUserId: ctx.owner.id }))
+            await expect(qr.verifyTransitTokenAndBoard(prisma, { token: forged, businessProfileId: ctx.biz.id }))
                 .rejects.toThrow(/customer does not match/i);
 
             // Right business, right customer: it boards.
-            const ok = await qr.verifyTransitTokenAndBoard(prisma, { token, businessUserId: ctx.owner.id });
+            const ok = await qr.verifyTransitTokenAndBoard(prisma, { token, businessProfileId: ctx.biz.id });
             expect(ok.success).toBe(true);
             expect(ok.booking.status).toBe('IN_PROGRESS');
         });
@@ -538,7 +538,7 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
             // Both codes are refusals; the assertion pins that it IS refused and
             // that no boarding occurred.
             await expect(qr.verifyTransitTokenAndBoard(prisma, {
-                token, businessUserId: ctx.owner.id, now: t0 + 2 * 3600_000,
+                token, businessProfileId: ctx.biz.id, now: t0 + 2 * 3600_000,
             })).rejects.toMatchObject({ code: expect.stringMatching(/^QR_TOKEN_(WINDOW_CLOSED|EXPIRED)$/) });
 
             const untouched = await prisma.transitBooking.findUnique({ where: { id: ctx.booking.id } });
@@ -556,8 +556,8 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
             const seqToken = (await qr.generateTransitCheckInToken(prisma, {
                 bookingId: seqCtx.booking.id, customerId: seqCtx.customer.id,
             })).token;
-            await qr.verifyTransitTokenAndBoard(prisma, { token: seqToken, businessUserId: seqCtx.owner.id });
-            await expect(qr.verifyTransitTokenAndBoard(prisma, { token: seqToken, businessUserId: seqCtx.owner.id }))
+            await qr.verifyTransitTokenAndBoard(prisma, { token: seqToken, businessProfileId: seqCtx.biz.id });
+            await expect(qr.verifyTransitTokenAndBoard(prisma, { token: seqToken, businessProfileId: seqCtx.biz.id }))
                 .rejects.toMatchObject({ code: 'QR_TOKEN_ALREADY_USED' });
 
             const raceCtx = await seedTransitContext({ departureOffsetMs: 20 * 60_000 });
@@ -565,8 +565,8 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
                 bookingId: raceCtx.booking.id, customerId: raceCtx.customer.id,
             })).token;
             const settled = await Promise.allSettled([
-                qr.verifyTransitTokenAndBoard(prisma, { token: raceToken, businessUserId: raceCtx.owner.id }),
-                qr.verifyTransitTokenAndBoard(prisma, { token: raceToken, businessUserId: raceCtx.owner.id }),
+                qr.verifyTransitTokenAndBoard(prisma, { token: raceToken, businessProfileId: raceCtx.biz.id }),
+                qr.verifyTransitTokenAndBoard(prisma, { token: raceToken, businessProfileId: raceCtx.biz.id }),
             ]);
             expect(settled.filter(r => r.status === 'fulfilled')).toHaveLength(1);
             expect(settled.filter(r => r.status === 'rejected')).toHaveLength(1);
@@ -577,18 +577,18 @@ describeOrSkip('QR check-in hardening (real PostgreSQL)', () => {
             const ctx = await seedTransitContext({ departureOffsetMs: 20 * 60_000 });
             const other = await seedBusiness(prisma);
 
-            await expect(qr.transitCheckIn(prisma, { bookingId: ctx.booking.id, businessUserId: other.owner.id }))
+            await expect(qr.transitCheckIn(prisma, { bookingId: ctx.booking.id, businessProfileId: other.biz.id }))
                 .rejects.toThrow(/does not belong to your business/i);
 
             const { token } = await qr.generateTransitCheckInToken(prisma, {
                 bookingId: ctx.booking.id, customerId: ctx.customer.id,
             });
-            await expect(qr.transitCheckIn(prisma, { bookingId: token, businessUserId: ctx.owner.id }))
+            await expect(qr.transitCheckIn(prisma, { bookingId: token, businessProfileId: ctx.biz.id }))
                 .rejects.toThrow(/checks in by booking id/i);
 
-            const ok = await qr.transitCheckIn(prisma, { bookingId: ctx.booking.id, businessUserId: ctx.owner.id });
+            const ok = await qr.transitCheckIn(prisma, { bookingId: ctx.booking.id, businessProfileId: ctx.biz.id });
             expect(ok.booking.status).toBe('IN_PROGRESS');
-            await expect(qr.transitCheckIn(prisma, { bookingId: ctx.booking.id, businessUserId: ctx.owner.id }))
+            await expect(qr.transitCheckIn(prisma, { bookingId: ctx.booking.id, businessProfileId: ctx.biz.id }))
                 .rejects.toThrow(/IN_PROGRESS/i);
         });
     });

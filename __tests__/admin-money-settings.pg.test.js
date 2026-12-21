@@ -318,7 +318,7 @@ describeDb('money settings (real Postgres)', () => {
         test('PUT stores the change and reports the new current value', async () => {
             const res = makeRes();
             await controller.updateSetting(
-                makeReq({ params: { key: 'quoteTtl.payment_topup' }, body: { value: 150, note: 'via controller' } }),
+                makeReq({ params: { key: 'quoteTtl.payment_topup' }, body: { value: 150, note: 'via controller', expectedRevisionId: null } }),
                 res
             );
             const payload = res.json.mock.calls[0][0];

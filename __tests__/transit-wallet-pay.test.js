@@ -352,7 +352,7 @@ describe('a paid booking boards only by the passenger QR', () => {
 
     test('manual check-in by booking id is refused', async () => {
         const { db, bookingId, row } = await paidBooking();
-        await expect(qr.transitCheckIn(db, { bookingId, businessUserId: 20 }))
+        await expect(qr.transitCheckIn(db, { bookingId, businessProfileId: 'bp-1' }))
             .rejects.toMatchObject({ code: 'QR_BOARDING_REQUIRED' });
         expect(row.status).toBe('CONFIRMED');
     });
@@ -363,7 +363,7 @@ describe('a paid booking boards only by the passenger QR', () => {
         const row = db.transitBooking.rows[0];
         row.status = 'CONFIRMED';
         row.businessProfile = { userId: 20 };
-        await qr.transitCheckIn(db, { bookingId: res.booking.id, businessUserId: 20 });
+        await qr.transitCheckIn(db, { bookingId: res.booking.id, businessProfileId: 'bp-1' });
         expect(row.status).toBe('IN_PROGRESS');
         expect(row.metadata.boarding.method).toBe('MANUAL');
     });
@@ -390,7 +390,7 @@ describe('a paid booking boards only by the passenger QR', () => {
         trip(db).departureAt = new Date(Date.now() + 30 * 60 * 1000);
         row.trip = { id: 'trip-1', departureAt: trip(db).departureAt };
         const { token } = await qr.generateTransitCheckInToken(db, { bookingId, customerId: 10 });
-        await qr.verifyTransitTokenAndBoard(db, { token, businessUserId: 20 });
+        await qr.verifyTransitTokenAndBoard(db, { token, businessProfileId: 'bp-1' });
         expect(row.status).toBe('IN_PROGRESS');
         expect(row.metadata.boarding.method).toBe('QR_TOKEN');
 

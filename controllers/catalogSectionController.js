@@ -17,13 +17,13 @@ async function _resolveTargetProfile(prisma, req) {
         return prisma.businessProfile.findUnique({ where: { id: req.body.businessProfileId } });
     }
     const { actorProfile } = require('../services/businessActor');
-    return actorProfile(prisma, req.user, SECTION_WORK);
+    return actorProfile(prisma, req, SECTION_WORK);
 }
 // The business the caller acts for (services/businessActor): menu or retail
 // rights, as for products.
 const SECTION_READ = ['restaurant.menu.view', 'restaurant.menu.manage', 'retail.view', 'retail.manage'];
 const SECTION_WORK = ['restaurant.menu.manage', 'retail.manage'];
-const _actorProfile = (prisma, req, anyOf) => require('../services/businessActor').actorProfile(prisma, req.user, anyOf);
+const _actorProfile = (prisma, req, anyOf) => require('../services/businessActor').actorProfile(prisma, req, anyOf);
 
 exports.createSection = async (req, res) => {
     const prisma = req.app.get('prisma');

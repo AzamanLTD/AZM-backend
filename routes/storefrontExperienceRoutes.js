@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const logger = require('../src/config/logger');
 const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 const { requirePermission } = require('../middleware/requirePermission');
@@ -40,7 +41,21 @@ router.get('/me/experience', protect, protectActive, requirePermission('storefro
     });
     if (!business) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
-    const draft = await storefrontService.getOrCreateDraft(prisma, businessProfileId, business.category);
+    // Making the first draft fails when no storefront theme is installed: a
+    // setup problem, answered 400 with its reason, as GET /me/draft answers
+    // it. Any other failure is ours: logged, and a 500 with a generic
+    // message. (Every failure here was answered with its own status or 400
+    // and its own message, so a database error reached the client as is.)
+    let draft;
+    try {
+      draft = await storefrontService.getOrCreateDraft(prisma, businessProfileId, business.category);
+    } catch (err) {
+      if (storefrontService.isNoThemesError(err)) {
+        return res.status(400).json({ success: false, message: err.message });
+      }
+      logger.error({ err }, '[storefront.me.experience] the draft could not be made');
+      return res.status(500).json({ success: false, message: 'The storefront could not be opened. Try again.' });
+    }
     const draftLayout = draft.layoutJson && typeof draft.layoutJson === 'object' ? draft.layoutJson : {};
 
     let blueprint = hasOwnExperience(draftLayout)

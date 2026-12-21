@@ -110,7 +110,7 @@ describeOrSkip('r25+r29 booking funding/lifecycle integration (real PostgreSQL)'
         const ctx = await seedDraft({ status: 'CONFIRMED' });
         const outcomes = await Promise.allSettled([
             fund(ctx),
-            lifecycle.checkInReservation(prisma, { method: 'QR', reservationId: ctx.reservation.id, businessUserId: ctx.owner.id }),
+            lifecycle.checkInReservation(prisma, { method: 'QR', reservationId: ctx.reservation.id, businessProfileId: ctx.biz.id }),
         ]);
         expect(outcomes.some(x => x.status === 'fulfilled')).toBe(true);
 
@@ -129,7 +129,7 @@ describeOrSkip('r25+r29 booking funding/lifecycle integration (real PostgreSQL)'
         const ctx = await seedDraft({ status: 'CONFIRMED', endPast: true, penaltyPct: 0.25 });
         const outcomes = await Promise.allSettled([
             fund(ctx),
-            lifecycle.markNoShowReservation(prisma, { reservationId: ctx.reservation.id, businessUserId: ctx.owner.id }),
+            lifecycle.markNoShowReservation(prisma, { reservationId: ctx.reservation.id, businessProfileId: ctx.biz.id }),
         ]);
         expect(outcomes.some(x => x.status === 'fulfilled')).toBe(true);
 

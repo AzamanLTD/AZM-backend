@@ -228,7 +228,14 @@ const businessCancelReservation = async (prisma, { reservationId, businessProfil
 // so it takes the guest's QR, or an ID check (stayCheckInService, which holds
 // the money until the guest confirms). The rule lives here so no caller can
 // skip it.
-const checkInReservation = async (prisma, { reservationId, businessUserId, requireFreshClaim = false, method = 'MANUAL' }) => {
+//
+// businessProfileId is the business the caller acts for (businessActor or
+// requirePermission), and the reservation must be that business's own. It
+// was the owner's user id, compared with the reservation's business owner:
+// staff of one of an owner's businesses could act on the reservations of
+// the owner's other businesses. Businesses are compared by id, here, in
+// markNoShowReservation and in checkOutReservation.
+const checkInReservation = async (prisma, { reservationId, businessProfileId, requireFreshClaim = false, method = 'MANUAL' }) => {
     // A QR token is a ONE-USE credential; a staff retry on the same reservation
     // is not. `requireFreshClaim` keeps the convergent default for the manual
     // path and makes the token path refuse any use that did not itself perform
@@ -239,7 +246,7 @@ const checkInReservation = async (prisma, { reservationId, businessUserId, requi
         : null;
     return runConvergent(prisma, reservationId, 'CHECKED_IN', async (tx) => {
         const reservation = await loadAggregate(tx, reservationId);
-        if (!reservation || reservation.businessProfile?.userId !== businessUserId) {
+        if (!reservation || !businessProfileId || reservation.businessProfileId !== businessProfileId) {
             throw fail('RESERVATION_NOT_FOUND', 'Reservation not found.');
         }
         if (reservation.status === 'CHECKED_IN') {
@@ -275,11 +282,11 @@ const checkInReservation = async (prisma, { reservationId, businessUserId, requi
     }, { onConverge: refuseIfConverged });
 };
 
-const markNoShowReservation = async (prisma, { reservationId, businessUserId = null, worker = false }) =>
+const markNoShowReservation = async (prisma, { reservationId, businessProfileId = null, worker = false }) =>
     runConvergent(prisma, reservationId, 'NO_SHOW', async (tx) => {
         const reservation = await loadAggregate(tx, reservationId);
         if (!reservation) throw fail('RESERVATION_NOT_FOUND', 'Reservation not found.');
-        if (!worker && reservation.businessProfile?.userId !== businessUserId) {
+        if (!worker && (!businessProfileId || reservation.businessProfileId !== businessProfileId)) {
             throw fail('RESERVATION_NOT_FOUND', 'Reservation not found.');
         }
         if (reservation.status === 'NO_SHOW') return reservation;
@@ -353,21 +360,66 @@ const markNoShowReservation = async (prisma, { reservationId, businessUserId = n
         });
     });
 
-const checkOutReservation = async (prisma, { reservationId, businessUserId }) =>
+const checkOutReservation = async (prisma, { reservationId, businessProfileId }) =>
     runConvergent(prisma, reservationId, 'CHECKED_OUT', async (tx) => {
         const reservation = await loadAggregate(tx, reservationId);
-        if (!reservation || reservation.businessProfile?.userId !== businessUserId) {
+        if (!reservation || !businessProfileId || reservation.businessProfileId !== businessProfileId) {
             throw fail('RESERVATION_NOT_FOUND', 'Reservation not found.');
         }
         if (reservation.status === 'CHECKED_OUT') return reservation;
         if (reservation.status !== 'CHECKED_IN') {
             throw fail('RESERVATION_NOT_CHECKOUT_READY', `Reservation is ${reservation.status}, cannot check out.`);
         }
-        return claimReservation(tx, {
+        const checkedOut = await claimReservation(tx, {
             reservationId,
             from: ['CHECKED_IN'],
             data: { status: 'CHECKED_OUT', checkedOutAt: new Date() },
         });
+
+        // A hotel stay (its serviceItemId is one of this business's rooms)
+        // frees its room, in this same transaction. Check-out used to leave
+        // the room OCCUPIED with currentReservationId set, so it could not be
+        // cleaned, re-let or walked into until someone fixed it by hand.
+        // Any other reservation is unchanged.
+        const room = reservation.serviceItemId
+            ? await tx.hotelRoom.findFirst({
+                where: { id: reservation.serviceItemId, businessProfileId: reservation.businessProfileId },
+                select: { id: true },
+            })
+            : null;
+        if (room) {
+            const scope = { id: room.id, businessProfileId: reservation.businessProfileId };
+            const released = { currentReservationId: null, checkedInAt: null, checkoutDueAt: null };
+            // An out-of-service room (MAINTENANCE) stays out of service: if
+            // this stay holds it, the hold is released and the status kept.
+            await tx.hotelRoom.updateMany({
+                where: { ...scope, currentReservationId: reservationId, status: 'MAINTENANCE' },
+                data: released,
+            });
+            // Any other room this stay holds, or that nothing holds, is
+            // released as needing cleaning (DIRTY). A room another stay holds
+            // is never touched.
+            await tx.hotelRoom.updateMany({
+                where: {
+                    ...scope,
+                    status: { not: 'MAINTENANCE' },
+                    OR: [{ currentReservationId: reservationId }, { currentReservationId: null }],
+                },
+                data: { status: 'DIRTY', ...released },
+            });
+            // A room another stay now holds (check-in does not take the room,
+            // so a walk-in can be in it) gets no checkout clean: it is not
+            // being left. Otherwise the checkout clean, as the hotel ops
+            // service creates it, or the clean already open for the room; it
+            // moves the free room on to CLEANING (never a MAINTENANCE one),
+            // the state completing the task returns to AVAILABLE from.
+            const after = await tx.hotelRoom.findFirst({ where: scope, select: { currentReservationId: true } });
+            if (after && after.currentReservationId == null) {
+                const { HotelOpsService } = require('./businessOS/hotelOpsService');
+                await new HotelOpsService(tx).generateHousekeepingTask(reservationId, reservation.businessProfileId);
+            }
+        }
+        return checkedOut;
     });
 
 module.exports = {

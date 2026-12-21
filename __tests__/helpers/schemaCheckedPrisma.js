@@ -179,6 +179,10 @@ const DEFAULTS = {
     createMany: async () => ({ count: 0 }),
 };
 
+// Properties that test tooling (jest matchers, util.inspect, promise checks)
+// reads from any object; they are not model accesses.
+const NOT_MODELS = new Set(['then', 'asymmetricMatch', 'toJSON', 'inspect', 'nodeType', 'tagName', 'constructor', 'length', 'prototype', '_isMockFunction', 'mock']);
+
 function schemaCheckedPrisma(handlers = {}, extra = {}) {
     const calls = [];
     const client = new Proxy({ calls, ...extra }, {
@@ -187,9 +191,14 @@ function schemaCheckedPrisma(handlers = {}, extra = {}) {
             if (prop === '$transaction') {
                 return async (arg) => (typeof arg === 'function' ? arg(client) : Promise.all(arg));
             }
-            if (typeof prop !== 'string' || prop.startsWith('$') || prop === 'then') return undefined;
+            if (typeof prop !== 'string' || prop.startsWith('$') || NOT_MODELS.has(prop) || prop.startsWith('@@')) return undefined;
             const modelName = delegateToModel.get(prop);
-            if (!modelName) refuse(`prisma.${prop} is not a model in the schema.`);
+            if (!modelName) {
+                // Fail the call, not the property read, so a query built
+                // beside other queries (Promise.all) rejects like they do.
+                const message = `prisma.${prop} is not a model in the schema.`;
+                return new Proxy({}, { get: () => async () => refuse(message) });
+            }
             const model = MODELS.get(modelName);
             const own = handlers[prop] || {};
             const delegate = new Proxy({}, {

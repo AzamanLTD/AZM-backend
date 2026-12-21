@@ -4,8 +4,8 @@
 //   • staff with reservations.manage or hotel.front_desk.manage confirm,
 //     decline, check in, check out and mark no-shows for their business;
 //   • reservations.view is enough to see the list;
-//   • the lifecycle is called with the business's owner id (what it
-//     compares) and the business's own id, never the caller's;
+//   • the lifecycle is called with the business's own id (what it
+//     compares), never the caller's or the owner's;
 //   • anyone else gets 403 and nothing runs.
 // Drivers with transit.manifests.manage board for their operator the same way.
 // =============================================================================
@@ -40,9 +40,9 @@ beforeEach(() => jest.clearAllMocks());
 describe('front desk staff', () => {
     test.each([
         ['confirm', 'confirmReservation', (c) => expect(c).toEqual(expect.objectContaining({ businessProfileId: 'bp-h' }))],
-        ['check out', 'checkOutReservation', (c) => expect(c).toEqual(expect.objectContaining({ businessUserId: 20 }))],
-        ['mark a no-show', 'markNoShowReservation', (c) => expect(c).toEqual(expect.objectContaining({ businessUserId: 20 }))],
-        ['check in by hand', 'checkInReservation', (c) => expect(c).toEqual(expect.objectContaining({ businessUserId: 20 }))],
+        ['check out', 'checkOutReservation', (c) => expect(c).toEqual({ reservationId: 'r1', businessProfileId: 'bp-h' })],
+        ['mark a no-show', 'markNoShowReservation', (c) => expect(c).toEqual({ reservationId: 'r1', businessProfileId: 'bp-h' })],
+        ['check in by hand', 'checkInReservation', (c) => expect(c).toEqual({ reservationId: 'r1', businessProfileId: 'bp-h' })],
     ])('can %s for their business', async (_label, fn, check) => {
         resolveBusinessActor.mockResolvedValue(staff);
         const r = res();

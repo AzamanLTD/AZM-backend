@@ -15,6 +15,22 @@ const logger = require('../src/config/logger');
 // internal uuid.
 // =============================================================================
 
+// The owner's account as an admin business list or page may show it. Every
+// verified admin role may list businesses and look in on one (the business
+// portal's chooser loads the list), but the owner's contact details (their
+// account email) go only to a role holding users.view, as the user list and
+// the KYB queue do. Without it they are left out, not sent empty, and the
+// answer says so (contactsHidden: true).
+const ownerView = (req) => {
+    const { adminRoleHolds } = require('../middleware/requireEffectivePermission');
+    const contacts = adminRoleHolds(req, 'users.view');
+    return {
+        contactsHidden: !contacts,
+        select: { id: true, username: true, ...(contacts ? { email: true } : {}) },
+    };
+};
+exports.ownerView = ownerView;
+
 // GET /api/admin/businesses?page=&limit=&kybStatus=&suspended=&q=
 exports.getBusinesses = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -42,6 +58,7 @@ exports.getBusinesses = async (req, res) => {
             ];
         }
 
+        const owner = ownerView(req);
         const [rows, total] = await Promise.all([
             prisma.businessProfile.findMany({
                 where,
@@ -52,6 +69,7 @@ exports.getBusinesses = async (req, res) => {
                     id: true,
                     bizId: true,
                     businessName: true,
+                    category: true,
                     kybStatus: true,
                     isVerified: true,
                     isSuspended: true,
@@ -60,7 +78,7 @@ exports.getBusinesses = async (req, res) => {
                     completedEscrows: true,
                     totalVolume: true,
                     createdAt: true,
-                    user: { select: { id: true, username: true, email: true } },
+                    user: { select: owner.select },
                 },
             }),
             prisma.businessProfile.count({ where }),
@@ -71,6 +89,7 @@ exports.getBusinesses = async (req, res) => {
         return res.status(200).json({
             success: true,
             businesses,
+            contactsHidden: owner.contactsHidden,
             total,
             page,
             pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },

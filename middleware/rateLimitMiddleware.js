@@ -146,6 +146,22 @@ const _failSafeFinancial = (limiter, opts) => (req, res, next) => {
     });
 };
 
+// ── One count per request ────────────────────────────────────────────────────
+// The route registry mounts several routers on one prefix (/api/admin,
+// /api/storefront, /api/business-os), each behind a limiter. A request that
+// fell through one router to the next passed the same limiter again and was
+// counted again: a request served by the last Business OS router used three
+// of the address's 60 general requests a minute (and, while the money limiter
+// sat on the whole prefix, two of the person's 10). Each limiter now counts a
+// request at most once, however many mounts it passes through.
+const COUNTED = Symbol('rateLimitCounted');
+const _countOnce = (name, limiter) => (req, res, next) => {
+    if (!req[COUNTED]) req[COUNTED] = new Set();
+    if (req[COUNTED].has(name)) return next();
+    req[COUNTED].add(name);
+    return limiter(req, res, next);
+};
+
 // Build the standard options for a limiter, attaching a Redis store (with a
 // unique prefix) only when one is available.
 const _opts = ({ windowMs, max, message, keyGenerator, prefix }) => ({
@@ -159,12 +175,28 @@ const _opts = ({ windowMs, max, message, keyGenerator, prefix }) => ({
 });
 
 // ── AUTH: 5 requests per minute per IP (brute-force protection) ───────────────
-const authLimiter = _failOpen(rateLimit(_opts({
+// Password attempts only (login, the portals' session logins, register, SSO):
+// see src/routes/index.js mountAuth.
+const authLimiter = _countOnce('auth', _failOpen(rateLimit(_opts({
     windowMs: 60_000,
     max: 5,
     prefix: 'rl:auth:',
     message: 'Too many login attempts. Please wait 60 seconds before trying again.',
-})));
+}))));
+
+// ── SESSION: 60 requests per minute per IP (restore, refresh, sign out) ──────
+// Restoring a portal session (each page load), refreshing the app's token and
+// signing out are not password attempts: the credential is the refresh token
+// itself, a random value no one can guess. They shared the 5-a-minute login
+// limiter, so the sixth page load in a minute was refused and the admin
+// signed out. They have their own bucket, at the general API rate; the login
+// limiter is kept for password attempts.
+const sessionLimiter = _countOnce('session', _failOpen(rateLimit(_opts({
+    windowMs: 60_000,
+    max: 60,
+    prefix: 'rl:session:',
+    message: 'Too many session requests. Please wait a moment and try again.',
+}))));
 
 // ── FINANCIAL: 10 requests per minute per USER (trade/withdraw/deposit) ───────
 // keyGenerator runs BEFORE `protect` sets req.user, so we inspect the JWT here
@@ -199,15 +231,15 @@ const financialOpts = _opts({
     keyGenerator: _financialKey,
     message: 'Too many financial requests. Please slow down.',
 });
-const financialLimiter = _failSafeFinancial(rateLimit(financialOpts), financialOpts);
+const financialLimiter = _countOnce('financial', _failSafeFinancial(rateLimit(financialOpts), financialOpts));
 
 // ── GENERAL API: 60 requests per minute per IP ───────────────────────────────
-const generalLimiter = _failOpen(rateLimit(_opts({
+const generalLimiter = _countOnce('general', _failOpen(rateLimit(_opts({
     windowMs: 60_000,
     max: 60,
     prefix: 'rl:gen:',
     message: 'Rate limit exceeded. Please try again shortly.',
-})));
+}))));
 
 // ── E2EE BUNDLE CLAIM: 10 claims per 15 min per (claimant, target) pair ──────
 // r40.3 (audit P1 — OPK exhaustion): every successful GET /api/e2ee/keys/:userId
@@ -265,23 +297,23 @@ const e2eeBundleOpts = _opts({
     keyGenerator: (req) => `pair_${req.user?.id ?? 'anon'}_${req.params?.userId ?? 'x'}`,
     message: 'Too many key bundle requests for this user. Please wait before retrying.',
 });
-const e2eeBundleLimiter = _failSafeBundle(rateLimit(e2eeBundleOpts), e2eeBundleOpts);
+const e2eeBundleLimiter = _countOnce('e2eeBundle', _failSafeBundle(rateLimit(e2eeBundleOpts), e2eeBundleOpts));
 
 // ── WEBHOOK: 30 requests per minute per IP (payment provider callbacks) ───────
-const webhookLimiter = _failOpen(rateLimit(_opts({
+const webhookLimiter = _countOnce('webhook', _failOpen(rateLimit(_opts({
     windowMs: 60_000,
     max: 30,
     prefix: 'rl:hook:',
     message: 'Webhook rate limit exceeded.',
-})));
+}))));
 
 // ── STRICT: 3 requests per minute (account deletion, security changes) ────────
-const strictLimiter = _failOpen(rateLimit(_opts({
+const strictLimiter = _countOnce('strict', _failOpen(rateLimit(_opts({
     windowMs: 60_000,
     max: 3,
     prefix: 'rl:strict:',
     message: 'This action is rate-limited for security. Please wait.',
-})));
+}))));
 
 // Test hook: force the Redis-erroring state to prove the financial tier's
 // degraded (memory-limiter) behavior without needing a real failing Redis.
@@ -290,6 +322,7 @@ const __setRedisErroringForTest = (v) => { _redisErroring = v === true; };
 module.exports = {
     __setRedisErroringForTest,
     authLimiter,
+    sessionLimiter,
     financialLimiter,
     generalLimiter,
     webhookLimiter,

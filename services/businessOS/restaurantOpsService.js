@@ -330,13 +330,21 @@ class RestaurantOpsService {
 
         const order = await this.prisma.kitchenOrder.findFirst({
             where: { id: orderId, businessProfileId },
-            select: { id: true },
+            select: { id: true, status: true, startedAt: true },
         });
         if (!order) throw new Error('Kitchen order not found.');
 
+        // Assigning a chef starts a NEW ticket (NEW -> PREPARING). It used to
+        // set PREPARING whatever the status, so assigning a chef to a READY,
+        // SERVED or CANCELLED ticket sent it back to the kitchen.
+        const data = { employeeId };
+        if (order.status === 'NEW') {
+            data.status = 'PREPARING';
+            if (!order.startedAt) data.startedAt = new Date();
+        }
         return this.prisma.kitchenOrder.update({
             where: { id: orderId },
-            data: { employeeId, status: 'PREPARING', startedAt: new Date() },
+            data,
         });
     }
 

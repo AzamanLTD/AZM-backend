@@ -90,6 +90,20 @@ async function findActiveRevision(prisma, key, now = new Date()) {
     });
 }
 
+/**
+ * The newest revision WRITTEN for one key (scheduled ones included), as
+ * { id } or null. A write states which revision it replaces by this id
+ * (expectedRevisionId): a resend of a change already saved, or a change made
+ * meanwhile by someone else, then no longer matches and is refused.
+ */
+async function findHeadRevision(prisma, key) {
+    return prisma.adminMoneySettingRevision.findFirst({
+        where: { key },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: { id: true },
+    });
+}
+
 /** Describe one key's current effective value, including where it came from. */
 async function getCurrentSetting(prisma, key, now = new Date()) {
     const row = await findActiveRevision(prisma, key, now);
@@ -135,8 +149,11 @@ async function getSnapshot(prisma, now = new Date()) {
     const settings = [];
     for (const key of contract.MONEY_SETTING_KEYS) {
         // Sequential on purpose: 8 keys, and a stable order makes the response
-        // diffable in the admin UI and in tests.
-        settings.push(await getCurrentSetting(prisma, key, now));
+        // diffable in the admin UI and in tests. headRevisionId is what a
+        // change to this key states it replaces (null: none written yet).
+        const current = await getCurrentSetting(prisma, key, now);
+        const head = await findHeadRevision(prisma, key);
+        settings.push({ ...current, headRevisionId: head ? head.id : null });
     }
     const flags = await readRolloutFlags(prisma);
     // `flags` is the name the Admin Portal's zod schema parses; `rolloutFlags`
@@ -234,16 +251,65 @@ function normaliseEffectiveAt(rawEffectiveAt, now) {
 }
 
 /**
+ * The revision a write says it replaces: undefined when the caller did not
+ * say (service callers; the HTTP route requires it), null for "none written
+ * yet", else a revision id.
+ */
+function normaliseExpectedRevision(input) {
+    if (!input || input.expectedRevisionId === undefined) return undefined;
+    const raw = input.expectedRevisionId;
+    if (raw === null) return null;
+    if (typeof raw !== 'string' || !raw.trim() || raw.length > 64) {
+        throw new MoneySettingsError(
+            contract.CODES.INVALID_VALUE,
+            'expectedRevisionId must be the id of the revision this change replaces, or null when the setting has none.',
+            400
+        );
+    }
+    return raw.trim();
+}
+
+/**
  * Write one revision.
  *
+ * A resend of the same change must land once. When the input states which
+ * revision it replaces (expectedRevisionId: the key's newest written
+ * revision, or null for none), the write runs under a per-key lock and is
+ * refused 409 MONEY_SETTING_CHANGED_MEANWHILE if the key's newest revision
+ * is no longer that one: the first copy of a resent change succeeds, the
+ * second finds its own result in the way. Nothing is stored for a refused
+ * write.
+ *
  * @param {object} prisma  Prisma client (or transaction client)
- * @param {object} input   { key, value, reason, effectiveAt, adminId, adminName, ipAddress }
+ * @param {object} input   { key, value, reason, effectiveAt, expectedRevisionId, adminId, adminName, ipAddress }
  * @param {object} deps    { auditFn } — injectable so the rollback path is testable
  */
 async function writeSetting(prisma, input, deps = {}) {
     const auditFn = deps.auditFn || audit;
     const now = deps.now || new Date();
+    const { key, verdict, reason, effectiveAt, adminId, adminName, expectedRevisionId } = prepareWrite(input, now);
 
+    const data = {
+        key,
+        kind: verdict.kind,
+        valueInt: verdict.kind === 'int' || verdict.kind === 'bps' ? verdict.valueInt : null,
+        valueText: verdict.kind === 'ghs' ? verdict.valueText : null,
+        valueEnum: verdict.kind === 'enum' ? verdict.valueEnum : null,
+        effectiveAt,
+        adminId,
+        adminName,
+        reason,
+    };
+    return storeRevision(prisma, { key, verdict, reason, effectiveAt, adminId, adminName, expectedRevisionId, data, input, auditFn, now });
+}
+
+/**
+ * Every check a write makes before it touches the database: the key, the
+ * owner's protected decision, the value and its bounds, the reason, the
+ * effective time, the acting admin and the revision it replaces. Throws the
+ * typed refusal; returns the normalised write.
+ */
+function prepareWrite(input, now) {
     const key = contract.canonicalKey(input && input.key);
     if (!key) {
         throw new MoneySettingsError(
@@ -288,20 +354,56 @@ async function writeSetting(prisma, input, deps = {}) {
         );
     }
     const adminName = (input && input.adminName) ? String(input.adminName).slice(0, 120) : null;
+    const expectedRevisionId = normaliseExpectedRevision(input);
+    if (expectedRevisionId === undefined && input && input.requireExpectedRevision) {
+        throw new MoneySettingsError(
+            'MONEY_SETTING_EXPECTED_REVISION_REQUIRED',
+            'State which revision this change replaces (expectedRevisionId: the setting\'s headRevisionId from '
+            + 'GET /api/admin/money-settings, or null when it has none), so a resent request cannot save it twice.',
+            428,
+            { key }
+        );
+    }
+    return { key, verdict, reason, effectiveAt, adminId, adminName, expectedRevisionId };
+}
 
-    const data = {
-        key,
-        kind: verdict.kind,
-        valueInt: verdict.kind === 'int' || verdict.kind === 'bps' ? verdict.valueInt : null,
-        valueText: verdict.kind === 'ghs' ? verdict.valueText : null,
-        valueEnum: verdict.kind === 'enum' ? verdict.valueEnum : null,
-        effectiveAt,
-        adminId,
-        adminName,
-        reason,
-    };
+/**
+ * The checks a write makes, without writing: run BEFORE the second factor
+ * (PUT /api/admin/money-settings/:key), so a change that would be refused
+ * does not use up the admin's one-time code. Also refuses a stated
+ * expectedRevisionId that is already stale (the write re-checks it under its
+ * lock). Only an admin who holds money.settings.write reaches it, and every
+ * bound it enforces is published in the snapshot already.
+ */
+async function precheckWrite(prisma, input, now = new Date()) {
+    const prepared = prepareWrite(input, now);
+    if (prepared.expectedRevisionId !== undefined) {
+        const head = await findHeadRevision(prisma, prepared.key);
+        assertExpectedRevision(prepared.key, prepared.expectedRevisionId, head ? head.id : null);
+    }
+    return prepared;
+}
 
+function assertExpectedRevision(key, expectedRevisionId, currentRevisionId) {
+    if (currentRevisionId !== expectedRevisionId) {
+        throw new MoneySettingsError(
+            'MONEY_SETTING_CHANGED_MEANWHILE',
+            'This setting changed after you loaded it, or this change was already saved. Reload and check it before saving again.',
+            409,
+            { key, expectedRevisionId, currentRevisionId }
+        );
+    }
+}
+
+async function storeRevision(prisma, { key, verdict, reason, effectiveAt, adminId, adminName, expectedRevisionId, data, input, auditFn, now }) {
     const created = await prisma.$transaction(async (tx) => {
+        if (expectedRevisionId !== undefined) {
+            // One writer per key at a time, so two copies of one change
+            // cannot both read the same newest revision.
+            await tx.$queryRawUnsafe('SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext($1))', `money-setting:${key}`);
+            const head = await findHeadRevision(tx, key);
+            assertExpectedRevision(key, expectedRevisionId, head ? head.id : null);
+        }
         const revision = await tx.adminMoneySettingRevision.create({ data });
 
         // 1) General append-only audit. STRICT: a failure aborts the change.
@@ -363,8 +465,10 @@ module.exports = {
     getCurrentSetting,
     getHistory,
     writeSetting,
+    precheckWrite,
     readRolloutFlags,
     findActiveRevision,
+    findHeadRevision,
     presentRevision,
     MAX_REASON_LENGTH,
 };

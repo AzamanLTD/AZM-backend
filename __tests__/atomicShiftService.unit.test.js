@@ -128,9 +128,11 @@ describe('ShiftService atomic state transitions', () => {
     });
 
     test('swap claim is a conditional write in the same transaction as its validation', async () => {
+        // A swap waiting to be claimed is PENDING: ShiftSwapStatus
+        // (prisma/schema.prisma) has no OPEN.
         const tx = {
             shiftSwap: {
-                findFirst: jest.fn().mockResolvedValue({ id: 'swap-1', businessProfileId: 'biz-1', status: 'OPEN' }),
+                findFirst: jest.fn().mockResolvedValue({ id: 'swap-1', businessProfileId: 'biz-1', status: 'PENDING' }),
                 updateMany: jest.fn().mockResolvedValue({ count: 1 }),
                 findUnique: jest.fn().mockResolvedValue({ id: 'swap-1', claimingEmployeeId: 'emp-2' }),
             },
@@ -147,8 +149,26 @@ describe('ShiftService atomic state transitions', () => {
 
         expect(result.claimingEmployeeId).toBe('emp-2');
         expect(tx.shiftSwap.updateMany).toHaveBeenCalledWith(expect.objectContaining({
-            where: expect.objectContaining({ status: { in: ['PENDING', 'OPEN'] }, businessProfileId: 'biz-1' }),
+            where: expect.objectContaining({ id: 'swap-1', status: 'PENDING', businessProfileId: 'biz-1' }),
         }));
+        expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    });
+
+    test('a swap claim that loses the conditional write is refused', async () => {
+        const tx = {
+            shiftSwap: {
+                findFirst: jest.fn().mockResolvedValue({ id: 'swap-1', businessProfileId: 'biz-1', status: 'PENDING' }),
+                updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+                findUnique: jest.fn(),
+            },
+            businessEmployee: {
+                findFirst: jest.fn().mockResolvedValue({ id: 'emp-2', userId: 101, businessProfileId: 'biz-1' }),
+            },
+        };
+        const prisma = { $transaction: jest.fn(async callback => callback(tx)) };
+        await expect(withContext(() => new ShiftService(prisma).claimShiftSwap({ swapId: 'swap-1', claimingEmployeeId: 'emp-2' })))
+            .rejects.toThrow(/no longer pending/i);
+        expect(tx.shiftSwap.findUnique).not.toHaveBeenCalled();
     });
 
     test('generic shift updates reject lifecycle status mutation before touching the database', async () => {

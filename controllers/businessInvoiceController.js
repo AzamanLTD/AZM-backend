@@ -41,7 +41,7 @@ const _err = (res, err) => res.status(err.status || 400).json({ success: false, 
 exports.createInvoice = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    const profile = await _ownedProfile(prisma, req.user, INVOICE_WORK);
+    const profile = await _ownedProfile(prisma, req, INVOICE_WORK);
     const { customerId, locationId, tableId, lineItems, taxLines, businessNote, idempotencyKey: bodyIdempotencyKey } = req.body;
     const headerIdempotencyKey = req.get('Idempotency-Key');
     const hasHeaderIdempotencyKey = headerIdempotencyKey !== undefined && headerIdempotencyKey !== null;
@@ -71,7 +71,7 @@ exports.createInvoice = async (req, res) => {
 exports.lookupCustomer = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    await _ownedProfile(prisma, req.user, INVOICE_WORK); // must own a business to use this
+    await _ownedProfile(prisma, req, INVOICE_WORK); // must own a business to use this
     const customer = await invoiceSvc.lookupCustomerByAzamanId(prisma, { azamanId: req.query.azamanId });
     if (!customer) return res.status(404).json({ success: false, message: 'Customer not found.' });
     return res.json({ success: true, customer });
@@ -82,7 +82,7 @@ exports.lookupCustomer = async (req, res) => {
 exports.listInvoices = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    const profile = await _ownedProfile(prisma, req.user, INVOICE_READ);
+    const profile = await _ownedProfile(prisma, req, INVOICE_READ);
     const result = await invoiceSvc.listInvoicesForBusiness(prisma, {
       businessProfileId: profile.id,
       status: req.query.status,
@@ -97,7 +97,7 @@ exports.listInvoices = async (req, res) => {
 exports.lookupByAzmId = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    await _ownedProfile(prisma, req.user, INVOICE_WORK);
+    await _ownedProfile(prisma, req, INVOICE_WORK);
     const { azmId } = req.params;
     if (!azmId || !azmId.startsWith("AZM-")) {
       return res.status(400).json({ success: false, message: "Valid AZM-ID required (AZM-XXXXXXXXX)." });
@@ -124,7 +124,7 @@ exports.getInvoice = async (req, res) => {
     // invoice right).
     if (invoice.customerId !== req.user.id) {
       const { resolveBusinessActor } = require('../services/businessActor');
-      const actor = await resolveBusinessActor(prisma, req.user, { anyOf: INVOICE_READ });
+      const actor = await resolveBusinessActor(prisma, req, { anyOf: INVOICE_READ });
       if (!actor || actor.businessProfileId !== invoice.businessProfileId) {
         return res.status(403).json({ success: false, message: 'Not authorized.' });
       }
@@ -138,7 +138,7 @@ exports.sendInvoice = async (req, res) => {
   const prisma = req.app.get("prisma");
   const io = req.app.get("socketio");
   try {
-    const profile = await _ownedProfile(prisma, req.user, INVOICE_WORK);
+    const profile = await _ownedProfile(prisma, req, INVOICE_WORK);
     const invoice = await invoiceSvc.sendInvoice(prisma, {
       invoiceId: req.params.invoiceId, businessProfileId: profile.id,
     });
@@ -173,7 +173,7 @@ exports.sendInvoice = async (req, res) => {
 exports.emailInvoice = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    const profile = await _ownedProfile(prisma, req.user, INVOICE_WORK);
+    const profile = await _ownedProfile(prisma, req, INVOICE_WORK);
     const { email } = req.body;
     const invoice = await invoiceSvc.getInvoice(prisma, { invoiceId: req.params.invoiceId });
     if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found.' });
@@ -228,7 +228,7 @@ exports.voidInvoice = async (req, res) => {
   const prisma = req.app.get("prisma");
   const io = req.app.get("socketio");
   try {
-    const profile = await _ownedProfile(prisma, req.user, INVOICE_VOID);
+    const profile = await _ownedProfile(prisma, req, INVOICE_VOID);
     const invoice = await invoiceSvc.voidInvoice(prisma, {
       invoiceId: req.params.invoiceId, businessProfileId: profile.id,
     });

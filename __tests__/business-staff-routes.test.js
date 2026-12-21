@@ -30,7 +30,11 @@ test('trips: the list asks for a trips right and reads the business trips', asyn
     const r = res();
     await marketplace.listMyTransitTrips(reqFor(prisma), r);
     expect(keysAsked()[0]).toEqual(['transit.trips.view', 'transit.trips.manage']);
-    expect(prisma.transitTrip.findMany.mock.calls[0][0].where).toEqual(expect.objectContaining({ businessProfileId: 'bp-1' }));
+    // Every part of the list (upcoming, then the rest) reads that business.
+    for (const [args] of prisma.transitTrip.findMany.mock.calls) {
+        expect(args.where.AND[0]).toEqual(expect.objectContaining({ businessProfileId: 'bp-1' }));
+    }
+    expect(prisma.transitTrip.findMany).toHaveBeenCalled();
 });
 
 test('vehicles: changing the fleet asks for transit.fleet.manage; without it nothing is written', async () => {

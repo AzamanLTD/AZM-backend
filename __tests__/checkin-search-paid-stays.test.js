@@ -9,7 +9,7 @@ jest.mock('../src/config/logger', () => ({ error: jest.fn(), warn: jest.fn(), in
 const { searchByAzamanId } = require('../services/qrCheckInService');
 
 const prismaFor = ({ businessMeta = null } = {}) => ({
-    businessProfile: { findFirst: jest.fn(async () => ({ id: 'bp-1', userId: 7, businessMeta })) },
+    businessProfile: { findUnique: jest.fn(async ({ where }) => (where.id === 'bp-1' ? { id: 'bp-1', userId: 7, businessMeta } : null)) },
     user: { findFirst: jest.fn(async () => ({ id: 10, username: 'ama', azamanId: 'AZM-000000010', profilePictureUrl: 'https://cdn/x.jpg' })) },
     reservation: {
         findMany: jest.fn(async () => [
@@ -21,14 +21,17 @@ const prismaFor = ({ businessMeta = null } = {}) => ({
 });
 
 test('each stay says whether it was paid in the app; the escrow itself is not exposed', async () => {
-    const out = await searchByAzamanId(prismaFor(), { azamanId: 'AZM-000000010', businessUserId: 7 });
+    const db = prismaFor();
+    const out = await searchByAzamanId(db, { azamanId: 'AZM-000000010', businessProfileId: 'bp-1' });
+    // The business searched is the one acted for, by id.
+    expect(db.reservation.findMany.mock.calls[0][0].where.businessProfileId).toBe('bp-1');
     expect(out.reservations.map((r) => [r.id, r.paid])).toEqual([['r-paid', true], ['r-cash', false], ['r-gone', false]]);
     expect(out.reservations[0].escrow).toBeUndefined();
     expect(out.customer.profilePictureUrl).toBe('https://cdn/x.jpg');
 });
 
 test('ID checks are allowed unless the business turned them off', async () => {
-    expect((await searchByAzamanId(prismaFor(), { azamanId: 'AZM-000000010', businessUserId: 7 })).idCheckAllowed).toBe(true);
+    expect((await searchByAzamanId(prismaFor(), { azamanId: 'AZM-000000010', businessProfileId: 'bp-1' })).idCheckAllowed).toBe(true);
     const off = prismaFor({ businessMeta: { stayCheckIn: { allowIdCheck: false } } });
-    expect((await searchByAzamanId(off, { azamanId: 'AZM-000000010', businessUserId: 7 })).idCheckAllowed).toBe(false);
+    expect((await searchByAzamanId(off, { azamanId: 'AZM-000000010', businessProfileId: 'bp-1' })).idCheckAllowed).toBe(false);
 });

@@ -45,6 +45,11 @@ const { idempotency } = require('../middleware/idempotency');
 router.get('/reservations/:id/checkin-qr', protect, ctrl.generateCheckInQR);
 router.post('/business/checkin', protect, ctrl.businessCheckIn);
 
+// The business's own trip list must be registered before /business/:bizId,
+// which takes any single segment: GET /business/trips was answered as
+// bizId "trips" (404 "Business not found.") and never reached its handler.
+router.get('/business/trips', protect, ctrl.listMyTransitTrips);
+
 // ── Public category business detail ──────────────────────────────────────────
 // Backwards-compatible marketplace contract consumed by the Flutter vertical
 // experiences. Hotel detail includes the authoritative HotelRoom inventory.
@@ -97,7 +102,7 @@ router.get('/business/:id/stories', protect, ctrl.getBusinessStories);
 router.patch('/business/penalty-policy', protect, ctrl.setPenaltyPolicy);
 
 // ── Transit Trip + Seat Map Management (business portal) ─────────────────────
-router.get('/business/trips', protect, ctrl.listMyTransitTrips);
+// (GET /business/trips is registered above, before /business/:bizId.)
 router.post('/business/trips', protect, ctrl.createTransitTrip);
 router.patch('/business/trips/:id', protect, ctrl.updateTransitTrip);
 router.delete('/business/trips/:id', protect, ctrl.deleteTransitTrip);
@@ -124,9 +129,12 @@ router.post('/checkin/verify', protect, async (req, res) => {
         if (!token) return res.status(400).json({ success: false, message: 'Token required' });
 
         // The owner, or front-desk staff with reservations.manage, act for
-        // the business (marketplaceController._checkInActor).
+        // the business (marketplaceController._checkInActor), and only its
+        // own reservations check in (compared by business, not by owner).
+        const actor = await ctrl._checkInActor(prisma, req);
+        if (!actor) return ctrl._notCheckingIn(res);
         const result = await qrSvc.verifyAndCheckIn(prisma, {
-            token, businessUserId: await ctrl._checkInActorOwnerId(prisma, req.user),
+            token, businessProfileId: actor.businessProfileId,
         });
         res.json(result);
     } catch (e) {
@@ -144,14 +152,15 @@ router.get('/checkin/search', protect, async (req, res) => {
         if (!azamanId) return res.status(400).json({ success: false, message: 'azamanId required' });
 
         const boarding = require('../services/transitBoardingService');
-        const actor = await ctrl._checkInActor(prisma, req.user);
+        const actor = await ctrl._checkInActor(prisma, req);
+        if (!actor) return ctrl._notCheckingIn(res);
         const found = await qrSvc.searchByAzamanId(prisma, {
-            azamanId: boarding.normalizeAzamanId(String(azamanId)), businessUserId: actor.ownerId,
+            azamanId: boarding.normalizeAzamanId(String(azamanId)), businessProfileId: actor.businessProfileId,
         });
         // Transit bookings and ID details only for the owner or staff with a
         // transit manifest right.
         res.json(actor.transit
-            ? await boarding.enrichAzamanIdSearch(prisma, { businessUserId: actor.ownerId, result: found })
+            ? await boarding.enrichAzamanIdSearch(prisma, { businessProfileId: actor.businessProfileId, result: found })
             : found);
     } catch (e) {
         const { status, body } = require('../utils/checkInErrors').checkInErrorResponse(e, logger, 'checkin/search');

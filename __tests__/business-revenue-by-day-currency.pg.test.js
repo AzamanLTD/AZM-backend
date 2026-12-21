@@ -192,6 +192,19 @@ describeDb('daily business revenue by currency (real PostgreSQL)', () => {
         expect(stats.headline).toBeNull();
     });
 
+    test('a sale counts on the day it completed, not the day it was placed', async () => {
+        await reset();
+        const placed = daysAgo(10);
+        const completed = daysAgo(2);
+        await order({ currency: 'GHS', amountGhs: '40.00', createdAt: placed, completedAt: completed });
+        // Placed 40 days ago, completed this week: inside the 30-day chart.
+        await order({ currency: 'GHS', amountGhs: '9.00', createdAt: daysAgo(40), completedAt: completed });
+
+        const stats = await series();
+        expect(dayOf(stats, completed).byCurrency.GHS).toBe('49.00');
+        expect(dayOf(stats, placed).byCurrency.GHS).toBeNull();
+    });
+
     test('the chart covers 30 days; the lifetime total still counts older sales', async () => {
         await reset();
         await order({ currency: 'GHS', amountGhs: '5.00', createdAt: daysAgo(45) });

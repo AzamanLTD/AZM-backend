@@ -13,6 +13,9 @@ jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), err
 const mockUpdate = jest.fn((req, res) => res.status(200).json({ success: true }));
 jest.mock('../controllers/adminMoneySettingsController', () => ({
     getSettings: jest.fn(), getHistory: jest.fn(), updateSetting: (req, res) => mockUpdate(req, res),
+    // The value checks before the second factor pass here; they have their
+    // own suite (money-settings-precheck.test.js).
+    precheckWrite: (req, res, next) => next(),
 }));
 
 const bcrypt = require('bcryptjs');

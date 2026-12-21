@@ -67,7 +67,8 @@ describeOrSkip('money settings route authority (real PostgreSQL)', () => {
     const PASSWORD = 'Confirm-Pass-1';
     const PASSWORD_HASH = bcrypt.hashSync(PASSWORD, 4);
     const bearer = (user) => `Bearer ${jwt.sign({ id: user.id, role: 'ADMIN', tokenVersion: 0 }, JWT_SECRET)}`;
-    const body = { value: 120, note: 'authority test', password: PASSWORD };
+    // expectedRevisionId: the revision a change replaces (none yet: null).
+    const body = { value: 120, note: 'authority test', password: PASSWORD, expectedRevisionId: null };
     const revisions = () => prisma.adminMoneySettingRevision.count();
 
     const URL_BASE = '/api/admin/money-settings';
@@ -134,7 +135,7 @@ describeOrSkip('money settings route authority (real PostgreSQL)', () => {
 
     it('legacy ADMIN retains access (existing fallback policy, asserted so it is reviewable)', async () => {
         const legacy = await mkLegacyAdmin();
-        const res = await request(app).put(`${URL_BASE}/stepUpThresholdGhs`).set('Authorization', bearer(legacy)).send({ value: '25.00', note: 'legacy admin', password: PASSWORD });
+        const res = await request(app).put(`${URL_BASE}/stepUpThresholdGhs`).set('Authorization', bearer(legacy)).send({ value: '25.00', note: 'legacy admin', password: PASSWORD, expectedRevisionId: null });
         expect(res.status).toBeLessThan(300);
         expect(await revisions()).toBe(1);
     });

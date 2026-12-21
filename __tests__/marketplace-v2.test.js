@@ -509,7 +509,7 @@ describe('Group 7: QR Check-In', () => {
             reservationId: reservation.id, customerId: customer.id,
         });
         const result = await verifyAndCheckIn(prisma, {
-            token: gen.token, businessUserId: bizOwner.id,
+            token: gen.token, businessProfileId: biz.id,
         });
         expect(result.success).toBe(true);
         expect(result.reservation.status).toBe('CHECKED_IN');

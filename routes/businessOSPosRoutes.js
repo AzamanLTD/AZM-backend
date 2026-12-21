@@ -6,13 +6,14 @@ const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 const { requirePermission } = require('../middleware/requirePermission');
 const { PosOrderService, applyPosErrorResponse } = require('../services/businessOS/posOrderService');
+const { findOwnedBusiness } = require('../services/ownedBusiness');
 
 function getPrisma(req) { return req.app.get('prisma'); }
 
 async function getBusinessProfileId(req) {
     if (!req.user?.id) throw new Error('Authentication required.');
     if (req.businessProfileId) return req.businessProfileId;
-    const profile = await getPrisma(req).businessProfile.findFirst({ where: { userId: req.user.id }, select: { id: true } });
+    const profile = await findOwnedBusiness(getPrisma(req), req.user.id, { select: { id: true } });
     if (!profile) throw new Error('Business profile not found.');
     return profile.id;
 }

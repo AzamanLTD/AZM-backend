@@ -292,17 +292,19 @@ class TransitOpsService {
             select: { id: true },
         });
         if (!trip) throw _status(new Error('Trip not found.'), 404);
-        const ownerId = await this._ownerUserId(businessProfileId);
+        // The business in context, by id (it was the owner's user id, which
+        // matches every business that owner has).
         const { buildTripManifest } = require('../transitBoardingService');
-        return _withStatus(() => buildTripManifest(this.prisma, { tripId, businessUserId: ownerId }));
+        return _withStatus(() => buildTripManifest(this.prisma, { tripId, businessProfileId }));
     }
 
     // Boarding from the manifest by ID check: staff compared the passenger's
     // photo and ID with the booking. Same rule as the owner's app
     // (transitBoardingService.boardByIdCheck): the business must allow ID
     // check boarding, the AZM-ID must be the passenger's, and the booking must
-    // be CONFIRMED. The booking must belong to the business in context.
-    async boardPassenger({ bookingId, azamanId } = {}, businessProfileId) {
+    // be CONFIRMED. The booking must belong to the business in context;
+    // actorUserId (who boarded them) is recorded on the boarding.
+    async boardPassenger({ bookingId, azamanId, actorUserId = null } = {}, businessProfileId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         if (!bookingId) throw _status(new Error('bookingId is required.'), 400);
         const booking = await this.prisma.transitBooking.findFirst({
@@ -310,18 +312,8 @@ class TransitOpsService {
             select: { id: true },
         });
         if (!booking) throw _status(new Error('Booking not found.'), 404);
-        const ownerId = await this._ownerUserId(businessProfileId);
         const { boardByIdCheck } = require('../transitBoardingService');
-        return _withStatus(() => boardByIdCheck(this.prisma, { bookingId, businessUserId: ownerId, azamanId }));
-    }
-
-    async _ownerUserId(businessProfileId) {
-        const profile = await this.prisma.businessProfile.findUnique({
-            where: { id: businessProfileId },
-            select: { userId: true },
-        });
-        if (!profile || !profile.userId) throw _status(new Error('Business not found.'), 404);
-        return profile.userId;
+        return _withStatus(() => boardByIdCheck(this.prisma, { bookingId, businessProfileId, actorUserId, azamanId }));
     }
 
     // Get all manifests for a date

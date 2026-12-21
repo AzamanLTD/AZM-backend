@@ -124,13 +124,16 @@ exports.updateBusinessProfile = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         // The owner, or staff with settings.manage, edit the business profile
-        // (services/businessActor); the service finds the business by its owner.
+        // (services/businessActor): the business the actor acts for, by its id.
         const { resolveBusinessActor } = require('../services/businessActor');
-        const actor = await resolveBusinessActor(prisma, req.user, { anyOf: ['settings.manage'] });
+        const actor = await resolveBusinessActor(prisma, req, { anyOf: ['settings.manage'] });
         if (!actor) return res.status(403).json({ success: false, message: 'You do not have permission to edit this business.' });
-        const userId = actor.ownerUserId;
         const updates = req.body || {};
-        const businessProfile = await businessService.updateBusinessProfile(prisma, { userId, updates });
+        const businessProfile = await businessService.updateBusinessProfile(prisma, {
+            businessProfileId: actor.businessProfileId,
+            userId: actor.ownerUserId,
+            updates,
+        });
 
         // The public storefront response is cached and includes the merchant's
         // escrow-protection capability. Invalidate only when that capability
@@ -170,7 +173,7 @@ exports.getMyBusiness = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const { resolveBusinessActor } = require('../services/businessActor');
-        const actor = await resolveBusinessActor(prisma, req.user);
+        const actor = await resolveBusinessActor(prisma, req);
         if (!actor) {
             return res.status(404).json({ success: false, message: 'You have no business profile.' });
         }
@@ -219,7 +222,7 @@ exports.listVehicles = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         // The owner, or staff holding the right (services/businessActor).
-        const profile = await require('../services/businessActor').actorProfile(prisma, req.user, ['transit.fleet.view', 'transit.fleet.manage'], { id: true });
+        const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.fleet.view', 'transit.fleet.manage'], { id: true });
         if (!profile) return res.status(404).json({ success: false, message: 'No business profile.' });
 
         const vehicles = await prisma.transitVehicle.findMany({
@@ -239,7 +242,7 @@ exports.createVehicle = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         // The owner, or staff holding the right (services/businessActor).
-        const profile = await require('../services/businessActor').actorProfile(prisma, req.user, ['transit.fleet.manage'], { id: true, isSuspended: true });
+        const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.fleet.manage'], { id: true, isSuspended: true });
         if (!profile) return res.status(404).json({ success: false, message: 'No business profile.' });
         if (profile.isSuspended) return res.status(403).json({ success: false, message: 'Business is suspended.' });
 
@@ -278,7 +281,7 @@ exports.updateVehicle = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         // The owner, or staff holding the right (services/businessActor).
-        const profile = await require('../services/businessActor').actorProfile(prisma, req.user, ['transit.fleet.manage'], { id: true });
+        const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.fleet.manage'], { id: true });
         if (!profile) return res.status(404).json({ success: false, message: 'No business profile.' });
 
         const { vehicleId } = req.params;
@@ -324,7 +327,7 @@ exports.deleteVehicle = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         // The owner, or staff holding the right (services/businessActor).
-        const profile = await require('../services/businessActor').actorProfile(prisma, req.user, ['transit.fleet.manage'], { id: true });
+        const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.fleet.manage'], { id: true });
         if (!profile) return res.status(404).json({ success: false, message: 'No business profile.' });
 
         const { vehicleId } = req.params;
