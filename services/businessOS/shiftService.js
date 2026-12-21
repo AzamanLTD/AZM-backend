@@ -331,8 +331,9 @@ class ShiftService {
         return this.prisma.shift.findMany({ where, orderBy: { startTime: 'asc' } });
     }
 
-    async getUserSchedule(userId, { startDate, endDate } = {}) {
+    async getUserSchedule(userId, { startDate, endDate, businessProfileId } = {}) {
         const where = { userId };
+        if (businessProfileId) where.businessProfileId = businessProfileId;
         if (startDate && endDate) {
             where.shiftDate = { gte: new Date(startDate), lte: new Date(endDate) };
         }
@@ -827,9 +828,12 @@ class ShiftService {
 
     // The swaps this person asked for or offered to cover, newest first, so
     // the app shows the server's state and never its own guess.
-    async getUserShiftSwaps(userId) {
+    async getUserShiftSwaps(userId, businessProfileId) {
         const rows = await this.prisma.shiftSwap.findMany({
-            where: { OR: [{ requestingUserId: userId }, { claimingUserId: userId }] },
+            where: {
+                ...(businessProfileId ? { businessProfileId } : {}),
+                OR: [{ requestingUserId: userId }, { claimingUserId: userId }],
+            },
             include: SWAP_INCLUDE,
             orderBy: { createdAt: 'desc' },
             take: 100,

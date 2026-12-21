@@ -753,8 +753,8 @@ class EmployeeService {
         const nextShift = await this.prisma.shift.findFirst({
             where: {
                 employeeId: employee.id,
-                shiftDate: { gte: now },
-                status: { in: ['SCHEDULED', 'LATE'] },
+                startTime: { gte: now },
+                status: 'SCHEDULED',
             },
             orderBy: { startTime: 'asc' },
         });
@@ -786,7 +786,7 @@ class EmployeeService {
         const upcomingTeam = await this.prisma.shift.findFirst({
             where: {
                 businessProfileId: employee.businessProfileId,
-                shiftDate: { gte: now },
+                startTime: { gte: now },
                 status: 'SCHEDULED',
             },
             orderBy: { startTime: 'asc' },

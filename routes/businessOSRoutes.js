@@ -203,6 +203,7 @@ router.get('/employees/my-shifts', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const svc = getServices(req);
     const shifts = await svc.shiftService.getUserSchedule(req.user.id, {
+        businessProfileId: requestedBusinessIdOf(req),
         startDate: req.query.startDate,
         endDate: req.query.endDate,
     });
@@ -348,7 +349,7 @@ router.get('/employees/shifts/open', wrap(async (req, res) => {
 router.get('/employees/my-shift-swaps', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const svc = getServices(req);
-    const swaps = await svc.shiftService.getUserShiftSwaps(req.user.id);
+    const swaps = await svc.shiftService.getUserShiftSwaps(req.user.id, requestedBusinessIdOf(req));
     res.json({ success: true, swaps });
 }));
 
