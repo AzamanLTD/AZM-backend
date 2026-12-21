@@ -85,6 +85,21 @@ async function announce(req, record, userId) {
     }
 }
 
+async function announceQuote(req, userId) {
+    const service = req.app.get('notificationService');
+    if (!service) return;
+    try {
+        await service.sendNotification({
+            userId, category: 'MONEY', title: 'Shop quote',
+            body: 'A shop sent a price for your order. Review it in My orders before paying.',
+            actionPayload: { action: 'VIEW_SHOP_QUOTE', route: '/my-orders' },
+        });
+    } catch {
+        // The order transaction has already committed. Never invite a duplicate.
+        console.warn('Shop quote notification unavailable');
+    }
+}
+
 function handle(fn) {
     return async (req, res) => {
         try {
@@ -92,9 +107,10 @@ function handle(fn) {
             if (!Number.isSafeInteger(user) || user <= 0) return fail(res, 401, 'SESSION', 'Please sign in.');
             const result = await fn(req.app.get('prisma'), user, req, res);
             if (res.headersSent) return;
-            const { notify, ...response } = result;
+            const { notify, quoteRecipient, ...response } = result;
             res.json({ success: true, ...response });
             if (notify) await announce(req, response.record, notify);
+            if (quoteRecipient) await announceQuote(req, quoteRecipient);
         } catch (error) {
             if (error instanceof store.RecordError) return fail(res, error.status, error.code, error.message);
             if (error instanceof z.ZodError) return fail(res, 400, 'INVALID_INPUT', 'Check the required fields and try again.');

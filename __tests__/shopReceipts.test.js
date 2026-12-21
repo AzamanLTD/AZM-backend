@@ -134,7 +134,7 @@ describe('a discounted quote for one direct order', () => {
 
     test('a new version supersedes the old terms without changing prices or revealing a method', async () => {
         const tx = txFor();
-        await expect(payment(tx, owner, 'order', 'quote', offer)).resolves.toEqual({ version: 3, setupRequired: false });
+        await expect(payment(tx, owner, 'order', 'quote', offer)).resolves.toEqual({ version: 3, setupRequired: false, quoteRecipient: buyer });
         expect(statements(tx)).toContain('SUPERSEDED');
         expect(statements(tx)).toContain("INTERVAL '24 hours'");
         expect(statements(tx)).not.toMatch(/BusinessOrder|BusinessProduct|ShopReceipt"/);

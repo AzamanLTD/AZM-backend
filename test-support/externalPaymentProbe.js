@@ -175,7 +175,11 @@ async function run(db) {
     const fourth='/shop/orders/four';
     const offer={...accept,version:0,total:'22.75'};
     await as(3,'post',fourth+'/quote').send(offer).expect(403);
-    await as(2,'post',fourth+'/quote').send(offer).expect(200);
+    const sentQuote=await as(2,'post',fourth+'/quote').send(offer).expect(200);
+    assert.equal(sentQuote.body.quoteRecipient,undefined);
+    assert.equal(notices.at(-1).userId,1);
+    assert.deepEqual(notices.at(-1).actionPayload,{action:'VIEW_SHOP_QUOTE',route:'/my-orders'});
+    assert.equal(JSON.stringify(notices.at(-1)).includes(offer.total),false);
     await as(2,'post',fourth+'/accept').send(accept).expect(409);
     await as(2,'post',fourth+'/quote').send({...offer,version:1,total:'19.99'}).expect(200);
     const waiting=(await as(1,'get',fourth).expect(200)).body;
@@ -207,6 +211,7 @@ async function run(db) {
     assert.deepEqual((await db.query('SELECT decision FROM "ShopOrderQuote" ORDER BY version')).rows.map(q=>q.decision),
         ['SUPERSEDED','DECLINED','ACCEPTED']);
     await as(2,'put',base+'/method').send({...method,accountNumber:'0000000009'}).expect(200);
+    assert.equal(notices.filter(n=>n.actionPayload.action==='VIEW_SHOP_QUOTE').length,3);
     const paused=(await as(1,'get',fourth).expect(200)).body;
     assert.equal(paused.quote.status,'ACCEPTED');
     assert.equal(paused.record,undefined);

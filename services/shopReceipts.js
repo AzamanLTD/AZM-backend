@@ -136,7 +136,7 @@ async function payment(tx, actor, orderId, op, input = {}, file) {
                 VALUES (${orderId},${version}::int,${owner}::int,${buyer}::int,${outlet},${amount}::numeric,${total}::numeric,
                 clock_timestamp()+INTERVAL '24 hours')`;
             await log(tx,actor,'QUOTE_SENT',{business,outlet,orderId,amount:total,revision:String(version)});
-            return {version,setupRequired:!account};
+            return {version,setupRequired:!account,quoteRecipient:buyer};
         }
         const payable=deciding ? quote.total : amount;
         if (deciding) {
