@@ -1,0 +1,191 @@
+'use strict';
+const { randomUUID } = require('node:crypto');
+const { seal, read, checked, reject } = require('./externalPaymentStore');
+const { normalizeAmount } = require('./paymentRequestService');
+const domain = require('./externalPaymentRecord');
+
+function requireThat(ok, status = 403) {
+    if (!ok) reject(status, 'SHOP_PAYMENT_REFUSED', status === 409
+        ? 'The order or receiving account changed. Refresh before continuing.'
+        : 'This payment action is unavailable.');
+}
+
+async function log(tx, actor, action, { business, outlet = null, orderId = null,
+    employee = null, revision = null, amount = null, reason = null }) {
+    await tx.$executeRaw`INSERT INTO "ShopPaymentActivity"
+        (actor,action,business,outlet,"orderId",employee,revision,amount,reason)
+        VALUES (${actor}::int,${action},${business},${outlet},${orderId},${employee},${revision},${amount}::numeric,${reason})`;
+}
+
+async function ownerOf(tx, business) {
+    const [row] = await tx.$queryRaw`SELECT "userId" FROM "BusinessProfile" WHERE id=${business} FOR UPDATE`;
+    requireThat(row);
+    return row.userId;
+}
+
+async function configure(tx, actor, business, input) {
+    requireThat(await ownerOf(tx,business) === actor);
+    if (input.method) {
+        const revision = randomUUID();
+        await tx.$executeRaw`INSERT INTO "ShopReceivingAccount"(business,owner,revision,details)
+            VALUES (${business},${actor}::int,${revision},${seal(input.method)})
+            ON CONFLICT (business) DO UPDATE SET revision=excluded.revision, owner=excluded.owner,
+            details=excluded.details, approved=false`;
+        await log(tx,actor,'OWNER_AUTHORISED',{ business,revision });
+        return { approved:false, revision };
+    }
+    const { employee, outlet, grant } = input;
+    if (grant) {
+        const [job] = await tx.$queryRaw`SELECT e."userId" FROM "BusinessEmployee" e
+            JOIN "BusinessLocation" l ON l."businessProfileId"=e."businessProfileId"
+            WHERE e.id=${employee} AND e."businessProfileId"=${business} AND e.status='ACTIVE'
+            AND l.id=${outlet} AND l."isActive" FOR SHARE`;
+        requireThat(job);
+        await tx.$executeRaw`INSERT INTO "ShopReceiptGrant"(employee,outlet,owner,holder)
+            VALUES (${employee},${outlet},${actor}::int,${job.userId}::int)
+            ON CONFLICT (outlet,employee) DO UPDATE SET owner=excluded.owner, holder=excluded.holder`;
+    } else {
+        await tx.$executeRaw`DELETE FROM "ShopReceiptGrant" g USING "BusinessLocation" l
+            WHERE l.id=g.outlet AND l."businessProfileId"=${business} AND g.employee=${employee} AND g.outlet=${outlet}`;
+    }
+    await log(tx,actor,grant ? 'GRANTED':'REVOKED',{business,employee,outlet});
+    return {};
+}
+
+async function approve(tx,actor,business,revision,approved) {
+    const owner = await ownerOf(tx,business);
+    requireThat(actor !== owner);
+    const count = await tx.$executeRaw`UPDATE "ShopReceivingAccount" SET approved=${approved}
+        WHERE business=${business} AND owner=${owner}::int AND revision=${revision}`;
+    requireThat(count === 1,409);
+    // Bind only orders that have never shown any instructions.
+    if (approved) await tx.$executeRaw`UPDATE "ShopReceipt" SET revision=${revision},updated=NOW()
+        WHERE business=${business} AND owner=${owner}::int AND revision IS NULL AND version=1`;
+    await log(tx,actor,approved ? 'APPROVED':'REVOKED_ACCOUNT',{business,revision});
+    return {};
+}
+
+async function payment(tx, actor, orderId, op, input = {}, file) {
+    const [order] = await tx.$queryRaw`SELECT "businessProfileId" AS business,"customerId" AS buyer,
+        "orderRef","amountGhs"::text AS amount,status::text AS status,"productId" FROM "BusinessOrder"
+        WHERE id=${orderId} AND currency='GHS' AND "paymentMode"='DIRECT' AND "escrowId" IS NULL
+        AND "customerId" IS NOT NULL AND "amountGhs">0 FOR UPDATE`;
+    requireThat(order,404);
+    const { business,buyer,amount } = order;
+    const owner = await ownerOf(tx,business);
+    requireThat(buyer !== owner);
+    const [account] = await tx.$queryRaw`SELECT * FROM "ShopReceivingAccount"
+        WHERE business=${business} AND owner=${owner}::int AND approved`;
+    const [row] = await tx.$queryRaw`SELECT "orderId",business,buyer,owner,outlet,revision,
+        amount::text,version,payload,created,updated FROM "ShopReceipt" WHERE "orderId"=${orderId}`;
+    if (row) requireThat(row.business===business && row.buyer===buyer && row.owner===owner && row.amount===amount,409);
+    const open = order.status === 'AWAITING_PAYMENT';
+    if (op === 'accept') {
+        requireThat(actor===owner);
+        requireThat(open && !row && checked(()=>normalizeAmount(input.amount))===amount,409);
+        const outlet=input.outlet;
+        const [location] = await tx.$queryRaw`SELECT id FROM "BusinessLocation"
+            WHERE id=${outlet} AND "businessProfileId"=${business} AND "isActive"
+            AND NOT EXISTS (SELECT 1 FROM "BusinessProduct" p WHERE
+              (p.id=${order.productId} OR p.id IN (SELECT "productId" FROM "BusinessOrderItem" WHERE "orderId"=${orderId}))
+              AND (p."businessProfileId"<>${business} OR (p."locationId" IS NOT NULL AND p."locationId"<>${outlet}))) FOR SHARE`;
+        requireThat(location);
+        const revision=account?.revision ?? null;
+        await tx.$executeRaw`INSERT INTO "ShopReceipt" ("orderId",business,buyer,owner,outlet,amount,revision)
+            VALUES (${orderId},${business},${buyer}::int,${owner}::int,${outlet},${amount}::numeric,${revision})`;
+        await log(tx,actor,'ACCEPTED',{business,outlet,orderId,amount,revision});
+        return { setupRequired: !account };
+    }
+    let employee = null;
+    if (actor!==owner && actor!==buyer) {
+        requireThat(row);
+        const [job] = await tx.$queryRaw`SELECT e.id FROM "ShopReceiptGrant" g
+            JOIN "BusinessEmployee" e ON e.id=g.employee AND e."userId"=g.holder
+            JOIN "BusinessLocation" l ON l.id=g.outlet AND l."businessProfileId"=e."businessProfileId"
+            WHERE g.outlet=${row.outlet} AND g.holder=${actor}::int AND g.owner=${owner}::int
+            AND e."businessProfileId"=${business} AND e.status='ACTIVE' AND l."isActive" FOR SHARE`;
+        requireThat(job);
+        employee=job.id;
+    }
+    if (!row) {
+        requireThat(op==='read' && open,409);
+        return { waiting:true, orderRef:order.orderRef };
+    }
+    const active = account && row.revision === account.revision;
+    const record = row.payload ? read(row.payload) : null;
+    if (op==='read') {
+        if (!record && (!open || !active)) return { waiting:true, orderRef:order.orderRef };
+        const proof = record?.proof;
+        return { record: { id:orderId, kind:'SHOP', amount, description:order.orderRef,
+            role:actor===buyer ? 'PAYER':'RECIPIENT', version:row.version,
+            createdAt:row.created, updatedAt:row.updated,
+            status:record?.status ?? 'AWAITING_PROOF', received:record?.received,
+            dispute:record?.dispute, proof:proof && {sender:proof.sender,reference:proof.reference,
+                paidAt:proof.paidAt,amount:proof.amount},
+            ...(actor===buyer && active && open && !record ? {destination:read(account.details), revision:row.revision} : {})
+        }};
+    }
+    if (op==='image') {
+        requireThat(record?.proof,404);
+        const [entry]=await tx.$queryRaw`SELECT image FROM "ShopReceipt" WHERE "orderId"=${orderId}`;
+        return read(entry.image);
+    }
+    let next;
+    if (op==='proof') {
+        requireThat(actor===buyer);
+        requireThat(open && active && !record && row.version===1 && input.revision===row.revision,409);
+        const payer=String(buyer);
+        const start=domain.begin({id:orderId,payer,recipient:String(owner),amount,description:order.orderRef,
+            destination:{owner:String(owner),active:true,versionId:row.revision}},payer);
+        next=checked(()=>domain.report(start,payer,1,input,{id:randomUUID(),owner:payer,recordId:orderId,ready:true}));
+        const image=seal({mime:file.mimetype,bytes:file.buffer.toString('base64')});
+        await tx.$executeRaw`UPDATE "ShopReceipt" SET image=${image},payload=${seal(next)},version=2,updated=NOW()
+            WHERE "orderId"=${orderId}`;
+    } else {
+        requireThat(op==='review' && actor!==buyer);
+        requireThat(record && row.version===2,409);
+        requireThat(input.type!=='CONFIRM' || input.checkedExternally===true,400);
+        next=checked(()=>domain.review(record,String(owner),2,input));
+        next.reviewedBy=String(actor);
+        await tx.$executeRaw`UPDATE "ShopReceipt" SET payload=${seal(next)},version=3,updated=NOW()
+            WHERE "orderId"=${orderId}`;
+    }
+    await log(tx,actor,next.status,{...row,employee,amount:next.received ?? next.dispute?.received ??
+        (op==='proof' ? next.proof.amount : null),reason:next.dispute?.reason ?? null});
+    return payment(tx,actor,orderId,'read');
+}
+
+async function inbox(tx,actor,business,page=0) {
+    const owner=await ownerOf(tx,business);
+    const mine=actor===owner;
+    const orders=await tx.$queryRaw`SELECT o.id,o."orderRef",o."amountGhs"::text amount,r.outlet,
+        r.version,r.updated, r.revision IS NOT NULL AND NOT EXISTS
+        (SELECT 1 FROM "ShopReceivingAccount" a WHERE a.business=${business} AND a.revision=r.revision AND a.approved) AS paused
+        FROM "BusinessOrder" o LEFT JOIN "ShopReceipt" r ON r."orderId"=o.id
+        WHERE o."businessProfileId"=${business} AND o."customerId" IS NOT NULL AND o."customerId"<>${actor}::int
+        AND o.currency='GHS' AND o."paymentMode"='DIRECT' AND o."escrowId" IS NULL
+        AND (o.status='AWAITING_PAYMENT' OR r.version>=2)
+        AND (${mine} OR EXISTS (SELECT 1 FROM "ShopReceiptGrant" g JOIN "BusinessEmployee" e ON e.id=g.employee
+            JOIN "BusinessLocation" l ON l.id=g.outlet AND l."businessProfileId"=e."businessProfileId"
+            WHERE e."businessProfileId"=${business} AND g.outlet=r.outlet AND l."isActive"
+            AND e.status='ACTIVE' AND e."userId"=g.holder AND g.holder=${actor}::int AND g.owner=${owner}::int))
+        ORDER BY (r.version=2) DESC NULLS LAST, o."createdAt" DESC,o.id LIMIT 101 OFFSET ${page*100}::int`;
+    const more=orders.length>100;
+    if(more) orders.pop();
+    if(!mine) return {orders,more,owner:false};
+    const [account]=await tx.$queryRaw`SELECT approved FROM "ShopReceivingAccount" WHERE business=${business} AND owner=${actor}::int`;
+    const outlets=await tx.$queryRaw`SELECT id,label FROM "BusinessLocation" WHERE "businessProfileId"=${business} AND "isActive"`;
+    const employees=await tx.$queryRaw`SELECT e.id,u.username FROM "BusinessEmployee" e JOIN "User" u ON u.id=e."userId"
+        WHERE e."businessProfileId"=${business} AND e.status='ACTIVE'`;
+    const grants=await tx.$queryRaw`SELECT g.outlet,g.employee FROM "ShopReceiptGrant" g JOIN "BusinessLocation" l ON l.id=g.outlet
+        WHERE l."businessProfileId"=${business} AND g.owner=${actor}::int`;
+    return {orders,more,owner:true,account:account??null,outlets,employees,grants};
+}
+
+async function queue(tx,page=0) {
+    const rows=await tx.$queryRaw`SELECT a.business,a.revision,a.details,a.approved,b."businessName",b."bizId"
+        FROM "ShopReceivingAccount" a JOIN "BusinessProfile" b ON b.id=a.business AND b."userId"=a.owner
+        ORDER BY a.approved,a.business LIMIT 101 OFFSET ${page*100}::int`;
+    return { more:rows.length>100, accounts:rows.slice(0,100).map(({details,...row})=>({...row,method:read(details)})) };
+}
+module.exports={configure,approve,payment,inbox,queue};

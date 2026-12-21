@@ -639,6 +639,7 @@ enum AzmBidStatus {
 // =============================================================================
 
 model User {
+  externalReceivingMethod ExternalReceivingMethod?
   id       Int    @id @default(autoincrement())
   earlyAccessSignups EarlyAccessSignup[] @relation("EarlyAccessSignups")
   savedAddresses CustomerAddress[] @relation("CustomerAddresses")
@@ -2257,6 +2258,7 @@ model OperationalExpense {
 // =============================================================================
 
 model Friendship {
+  externalPayments ExternalPayment[]
   id          String           @id @default(uuid())
   requesterId Int
   addresseeId Int
@@ -2996,6 +2998,7 @@ model BusinessSubcategory {
 }
 
 model BusinessProfile {
+  shopReceivingAccount ShopReceivingAccount?
   id                String             @id @default(uuid())
   userId            Int
   bizId             String             @unique // BIZ-XXXXXXXXX (9 digits after prefix)
@@ -3246,6 +3249,8 @@ model BusinessTaxPreset {
 }
 
 model BusinessLocation {
+  shopReceiptGrants ShopReceiptGrant[]
+  shopReceipts ShopReceipt[]
   id                String  @id @default(uuid())
   businessProfileId String
   label             String  @db.VarChar(100) // e.g. "Osu Branch", "Main Office"
@@ -3936,6 +3941,7 @@ model ConversationMoneyTicket {
 }
 
 model BusinessOrder {
+  shopReceipt ShopReceipt?
   id                String              @id @default(uuid())
   businessProfileId String
   /// NULL on a walk-in till sale: it belongs to no account, so it shows in no
@@ -5862,6 +5868,7 @@ enum MaintenanceType {
 // ── Employee Management Models ────────────────────────────────────────────────
 
 model BusinessEmployee {
+  shopReceiptGrants ShopReceiptGrant[]
   id                String         @id @default(uuid())
   businessProfileId String
   userId            Int
@@ -9123,4 +9130,94 @@ model UnresolvedInboundFund {
 
   @@unique([source, providerRef, outputRef])
   @@index([status, createdAt])
+}
+
+model ExternalReceivingMethod {
+  ownerId   Int      @id
+  owner     User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  revision  String   @unique
+  details   String
+  updatedAt DateTime @default(now()) @db.Timestamptz(3)
+}
+
+model ExternalPayment {
+  id           String                 @id
+  sequence     BigInt                 @unique @default(autoincrement())
+  friendshipId String
+  friendship   Friendship             @relation(fields: [friendshipId], references: [id], onDelete: Cascade)
+  creatorId    Int
+  requestId    String
+  version      Int
+  payload      String?
+  createdAt    DateTime               @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime               @default(now()) @db.Timestamptz(3)
+  events       ExternalPaymentEvent[]
+
+  @@unique([creatorId, requestId])
+  @@index([friendshipId, sequence])
+}
+
+model ExternalPaymentEvent {
+  recordId  String
+  record    ExternalPayment @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  version   Int
+  actorId   Int
+  status    String
+  friendshipId String
+  figures   String
+  receipt   String?
+  createdAt DateTime        @default(now()) @db.Timestamptz(3)
+
+  @@id([recordId, version])
+  @@index([actorId, version, createdAt])
+  @@index([friendshipId])
+}
+
+model ShopReceivingAccount {
+  profile BusinessProfile @relation(fields: [business], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  business String @id
+  owner Int
+  revision String @unique
+  details String
+  approved Boolean @default(false)
+}
+model ShopReceiptGrant {
+  location BusinessLocation @relation(fields: [outlet], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  employment BusinessEmployee @relation(fields: [employee], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  outlet String
+  employee String
+  owner Int
+  holder Int
+  @@id([outlet,employee])
+}
+model ShopReceipt {
+  location BusinessLocation @relation(fields: [outlet], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  order BusinessOrder @relation(fields: [orderId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  orderId String @id
+  business String
+  outlet String
+  owner Int
+  buyer Int
+  amount Decimal @db.Decimal(20,2)
+  revision String?
+  version Int @default(1)
+  payload String?
+  image String?
+  created DateTime @default(now()) @db.Timestamptz(3)
+  updated DateTime @default(now()) @db.Timestamptz(3)
+  @@index([business,outlet])
+}
+model ShopPaymentActivity {
+  id BigInt @id @default(autoincrement())
+  business String
+  actor Int
+  outlet String?
+  orderId String?
+  employee String?
+  action String
+  revision String?
+  amount Decimal? @db.Decimal(20,2)
+  reason String?
+  created DateTime @default(now()) @db.Timestamptz(3)
+  @@index([orderId])
 }

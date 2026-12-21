@@ -1,0 +1,183 @@
+'use strict';
+
+// This process owns a disposable in-memory Postgres instance. No connection
+// string, production auth or provider is used.
+const { randomBytes } = require('node:crypto');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { PGlite } = require('@electric-sql/pglite');
+const express = require('express');
+const request = require('supertest');
+const sharp = require('sharp');
+process.env.ENCRYPTION_KEY = randomBytes(32).toString('hex');
+const guard = require.resolve('../middleware/banGuardMiddleware');
+require.cache[guard] = { exports: { protectActive: (req, res, next) => {
+    req.user = { id: Number(req.headers.actor) };
+    next();
+} } };
+const routes = require('../routes/externalPaymentRoutes');
+
+function client(db) {
+    const query = (parts, ...params) => db.query(
+        parts.reduce((sql, part, i) => sql + (i ? '$' + i : '') + part, ''), params);
+    return {
+        $transaction: fn => db.transaction(tx => fn(client(tx))),
+        $queryRaw: async (...args) => (await query(...args)).rows,
+        $executeRaw: async (...args) => (await query(...args)).affectedRows,
+    };
+}
+
+async function run(db) {
+    await db.exec(`
+        CREATE TABLE "User" (id integer PRIMARY KEY, username text);
+        CREATE TABLE "Friendship" (id text PRIMARY KEY, "requesterId" integer, "addresseeId" integer, status text);
+        INSERT INTO "User" VALUES (1,'Ama'),(2,'Ato'),(3,'Kojo');
+        INSERT INTO "Friendship" VALUES ('f',1,2,'ACCEPTED'),('g',1,3,'ACCEPTED');`);
+    await db.exec(fs.readFileSync(path.join(__dirname,
+        '../prisma/migrations/20261220230000_external_payment_records/migration.sql'), 'utf8'));
+    const app = express();
+    const notices = [];
+    app.set('notificationService', { sendNotification: async msg => notices.push(msg) });
+    app.set('prisma', client(db));
+    app.use(express.json(), routes);
+    const as = (id, method, url) => request(app)[method](url).set('actor', String(id));
+    const pay = { friendshipId: 'f', clientRequestId: 'record-0000001', amount: '23.40', description: 'Lunch', kind: 'SEND' };
+    const create = (actor, data = pay) => as(actor, 'post', '/').send(data);
+    const method = { channel: 'MOMO', provider: 'Provider', accountName: 'Ato', accountNumber: '0000000001' };
+    await create(3).expect(404);
+    await create(1).expect(409);
+    await as(2, 'put', '/method').send(method).expect(200);
+    await as(1, 'get', '/method').expect(200, { success: true, method: null });
+    const first = (await create(1).expect(200)).body.record;
+    assert.equal(first.role, 'PAYER');
+    assert.equal(first.otherName, 'Ato');
+    assert.deepEqual(first.destination, method);
+    assert.equal((await create(1).expect(200)).body.record.id, first.id);
+    await create(1, { ...pay, amount: '23.41' }).expect(409);
+    const url = '/' + first.id;
+    await as(3, 'get', url).expect(404);
+    const inbox = (await as(2, 'get', '/?friendshipId=f').expect(200)).body.records;
+    assert.equal(inbox[0].role, 'RECIPIENT');
+    assert.equal(inbox[0].destination, undefined);
+    assert.deepEqual((await as(3, 'get', '/').expect(200)).body.records, []);
+    const confirm = { version: 2, type: 'CONFIRM', received: '23.40' };
+    await as(2, 'post', url + '/review').send(confirm).expect(409);
+    const picture = sharp({ create: { width: 2, height: 2, channels: 3, background: 'blue' } });
+    const image = await picture.clone().withMetadata().png().toBuffer();
+    assert.ok((await sharp(image).metadata()).exif);
+    const upload = (actor, target, data = image) => as(actor, 'post', target + '/proof')
+        .field({ version: '1', sender: 'Ama', amount: '23.40', reference: 'test-reference', paidAt: '2026-12-20T12:00:00Z' })
+        .attach('receipt', data, { filename: 'receipt.png', contentType: 'image/png' });
+    await upload(1, url, Buffer.from('invalid')).expect(400);
+    await upload(2, url).expect(404);
+    assert.equal((await upload(1, url).expect(200)).body.record.status, 'AWAITING_RECIPIENT');
+    await upload(1, url).expect(409);
+    await as(3, 'get', url + '/proof').expect(404);
+    const receipt = await as(2, 'get', url + '/proof').expect(200);
+    assert.match(receipt.headers['cache-control'], /no-store/);
+    assert.deepEqual(receipt.body, await picture.png().toBuffer());
+    assert.equal((await sharp(receipt.body).metadata()).exif, undefined);
+    await as(1, 'post', url + '/review').send(confirm).expect(404);
+    await as(2, 'post', url + '/review').send({ ...confirm, received: '22' }).expect(400);
+    const races = await Promise.all([confirm, confirm].map(body => as(2, 'post', url + '/review').send(body)));
+    assert.deepEqual(races.map(r => r.status).sort(), [200, 409]);
+    assert.equal((await create(1)).body.record.status, 'RECIPIENT_CONFIRMED');
+    assert.deepEqual(notices.map(n => n.userId), [2, 2, 1]);
+    assert.ok(notices.every(n => n.actionPayload.route === '/payment-requests'));
+    assert.equal(JSON.stringify(notices).includes(method.accountNumber), false);
+    const rows = await db.query('SELECT * FROM "ExternalPaymentEvent" ORDER BY version');
+    assert.equal(rows.rows.length, 3);
+    assert.match(rows.rows[1].receipt, /^enc:/);
+    assert.equal(JSON.stringify(rows.rows).includes(image.toString('base64')), false);
+    const ask = (await create(2, { ...pay, kind: 'REQUEST' }).expect(200)).body.record;
+    assert.equal(ask.role, 'RECIPIENT');
+    const next = '/' + ask.id;
+    await as(2, 'put', '/method').send({ ...method, accountNumber: '0000000002' }).expect(200);
+    assert.equal((await as(1, 'get', next).expect(200)).body.record.destination, null);
+    // The payer might have paid the original instructions before rotation.
+    await upload(1, next).expect(200);
+    const dispute = { type: 'DISPUTE', reason: 'LESS', received: '20', version: 2 };
+    const result = (await as(2, 'post', next + '/review').send(dispute).expect(200)).body.record;
+    assert.equal(result.dispute.received, '20.00');
+    assert.equal(result.status, 'DISPUTED');
+    const third = (await create(1, { ...pay, clientRequestId: 'record-0000003' }).expect(200)).body.record;
+    await as(2, 'delete', '/method').expect(200);
+    assert.equal((await as(1, 'get', '/' + third.id).expect(200)).body.record.destination, null);
+    await create(1, { ...pay, clientRequestId: 'record-0000004' }).expect(409);
+    await as(2, 'get', url + '/proof').expect(200);
+    await db.exec("UPDATE \"Friendship\" SET status='BLOCKED' WHERE id='f'");
+    await as(1, 'get', url + '/proof').expect(404);
+    await as(2, 'get', next).expect(404);
+    await db.exec(`
+      CREATE TABLE "BusinessProfile"(id text PRIMARY KEY,"userId" int,"businessName" text,"bizId" text);
+      CREATE TABLE "BusinessLocation"(id text PRIMARY KEY,"businessProfileId" text,"isActive" boolean,label text);
+      CREATE TABLE "BusinessEmployee"(id text PRIMARY KEY,"userId" int,"businessProfileId" text,status text);
+      CREATE TABLE "BusinessOrder"(id text PRIMARY KEY,"businessProfileId" text,"customerId" int,"orderRef" text,
+         "amountGhs" numeric(20,2),status text,"productId" text,currency text,"paymentMode" text,"escrowId" text,"createdAt" timestamp);
+      CREATE TABLE "BusinessProduct"(id text,"businessProfileId" text,"locationId" text);
+      CREATE TABLE "BusinessOrderItem"("orderId" text,"productId" text);
+      INSERT INTO "BusinessProfile" VALUES ('biz',2,'Shop','B01');
+      INSERT INTO "BusinessLocation" VALUES ('a','biz',true,'A'),('b','biz',true,'B');
+      INSERT INTO "BusinessEmployee" VALUES ('staff',3,'biz','ACTIVE');
+      INSERT INTO "BusinessOrder" SELECT x,'biz',1,x,23.40,'AWAITING_PAYMENT',NULL,'GHS','DIRECT',NULL,now()
+        FROM unnest(ARRAY['one','two','three']) x;`);
+    await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261220234000_shop_receipts/migration.sql'),'utf8'));
+    const shop=require('../services/shopReceipts');
+    const base='/shop/business/biz';
+    const order='/shop/orders/one';
+    const accept={amount:'23.40',outlet:'a'};
+    const grant={employee:'staff',outlet:'a',grant:true};
+    await as(3,'put',base+'/method').send(method).expect(403);
+    await as(2,'post',order+'/accept').send({...accept,amount:'21'}).expect(409);
+    await as(2,'post',order+'/accept').send(accept).expect(200);
+    assert.equal((await as(1,'get',order).expect(200)).body.waiting,true);
+    const {revision}= (await as(2,'put',base+'/method').send(method).expect(200)).body;
+    assert.equal((await as(1,'get',order)).body.waiting,true);
+    await client(db).$transaction(tx=>shop.approve(tx,4,'biz',revision,true));
+    assert.equal((await as(1,'get','/shop/orders/two')).body.waiting,true);
+    await as(2,'post','/shop/orders/two/accept').send({...accept,outlet:'b'}).expect(200);
+    assert.deepEqual((await as(1,'get',order)).body.record.destination,method);
+    await as(2,'put',base+'/grant').send(grant).expect(200);
+    await as(3,'get','/shop/orders/two').expect(403);
+    await as(3,'put',base+'/grant').send({...grant,outlet:'b'}).expect(403);
+    assert.equal((await as(3,'get',base).expect(200)).body.orders.length,1);
+    await as(2,'get',base).expect(200);
+    const submit=()=>as(1,'post',order+'/proof').field({revision,version:'1',sender:'Ama',amount:'23.40',
+      reference:'shop-reference',paidAt:'2026-01-01T12:00:00Z'}).attach('receipt',image,'proof.png');
+    assert.equal((await submit().expect(200)).body.record.status,'AWAITING_RECIPIENT');
+    await submit().expect(409);
+    await as(3,'get',order+'/proof').expect(200);
+    await as(2,'put',base+'/grant').send({...grant,grant:false}).expect(200);
+    await as(3,'get',order+'/proof').expect(403);
+    await as(3,'post',order+'/review').send({...confirm,checkedExternally:true}).expect(403);
+    await as(2,'post',order+'/review').send(confirm).expect(400);
+    await as(2,'post',order+'/review').send({type:'DISPUTE',version:2}).expect(400);
+    await as(2,'put',base+'/grant').send(grant).expect(200);
+    await as(3,'post',order+'/review').send({...confirm,checkedExternally:true}).expect(200);
+    const audit=(await as(2,'get',order+'/history').expect(200)).body.history.at(-1);
+    assert.equal(audit.actor,3);
+    assert.equal(audit.employee,'staff');
+    assert.equal(audit.outlet,'a');
+    assert.equal(audit.orderId,'one');
+    assert.ok(audit.created);
+    assert.equal((await shop.queue(client(db))).accounts[0].method.channel,'MOMO');
+    const thirdShop='/shop/orders/three';
+    await as(2,'post',thirdShop+'/accept').send(accept).expect(200);
+    await as(1,'post',thirdShop+'/proof').field({revision,version:'1',sender:'Ama',amount:'24.00',
+      reference:'another-transfer',paidAt:'2026-01-01T12:00:00Z'}).attach('receipt',image,'proof.png').expect(200);
+    await as(2,'post',thirdShop+'/review').send({...confirm,checkedExternally:true}).expect(400);
+    await as(2,'post',thirdShop+'/review').send({version:2,type:'DISPUTE',reason:'MORE',received:'24.00'}).expect(200);
+    assert.equal((await as(1,'get',thirdShop)).body.record.dispute.received,'24.00');
+    await as(1,'get',thirdShop+'/history').expect(403);
+    await as(3,'put',base+'/method').send(method).expect(403);
+    await as(2,'put',base+'/method').send({...method,accountNumber:'0000000009'}).expect(200);
+    assert.equal((await as(1,'get','/shop/orders/two')).body.waiting,true);
+    await assert.rejects(client(db).$transaction(tx=>shop.approve(tx,4,'biz',revision,true)));
+    assert.equal((await db.query('SELECT status FROM "BusinessOrder" WHERE id=\'one\'')).rows[0].status,'AWAITING_PAYMENT');
+    delete process.env.ENCRYPTION_KEY;
+    await as(2, 'put', '/method').send(method).expect(503);
+}
+
+const db = new PGlite();
+run(db).finally(() => db.close()).catch(err => { console.error(err); process.exitCode = 1; });
