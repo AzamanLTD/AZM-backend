@@ -641,6 +641,8 @@ enum AzmBidStatus {
 model User {
   rideSearchHistory RideSearchHistory?
   externalReceivingMethod ExternalReceivingMethod?
+  teamMessagesSent     BusinessTeamMessage[] @relation("TeamMessageSender")
+  teamMessagesReceived BusinessTeamMessage[] @relation("TeamMessageRecipient")
   id       Int    @id @default(autoincrement())
   earlyAccessSignups EarlyAccessSignup[] @relation("EarlyAccessSignups")
   savedAddresses CustomerAddress[] @relation("CustomerAddresses")
@@ -1305,6 +1307,28 @@ model BusinessConversation {
   @@index([businessProfileId])
   @@index([participantAId])
   @@index([participantBId])
+}
+
+// Private one-to-one messages between two people who work at the same business.
+// Kept apart from BusinessConversation, whose threads other staff can open.
+// Read only through services/businessOS/teamChatService.js. The database also
+// refuses a message to oneself (CHECK, SQL only, see the migration).
+model BusinessTeamMessage {
+  id                String   @id @default(uuid())
+  businessProfileId String
+  senderId          Int
+  recipientId       Int
+  requestId         String   @db.VarChar(100)
+  text              String   @db.VarChar(1000)
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  sender          User            @relation("TeamMessageSender", fields: [senderId], references: [id], onDelete: Cascade)
+  recipient       User            @relation("TeamMessageRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+
+  @@unique([senderId, requestId])
+  @@index([businessProfileId, senderId, recipientId, createdAt])
+  @@index([businessProfileId, recipientId, createdAt])
 }
 
 model Conversation {
@@ -3137,6 +3161,7 @@ model BusinessProfile {
   // Business OS relations
   employees                  BusinessEmployee[]
   businessConversations      BusinessConversation[]
+  teamMessages               BusinessTeamMessage[]
   suppliers                  Supplier[]
   purchaseOrders             PurchaseOrder[]
   stockCounts                StockCount[]

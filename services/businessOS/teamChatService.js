@@ -1,0 +1,228 @@
+// services/businessOS/teamChatService.js
+// =============================================================================
+// Private one-to-one messages between two people who work at one business.
+//
+// These live in their own table (BusinessTeamMessage). BusinessConversation is
+// not used: its threads are a shared inbox that other staff can open.
+//
+// The rules, checked again on every read and every write:
+//   - the caller is the business owner or an ACTIVE employee of it;
+//   - so is the other person;
+//   - someone limited to some outlets reaches only the owner, whole-business
+//     staff, and staff who share an outlet with them (the limits come from the
+//     same rights reader as the permission middleware).
+// A person the caller may not reach is answered exactly like one who does not
+// exist. Only the two people in a conversation can read it: every query is
+// keyed by the caller's own user id. There is no owner, manager or admin view.
+//
+// Clients see employee ids (or 'owner'), never user ids. Messages are stored by
+// user id, so if a business changes hands the new owner does not inherit the
+// previous owner's conversations.
+// =============================================================================
+'use strict';
+
+const { employeeRights } = require('../access/effectiveRights');
+
+const OWNER_ID = 'owner';
+const PAGE = 50;
+const MAX_TEXT = 1000;
+const MAX_REQUEST_ID = 100;
+
+const USER_SELECT = { select: { username: true, displayName: true, isDeleted: true } };
+const EMPLOYEE_SELECT = {
+    id: true, userId: true, businessProfileId: true, role: true, title: true, permissions: true,
+    user: USER_SELECT,
+    roleAssignments: { include: { role: true } },
+};
+const MESSAGE_SELECT = { id: true, text: true, senderId: true, createdAt: true };
+
+class TeamChatError extends Error {
+    constructor(httpStatus, code, message) {
+        super(message);
+        this.httpStatus = httpStatus;
+        this.code = code;
+    }
+}
+
+const notAllowed = () => new TeamChatError(403, 'BUSINESS_NOT_ALLOWED', 'You do not work at this business.');
+const noMember = () => new TeamChatError(404, 'TEAM_MEMBER_NOT_FOUND', 'That team member is not available.');
+
+const ownerPerson = (business) => ({
+    id: OWNER_ID, userId: business.userId, user: business.user, label: 'Owner', outletIds: null,
+});
+
+function employeePerson(row, now) {
+    return {
+        id: row.id,
+        userId: row.userId,
+        user: row.user,
+        label: (row.title && row.title.trim()) || row.role.charAt(0) + row.role.slice(1).toLowerCase(),
+        outletIds: employeeRights(row, now).outletIds, // null = every outlet
+    };
+}
+
+const isLive = (person) => Boolean(person.user) && !person.user.isDeleted;
+
+function canReach(a, b) {
+    if (a.userId === b.userId) return false;
+    if (a.outletIds === null || b.outletIds === null) return true;
+    return a.outletIds.some((id) => b.outletIds.includes(id));
+}
+
+const messageView = (row, userId) => ({
+    id: row.id,
+    text: row.text,
+    mine: row.senderId === userId,
+    createdAt: new Date(row.createdAt).toISOString(),
+});
+
+class TeamChatService {
+    constructor(prisma, { now = () => new Date() } = {}) {
+        this.prisma = prisma;
+        this.now = now;
+    }
+
+    // The business and the caller's own place in it, from their durable records.
+    async _caller(businessProfileId, userId) {
+        const business = await this.prisma.businessProfile.findUnique({
+            where: { id: businessProfileId },
+            select: { id: true, userId: true, user: USER_SELECT },
+        });
+        if (!business) throw notAllowed();
+        let me;
+        if (business.userId === userId) {
+            me = ownerPerson(business);
+        } else {
+            const row = await this.prisma.businessEmployee.findFirst({
+                where: { businessProfileId, userId, status: 'ACTIVE' },
+                select: EMPLOYEE_SELECT,
+            });
+            if (!row) throw notAllowed();
+            me = employeePerson(row, this.now());
+        }
+        if (!isLive(me)) throw notAllowed();
+        return { business, me };
+    }
+
+    // Both people of a conversation, or a refusal.
+    async _pair(businessProfileId, userId, memberId) {
+        const { business, me } = await this._caller(businessProfileId, userId);
+        let other = null;
+        if (memberId === OWNER_ID) {
+            other = ownerPerson(business);
+        } else {
+            const row = await this.prisma.businessEmployee.findFirst({
+                where: { id: memberId, businessProfileId, status: 'ACTIVE' },
+                select: EMPLOYEE_SELECT,
+            });
+            // An owner with their own employee row is reached as 'owner' only.
+            if (row && row.userId !== business.userId) other = employeePerson(row, this.now());
+        }
+        if (!other || !isLive(other) || !canReach(me, other)) throw noMember();
+        return { me, other };
+    }
+
+    async listMembers({ businessProfileId, userId }) {
+        const { business, me } = await this._caller(businessProfileId, userId);
+        const rows = await this.prisma.businessEmployee.findMany({
+            where: { businessProfileId, status: 'ACTIVE', userId: { notIn: [userId, business.userId] } },
+            select: EMPLOYEE_SELECT,
+        });
+        const now = this.now();
+        const people = [ownerPerson(business), ...rows.map((r) => employeePerson(r, now))]
+            .filter((p) => isLive(p) && canReach(me, p));
+        if (!people.length) return [];
+
+        const ids = people.map((p) => p.userId);
+        const [shifts, sent, received] = await Promise.all([
+            // The same meaning of "on duty" as the worker's own team list.
+            this.prisma.shift.findMany({
+                where: { businessProfileId, userId: { in: ids }, status: { in: ['CLOCKED_IN', 'LATE'] }, clockOutTime: null },
+                select: { userId: true },
+            }),
+            this.prisma.businessTeamMessage.groupBy({
+                by: ['recipientId'],
+                where: { businessProfileId, senderId: userId, recipientId: { in: ids } },
+                _max: { createdAt: true },
+            }),
+            this.prisma.businessTeamMessage.groupBy({
+                by: ['senderId'],
+                where: { businessProfileId, recipientId: userId, senderId: { in: ids } },
+                _max: { createdAt: true },
+            }),
+        ]);
+        const onDuty = new Set(shifts.map((s) => s.userId));
+        const last = new Map();
+        const note = (id, at) => {
+            if (at && (!last.has(id) || at > last.get(id))) last.set(id, at);
+        };
+        sent.forEach((g) => note(g.recipientId, g._max.createdAt));
+        received.forEach((g) => note(g.senderId, g._max.createdAt));
+
+        return people
+            .map((p) => ({
+                id: p.id,
+                name: p.user.displayName || p.user.username,
+                role: p.label,
+                onDuty: onDuty.has(p.userId),
+                lastMessageAt: last.has(p.userId) ? new Date(last.get(p.userId)).toISOString() : null,
+            }))
+            // Latest conversation first, then people not yet written to, by name.
+            .sort((a, b) => (b.lastMessageAt || '').localeCompare(a.lastMessageAt || '') || a.name.localeCompare(b.name));
+    }
+
+    async listMessages({ businessProfileId, userId, memberId }) {
+        const { me, other } = await this._pair(businessProfileId, userId, memberId);
+        const rows = await this.prisma.businessTeamMessage.findMany({
+            where: {
+                businessProfileId,
+                OR: [
+                    { senderId: me.userId, recipientId: other.userId },
+                    { senderId: other.userId, recipientId: me.userId },
+                ],
+            },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            take: PAGE,
+            select: MESSAGE_SELECT,
+        });
+        return rows.reverse().map((r) => messageView(r, userId));
+    }
+
+    async sendMessage({ businessProfileId, userId, memberId, text, requestId }) {
+        const body = typeof text === 'string' ? text.trim() : '';
+        // PostgreSQL text cannot hold a NUL character.
+        if (!body || body.length > MAX_TEXT || body.includes('\0')) {
+            throw new TeamChatError(400, 'INVALID_TEXT', `Write a message of 1 to ${MAX_TEXT} characters.`);
+        }
+        const key = typeof requestId === 'string' ? requestId.trim() : '';
+        if (!key || key.length > MAX_REQUEST_ID || key.includes('\0')) {
+            throw new TeamChatError(400, 'INVALID_REQUEST_ID', `requestId must be 1 to ${MAX_REQUEST_ID} characters.`);
+        }
+        const { me, other } = await this._pair(businessProfileId, userId, memberId);
+
+        const earlier = () => this.prisma.businessTeamMessage.findUnique({
+            where: { senderId_requestId: { senderId: me.userId, requestId: key } },
+            select: { ...MESSAGE_SELECT, businessProfileId: true, recipientId: true },
+        });
+        let row = await earlier();
+        if (!row) {
+            try {
+                const created = await this.prisma.businessTeamMessage.create({
+                    data: { businessProfileId, senderId: me.userId, recipientId: other.userId, requestId: key, text: body },
+                    select: MESSAGE_SELECT,
+                });
+                return messageView(created, userId);
+            } catch (err) {
+                if (!err || err.code !== 'P2002') throw err;
+                row = await earlier(); // the same request arrived twice at once
+                if (!row) throw err;
+            }
+        }
+        if (row.businessProfileId !== businessProfileId || row.recipientId !== other.userId || row.text !== body) {
+            throw new TeamChatError(409, 'REQUEST_ID_REUSED', 'This requestId was already used for a different message. Nothing was sent.');
+        }
+        return messageView(row, userId);
+    }
+}
+
+module.exports = { TeamChatService, TeamChatError, OWNER_ID };
