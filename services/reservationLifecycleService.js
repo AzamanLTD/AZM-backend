@@ -8,6 +8,7 @@
 // through inverted locks and exactly one economic fact can win.
 // =============================================================================
 
+const { occupyAssignedRoom } = require('./occupyAssignedRoom');
 const { REFUND_CAUSE, refundsFeeNow } = require('./feeRefundPolicy');
 const { isPaidStay, noShowCutoff } = require('./paidStayPolicy');
 const { bookingTerms, cancellationShareBps } = require('./stayPenaltyTerms');
@@ -318,11 +319,14 @@ const checkInReservation = async (prisma, { reservationId, businessProfileId, re
             throw fail('ESCROW_ECONOMIC_CONFLICT', `Escrow is already ${escrow.status}.`);
         }
 
-        return claimReservation(tx, {
+        const at = new Date();
+        const checkedIn = await claimReservation(tx, {
             reservationId,
             from: ['CONFIRMED'],
-            data: { status: 'CHECKED_IN', checkedInAt: new Date() },
+            data: { status: 'CHECKED_IN', checkedInAt: at },
         });
+        await occupyAssignedRoom(tx, reservation, at);
+        return checkedIn;
     }, { onConverge: refuseIfConverged });
 };
 
