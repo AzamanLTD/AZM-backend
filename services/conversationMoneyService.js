@@ -928,7 +928,7 @@ class ConversationMoneyService {
             const otherId = outcome.ticket.requesterId === userId ? outcome.ticket.counterpartyId : outcome.ticket.requesterId;
             this.io.to(`personal_${_roomHash(userId, otherId)}`)
                 .emit('new_personal_message', this._formatMessage(outcome.message, outcome.ticket));
-            this.io.to('admin_spy_room').emit('escrow_disputed', {
+            this.io.to('admin_ops_room').emit('escrow_disputed', {
                 conversationId, messageId, userId, reason: reason || 'No reason provided',
             });
         }

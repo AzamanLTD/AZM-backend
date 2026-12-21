@@ -150,7 +150,12 @@ function mountRoutes(app, {
     app.use('/api/business-os', financialLimiter, businessOSReadiness, require('../../routes/businessOSPosRoutes'));
     app.use('/api/business-os', generalLimiter, businessOSReadiness, require('../../routes/businessOSKioskRoutes'));
     app.use('/api/business-os', generalLimiter, businessOSReadiness, require('../../routes/businessOSRoutes'));
-    app.use('/api/developer', generalLimiter, require('../../routes/developerRoutes'));
+    // routes/developerRoutes.js (/api/developer: API keys and webhooks) is not
+    // mounted. It checked only that the caller was signed in, never whose
+    // business a key or webhook belonged to: any user could read every
+    // business's webhook secrets and point any business's events at their
+    // own URL. No client calls it. Mount it again only with the business
+    // resolved from the caller (resolveBusinessActor) and a permission.
     app.use('/api/qr', generalLimiter, require('../../routes/qrRoutes'));
     app.use('/api/storefront', generalLimiter, require('../../routes/storefrontCheckoutReadinessRoutes'));
     app.use('/api/storefront', generalLimiter, require('../../routes/storefrontCheckoutIntegrityRoutes'));

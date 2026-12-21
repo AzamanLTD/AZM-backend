@@ -96,7 +96,7 @@ class CfoWorker {
 
                 // Broadcast to all connected admin clients in real time
                 if (this.io) {
-                    this.io.emit('admin_alert', {
+                    this.io.to('admin_ops_room').emit('admin_alert', {
                         type:            'HOT_WALLET_LOW',
                         hotWalletBalance,
                         threshold:       MATIC_ALERT_THRESHOLD,

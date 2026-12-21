@@ -531,7 +531,9 @@ exports.reactToMessage = async (req, res) => {
         const userId = req.user.id;
 
         const msg = await prisma.directMessage.findUnique({ where: { id } });
-        if (!msg) return res.status(404).json({ error: 'Not found' });
+        // Only the two people in the chat react to its messages (the answer
+        // carries the reactions map); anyone else is answered as not found.
+        if (!msg || (msg.senderId !== userId && msg.receiverId !== userId)) return res.status(404).json({ error: 'Not found' });
 
         const reactions = msg.reactions || {};
         const list = reactions[emoji] || [];

@@ -5,6 +5,10 @@
 // route/trip management, and live manifests.
 // =============================================================================
 
+// The driver beside an assignment: the drivers page reads user.username,
+// title and id. Never the PIN hash, pay or contacts.
+const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT } = require('./employeeFields');
+
 const _status = (err, statusCode, code) => Object.assign(err, { statusCode, ...(code ? { code } : {}) });
 const _withStatus = async (fn) => {
     try { return await fn(); } catch (err) {
@@ -92,7 +96,7 @@ class TransitOpsService {
                 role,
             },
             include: {
-                employee: { include: { user: { select: { username: true } } } },
+                employee: { select: EMPLOYEE_PEER_SELECT },
                 trip: true,
                 vehicle: true,
             },
@@ -110,7 +114,7 @@ class TransitOpsService {
         return this.prisma.driverAssignment.findMany({
             where,
             include: {
-                employee: { include: { user: { select: { username: true, email: true } } } },
+                employee: { select: EMPLOYEE_PEER_SELECT },
                 trip: true,
                 vehicle: true,
             },
@@ -147,7 +151,9 @@ class TransitOpsService {
             include: {
                 trip: true,
                 vehicle: true,
+                // The caller's own employee record: all but the PIN hash.
                 employee: {
+                    omit: OWN_EMPLOYEE_OMIT,
                     include: {
                         businessProfile: { select: { businessName: true, logoUrl: true } },
                     },

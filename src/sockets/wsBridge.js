@@ -14,7 +14,7 @@
 //
 // Event mapping (Android → Backend):
 //   authenticate         → (auth already done via query param)
-//   message:send        → send_personal_message / send_group_message
+//   message:send        → persisted here, in a conversation the sender is in
 //   message:read        → mark_messages_read
 //   typing:start        → typing_personal { isTyping: true }
 //   typing:stop         → typing_personal { isTyping: false }
@@ -242,17 +242,28 @@ function createWsBridge(server, deps) {
                     // ── message:read → mark messages as read ──
                     case 'message:read': {
                         const { conversationId, messageIds } = payload || {};
-                        if (!conversationId || !messageIds?.length) return;
+                        if (!conversationId || !Array.isArray(messageIds) || !messageIds.length) return;
+
+                        // Only a participant marks a conversation's messages
+                        // read, and only the messages others sent in it:
+                        // anyone could flip any conversation's messages to
+                        // read and send read receipts to their senders.
+                        const readConv = await prisma.conversation.findUnique({
+                            where: { id: conversationId },
+                            include: { participants: { select: { id: true } } }
+                        });
+                        if (!readConv || !readConv.participants.some(p => p.id === parseInt(userId))) return;
 
                         // Update message statuses in DB
                         await prisma.message.updateMany({
-                            where: { id: { in: messageIds }, conversationId },
+                            where: { id: { in: messageIds }, conversationId, senderId: { not: parseInt(userId) } },
                             data: { status: 'read' }
                         });
 
-                        // Notify the original sender(s) that their messages were read
+                        // Notify the original sender(s) that their messages
+                        // were read (only messages in this conversation).
                         const messages = await prisma.message.findMany({
-                            where: { id: { in: messageIds } },
+                            where: { id: { in: messageIds }, conversationId },
                             select: { id: true, senderId: true }
                         });
 
@@ -283,7 +294,9 @@ function createWsBridge(server, deps) {
                             where: { id: conversationId },
                             include: { participants: true }
                         });
-                        if (!conv) return;
+                        // Only a participant shows typing in a conversation;
+                        // anyone could show "typing" in any conversation.
+                        if (!conv || !conv.participants.some(p => p.id === parseInt(userId))) return;
 
                         const isTyping = type === 'typing:start';
 

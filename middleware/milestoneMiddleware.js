@@ -84,7 +84,7 @@ const checkMilestones = async (userId, tradeId) => {
                         totalVolume,
                     });
 
-                    io.emit('admin_alert', {
+                    io.to('admin_ops_room').emit('admin_alert', {
                         type: 'DISCOUNT_APPROVAL_REQUEST',
                         userId: parseInt(userId),
                         badgeId: badge.id,

@@ -378,7 +378,8 @@ async function getHistory(prisma, businessProfileId, limit = 20) {
     where: { businessProfileId },
     orderBy: { version: 'desc' },
     take: Math.min(limit, 100),
-    include: { theme: true },
+    // A version has no theme relation, only its themeId (sent with the row);
+    // `include: { theme: true }` made every history read fail with a 400.
   });
 }
 

@@ -31,7 +31,14 @@ const ORDER_INCLUDE = {
     customer: { select: { id: true, username: true, profilePictureUrl: true, azamanId: true } },
     product: { select: { id: true, name: true, slug: true, imageUrls: true } },
     escrow: { select: { id: true, status: true, amountUsdc: true, feeUsdc: true, fundedAt: true, settledAt: true, payerSatisfied: true, payeeSatisfied: true } },
-    ticket: { select: { id: true, name: true, status: true } }
+    ticket: { select: { id: true, name: true, status: true } },
+    // The order's lines (cart checkout writes one BusinessOrderItem per
+    // product). Order reads left them out, so a multi-item order showed no
+    // items. A legacy single-product order has none and keeps `product`.
+    items: {
+        select: { id: true, productId: true, name: true, unitPrice: true, quantity: true, notes: true, lineTotal: true },
+        orderBy: { createdAt: 'asc' },
+    },
 };
 
 const _ESCROW_TO_ORDER = {
@@ -93,8 +100,13 @@ const _getRevenueByDay = async (prisma, businessProfileId) => {
     //    skipped. The per-order reader refuses such a row outright, and this
     //    series refuses with it: two different answers to "what is this row
     //    worth" is how a chart quietly disagrees with a total.
+    //  - a sale counts on the day it COMPLETED (completedAt, written with the
+    //    COMPLETED status), not the day it was placed: an order placed on the
+    //    1st and completed on the 5th is the 5th's revenue. A completed row
+    //    with no completedAt (written before it was recorded) counts on the
+    //    day it was placed, the only date it has.
     const rows = await prisma.$queryRaw`
-        SELECT DATE_TRUNC('day', "createdAt") AS date,
+        SELECT DATE_TRUNC('day', COALESCE("completedAt", "createdAt")) AS date,
                COALESCE(SUM(CASE WHEN "currency" = 'GHS' THEN "amountGhs" ELSE 0 END), 0)::text AS ghs,
                COUNT(*) FILTER (WHERE "currency" = 'GHS') AS ghs_count,
                COALESCE(SUM(CASE WHEN ("currency" IS NULL OR "currency" = 'USDC') THEN "amountUsdc" ELSE 0 END), 0)::text AS usdc,
@@ -107,7 +119,7 @@ const _getRevenueByDay = async (prisma, businessProfileId) => {
         FROM "BusinessOrder"
         WHERE "businessProfileId" = ${businessProfileId}
           AND status = 'COMPLETED'
-          AND "createdAt" >= ${from}
+          AND COALESCE("completedAt", "createdAt") >= ${from}
         GROUP BY 1
         ORDER BY 1 ASC
     `;
@@ -544,7 +556,10 @@ const getBusinessStats = async (prisma, { businessProfileId }) => {
         headline,
         revenueBasis: 'PER_CURRENCY',
         avgOrderValueByCurrency: averageOrderValue(revenue),
-        avgOrderValue: completedOrders > 0 ? totalRevenue / completedOrders : 0,
+        // Legacy USDC scalar: USDC revenue over the completed USDC orders.
+        // It divided by every completed order, cedi ones included, so a
+        // merchant taking cedis saw their USDC average shrink.
+        avgOrderValue: revenue.counts.USDC > 0 ? totalRevenue / revenue.counts.USDC : 0,
         recentOrders,
         revenueByDay,
         revenueByDayBasis: 'PER_CURRENCY',

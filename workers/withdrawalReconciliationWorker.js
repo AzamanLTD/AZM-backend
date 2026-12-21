@@ -751,7 +751,7 @@ class WithdrawalReconciliationWorker {
                     this.io.to(`user_${withdrawal.userId}`).emit('withdrawal_settled', isNativeGhs
                         ? { reference, status: 'FAILED', currency: 'GHS', amountGhs: refundedAmount, refundedGhs: refundedAmount, destinationType: withdrawal.payoutMethod || 'MOMO' }
                         : { reference, status: 'FAILED', amount: withdrawal.amount, refunded: refundedAmount });
-                    this.io.emit('admin_alert', {
+                    this.io.to('admin_ops_room').emit('admin_alert', {
                         type: 'WITHDRAWAL_AUTO_REVERSED', reference, userId: withdrawal.userId,
                         amountUsdc: withdrawal.amount,
                         reason: statusResp.reason || 'provider_async_failure',
@@ -786,7 +786,7 @@ class WithdrawalReconciliationWorker {
                 );
                 logger.error(`[WithdrawalReconciliation] CRITICAL: reverseFiatWithdrawal failed for ${reference}:`, revErr.message);
                 if (this.io) {
-                    this.io.emit('admin_alert', {
+                    this.io.to('admin_ops_room').emit('admin_alert', {
                         type: 'WITHDRAWAL_REVERSAL_FAILED', reference, userId: withdrawal.userId,
                         amountUsdc: withdrawal.amount,
                         mtnReason: statusResp.reason || null,

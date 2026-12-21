@@ -308,6 +308,14 @@ exports.getMarketplaceAds = async (req, res) => {
             });
         }
 
+        // The vendor's payment details are read above only to score matches.
+        // This list needs no sign-in, so they are never sent.
+        ads = ads.map((ad) => {
+            if (!ad.vendor || !('paymentDetails' in ad.vendor)) return ad;
+            const { paymentDetails: _details, ...vendor } = ad.vendor;
+            return { ...ad, vendor };
+        });
+
         const envelope = buildPageEnvelope(ads, take, mode, page);
         // AI mode is fundamentally single-page: the scorer re-ranks every
         // request, so the same ad can appear on multiple pages or none at

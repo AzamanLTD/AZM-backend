@@ -39,6 +39,8 @@ const waitForSerializableRetry = (attempt) => new Promise((resolve) => {
 // r39/P1: replaced by exactMoneyEq / exactHoursEq — see above.
 
 const { calculatePayroll, toDecimal } = require('../../utils/payrollMath');
+// The employee beside a payroll record answer: never the PIN hash or contacts.
+const { EMPLOYEE_PEER_SELECT } = require('./employeeFields');
 
 class PayrollService {
     constructor(prisma) { this.prisma = prisma; }
@@ -276,7 +278,7 @@ class PayrollService {
                         // §8 accrued/withdrawn state resets exactly once, only on
                         // successful final settlement (zero-net included).
                         await tx.businessEmployee.update({ where: { id: payroll.employeeId }, data: { accruedWages: new Prisma.Decimal(0), withdrawnEarly: new Prisma.Decimal(0) } });
-                        return tx.payrollRecord.findUnique({ where: { id: payrollId }, include: { employee: true } });
+                        return tx.payrollRecord.findUnique({ where: { id: payrollId }, include: { employee: { select: EMPLOYEE_PEER_SELECT } } });
                     }
 
                     // Guarded treasury debit — the business cannot overdraw:
@@ -364,7 +366,7 @@ class PayrollService {
                     // §8 accrued/withdrawn state resets exactly once, only after
                     // every financial and accounting write above succeeded.
                     await tx.businessEmployee.update({ where: { id: payroll.employeeId }, data: { accruedWages: new Prisma.Decimal(0), withdrawnEarly: new Prisma.Decimal(0) } });
-                    return tx.payrollRecord.findUnique({ where: { id: payrollId }, include: { employee: true } });
+                    return tx.payrollRecord.findUnique({ where: { id: payrollId }, include: { employee: { select: EMPLOYEE_PEER_SELECT } } });
                 }, { isolationLevel: 'Serializable' });
             } catch (error) {
                 if (!isSerializableConflict(error) || attempt === SERIALIZABLE_RETRY_LIMIT - 1) {
@@ -396,7 +398,7 @@ class PayrollService {
         if (period) where.period = period;
         if (employeeId) where.employeeId = employeeId;
         if (status) where.status = status;
-        return this.prisma.payrollRecord.findMany({ where, include: { employee: { include: { user: { select: { username: true, email: true } } } } }, orderBy: { period: 'desc' } });
+        return this.prisma.payrollRecord.findMany({ where, include: { employee: { select: EMPLOYEE_PEER_SELECT } }, orderBy: { period: 'desc' } });
     }
 
     async getPayrollSummary(businessProfileId, period) {

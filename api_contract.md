@@ -1304,7 +1304,8 @@ via `npm run release` and via the boot-time `infra/autoRelease.js` chain
 - `balance_room_<id>`      — granular balance updates (drives the Hologram)
 - `trade_<id>`             — escrow chat + trade lifecycle
 - `personal_<sha256>`      — V2 personal P2P chat hash
-- `admin_spy_room`         — admin spy-glass mirror
+- `admin_ops_room`         — operational admin events (`admin_alert`, `escrow_*`, `vendor_application_new`, `approval_completed`, trade timer events); every verified admin joins it on `join_admin_spy`
+- `admin_spy_room`         — admin spy-glass mirror: copies of trade and personal chat messages; joined on `join_admin_spy` only by an admin holding `messages.view`
 
 ### Server → client events
 - `balance_update`         — `{ availableBalance, escrowLockedBalance, vendorUnallocatedBalance, disputeEscrowBalance, azmBalance }`

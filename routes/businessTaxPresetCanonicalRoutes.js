@@ -43,7 +43,12 @@ function wrap(handler) {
 
 router.use(protect, protectActive);
 
-router.get('/tax-presets', wrap(async (req, res) => {
+// Reading the presets is part of invoicing: staff who make or read invoices
+// need them. This route had no permission check, so the business was looked
+// up by the caller's ownership only and staff got 404. requirePermission
+// resolves the business for the owner, staff holding one of these rights and
+// a scoped admin, and sets req.businessProfileId.
+router.get('/tax-presets', requirePermission(['invoices.view', 'invoices.manage', 'settings.manage']), wrap(async (req, res) => {
     const bpId = await getBusinessProfileId(req);
     const presets = await listTaxPresets(req.app.get('prisma'), bpId);
     res.json({ success: true, presets });

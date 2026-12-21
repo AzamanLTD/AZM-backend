@@ -10,6 +10,7 @@
 const express = require('express');
 const request = require('supertest');
 const jwt = require('jsonwebtoken');
+const bcrypt = require('bcryptjs');
 
 const hasDb = !!process.env.TEST_DATABASE_URL;
 const describeOrSkip = hasDb ? describe : describe.skip;
@@ -50,7 +51,7 @@ describeOrSkip('money settings route authority (real PostgreSQL)', () => {
     const mkAssigned = async (assignedRole) => {
         const u = uniq();
         const user = await prisma.user.create({
-            data: { username: `ms_${u}`, email: `ms_${u}@test.local`, password: 'x', role: 'ADMIN' },
+            data: { username: `ms_${u}`, email: `ms_${u}@test.local`, password: PASSWORD_HASH, role: 'ADMIN' },
         });
         await prisma.adminRoleAssignment.create({ data: { userId: user.id, role: assignedRole } });
         return user;
@@ -58,11 +59,15 @@ describeOrSkip('money settings route authority (real PostgreSQL)', () => {
     const mkLegacyAdmin = async () => {
         const u = uniq();
         return prisma.user.create({
-            data: { username: `msl_${u}`, email: `msl_${u}@test.local`, password: 'x', role: 'ADMIN' },
+            data: { username: `msl_${u}`, email: `msl_${u}@test.local`, password: PASSWORD_HASH, role: 'ADMIN' },
         });
     };
+    // A money-setting write needs a second factor (require2FA). These admins
+    // have no authenticator, so they confirm with their password.
+    const PASSWORD = 'Confirm-Pass-1';
+    const PASSWORD_HASH = bcrypt.hashSync(PASSWORD, 4);
     const bearer = (user) => `Bearer ${jwt.sign({ id: user.id, role: 'ADMIN', tokenVersion: 0 }, JWT_SECRET)}`;
-    const body = { value: 120, note: 'authority test' };
+    const body = { value: 120, note: 'authority test', password: PASSWORD };
     const revisions = () => prisma.adminMoneySettingRevision.count();
 
     const URL_BASE = '/api/admin/money-settings';
@@ -80,6 +85,16 @@ describeOrSkip('money settings route authority (real PostgreSQL)', () => {
         const res = await request(app).put(`${URL_BASE}/quoteTtl.payment_topup`).set('Authorization', bearer(finance)).send(body);
         expect(res.status).toBeLessThan(300);
         expect(await revisions()).toBe(1);
+    });
+
+    it('a write without the second factor is refused — and nothing is stored', async () => {
+        const finance = await mkAssigned('FINANCE_ADMIN');
+        const noFactor = await request(app).put(`${URL_BASE}/quoteTtl.payment_topup`).set('Authorization', bearer(finance)).send({ value: 120, note: 'no second factor' });
+        expect(noFactor.status).toBe(401);
+        expect(noFactor.body.code).toBe('PASSWORD_REQUIRED');
+        const wrong = await request(app).put(`${URL_BASE}/quoteTtl.payment_topup`).set('Authorization', bearer(finance)).send({ value: 120, note: 'wrong', password: 'not-it' });
+        expect(wrong.status).toBe(401);
+        expect(await revisions()).toBe(0);
     });
 
     it('READ_ONLY_ADMIN may read but CANNOT write — and nothing is stored', async () => {
@@ -119,14 +134,14 @@ describeOrSkip('money settings route authority (real PostgreSQL)', () => {
 
     it('legacy ADMIN retains access (existing fallback policy, asserted so it is reviewable)', async () => {
         const legacy = await mkLegacyAdmin();
-        const res = await request(app).put(`${URL_BASE}/stepUpThresholdGhs`).set('Authorization', bearer(legacy)).send({ value: '25.00', note: 'legacy admin' });
+        const res = await request(app).put(`${URL_BASE}/stepUpThresholdGhs`).set('Authorization', bearer(legacy)).send({ value: '25.00', note: 'legacy admin', password: PASSWORD });
         expect(res.status).toBeLessThan(300);
         expect(await revisions()).toBe(1);
     });
 
     it('the owner-resolved headline mode cannot be flipped by FINANCE_ADMIN over HTTP', async () => {
         const finance = await mkAssigned('FINANCE_ADMIN');
-        const res = await request(app).put(`${URL_BASE}/balanceHeadlineMode`).set('Authorization', bearer(finance)).send({ value: 'NATIVE_ONLY', note: 'try to reverse' });
+        const res = await request(app).put(`${URL_BASE}/balanceHeadlineMode`).set('Authorization', bearer(finance)).send({ value: 'NATIVE_ONLY', note: 'try to reverse', password: PASSWORD });
         expect(res.status).toBe(409);
         expect(res.body.code).toBe('MONEY_SETTING_OWNER_RESOLVED');
         expect(await revisions()).toBe(0);

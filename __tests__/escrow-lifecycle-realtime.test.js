@@ -70,7 +70,7 @@ describe('escrowService fundEscrow realtime convergence', () => {
         expect(emit).toHaveBeenCalledTimes(3);
         expect(io.to).toHaveBeenNthCalledWith(1, 'user_11');
         expect(io.to).toHaveBeenNthCalledWith(2, 'user_22');
-        expect(io.to).toHaveBeenNthCalledWith(3, 'admin_spy_room');
+        expect(io.to).toHaveBeenNthCalledWith(3, 'admin_ops_room');
         expect(emit).toHaveBeenCalledWith('escrow_funded', expect.objectContaining({
             escrowId: 'escrow-1', ticketId: 'ticket-1', status: 'FUNDED',
         }));
@@ -250,7 +250,7 @@ describe('escrowService _releaseEscrow realtime convergence (settled)', () => {
         expect(emit).toHaveBeenCalledTimes(3);
         expect(io.to).toHaveBeenNthCalledWith(1, 'user_11');
         expect(io.to).toHaveBeenNthCalledWith(2, 'user_22');
-        expect(io.to).toHaveBeenNthCalledWith(3, 'admin_spy_room');
+        expect(io.to).toHaveBeenNthCalledWith(3, 'admin_ops_room');
         expect(emit).toHaveBeenCalledWith('escrow_settled', expect.objectContaining({
             escrowId: 'escrow-5', status: 'SETTLED',
         }));

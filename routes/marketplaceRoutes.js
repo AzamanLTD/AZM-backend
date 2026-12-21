@@ -45,6 +45,11 @@ const { idempotency } = require('../middleware/idempotency');
 router.get('/reservations/:id/checkin-qr', protect, ctrl.generateCheckInQR);
 router.post('/business/checkin', protect, ctrl.businessCheckIn);
 
+// The business's own trip list must be registered before /business/:bizId,
+// which takes any single segment: GET /business/trips was answered as
+// bizId "trips" (404 "Business not found.") and never reached its handler.
+router.get('/business/trips', protect, ctrl.listMyTransitTrips);
+
 // ── Public category business detail ──────────────────────────────────────────
 // Backwards-compatible marketplace contract consumed by the Flutter vertical
 // experiences. Hotel detail includes the authoritative HotelRoom inventory.
@@ -97,7 +102,7 @@ router.get('/business/:id/stories', protect, ctrl.getBusinessStories);
 router.patch('/business/penalty-policy', protect, ctrl.setPenaltyPolicy);
 
 // ── Transit Trip + Seat Map Management (business portal) ─────────────────────
-router.get('/business/trips', protect, ctrl.listMyTransitTrips);
+// (GET /business/trips is registered above, before /business/:bizId.)
 router.post('/business/trips', protect, ctrl.createTransitTrip);
 router.patch('/business/trips/:id', protect, ctrl.updateTransitTrip);
 router.delete('/business/trips/:id', protect, ctrl.deleteTransitTrip);

@@ -99,6 +99,7 @@ Those enforced flows are exactly:
 | Role provisioning (`GET /admins`, `POST /admins/:id/role`, `POST /admins/:id/deprovision`) | `controllers/adminRoleAdminController.js` |
 | Legacy migration **tranche 1** — per-endpoint effective-role permission gates (`requireEffectivePermission`) on the consolidated command center's money/privilege mutations | `middleware/requireEffectivePermission.js`, wired in `routes/adminRoutes.js` and `routes/financeRoutes.js` |
 | Legacy migration **tranche 2** — remaining `adminRoutes` mutations + reads: fee-profile CRUD, platform settings, risk tiers, trade-account approvals, dispute/escrow-dispute resolution, business KYB, business suspend/delete, chat injection, the `/profits/liquidate` alias, and the admin read surfaces | `middleware/requireEffectivePermission.js`, wired in `routes/adminRoutes.js` |
+| The caller's own effective admin role and permissions (`GET /api/admin/me/permissions`), resolved in the route itself | `routes/adminRoutes.js` (`resolveEffectiveAdminRole`) |
 
 Tranche 1 covers exactly these operations (endpoint → required catalog
 permission, OR-composed where noted):
@@ -181,16 +182,20 @@ Operational consequences:
 
 ### Legacy surfaces still OUTSIDE authoritative specialized-role enforcement
 
-> **Migration in progress (tranches 1 and 2 landed):** the two files below
-> carry per-endpoint authoritative gates on their tranche-1 and tranche-2
-> operations (see the enforced-flows table above) — `routes/adminRoutes.js`
-> and `routes/financeRoutes.js`. What remains ungated inside them is now
-> narrow and enumerated: the 2FA self-service routes, `GET /businesses`, the
-> marketplace-business reads, and `GET /payment-providers/health` (all in
-> `adminRoutes.js`). Every other file in this inventory is still claim-gated
-> only. The files stay listed here because the router-level claim gate
-> remains their outer boundary; the authoritative enforcement inside them is
-> per-endpoint, not file-wide.
+> **Migration in progress (tranches 1 and 2 landed):** `routes/financeRoutes.js`
+> (listed below) carries per-endpoint authoritative gates on its tranche-1
+> operation (see the enforced-flows table above); it stays listed because the
+> router-level claim gate remains its outer boundary and the authoritative
+> enforcement inside it is per-endpoint, not file-wide.
+>
+> `routes/adminRoutes.js` is **no longer listed**: besides its tranche-1 and
+> tranche-2 per-endpoint gates it now resolves the effective admin role
+> itself (`GET /api/admin/me/permissions` calls `resolveEffectiveAdminRole`),
+> so it is not a claim-only file. Its router-level `adminOnly` claim gate is
+> still its outer boundary, and what remains ungated inside it is narrow and
+> enumerated: the 2FA self-service routes, `GET /businesses`, the
+> marketplace-business reads, and `GET /payment-providers/health`. Every file
+> in the inventory below is still claim-gated only.
 
 Route files gated only by `protect` + `isAdmin`-style claim checks (no
 effective-role resolution). This inventory is maintained and versioned with
@@ -200,7 +205,6 @@ from the codebase:
 
 - `routes/adminChatRoutes.js`
 - `routes/adminDineInRoutes.js`
-- `routes/adminRoutes.js`
 - `routes/adminStatsRoutes.js`
 - `routes/adminStorefrontRoutes.js`
 - `routes/adminSusuRoutes.js`

@@ -43,8 +43,10 @@ async function authorizeDirect(prisma, messageId, userId) {
 async function authorizeGroup(prisma, messageId, userId) {
     const msg = await prisma.groupMessage.findUnique({ where: { id: messageId } });
     if (!msg) return null;
+    // A removed member (removedAt set: removal is a soft delete) is no longer
+    // in the group.
     const member = await prisma.groupMember.findFirst({
-        where: { groupId: msg.groupId, userId },
+        where: { groupId: msg.groupId, userId, removedAt: null },
     });
     if (!member) return null;
     return msg;
@@ -146,15 +148,17 @@ exports.searchMessages = async (req, res) => {
 
         // Search GroupMessages (where user is a member)
         if (context === 'all' || context === 'group') {
-            const groupIds = [];
+            // Only groups the caller is a member of now. A conversationId
+            // narrows the search to that group, and only if they are in it:
+            // it used to be searched as given, so anyone who knew a group's
+            // id could read its messages.
+            const memberships = await prisma.groupMember.findMany({
+                where: { userId, removedAt: null },
+                select: { groupId: true },
+            });
+            let groupIds = memberships.map(m => m.groupId);
             if (conversationId && context === 'group') {
-                groupIds.push(conversationId);
-            } else {
-                const memberships = await prisma.groupMember.findMany({
-                    where: { userId },
-                    select: { groupId: true },
-                });
-                groupIds.push(...memberships.map(m => m.groupId));
+                groupIds = groupIds.filter((g) => g === conversationId);
             }
 
             if (groupIds.length > 0) {
@@ -330,9 +334,9 @@ exports.getStarredMessages = async (req, res) => {
             });
         }
 
-        // Starred GroupMessages
+        // Starred GroupMessages (groups the caller is still a member of)
         const memberships = await prisma.groupMember.findMany({
-            where: { userId },
+            where: { userId, removedAt: null },
             select: { groupId: true },
         });
         const groupIds = memberships.map(m => m.groupId);
@@ -517,7 +521,7 @@ exports.forwardMessage = async (req, res) => {
         } else if (toContext === 'group') {
             // Verify membership
             const membership = await prisma.groupMember.findFirst({
-                where: { groupId: toConversationId, userId },
+                where: { groupId: toConversationId, userId, removedAt: null },
             });
             if (!membership) {
                 return res.status(403).json({ success: false, message: 'Not a member of target group' });

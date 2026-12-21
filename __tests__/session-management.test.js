@@ -78,6 +78,18 @@ describe('Session Management: listSessions', () => {
     expect(res.body.sessions[2].device).toBe('Unknown device');
   });
 
+  test('lists sessions by an opaque handle, never by the refresh token itself', async () => {
+    // A refresh token's id IS the token: listing it handed out live sessions.
+    mockPrisma.refreshToken.findMany.mockResolvedValue([
+      { id: 'tok-live-secret', userAgent: null, ipAddress: null, createdAt: new Date(), expiresAt: new Date() },
+    ]);
+    const res = mockRes();
+    await sessionController.listSessions(mockReq(), res);
+    expect(JSON.stringify(res.body)).not.toContain('tok-live-secret');
+    expect(res.body.sessions[0].id).toBe(sessionController._sessionHandle('tok-live-secret'));
+    expect(res.body.sessions[0].id).toMatch(/^[0-9a-f]{32}$/);
+  });
+
   test('returns empty list when no active sessions', async () => {
     mockPrisma.refreshToken.findMany.mockResolvedValue([]);
     const res = mockRes();
@@ -125,42 +137,56 @@ describe('Session Management: revokeAllSessions', () => {
 describe('Session Management: revokeSession', () => {
   beforeEach(() => jest.clearAllMocks());
 
+  // Sessions are revoked by the handle the list shows, looked up among the
+  // caller's own tokens only.
+  const handle = (id) => sessionController._sessionHandle(id);
+
   test('revokes a session that belongs to the user', async () => {
-    mockPrisma.refreshToken.findUnique.mockResolvedValue({
-      userId: 1,
-      revokedAt: null,
-    });
-    mockPrisma.refreshToken.update.mockResolvedValue({ id: 'tok-1' });
+    mockPrisma.refreshToken.findMany.mockResolvedValue([
+      { id: 'tok-0' },
+      { id: 'tok-1' },
+    ]);
+    mockPrisma.refreshToken.updateMany.mockResolvedValue({ count: 1 });
 
     const res = mockRes();
     await sessionController.revokeSession(
-      mockReq({ params: { id: 'tok-1' } }),
+      mockReq({ params: { id: handle('tok-1') } }),
       res
     );
 
     expect(res.statusCode).toBe(200);
     expect(res.body.success).toBe(true);
     expect(res.body.message).toBe('Session revoked.');
+    expect(mockPrisma.refreshToken.updateMany).toHaveBeenCalledWith({ where: { id: 'tok-1', userId: 1, revokedAt: null }, data: { revokedAt: expect.any(Date) } });
+  });
+
+  test('reads only the caller\'s live sessions, not every refresh token the account ever had', async () => {
+    mockPrisma.refreshToken.findMany.mockResolvedValue([{ id: 'tok-1' }]);
+    mockPrisma.refreshToken.updateMany.mockResolvedValue({ count: 1 });
+    await sessionController.revokeSession(mockReq({ params: { id: handle('tok-1') } }), mockRes());
+    const { where } = mockPrisma.refreshToken.findMany.mock.calls[0][0];
+    expect(where).toEqual({ userId: 1, revokedAt: null, expiresAt: { gt: expect.any(Date) } });
+    expect(where.expiresAt.gt.getTime()).toBeGreaterThan(Date.now() - 60 * 1000);
   });
 
   test('returns 404 when session belongs to another user', async () => {
-    mockPrisma.refreshToken.findUnique.mockResolvedValue({
-      userId: 999, // different user
-      revokedAt: null,
-    });
+    // Only the caller's own tokens are searched; another user's handle
+    // matches none of them.
+    mockPrisma.refreshToken.findMany.mockResolvedValue([{ id: 'tok-mine', revokedAt: null }]);
 
     const res = mockRes();
     await sessionController.revokeSession(
-      mockReq({ params: { id: 'tok-1' } }),
+      mockReq({ params: { id: handle('tok-someone-else') } }),
       res
     );
 
     expect(res.statusCode).toBe(404);
     expect(res.body.message).toBe('Session not found.');
+    expect(mockPrisma.refreshToken.update).not.toHaveBeenCalled();
   });
 
   test('returns 404 when session does not exist', async () => {
-    mockPrisma.refreshToken.findUnique.mockResolvedValue(null);
+    mockPrisma.refreshToken.findMany.mockResolvedValue([]);
 
     const res = mockRes();
     await sessionController.revokeSession(
@@ -171,34 +197,41 @@ describe('Session Management: revokeSession', () => {
     expect(res.statusCode).toBe(404);
   });
 
-  test('returns success when already revoked (idempotent)', async () => {
-    mockPrisma.refreshToken.findUnique.mockResolvedValue({
-      userId: 1,
-      revokedAt: new Date(), // already revoked
-    });
+  test('a raw refresh token id is not a handle', async () => {
+    mockPrisma.refreshToken.findMany.mockResolvedValue([{ id: 'tok-1', revokedAt: null }]);
+    const res = mockRes();
+    await sessionController.revokeSession(mockReq({ params: { id: 'tok-1' } }), res);
+    expect(res.statusCode).toBe(404);
+    expect(mockPrisma.refreshToken.update).not.toHaveBeenCalled();
+  });
+
+  test('a session already revoked or expired is not found, and nothing is written', async () => {
+    // Revoked and expired tokens are not read, so their handles match nothing.
+    mockPrisma.refreshToken.findMany.mockResolvedValue([]);
 
     const res = mockRes();
     await sessionController.revokeSession(
-      mockReq({ params: { id: 'tok-1' } }),
+      mockReq({ params: { id: handle('tok-1') } }),
+      res
+    );
+
+    expect(res.statusCode).toBe(404);
+    expect(mockPrisma.refreshToken.update).not.toHaveBeenCalled();
+    expect(mockPrisma.refreshToken.updateMany).not.toHaveBeenCalled();
+  });
+
+  test('a revoke that loses a race to another revoke still answers success', async () => {
+    mockPrisma.refreshToken.findMany.mockResolvedValue([{ id: 'tok-1' }]);
+    mockPrisma.refreshToken.updateMany.mockResolvedValue({ count: 0 });
+
+    const res = mockRes();
+    await sessionController.revokeSession(
+      mockReq({ params: { id: handle('tok-1') } }),
       res
     );
 
     expect(res.statusCode).toBe(200);
     expect(res.body.message).toBe('Session was already revoked.');
-  });
-
-  test('does not call update when already revoked', async () => {
-    mockPrisma.refreshToken.findUnique.mockResolvedValue({
-      userId: 1,
-      revokedAt: new Date(),
-    });
-
-    await sessionController.revokeSession(
-      mockReq({ params: { id: 'tok-1' } }),
-      mockRes()
-    );
-
-    expect(mockPrisma.refreshToken.update).not.toHaveBeenCalled();
   });
 });
 

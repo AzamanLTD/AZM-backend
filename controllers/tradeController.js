@@ -63,6 +63,16 @@ const _getOrCreateTradeConversation = async (tx, trade) => {
     });
 };
 
+// A trade as its answer carries it: the buyer and vendor are { id, username }.
+// Their rows are read with fcmToken for push notifications; the other party's
+// push token was sent back in the initiate and accept answers.
+const _publicParty = (party, id) => (party ? { id: party.id ?? id, username: party.username } : party);
+const _tradeForResponse = (trade) => ({
+    ...trade,
+    user: _publicParty(trade.user, trade.userId),
+    vendor: _publicParty(trade.vendor, trade.vendorId),
+});
+
 // =============================================================================
 // 1. INITIATE TRADE — Smart Queue State Machine
 //
@@ -390,7 +400,7 @@ exports.initiateTrade = async (req, res) => {
         res.status(201).json({
             success: true,
             queued: false,
-            trade: newTrade,
+            trade: _tradeForResponse(newTrade),
             earnings: {
                 expectedVendorEarningsUsdc,
                 vendorSplitPct: vendorSplit,
@@ -581,7 +591,7 @@ exports.acceptTrade = async (req, res) => {
             }
         });
 
-        res.status(200).json({ success: true, trade: updatedTrade });
+        res.status(200).json({ success: true, trade: _tradeForResponse(updatedTrade) });
 
     } catch (error) {
         if (isStepUpRejection(error)) return respondStepUpRejected(res, error);
@@ -680,6 +690,10 @@ exports.declineTrade = async (req, res) => {
 // =============================================================================
 // 2. GET TRADE DETAILS
 // =============================================================================
+const _isAdmin = (user) => user?.role === 'ADMIN' || user?.role === 'SUPER_ADMIN';
+const _isTradeParty = (trade, user) => user?.id != null && (trade.userId === user.id || trade.vendorId === user.id);
+const _mayReadTrade = (trade, user) => _isTradeParty(trade, user) || _isAdmin(user);
+
 exports.getTradeDetails = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
@@ -696,6 +710,12 @@ exports.getTradeDetails = async (req, res) => {
         });
 
         if (!trade) return res.status(404).json({ success: false, message: 'Trade not found.' });
+        // Only the buyer, the vendor or an admin may see a trade: it carries
+        // the vendor's payout details, the chat and the payment proof. Anyone
+        // else is answered as if it did not exist.
+        if (!_mayReadTrade(trade, req.user)) {
+            return res.status(404).json({ success: false, message: 'Trade not found.' });
+        }
 
         // Pull conversation messages via the V2 Conversation row.
         const conversation = await prisma.conversation.findUnique({
@@ -963,6 +983,12 @@ exports.disputeTrade = async (req, res) => {
         const id     = parseInt(tradeId, 10);
         if (isNaN(id)) return res.status(400).json({ success: false, message: 'Invalid trade id.' });
 
+        // Only the buyer or the vendor may dispute (freeze) a trade.
+        const parties = await prisma.trade.findUnique({ where: { id }, select: { userId: true, vendorId: true } });
+        if (!parties || !_isTradeParty(parties, req.user)) {
+            return res.status(404).json({ success: false, message: 'Trade not found.' });
+        }
+
         const trade = await prisma.trade.update({
             where: { id },
             data:  { status: 'DISPUTED' },
@@ -986,7 +1012,7 @@ exports.disputeTrade = async (req, res) => {
             count:   1,
         });
 
-        io.emit('admin_alert', { type: 'DISPUTE', tradeId: id, reason });
+        io.to('admin_ops_room').emit('admin_alert', { type: 'DISPUTE', tradeId: id, reason });
 
         // B-11: structured alert to the admin spy room + email (fire-and-forget).
         // This is the shape the admin portal's AlertBanner / Notification Center

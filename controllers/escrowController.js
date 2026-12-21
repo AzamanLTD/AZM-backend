@@ -347,7 +347,7 @@ exports.raiseDispute = async (req, res) => {
             raisedById: userId
         });
         if (io) {
-            io.to('admin_spy_room').emit('escrow_disputed', {
+            io.to('admin_ops_room').emit('escrow_disputed', {
                 escrowId: escrow.id,
                 ticketId: escrow.ticketId,
                 disputeId: result.dispute.id,

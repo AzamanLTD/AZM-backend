@@ -468,7 +468,10 @@ router.post('/:businessProfileId/events', wrap(async (req, res) => {
 // GET /api/storefront/me/analytics — get aggregated storefront analytics
 router.get('/me/analytics', protect, protectActive, requirePermission('storefront.manage'), wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
-  const businessProfileId = req.user.businessProfileId;
+  // The business the permission check resolved, as every other /me route
+  // reads it. The token never carries businessProfileId, so reading only
+  // req.user.businessProfileId answered 400 to everyone.
+  const businessProfileId = req.businessProfileId || req.user.businessProfileId;
   if (!businessProfileId) return res.status(400).json({ success: false, message: 'Business profile required.' });
 
   const days = parseInt(req.query.days, 10) || 30;
