@@ -169,6 +169,14 @@ async function startWorkers(app, {
         if (r.cancelled || r.errors) logger.info({ r }, 'OrderExpiry: sweep complete');
     });
 
+    // Stay requests the hotel did not answer, or guests who did not pay, in time
+    // (services/bookingExpiryService; windows are settings).
+    const { sweepPendingStays } = require('../../services/bookingExpiryService');
+    await register('stay-expiry', String(60 * 1000), async () => {
+        const r = await sweepPendingStays(prisma, { notificationService });
+        if (r.released || r.errors) logger.info({ r }, 'StayExpiry: sweep complete');
+    });
+
     const webhookDispatcher = require('../../services/webhookDispatcher');
     await register('webhook-retry', '*/2 * * * *', async () => {
         const count = await webhookDispatcher.processRetryQueue();

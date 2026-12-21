@@ -278,6 +278,8 @@ const bookSeats = async (prisma, {
 
     // 6. Create the booking + seats atomically
     const bookingRef = _genRef();
+    const seatHoldExpiresAt = await require('./orderExpirySettingsService').resolveMinutes(prisma, 'ride.seatHoldMinutes', trip.businessProfileId)
+        .then((m) => new Date(Date.now() + m * 60 * 1000), () => null);
     // The $transaction returns the COMPLETE wire response (built in-tx so the
     // committed claim's responseBody is byte-identical to what the controller
     // res.json()s).
@@ -292,6 +294,9 @@ const bookSeats = async (prisma, {
                     customerId,
                     tripId,
                     status: 'PENDING',
+                    // The seat hold: released automatically if unpaid by then
+                    // (workers/transitBookingExpiryWorker, ride.seatHoldMinutes).
+                    expiresAt: seatHoldExpiresAt,
                     pickupAddress: trip.origin,
                     dropoffAddress: trip.destination,
                     scheduledAt: trip.departureAt,
@@ -727,7 +732,7 @@ class TransitCancellationError extends Error {
     }
 }
 
-const cancelTransitBooking = async (prisma, { bookingId, cancelledBy, note, onlyFromStatuses = null } = {}) => {
+const cancelTransitBooking = async (prisma, { bookingId, cancelledBy, note, onlyFromStatuses = null, cancelReason = null } = {}) => {
     if (!bookingId) throw new TransitCancellationError('BAD_REQUEST', 'bookingId is required.', 400);
     // A caller that must only cancel bookings in a narrower state (the 15-min
     // expiry worker: PENDING only) pins it here. Without the pin, a booking
@@ -822,6 +827,7 @@ const cancelTransitBooking = async (prisma, { bookingId, cancelledBy, note, only
                 data: {
                     status: 'CANCELLED',
                     ...(note != null ? { driverNote: note } : {}),
+                    ...(cancelReason ? { cancelReason } : {}),
                 },
             });
 

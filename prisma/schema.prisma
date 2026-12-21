@@ -4234,6 +4234,12 @@ model Reservation {
   ticket            Ticket?         @relation(fields: [ticketId], references: [id])
   review            BusinessReview?
 
+  // Booking expiry (17 Dec 2026): when an unaccepted or unpaid stay is released
+  // automatically, and why a released stay was released ('UNPAID_TIMEOUT' |
+  // 'NOT_ACCEPTED_TIMEOUT'). Both nullable. Installed by infra/lib/bookingExpiryDdl.js.
+  expiresAt    DateTime?
+  cancelReason String?   @db.VarChar(40)
+
   proposedStartDatetime DateTime?
   proposedEndDatetime   DateTime?
   counterProposeMessage String?   @db.VarChar(500)
@@ -4324,6 +4330,10 @@ model TransitBooking {
   penaltyAmountGhs  Decimal?             @db.Decimal(20, 2)
   customerNote      String?              @db.VarChar(500)
   driverNote        String?              @db.VarChar(500)
+  // Booking expiry (17 Dec 2026): when an unpaid seat hold is released
+  // automatically, and why ('UNPAID_TIMEOUT'). Installed by infra/lib/bookingExpiryDdl.js.
+  expiresAt         DateTime?
+  cancelReason      String?              @db.VarChar(40)
   rating            Int? // 1–5 customer rating after completion
   reviewComment     String?              @db.VarChar(1000)
   bookingRef        String               @unique // e.g. "TRN-2806-A1B2"

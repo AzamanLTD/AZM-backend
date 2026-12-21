@@ -159,6 +159,50 @@ const cancelReservation = async (prisma, { reservationId, customerId }) =>
         });
     });
 
+// Release a PENDING reservation automatically (order/booking expiry, 17 Dec
+// 2026), through the same economics as the other cancellations: a funded
+// escrow is refunded (fee included, REFUND_CAUSE.EXPIRED: the booking did not
+// take place), a draft one expires. Only a PENDING reservation created at or
+// before `cutoff` can be released, re-checked in the claim's own conditional
+// UPDATE, so a stay confirmed or paid at the same instant wins and any refund
+// rolls back with the refused claim.
+// reason is 'UNPAID_TIMEOUT' (CANCELLED_CUSTOMER: the guest did not pay) or
+// 'NOT_ACCEPTED_TIMEOUT' (CANCELLED_BUSINESS: the business did not answer).
+const expirePendingReservation = async (prisma, { reservationId, reason, cutoff }) => {
+    if (!['UNPAID_TIMEOUT', 'NOT_ACCEPTED_TIMEOUT'].includes(reason)) throw fail('BAD_REASON', 'Unknown expiry reason.');
+    if (!(cutoff instanceof Date)) throw fail('BAD_CUTOFF', 'A cutoff time is required.');
+    const target = reason === 'NOT_ACCEPTED_TIMEOUT' ? 'CANCELLED_BUSINESS' : 'CANCELLED_CUSTOMER';
+    return runConvergent(prisma, reservationId, target, async (tx) => {
+        const reservation = await loadAggregate(tx, reservationId);
+        if (!reservation) throw fail('RESERVATION_NOT_FOUND', 'Reservation not found.');
+        if (reservation.status === target) return reservation;
+        if (reservation.status !== 'PENDING') {
+            throw fail('RESERVATION_NOT_CANCELLABLE', `Reservation is ${reservation.status}, not pending.`);
+        }
+        const escrow = reservation.escrow;
+        if (escrow && CUSTODY_STATES.has(escrow.status)) {
+            throw fail('ESCROW_IN_DISPUTE', 'Reservation funds are in dispute custody.');
+        }
+        if (escrow && REFUND_CLAIMABLE.includes(escrow.status)) {
+            await _refundBookingEscrowTx(tx, {
+                escrowId: escrow.id,
+                reference: randomUUID(),
+                refundFee: await refundsFeeNow(tx, REFUND_CAUSE.EXPIRED),
+            });
+        } else if (escrow?.status === 'DRAFT') {
+            await expireDraftEscrow(tx, escrow);
+        } else if (escrow && !['REFUNDED', 'EXPIRED'].includes(escrow.status)) {
+            throw fail('ESCROW_ECONOMIC_CONFLICT', `Escrow is already ${escrow.status}.`);
+        }
+        return claimReservation(tx, {
+            reservationId,
+            from: ['PENDING'],
+            where: { createdAt: { lte: cutoff } },
+            data: { status: target, cancelledAt: new Date(), cancelReason: reason },
+        });
+    });
+};
+
 // The hotel cancels a stay it cannot honour (or declines a request): a paid
 // stay is refunded in the same transaction as the claim, the Azaman fee
 // included (feeRefundPolicy: the business cancelled).
@@ -429,6 +473,7 @@ module.exports = {
     REQUEST_ANSWER_WINDOW_MS,
     confirmReservation,
     cancelReservation,
+    expirePendingReservation,
     businessCancelReservation,
     checkInReservation,
     checkOutReservation,

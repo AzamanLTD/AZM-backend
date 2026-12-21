@@ -128,6 +128,12 @@ exports.createReservation = async (req, res) => {
                 cancellationPolicy: cancellationPolicy || null,
                 customerNotes:     customerNotes || null,
                 status:            'PENDING',
+                // A stay request the hotel must answer by this instant or it is
+                // released (services/bookingExpiryService). Other reservation
+                // types keep the existing request expiry.
+                ...(biz.category === 'HOSPITALITY'
+                    ? { expiresAt: await require('../services/bookingExpiryService').stayAcceptDeadline(prisma, { businessProfileId: biz.id }) }
+                    : {}),
             },
         });
 
