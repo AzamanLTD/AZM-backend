@@ -88,6 +88,12 @@ async function businessDetail(req, res) {
             website: true,
             logoUrl: true,
             coverPhotoUrl: true,
+            // The owner's brand kit and ad colours (validated hex on save;
+            // null when never chosen). Already public on the profile allowlist
+            // (services/marketplace/publicBusinessProfile).
+            brandAccentColor: true,
+            brandNeutralColor: true,
+            adAccentColor: true,
             phoneNumber: true,
             contactEmail: true,
             address: true,
