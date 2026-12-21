@@ -235,6 +235,7 @@ const CLASSIFICATION = Object.freeze({
     AccessChangeLog: L(ACTION.RETAIN_ADMIN, 'a staff access-change record'),
     StoreRewardLimits: L(ACTION.RETAIN_ADMIN, 'a staff setting; the person appears only as the last editor'),
     StoreRewardDraw: L(ACTION.RETAIN_ADMIN, 'a staff-triggered draw record'),
+    OrderExpirySetting: L(ACTION.RETAIN_ADMIN, 'an order expiry policy with only the last editor recorded for accountability'),
     LaunchEditionSetting: L(ACTION.RETAIN_ADMIN, 'a staff setting; the person appears only as the last editor'),
     AccountDeletionSetting: L(ACTION.RETAIN_ADMIN, 'the deletion switch; the person appears only as the last editor'),
     DisputeResolution: L(ACTION.RETAIN_ADMIN, 'a staff decision record'),

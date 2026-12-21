@@ -27,6 +27,14 @@ const OWNER = 1; const ANA = 10; const BEN = 11; const CY = 12; const ADMIN = 30
 const BIZ = 'biz-1';
 const SET_UP_AT = new Date('2026-12-01T00:00:00Z');
 const NOW = new Date('2026-12-16T12:00:00Z'); // a Wednesday; the week of 14 Dec is open
+
+// HTTP handlers and refund hooks read the system clock. Give them the same
+// date as the three-day voucher fixtures and leave I/O timers running.
+beforeEach(() => jest.useFakeTimers({
+    now: NOW,
+    doNotFake: ['nextTick', 'setImmediate', 'clearImmediate', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'performance', 'hrtime'],
+}));
+afterEach(() => jest.useRealTimers());
 const days = (n) => n * 86400000;
 
 let seq = 0;

@@ -16,6 +16,10 @@
 // asserting a 404.
 'use strict';
 
+// Exercise the retained handler and all its original checks behind the
+// Phase 1 refusal. The launch registry is tested separately with that refusal on.
+jest.mock('../middleware/phaseOnePayments', () => (req, res, next) => next());
+
 const DB_URL = process.env.TEST_DATABASE_URL || process.env.DATABASE_URL;
 const hasDb = Boolean(DB_URL);
 const RUN = `${Date.now()}`.slice(-7);

@@ -10,6 +10,10 @@
 // invisible to both.
 'use strict';
 
+// Exercise the retained handler and all its original checks behind the
+// Phase 1 refusal. The launch registry is tested separately with that refusal on.
+jest.mock('../middleware/phaseOnePayments', () => (req, res, next) => next());
+
 // jest's env loader exposes the disposable DB as DATABASE_URL; TEST_DATABASE_URL
 // wins when a caller supplies one explicitly.
 const DB_URL = process.env.TEST_DATABASE_URL || process.env.DATABASE_URL;
