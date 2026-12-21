@@ -6552,9 +6552,26 @@ model VehicleRepairReceipt {
   uploadedBy    Int
   uploadedAt    DateTime @default(now())
   sealedImage   String
+  corrections   VehicleRepairReceiptCorrection[]
   event         VehicleRepairEvent @relation(fields: [maintenanceId, revision], references: [maintenanceId, revision], onDelete: Cascade)
 
   @@id([maintenanceId, revision])
+}
+
+// The first receipt is version 1 and is never changed. Each correction by the
+// owner is a further row with its reason; the highest version is current.
+model VehicleRepairReceiptCorrection {
+  maintenanceId String
+  revision      Int
+  version       Int
+  reason        String   @db.VarChar(300)
+  correctedBy   Int
+  actor         String   @db.VarChar(120)
+  at            DateTime @default(now())
+  sealedImage   String
+  receipt       VehicleRepairReceipt @relation(fields: [maintenanceId, revision], references: [maintenanceId, revision], onDelete: Cascade)
+
+  @@id([maintenanceId, revision, version])
 }
 
 model VehicleRepairEvent {

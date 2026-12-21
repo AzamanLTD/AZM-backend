@@ -59,3 +59,18 @@ test('the legacy action cannot close a quoted record',async()=>{
     await expect(svc.updateMaintenanceStatus('m',{status:'COMPLETED'},'b')).rejects.toMatchObject({statusCode:409});
     expect(db.vehicleMaintenance.update.mock.calls[0][0].where).toEqual({id:'m',businessProfileId:'b',journalVersion:0});
 });
+test('a corrected receipt shows who, when and why, and changes no decision, cost or version',async()=>{
+    const {run,record}=setup();
+    await run({...quote,version:0});
+    await run({action:'APPROVE',version:1},1);
+    const before=await run(null);
+    expect(before.events[0]).toMatchObject({hasReceipt:false,receiptVersion:null,receiptCorrections:[]});
+    record.repairEvents[0].receipt={corrections:[]};
+    expect((await run(null)).events[0]).toMatchObject({hasReceipt:true,receiptVersion:1});
+    const correction={version:2,actor:'staff1',at:new Date(),reason:'Wrong bus'};
+    record.repairEvents[0].receipt={corrections:[correction]};
+    const after=await run(null);
+    expect(after.events[0]).toMatchObject({hasReceipt:true,receiptVersion:2,receiptCorrections:[correction]});
+    const plain=({events,...rest})=>({...rest,events:events.map(({hasReceipt,receiptVersion,receiptCorrections,...e})=>e)});
+    expect(plain(after)).toEqual(plain(before));
+});

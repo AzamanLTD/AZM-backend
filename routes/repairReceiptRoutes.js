@@ -1,7 +1,13 @@
 'use strict';
 
 const uploadReceipt = require('../middleware/receiptImage');
-const repairReceipt = require('../services/businessOS/repairReceipt');
+const { attach, view, correct } = require('../services/businessOS/repairReceipt');
+
+const REFUSALS = [
+    'WORKPLACE_REQUIRED', 'INVALID_REVISION', 'INVALID_VERSION', 'INVALID_REASON',
+    'OWNER_REQUIRED', 'RECEIPT_UNAVAILABLE', 'RECEIPT_EXISTS', 'RECEIPT_CHANGED',
+];
+const whole = (text) => (/^[1-9]\d{0,9}$/.test(text) ? Number(text) : 0);
 
 module.exports = function register(router, requirePermission, getBusinessProfileId, getPrisma) {
     const path = '/transit/fleet/maintenance/:id/journal/:revision/receipt';
@@ -13,22 +19,27 @@ module.exports = function register(router, requirePermission, getBusinessProfile
         },
         requirePermission('transit.maintenance.manage'),
     ];
-    const handle = async (req, res) => {
+    const handle = (act, extra) => async (req, res) => {
         try {
-            const data = await repairReceipt(getPrisma(req), {
+            const data = await act(getPrisma(req), {
                 businessId: await getBusinessProfileId(req), maintenanceId: req.params.id,
-                revision: /^[1-9]\d{0,9}$/.test(req.params.revision) ? Number(req.params.revision) : 0,
-                userId: req.user.id, file: req.file,
+                revision: whole(req.params.revision), userId: req.user.id, ...extra(req),
             });
             return res.json({ success: true, ...data });
         } catch (error) {
-            if (['WORKPLACE_REQUIRED', 'INVALID_REVISION', 'RECEIPT_UNAVAILABLE', 'RECEIPT_EXISTS'].includes(error.code)) {
+            if (REFUSALS.includes(error.code)) {
                 return res.status(error.status).json({ success: false, code: error.code, message: error.message });
             }
             // Storage errors can contain private content. Keep them out of logs and responses.
             return res.status(500).json({ success: false, message: 'Could not confirm the receipt. Refresh the journal.' });
         }
     };
-    router.get(path, ...guard, handle);
-    router.post(path, ...guard, uploadReceipt, handle);
+    router.get(path, ...guard, handle(view, req => ({
+        version: req.query.version === undefined ? undefined : whole(req.query.version),
+    })));
+    router.post(path, ...guard, uploadReceipt, handle(attach, req => ({ file: req.file })));
+    router.post(`${path}/correction`, ...guard, uploadReceipt, handle(correct, req => ({
+        file: req.file, username: req.user.username,
+        expectedVersion: whole(req.body.expectedVersion), reason: req.body.reason,
+    })));
 };

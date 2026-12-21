@@ -193,6 +193,7 @@ const CLASSIFICATION = Object.freeze({
     // ── Money rows with personal text: kept, the text is blanked ─────────────
     OrderTracking: LS(['deliveryAddress'], 'the delivery address on a tracking record is blanked; the tracking and its times stay'),
     VehicleRepairReceipt: L(ACTION.RETAIN_SHARED, 'the sealed workshop receipt belongs to the business service record'),
+    VehicleRepairReceiptCorrection: LS(['actor'], 'the receipt correction and its reason stay with the service record and the actor name is replaced by the opaque reference'),
     VehicleRepairEvent: LS(['actor'], 'the service history stays with the fleet and the actor name is replaced by the opaque reference'),
     AuditLog: LS(['actorName', 'ipAddress'], 'the audit trail stays; the name and network address of the person who acted are replaced by the opaque reference'),
 
@@ -352,6 +353,7 @@ const STATEMENTS = Object.freeze([
     upd('peerTransfer.received', 'peerTransfer', byUser('receiverId'), () => ({ reference: null })),
     // The audit trail stays; who acted is replaced by the opaque reference.
     upd('vehicleRepairEvent', 'vehicleRepairEvent', byUser('actorId'), (now, ctx) => ({ actor: ctx.ref })),
+    upd('vehicleRepairReceiptCorrection', 'vehicleRepairReceiptCorrection', byUser('correctedBy'), (now, ctx) => ({ actor: ctx.ref })),
     upd('auditLog', 'auditLog', byUser('actorId'), (now, ctx) => ({ actorName: ctx.ref, ipAddress: null })),
 ]);
 

@@ -23,6 +23,8 @@ const actions = {
 function present(record, user) {
     const events = record.repairEvents.map(({ revision, action, actor, at, amountGhs, workshop, note, receipt }) => ({
         revision, hasReceipt: Boolean(receipt),
+        receiptVersion: receipt ? receipt.corrections.at(-1)?.version ?? 1 : null,
+        receiptCorrections: receipt?.corrections ?? [],
         action, actor, at, amountGhs: amountGhs?.toFixed(2) ?? null, workshop, note,
     }));
     const status = record.status === 'COMPLETED' ? 'COMPLETED'
@@ -43,7 +45,10 @@ module.exports = async function repairJournal(db, { businessId, recordId, user, 
                 businessProfile: { select: { userId: true } },
                 repairEvents: {
                     orderBy: { revision: 'asc' },
-                    include: { receipt: { select: { revision: true } } },
+                    include: { receipt: { select: { corrections: {
+                        orderBy: { version: 'asc' },
+                        select: { version: true, actor: true, at: true, reason: true },
+                    } } } },
                 },
             },
         });
