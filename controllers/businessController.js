@@ -192,11 +192,12 @@ exports.updateBusinessProfile = async (req, res) => {
         });
 
         // The public storefront response is cached and includes the merchant's
-        // escrow-protection capability and the store's brand colours. Invalidate
-        // only when one of those changes so customers see the merchant's
-        // current choice immediately.
+        // escrow-protection capability, the store's brand colours, its name and
+        // its logo. Invalidate only when one of those changes so customers see
+        // the merchant's current choice immediately.
         const has = (k) => Object.prototype.hasOwnProperty.call(updates, k);
-        if (has('offerEscrowProtection') || has('brandAccentColor') || has('brandNeutralColor')) {
+        const RENDERED_FIELDS = ['offerEscrowProtection', 'brandAccentColor', 'brandNeutralColor', 'logoUrl', 'businessName'];
+        if (RENDERED_FIELDS.some(has)) {
             await storefrontRenderService.invalidateCache(businessProfile.id);
         }
 
