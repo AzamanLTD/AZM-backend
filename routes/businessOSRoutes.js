@@ -56,6 +56,7 @@ const { findOwnedBusiness } = require('../services/ownedBusiness');
 const { nextDocumentNumber } = require('../services/businessOS/documentNumberService');
 const retailCost = require('../services/retailCostService');
 const stockMovements = require('../services/businessOS/stockMovementService');
+const stockCounts = require('../services/businessOS/stockCountService');
 const { audit } = require('../utils/audit');
 async function getBusinessProfileId(req) {
     if (!req.user?.id) throw new Error('Authentication required.');
@@ -6095,13 +6096,7 @@ router.get('/retail/stock-counts', requirePermission('retail.view'), wrap(async 
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
 
-    const counts = await prisma.stockCount.findMany({
-        where: { businessProfileId: bpId },
-        include: { items: { include: { } } },
-        orderBy: { createdAt: 'desc' },
-        take: 50,
-    });
-    res.json({ success: true, stockCounts: counts });
+    res.json({ success: true, stockCounts: await stockCounts.listStockCounts(prisma, bpId) });
 }));
 
 // POST /api/business-os/retail/stock-counts — create a new count with all products
@@ -6142,96 +6137,31 @@ router.post('/retail/stock-counts', requirePermission('retail.manage'), wrap(asy
     res.json({ success: true, stockCount });
 }));
 
-// PATCH /api/business-os/retail/stock-counts/:id/items/:itemId — record counted qty
+// PATCH /api/business-os/retail/stock-counts/:id/items/:itemId — record a counted quantity.
+// { countedQty, systemQty?, notes? }: systemQty is the figure the person was
+// shown when counting. 409 STOCK_COUNT_CHANGED when the product no longer has
+// it; send the new count with the new figure. services/businessOS/stockCountService.js.
 router.patch('/retail/stock-counts/:id/items/:itemId', requirePermission('retail.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    const { id, itemId } = req.params;
-    const { countedQty, notes: itemNotes } = req.body;
-
-    const item = await prisma.stockCountItem.findFirst({
-        where: { id: itemId, stockCountId: id, stockCount: { businessProfileId: bpId } },
-        include: { stockCount: true },
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+    const { countedQty, systemQty, notes } = req.body;
+    const item = await stockCounts.recordCountLine(getPrisma(req), {
+        businessProfileId: bpId, countId: req.params.id, itemId: req.params.itemId,
+        countedQty, systemQty, notes, actor: req.user, ipAddress: req.ip,
     });
-    if (!item) return res.status(404).json({ success: false, message: 'Stock count item not found.' });
-
-    // r32/H: a reconciled count is a settled financial record — counting into
-    // it afterwards silently diverges from the stock that was applied.
-    if (item.stockCount.status === 'RECONCILED') {
-        return res.status(400).json({ success: false, message: 'This stock count has already been reconciled.' });
-    }
-
-    const discrepancy = countedQty !== null && countedQty !== undefined
-        ? parseInt(countedQty, 10) - item.systemQty
-        : null;
-
-    const updated = await prisma.stockCountItem.update({
-        where: { id: itemId },
-        data: { countedQty: countedQty !== null && countedQty !== undefined ? parseInt(countedQty, 10) : null, discrepancy, notes: itemNotes },
-    });
-    res.json({ success: true, item: updated });
+    res.json({ success: true, item });
 }));
 
-// POST /api/business-os/retail/stock-counts/:id/reconcile — apply adjustments to product stock
+// POST /api/business-os/retail/stock-counts/:id/reconcile — apply the counted figures, all or none, once.
+// 409 STOCK_COUNT_CHANGED when stock moved after a line was counted; the count
+// stays open, and GET names the lines to count again (stockState).
 router.post('/retail/stock-counts/:id/reconcile', requirePermission('retail.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    const { id } = req.params;
-
-    const stockCount = await prisma.stockCount.findFirst({
-        where: { id, businessProfileId: bpId },
-        include: { items: true },
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+    const stockCount = await stockCounts.reconcileStockCount(getPrisma(req), {
+        businessProfileId: bpId, countId: req.params.id, actor: req.user, ipAddress: req.ip,
     });
-    if (!stockCount) return res.status(404).json({ success: false, message: 'Stock count not found.' });
-    if (stockCount.status === 'RECONCILED') return res.status(400).json({ success: false, message: 'Already reconciled.' });
-
-    // r32/H — RECONCILE-ONCE: the status flip is a CAS on a non-RECONCILED
-    // count and the product writes live in the SAME transaction, so two
-    // concurrent reconciles converge on one application, and items cannot be
-    // re-counted between the product writes and the flip.
-    await prisma.$transaction(async (tx) => {
-        // Fresh items read INSIDE the transaction.
-        const items = await tx.stockCountItem.findMany({ where: { stockCountId: id } });
-        const isCounted = (item) => item.countedQty !== null && item.countedQty !== undefined;
-        const held = await stockMovements.lockProducts(tx, bpId, items.filter(isCounted).map((i) => i.productId));
-        stockMovements.assertCurrentCount(items, held);
-        // r36/P1: ALL-OR-NOTHING reconciliation. A product deleted after the
-        // count was opened previously made updateMany silently match 0 rows —
-        // the count then closed with PARTIAL stock application. Now every
-        // counted item must resolve to EXACTLY one business-scoped product
-        // write; a single mismatch throws and the whole transaction (and the
-        // status flip) rolls back — the count stays OPEN, stock stays intact.
-        for (const item of items) {
-            if (isCounted(item)) {
-                // Scoped to the effective business (defense in depth).
-                const applied = await tx.businessProduct.updateMany({
-                    where: { id: item.productId, businessProfileId: bpId },
-                    data: { stockQty: item.countedQty },
-                });
-                if (applied.count !== 1) {
-                    throw Object.assign(
-                        new Error('Product ' + item.productId + ' no longer belongs to this business — reconciliation aborted with no stock changes applied.'),
-                        { status: 400, code: 'PRODUCT_MISSING' }
-                    );
-                }
-            }
-        }
-        const claimed = await tx.stockCount.updateMany({
-            where: { id, businessProfileId: bpId, status: { not: 'RECONCILED' } },
-            data: { status: 'RECONCILED', reconciledAt: new Date() },
-        });
-        if (claimed.count !== 1) throw new Error('Already reconciled.');
-        await stockMovements.recordStockChange(tx, 'COUNT', {
-            businessProfileId: bpId, actor: req.user, targetId: id, ipAddress: req.ip,
-            metadata: { lines: items.filter(isCounted).map((item) => {
-                const product = held.get(item.productId);
-                return { itemId: item.id, productId: item.productId, name: product.name, before: product.stockQty, after: item.countedQty };
-            }) },
-        });
-    });
-
-    const updated = await prisma.stockCount.findUnique({ where: { id }, include: { items: true } });
-    res.json({ success: true, stockCount: updated });
+    res.json({ success: true, stockCount });
 }));
 
 // ── Stock Movements ──────────────────────────────────────────────────────────
@@ -6313,6 +6243,7 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
     // transaction that writes it; the same figure again is not a movement.
     const product = stock.data.stockQty === undefined ? await write(prisma) : await prisma.$transaction(async (tx) => {
         const before = (await stockMovements.lockProducts(tx, bpId, [id])).get(id)?.stockQty ?? null;
+        stockCounts.checkCorrection(req.body, before);
         const saved = await write(tx);
         if (before !== saved.stockQty) {
             await stockMovements.recordStockChange(tx, 'ADJUST', {

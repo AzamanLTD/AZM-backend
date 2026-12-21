@@ -49,6 +49,8 @@ const MAX_LINES = 50;
 const AUDIT = Object.freeze({
     RECEIPT: { action: 'RETAIL_STOCK_RECEIVED', targetType: 'RETAIL_PURCHASE_ORDER' },
     COUNT: { action: 'RETAIL_STOCK_COUNTED', targetType: 'RETAIL_STOCK_COUNT' },
+    // A count line counted again against a newer figure. No stock moves, so it is not in the history.
+    RECOUNT: { action: 'RETAIL_STOCK_LINE_RECOUNTED', targetType: 'RETAIL_STOCK_COUNT' },
     ADJUST: { action: 'RETAIL_STOCK_ADJUSTED', targetType: 'RETAIL_STOCK' },
 });
 
@@ -363,19 +365,22 @@ function shapeAdjust(row, at, facts) {
     });
 }
 
-// The count sheet snapshots stock when it opens. A sale, return or
-// delivery since that snapshot makes an absolute replacement unsafe.
+// Each line holds the figure it was counted against. A sale, return, delivery
+// or correction since then makes an absolute replacement unsafe, and so does a
+// product whose stock is no longer tracked: null is not 0.
 function assertCurrentCount(items, locked) {
-    for (const item of items) {
-        if (item.countedQty == null) continue;
+    const changed = items.filter((item) => {
+        if (item.countedQty == null) return false;
         const current = locked.get(item.productId);
         // Missing or foreign products are handled by the scoped write.
-        if (current && (current.stockQty ?? 0) !== item.systemQty) {
-            throw Object.assign(new Error('Stock changed after this count opened. Start a fresh count. No quantities were changed.'), {
-                statusCode: 409, code: 'STOCK_COUNT_CHANGED',
-            });
-        }
-    }
+        return current && current.stockQty !== item.systemQty;
+    });
+    if (changed.length === 0) return;
+    const names = changed.slice(0, 3).map((item) => locked.get(item.productId).name).filter(Boolean).join(', ');
+    const more = names && changed.length > 3 ? ` and ${changed.length - 3} more` : '';
+    throw Object.assign(new Error(
+        `Stock moved after ${changed.length === 1 ? 'this product was' : 'these products were'} counted${names ? `: ${names}${more}` : ''}. Count again before reconciling. No quantities were changed.`,
+    ), { statusCode: 409, code: 'STOCK_COUNT_CHANGED' });
 }
 
 module.exports = { assertCurrentCount, listStockMovements, lockProducts, recordStockChange, MOVEMENT_TYPES };

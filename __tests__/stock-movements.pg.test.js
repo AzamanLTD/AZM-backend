@@ -210,6 +210,27 @@ run('shop stock movements (PostgreSQL)', () => {
         expect((await db.stockCount.findUnique({ where: { id: stockCount.id } })).status).toBe('OPEN');
     });
 
+    test('a line whose stock moved is counted again on its own, then the count is applied once', async () => {
+        const [moved, still] = [await addProduct(A.biz, A.owner, 10), await addProduct(A.biz, A.owner, 5)];
+        const { stockCount } = (await api('post', '/stock-counts', {})).body;
+        const line = (p, body) => api('patch', `/stock-counts/${stockCount.id}/items/${stockCount.items.find((i) => i.productId === p.id).id}`, body);
+        expect((await line(moved, { countedQty: 9 })).status).toBe(200);
+        expect((await line(still, { countedQty: 4 })).status).toBe(200);
+        const po = await makePO([{ productId: moved.id, productName: moved.name, quantity: 24, unitCostGhs: '10.00' }]);
+        expect((await setPO(po.id, 'RECEIVED')).status).toBe(200);
+        expect((await api('post', `/stock-counts/${stockCount.id}/reconcile`)).body.code).toBe('STOCK_COUNT_CHANGED');
+        expect([await stockOf(moved.id), await stockOf(still.id)]).toEqual([34, 5]);
+
+        // The old figure is refused; the current one is taken and recorded.
+        expect((await line(moved, { countedQty: 33 })).status).toBe(409);
+        expect((await line(moved, { countedQty: 33, systemQty: 34 })).body.item).toMatchObject({ systemQty: 34, countedQty: 33, discrepancy: -1 });
+        expect(await db.auditLog.count({ where: { targetId: stockCount.id, action: 'RETAIL_STOCK_LINE_RECOUNTED' } })).toBe(1);
+        const twice = await Promise.all([1, 2].map(() => api('post', `/stock-counts/${stockCount.id}/reconcile`)));
+        expect(twice.map((r) => r.status).sort()).toEqual([200, 400]);
+        expect([await stockOf(moved.id), await stockOf(still.id)]).toEqual([33, 4]);
+        expect(await db.auditLog.count({ where: { targetId: stockCount.id, action: 'RETAIL_STOCK_COUNTED' } })).toBe(1);
+    });
+
     test('5. a count and a correction are recorded; the same figure again is not', async () => {
         const p = await addProduct(A.biz, A.owner, 10);
         const set = (stockQty) => api('patch', `/products/${p.id}/barcode`, { stockQty });
