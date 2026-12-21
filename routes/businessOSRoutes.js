@@ -1665,6 +1665,7 @@ router.post('/transit/fleet/maintenance', requirePermission('transit.maintenance
     res.status(201).json({ success: true, record });
 }));
 
+require('./repairReceiptRoutes')(router, requirePermission, getBusinessProfileId, getPrisma);
 const repairJournal = require('../services/businessOS/repairJournal');
 const journalRoute = (write) => wrap(async (req, res) => {
     if (req.adminBusinessScope) return res.status(403).json({ success: false, message: 'Use a workplace account.' });

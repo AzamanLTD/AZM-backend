@@ -6542,6 +6542,17 @@ model DriverAssignment {
   @@index([vehicleId])
 }
 
+model VehicleRepairReceipt {
+  maintenanceId String
+  revision      Int
+  uploadedBy    Int
+  uploadedAt    DateTime @default(now())
+  sealedImage   String
+  event         VehicleRepairEvent @relation(fields: [maintenanceId, revision], references: [maintenanceId, revision], onDelete: Cascade)
+
+  @@id([maintenanceId, revision])
+}
+
 model VehicleRepairEvent {
   maintenanceId String
   revision      Int
@@ -6552,6 +6563,7 @@ model VehicleRepairEvent {
   workshop      String? @db.VarChar(120)
   note          String? @db.VarChar(300)
   at            DateTime @default(now())
+  receipt       VehicleRepairReceipt?
   maintenance   VehicleMaintenance @relation(fields: [maintenanceId], references: [id], onDelete: Cascade)
 
   @@id([maintenanceId, revision])

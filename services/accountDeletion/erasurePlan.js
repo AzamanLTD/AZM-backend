@@ -192,6 +192,7 @@ const CLASSIFICATION = Object.freeze({
 
     // ── Money rows with personal text: kept, the text is blanked ─────────────
     OrderTracking: LS(['deliveryAddress'], 'the delivery address on a tracking record is blanked; the tracking and its times stay'),
+    VehicleRepairReceipt: L(ACTION.RETAIN_SHARED, 'the sealed workshop receipt belongs to the business service record'),
     VehicleRepairEvent: LS(['actor'], 'the service history stays with the fleet and the actor name is replaced by the opaque reference'),
     AuditLog: LS(['actorName', 'ipAddress'], 'the audit trail stays; the name and network address of the person who acted are replaced by the opaque reference'),
 

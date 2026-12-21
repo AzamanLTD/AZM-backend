@@ -21,7 +21,8 @@ const actions = {
 };
 
 function present(record, user) {
-    const events = record.repairEvents.map(({ action, actor, at, amountGhs, workshop, note }) => ({
+    const events = record.repairEvents.map(({ revision, action, actor, at, amountGhs, workshop, note, receipt }) => ({
+        revision, hasReceipt: Boolean(receipt),
         action, actor, at, amountGhs: amountGhs?.toFixed(2) ?? null, workshop, note,
     }));
     const status = record.status === 'COMPLETED' ? 'COMPLETED'
@@ -40,7 +41,10 @@ module.exports = async function repairJournal(db, { businessId, recordId, user, 
             where, select: {
                 id: true, status: true, costGhs: true, journalVersion: true,
                 businessProfile: { select: { userId: true } },
-                repairEvents: { orderBy: { revision: 'asc' } },
+                repairEvents: {
+                    orderBy: { revision: 'asc' },
+                    include: { receipt: { select: { revision: true } } },
+                },
             },
         });
         if (!record) reject(404, 'REPAIR_NOT_FOUND', 'Maintenance record not found.');
