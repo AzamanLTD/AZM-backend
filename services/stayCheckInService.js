@@ -18,6 +18,7 @@
 // The check-in window is the same as the QR's (paidStayPolicy).
 // =============================================================================
 
+const { occupyAssignedRoom } = require('./occupyAssignedRoom');
 const { randomUUID } = require('crypto');
 const logger = require('../src/config/logger');
 const { normalizeAzamanId } = require('./transitBoardingService');
@@ -99,6 +100,7 @@ const checkInByIdCheck = async (prisma, { reservationId, businessProfileId, acto
             data: { status: 'CHECKED_IN', checkedInAt: at, metadata },
         });
         if (claimed.count !== 1) throw _err('CONFLICT', 'The reservation just changed. Try again.', 409);
+        await occupyAssignedRoom(tx, r, at);
         return {
             success: true,
             reservation: { ...r, status: 'CHECKED_IN', checkedInAt: at, metadata, businessProfile: undefined },

@@ -8,6 +8,7 @@
 //   U2. A request is a cedi order when any line carries unitCostGhs.
 //   U3. A cedi order's lines and total are exact pesewas, USDC columns at 0.
 //   U4. A cedi line needs a name, a whole quantity of 1 or more and a cost.
+//   U6. A line ordered in packs: whole packs of 2 or more units, costed per pack.
 //   U5. The DDL module: catalogue-guarded, nullable 2dp columns with CHECKs.
 // =============================================================================
 
@@ -16,6 +17,7 @@ const {
     parseCostGhs,
     isCediOrder,
     buildCediPurchaseOrder,
+    unitsOf,
 } = require('../services/retailCostService');
 
 describe('U1 parseCostGhs', () => {
@@ -96,6 +98,28 @@ describe('U4 a cedi line needs a name, a whole quantity and a cost', () => {
     ], 'INVALID_COST_GHS', 'items[1].unitCostGhs'));
     test('a number cost', () => refused([{ productName: 'A', quantity: 1, unitCostGhs: 2.5 }], 'INVALID_COST_GHS', 'items[0].unitCostGhs'));
     test('a sub-pesewa cost', () => refused([{ productName: 'A', quantity: 1, unitCostGhs: '2.555' }], 'INVALID_COST_GHS', 'items[0].unitCostGhs'));
+});
+
+describe('U6 a line ordered in packs', () => {
+    const line = (extra) => ({ productName: 'Rice', quantity: 3, unitsPerPack: 24, unitCostGhs: '100', ...extra });
+    test('quantity is packs, the cost is per pack, and the total is exact', () => {
+        const out = buildCediPurchaseOrder([line(), line({ unitsPerPack: null, quantity: 2 })]);
+        expect(out.items[0]).toMatchObject({ quantity: 3, unitsPerPack: 24, unitCostGhs: '100.00', lineTotalGhs: '300.00' });
+        expect(out.items[1]).not.toHaveProperty('unitsPerPack');
+        expect(out.totalCostGhs).toBe('500.00');
+        expect(out.items.map(unitsOf)).toEqual([72, 2]);
+        // A row read back from the database carries null.
+        expect(unitsOf({ quantity: 7, unitsPerPack: null })).toBe(7);
+    });
+    test.each([[1], [0], [-24], [2.5], ['24'], [true], [500000]])('a pack size of %p is refused', (unitsPerPack) => {
+        expect(() => buildCediPurchaseOrder([line({ unitsPerPack })])).toThrow(expect.objectContaining({ code: 'INVALID_PO_PACK', field: 'items[0].unitsPerPack' }));
+    });
+    test('a pack size on an older USDC line is refused, never dropped', () => {
+        const items = [{ productName: 'Rice', quantity: 3, unitsPerPack: 24, unitCost: 2 }];
+        expect(isCediOrder(items)).toBe(true);
+        expect(() => buildCediPurchaseOrder(items)).toThrow(expect.objectContaining({ code: 'INVALID_COST_GHS' }));
+        expect(isCediOrder([{ unitCost: 2, unitsPerPack: null }])).toBe(false);
+    });
 });
 
 describe('U5 the DDL module', () => {

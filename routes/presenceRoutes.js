@@ -61,6 +61,8 @@ router.put('/preferences', writes, answer((prisma, req) => presence.savePreferen
 // POST /api/presence/challenge — { challengeId, nonce, expiresAt }.
 router.post('/challenge', writes, answer((prisma, req) => presence.issueChallenge(prisma, req.user.id)));
 
+router.post('/discover', writes, answer((prisma, req) => presence.discover(prisma, req.user.id, req.body || {})));
+
 // POST /api/presence/resolve — { candidates, presenceToken, tokenExpiresAt, session }.
 router.post('/resolve', writes, answer((prisma, req) => presence.resolve(prisma, req.user.id, req.body || {})));
 

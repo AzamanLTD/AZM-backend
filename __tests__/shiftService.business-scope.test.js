@@ -5,6 +5,7 @@ const {
 
 const bpA = 'business-a';
 const bpB = 'business-b';
+const upcoming = { status: 'SCHEDULED', startTime: new Date(Date.now() + 864e5), endTime: new Date(Date.now() + 864e5 + 288e5) };
 
 function withContext(context, fn) {
     return runWithBusinessRequestContext(
@@ -125,12 +126,13 @@ describe('ShiftService business scoping and atomicity', () => {
             id: 'shift-a',
             businessProfileId: bpA,
             employeeId: 'employee-1',
+            ...upcoming,
         };
         const claimShift = {
             id: 'shift-b',
             businessProfileId: bpA,
             employeeId: 'employee-2',
-            status: 'SCHEDULED',
+            ...upcoming,
         };
         const tx = {
             shiftSwap: {
@@ -153,7 +155,8 @@ describe('ShiftService business scoping and atomicity', () => {
                     .mockResolvedValueOnce({ id: 'employee-2', userId: 202, status: 'ACTIVE' })
                     .mockResolvedValueOnce({ id: 'employee-1', userId: 101, status: 'ACTIVE' }),
             },
-            shift: { update: jest.fn().mockResolvedValue({}) },
+            shift: { update: jest.fn().mockResolvedValue({}), findFirst: jest.fn().mockResolvedValue(null) },
+            $queryRawUnsafe: jest.fn().mockResolvedValue([{ locked: true }]),
         };
         const prisma = {
             $transaction: jest.fn(async (callback, options) => callback(tx)),
@@ -186,8 +189,8 @@ describe('ShiftService business scoping and atomicity', () => {
                     id: 'swap-a',
                     businessProfileId: bpA,
                     status: 'PENDING',
-                    requestingShift: { id: 'shift-a', businessProfileId: bpA, employeeId: 'employee-1' },
-                    claimingShift: { id: 'shift-b', businessProfileId: bpA, employeeId: 'employee-2', status: 'SCHEDULED' },
+                    requestingShift: { id: 'shift-a', businessProfileId: bpA, employeeId: 'employee-1', ...upcoming },
+                    claimingShift: { id: 'shift-b', businessProfileId: bpA, employeeId: 'employee-2', ...upcoming },
                     claimingEmployeeId: 'employee-2',
                     requestingEmployeeId: 'employee-1',
                 }),
@@ -200,7 +203,9 @@ describe('ShiftService business scoping and atomicity', () => {
                     .mockResolvedValueOnce({ id: 'employee-2', userId: 202, status: 'ACTIVE' })
                     .mockResolvedValueOnce({ id: 'employee-1', userId: 101, status: 'ACTIVE' }),
             },
+            $queryRawUnsafe: jest.fn().mockResolvedValue([{ locked: true }]),
             shift: {
+                findFirst: jest.fn().mockResolvedValue(null),
                 update: jest
                     .fn()
                     .mockResolvedValueOnce({})

@@ -34,6 +34,7 @@ const WebSocket = require('ws');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const logger = require('../config/logger');
+const { ordinaryType } = require('../../services/ordinaryChatMessage');
 
 function createWsBridge(server, deps) {
     const { prisma, JWT_SECRET, chatSocketService, groupChatSocketService } = deps;
@@ -177,11 +178,22 @@ function createWsBridge(server, deps) {
                             return;
                         }
 
+                        // A person cannot send a money, ticket or system card
+                        // (services/ordinaryChatMessage.js). Trade chats keep
+                        // their own types, such as a payment proof.
+                        const storedType = conv.type === 'TRADE'
+                            ? (messageType || 'TEXT')
+                            : ordinaryType(messageType);
+                        if (!storedType) {
+                            ws.send(JSON.stringify({ type: 'error', payload: { code: 'MESSAGE_TYPE_NOT_ALLOWED', message: 'This type of message cannot be sent.', tempId } }));
+                            return;
+                        }
+
                         const message = await prisma.message.create({
                             data: {
                                 conversationId,
                                 senderId: parseInt(userId),
-                                messageType: messageType || 'TEXT',
+                                messageType: storedType,
                                 content: text,
                                 localId: tempId || crypto.randomUUID(),
                                 status: 'sent',

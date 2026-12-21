@@ -14,6 +14,7 @@
 // Prisma is accessed via req.app.get('prisma') — injected in each handler
 
 const logger = require('../src/config/logger');
+const { pushDirectMessage, pushGroupMessage } = require('../services/chatOfflinePush');
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -104,7 +105,8 @@ exports.searchMessages = async (req, res) => {
         const formatMsg = (msg, ctx, senderName, senderAvatar) => ({
             id: msg.id,
             context: ctx,
-            content: msg.deletedAt ? null : (msg.editedContent || msg.content),
+            // Never editedContent: it is the text the author replaced.
+            content: msg.deletedAt ? null : msg.content,
             messageType: msg.messageType || msg.type,
             createdAt: msg.createdAt,
             senderId: msg.senderId,
@@ -323,7 +325,7 @@ exports.getStarredMessages = async (req, res) => {
             results.push({
                 id: msg.id,
                 context: 'direct',
-                content: msg.editedContent || msg.content,
+                content: msg.content,
                 messageType: msg.messageType,
                 createdAt: msg.createdAt,
                 senderId: msg.senderId,
@@ -362,7 +364,7 @@ exports.getStarredMessages = async (req, res) => {
                 results.push({
                     id: msg.id,
                     context: 'group',
-                    content: msg.editedContent || msg.content,
+                    content: msg.content,
                     messageType: msg.type,
                     createdAt: msg.createdAt,
                     senderId: msg.senderId,
@@ -405,7 +407,7 @@ exports.getStarredMessages = async (req, res) => {
             results.push({
                 id: msg.id,
                 context: 'trade',
-                content: msg.editedContent || msg.content,
+                content: msg.content,
                 messageType: msg.messageType,
                 createdAt: msg.createdAt,
                 senderId: msg.senderId,
@@ -429,17 +431,73 @@ exports.getStarredMessages = async (req, res) => {
 
 // ── FORWARD MESSAGE ───────────────────────────────────────────────────────
 
+// What a person wrote or attached can be forwarded. Everything else (transfers,
+// payment proofs, bill requests, tickets, Susu and system events, and any type
+// added later) is a record of something that happened in its own chat: a copy
+// elsewhere would draw the same card for an event that never happened there.
+const FORWARDABLE_TYPES = new Set(['TEXT', 'LINK', 'IMAGE', 'VIDEO', 'AUDIO', 'DOCUMENT', 'STICKER']);
+const MEDIA_FILE_TYPES = new Set(['IMAGE', 'VIDEO', 'AUDIO', 'DOCUMENT']);
+
+// Trade time extensions are stored as TEXT whose content is the event's JSON
+// (routes/tradeRoutes.js); the app draws a card from it.
+const TRADE_EVENT_TEXT = /"type"\s*:\s*"TIME_EXTENSION_/;
+
+// The chat columns every message model shares.
+const MEDIA_COLUMNS = ['mediaUrl', 'mediaType', 'mediaMimeType', 'mediaSize', 'mediaDuration', 'mediaWaveformPeaks', 'linkPreview'];
+const STICKER_COLUMNS = ['stickerAssetPath', 'stickerIsAnimated'];
+
+// Only the values that are set: a missing one stays NULL in the new row.
+const pickSet = (row, columns) => Object.fromEntries(
+    columns.filter((c) => row[c] !== null && row[c] !== undefined).map((c) => [c, row[c]]),
+);
+
+/**
+ * The parts of a message a forwarded copy carries, or null when the message
+ * cannot be forwarded. The source's metadata is never copied: it identifies
+ * transfers, tickets and bills.
+ */
+function forwardableCopy(msg) {
+    const type = String(msg.messageType || msg.type || 'TEXT').toUpperCase();
+    if (!FORWARDABLE_TYPES.has(type)) return null;
+    // The server cannot read an encrypted message, so it has nothing to copy.
+    if (msg.e2eeEnvelope) return null;
+
+    // `content` is the current text. `editedContent` holds the text from
+    // before the edit, which the author replaced and must not be sent on.
+    const content = msg.content || '';
+    if (type === 'TEXT' && (!content.trim() || TRADE_EVENT_TEXT.test(content))) return null;
+    if (type === 'LINK' && !content.trim() && !msg.mediaUrl) return null;
+    if (MEDIA_FILE_TYPES.has(type) && !msg.mediaUrl) return null;
+    if (type === 'STICKER' && !msg.stickerAssetPath) return null;
+
+    return { type, content, media: pickSet(msg, MEDIA_COLUMNS), sticker: pickSet(msg, STICKER_COLUMNS) };
+}
+
+const FORWARD_SENDER = { sender: { select: { id: true, username: true, profilePictureUrl: true } } };
+
+// Runs after the copy is stored. A failure here must not answer 500: the
+// sender would forward again and the chat would get the message twice.
+async function announceForward(deliver) {
+    try {
+        await deliver();
+    } catch (err) {
+        logger.error({ err }, '[messageActionController] forwarded message stored, live update failed');
+    }
+}
+
 /**
  * POST /api/messages/forward
  * Body: { messageId, fromContext, toContext, toConversationId }
  *
- * Forwards a message to another conversation.
- * Works across: direct, group, trade.
+ * Forwards a message to another conversation. Contexts: 'direct' (the app
+ * also calls it 'friend'), 'group', 'trade'.
  */
 exports.forwardMessage = async (req, res) => {
     try {
         const prisma = req.app.get('prisma');
-        const { messageId, fromContext, toContext, toConversationId } = req.body;
+        const { messageId, toConversationId } = req.body;
+        const [fromContext, toContext] = [req.body.fromContext, req.body.toContext]
+            .map((c) => (c === 'friend' ? 'direct' : c));
         const userId = req.user.id;
 
         if (!messageId || !fromContext || !toContext || !toConversationId) {
@@ -458,7 +516,10 @@ exports.forwardMessage = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid source context' });
         }
 
-        if (!sourceMsg) {
+        // A disappearing message past its time is gone, even before the sweep
+        // deletes its row.
+        const expired = sourceMsg?.expiresAt && new Date(sourceMsg.expiresAt) <= new Date();
+        if (!sourceMsg || expired) {
             return res.status(404).json({ success: false, message: 'Source message not found or unauthorized' });
         }
 
@@ -466,14 +527,17 @@ exports.forwardMessage = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Cannot forward a deleted message' });
         }
 
-        // 2. Authorize destination + create forwarded message
-        const content = sourceMsg.editedContent || sourceMsg.content || '';
-        const mediaUrl = sourceMsg.mediaUrl;
-        const mediaType = sourceMsg.mediaType;
-        const mediaMimeType = sourceMsg.mediaMimeType;
-        const mediaSize = sourceMsg.mediaSize;
-        const linkPreview = sourceMsg.linkPreview;
+        const copy = forwardableCopy(sourceMsg);
+        if (!copy) {
+            return res.status(400).json({
+                success: false,
+                code: 'MESSAGE_NOT_FORWARDABLE',
+                message: 'This message cannot be forwarded',
+            });
+        }
 
+        // 2. Authorize destination + create forwarded message
+        const io = req.app.get('socketio');
         let forwardedMessage;
         const senderName = req.user.displayName || req.user.username || 'Unknown';
 
@@ -499,25 +563,30 @@ exports.forwardMessage = async (req, res) => {
                     friendshipId: toConversationId,
                     senderId: userId,
                     receiverId,
-                    content,
-                    messageType: sourceMsg.messageType || 'TEXT',
-                    mediaUrl,
-                    mediaType,
-                    mediaMimeType,
-                    mediaSize,
-                    linkPreview,
+                    content: copy.content,
+                    messageType: copy.type,
+                    ...copy.media,
+                    ...copy.sticker,
                     forwardedFromId: messageId,
                     forwardedFromUser: senderName,
                     status: 'sent',
                 },
+                include: FORWARD_SENDER,
             });
 
-            // Emit via socket
-            const io = req.app.get('io');
-            if (io) {
-                io.to(`user:${receiverId}`).emit('dm:new', forwardedMessage);
-                io.to(`friendship:${toConversationId}`).emit('dm:new', forwardedMessage);
-            }
+            await announceForward(async () => {
+                // One emit to both rooms: a receiver in both hears it once.
+                if (io) {
+                    io.to(`user_${receiverId}`).to(`friend_chat_${toConversationId}`)
+                        .emit('friend_message', forwardedMessage);
+                }
+                // The chat list is ordered by updatedAt.
+                await prisma.friendship.update({
+                    where: { id: toConversationId }, data: { updatedAt: new Date() },
+                });
+            });
+            // Not awaited: the answer does not wait for the push service.
+            pushDirectMessage({ prisma, io, friendshipId: toConversationId, receiverId });
         } else if (toContext === 'group') {
             // Verify membership
             const membership = await prisma.groupMember.findFirst({
@@ -531,22 +600,23 @@ exports.forwardMessage = async (req, res) => {
                 data: {
                     groupId: toConversationId,
                     senderId: userId,
-                    type: sourceMsg.type || sourceMsg.messageType || 'TEXT',
-                    content,
-                    mediaUrl,
-                    mediaType,
-                    mediaMimeType,
-                    mediaSize,
-                    linkPreview,
+                    type: copy.type,
+                    content: copy.content,
+                    ...copy.media,
+                    ...copy.sticker,
                     metadata: { forwarded: true, forwardedFromId: messageId, forwardedFromUser: senderName },
                     status: 'sent',
                 },
+                include: FORWARD_SENDER,
             });
 
-            const io = req.app.get('io');
-            if (io) {
-                io.to(`group:${toConversationId}`).emit('group:message', forwardedMessage);
-            }
+            await announceForward(async () => {
+                if (io) io.to(`group_${toConversationId}`).emit('new_group_message', forwardedMessage);
+                await prisma.groupChat.update({
+                    where: { id: toConversationId }, data: { updatedAt: new Date() },
+                });
+            });
+            pushGroupMessage({ prisma, io, groupId: toConversationId, senderId: userId });
         } else if (toContext === 'trade') {
             // r36 — EVERY destination requires participation. The legacy code
             // only checked trade participation when the conversation had a
@@ -577,18 +647,13 @@ exports.forwardMessage = async (req, res) => {
                     conversationId: toConversationId,
                     senderId: userId,
                     tradeId: conversation.tradeId || null,
-                    content,
-                    messageType: sourceMsg.messageType || sourceMsg.type || 'TEXT',
-                    mediaUrl,
-                    mediaType,
-                    mediaMimeType,
-                    mediaSize,
-                    linkPreview,
+                    content: copy.content,
+                    messageType: copy.type,
+                    ...copy.media,
                     status: 'sent',
                 },
             });
 
-            const io = req.app.get('io');
             if (io) {
                 io.to(`conversation:${toConversationId}`).emit('message:new', forwardedMessage);
             }

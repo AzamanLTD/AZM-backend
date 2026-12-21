@@ -32,6 +32,17 @@ const getService = (req) => new BusinessDirectMessageService(
     req.app.get('socketio') || null,
 );
 
+router.get('/my-inbox', protect, protectActive, wrap(async (req, res) => {
+    const result = await getService(req).customerInbox({ user: req.user });
+    res.json({ success: true, ...result });
+}));
+
+router.post('/my-thread', protect, protectActive, wrap(async (req, res) => {
+    const { businessId, text } = req.body;
+    const result = await getService(req).customerReply({ user: req.user, businessId, text });
+    res.json({ success: true, ...result });
+}));
+
 // GET /api/direct-messages/business-inbox
 // businessId is ADVISORY: the inbox is always the caller's server-resolved
 // business. A mismatched advisory id is refused, never honored.

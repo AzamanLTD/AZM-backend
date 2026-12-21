@@ -136,6 +136,21 @@ run('hotel stays in cedis (PostgreSQL)', () => {
         }));
     });
 
+    test('an unready room rolls back check-in and leaves the booking unchanged', async () => {
+        const ctx = await seedHotel();
+        const guest = await seedUser(prisma, { nativeGhsBalance: '1000.00' });
+        const out = await pay(ctx, guest, 'room-unready', '909.00');
+        await prisma.hotelRoom.update({ where: { id: ctx.room.id }, data: { status: 'DIRTY' } });
+        await expect(lifecycle.checkInReservation(prisma, {
+            method: 'QR', reservationId: out.reservation.id, businessProfileId: ctx.biz.id, requireFreshClaim: true,
+        })).rejects.toMatchObject({ code: 'RESERVATION_NOT_CHECKIN_READY' });
+        expect(await prisma.reservation.findUnique({ where: { id: out.reservation.id } }))
+            .toMatchObject({ status: 'CONFIRMED', checkedInAt: null });
+        expect(await prisma.smartEscrow.findUnique({ where: { id: out.payment.escrowId } }))
+            .toMatchObject({ status: 'FUNDED' });
+        expect(await ghsOf(ctx.owner.id)).toBe(0);
+    });
+
     test('C2: pay in cedis, held, released to the hotel once at the QR check-in', async () => {
         const ctx = await seedHotel();
         const guest = await seedUser(prisma, { nativeGhsBalance: '1000.00' });
@@ -152,6 +167,8 @@ run('hotel stays in cedis (PostgreSQL)', () => {
         expect(Number(g.escrowLockedBalance)).toBe(0);
 
         await lifecycle.checkInReservation(prisma, { method: 'QR', reservationId: out.reservation.id, businessProfileId: ctx.biz.id, requireFreshClaim: true });
+        expect(await prisma.hotelRoom.findUnique({ where: { id: ctx.room.id } }))
+            .toMatchObject({ status: 'OCCUPIED', currentReservationId: out.reservation.id, checkedInAt: expect.any(Date) });
         expect((await prisma.smartEscrow.findUnique({ where: { id: escrow.id } })).status).toBe('SETTLED');
         expect(await ghsOf(ctx.owner.id)).toBeCloseTo(900, 2);
         expect(Number(await balanceOf(`ghs:escrow:escrow-${escrow.id}:locked`))).toBeCloseTo(0, 2);
