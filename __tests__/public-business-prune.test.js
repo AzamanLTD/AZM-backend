@@ -30,7 +30,7 @@ const FULL_ROW = {
     amenities: ['WIFI'], cuisineTypes: [],
     businessMeta: { showcaseUrls: ['https://img/1.jpg'], penaltyPolicy: { penaltyPct: 10, gracePeriodMins: 15 }, internalNote: 'private', bankRef: 'x' },
     businessName: 'Kofi Stores', category: 'RETAIL', description: 'Fresh goods', website: 'https://kofi.example',
-    logoUrl: 'https://img/logo.png', coverPhotoUrl: 'https://img/cover.png', adAccentColor: '#FFAA00',
+    logoUrl: 'https://img/logo.png', coverPhotoUrl: 'https://img/cover.png', adAccentColor: '#FFAA00', brandAccentColor: '#006254', brandNeutralColor: '#F8F4EE',
     stakeBalance: '1250.00000000', isVerified: true, verifiedAt: new Date('2026-01-01T00:00:00Z'), kybStatus: 'VERIFIED',
     isSuspended: false, isPausedByOwner: false, allowOverbooking: true, groupId: 'g1', suspendReason: null,
     isPubliclyDiscoverable: true, isFeatured: true, featuredUntil: null, selfServiceDineIn: true, acceptsReservations: false,
@@ -72,7 +72,7 @@ describe('GET /api/business/:bizId', () => {
         expect(business).toMatchObject({
             id: 'bp-1', bizId: 'BIZ-000000001', businessName: 'Kofi Stores', category: 'RETAIL', subcategory: 'GROCERY',
             description: 'Fresh goods', website: 'https://kofi.example', logoUrl: 'https://img/logo.png',
-            coverPhotoUrl: 'https://img/cover.png', adAccentColor: '#FFAA00', isVerified: true, isPausedByOwner: false,
+            coverPhotoUrl: 'https://img/cover.png', adAccentColor: '#FFAA00', brandAccentColor: '#006254', brandNeutralColor: '#F8F4EE', isVerified: true, isPausedByOwner: false,
             phoneNumber: '0240000000', contactEmail: 'shop@kofi.example', address: 'Osu, Accra', country: 'GH',
             totalEscrows: 12, completedEscrows: 10, averageRating: '4.50', reviewCount: 8,
             featured: true, selfServiceDineIn: true, acceptsReservations: false,

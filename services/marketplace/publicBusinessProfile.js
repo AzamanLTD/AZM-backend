@@ -36,7 +36,7 @@ function toPublicBusinessMeta(meta) {
 // Plain columns copied as they are when the row has them.
 const PUBLIC_FIELDS = [
     'id', 'bizId', 'businessName', 'category', 'subcategory', 'offeredCategories',
-    'description', 'website', 'logoUrl', 'coverPhotoUrl', 'adAccentColor',
+    'description', 'website', 'logoUrl', 'coverPhotoUrl', 'adAccentColor', 'brandAccentColor', 'brandNeutralColor',
     'priceRange', 'amenities', 'cuisineTypes',
     // Contact details the owner publishes on the storefront.
     'phoneNumber', 'contactEmail', 'address', 'country',
