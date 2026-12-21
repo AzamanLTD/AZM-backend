@@ -20,6 +20,7 @@ run('order expiry (real PostgreSQL)', () => {
     beforeAll(async () => { db = new PrismaClient(); });
     afterAll(async () => { await db.$disconnect(); });
     beforeEach(async () => {
+        await db.shopReceipt.deleteMany({ where: { order: { title: { startsWith: 'Expiry Test' } } } });
         await db.businessOrder.deleteMany({ where: { title: { startsWith: 'Expiry Test' } } });
         await db.orderExpirySetting.deleteMany({});
         await db.businessProfile.deleteMany({ where: { businessName: { startsWith: 'Expiry Test Business' } } });
@@ -63,6 +64,31 @@ run('order expiry (real PostgreSQL)', () => {
         const paid = await mkOrder(s, { status: 'PAID', expiresAt: ago(60) });
         await sweep.sweepUnpaidOrders(db, { now });
         expect((await db.businessOrder.findUnique({ where: { id: paid.id } })).status).toBe('PAID');
+    });
+
+    test('direct expiry leaves submitted and reviewed evidence alone, even after erasure', async () => {
+        const s = await seed();
+        const branch = await db.businessLocation.create({
+            data: { businessProfileId: s.profile.id, label: 'Shop', address: 'Accra' },
+        });
+        const orders = [];
+        try {
+            for (const version of [0, 1, 2, 3]) {
+                const order = await mkOrder(s, {
+                    currency: 'GHS', amountUsdc: null, amountGhs: '5.00', paymentMode: 'DIRECT', expiresAt: ago(60),
+                });
+                orders.push(order.id);
+                if (version) await db.shopReceipt.create({ data: {
+                    orderId: order.id, business: s.profile.id, outlet: branch.id, owner: s.owner.id,
+                    buyer: s.customer.id, amount: '5.00', version, payload: null,
+                } });
+            }
+            await sweep.sweepUnpaidOrders(db, { now });
+            const statuses = await Promise.all(orders.map(id => db.businessOrder.findUnique({ where: { id } })));
+            expect(statuses.map(o => o.status)).toEqual(['CANCELLED', 'CANCELLED', 'AWAITING_PAYMENT', 'AWAITING_PAYMENT']);
+        } finally {
+            await db.shopReceipt.deleteMany({ where: { orderId: { in: orders } } });
+        }
     });
 
     test('settings round-trip and clamp on the real table', async () => {
