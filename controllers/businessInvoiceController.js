@@ -343,6 +343,25 @@ exports.createReview = async (req, res) => {
   } catch (err) { return _err(res, err); }
 };
 
+// GET /api/business/reviews/eligible?businessProfileId= — the signed-in
+// customer's own purchases at this business that they can still review.
+// Takes the internal id, as POST /api/business/reviews does.
+exports.listReviewableSources = async (req, res) => {
+  const { businessProfileId } = req.query;
+  if (typeof businessProfileId !== 'string' || !businessProfileId.trim()) {
+    return res.status(400).json({ success: false, message: 'businessProfileId is required.' });
+  }
+  try {
+    const sources = await reviewSvc.listReviewableSources(req.app.get('prisma'), {
+      businessProfileId: businessProfileId.trim(), customerId: req.user.id,
+    });
+    return res.status(200).json({ success: true, sources });
+  } catch (err) {
+    logger.error({ err }, '[listReviewableSources]');
+    return res.status(500).json({ success: false, message: 'We could not load what you can review. Try again.' });
+  }
+};
+
 // GET /api/business/:bizId/reviews — public listing
 exports.listReviews = async (req, res) => {
   const prisma = req.app.get("prisma");
