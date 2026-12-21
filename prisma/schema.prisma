@@ -639,6 +639,7 @@ enum AzmBidStatus {
 // =============================================================================
 
 model User {
+  rideSearchHistory RideSearchHistory?
   externalReceivingMethod ExternalReceivingMethod?
   id       Int    @id @default(autoincrement())
   earlyAccessSignups EarlyAccessSignup[] @relation("EarlyAccessSignups")
@@ -9130,6 +9131,14 @@ model UnresolvedInboundFund {
 
   @@unique([source, providerRef, outputRef])
   @@index([status, createdAt])
+}
+
+/// Only the six most recent city pairs intentionally opened by the passenger.
+model RideSearchHistory {
+  ownerId   Int      @id
+  owner     User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  routes    Json
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
 }
 
 model ExternalReceivingMethod {

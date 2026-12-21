@@ -67,6 +67,7 @@ const CLASSIFICATION = Object.freeze({
     ShopReceipt: LS(['payload','image'], 'private payment evidence and notes'),
     ShopPaymentActivity: L(ACTION.RETAIN_SHARED, SHARED),
     ShopReceiptGrant: L(ACTION.ERASE, 'delegated review access'),
+    RideSearchHistory: L(ACTION.ERASE, 'recent Ride searches'),
     ExternalReceivingMethod: L(ACTION.ERASE, 'private bank or mobile money details'),
     ExternalPayment: LS(['payload'], 'remove personal descriptions, sender and reference, keeping the encrypted figures in the events'),
     ExternalPaymentEvent: LS(['receipt'], 'remove private proof pictures for both sides of a closed account'),
@@ -277,6 +278,7 @@ const STATEMENTS = Object.freeze([
     del('shopReceiptGrant.owner', 'shopReceiptGrant', byUser('owner')),
     del('shopReceiptGrant.holder', 'shopReceiptGrant', byUser('holder')),
     ...['buyer','owner'].map(side => upd('shopReceipt.' + side, 'shopReceipt', byUser(side), () => ({ payload: null, image: null }))),
+    del('rideSearchHistory', 'rideSearchHistory', byUser('ownerId')),
     del('externalReceivingMethod', 'externalReceivingMethod', byUser('ownerId')),
     ...['requesterId', 'addresseeId'].flatMap(side => {
         const friendships = { model: 'friendship', where: byUser(side), pick: 'id' };
