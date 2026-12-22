@@ -652,10 +652,29 @@ Returns `{ unreadCount }`.
 
 ---
 
+## Message actions — `/messages`
+
+Search, pins, stars and forwarding for direct, group and trade messages.
+`:context` is `direct`, `group` or `trade`.
+
+A star is private: `isStarred` in any message read or search result is the
+caller's own star, and nobody else is told or shown it.
+
+### `PATCH /messages/:context/:id/star` (auth)
+Adds or removes the caller's star. Returns `{ success, data: { id, isStarred } }`.
+404 when the caller cannot read the message, 503 `STARS_UNAVAILABLE` while the
+storage is missing.
+
+### `GET /messages/starred` (auth, read-only)
+The messages the caller starred, newest message first, up to 100 of each
+context, only from conversations they can still read. 503 as above.
+
+---
+
 ## Friends — `/friends`  *(social CRUD + 1:1 DM + peer transfer)*
 
 > **Path note:** the 1:1 direct-message routes live under `/api/friends/chat/*`,
-> NOT `/api/messages/*`. Any reference to `/messages/*` is stale.
+> NOT `/api/messages/*`, which holds only the message actions (below).
 
 ### Discovery
 

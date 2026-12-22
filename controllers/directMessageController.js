@@ -11,6 +11,7 @@ const logger = require('../src/config/logger');
 const { sendPushNotification } = require('../utils/firebaseService');
 const { mutedUserIds } = require('../services/chatPreferenceService');
 const { checkOrdinaryMessage } = require('../services/ordinaryChatMessage');
+const { withOwnStars } = require('../services/messageStarService');
 
 // Phase UI-3 helper: render a one-line preview body for FCM pushes when the
 // message is a media artifact (no text content).
@@ -118,8 +119,9 @@ exports.getMessages = async (req, res) => {
         ]);
 
         // Reverse so messages are in chronological order for the client
+        const own = await withOwnStars(prisma, 'direct', userId, messages.reverse());
         const chronological = await _withCurrentQuotes(
-            prisma, friendshipId, messages.reverse().map(_visibleMessage)
+            prisma, friendshipId, own.map(_visibleMessage)
         );
 
         return res.status(200).json({
@@ -538,6 +540,8 @@ exports.editMessage = async (req, res) => {
         const age = Date.now() - new Date(msg.createdAt).getTime();
         if (age > 15 * 60 * 1000) return res.status(400).json({ error: 'Time limit exceeded' });
 
+        // Read before the write, so a failed lookup cannot fail a stored edit.
+        const [{ isStarred }] = await withOwnStars(prisma, 'direct', userId, [msg]);
         const updated = await prisma.directMessage.update({
             where: { id },
             data: { content: newContent.trim(), editedAt: new Date(), editedContent: msg.content }
@@ -549,7 +553,7 @@ exports.editMessage = async (req, res) => {
         } catch (error) {
             logger.warn({ err: error }, 'Could not announce message edit');
         }
-        res.json({ success: true, message: _visibleMessage(updated) });
+        res.json({ success: true, message: _visibleMessage({ ...updated, isStarred }) });
     } catch (error) { res.status(500).json({ error: 'Server error' }); }
 };
 
@@ -566,11 +570,12 @@ exports.deleteMessage = async (req, res) => {
         const msg = await prisma.directMessage.findUnique({ where: { id } });
         if (!msg || msg.senderId !== userId) return res.status(403).json({ error: 'Unauthorized' });
 
+        const [{ isStarred }] = await withOwnStars(prisma, 'direct', userId, [msg]);
         const updated = await prisma.directMessage.update({
             where: { id },
             data: { deletedAt: new Date() }
         });
-        res.json({ success: true, message: _visibleMessage(updated) });
+        res.json({ success: true, message: _visibleMessage({ ...updated, isStarred }) });
     } catch (error) { res.status(500).json({ error: 'Server error' }); }
 };
 

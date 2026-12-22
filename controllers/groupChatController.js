@@ -3,6 +3,7 @@
 // AZAMAN — GROUP CHAT CONTROLLER  (Master Sprint, 2026-05-27)
 // =============================================================================
 const logger = require('../src/config/logger');
+const { withOwnStars } = require('../services/messageStarService');
 const { listGroupReads, GroupReadsUnavailable } = require('../services/groupReadCursorService');
 
 const wrap = (fn) => async (req, res) => {
@@ -251,7 +252,7 @@ exports.getGroupMessagesPaginated = async (req, res) => {
     const messages = await prisma.groupMessage.findMany(query);
     const nextCursor = messages.length === parseInt(limit) ? messages[messages.length - 1].id : null;
 
-    res.json({ success: true, messages, nextCursor });
+    res.json({ success: true, messages: await withOwnStars(prisma, 'group', userId, messages), nextCursor });
   } catch (error) { res.status(500).json({ error: 'Server error' }); }
 };
 
