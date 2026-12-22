@@ -4,6 +4,7 @@
 
 const logger = require('../src/config/logger');
 const crypto = require('crypto');
+const { markGroupRead } = require('./groupReadCursorService');
 
 // The message mirror: copies of trade and personal chat messages. Only an
 // admin holding messages.view joins it (src/sockets/connectionHandler.js).
@@ -251,26 +252,10 @@ class ChatSocketService {
             });
           }
         } else if (context === 'group') {
-          // Only a member of the group marks it read and announces it.
-          const member = await this.prisma.groupMember.findFirst({
-            where: { groupId: contextId, userId: readerIdInt, removedAt: null }
-          });
-          if (!member) return;
-          // Upsert the group read cursor for this user
-          await this.prisma.groupReadCursor.upsert({
-            where: { groupId_userId: { groupId: contextId, userId: readerIdInt } },
-            create: {
-              groupId: contextId, userId: readerIdInt,
-              lastReadMsgId: upToMessageId, lastReadAt: new Date()
-            },
-            update: {
-              lastReadMsgId: upToMessageId, lastReadAt: new Date()
-            }
-          });
-          // Broadcast 'seen by X' event to the group room
-          this.io.to(`group_${contextId}`).emit('group_messages_read', {
-            groupId: contextId, readerUserId: readerIdInt,
-            upToMessageId, readAt: new Date()
+          // Checks membership and the message, and tells the group.
+          await markGroupRead({
+            prisma: this.prisma, io: this.io,
+            groupId: contextId, userId: readerIdInt, messageId: upToMessageId
           });
         } else if (context === 'trade') {
           // Only the trade's buyer or vendor marks its chat read: anyone
