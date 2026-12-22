@@ -6282,7 +6282,11 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
     // A new figure is recorded with who typed it and what it replaced, in the
     // transaction that writes it; the same figure again is not a movement.
     const product = stock.data.stockQty === undefined ? await write(prisma) : await prisma.$transaction(async (tx) => {
-        const before = (await stockMovements.lockProducts(tx, bpId, [id])).get(id)?.stockQty ?? null;
+        const row = (await stockMovements.lockProducts(tx, bpId, [id])).get(id);
+        if (!row) {
+            throw Object.assign(new Error('Product not found.'), { statusCode: 404, code: 'PRODUCT_NOT_FOUND' });
+        }
+        const before = row.stockQty ?? null;
         stockCounts.checkCorrection(req.body, before);
         const saved = await write(tx);
         if (before !== saved.stockQty) {

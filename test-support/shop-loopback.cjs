@@ -76,8 +76,10 @@ const sql = (...parts) => fs.readFileSync(path.join(root, 'prisma', ...parts), '
     await socket.start();
     const db = new PrismaClient({ datasourceUrl: process.env.DATABASE_URL });
 
-    // 1 owner, 2 stock keeper, 3 cashier, 4 owner of another shop.
-    for (let id = 1; id <= 4; id++) {
+    // 1 owner, 2 stock keeper, 3 cashier, 4 owner of another shop, 5 stock
+    // keeper at two shops of their own, 6 owner of those two.
+    const people = [1, 2, 3, 4, 5, 6];
+    for (const id of people) {
         await db.user.create({
             data: { id, username: 'local' + id, email: 'test' + id + '@example.invalid', password: 'disabled' },
         });
@@ -88,20 +90,44 @@ const sql = (...parts) => fs.readFileSync(path.join(root, 'prisma', ...parts), '
         });
     await shop('shop-lab', 1, 'BIZ-SHOP-LAB');
     await shop('other-lab', 4, 'BIZ-OTHER-LAB');
+    await shop('switch-first', 6, 'BIZ-SWITCH-FIRST');
+    await shop('switch-second', 6, 'BIZ-SWITCH-SECOND');
     // The cashier holds exactly what the role is given on hiring. The stock
     // keeper is also given the stock rights, as an owner would in Team.
     const { EMPLOYEE_ROLE_TEMPLATES } = req('./config/permissionTemplates');
-    const hire = (userId, role, extra = []) =>
+    const hire = (userId, role, extra = [], job = {}) =>
         db.businessEmployee.create({
             data: {
                 userId,
                 businessProfileId: 'shop-lab',
                 role,
+                ...job,
                 permissions: [...new Set([...EMPLOYEE_ROLE_TEMPLATES[role].permissions, ...extra])],
             },
         });
     await hire(2, 'STAFF', ['orders.view', 'retail.view', 'retail.manage']);
     await hire(3, 'CASHIER');
+    // One person, two jobs with the same rights, so a refusal across them is
+    // about whose stock it is. Both shops sell the same item under the same
+    // barcode. The hiring dates settle which job answers when none is named.
+    const switching = [
+        ['switch-first', '2026-01-05', 8],
+        ['switch-second', '2026-06-01', 20],
+    ];
+    for (const [businessProfileId, hired, stockQty] of switching) {
+        await hire(5, 'STAFF', ['retail.view', 'retail.manage'], { businessProfileId, hireDate: new Date(hired) });
+        await db.businessProduct.create({
+            data: {
+                id: businessProfileId + '-soap',
+                businessProfileId,
+                name: 'Black soap 100g',
+                slug: businessProfileId + '-soap',
+                barcode: '6034000000024',
+                category: 'RETAIL',
+                stockQty,
+            },
+        });
+    }
     // The owner's switch for the cash till has no writer in the API. The tax
     // lands between two pesewas on the first sale, so rounding is exercised.
     await db.globalSettings.create({ data: { id: 1, posCashTillEnabled: true } });
@@ -114,7 +140,7 @@ const sql = (...parts) => fs.readFileSync(path.join(root, 'prisma', ...parts), '
     app.use(express.json());
     app.use((r, s, next) => {
         const id = Number(r.get('x-lab-user'));
-        if (![1, 2, 3, 4].includes(id)) return s.sendStatus(401);
+        if (!people.includes(id)) return s.sendStatus(401);
         r.headers.authorization =
             'Bearer ' + jwt.sign({ id, username: 'local' + id, tokenVersion: 0 }, process.env.JWT_SECRET, { expiresIn: '1m' });
         next();
@@ -122,12 +148,12 @@ const sql = (...parts) => fs.readFileSync(path.join(root, 'prisma', ...parts), '
     // Only what the round trip uses, in the order the server mounts it.
     const only = (pattern) => (r, s, next) => (pattern.test(r.path) ? next() : s.sendStatus(404));
     const products = '/api/business';
-    app.use(products, only(/^\/(products|BIZ-SHOP-LAB\/products)$/), req('./routes/businessRoutes'));
+    app.use(products, only(/^\/(products(\/[^/]+)?|BIZ-SHOP-LAB\/products)$/), req('./routes/businessRoutes'));
     const base = '/api/business-os';
     app.use(
         base,
         only(
-            /^\/(pos\/(settlement|order)|retail\/(suppliers|purchase-orders(\/[^/]+)?|stock-counts(\/[^/]+\/(reconcile|items\/[^/]+))?|stock-movements|reserved-stock|low-stock|products\/(lookup|[^/]+\/barcode)))$/,
+            /^\/(employees\/(me|my-workplaces)|pos\/(settlement|order)|retail\/(suppliers|purchase-orders(\/[^/]+)?|stock-counts(\/[^/]+\/(reconcile|items\/[^/]+))?|stock-movements|reserved-stock|low-stock|products\/(lookup|[^/]+\/barcode)))$/,
         ),
     );
     app.use(base, req('./routes/businessOSPosRoutes'));

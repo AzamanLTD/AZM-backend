@@ -32,6 +32,20 @@ Then run these six steps in order.
 
 The steps run once per server. To repeat them, stop the fixture with Ctrl+C and start it again. It also exits after twenty minutes. Close the test terminals to clear their environment settings.
 
+## Switching between two jobs
+
+This portal step needs no app step. It uses its own two shops, so it runs on a fresh server or after the six steps above, once per server.
+
+~~~powershell
+$env:SHOP_STEP = 'switch'; node node_modules/vitest/vitest.mjs run src/test/shop-loopback.test.js
+~~~
+
+User 5 is a stock keeper at both shops, with the same rights, and both sell one item under the same barcode. The step reads each shelf in turn, opens a count and an order at each, then tries to change the other shop's stock from each job: a correction, a product edit, a count line, a reconcile, a delivery and a new order. The server must refuse every one and leave the products, counts, orders and stock history of both shops as they were. The same work at the right shop then changes that shop only. Naming a shop where the person has no job is refused.
+
+The portal client sends the selected workplace in the x-azaman-business header. The fixture checks this header and injects only a test identity. Without a selected workplace the server resolves the earliest job. The automated handoff runs this step last. This checks API behaviour and does not exercise a workplace picker.
+
+The app's switch is not part of this step, and `work-handoffs.ps1` does not run it.
+
 ## What it covers
 
 The real product, till and Business OS routes, token check, rights check and services run against the current schema in an in-memory database, with the stock reservation triggers and the cedi money checks applied from their SQL files. Along the way the steps check that a retried sale is one sale, that too little cash or too little stock records nothing, that an out-of-date count or correction is refused, and that a cashier and another shop's owner cannot change this shop's stock.
