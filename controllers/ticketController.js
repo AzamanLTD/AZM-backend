@@ -34,6 +34,7 @@ const { cediTextFor } = require('../services/merchantCediText');
 const escrowService = require('../services/escrowService');
 const businessOrderService = require('../services/businessOrderService');
 const bizNotificationService = require('../services/bizNotificationService');
+const { findOrderRefusal, sendOrderRefusal, OrderAvailabilityError } = require('../services/menuAvailabilityService');
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
@@ -186,6 +187,12 @@ exports.createTicket = async (req, res) => {
                 }
                 escrowAmount = Number(product.priceUsdc);
             }
+            // An ESCROW ticket for a product is an order for it: a sold-out
+            // dish is refused before the ticket and its escrow exist. Other
+            // ticket types order nothing, so asking about one stays possible.
+            if (type === 'ESCROW' && sendOrderRefusal(res, await findOrderRefusal(prisma, {
+                businessProfileId: resolvedBusinessProfileId, productIds: [productId], refuseOutOfStock: true,
+            }))) return undefined;
         }
 
         // ── ESCROW pre-validation (before creating the ticket) ────────────────
@@ -276,6 +283,15 @@ exports.createTicket = async (req, res) => {
                         customerNotes:     customerNotes || null
                     });
                 } catch (orderErr) {
+                    // Sold out since the check above: withdraw the unfunded
+                    // escrow and its ticket, so nobody pays for no order.
+                    if (orderErr instanceof OrderAvailabilityError) {
+                        await prisma.$transaction([
+                            prisma.smartEscrow.delete({ where: { id: escrow.id, status: 'DRAFT' } }),
+                            prisma.ticket.delete({ where: { id: ticket.id } }),
+                        ]);
+                        return sendOrderRefusal(res, orderErr);
+                    }
                     logger.error({ err: orderErr }, '[createTicket] BusinessOrder creation failed');
                 }
             }

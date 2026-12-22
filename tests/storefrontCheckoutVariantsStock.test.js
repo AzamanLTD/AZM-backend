@@ -38,7 +38,10 @@ function makePrisma({ products = [TEE], createImpl } = {}) {
     globalSettings: { findUnique: jest.fn().mockResolvedValue(null) },
     ticket: { create: jest.fn().mockResolvedValue({ id: 'ticket-1' }) },
     smartEscrow: { create: jest.fn().mockResolvedValue({ id: 'escrow-1' }) },
-    businessProduct: { update: jest.fn().mockResolvedValue({}) },
+    // findMany and the row lock answer the sold-out check inside the order's
+    // transaction (__tests__/sold-out-after-menu-load.unit.test.js).
+    businessProduct: { update: jest.fn().mockResolvedValue({}), findMany: jest.fn().mockResolvedValue(products) },
+    $queryRawUnsafe: jest.fn().mockResolvedValue([]),
     $executeRaw: jest.fn().mockResolvedValue(1),
     businessOrder: {
       create: jest.fn(createImpl || (async ({ data }) => ({

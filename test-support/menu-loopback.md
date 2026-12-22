@@ -56,3 +56,7 @@ The fixture replaces sign-in: it signs a short-lived local token for the test us
 ## What it cannot prove
 
 Live updates are not covered: the menu is read again after each change. Refusing an order for a sold-out dish, a dish that runs out by counted stock, the kitchen's own sold-out button, serving hours, screens and real sign-in are not covered either.
+
+## Order-time availability
+
+With the same local lab environment, run `node test-support/menu-loopback.cjs order-check`. It uses a disposable database on loopback port 55495 and no HTTP listener. It checks both product lock modes through Prisma before a dish sells out, while unavailable, and after restoration. A single connection cannot prove how concurrent transactions wait.
