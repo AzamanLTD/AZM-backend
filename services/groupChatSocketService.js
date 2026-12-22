@@ -5,6 +5,7 @@ const logger = require('../src/config/logger');
 const crypto = require('crypto');
 const { mutedUserIds } = require('./chatPreferenceService');
 const { checkOrdinaryMessage } = require('./ordinaryChatMessage');
+const { joinGroupRoom } = require('../src/sockets/groupRoom');
 
 class GroupChatSocketService {
   constructor(io, prisma) {
@@ -24,11 +25,12 @@ class GroupChatSocketService {
         const { groupId } = data || {};
         const userId = authedId;
         if (!groupId || !userId) return;
-        const member = await this.prisma.groupMember.findFirst({
-          where: { groupId, userId: parseInt(userId), removedAt: null }
-        });
-        if (!member) return socket.emit('group_error', { reason: 'not_member' });
-        socket.join(`group_${groupId}`);
+        const joined = await joinGroupRoom(socket, groupId, async () => Boolean(
+          await this.prisma.groupMember.findFirst({
+            where: { groupId, userId: parseInt(userId), removedAt: null }
+          })
+        ));
+        if (!joined) return socket.emit('group_error', { reason: 'not_member' });
         socket.emit('group_joined', { groupId });
         // Notify others that this member is online
         socket.to(`group_${groupId}`).emit('group_member_online', {
