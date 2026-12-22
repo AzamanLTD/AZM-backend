@@ -91,6 +91,7 @@ run('the waiter\'s floor (real PostgreSQL)', () => {
             await db.kitchenOrder.deleteMany({ where: { businessProfileId: { in: ids } } });
             await db.dineInTab.deleteMany({ where: { businessProfileId: { in: ids } } });
             await db.kitchenControl.deleteMany({ where: { businessProfileId: { in: ids } } });
+            await db.shift.deleteMany({ where: { businessProfileId: { in: ids } } });
             await db.businessEmployee.deleteMany({ where: { businessProfileId: { in: ids } } });
             await db.businessTable.deleteMany({ where: { location: { businessProfileId: { in: ids } } } });
             await db.businessPrice.deleteMany({ where: { businessProduct: { businessProfileId: { in: ids } } } }).catch(() => null);
@@ -161,6 +162,15 @@ run('the waiter\'s floor (real PostgreSQL)', () => {
         const suya = await product('Suya', '40.50');
         const customer = await seedUser('c');
         const waiter = await employ(profile, 'WAITER', EMPLOYEE_ROLE_TEMPLATES.WAITER.permissions, { fcmToken: 'tok-waiter' });
+        const employee = await db.businessEmployee.findFirstOrThrow({
+            where: { businessProfileId: profile.id, userId: waiter.id },
+        });
+        const start = new Date();
+        await db.shift.create({ data: {
+            businessProfileId: profile.id, userId: waiter.id, employeeId: employee.id, locationId: location.id,
+            shiftDate: start, startTime: start, endTime: new Date(start.getTime() + 3600000),
+            clockInTime: start, status: 'CLOCKED_IN',
+        } });
         const waiter2 = await employ(profile, 'WAITER');
         // Only the new right: no dine-in management at all.
         const floorOnly = await employ(profile, 'STAFF', ['shifts.view', 'restaurant.floor.serve']);
