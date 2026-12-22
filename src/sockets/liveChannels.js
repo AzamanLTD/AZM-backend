@@ -388,12 +388,12 @@ function registerLiveChannelHandlers(socket, { prisma, userId }) {
             }
         });
     };
+    registerBoardHandlers(socket, prisma, userId);
     join('join_business_kitchen', 'locationId', authorizeKitchen);
     join('join_dinein_tab', 'tabId', authorizeTab);
     join('join_dinein_table', 'tableId', authorizeTable);
     join('join_transit_trip', 'tripId', authorizeTrip);
     registerOrdersHandlers(socket, { prisma, userId });
-    registerBoardHandlers(socket, prisma, userId);
 
     const leave = (event, key, fn) => socket.on(event, (data, ack) => {
         fn(socket, asObject(data, key));
