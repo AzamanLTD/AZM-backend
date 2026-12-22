@@ -47,7 +47,7 @@ MockRedis.instances = [];
 jest.mock('ioredis', () => MockRedis);
 
 // ── bullmq mock ──────────────────────────────────────────────────────────────
-// `failOn` makes queue.add reject for ONE named job, which is what a partial
+// `failOn` makes queue.upsertJobScheduler reject for ONE named job, which is what a partial
 // restore failure looks like in production (job 1 registered, job 2 refused).
 const bullMockState = { failOn: null };
 
@@ -59,11 +59,11 @@ class MockQueue {
         MockQueue.instances.set(name, this);
         MockQueue.created.push(name);
     }
-    async add(jobId, data, opts) {
+    async upsertJobScheduler(jobId, cadence, template) {
         if (bullMockState.failOn && bullMockState.failOn === this.name) {
             throw new Error('Connection is closed');
         }
-        this.repeatables.push({ jobId, opts });
+        this.repeatables.push({ jobId, cadence, template });
         return { id: jobId };
     }
     async close() { this.closed = true; }
@@ -253,6 +253,7 @@ describe('DEFECT A — a failed Bull restore cannot create local schedulers', ()
         // Already armed → nothing duplicated.
         expect(sched._armFallbacksForAllJobs('test')).toBe(0);
         expect(sched.fallbacks.size).toBe(JOBS.length);
+        await sched.closeAll();
     });
 
     test('the re-arm helper refuses outside the explicit single-instance mode', async () => {
