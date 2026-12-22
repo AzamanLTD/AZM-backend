@@ -1,5 +1,11 @@
 const { TransitOpsService } = require('../services/businessOS/transitOpsService');
 
+// assignDriver locks and reads inside one transaction: the stub is its own tx.
+const withTx = (prisma) => Object.assign(prisma, {
+    $queryRawUnsafe: jest.fn().mockResolvedValue([]),
+    $transaction: jest.fn((fn) => fn(prisma)),
+});
+
 describe('TransitOpsService business scoping', () => {
     const bpA = 'business-a';
     const bpB = 'business-b';
@@ -80,7 +86,7 @@ describe('TransitOpsService business scoping', () => {
         const prisma = {
             businessEmployee: {
                 findUnique: jest.fn().mockResolvedValue({
-                    id: 'employee-a', businessProfileId: bpA, role: 'DRIVER', userId: 11,
+                    id: 'employee-a', businessProfileId: bpA, role: 'DRIVER', status: 'ACTIVE', userId: 11,
                 }),
             },
             transitTrip: {
@@ -89,7 +95,7 @@ describe('TransitOpsService business scoping', () => {
             transitVehicle: { findFirst: jest.fn() },
             driverAssignment: { findFirst: jest.fn(), create: jest.fn() },
         };
-        const svc = new TransitOpsService(prisma);
+        const svc = new TransitOpsService(withTx(prisma));
 
         await expect(svc.assignDriver({
             businessProfileId: bpA,
@@ -155,11 +161,11 @@ describe('TransitOpsService business scoping', () => {
 describe('Driver schedule', () => {
     test.each(['CANCELLED', 'ARRIVED', 'COMPLETED'])('refuses a new assignment on a %s trip', async status => {
         const prisma = {
-            businessEmployee: { findUnique: jest.fn().mockResolvedValue({ businessProfileId: 'shop', userId: 'u', role: 'DRIVER' }) },
+            businessEmployee: { findUnique: jest.fn().mockResolvedValue({ businessProfileId: 'shop', userId: 'u', role: 'DRIVER', status: 'ACTIVE' }) },
             transitTrip: { findFirst: jest.fn().mockResolvedValue({ status }) },
             driverAssignment: { create: jest.fn() },
         };
-        await expect(new TransitOpsService(prisma).assignDriver({
+        await expect(new TransitOpsService(withTx(prisma)).assignDriver({
             businessProfileId: 'shop', employeeId: 'driver', tripId: 'closed', assignmentDate: '2026-12-21',
         })).rejects.toThrow('Cannot assign a driver to a closed trip.');
         expect(prisma.driverAssignment.create).not.toHaveBeenCalled();
@@ -168,14 +174,15 @@ describe('Driver schedule', () => {
     const arrivalAt = new Date('2026-12-22T03:00:00Z');
     test.each([true, false])('uses all active intervals across midnight (conflict %s)', async conflict => {
         const prisma = {
-            businessEmployee: { findUnique: jest.fn().mockResolvedValue({ businessProfileId: 'shop', userId: 'u', role: 'DRIVER' }) },
+            businessEmployee: { findUnique: jest.fn().mockResolvedValue({ businessProfileId: 'shop', userId: 'u', role: 'DRIVER', status: 'ACTIVE' }) },
             transitTrip: { findFirst: jest.fn().mockResolvedValue({ departureAt, arrivalAt }) },
             driverAssignment: {
-                findFirst: jest.fn().mockResolvedValue(conflict ? { id: 'overlap' } : null),
+                // Only the interval query (the one with a trip filter) finds it.
+                findFirst: jest.fn(async ({ where }) => (conflict && where.trip ? { id: 'overlap' } : null)),
                 create: jest.fn().mockResolvedValue({ id: 'saved' }),
             },
         };
-        const result = new TransitOpsService(prisma).assignDriver({
+        const result = new TransitOpsService(withTx(prisma)).assignDriver({
             businessProfileId: 'shop', employeeId: 'driver', tripId: 'night', assignmentDate: '2026-12-21',
         });
         if (conflict) {
