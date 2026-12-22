@@ -1,5 +1,26 @@
 const logger = require('../src/config/logger');
 const { uploadToCloudinary } = require('../services/cloudinaryService');
+const { resolveBusinessActor } = require('../services/businessActor');
+const { BUSINESS_HEADER } = require('../services/businessSelection');
+const { storyMediaFrom } = require('../services/storyMedia');
+
+// Publishing a story in a business's name is publishing its marketing.
+const STORY_WORK = ['marketing.publish'];
+
+// May the caller publish for exactly this business? Its owner may, and so may
+// its ACTIVE staff holding marketing.publish. The story names the business, so
+// that one is checked, not the caller's default one. An admin looking in on a
+// business is not included: the story would carry the admin's own account.
+const mayPublishFor = async (req, businessProfileId) => {
+    if (typeof businessProfileId !== 'string') return false;
+    const prisma = req.prisma || req.app.get('prisma');
+    const actor = await resolveBusinessActor(prisma, {
+        user: req.user,
+        method: req.method,
+        headers: { [BUSINESS_HEADER]: businessProfileId },
+    }, { anyOf: STORY_WORK });
+    return Boolean(actor && actor.businessProfileId === businessProfileId);
+};
 
 exports.createStory = async (req, res) => {
     const storyService = req.app.get('storyService');
@@ -22,15 +43,27 @@ exports.createStory = async (req, res) => {
             }
         }
         if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
-        const mediaType = req.file.mimetype.startsWith('video') ? 'VIDEO' : 'IMAGE';
-        
+
+        // Both checks come before the upload, so a refused story leaves no
+        // file behind. An unknown business gets the same answer as one the
+        // caller has no right to.
+        const linkedBizId = req.body.linkedBizId || null;
+        if (linkedBizId && !(await mayPublishFor(req, linkedBizId))) {
+            return res.status(403).json({ success: false, message: 'You do not have permission to post stories for this business.' });
+        }
+        const media = storyMediaFrom(req.file);
+        if (!media) {
+            return res.status(415).json({ success: false, message: 'Choose a photo (JPEG, PNG, WebP, GIF or HEIC) or a video (MP4, MOV or WebM).' });
+        }
+        const mediaType = media.mimetype.startsWith('video/') ? 'VIDEO' : 'IMAGE';
+
         // Use cloudinaryService directly instead of app.get('_uploadChatMediaUrl')
-        const uploadResult = await uploadToCloudinary(req.file, 'stories');
+        const uploadResult = await uploadToCloudinary(media, 'stories');
         const mediaUrl = uploadResult.url;
 
         const story = await storyService.create({
             authorId: req.user.id, mediaUrl, mediaType,
-            caption: req.body.caption, linkedBizId: req.body.linkedBizId,
+            caption: req.body.caption, linkedBizId,
             durationSeconds: parseInt(req.body.durationSeconds, 10) || undefined,
         });
         res.status(201).json({ success: true, story });
