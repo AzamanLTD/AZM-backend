@@ -26,6 +26,49 @@ const _previewBodyForMedia = (type) => {
     }
 };
 
+// What is still sent of a message its author deleted: enough to hold its place
+// in the chat. A list of what may leave, so a column added later stays private.
+const DELETED_MESSAGE_FIELDS = [
+    'id', 'localId', 'friendshipId', 'senderId', 'receiverId', 'sender',
+    'messageType', 'status', 'isRead', 'isPinned', 'isStarred', 'pinnedAt',
+    'disappearAfterSeconds', 'expiresAt', 'createdAt', 'editedAt', 'deletedAt'
+];
+
+// A stored message as a participant may see it: never the text an edit
+// replaced, and nothing of what a deleted message said or carried.
+const _visibleMessage = (message) => {
+    if (message.deletedAt) {
+        const kept = DELETED_MESSAGE_FIELDS.filter((field) => message[field] !== undefined);
+        return { ...Object.fromEntries(kept.map((field) => [field, message[field]])), content: '' };
+    }
+    const { editedContent, ...visible } = message;
+    return visible;
+};
+
+// A reply stores a copy of the text it quotes, so the copy outlives an edit or
+// a deletion of the quoted message. Quotes are therefore checked against the
+// quoted message on every read: an edited one shows its current text, and one
+// that is deleted, swept away or not in this chat shows none.
+const _withCurrentQuotes = async (prisma, friendshipId, messages) => {
+    const quotedIds = [...new Set(
+        messages.filter((m) => m.replyToText && m.replyToId).map((m) => m.replyToId)
+    )];
+    // A reply sent before the quoted message was acknowledged names its localId.
+    const quoted = quotedIds.length === 0 ? [] : await prisma.directMessage.findMany({
+        where: { friendshipId, OR: [{ id: { in: quotedIds } }, { localId: { in: quotedIds } }] },
+        select: { id: true, localId: true, content: true, editedAt: true, deletedAt: true }
+    });
+    const byLocalId = new Map(quoted.map((q) => [q.localId, q]));
+    const byId = new Map(quoted.map((q) => [q.id, q]));
+
+    return messages.map((message) => {
+        if (!message.replyToText) return message;
+        const original = byId.get(message.replyToId) || byLocalId.get(message.replyToId);
+        if (!original || original.deletedAt) return { ...message, replyToText: null };
+        return original.editedAt ? { ...message, replyToText: original.content } : message;
+    });
+};
+
 // =============================================================================
 // 1. GET MESSAGES — Paginated message history for a friendship
 //
@@ -75,7 +118,9 @@ exports.getMessages = async (req, res) => {
         ]);
 
         // Reverse so messages are in chronological order for the client
-        const chronological = messages.reverse();
+        const chronological = await _withCurrentQuotes(
+            prisma, friendshipId, messages.reverse().map(_visibleMessage)
+        );
 
         return res.status(200).json({
             success: true,
@@ -246,10 +291,8 @@ exports.sendMessage = async (req, res) => {
         };
 
         if (io) {
-            // Emit to receiver's user room
-            io.to(`user_${receiverId}`).emit('friend_message', payload);
-            // Also emit to the friendship-specific room (for both parties if both are viewing)
-            io.to(`friend_chat_${friendshipId}`).emit('friend_message', payload);
+            // A receiver may be in both rooms. Socket.IO deduplicates their union.
+            io.to([`user_${receiverId}`, `friend_chat_${friendshipId}`]).emit('friend_message', payload);
         }
 
         // FCM push if receiver is offline
@@ -487,6 +530,10 @@ exports.editMessage = async (req, res) => {
         const msg = await prisma.directMessage.findUnique({ where: { id } });
         if (!msg || msg.senderId !== userId) return res.status(403).json({ error: 'Unauthorized' });
 
+        if (msg.deletedAt || (msg.expiresAt && new Date(msg.expiresAt) <= new Date())) {
+            return res.status(409).json({ error: 'This message is no longer available.' });
+        }
+        if (typeof newContent !== 'string' || !newContent.trim()) return res.status(400).json({ error: 'Enter a message.' });
         // 15 minute limit
         const age = Date.now() - new Date(msg.createdAt).getTime();
         if (age > 15 * 60 * 1000) return res.status(400).json({ error: 'Time limit exceeded' });
@@ -495,7 +542,14 @@ exports.editMessage = async (req, res) => {
             where: { id },
             data: { content: newContent.trim(), editedAt: new Date(), editedContent: msg.content }
         });
-        res.json({ success: true, message: updated });
+        try {
+            req.app.get('socketio')?.to('friend_chat_' + msg.friendshipId).emit('message_edited', {
+                messageId: id, newContent: updated.content, editedAt: updated.editedAt, context: 'friend'
+            });
+        } catch (error) {
+            logger.warn({ err: error }, 'Could not announce message edit');
+        }
+        res.json({ success: true, message: _visibleMessage(updated) });
     } catch (error) { res.status(500).json({ error: 'Server error' }); }
 };
 
@@ -516,7 +570,7 @@ exports.deleteMessage = async (req, res) => {
             where: { id },
             data: { deletedAt: new Date() }
         });
-        res.json({ success: true, message: updated });
+        res.json({ success: true, message: _visibleMessage(updated) });
     } catch (error) { res.status(500).json({ error: 'Server error' }); }
 };
 
