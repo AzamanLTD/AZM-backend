@@ -1,0 +1,68 @@
+# Run from a new PowerShell process. Each case owns its database and both ports.
+# See shop-loopback.md for the disposable socket adapter setup.
+param(
+    [Parameter(Mandatory)][string]$Portal,
+    [Parameter(Mandatory)][string]$App,
+    [ValidateSet('shop','stay','mobility')][string[]]$Cases = @('shop','stay','mobility'),
+    [ValidateRange(1,20)][int]$Rounds = 1,
+    [switch]$Trace
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$portalPath = (Resolve-Path -LiteralPath $Portal).Path
+$appPath = (Resolve-Path -LiteralPath $App).Path
+$node = (Get-Command node).Source
+$flutter = (Get-Command flutter).Source
+$env:TZ = 'UTC'
+$env:NO_COLOR = '1'
+$plans = @{
+    shop = @{ port = 53119; steps = 'portal.stock','app.sell','portal.count','app.correct','portal.deliver','app.restocked' }
+    stay = @{ port = 53118; steps = 'portal.assign','app.finish','portal.fail','app.rework','portal.pass','app.closed' }
+    mobility = @{ port = 53120; steps = 'portal.publish','app.published','portal.finish','app.finished' }
+}
+for ($round = 1; $round -le $Rounds; $round++) {
+    foreach ($case in $Cases) {
+        $plan = $plans[$case]
+        $key = $case.ToUpperInvariant()
+        $env:VITE_API_URL = "http://127.0.0.1:$($plan.port)"
+        [Environment]::SetEnvironmentVariable("${key}_LAB", '1', 'Process')
+        $log = Join-Path ([IO.Path]::GetTempPath()) ("handoff-" + [guid]::NewGuid())
+        $arguments = @("test-support/$case-loopback.cjs")
+        if ($Trace) {
+            $env:LOCAL_TRACE_LAB = '1'
+            $arguments = @('-r','./tools/trace-summary/local-tracing.cjs') + $arguments
+        }
+        $server = Start-Process -FilePath $node -WorkingDirectory $root -WindowStyle Hidden -PassThru -ArgumentList $arguments -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
+        try {
+            $deadline = [DateTime]::UtcNow.AddMinutes(2)
+            while (!(Select-String -LiteralPath "$log.out" -Pattern '^READY' -Quiet)) {
+                if ($server.HasExited -or [DateTime]::UtcNow -gt $deadline) { throw "Could not start $case. Check $log.err" }
+                Start-Sleep -Milliseconds 250
+            }
+            foreach ($item in $plan.steps) {
+                if ($server.HasExited) { throw "Fixture exited during $case" }
+                $client, $step = $item.Split('.')
+                Write-Host "Round $round - $case - $client - $step"
+                [Environment]::SetEnvironmentVariable("${key}_STEP", $step, 'Process')
+                if ($client -eq 'portal') {
+                    $extension = if ($case -eq 'mobility') {'jsx'} else {'js'}
+                    Push-Location $portalPath
+                    try {
+                        & $node node_modules/vitest/vitest.mjs run "src/test/$case-loopback.test.$extension" | Tee-Object -Variable result
+                        if ($LASTEXITCODE -ne 0 -or !($result -match 'Tests\s+[1-9][0-9]* passed')) { throw "$case $item failed or skipped" }
+                    } finally { Pop-Location }
+                } else {
+                    Push-Location $appPath
+                    try {
+                        & $flutter test --no-pub --reporter expanded "--dart-define=${key}_LAB=true" "--dart-define=${key}_STEP=$step" "test/work/${case}_loopback_test.dart" | Tee-Object -Variable result
+                        if ($LASTEXITCODE -ne 0 -or !($result -match '\+[1-9][0-9]* .*All tests passed')) { throw "$case $item failed or skipped" }
+                    } finally { Pop-Location }
+                }
+            }
+        } finally {
+            if (!$server.HasExited) { $server.Kill(); $server.WaitForExit() }
+            [Environment]::SetEnvironmentVariable("${key}_LAB", $null, 'Process')
+            [Environment]::SetEnvironmentVariable("${key}_STEP", $null, 'Process')
+        }
+    }
+}
