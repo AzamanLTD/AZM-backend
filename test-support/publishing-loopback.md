@@ -12,7 +12,7 @@ $env:PUBLISHING_LAB = '1'
 node test-support/publishing-loopback.cjs check
 ~~~
 
-The check starts the server, makes every request over HTTP, prints the result and stops. The exit code is 0 only when every PASS line passed. SEEN lines record what the routes do today and do not change the result.
+The check starts the server, makes every request over HTTP, prints the result and stops. The exit code is 0 only when every PASS line passed.
 
 To point a client at the same server, leave out `check`. Wait for READY, use `http://127.0.0.1:53124`, and send `x-lab-user` with a number from the table. Without that header a request is signed out. Stop it with Ctrl+C; it also exits after twenty minutes.
 
@@ -34,11 +34,9 @@ The real routes, token check, rights check and services run against the current 
 
 The fixture replaces sign-in: it signs a short-lived local token for the test user. It serves only the routes used here, refuses connections from its own code to outside this machine and refuses to load installers. Cloud storage is off, so the upload service saves to a local file; those writes go to a temporary folder that is removed on exit.
 
-## What the SEEN lines record
+## Story removal
 
-As of 22 December 2026:
-
-- The picture stays at its address after its story is removed.
+A shop owner can remove a staff story linked to that shop. Staff personal stories stay under their author?s control. Original local uploads stop serving when the story disappears, unless a stored highlight still references them. This check covers access to the local URL. Physical deletion and cloud storage retention require separate handling.
 
 ## What it cannot prove
 

@@ -108,7 +108,7 @@ function configureMiddleware(app, { IS_PRODUCTION }) {
   }
 
   // ── Static Files ─────────────────────────────────────────────────────────
-  app.use('/uploads', express.static(path.join(__dirname, '..', '..', 'uploads')));
+  app.use('/uploads', require('./localStoryMedia'), express.static(path.join(__dirname, '..', '..', 'uploads')));
 
   return { corsOrigins };
 }
