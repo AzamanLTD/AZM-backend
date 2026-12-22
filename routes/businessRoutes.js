@@ -161,6 +161,7 @@ router.post('/invoices/:invoiceId/pay',    protect, protectActive, requireKyc('p
 
 // ── REVIEW ROUTES ─────────────────────────────────────────────────────────────
 router.post('/reviews',                    protect, protectActive, invoiceCtrl.createReview);
+router.get('/reviews/eligible',            protect, protectActive, invoiceCtrl.listReviewableSources); // before /:bizId
 router.get('/:bizId/reviews',                         invoiceCtrl.listReviews);      // public
 
 // ── CATALOG SECTION ROUTES (2026-06-24) ───────────────────────────────────────
