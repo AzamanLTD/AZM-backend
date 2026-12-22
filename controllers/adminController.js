@@ -76,7 +76,8 @@ exports.getAllDisputes = async (req, res) => {
             include: {
                 user: { select: { id: true, username: true, email: true } },
                 vendor: { select: { id: true, username: true, email: true } },
-                messages: { orderBy: { createdAt: 'asc' } }
+                // Who starred a message is private to them.
+                messages: { orderBy: { createdAt: 'asc' }, omit: { isStarred: true } }
             }
         };
         if (cursor) {
@@ -164,7 +165,8 @@ exports.getLiveTrades = async (req, res) => {
             include: {
                 user: { select: { id: true, username: true, email: true } },
                 vendor: { select: { id: true, username: true, email: true } },
-                messages: { orderBy: { createdAt: 'asc' } }
+                // Who starred a message is private to them.
+                messages: { orderBy: { createdAt: 'asc' }, omit: { isStarred: true } }
             }
         };
         if (cursor) {

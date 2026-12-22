@@ -59,6 +59,7 @@ const stockMovements = require('../services/businessOS/stockMovementService');
 const stockCounts = require('../services/businessOS/stockCountService');
 const stockReservations = require('../services/businessOS/stockReservationService');
 const { audit } = require('../utils/audit');
+const { withOwnStars } = require('../services/messageStarService');
 async function getBusinessProfileId(req) {
     if (!req.user?.id) throw new Error('Authentication required.');
     const prisma = getPrisma(req);
@@ -4651,7 +4652,7 @@ router.get('/messages/:conversationId', wrap(async (req, res) => {
         take: 100,
     });
 
-    res.json({ success: true, messages });
+    res.json({ success: true, messages: await withOwnStars(prisma, 'trade', req.user.id, messages) });
 }));
 
 // POST /api/business-os/messages/:conversationId/send — send a message

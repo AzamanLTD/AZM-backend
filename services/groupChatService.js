@@ -16,6 +16,7 @@ const { Prisma } = require('@prisma/client');
 const chatPreferenceService = require('./chatPreferenceService');
 const { checkOrdinaryMessage } = require('./ordinaryChatMessage');
 const { pushGroupMessage } = require('./chatOfflinePush');
+const { withOwnStars } = require('./messageStarService');
 
 class GroupChatService {
     constructor(prisma, io, notificationService) {
@@ -333,7 +334,7 @@ class GroupChatService {
             },
         });
         return {
-            messages,
+            messages: await withOwnStars(this.prisma, 'group', userId, messages),
             nextCursor: messages.length === take ? messages[messages.length - 1].id : null,
         };
     }

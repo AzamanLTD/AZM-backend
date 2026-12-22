@@ -1035,6 +1035,7 @@ model User {
   presencePreference  PresencePreference?
   presenceEvents      PresenceEvent[]
   chatPreferences     ChatPreference[]
+  messageStars        MessageStar[]
 
   @@index([phoneHash])
 }
@@ -1388,12 +1389,13 @@ model Message {
 
   // Phase 3.3.4: pin, star, forward
   isPinned  Boolean   @default(false)
-  isStarred Boolean   @default(false)
+  isStarred Boolean   @default(false) // not used: one flag for everyone, see MessageStar
   pinnedAt  DateTime?
 
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   sender       User?        @relation("MessageSender", fields: [senderId], references: [id])
   trade        Trade?       @relation("TradeMessages", fields: [tradeId], references: [id])
+  stars        MessageStar[]
 
   @@index([conversationId])
   @@index([senderId])
@@ -2368,12 +2370,13 @@ model DirectMessage {
 
   // Phase 3.3.4: pin, star, forward
   isPinned  Boolean   @default(false)
-  isStarred Boolean   @default(false)
+  isStarred Boolean   @default(false) // not used: one flag for everyone, see MessageStar
   pinnedAt  DateTime?
 
   friendship Friendship @relation(fields: [friendshipId], references: [id], onDelete: Cascade)
   sender     User       @relation("DirectMessageSender", fields: [senderId], references: [id], onDelete: Cascade)
   receiver   User       @relation("DirectMessageReceiver", fields: [receiverId], references: [id], onDelete: Cascade)
+  stars      MessageStar[]
 
   createdAt DateTime @default(now())
 
@@ -4690,11 +4693,12 @@ model GroupMessage {
 
   // Phase 3.3.4: pin, star, forward
   isPinned  Boolean   @default(false)
-  isStarred Boolean   @default(false)
+  isStarred Boolean   @default(false) // not used: one flag for everyone, see MessageStar
   pinnedAt  DateTime?
 
   group  GroupChat @relation(fields: [groupId], references: [id], onDelete: Cascade)
   sender User?     @relation("GroupMessageSender", fields: [senderId], references: [id], onDelete: SetNull)
+  stars  MessageStar[]
 
   createdAt DateTime @default(now())
 
@@ -4703,6 +4707,31 @@ model GroupMessage {
   @@index([groupId, type])
   @@index([localId])
   @@index([expiresAt])
+}
+
+// One person's private star on one message. Written and read only for that
+// person, through services/messageStarService.js. Exactly one of the three
+// message columns is set (ck_messagestar_one_message, in the migration: Prisma
+// cannot declare it). The isStarred columns on the message tables were shared
+// by everyone in a chat and did not record who starred, so they are neither
+// read nor copied here.
+model MessageStar {
+  id              String   @id @default(uuid())
+  userId          Int
+  directMessageId String?
+  groupMessageId  String?
+  tradeMessageId  String? // a Message row: trade, personal or business conversation
+  createdAt       DateTime @default(now())
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  directMessage DirectMessage? @relation(fields: [directMessageId], references: [id], onDelete: Cascade)
+  groupMessage  GroupMessage?  @relation(fields: [groupMessageId], references: [id], onDelete: Cascade)
+  tradeMessage  Message?       @relation(fields: [tradeMessageId], references: [id], onDelete: Cascade)
+
+  @@unique([directMessageId, userId])
+  @@unique([groupMessageId, userId])
+  @@unique([tradeMessageId, userId])
+  @@index([userId])
 }
 
 model VouchRecord {

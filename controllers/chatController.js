@@ -10,6 +10,7 @@
 
 const logger = require('../src/config/logger');
 const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
+const { withOwnStars } = require('../services/messageStarService');
 
 // ── Helper ───────────────────────────────────────────────────────────────────
 
@@ -243,7 +244,7 @@ exports.getChatHistory = async (req, res) => {
                 orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
                 include: { sender: { select: { id: true, username: true, role: true } } }
             });
-            return res.status(200).json({ success: true, messages });
+            return res.status(200).json({ success: true, messages: await withOwnStars(prisma, 'trade', req.user.id, messages) });
         }
 
         // Cursor mode — newest-first window.
@@ -259,7 +260,7 @@ exports.getChatHistory = async (req, res) => {
 
         return res.status(200).json({
             success: true,
-            messages,
+            messages: await withOwnStars(prisma, 'trade', req.user.id, messages),
             ...envelope
         });
     } catch (error) {

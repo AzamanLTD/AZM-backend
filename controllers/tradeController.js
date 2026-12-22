@@ -22,6 +22,7 @@ const gamification = require('../services/vendorGamificationService');
 const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 const { resolveFeeProfile } = require('../services/feeProfileService');
 const { audit } = require('../utils/audit');
+const { withOwnStars } = require('../services/messageStarService');
 
 /**
  * Phase N helper: retrieve the singleton NotificationService from app context.
@@ -844,7 +845,7 @@ exports.getTradeDetails = async (req, res) => {
             createdAt: trade.createdAt,
             expiresAt: trade.expiresAt,
             selectedTimeframe: trade.selectedTimeframe,
-            messages: conversation ? conversation.messages : []
+            messages: await withOwnStars(prisma, 'trade', req.user.id, conversation ? conversation.messages : [])
         });
     } catch (error) {
         logger.error({ err: error }, 'getTradeDetails error');
