@@ -27,7 +27,7 @@ const { TransitOpsService } = require('../services/businessOS/transitOpsService'
 const { EmployeeFeedbackService, withoutHiddenGiver } = require('../services/businessOS/employeeFeedbackService');
 const { BusinessGroupService } = require("../services/businessOS/businessGroupService");
 const { OWN_EMPLOYEE_OMIT } = require('../services/businessOS/employeeFields');
-const { findCurrentEmployment, requestedBusinessIdOf, listWorkplaces } = require('../services/businessSelection');
+const { BUSINESS_HEADER, findCurrentEmployment, requestedBusinessIdOf, listWorkplaces } = require('../services/businessSelection');
 const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
 
 // Auth middleware — the existing backend exports { protect, adminOnly }
@@ -1644,7 +1644,12 @@ router.patch('/transit/drivers/:id/status', requirePermission('transit.drivers.m
 
 router.get('/transit/drivers/my-schedule', wrap(async (req, res) => {
     const svc = getServices(req);
-    const schedule = await svc.transitOpsService.getDriverSchedule(req.user.id, req.query);
+    const requested = requestedBusinessIdOf(req);
+    // A header that is sent but unusable is refused, never read as "no header".
+    if (req.headers[BUSINESS_HEADER] !== undefined && !/^[A-Za-z0-9_-]+$/.test(requested || '')) {
+        return res.status(400).json({ success: false, code: 'INVALID_BUSINESS', message: 'The selected workplace is not valid.' });
+    }
+    const schedule = await svc.transitOpsService.getDriverSchedule(req.user.id, req.query, { businessProfileId: requested });
     res.json({ success: true, schedule });
 }));
 
