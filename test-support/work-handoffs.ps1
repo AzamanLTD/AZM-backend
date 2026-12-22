@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory)][string]$Portal,
     [Parameter(Mandatory)][string]$App,
-    [ValidateSet('shop','stay','mobility')][string[]]$Cases = @('shop','stay','mobility'),
+    [ValidateSet('floor','shop','stay','mobility')][string[]]$Cases = @('floor','shop','stay','mobility'),
     [ValidateRange(1,20)][int]$Rounds = 1,
     [switch]$Trace
 )
@@ -16,6 +16,7 @@ $flutter = (Get-Command flutter).Source
 $env:TZ = 'UTC'
 $env:NO_COLOR = '1'
 $plans = @{
+    floor = @{ port = 53117; steps = 'portal.claim','app.switch','portal.return' }
     shop = @{ port = 53119; steps = 'portal.stock','app.sell','portal.count','app.correct','portal.deliver','app.restocked' }
     stay = @{ port = 53118; steps = 'portal.assign','app.finish','portal.fail','app.rework','portal.pass','app.closed' }
     mobility = @{ port = 53120; steps = 'portal.publish','app.published','portal.finish','app.finished' }
@@ -45,6 +46,9 @@ for ($round = 1; $round -le $Rounds; $round++) {
                 Write-Host "Round $round - $case - $client - $step"
                 [Environment]::SetEnvironmentVariable("${key}_STEP", $step, 'Process')
                 if ($client -eq 'portal') {
+                    if ($case -eq 'floor') {
+                        $env:FLOOR_RETURN = if ($step -eq 'return') { '1' } else { '0' }
+                    }
                     $extension = if ($case -eq 'mobility') {'jsx'} else {'js'}
                     Push-Location $portalPath
                     try {
@@ -55,11 +59,12 @@ for ($round = 1; $round -le $Rounds; $round++) {
                     Push-Location $appPath
                     try {
                         & $flutter test --no-pub --reporter expanded "--dart-define=${key}_LAB=true" "--dart-define=${key}_STEP=$step" "test/work/${case}_loopback_test.dart" | Tee-Object -Variable result
-                        if ($LASTEXITCODE -ne 0 -or !($result -match '\+[1-9][0-9]* .*All tests passed')) { throw "$case $item failed or skipped" }
+                        if ($LASTEXITCODE -ne 0 -or !($result -match '\+[1-9][0-9]*(?:\s+~\d+)?:\s+All tests passed')) { throw "$case $item failed or skipped" }
                     } finally { Pop-Location }
                 }
             }
         } finally {
+            if ($case -eq 'floor') { Remove-Item Env:FLOOR_RETURN -ErrorAction SilentlyContinue }
             if (!$server.HasExited) { $server.Kill(); $server.WaitForExit() }
             [Environment]::SetEnvironmentVariable("${key}_LAB", $null, 'Process')
             [Environment]::SetEnvironmentVariable("${key}_STEP", $null, 'Process')

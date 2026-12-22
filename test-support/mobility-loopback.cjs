@@ -71,7 +71,8 @@ const jwt = req('jsonwebtoken');
 
     // 1 transport owner, 2 transport manager, 3 and 4 drivers, 5 station
     // owner, 6 station attendant, 7 owner of another transport business.
-    const people = [1, 2, 3, 4, 5, 6, 7];
+    // 8 is an ordinary passenger with no employment at either operator.
+    const people = [1, 2, 3, 4, 5, 6, 7, 8];
     for (const id of people) {
         await db.user.create({
             data: { id, username: 'local' + id, email: 'test' + id + '@example.invalid', password: 'disabled' },
@@ -175,6 +176,7 @@ const jwt = req('jsonwebtoken');
         /^\/api\/business-os\/transit\/drivers(\/(assign|my-schedule|[^/]+\/status))?$/,
         /^\/api\/business-os\/locations\/[^/]+\/hours-exceptions(\/[^/]+)?$/,
         /^\/api\/marketplace\/business\/trips$/,
+        /^\/api\/marketplace\/transit\/search(\/days)?$/,
         /^\/api\/business\/locations(\/[^/]+)?$/,
         publicStations,
     ];
