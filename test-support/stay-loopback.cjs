@@ -66,8 +66,10 @@ const { execFileSync } = require('node:child_process');
     await socket.start();
     const db = new PrismaClient({ datasourceUrl: process.env.DATABASE_URL });
 
-    // 1 owner, 2 supervisor who inspects, 3 and 4 housekeepers.
-    for (let id = 1; id <= 4; id++) {
+    // 1 owner, 2 supervisor who inspects, 3 and 4 housekeepers, 5 employed at
+    // two other hotels, 6 owner of those two.
+    const people = [1, 2, 3, 4, 5, 6];
+    for (const id of people) {
         await db.user.create({
             data: { id, username: 'local' + id, email: 'test' + id + '@example.invalid', password: 'disabled' },
         });
@@ -79,12 +81,13 @@ const { execFileSync } = require('node:child_process');
     // Housekeepers hold exactly what their role is given on hiring. The
     // supervisor is also given the inspect right, as an owner would in Team.
     const { EMPLOYEE_ROLE_TEMPLATES } = req('./config/permissionTemplates');
-    const hire = (userId, role, extra = []) =>
+    const hire = (userId, role, extra = [], job = {}) =>
         db.businessEmployee.create({
             data: {
                 userId,
                 businessProfileId: biz,
                 role,
+                ...job,
                 permissions: [...new Set([...EMPLOYEE_ROLE_TEMPLATES[role].permissions, ...extra])],
             },
         });
@@ -103,13 +106,38 @@ const { execFileSync } = require('node:child_process');
             status: 'CLEANING',
         },
     });
+    // One person, two jobs, each hotel with its own room 301. They may change
+    // rooms at both, so a refusal across them is about whose room it is; only
+    // the first job may inspect. The hiring dates settle which job answers
+    // when none is named.
+    const switching = [
+        ['switch-first', 'BIZ-SWITCH-FIRST', '2026-01-05', 'SUPERVISOR', 'hotel.housekeeping.inspect'],
+        ['switch-second', 'BIZ-SWITCH-SECOND', '2026-06-01', 'HOUSEKEEPER', 'hotel.rooms.manage'],
+    ];
+    for (const [id, bizId, hired, role, right] of switching) {
+        await db.businessProfile.create({
+            data: { id, userId: 6, bizId, businessName: 'Local ' + id, category: 'HOSPITALITY', kybStatus: 'VERIFIED' },
+        });
+        await hire(5, role, [right], { businessProfileId: id, hireDate: new Date(hired) });
+        await db.hotelRoom.create({
+            data: {
+                id: id + '-301',
+                businessProfileId: id,
+                roomNumber: '301',
+                roomType: 'STANDARD',
+                floor: 3,
+                basePriceUsdc: 0,
+                status: 'CLEANING',
+            },
+        });
+    }
 
     const app = express();
     app.set('prisma', db);
     app.use(express.json());
     app.use((r, s, next) => {
         const id = Number(r.get('x-lab-user'));
-        if (![1, 2, 3, 4].includes(id)) return s.sendStatus(401);
+        if (!people.includes(id)) return s.sendStatus(401);
         r.headers.authorization =
             'Bearer ' + jwt.sign({ id, username: 'local' + id, tokenVersion: 0 }, process.env.JWT_SECRET, { expiresIn: '1m' });
         next();
@@ -117,7 +145,7 @@ const { execFileSync } = require('node:child_process');
     // Only what the handoff uses, in the order the server mounts it.
     const base = '/api/business-os';
     app.use(base, (r, s, next) =>
-        /^\/(employees|hotel\/rooms|hotel\/housekeeping(\/[^/]+(\/(take|done|assign|checklist|complete|inspect))?)?)$/.test(r.path)
+        /^\/(employees(\/(me|my-workplaces))?|hotel\/rooms(\/[^/]+(\/status)?)?|hotel\/housekeeping(\/[^/]+(\/(take|done|assign|checklist|complete|inspect))?)?)$/.test(r.path)
             ? next()
             : s.sendStatus(404),
     );

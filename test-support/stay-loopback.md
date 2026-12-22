@@ -32,6 +32,20 @@ Then run these six steps in order.
 
 The steps run once per server. To repeat them, stop the fixture with Ctrl+C and start it again. It also exits after twenty minutes. Close the test terminals to clear their environment settings.
 
+## Switching between two jobs
+
+This portal step needs no app step. It uses its own two hotels, so it runs on a fresh server or after the six steps above, once per server.
+
+~~~powershell
+$env:STAY_STEP = 'switch'; node node_modules/vitest/vitest.mjs run src/test/stay-loopback.test.js
+~~~
+
+User 5 is a supervisor who inspects at the first hotel and a housekeeper at the second, may change rooms at both, and each hotel has a room 301. The step reads each hotel in turn, opens a clean at each, then tries to change the other hotel's room from each job: its status, its details, a new clean, and assigning, ticking, finishing or inspecting its clean. The server must refuse every one and leave the rooms and cleans of both hotels as they were. The right to inspect must not follow the person to the second hotel. The same work at the right hotel then changes that hotel only. Naming a hotel where the person has no job is refused.
+
+The portal client sends the selected workplace in the x-azaman-business header. The fixture checks this header and injects only a test identity. Without a selected workplace the server resolves the earliest job. The automated handoff runs this step last. This checks API behaviour and does not exercise a workplace picker.
+
+The app's switch is not part of this step, and `work-handoffs.ps1` does not run it.
+
 ## What it covers
 
 The real Business OS routes, token check, rights check and services run against the current schema in an in-memory database. The two housekeepers hold the default rights of their role; the supervisor is also given the inspect right. The tests use each client's own service code, not its screens.
