@@ -4,6 +4,7 @@
 // =============================================================================
 const logger = require('../src/config/logger');
 const { withOwnStars } = require('../services/messageStarService');
+const { listGroupReads, GroupReadsUnavailable } = require('../services/groupReadCursorService');
 
 const wrap = (fn) => async (req, res) => {
     try { await fn(req, res); }
@@ -259,15 +260,12 @@ exports.getGroupReadStatus = async (req, res) => {
   const prisma = req.app.get('prisma');
   try {
     const { groupId } = req.params;
-    const member = await prisma.groupMember.findFirst({
-      where: { groupId, userId: req.user.id, removedAt: null }, select: { userId: true }
-    });
-    if (!member) return res.status(403).json({ error: 'Group membership required.' });
-    if (!prisma.groupReadCursor) return res.status(503).json({ error: 'Read status unavailable.' });
-    const cursors = await prisma.groupReadCursor.findMany({
-      where: { groupId },
-      include: { user: { select: { id: true, username: true } } }
-    });
+    const cursors = await listGroupReads({ prisma, groupId, userId: req.user.id });
+    if (!cursors) return res.status(403).json({ error: 'Group membership required.' });
     res.json({ success: true, cursors });
-  } catch (error) { res.status(500).json({ error: 'Server error' }); }
+  } catch (error) {
+    if (error instanceof GroupReadsUnavailable) return res.status(503).json({ error: error.message });
+    logger.error({ err: error }, '[groupChatController] getGroupReadStatus');
+    res.status(500).json({ error: 'Server error' });
+  }
 };

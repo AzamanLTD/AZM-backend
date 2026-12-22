@@ -1362,12 +1362,15 @@ via `npm run release` and via the boot-time `infra/autoRelease.js` chain
 - `withdrawal_progress`    — fiat off-ramp progress for the Flutter `WithdrawalProgressSheet`, emitted to `user_<id>` from the Moolre settlement webhook. `{ reference, status, stage, label, pct, amountGhs?, providerTxId?, timestamp }` where `stage ∈ {PROCESSING, COMPLETED, FAILED}` (PENDING→pct 60, SUCCESS→pct 100, FAILED→pct 0). Polling fallback: `GET /withdraw/status/:reference`.
 - `withdrawal_settled`     — terminal settlement from the reconciliation worker — `{ reference, status, amount, refunded? }`
 - `admin_alert`            — `{ type, ... }` (DISPUTE, OVERPAYMENT_DISPUTE, LIQUIDITY_LOW, PROFIT_LIQUIDATION, ...)
+- `group_messages_read`    — to `group_<groupId>` when a member's read mark moves forward: `{ groupId, readerUserId, upToMessageId, readAt }`
+- `group_read_cursor_updated` — sent with it, the same change as `{ groupId, userId, lastMessageId, readAt }`
 - `account_restricted`     — fired when the strike threshold trips a ban
 
 ### Client → server events
 - `join_user_room` / `join_balance_room` / `join_trade`
 - `send_message`           — uses V2 `Conversation` lazily; persists to `Message`
-- `mark_messages_read`
+- `mark_messages_read`     — for a group chat: `{ context: 'group', contextId: <groupId>, upToMessageId }`. Only an active member, and only a message of that group. An older or repeated message changes nothing and announces nothing.
+- `group_mark_read`        — `{ groupId, lastMessageId }`, the same action under its other name
 - `typing`
 - `vendor_accept`          — vendor accepts a new trade request
 

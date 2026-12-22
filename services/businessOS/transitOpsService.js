@@ -25,6 +25,11 @@ const _cedi = (fn) => {
     }
 };
 
+const ENDED_TRIP_STATUSES = ['CANCELLED', 'ARRIVED', 'COMPLETED'];
+// A trip nobody has tapped as departed stays on the driver's work list this
+// long after its departure; older untapped trips are not upcoming work.
+const WORK_VIEW_LATE_MS = 24 * 60 * 60 * 1000;
+
 class TransitOpsService {
     constructor(prisma) {
         this.prisma = prisma;
@@ -151,14 +156,33 @@ class TransitOpsService {
         });
     }
 
-    // Get driver's schedule (for worker sub-portal)
-    async getDriverSchedule(userId, { startDate, endDate } = {}) {
-        const where = { userId };
+    // The caller's assignments at the workplaces where they are ACTIVE now:
+    // one when `businessProfileId` is named, else all of them. The assignment's
+    // userId, employee and workplace are separate columns, so all three must
+    // agree; a row where they do not is never answered.
+    async getDriverSchedule(userId, { startDate, endDate, view } = {}, { businessProfileId = null, now = new Date() } = {}) {
+        if (userId === undefined || userId === null) throw _status(new Error('Authentication required.'), 401);
+        const jobs = await this.prisma.businessEmployee.findMany({
+            where: { userId, status: 'ACTIVE', ...(businessProfileId ? { businessProfileId } : {}) },
+            select: { id: true, businessProfileId: true },
+        });
+        if (!jobs.length) {
+            if (businessProfileId) {
+                throw _status(new Error('You are not an active employee at this business.'), 403, 'NOT_ACTIVE_EMPLOYEE');
+            }
+            return [];
+        }
+        if (view === 'work') return this._driverWorkView(userId, jobs, now);
+
+        const where = {
+            userId,
+            OR: jobs.map((job) => ({ employeeId: job.id, businessProfileId: job.businessProfileId })),
+        };
         if (startDate && endDate) {
             where.assignmentDate = { gte: new Date(startDate), lte: new Date(endDate) };
         }
 
-        return this.prisma.driverAssignment.findMany({
+        const rows = await this.prisma.driverAssignment.findMany({
             where,
             include: {
                 trip: true,
@@ -173,6 +197,58 @@ class TransitOpsService {
             },
             orderBy: { assignmentDate: 'asc' },
         });
+        // Another business's trip or vehicle is never shown.
+        const own = (row, linked) => (linked && linked.businessProfileId === row.businessProfileId ? linked : null);
+        return rows.map((row) => ({ ...row, trip: own(row, row.trip), vehicle: own(row, row.vehicle) }));
+    }
+
+    // What a driver still has to do, in the fields the work screen shows.
+    // A trip's own times decide, not assignmentDate: that stays at the first
+    // plan when a departure is moved or delayed.
+    async _driverWorkView(userId, jobs, now) {
+        const recent = new Date(now.getTime() - WORK_VIEW_LATE_MS);
+        const today = new Date(now);
+        today.setUTCHours(0, 0, 0, 0); // Ghana keeps UTC all year.
+
+        const rows = await this.prisma.driverAssignment.findMany({
+            where: {
+                userId,
+                status: { in: ['ASSIGNED', 'CHECKED_IN', 'ON_DUTY'] },
+                OR: jobs.flatMap((job) => {
+                    const mine = { employeeId: job.id, businessProfileId: job.businessProfileId };
+                    const trip = (when) => ({ trip: { is: {
+                        businessProfileId: job.businessProfileId,
+                        status: { notIn: ENDED_TRIP_STATUSES },
+                        ...when,
+                    } } });
+                    return [
+                        { ...mine, ...trip({ OR: [
+                            { status: 'DEPARTED' },
+                            { departureAt: { gte: recent } },
+                            { arrivalAt: { gte: now } },
+                        ] }) },
+                        { ...mine, status: 'ON_DUTY', ...trip({}) },
+                        { ...mine, tripId: null, OR: [{ assignmentDate: { gte: today } }, { status: 'ON_DUTY' }] },
+                    ];
+                }),
+            },
+            select: {
+                id: true, businessProfileId: true, status: true, role: true, assignmentDate: true,
+                trip: { select: {
+                    id: true, routeName: true, origin: true, destination: true,
+                    departureAt: true, arrivalAt: true, status: true,
+                } },
+                vehicle: { select: { businessProfileId: true, licensePlate: true } },
+            },
+        });
+        const startsAt = (row) => new Date(row.trip ? row.trip.departureAt : row.assignmentDate).getTime();
+        return rows
+            .map(({ vehicle, ...row }) => ({
+                ...row,
+                vehicle: vehicle && vehicle.businessProfileId === row.businessProfileId
+                    ? { licensePlate: vehicle.licensePlate } : null,
+            }))
+            .sort((a, b) => startsAt(a) - startsAt(b) || a.id.localeCompare(b.id));
     }
 
     // ═══ FLEET MANAGEMENT ═════════════════════════════════════════════════════

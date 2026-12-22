@@ -136,7 +136,7 @@ const OTHER = 'other-lab';
     const StoryService = req('./services/storyService');
     app.set('storyService', new StoryService(null, db, null, null));
     app.use(express.json());
-    app.use('/uploads', express.static(media));
+    app.use('/uploads', req('./src/middleware/localStoryMedia'), express.static(media));
     app.use((r, s, next) => {
         // No test user means signed out, so public reads and refusals are real.
         delete r.headers.authorization;
@@ -160,13 +160,13 @@ const OTHER = 'other-lab';
     await new Promise((resolve, reject) => app.listen(PORT, HOST, resolve).on('error', reject));
     console.log('READY');
     setTimeout(() => process.exit(CHECK ? 1 : 0), CHECK ? 120000 : 1200000);
-    if (CHECK) process.exit((await check()) ? 0 : 1);
+    if (CHECK) process.exit((await check(db)) ? 0 : 1);
 })().catch((e) => {
     console.error(String(e.stack || e).slice(-1200));
     process.exit(1);
 });
 
-async function check() {
+async function check(db) {
     const assert = require('node:assert/strict');
     let failed = 0;
     let passed = 0;
@@ -178,15 +178,6 @@ async function check() {
         } catch (e) {
             failed++;
             console.log('FAIL  ' + name + '\n      ' + String(e.message).split('\n').slice(0, 8).join('\n      '));
-        }
-    };
-    // Recorded as found, not judged: these do not change the result.
-    const observe = async (name, run) => {
-        try {
-            console.log('SEEN  ' + name + ': ' + (await run()));
-        } catch (e) {
-            failed++;
-            console.log('FAIL  could not observe ' + name + ': ' + e.message);
         }
     };
     const call = async (user, method, url, body, headers = {}) => {
@@ -246,6 +237,7 @@ async function check() {
         assert.equal(item.seen, false);
         assert.equal((await onShop(3, story.id)).caption, 'Fresh today');
         const picture = await fetch(item.mediaUrl);
+        assert.match(picture.headers.get('cache-control'), /no-store/);
         assert.equal(picture.status, 200);
         assert.ok(Buffer.from(await picture.arrayBuffer()).equals(PNG));
     });
@@ -373,6 +365,16 @@ async function check() {
         assert.equal(made.businessProfileId, SHOP);
         assert.equal((await onShop(3, made.id)).caption, 'From the manager');
         assert.equal((await feedItem(3, made.id)).caption, 'From the manager');
+        ok(await call(4, 'DELETE', `/api/stories/${made.id}`), 400);
+        ok(await call(1, 'DELETE', `/api/stories/${made.id}`));
+        assert.equal(await onShop(3, made.id), undefined);
+        assert.equal((await fetch(made.mediaUrl)).status, 404);
+    });
+    await step('story: a shop owner cannot remove a staff member’s personal story', async () => {
+        const made = ok(await call(2, 'POST', '/api/stories', upload({ caption: 'Personal' })), 201).story;
+        ok(await call(1, 'DELETE', `/api/stories/${made.id}`), 400);
+        assert.equal((await fetch(made.mediaUrl)).status, 200);
+        ok(await call(2, 'DELETE', `/api/stories/${made.id}`));
     });
     await step('story: a customer posts a personal story the way the app sends it', async () => {
         const made = ok(await call(3, 'POST', '/api/stories', upload({ caption: 'Mine' }, PNG, 'application/octet-stream')), 201).story;
@@ -381,9 +383,19 @@ async function check() {
         assert.equal(await onShop(1, made.id), undefined);
     });
 
-    // What the routes do today where a clean-up might be expected.
-    await observe('the picture address after its story was removed', async () =>
-        'status ' + (await fetch(story.mediaUrl)).status);
+    await step('story: the original local picture is no longer served after removal', async () => {
+        assert.equal((await fetch(story.mediaUrl)).status, 404);
+    });
+    await step('story: expiration hides local media unless a highlight still uses it', async () => {
+        const made = ok(await call(2, 'POST', '/api/stories', upload({ caption: 'Featured' })), 201).story;
+        const highlight = await db.storyHighlight.create({
+            data: { userId: 2, title: 'Featured', items: { create: { storyId: made.id, mediaUrl: made.mediaUrl } } },
+        });
+        await db.story.update({ where: { id: made.id }, data: { expiresAt: new Date(0) } });
+        assert.equal((await fetch(made.mediaUrl, { method: 'HEAD' })).status, 200);
+        await db.storyHighlight.delete({ where: { id: highlight.id } });
+        assert.equal((await fetch(made.mediaUrl, { method: 'HEAD' })).status, 404);
+    });
     await step('nothing tried to leave this machine', async () => assert.deepEqual(refused, []));
 
     console.log(`RESULT ${passed} passed, ${failed} failed`);

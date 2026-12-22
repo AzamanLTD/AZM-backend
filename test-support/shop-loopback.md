@@ -1,0 +1,54 @@
+# Local shop stock round trip
+
+This follows one product's stock through both clients: the portal stocks it and starts a count, the app sells it, the portal finds its count out of date and counts again, both sell and correct it until it runs out, and the portal receives a delivery the app can sell. Use three PowerShell terminals, one per repository, with dependencies installed and the backend Prisma client generated. Leave ports 55485 and 53119 free. No external database or account is needed.
+
+In the backend, install the test socket adapter outside the checkout (shared with the restaurant and hotel tests) and start the fixture.
+
+~~~powershell
+$lab = Join-Path $env:TEMP 'azm-floor-lab24'
+npm install --prefix $lab --ignore-scripts --no-audit --no-fund @electric-sql/pglite-socket@0.3.4
+$env:NODE_PATH = Join-Path $lab 'node_modules'
+$env:SHOP_LAB = '1'
+node test-support/shop-loopback.cjs
+~~~
+
+Wait for READY. In the business portal terminal, set the server once.
+
+~~~powershell
+$env:VITE_API_URL = 'http://127.0.0.1:53119'
+$env:SHOP_LAB = '1'
+~~~
+
+Then run these six steps in order.
+
+| Step | Repository | Command | Stock after |
+| --- | --- | --- | --- |
+| 1. Stock it, start a count | Portal | `$env:SHOP_STEP = 'stock'; node node_modules/vitest/vitest.mjs run src/test/shop-loopback.test.js` | 10 |
+| 2. Sell three | App | `flutter test --no-pub --dart-define=SHOP_LAB=true --dart-define=SHOP_STEP=sell test/work/shop_loopback_test.dart` | 7 |
+| 3. Count again, sell two | Portal | `$env:SHOP_STEP = 'count'; node node_modules/vitest/vitest.mjs run src/test/shop-loopback.test.js` | 4 |
+| 4. Correct it, sell out | App | `flutter test --no-pub --dart-define=SHOP_LAB=true --dart-define=SHOP_STEP=correct test/work/shop_loopback_test.dart` | 0 |
+| 5. Receive a delivery | Portal | `$env:SHOP_STEP = 'deliver'; node node_modules/vitest/vitest.mjs run src/test/shop-loopback.test.js` | 12 |
+| 6. See it back on sale | App | `flutter test --no-pub --dart-define=SHOP_LAB=true --dart-define=SHOP_STEP=restocked test/work/shop_loopback_test.dart` | 12 |
+
+The steps run once per server. To repeat them, stop the fixture with Ctrl+C and start it again. It also exits after twenty minutes. Close the test terminals to clear their environment settings.
+
+## What it covers
+
+The real product, till and Business OS routes, token check, rights check and services run against the current schema in an in-memory database, with the stock reservation triggers and the cedi money checks applied from their SQL files. Along the way the steps check that a retried sale is one sale, that too little cash or too little stock records nothing, that an out-of-date count or correction is refused, and that a cashier and another shop's owner cannot change this shop's stock.
+
+The cashier holds the default rights of the role; the stock keeper is also given the stock rights. The tests use each client's own service code, not its screens. The portal's sale posts the same fields as its till page, because the sender is inside the page.
+
+The fixture replaces sign-in: it signs a short-lived local token for the test user named in `x-lab-user`. It opens the cash till switch and adds one tax of 2.5 percent directly in the database. It serves only the routes in this round trip, without the server's rate limits, refuses connections outside this machine and refuses to load installers.
+
+## What it cannot prove
+
+It uses one database connection, so it cannot prove that two tills selling the last item at the same moment are kept apart. Customer app orders, reserved units above zero, Mobile Money, branches, variants, offline sales, screens, live updates and real sign-in are not covered.
+# Automated handoffs
+
+With the socket adapter below available through NODE_PATH, run from the backend in a fresh PowerShell process. Pass the paths to the two client repositories. The runner starts and stops each fixture in turn, waits for its own readiness signal and runs one Flutter process at a time.
+
+~~~powershell
+powershell.exe -NoProfile -File test-support/work-handoffs.ps1 -Portal ../release-businessPortal -App ../release-frontend -Rounds 2
+~~~
+
+Use `-Cases shop` for Shop alone. The other cases are stay and mobility. The optional `-Trace` switch requires the local Jaeger setup in tools/trace-summary. The labs use test identities. Never share their ports with another test run.

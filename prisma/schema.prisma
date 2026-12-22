@@ -1035,6 +1035,7 @@ model User {
   presencePreference  PresencePreference?
   presenceEvents      PresenceEvent[]
   chatPreferences     ChatPreference[]
+  groupReadCursors    GroupReadCursor[]
   messageStars        MessageStar[]
 
   @@index([phoneHash])
@@ -4562,6 +4563,7 @@ model GroupChat {
   joinRequests GroupJoinRequest[]
   // Each member's own mute / archive of this group chat (2026-12-08)
   chatPreferences ChatPreference[]
+  readCursors     GroupReadCursor[]
   susuGroup    SusuGroup?         @relation("GroupSusu", fields: [susuGroupId], references: [id], onDelete: SetNull)
   createdBy    User               @relation("GroupChatCreator", fields: [createdById], references: [id])
 
@@ -4707,6 +4709,24 @@ model GroupMessage {
   @@index([groupId, type])
   @@index([localId])
   @@index([expiresAt])
+}
+
+// How far one member has read one group chat. Written only through
+// services/groupReadCursorService.js, which never moves it back. lastReadMsgId
+// is not a foreign key: a disappearing message is deleted, and lastReadMsgAt
+// (that message's createdAt) keeps the position after it is gone.
+model GroupReadCursor {
+  groupId       String
+  userId        Int
+  lastReadMsgId String
+  lastReadMsgAt DateTime
+  lastReadAt    DateTime @db.Timestamptz(3) // when the member said they read it
+
+  group GroupChat @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  user  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([groupId, userId])
+  @@index([userId])
 }
 
 // One person's private star on one message. Written and read only for that
