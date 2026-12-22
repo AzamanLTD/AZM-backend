@@ -30,6 +30,7 @@ const layoutWith = (props) => ({
 
 function makePrisma() {
   const rows = new Map();
+  const versions = [];
   let seq = 0;
   const put = (data) => {
     const row = { id: `layout-${++seq}`, updatedAt: new Date(), ...structuredClone(data) };
@@ -46,7 +47,16 @@ function makePrisma() {
       upsert: async ({ create }) => put(create),
       delete: async ({ where }) => { for (const [k, r] of rows) if (r.id === where.id) rows.delete(k); },
     },
-    businessStorefrontLayoutVersion: { aggregate: async () => ({ _max: { version: null } }), create: async ({ data }) => data },
+    businessStorefrontLayoutVersion: {
+      findFirst: async ({ where, orderBy }) => {
+        expect(orderBy).toEqual({ version: 'desc' });
+        return versions.findLast(row => row.businessProfileId === where.businessProfileId) ?? null;
+      },
+      create: jest.fn(async ({ data }) => {
+        versions.push(structuredClone(data));
+        return data;
+      }),
+    },
     // The catalogue's defaults, which the render lays under a section's props.
     businessStorefrontWidgetCatalog: { findMany: async () => [{ widgetType: 'product_grid', defaultProps: { title: 'Featured Products', maxItems: 6, columns: 2, showPrice: true } }] },
     businessProfile: { findUnique: async () => ({ id: BIZ, userId: 1, businessName: 'Sunday Goods', category: 'RETAIL', storefrontDisabled: false, isSuspended: false }) },
@@ -81,4 +91,15 @@ test('a cleared list of picks and a blank heading stay cleared', async () => {
   await saveAndPublish(prisma, { ...COLLECTION, title: '', palette: 'store', productIds: [] });
   const shown = await renderStorefront(prisma, BIZ);
   expect(shown.layout.tiles[0].props).toMatchObject({ title: '', palette: 'store', productIds: [] });
+});
+
+test('republishing a collection archives the changed picks exactly once', async () => {
+  const prisma = makePrisma();
+  await saveAndPublish(prisma, COLLECTION);
+  await saveAndPublish(prisma, { ...COLLECTION, productIds: ['prod-bag'] });
+  const writes = prisma.businessStorefrontLayoutVersion.create.mock.calls;
+  expect(writes.map(([{ data }]) => [data.version, data.layoutJson.tiles[0].props.productIds])).toEqual([
+    [1, ['prod-tee', 'prod-bag']],
+    [2, ['prod-bag']],
+  ]);
 });
