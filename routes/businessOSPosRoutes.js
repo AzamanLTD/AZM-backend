@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const { computeDefaultSaleTax } = require('../services/businessOS/saleTax');
 const router = express.Router();
 const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
@@ -41,6 +42,17 @@ router.use(protect, protectActive);
 // Same right as ringing up a sale.
 router.get('/pos/settlement', requirePermission('orders.manage'), wrap(async (req, res) => {
     const settlement = await new PosOrderService(getPrisma(req)).getSettlement();
+    // Only the rates used at this till are needed for the pre-sale estimate.
+    // The charge still reads the current defaults inside its own transaction.
+    if (req.query.includeTax === '1' && settlement.available) {
+        res.set('Cache-Control', 'private, no-store');
+        const id = await getBusinessProfileId(req);
+        const db = getPrisma(req);
+        if (!db.businessTaxPreset?.findMany) throw new Error('Till tax data unavailable.');
+        const { lines } = await computeDefaultSaleTax(db, id, '0.00', settlement.currency);
+        settlement.taxRules = lines.filter(line => line.applied)
+            .map(line => ({ type: line.type, value: line.value.toFixed() }));
+    }
     res.json({ success: true, ...settlement });
 }));
 
