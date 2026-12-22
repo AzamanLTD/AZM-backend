@@ -32,6 +32,15 @@ function ordinaryType(raw) {
     return ORDINARY_TYPES.has(type) ? type : null;
 }
 
+// Paths are protocol identifiers, never filenames supplied to a loader.
+// The original wave aliases remain readable for existing messages.
+const personalStickers = new Set([
+    ...['wave', 'laugh', 'cool', 'sad', 'thumbsup', 'fire'].map(id => `assets/stickers/static/${id}.png`),
+    ...['confetti', 'clap', 'heart', 'money'].map(id => `assets/stickers/animated/${id}.json`),
+    'assets/stickers/wave.png', 'assets/stickers/wave.json',
+]);
+const knownSticker = path => personalStickers.has(path);
+
 /**
  * Checks one ordinary send. Returns { ok: true, type } or
  * { ok: false, code, message }.
@@ -48,6 +57,9 @@ function checkOrdinaryMessage({ type: rawType, content, mediaUrl, stickerAssetPa
     if (MEDIA_FILE_TYPES.has(type) && !mediaUrl) {
         return refuse('INVALID_MESSAGE', 'mediaUrl required for media messages.');
     }
+    if (stickerAssetPath && (type !== 'STICKER' || !knownSticker(stickerAssetPath) || mediaUrl)) {
+        return refuse('INVALID_MESSAGE', 'Choose a sticker from the available packs.');
+    }
     if (type === 'STICKER' && !stickerAssetPath) {
         return refuse('INVALID_MESSAGE', 'stickerAssetPath required for sticker messages.');
     }
@@ -59,4 +71,26 @@ function checkOrdinaryMessage({ type: rawType, content, mediaUrl, stickerAssetPa
     return { ok: true, type };
 }
 
-module.exports = { ordinaryType, checkOrdinaryMessage };
+// Stickers belong to personal friend and group chats. Work, business, ticket
+// and trade chats refuse them, and only DirectMessage and GroupMessage have
+// columns for the picture.
+const STICKER_REFUSAL = Object.freeze({
+    code: 'STICKERS_NOT_ALLOWED',
+    message: 'Stickers cannot be sent in this chat.',
+});
+
+const namesSticker = (value) => typeof value === 'string' && value.trim().toUpperCase() === 'STICKER';
+
+/**
+ * Whether a client's message is a sticker, or has one attached under another
+ * type. Client metadata counts, as ticket messages store it.
+ */
+function carriesSticker(message) {
+    if (!message || typeof message !== 'object') return false;
+    const has = (m) => Boolean(m.stickerAssetPath)
+        || [m.type, m.messageType, m.mediaType].some(namesSticker);
+    const { metadata } = message;
+    return has(message) || Boolean(metadata && typeof metadata === 'object' && has(metadata));
+}
+
+module.exports = { knownSticker, ordinaryType, checkOrdinaryMessage, carriesSticker, STICKER_REFUSAL };

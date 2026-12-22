@@ -33,6 +33,7 @@ const { runWithBusinessRequestContext } = require('../src/lib/businessRequestCon
 // Auth middleware — the existing backend exports { protect, adminOnly }
 const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
+const refuseStickers = require('../middleware/refuseStickers');
 const { requirePermission } = require("../middleware/requirePermission");
 const webhookDispatcher = require('../services/webhookDispatcher');
 
@@ -4664,7 +4665,7 @@ router.get('/messages/:conversationId', wrap(async (req, res) => {
 }));
 
 // POST /api/business-os/messages/:conversationId/send — send a message
-router.post('/messages/:conversationId/send', wrap(async (req, res) => {
+router.post('/messages/:conversationId/send', refuseStickers, wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     const { conversationId } = req.params;

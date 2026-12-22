@@ -5,6 +5,7 @@
 const logger = require('../src/config/logger');
 const crypto = require('crypto');
 const { markGroupRead } = require('./groupReadCursorService');
+const { carriesSticker, STICKER_REFUSAL } = require('./ordinaryChatMessage');
 
 // The message mirror: copies of trade and personal chat messages. Only an
 // admin holding messages.view joins it (src/sockets/connectionHandler.js).
@@ -143,7 +144,13 @@ class ChatSocketService {
         const { content, tradeId, messageType, localId,
                 replyToId, replyToText, replyToSenderName, disappearAfterSeconds } = data;
         const senderId = authedId;
-        if (!senderId || !tradeId || !content) return;
+        if (!senderId || !tradeId) return;
+        // Before the content check: a sticker has no text, and its sender
+        // must hear that it was not sent.
+        if (carriesSticker(data)) {
+          return socket.emit('message_error', { reason: STICKER_REFUSAL.code, localId });
+        }
+        if (!content) return;
         const cleanId = String(tradeId).replace(/^#/, '');
         // Only the trade's buyer or vendor writes in its chat.
         const trade = await this.prisma.trade.findUnique({

@@ -178,6 +178,9 @@ describe.each(RICH_PATHS)('%s keeps what people attach', (_name, send) => {
 
     test.each([
         ['an image with no file', { type: 'IMAGE', content: 'x' }],
+        ['an external sticker', { type: 'STICKER', stickerAssetPath: 'https://example.org/remote.json' }],
+        ['an unrelated asset', { type: 'STICKER', stickerAssetPath: 'assets/other.png' }],
+        ['a sticker with an external file', { type: 'STICKER', stickerAssetPath: 'assets/stickers/static/wave.png', mediaUrl: 'https://example.org/art' }],
         ['a sticker with no asset', { type: 'STICKER', content: 'x' }],
         ['an empty text', { type: 'TEXT', content: '  ' }],
         ['only metadata', { type: 'TEXT', metadata: FORGED }],
