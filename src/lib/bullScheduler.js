@@ -91,7 +91,7 @@ const { createQueueClient } = require('./redisConnection');
 
 // ── Breaker / backoff constants (see hardening notes above) ──────────────────
 const BOOT_PING_TIMEOUT_MS = 5_000;      // boot gate: one PING decides the mode
-const ADD_TIMEOUT_MS = 10_000;           // queue.add must not hang boot forever
+const ADD_TIMEOUT_MS = 10_000;           // queue.upsertJobScheduler must not hang boot forever
 const SHUTDOWN_TIMEOUT_MS = 5_000;       // max wait for Bull close before hard disconnect
 const RETRY_FLOOR_MS = 500;              // ioredis reconnect floor (default is ~100ms → storm)
 const RETRY_CAP_MS = 10_000;             // reconnect cap — preserves recovery
@@ -116,10 +116,13 @@ const FATAL_ERROR_RE = /max requests limit|OOM command not allowed|WRONGPASS|WRO
 // errors) surface as BullMQ 'failed' events and never trip the breaker.
 const CONNECTION_ERROR_RE = /ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EHOSTUNREACH|EAI_AGAIN|Connection is closed|Socket closed|Stream isn't writeable|Loading READY|READONLY|UNCERTAIN_STATE/i;
 
-const _withTimeout = (promise, ms, label) => Promise.race([
-    promise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)),
-]);
+const _withTimeout = (promise, ms, label) => {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+};
 
 let _instance = null;
 
@@ -203,7 +206,7 @@ class BullScheduler {
 
             // ── Boot gate ────────────────────────────────────────────────────
             // With maxRetriesPerRequest: null a dead Redis never rejects
-            // commands — queue.add would hang boot forever and silently drop
+            // commands — queue.upsertJobScheduler would hang boot forever and silently drop
             // every worker. ONE PING, bounded, decides the mode up front.
             await _withTimeout(this.redisConnection.ping(), BOOT_PING_TIMEOUT_MS, 'Redis boot PING');
 
@@ -425,7 +428,7 @@ class BullScheduler {
 
             for (const [name, job] of this.jobs) {
                 if (!this.queues.has(name)) {
-                    await _withTimeout(this._registerBull(name, job.cronExpr, job.handler), this.addTimeoutMs, `queue.add ${name}`);
+                    await _withTimeout(this._registerBull(name, job.cronExpr, job.handler), this.addTimeoutMs, `queue.upsertJobScheduler ${name}`);
                 }
             }
             this.useBull = true;
@@ -496,7 +499,7 @@ class BullScheduler {
 
         if (this.useBull) {
             try {
-                await _withTimeout(this._registerBull(name, cronExpr, handler), this.addTimeoutMs, `queue.add ${name}`);
+                await _withTimeout(this._registerBull(name, cronExpr, handler), this.addTimeoutMs, `queue.upsertJobScheduler ${name}`);
                 return;
             } catch (err) {
                 // Mid-boot Bull failure (or a breaker trip racing us): demote
@@ -607,14 +610,22 @@ class BullScheduler {
         // Determine if cronExpr is a cron pattern or a millisecond interval
         const isCronPattern = /[^\d]/.test(cronExpr) && cronExpr.includes(' ');
 
-        const repeatOpts = isCronPattern
-            ? { repeat: { pattern: cronExpr }, removeOnComplete: 10, removeOnFail: 50 }
-            : { repeat: { every: parseInt(cronExpr, 10) }, removeOnComplete: 10, removeOnFail: 50 };
+        // Interval schedulers otherwise fire immediately on first registration.
+        // Keep the previous next-boundary behaviour across process restarts.
+        const every = Number(cronExpr);
+        const cadence = isCronPattern
+            ? { pattern: cronExpr }
+            : { every, startDate: (Math.floor(Date.now() / every) + 1) * every };
 
-        // Return the add promise so register() can race it with a timeout —
-        // with maxRetriesPerRequest: null a dead Redis would otherwise hang
-        // here forever and silently drop the job.
-        const addPromise = queue.add(`${name}-repeat`, {}, repeatOpts);
+        // A stable scheduler ID lets every instance register the same job
+        // after a restart or a Redis recovery without adding a second timer.
+        // The caller bounds registration time even if the connection stalls.
+        const schedulerId = `${name}-repeat`;
+        const addPromise = queue.upsertJobScheduler(schedulerId, cadence, {
+            name: schedulerId,
+            data: {},
+            opts: { removeOnComplete: 10, removeOnFail: 50 },
+        });
         addPromise.catch(() => {}); // outcome is owned by register()'s timeout
         await addPromise;
         logger.info(`[BullScheduler] Registered "${name}" ${isCronPattern ? `on cron: ${cronExpr}` : `every ${parseInt(cronExpr, 10)}ms`} (distributed)`);
