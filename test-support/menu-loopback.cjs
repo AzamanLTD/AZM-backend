@@ -1,0 +1,128 @@
+// Local integration fixture only. The temporary database and all identities
+// disappear when this process exits. The real routes, sign-in check, rights
+// and services run; only the sign-in itself is replaced (x-lab-user).
+if (require.main !== module || process.env.MENU_LAB !== '1') {
+    throw new Error('Run only as a standalone local menu lab with MENU_LAB=1');
+}
+const HOST = '127.0.0.1';
+const PORT = 53128;
+const DB_PORT = 55494;
+const { randomBytes } = require('node:crypto');
+process.env.NODE_ENV = 'test';
+process.env.DATABASE_URL = `postgresql://postgres:postgres@${HOST}:${DB_PORT}/postgres?connection_limit=1&max_idle_connection_lifetime=0&sslmode=disable`;
+process.env.REDIS_URL = '';
+process.env.JWT_SECRET = randomBytes(48).toString('hex');
+process.env.CLOUDINARY_CLOUD_NAME = '';
+process.env.SERVER_BASE_URL = `http://${HOST}:${PORT}`;
+
+// The routers load many services. None may reach a provider or run an
+// installer from here: connections leave for loopback only.
+const net = require('node:net');
+const connect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function guarded(...args) {
+    const first = Array.isArray(args[0]) ? args[0][0] : args[0];
+    const host = first && typeof first === 'object' ? first.host : typeof args[1] === 'string' ? args[1] : undefined;
+    const local = first && typeof first === 'object' && first.path;
+    if (!local && host && ![HOST, 'localhost', '::1'].includes(host)) {
+        throw new Error('Menu lab refused an outside connection');
+    }
+    return connect.apply(this, args);
+};
+const Module = require('node:module');
+const load = Module._load;
+Module._load = function guarded(name, ...rest) {
+    if (/infra[\\/]install-/.test(name)) throw new Error('Menu lab refused an installer');
+    return load.call(this, name, ...rest);
+};
+
+const path = require('node:path');
+const root = path.resolve(__dirname, '..');
+const req = Module.createRequire(path.join(root, 'package.json'));
+const { PGlite } = req('@electric-sql/pglite');
+const { PGLiteSocketServer } = require('@electric-sql/pglite-socket');
+const { PrismaClient } = req('@prisma/client');
+const express = req('express');
+const jwt = req('jsonwebtoken');
+const { execFileSync } = require('node:child_process');
+
+(async () => {
+    const pg = await PGlite.create();
+    const schema = execFileSync(
+        process.execPath,
+        [
+            req.resolve('prisma/build/index.js'),
+            'migrate',
+            'diff',
+            '--from-empty',
+            '--to-schema-datamodel',
+            'prisma/schema.prisma',
+            '--script',
+        ],
+        { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
+    );
+    await pg.exec(schema);
+    const socket = new PGLiteSocketServer({ db: pg, port: DB_PORT, host: HOST });
+    await socket.start();
+    const db = new PrismaClient({ datasourceUrl: process.env.DATABASE_URL });
+
+    // 1 owner, 2 manager, 3 waiter, 4 owner of another restaurant.
+    for (let id = 1; id <= 4; id++) {
+        await db.user.create({
+            data: { id, username: 'local' + id, email: 'test' + id + '@example.invalid', password: 'disabled' },
+        });
+    }
+    const restaurant = (id, userId, bizId) =>
+        db.businessProfile.create({
+            data: { id, userId, bizId, businessName: 'Local ' + id, category: 'FOOD_BEVERAGE', kybStatus: 'VERIFIED' },
+        });
+    await restaurant('menu-lab', 1, 'BIZ-MENU-LAB');
+    await restaurant('other-menu-lab', 4, 'BIZ-OTHER-MENU-LAB');
+    await db.businessLocation.create({
+        data: { id: 'menu-lab-branch', businessProfileId: 'menu-lab', label: 'Test', address: 'Local' },
+    });
+    // Both hold exactly what their role is given on hiring.
+    const { EMPLOYEE_ROLE_TEMPLATES } = req('./config/permissionTemplates');
+    for (const [userId, role] of [[2, 'MANAGER'], [3, 'WAITER']]) {
+        await db.businessEmployee.create({
+            data: {
+                userId,
+                businessProfileId: 'menu-lab',
+                role,
+                permissions: EMPLOYEE_ROLE_TEMPLATES[role].permissions,
+            },
+        });
+    }
+
+    const app = express();
+    app.set('prisma', db);
+    app.use(express.json());
+    // A caller who names no test user stays signed out, so the public reads
+    // are proved public and the business routes refuse them themselves.
+    app.use((r, s, next) => {
+        delete r.headers.authorization;
+        const named = r.get('x-lab-user');
+        if (named === undefined) return next();
+        const id = Number(named);
+        if (![1, 2, 3, 4].includes(id)) return s.sendStatus(401);
+        r.headers.authorization =
+            'Bearer ' + jwt.sign({ id, username: 'local' + id, tokenVersion: 0 }, process.env.JWT_SECRET, { expiresIn: '1m' });
+        next();
+    });
+    // Only what the round trip uses.
+    const only = (pattern) => (r, s, next) => (pattern.test(r.method + ' ' + r.path) ? next() : s.sendStatus(404));
+    app.use(
+        '/api/business',
+        only(/^((GET|POST) \/(products|catalog\/sections)|GET \/BIZ-MENU-LAB\/(menu|products))$/),
+        req('./routes/businessRoutes'),
+    );
+    app.use(
+        '/api/business-os',
+        only(/^(GET \/restaurant\/86ed-items|POST \/restaurant\/toggle-86)$/),
+        req('./routes/businessOSRoutes'),
+    );
+    app.listen(PORT, HOST, () => console.log('READY'));
+    setTimeout(() => process.exit(0), 1200000);
+})().catch((e) => {
+    console.error(String(e.stack || e).slice(-1200));
+    process.exit(1);
+});
