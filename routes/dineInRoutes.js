@@ -33,6 +33,7 @@ const floor = require('../controllers/dineInFloorController');
 const floorServe = requirePermission(['restaurant.floor.serve', 'restaurant.dinein.manage']);
 const floorAssign = requirePermission('restaurant.floor.assign');
 router.get('/floor',                                     protect, kybGate, floorServe, floor.getFloor);
+router.get('/floor/attention',                           protect, kybGate, floorServe, floor.attention);
 router.get('/floor/menu',                                protect, kybGate, floorServe, floor.getMenu);
 router.post('/floor/tabs',                               protect, kybGate, floorServe, floor.openTable);
 router.get('/floor/tabs/:tabId',                         protect, kybGate, floorServe, floor.getTable);

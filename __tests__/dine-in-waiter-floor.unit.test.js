@@ -18,6 +18,7 @@ function recordingIO() {
 
 const ticket = (over = {}) => ({
     id: 'k1',
+    businessProfileId: 'eat', locationId: 'north',
     dineInTabId: 'tab1',
     status: 'READY',
     ticketNumber: 7,
@@ -28,7 +29,10 @@ const ticket = (over = {}) => ({
     ...over,
 });
 
-const db = { user: { findUnique: jest.fn(async () => ({ fcmToken: 'tok' })) } };
+const duty = { userId: 42, locationId: 'north', employee: { userId: 42, businessProfileId: 'eat',
+    status: 'ACTIVE', role: 'WAITER', permissions: ['restaurant.floor.serve'] } };
+const db = { user: { findUnique: jest.fn(async () => ({ fcmToken: 'tok' })) },
+    shift: { findMany: jest.fn(async () => [duty]) } };
 
 describe('the waiter\'s buzz', () => {
     let io;
@@ -39,6 +43,14 @@ describe('the waiter\'s buzz', () => {
         sendPushNotification.mockClear();
     });
     afterAll(() => live.setLiveIO(null));
+
+    test('neither socket nor push reaches a waiter off duty or on another floor', async () => {
+        db.shift.findMany.mockResolvedValueOnce([]);
+        await buzz.buzzWaiters(db, [ticket()]);
+        await buzz.buzzWaiters(db, [ticket({ locationId: 'south' })]);
+        expect(io.sent).toEqual([]);
+        expect(sendPushNotification).not.toHaveBeenCalled();
+    });
 
     test('a ready ticket buzzes the table\'s waiter once, by name of the dishes', async () => {
         await buzz.buzzWaiters(db, [ticket()]);
@@ -108,7 +120,8 @@ describe('waiter rights', () => {
         const fs = require('fs');
         const src = fs.readFileSync(require.resolve('../routes/dineInRoutes.js'), 'utf8');
         const lines = src.split('\n').filter((l) => /router\.(get|post)\('\/floor/.test(l));
-        expect(lines).toHaveLength(12);
+        expect(lines).toHaveLength(13);
+        expect(lines.some(l => l.includes("'/floor/attention'") && l.includes('floorServe, floor.attention'))).toBe(true);
         for (const l of lines) {
             expect(l).toMatch(/protect, kybGate, (floorServe|floorAssign),/);
         }

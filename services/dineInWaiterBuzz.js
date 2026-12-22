@@ -21,6 +21,7 @@
 
 const logger = require('../src/config/logger');
 const live = require('../src/sockets/liveChannels');
+const { staffOnDuty } = require('./floorAttention');
 
 const RECENT_MS = 60 * 1000;
 const MEMORY_MAX = 2000;
@@ -76,11 +77,18 @@ async function push(db, userId, title, body, data) {
 // created: a Set of ticket ids that are new in this announcement.
 async function buzzWaiters(db, tickets, { created = new Set() } = {}) {
     try {
+        const rosters = new Map();
         for (const order of tickets || []) {
             const waiterId = order.dineInTab?.waiterUserId;
-            if (waiterId == null || !order.dineInTabId) continue;
+            if (waiterId == null || !order.dineInTabId || !order.businessProfileId) continue;
+            if (order.status !== 'READY' && !(order.status === 'PENDING' && created.has(order.id))) continue;
             const dishes = lineText(order.items);
             if (!dishes) continue;
+            if (!rosters.has(order.businessProfileId)) {
+                rosters.set(order.businessProfileId, await staffOnDuty(db, order.businessProfileId, new Date()));
+            }
+            const roster = rosters.get(order.businessProfileId);
+            if (!roster.some(s => s.userId === waiterId && s.can.some(allows => allows(order.locationId)))) continue;
             if (order.status === 'READY') {
                 const readyAt = order.readyAt ? new Date(order.readyAt).getTime() : Date.now();
                 if (Date.now() - readyAt > RECENT_MS) continue;
