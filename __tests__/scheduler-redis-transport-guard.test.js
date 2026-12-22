@@ -40,7 +40,7 @@ jest.mock('ioredis', () => MockRedis);
 
 class MockQueue {
     constructor(name) { this.name = name; this.repeatables = []; }
-    async add(jobId) { this.repeatables.push(jobId); return { id: jobId }; }
+    async upsertJobScheduler(jobId) { this.repeatables.push(jobId); return { id: jobId }; }
     async close() { this.closed = true; }
 }
 class MockWorker extends EventEmitter {
