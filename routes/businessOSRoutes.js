@@ -58,6 +58,7 @@ const retailCost = require('../services/retailCostService');
 const stockMovements = require('../services/businessOS/stockMovementService');
 const stockCounts = require('../services/businessOS/stockCountService');
 const stockReservations = require('../services/businessOS/stockReservationService');
+const hotelStaff = require('../services/hotelStaffService');
 const { audit } = require('../utils/audit');
 const { withOwnStars } = require('../services/messageStarService');
 async function getBusinessProfileId(req) {
@@ -975,21 +976,23 @@ router.post('/hotel/housekeeping/:id/assign', requirePermission('hotel.housekeep
 router.patch('/hotel/housekeeping/:id/checklist', requirePermission('hotel.housekeeping.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const task = await svc.hotelOpsService.updateChecklist(req.params.id, req.body.itemIndex, req.body.done, bpId);
+    const task = await svc.hotelOpsService.updateChecklist(req.params.id, req.body?.itemIndex, req.body?.done, bpId, req.user.id);
     res.json({ success: true, task });
 }));
 
 router.post('/hotel/housekeeping/:id/complete', requirePermission('hotel.housekeeping.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const task = await svc.hotelOpsService.completeHousekeeping(req.params.id, req.body, bpId);
+    const task = await hotelStaff.completeTask(svc.prisma, {
+        taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, notes: req.body?.notes, photoProofUrl: req.body?.photoProofUrl,
+    });
     res.json({ success: true, task });
 }));
 
 router.post('/hotel/housekeeping/:id/inspect', requirePermission('hotel.housekeeping.inspect'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const task = await svc.hotelOpsService.inspectHousekeeping(req.params.id, req.body, bpId);
+    const task = await svc.hotelOpsService.inspectCompletedTask(req.params.id, req.body, bpId);
     res.json({ success: true, task });
 }));
 

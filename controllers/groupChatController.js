@@ -259,6 +259,11 @@ exports.getGroupReadStatus = async (req, res) => {
   const prisma = req.app.get('prisma');
   try {
     const { groupId } = req.params;
+    const member = await prisma.groupMember.findFirst({
+      where: { groupId, userId: req.user.id, removedAt: null }, select: { userId: true }
+    });
+    if (!member) return res.status(403).json({ error: 'Group membership required.' });
+    if (!prisma.groupReadCursor) return res.status(503).json({ error: 'Read status unavailable.' });
     const cursors = await prisma.groupReadCursor.findMany({
       where: { groupId },
       include: { user: { select: { id: true, username: true } } }

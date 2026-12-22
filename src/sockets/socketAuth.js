@@ -14,7 +14,11 @@
 const jwt = require('jsonwebtoken');
 const logger = require('../config/logger');
 
-function createSocketAuthMiddleware(JWT_SECRET) {
+function createSocketAuthMiddleware(JWT_SECRET, prisma) {
+    // Passed in, and required: these checks were once skipped whenever the
+    // database client could not be found on the Socket.IO server.
+    if (!prisma) throw new Error('Socket sign-in needs the database client.');
+
     return async (socket, next) => {
         const token = socket.handshake.auth?.token ||
             socket.handshake.headers?.authorization?.replace('Bearer ', '');
@@ -39,34 +43,31 @@ function createSocketAuthMiddleware(JWT_SECRET) {
 
         // ── Phase K: live-user tokenVersion + ban check ──────────────
         // Prevents stale-token socket connections after privilege changes.
-        const prisma = socket.server?.app?.get?.('prisma');
-        if (prisma) {
-            try {
-                const liveUser = await prisma.user.findUnique({
-                    where: { id: decoded.id },
-                    select: { tokenVersion: true, banStatus: true, isDeleted: true },
-                });
+        try {
+            const liveUser = await prisma.user.findUnique({
+                where: { id: decoded.id },
+                select: { tokenVersion: true, banStatus: true, isDeleted: true },
+            });
 
-                if (!liveUser || liveUser.isDeleted) {
-                    return next(new Error('Authentication failed: User no longer exists.'));
-                }
-
-                if (liveUser.banStatus && liveUser.banStatus !== 'ACTIVE') {
-                    return next(new Error('Authentication failed: Account is banned.'));
-                }
-
-                const claimVersion = typeof decoded.tokenVersion === 'number'
-                    ? decoded.tokenVersion
-                    : 0;
-
-                if (liveUser.tokenVersion > claimVersion) {
-                    return next(new Error('Authentication failed: Token superseded. Please refresh.'));
-                }
-            } catch (dbErr) {
-                logger.error({ err: dbErr }, '[socketAuth] live-user lookup failed');
-                // Fail closed: refuse connection during DB issues.
-                return next(new Error('Authentication unavailable. Try again.'));
+            if (!liveUser || liveUser.isDeleted) {
+                return next(new Error('Authentication failed: User no longer exists.'));
             }
+
+            if (liveUser.banStatus && liveUser.banStatus !== 'ACTIVE') {
+                return next(new Error('Authentication failed: Account is banned.'));
+            }
+
+            const claimVersion = typeof decoded.tokenVersion === 'number'
+                ? decoded.tokenVersion
+                : 0;
+
+            if (liveUser.tokenVersion > claimVersion) {
+                return next(new Error('Authentication failed: Token superseded. Please refresh.'));
+            }
+        } catch (dbErr) {
+            logger.error({ err: dbErr }, '[socketAuth] live-user lookup failed');
+            // Fail closed: refuse connection during DB issues.
+            return next(new Error('Authentication unavailable. Try again.'));
         }
 
         socket.user = decoded;

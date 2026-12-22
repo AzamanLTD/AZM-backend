@@ -23,6 +23,7 @@
 // =============================================================================
 
 const logger = require('../../src/config/logger');
+const { evictFromGroupRoom } = require('../../src/sockets/groupRoom');
 const { Prisma } = require('@prisma/client');
 const { SusuError, ErrorCodes, susuNotFound } = require('./errors');
 
@@ -416,6 +417,7 @@ class SusuInitiationService {
         }
         await tx.susuMember.delete({ where: { id: m.id } }).catch(() => {});
       });
+      if (groupId) evictFromGroupRoom(this.io, groupId, m.userId);
       this._notifyKicked(m.userId, susu, groupId).catch(() => {});
     }
 
