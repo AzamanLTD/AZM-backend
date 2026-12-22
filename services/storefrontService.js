@@ -1,5 +1,7 @@
 'use strict';
 
+const { nextPublicationVersion } = require('./storefrontHistory');
+
 // =============================================================================
 // AZAMAN — Storefront SDUI Service
 //
@@ -357,24 +359,8 @@ async function publishLayout(prisma, businessProfileId, userId) {
     where: { businessProfileId_status: { businessProfileId, status: 'PUBLISHED' } },
   });
 
+  const nextVersion = await nextPublicationVersion(prisma, businessProfileId, currentPublished);
   if (currentPublished) {
-    const maxVersion = await prisma.businessStorefrontLayoutVersion.aggregate({
-      where: { businessProfileId },
-      _max: { version: true },
-    });
-    const nextVersion = (maxVersion._max.version || 0) + 1;
-
-    await prisma.businessStorefrontLayoutVersion.create({
-      data: {
-        businessProfileId,
-        version: nextVersion,
-        themeId: currentPublished.themeId,
-        layoutJson: currentPublished.layoutJson,
-        publishedAt: currentPublished.publishedAt,
-        publishedBy: currentPublished.publishedBy,
-      },
-    });
-
     // Delete the old published layout
     await prisma.businessStorefrontLayout.delete({ where: { id: currentPublished.id } });
   }
@@ -393,16 +379,10 @@ async function publishLayout(prisma, businessProfileId, userId) {
   });
 
   // Also archive the new published version for history
-  const maxVersion2 = await prisma.businessStorefrontLayoutVersion.aggregate({
-    where: { businessProfileId },
-    _max: { version: true },
-  });
-  const nextVersion2 = (maxVersion2._max.version || 0) + 1;
-
   await prisma.businessStorefrontLayoutVersion.create({
     data: {
       businessProfileId,
-      version: nextVersion2,
+      version: nextVersion,
       themeId: draft.themeId,
       layoutJson: draft.layoutJson,
       publishedAt: published.publishedAt,

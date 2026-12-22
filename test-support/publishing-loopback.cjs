@@ -152,13 +152,18 @@ const OTHER = 'other-lab';
     app.use('/api/stories', only(/^\/(feed|\d+(\/view)?)?$/), req('./routes/storyRoutes'));
     app.use('/api/marketplace', only(/^\/business\/[^/]+\/stories$/), req('./routes/marketplaceRoutes'));
     const store = '/api/storefront';
-    app.use(store, only(/^\/(themes|me\/(draft|published|publish-safe|history)|[^/]+\/render)$/));
+    app.use(store, only(/^\/(themes|me\/(draft|published|publish|publish-safe|history|revert)|[^/]+\/render)$/));
     app.use(store, req('./routes/storefrontDraftBootstrapSafeRoutes'));
     app.use(store, req('./routes/storefrontSaveDraftSafeRoutes'));
+    app.use(store, req('./routes/storefrontDraftMutationRoutes'));
     app.use(store, req('./routes/storefrontRoutes'));
 
     await new Promise((resolve, reject) => app.listen(PORT, HOST, resolve).on('error', reject));
     console.log('READY');
+    if (process.send) {
+        process.on('disconnect', () => process.exit(0));
+        process.send('ready');
+    }
     setTimeout(() => process.exit(CHECK ? 1 : 0), CHECK ? 120000 : 1200000);
     if (CHECK) process.exit((await check(db)) ? 0 : 1);
 })().catch((e) => {
@@ -302,6 +307,8 @@ async function check(db) {
     await step('storefront: an old copy can be neither saved nor published', async () => {
         assert.equal(ok(await call(1, 'PUT', draftUrl, edit(first, 'Lost edit')), 409).code, 'STOREFRONT_DRAFT_STALE');
         ok(await call(1, 'POST', publishUrl, { expectedUpdatedAt: first.updatedAt }), 409);
+        const stale = ok(await call(1, 'POST', '/api/storefront/me/publish', { expectedUpdatedAt: first.updatedAt }), 409);
+        assert.equal(stale.code, 'STOREFRONT_DRAFT_STALE');
         ok(await render(3), 404);
     });
     await step('storefront: owner publishes; customer and signed-out visitor read it', async () => {
@@ -315,7 +322,9 @@ async function check(db) {
         assert.equal(subtitle({ layout: reopened.layoutJson }), 'Version one');
         const next = ok(await call(2, 'PUT', draftUrl, edit(reopened, 'Version two'))).data;
         assert.equal(subtitle(ok(await render(3)).data), 'Version one');
-        ok(await call(2, 'POST', publishUrl, { expectedUpdatedAt: next.updatedAt }));
+        ok(await call(2, 'POST', '/api/storefront/me/publish', { expectedUpdatedAt: next.updatedAt }));
+        const history = ok(await call(2, 'GET', '/api/storefront/me/history')).data;
+        assert.deepEqual(history.map(v => v.publishedBy), [2, 1]);
         assert.equal(subtitle(ok(await render(3)).data), 'Version two');
         assert.equal(subtitle({ layout: ok(await call(1, 'GET', '/api/storefront/me/published')).data.layoutJson }), 'Version two');
     });

@@ -36,8 +36,19 @@ The fixture replaces sign-in: it signs a short-lived local token for the test us
 
 ## Story removal
 
-A shop owner can remove a staff story linked to that shop. Staff personal stories stay under their author?s control. Original local uploads stop serving when the story disappears, unless a stored highlight still references them. This check covers access to the local URL. Physical deletion and cloud storage retention require separate handling.
+A shop owner can remove a staff story linked to that shop. Staff personal stories stay under their author's control. Original local uploads stop serving when the story disappears, unless a stored highlight still references them. This check covers access to the local URL. Physical deletion and cloud storage retention require separate handling.
+
+## Run the Studio clients together
+
+Use the adapter above and matching client worktrees with dependencies already installed. Run this from the backend root in a new PowerShell session. Flutter must be on PATH. The runner starts and stops the disposable server itself. The second argument is optional for a portal-only run.
+
+~~~powershell
+$env:NODE_PATH = Join-Path $env:TEMP 'azm-floor-lab24/node_modules'
+node test-support/studio-client.cjs ../release-businessPortal ../app-review-2
+~~~
+
+The portal uses its own API client to save as manager, reject a stale edit, publish two versions and restore the first. The customer and signed-out visitor see only the published subtitle. A different owner cannot restore that revision. The Flutter client reads the restored page, sees a conflicting edit, refreshes and publishes the new revision. The portal then checks both public views and the four author entries. Versions already stored by older releases remain unchanged.
 
 ## What it cannot prove
 
-It uses one database connection, so it cannot prove concurrent saves or publishes; old copies are tested one after the other. Client code and screens, real sign-in, cloud storage, the Redis cache, live updates, boosts, story expiry, product stories, rate limits, account deletion holds and the other middleware mounted before the routers are not covered.
+It uses one database connection, so it cannot prove concurrent saves or publishes; old copies are tested one after the other. The standalone check omits the clients. Neither run covers full screens, real sign-in, cloud storage, the Redis cache, live updates, boosts, story expiry, product stories, rate limits, account deletion holds or the other middleware mounted before the routers.
