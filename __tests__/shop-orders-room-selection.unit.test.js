@@ -69,6 +69,8 @@ function connect(prisma = fakePrisma(), userId = ME) {
     };
     return {
         socket, joined,
+        board: (id) => call('join_kitchen_board', { businessProfileId: id }),
+        leaveBoard: (id) => handlers.leave_kitchen_board({ businessProfileId: id }),
         join: (...args) => call('join_business_orders', ...args),
         leave: (...args) => call('leave_business_orders', ...args),
         stores: () => [...rooms].filter((r) => r.endsWith('_orders')),
@@ -241,5 +243,49 @@ describe('answers out of order', () => {
         expect(s.stores()).toEqual(['biz_west_orders']);
         await s.leave({ businessProfileId: 'west' });
         expect(s.stores()).toEqual([]);
+    });
+});
+
+describe('kitchen board invalidation for one selected workplace', () => {
+    test('an explicit second job works and a refused switch clears the first room', async () => {
+        const jobs = JOBS.map(j => j.businessProfileId === 'kitchen'
+            ? { ...j, permissions: ['restaurant.kitchen.view'] } : j);
+        const c = connect(fakePrisma({ jobs }));
+        expect(await c.board('kitchen')).toEqual({ ok: true, businessProfileId: 'kitchen' });
+        expect(c.socket.rooms.has('kitchen_board:kitchen')).toBe(true);
+        for (const id of ['job', 'former', 'foreign', '', null, undefined, 'bad id']) {
+            expect(await c.board(id)).toEqual(FORBIDDEN);
+            expect([...c.socket.rooms].some(r => r.startsWith('kitchen_board:'))).toBe(false);
+        }
+    });
+
+    test('a slow join cannot outlive a switch, a leave or a disconnect', async () => {
+        for (const action of ['switch', 'leave', 'disconnect']) {
+            const pending = gate();
+            const c = connect(fakePrisma({ gates: { east: pending.promise } }));
+            const old = c.board('east');
+            if (action === 'switch') {
+                await c.board('west');
+                c.leaveBoard('east');
+            } else if (action === 'leave') c.leaveBoard('east');
+            else c.socket.connected = false;
+            pending.open();
+            expect(await old).toEqual(SUPERSEDED);
+            expect(c.joined).toEqual(action === 'switch' ? ['kitchen_board:west'] : []);
+            expect(c.socket.rooms.has('kitchen_board:west')).toBe(action === 'switch');
+        }
+    });
+
+    test('only a workplace identifier is emitted for a new or changed ticket', () => {
+        const sent = [];
+        const previous = live.getLiveIO();
+        live.setLiveIO({ to: room => ({ emit: (event, data) => sent.push({ room, event, data }) }) });
+        try {
+            for (const event of [live.EVENTS.KDS_NEW_ORDER, live.EVENTS.KDS_ORDER_UPDATED, live.EVENTS.KDS_PASS_READY]) {
+                live.emitKitchen('east', null, event, { order: { id: 'private' } });
+            }
+            const signal = { room: 'kitchen_board:east', event: 'kitchen_board_changed', data: { businessProfileId: 'east' } };
+            expect(sent.filter(r => r.room === signal.room)).toEqual([signal, signal]);
+        } finally { live.setLiveIO(previous); }
     });
 });
