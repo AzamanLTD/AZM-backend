@@ -106,6 +106,10 @@ function kitchenRooms(businessProfileId, locationId) {
 }
 
 function emitKitchen(businessProfileId, locationId, event, payload) {
+    if (businessProfileId && (event === EVENTS.KDS_NEW_ORDER || event === EVENTS.KDS_ORDER_UPDATED)) {
+        // Ticket details stay behind the board's HTTP permission check.
+        emitToRooms([boardRoom(businessProfileId)], 'kitchen_board_changed', { businessProfileId });
+    }
     emitToRooms(kitchenRooms(businessProfileId, locationId), event, payload);
 }
 
@@ -274,6 +278,46 @@ function leaveOrderRooms(socket, keep = null) {
     }
 }
 
+const boardRoom = (id) => 'kitchen_board:' + id;
+
+// An explicit subscription keeps legacy kitchen clients on their existing
+// protocol. A rejected switch must also stop notifications for the old job.
+function registerBoardHandlers(socket, prisma, userId) {
+    let current;
+    const clear = () => {
+        if (current) socket.leave(boardRoom(current.id));
+        current = null;
+    };
+    socket.on('leave_kitchen_board', (data) => {
+        if (current && data?.businessProfileId === current.id) clear();
+    });
+    socket.on('join_kitchen_board', async (data, ack) => {
+        const reply = typeof ack === 'function' ? ack : () => {};
+        const id = data?.businessProfileId;
+        clear();
+        if (!isId(id) || !/^[a-zA-Z0-9_-]+$/.test(id)) return reply(deny('FORBIDDEN'));
+        const selection = { id };
+        current = selection;
+        try {
+            const staff = await staffContext(prisma, userId, id);
+            if (staff?.businessProfileId !== id || !holdsAny(staff.permissions,
+                ['restaurant.kitchen.view', 'restaurant.dinein.manage'])) return reply(deny('FORBIDDEN'));
+            if (require('../../config/accessFlags').outletScopingEnabled()) {
+                const scope = await require('../../services/access/outletScope').resolveOutletScope(prisma, {
+                    userId, businessProfileId: id, isOwner: staff.isOwner,
+                });
+                if (scope.limited) return reply(deny('FORBIDDEN'));
+            }
+            if (current !== selection || socket.connected === false) return reply(deny('SUPERSEDED'));
+            socket.join(boardRoom(id));
+            return reply({ ok: true, businessProfileId: id });
+        } catch (err) {
+            logger.warn({ err }, '[liveChannels] kitchen board subscription failed');
+            return reply(deny('UNAVAILABLE'));
+        }
+    });
+}
+
 const asObject = (data, key) => (data && typeof data === 'object' ? data : { [key]: data });
 
 // The orders room follows the socket's latest request. Authorising a join waits
@@ -349,6 +393,7 @@ function registerLiveChannelHandlers(socket, { prisma, userId }) {
     join('join_dinein_table', 'tableId', authorizeTable);
     join('join_transit_trip', 'tripId', authorizeTrip);
     registerOrdersHandlers(socket, { prisma, userId });
+    registerBoardHandlers(socket, prisma, userId);
 
     const leave = (event, key, fn) => socket.on(event, (data, ack) => {
         fn(socket, asObject(data, key));

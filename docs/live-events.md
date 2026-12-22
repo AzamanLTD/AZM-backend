@@ -85,3 +85,9 @@ tickets shows its least advanced part.
 Best effort, after the database write commits; a client that missed events
 (offline, reconnecting) reads the board or the tab again. Polling is the
 fallback, not the rule.
+
+## Kitchen board refresh
+
+Send `join_kitchen_board` with an explicit `businessProfileId` and wait for an acknowledgement containing `ok: true` and that identifier. Joining another job replaces the previous selection even on refusal. Send `leave_kitchen_board` with the matching identifier on exit. Rejoin after reconnecting.
+
+For new and changed tickets the server emits `kitchen_board_changed` with only the business identifier. Coalesce bursts and read the authorised HTTP board again. A signal carries no ticket content or authority. Keep polling as a fallback. A client with restricted outlets cannot subscribe to the whole board when outlet scoping is enabled. This subscription does not alter the legacy kitchen rooms.

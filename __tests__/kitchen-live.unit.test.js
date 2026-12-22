@@ -80,7 +80,9 @@ describe('emits', () => {
         const io = recorder();
         live.setLiveIO(io);
         live.emitKitchen('biz', 'loc', live.EVENTS.KDS_NEW_ORDER, { order: { id: 'k' } });
-        expect(io.sent).toEqual([{ rooms: ['biz_biz_kitchen', 'biz_biz_loc_loc_kitchen'], event: 'kds_new_order', payload: { order: { id: 'k' } } }]);
+        expect(io.sent).toEqual([
+            { rooms: ['kitchen_board:biz'], event: 'kitchen_board_changed', payload: { businessProfileId: 'biz' } },
+            { rooms: ['biz_biz_kitchen', 'biz_biz_loc_loc_kitchen'], event: 'kds_new_order', payload: { order: { id: 'k' } } }]);
     });
 
     test('a tab event reaches the tab, its table and its customer; a walk-in has no customer room', () => {
