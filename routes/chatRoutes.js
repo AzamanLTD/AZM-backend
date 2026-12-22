@@ -13,6 +13,7 @@ const path                     = require('path');
 const chatController           = require('../controllers/chatController');
 const { protect }              = require('../middleware/authMiddleware');
 const { protectActive }        = require('../middleware/banGuardMiddleware');
+const refuseStickers           = require('../middleware/refuseStickers');
 
 // ── Multer configuration ─────────────────────────────────────────────────────
 // In-memory buffering; the controller streams the file to Cloudinary so the
@@ -39,10 +40,10 @@ const upload = multer({
 router.get('/:tradeId',  protect,       chatController.getChatHistory);
 
 // 2. Send text message (write — gated)
-router.post('/send',     protectActive, chatController.sendMessage);
+router.post('/send',     protectActive, refuseStickers, chatController.sendMessage);
 
 // 3. Upload screenshot / payment proof (write — gated)
-router.post('/upload',   protectActive, upload.single('screenshot'), chatController.sendImageMessage);
+router.post('/upload',   protectActive, upload.single('screenshot'), refuseStickers, chatController.sendImageMessage);
 
 // 4. In-Chat Crypto Transfer — REMOVED (r25 §6, Option A).
 //    The route mounted `new ChatTransferController(prisma, io)` while the

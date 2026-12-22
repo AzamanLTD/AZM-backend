@@ -35,7 +35,7 @@ const WebSocket = require('ws');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const logger = require('../config/logger');
-const { ordinaryType } = require('../../services/ordinaryChatMessage');
+const { ordinaryType, carriesSticker, knownSticker, STICKER_REFUSAL } = require('../../services/ordinaryChatMessage');
 const { createSocketAuthMiddleware } = require('./socketAuth');
 
 // The HTTP server is shared with Socket.IO, and Node hands every upgrade to
@@ -222,7 +222,8 @@ function createWsBridge(server, deps) {
                     // ── message:send → persist + broadcast ──
                     case 'message:send': {
                         const { conversationId, text, messageType, replyTo, tempId } = payload || {};
-                        if (!conversationId || !text) return;
+                        const sticker = carriesSticker(payload);
+                        if (!conversationId || (!text && !sticker)) return;
 
                         // Resolve the conversation to find the other participant
                         const conv = await prisma.conversation.findUnique({
@@ -240,6 +241,15 @@ function createWsBridge(server, deps) {
                             ws.send(JSON.stringify({ type: 'error', payload: { message: 'Not a participant', tempId } }));
                             return;
                         }
+
+                        // Only a personal chat takes stickers.
+                        // Legacy personal conversations store the asset key in text.
+                        if (sticker && (conv.type !== 'PERSONAL' || ordinaryType(messageType) !== 'STICKER'
+                            || !knownSticker(text) || (payload.stickerAssetPath && payload.stickerAssetPath !== text))) {
+                            ws.send(JSON.stringify({ type: 'error', payload: { ...STICKER_REFUSAL, tempId } }));
+                            return;
+                        }
+                        if (!text) return;
 
                         // A person cannot send a money, ticket or system card
                         // (services/ordinaryChatMessage.js). Trade chats keep
@@ -285,6 +295,7 @@ function createWsBridge(server, deps) {
                             senderId: message.sender?.id || parseInt(userId),
                             senderName: message.sender?.username || 'Unknown',
                             text: message.content,
+                            ...(sticker ? { stickerAssetPath: text, stickerIsAnimated: text.endsWith('.json') } : {}),
                             type: message.messageType,
                             status: 'sent',
                             createdAt: message.createdAt

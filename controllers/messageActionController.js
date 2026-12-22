@@ -15,6 +15,7 @@
 
 const logger = require('../src/config/logger');
 const { pushDirectMessage, pushGroupMessage } = require('../services/chatOfflinePush');
+const { STICKER_REFUSAL, knownSticker } = require('../services/ordinaryChatMessage');
 const { StarsUnavailable, toggleStar, withOwnStars, listStarred } = require('../services/messageStarService');
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -464,7 +465,7 @@ function forwardableCopy(msg) {
     if (type === 'TEXT' && (!content.trim() || TRADE_EVENT_TEXT.test(content))) return null;
     if (type === 'LINK' && !content.trim() && !msg.mediaUrl) return null;
     if (MEDIA_FILE_TYPES.has(type) && !msg.mediaUrl) return null;
-    if (type === 'STICKER' && !msg.stickerAssetPath) return null;
+    if (type === 'STICKER' && (!knownSticker(msg.stickerAssetPath) || msg.mediaUrl)) return null;
 
     return { type, content, media: pickSet(msg, MEDIA_COLUMNS), sticker: pickSet(msg, STICKER_COLUMNS) };
 }
@@ -636,6 +637,12 @@ exports.forwardMessage = async (req, res) => {
                 if (!isParticipant) {
                     return res.status(403).json({ success: false, message: 'Not a participant in target conversation' });
                 }
+            }
+
+            // Trade and business chats take no stickers, and a Message row
+            // has no column for the picture in any conversation.
+            if (copy.type === 'STICKER') {
+                return res.status(400).json({ success: false, ...STICKER_REFUSAL });
             }
 
             forwardedMessage = await prisma.message.create({

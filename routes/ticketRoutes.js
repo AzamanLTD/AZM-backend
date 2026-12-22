@@ -10,11 +10,12 @@ const router  = express.Router();
 
 const ticketController = require('../controllers/ticketController');
 const { protect }      = require('../middleware/authMiddleware');
+const refuseStickers   = require('../middleware/refuseStickers');
 
 router.post('/',                  protect, ticketController.createTicket);
 router.get('/',                   protect, ticketController.listTickets);
 router.get('/:id',                protect, ticketController.getTicket);
-router.post('/:id/messages',      protect, ticketController.sendTicketMessage);
+router.post('/:id/messages',      protect, refuseStickers, ticketController.sendTicketMessage);
 router.patch('/:id/status',       protect, ticketController.changeTicketStatus);
 router.post('/:id/presence',      protect, ticketController.pingPresence);
 
