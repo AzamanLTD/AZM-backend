@@ -171,7 +171,7 @@ if (process.env.NODE_ENV === 'production' &&
 
 // CRITICAL-4: Socket.IO JWT Authentication (extracted to src/sockets/socketAuth.js)
 const { createSocketAuthMiddleware } = require('./src/sockets/socketAuth');
-io.use(createSocketAuthMiddleware(JWT_SECRET));
+io.use(createSocketAuthMiddleware(JWT_SECRET, prisma));
 
 // ── Socket Services (extracted to src/sockets/socketServices.js) ──────────────
 const { createSocketServices } = require('./src/sockets/socketServices');
