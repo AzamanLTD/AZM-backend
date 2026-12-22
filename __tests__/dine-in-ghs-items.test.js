@@ -29,8 +29,14 @@ function prismaFor({ currency, product, ghsPrice }) {
     const created = [];
     const tx = {
         $queryRawUnsafe: jest.fn(async () => [{ id: 'tab-1', businessProfileId: 'biz-1', locationId: null, customerId: 42, status: 'OPEN', currency }]),
-        // findMany answers the sold-out / serving-window check (nothing refused).
-        businessProduct: { findFirst: jest.fn(async () => product), findMany: jest.fn(async () => []) },
+        businessProduct: {
+            findFirst: jest.fn(async () => product),
+            findMany: jest.fn(async ({ where }) => (
+                product && where.businessProfileId === 'biz-1' && where.id.in.includes(product.id)
+                    ? [{ id: product.id, isAvailable: true, stockQty: null, catalogSection: null }]
+                    : []
+            )),
+        },
         dineInTabItem: { create: jest.fn(async ({ data }) => { created.push(data); return { id: 'item-1', ...data }; }) },
     };
     jest.spyOn(priceService, 'resolveEffectiveGhsPrices').mockImplementation(async (_c, ids) => {
@@ -92,4 +98,12 @@ test('a legacy USDC tab is unchanged', async () => {
     await addItem(prisma, { tabId: 'tab-1', businessProfileId: 'biz-1', productId: 'p1', quantity: 2 });
     expect(created[0].unitPriceGhs).toBeUndefined();
     expect(created[0].unitPriceUsdc).toBe(2.5);
+});
+
+test('a customer cannot add a dish missing from the active menu even with a price', async () => {
+    const { prisma, created } = prismaFor({ currency: 'GHS', product: null, ghsPrice: '35.50' });
+    await expect(addCustomerItem(prisma, {
+        tabId: 'tab-1', customerId: 42, productId: 'p1', selection: {}, quantity: 1,
+    })).rejects.toMatchObject({ code: 'ITEM_UNAVAILABLE' });
+    expect(created).toHaveLength(0);
 });
