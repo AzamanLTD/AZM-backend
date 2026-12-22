@@ -22,6 +22,7 @@
 const logger = require('../config/logger');
 const { isTillOrder } = require('../lib/tillOrder');
 const { registerLiveChannelHandlers } = require('./liveChannels');
+const { joinGroupRoom } = require('./groupRoom');
 
 function setupSocketHandlers(io, deps) {
     const {
@@ -91,12 +92,12 @@ function setupSocketHandlers(io, deps) {
         socket.on('join_group', async (groupId) => {
             if (!groupId) return;
             try {
-                const member = await prisma.groupMember.findUnique({
-                    where: { groupId_userId: { groupId, userId } },
+                await joinGroupRoom(socket, groupId, async () => {
+                    const member = await prisma.groupMember.findUnique({
+                        where: { groupId_userId: { groupId, userId } },
+                    });
+                    return Boolean(member && !member.removedAt);
                 });
-                if (member && !member.removedAt) {
-                    socket.join(`group_${groupId}`);
-                }
             } catch (_) { /* swallow */ }
         });
         socket.on('leave_group', (groupId) => {

@@ -146,6 +146,37 @@ async function takeTask(prisma, { taskId, userId, businessProfileId, now = new D
  */
 async function finishTask(prisma, { taskId, userId, businessProfileId, note, photoUrl, now = new Date() }) {
     const me = await myEmployee(prisma, { userId, businessProfileId });
+    const id = await finishMine(prisma, me, { taskId, businessProfileId, note, photoUrl, now });
+    const fresh = await prisma.hotelHousekeepingTask.findFirst({ where: { id, businessProfileId }, include: { room: { select: ROOM_SELECT } } });
+    return taskView(fresh, me);
+}
+
+/**
+ * POST /api/business-os/hotel/housekeeping/:id/complete { notes, photoProofUrl }
+ * — the portal's "Mark done": the same checks as /done, answering with the
+ * task's row as it always has.
+ *
+ * The portal also calls it, with nothing to add, on a task that is COMPLETED
+ * already: after the last checklist item, and to make ready a room still shown
+ * as being cleaned. That writes nothing to the task; it only repeats the room
+ * step, so anyone on the team with the housekeeping right may do it.
+ */
+async function completeTask(prisma, { taskId, userId, businessProfileId, notes, photoProofUrl, now = new Date() }) {
+    const me = await myEmployee(prisma, { userId, businessProfileId });
+    const where = { id: String(taskId), businessProfileId };
+    const nothingToAdd = !String(notes ?? '').trim() && (photoProofUrl == null || photoProofUrl === '');
+    const task = await prisma.hotelHousekeepingTask.findFirst({ where });
+    if (task?.status === 'COMPLETED' && nothingToAdd) {
+        const { HotelOpsService } = require('./businessOS/hotelOpsService');
+        await new HotelOpsService(prisma)._freeAfterTask(task, businessProfileId, task.completedAt);
+        return task;
+    }
+    await finishMine(prisma, me, { taskId, businessProfileId, note: notes, photoUrl: photoProofUrl, now });
+    return prisma.hotelHousekeepingTask.findFirst({ where });
+}
+
+/** The one way a person finishes their own task, for /done and /complete. Returns its id. */
+async function finishMine(prisma, me, { taskId, businessProfileId, note, photoUrl, now }) {
     const words = note == null ? '' : String(note).replace(/\s+/g, ' ').trim();
     if (words.length > MAX_NOTE) throw fail(400, 'NOTE_TOO_LONG', `Keep it under ${MAX_NOTE} characters.`);
     const photo = readPhoto(photoUrl);
@@ -163,8 +194,7 @@ async function finishTask(prisma, { taskId, userId, businessProfileId, note, pho
     const { HotelOpsService } = require('./businessOS/hotelOpsService');
     // Only a clean, and only the room's last open one, puts it back on sale.
     await new HotelOpsService(prisma)._freeAfterTask(task, businessProfileId, now);
-    const fresh = await prisma.hotelHousekeepingTask.findFirst({ where: { id: task.id, businessProfileId }, include: { room: { select: ROOM_SELECT } } });
-    return taskView(fresh, me);
+    return task.id;
 }
 
 /**
@@ -230,4 +260,4 @@ async function reportProblem(prisma, { roomId, userId, username = null, business
     return taskView(task, null);
 }
 
-module.exports = { myRooms, takeTask, finishTask, reportProblem, readPhoto };
+module.exports = { myRooms, takeTask, finishTask, completeTask, reportProblem, readPhoto };

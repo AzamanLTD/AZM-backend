@@ -18,6 +18,9 @@ const roomAvailability = require('../hotelRoomAvailability');
 const ROOM_CLEAN_TASKS = Object.freeze(['CHECKOUT_CLEAN', 'DAILY_REFRESH', 'DEEP_CLEAN', 'GUEST_HOUSEKEEPING', 'INSPECTION']);
 const isRoomClean = (taskType) => typeof taskType === 'string' && (ROOM_CLEAN_TASKS.includes(taskType) || /_CLEAN$/.test(taskType));
 
+const MAX_INSPECTION_NOTE = 500; // HotelHousekeepingTask.inspectionNote
+const refusal = (statusCode, code, message) => Object.assign(new Error(message), { statusCode, code });
+
 class HotelOpsService {
     constructor(prisma) {
         this.prisma = prisma;
@@ -267,13 +270,22 @@ class HotelOpsService {
         });
     }
 
-    async updateChecklist(taskId, itemIndex, done, businessProfileId) {
+    async updateChecklist(taskId, itemIndex, done, businessProfileId, actorId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         const task = await this.prisma.hotelHousekeepingTask.findFirst({
             where: { id: taskId, businessProfileId },
         });
         if (!task) throw new Error('Task not found.');
 
+        const guarded = arguments.length >= 5;
+        const conflict = () => Object.assign(new Error('The task changed or is no longer yours. Refresh your rooms.'), {
+            statusCode: 409, code: 'NOT_YOUR_TASK',
+        });
+        if (guarded && (!actorId || task.userId !== actorId || task.status !== 'IN_PROGRESS')) throw conflict();
+        if (!Array.isArray(task.checklistItems) || !Number.isInteger(itemIndex) || itemIndex < 0 ||
+            itemIndex >= task.checklistItems.length || typeof done !== 'boolean') {
+            throw Object.assign(new Error('Choose a checklist item and its checked state.'), { statusCode: 400, code: 'INVALID_CHECKLIST_ITEM' });
+        }
         const checklist = [...task.checklistItems];
         if (itemIndex >= 0 && itemIndex < checklist.length) {
             checklist[itemIndex] = { ...checklist[itemIndex], done };
@@ -283,13 +295,20 @@ class HotelOpsService {
         const completesNow = allDone && task.status !== 'COMPLETED' && task.status !== 'INSPECTED';
         const at = new Date();
 
-        const updated = await this.prisma.hotelHousekeepingTask.update({
-            where: { id: taskId },
-            data: {
-                checklistItems: checklist,
-                ...(completesNow && { status: 'COMPLETED', completedAt: at }),
-            },
-        });
+        const data = { checklistItems: checklist, ...(completesNow && { status: 'COMPLETED', completedAt: at }) };
+        let updated;
+        if (guarded) {
+            // A reassignment or another tick between the read and the write must not be overwritten.
+            const result = await this.prisma.hotelHousekeepingTask.updateMany({
+                where: { id: taskId, businessProfileId, userId: actorId, status: 'IN_PROGRESS',
+                    checklistItems: { equals: task.checklistItems } },
+                data,
+            });
+            if (result.count !== 1) throw conflict();
+            updated = { ...task, ...data };
+        } else {
+            updated = await this.prisma.hotelHousekeepingTask.update({ where: { id: taskId }, data });
+        }
         // Ticking the last item completes the task: the room moves on as
         // when /complete is used. It used to stay CLEANING, off sale.
         if (completesNow) await this._freeAfterTask(task, businessProfileId, at);
@@ -329,6 +348,8 @@ class HotelOpsService {
         });
     }
 
+    // No route calls this: it does not check whose task it is. A person's
+    // "done" goes through hotelStaffService (finishTask, completeTask).
     async completeHousekeeping(taskId, { photoProofUrl, notes }, businessProfileId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         const task = await this.prisma.hotelHousekeepingTask.findFirst({
@@ -355,6 +376,42 @@ class HotelOpsService {
         return updated;
     }
 
+    /**
+     * POST /api/business-os/hotel/housekeeping/:id/inspect { passed, notes } —
+     * an inspector's answer on finished work. Only a COMPLETED task can be
+     * inspected, once per clean, and failing it needs a reason for whoever
+     * must do it again.
+     */
+    async inspectCompletedTask(taskId, { passed, notes } = {}, businessProfileId) {
+        if (!businessProfileId) throw new Error('Business profile context is required.');
+        if (typeof passed !== 'boolean') throw refusal(400, 'INSPECTION_RESULT_REQUIRED', 'Say whether the task passed or failed.');
+        if (notes != null && typeof notes !== 'string') throw refusal(400, 'INVALID_NOTE', 'The inspection note must be text.');
+        const reason = (notes || '').trim();
+        if (!passed && !reason) throw refusal(400, 'REASON_REQUIRED', 'Say why it failed, so it can be put right.');
+        if (reason.length > MAX_INSPECTION_NOTE) throw refusal(400, 'NOTE_TOO_LONG', `Keep it under ${MAX_INSPECTION_NOTE} characters.`);
+
+        const where = { id: String(taskId), businessProfileId };
+        const task = await this.prisma.hotelHousekeepingTask.findFirst({ where });
+        if (!task) throw refusal(404, 'TASK_NOT_FOUND', 'Task not found.');
+        const notReady = () => refusal(409, 'NOT_READY_TO_INSPECT', 'Only a finished task that has not been inspected yet can be inspected.');
+        if (task.status !== 'COMPLETED') throw notReady();
+        // completedAt too: this answer is about the clean that was read, not
+        // one sent back and done again in the meantime.
+        const written = await this.prisma.hotelHousekeepingTask.updateMany({
+            where: { ...where, status: 'COMPLETED', completedAt: task.completedAt },
+            data: {
+                status: passed ? 'INSPECTED' : 'IN_PROGRESS',
+                inspectedAt: new Date(),
+                inspectionNote: reason || null,
+                inspectionPassed: passed,
+            },
+        });
+        if (written.count === 0) throw notReady();
+        await this._roomAfterInspection(task, passed, businessProfileId);
+        return this.prisma.hotelHousekeepingTask.findFirst({ where });
+    }
+
+    // No route calls this: it takes a task in any state (inspectCompletedTask).
     async inspectHousekeeping(taskId, { passed, notes }, businessProfileId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         const task = await this.prisma.hotelHousekeepingTask.findFirst({
@@ -375,7 +432,12 @@ class HotelOpsService {
                 inspectionPassed: passed,
             },
         });
+        await this._roomAfterInspection(task, passed, businessProfileId);
+        return updated;
+    }
 
+    // task is the row as it was before the inspection was written.
+    async _roomAfterInspection(task, passed, businessProfileId) {
         if (passed) {
             // A passed inspection finishes the clean however the task got
             // here (an inspector may pass a task nobody marked complete): the
@@ -403,8 +465,6 @@ class HotelOpsService {
                 });
             }
         }
-
-        return updated;
     }
 
     async getHousekeepingBoard(businessProfileId) {

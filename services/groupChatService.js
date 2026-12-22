@@ -16,6 +16,7 @@ const { Prisma } = require('@prisma/client');
 const chatPreferenceService = require('./chatPreferenceService');
 const { checkOrdinaryMessage } = require('./ordinaryChatMessage');
 const { pushGroupMessage } = require('./chatOfflinePush');
+const { evictFromGroupRoom } = require('../src/sockets/groupRoom');
 
 class GroupChatService {
     constructor(prisma, io, notificationService) {
@@ -213,6 +214,7 @@ class GroupChatService {
             where: { id: member.id },
             data: { removedAt: new Date(), removedReason: reason || 'admin removed' },
         });
+        evictFromGroupRoom(this.io, groupId, targetUserId);
 
         await this._systemMessage(groupId, 'Member removed', {
             kind: 'MEMBER_REMOVED',
