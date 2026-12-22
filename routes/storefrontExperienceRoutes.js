@@ -103,7 +103,18 @@ router.put('/me/experience', protect, protectActive, requirePermission('storefro
         message: 'Name the draft version these settings were made from (expectedUpdatedAt). Load the experience settings again.',
       });
     }
-    const blueprint = experienceBlueprintService.normalizeExperienceBlueprint(blueprintInput, business.category);
+    // The stored settings are needed for what this client left out. Reading
+    // them before the draft lock is safe: if the draft changes in between, its
+    // version is no longer expectedUpdatedAt and the save below is a 409.
+    const current = await prisma.businessStorefrontLayout.findUnique({
+      where: { businessProfileId_status: { businessProfileId, status: 'DRAFT' } },
+      select: { layoutJson: true },
+    });
+    const blueprint = experienceBlueprintService.blueprintForSave(
+      blueprintInput,
+      current?.layoutJson?.experience,
+      business.category,
+    );
 
     const draft = await updateExperienceSafe(prisma, businessProfileId, blueprint, expectedUpdatedAt);
     await invalidateCache(businessProfileId);
@@ -115,7 +126,7 @@ router.put('/me/experience', protect, protectActive, requirePermission('storefro
       message: 'Experience settings saved to the storefront draft. Publish the storefront to make them live.',
     });
   } catch (err) {
-    if (err.statusCode === 409 || err.code === 'INVALID_EXPECTED_UPDATED_AT' || err.code === 'STOREFRONT_LEGACY_PAGE_PRESENT') {
+    if (err.statusCode === 409 || err.code === 'INVALID_EXPECTED_UPDATED_AT' || err.code === 'INVALID_PRESENTATION' || err.code === 'STOREFRONT_LEGACY_PAGE_PRESENT') {
       return res.status(err.statusCode || 400).json({
         success: false,
         message: err.message,

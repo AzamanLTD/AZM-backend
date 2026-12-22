@@ -1,0 +1,315 @@
+// =============================================================================
+// blueprint.presentation: the storefront template a business chose.
+//
+// The real routes, draft lock, publish transaction and public render run over
+// an in-memory store of layout rows. Only the stake check is stubbed.
+// =============================================================================
+
+jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
+jest.mock('../src/lib/redisConnection', () => ({ getRedis: () => null }));
+
+const express = require('express');
+const jwt = require('jsonwebtoken');
+const request = require('supertest');
+const storefrontService = require('../services/storefrontService');
+const { publishStorefrontSafely } = require('../services/storefrontSafePublishService');
+const { invalidateCache } = require('../services/storefrontRenderService');
+const {
+    PRESENTATION_TEMPLATES,
+    normalizeExperienceBlueprint,
+    defaultsForCategory,
+    saveExperienceBlueprint,
+} = require('../services/experienceBlueprintService');
+
+const OWNER = 803;
+const BIZ = 'biz-presentation';
+const PATH = '/api/storefront/me/experience';
+const auth = `Bearer ${jwt.sign({ id: OWNER, tokenVersion: 0 }, process.env.JWT_SECRET)}`;
+const copy = (value) => JSON.parse(JSON.stringify(value));
+
+const look = (changes = {}) => ({
+    version: 1,
+    template: 'lookbook',
+    palette: 'clay',
+    heading: 'New this week',
+    selection: ['0b0f7a52-52a0-4c1c-9f0e-0d7f0f1f0a11', 'prod_2'],
+    media: 'portrait',
+    density: 'airy',
+    showDescription: true,
+    ...changes,
+});
+
+const EXPECTED_TEMPLATES = {
+    RETAIL: ['lookbook', 'drop', 'aisles', 'catalogue', 'spotlight', 'boutique'],
+    FOOD_BEVERAGE: ['dishbook', 'counter', 'tasting', 'combos', 'cafe', 'market'],
+    HOSPITALITY: ['tower', 'villas', 'retreat'],
+    LOGISTICS: ['departures', 'route', 'fleet'],
+    FUEL: ['station', 'services', 'finder'],
+};
+
+function lab({ category = 'RETAIL', experience = {} } = {}) {
+    let clock = Date.parse('2026-12-22T09:00:00.123Z');
+    const theme = { id: 'theme-1', key: 'classic_light', name: 'Classic', tokenSet: {}, typography: {}, borderRadius: 8, spacingScale: 1 };
+    const business = { id: BIZ, userId: OWNER, category, businessName: 'Test store', businessMeta: {}, storefrontDisabled: false, isSuspended: false };
+    const rows = new Map();
+    const versions = [];
+    const state = { writes: 0, rows, versions };
+    const put = (status, data) => {
+        clock += 1;
+        const row = { ...rows.get(status), ...copy(data), status, updatedAt: new Date(clock) };
+        rows.set(status, row);
+        return row;
+    };
+    put('DRAFT', { id: 'draft-1', businessProfileId: BIZ, themeId: theme.id, layoutJson: { tiles: [], experience } });
+    const byId = (id) => [...rows.values()].find((row) => row.id === id);
+    const out = (row) => (row ? { ...row, layoutJson: copy(row.layoutJson), theme } : null);
+    const prisma = {
+        user: { findUnique: jest.fn(async () => ({ tokenVersion: 0, banStatus: 'ACTIVE', banUntil: null, isDeleted: false })) },
+        businessProfile: { findFirst: jest.fn(async () => business), findUnique: jest.fn(async () => business) },
+        businessEmployee: { findFirst: jest.fn(async () => null), findUnique: jest.fn(async () => null) },
+        businessStorefrontLayout: {
+            findUnique: jest.fn(async ({ where }) => out(where.id ? byId(where.id) : rows.get(where.businessProfileId_status.status))),
+            update: jest.fn(async ({ where, data }) => { state.writes += 1; return out(put(byId(where.id).status, data)); }),
+            updateMany: jest.fn(async ({ where, data }) => {
+                const row = byId(where.id);
+                if (!row || row.updatedAt.getTime() !== where.updatedAt.getTime()) return { count: 0 };
+                put(row.status, data);
+                return { count: 1 };
+            }),
+            create: jest.fn(async ({ data }) => out(put(data.status, { id: `${data.status}-${clock}`, ...data }))),
+            delete: jest.fn(async ({ where }) => { rows.delete(byId(where.id).status); }),
+        },
+        businessStorefrontLayoutVersion: {
+            aggregate: jest.fn(async () => ({ _max: { version: versions.length || null } })),
+            findFirst: jest.fn(async () => versions[versions.length - 1] || null),
+            create: jest.fn(async ({ data }) => { versions.push(copy(data)); return data; }),
+        },
+        businessStorefrontWidgetCatalog: { findMany: jest.fn(async () => []) },
+        $queryRawUnsafe: jest.fn(async () => [{ locked: 1 }]),
+    };
+    prisma.$transaction = jest.fn((fn) => fn(prisma));
+
+    const app = express();
+    app.set('prisma', prisma);
+    app.use(express.json());
+    app.use('/api/storefront', require('../routes/storefrontExperienceRoutes'));
+    app.use((err, req, res, next) => res.status(500).json({ success: false, message: err.message }));
+    const version = () => rows.get('DRAFT').updatedAt.toISOString();
+    return {
+        prisma,
+        state,
+        business,
+        get: () => request(app).get(PATH).set('Authorization', auth),
+        save: (body) => request(app).put(PATH).set('Authorization', auth).send({ expectedUpdatedAt: version(), ...body }),
+        publish: () => publishStorefrontSafely(prisma, BIZ, OWNER, version()),
+        publicRead: () => request(app).get(`/api/storefront/${BIZ}/experience`),
+        stored: () => rows.get('DRAFT').layoutJson.experience,
+    };
+}
+
+beforeEach(async () => {
+    jest.restoreAllMocks();
+    jest.spyOn(storefrontService, 'validateNitroEligibility')
+        .mockResolvedValue({ eligible: true, violations: [], tier: 'FREE', stakedBalance: 0 });
+    await invalidateCache(BIZ);
+});
+
+describe('templates belong to the real business categories', () => {
+    test('the catalogue is exactly the agreed one', () => {
+        expect(PRESENTATION_TEMPLATES).toEqual(EXPECTED_TEMPLATES);
+    });
+
+    test.each(Object.entries(EXPECTED_TEMPLATES))('%s saves its own templates and refuses every other', async (category, own) => {
+        const { save } = lab({ category });
+        for (const template of Object.values(EXPECTED_TEMPLATES).flat()) {
+            const res = await save({ presentation: look({ template }) });
+            expect([template, res.status]).toEqual([template, own.includes(template) ? 200 : 400]);
+        }
+    });
+
+    test('a category outside the five verticals has no templates', async () => {
+        const { save } = lab({ category: 'TECHNOLOGY' });
+        const res = await save({ presentation: look() });
+        expect([res.status, res.body.code]).toEqual([400, 'INVALID_PRESENTATION']);
+        expect((await save({ motion: { tempo: 'QUICK' } })).status).toBe(200);
+    });
+});
+
+describe('a save', () => {
+    test('stores and returns the exact shape', async () => {
+        const { get, save, stored } = lab();
+        const res = await save({ presentation: look() });
+        expect(res.status).toBe(200);
+        expect(res.body.data.presentation).toEqual(look());
+        expect(stored().presentation).toEqual(look());
+        expect((await get()).body.data.blueprint.presentation).toEqual(look());
+    });
+
+    test('accepts the limits: empty and 60-character headings, no and 12 products', async () => {
+        const { save } = lab();
+        const twelve = Array.from({ length: 12 }, (_, i) => `p${i}`);
+        for (const changes of [{ heading: '' }, { heading: 'x'.repeat(60) }, { heading: 'Ɛyɛ dɛ 👩🏾‍🍳' }, { selection: [] }, { selection: twelve }]) {
+            const res = await save({ presentation: look(changes) });
+            expect([res.status, res.body.data?.presentation]).toEqual([200, look(changes)]);
+        }
+    });
+
+    const without = (field) => { const value = look(); delete value[field]; return value; };
+    test.each([
+        ...Object.keys(look()).map((field) => [`no ${field}`, without(field)]),
+        ['an array', []],
+        ['a string', JSON.stringify(look())],
+        ['false', false],
+        ['an empty object', {}],
+        ['an extra field', { ...look(), price: 1 }],
+        ['an action', { ...look(), action: { type: 'OPEN_URL', url: 'https://example.com' } }],
+        ['another version', look({ version: 2 })],
+        ['a text version', look({ version: '1' })],
+        ['an unknown template', look({ template: 'custom' })],
+        ['an inherited name as template', look({ template: 'constructor' })],
+        ['a colour as palette', look({ palette: '#ff0000' })],
+        ['a 61-character heading', look({ heading: 'x'.repeat(61) })],
+        ['a heading that is not text', look({ heading: null })],
+        ['a heading with a line break', look({ heading: 'a\nb' })],
+        ['a heading with a null character', look({ heading: 'a\u0000b' })],
+        ['a heading with a direction override', look({ heading: 'a\u202Eb' })],
+        ['13 products', look({ selection: Array.from({ length: 13 }, (_, i) => `p${i}`) })],
+        ['a product twice', look({ selection: ['p1', 'p1'] })],
+        ['a product that is an object', look({ selection: [{ id: 'p1', price: 1 }] })],
+        ['a number as product', look({ selection: [1] })],
+        ['an unsafe product ID', look({ selection: ['../p1'] })],
+        ['__proto__ as product ID', look({ selection: ['__proto__'] })],
+        ['an empty product ID', look({ selection: [''] })],
+        ['a product ID of 65 characters', look({ selection: ['p'.repeat(65)] })],
+        ['a selection that is not a list', look({ selection: 'p1' })],
+        ['unknown media', look({ media: 'video' })],
+        ['unknown density', look({ density: 'cosy' })],
+        ['a text showDescription', look({ showDescription: 'true' })],
+    ])('refuses %s and changes nothing', async (_name, presentation) => {
+        const before = { presentation: look({ template: 'drop' }) };
+        const { save, state, stored } = lab({ experience: before });
+        const res = await save({ motion: { tempo: 'QUICK' }, presentation });
+        expect([res.status, res.body.code]).toEqual([400, 'INVALID_PRESENTATION']);
+        expect(state.writes).toBe(0);
+        expect(stored()).toEqual(before);
+    });
+
+    test('a heading with half a surrogate pair is refused, as jsonb would refuse it', async () => {
+        const { save, state } = lab();
+        const res = await save({ presentation: look({ heading: 'a\uD83D' }) });
+        expect(res.status).toBe(400);
+        expect(state.writes).toBe(0);
+    });
+
+    test('from an older client keeps the stored presentation', async () => {
+        const { save, stored } = lab({ experience: { presentation: look() } });
+        const res = await save({ motion: { tempo: 'QUICK' } });
+        expect(res.status).toBe(200);
+        expect(res.body.data.presentation).toEqual(look());
+        expect(stored().motion.tempo).toBe('QUICK');
+        expect(stored().presentation).toEqual(look());
+    });
+
+    test('with null clears it, and a later save without it does not bring it back', async () => {
+        const { save, stored } = lab({ experience: { presentation: look() } });
+        const res = await save({ presentation: null });
+        expect(res.status).toBe(200);
+        expect(res.body.data).not.toHaveProperty('presentation');
+        expect(stored()).not.toHaveProperty('presentation');
+        await save({ motion: { tempo: 'QUICK' } });
+        expect(stored()).not.toHaveProperty('presentation');
+    });
+
+    test('from an old version is a conflict and keeps the newer presentation', async () => {
+        const { get, save, stored } = lab();
+        const { draftUpdatedAt } = (await get()).body.data;
+        await save({ presentation: look() });
+        const res = await save({ expectedUpdatedAt: draftUpdatedAt, presentation: null });
+        expect(res.status).toBe(409);
+        expect(stored().presentation).toEqual(look());
+    });
+
+    test('a change that lands between reading the stored settings and the lock is a conflict', async () => {
+        const { prisma, save, stored } = lab({ experience: { presentation: look() } });
+        const newer = look({ template: 'boutique' });
+        prisma.$transaction.mockImplementationOnce(async (fn) => {
+            await prisma.businessStorefrontLayout.update({ where: { id: 'draft-1' }, data: { layoutJson: { tiles: [], experience: { presentation: newer } } } });
+            return fn(prisma);
+        });
+        expect((await save({ motion: { tempo: 'QUICK' } })).status).toBe(409);
+        expect(stored().presentation).toEqual(newer);
+    });
+});
+
+describe('stores without a usable presentation', () => {
+    test('an old store has no presentation key anywhere', async () => {
+        const { get, save, publish, publicRead } = lab();
+        const read = await get();
+        expect(read.body.data.blueprint).not.toHaveProperty('presentation');
+        expect(read.body.data.defaults).not.toHaveProperty('presentation');
+        expect((await save({ motion: { tempo: 'QUICK' } })).body.data).not.toHaveProperty('presentation');
+        await publish();
+        expect((await publicRead()).body.data).not.toHaveProperty('presentation');
+        for (const category of Object.keys(EXPECTED_TEMPLATES)) {
+            expect(normalizeExperienceBlueprint({}, category)).toEqual(defaultsForCategory(category));
+        }
+    });
+
+    test.each([
+        ['another vertical', look({ template: 'dishbook' })],
+        ['an extra field', { ...look(), html: '<b>x</b>' }],
+        ['a missing field', { version: 1, template: 'lookbook' }],
+        ['not an object', 'lookbook'],
+    ])('a stored one that is invalid (%s) is left out of the editor and public reads', async (_name, presentation) => {
+        const { get, publish, publicRead } = lab({ experience: { motion: { tempo: 'QUICK' }, presentation } });
+        const { blueprint } = (await get()).body.data;
+        expect(blueprint).not.toHaveProperty('presentation');
+        expect(blueprint.motion.tempo).toBe('QUICK');
+        await publish();
+        const read = await publicRead();
+        expect(read.status).toBe(200);
+        expect(read.body.data).not.toHaveProperty('presentation');
+        expect(read.body.data.motion.tempo).toBe('QUICK');
+    });
+});
+
+describe('publish and public render', () => {
+    test('customers see the presentation only once it is published, and the reopened draft keeps it', async () => {
+        const { state, get, save, publish, publicRead } = lab();
+        await save({ presentation: look() });
+        expect((await publicRead()).status).toBe(404);
+        await publish();
+        expect(state.versions[0].layoutJson.experience.presentation).toEqual(look());
+        expect((await publicRead()).body.data.presentation).toEqual(look());
+
+        // The publish removed the draft; the editor reopens the published look.
+        expect((await get()).body.data.blueprint.presentation).toEqual(look());
+
+        const next = look({ template: 'spotlight', selection: [] });
+        await save({ presentation: next });
+        expect((await publicRead()).body.data.presentation).toEqual(look());
+        await publish();
+        await invalidateCache(BIZ); // as the publish route does
+        expect((await publicRead()).body.data.presentation).toEqual(next);
+
+        await get();
+        await save({ presentation: null });
+        await publish();
+        await invalidateCache(BIZ);
+        expect((await publicRead()).body.data).not.toHaveProperty('presentation');
+    });
+});
+
+test('saveExperienceBlueprint follows the same rules for the business profile copy', async () => {
+    const row = { id: BIZ, category: 'RETAIL', businessMeta: { other: 1, experienceBlueprint: { presentation: look() } } };
+    const tx = {
+        $queryRaw: jest.fn(async () => [row]),
+        businessProfile: { update: jest.fn(async ({ data }) => Object.assign(row, data)) },
+    };
+    const prisma = { $transaction: (fn) => fn(tx) };
+    expect((await saveExperienceBlueprint(prisma, BIZ, {})).presentation).toEqual(look());
+    await expect(saveExperienceBlueprint(prisma, BIZ, { presentation: look({ media: 'video' }) }))
+        .rejects.toMatchObject({ code: 'INVALID_PRESENTATION', statusCode: 400 });
+    expect(await saveExperienceBlueprint(prisma, BIZ, { presentation: null })).not.toHaveProperty('presentation');
+    expect(row.businessMeta.other).toBe(1);
+});

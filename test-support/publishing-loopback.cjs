@@ -153,7 +153,7 @@ const OTHER = 'other-lab';
     app.use('/api/marketplace', only(/^\/business\/[^/]+\/stories$/), req('./routes/marketplaceRoutes'));
     const experience = req('./routes/storefrontExperienceRoutes');
     app.use('/api/storefront', (r, s, next) =>
-        r.path === '/me/experience' ? experience(r, s, next) : next());
+        (r.path === '/me/experience' || r.path === '/publishing-lab/experience') ? experience(r, s, next) : next());
     const store = '/api/storefront';
     app.use(store, only(/^\/(themes|me\/(draft|published|publish|publish-safe|history|revert)|[^/]+\/render)$/));
     app.use(store, req('./routes/storefrontDraftBootstrapSafeRoutes'));

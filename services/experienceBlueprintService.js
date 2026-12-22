@@ -79,6 +79,30 @@ const CATEGORY_OPTIONS = Object.freeze({
   }),
 });
 
+// The storefront look a business chose: one of our own templates for its
+// vertical and a few closed settings. Optional: a store that never chose one
+// has no `presentation` key at all, and keeps the look it has today.
+const PRESENTATION_VERSION = 1;
+const PRESENTATION_TEMPLATES = Object.freeze({
+  RETAIL: Object.freeze(['lookbook', 'drop', 'aisles', 'catalogue', 'spotlight', 'boutique']),
+  FOOD_BEVERAGE: Object.freeze(['dishbook', 'counter', 'tasting', 'combos', 'cafe', 'market']),
+  HOSPITALITY: Object.freeze(['tower', 'villas', 'retreat']),
+  LOGISTICS: Object.freeze(['departures', 'route', 'fleet']),
+  FUEL: Object.freeze(['station', 'services', 'finder']),
+});
+const PRESENTATION_PALETTES = Object.freeze(['brand', 'ink', 'clay', 'forest', 'plum', 'ocean']);
+const PRESENTATION_MEDIA = Object.freeze(['square', 'portrait', 'landscape']);
+const PRESENTATION_DENSITIES = Object.freeze(['airy', 'compact']);
+const PRESENTATION_HEADING_MAX = 60;
+const PRESENTATION_SELECTION_MAX = 12;
+const PRESENTATION_FIELDS = Object.freeze([
+  'version', 'template', 'palette', 'heading', 'selection', 'media', 'density', 'showDescription',
+]);
+const PRODUCT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+// Control characters, line and paragraph separators, text-direction overrides,
+// and half surrogate pairs (which a jsonb column refuses).
+const UNSAFE_HEADING = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\u202A-\u202E\u2066-\u2069]/u;
+
 function categoryKey(category) {
   return String(category || '').trim().toUpperCase();
 }
@@ -162,12 +186,81 @@ function enumValue(value, allowed, fallback) {
   return allowed.includes(value) ? value : fallback;
 }
 
+/** Why `value` is not a presentation this category can use, or null when it is one. */
+function presentationProblem(value, category) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'presentation must be an object, or null to clear it.';
+  const unknown = Object.keys(value).find((field) => !PRESENTATION_FIELDS.includes(field));
+  if (unknown !== undefined) return 'presentation has a field that is not supported.';
+  const missing = PRESENTATION_FIELDS.find((field) => !Object.prototype.hasOwnProperty.call(value, field));
+  if (missing) return `presentation.${missing} is required.`;
+
+  if (value.version !== PRESENTATION_VERSION) return `presentation.version must be ${PRESENTATION_VERSION}.`;
+  const templates = PRESENTATION_TEMPLATES[categoryKey(category)];
+  if (!templates) return 'Storefront templates are not available for this business category.';
+  if (!templates.includes(value.template)) return `presentation.template must be one of: ${templates.join(', ')}.`;
+  if (!PRESENTATION_PALETTES.includes(value.palette)) return `presentation.palette must be one of: ${PRESENTATION_PALETTES.join(', ')}.`;
+  if (typeof value.heading !== 'string' || value.heading.length > PRESENTATION_HEADING_MAX || UNSAFE_HEADING.test(value.heading)) {
+    return `presentation.heading must be one line of plain text, up to ${PRESENTATION_HEADING_MAX} characters.`;
+  }
+  if (
+    !Array.isArray(value.selection)
+    || value.selection.length > PRESENTATION_SELECTION_MAX
+    || !value.selection.every((id) => typeof id === 'string' && PRODUCT_ID.test(id))
+    || new Set(value.selection).size !== value.selection.length
+  ) {
+    return `presentation.selection must be up to ${PRESENTATION_SELECTION_MAX} different product IDs.`;
+  }
+  if (!PRESENTATION_MEDIA.includes(value.media)) return `presentation.media must be one of: ${PRESENTATION_MEDIA.join(', ')}.`;
+  if (!PRESENTATION_DENSITIES.includes(value.density)) return `presentation.density must be one of: ${PRESENTATION_DENSITIES.join(', ')}.`;
+  if (typeof value.showDescription !== 'boolean') return 'presentation.showDescription must be true or false.';
+  return null;
+}
+
+/** Reading: the stored presentation, or null when there is none this category can use. */
+function readPresentation(value, category) {
+  if (presentationProblem(value, category)) return null;
+  return {
+    version: value.version,
+    template: value.template,
+    palette: value.palette,
+    heading: value.heading,
+    selection: [...value.selection],
+    media: value.media,
+    density: value.density,
+    showDescription: value.showDescription,
+  };
+}
+
+/**
+ * Saving: the normalized blueprint to store in place of `stored`.
+ * `presentation` left out keeps the stored one, because clients made before it
+ * do not send it; null clears it; anything else must be valid or the save is
+ * refused whole (400 INVALID_PRESENTATION).
+ */
+function blueprintForSave(input, stored, category) {
+  const raw = asPlainObject(input);
+  let { presentation } = raw;
+  if (presentation === undefined) {
+    presentation = asPlainObject(stored).presentation;
+  } else if (presentation !== null) {
+    const problem = presentationProblem(presentation, category);
+    if (problem) {
+      const error = new Error(problem);
+      error.code = 'INVALID_PRESENTATION';
+      error.statusCode = 400;
+      throw error;
+    }
+  }
+  return normalizeExperienceBlueprint({ ...raw, presentation }, category);
+}
+
 function normalizeExperienceBlueprint(input, category) {
   const key = categoryKey(category);
   const defaults = defaultsForCategory(key);
   const options = categoryOptions(key);
   const raw = asPlainObject(input);
   const preset = enumValue(raw.preset, [defaults.preset], defaults.preset);
+  const presentation = readPresentation(raw.presentation, key);
 
   return {
     schemaVersion: EXPERIENCE_BLUEPRINT_VERSION,
@@ -206,6 +299,7 @@ function normalizeExperienceBlueprint(input, category) {
       tempo: enumValue(raw.motion?.tempo, MOTION_TEMPOS, defaults.motion.tempo),
       reducedMotionSafe: true,
     },
+    ...(presentation ? { presentation } : {}),
   };
 }
 
@@ -231,8 +325,8 @@ async function saveExperienceBlueprint(prisma, businessProfileId, blueprint) {
       error.statusCode = 404;
       throw error;
     }
-    const normalized = normalizeExperienceBlueprint(blueprint, business.category);
     const meta = asPlainObject(business.businessMeta);
+    const normalized = blueprintForSave(blueprint, meta.experienceBlueprint, business.category);
     return tx.businessProfile.update({
       where: { id: businessProfileId },
       data: { businessMeta: { ...meta, experienceBlueprint: normalized } },
@@ -251,10 +345,12 @@ module.exports = {
   MOTION_TEMPOS,
   COMMIT_STYLES,
   CATEGORY_OPTIONS,
+  PRESENTATION_TEMPLATES,
   categoryOptions,
   presetForCategory,
   defaultsForCategory,
   normalizeExperienceBlueprint,
+  blueprintForSave,
   getExperienceBlueprint,
   saveExperienceBlueprint,
 };
