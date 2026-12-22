@@ -14,7 +14,7 @@
 //      re-registered on fallback EXACTLY once, no job in both mechanisms
 //   5. Non-connection worker errors (job handler failures) NEVER trip the
 //      breaker
-//   6. queue.add hangs mid-boot → demote-all → every job lands on fallback
+//   6. queue.upsertJobScheduler hangs mid-boot → demote-all → every job lands on fallback
 //      (registration is never silently dropped)
 //   7. Recovery probe → distributed mode restored, fallbacks cleared
 //   8. Fallback registration failure (invalid cron) → register() throws
@@ -62,7 +62,7 @@ MockRedis.connectDelayMs = 0;
 jest.mock('ioredis', () => MockRedis);
 
 // ── bullmq mock ──────────────────────────────────────────────────────────────
-// queue.add behavior is steered through `bullMockState` per test.
+// queue.upsertJobScheduler behavior is steered through `bullMockState` per test.
 const bullMockState = { addBehavior: 'ok', pending: [] };
 
 class MockQueue {
@@ -73,7 +73,7 @@ class MockQueue {
         this.closed = false;
         MockQueue.instances.set(name, this);
     }
-    async add(jobId, data, opts) {
+    async upsertJobScheduler(jobId, cadence, template) {
         if (bullMockState.addBehavior === 'hang') {
             return new Promise(() => {}); // never settles — mirrors maxRetriesPerRequest:null on dead Redis
         }
@@ -84,7 +84,7 @@ class MockQueue {
             // settles when the test says so — models an add in flight
             return new Promise((resolve, reject) => { bullMockState.pending.push({ name: this.name, resolve, reject }); });
         }
-        this.repeatables.push({ jobId, opts });
+        this.repeatables.push({ jobId, cadence, template });
         return { id: jobId };
     }
     async close() { this.closed = true; }
@@ -174,6 +174,7 @@ describe('Scheduler Redis resilience', () => {
         expect(sched.getMode()).toBe('distributed');
         expect(sched.useBull).toBe(true);
 
+        const registration = Date.now();
         await sched.register('jobA', '60000', async () => {});
         await sched.register('jobB', '0 * * * *', async () => {});
 
@@ -185,8 +186,14 @@ describe('Scheduler Redis resilience', () => {
         // repeatable options carry the cadence (interval vs cron pattern)
         const qA = MockQueue.instances.get('jobA');
         const qB = MockQueue.instances.get('jobB');
-        expect(qA.repeatables[0].opts.repeat.every).toBe(60000);
-        expect(qB.repeatables[0].opts.repeat.pattern).toBe('0 * * * *');
+        expect(qA.repeatables[0]).toMatchObject({
+            jobId: 'jobA-repeat',
+            template: { name: 'jobA-repeat', data: {}, opts: { removeOnComplete: 10, removeOnFail: 50 } },
+        });
+        expect(qA.repeatables[0].cadence.every).toBe(60000);
+        expect(qA.repeatables[0].cadence.startDate).toBeGreaterThan(registration);
+        expect(qA.repeatables[0].cadence.startDate % 60000).toBe(0);
+        expect(qB.repeatables[0].cadence.pattern).toBe('0 * * * *');
 
         // retryStrategy: >=500ms floor, capped at 10s — never the stormy
         // ioredis default (~100ms), never unbounded.
@@ -288,7 +295,7 @@ describe('Scheduler Redis resilience', () => {
         await sched.register('j3', '60000', async () => {});
 
         bullMockState.addBehavior = 'deferred';
-        const booting = sched.init();            // j1's queue.add goes in flight
+        const booting = sched.init();            // j1's queue.upsertJobScheduler goes in flight
         await settle();
         expect(bullMockState.pending.map((p) => p.name)).toEqual(['j1']);
 
@@ -445,8 +452,8 @@ describe('Scheduler Redis resilience', () => {
         await sched.closeAll();
     });
 
-    // ── 6. queue.add hang → demote-all (boot registration gap) ───────────────
-    test('hanging queue.add → NO local scheduling to fallback — no job silently dropped', async () => {
+    // ── 6. queue.upsertJobScheduler hang → demote-all (boot registration gap) ───────────────
+    test('hanging queue.upsertJobScheduler → NO local scheduling to fallback — no job silently dropped', async () => {
         process.env.REDIS_URL = 'rediss://default:pw@fake.upstash.io:6379';
         const sched = new BullScheduler();
         sched.addTimeoutMs = 50; // shrink the boot-registration timeout
