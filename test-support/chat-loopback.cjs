@@ -182,18 +182,13 @@ async function start() {
 }
 
 // ── The checks ──────────────────────────────────────────────────────────────
-const totals = { pass: 0, fail: 0, gap: 0, closed: 0 };
+const totals = { pass: 0, fail: 0 };
 // What the server must do. A miss fails the run.
 function check(name, ok, seen) {
     totals[ok ? 'pass' : 'fail']++;
     console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : '  saw ' + JSON.stringify(seen)}`);
 }
-// A fault the server is known to have today. `fixed` is the right behaviour;
-// the run does not fail while it is missing, but it never counts as a pass.
-function gap(name, fixed, seen) {
-    totals[fixed ? 'closed' : 'gap']++;
-    console.log(`${fixed ? 'CLOSED' : 'GAP '}  ${name}${fixed ? '' : '  saw ' + JSON.stringify(seen)}`);
-}
+
 const settle = (ms = 400) => new Promise((ok) => setTimeout(ok, ms));
 
 async function api(user, method, url, body) {
@@ -517,10 +512,12 @@ async function round(db, n) {
     live[ESI].emit('mark_messages_read', { context: 'group', contextId: g, upToMessageId: all.id });
     live[ESI].emit('group_mark_read', { groupId: g, lastMessageId: all.id });
     await settle(1000);
-    const announced = ['group_messages_read', 'group_read_cursor_updated'].filter((e) => live[AMA].got(e).length > 0);
-    gap('a group read mark reaches the other members', announced.length === 2, { announced });
+    const receipts = live[AMA].got('group_messages_read', d => d.groupId === g && d.readerUserId === ESI && d.upToMessageId === all.id);
+    const updates = live[AMA].got('group_read_cursor_updated', d => d.groupId === g && d.userId === ESI && d.lastMessageId === all.id);
+    check('both protocols announce one forward move for the same read', receipts.length === 1 && updates.length === 1, { receipts, updates });
     r = await api(AMA, 'GET', `/api/group-chats/${g}/read-status`);
-    gap('a member can see who read the group', r.status === 200, r);
+    check('a member can read the saved position', r.status === 200 &&
+        r.data.cursors.some(c => c.groupId === g && c.userId === ESI && c.lastReadMsgId === all.id), r);
     r = await api(STRANGER, 'GET', `/api/group-chats/${g}/read-status`);
     check('a stranger is refused the group read list', [403, 404].includes(r.status), r);
     for (const body of [
@@ -539,8 +536,15 @@ async function round(db, n) {
     r = await api(AMA, 'GET', '/api/messages/starred');
     check('a starred message is listed for the person who starred it', r.data.data?.some((m) => m.id === hello.id), r);
     r = await api(KOJO, 'GET', '/api/messages/starred');
-    gap('a star is private to the person who set it',
-        !r.data.data?.some((m) => m.id === hello.id), 'also starred for the friend');
+    check('a star is private to the person who set it', r.status === 200 && Array.isArray(r.data.data) &&
+        !r.data.data.some(m => m.id === hello.id), r);
+    const star = '/api/messages/direct/' + hello.id + '/star';
+    r = await api(KOJO, 'PATCH', star);
+    check('the friend can star independently', r.data.data?.isStarred === true, r);
+    r = await api(AMA, 'PATCH', star);
+    check('the author can remove only their own star', r.data.data?.isStarred === false, r);
+    r = await api(KOJO, 'GET', '/api/messages/starred');
+    check('the friend keeps their own star', r.data.data?.some(m => m.id === hello.id), r);
     r = await api(ESI, 'PUT', `/api/group-chats/${g}/chat-preferences`, { muted: true });
     check('a member mutes the group', r.data.muted === true, r);
     r = await api(KOJO, 'GET', '/api/group-chats');
@@ -610,7 +614,7 @@ function guards() {
     }
     guards();
     for (let n = 1; n <= ROUNDS; n++) await round(db, n);
-    console.log(`\n${totals.pass} passed, ${totals.fail} failed, ${totals.gap} known gaps seen, ${totals.closed} gaps closed (${ROUNDS} rounds)`);
+    console.log(`\n${totals.pass} passed, ${totals.fail} failed (${ROUNDS} rounds)`);
     process.exit(totals.fail ? 1 : 0);
 })().catch((e) => {
     console.error(String(e.stack || e).slice(-1500));

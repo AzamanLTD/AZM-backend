@@ -19,8 +19,6 @@ The run makes two rounds on one server, prints one line per check and stops the 
 | --- | --- |
 | PASS | The server did what it must do. |
 | FAIL | It did not. The run exits with 1. |
-| GAP | A fault known today is still there. It does not fail the run and is never counted as a pass. |
-| CLOSED | A known fault is gone. Change that line from `gap` to `check` so it cannot come back. |
 
 To keep the server up for a client instead, set `$env:CHAT_STEP = 'serve'`, wait for READY, and stop it with Ctrl+C. It also exits after twenty minutes. A client names its profile in the `x-lab-user` header. A socket client first asks `GET /lab/token` with that header and connects with the token.
 
@@ -42,14 +40,7 @@ To keep the server up for a client instead, set `$env:CHAT_STEP = 'serve'`, wait
 - Opening a socket: no token, a forged or superseded token, and a banned or deleted account are refused.
 - Isolation: reading, writing, live rooms, search, stars, mutes, other groups' admins and removed members. A sender named in the request is ignored.
 
-## Known gaps
-
-These were seen on the current code.
-
-| Gap | Where |
-| --- | --- |
-| A star is stored on the message, so it shows for both people. | `controllers/messageActionController.js`, `toggleStar` |
-| Group read marks are never saved or announced, and the read list answers 503 for members. The code uses a `GroupReadCursor` table that is not in the schema. | `services/chatSocketService.js`, `services/groupChatSocketService.js`, `controllers/groupChatController.js` |
+Read marks are checked over both socket protocols and REST. Each participant can independently star the same message. These checks require the group read cursor and message star models in the generated client.
 
 ## How it stays local
 
