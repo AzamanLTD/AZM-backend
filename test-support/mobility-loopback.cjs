@@ -154,6 +154,12 @@ const jwt = req('jsonwebtoken');
         });
     await station('station-tema', 'Tema Road', true);
     await station('station-depot', 'Old depot', false);
+    if (process.env.MOBILITY_OVERNIGHT === '1') {
+        await db.businessLocationHoursException.create({ data: {
+            locationId: 'station-tema', date: new Date(Date.now() - 86400000),
+            openTime: '21:00', closeTime: '02:00', isClosed: false, note: 'Staff only',
+        } });
+    }
 
     const app = express();
     app.set('prisma', db);

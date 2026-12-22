@@ -51,3 +51,7 @@ flutter test --no-pub --dart-define=MOBILITY_LAB=true --dart-define=MOBILITY_STE
 Finish all four steps on the same Ghana day, because the trip and the holiday are dated today. Stop the fixture with Ctrl+C. It also exits after twenty minutes.
 
 The server creates the schema in memory, binds only to loopback, and refuses outside connections and installers. The real routes, token check, rights and services run. The fixture signs a short-lived token for a test identity in place of login, and does not mount the rate limiters or the other global middleware. It uses one database connection, so it cannot prove concurrent assignments. It does not cover login, notifications, live refresh of an open screen, or devices.
+
+## Overnight opening
+
+For a standalone check, start a fresh server with MOBILITY_OVERNIGHT=1 in addition to MOBILITY_LAB=1. Run the Flutter command with MOBILITY_STEP=overnight before any portal steps. The station has a special opening yesterday from 21:00 until 02:00. The client reads it over HTTP and checks the result at a simulated time after midnight. Stop this fixture before running the standard sequence.
