@@ -120,6 +120,66 @@ const { execFileSync } = require('node:child_process');
         only(/^(GET \/restaurant\/86ed-items|POST \/restaurant\/toggle-86)$/),
         req('./routes/businessOSRoutes'),
     );
+    if (process.argv[2] === 'live-check') {
+        const assert = require('node:assert/strict');
+        const { once } = require('node:events');
+        const { Server } = req('socket.io');
+        const { io } = require('socket.io-client');
+        const live = req('./src/sockets/liveChannels');
+        const businessProfileId = 'menu-lab';
+        const other = 'other-menu-lab';
+        await db.businessEmployee.create({ data: {
+            businessProfileId: other, userId: 2, role: 'MANAGER',
+            permissions: EMPLOYEE_ROLE_TEMPLATES.MANAGER.permissions,
+        } });
+        const product = await db.businessProduct.create({ data: {
+            businessProfileId, name: 'Rice', slug: 'live-rice', isAvailable: true,
+        } });
+        const server = app.listen(PORT, HOST);
+        const hub = new Server(server);
+        live.setLiveIO(hub);
+        hub.on('connection', (s) => live.registerLiveChannelHandlers(s, { prisma: db, userId: s.handshake.auth.labUser }));
+        await once(server, 'listening');
+        const clients = [2, 2, 4].map((labUser) => io(process.env.SERVER_BASE_URL, {
+            forceNew: true, reconnection: false, transports: ['websocket'], auth: { labUser },
+        }));
+        const signals = clients.map(() => []);
+        const join = (client, id) => client.timeout(5000).emitWithAck('join_business_menu', { businessProfileId: id });
+        const toggle = async (is86ed) => {
+            const reply = await fetch(process.env.SERVER_BASE_URL + '/api/business-os/restaurant/toggle-86', {
+                method: 'POST', headers: { 'Content-Type': 'application/json', 'x-lab-user': '1' },
+                body: JSON.stringify({ productId: product.id, is86ed }),
+            });
+            assert.equal(reply.status, 200);
+            assert.equal((await reply.json()).product.isAvailable, !is86ed);
+            // A following ack from each socket fences all preceding emits.
+            await Promise.all(clients.map((c) => c.timeout(5000).emitWithAck('leave_dinein_tab', {})));
+        };
+        try {
+            await Promise.all(clients.map((c, i) => {
+                c.on('business_menu_changed', (event) => signals[i].push(event));
+                return once(c, 'connect', { signal: AbortSignal.timeout(5000) });
+            }));
+            assert.equal((await join(clients[0], businessProfileId)).ok, true);
+            assert.equal((await join(clients[1], other)).ok, true);
+            assert.equal((await join(clients[2], businessProfileId)).ok, false);
+            await toggle(true);
+            assert.deepEqual(signals, [[{ businessProfileId }], [], []]);
+            assert.equal((await join(clients[0], other)).ok, true);
+            assert.equal((await join(clients[1], businessProfileId)).ok, true);
+            await toggle(false);
+            assert.deepEqual(signals, [[{ businessProfileId }], [{ businessProfileId }], []]);
+            console.log('PASS: two sessions switched workplaces, outsider refused, one signal per change');
+        } finally {
+            clients.forEach((c) => c.close());
+            live.setLiveIO(null);
+            await hub.close();
+            await db.$disconnect();
+            await socket.stop();
+            await pg.close();
+        }
+        return;
+    }
     app.listen(PORT, HOST, () => console.log('READY'));
     setTimeout(() => process.exit(0), 1200000);
 })().catch((e) => {
