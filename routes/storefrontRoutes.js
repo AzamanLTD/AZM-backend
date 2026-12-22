@@ -197,7 +197,7 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
   }
 
   // Return active products even if no published storefront (for ordering)
-  const products = await prisma.businessProduct.findMany({
+  const listing = {
     where: {
       businessProfileId,
       isActive: true,
@@ -223,10 +223,41 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
       isAvailable: true,
     },
     orderBy: [{ catalogSectionId: 'asc' }, { name: 'asc' }],
-    take,
-  });
+  };
   // soldOut, stockState ("only 2 left"), restock ("back soon"):
   // services/productStockDisplay.publicStockFields.
+  const products = await prisma.businessProduct.findMany({ ...listing, take });
+  const pageSize = products.length;
+  // Only a full default page can be missing picks because of pagination.
+  // Keep these separate so ordinary clients keep their existing page size.
+  if (hasStorefront && pageSize === take && req.query.limit === undefined && !category) {
+    const published = await prisma.businessStorefrontLayout.findUnique({
+      where: { businessProfileId_status: { businessProfileId, status: 'PUBLISHED' } },
+      select: { layoutJson: true },
+    });
+    const tiles = published?.layoutJson?.tiles;
+    const present = new Set(products.map(p => p.id));
+    const missing = new Set();
+    for (const tile of Array.isArray(tiles) ? tiles : []) {
+      if (tile?.widgetType !== 'product_grid' || !Array.isArray(tile.props?.productIds)) continue;
+      const picks = new Set();
+      for (const id of tile.props.productIds) {
+        if (typeof id !== 'string' || !id || id.length > 128) continue;
+        picks.add(id);
+        if (!present.has(id)) missing.add(id);
+        if (picks.size >= 12 || missing.size >= 50) break;
+      }
+      if (missing.size >= 50) break;
+    }
+    if (missing.size) {
+      const rows = await prisma.businessProduct.findMany({
+        ...listing,
+        where: { ...listing.where, id: { in: [...missing] } },
+        take: missing.size,
+      });
+      products.push(...rows);
+    }
+  }
   const restock = await restockFor(prisma, products, req.app.get('logger'));
   for (const p of products) Object.assign(p, publicStockFields(p, restock));
 
@@ -238,23 +269,25 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
     products.map((p) => p.id),
   );
 
+  const rows = products.map(p => ({
+    ...p,
+    // null for a product priced only in cedis, never 0.
+    priceUsdc: p.priceUsdc === null || p.priceUsdc === undefined ? null : Number(p.priceUsdc),
+    imageUrls: p.imageUrls || [],
+    priceGhs: (() => {
+      const row = resolvedGhs.get(p.id);
+      return row
+        ? priceService.pesewasToGhsString(priceService.toPesewas(row.amountExact))
+        : null;
+    })(),
+  }));
   res.json({
     success: true,
     data: {
       business: { id: business.id, name: business.businessName, category: business.category },
       hasStorefront: !!hasStorefront,
-      products: products.map(p => ({
-        ...p,
-        // null for a product priced only in cedis, never 0.
-        priceUsdc: p.priceUsdc === null || p.priceUsdc === undefined ? null : Number(p.priceUsdc),
-        imageUrls: p.imageUrls || [],
-        priceGhs: (() => {
-          const row = resolvedGhs.get(p.id);
-          return row
-            ? priceService.pesewasToGhsString(priceService.toPesewas(row.amountExact))
-            : null;
-        })(),
-      })),
+      products: rows.slice(0, pageSize),
+      ...(rows.length > pageSize ? { collectionProducts: rows.slice(pageSize) } : {}),
     },
   });
 }));
