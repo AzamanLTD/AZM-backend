@@ -50,3 +50,18 @@ func TestLabels(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectChatRoutes(t *testing.T) {
+	for route, want := range map[string]string{
+		"/api/friends/chat/:friendshipId/messages": "chat",
+		"/api/friends/chat/messages/:id/edit":      "chat",
+		"/api/chat/upload/image":                   "chat",
+		"/api/friends":                             "",
+		"/api/friends/chatty":                      "",
+		"/api/friends/transfer":                    "",
+	} {
+		if got := area(route); got != want {
+			t.Errorf("%s: got %q, want %q", route, got, want)
+		}
+	}
+}

@@ -36,6 +36,9 @@ func area(route string) string {
 		return ""
 	}
 	key := parts[1]
+	if key == "friends" && len(parts) > 2 && parts[2] == "chat" {
+		return "chat"
+	}
 	// Shared routes cannot tell us the merchant's vertical.
 	if key == "business" {
 		for _, part := range parts[2:] {
@@ -72,7 +75,7 @@ func area(route string) string {
 		return "stories"
 	case "group-chats":
 		return "groups"
-	case "direct-messages", "messages", "team-chat":
+	case "chat", "direct-messages", "messages", "team-chat":
 		return "chat"
 	case "marketplace":
 		return "marketplace"

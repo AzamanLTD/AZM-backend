@@ -2,7 +2,7 @@
 // collector URLs or authorization headers from the operator's environment.
 const path = require('node:path');
 if (process.env.LOCAL_TRACE_LAB !== '1' ||
-    !/^(shop|stay|floor|mobility)-loopback\.cjs$/.test(path.basename(process.argv[1] || '')) ||
+    !/^(shop|stay|floor|mobility|chat|publishing)-loopback\.cjs$/.test(path.basename(process.argv[1] || '')) ||
     path.dirname(path.resolve(process.argv[1])) !== path.resolve(__dirname, '../../test-support')) {
     throw new Error('Local tracing requires a loopback fixture');
 }
