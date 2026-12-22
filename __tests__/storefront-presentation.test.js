@@ -13,7 +13,7 @@ const jwt = require('jsonwebtoken');
 const request = require('supertest');
 const storefrontService = require('../services/storefrontService');
 const { publishStorefrontSafely } = require('../services/storefrontSafePublishService');
-const { invalidateCache } = require('../services/storefrontRenderService');
+const { invalidateCache, renderStorefront } = require('../services/storefrontRenderService');
 const {
     PRESENTATION_TEMPLATES,
     normalizeExperienceBlueprint,
@@ -312,4 +312,214 @@ test('saveExperienceBlueprint follows the same rules for the business profile co
         .rejects.toMatchObject({ code: 'INVALID_PRESENTATION', statusCode: 400 });
     expect(await saveExperienceBlueprint(prisma, BIZ, { presentation: null })).not.toHaveProperty('presentation');
     expect(row.businessMeta.other).toBe(1);
+});
+
+// =============================================================================
+// blueprint.styling: how the chosen template is drawn. Beside presentation,
+// never inside it.
+// =============================================================================
+const style = (changes = {}) => ({
+    version: 1, price: 'below', heading: 'editorial', label: 'category', photo: 'soft', ...changes,
+});
+const PRICE_ON_PHOTO = ['lookbook', 'drop', 'spotlight', 'boutique', 'dishbook', 'cafe'];
+const NO_PHOTOS = ['tasting', 'departures', 'route', 'station', 'services', 'finder'];
+
+describe('styling: a save', () => {
+    test('stores and returns the exact shape beside presentation, which stays as it was', async () => {
+        const { get, save, stored } = lab();
+        const res = await save({ presentation: look(), styling: style() });
+        expect(res.status).toBe(200);
+        for (const blueprint of [res.body.data, stored(), (await get()).body.data.blueprint]) {
+            expect(blueprint.styling).toEqual(style());
+            expect(blueprint.presentation).toEqual(look());
+        }
+    });
+
+    test.each(Object.entries(EXPECTED_TEMPLATES))('%s templates take exactly the prices and photos they can draw', async (category, templates) => {
+        const { save } = lab({ category });
+        for (const template of templates) {
+            for (const price of ['aligned', 'below', 'tag', 'overlay']) {
+                for (const photo of ['original', 'soft', 'hidden']) {
+                    const onPhoto = price === 'tag' || price === 'overlay';
+                    const allowed = !(onPhoto && (photo === 'hidden' || !PRICE_ON_PHOTO.includes(template)))
+                        && !(NO_PHOTOS.includes(template) && photo !== 'original');
+                    const res = await save({ presentation: look({ template }), styling: style({ price, photo }) });
+                    expect([template, price, photo, res.status]).toEqual([template, price, photo, allowed ? 200 : 400]);
+                }
+            }
+        }
+    });
+
+    test('every heading and label is accepted', async () => {
+        const { save } = lab();
+        for (const heading of ['editorial', 'clean', 'bold']) {
+            for (const label of ['plain', 'category', 'numbered']) {
+                const res = await save({ presentation: look(), styling: style({ heading, label }) });
+                expect([res.status, res.body.data?.styling]).toEqual([200, style({ heading, label })]);
+            }
+        }
+    });
+
+    const without = (field) => { const value = style(); delete value[field]; return value; };
+    const malformed = [
+        ...Object.keys(style()).map((field) => [`no ${field}`, without(field)]),
+        ['an array', []],
+        ['a string', JSON.stringify(style())],
+        ['false', false],
+        ['an empty object', {}],
+        ['an extra field', { ...style(), css: 'color:red' }],
+        ['another version', style({ version: 2 })],
+        ['a text version', style({ version: '1' })],
+        ['an unknown price', style({ price: 'above' })],
+        ['an unknown heading', style({ heading: 'serif' })],
+        ['an unknown label', style({ label: 'constructor' })],
+        ['an unknown photo', style({ photo: 'blur' })],
+        ['a list as photo', style({ photo: ['soft'] })],
+        ['a tag on a hidden photo', style({ price: 'tag', photo: 'hidden' })],
+    ];
+    test.each(malformed)('refuses %s and changes nothing', async (_name, styling) => {
+        const before = { presentation: look(), styling: style() };
+        const { save, state, stored } = lab({ experience: before });
+        // With a template, with the stored one, and while clearing the template.
+        for (const presentation of [look({ template: 'drop' }), undefined, null]) {
+            const res = await save({ motion: { tempo: 'QUICK' }, presentation, styling });
+            expect([res.status, res.body.code]).toEqual([400, 'INVALID_STYLING']);
+        }
+        expect(state.writes).toBe(0);
+        expect(stored()).toEqual(before);
+    });
+
+    test('styling inside presentation is still refused', async () => {
+        const { save, state } = lab();
+        const res = await save({ presentation: { ...look(), styling: style() } });
+        expect([res.status, res.body.code]).toEqual([400, 'INVALID_PRESENTATION']);
+        expect(state.writes).toBe(0);
+    });
+
+    test('styling alone is checked against the stored template', async () => {
+        const { save, stored } = lab({ experience: { presentation: look({ template: 'aisles' }) } });
+        expect((await save({ styling: style({ price: 'tag' }) })).body.code).toBe('INVALID_STYLING');
+        expect((await save({ styling: style() })).status).toBe(200);
+        expect(stored().styling).toEqual(style());
+        expect(stored().presentation.template).toBe('aisles');
+    });
+
+    test('null clears styling only, and a later save without it does not bring it back', async () => {
+        const { save, stored } = lab({ experience: { presentation: look(), styling: style() } });
+        const res = await save({ styling: null });
+        expect(res.status).toBe(200);
+        expect(res.body.data).not.toHaveProperty('styling');
+        await save({ motion: { tempo: 'QUICK' } });
+        expect(stored()).not.toHaveProperty('styling');
+        expect(stored().presentation).toEqual(look());
+    });
+
+    test('no presentation removes styling, sent or stored', async () => {
+        const cleared = lab({ experience: { presentation: look(), styling: style() } });
+        expect((await cleared.save({ presentation: null })).body.data).not.toHaveProperty('styling');
+        expect(cleared.stored()).not.toHaveProperty('styling');
+        await cleared.save({ presentation: look() });
+        expect(cleared.stored()).not.toHaveProperty('styling');
+
+        const none = lab();
+        const res = await none.save({ styling: style() });
+        expect(res.status).toBe(200);
+        expect(res.body.data).not.toHaveProperty('styling');
+        expect(none.stored()).not.toHaveProperty('styling');
+    });
+});
+
+describe('styling: clients made before it', () => {
+    test('one that knows neither key keeps both', async () => {
+        const { save, stored } = lab({ experience: { presentation: look(), styling: style() } });
+        expect((await save({ motion: { tempo: 'QUICK' } })).status).toBe(200);
+        expect(stored()).toMatchObject({ presentation: look(), styling: style(), motion: { tempo: 'QUICK' } });
+    });
+
+    test('one that knows only presentation keeps styling the new template can use, and loses one it cannot', async () => {
+        const styling = style({ price: 'overlay' });
+        const { save, stored } = lab({ experience: { presentation: look(), styling } });
+        expect((await save({ presentation: look({ template: 'boutique' }) })).status).toBe(200);
+        expect(stored().styling).toEqual(styling);
+        const res = await save({ presentation: look({ template: 'aisles' }) });
+        expect(res.status).toBe(200);
+        expect(res.body.data).not.toHaveProperty('styling');
+        expect(stored()).not.toHaveProperty('styling');
+        expect(stored().presentation.template).toBe('aisles');
+    });
+
+    test('a store that never chose styling has no styling key anywhere', async () => {
+        const { get, save, publish, publicRead } = lab({ experience: { presentation: look() } });
+        const read = (await get()).body.data;
+        expect(read.blueprint).not.toHaveProperty('styling');
+        expect(read.defaults).not.toHaveProperty('styling');
+        expect((await save({ motion: { tempo: 'QUICK' } })).body.data).not.toHaveProperty('styling');
+        await publish();
+        const { data } = (await publicRead()).body;
+        expect(data).not.toHaveProperty('styling');
+        expect(data.presentation).toEqual(look());
+    });
+});
+
+describe('styling: public reads', () => {
+    test.each([
+        ['an extra field', look(), { ...style(), html: '<b>x</b>' }],
+        ['a missing field', look(), { version: 1, price: 'tag' }],
+        ['not an object', look(), 'bold'],
+        ['another version', look(), style({ version: 2 })],
+        ['a price the template cannot draw', look({ template: 'catalogue' }), style({ price: 'tag' })],
+        ['no presentation', undefined, style()],
+    ])('a stored one that is invalid (%s) is left out of the editor and public reads', async (_name, presentation, styling) => {
+        const { get, publish, publicRead } = lab({ experience: { motion: { tempo: 'QUICK' }, presentation, styling } });
+        const { blueprint } = (await get()).body.data;
+        await publish();
+        const read = await publicRead();
+        expect(read.status).toBe(200);
+        for (const data of [blueprint, read.body.data]) {
+            expect(data).not.toHaveProperty('styling');
+            expect(data.presentation).toEqual(presentation);
+            expect(data.motion.tempo).toBe('QUICK');
+        }
+    });
+
+    test('customers see styling only once published, and the reopened draft keeps it', async () => {
+        const { prisma, state, get, save, publish, publicRead } = lab();
+        await save({ presentation: look(), styling: style() });
+        expect((await publicRead()).status).toBe(404);
+        await publish();
+        expect(state.versions[0].layoutJson.experience.styling).toEqual(style());
+        expect((await publicRead()).body.data.styling).toEqual(style());
+        expect((await renderStorefront(prisma, BIZ)).experience.styling).toEqual(style());
+
+        // The publish removed the draft; the editor reopens the published one.
+        expect((await get()).body.data.blueprint.styling).toEqual(style());
+
+        const next = style({ price: 'tag', heading: 'bold' });
+        await save({ styling: next });
+        expect((await publicRead()).body.data.styling).toEqual(style());
+        await publish();
+        await invalidateCache(BIZ); // as the publish route does
+        expect((await publicRead()).body.data.styling).toEqual(next);
+
+        await get();
+        await save({ styling: null });
+        await publish();
+        await invalidateCache(BIZ);
+        const { data } = (await publicRead()).body;
+        expect(data).not.toHaveProperty('styling');
+        expect(data.presentation).toEqual(look());
+    });
+});
+
+test('styling follows the same rules for the business profile copy', async () => {
+    const row = { id: BIZ, category: 'RETAIL', businessMeta: { experienceBlueprint: { presentation: look(), styling: style() } } };
+    const tx = {
+        $queryRaw: jest.fn(async () => [row]),
+        businessProfile: { update: jest.fn(async ({ data }) => Object.assign(row, data)) },
+    };
+    const prisma = { $transaction: (fn) => fn(tx) };
+    expect((await saveExperienceBlueprint(prisma, BIZ, {})).styling).toEqual(style());
+    await expect(saveExperienceBlueprint(prisma, BIZ, { styling: style({ photo: 'blur' }) }))
+        .rejects.toMatchObject({ code: 'INVALID_STYLING', statusCode: 400 });
+    expect(await saveExperienceBlueprint(prisma, BIZ, { styling: null })).not.toHaveProperty('styling');
 });
