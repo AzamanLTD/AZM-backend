@@ -246,7 +246,7 @@ function cacheKey(params) {
         params.region || '',
         String(params.limit),
     ].join('|');
-    return `discovery:mix:items:v1:${Buffer.from(normalized).toString('base64url')}`;
+    return `discovery:mix:items:v2:${Buffer.from(normalized).toString('base64url')}`;
 }
 
 async function getCached(key) {
@@ -280,7 +280,7 @@ function invalidateDiscoveryFeedCache() {
     memoryCache.clear();
     if (isRedisReady(redisClient)) {
         // Best-effort pattern delete; the TTL bounds any stragglers.
-        redisClient.keys('discovery:mix:items:v1:*')
+        redisClient.keys('discovery:mix:items:v2:*')
             .then((keys) => keys.length && redisClient.del(keys))
             .catch(() => {});
     }
@@ -397,7 +397,15 @@ function buildWhere({ category, q, taxonomies, city, region, key }) {
 // ─── fetch + refill loop ─────────────────────────────────────────────────────
 
 const INCLUDE = {
-    businessProfile: { select: { id: true, bizId: true, businessName: true, category: true } },
+    businessProfile: {
+        select: {
+            id: true, bizId: true, businessName: true, category: true,
+            // Merchant identity on each Mix offer (businessLogoUrl,
+            // businessAccentColor). Read here, published only after the
+            // checks in publicLogoUrl / publicAccentColor below.
+            logoUrl: true, brandAccentColor: true, adAccentColor: true,
+        },
+    },
     location: { select: { id: true, label: true, city: true, region: true } },
     catalogSection: {
         select: { id: true, name: true, taxonomy: true, isActive: true, availableFrom: true, availableTo: true },
@@ -414,6 +422,31 @@ async function fetchRound(prisma, where, take) {
 }
 
 // ─── DTO assembly (§3.1) ─────────────────────────────────────────────────────
+
+// The business logo is free text the owner saves, so it is published only as
+// a public https address with a host and no user name or password (the same
+// rule as story media and team-chat avatars). Anything else is null.
+function publicLogoUrl(value) {
+    if (typeof value !== 'string' || value.length === 0) return null;
+    try {
+        const url = new URL(value);
+        return url.protocol === 'https:' && url.hostname && !url.username && !url.password ? value : null;
+    } catch {
+        return null;
+    }
+}
+
+// The colour the offer card is tinted with: the owner's saved brand accent,
+// else their ad accent, else null (the client keeps its own default). Both are
+// checked against the profile's six-digit hex rule again on read and sent
+// upper-case, so a hand-edited or legacy row never reaches a client as CSS.
+const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+function publicAccentColor(business) {
+    for (const value of [business.brandAccentColor, business.adAccentColor]) {
+        if (typeof value === 'string' && HEX_COLOR_RE.test(value)) return value.toUpperCase();
+    }
+    return null;
+}
 
 function serializeRank(product) {
     const score = Math.min(1, Math.log1p(product.totalOrders) / Math.log1p(RANK_TOTAL_ORDERS_NORM));
@@ -728,6 +761,8 @@ function buildItemDto(product, priceRow, windowOpenBySection) {
         businessId: product.businessProfile.id,
         bizId: product.businessProfile.bizId,
         businessName: product.businessProfile.businessName,
+        businessLogoUrl: publicLogoUrl(product.businessProfile.logoUrl),
+        businessAccentColor: publicAccentColor(product.businessProfile),
         businessCategory,
         item: {
             name: product.name,
@@ -1002,6 +1037,9 @@ module.exports = {
         decodeCursor,
         buildWhere,
         serializeVariantGhs,
+        publicLogoUrl,
+        publicAccentColor,
+        cacheKey,
         parseParams,
         VALID_CATEGORIES,
     },
