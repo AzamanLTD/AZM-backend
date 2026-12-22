@@ -373,42 +373,8 @@ router.put('/me/draft', protect, protectActive, requirePermission('storefront.ma
   res.json({ success: true, data: draft });
 }));
 
-// POST /api/storefront/me/publish — publish the draft
-router.post('/me/publish', protect, protectActive, requirePermission('storefront.manage'), wrap(async (req, res) => {
-  const prisma = req.app.get('prisma');
-  const businessProfileId = req.businessProfileId || req.user.businessProfileId;
-  if (!businessProfileId) return res.status(400).json({ success: false, message: 'No business profile found.' });
-  try {
-    const published = await storefrontService.publishLayout(prisma, businessProfileId, req.user.id);
-    // Invalidate render cache
-    await renderService.invalidateCache(businessProfileId);
-
-    // PHASE 8: Track analytics event
-    await prisma.storefrontAnalyticsEvent.create({
-      data: {
-        businessProfileId,
-        eventType: 'layout_published',
-        metadata: { themeId: published.themeId, tileCount: published.layoutJson?.tiles?.length || 0, tier: published.tier || 'FREE' },
-      },
-    }).catch(() => {}); // non-blocking
-
-    res.json({ success: true, data: published, message: 'Storefront published successfully.' });
-  } catch (err) {
-    if (err.statusCode === 402) {
-      return res.status(402).json({
-        success: false,
-        message: err.message,
-        violations: err.violations,
-        tier: err.tier,
-        stakedBalance: err.stakedBalance,
-      });
-    }
-    throw err;
-  }
-}));
-
-// POST /api/storefront/me/publish-safe — transactional compare-and-swap publish
-router.post('/me/publish-safe', protect, protectActive, requirePermission('storefront.manage'), wrap(async (req, res) => {
+// Mobile and web must compare the same draft snapshot inside the same transaction.
+const publishDraft = wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
   const businessProfileId = req.businessProfileId || req.user.businessProfileId;
   if (!businessProfileId) return res.status(400).json({ success: false, message: 'No business profile found.' });
@@ -450,7 +416,9 @@ router.post('/me/publish-safe', protect, protectActive, requirePermission('store
     }
     throw err;
   }
-}));
+});
+router.post('/me/publish', protect, protectActive, requirePermission('storefront.manage'), publishDraft);
+router.post('/me/publish-safe', protect, protectActive, requirePermission('storefront.manage'), publishDraft);
 
 // GET /api/storefront/me/history — get version history
 router.get('/me/history', protect, protectActive, requirePermission('storefront.manage'), wrap(async (req, res) => {
