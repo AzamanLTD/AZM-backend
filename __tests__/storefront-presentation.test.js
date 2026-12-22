@@ -339,9 +339,10 @@ describe('styling: a save', () => {
         const { save } = lab({ category });
         for (const template of templates) {
             for (const price of ['aligned', 'below', 'tag', 'overlay']) {
-                for (const photo of ['original', 'soft', 'hidden']) {
+                for (const photo of ['original', 'soft', 'whole', 'hidden']) {
                     const onPhoto = price === 'tag' || price === 'overlay';
-                    const allowed = !(onPhoto && (photo === 'hidden' || !PRICE_ON_PHOTO.includes(template)))
+                    const allowed = !(photo === 'whole' && (category !== 'RETAIL' || onPhoto))
+                        && !(onPhoto && (photo === 'hidden' || !PRICE_ON_PHOTO.includes(template)))
                         && !(NO_PHOTOS.includes(template) && photo !== 'original');
                     const res = await save({ presentation: look({ template }), styling: style({ price, photo }) });
                     expect([template, price, photo, res.status]).toEqual([template, price, photo, allowed ? 200 : 400]);

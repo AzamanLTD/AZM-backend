@@ -106,7 +106,7 @@ const STYLING_OPTIONS = Object.freeze({
   price: Object.freeze(['aligned', 'below', 'tag', 'overlay']),
   heading: Object.freeze(['editorial', 'clean', 'bold']),
   label: Object.freeze(['plain', 'category', 'numbered']),
-  photo: Object.freeze(['original', 'soft', 'hidden']),
+  photo: Object.freeze(['original', 'soft', 'whole', 'hidden']),
 });
 const STYLING_FIELDS = Object.freeze(['version', ...Object.keys(STYLING_OPTIONS)]);
 // A tag or an overlay is drawn on the photo, so it needs a template that draws
@@ -263,6 +263,7 @@ function stylingProblem(value, template) {
     if (!allowed.includes(value[field])) return `styling.${field} must be one of: ${allowed.join(', ')}.`;
   }
   const priceOnPhoto = PRICES_ON_PHOTO.includes(value.price);
+  if (value.photo === 'whole' && (priceOnPhoto || (template && !PRESENTATION_TEMPLATES.RETAIL.includes(template)))) return 'Whole photos require a Shop layout with the price outside the image.';
   if (priceOnPhoto && value.photo === 'hidden') return `styling.price "${value.price}" needs a photo that is shown.`;
   if (!template) return null;
   if (priceOnPhoto && !TEMPLATES_WITH_PRICE_ON_PHOTO.includes(template)) {
