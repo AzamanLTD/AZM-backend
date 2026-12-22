@@ -114,6 +114,18 @@ const OTHER = 'other-lab';
         });
     await shop(SHOP, 1, 'BIZ-PUBLISHING-LAB');
     await shop(OTHER, 4, 'BIZ-OTHER-LAB');
+    // A curated item beyond the default page, with hidden and cross-store
+    // neighbours. The mobile publish journey reads these over public HTTP.
+    await db.businessProduct.createMany({ data: Array.from({ length: 54 }, (_, index) => ({
+        id: 'pick-' + index,
+        name: 'Item ' + String(index).padStart(2, '0'),
+        slug: 'item-' + index,
+        category: 'RETAIL',
+        businessProfileId: index === 53 ? OTHER : SHOP,
+        isActive: index !== 52,
+        isAvailable: index !== 51,
+        stockQty: index === 50 ? 0 : 8,
+    })) });
     // Staff hold exactly what their role is given on hiring.
     const { EMPLOYEE_ROLE_TEMPLATES } = req('./config/permissionTemplates');
     for (const [userId, role] of [[2, 'MANAGER'], [5, 'CASHIER']]) {
@@ -152,7 +164,7 @@ const OTHER = 'other-lab';
     app.use('/api/stories', only(/^\/(feed|\d+(\/view)?)?$/), req('./routes/storyRoutes'));
     app.use('/api/marketplace', only(/^\/business\/[^/]+\/stories$/), req('./routes/marketplaceRoutes'));
     const store = '/api/storefront';
-    app.use(store, only(/^\/(themes|me\/(draft|published|publish|publish-safe|history|revert)|[^/]+\/render)$/));
+    app.use(store, only(/^\/(themes|me\/(draft|published|publish|publish-safe|history|revert)|[^/]+\/(render|products))$/));
     app.use(store, req('./routes/storefrontDraftBootstrapSafeRoutes'));
     app.use(store, req('./routes/storefrontSaveDraftSafeRoutes'));
     app.use(store, req('./routes/storefrontDraftMutationRoutes'));
