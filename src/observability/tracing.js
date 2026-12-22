@@ -1,4 +1,5 @@
 'use strict';
+const isClientReport = require('./clientReport');
 // =============================================================================
 // OpenTelemetry tracing (off by default).
 //
@@ -178,7 +179,7 @@ function startTracing(env = process.env, { log = console.warn } = {}) {
             instrumentations: [
                 new HttpInstrumentation({
                     // Health probes would otherwise be most of the traffic.
-                    ignoreIncomingRequestHook: (req) => /^\/(health|healthz|ready|live)(\/|\?|$)/.test(req.url || ''),
+                    ignoreIncomingRequestHook: (req) => isClientReport(req) || /^\/(health|healthz|ready|live)(\/|\?|$)/.test(req.url || ''),
                 }),
                 new ExpressInstrumentation(),
                 new PgInstrumentation({ enhancedDatabaseReporting: false, requireParentSpan: true }),

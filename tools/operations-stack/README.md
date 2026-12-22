@@ -193,3 +193,13 @@ Prometheus removes data in blocks, so usage can briefly pass these limits. Allow
 - A real notification channel. Email, chat or paging sends data outside the machine and needs approval first.
 
 This stack cannot report its own failure. If Prometheus, Alertmanager, the receiver or the machine stops, no alert is sent. Production monitoring needs a check that runs elsewhere, along with authentication, encrypted transport and a reviewed retention period.
+
+## Check the mobile and admin clients together
+
+Run the following in a fresh PowerShell session with Node and Flutter on PATH. Use matching worktrees of all three repositories with their dependencies already available.
+
+~~~powershell
+.\test-support\operations-loopback.ps1 -Admin ..\admin-service-health -App ..\app-review-2 -Rounds 2
+~~~
+
+Each round opens a temporary server at 127.0.0.1 port 53135. The Flutter test advances the one-minute timer, sends a batch using the real API client and checks HTTP 204. The admin test reads it using its own API client and checks all six values. The lab substitutes disposable identities and skips global middleware. It measures neither real frame timing nor sign-in. The runner closes the server after each round.

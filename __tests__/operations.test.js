@@ -119,3 +119,11 @@ test('disabled routes collect nothing, authenticated reports are limited per acc
         else process.env.OPERATIONS_ENABLED = old;
     }
 });
+
+test('client report paths are excluded from access logs and HTTP traces across API versions', () => {
+    const report = require('../src/observability/clientReport');
+    expect(report({ url: '/api/telemetry/client' })).toBe(true);
+    expect(report({ originalUrl: '/api/v1/telemetry/client/?debug=1', url: '/' })).toBe(true);
+    expect(report({ url: '/api/telemetry/client-notes' })).toBe(false);
+    expect(report({ url: '/api/orders?next=/api/telemetry/client' })).toBe(false);
+});
