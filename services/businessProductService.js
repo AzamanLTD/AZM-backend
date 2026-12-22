@@ -674,7 +674,8 @@ const listProducts = async (prisma, { businessProfileId, isActive, locationId, l
     const rows = await prisma.businessProduct.findMany({
         where,
         take: take + 1,
-        orderBy: { createdAt: 'desc' },
+        // A batch import can give an entire page the same creation time.
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
     });
 
