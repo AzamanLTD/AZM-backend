@@ -10,6 +10,8 @@ const assertStatus = (v) => { if (v && !BusinessOrderStatus[v]) throw new Error(
 function makeDb(orders, { escrowStatus = 'DRAFT' } = {}) {
     const state = { orders: orders.map((o) => ({ ...o })), escrow: { status: escrowStatus }, tickets: [] };
     const db = {
+        $queryRaw: jest.fn(async () => [{ id: 'o1' }]),
+        shopReceipt: { findUnique: jest.fn(async () => null) },
         orderExpirySetting: { findMany: jest.fn(async () => []) },
         businessOrder: {
             findMany: jest.fn(async () => state.orders.filter((o) => o.status === 'AWAITING_PAYMENT')),
@@ -118,6 +120,30 @@ describe('unpaid order sweep', () => {
         const r = await sweep.sweepUnpaidOrders(db, { notificationService: ns, now });
         expect(r.cancelled).toBe(1);
         expect(state.orders[0].status).toBe('CANCELLED');
+    });
+
+    test.each([2, 3])('proof reaching version %i during the scan stops expiry and notifications', async (version) => {
+        const { db, state } = makeDb([order({ paymentMode: 'DIRECT', escrowId: null })]);
+        db.shopReceipt.findUnique.mockResolvedValue({ version });
+        const ns = { sendNotification: jest.fn() };
+        const result = await sweep.sweepUnpaidOrders(db, { notificationService: ns, now });
+        expect(result).toEqual({ scanned: 1, cancelled: 0, skipped: 1, errors: 0 });
+        expect(db.$queryRaw.mock.calls[0][0].join('')).toContain('FOR UPDATE');
+        expect(db.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(db.shopReceipt.findUnique.mock.invocationCallOrder[0]);
+        expect(state.orders[0].status).toBe('AWAITING_PAYMENT');
+        expect(db.businessOrder.updateMany).not.toHaveBeenCalled();
+        expect(db.ticket.updateMany).not.toHaveBeenCalled();
+        expect(ns.sendNotification).not.toHaveBeenCalled();
+    });
+
+    test('payment instructions without proof do not reserve stock forever', async () => {
+        const { db } = makeDb([order({ paymentMode: 'DIRECT', escrowId: null })]);
+        db.shopReceipt.findUnique.mockResolvedValue({ version: 1 });
+        const ns = { sendNotification: jest.fn() };
+        expect((await sweep.sweepUnpaidOrders(db, { now, notificationService: ns })).cancelled).toBe(1);
+        expect(ns.sendNotification.mock.calls[0][0].body).toContain('contact the store');
+        expect(ns.sendNotification.mock.calls[1][0].body).toContain('Check your records');
+        expect(db.businessOrder.findMany.mock.calls[0][0].where.shopReceipt).toEqual({ isNot: { version: { gte: 2 } } });
     });
 
     test('scan excludes cash and split orders', async () => {

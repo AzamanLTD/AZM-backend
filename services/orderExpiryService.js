@@ -56,11 +56,15 @@ async function deadlineOrNull(prisma, args) {
 
 const customerCopy = (order) => ({
     title: 'Order cancelled',
-    body: `Your order ${order.orderRef} was cancelled because it was not paid in time. You have not been charged.`,
+    body: order.paymentMode === 'DIRECT'
+        ? `Order ${order.orderRef} expired without payment proof. If you already sent money, contact the store with your reference.`
+        : `Your order ${order.orderRef} was cancelled because it was not paid in time. You have not been charged.`,
 });
 const merchantCopy = (order) => ({
-    title: 'Unpaid order cancelled',
-    body: `Order ${order.orderRef} was cancelled because the customer did not pay in time.`,
+    title: order.paymentMode === 'DIRECT' ? 'Order expired' : 'Unpaid order cancelled',
+    body: order.paymentMode === 'DIRECT'
+        ? `Order ${order.orderRef} expired without payment proof. Check your records if the customer reports a payment.`
+        : `Order ${order.orderRef} was cancelled because the customer did not pay in time.`,
 });
 
 async function notifyBoth(notificationService, order, businessOwnerId, now) {
@@ -97,6 +101,10 @@ async function sweepUnpaidOrders(prisma, { notificationService = null, io = null
         where: {
             status: 'AWAITING_PAYMENT',
             OR: [{ paymentMethod: null }, { paymentMethod: 'AZAMAN_BALANCE' }],
+            // A version-one receipt only supplies the payment details. Once
+            // proof arrives the order needs review, even after a dispute.
+            // Exclude it before the batch limit so unpaid orders still advance.
+            shopReceipt: { isNot: { version: { gte: 2 } } },
             AND: [{
                 OR: [
                     { expiresAt: { lt: new Date(now.getTime() - grace) } },
@@ -129,6 +137,17 @@ async function sweepUnpaidOrders(prisma, { notificationService = null, io = null
             if (deadline.getTime() + grace > now.getTime()) { result.skipped += 1; continue; }
 
             await prisma.$transaction(async (tx) => {
+                if (order.paymentMode === 'DIRECT' && !order.escrowId) {
+                    // The proof writer locks this same order first. Use a separate
+                    // read after the lock so a concurrent commit is visible.
+                    const locked = await tx.$queryRaw`SELECT id FROM "BusinessOrder"
+                        WHERE id=${order.id} AND status='AWAITING_PAYMENT' AND "paymentMode"='DIRECT' AND "escrowId" IS NULL FOR UPDATE`;
+                    if (!locked.length) throw new Skip('order changed');
+                    const receipt = await tx.shopReceipt.findUnique({
+                        where: { orderId: order.id }, select: { version: true },
+                    });
+                    if (receipt && receipt.version >= 2) throw new Skip('payment proof submitted');
+                }
                 if (order.escrowId) {
                     const claim = await tx.smartEscrow.updateMany({
                         where: { id: order.escrowId, status: 'DRAFT' },
@@ -141,7 +160,7 @@ async function sweepUnpaidOrders(prisma, { notificationService = null, io = null
                     }
                 }
                 const claimed = await tx.businessOrder.updateMany({
-                    where: { id: order.id, status: 'AWAITING_PAYMENT' },
+                    where: { id: order.id, status: 'AWAITING_PAYMENT', paymentMode: order.paymentMode, escrowId: order.escrowId, OR: [{ paymentMethod: null }, { paymentMethod: 'AZAMAN_BALANCE' }] },
                     data: { status: 'CANCELLED', cancelledAt: now, cancelReason: REASON_UNPAID },
                 });
                 if (claimed.count !== 1) throw new Skip('order no longer awaiting payment');
