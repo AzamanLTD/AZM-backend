@@ -93,10 +93,31 @@ async function updateExperienceSafe(prisma, businessProfileId, experience, expec
   });
 }
 
+/**
+ * The draft with its Experience settings, read under the draft lock so the
+ * settings and the updatedAt returned with them are one version. A draft
+ * without settings is given `initialExperience` in the same transaction: a
+ * separate read and write could put it over settings saved in between.
+ */
+async function openExperienceSafe(prisma, businessProfileId, category, initialExperience) {
+  return withDraftMutation(prisma, businessProfileId, null, async (tx) => {
+    const draft = await storefrontService.getOrCreateDraft(tx, businessProfileId, category);
+    const draftLayout = draft.layoutJson && typeof draft.layoutJson === 'object' ? draft.layoutJson : {};
+    if (draftLayout.experience) return draft;
+
+    return tx.businessStorefrontLayout.update({
+      where: { id: draft.id },
+      data: { layoutJson: { ...draftLayout, experience: initialExperience } },
+      include: { theme: true },
+    });
+  });
+}
+
 module.exports = {
   parseExpectedUpdatedAt,
   withDraftMutation,
   revertToVersionSafe,
   applyTemplateSafe,
   updateExperienceSafe,
+  openExperienceSafe,
 };

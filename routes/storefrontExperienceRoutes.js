@@ -7,7 +7,7 @@ const { protectActive } = require('../middleware/banGuardMiddleware');
 const { requirePermission } = require('../middleware/requirePermission');
 const experienceBlueprintService = require('../services/experienceBlueprintService');
 const storefrontService = require('../services/storefrontService');
-const { updateExperienceSafe } = require('../services/storefrontDraftMutationSafeService');
+const { openExperienceSafe, updateExperienceSafe } = require('../services/storefrontDraftMutationSafeService');
 const { renderStorefront, invalidateCache } = require('../services/storefrontRenderService');
 
 const router = express.Router();
@@ -16,17 +16,11 @@ function businessProfileIdFromRequest(req) {
   return req.businessProfileId || req.user?.businessProfileId;
 }
 
-function hasOwnExperience(layoutJson) {
-  return Boolean(
-    layoutJson &&
-    typeof layoutJson === 'object' &&
-    Object.prototype.hasOwnProperty.call(layoutJson, 'experience') &&
-    layoutJson.experience,
-  );
-}
-
-function legacyExperienceFromBusiness(business) {
-  return experienceBlueprintService.getExperienceBlueprint(business);
+// The version of the draft the settings belong to. PUT /me/experience takes it
+// back as expectedUpdatedAt. The column is timestamp(3) and Prisma writes and
+// reads whole milliseconds, so the ISO string names the version exactly.
+function draftVersion(draft) {
+  return draft.updatedAt.toISOString();
 }
 
 router.get('/me/experience', protect, protectActive, requirePermission('storefront.manage'), async (req, res, next) => {
@@ -48,7 +42,12 @@ router.get('/me/experience', protect, protectActive, requirePermission('storefro
     // and its own message, so a database error reached the client as is.)
     let draft;
     try {
-      draft = await storefrontService.getOrCreateDraft(prisma, businessProfileId, business.category);
+      draft = await openExperienceSafe(
+        prisma,
+        businessProfileId,
+        business.category,
+        experienceBlueprintService.getExperienceBlueprint(business),
+      );
     } catch (err) {
       if (storefrontService.isNoThemesError(err)) {
         return res.status(400).json({ success: false, message: err.message });
@@ -56,22 +55,14 @@ router.get('/me/experience', protect, protectActive, requirePermission('storefro
       logger.error({ err }, '[storefront.me.experience] the draft could not be made');
       return res.status(500).json({ success: false, message: 'The storefront could not be opened. Try again.' });
     }
-    const draftLayout = draft.layoutJson && typeof draft.layoutJson === 'object' ? draft.layoutJson : {};
-
-    let blueprint = hasOwnExperience(draftLayout)
-      ? experienceBlueprintService.normalizeExperienceBlueprint(draftLayout.experience, business.category)
-      : legacyExperienceFromBusiness(business);
-
-    if (!hasOwnExperience(draftLayout)) {
-      blueprint = legacyExperienceFromBusiness(business);
-      await updateExperienceSafe(prisma, businessProfileId, blueprint);
-    }
+    const blueprint = experienceBlueprintService.normalizeExperienceBlueprint(draft.layoutJson.experience, business.category);
 
     res.json({
       success: true,
       data: {
         category: business.category,
         blueprint,
+        draftUpdatedAt: draftVersion(draft),
         defaults: experienceBlueprintService.defaultsForCategory(business.category),
         presets: experienceBlueprintService.PRESETS,
         categoryOptions: experienceBlueprintService.categoryOptions(business.category),
@@ -103,14 +94,24 @@ router.put('/me/experience', protect, protectActive, requirePermission('storefro
     if (!business) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
     const { expectedUpdatedAt, ...blueprintInput } = req.body;
+    // A save that does not name the version it was made from would replace
+    // another editor's settings unseen.
+    if (!expectedUpdatedAt) {
+      return res.status(428).json({
+        success: false,
+        code: 'EXPECTED_UPDATED_AT_REQUIRED',
+        message: 'Name the draft version these settings were made from (expectedUpdatedAt). Load the experience settings again.',
+      });
+    }
     const blueprint = experienceBlueprintService.normalizeExperienceBlueprint(blueprintInput, business.category);
 
-    await updateExperienceSafe(prisma, businessProfileId, blueprint, expectedUpdatedAt);
+    const draft = await updateExperienceSafe(prisma, businessProfileId, blueprint, expectedUpdatedAt);
     await invalidateCache(businessProfileId);
 
     res.json({
       success: true,
       data: blueprint,
+      draftUpdatedAt: draftVersion(draft),
       message: 'Experience settings saved to the storefront draft. Publish the storefront to make them live.',
     });
   } catch (err) {

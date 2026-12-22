@@ -151,6 +151,9 @@ const OTHER = 'other-lab';
     const only = (pattern) => (r, s, next) => (pattern.test(r.path) ? next() : s.sendStatus(404));
     app.use('/api/stories', only(/^\/(feed|\d+(\/view)?)?$/), req('./routes/storyRoutes'));
     app.use('/api/marketplace', only(/^\/business\/[^/]+\/stories$/), req('./routes/marketplaceRoutes'));
+    const experience = req('./routes/storefrontExperienceRoutes');
+    app.use('/api/storefront', (r, s, next) =>
+        r.path === '/me/experience' ? experience(r, s, next) : next());
     const store = '/api/storefront';
     app.use(store, only(/^\/(themes|me\/(draft|published|publish|publish-safe|history|revert)|[^/]+\/render)$/));
     app.use(store, req('./routes/storefrontDraftBootstrapSafeRoutes'));
