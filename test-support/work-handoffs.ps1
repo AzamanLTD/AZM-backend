@@ -58,8 +58,14 @@ for ($round = 1; $round -le $Rounds; $round++) {
                 } else {
                     Push-Location $appPath
                     try {
-                        & $flutter test --no-pub --reporter expanded "--dart-define=${key}_LAB=true" "--dart-define=${key}_STEP=$step" "test/work/${case}_loopback_test.dart" | Tee-Object -Variable result
-                        if ($LASTEXITCODE -ne 0 -or !($result -match '\+[1-9][0-9]*(?:\s+~\d+)?:\s+All tests passed')) { throw "$case $item failed or skipped" }
+                        $tests = @("test/work/${case}_loopback_test.dart")
+                        if ($case -eq 'mobility' -and $step -eq 'published') {
+                            $tests += 'test/work/passenger_loopback_test.dart'
+                        }
+                        foreach ($test in $tests) {
+                            & $flutter test --no-pub --reporter expanded "--dart-define=${key}_LAB=true" "--dart-define=${key}_STEP=$step" $test | Tee-Object -Variable result
+                            if ($LASTEXITCODE -ne 0 -or !($result -match '\+[1-9][0-9]*(?:\s+~\d+)?:\s+All tests passed')) { throw "$test $item failed or skipped" }
+                        }
                     } finally { Pop-Location }
                 }
             }

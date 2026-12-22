@@ -30,7 +30,10 @@ node node_modules/vitest/vitest.mjs run src/test/mobility-loopback.test.jsx
 
 ~~~powershell
 flutter test --no-pub --dart-define=MOBILITY_LAB=true --dart-define=MOBILITY_STEP=published test/work/mobility_loopback_test.dart
+flutter test --no-pub --dart-define=MOBILITY_LAB=true --dart-define=MOBILITY_STEP=published test/work/passenger_loopback_test.dart
 ~~~
+
+The passenger has no workplace. The second test finds tomorrow's Accra to Tamale departure, then checks that the result disappears when restricted to the other operator.
 
 3. Portal: complete the duty and remove the holiday.
 
