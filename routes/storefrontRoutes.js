@@ -48,6 +48,8 @@ const {
 } = require('../services/storefrontCheckoutLines');
 const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
 const shopFulfilment = require('../services/shopFulfilmentService');
+// The menu check repeated inside the order's own transaction, on locked rows.
+const { findOrderRefusalLocked, sendOrderRefusal, OrderAvailabilityError } = require('../services/menuAvailabilityService');
 
 
 // §r42 storefront durable identity (docs/retail-checkout-integrity.md).
@@ -769,6 +771,11 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   const orderRef = `ORD-${Date.now().toString(36).toUpperCase()}-${uuidv4().slice(0, 6).toUpperCase()}`;
 
   const result = await prisma.$transaction(async (tx) => {
+    // A dish marked sold out since the checks above is refused here, before
+    // the ticket, escrow or order is written.
+    const refusal = await findOrderRefusalLocked(tx, { businessProfileId, productIds, lock: 'UPDATE' });
+    if (refusal) throw refusal;
+
     // For ESCROW mode, create a Ticket (communication channel) + SmartEscrow
     // and link the order to the escrow. This follows the same pattern as
     // bookingEscrowService: Ticket → SmartEscrow → link to parent entity.
@@ -889,8 +896,11 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     // converge on the winner ONLY if it is an exact replay of THIS request;
     // a materially different winner fails closed (409), never a 5xx and
     // never a silent convergence onto the wrong order.
+    // The same holds when the menu check refused: the winner may have been
+    // written just before the dish sold out, and its retry gets that order.
     const isUniqueViolation = err?.code === 'P2002' || /unique constraint/i.test(err?.message || '');
-    if (isUniqueViolation && idempotencyKey) {
+    const isMenuRefusal = err instanceof OrderAvailabilityError;
+    if ((isUniqueViolation || isMenuRefusal) && idempotencyKey) {
       const winner = await prisma.businessOrder.findFirst({
         where: { businessProfileId, customerId: userId, idempotencyKey },
         select: { id: true, orderRef: true, status: true, idempotencyRequestHash: true },
@@ -902,8 +912,13 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         return { idempotencyConflict: winner };
       }
     }
+    if (isMenuRefusal) return { menuRefusal: err };
     throw err;
   });
+
+  if (result.menuRefusal) {
+    return sendOrderRefusal(res, result.menuRefusal);
+  }
 
   if (result.insufficientStock) {
     return insufficientStockResponse(res, result.insufficientStock);
@@ -1117,6 +1132,9 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   let order;
   try {
     order = await prisma.$transaction(async (tx) => {
+      // As at the cart checkout: the dish may have sold out since the checks above.
+      const refusal = await findOrderRefusalLocked(tx, { businessProfileId, productIds: [productId], lock: 'UPDATE' });
+      if (refusal) throw refusal;
       const created = await tx.businessOrder.create({
         data: {
           businessProfileId,
@@ -1160,8 +1178,10 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
     // refused ours. Converge ONLY if the winner is an exact replay of THIS
     // request (fingerprint match); a materially different winner fails
     // closed with 409, never a silent convergence onto the wrong order.
+    // A menu refusal looks for that winner too, as at the cart checkout.
     const isUniqueViolation = err?.code === 'P2002' || /unique constraint/i.test(err?.message || '');
-    if (isUniqueViolation && idempotencyKey) {
+    const isMenuRefusal = err instanceof OrderAvailabilityError;
+    if ((isUniqueViolation || isMenuRefusal) && idempotencyKey) {
       const winner = await prisma.businessOrder.findFirst({
         where: { businessProfileId, customerId: userId, idempotencyKey },
         select: { id: true, orderRef: true, status: true, idempotencyRequestHash: true },
@@ -1170,6 +1190,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
         return storefrontReplayOrConflict(res, winner, requestHash);
       }
     }
+    if (isMenuRefusal) return sendOrderRefusal(res, err);
     throw err;
   }
 

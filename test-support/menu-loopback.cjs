@@ -6,7 +6,7 @@ if (require.main !== module || process.env.MENU_LAB !== '1') {
 }
 const HOST = '127.0.0.1';
 const PORT = 53128;
-const DB_PORT = 55494;
+const DB_PORT = process.argv[2] === 'order-check' ? 55495 : 55494;
 const { randomBytes } = require('node:crypto');
 process.env.NODE_ENV = 'test';
 process.env.DATABASE_URL = `postgresql://postgres:postgres@${HOST}:${DB_PORT}/postgres?connection_limit=1&max_idle_connection_lifetime=0&sslmode=disable`;
@@ -77,6 +77,32 @@ const { execFileSync } = require('node:child_process');
         });
     await restaurant('menu-lab', 1, 'BIZ-MENU-LAB');
     await restaurant('other-menu-lab', 4, 'BIZ-OTHER-MENU-LAB');
+    if (process.argv[2] === 'order-check') {
+        // Exercise both lock clauses through Prisma, including its PostgreSQL array binding.
+        // The lab uses one connection and cannot establish simultaneous transaction behaviour.
+        const assert = require('node:assert/strict');
+        const { findOrderRefusalLocked } = req('./services/menuAvailabilityService');
+        const businessProfileId = 'menu-lab';
+        const { id } = await db.businessProduct.create({
+            data: { businessProfileId, name: 'Fried rice', slug: 'order-check', isAvailable: true },
+        });
+        for (const lock of ['UPDATE', 'SHARE']) {
+            const read = () => db.$transaction((tx) =>
+                findOrderRefusalLocked(tx, { businessProfileId, productIds: [id, id], lock }));
+            assert.equal(await read(), null);
+            await db.businessProduct.update({ where: { id }, data: { isAvailable: false } });
+            const refusal = await read();
+            assert.equal(refusal?.code, 'ITEM_SOLD_OUT');
+            assert.deepEqual(refusal.productIds, [id]);
+            await db.businessProduct.update({ where: { id }, data: { isAvailable: true } });
+            assert.equal(await read(), null);
+            console.log(lock + ' checked before, during and after sold-out state');
+        }
+        await db.$disconnect();
+        await socket.stop();
+        await pg.close();
+        return;
+    }
     await db.businessLocation.create({
         data: { id: 'menu-lab-branch', businessProfileId: 'menu-lab', label: 'Test', address: 'Local' },
     });
