@@ -70,6 +70,7 @@ router.get('/me/permissions', async (req, res) => {
 // ─── PLATFORM OVERVIEW ───────────────────────────────────────────────────────
 router.get('/stats', requireEffectivePermission('reports.view'), adminController.getPlatformStats);
 router.get('/system-health', requireEffectivePermission('reports.view'), adminController.getSystemHealth);
+router.get('/system-health/traces', requireEffectivePermission('reports.view'), require('../src/observability/traceSummary').getSummary);
 // ─── WP-I RECONCILIATION (read-only operator visibility) ─────────────────────
 // Read-only by construction: quarantined observations and unresolved evidence
 // cases are shown so they cannot stay invisible, and no route here can resolve,

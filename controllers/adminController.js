@@ -2200,6 +2200,7 @@ exports.getSystemHealth = async (req, res) => {
         return res.status(200).json({
             success: true,
             data: {
+                ...(process.env.LOCAL_TRACE_SUMMARY === '1' && { traceSummaryAvailable: true }),
                 pools: (() => {
                     // §P.5-D UNIT DISCIPLINE: once the GHS authority is latched,
                     // SystemFiatPool is a GHS projection. Adding it to a USDC total
