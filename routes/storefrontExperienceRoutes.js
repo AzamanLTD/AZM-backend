@@ -115,7 +115,7 @@ router.put('/me/experience', protect, protectActive, requirePermission('storefro
       message: 'Experience settings saved to the storefront draft. Publish the storefront to make them live.',
     });
   } catch (err) {
-    if (err.statusCode === 409 || err.code === 'INVALID_EXPECTED_UPDATED_AT') {
+    if (err.statusCode === 409 || err.code === 'INVALID_EXPECTED_UPDATED_AT' || err.code === 'STOREFRONT_LEGACY_PAGE_PRESENT') {
       return res.status(err.statusCode || 400).json({
         success: false,
         message: err.message,

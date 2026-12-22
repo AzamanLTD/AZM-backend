@@ -80,6 +80,17 @@ describe('Experience settings: one version, one save', () => {
         expect(state.draft.layoutJson.tiles).toEqual(tiles);
     });
 
+    test('a matching version still cannot replace an older page document', async () => {
+        const page = { schemaVersion: 2, pages: [{ name: 'Original page' }] };
+        const { state, get, put } = lab({ layoutJson: { tiles, experience: page } });
+        const { draftUpdatedAt } = (await get()).body.data;
+        const response = await put({ ...quick, expectedUpdatedAt: draftUpdatedAt });
+        expect(response.status).toBe(422);
+        expect(response.body.code).toBe('STOREFRONT_LEGACY_PAGE_PRESENT');
+        expect(state.writes).toBe(0);
+        expect(state.draft.layoutJson.experience).toEqual(page);
+    });
+
     test('of two saves made from the same version, the second is refused and changes nothing', async () => {
         const { state, get, put } = lab({ layoutJson: { tiles, experience: {} } });
         const { draftUpdatedAt } = (await get()).body.data;

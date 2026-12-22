@@ -80,6 +80,15 @@ async function updateExperienceSafe(prisma, businessProfileId, experience, expec
     const draft = await storefrontService.getOrCreateDraft(tx, businessProfileId);
     const draftLayout = draft.layoutJson && typeof draft.layoutJson === 'object' ? draft.layoutJson : {};
 
+    // Older page documents share this field. Normalizing one into a
+    // blueprint would irreversibly drop its pages, even on a fresh save.
+    if (draftLayout.experience?.schemaVersion === 2) {
+      throw makeError(
+        'This draft contains an older Studio page. Your settings were not saved. Contact support to preserve the page before changing the layout.',
+        'STOREFRONT_LEGACY_PAGE_PRESENT',
+        422,
+      );
+    }
     return tx.businessStorefrontLayout.update({
       where: { id: draft.id },
       data: {
