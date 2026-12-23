@@ -27,7 +27,7 @@ function unavailable(res) {
 
 // Checkout has an additional production readiness gate, then enforces the same
 // storefront availability boundary as public discovery/rendering.
-router.use('/:businessProfileId/checkout', async (req, res, next) => {
+router.use(['/:businessProfileId/checkout', '/:businessProfileId/order'], async (req, res, next) => {
   try {
     if (process.env.NODE_ENV === 'production' && req.app.get('retailCheckoutIntegrityReady') !== true) {
       return res.status(503).json({

@@ -223,6 +223,11 @@ const _cleanOptionRows = (value, label, max) => {
         if (name.length < 1 || name.length > 100) {
             throw new Error(`${label}[${index}].name must be 1–100 chars.`);
         }
+        if (label === 'variants' && (row.options != null || row.values != null)) {
+            const options = _cleanOptionRows(row.options ?? row.values, label + '[' + index + '].options', max);
+            if (!options.length) throw new Error('A variant group must have choices.');
+            return { name, required: row.required !== false, options };
+        }
         const priceDelta = Number(row.priceDelta ?? 0);
         if (!Number.isFinite(priceDelta)) {
             throw new Error(`${label}[${index}].priceDelta must be finite.`);
@@ -257,6 +262,7 @@ const _cleanModifierGroups = (value) => {
         return {
             name,
             maxSelection,
+            ...(group.required === true ? { required: true } : {}),
             options: options.map((option, optionIndex) => {
                 if (!option || typeof option !== 'object' || Array.isArray(option)) {
                     throw new Error(`modifierGroups[${index}].options[${optionIndex}] must be an object.`);
@@ -346,7 +352,10 @@ const _validateFields = ({
 
     const normalizedVariants = _cleanOptionRows(variants, 'variants', 30);
     if (normalizedVariants !== undefined) {
-        const kinds = new Set(normalizedVariants.map(v => v.bodySize?.kind).filter(Boolean));
+        if (normalizedVariants.some(v => v.options) && normalizedVariants.some(v => !v.options)) {
+            throw new Error('Use either grouped variants or a single list of sizes.');
+        }
+        const kinds = new Set(normalizedVariants.flatMap(v => v.options ?? [v]).map(v => v.bodySize?.kind).filter(Boolean));
         if (kinds.size > 1) throw new Error('Choose one sizing category per product.');
         data.variants = normalizedVariants;
     }
