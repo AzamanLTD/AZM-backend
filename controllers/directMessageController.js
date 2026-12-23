@@ -7,6 +7,7 @@
 // system). Real-time delivery via Socket.IO + FCM for offline users.
 // =============================================================================
 
+const { readMediaDimensions, withMediaDimensions } = require('../services/chat/mediaDimensions');
 const logger = require('../src/config/logger');
 const { sendPushNotification } = require('../utils/firebaseService');
 const { mutedUserIds } = require('../services/chatPreferenceService');
@@ -103,7 +104,10 @@ exports.getMessages = async (req, res) => {
             return res.status(403).json({ success: false, message: 'You can only chat with accepted friends.' });
         }
 
-        const [messages, total] = await Promise.all([
+        // The other friend's public face, so the thread header shows their
+        // photo (the app read result.friend, which this route never sent).
+        const friendId = friendship.requesterId === userId ? friendship.addresseeId : friendship.requesterId;
+        const [messages, total, friend] = await Promise.all([
             prisma.directMessage.findMany({
                 where: { friendshipId },
                 include: {
@@ -115,7 +119,15 @@ exports.getMessages = async (req, res) => {
                 skip,
                 take: limit
             }),
-            prisma.directMessage.count({ where: { friendshipId } })
+            prisma.directMessage.count({ where: { friendshipId } }),
+            // The header face is decoration: if it cannot be read, the
+            // thread still opens and the header shows initials.
+            Promise.resolve()
+                .then(() => prisma.user.findUnique({
+                    where: { id: friendId },
+                    select: { id: true, username: true, displayName: true, profilePictureUrl: true, azamanId: true }
+                }))
+                .catch(() => null)
         ]);
 
         // Reverse so messages are in chronological order for the client
@@ -127,6 +139,7 @@ exports.getMessages = async (req, res) => {
         return res.status(200).json({
             success: true,
             messages: chronological,
+            friend: friend || null,
             total,
             page,
             limit,
@@ -152,6 +165,7 @@ exports.getMessages = async (req, res) => {
 //   // Phase UI-3 (2026-05-26) media fields — required when messageType is media-typed
 //   mediaUrl?, mediaType?, mediaMimeType?, mediaSize?,
 //   mediaDuration?, mediaWaveformPeaks?, linkPreview?
+//   mediaWidth?, mediaHeight? (photo/video pixels, kept under metadata.media)
 //   // B-4 (2026-06-28) reply-to + sticker fields
 //   replyToId?, replyToText?, replyToSenderName?
 //   stickerAssetPath?, stickerIsAnimated?
@@ -175,6 +189,8 @@ exports.sendMessage = async (req, res) => {
             mediaDuration,
             mediaWaveformPeaks,
             linkPreview,
+            mediaWidth,
+            mediaHeight,
             // B-4 reply-to + sticker
             replyToId,
             replyToText,
@@ -233,6 +249,7 @@ exports.sendMessage = async (req, res) => {
         }
 
         // Create the message
+        const mediaDims = readMediaDimensions(mediaWidth, mediaHeight);
         const message = await prisma.directMessage.create({
             data: {
                 friendshipId,
@@ -247,6 +264,7 @@ exports.sendMessage = async (req, res) => {
                 mediaDuration: typeof mediaDuration === 'number' ? mediaDuration : null,
                 mediaWaveformPeaks: Array.isArray(mediaWaveformPeaks) ? mediaWaveformPeaks : null,
                 linkPreview: resolvedLinkPreview,
+                ...(mediaDims ? { metadata: withMediaDimensions(null, mediaDims) } : {}),
                 // B-4 reply-to + sticker
                 replyToId: replyToId || null,
                 replyToText: replyToText || null,

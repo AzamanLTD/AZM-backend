@@ -11,6 +11,7 @@
 // the room on connect (handled in server.js socket handler bridge).
 // =============================================================================
 
+const { readMediaDimensions, withMediaDimensions } = require('./chat/mediaDimensions');
 const logger = require('../src/config/logger');
 const { Prisma } = require('@prisma/client');
 const chatPreferenceService = require('./chatPreferenceService');
@@ -279,6 +280,8 @@ class GroupChatService {
             data.mediaDuration = media.duration;
             data.mediaWaveformPeaks = media.waveformPeaks;
             data.linkPreview = media.linkPreview;
+            const dims = readMediaDimensions(media.width, media.height);
+            if (dims) data.metadata = withMediaDimensions(null, dims);
         }
         // B-5: reply-to support
         if (replyToId) {

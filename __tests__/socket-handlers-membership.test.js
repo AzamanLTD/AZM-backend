@@ -340,3 +340,42 @@ describe('send_personal_message', () => {
         expect(w.io.emitted).toEqual([]);
     });
 });
+
+describe('h. friend read receipts and trade media', () => {
+    const friendshipPrisma = () => fakePrisma({
+        friendship: { findUnique: jest.fn(async () => ({ requesterId: BUYER, addresseeId: VENDOR })) },
+        directMessage: { updateMany: jest.fn(async () => ({ count: 1 })) },
+    });
+
+    test('a stranger cannot mark a friend chat read or send its read event', async () => {
+        const w = wire({ id: STRANGER }, { prisma: friendshipPrisma() });
+        await w.fire('mark_messages_read', { context: 'friend', contextId: 'f1' });
+        expect(w.prisma.directMessage.updateMany).not.toHaveBeenCalled();
+        expect(w.io.emitted).toEqual([]);
+    });
+
+    test('a friend marks their chat read and the other friend hears it', async () => {
+        const w = wire({ id: VENDOR }, { prisma: friendshipPrisma() });
+        await w.fire('mark_messages_read', { context: 'friend', contextId: 'f1' });
+        expect(w.prisma.directMessage.updateMany).toHaveBeenCalled();
+        expect(w.io.emitted).toContainEqual(expect.objectContaining({ room: `user_${BUYER}`, event: 'messages_read' }));
+    });
+
+    test('a trade-chat photo with no caption is saved with its media and relayed', async () => {
+        const w = wire({ id: BUYER });
+        await w.fire('send_trade_message', {
+            tradeId: 7, messageType: 'IMAGE', content: '', localId: 'l1',
+            mediaUrl: 'https://res.cloudinary.com/x/image/upload/a.jpg', mediaType: 'image', mediaMimeType: 'image/jpeg', mediaSize: 1200,
+        });
+        const create = w.prisma.writes.find((x) => x.model === 'message' && x.method === 'create');
+        expect(create.args.data).toEqual(expect.objectContaining({ messageType: 'IMAGE', content: '', mediaUrl: 'https://res.cloudinary.com/x/image/upload/a.jpg', mediaSize: 1200 }));
+        expect(w.io.emitted).toContainEqual(expect.objectContaining({ event: 'new_trade_message', payload: expect.objectContaining({ mediaUrl: 'https://res.cloudinary.com/x/image/upload/a.jpg' }) }));
+    });
+
+    test('a trade-chat send naming a money card type is refused, and the sender hears it', async () => {
+        const w = wire({ id: BUYER });
+        await w.fire('send_trade_message', { tradeId: 7, messageType: 'PAYMENT_TRANSFER', content: 'paid', localId: 'l2' });
+        expect(w.prisma.writes.filter((x) => x.model === 'message')).toEqual([]);
+        expect(w.sent).toContainEqual({ event: 'message_error', payload: { reason: 'MESSAGE_TYPE_NOT_ALLOWED', localId: 'l2' } });
+    });
+});

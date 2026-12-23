@@ -5,7 +5,7 @@
 const logger = require('../src/config/logger');
 const crypto = require('crypto');
 const { markGroupRead } = require('./groupReadCursorService');
-const { carriesSticker, STICKER_REFUSAL } = require('./ordinaryChatMessage');
+const { carriesSticker, checkOrdinaryMessage, STICKER_REFUSAL } = require('./ordinaryChatMessage');
 
 // The message mirror: copies of trade and personal chat messages. Only an
 // admin holding messages.view joins it (src/sockets/connectionHandler.js).
@@ -142,7 +142,9 @@ class ChatSocketService {
     socket.on('send_trade_message', async (data) => {
       try {
         const { content, tradeId, messageType, localId,
-                replyToId, replyToText, replyToSenderName, disappearAfterSeconds } = data;
+                replyToId, replyToText, replyToSenderName, disappearAfterSeconds,
+                mediaUrl, mediaType, mediaMimeType, mediaSize,
+                mediaDuration, mediaWaveformPeaks } = data;
         const senderId = authedId;
         if (!senderId || !tradeId) return;
         // Before the content check: a sticker has no text, and its sender
@@ -150,7 +152,12 @@ class ChatSocketService {
         if (carriesSticker(data)) {
           return socket.emit('message_error', { reason: STICKER_REFUSAL.code, localId });
         }
-        if (!content) return;
+        // Same allow list as friend and group sends: a client may not name a
+        // money or system card type, and a photo or voice note needs no text.
+        // This used to return silently on an empty caption, so every media
+        // send in a trade chat vanished with no error.
+        const checked = checkOrdinaryMessage({ type: messageType, content, mediaUrl });
+        if (!checked.ok) return socket.emit('message_error', { reason: checked.code, localId });
         const cleanId = String(tradeId).replace(/^#/, '');
         // Only the trade's buyer or vendor writes in its chat.
         const trade = await this.prisma.trade.findUnique({
@@ -171,8 +178,13 @@ class ChatSocketService {
           data: {
             conversationId: conversation.id,
             senderId: parseInt(senderId),
-            messageType: messageType || 'TEXT',
-            content,
+            messageType: checked.type,
+            content: content || '',
+            mediaUrl: mediaUrl || null, mediaType: mediaType || null,
+            mediaMimeType: mediaMimeType || null,
+            mediaSize: Number.isInteger(mediaSize) ? mediaSize : null,
+            mediaDuration: Number.isInteger(mediaDuration) ? mediaDuration : null,
+            mediaWaveformPeaks: Array.isArray(mediaWaveformPeaks) ? mediaWaveformPeaks : null,
             localId: localId || crypto.randomUUID(),
             status: 'sent',
             replyToId: replyToId || null,
@@ -193,6 +205,9 @@ class ChatSocketService {
           sender: message.sender, senderId: message.sender?.id,
           messageType: message.messageType, content: message.content,
           text: message.content, createdAt: message.createdAt,
+          mediaUrl: message.mediaUrl, mediaType: message.mediaType,
+          mediaMimeType: message.mediaMimeType, mediaSize: message.mediaSize,
+          mediaDuration: message.mediaDuration, mediaWaveformPeaks: message.mediaWaveformPeaks,
           status: 'sent', replyToId, replyToText, replyToSenderName,
           disappearAfterSeconds: disappearAfterSeconds || null,
           expiresAt,
@@ -211,7 +226,8 @@ class ChatSocketService {
           } else {
             // Offline — FCM push
             await this._sendFcmIfOffline(recipientId, {
-              title: `Trade #${cleanId}`, body: content.substring(0, 100),
+              title: `Trade #${cleanId}`,
+              body: (content && content.trim()) ? content.substring(0, 100) : 'Sent an attachment',
               data: { type: 'TRADE_CHAT', tradeId: cleanId, route: `/trade/${cleanId}` }
             });
           }
@@ -238,6 +254,12 @@ class ChatSocketService {
         const readerIdInt = parseInt(userId);
 
         if (context === 'friend') {
+          // Only a member of the friendship may mark it read or send its
+          // read event; a stranger naming any friendship id gets nothing.
+          const friendship = await this.prisma.friendship.findUnique({
+            where: { id: contextId }, select: { requesterId: true, addresseeId: true }
+          });
+          if (!friendship || (friendship.requesterId !== readerIdInt && friendship.addresseeId !== readerIdInt)) return;
           // Mark all unread DirectMessages in this friendship as read
           const updated = await this.prisma.directMessage.updateMany({
             where: {
@@ -247,17 +269,11 @@ class ChatSocketService {
             },
             data: { isRead: true, status: 'read' }
           });
-          // Find the friendship to get the other user's ID
-          const friendship = await this.prisma.friendship.findUnique({
-            where: { id: contextId }, select: { requesterId: true, addresseeId: true }
+          const senderId = friendship.requesterId === readerIdInt
+            ? friendship.addresseeId : friendship.requesterId;
+          this.io.to(`user_${senderId}`).emit('messages_read', {
+            context, contextId, readerUserId: readerIdInt, status: 'read'
           });
-          if (friendship) {
-            const senderId = friendship.requesterId === readerIdInt
-              ? friendship.addresseeId : friendship.requesterId;
-            this.io.to(`user_${senderId}`).emit('messages_read', {
-              context, contextId, readerUserId: readerIdInt, status: 'read'
-            });
-          }
         } else if (context === 'group') {
           // Checks membership and the message, and tells the group.
           await markGroupRead({

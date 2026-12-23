@@ -13,6 +13,7 @@
 //   User inbox:       user_${userId} (shared with existing system)
 // =============================================================================
 
+const { readMediaDimensions, withMediaDimensions } = require('./chat/mediaDimensions');
 const logger = require('../src/config/logger');
 const { sendPushNotification } = require('../utils/firebaseService');
 const { mutedUserIds } = require('./chatPreferenceService');
@@ -255,7 +256,7 @@ class FriendSocketService {
                     friendshipId, content, type, messageType, localId,
                     replyToId, replyToText, replyToSenderName,
                     mediaUrl, mediaType, mediaMimeType, mediaSize,
-                    mediaDuration, mediaWaveformPeaks, linkPreview,
+                    mediaDuration, mediaWaveformPeaks, linkPreview, mediaWidth, mediaHeight,
                     stickerAssetPath, stickerIsAnimated, disappearAfterSeconds
                 } = data;
                 const senderId = authedId;
@@ -287,6 +288,7 @@ class FriendSocketService {
                     ? new Date(Date.now() + disappearAfterSeconds * 1000)
                     : null;
 
+                const mediaDims = readMediaDimensions(mediaWidth, mediaHeight);
                 const message = await this.prisma.directMessage.create({
                     data: {
                         friendshipId,
@@ -304,6 +306,7 @@ class FriendSocketService {
                         mediaDuration: mediaDuration || null,
                         mediaWaveformPeaks: mediaWaveformPeaks || null,
                         linkPreview: linkPreview ? linkPreview : null,
+                        ...(mediaDims ? { metadata: withMediaDimensions(null, mediaDims) } : {}),
                         stickerAssetPath: stickerAssetPath || null,
                         stickerIsAnimated: stickerIsAnimated === true ? true : null,
                         disappearAfterSeconds: disappearAfterSeconds || null,
@@ -326,6 +329,8 @@ class FriendSocketService {
                     replyToId, replyToText, replyToSenderName,
                     mediaUrl, mediaType, mediaMimeType, mediaSize,
                     mediaDuration, mediaWaveformPeaks, linkPreview,
+                    mediaWidth: mediaDims ? mediaDims.width : null,
+                    mediaHeight: mediaDims ? mediaDims.height : null,
                     stickerAssetPath, stickerIsAnimated,
                 };
 
