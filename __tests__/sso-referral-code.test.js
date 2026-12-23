@@ -36,7 +36,7 @@ function prismaStub({ existingUser = null, influencers = ['KOFI10'] } = {}) {
 async function signIn(body, prisma) {
     const saved = { ...process.env };
     process.env.SSO_EXPECTED_AUD = PROJECT;
-    mockVerify = jest.fn(async () => ({ uid: 'u-1', sub: 'u-1', email: 'new@example.com', name: 'New Person', aud: PROJECT }));
+    mockVerify = jest.fn(async () => ({ uid: 'u-1', sub: 'u-1', email: 'new@example.com', name: 'New Person', aud: PROJECT, email_verified: true, firebase: { sign_in_provider: 'google.com' } }));
     try {
         let controller;
         jest.isolateModules(() => { controller = require('../controllers/ssoController'); });
@@ -75,4 +75,14 @@ test('an existing account keeps its referrer; the answer says the code is for ne
 test('no code sent, no referral in the answer', async () => {
     const res = await signIn({}, prismaStub());
     expect(res.body.referral).toBeUndefined();
+});
+
+test('provider name initializes the profile without replacing an edited name', async () => {
+    const fresh = await signIn({}, prismaStub());
+    expect(fresh.body.user.displayName).toBe('New Person');
+    expect(fresh.body.user.azamanId).toMatch(/^AZM-/);
+    const returning = await signIn({}, prismaStub({ existingUser: {
+        id: 'u-2', email: 'new@example.com', displayName: 'Chosen name', googleId: 'u-1',
+    } }));
+    expect(returning.body.user.displayName).toBe('Chosen name');
 });

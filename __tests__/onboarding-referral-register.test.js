@@ -232,3 +232,20 @@ describe('written columns exist in schema.prisma', () => {
         for (const s of ONBOARDING_ENDPOINTS_DDL) expect(s).not.toMatch(/\b(DROP|UPDATE|DELETE|TRUNCATE)\b/i);
     });
 });
+
+test('automatic email registration generates a handle and an editable name', async () => {
+    const { registerSchema } = require('../services/validation/authSchemas');
+    const body = goodBody({ username: undefined, automaticHandle: true, email: 'ama.mensah+shop@example.com' });
+    expect(registerSchema.safeParse(body).success).toBe(true);
+    expect(registerSchema.safeParse({ ...body, automaticHandle: false }).success).toBe(false);
+    const res = await register(body, makeFakePrisma({ users: [] }));
+    expect(res.statusCode).toBe(201);
+    expect(res.body.user.username).toMatch(/^member_[a-f0-9]{12}$/);
+    expect(res.body.user.displayName).toBe('Ama Mensah');
+});
+
+test('relay and numeric addresses stay out of profile names', () => {
+    const { accountName } = require('../services/accountNames');
+    expect(accountName('', 'abcdefgh@privaterelay.appleid.com')).toBeNull();
+    expect(accountName('', '0240000000@example.com')).toBeNull();
+});

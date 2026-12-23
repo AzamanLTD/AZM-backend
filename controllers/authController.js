@@ -13,6 +13,7 @@ const logger = require('../src/config/logger');
 const bcrypt = require('bcryptjs');
 const { checkLockout, recordFailedAttempt, resetFailedAttempts } = require('../middleware/accountLockout');
 const { issueTokenPair } = require('../services/authTokenService');
+const { automaticHandle, accountName } = require('../services/accountNames');
 const { validateHandle } = require('../services/onboarding/handlePolicy');
 const handleService = require('../services/onboarding/handleService');
 const { referralForNewAccount } = require('../services/onboarding/referralService');
@@ -125,7 +126,9 @@ exports.register = async (req, res) => {
     try {
         // handleHoldId: the hold POST /api/handles/hold gave for this name.
         // referredByCode: an influencer's code, applied the same way as on /sso.
-        const { username, email, password, phoneNumber, handleHoldId, referredByCode } = req.body;
+        const { email, password, phoneNumber, handleHoldId, referredByCode } = req.body;
+        const automatic = req.body.automaticHandle === true && req.body.username === undefined;
+        const username = automatic ? automaticHandle() : req.body.username;
 
         const validationErrors = validateRegisterInput(username, email, password);
         if (validationErrors.length > 0) {
@@ -207,6 +210,7 @@ exports.register = async (req, res) => {
             data: {
                 ...referralData,
                 username: trimmedUsername,
+                ...(automatic ? { displayName: accountName(null, normalizedEmail) } : {}),
                 email: normalizedEmail,
                 password: hashedPassword,
                 availableBalance: 0.0,
@@ -287,7 +291,7 @@ exports.register = async (req, res) => {
                 username: newUser.username,
                 email: newUser.email,
                 role: newUser.role,
-                displayName: null,
+                displayName: newUser.displayName || null,
                 profilePictureUrl: null,
                 kycStatus: 'UNVERIFIED',
                 availableBalance: 0.0,
@@ -366,8 +370,11 @@ exports.login = async (req, res) => {
 
             if (!user) {
                 // First-time admin provisioning
+                // Every account is born with an Azaman ID, the seeded admin too.
+                const { IdentityService } = require('../services/identity/identity.service');
                 user = await prisma.user.create({
                     data: {
+                        azamanId: await new IdentityService(prisma).generateUniqueAzamanId(),
                         username: process.env.ADMIN_SEED_USERNAME || 'AzamanAdmin',
                         email: adminSeedEmail,
                         password: hashedPassword,

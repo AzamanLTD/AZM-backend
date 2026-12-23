@@ -42,16 +42,18 @@ function pushFirst(ctx, path, message) {
 // by the controller but never validated there, so we leave it untouched.
 const registerSchema = z.object({}).passthrough().superRefine((data, ctx) => {
   const { username, email, password } = data;
-
-  // username (controller lines 48-56)
-  if (!username || typeof username !== 'string' || username.trim() === '') {
-    pushFirst(ctx, 'username', 'Username is required');
-  } else if (username.length < 3) {
-    pushFirst(ctx, 'username', 'Username must be at least 3 characters long');
-  } else if (username.length > 30) {
-    pushFirst(ctx, 'username', 'Username must be 30 characters or fewer');
-  } else if (!USERNAME_RE.test(username)) {
-    pushFirst(ctx, 'username', 'Username can only contain letters, numbers, and underscores');
+  // Explicit handles from older clients still pass every existing check.
+  // Automatic handles are generated and validated by the controller.
+  if (data.automaticHandle !== true || username !== undefined) {
+    if (!username || typeof username !== 'string' || username.trim() === '') {
+      pushFirst(ctx, 'username', 'Username is required');
+    } else if (username.length < 3) {
+      pushFirst(ctx, 'username', 'Username must be at least 3 characters long');
+    } else if (username.length > 30) {
+      pushFirst(ctx, 'username', 'Username must be 30 characters or fewer');
+    } else if (!USERNAME_RE.test(username)) {
+      pushFirst(ctx, 'username', 'Username can only contain letters, numbers, and underscores');
+    }
   }
 
   // email (controller lines 57-61)

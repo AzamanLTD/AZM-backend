@@ -200,13 +200,15 @@ describe('SSO uses Firebase Admin as the only authority', () => {
             email: 'real@example.com',
             name: 'Real User',
             aud: PROJECT,
+            email_verified: true,
+            firebase: { sign_in_provider: 'google.com' },
         }));
         const { res, prisma } = await request('header.payload.signature', {
             env: { SSO_EXPECTED_AUD: PROJECT },
             apps: [{ name: '[DEFAULT]' }],
             verify,
         });
-        expect(verify).toHaveBeenCalledWith('header.payload.signature');
+        expect(verify).toHaveBeenCalledWith('header.payload.signature', true);
         expect(res.statusCode).toBe(201);
         expect(res.body.success).toBe(true);
         expect(res.body.accessToken).toBe('access-token');
@@ -217,7 +219,7 @@ describe('SSO uses Firebase Admin as the only authority', () => {
 
     test('the raw token string is what reaches verifyIdToken', async () => {
         const verify = jest.fn(async () => ({
-            uid: 'u', sub: 'u', email: 'a@b.c', aud: PROJECT,
+            uid: 'u', sub: 'u', email: 'a@b.c', aud: PROJECT, email_verified: true, firebase: { sign_in_provider: 'google.com' },
         }));
         const token = unsignedToken();
         await request(token, {
@@ -225,7 +227,7 @@ describe('SSO uses Firebase Admin as the only authority', () => {
             apps: [{ name: '[DEFAULT]' }],
             verify,
         });
-        expect(verify).toHaveBeenCalledWith(token);
+        expect(verify).toHaveBeenCalledWith(token, true);
     });
 
     test('a verified token with the wrong audience is refused after verification', async () => {
