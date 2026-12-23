@@ -115,6 +115,23 @@ const PRICES_ON_PHOTO = Object.freeze(['tag', 'overlay']);
 const TEMPLATES_WITH_PRICE_ON_PHOTO = Object.freeze(['lookbook', 'drop', 'spotlight', 'boutique', 'dishbook', 'cafe']);
 // These list in words and have no photo to soften or hide.
 const TEMPLATES_WITHOUT_PHOTOS = Object.freeze(['tasting', 'departures', 'route', 'station', 'services', 'finder', 'pump_board', 'pump_ticket']);
+// The parts a storefront is built from: `components`, stored beside `styling`
+// for the same reason. Optional, needs a presentation, and only for the
+// verticals listed here. Every choice works with every template.
+const COMPONENTS_VERSION = 1;
+const COMPONENTS_CATEGORIES = Object.freeze(['RETAIL', 'FOOD_BEVERAGE']);
+const COMPONENTS_OPTIONS = Object.freeze({
+  header: Object.freeze(['compact', 'centered', 'split']),
+  banner: Object.freeze(['none', 'panorama', 'poster', 'collage']),
+  edge: Object.freeze(['straight', 'round', 'wave']),
+  body: Object.freeze(['paper', 'cream', 'midnight']),
+  type: Object.freeze(['modern', 'editorial', 'bold']),
+  categories: Object.freeze(['chips', 'photos', 'tiles']),
+  icons: Object.freeze(['outline', 'solid', 'colour']),
+  cards: Object.freeze(['rows', 'grid', 'shelf']),
+  action: Object.freeze(['circle', 'pill', 'bar']),
+});
+const COMPONENTS_FIELDS = Object.freeze(['version', ...Object.keys(COMPONENTS_OPTIONS)]);
 const PRODUCT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 // Control characters, line and paragraph separators, text-direction overrides,
 // and half surrogate pairs (which a jsonb column refuses).
@@ -287,6 +304,27 @@ function readStyling(value, presentation) {
   };
 }
 
+/** Why `value` is not a set of components this category can use, or null when it is one. */
+function componentsProblem(value, category) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'components must be an object, or null to clear it.';
+  if (Object.keys(value).some((field) => !COMPONENTS_FIELDS.includes(field))) return 'components has a field that is not supported.';
+  const missing = COMPONENTS_FIELDS.find((field) => !Object.prototype.hasOwnProperty.call(value, field));
+  if (missing) return `components.${missing} is required.`;
+
+  if (value.version !== COMPONENTS_VERSION) return `components.version must be ${COMPONENTS_VERSION}.`;
+  if (!COMPONENTS_CATEGORIES.includes(categoryKey(category))) return 'Storefront components are not available for this business category.';
+  for (const [field, allowed] of Object.entries(COMPONENTS_OPTIONS)) {
+    if (!allowed.includes(value[field])) return `components.${field} must be one of: ${allowed.join(', ')}.`;
+  }
+  return null;
+}
+
+/** Reading: the stored components, or null when there are none this store can use. */
+function readComponents(value, presentation, category) {
+  if (!presentation || componentsProblem(value, category)) return null;
+  return Object.fromEntries(COMPONENTS_FIELDS.map((field) => [field, value[field]]));
+}
+
 function invalidSave(message, code) {
   const error = new Error(message);
   error.code = code;
@@ -303,11 +341,14 @@ function invalidSave(message, code) {
  * `styling` follows the same rules (400 INVALID_STYLING), checked against the
  * presentation this save ends with. A stored styling that a newly chosen
  * template cannot use is dropped, and no presentation means no styling.
+ *
+ * `components` follows the same rules (400 INVALID_COMPONENTS), checked against
+ * the business category: no presentation means no components either.
  */
 function blueprintForSave(input, stored, category) {
   const raw = asPlainObject(input);
   const before = asPlainObject(stored);
-  let { presentation, styling } = raw;
+  let { presentation, styling, components } = raw;
   if (presentation === undefined) {
     presentation = before.presentation;
   } else if (presentation !== null) {
@@ -320,7 +361,13 @@ function blueprintForSave(input, stored, category) {
     const problem = stylingProblem(styling, readPresentation(presentation, category)?.template);
     if (problem) throw invalidSave(problem, 'INVALID_STYLING');
   }
-  return normalizeExperienceBlueprint({ ...raw, presentation, styling }, category);
+  if (components === undefined) {
+    components = before.components;
+  } else if (components !== null) {
+    const problem = componentsProblem(components, category);
+    if (problem) throw invalidSave(problem, 'INVALID_COMPONENTS');
+  }
+  return normalizeExperienceBlueprint({ ...raw, presentation, styling, components }, category);
 }
 
 function normalizeExperienceBlueprint(input, category) {
@@ -331,6 +378,7 @@ function normalizeExperienceBlueprint(input, category) {
   const preset = enumValue(raw.preset, [defaults.preset], defaults.preset);
   const presentation = readPresentation(raw.presentation, key);
   const styling = readStyling(raw.styling, presentation);
+  const components = readComponents(raw.components, presentation, key);
 
   return {
     schemaVersion: EXPERIENCE_BLUEPRINT_VERSION,
@@ -371,6 +419,7 @@ function normalizeExperienceBlueprint(input, category) {
     },
     ...(presentation ? { presentation } : {}),
     ...(styling ? { styling } : {}),
+    ...(components ? { components } : {}),
   };
 }
 
