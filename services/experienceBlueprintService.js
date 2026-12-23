@@ -98,6 +98,23 @@ const PRESENTATION_SELECTION_MAX = 12;
 const PRESENTATION_FIELDS = Object.freeze([
   'version', 'template', 'palette', 'heading', 'selection', 'media', 'density', 'showDescription',
 ]);
+// How the chosen template is drawn: `styling`, stored beside `presentation` and
+// never inside it, because clients made before it refuse an unknown field
+// there. Optional, and meaningless without a presentation.
+const STYLING_VERSION = 1;
+const STYLING_OPTIONS = Object.freeze({
+  price: Object.freeze(['aligned', 'below', 'tag', 'overlay']),
+  heading: Object.freeze(['editorial', 'clean', 'bold']),
+  label: Object.freeze(['plain', 'category', 'numbered']),
+  photo: Object.freeze(['original', 'soft', 'whole', 'hidden']),
+});
+const STYLING_FIELDS = Object.freeze(['version', ...Object.keys(STYLING_OPTIONS)]);
+// A tag or an overlay is drawn on the photo, so it needs a template that draws
+// one large enough, and a photo that is shown.
+const PRICES_ON_PHOTO = Object.freeze(['tag', 'overlay']);
+const TEMPLATES_WITH_PRICE_ON_PHOTO = Object.freeze(['lookbook', 'drop', 'spotlight', 'boutique', 'dishbook', 'cafe']);
+// These list in words and have no photo to soften or hide.
+const TEMPLATES_WITHOUT_PHOTOS = Object.freeze(['tasting', 'departures', 'route', 'station', 'services', 'finder']);
 const PRODUCT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 // Control characters, line and paragraph separators, text-direction overrides,
 // and half surrogate pairs (which a jsonb column refuses).
@@ -232,26 +249,78 @@ function readPresentation(value, category) {
 }
 
 /**
+ * Why `value` is not a styling `template` can use, or null when it is one.
+ * Without a template only the rules that need none are checked.
+ */
+function stylingProblem(value, template) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'styling must be an object, or null to clear it.';
+  if (Object.keys(value).some((field) => !STYLING_FIELDS.includes(field))) return 'styling has a field that is not supported.';
+  const missing = STYLING_FIELDS.find((field) => !Object.prototype.hasOwnProperty.call(value, field));
+  if (missing) return `styling.${missing} is required.`;
+
+  if (value.version !== STYLING_VERSION) return `styling.version must be ${STYLING_VERSION}.`;
+  for (const [field, allowed] of Object.entries(STYLING_OPTIONS)) {
+    if (!allowed.includes(value[field])) return `styling.${field} must be one of: ${allowed.join(', ')}.`;
+  }
+  const priceOnPhoto = PRICES_ON_PHOTO.includes(value.price);
+  if (value.photo === 'whole' && (priceOnPhoto || (template && !PRESENTATION_TEMPLATES.RETAIL.includes(template)))) return 'Whole photos require a Shop layout with the price outside the image.';
+  if (priceOnPhoto && value.photo === 'hidden') return `styling.price "${value.price}" needs a photo that is shown.`;
+  if (!template) return null;
+  if (priceOnPhoto && !TEMPLATES_WITH_PRICE_ON_PHOTO.includes(template)) {
+    return `styling.price "${value.price}" is not available for the ${template} template.`;
+  }
+  if (value.photo !== 'original' && TEMPLATES_WITHOUT_PHOTOS.includes(template)) {
+    return `styling.photo must be original for the ${template} template.`;
+  }
+  return null;
+}
+
+/** Reading: the stored styling, or null when there is none this presentation can use. */
+function readStyling(value, presentation) {
+  if (!presentation || stylingProblem(value, presentation.template)) return null;
+  return {
+    version: value.version,
+    price: value.price,
+    heading: value.heading,
+    label: value.label,
+    photo: value.photo,
+  };
+}
+
+function invalidSave(message, code) {
+  const error = new Error(message);
+  error.code = code;
+  error.statusCode = 400;
+  return error;
+}
+
+/**
  * Saving: the normalized blueprint to store in place of `stored`.
  * `presentation` left out keeps the stored one, because clients made before it
  * do not send it; null clears it; anything else must be valid or the save is
  * refused whole (400 INVALID_PRESENTATION).
+ *
+ * `styling` follows the same rules (400 INVALID_STYLING), checked against the
+ * presentation this save ends with. A stored styling that a newly chosen
+ * template cannot use is dropped, and no presentation means no styling.
  */
 function blueprintForSave(input, stored, category) {
   const raw = asPlainObject(input);
-  let { presentation } = raw;
+  const before = asPlainObject(stored);
+  let { presentation, styling } = raw;
   if (presentation === undefined) {
-    presentation = asPlainObject(stored).presentation;
+    presentation = before.presentation;
   } else if (presentation !== null) {
     const problem = presentationProblem(presentation, category);
-    if (problem) {
-      const error = new Error(problem);
-      error.code = 'INVALID_PRESENTATION';
-      error.statusCode = 400;
-      throw error;
-    }
+    if (problem) throw invalidSave(problem, 'INVALID_PRESENTATION');
   }
-  return normalizeExperienceBlueprint({ ...raw, presentation }, category);
+  if (styling === undefined) {
+    styling = before.styling;
+  } else if (styling !== null) {
+    const problem = stylingProblem(styling, readPresentation(presentation, category)?.template);
+    if (problem) throw invalidSave(problem, 'INVALID_STYLING');
+  }
+  return normalizeExperienceBlueprint({ ...raw, presentation, styling }, category);
 }
 
 function normalizeExperienceBlueprint(input, category) {
@@ -261,6 +330,7 @@ function normalizeExperienceBlueprint(input, category) {
   const raw = asPlainObject(input);
   const preset = enumValue(raw.preset, [defaults.preset], defaults.preset);
   const presentation = readPresentation(raw.presentation, key);
+  const styling = readStyling(raw.styling, presentation);
 
   return {
     schemaVersion: EXPERIENCE_BLUEPRINT_VERSION,
@@ -300,6 +370,7 @@ function normalizeExperienceBlueprint(input, category) {
       reducedMotionSafe: true,
     },
     ...(presentation ? { presentation } : {}),
+    ...(styling ? { styling } : {}),
   };
 }
 
