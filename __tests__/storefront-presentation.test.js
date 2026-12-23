@@ -44,7 +44,7 @@ const EXPECTED_TEMPLATES = {
     FOOD_BEVERAGE: ['dishbook', 'counter', 'tasting', 'combos', 'cafe', 'market'],
     HOSPITALITY: ['tower', 'villas', 'retreat'],
     LOGISTICS: ['departures', 'route', 'fleet'],
-    FUEL: ['station', 'services', 'finder'],
+    FUEL: ['station', 'services', 'finder', 'pump_board', 'pump_ticket'],
 };
 
 function lab({ category = 'RETAIL', experience = {} } = {}) {
@@ -322,7 +322,7 @@ const style = (changes = {}) => ({
     version: 1, price: 'below', heading: 'editorial', label: 'category', photo: 'soft', ...changes,
 });
 const PRICE_ON_PHOTO = ['lookbook', 'drop', 'spotlight', 'boutique', 'dishbook', 'cafe'];
-const NO_PHOTOS = ['tasting', 'departures', 'route', 'station', 'services', 'finder'];
+const NO_PHOTOS = ['tasting', 'departures', 'route', 'station', 'services', 'finder', 'pump_board', 'pump_ticket'];
 
 describe('styling: a save', () => {
     test('stores and returns the exact shape beside presentation, which stays as it was', async () => {
@@ -523,4 +523,22 @@ test('styling follows the same rules for the business profile copy', async () =>
     await expect(saveExperienceBlueprint(prisma, BIZ, { styling: style({ photo: 'blur' }) }))
         .rejects.toMatchObject({ code: 'INVALID_STYLING', statusCode: 400 });
     expect(await saveExperienceBlueprint(prisma, BIZ, { styling: null })).not.toHaveProperty('styling');
+});
+
+
+test('Fuel can switch pump journeys without changing the current public flow before publication', async () => {
+    const { get, save, publish, publicRead } = lab({ category: 'FUEL' });
+    const board = look({ template: 'pump_board', selection: [], heading: '' });
+    const ticket = { ...board, template: 'pump_ticket' };
+    expect((await save({ presentation: board })).status).toBe(200);
+    await publish();
+    await invalidateCache(BIZ);
+    expect((await publicRead()).body.data.presentation).toEqual(board);
+    expect((await get()).body.data.blueprint.presentation).toEqual(board);
+    expect((await save({ presentation: ticket })).status).toBe(200);
+    expect((await publicRead()).body.data.presentation).toEqual(board);
+    await publish();
+    await invalidateCache(BIZ);
+    expect((await publicRead()).body.data.presentation).toEqual(ticket);
+    expect((await get()).body.data.blueprint.presentation).toEqual(ticket);
 });
