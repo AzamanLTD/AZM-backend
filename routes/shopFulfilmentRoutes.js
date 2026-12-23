@@ -11,7 +11,7 @@
 //        the scanned QR names the order        orders.manage
 //   GET  /shop/fulfilment-settings              orders.view | orders.manage |
 //                                               retail.manage | storefront.manage
-//   PATCH /shop/fulfilment-settings {pickup?, delivery?}
+//   PATCH /shop/fulfilment-settings {pickup?, delivery?, deliveryPlan?: {inHouse, couriers}}
 //                                               retail.manage | storefront.manage
 //
 // Public, mounted at /api/storefront:
@@ -86,7 +86,7 @@ staff.post('/shop/orders/:orderId/handover', requirePermission(['orders.manage']
 
 
 staff.get('/shop/fulfilment-settings', requirePermission(['orders.view', 'orders.manage', 'retail.manage', 'storefront.manage']), handle(async (req, res) => {
-    res.json({ success: true, options: await service.readStoreOptions(prismaOf(req), req.businessProfileId) });
+    res.json({ success: true, options: await service.readStoreOptions(prismaOf(req), req.businessProfileId, true) });
 }));
 
 staff.patch('/shop/fulfilment-settings', requirePermission(['retail.manage', 'storefront.manage']), handle(async (req, res) => {

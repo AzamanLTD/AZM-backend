@@ -379,19 +379,46 @@ function storeFulfilmentOptions(business) {
     return pickup || delivery ? { pickup, delivery } : { pickup: true, delivery: false };
 }
 
+// Only store names of delivery services. Never put credentials, addresses or
+// personal rider details in businessMeta. Staff arrange collection manually.
+function deliveryPlan(plan) {
+    if (!plan || typeof plan.inHouse !== 'boolean' || !Array.isArray(plan.couriers) ||
+        plan.couriers.length > 2 || plan.couriers.some(name =>
+            typeof name !== 'string' || !name.trim() || name.length > 60 || /[\x00-\x1f]/.test(name))) {
+        fail(400, 'INVALID_DELIVERY_PLAN', 'Choose store riders or up to two delivery services.');
+    }
+    const couriers = plan.couriers.map(name => name.trim());
+    if ((!plan.inHouse && !couriers.length) ||
+        new Set(couriers.map(name => name.toLowerCase())).size !== couriers.length) {
+        fail(400, 'INVALID_DELIVERY_PLAN', 'Choose at least one delivery option and avoid duplicate services.');
+    }
+    return { inHouse: plan.inHouse, couriers };
+}
+
+function staffOptions(business) {
+    const options = storeFulfilmentOptions(business);
+    const plan = business?.businessMeta?.shopFulfilment?.deliveryPlan;
+    if (plan) {
+        try { options.deliveryPlan = deliveryPlan(plan); }
+        catch (error) { if (error.code !== 'INVALID_DELIVERY_PLAN') throw error; }
+    }
+    return options;
+}
+
 /** The store's own pickup/delivery switches, for the public and staff reads. */
-async function readStoreOptions(prisma, businessProfileId) {
+async function readStoreOptions(prisma, businessProfileId, staff = false) {
     const business = await prisma.businessProfile.findUnique({
         where: { id: String(businessProfileId) },
         select: { id: true, isSuspended: true, businessMeta: true },
     });
     if (!business || business.isSuspended) fail(404, 'STORE_NOT_FOUND', 'Store not found.');
-    return storeFulfilmentOptions(business);
+    return staff ? staffOptions(business) : storeFulfilmentOptions(business);
 }
 
 /** Staff turn pickup or delivery on or off. At least one stays on. */
 async function writeStoreOptions(prisma, businessProfileId, body) {
     const want = {};
+    if (body && Object.hasOwn(body, 'deliveryPlan')) want.deliveryPlan = deliveryPlan(body.deliveryPlan);
     for (const key of ['pickup', 'delivery']) {
         if (body && Object.prototype.hasOwnProperty.call(body, key)) {
             if (typeof body[key] !== 'boolean') fail(400, 'INVALID_OPTION', `${key} must be true or false.`);
@@ -403,12 +430,12 @@ async function writeStoreOptions(prisma, businessProfileId, body) {
         const [row] = await tx.$queryRaw`SELECT "businessMeta" FROM "BusinessProfile" WHERE "id" = ${businessProfileId} FOR UPDATE`;
         if (!row) fail(404, 'STORE_NOT_FOUND', 'Store not found.');
         const meta = row.businessMeta && typeof row.businessMeta === 'object' ? row.businessMeta : {};
-        const current = storeFulfilmentOptions({ businessMeta: meta });
+        const current = staffOptions({ businessMeta: meta });
         const next = { ...current, ...want };
         if (!next.pickup && !next.delivery) fail(409, 'FULFILMENT_NEEDS_ONE', 'Keep pickup or delivery on.');
         await tx.businessProfile.update({
             where: { id: businessProfileId },
-            data: { businessMeta: { ...meta, shopFulfilment: { pickup: next.pickup, delivery: next.delivery, updatedAt: new Date().toISOString() } } },
+            data: { businessMeta: { ...meta, shopFulfilment: { ...next, updatedAt: new Date().toISOString() } } },
         });
         return next;
     });
