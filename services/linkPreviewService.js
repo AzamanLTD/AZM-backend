@@ -19,16 +19,24 @@
 
 const logger = require('../src/config/logger');
 const crypto = require('crypto');
+const { safeWebFetch, checkUrl, RefusedUrlError } = require('./safeWebFetch');
+const { readPageMetadata, webUrlOrNull } = require('./pageMetadata');
 
 const CACHE_TTL_OK_MS     = 24 * 60 * 60 * 1000; // 24h for successful fetches
 const CACHE_TTL_FAIL_MS   = 60 * 60 * 1000;      //  1h for failures (retry sooner)
 const FETCH_TIMEOUT_MS    = 6000;                // hard 6s budget per URL
-const MAX_HTML_BYTES      = 256 * 1024;          // cap to head + meta region
+const MAX_HTML_BYTES      = 1024 * 1024;         // YouTube puts its metadata 830 KB into the page
 const USER_AGENT          = 'AzamanLinkPreviewBot/1.0 (+https://azaman.me)';
 
+const HTML_TYPES          = new Set(['text/html', 'application/xhtml+xml']);
+
+const isOk = (status) => status >= 200 && status < 300;
+
 class LinkPreviewService {
-    constructor(prisma) {
+    // `fetchOptions` lets a test stand in for the network (see safeWebFetch).
+    constructor(prisma, fetchOptions = {}) {
         this.prisma = prisma;
+        this._fetchOptions = fetchOptions;
     }
 
     // ── Public ────────────────────────────────────────────────────────────────
@@ -94,8 +102,9 @@ class LinkPreviewService {
 
     normaliseUrl(raw) {
         try {
-            const u = new URL(raw.trim());
-            if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+            // Refuses what may never be asked for (other schemes and ports, a
+            // password in the URL, a private address) before the cache is read.
+            const u = checkUrl(raw.trim());
             // Strip the most common tracking params so two paths that differ
             // only by analytics garbage hash to the same cache row.
             const trackingParams = [
@@ -124,8 +133,9 @@ class LinkPreviewService {
             url: row.url,
             title: row.title,
             description: row.description,
-            image: row.image,
-            favicon: row.favicon,
+            // Rows cached before only http(s) was stored are held to it too.
+            image: webUrlOrNull(row.image),
+            favicon: webUrlOrNull(row.favicon),
             siteName: row.siteName,
             status: row.status,
             fetchedAt: row.fetchedAt
@@ -133,114 +143,41 @@ class LinkPreviewService {
     }
 
     async _fetchMetadata(url) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+        let page;
         try {
-            const res = await fetch(url, {
-                method: 'GET',
-                redirect: 'follow',
+            page = await safeWebFetch(url, {
+                ...this._fetchOptions,
+                timeoutMs: FETCH_TIMEOUT_MS,
+                maxBytes: MAX_HTML_BYTES,
                 headers: {
                     'User-Agent': USER_AGENT,
                     'Accept': 'text/html,application/xhtml+xml',
                     'Accept-Language': 'en-US,en;q=0.5'
                 },
-                signal: controller.signal
+                wantsBody: (status, contentType) => isOk(status) && HTML_TYPES.has(contentType)
             });
-            if (!res.ok) {
-                return { status: res.status === 403 || res.status === 401 ? 'BLOCKED' : 'FAILED' };
-            }
-            const contentType = (res.headers.get('content-type') || '').toLowerCase();
-            if (!contentType.includes('html')) {
-                // Direct image / file URL — synthesise a minimal preview.
-                if (contentType.startsWith('image/')) {
-                    return {
-                        status: 'OK',
-                        image: url,
-                        siteName: this._hostFrom(url)
-                    };
-                }
-                return { status: 'FAILED' };
-            }
-
-            // Read up to MAX_HTML_BYTES to capture <head>; full body not needed.
-            const reader = res.body.getReader();
-            const decoder = new TextDecoder('utf-8', { fatal: false });
-            let html = '';
-            let total = 0;
-            // eslint-disable-next-line no-constant-condition
-            while (true) {
-                const { value, done } = await reader.read();
-                if (done) break;
-                total += value.byteLength;
-                html += decoder.decode(value, { stream: true });
-                if (total >= MAX_HTML_BYTES) {
-                    try { reader.cancel(); } catch (_) { /* swallow */ }
-                    break;
-                }
-            }
-
-            const meta = this._parseHtml(html, url);
-            return { status: 'OK', ...meta };
         } catch (err) {
-            if (err.name === 'AbortError') return { status: 'TIMEOUT' };
+            if (err.name === 'TimeoutError') return { status: 'TIMEOUT' };
+            // A refused address looks like any other failure to the caller, so
+            // the answer does not say what is on the private network. The log does.
+            if (err instanceof RefusedUrlError) {
+                logger.warn({ host: this._hostFrom(url), reason: err.message }, '[LinkPreview] address refused');
+            }
             return { status: 'FAILED', error: err.message };
-        } finally {
-            clearTimeout(timer);
         }
-    }
 
-    _parseHtml(html, baseUrl) {
-        const pick = (re) => {
-            const m = html.match(re);
-            return m ? this._decodeEntities(m[1].trim()) : null;
-        };
-
-        const ogTitle =
-            pick(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) ||
-            pick(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i);
-        const twTitle =
-            pick(/<meta[^>]+name=["']twitter:title["'][^>]+content=["']([^"']+)["']/i);
-        const docTitle = pick(/<title[^>]*>([^<]+)<\/title>/i);
-
-        const ogDesc =
-            pick(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i) ||
-            pick(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:description["']/i);
-        const twDesc =
-            pick(/<meta[^>]+name=["']twitter:description["'][^>]+content=["']([^"']+)["']/i);
-        const metaDesc =
-            pick(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i) ||
-            pick(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']/i);
-
-        const ogImg =
-            pick(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
-            pick(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
-        const twImg =
-            pick(/<meta[^>]+name=["']twitter:image["'][^>]+content=["']([^"']+)["']/i);
-
-        const siteName =
-            pick(/<meta[^>]+property=["']og:site_name["'][^>]+content=["']([^"']+)["']/i) ||
-            this._hostFrom(baseUrl);
-
-        const favicon =
-            pick(/<link[^>]+rel=["'](?:shortcut icon|icon|apple-touch-icon)["'][^>]+href=["']([^"']+)["']/i) ||
-            pick(/<link[^>]+href=["']([^"']+)["'][^>]+rel=["'](?:shortcut icon|icon|apple-touch-icon)["']/i);
-
-        return {
-            title: ogTitle || twTitle || docTitle,
-            description: ogDesc || twDesc || metaDesc,
-            image: this._absolutise(ogImg || twImg, baseUrl),
-            favicon: this._absolutise(favicon, baseUrl),
-            siteName
-        };
-    }
-
-    _absolutise(maybeRelative, baseUrl) {
-        if (!maybeRelative) return null;
-        try {
-            return new URL(maybeRelative, baseUrl).toString();
-        } catch (_) {
-            return null;
+        if (!isOk(page.status)) {
+            return { status: page.status === 403 || page.status === 401 ? 'BLOCKED' : 'FAILED' };
         }
+        if (page.body) {
+            const metadata = readPageMetadata(page.body.toString('utf8'), page.url);
+            return { status: 'OK', ...metadata, siteName: metadata.siteName || this._hostFrom(page.url) };
+        }
+        // Direct image URL — synthesise a minimal preview.
+        if (page.contentType.startsWith('image/')) {
+            return { status: 'OK', image: page.url, siteName: this._hostFrom(page.url) };
+        }
+        return { status: 'FAILED' };
     }
 
     _hostFrom(url) {
@@ -249,17 +186,6 @@ class LinkPreviewService {
         } catch (_) {
             return null;
         }
-    }
-
-    _decodeEntities(s) {
-        if (!s) return s;
-        return s
-            .replace(/&amp;/g, '&')
-            .replace(/&lt;/g, '<')
-            .replace(/&gt;/g, '>')
-            .replace(/&quot;/g, '"')
-            .replace(/&#39;/g, "'")
-            .replace(/&nbsp;/g, ' ');
     }
 }
 

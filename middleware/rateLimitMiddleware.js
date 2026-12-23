@@ -381,6 +381,20 @@ const e2eeBundleOpts = _opts({
 });
 const e2eeBundleLimiter = _countOnce('e2eeBundle', _failSafe('E2EE bundle', _tier('e2eeBundle', rateLimit(e2eeBundleOpts)), e2eeBundleOpts));
 
+// ── LINK PREVIEWS: 20 per minute per person ──────────────────────────────────
+// Each preview can make this server open a connection to an address the person
+// chose, so asking is bounded more tightly than the general limit. The app asks
+// once per link sent. FAIL-SAFE: an unavailable store must not turn this into
+// an unlimited fetcher.
+const linkPreviewOpts = _opts({
+    windowMs: 60_000,
+    max: 20,
+    prefix: 'rl:link-preview:',
+    keyGenerator: _personKey,
+    message: 'Too many link previews. Please wait a moment.',
+});
+const linkPreviewLimiter = _countOnce('linkPreview', _failSafe('Link preview', _tier('linkPreview', rateLimit(linkPreviewOpts)), linkPreviewOpts));
+
 // ── RIDE SEAT HOLDS: 20 per 10 minutes per person ─────────────────────────────
 // A seat hold keeps seats from everyone else for a few minutes, so holding
 // is bounded per person (a passenger picking seats needs a handful). FAIL-SAFE
@@ -469,6 +483,7 @@ module.exports = {
     webhookLimiter,
     strictLimiter,
     e2eeBundleLimiter,
+    linkPreviewLimiter,
     seatHoldLimiter,
     counterHoldAgentLimiter,
     counterHoldPassengerLimiter,
