@@ -542,3 +542,266 @@ test('Fuel can switch pump journeys without changing the current public flow bef
     expect((await publicRead()).body.data.presentation).toEqual(ticket);
     expect((await get()).body.data.blueprint.presentation).toEqual(ticket);
 });
+
+// =============================================================================
+// blueprint.components: the parts the storefront is built from. Beside
+// presentation and styling, for Shop and Eat only.
+// =============================================================================
+const parts = (changes = {}) => ({
+    version: 1,
+    header: 'centered',
+    banner: 'panorama',
+    edge: 'wave',
+    body: 'cream',
+    type: 'editorial',
+    categories: 'photos',
+    icons: 'colour',
+    cards: 'grid',
+    action: 'pill',
+    ...changes,
+});
+const PART_OPTIONS = {
+    header: ['compact', 'centered', 'split'],
+    banner: ['none', 'panorama', 'poster', 'collage'],
+    edge: ['straight', 'round', 'wave'],
+    body: ['paper', 'cream', 'midnight'],
+    type: ['modern', 'editorial', 'bold'],
+    categories: ['chips', 'photos', 'tiles'],
+    icons: ['outline', 'solid', 'colour'],
+    cards: ['rows', 'grid', 'shelf'],
+    action: ['circle', 'pill', 'bar'],
+};
+const full = (changes = {}) => ({ presentation: look(), styling: style(), components: parts(), ...changes });
+
+describe('components: a save', () => {
+    test('stores and returns the exact shape beside presentation and styling, which stay as they were', async () => {
+        const { get, save, stored } = lab();
+        const res = await save(full());
+        expect(res.status).toBe(200);
+        for (const blueprint of [res.body.data, stored(), (await get()).body.data.blueprint]) {
+            expect(blueprint).toMatchObject(full());
+            expect(blueprint.components).toEqual(parts());
+        }
+    });
+
+    test.each(['RETAIL', 'FOOD_BEVERAGE'])('%s takes every choice with every template', async (category) => {
+        const { save } = lab({ category });
+        for (const template of EXPECTED_TEMPLATES[category]) {
+            for (const [field, values] of Object.entries(PART_OPTIONS)) {
+                for (const value of values) {
+                    const components = parts({ [field]: value });
+                    const res = await save({ presentation: look({ template }), components });
+                    expect([template, field, res.status, res.body.data?.components]).toEqual([template, field, 200, components]);
+                }
+            }
+        }
+    });
+
+    test.each(['HOSPITALITY', 'LOGISTICS', 'FUEL', 'TECHNOLOGY'])('%s has no components: sent ones are refused, null and none are fine', async (category) => {
+        const { save, state } = lab({ category });
+        const template = EXPECTED_TEMPLATES[category]?.[0];
+        const presentation = template ? look({ template }) : undefined;
+        const res = await save({ presentation, components: parts() });
+        expect([res.status, res.body.code]).toEqual([400, 'INVALID_COMPONENTS']);
+        expect(state.writes).toBe(0);
+        for (const components of [null, undefined]) {
+            const saved = await save({ presentation, components });
+            expect(saved.status).toBe(200);
+            expect(saved.body.data).not.toHaveProperty('components');
+        }
+    });
+
+    const without = (field) => { const value = parts(); delete value[field]; return value; };
+    test.each([
+        ...Object.keys(parts()).map((field) => [`no ${field}`, without(field)]),
+        ...Object.keys(PART_OPTIONS).map((field) => [`an unknown ${field}`, parts({ [field]: 'constructor' })]),
+        ['an array', []],
+        ['a string', JSON.stringify(parts())],
+        ['false', false],
+        ['an empty object', {}],
+        ['an extra field', { ...parts(), css: 'color:red' }],
+        ['another version', parts({ version: 2 })],
+        ['a text version', parts({ version: '1' })],
+        ['a list as banner', parts({ banner: ['poster'] })],
+        ['null as cards', parts({ cards: null })],
+        ['another spelling of colour', parts({ icons: 'color' })],
+    ])('refuses %s and changes nothing', async (_name, components) => {
+        const before = full();
+        const { save, state, stored } = lab({ experience: before });
+        // With a template, with the stored one, and while clearing the template.
+        for (const presentation of [look({ template: 'drop' }), undefined, null]) {
+            const res = await save({ motion: { tempo: 'QUICK' }, presentation, components });
+            expect([res.status, res.body.code]).toEqual([400, 'INVALID_COMPONENTS']);
+        }
+        expect(state.writes).toBe(0);
+        expect(stored()).toEqual(before);
+    });
+
+    test('components inside presentation or styling are refused', async () => {
+        const { save, state } = lab();
+        expect((await save({ presentation: { ...look(), components: parts() } })).body.code).toBe('INVALID_PRESENTATION');
+        expect((await save({ presentation: look(), styling: { ...style(), components: parts() } })).body.code).toBe('INVALID_STYLING');
+        expect(state.writes).toBe(0);
+    });
+
+    test('null clears components only, and a later save without them does not bring them back', async () => {
+        const { save, stored } = lab({ experience: full() });
+        const res = await save({ components: null });
+        expect(res.status).toBe(200);
+        expect(res.body.data).not.toHaveProperty('components');
+        await save({ motion: { tempo: 'QUICK' } });
+        expect(stored()).not.toHaveProperty('components');
+        expect(stored()).toMatchObject({ presentation: look(), styling: style() });
+    });
+
+    test('clearing styling keeps components', async () => {
+        const { save, stored } = lab({ experience: full() });
+        expect((await save({ styling: null })).status).toBe(200);
+        expect(stored()).not.toHaveProperty('styling');
+        expect(stored().components).toEqual(parts());
+    });
+
+    test('no presentation removes components, sent or stored', async () => {
+        const cleared = lab({ experience: full() });
+        expect((await cleared.save({ presentation: null })).body.data).not.toHaveProperty('components');
+        await cleared.save({ presentation: look() });
+        expect(cleared.stored()).not.toHaveProperty('components');
+
+        const none = lab();
+        const res = await none.save({ components: parts() });
+        expect(res.status).toBe(200);
+        expect(res.body.data).not.toHaveProperty('components');
+        expect(none.stored()).not.toHaveProperty('components');
+    });
+});
+
+describe('components: clients made before them', () => {
+    test.each([
+        ['none of the keys', {}],
+        ['only presentation', { presentation: look({ template: 'aisles' }) }],
+        ['presentation and styling', { presentation: look({ template: 'boutique' }), styling: style({ price: 'tag' }) }],
+    ])('one that sends %s keeps the stored components', async (_name, body) => {
+        const { save, stored } = lab({ experience: full() });
+        const res = await save({ motion: { tempo: 'QUICK' }, ...body });
+        expect(res.status).toBe(200);
+        expect(res.body.data.components).toEqual(parts());
+        expect(stored()).toMatchObject({ ...body, components: parts(), motion: { tempo: 'QUICK' } });
+    });
+
+    test('a store that never chose components has no components key anywhere', async () => {
+        const { get, save, publish, publicRead } = lab({ experience: { presentation: look(), styling: style() } });
+        const read = (await get()).body.data;
+        expect(read.blueprint).not.toHaveProperty('components');
+        expect(read.defaults).not.toHaveProperty('components');
+        expect((await save({ motion: { tempo: 'QUICK' } })).body.data).not.toHaveProperty('components');
+        await publish();
+        const { data } = (await publicRead()).body;
+        expect(data).not.toHaveProperty('components');
+        expect(data).toMatchObject({ presentation: look(), styling: style() });
+    });
+});
+
+describe('components: a business that changes category', () => {
+    test('to one without components: they are not read, and the next save drops them', async () => {
+        const { business, get, save, stored } = lab({ experience: full() });
+        business.category = 'HOSPITALITY';
+        expect((await get()).body.data.blueprint).not.toHaveProperty('components');
+        const res = await save({ presentation: look({ template: 'tower' }) });
+        expect(res.status).toBe(200);
+        expect(res.body.data).not.toHaveProperty('components');
+        expect(stored()).not.toHaveProperty('components');
+        business.category = 'RETAIL';
+        expect((await save({ presentation: look() })).body.data).not.toHaveProperty('components');
+    });
+
+    test('from Shop to Eat: hidden until an Eat template is chosen, then kept, as styling is', async () => {
+        const { business, get, save, stored } = lab({ experience: full() });
+        business.category = 'FOOD_BEVERAGE';
+        const { blueprint } = (await get()).body.data;
+        for (const key of ['presentation', 'styling', 'components']) expect(blueprint).not.toHaveProperty(key);
+        expect((await save({ presentation: look({ template: 'dishbook' }) })).status).toBe(200);
+        expect(stored()).toMatchObject({ styling: style(), components: parts() });
+    });
+
+    test('from Shop to Eat: a save that chooses no Eat template drops them', async () => {
+        const { business, save, stored } = lab({ experience: full() });
+        business.category = 'FOOD_BEVERAGE';
+        expect((await save({ motion: { tempo: 'QUICK' } })).status).toBe(200);
+        for (const key of ['presentation', 'styling', 'components']) expect(stored()).not.toHaveProperty(key);
+    });
+
+    test('customers stop seeing published components once the category has none', async () => {
+        const { business, save, publish, publicRead } = lab();
+        await save(full());
+        await publish();
+        expect((await publicRead()).body.data.components).toEqual(parts());
+        business.category = 'LOGISTICS';
+        await invalidateCache(BIZ);
+        const read = await publicRead();
+        expect(read.status).toBe(200);
+        expect(read.body.data).not.toHaveProperty('components');
+    });
+});
+
+describe('components: public reads', () => {
+    test.each([
+        ['an extra field', look(), { ...parts(), html: '<b>x</b>' }],
+        ['a missing field', look(), { version: 1, header: 'split' }],
+        ['not an object', look(), 'bold'],
+        ['another version', look(), parts({ version: 2 })],
+        ['an unknown choice', look(), parts({ cards: 'masonry' })],
+        ['no presentation', undefined, parts()],
+    ])('stored ones that are invalid (%s) are left out of the editor and public reads', async (_name, presentation, components) => {
+        const { get, publish, publicRead } = lab({ experience: { motion: { tempo: 'QUICK' }, presentation, components } });
+        const { blueprint } = (await get()).body.data;
+        await publish();
+        const read = await publicRead();
+        expect(read.status).toBe(200);
+        for (const data of [blueprint, read.body.data]) {
+            expect(data).not.toHaveProperty('components');
+            expect(data.presentation).toEqual(presentation);
+            expect(data.motion.tempo).toBe('QUICK');
+        }
+    });
+
+    test('customers see components only once published, and the reopened draft keeps them', async () => {
+        const { prisma, state, get, save, publish, publicRead } = lab();
+        await save(full());
+        expect((await publicRead()).status).toBe(404);
+        await publish();
+        expect(state.versions[0].layoutJson.experience.components).toEqual(parts());
+        expect((await publicRead()).body.data.components).toEqual(parts());
+        expect((await renderStorefront(prisma, BIZ)).experience.components).toEqual(parts());
+
+        // The publish removed the draft; the editor reopens the published one.
+        expect((await get()).body.data.blueprint).toMatchObject(full());
+
+        const next = parts({ banner: 'collage', body: 'midnight' });
+        await save({ components: next });
+        expect((await publicRead()).body.data.components).toEqual(parts());
+        await publish();
+        await invalidateCache(BIZ); // as the publish route does
+        expect((await publicRead()).body.data.components).toEqual(next);
+
+        await get();
+        await save({ components: null });
+        await publish();
+        await invalidateCache(BIZ);
+        const { data } = (await publicRead()).body;
+        expect(data).not.toHaveProperty('components');
+        expect(data).toMatchObject({ presentation: look(), styling: style() });
+    });
+});
+
+test('components follow the same rules for the business profile copy', async () => {
+    const row = { id: BIZ, category: 'RETAIL', businessMeta: { experienceBlueprint: full() } };
+    const tx = {
+        $queryRaw: jest.fn(async () => [row]),
+        businessProfile: { update: jest.fn(async ({ data }) => Object.assign(row, data)) },
+    };
+    const prisma = { $transaction: (fn) => fn(tx) };
+    expect((await saveExperienceBlueprint(prisma, BIZ, {})).components).toEqual(parts());
+    await expect(saveExperienceBlueprint(prisma, BIZ, { components: parts({ edge: 'zigzag' }) }))
+        .rejects.toMatchObject({ code: 'INVALID_COMPONENTS', statusCode: 400 });
+    expect(await saveExperienceBlueprint(prisma, BIZ, { components: null })).not.toHaveProperty('components');
+});
