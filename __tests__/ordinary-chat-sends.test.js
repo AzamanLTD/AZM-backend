@@ -168,6 +168,12 @@ describe.each(RICH_PATHS)('%s keeps what people attach', (_name, send) => {
         expect(r.emitted[0].payload).toEqual(expect.objectContaining(reply));
     });
 
+    test.each(['BoysClub-01','BoysClub-30','ResistanceDog-01','ResistanceDog-27'])('keeps the animated pack identifier %s',async id=>{
+        const sticker = {stickerAssetPath:'assets/stickers/packs/'+id+'.tgs',stickerIsAnimated:true};
+        const r=await send({type:'STICKER',...sticker});
+        expect(r.created[0]).toEqual(expect.objectContaining(sticker));
+        expect(r.emitted[0].payload).toEqual(expect.objectContaining(sticker));
+    });
     test('a sticker keeps its asset', async () => {
         const sticker = { stickerAssetPath: 'assets/stickers/wave.png', stickerIsAnimated: true };
         const r = await send({ type: 'STICKER', ...sticker });
@@ -178,6 +184,7 @@ describe.each(RICH_PATHS)('%s keeps what people attach', (_name, send) => {
 
     test.each([
         ['an image with no file', { type: 'IMAGE', content: 'x' }],
+        ['a missing pack entry', {type:'STICKER',stickerAssetPath:'assets/stickers/packs/ResistanceDog-28.tgs'}],
         ['an external sticker', { type: 'STICKER', stickerAssetPath: 'https://example.org/remote.json' }],
         ['an unrelated asset', { type: 'STICKER', stickerAssetPath: 'assets/other.png' }],
         ['a sticker with an external file', { type: 'STICKER', stickerAssetPath: 'assets/stickers/static/wave.png', mediaUrl: 'https://example.org/art' }],

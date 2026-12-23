@@ -87,6 +87,13 @@ async function forward({ from = 'direct', to = 'direct', type = 'TEXT', fields =
 const ROUTES = [['direct', 'direct'], ['direct', 'group'], ['group', 'direct'], ['group', 'group']];
 
 describe.each(ROUTES)('%s to %s', (from, to) => {
+    test.each(['BoysClub-30', 'ResistanceDog-27'])('forwarding %s preserves the pack and motion',async id=>{
+        const fields={content:'',stickerAssetPath:'assets/stickers/packs/'+id+'.tgs',stickerIsAnimated:true};
+        const {status,creates,row}=await forward({from,to,type:'STICKER',fields});
+        expect(status).toBe(200);
+        expect(creates).toHaveLength(1);
+        expect(row).toMatchObject(fields);
+    });
     test.each(Object.keys(PAYLOADS))('%s keeps its type and every field it had', async (type) => {
         const { status, creates, row } = await forward({ from, to, type, fields: PAYLOADS[type] });
         expect(status).toBe(200);

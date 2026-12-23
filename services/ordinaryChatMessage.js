@@ -37,6 +37,8 @@ function ordinaryType(raw) {
 const personalStickers = new Set([
     ...['wave', 'laugh', 'cool', 'sad', 'thumbsup', 'fire'].map(id => `assets/stickers/static/${id}.png`),
     ...['confetti', 'clap', 'heart', 'money'].map(id => `assets/stickers/animated/${id}.json`),
+    ...[['BoysClub', 30], ['ResistanceDog', 27]].flatMap(([pack, count]) =>
+        Array.from({ length: count }, (_, i) => 'assets/stickers/packs/' + pack + '-' + String(i + 1).padStart(2, '0') + '.tgs')),
     'assets/stickers/wave.png', 'assets/stickers/wave.json',
 ]);
 const knownSticker = path => personalStickers.has(path);
