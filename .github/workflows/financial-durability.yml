@@ -266,6 +266,10 @@ jobs:
         run: node infra/install-booking-expiry-overlay.js
       - name: Install account deletion overlay
         run: node infra/install-account-deletion-overlay.js
+      # The app migrations no other installer applies. After db push the tables
+      # are already there, so every one is skipped.
+      - name: Install app schema overlay
+        run: node infra/install-app-schema-overlay.js
 
       - name: Install inventory restock authority
         run: node infra/install-inventory-restock-overlay.js

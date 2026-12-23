@@ -316,6 +316,10 @@ jobs:
         # Account deletion: the AccountDeletionRequest and AccountDeletionSetting tables.
         # Mirrors the release chain, after the overlays above.
         run: node infra/install-account-deletion-overlay.js
+      # The app migrations no other installer applies. After db push the tables
+      # are already there, so every one is skipped.
+      - name: Install app schema overlay
+        run: node infra/install-app-schema-overlay.js
 
       - name: Install provider-observation claim (§WP-I cross-path single use)
         run: node infra/install-provider-observation-claim.js
@@ -326,11 +330,6 @@ jobs:
         # installers and never `prisma migrate deploy`. Without it app-unlock
         # TOTP fails closed (503). Idempotent; mirrors the release chain.
         run: node infra/install-app-unlock-totp-claim.js
-
-      # The app migrations no other installer applies. After db push the tables
-      # are already there, so every one is skipped.
-      - name: Install app schema overlay
-        run: node infra/install-app-schema-overlay.js
 
       # §WP-H: verifies the authority boundary and provisions NOTHING.
       # Absent boundary exits 0 (un-split DB cannot be enforced);
