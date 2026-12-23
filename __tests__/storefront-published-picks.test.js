@@ -6,12 +6,12 @@ const request = require('supertest');
 const prices = require('../services/businessPriceService');
 const router = require('../routes/storefrontRoutes');
 
-function shop({ length = 50, tiles, published = true } = {}) {
+function shop({ length = 50, tiles, experience, published = true } = {}) {
   const first = Array.from({ length }, (_, i) => ({ id: 'p' + i, stockQty: null }));
   const pick = { id: 'p73', stockQty: 0, isAvailable: true };
   const read = jest.fn(async ({ where, take }) => where.id
     ? [pick].filter(p => where.id.in.includes(p.id)) : first.slice(0, take));
-  const layout = jest.fn(async () => published ? { id: 'layout', layoutJson: { tiles } } : null);
+  const layout = jest.fn(async () => published ? { id: 'layout', layoutJson: { tiles, experience } } : null);
   const app = express();
   app.set('prisma', {
     businessProduct: { findMany: read },
@@ -63,4 +63,19 @@ test('bound each section and the overall extra response', async () => {
   expect(extra.take).toBe(50);
   expect(extra.where.id.in).toHaveLength(50);
   expect(extra.where.id.in).not.toContain('0-12');
+});
+
+test('an item banner can reference an active product beyond the first page', async () => {
+  const sections = {
+    version: 1, flow: 'rail', price: 'below', paper: null, accent: null,
+    blocks: [
+      ...['banner', 'categories', 'products'].map(kind => ({ kind, id: kind })),
+      { kind: 'feature', id: 'f1', productId: 'p73', fill: '#ffffff', sticker: null, x: 50, y: 50, size: 100, opacity: 100, blur: 0 },
+    ],
+  };
+  const { get, read } = shop({ experience: { sections } });
+  const { body: { data } } = await get();
+  expect(data.collectionProducts[0].id).toBe('p73');
+  expect(read.mock.calls[1][0].where.businessProfileId).toBe('shop');
+  expect(read.mock.calls[1][0].select.calorieCount).toBe(true);
 });

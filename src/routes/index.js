@@ -209,6 +209,7 @@ function mountRoutes(app, {
     // own URL. No client calls it. Mount it again only with the business
     // resolved from the caller (resolveBusinessActor) and a permission.
     app.use('/api/qr', generalLimiter, require('../../routes/qrRoutes'));
+    app.use('/api/storefront/stickers/fluent-v1', generalLimiter, require('../../routes/studioStickerRoutes'));
     app.use('/api/storefront', generalLimiter, require('../../routes/storefrontCheckoutReadinessRoutes'));
     app.use('/api/storefront', generalLimiter, require('../../routes/storefrontCheckoutIntegrityRoutes'));
     app.use('/api/storefront', generalLimiter, require('../../routes/storefrontExperienceRoutes'));

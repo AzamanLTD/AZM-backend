@@ -118,6 +118,7 @@ const TEMPLATES_WITHOUT_PHOTOS = Object.freeze(['tasting', 'departures', 'route'
 // The parts a storefront is built from: `components`, stored beside `styling`
 // for the same reason. Optional, needs a presentation, and only for the
 // verticals listed here. Every choice works with every template.
+const { validSections } = require('./storefrontSections');
 const COMPONENTS_VERSION = 1;
 const COMPONENTS_CATEGORIES = Object.freeze(['RETAIL', 'FOOD_BEVERAGE']);
 const COMPONENTS_OPTIONS = Object.freeze({
@@ -367,7 +368,11 @@ function blueprintForSave(input, stored, category) {
     const problem = componentsProblem(components, category);
     if (problem) throw invalidSave(problem, 'INVALID_COMPONENTS');
   }
-  return normalizeExperienceBlueprint({ ...raw, presentation, styling, components }, category);
+  const sections = raw.sections === undefined ? before.sections : raw.sections;
+  if (raw.sections != null && (!validSections(sections) || !readComponents(components, readPresentation(presentation, category), category))) {
+    throw invalidSave('Sections require a valid component page and supported settings.', 'INVALID_SECTIONS');
+  }
+  return normalizeExperienceBlueprint({ ...raw, presentation, styling, components, sections }, category);
 }
 
 function normalizeExperienceBlueprint(input, category) {
@@ -420,6 +425,7 @@ function normalizeExperienceBlueprint(input, category) {
     ...(presentation ? { presentation } : {}),
     ...(styling ? { styling } : {}),
     ...(components ? { components } : {}),
+    ...(components && validSections(raw.sections) ? { sections: raw.sections } : {}),
   };
 }
 
