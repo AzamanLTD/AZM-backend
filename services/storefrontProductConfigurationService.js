@@ -1,5 +1,6 @@
 'use strict';
 
+const { parseGhsDecimal, BusinessPriceError } = require('./businessPriceService');
 const { Prisma } = require('@prisma/client');
 
 function numeric(value) {
@@ -76,7 +77,11 @@ function normalizeSelectionValue(value) {
   return String(value).split(',').map(item => item.trim()).filter(Boolean);
 }
 
-function selectionNames(selected) {
+function selectionNames(selected, group) {
+  // A variant has one choice. A comma inside its exact name is not a separator.
+  if (typeof selected === 'string' && group && group.options.some(o => o.name === selected.trim())) {
+    return [selected.trim()];
+  }
   return normalizeSelectionValue(selected);
 }
 
@@ -99,7 +104,7 @@ function validateConfiguredProduct(product, selected) {
 
   for (const group of variants) {
     const isSizeGroup = group.name.toLowerCase() === 'size';
-    const chosen = selectionNames(selection[group.name] ?? (isSizeGroup ? selection.size : selection.variant));
+    const chosen = selectionNames(selection[group.name] ?? (isSizeGroup ? selection.size : selection.variant), group);
     if (group.required && chosen.length !== 1) return { error: `Variant option ${group.name} must be selected.` };
     if (!group.required && chosen.length === 0) continue;
     if (chosen.length > 1) return { error: `Variant option ${group.name} allows one selection.` };
@@ -129,7 +134,7 @@ function configuredPriceComponents(product, selected) {
 
   for (const group of normalizeVariantGroups(product.variants)) {
     const isSizeGroup = group.name.toLowerCase() === 'size';
-    const chosen = selectionNames(selection[group.name] ?? (isSizeGroup ? selection.size : selection.variant));
+    const chosen = selectionNames(selection[group.name] ?? (isSizeGroup ? selection.size : selection.variant), group);
     if (!chosen.length) continue;
     const option = group.options.find(candidate => candidate.name === chosen[0]);
     if (option) parts.push(dec(option.priceDeltaText ?? option.priceDelta));
@@ -162,7 +167,7 @@ function normalizedSelection(product, selected) {
   const result = {};
   for (const group of normalizeVariantGroups(product.variants)) {
     const isSizeGroup = group.name.toLowerCase() === 'size';
-    const chosen = selectionNames(input[group.name] ?? (isSizeGroup ? input.size : input.variant));
+    const chosen = selectionNames(input[group.name] ?? (isSizeGroup ? input.size : input.variant), group);
     if (chosen.length) result[group.name] = chosen[0];
   }
   for (const group of normalizeModifierGroups(product.modifierGroups)) {
@@ -178,7 +183,7 @@ function selectedOptions(product, selected) {
   const picked = [];
   for (const group of normalizeVariantGroups(product.variants)) {
     const isSizeGroup = group.name.toLowerCase() === 'size';
-    const chosen = selectionNames(selection[group.name] ?? (isSizeGroup ? selection.size : selection.variant));
+    const chosen = selectionNames(selection[group.name] ?? (isSizeGroup ? selection.size : selection.variant), group);
     if (!chosen.length) continue;
     const option = group.options.find(candidate => candidate.name === chosen[0]);
     if (option) picked.push(option);
@@ -221,7 +226,12 @@ function selectedGhsDeltas(product, selected) {
   const deltas = [];
   for (const option of selectedOptions(product, selected)) {
     if (option.priceDeltaGhs != null) {
-      deltas.push(dec(option.priceDeltaGhs));
+      try {
+        deltas.push(parseGhsDecimal(option.priceDeltaGhs, { field: 'priceDeltaGhs', allowNegative: true }));
+      } catch (error) {
+        if (!(error instanceof BusinessPriceError)) throw error;
+        return { error: 'GHS_OPTION_PRICE_UNAVAILABLE', option: option.name };
+      }
     } else if (!dec(option.priceDeltaText ?? option.priceDelta).isZero()) {
       return { error: 'GHS_OPTION_PRICE_UNAVAILABLE', option: option.name };
     }

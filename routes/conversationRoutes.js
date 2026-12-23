@@ -29,6 +29,7 @@ const logger = require('../src/config/logger');
 const { Prisma } = require('@prisma/client');
 const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
+const { carriesSticker, STICKER_REFUSAL } = require('../services/ordinaryChatMessage');
 const { ConversationMoneyService } = require('../services/conversationMoneyService');
 const { requireKyc } = require('../middleware/requireKyc');
 const { require2FA } = require('../middleware/require2FA');
@@ -165,6 +166,11 @@ router.post('/:conversationId/messages', protectActive, moneySendGate, async (re
         const check = await _verifyParticipant(prisma, conversationId, userId);
         if (!check.ok) return res.status(check.status).json({ success: false, message: check.message });
         const { conv } = check;
+
+        // Trade and business chats take no stickers.
+        if (conv.type !== 'PERSONAL' && carriesSticker(req.body)) {
+            return res.status(400).json({ success: false, ...STICKER_REFUSAL });
+        }
 
         // ── E2EE message (r40): the server relays an opaque ciphertext
         // envelope and persists NO plaintext (docs/e2ee-protocol.md §8).

@@ -15,6 +15,8 @@
 
 const logger = require('../src/config/logger');
 const { pushDirectMessage, pushGroupMessage } = require('../services/chatOfflinePush');
+const { STICKER_REFUSAL, knownSticker } = require('../services/ordinaryChatMessage');
+const { StarsUnavailable, toggleStar, withOwnStars, listStarred } = require('../services/messageStarService');
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -141,7 +143,7 @@ exports.searchMessages = async (req, res) => {
                 take: 50,
             });
 
-            for (const msg of dmResults) {
+            for (const msg of await withOwnStars(prisma, 'direct', userId, dmResults)) {
                 results.push(formatMsg(msg, 'direct',
                     msg.sender?.displayName || msg.sender?.username || 'Unknown',
                     msg.sender?.profilePictureUrl));
@@ -181,7 +183,7 @@ exports.searchMessages = async (req, res) => {
                     take: 50,
                 });
 
-                for (const msg of gmResults) {
+                for (const msg of await withOwnStars(prisma, 'group', userId, gmResults)) {
                     results.push(formatMsg(msg, 'group',
                         msg.sender?.displayName || msg.sender?.username || 'Unknown',
                         msg.sender?.profilePictureUrl));
@@ -252,7 +254,7 @@ exports.togglePin = async (req, res) => {
 
 /**
  * PATCH /api/messages/:context/:id/star
- * Toggles star status on a message.
+ * Toggles the caller's own star on a message. Nobody else is told or shown it.
  */
 exports.toggleStar = async (req, res) => {
     try {
@@ -275,19 +277,16 @@ exports.toggleStar = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Message not found or unauthorized' });
         }
 
-        const model = getModel(context, prisma);
-        const newStarState = !msg.isStarred;
+        const isStarred = await toggleStar(prisma, context, userId, msg.id);
+        if (isStarred === null) {
+            return res.status(404).json({ success: false, message: 'Message not found or unauthorized' });
+        }
 
-        const updated = await model.update({
-            where: { id },
-            data: { isStarred: newStarState },
-        });
-
-        return res.json({
-            success: true,
-            data: { id: updated.id, isStarred: updated.isStarred },
-        });
+        return res.json({ success: true, data: { id: msg.id, isStarred } });
     } catch (err) {
+        if (err instanceof StarsUnavailable) {
+            return res.status(503).json({ success: false, code: err.code, message: err.message });
+        }
         logger.error({ err }, '[messageActionController] toggleStar failed');
         return res.status(500).json({ success: false, message: 'Failed to toggle star' });
     }
@@ -297,7 +296,7 @@ exports.toggleStar = async (req, res) => {
 
 /**
  * GET /api/messages/starred
- * Returns all starred messages for the authenticated user across all conversations.
+ * Returns the messages the caller starred, in the conversations they can still read.
  */
 exports.getStarredMessages = async (req, res) => {
     try {
@@ -306,10 +305,9 @@ exports.getStarredMessages = async (req, res) => {
         const results = [];
 
         // Starred DirectMessages
-        const dmStarred = await prisma.directMessage.findMany({
+        const dmStarred = await listStarred(prisma, 'direct', userId, {
             where: {
                 AND: [
-                    { isStarred: true },
                     { OR: [{ senderId: userId }, { receiverId: userId }] },
                     { deletedAt: null },
                 ],
@@ -344,10 +342,9 @@ exports.getStarredMessages = async (req, res) => {
         const groupIds = memberships.map(m => m.groupId);
 
         if (groupIds.length > 0) {
-            const gmStarred = await prisma.groupMessage.findMany({
+            const gmStarred = await listStarred(prisma, 'group', userId, {
                 where: {
                     AND: [
-                        { isStarred: true },
                         { groupId: { in: groupIds } },
                         { deletedAt: null },
                     ],
@@ -377,21 +374,18 @@ exports.getStarredMessages = async (req, res) => {
             }
         }
 
-        // r36 — Starred trade-context Messages. The star action could set
-        // isStarred on Message rows, but this list never queried them: a
-        // starred trade message silently vanished. Additive fix — rows are
-        // visible only to callers whose authority matches the r36
-        // authorizeTrade contract: a participant of the message's trade, or
-        // (for tradeId-less messages) a participant of its conversation.
-        const tradeStarred = await prisma.message.findMany({
+        // r36 — Starred trade-context Messages. Rows are visible only to
+        // callers whose authority matches the r36 authorizeTrade contract: a
+        // participant of the message's trade, or (for tradeId-less messages)
+        // a participant of its conversation.
+        const tradeStarred = await listStarred(prisma, 'trade', userId, {
             where: {
                 AND: [
-                    { isStarred: true },
                     { deletedAt: null },
                     {
                         OR: [
                             { trade: { OR: [{ userId }, { vendorId: userId }] } },
-                            { conversation: { participants: { some: { id: userId } } } },
+                            { tradeId: null, conversation: { participants: { some: { id: userId } } } },
                         ],
                     },
                 ],
@@ -424,6 +418,9 @@ exports.getStarredMessages = async (req, res) => {
 
         return res.json({ success: true, data: results });
     } catch (err) {
+        if (err instanceof StarsUnavailable) {
+            return res.status(503).json({ success: false, code: err.code, message: err.message });
+        }
         logger.error({ err }, '[messageActionController] getStarredMessages failed');
         return res.status(500).json({ success: false, message: 'Failed to get starred messages' });
     }
@@ -468,7 +465,7 @@ function forwardableCopy(msg) {
     if (type === 'TEXT' && (!content.trim() || TRADE_EVENT_TEXT.test(content))) return null;
     if (type === 'LINK' && !content.trim() && !msg.mediaUrl) return null;
     if (MEDIA_FILE_TYPES.has(type) && !msg.mediaUrl) return null;
-    if (type === 'STICKER' && !msg.stickerAssetPath) return null;
+    if (type === 'STICKER' && (!knownSticker(msg.stickerAssetPath) || msg.mediaUrl)) return null;
 
     return { type, content, media: pickSet(msg, MEDIA_COLUMNS), sticker: pickSet(msg, STICKER_COLUMNS) };
 }
@@ -640,6 +637,12 @@ exports.forwardMessage = async (req, res) => {
                 if (!isParticipant) {
                     return res.status(403).json({ success: false, message: 'Not a participant in target conversation' });
                 }
+            }
+
+            // Trade and business chats take no stickers, and a Message row
+            // has no column for the picture in any conversation.
+            if (copy.type === 'STICKER') {
+                return res.status(400).json({ success: false, ...STICKER_REFUSAL });
             }
 
             forwardedMessage = await prisma.message.create({

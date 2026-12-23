@@ -43,6 +43,9 @@ run('ride station counter (PostgreSQL)', () => {
     let settle;
     let status;
     let nativeGhs;
+    // Other suites restart User ids while the independent ledger survives.
+    // Use a separate block for this run so a new rider never inherits an old wallet.
+    let nextUserId = require('node:crypto').randomInt(100000000, 1000000000);
     let seq = 0;
     let previous = null;
     const stamp = String(Date.now()).slice(-7);
@@ -94,7 +97,7 @@ run('ride station counter (PostgreSQL)', () => {
         seq += 1;
         const tag = `${stamp}-${seq}`;
         const n = String(seq).padStart(3, '0');
-        const user = (p, extra = {}) => db.user.create({ data: { username: `ct-${p}-${tag}`, email: `ct-${p}-${tag}@t.test`, password: 'x', kycStatus: 'VERIFIED', ...extra } });
+        const user = (p, extra = {}) => db.user.create({ data: { id: nextUserId++, username: `ct-${p}-${tag}`, email: `ct-${p}-${tag}@t.test`, password: 'x', kycStatus: 'VERIFIED', ...extra } });
         const owner = await user('o');
         const agent = await user('g');
         const agent2 = await user('h');

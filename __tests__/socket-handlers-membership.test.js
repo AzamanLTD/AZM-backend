@@ -84,7 +84,7 @@ function fakePrisma(overrides = {}) {
             findUnique: jest.fn(async () => ({ id: 'gm1', groupId: 'g-other', senderId: VENDOR, reactions: {}, createdAt: new Date() })),
             update: rec('groupMessage', 'update'),
         },
-        groupReadCursor: { upsert: rec('groupReadCursor', 'upsert') },
+        groupReadCursor: { upsert: rec('groupReadCursor', 'upsert'), create: rec('groupReadCursor', 'create'), updateMany: rec('groupReadCursor', 'updateMany') },
         directMessage: { findUnique: jest.fn(async () => ({ id: 'dm1', friendshipId: 'f1', senderId: BUYER, receiverId: VENDOR, reactions: {} })), update: rec('directMessage', 'update') },
         user: { findUnique: jest.fn(async () => ({ fcmToken: null })) },
         callLog: { update: jest.fn(async () => ({})) },
@@ -164,6 +164,8 @@ describe('c. marking read', () => {
         await w.fire('mark_messages_read', { context: 'group', contextId: 'g-mine', upToMessageId: 'x' });
         await w.fire('group_mark_read', { groupId: 'g-mine', lastMessageId: 'x' });
         expect(w.prisma.groupReadCursor.upsert).not.toHaveBeenCalled();
+        expect(w.prisma.writes).toEqual([]);
+        expect(w.io.emitted).toEqual([]);
     });
 });
 

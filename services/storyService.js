@@ -212,9 +212,18 @@ class StoryService {
     }
  
     async remove(storyId, userId) {
-        const story = await this.prisma.story.findUnique({ where: { id: parseInt(storyId) } });
-        if (!story || story.userId !== userId) throw new Error('Not authorized');
-        return this.prisma.story.delete({ where: { id: parseInt(storyId) } });
+        const id = Number(storyId);
+        if (!Number.isSafeInteger(id) || id < 1 || !Number.isInteger(userId)) throw new Error('Not authorized');
+        // Check the exact linked business at deletion time. A manager's
+        // personal posts never become property of their employer.
+        try {
+            return await this.prisma.story.delete({
+                where: { id, OR: [{ userId }, { businessProfile: { is: { userId } } }] },
+            });
+        } catch (err) {
+            if (err.code === 'P2025') throw new Error('Not authorized');
+            throw err;
+        }
     }
  
     // Cron target -- run every 15 min: DELETE FROM "Story" WHERE "expiresAt" < now()

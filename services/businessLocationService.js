@@ -101,8 +101,11 @@ const publicHoursException = (e) => ({
   closeTime: e.isClosed ? null : (e.closeTime ?? null),
 });
 
-const getPublicLocations = async (prisma, { businessProfileId, now = new Date() }) => {
+const getPublicLocations = async (prisma, { businessProfileId, now = new Date(), includePreviousDay = false }) => {
   const from = accraToday(now);
+  // After midnight yesterday's special opening may still be in effect.
+  // Keep it separate so the existing upcoming list remains forward-looking.
+  const lower = includePreviousDay ? new Date(from.getTime() - DAY_MS) : from;
   const until = new Date(from.getTime() + PUBLIC_HOURS_EXCEPTION_DAYS * DAY_MS);
   const locations = await prisma.businessLocation.findMany({
     where: { businessProfileId, isActive: true },
@@ -112,17 +115,23 @@ const getPublicLocations = async (prisma, { businessProfileId, now = new Date() 
       operatingHours: true, galleryUrls: true, isPrimary: true,
       tables: { where: { isActive: true }, select: { id: true, label: true } },
       hoursExceptions: {
-        where: { date: { gte: from, lt: until } },
+        where: { date: { gte: lower, lt: until } },
         select: { date: true, isClosed: true, openTime: true, closeTime: true },
         orderBy: { date: 'asc' },
       },
     },
     orderBy: [{ isPrimary: "desc" }, { createdAt: "asc" }],
   });
-  return locations.map(({ hoursExceptions, ...location }) => ({
-    ...location,
-    upcomingHoursExceptions: (hoursExceptions || []).map(publicHoursException),
-  }));
+  const today = from.toISOString().slice(0, 10);
+  const previous = lower.toISOString().slice(0, 10);
+  return locations.map(({ hoursExceptions, ...location }) => {
+    const days = (hoursExceptions || []).map(publicHoursException);
+    return {
+      ...location,
+      ...(includePreviousDay ? { previousHoursException: days.find((d) => d.date === previous) ?? null } : {}),
+      upcomingHoursExceptions: days.filter((d) => d.date >= today),
+    };
+  });
 };
 
 // ── Update Location ──────────────────────────────────────────────────────────

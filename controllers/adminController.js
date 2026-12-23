@@ -76,7 +76,8 @@ exports.getAllDisputes = async (req, res) => {
             include: {
                 user: { select: { id: true, username: true, email: true } },
                 vendor: { select: { id: true, username: true, email: true } },
-                messages: { orderBy: { createdAt: 'asc' } }
+                // Who starred a message is private to them.
+                messages: { orderBy: { createdAt: 'asc' }, omit: { isStarred: true } }
             }
         };
         if (cursor) {
@@ -164,7 +165,8 @@ exports.getLiveTrades = async (req, res) => {
             include: {
                 user: { select: { id: true, username: true, email: true } },
                 vendor: { select: { id: true, username: true, email: true } },
-                messages: { orderBy: { createdAt: 'asc' } }
+                // Who starred a message is private to them.
+                messages: { orderBy: { createdAt: 'asc' }, omit: { isStarred: true } }
             }
         };
         if (cursor) {
@@ -2200,6 +2202,8 @@ exports.getSystemHealth = async (req, res) => {
         return res.status(200).json({
             success: true,
             data: {
+                ...(require('../src/observability/operations').enabled && { operationsAvailable: true }),
+                ...(process.env.LOCAL_TRACE_SUMMARY === '1' && { traceSummaryAvailable: true }),
                 pools: (() => {
                     // §P.5-D UNIT DISCIPLINE: once the GHS authority is latched,
                     // SystemFiatPool is a GHS projection. Adding it to a USDC total

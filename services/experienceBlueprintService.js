@@ -79,6 +79,64 @@ const CATEGORY_OPTIONS = Object.freeze({
   }),
 });
 
+// The storefront look a business chose: one of our own templates for its
+// vertical and a few closed settings. Optional: a store that never chose one
+// has no `presentation` key at all, and keeps the look it has today.
+const PRESENTATION_VERSION = 1;
+const PRESENTATION_TEMPLATES = Object.freeze({
+  RETAIL: Object.freeze(['lookbook', 'drop', 'aisles', 'catalogue', 'spotlight', 'boutique']),
+  FOOD_BEVERAGE: Object.freeze(['dishbook', 'counter', 'tasting', 'combos', 'cafe', 'market']),
+  HOSPITALITY: Object.freeze(['tower', 'villas', 'retreat']),
+  LOGISTICS: Object.freeze(['departures', 'route', 'fleet']),
+  FUEL: Object.freeze(['station', 'services', 'finder', 'pump_board', 'pump_ticket']),
+});
+const PRESENTATION_PALETTES = Object.freeze(['brand', 'ink', 'clay', 'forest', 'plum', 'ocean']);
+const PRESENTATION_MEDIA = Object.freeze(['square', 'portrait', 'landscape']);
+const PRESENTATION_DENSITIES = Object.freeze(['airy', 'compact']);
+const PRESENTATION_HEADING_MAX = 60;
+const PRESENTATION_SELECTION_MAX = 12;
+const PRESENTATION_FIELDS = Object.freeze([
+  'version', 'template', 'palette', 'heading', 'selection', 'media', 'density', 'showDescription',
+]);
+// How the chosen template is drawn: `styling`, stored beside `presentation` and
+// never inside it, because clients made before it refuse an unknown field
+// there. Optional, and meaningless without a presentation.
+const STYLING_VERSION = 1;
+const STYLING_OPTIONS = Object.freeze({
+  price: Object.freeze(['aligned', 'below', 'tag', 'overlay']),
+  heading: Object.freeze(['editorial', 'clean', 'bold']),
+  label: Object.freeze(['plain', 'category', 'numbered']),
+  photo: Object.freeze(['original', 'soft', 'whole', 'hidden']),
+});
+const STYLING_FIELDS = Object.freeze(['version', ...Object.keys(STYLING_OPTIONS)]);
+// A tag or an overlay is drawn on the photo, so it needs a template that draws
+// one large enough, and a photo that is shown.
+const PRICES_ON_PHOTO = Object.freeze(['tag', 'overlay']);
+const TEMPLATES_WITH_PRICE_ON_PHOTO = Object.freeze(['lookbook', 'drop', 'spotlight', 'boutique', 'dishbook', 'cafe']);
+// These list in words and have no photo to soften or hide.
+const TEMPLATES_WITHOUT_PHOTOS = Object.freeze(['tasting', 'departures', 'route', 'station', 'services', 'finder', 'pump_board', 'pump_ticket']);
+// The parts a storefront is built from: `components`, stored beside `styling`
+// for the same reason. Optional, needs a presentation, and only for the
+// verticals listed here. Every choice works with every template.
+const COMPONENTS_VERSION = 1;
+const COMPONENTS_CATEGORIES = Object.freeze(['RETAIL', 'FOOD_BEVERAGE']);
+const COMPONENTS_OPTIONS = Object.freeze({
+  header: Object.freeze(['compact', 'centered', 'split']),
+  banner: Object.freeze(['none', 'panorama', 'poster', 'collage']),
+  edge: Object.freeze(['straight', 'round', 'wave']),
+  body: Object.freeze(['paper', 'cream', 'midnight']),
+  type: Object.freeze(['modern', 'editorial', 'bold']),
+  categories: Object.freeze(['chips', 'photos', 'tiles']),
+  icons: Object.freeze(['outline', 'solid', 'colour']),
+  cards: Object.freeze(['rows', 'grid', 'shelf']),
+  action: Object.freeze(['circle', 'pill', 'bar']),
+});
+const COMPONENTS_FIELDS = Object.freeze(['version', ...Object.keys(COMPONENTS_OPTIONS)]);
+const PRODUCT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+// Control characters, line and paragraph separators, text-direction overrides,
+// and half surrogate pairs (which a jsonb column refuses).
+const UNSAFE_HEADING = /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\u202A-\u202E\u2066-\u2069]/u;
+
 function categoryKey(category) {
   return String(category || '').trim().toUpperCase();
 }
@@ -162,12 +220,165 @@ function enumValue(value, allowed, fallback) {
   return allowed.includes(value) ? value : fallback;
 }
 
+/** Why `value` is not a presentation this category can use, or null when it is one. */
+function presentationProblem(value, category) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'presentation must be an object, or null to clear it.';
+  const unknown = Object.keys(value).find((field) => !PRESENTATION_FIELDS.includes(field));
+  if (unknown !== undefined) return 'presentation has a field that is not supported.';
+  const missing = PRESENTATION_FIELDS.find((field) => !Object.prototype.hasOwnProperty.call(value, field));
+  if (missing) return `presentation.${missing} is required.`;
+
+  if (value.version !== PRESENTATION_VERSION) return `presentation.version must be ${PRESENTATION_VERSION}.`;
+  const templates = PRESENTATION_TEMPLATES[categoryKey(category)];
+  if (!templates) return 'Storefront templates are not available for this business category.';
+  if (!templates.includes(value.template)) return `presentation.template must be one of: ${templates.join(', ')}.`;
+  if (!PRESENTATION_PALETTES.includes(value.palette)) return `presentation.palette must be one of: ${PRESENTATION_PALETTES.join(', ')}.`;
+  if (typeof value.heading !== 'string' || value.heading.length > PRESENTATION_HEADING_MAX || UNSAFE_HEADING.test(value.heading)) {
+    return `presentation.heading must be one line of plain text, up to ${PRESENTATION_HEADING_MAX} characters.`;
+  }
+  if (
+    !Array.isArray(value.selection)
+    || value.selection.length > PRESENTATION_SELECTION_MAX
+    || !value.selection.every((id) => typeof id === 'string' && PRODUCT_ID.test(id))
+    || new Set(value.selection).size !== value.selection.length
+  ) {
+    return `presentation.selection must be up to ${PRESENTATION_SELECTION_MAX} different product IDs.`;
+  }
+  if (!PRESENTATION_MEDIA.includes(value.media)) return `presentation.media must be one of: ${PRESENTATION_MEDIA.join(', ')}.`;
+  if (!PRESENTATION_DENSITIES.includes(value.density)) return `presentation.density must be one of: ${PRESENTATION_DENSITIES.join(', ')}.`;
+  if (typeof value.showDescription !== 'boolean') return 'presentation.showDescription must be true or false.';
+  return null;
+}
+
+/** Reading: the stored presentation, or null when there is none this category can use. */
+function readPresentation(value, category) {
+  if (presentationProblem(value, category)) return null;
+  return {
+    version: value.version,
+    template: value.template,
+    palette: value.palette,
+    heading: value.heading,
+    selection: [...value.selection],
+    media: value.media,
+    density: value.density,
+    showDescription: value.showDescription,
+  };
+}
+
+/**
+ * Why `value` is not a styling `template` can use, or null when it is one.
+ * Without a template only the rules that need none are checked.
+ */
+function stylingProblem(value, template) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'styling must be an object, or null to clear it.';
+  if (Object.keys(value).some((field) => !STYLING_FIELDS.includes(field))) return 'styling has a field that is not supported.';
+  const missing = STYLING_FIELDS.find((field) => !Object.prototype.hasOwnProperty.call(value, field));
+  if (missing) return `styling.${missing} is required.`;
+
+  if (value.version !== STYLING_VERSION) return `styling.version must be ${STYLING_VERSION}.`;
+  for (const [field, allowed] of Object.entries(STYLING_OPTIONS)) {
+    if (!allowed.includes(value[field])) return `styling.${field} must be one of: ${allowed.join(', ')}.`;
+  }
+  const priceOnPhoto = PRICES_ON_PHOTO.includes(value.price);
+  if (value.photo === 'whole' && (priceOnPhoto || (template && !PRESENTATION_TEMPLATES.RETAIL.includes(template)))) return 'Whole photos require a Shop layout with the price outside the image.';
+  if (priceOnPhoto && value.photo === 'hidden') return `styling.price "${value.price}" needs a photo that is shown.`;
+  if (!template) return null;
+  if (priceOnPhoto && !TEMPLATES_WITH_PRICE_ON_PHOTO.includes(template)) {
+    return `styling.price "${value.price}" is not available for the ${template} template.`;
+  }
+  if (value.photo !== 'original' && TEMPLATES_WITHOUT_PHOTOS.includes(template)) {
+    return `styling.photo must be original for the ${template} template.`;
+  }
+  return null;
+}
+
+/** Reading: the stored styling, or null when there is none this presentation can use. */
+function readStyling(value, presentation) {
+  if (!presentation || stylingProblem(value, presentation.template)) return null;
+  return {
+    version: value.version,
+    price: value.price,
+    heading: value.heading,
+    label: value.label,
+    photo: value.photo,
+  };
+}
+
+/** Why `value` is not a set of components this category can use, or null when it is one. */
+function componentsProblem(value, category) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'components must be an object, or null to clear it.';
+  if (Object.keys(value).some((field) => !COMPONENTS_FIELDS.includes(field))) return 'components has a field that is not supported.';
+  const missing = COMPONENTS_FIELDS.find((field) => !Object.prototype.hasOwnProperty.call(value, field));
+  if (missing) return `components.${missing} is required.`;
+
+  if (value.version !== COMPONENTS_VERSION) return `components.version must be ${COMPONENTS_VERSION}.`;
+  if (!COMPONENTS_CATEGORIES.includes(categoryKey(category))) return 'Storefront components are not available for this business category.';
+  for (const [field, allowed] of Object.entries(COMPONENTS_OPTIONS)) {
+    if (!allowed.includes(value[field])) return `components.${field} must be one of: ${allowed.join(', ')}.`;
+  }
+  return null;
+}
+
+/** Reading: the stored components, or null when there are none this store can use. */
+function readComponents(value, presentation, category) {
+  if (!presentation || componentsProblem(value, category)) return null;
+  return Object.fromEntries(COMPONENTS_FIELDS.map((field) => [field, value[field]]));
+}
+
+function invalidSave(message, code) {
+  const error = new Error(message);
+  error.code = code;
+  error.statusCode = 400;
+  return error;
+}
+
+/**
+ * Saving: the normalized blueprint to store in place of `stored`.
+ * `presentation` left out keeps the stored one, because clients made before it
+ * do not send it; null clears it; anything else must be valid or the save is
+ * refused whole (400 INVALID_PRESENTATION).
+ *
+ * `styling` follows the same rules (400 INVALID_STYLING), checked against the
+ * presentation this save ends with. A stored styling that a newly chosen
+ * template cannot use is dropped, and no presentation means no styling.
+ *
+ * `components` follows the same rules (400 INVALID_COMPONENTS), checked against
+ * the business category: no presentation means no components either.
+ */
+function blueprintForSave(input, stored, category) {
+  const raw = asPlainObject(input);
+  const before = asPlainObject(stored);
+  let { presentation, styling, components } = raw;
+  if (presentation === undefined) {
+    presentation = before.presentation;
+  } else if (presentation !== null) {
+    const problem = presentationProblem(presentation, category);
+    if (problem) throw invalidSave(problem, 'INVALID_PRESENTATION');
+  }
+  if (styling === undefined) {
+    styling = before.styling;
+  } else if (styling !== null) {
+    const problem = stylingProblem(styling, readPresentation(presentation, category)?.template);
+    if (problem) throw invalidSave(problem, 'INVALID_STYLING');
+  }
+  if (components === undefined) {
+    components = before.components;
+  } else if (components !== null) {
+    const problem = componentsProblem(components, category);
+    if (problem) throw invalidSave(problem, 'INVALID_COMPONENTS');
+  }
+  return normalizeExperienceBlueprint({ ...raw, presentation, styling, components }, category);
+}
+
 function normalizeExperienceBlueprint(input, category) {
   const key = categoryKey(category);
   const defaults = defaultsForCategory(key);
   const options = categoryOptions(key);
   const raw = asPlainObject(input);
   const preset = enumValue(raw.preset, [defaults.preset], defaults.preset);
+  const presentation = readPresentation(raw.presentation, key);
+  const styling = readStyling(raw.styling, presentation);
+  const components = readComponents(raw.components, presentation, key);
 
   return {
     schemaVersion: EXPERIENCE_BLUEPRINT_VERSION,
@@ -206,6 +417,9 @@ function normalizeExperienceBlueprint(input, category) {
       tempo: enumValue(raw.motion?.tempo, MOTION_TEMPOS, defaults.motion.tempo),
       reducedMotionSafe: true,
     },
+    ...(presentation ? { presentation } : {}),
+    ...(styling ? { styling } : {}),
+    ...(components ? { components } : {}),
   };
 }
 
@@ -231,8 +445,8 @@ async function saveExperienceBlueprint(prisma, businessProfileId, blueprint) {
       error.statusCode = 404;
       throw error;
     }
-    const normalized = normalizeExperienceBlueprint(blueprint, business.category);
     const meta = asPlainObject(business.businessMeta);
+    const normalized = blueprintForSave(blueprint, meta.experienceBlueprint, business.category);
     return tx.businessProfile.update({
       where: { id: businessProfileId },
       data: { businessMeta: { ...meta, experienceBlueprint: normalized } },
@@ -251,10 +465,12 @@ module.exports = {
   MOTION_TEMPOS,
   COMMIT_STYLES,
   CATEGORY_OPTIONS,
+  PRESENTATION_TEMPLATES,
   categoryOptions,
   presetForCategory,
   defaultsForCategory,
   normalizeExperienceBlueprint,
+  blueprintForSave,
   getExperienceBlueprint,
   saveExperienceBlueprint,
 };

@@ -1,0 +1,96 @@
+# Run: promtool test rules prometheus/tests/azaman.rules.test.yml
+rule_files:
+  - ../rules/azaman.rules.yml
+
+evaluation_interval: 15s
+
+tests:
+  - name: exactly 20 requests with 5 percent errors fires
+    interval: 15s
+    input_series:
+      - series: 'azm_http_requests_total{area="shop",status_class="2xx"}'
+        values: '0+0.95x60'
+      - series: 'azm_http_requests_total{area="shop",status_class="5xx"}'
+        values: '0+0.05x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AzamanHighErrorRate
+        exp_alerts:
+          - exp_labels: { severity: critical, service: azaman-api, area: shop }
+            exp_annotations:
+              summary: High server error rate in shop
+              description: 5% of requests returned 5xx over 5 minutes. The threshold is 5% with at least 20 requests.
+
+  - name: low traffic and a ratio below 5 percent stay quiet
+    interval: 15s
+    input_series:
+      # 15 requests in 5 minutes, all failed and slow.
+      - series: 'azm_http_requests_total{area="stay",status_class="5xx"}'
+        values: '0+0.75x60'
+      - series: 'azm_http_request_duration_seconds_bucket{area="stay",le="1"}'
+        values: '0x60'
+      - series: 'azm_http_request_duration_seconds_bucket{area="stay",le="2.5"}'
+        values: '0+0.75x60'
+      - series: 'azm_http_request_duration_seconds_bucket{area="stay",le="+Inf"}'
+        values: '0+0.75x60'
+      # 2000 requests in 5 minutes, 4 percent failed.
+      - series: 'azm_http_requests_total{area="eat",status_class="2xx"}'
+        values: '0+96x60'
+      - series: 'azm_http_requests_total{area="eat",status_class="5xx"}'
+        values: '0+4x60'
+      # Client errors are not server errors.
+      - series: 'azm_http_requests_total{area="ride",status_class="4xx"}'
+        values: '0+10x60'
+      - series: 'azm_http_requests_total{area="ride",status_class="5xx"}'
+        values: '0x60'
+      # No traffic after startup.
+      - series: 'azm_http_requests_total{area="fuel",status_class="5xx"}'
+        values: '0x60'
+    alert_rule_test:
+      - { eval_time: 10m, alertname: AzamanHighErrorRate, exp_alerts: [] }
+      - { eval_time: 10m, alertname: AzamanHighLatency, exp_alerts: [] }
+
+  - name: slow requests fire only for the slow area and clear after traffic stops
+    interval: 15s
+    input_series:
+      - series: 'azm_http_requests_total{area="chat",status_class="2xx"}'
+        values: '0+5x40 200x40'
+      - series: 'azm_http_request_duration_seconds_bucket{area="chat",le="1"}'
+        values: '0x81'
+      - series: 'azm_http_request_duration_seconds_bucket{area="chat",le="2.5"}'
+        values: '0+5x40 200x40'
+      - series: 'azm_http_request_duration_seconds_bucket{area="chat",le="+Inf"}'
+        values: '0+5x40 200x40'
+      - series: 'azm_http_requests_total{area="shop",status_class="2xx"}'
+        values: '0+5x81'
+      - series: 'azm_http_request_duration_seconds_bucket{area="shop",le="0.5"}'
+        values: '0+5x81'
+      - series: 'azm_http_request_duration_seconds_bucket{area="shop",le="1"}'
+        values: '0+5x81'
+      - series: 'azm_http_request_duration_seconds_bucket{area="shop",le="+Inf"}'
+        values: '0+5x81'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: AzamanHighLatency
+        exp_alerts:
+          - exp_labels: { severity: warning, service: azaman-api, area: chat }
+            exp_annotations:
+              summary: Slow requests in chat
+              description: Estimated p95 latency was 2.4 s over 5 minutes. The threshold is 1 s with at least 20 requests. Estimates stop at 10 s.
+      - { eval_time: 18m, alertname: AzamanHighLatency, exp_alerts: [] }
+
+  - name: down waits one minute and clears on recovery
+    interval: 15s
+    input_series:
+      - series: 'up{job="azaman-api",instance="127.0.0.1:53122"}'
+        values: '1x4 0x11 1x20'
+    alert_rule_test:
+      - { eval_time: 2m, alertname: AzamanApiDown, exp_alerts: [] }
+      - eval_time: 3m
+        alertname: AzamanApiDown
+        exp_alerts:
+          - exp_labels: { severity: critical, service: azaman-api, job: azaman-api, instance: '127.0.0.1:53122' }
+            exp_annotations:
+              summary: API metrics cannot be read
+              description: Prometheus has not read the API metrics endpoint for at least 1 minute. The process may be stopped, or the endpoint may be failing.
+      - { eval_time: 6m, alertname: AzamanApiDown, exp_alerts: [] }

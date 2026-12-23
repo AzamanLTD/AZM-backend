@@ -635,8 +635,9 @@ exports.getFriends = async (req, res) => {
             // distinct on friendshipId returns one row per friendship — the
             // newest, because we order by createdAt DESC. Postgres uses
             // DirectMessage_friendshipId_createdAt_idx for this.
+            const visible = { deletedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] };
             const latestMessagesPromise = prisma.directMessage.findMany({
-                where: { friendshipId: { in: friendshipIds } },
+                where: { friendshipId: { in: friendshipIds }, ...visible },
                 orderBy: [{ friendshipId: 'asc' }, { createdAt: 'desc' }, { id: 'desc' }],
                 distinct: ['friendshipId'],
                 select: {
@@ -653,6 +654,7 @@ exports.getFriends = async (req, res) => {
                 by: ['friendshipId'],
                 where: {
                     friendshipId: { in: friendshipIds },
+                    ...visible,
                     receiverId: userId,
                     isRead: false
                 },

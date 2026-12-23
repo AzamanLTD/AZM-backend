@@ -286,7 +286,7 @@ function fakeIo(online = new Set()) {
     const emitted = [];
     return {
         emitted,
-        to: (room) => ({ emit: (event, payload) => emitted.push({ room, event, payload }) }),
+        to: (room) => ({ emit: (event, payload) => [room].flat().forEach(target => emitted.push({ room: target, event, payload })) }),
         in: (room) => ({ allSockets: async () => (online.has(room) ? new Set(['s']) : new Set()) }),
     };
 }

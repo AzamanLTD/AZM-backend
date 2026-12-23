@@ -36,3 +36,21 @@ test('upcoming hours exceptions are bounded to the next 30 days and carry no not
         { date: '2026-12-25', isClosed: true, openTime: null, closeTime: null },
     ]);
 });
+
+test('an overnight exception crosses the year without changing the next 30 days or exposing notes', async () => {
+    const previous = { date: new Date('2026-12-31T00:00:00Z'), isClosed: false, openTime: '21:00', closeTime: '02:00' };
+    const today = { date: new Date('2027-01-01T00:00:00Z'), isClosed: true };
+    const findMany = jest.fn(async () => [
+        { id: 'east', hoursExceptions: [{ ...previous, note: 'internal' }, today] },
+        { id: 'west', hoursExceptions: [] },
+    ]);
+    const [east, west] = await getPublicLocations({ businessLocation: { findMany } }, {
+        businessProfileId: 'business', now: new Date('2027-01-01T00:30:00Z'), includePreviousDay: true,
+    });
+    const selection = findMany.mock.calls[0][0].select.hoursExceptions;
+    expect(selection.where.date).toEqual({ gte: previous.date, lt: new Date('2027-01-31T00:00:00Z') });
+    expect(selection.select).not.toHaveProperty('note');
+    expect(east.previousHoursException).toEqual({ ...previous, date: '2026-12-31' });
+    expect(east.upcomingHoursExceptions).toEqual([{ date: '2027-01-01', isClosed: true, openTime: null, closeTime: null }]);
+    expect(west.previousHoursException).toBeNull();
+});

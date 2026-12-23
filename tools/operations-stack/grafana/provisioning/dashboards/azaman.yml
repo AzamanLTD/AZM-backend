@@ -1,0 +1,10 @@
+apiVersion: 1
+providers:
+  - name: azaman-operations
+    type: file
+    folder: Azaman
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: ${AZM_OPERATIONS_DASHBOARDS}

@@ -35,6 +35,7 @@
 const express = require('express');
 const { protect } = require('../middleware/authMiddleware');
 const { checkBan } = require('../middleware/banGuardMiddleware');
+const refuseStickers = require('../middleware/refuseStickers');
 const logger = require('../src/config/logger');
 const folio = require('../services/stayFolioService');
 const requests = require('../services/stayRequestService');
@@ -110,7 +111,7 @@ router.post('/:reservationId/early-check-in', protect, checkBan, guest((prisma, 
 const { BusinessDirectMessageService } = require('../services/businessOS/businessDirectMessageService');
 const messages = (req) => new BusinessDirectMessageService(getPrisma(req), getIo(req) || null);
 router.get('/:reservationId/front-desk', protect, guest((prisma, a) => requests.frontDeskThread(prisma, { ...a, service: messages(a.req) })));
-router.post('/:reservationId/front-desk', protect, checkBan, guest((prisma, a) => requests.messageFrontDesk(prisma, {
+router.post('/:reservationId/front-desk', protect, checkBan, refuseStickers, guest((prisma, a) => requests.messageFrontDesk(prisma, {
     ...a, text: a.body.text, service: messages(a.req),
 }), 201));
 
