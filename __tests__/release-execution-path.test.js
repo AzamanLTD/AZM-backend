@@ -77,7 +77,7 @@ describe('the four money and security authorities are provisioned by the chain',
 
     test('a failing installer stops the chain, because it is one && sequence', () => {
         const release = JSON.parse(read('package.json')).scripts.release;
-        expect(release.split('&&').length).toBe(42);
+        expect(release.split('&&').length).toBe(43);
         expect(release).not.toMatch(/\|\||;/);
     });
 });
@@ -186,8 +186,8 @@ describe('the runbook distinguishes the ACTUAL deployment from the PROPOSED one'
         }
     });
 
-    test('it documents the 41-step chain and the four authorities boot does not provision', () => {
-        expect(runbook).toMatch(/41-step release chain/);
+    test('it documents the 42-step chain and the four authorities boot does not provision', () => {
+        expect(runbook).toMatch(/42-step release chain/);
         for (const table of ['ProviderSettlementWitness', 'ProviderObservationClaim', 'AppUnlockTotpClaim', 'ActionStepUpGrant']) {
             expect(runbook).toContain(table);
         }
@@ -201,21 +201,21 @@ describe('the runbook distinguishes the ACTUAL deployment from the PROPOSED one'
 
     test('the documented step count matches the real chain', () => {
         const steps = releaseChain().filter((c) => !/verify-release-target/.test(c));
-        expect(steps).toHaveLength(41);
-        expect(steps.filter((c) => /infra\/install-/.test(c))).toHaveLength(39);
+        expect(steps).toHaveLength(42);
+        expect(steps.filter((c) => /infra\/install-/.test(c))).toHaveLength(40);
         expect(steps.filter((c) => /seed-susu-foundation/.test(c))).toHaveLength(1);
         expect(steps.filter((c) => /verify-authority-boundary/.test(c))).toHaveLength(1);
     });
 });
 
 describe('every document agrees on the chain and the production schema path', () => {
-    test('the chain is 42 && segments: one guard plus 41 commands', () => {
+    test('the chain is 43 && segments: one guard plus 42 commands', () => {
         const chain = releaseChain(); // every && segment, guard included
-        expect(chain).toHaveLength(42);
-        expect(chain.filter((c) => !/verify-release-target/.test(c))).toHaveLength(41);
-        expect(JSON.parse(read('package.json')).scripts.release.split('&&')).toHaveLength(42);
-        expect(read('DEPLOY_RUNBOOK.md')).toMatch(/42 `&&` segments/);
-        expect(read('DEPLOY_RUNBOOK.md')).toMatch(/41 commands/);
+        expect(chain).toHaveLength(43);
+        expect(chain.filter((c) => !/verify-release-target/.test(c))).toHaveLength(42);
+        expect(JSON.parse(read('package.json')).scripts.release.split('&&')).toHaveLength(43);
+        expect(read('DEPLOY_RUNBOOK.md')).toMatch(/43 `&&` segments/);
+        expect(read('DEPLOY_RUNBOOK.md')).toMatch(/42 commands/);
     });
 
     test('the trusted-wallet overlay sits between the table it extends and the backfill that reads it', () => {

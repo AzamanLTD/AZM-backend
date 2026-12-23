@@ -1,0 +1,105 @@
+#!/usr/bin/env node
+// Applies the app migrations that no other release step applies (23 Dec 2026).
+//
+// WHY: production schema comes only from `npm run release`; it never runs
+// `prisma migrate deploy` or `prisma db push`. Fifteen migrations between
+// 13 and 22 Dec 2026 (and one from Oct) were written to be applied by hand.
+// Without them the server starts and then fails on reads, because Prisma
+// selects every declared column (BusinessProfile.accessEpoch, for one). CI
+// hides this: it runs `prisma db push` first.
+//
+// HOW: each migration file is the only copy of its SQL. A migration runs in
+// one transaction, so it is there completely or not at all, and `created` names
+// something it creates. A migration whose object is already there is skipped,
+// so running this step again changes nothing and takes no lock.
+//
+// Additive only: no row is deleted, rewritten or backfilled. A lock that is
+// not free within five seconds stops the release with nothing half done; run
+// it again.
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+const MIGRATIONS_DIR = path.join(__dirname, '..', 'prisma', 'migrations');
+
+// In the order they must run. `created` is [table] or [table, column].
+const APP_MIGRATIONS = Object.freeze([
+    { name: '20261008160000_r272_admin_approval_execution', created: ['AdminApprovalRequest', 'executedAt'] },
+    { name: '20261213120000_access_model_foundation', created: ['AccessChangeLog'] },
+    { name: '20261220230000_external_payment_records', created: ['ExternalPaymentEvent'] },
+    { name: '20261220234000_shop_receipts', created: ['ShopPaymentActivity'] },
+    { name: '20261221020000_ride_search_history', created: ['RideSearchHistory'] },
+    { name: '20261221120000_shop_order_quotes', created: ['ShopOrderQuote'] },
+    { name: '20261221180000_business_team_messages', created: ['BusinessTeamMessage'] },
+    { name: '20261221190000_business_team_message_read', created: ['BusinessTeamMessage', 'readAt'] },
+    { name: '20261221192000_vehicle_repair_journal', created: ['VehicleRepairEvent'] },
+    { name: '20261221200000_purchase_order_packs', created: ['PurchaseOrderItem', 'unitsPerPack'] },
+    { name: '20261221210000_private_repair_receipts', created: ['VehicleRepairReceipt'] },
+    { name: '20261221220000_repair_receipt_corrections', created: ['VehicleRepairReceiptCorrection'] },
+    { name: '20261221230000_employee_feedback_anonymity', created: ['EmployeeFeedback', 'isAnonymous'] },
+    { name: '20261222090000_group_read_cursor', created: ['GroupReadCursor'] },
+    { name: '20261222100000_message_stars', created: ['MessageStar'] },
+]);
+
+// The transaction and the lock limit are this installer's job.
+function migrationSql(name) {
+    return fs.readFileSync(path.join(MIGRATIONS_DIR, name, 'migration.sql'), 'utf8')
+        .split(/\r?\n/)
+        .filter((line) => !/^\s*(BEGIN|COMMIT|SET lock_timeout\s*=.*|RESET lock_timeout)\s*;\s*$/i.test(line))
+        .join('\n');
+}
+
+async function isThere(client, [table, column]) {
+    const { rows } = await client.query(
+        `SELECT 1 FROM information_schema.columns
+          WHERE table_schema = current_schema() AND table_name = $1 AND ($2::text IS NULL OR column_name = $2) LIMIT 1`,
+        [table, column || null],
+    );
+    return rows.length > 0;
+}
+
+/** @param client a connected `pg` client (or anything with the same query method). */
+async function installAppSchemaOverlay(client, log = () => {}) {
+    const applied = [];
+    for (const migration of APP_MIGRATIONS) {
+        if (await isThere(client, migration.created)) continue;
+        await client.query('BEGIN');
+        try {
+            await client.query("SET LOCAL lock_timeout = '5s'");
+            await client.query(migrationSql(migration.name));
+            await client.query('COMMIT');
+        } catch (err) {
+            await client.query('ROLLBACK');
+            throw new Error(`${migration.name}: ${err.message}`);
+        }
+        if (!(await isThere(client, migration.created))) {
+            throw new Error(`${migration.name} ran but ${migration.created.join('.')} is missing`);
+        }
+        applied.push(migration.name);
+        log(`applied ${migration.name}`);
+    }
+    return { applied, alreadyThere: APP_MIGRATIONS.length - applied.length };
+}
+
+async function main() {
+    const { Client } = require('pg');
+    const client = new Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    try {
+        // eslint-disable-next-line no-console
+        const log = (line) => console.log(`[install-app-schema-overlay] ${line}`);
+        const result = await installAppSchemaOverlay(client, log);
+        log(`ok: ${result.applied.length} applied, ${result.alreadyThere} already there`);
+    } finally {
+        await client.end();
+    }
+}
+
+if (require.main === module) main().catch((err) => {
+    // eslint-disable-next-line no-console
+    console.error('[install-app-schema-overlay] FAILED:', err.message);
+    process.exit(1);
+});
+
+module.exports = { installAppSchemaOverlay, migrationSql, APP_MIGRATIONS };

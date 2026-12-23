@@ -327,6 +327,11 @@ jobs:
         # TOTP fails closed (503). Idempotent; mirrors the release chain.
         run: node infra/install-app-unlock-totp-claim.js
 
+      # The app migrations no other installer applies. After db push the tables
+      # are already there, so every one is skipped.
+      - name: Install app schema overlay
+        run: node infra/install-app-schema-overlay.js
+
       # §WP-H: verifies the authority boundary and provisions NOTHING.
       # Absent boundary exits 0 (un-split DB cannot be enforced);
       # drift or an unreadable probe exits 1 and stops the lane.
