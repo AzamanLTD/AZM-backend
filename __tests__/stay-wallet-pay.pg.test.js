@@ -140,13 +140,25 @@ run('hotel stay paid from the wallet (PostgreSQL)', () => {
         // the price, and the fee is recorded as owed.
         const again = await pay(ctx, guest, 'h4-b');
         await prisma.systemProfitFees.update({ where: { id: 1 }, data: { balance: 0 } });
-        await lifecycle.businessCancelReservation(prisma, { reservationId: again.reservation.id, businessProfileId: ctx.biz.id, reason: 'Flooded' });
-        const owedEscrow = await prisma.smartEscrow.findUnique({ where: { id: again.payment.escrowId } });
-        expect(owedEscrow.status).toBe('REFUNDED');
-        expect(await balances(guest.id)).toEqual({ available: expect.closeTo(500 - again.payment.feeUsdc, 6), locked: expect.closeTo(0, 6) });
-        const owed = await prisma.transactionHistory.findUnique({ where: { txHash: owedEscrow.refundTxHash } });
-        expect(owed.metadata).toEqual(expect.objectContaining({ feeRefundedUsdc: 0, feeRefundOwedUsdc: again.payment.feeUsdc }));
-        expect(await bucket()).toBe(0);
+        try {
+            await lifecycle.businessCancelReservation(prisma, { reservationId: again.reservation.id, businessProfileId: ctx.biz.id, reason: 'Flooded' });
+            const owedEscrow = await prisma.smartEscrow.findUnique({ where: { id: again.payment.escrowId } });
+            expect(owedEscrow.status).toBe('REFUNDED');
+            expect(await balances(guest.id)).toEqual({ available: expect.closeTo(500 - again.payment.feeUsdc, 6), locked: expect.closeTo(0, 6) });
+            const owed = await prisma.transactionHistory.findUnique({ where: { txHash: owedEscrow.refundTxHash } });
+            expect(owed.metadata).toEqual(expect.objectContaining({ feeRefundedUsdc: 0, feeRefundOwedUsdc: again.payment.feeUsdc }));
+            expect(await bucket()).toBe(0);
+        } finally {
+            // The optional reconciliation table has no foreign key to SmartEscrow.
+            // Remove only this fixture's exception, even if an assertion failed.
+            const [table] = await prisma.$queryRaw`SELECT to_regclass('"ReconciliationException"') IS NOT NULL AS present`;
+            if (table.present) {
+                await prisma.$executeRaw`DELETE FROM "ReconciliationException"
+                    WHERE "entityType" = 'BOOKING_FEE_REFUND'
+                      AND "entityId" = ${String(again.payment.escrowId)}
+                      AND "reason" = 'FEE_REFUND_OWED'`;
+            }
+        }
     });
 
     test('H5: through the real idempotency middleware: a retry replays, a different stay under the key is refused, a short balance frees the key', async () => {
