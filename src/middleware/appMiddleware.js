@@ -16,6 +16,7 @@ const cors = require('cors');
 const morgan = require('morgan');
 const path = require('path');
 const logger = require('../config/logger');
+const isClientReport = require('../observability/clientReport');
 
 /**
  * Configures all Express middleware on the given app instance.
@@ -36,7 +37,7 @@ function configureMiddleware(app, { IS_PRODUCTION }) {
   // output clean.
   morgan.token('req-id', (req) => req.id || '-');
   if (process.env.NODE_ENV !== 'test') {
-    app.use(morgan(':remote-addr :method :url :status :response-time ms - :req-id'));
+    app.use(morgan(':remote-addr :method :url :status :response-time ms - :req-id', { skip: isClientReport }));
   }
 
   // ── HIGH-1: Security Headers ─────────────────────────────────────────────
@@ -94,6 +95,8 @@ function configureMiddleware(app, { IS_PRODUCTION }) {
   }
 
   // ── Body Parser with size limit (M-1 fix) + raw body for HMAC ────────────
+  const reportJson = express.json({ limit: '2kb' });
+  app.use((req, res, next) => isClientReport(req) ? reportJson(req, res, next) : next());
   app.use(express.json({
     limit: '2mb',
     verify: (req, res, buf) => { req.rawBody = buf.toString('utf8'); },
@@ -102,13 +105,13 @@ function configureMiddleware(app, { IS_PRODUCTION }) {
   // ── Request Logging (non-production or LOG_REQUESTS=true) ────────────────
   if (!IS_PRODUCTION || process.env.LOG_REQUESTS === 'true') {
     app.use((req, res, next) => {
-      logger.debug({ method: req.method, url: req.url }, 'Request');
+      if (!isClientReport(req)) logger.debug({ method: req.method, url: req.url }, 'Request');
       next();
     });
   }
 
   // ── Static Files ─────────────────────────────────────────────────────────
-  app.use('/uploads', express.static(path.join(__dirname, '..', '..', 'uploads')));
+  app.use('/uploads', require('./localStoryMedia'), express.static(path.join(__dirname, '..', '..', 'uploads')));
 
   return { corsOrigins };
 }

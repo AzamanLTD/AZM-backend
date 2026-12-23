@@ -27,12 +27,13 @@ const { TransitOpsService } = require('../services/businessOS/transitOpsService'
 const { EmployeeFeedbackService, withoutHiddenGiver } = require('../services/businessOS/employeeFeedbackService');
 const { BusinessGroupService } = require("../services/businessOS/businessGroupService");
 const { OWN_EMPLOYEE_OMIT } = require('../services/businessOS/employeeFields');
-const { findCurrentEmployment, requestedBusinessIdOf, listWorkplaces } = require('../services/businessSelection');
+const { BUSINESS_HEADER, findCurrentEmployment, requestedBusinessIdOf, listWorkplaces } = require('../services/businessSelection');
 const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
 
 // Auth middleware — the existing backend exports { protect, adminOnly }
 const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
+const refuseStickers = require('../middleware/refuseStickers');
 const { requirePermission } = require("../middleware/requirePermission");
 const webhookDispatcher = require('../services/webhookDispatcher');
 
@@ -58,7 +59,9 @@ const retailCost = require('../services/retailCostService');
 const stockMovements = require('../services/businessOS/stockMovementService');
 const stockCounts = require('../services/businessOS/stockCountService');
 const stockReservations = require('../services/businessOS/stockReservationService');
+const hotelStaff = require('../services/hotelStaffService');
 const { audit } = require('../utils/audit');
+const { withOwnStars } = require('../services/messageStarService');
 async function getBusinessProfileId(req) {
     if (!req.user?.id) throw new Error('Authentication required.');
     const prisma = getPrisma(req);
@@ -974,21 +977,23 @@ router.post('/hotel/housekeeping/:id/assign', requirePermission('hotel.housekeep
 router.patch('/hotel/housekeeping/:id/checklist', requirePermission('hotel.housekeeping.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const task = await svc.hotelOpsService.updateChecklist(req.params.id, req.body.itemIndex, req.body.done, bpId);
+    const task = await svc.hotelOpsService.updateChecklist(req.params.id, req.body?.itemIndex, req.body?.done, bpId, req.user.id);
     res.json({ success: true, task });
 }));
 
 router.post('/hotel/housekeeping/:id/complete', requirePermission('hotel.housekeeping.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const task = await svc.hotelOpsService.completeHousekeeping(req.params.id, req.body, bpId);
+    const task = await hotelStaff.completeTask(svc.prisma, {
+        taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, notes: req.body?.notes, photoProofUrl: req.body?.photoProofUrl,
+    });
     res.json({ success: true, task });
 }));
 
 router.post('/hotel/housekeeping/:id/inspect', requirePermission('hotel.housekeeping.inspect'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const task = await svc.hotelOpsService.inspectHousekeeping(req.params.id, req.body, bpId);
+    const task = await svc.hotelOpsService.inspectCompletedTask(req.params.id, req.body, bpId);
     res.json({ success: true, task });
 }));
 
@@ -1641,7 +1646,12 @@ router.patch('/transit/drivers/:id/status', requirePermission('transit.drivers.m
 
 router.get('/transit/drivers/my-schedule', wrap(async (req, res) => {
     const svc = getServices(req);
-    const schedule = await svc.transitOpsService.getDriverSchedule(req.user.id, req.query);
+    const requested = requestedBusinessIdOf(req);
+    // A header that is sent but unusable is refused, never read as "no header".
+    if (req.headers[BUSINESS_HEADER] !== undefined && !/^[A-Za-z0-9_-]+$/.test(requested || '')) {
+        return res.status(400).json({ success: false, code: 'INVALID_BUSINESS', message: 'The selected workplace is not valid.' });
+    }
+    const schedule = await svc.transitOpsService.getDriverSchedule(req.user.id, req.query, { businessProfileId: requested });
     res.json({ success: true, schedule });
 }));
 
@@ -4651,11 +4661,11 @@ router.get('/messages/:conversationId', wrap(async (req, res) => {
         take: 100,
     });
 
-    res.json({ success: true, messages });
+    res.json({ success: true, messages: await withOwnStars(prisma, 'trade', req.user.id, messages) });
 }));
 
 // POST /api/business-os/messages/:conversationId/send — send a message
-router.post('/messages/:conversationId/send', wrap(async (req, res) => {
+router.post('/messages/:conversationId/send', refuseStickers, wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     const { conversationId } = req.params;
@@ -6273,7 +6283,11 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
     // A new figure is recorded with who typed it and what it replaced, in the
     // transaction that writes it; the same figure again is not a movement.
     const product = stock.data.stockQty === undefined ? await write(prisma) : await prisma.$transaction(async (tx) => {
-        const before = (await stockMovements.lockProducts(tx, bpId, [id])).get(id)?.stockQty ?? null;
+        const row = (await stockMovements.lockProducts(tx, bpId, [id])).get(id);
+        if (!row) {
+            throw Object.assign(new Error('Product not found.'), { statusCode: 404, code: 'PRODUCT_NOT_FOUND' });
+        }
+        const before = row.stockQty ?? null;
         stockCounts.checkCorrection(req.body, before);
         const saved = await write(tx);
         if (before !== saved.stockQty) {

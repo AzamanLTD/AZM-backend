@@ -7,7 +7,8 @@
 // client instead of Socket.IO.
 //
 // The bridge:
-// 1. Authenticates via JWT in the query string (?token=...)
+// 1. Authenticates via JWT in the query string (?token=...), with the same
+//    live account checks as Socket.IO (src/sockets/socketAuth.js)
 // 2. Translates the Android client's kebab-case event format to the existing
 //    Socket.IO service calls (same prisma models, same persistence)
 // 3. Emits events back in the Android client's expected format
@@ -34,12 +35,73 @@ const WebSocket = require('ws');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const logger = require('../config/logger');
-const { ordinaryType } = require('../../services/ordinaryChatMessage');
+const { ordinaryType, carriesSticker, knownSticker, STICKER_REFUSAL } = require('../../services/ordinaryChatMessage');
+const { createSocketAuthMiddleware } = require('./socketAuth');
+
+// The HTTP server is shared with Socket.IO, and Node hands every upgrade to
+// both. The stock server answers 400 to a path that is not its own, which broke
+// Socket.IO's WebSocket transport. This one leaves other paths alone, and emits
+// 'connection' only for a client that `admit` lets in.
+class BridgeServer extends WebSocket.Server {
+    constructor(options, admit) {
+        super(options);
+        this.admit = admit;
+    }
+
+    handleUpgrade(req, socket, head, onAdmitted) {
+        if (!this.shouldHandle(req)) return;
+
+        // The handshake is answered before the account lookup because Socket.IO
+        // ends any foreign upgrade still unanswered after one second. Until the
+        // client is admitted it is paused and registered nowhere, so it can
+        // neither act nor receive; frames it sent early are read afterwards.
+        super.handleUpgrade(req, socket, head, async (ws) => {
+            const onError = (err) => logger.warn({ err }, '[wsBridge] WebSocket error during sign-in');
+            ws.on('error', onError);
+            ws.pause();
+            const admitted = await this.admit(ws, req);
+            if (admitted && ws.readyState === WebSocket.OPEN) {
+                onAdmitted(ws, req);
+                ws.off('error', onError);
+            }
+            ws.resume();
+        });
+    }
+}
 
 function createWsBridge(server, deps) {
     const { prisma, JWT_SECRET, chatSocketService, groupChatSocketService } = deps;
 
-    const wss = new WebSocket.Server({ server, path: '/ws', maxPayload: 1024 * 1024 });
+    const authenticate = createSocketAuthMiddleware(JWT_SECRET, prisma);
+
+    // Runs the Socket.IO sign-in checks on the query token: signature, expiry,
+    // deleted or banned account, and token version. Closes a refused client.
+    async function admit(ws, req) {
+        const token = new URL(req.url, 'http://localhost').searchParams.get('token');
+        let refusal;
+        try {
+            refusal = await new Promise((resolve, reject) => {
+                authenticate({ handshake: { auth: { token }, headers: {} } }, resolve).catch(reject);
+            });
+        } catch (err) {
+            logger.error({ err }, '[wsBridge] Sign-in check failed');
+            refusal = new Error('Authentication unavailable. Try again.');
+        }
+        if (!refusal) return true;
+
+        if (!token) {
+            ws.send(JSON.stringify({ type: 'error', payload: { message: 'No token provided' } }));
+            ws.close(4001, 'Authentication required');
+        } else if (refusal.message.startsWith('Authentication unavailable')) {
+            // The token may be fine: 1013 means "try again later", not "sign in again".
+            ws.close(1013, 'Authentication unavailable');
+        } else {
+            ws.close(4001, refusal.message.replace(/^Authentication failed: /, '').replace(/\.$/, ''));
+        }
+        return false;
+    }
+
+    const wss = new BridgeServer({ server, path: '/ws', maxPayload: 1024 * 1024 }, admit);
 
     // Track all connected raw-WS clients: userId → Set<WebSocket>
     const wsClients = new Map();
@@ -103,7 +165,8 @@ function createWsBridge(server, deps) {
     }
 
     wss.on('connection', (ws, req) => {
-        // ── Authenticate via query param ──
+        // ── Identify the user from the query param ──
+        // The live account checks already ran in admit().
         const url = new URL(req.url, 'http://localhost');
         const token = url.searchParams.get('token');
 
@@ -159,7 +222,8 @@ function createWsBridge(server, deps) {
                     // ── message:send → persist + broadcast ──
                     case 'message:send': {
                         const { conversationId, text, messageType, replyTo, tempId } = payload || {};
-                        if (!conversationId || !text) return;
+                        const sticker = carriesSticker(payload);
+                        if (!conversationId || (!text && !sticker)) return;
 
                         // Resolve the conversation to find the other participant
                         const conv = await prisma.conversation.findUnique({
@@ -177,6 +241,15 @@ function createWsBridge(server, deps) {
                             ws.send(JSON.stringify({ type: 'error', payload: { message: 'Not a participant', tempId } }));
                             return;
                         }
+
+                        // Only a personal chat takes stickers.
+                        // Legacy personal conversations store the asset key in text.
+                        if (sticker && (conv.type !== 'PERSONAL' || ordinaryType(messageType) !== 'STICKER'
+                            || !knownSticker(text) || (payload.stickerAssetPath && payload.stickerAssetPath !== text))) {
+                            ws.send(JSON.stringify({ type: 'error', payload: { ...STICKER_REFUSAL, tempId } }));
+                            return;
+                        }
+                        if (!text) return;
 
                         // A person cannot send a money, ticket or system card
                         // (services/ordinaryChatMessage.js). Trade chats keep
@@ -222,6 +295,7 @@ function createWsBridge(server, deps) {
                             senderId: message.sender?.id || parseInt(userId),
                             senderName: message.sender?.username || 'Unknown',
                             text: message.content,
+                            ...(sticker ? { stickerAssetPath: text, stickerIsAnimated: text.endsWith('.json') } : {}),
                             type: message.messageType,
                             status: 'sent',
                             createdAt: message.createdAt

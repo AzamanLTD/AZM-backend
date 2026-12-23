@@ -38,6 +38,7 @@ function txMock() {
     },
     businessProfile: { findUnique: jest.fn().mockResolvedValue({ storefrontDisabled: false }) },
     businessStorefrontLayoutVersion: {
+      findFirst: jest.fn().mockResolvedValue({ version: 3 }),
       aggregate: jest.fn().mockResolvedValue({ _max: { version: 3 } }),
       create: jest.fn(),
     },

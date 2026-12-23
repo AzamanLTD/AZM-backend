@@ -8,6 +8,7 @@ const { excludingTillOrders } = require('../src/lib/tillOrder');
 // Native-GHS pricing authority: a cedi order is priced from the merchant's own
 // confirmed price row, never from a client number and never from a conversion.
 const { resolveEffectiveGhsPrice, BusinessPriceError } = require('./businessPriceService');
+const { findOrderRefusalLocked } = require('./menuAvailabilityService');
 
 const logger = require('../src/config/logger');
 
@@ -228,9 +229,21 @@ const createOrder = async (prisma, { businessProfileId, customerId, productId, e
     }
 
     const orderRef = await _generateOrderRef(prisma);
-    const order = await prisma.businessOrder.create({
+    const createIn = (db) => db.businessOrder.create({
         data: { businessProfileId, customerId, productId: productId || null, escrowId: escrowId || null, ticketId: ticketId || null, status: 'AWAITING_PAYMENT', orderRef, title: cleanTitle, description: description ? String(description).slice(0, 500) : null, amountUsdc: amount, customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null }
     });
+    // A dish or product that is sold out, out of stock or not being served now
+    // is refused with an OrderAvailabilityError, judged on a locked row in the
+    // transaction that writes the order.
+    const order = productId
+        ? await prisma.$transaction(async (tx) => {
+            const refusal = await findOrderRefusalLocked(tx, {
+                businessProfileId, productIds: [productId], lock: 'SHARE', refuseOutOfStock: true,
+            });
+            if (refusal) throw refusal;
+            return createIn(tx);
+        })
+        : await createIn(prisma);
     emitWebhookEvent(businessProfileId, 'order.created', { orderId: order.id, orderRef: order.orderRef, customerId, amount: order.amountUsdc, status: order.status });
     return order;
 };

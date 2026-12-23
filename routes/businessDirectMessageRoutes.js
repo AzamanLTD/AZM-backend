@@ -16,6 +16,7 @@ const express = require('express');
 const router = express.Router();
 const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
+const refuseStickers = require('../middleware/refuseStickers');
 const { BusinessDirectMessageService } = require('../services/businessOS/businessDirectMessageService');
 
 const wrap = (handler) => async (req, res) => {
@@ -37,7 +38,7 @@ router.get('/my-inbox', protect, protectActive, wrap(async (req, res) => {
     res.json({ success: true, ...result });
 }));
 
-router.post('/my-thread', protect, protectActive, wrap(async (req, res) => {
+router.post('/my-thread', protect, protectActive, refuseStickers, wrap(async (req, res) => {
     const { businessId, text } = req.body;
     const result = await getService(req).customerReply({ user: req.user, businessId, text });
     res.json({ success: true, ...result });
@@ -73,7 +74,7 @@ router.get('/thread', protect, protectActive, wrap(async (req, res) => {
 // Only business-side authority (owner / active employee of that exact
 // business) may CREATE a conversation. Everyone else may only write into a
 // conversation they already participate in.
-router.post('/send', protect, protectActive, wrap(async (req, res) => {
+router.post('/send', protect, protectActive, refuseStickers, wrap(async (req, res) => {
     const { businessId, userId, text } = req.body;
     const result = await getService(req).send({
         adminScope: req.adminBusinessScope ?? null,
@@ -88,7 +89,7 @@ router.post('/send', protect, protectActive, wrap(async (req, res) => {
 // POST /api/direct-messages/product-question { businessId, productId, text }
 // The signed-in customer asks a shop about a product on its public shelf.
 // The customer is always the caller; a userId in the body is not read.
-router.post('/product-question', protect, protectActive, wrap(async (req, res) => {
+router.post('/product-question', protect, protectActive, refuseStickers, wrap(async (req, res) => {
     const { businessId, productId, text } = req.body || {};
     const result = await getService(req).askAboutProduct({ user: req.user, businessId, productId, text });
     res.json({ success: true, message: result.message });

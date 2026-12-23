@@ -101,6 +101,8 @@ const { upload } = require('./src/config/upload');
 
 
 const app = express();
+const operations = require('./src/observability/operations');
+if (operations.enabled) app.use(operations.observe);
 app.set('trust proxy', 1);
 const server = http.createServer(app);
 
@@ -171,7 +173,7 @@ if (process.env.NODE_ENV === 'production' &&
 
 // CRITICAL-4: Socket.IO JWT Authentication (extracted to src/sockets/socketAuth.js)
 const { createSocketAuthMiddleware } = require('./src/sockets/socketAuth');
-io.use(createSocketAuthMiddleware(JWT_SECRET));
+io.use(createSocketAuthMiddleware(JWT_SECRET, prisma));
 
 // ── Socket Services (extracted to src/sockets/socketServices.js) ──────────────
 const { createSocketServices } = require('./src/sockets/socketServices');
@@ -350,6 +352,7 @@ const PORT = process.env.PORT || 3000;
 // In test mode we never bind a port (supertest drives the app object directly),
 // which also avoids EADDRINUSE and leaving a live listener after the suite ends.
 if (!IS_TEST_ENV) {
+    if (operations.enabled) operations.start();
     server.listen(PORT, '0.0.0.0', () => {
         logger.info({ port: PORT, env: IS_PRODUCTION ? 'production' : 'development' }, 'Azaman backend live');
         // tradeWorker.start() is handled by the workersPromise.then() callback
@@ -359,6 +362,7 @@ if (!IS_TEST_ENV) {
 
 // Graceful shutdown handler
 const shutdown = async (signal) => {
+    operations.stop();
     logger.info({ signal }, 'Shutdown signal received');
 
     // Stop accepting new connections

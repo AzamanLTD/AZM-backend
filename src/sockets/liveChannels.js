@@ -39,6 +39,7 @@ function setLiveIO(instance) { io = instance || null; }
 function getLiveIO() { return io; }
 
 const ROOMS = Object.freeze({
+    menu: (id) => `menu:${id}`,
     businessKitchen: (businessProfileId) => `biz_${businessProfileId}_kitchen`,
     branchKitchen: (businessProfileId, locationId) => `biz_${businessProfileId}_loc_${locationId}_kitchen`,
     tab: (tabId) => `dinein_tab_${tabId}`,
@@ -55,6 +56,7 @@ const EVENTS = Object.freeze({
     KDS_PASS_READY: 'kds_pass_ready',
     KDS_HOLD_CHANGED: 'kds_hold_changed',
     KITCHEN_SETTINGS_CHANGED: 'kitchen_settings_changed',
+    MENU_CHANGED: 'business_menu_changed',
     MENU_ITEM_AVAILABILITY: 'menu_item_availability',
     TAB_KITCHEN_UPDATED: 'tab_kitchen_updated',
     DINE_IN_ITEM_ADDED: 'dine_in_item_added',
@@ -106,6 +108,10 @@ function kitchenRooms(businessProfileId, locationId) {
 }
 
 function emitKitchen(businessProfileId, locationId, event, payload) {
+    if (businessProfileId && (event === EVENTS.KDS_NEW_ORDER || event === EVENTS.KDS_ORDER_UPDATED)) {
+        // Ticket details stay behind the board's HTTP permission check.
+        emitToRooms([boardRoom(businessProfileId)], 'kitchen_board_changed', { businessProfileId });
+    }
     emitToRooms(kitchenRooms(businessProfileId, locationId), event, payload);
 }
 
@@ -113,6 +119,11 @@ function emitKitchen(businessProfileId, locationId, event, payload) {
 // branch screen joins only its own room.
 async function emitKitchenEverywhere(prisma, businessProfileId, event, payload) {
     if (!io || !businessProfileId) return;
+    // The menu subscription conveys only an invalidation. It never grants
+    // access to kitchen tickets or sends product data to a cached session.
+    if (event === EVENTS.MENU_ITEM_AVAILABILITY) {
+        emitToRooms([ROOMS.menu(businessProfileId)], EVENTS.MENU_CHANGED, { businessProfileId });
+    }
     let locations = [];
     try {
         locations = await prisma.businessLocation.findMany({ where: { businessProfileId }, select: { id: true } });
@@ -274,6 +285,46 @@ function leaveOrderRooms(socket, keep = null) {
     }
 }
 
+const boardRoom = (id) => 'kitchen_board:' + id;
+
+// An explicit subscription keeps legacy kitchen clients on their existing
+// protocol. A rejected switch must also stop notifications for the old job.
+function registerBoardHandlers(socket, prisma, userId) {
+    let current;
+    const clear = () => {
+        if (current) socket.leave(boardRoom(current.id));
+        current = null;
+    };
+    socket.on('leave_kitchen_board', (data) => {
+        if (current && data?.businessProfileId === current.id) clear();
+    });
+    socket.on('join_kitchen_board', async (data, ack) => {
+        const reply = typeof ack === 'function' ? ack : () => {};
+        const id = data?.businessProfileId;
+        clear();
+        if (!isId(id) || !/^[a-zA-Z0-9_-]+$/.test(id)) return reply(deny('FORBIDDEN'));
+        const selection = { id };
+        current = selection;
+        try {
+            const staff = await staffContext(prisma, userId, id);
+            if (staff?.businessProfileId !== id || !holdsAny(staff.permissions,
+                ['restaurant.kitchen.view', 'restaurant.dinein.manage'])) return reply(deny('FORBIDDEN'));
+            if (require('../../config/accessFlags').outletScopingEnabled()) {
+                const scope = await require('../../services/access/outletScope').resolveOutletScope(prisma, {
+                    userId, businessProfileId: id, isOwner: staff.isOwner,
+                });
+                if (scope.limited) return reply(deny('FORBIDDEN'));
+            }
+            if (current !== selection || socket.connected === false) return reply(deny('SUPERSEDED'));
+            socket.join(boardRoom(id));
+            return reply({ ok: true, businessProfileId: id });
+        } catch (err) {
+            logger.warn({ err }, '[liveChannels] kitchen board subscription failed');
+            return reply(deny('UNAVAILABLE'));
+        }
+    });
+}
+
 const asObject = (data, key) => (data && typeof data === 'object' ? data : { [key]: data });
 
 // The orders room follows the socket's latest request. Authorising a join waits
@@ -329,6 +380,39 @@ function registerOrdersHandlers(socket, { prisma, userId }) {
     });
 }
 
+// Keep the menu separate from branch ticket subscriptions. A failed switch
+// or a leave while permission checks run must not retain the previous room.
+function registerMenuHandlers(socket, { prisma, userId }) {
+    let current = null;
+    function clear() {
+        if (current) socket.leave(ROOMS.menu(current.id));
+        current = null;
+    }
+    socket.on('join_business_menu', async (data, ack) => {
+        const reply = typeof ack === 'function' ? ack : () => {};
+        const id = data?.businessProfileId;
+        clear();
+        if (!isId(id) || !/^[a-zA-Z0-9_-]+$/.test(id)) return reply(deny('FORBIDDEN'));
+        const request = { id };
+        current = request;
+        try {
+            const staff = await staffContext(prisma, userId, id);
+            if (current !== request || socket.connected === false) return reply(deny('SUPERSEDED'));
+            if (staff?.businessProfileId !== id || !holdsAny(staff.permissions, ['restaurant.menu.view'])) {
+                return reply(deny('FORBIDDEN'));
+            }
+            socket.join(ROOMS.menu(id));
+            return reply({ ok: true, businessProfileId: id });
+        } catch (err) {
+            logger.warn({ err }, '[liveChannels] menu subscription failed');
+            return reply(deny('UNAVAILABLE'));
+        }
+    });
+    socket.on('leave_business_menu', (data) => {
+        if (current && data?.businessProfileId === current.id) clear();
+    });
+}
+
 function registerLiveChannelHandlers(socket, { prisma, userId }) {
     const join = (event, key, authorize) => {
         socket.on(event, async (data, ack) => {
@@ -344,11 +428,13 @@ function registerLiveChannelHandlers(socket, { prisma, userId }) {
             }
         });
     };
+    registerBoardHandlers(socket, prisma, userId);
     join('join_business_kitchen', 'locationId', authorizeKitchen);
     join('join_dinein_tab', 'tabId', authorizeTab);
     join('join_dinein_table', 'tableId', authorizeTable);
     join('join_transit_trip', 'tripId', authorizeTrip);
     registerOrdersHandlers(socket, { prisma, userId });
+    registerMenuHandlers(socket, { prisma, userId });
 
     const leave = (event, key, fn) => socket.on(event, (data, ack) => {
         fn(socket, asObject(data, key));

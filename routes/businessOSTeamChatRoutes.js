@@ -25,6 +25,7 @@
 
 const express = require('express');
 const { protectActive } = require('../middleware/banGuardMiddleware');
+const refuseStickers = require('../middleware/refuseStickers');
 const { resolveBusinessContext } = require('../middleware/requirePermission');
 const { requestedBusinessIdOf, BUSINESS_HEADER } = require('../services/businessSelection');
 const { TeamChatService, TeamChatError } = require('../services/businessOS/teamChatService');
@@ -82,7 +83,7 @@ router.post('/employees/team/:memberId/read', protectActive, handle(async (chat,
 
 router.get('/employees/team/:memberId/messages', protectActive, handle(async (chat, req) => ({ messages: await chat.listMessages(await atBusiness(req)) })));
 
-router.post('/employees/team/:memberId/messages', protectActive, handle(async (chat, req) => {
+router.post('/employees/team/:memberId/messages', protectActive, refuseStickers, handle(async (chat, req) => {
     const { text, requestId } = req.body || {};
     return { message: await chat.sendMessage({ ...(await atBusiness(req)), text, requestId }) };
 }));

@@ -1,0 +1,88 @@
+'use strict';
+
+const { normalizePermissions } = require('../config/permissionTemplates');
+const { employeeRights } = require('./access/effectiveRights');
+const { scopeOf } = require('./access/outletScope');
+const { billRequestedAt } = require('./dineInBillRequestService');
+
+const rights = ['restaurant.floor.serve', 'restaurant.dinein.manage'];
+const TURN_MS = 120000;
+
+// Use the open clock record, including late starts. Never infer attendance
+// from a schedule, a device near the restaurant, or ownership alone.
+async function staffOnDuty(db, businessProfileId, now) {
+    const rows = await db.shift.findMany({
+        where: { businessProfileId, status: { in: ['CLOCKED_IN', 'LATE'] },
+            clockInTime: { not: null }, clockOutTime: null, employee: { status: 'ACTIVE', businessProfileId } },
+        select: { userId: true, locationId: true, employee: { select: {
+            userId: true, businessProfileId: true, permissions: true, role: true, status: true,
+            roleAssignments: { include: { role: true } },
+        } } },
+        orderBy: [{ clockInTime: 'asc' }, { id: 'asc' }],
+    });
+    const staff = new Map();
+    for (const { userId, locationId, employee } of rows) {
+        if (employee.userId !== userId || employee.businessProfileId !== businessProfileId || employee.status !== 'ACTIVE') continue;
+        const keys = normalizePermissions(employee.permissions || []);
+        if (!employee.permissions.includes('*') && !rights.some(k => keys.includes(k))) continue;
+        const effective = employeeRights(employee, now);
+        const scope = scopeOf(effective);
+        if (!staff.has(userId)) staff.set(userId, { userId, load: 0, can: [] });
+        staff.get(userId).can.push(id => (!locationId || locationId === id)
+            && (effective.source === 'stored' || rights.some(k => scope.can(k, id))));
+    }
+    return [...staff.values()];
+}
+
+// A suggestion never claims a table. Independently polling devices compute
+// the same queue from the same ordered rows. The conditional claim is final.
+function distribute(staff, tabs, bills, userId, now) {
+    const alerts = [];
+    const assigned = new Map(staff.map(s => [s.userId, s]));
+    for (const t of tabs) {
+        const server = assigned.get(t.waiterUserId);
+        if (server) server.load++;
+    }
+    for (const t of tabs) {
+        const bill = bills.get(t.id);
+        const ready = t.kitchenOrders.find(o => o.status === 'READY');
+        const pending = t.kitchenOrders.find(o => o.status === 'PENDING');
+        const kind = bill ? 'BILL' : ready ? 'READY' : pending ? 'ORDER'
+            : t.openedVia === 'TABLE_QR' && t.waiterUserId == null ? 'ARRIVAL' : null;
+        if (!kind) continue;
+        const eligible = staff.filter(s => s.can.some(allows => allows(t.locationId)));
+        if (!eligible.length) continue;
+        if (t.waiterUserId != null) {
+            if (t.waiterUserId !== userId || !eligible.some(s => s.userId === userId)) continue;
+        } else {
+            const since = bill || ready?.readyAt || pending?.createdAt || t.openedAt;
+            const turn = Math.max(0, Math.floor((now - since) / TURN_MS));
+            eligible.sort((a, b) => a.load - b.load);
+            const next = eligible[turn % eligible.length];
+            next.load++;
+            if (next.userId !== userId) continue;
+        }
+        alerts.push({ tabId: t.id, tableName: t.table?.label || null, kind, mine: t.waiterUserId === userId });
+    }
+    return alerts;
+}
+
+async function attention(db, businessProfileId, userId, now = new Date()) {
+    const staff = await staffOnDuty(db, businessProfileId, now);
+    if (!staff.some(s => s.userId === userId)) return { onDuty: false, alerts: [] };
+    const tabs = await db.dineInTab.findMany({
+        where: { businessProfileId, status: 'OPEN' },
+        orderBy: [{ openedAt: 'asc' }, { id: 'asc' }],
+        select: {
+            id: true, businessProfileId: true, openedAt: true, openedVia: true, locationId: true,
+            waiterUserId: true, table: { select: { label: true } },
+            kitchenOrders: { where: { status: { in: ['PENDING', 'READY'] } },
+                orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+                select: { status: true, readyAt: true, createdAt: true } },
+        },
+    });
+    const bills = await billRequestedAt(db, tabs);
+    return { onDuty: true, alerts: distribute(staff, tabs, bills, userId, now) };
+}
+
+module.exports = { attention, staffOnDuty, distribute };

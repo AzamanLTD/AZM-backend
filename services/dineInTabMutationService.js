@@ -13,7 +13,7 @@ const { lineAuthor } = require('./dineInWalkIn');
 const kitchenRouting = require('./businessOS/kitchenRoutingService');
 const live = require('../src/sockets/liveChannels');
 const sharedBills = require('./sharedBillService');
-const { findOrderRefusal } = require('./menuAvailabilityService');
+const { findOrderRefusalLocked, lockProductsForOrder } = require('./menuAvailabilityService');
 
 const selectionLabel = (selection) => {
     const entries = Object.entries(selection || {});
@@ -140,6 +140,11 @@ const addItem = async (prisma, { tabId, businessProfileId, productId, name, pric
         if (businessProfileId && tab.businessProfileId !== businessProfileId) {
             throw new Error('Tab not found.');
         }
+        // The availability read below stays true until the line is written: a
+        // dish being marked sold out waits for this, or is seen by it.
+        if (productId) {
+            await lockProductsForOrder(tx, { businessProfileId: tab.businessProfileId, productIds: [productId], lock: 'SHARE' });
+        }
         if (tab.currency === 'GHS') {
             let itemName = name;
             let unitPesewas;
@@ -214,9 +219,13 @@ const addCustomerItem = async (prisma, { tabId, customerId, productId, selection
         if (tab.customerId !== customerId && !(await sharedBills.isActiveGuest(tx, tab.id, customerId))) {
             throw new Error('Not authorized to add items to this tab.');
         }
-        // A sold-out dish or one outside its section's serving window is
-        // refused with a typed 409 (ITEM_SOLD_OUT / ITEM_OUTSIDE_SERVING_HOURS).
-        const refusal = await findOrderRefusal(tx, { businessProfileId: tab.businessProfileId, productIds: [productId] });
+        // A sold-out dish, one whose tracked stock is at zero (the menu shows
+        // both as sold out) or one outside its section's serving window is
+        // refused with a typed 409 (ITEM_SOLD_OUT / INSUFFICIENT_STOCK /
+        // ITEM_OUTSIDE_SERVING_HOURS).
+        // The dish is locked first, so it cannot sell out before the line and
+        // its kitchen ticket are written.
+        const refusal = await findOrderRefusalLocked(tx, { businessProfileId: tab.businessProfileId, productIds: [productId], lock: 'SHARE', refuseOutOfStock: true });
         if (refusal) throw refusal;
 
         const product = await tx.businessProduct.findFirst({

@@ -1,0 +1,31 @@
+# Local only. All traces disappear when this process stops.
+extensions:
+  jaeger_storage:
+    backends:
+      local:
+        memory:
+          max_traces: 1000
+  jaeger_query:
+    storage:
+      traces: local
+    http:
+      endpoint: 127.0.0.1:16686
+    grpc:
+      endpoint: 127.0.0.1:16685
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+exporters:
+  jaeger_storage_exporter:
+    trace_storage: local
+service:
+  extensions: [jaeger_storage, jaeger_query]
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [jaeger_storage_exporter]

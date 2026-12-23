@@ -142,17 +142,19 @@ if (hasDb) describe('Payout destinationType contract — route level (real Postg
         process.env.NODE_ENV = 'test';
         process.env.JWT_SECRET = process.env.JWT_SECRET || 'test_secret_at_least_32_chars_long_xxxxx';
         const { PrismaClient } = require('@prisma/client');
-        prisma = new PrismaClient();
-
-        // Hermeticity on a PERSISTENT test DB: LedgerTransaction is not
-        // truncated by afterEach, and the withdrawal ledger keys are derived
-        // from the row id (`ledger:wallet:withdrawal:{id}`), which restarts
-        // after a truncate. Stale postings from a previous run would
-        // replay-refuse this run's first withdrawal. Purge them (the
-        // JournalEntry lines FK to LedgerTransaction — delete children first).
-        await prisma.$executeRaw`DELETE FROM "JournalEntry" WHERE "ledgerTransactionId" IN (
-            SELECT id FROM "LedgerTransaction" WHERE "idempotencyKey" LIKE 'ledger:wallet:withdrawal:%')`;
-        await prisma.$executeRaw`DELETE FROM "LedgerTransaction" WHERE "idempotencyKey" LIKE 'ledger:wallet:withdrawal:%'`;
+        // Other suites restart Withdrawal ids but ledger and reserve references
+        // outlive the original rows. Give this suite its own range instead of
+        // clearing shared postings. All route and accounting writes still run.
+        let nextWithdrawalId = require('node:crypto').randomInt(100000000, 1000000000);
+        prisma = new PrismaClient().$extends({
+            query: {
+                withdrawal: {
+                    create({ args, query }) {
+                        return query({ ...args, data: { id: nextWithdrawalId++, ...args.data } });
+                    },
+                },
+            },
+        });
         app = express();
         app.use(express.json());
         app.set('prisma', prisma);

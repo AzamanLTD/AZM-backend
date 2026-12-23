@@ -5,6 +5,8 @@ const logger = require('../src/config/logger');
 const crypto = require('crypto');
 const { mutedUserIds } = require('./chatPreferenceService');
 const { checkOrdinaryMessage } = require('./ordinaryChatMessage');
+const { joinGroupRoom } = require('../src/sockets/groupRoom');
+const { markGroupRead } = require('./groupReadCursorService');
 
 class GroupChatSocketService {
   constructor(io, prisma) {
@@ -24,11 +26,12 @@ class GroupChatSocketService {
         const { groupId } = data || {};
         const userId = authedId;
         if (!groupId || !userId) return;
-        const member = await this.prisma.groupMember.findFirst({
-          where: { groupId, userId: parseInt(userId), removedAt: null }
-        });
-        if (!member) return socket.emit('group_error', { reason: 'not_member' });
-        socket.join(`group_${groupId}`);
+        const joined = await joinGroupRoom(socket, groupId, async () => Boolean(
+          await this.prisma.groupMember.findFirst({
+            where: { groupId, userId: parseInt(userId), removedAt: null }
+          })
+        ));
+        if (!joined) return socket.emit('group_error', { reason: 'not_member' });
         socket.emit('group_joined', { groupId });
         // Notify others that this member is online
         socket.to(`group_${groupId}`).emit('group_member_online', {
@@ -169,27 +172,15 @@ class GroupChatSocketService {
     // ── GROUP READ CURSOR ───────────────────────────────────────────────
     socket.on('group_mark_read', async (data) => {
       try {
-        const { groupId, lastMessageId } = data;
+        const { groupId, lastMessageId } = data || {};
         const userId = authedId;
         if (!groupId || !userId) return;
-        // Only a member marks the group read and announces it.
-        const member = await this.prisma.groupMember.findFirst({
-          where: { groupId, userId: parseInt(userId), removedAt: null }
+        // Checks membership and the message, and tells the group.
+        await markGroupRead({
+          prisma: this.prisma, io: this.io,
+          groupId, userId: parseInt(userId), messageId: lastMessageId
         });
-        if (!member) return;
-        await this.prisma.groupReadCursor.upsert({
-          where: { groupId_userId: { groupId, userId: parseInt(userId) } },
-          create: {
-            groupId, userId: parseInt(userId),
-            lastReadMsgId: lastMessageId, lastReadAt: new Date()
-          },
-          update: { lastReadMsgId: lastMessageId, lastReadAt: new Date() }
-        });
-        this.io.to(`group_${groupId}`).emit('group_read_cursor_updated', {
-          groupId, userId: parseInt(userId),
-          lastMessageId, readAt: new Date()
-        });
-      } catch (e) {}
+      } catch (e) { logger.error({ err: e }, 'group_mark_read'); }
     });
 
     // Only the service recording a real transaction can publish a payout.

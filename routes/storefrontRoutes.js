@@ -48,6 +48,8 @@ const {
 } = require('../services/storefrontCheckoutLines');
 const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
 const shopFulfilment = require('../services/shopFulfilmentService');
+// The menu check repeated inside the order's own transaction, on locked rows.
+const { findOrderRefusalLocked, sendOrderRefusal, OrderAvailabilityError } = require('../services/menuAvailabilityService');
 
 
 // §r42 storefront durable identity (docs/retail-checkout-integrity.md).
@@ -195,7 +197,7 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
   }
 
   // Return active products even if no published storefront (for ordering)
-  const products = await prisma.businessProduct.findMany({
+  const listing = {
     where: {
       businessProfileId,
       isActive: true,
@@ -221,10 +223,41 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
       isAvailable: true,
     },
     orderBy: [{ catalogSectionId: 'asc' }, { name: 'asc' }],
-    take,
-  });
+  };
   // soldOut, stockState ("only 2 left"), restock ("back soon"):
   // services/productStockDisplay.publicStockFields.
+  const products = await prisma.businessProduct.findMany({ ...listing, take });
+  const pageSize = products.length;
+  // Only a full default page can be missing picks because of pagination.
+  // Keep these separate so ordinary clients keep their existing page size.
+  if (hasStorefront && pageSize === take && req.query.limit === undefined && !category) {
+    const published = await prisma.businessStorefrontLayout.findUnique({
+      where: { businessProfileId_status: { businessProfileId, status: 'PUBLISHED' } },
+      select: { layoutJson: true },
+    });
+    const tiles = published?.layoutJson?.tiles;
+    const present = new Set(products.map(p => p.id));
+    const missing = new Set();
+    for (const tile of Array.isArray(tiles) ? tiles : []) {
+      if (tile?.widgetType !== 'product_grid' || !Array.isArray(tile.props?.productIds)) continue;
+      const picks = new Set();
+      for (const id of tile.props.productIds) {
+        if (typeof id !== 'string' || !id || id.length > 128) continue;
+        picks.add(id);
+        if (!present.has(id)) missing.add(id);
+        if (picks.size >= 12 || missing.size >= 50) break;
+      }
+      if (missing.size >= 50) break;
+    }
+    if (missing.size) {
+      const rows = await prisma.businessProduct.findMany({
+        ...listing,
+        where: { ...listing.where, id: { in: [...missing] } },
+        take: missing.size,
+      });
+      products.push(...rows);
+    }
+  }
   const restock = await restockFor(prisma, products, req.app.get('logger'));
   for (const p of products) Object.assign(p, publicStockFields(p, restock));
 
@@ -236,23 +269,25 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
     products.map((p) => p.id),
   );
 
+  const rows = products.map(p => ({
+    ...p,
+    // null for a product priced only in cedis, never 0.
+    priceUsdc: p.priceUsdc === null || p.priceUsdc === undefined ? null : Number(p.priceUsdc),
+    imageUrls: p.imageUrls || [],
+    priceGhs: (() => {
+      const row = resolvedGhs.get(p.id);
+      return row
+        ? priceService.pesewasToGhsString(priceService.toPesewas(row.amountExact))
+        : null;
+    })(),
+  }));
   res.json({
     success: true,
     data: {
       business: { id: business.id, name: business.businessName, category: business.category },
       hasStorefront: !!hasStorefront,
-      products: products.map(p => ({
-        ...p,
-        // null for a product priced only in cedis, never 0.
-        priceUsdc: p.priceUsdc === null || p.priceUsdc === undefined ? null : Number(p.priceUsdc),
-        imageUrls: p.imageUrls || [],
-        priceGhs: (() => {
-          const row = resolvedGhs.get(p.id);
-          return row
-            ? priceService.pesewasToGhsString(priceService.toPesewas(row.amountExact))
-            : null;
-        })(),
-      })),
+      products: rows.slice(0, pageSize),
+      ...(rows.length > pageSize ? { collectionProducts: rows.slice(pageSize) } : {}),
     },
   });
 }));
@@ -371,42 +406,8 @@ router.put('/me/draft', protect, protectActive, requirePermission('storefront.ma
   res.json({ success: true, data: draft });
 }));
 
-// POST /api/storefront/me/publish — publish the draft
-router.post('/me/publish', protect, protectActive, requirePermission('storefront.manage'), wrap(async (req, res) => {
-  const prisma = req.app.get('prisma');
-  const businessProfileId = req.businessProfileId || req.user.businessProfileId;
-  if (!businessProfileId) return res.status(400).json({ success: false, message: 'No business profile found.' });
-  try {
-    const published = await storefrontService.publishLayout(prisma, businessProfileId, req.user.id);
-    // Invalidate render cache
-    await renderService.invalidateCache(businessProfileId);
-
-    // PHASE 8: Track analytics event
-    await prisma.storefrontAnalyticsEvent.create({
-      data: {
-        businessProfileId,
-        eventType: 'layout_published',
-        metadata: { themeId: published.themeId, tileCount: published.layoutJson?.tiles?.length || 0, tier: published.tier || 'FREE' },
-      },
-    }).catch(() => {}); // non-blocking
-
-    res.json({ success: true, data: published, message: 'Storefront published successfully.' });
-  } catch (err) {
-    if (err.statusCode === 402) {
-      return res.status(402).json({
-        success: false,
-        message: err.message,
-        violations: err.violations,
-        tier: err.tier,
-        stakedBalance: err.stakedBalance,
-      });
-    }
-    throw err;
-  }
-}));
-
-// POST /api/storefront/me/publish-safe — transactional compare-and-swap publish
-router.post('/me/publish-safe', protect, protectActive, requirePermission('storefront.manage'), wrap(async (req, res) => {
+// Mobile and web must compare the same draft snapshot inside the same transaction.
+const publishDraft = wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
   const businessProfileId = req.businessProfileId || req.user.businessProfileId;
   if (!businessProfileId) return res.status(400).json({ success: false, message: 'No business profile found.' });
@@ -448,7 +449,9 @@ router.post('/me/publish-safe', protect, protectActive, requirePermission('store
     }
     throw err;
   }
-}));
+});
+router.post('/me/publish', protect, protectActive, requirePermission('storefront.manage'), publishDraft);
+router.post('/me/publish-safe', protect, protectActive, requirePermission('storefront.manage'), publishDraft);
 
 // GET /api/storefront/me/history — get version history
 router.get('/me/history', protect, protectActive, requirePermission('storefront.manage'), wrap(async (req, res) => {
@@ -769,6 +772,11 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   const orderRef = `ORD-${Date.now().toString(36).toUpperCase()}-${uuidv4().slice(0, 6).toUpperCase()}`;
 
   const result = await prisma.$transaction(async (tx) => {
+    // A dish marked sold out since the checks above is refused here, before
+    // the ticket, escrow or order is written.
+    const refusal = await findOrderRefusalLocked(tx, { businessProfileId, productIds, lock: 'UPDATE' });
+    if (refusal) throw refusal;
+
     // For ESCROW mode, create a Ticket (communication channel) + SmartEscrow
     // and link the order to the escrow. This follows the same pattern as
     // bookingEscrowService: Ticket → SmartEscrow → link to parent entity.
@@ -889,8 +897,11 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     // converge on the winner ONLY if it is an exact replay of THIS request;
     // a materially different winner fails closed (409), never a 5xx and
     // never a silent convergence onto the wrong order.
+    // The same holds when the menu check refused: the winner may have been
+    // written just before the dish sold out, and its retry gets that order.
     const isUniqueViolation = err?.code === 'P2002' || /unique constraint/i.test(err?.message || '');
-    if (isUniqueViolation && idempotencyKey) {
+    const isMenuRefusal = err instanceof OrderAvailabilityError;
+    if ((isUniqueViolation || isMenuRefusal) && idempotencyKey) {
       const winner = await prisma.businessOrder.findFirst({
         where: { businessProfileId, customerId: userId, idempotencyKey },
         select: { id: true, orderRef: true, status: true, idempotencyRequestHash: true },
@@ -902,8 +913,13 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         return { idempotencyConflict: winner };
       }
     }
+    if (isMenuRefusal) return { menuRefusal: err };
     throw err;
   });
+
+  if (result.menuRefusal) {
+    return sendOrderRefusal(res, result.menuRefusal);
+  }
 
   if (result.insufficientStock) {
     return insufficientStockResponse(res, result.insufficientStock);
@@ -1117,6 +1133,9 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   let order;
   try {
     order = await prisma.$transaction(async (tx) => {
+      // As at the cart checkout: the dish may have sold out since the checks above.
+      const refusal = await findOrderRefusalLocked(tx, { businessProfileId, productIds: [productId], lock: 'UPDATE' });
+      if (refusal) throw refusal;
       const created = await tx.businessOrder.create({
         data: {
           businessProfileId,
@@ -1160,8 +1179,10 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
     // refused ours. Converge ONLY if the winner is an exact replay of THIS
     // request (fingerprint match); a materially different winner fails
     // closed with 409, never a silent convergence onto the wrong order.
+    // A menu refusal looks for that winner too, as at the cart checkout.
     const isUniqueViolation = err?.code === 'P2002' || /unique constraint/i.test(err?.message || '');
-    if (isUniqueViolation && idempotencyKey) {
+    const isMenuRefusal = err instanceof OrderAvailabilityError;
+    if ((isUniqueViolation || isMenuRefusal) && idempotencyKey) {
       const winner = await prisma.businessOrder.findFirst({
         where: { businessProfileId, customerId: userId, idempotencyKey },
         select: { id: true, orderRef: true, status: true, idempotencyRequestHash: true },
@@ -1170,6 +1191,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
         return storefrontReplayOrConflict(res, winner, requestHash);
       }
     }
+    if (isMenuRefusal) return sendOrderRefusal(res, err);
     throw err;
   }
 

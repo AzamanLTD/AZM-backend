@@ -112,6 +112,7 @@ function makeStore({ draft = null, published = null, themes = THEMES } = {}) {
   const prisma = {
     businessStorefrontLayout: layout,
     businessStorefrontLayoutVersion: {
+      findFirst: jest.fn(async () => versions.at(-1) || null),
       aggregate: jest.fn(async () => ({ _max: { version: versions.length ? Math.max(...versions.map((v) => v.version)) : null } })),
       create: jest.fn(async ({ data }) => { versions.push(clone(data)); return data; }),
     },
@@ -307,6 +308,9 @@ describe('through the serialized draft boundary', () => {
     const republished = await publishLayoutSafe(store.prisma, BIZ, OWNER);
     expect(republished.themeId).toBe(livePublished.themeId);
     expect(republished.layoutJson).toEqual(livePublished.layoutJson);
+    expect(store.versions.map(v => v.version)).toEqual([1, 2, 3]);
+    expect(store.versions[0].layoutJson).toEqual(PUBLISHED_LAYOUT);
+    expect(store.versions.slice(1).map(v => v.layoutJson)).toEqual([editedLayout, editedLayout]);
   });
 });
 

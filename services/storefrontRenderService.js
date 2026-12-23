@@ -123,6 +123,7 @@ async function renderStorefront(prisma, businessProfileId) {
   const business = await prisma.businessProfile.findUnique({
     where: { id: businessProfileId },
     select: {
+      bizId: true,
       storefrontDisabled: true,
       isSuspended: true,
       businessName: true,
@@ -202,6 +203,7 @@ async function renderStorefront(prisma, businessProfileId) {
 
   const result = {
     business: {
+      bizId: business.bizId,
       name: business.businessName,
       category: business.category,
       logoUrl: business.logoUrl,

@@ -60,7 +60,10 @@ exports.getPublicLocations = async (req, res) => {
   try {
     const biz = await prisma.businessProfile.findUnique({ where: { bizId: req.params.bizId } });
     if (!biz || biz.isSuspended) return res.status(404).json({ success: false, message: 'Business not found.' });
-    const locations = await locationSvc.getPublicLocations(prisma, { businessProfileId: biz.id });
+    const locations = await locationSvc.getPublicLocations(prisma, {
+      businessProfileId: biz.id,
+      includePreviousDay: req.query?.includePreviousDay === '1',
+    });
     return res.json({ success: true, locations });
   } catch (err) { return _err(res, err); }
 };

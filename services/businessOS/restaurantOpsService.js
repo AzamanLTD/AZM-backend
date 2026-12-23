@@ -769,6 +769,9 @@ class RestaurantOpsService {
     // ═══ MENU ENGINEERING ═════════════════════════════════════════════════════
 
     async toggleItem86({ businessProfileId, productId, is86ed, reason }) {
+        if (typeof productId !== 'string' || !productId.trim() || typeof is86ed !== 'boolean') {
+            throw new Error('Choose a dish and specify whether it is sold out.');
+        }
         const product = await this.prisma.businessProduct.findUnique({
             where: { id: productId },
         });

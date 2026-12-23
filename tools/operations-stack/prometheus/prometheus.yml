@@ -1,0 +1,33 @@
+# Local only. Storage, listen address and retention are command-line flags; see README.md.
+global:
+  scrape_interval: 15s
+  scrape_timeout: 5s
+  evaluation_interval: 15s
+
+rule_files:
+  - rules/azaman.rules.yml
+
+alerting:
+  alertmanagers:
+    - scheme: http
+      static_configs:
+        - targets: ['127.0.0.1:53131']
+
+scrape_configs:
+  - job_name: azaman-api
+    scheme: http
+    metrics_path: /metrics
+    follow_redirects: false
+    # A response above either limit fails the scrape, and AzamanApiDown reports it.
+    body_size_limit: 1MB
+    sample_limit: 2000
+    static_configs:
+      - targets: ['127.0.0.1:53122']
+    metric_relabel_configs:
+      # Store only the agreed metrics.
+      - source_labels: [__name__]
+        regex: azm_client_events_total|azm_http_requests_total|azm_http_request_duration_seconds_(bucket|sum|count)|azm_process_resident_memory_bytes|azm_process_heap_used_bytes|azm_process_cpu_percent|azm_event_loop_p95_seconds|azm_process_uptime_seconds
+        action: keep
+      # Drop any label outside the agreed low-cardinality set before storage.
+      - regex: __name__|job|instance|area|status_class|le|event
+        action: labelkeep

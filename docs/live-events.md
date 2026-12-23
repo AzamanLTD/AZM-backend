@@ -67,6 +67,12 @@ and `businessOrder { id, orderRef, status, customer { id, username } }`.
 Earlier events (`order_*`, `balance_update`, trade, chat, `biz_notification`,
 `transit_booking_update`, ...) are unchanged.
 
+## Kitchen board refresh
+
+Send `join_kitchen_board` with an explicit `businessProfileId` and wait for an acknowledgement containing `ok: true` and that identifier. Joining another job replaces the previous selection even on refusal. Send `leave_kitchen_board` with the matching identifier on exit. Rejoin after reconnecting.
+
+For new and changed tickets the server emits `kitchen_board_changed` with only the business identifier. Coalesce bursts and read the authorised HTTP board again. A signal carries no ticket content or authority. Keep polling as a fallback. A client with restricted outlets cannot subscribe to the whole board when outlet scoping is enabled. This subscription does not alter the legacy kitchen rooms.
+
 ## Ticket and line states
 
 Ticket (`KitchenOrder.status`, also on each item):
@@ -85,3 +91,13 @@ tickets shows its least advanced part.
 Best effort, after the database write commits; a client that missed events
 (offline, reconnecting) reads the board or the tab again. Polling is the
 fallback, not the rule.
+
+### Menu refresh
+
+Emit `join_business_menu` with `{ businessProfileId }` to follow exactly one workplace. The server checks the selected business and restaurant.menu.view. A switch replaces the previous selection even if refused. A successful acknowledgement includes `ok: true` and the selected businessProfileId. Leave with `leave_business_menu` and that same id. Join again on reconnect.
+
+The `business_menu_changed` signal contains only businessProfileId. It tells visible clients to reread the authorised menu state. It never grants a ticket subscription. Keep a periodic refresh for missed events.
+
+### Live menu selection test
+
+For the same disposable lab with MENU_LAB set, include socket.io-client on NODE_PATH alongside the lab socket adapter. Run `node test-support/menu-loopback.cjs live-check`. The fixture starts and closes its own loopback HTTP and Socket.IO server. Two sessions of a manager with two jobs swap workplaces between sell-out and restoration. A different owner receives neither signal. Test identities replace socket sign-in.

@@ -37,6 +37,15 @@ const handle = (where, fn) => async (req, res) => {
     }
 };
 
+exports.attention = handle('attention', async (req, res, prisma) => {
+    res.set('Cache-Control', 'private, no-store');
+    if (req.adminBusinessScope || req.get('x-azaman-business') !== req.businessProfileId) {
+        return res.status(403).json({ success: false, code: 'WORKPLACE_REQUIRED', message: 'Select your workplace.' });
+    }
+    const result = await require('../services/floorAttention').attention(prisma, req.businessProfileId, req.user.id);
+    res.json({ success: true, ...result });
+});
+
 exports.getFloor = handle('getFloor', async (req, res, prisma) => {
     const out = await floor.readFloor(prisma, {
         businessProfileId: req.businessProfileId,

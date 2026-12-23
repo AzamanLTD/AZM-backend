@@ -23,6 +23,7 @@
 // =============================================================================
 
 const { _internal: { sectionWindowOpen, parseHHMM } } = require('./marketplace/discoveryService');
+const { isOutOfStock } = require('./productStockDisplay');
 
 const SERVING_TIME_ZONE = 'Africa/Accra';
 
@@ -69,7 +70,12 @@ class OrderAvailabilityError extends Error {
 // found products may be ordered now, otherwise an OrderAvailabilityError
 // (not thrown) naming the products concerned. Sold out is reported before the
 // serving window.
-async function findOrderRefusal(db, { businessProfileId, productIds, now = new Date() }) {
+//
+// refuseOutOfStock also refuses tracked stock at zero (INSUFFICIENT_STOCK),
+// which the menu shows as sold out too. It is for orders that hold no stock (a
+// tab line, a ticket order); the storefront checks quantities itself
+// (services/storefrontCheckoutLines).
+async function findOrderRefusal(db, { businessProfileId, productIds, now = new Date(), refuseOutOfStock = false, requireActive = false }) {
     const ids = [...new Set((productIds || []).filter(Boolean).map(String))];
     if (ids.length === 0) return null;
     const rows = await db.businessProduct.findMany({
@@ -77,15 +83,31 @@ async function findOrderRefusal(db, { businessProfileId, productIds, now = new D
         select: {
             id: true,
             isAvailable: true,
+            stockQty: true,
             catalogSection: { select: { isActive: true, availableFrom: true, availableTo: true } },
         },
     });
+    // A product can disappear or be deactivated after the initial lookup.
+    if (requireActive && rows.length !== ids.length) {
+        const active = new Set(rows.map((row) => row.id));
+        return new OrderAvailabilityError(
+            'ITEM_UNAVAILABLE', 'An item is no longer available.', ids.filter((id) => !active.has(id)),
+        );
+    }
     const soldOut = rows.filter((p) => p.isAvailable === false).map((p) => p.id);
     if (soldOut.length > 0) {
         return new OrderAvailabilityError(
             'ITEM_SOLD_OUT',
             soldOut.length === 1 ? 'This item is sold out right now.' : 'Some items are sold out right now.',
             soldOut,
+        );
+    }
+    const outOfStock = refuseOutOfStock ? rows.filter(isOutOfStock).map((p) => p.id) : [];
+    if (outOfStock.length > 0) {
+        return new OrderAvailabilityError(
+            'INSUFFICIENT_STOCK',
+            outOfStock.length === 1 ? 'This item is out of stock right now.' : 'Some items are out of stock right now.',
+            outOfStock,
         );
     }
     const minutes = accraMinutesNow(now);
@@ -102,6 +124,32 @@ async function findOrderRefusal(db, { businessProfileId, productIds, now = new D
         );
     }
     return null;
+}
+
+// Locks the requested dishes' rows (always in id order, so two carts cannot
+// deadlock on each other) until the caller's transaction ends. Marking a dish
+// sold out updates that row, so it either committed before the lock, and the
+// next read here sees it, or it waits until this order is written.
+//   'UPDATE' for a caller that goes on to write the product (order counts, the
+//            stock hold); 'SHARE' for one that only reads it (a tab line).
+const PRODUCT_LOCKS = Object.freeze({ UPDATE: 'FOR UPDATE', SHARE: 'FOR SHARE' });
+async function lockProductsForOrder(tx, { businessProfileId, productIds, lock }) {
+    const clause = PRODUCT_LOCKS[lock];
+    if (!clause) throw new Error('lock must be UPDATE or SHARE.');
+    const ids = [...new Set((productIds || []).filter(Boolean).map(String))].sort();
+    if (ids.length === 0) return;
+    await tx.$queryRawUnsafe(
+        `SELECT "id" FROM "BusinessProduct" WHERE "id" = ANY($1::text[]) AND "businessProfileId" = $2 ORDER BY "id" ${clause}`,
+        ids, businessProfileId,
+    );
+}
+
+// findOrderRefusal as the final word: call it inside the transaction that
+// writes the order, before the write. A check made earlier in the request can
+// be out of date by the time the order is written.
+async function findOrderRefusalLocked(tx, { businessProfileId, productIds, lock, now, refuseOutOfStock }) {
+    await lockProductsForOrder(tx, { businessProfileId, productIds, lock });
+    return findOrderRefusal(tx, { businessProfileId, productIds, now, refuseOutOfStock, requireActive: true });
 }
 
 // Express helper: answers the refusal and returns true, or returns false.
@@ -122,6 +170,8 @@ module.exports = {
     sectionAvailableNow,
     normalizeWindowValue,
     findOrderRefusal,
+    lockProductsForOrder,
+    findOrderRefusalLocked,
     sendOrderRefusal,
     OrderAvailabilityError,
 };
