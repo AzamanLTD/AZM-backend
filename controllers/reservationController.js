@@ -316,7 +316,7 @@ exports.confirmReservation = async (req, res) => {
         const updated = await reservationLifecycle.confirmReservation(prisma, {
             reservationId,
             businessProfileId: profile.id,
-            businessNotes: req.body.businessNotes || null,
+            businessNotes: req.body?.businessNotes || null,
         });
 
         // Fire-and-forget webhook for reservation confirmation

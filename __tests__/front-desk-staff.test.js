@@ -39,6 +39,19 @@ beforeEach(() => jest.clearAllMocks());
 
 describe('front desk staff', () => {
     test.each([
+        [undefined, null],
+        [{ businessNotes: 'Late arrival' }, 'Late arrival'],
+    ])('confirm accepts optional notes from the portal or app (%j)', async (body, businessNotes) => {
+        resolveBusinessActor.mockResolvedValue(staff);
+        const r = res();
+        await ctrl.confirmReservation(reqFor({ body }), r);
+        expect(r.status).toHaveBeenCalledWith(200);
+        expect(lifecycle.confirmReservation).toHaveBeenCalledWith(expect.anything(), {
+            reservationId: 'r1', businessProfileId: 'bp-h', businessNotes,
+        });
+    });
+
+    test.each([
         ['confirm', 'confirmReservation', (c) => expect(c).toEqual(expect.objectContaining({ businessProfileId: 'bp-h' }))],
         ['check out', 'checkOutReservation', (c) => expect(c).toEqual({ reservationId: 'r1', businessProfileId: 'bp-h' })],
         ['mark a no-show', 'markNoShowReservation', (c) => expect(c).toEqual({ reservationId: 'r1', businessProfileId: 'bp-h' })],
