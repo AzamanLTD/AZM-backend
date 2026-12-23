@@ -66,6 +66,10 @@ async function run(db) {
     const picture = sharp({ create: { width: 2, height: 2, channels: 3, background: 'blue' } });
     const image = await picture.clone().withMetadata().png().toBuffer();
     assert.ok((await sharp(image).metadata()).exif);
+    await as(1, 'post', url + '/proof').field({ version: '1', sender: 'Ama', amount: '23.40',
+        reference: 'early', paidAt: new Date(Date.now() + 3600000).toISOString() })
+        .attach('receipt', image, { filename: 'receipt.png', contentType: 'image/png' }).expect(400);
+    assert.equal((await as(1, 'get', url)).body.record.status, 'AWAITING_PROOF');
     const upload = (actor, target, data = image) => as(actor, 'post', target + '/proof')
         .field({ version: '1', sender: 'Ama', amount: '23.40', reference: 'test-reference', paidAt: '2026-12-20T12:00:00Z' })
         .attach('receipt', data, { filename: 'receipt.png', contentType: 'image/png' });
@@ -146,8 +150,21 @@ async function run(db) {
     await as(2,'get',base).expect(200);
     const submit=()=>as(1,'post',order+'/proof').field({revision,version:'1',sender:'Ama',amount:'23.40',
       reference:'shop-reference',paidAt:'2026-01-01T12:00:00Z'}).attach('receipt',image,'proof.png');
-    assert.equal((await submit().expect(200)).body.record.status,'AWAITING_RECIPIENT');
+    const beforeProof=notices.length;
+    const submitted=(await submit().expect(200)).body;
+    assert.equal(submitted.record.status,'AWAITING_RECIPIENT');
+    assert.equal(submitted.shopNotice,undefined);
+    const history = (await as(1,'get','/shop/records').expect(200)).body.records;
+    assert.equal(history.length,1);
+    assert.equal(history[0].status,'AWAITING_RECIPIENT');
+    assert.equal(history[0].amount,'23.40');
+    assert.ok(!JSON.stringify(history).includes('shop-reference'));
+    assert.deepEqual((await as(2,'get','/shop/records').expect(200)).body.records,[]);
+    assert.deepEqual((await as(1,'get','/shop/records?cursor=one').expect(200)).body.records,[]);
     await submit().expect(409);
+    // The owner and this outlet's reviewer each hear once, never the buyer.
+    assert.deepEqual(notices.slice(beforeProof).map(n=>n.userId),[2,3]);
+    assert.ok(notices.slice(beforeProof).every(n=>!/23\.40|shop-reference|0000000001/.test(JSON.stringify(n))));
     await as(3,'get',order+'/proof').expect(200);
     await as(2,'put',base+'/grant').send({...grant,grant:false}).expect(200);
     await as(3,'get',order+'/proof').expect(403);
@@ -155,7 +172,10 @@ async function run(db) {
     await as(2,'post',order+'/review').send(confirm).expect(400);
     await as(2,'post',order+'/review').send({type:'DISPUTE',version:2}).expect(400);
     await as(2,'put',base+'/grant').send(grant).expect(200);
+    const beforeReview=notices.length;
     await as(3,'post',order+'/review').send({...confirm,checkedExternally:true}).expect(200);
+    assert.deepEqual(notices.slice(beforeReview).map(n=>[n.userId,n.actionPayload.route]),[[1,'/my-orders']]);
+    assert.match(notices.at(-1).body,/confirmed/);
     const audit=(await as(2,'get',order+'/history').expect(200)).body.history.at(-1);
     assert.equal(audit.actor,3);
     assert.equal(audit.employee,'staff');
@@ -170,6 +190,8 @@ async function run(db) {
     await as(2,'post',thirdShop+'/review').send({...confirm,checkedExternally:true}).expect(400);
     await as(2,'post',thirdShop+'/review').send({version:2,type:'DISPUTE',reason:'MORE',received:'24.00'}).expect(200);
     assert.equal((await as(1,'get',thirdShop)).body.record.dispute.received,'24.00');
+    assert.equal(notices.at(-1).userId,1);
+    assert.match(notices.at(-1).body,/reported an issue/);
     await as(1,'get',thirdShop+'/history').expect(403);
     await as(3,'put',base+'/method').send(method).expect(403);
     const fourth='/shop/orders/four';

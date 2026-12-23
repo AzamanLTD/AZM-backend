@@ -5,6 +5,9 @@
 // Persist each result conditionally against its previous version.
 const { normalizeAmount, parseAmountToPesewas } = require('./paymentRequestService');
 
+// Allows for a phone clock that runs slightly ahead of the server.
+const CLOCK_SKEW_MS = 5 * 60 * 1000;
+
 function required(value, field) {
     if (typeof value !== 'string' || !value.trim()) throw new Error(field);
     return value.trim();
@@ -40,7 +43,9 @@ function report(record, actor, version, evidence, asset) {
         paidAt: required(evidence.paidAt, 'payment time'),
         amount: normalizeAmount(evidence.amount),
     };
-    if (!Number.isFinite(Date.parse(proof.paidAt))) throw new Error('payment time');
+    // A receipt reports a payment that already happened.
+    const paidAt = Date.parse(proof.paidAt);
+    if (!Number.isFinite(paidAt) || paidAt > Date.now() + CLOCK_SKEW_MS) throw new Error('payment time');
     return { ...record, proof, status: 'AWAITING_RECIPIENT', version: version + 1 };
 }
 

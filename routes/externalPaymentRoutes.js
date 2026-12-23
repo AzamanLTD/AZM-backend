@@ -75,6 +75,36 @@ async function announceQuote(req, userId) {
     }
 }
 
+// Tell the other side about a committed Shop receipt or decision. Amounts,
+// references and account details stay out of the notice.
+async function announceShop(req, orderId, status) {
+    const service = req.app.get('notificationService');
+    if (!service) return;
+    const send = async (userId, body, actionPayload) => {
+        try {
+            await service.sendNotification({ userId, category: 'MONEY', title: 'Shop payment', body, actionPayload });
+        } catch {
+            // One failed delivery must not stop the other notices.
+            console.warn('Shop payment notification unavailable');
+        }
+    };
+    let people;
+    try {
+        people = await shop.audience(req.app.get('prisma'), orderId, status);
+    } catch {
+        console.warn('Shop payment notification unavailable');
+        return;
+    }
+    const review = 'A customer sent a payment receipt. Check that the money reached the store account, then review it in the Business Portal.';
+    if (people.owner) await send(people.owner, review, { action: 'VIEW_BUSINESS_ORDER', route: '/business/notifications', orderId });
+    for (const id of people.reviewers) await send(id, review, { route: '/notifications' });
+    const outcome = {
+        RECIPIENT_CONFIRMED: 'The store confirmed receiving your payment.',
+        DISPUTED: 'The store reported an issue with your payment. Open the order for details.',
+    }[status];
+    if (people.buyer && outcome) await send(people.buyer, outcome, { route: '/my-orders', orderId });
+}
+
 function handle(fn) {
     return async (req, res) => {
         try {
@@ -82,10 +112,11 @@ function handle(fn) {
             if (!Number.isSafeInteger(user) || user <= 0) return fail(res, 401, 'SESSION', 'Please sign in.');
             const result = await fn(req.app.get('prisma'), user, req, res);
             if (res.headersSent) return;
-            const { notify, quoteRecipient, ...response } = result;
+            const { notify, quoteRecipient, shopNotice, ...response } = result;
             res.json({ success: true, ...response });
             if (notify) await announce(req, response.record, notify);
             if (quoteRecipient) await announceQuote(req, quoteRecipient);
+            if (shopNotice) await announceShop(req, shopNotice, response.record.status);
         } catch (error) {
             if (error instanceof store.RecordError) return fail(res, error.status, error.code, error.message);
             if (error instanceof z.ZodError) return fail(res, 400, 'INVALID_INPUT', 'Check the required fields and try again.');
@@ -127,6 +158,8 @@ router.post('/:id/review', handle(async (db, user, req) => ({
 const shop = require('../services/shopReceipts');
 const shopRoute = fn => handle((db, actor, req, res) =>
     db.$transaction(tx => fn(tx, actor, req, res)));
+router.get('/shop/records', shopRoute((tx, user, req) =>
+    shop.buyerRecords(tx, user, z.string().min(1).max(128).optional().parse(req.query.cursor))));
 router.get('/shop/business/:id',shopRoute((tx,user,req)=>shop.inbox(tx,user,req.params.id,z.coerce.number().int().min(0).max(100000).parse(req.query.page??0))));
 router.put('/shop/business/:id/method',shopRoute((tx,user,req)=>
     shop.configure(tx,user,req.params.id,{method:method.parse(req.body)})));
@@ -139,17 +172,20 @@ router.post('/shop/orders/:id/quote/decision',shopRoute((tx,user,req)=>shop.paym
     z.strictObject({version:z.number().int().positive(),decision:z.enum(['ACCEPTED','DECLINED'])}).parse(req.body))));
 router.post('/shop/orders/:id/accept',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'accept',
     z.strictObject({outlet:text(100),amount:text(16)}).parse(req.body))));
-router.post('/shop/orders/:id/proof',uploadReceipt,shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'proof',
-    proof.extend({revision:text(100)}).parse(req.body),req.file)));
+router.post('/shop/orders/:id/proof',uploadReceipt,shopRoute(async (tx,user,req)=>({
+    ...await shop.payment(tx,user,req.params.id,'proof',proof.extend({revision:text(100)}).parse(req.body),req.file),
+    shopNotice:req.params.id,
+})));
 router.get('/shop/orders/:id/proof',handle(async (db,user,req,res)=>{
     const file=await db.$transaction(tx=>shop.payment(tx,user,req.params.id,'image'));
     res.set('Content-Security-Policy',"default-src 'none'; sandbox");
     if(req.get('Accept')==='application/json') return {file};
     res.type(file.mime).send(Buffer.from(file.bytes,'base64'));
 }));
-router.post('/shop/orders/:id/review',shopRoute((tx,user,req)=>{
+router.post('/shop/orders/:id/review',shopRoute(async (tx,user,req)=>{
     const {checkedExternally,...body}=req.body??{};
-    return shop.payment(tx,user,req.params.id,'review',{...decision.parse(body),checkedExternally});
+    const result=await shop.payment(tx,user,req.params.id,'review',{...decision.parse(body),checkedExternally});
+    return {...result,shopNotice:req.params.id};
 }));
 router.get('/shop/orders/:id/history',shopRoute(async (tx,user,req)=>{
     const {record}=await shop.payment(tx,user,req.params.id,'read');
