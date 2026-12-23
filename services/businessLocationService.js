@@ -8,6 +8,10 @@
 // =============================================================================
 'use strict';
 
+const logger = require('../src/config/logger');
+const { openStateAt } = require('./openStateService');
+const { isPresenceEnabled } = require('./presence/presenceFlag');
+
 const MAX_GALLERY_URLS = 10;
 const MAX_LOCATIONS_PER_BUSINESS = 20;
 // A table's QR token (BusinessTable.scanToken) opens tabs at that table. It
@@ -222,10 +226,32 @@ const deleteTable = async (prisma, { businessProfileId, tableId }) => {
   return prisma.businessTable.update({ where: { id: tableId }, data: { isActive: false }, omit: TABLE_TOKEN_OMIT });
 };
 
+// ── Presence on the map ───────────────────────────────────────────────────────
+// Branches with a beacon in use. Empty while Presence is switched off, and on
+// any failure: a pin then simply has no Presence mark.
+const branchesWithPresence = async (prisma, locationIds) => {
+  if (!locationIds.length || !prisma.presenceBeacon) return new Set();
+  if (!(await isPresenceEnabled(prisma))) return new Set();
+  try {
+    const beacons = await prisma.presenceBeacon.findMany({
+      where: { locationId: { in: locationIds }, isActive: true, retiredAt: null },
+      select: { locationId: true },
+      distinct: ['locationId'],
+    });
+    return new Set(beacons.map((b) => b.locationId));
+  } catch (err) {
+    logger.warn({ err: err && err.message }, '[nearby] presence could not be read');
+    return new Set();
+  }
+};
+
 // ── Nearby Search ─────────────────────────────────────────────────────────────
 // Bounding-box approximation: 1° lat ≈ 111km, 1° lng ≈ 111km × cos(lat).
 // Returns locations within radiusKm, ordered by haversine distance asc.
-const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, verified, limit, page }) => {
+// Each row also carries what a map pin shows: the business's cover photo and
+// brand colour, `openState` (open | closed | unknown, now, in Ghana) and
+// `hasPresence` (this branch has a working Azaman Presence beacon).
+const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, verified, limit, page, now = new Date() }) => {
   const R = Math.min(parseFloat(radiusKm) || 10, 50);
   const latDelta = R / 111.0;
   const lngDelta = R / (111.0 * Math.cos((lat * Math.PI) / 180));
@@ -242,6 +268,10 @@ const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, veri
     longitude: { gte: minLng, lte: maxLng },
     businessProfile: {
       isSuspended: false,
+      // The same shops the marketplace lists: not one its owner has paused
+      // or taken out of public discovery.
+      isPausedByOwner: false,
+      isPubliclyDiscoverable: true,
       ...(category ? { category } : {}),
       ...(verified ? { isVerified: true } : {}),
       ...(q ? { OR: [
@@ -255,13 +285,19 @@ const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, veri
   // prevent runaway queries). Cursor pagination on an unsorted result set is
   // meaningless, so we pull the full candidate pool here and sort by true
   // distance below.
+  const today = accraToday(now);
   const locations = await prisma.businessLocation.findMany({
     where: locationWhere,
     take: 500,
     include: {
       businessProfile: {
         select: { id: true, bizId: true, businessName: true, category: true,
-          logoUrl: true, isVerified: true, averageRating: true, totalEscrows: true },
+          logoUrl: true, coverPhotoUrl: true, brandAccentColor: true, storefrontDisabled: true,
+          isVerified: true, averageRating: true, totalEscrows: true },
+      },
+      hoursExceptions: {
+        where: { date: { gte: new Date(today.getTime() - DAY_MS), lte: today } },
+        select: { date: true, isClosed: true, openTime: true, closeTime: true },
       },
     },
   });
@@ -280,9 +316,20 @@ const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, veri
   // Offset-based pagination over the sorted pool.
   const pageItems = allSorted.slice(pageNum * take, (pageNum + 1) * take);
   const hasMore = allSorted.length > (pageNum + 1) * take;
+  const presentAt = await branchesWithPresence(prisma, pageItems.map((loc) => loc.id));
 
   return {
-    locations: pageItems,
+    locations: pageItems.map(({ hoursExceptions, businessProfile, ...loc }) => {
+      // A store page an admin switched off does not lend its look to the map.
+      const { storefrontDisabled, ...shop } = businessProfile || {};
+      if (storefrontDisabled) Object.assign(shop, { coverPhotoUrl: null, brandAccentColor: null });
+      return {
+        ...loc,
+        businessProfile: shop,
+        openState: openStateAt({ operatingHours: loc.operatingHours, hoursExceptions }, now),
+        hasPresence: presentAt.has(loc.id),
+      };
+    }),
     hasMore,
     nextPage: hasMore ? pageNum + 1 : null,
   };
