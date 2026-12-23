@@ -8,6 +8,7 @@
 // BusinessProfile record, so a user can be both a regular user and an owner.
 // =============================================================================
 
+const crypto = require('crypto');
 const { findOwnedBusiness } = require('./ownedBusiness');
 const categoryAvailability = require('./businessCategoryAvailability');
 const { attachCardFacts } = require('./businessCardFactsService');
@@ -106,9 +107,18 @@ function _validateOfferedCategories(value, primaryCategory) {
 const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
 const BRAND_COLOUR_FIELDS = new Set(['brandAccentColor', 'brandNeutralColor']);
 
-/** Generate a BIZ-XXXXXXXXX id (literal prefix + 9 digits). */
+/**
+ * Generate a BIZ-XXXXXXXXX id (literal prefix + 9 digits, first digit never
+ * 0). crypto.randomInt is unbiased and unpredictable, so business IDs cannot
+ * be guessed in sequence; the unique index on bizId is the final guard.
+ */
 const _generateBizId = () =>
-    'BIZ-' + String(Math.floor(100000000 + Math.random() * 900000000));
+    'BIZ-' + String(crypto.randomInt(100000000, 1000000000));
+
+/** True when a Prisma create failed on the bizId unique index. */
+const _isBizIdClash = (err) =>
+    !!err && err.code === 'P2002' &&
+    [].concat((err.meta && err.meta.target) || []).some((t) => String(t).includes('bizId'));
 
 /**
  * Retail payment-protection capability is stored inside the existing
@@ -161,14 +171,17 @@ const registerBusiness = async (prisma, {
     }
     const cat = category && VALID_CATEGORIES.has(category) ? category : 'OTHER';
 
-    // 2. Generate a unique bizId, retrying on collision up to 3 times.
-    let bizId = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-        const candidate = _generateBizId();
-        const clash = await prisma.businessProfile.findUnique({ where: { bizId: candidate } });
-        if (!clash) { bizId = candidate; break; }
-    }
-    if (!bizId) throw new Error('Could not generate a unique business ID. Please retry.');
+    // 2. Pick a bizId that is free right now. Two registrations can still
+    //    draw the same free id at once, so step 3 retries on the unique index.
+    const pickBizId = async () => {
+        for (let attempt = 0; attempt < 8; attempt++) {
+            const candidate = _generateBizId();
+            const clash = await prisma.businessProfile.findUnique({ where: { bizId: candidate } });
+            if (!clash) return candidate;
+        }
+        throw new Error('Could not generate a unique business ID. Please retry.');
+    };
+    let bizId = await pickBizId();
 
     // 3. Create the BusinessProfile. No role flip — business ownership is
     //    determined solely by the existence of this record.
@@ -177,8 +190,7 @@ const registerBusiness = async (prisma, {
     // effective primary category; [] is a valid no-offerings state.
     const offered = _validateOfferedCategories(offeredCategories, cat);
     await _assertStorable(prisma, [cat, ...offered]);
-    const businessProfile = await prisma.businessProfile.create({
-        data: {
+    const createData = () => ({
             userId,
             bizId,
             businessName: cleanName,
@@ -192,8 +204,16 @@ const registerBusiness = async (prisma, {
             contactEmail: contactEmail ? String(contactEmail).slice(0, 100) : null,
             address: address ? String(address).slice(0, 255) : null,
             country: country ? String(country).slice(0, 2) : null
-        }
     });
+    let businessProfile = null;
+    for (let attempt = 0; attempt < 3 && !businessProfile; attempt++) {
+        try {
+            businessProfile = await prisma.businessProfile.create({ data: createData() });
+        } catch (err) {
+            if (!_isBizIdClash(err) || attempt === 2) throw err;
+            bizId = await pickBizId();
+        }
+    }
 
     return { businessProfile: _withEscrowProtectionCapability(businessProfile), bizId };
 };
