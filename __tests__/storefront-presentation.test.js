@@ -805,3 +805,143 @@ test('components follow the same rules for the business profile copy', async () 
         .rejects.toMatchObject({ code: 'INVALID_COMPONENTS', statusCode: 400 });
     expect(await saveExperienceBlueprint(prisma, BIZ, { components: null })).not.toHaveProperty('components');
 });
+
+describe('Ordered storefront sections', () => {
+    const sections = {
+    'version': 1,
+    'flow': 'wrap',
+    'price': 'ticket',
+    'paper': '#fff9ed',
+    'accent': '#d1f85c',
+    'blocks': [
+        {
+            'kind': 'categories',
+            'id': 'categories'
+        },
+        {
+            'kind': 'feature',
+            'id': 'f1',
+            'productId': 'p1',
+            'fill': '#ffaed1',
+            'sticker': 'hamburger',
+            'x': 50,
+            'y': 50,
+            'size': 100,
+            'opacity': 90,
+            'blur': 1
+        },
+        {
+            'kind': 'banner',
+            'id': 'banner'
+        },
+        {
+            'kind': 'products',
+            'id': 'products'
+        }
+    ]
+};
+    test('only this business can save its uploaded banner and category art', async () => {
+        const old = process.env.CLOUDINARY_CLOUD_NAME;
+        process.env.CLOUDINARY_CLOUD_NAME = 'test';
+        try {
+            const {save} = lab();
+            const design = structuredClone(sections);
+            const image = 'https://res.cloudinary.com/test/image/upload/v1/azaman/storefronts/' + BIZ + '/01234567-1234-4321-1234-012345678912.webp';
+            const art = { image, x:50,y:50,size:100,opacity:100,blur:0,rotation:0,sticker:null };
+            design.blocks[1].layers = [art];
+            design.categoryArt = [{...art,name:'Grill',productId:'p1',fill:'#ffffff'}];
+            expect((await save(full({sections:design}))).status).toBe(200);
+            for (const other of [image.replace(BIZ,'other'),image.replace('test/','other/'),'http://example.org/file']) {
+                art.image = other;
+                expect((await save(full({sections:design}))).status).toBe(400);
+            }
+        } finally {
+            if (old === undefined) delete process.env.CLOUDINARY_CLOUD_NAME;
+            else process.env.CLOUDINARY_CLOUD_NAME = old;
+        }
+    });
+
+    test('discovery batches published shapes without exposing the design', async () => {
+        const { applyPublishedPhotos } = require('../services/marketplace/discoveryService')._internal;
+        const experience = full({ sections: { ...sections, forms: { discovery:'portrait' } } });
+        const findMany = jest.fn().mockResolvedValue([
+            { businessProfileId:'open', layoutJson:{ experience } },
+            { businessProfileId:'paused', layoutJson:{ experience } },
+        ]);
+        const items = [{businessId:'open'}, {businessId:'paused'}, {businessId:'open'}];
+        const rows = items.map(({businessId:id}) => ({ businessProfile: {
+            id, category:'RETAIL', storefrontDisabled:id === 'paused',
+        }}));
+        await applyPublishedPhotos({ businessStorefrontLayout:{ findMany } }, rows, items);
+        expect(findMany).toHaveBeenCalledTimes(1);
+        expect(findMany.mock.calls[0][0].where).toEqual({ status:'PUBLISHED',businessProfileId:{in:['open']} });
+        expect(items).toEqual([{businessId:'open',discoveryPhoto:'portrait'}, {businessId:'paused'}, {businessId:'open',discoveryPhoto:'portrait'}]);
+    });
+
+    test('publishes independent banner transforms and a cropped category photo', async () => {
+        const { save, get, publish, publicRead, stored } = lab();
+        const layer = { x: 15, y: 80, size: 70, rotation: -30, sticker: 'pizza', opacity: 85, blur: 1 };
+        const category = { ...layer, name: 'Lunch', productId: 'p1', fill: '#ffaed1', sticker: null, size: 215 };
+        const design = structuredClone(sections);
+        design.forms = { card:'alternating', basket:'ruled', checkout:'ledger', receipt:'ticket', discovery:'portrait' };
+        design.flow = 'capsules';
+        design.blocks[1].composition = 'poster';
+        design.categoryArt = [category];
+        const caption = { ...layer, sticker:null, text:'Fresh today', ink:'#171914', face:'serif' };
+        design.blocks[1].layers = [layer, { ...layer, x: 75, rotation: 22 }, caption];
+        expect((await save(full({ sections: design }))).status).toBe(200);
+        const before = structuredClone(stored());
+        for (const patch of [{ forms: { price:'fake' } }, { forms: { receipt:'paid' } }, { forms:null }, { categoryArt: [category, category] }, { categoryArt: [{ ...category, url: 'file' }] },
+            { categoryArt: [{ ...category, rotation: 181 }] }, { categoryArt: null }]) {
+            expect((await save({ sections: { ...design, ...patch } })).status).toBe(400);
+        }
+        for (const layers of [[{ ...caption, face:'remote' }], [{ ...caption, text:'x'.repeat(49) }],
+            [{ ...caption, text:' ' }], [{ ...layer, sticker: 'unknown' }], [null], Array(6).fill(layer), [{ ...layer, price: 5 }]]) {
+            const invalid = structuredClone(design);
+            invalid.blocks[1].layers = layers;
+            expect((await save({ sections: invalid })).status).toBe(400);
+        }
+        expect(stored()).toEqual(before);
+        await publish();
+        expect((await publicRead()).body.data.sections).toEqual(design);
+        expect((await get()).body.data.blueprint.sections).toEqual(design);
+    });
+    test('keeps sections through older saves and only publishes on request', async () => {
+        const { save, get, publish, publicRead } = lab();
+        expect((await save(full({ sections }))).status).toBe(200);
+        expect((await save({ components: parts({ body: 'paper' }) })).body.data.sections).toEqual(sections);
+        expect((await publicRead()).status).toBe(404);
+        await publish();
+        expect((await publicRead()).body.data.sections).toEqual(sections);
+        expect((await get()).body.data.blueprint.sections).toEqual(sections);
+        expect((await save({ sections: null })).body.data).not.toHaveProperty('sections');
+        expect((await publicRead()).body.data.sections).toEqual(sections);
+    });
+    test.each([{ x: -1 }, { size: 180 }, { sticker: '../secret' }, { price: 1 }, { productId: '' }, { id: 'products' }])(
+        'refuses invalid feature %j before writing', async patch => {
+            const { save, stored } = lab();
+            await save(full());
+            const before = structuredClone(stored());
+            const blocks = sections.blocks.map(b => b.kind === 'feature' ? { ...b, ...patch } : b);
+            const res = await save({ sections: { ...sections, blocks } });
+            expect(res.status).toBe(400);
+            expect(res.body.code).toBe('INVALID_SECTIONS');
+            expect(stored()).toEqual(before);
+        });
+});
+
+if (process.env.STUDIO_EXPORT) {
+    test('publishes the exact section design exported by Experience Studio', async () => {
+        const fs = require('node:fs');
+        const path = process.env.STUDIO_EXPORT;
+        const input = JSON.parse(fs.readFileSync(path, 'utf8'));
+        const { save, publish, publicRead, get } = lab({ category: process.env.STUDIO_CATEGORY || 'RETAIL' });
+        expect((await save(input)).status).toBe(200);
+        expect((await publicRead()).status).toBe(404);
+        await publish();
+        const data = (await publicRead()).body.data;
+        expect(data.sections).toEqual(input.sections);
+        expect((await get()).body.data.blueprint.sections).toEqual(input.sections);
+        fs.writeFileSync(path + '.published', JSON.stringify(data));
+    });
+}

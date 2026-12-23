@@ -116,6 +116,9 @@ router.put('/me/experience', protect, protectActive, requirePermission('storefro
       business.category,
     );
 
+    if (!require('../services/storefrontSections').ownsArt(blueprint.sections, businessProfileId)) {
+      return res.status(400).json({ success:false, code:'INVALID_SECTIONS', message:'Choose images uploaded for this business.' });
+    }
     const draft = await updateExperienceSafe(prisma, businessProfileId, blueprint, expectedUpdatedAt);
     await invalidateCache(businessProfileId);
 
@@ -126,7 +129,7 @@ router.put('/me/experience', protect, protectActive, requirePermission('storefro
       message: 'Experience settings saved to the storefront draft. Publish the storefront to make them live.',
     });
   } catch (err) {
-    if (err.statusCode === 409 || err.code === 'INVALID_EXPECTED_UPDATED_AT' || err.code === 'INVALID_PRESENTATION' || err.code === 'INVALID_STYLING' || err.code === 'INVALID_COMPONENTS' || err.code === 'STOREFRONT_LEGACY_PAGE_PRESENT') {
+    if (err.statusCode === 409 || err.code === 'INVALID_EXPECTED_UPDATED_AT' || err.code === 'INVALID_PRESENTATION' || err.code === 'INVALID_STYLING' || err.code === 'INVALID_COMPONENTS' || err.code === 'INVALID_SECTIONS' || err.code === 'STOREFRONT_LEGACY_PAGE_PRESENT') {
       return res.status(err.statusCode || 400).json({
         success: false,
         message: err.message,

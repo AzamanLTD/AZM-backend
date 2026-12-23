@@ -1,0 +1,199 @@
+{
+  "pack": "fluent-v1",
+  "source": "https://github.com/microsoft/fluentui-emoji",
+  "license": "/api/storefront/stickers/fluent-v1/LICENSE",
+  "items": [
+    {
+      "id": "avocado",
+      "label": "Avocado",
+      "path": "/api/storefront/stickers/fluent-v1/avocado.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "526f16895dee591111aa502e6a07e3a8cd6262b4189be7f670c82a76e702f4d2"
+    },
+    {
+      "id": "beverage_box",
+      "label": "Beverage box",
+      "path": "/api/storefront/stickers/fluent-v1/beverage_box.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "843391a919872f7bf989de53cbf628ff0e8fdf7f1e685dad2a1a9561d990b55b"
+    },
+    {
+      "id": "croissant",
+      "label": "Croissant",
+      "path": "/api/storefront/stickers/fluent-v1/croissant.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "e597c363b47377aaf24d96bce84ea47c1450b7c31ba6d4152bf344d747f16ba4"
+    },
+    {
+      "id": "doughnut",
+      "label": "Doughnut",
+      "path": "/api/storefront/stickers/fluent-v1/doughnut.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "5527fa6a366ad366a45f84b71432e8a54aa502debea3b53d3926c2823fcdf986"
+    },
+    {
+      "id": "fire",
+      "label": "Fire",
+      "path": "/api/storefront/stickers/fluent-v1/fire.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "d56355132d73df1741edcf37cb4e21ad54f1c46eeb76fa17224607abf4128c3f"
+    },
+    {
+      "id": "french_fries",
+      "label": "French fries",
+      "path": "/api/storefront/stickers/fluent-v1/french_fries.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "b151bcc12de63b16a4cdb57a2cd71b7d3421d64550fb361bb849a3562ddedc52"
+    },
+    {
+      "id": "green_salad",
+      "label": "Green salad",
+      "path": "/api/storefront/stickers/fluent-v1/green_salad.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "ae85a5cdb434cfbeef8f512c14a9a76796634bb6b402010d1a915886f24a1380"
+    },
+    {
+      "id": "hamburger",
+      "label": "Hamburger",
+      "path": "/api/storefront/stickers/fluent-v1/hamburger.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "5a078744b30da58e854ab7700c501180e0b11337c9d64e33b70585c8b98088a5"
+    },
+    {
+      "id": "handbag",
+      "label": "Handbag",
+      "path": "/api/storefront/stickers/fluent-v1/handbag.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "ec13a2f40d2e8c632904c9bb670f737b743c4ceeb6fe72bac8e555b9b59ce949"
+    },
+    {
+      "id": "hot_beverage",
+      "label": "Hot beverage",
+      "path": "/api/storefront/stickers/fluent-v1/hot_beverage.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "edeaa3fca5eace5f2546efcd3b3e42ef1fd389a0c51d374dbf7863731db8f314"
+    },
+    {
+      "id": "hot_pepper",
+      "label": "Hot pepper",
+      "path": "/api/storefront/stickers/fluent-v1/hot_pepper.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "a7d7e8e2629fa035ea82aebe390eff920619cccfaa8f992091ca539f788fdd3b"
+    },
+    {
+      "id": "jeans",
+      "label": "Jeans",
+      "path": "/api/storefront/stickers/fluent-v1/jeans.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "fee54f83199aaefcd30b7cd61c835c4d0bce21b00a99ec82eb0c30801129aeba"
+    },
+    {
+      "id": "mango",
+      "label": "Mango",
+      "path": "/api/storefront/stickers/fluent-v1/mango.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "d2909468f97397a84ddf4cd476a49186c6b16f3d140302de5e58da5ae8bd18fd"
+    },
+    {
+      "id": "pizza",
+      "label": "Pizza",
+      "path": "/api/storefront/stickers/fluent-v1/pizza.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "beb2d1ac000003d96711ea8364815641442523285fa59007dd5b589059c74b9a"
+    },
+    {
+      "id": "running_shoe",
+      "label": "Running shoe",
+      "path": "/api/storefront/stickers/fluent-v1/running_shoe.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "33cdf4673e2a909e096dd6301ba50903e0d3507429bb4bc8e219211a825ca2c6"
+    },
+    {
+      "id": "sandwich",
+      "label": "Sandwich",
+      "path": "/api/storefront/stickers/fluent-v1/sandwich.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "1fe904d9e97d7d42e66a717ee445a58f32f7d330caa2d574fc100c324cd277c0"
+    },
+    {
+      "id": "shopping_bags",
+      "label": "Shopping bags",
+      "path": "/api/storefront/stickers/fluent-v1/shopping_bags.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "b4c45c21e13eb6f3f2bbfba7a48f57db27a43bf0bb4734fdb7cb0b560f5d51bd"
+    },
+    {
+      "id": "soft_ice_cream",
+      "label": "Soft ice cream",
+      "path": "/api/storefront/stickers/fluent-v1/soft_ice_cream.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "085679c473ca9e25152b21b5e746c7e03a8753bba5e7daefca68efde7045e1bb"
+    },
+    {
+      "id": "steaming_bowl",
+      "label": "Steaming bowl",
+      "path": "/api/storefront/stickers/fluent-v1/steaming_bowl.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "753c2250ef9f60fe4933e21ee1d53e6820413486f75bffc29ef092957bae583b"
+    },
+    {
+      "id": "strawberry",
+      "label": "Strawberry",
+      "path": "/api/storefront/stickers/fluent-v1/strawberry.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "446d640c24e146d03e8382c61ae52862848b11aadf74e7b47d200bc44d2f0223"
+    },
+    {
+      "id": "sunglasses",
+      "label": "Sunglasses",
+      "path": "/api/storefront/stickers/fluent-v1/sunglasses.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "f21e1e463c5462244d627fb98d1345edc9e63b542878ee550f20957ab7806a14"
+    },
+    {
+      "id": "t-shirt",
+      "label": "T-shirt",
+      "path": "/api/storefront/stickers/fluent-v1/t-shirt.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "e343973ae02fc0cb537413d0ddaf7bd45f41acf22854898321367567909375d7"
+    },
+    {
+      "id": "taco",
+      "label": "Taco",
+      "path": "/api/storefront/stickers/fluent-v1/taco.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "33687d9e320233c811998633f5ff1ac95f82fba22d8f31a9af62cf49ea96fa44"
+    },
+    {
+      "id": "watch",
+      "label": "Watch",
+      "path": "/api/storefront/stickers/fluent-v1/watch.png",
+      "width": 256,
+      "height": 256,
+      "sha256": "0df0cdf7cd6675d1cc3f716a26a846fb646b300caeaa20b55337785b8c9c21b2"
+    }
+  ]
+}

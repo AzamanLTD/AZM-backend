@@ -216,6 +216,7 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
       category: true,
       tags: true,
       preparationMins: true,
+      calorieCount: true,
       variants: true,
       modifierGroups: true,
       slug: true,
@@ -238,6 +239,15 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
     const tiles = published?.layoutJson?.tiles;
     const present = new Set(products.map(p => p.id));
     const missing = new Set();
+    const sections = published?.layoutJson?.experience?.sections;
+    if (require('../services/storefrontSections').validSections(sections)) {
+      for (const art of sections.categoryArt || []) {
+        if (!present.has(art.productId)) missing.add(art.productId);
+      }
+      for (const block of sections.blocks) {
+        if (block.kind === 'feature' && !present.has(block.productId)) missing.add(block.productId);
+      }
+    }
     for (const tile of Array.isArray(tiles) ? tiles : []) {
       if (tile?.widgetType !== 'product_grid' || !Array.isArray(tile.props?.productIds)) continue;
       const picks = new Set();
@@ -557,6 +567,28 @@ router.post('/me/media', protect, protectActive, requirePermission('storefront.m
   if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded.' });
 
   const { uploadToCloudinary } = require('../services/cloudinaryService');
+  if (req.body?.purpose === 'studio') {
+    if (!/^[a-zA-Z0-9_-]+$/.test(businessProfileId)) return res.status(400).json({ success:false, message:'Invalid business.' });
+    const sharp = require('sharp');
+    let buffer;
+    try {
+      const image = sharp(req.file.buffer, { limitInputPixels: 30000000 });
+      const {format,pages} = await image.metadata();
+      if (!['jpeg','png','webp'].includes(format) || pages > 1) throw new Error('Unsupported image');
+      buffer = await image.rotate().resize(2048,2048,{fit:'inside',withoutEnlargement:true}).webp({quality:90}).toBuffer();
+    } catch {
+      return res.status(400).json({ success:false, message:'Use a still JPEG, PNG or WebP up to 30 megapixels.' });
+    }
+    if (!require('../services/cloudinaryService').IS_CONFIGURED) {
+      return res.status(503).json({success:false,message:'Image storage is unavailable.'});
+    }
+    const image = await uploadToCloudinary({buffer,originalname:'art.webp',mimetype:'image/webp'},'storefronts',{
+      resource_type:'image', folder:'azaman/storefronts/' + businessProfileId,
+      public_id:require('node:crypto').randomUUID(), format:'webp', overwrite:false,
+    });
+    if (!require('../services/storefrontSections').studioImage(image.url)) throw new Error('Unexpected Studio image URL');
+    return res.json({success:true,data:{url:image.url}});
+  }
   const result = await uploadToCloudinary(req.file, 'storefronts');
   res.json({ success: true, data: { url: result.url, publicId: result.publicId } });
 }));

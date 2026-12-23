@@ -403,7 +403,7 @@ const INCLUDE = {
             // Merchant identity on each Mix offer (businessLogoUrl,
             // businessAccentColor). Read here, published only after the
             // checks in publicLogoUrl / publicAccentColor below.
-            logoUrl: true, brandAccentColor: true, adAccentColor: true,
+            storefrontDisabled: true, logoUrl: true, brandAccentColor: true, adAccentColor: true,
         },
     },
     location: { select: { id: true, label: true, city: true, region: true } },
@@ -1012,11 +1012,38 @@ async function runQuery(prisma, params) {
         }
     }
 
+    await applyPublishedPhotos(prisma, emitted, items);
+
     return {
         items,
         nextCursor: hasMore ? encodeCursor(lastConsumed) : null,
         cache: { maxAgeSec: CACHE_TTL_SECONDS },
     };
+}
+
+async function applyPublishedPhotos(prisma, emitted, items) {
+    // Fetch the published designs once per page. Keep artwork, drafts and
+    // transaction styling out of the public discovery payload.
+    const categories = new Map(emitted.filter(p => !p.businessProfile.storefrontDisabled)
+        .map(p => [p.businessProfile.id, p.businessProfile.category]));
+    if (categories.size) {
+        const layouts = await prisma.businessStorefrontLayout.findMany({
+            where: { status: 'PUBLISHED', businessProfileId: { in: [...categories.keys()] } },
+            select: { businessProfileId: true, layoutJson: true },
+        });
+        const { normalizeExperienceBlueprint } = require('../experienceBlueprintService');
+        const styles = new Map();
+        for (const { businessProfileId: id, layoutJson } of layouts) {
+            if (!categories.has(id) || !layoutJson?.experience?.sections?.forms?.discovery) continue;
+            const blueprint = normalizeExperienceBlueprint(layoutJson.experience, categories.get(id));
+            const style = blueprint.sections?.forms?.discovery;
+            if (style && style !== 'classic') styles.set(id, style);
+        }
+        for (const item of items) {
+            if (styles.has(item.businessId)) item.discoveryPhoto = styles.get(item.businessId);
+        }
+    }
+
 }
 
 function cursorKeyOf(row) {
@@ -1031,6 +1058,7 @@ module.exports = {
     invalidateDiscoveryFeedCache,
     // test surface
     _internal: {
+        applyPublishedPhotos,
         sectionWindowOpen,
         parseHHMM,
         encodeCursor,
