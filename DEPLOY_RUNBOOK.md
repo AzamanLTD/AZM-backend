@@ -54,7 +54,7 @@ it is not one.
 | Build Command | `npm install && npm run build && npm run release` |
 | Pre-Deploy Command | none (the Free plan does not execute one) |
 | Deploy trigger | manual only |
-| Chain position | the full 41-step release chain (`npm run release`) runs in the Build Command, after `npm run build` and before the new version receives traffic |
+| Chain position | the full 42-step release chain (`npm run release`) runs in the Build Command, after `npm run build` and before the new version receives traffic |
 | Guard | `npm run release` begins with `infra/verify-release-target.js` |
 
 Nothing in this section is live. `render.yaml` is **proposed** configuration
@@ -213,10 +213,10 @@ Money held for a closed account is listed at `GET /api/account-deletions/admin/i
 hand through the provider, then records it with `POST /api/account-deletions/admin/inbound-funds/:id/resolve`
 (`REFUNDED` with the provider reference, or `DISMISSED` with a reason). A held amount can be settled once.
 
-### The release chain has 42 `&&` segments including the guard and 41 commands
+### The release chain has 43 `&&` segments including the guard and 42 commands
 
-`package.json` `scripts.release` contains 42 `&&` segments — 1 guard
-(`infra/verify-release-target.js`) followed by **41 commands** — so any
+`package.json` `scripts.release` contains 43 `&&` segments — 1 guard
+(`infra/verify-release-target.js`) followed by **42 commands** — so any
 non-zero exit stops the chain before the next step. The last command is
 `infra/verify-authority-boundary.js`; nothing may be appended after it. Every
 document in this repository describes the same count and the same ordering.
@@ -233,13 +233,13 @@ to accommodate it.
 
 | Path | Installers | Barrier? |
 | --- | --- | --- |
-| Build (manual deploy of `main`) | target guard + all 41 release steps | YES — completes before traffic |
+| Build (manual deploy of `main`) | target guard + all 42 release steps | YES — completes before traffic |
 | Pre-Deploy | none (Free plan) | n/a |
 | Boot (`infra/autoRelease.js`) | its own smaller subset, non-fatal | NO |
 
 **Not provisioned at boot, ever:** `ProviderSettlementWitness` (release step 12),
-`ProviderObservationClaim` (step 39), `AppUnlockTotpClaim` (step 40) and
-`ActionStepUpGrant` (step 38). These exist only if a release chain ran. The boot
+`ProviderObservationClaim` (step 40), `AppUnlockTotpClaim` (step 41) and
+`ActionStepUpGrant` (step 39). These exist only if a release chain ran. The boot
 path must not be given them: `server.js` calls `bootTreasury` without awaiting
 it and every boot installer failure is non-fatal, so it cannot be the barrier
 money paths depend on.
@@ -259,17 +259,22 @@ quoted without saying which convention it uses is ambiguous — say which.
 3. `infra/install-wp-i-observation-wallet-overlay.js` (step 14) — adds
    `FiatProviderEvent.walletAccount`. It must follow step 13
    (`install-fiat-liquidity-overlay.js`, which creates the table). No step reads
-   this column yet: the backfill at step 39 reads `walletAccount` from
+   this column yet: the backfill at step 40 reads `walletAccount` from
    `ProviderSettlementWitness`, a different table. Keeping the column ahead of
-   step 39 reserves the slot a wallet-scoped reader will need, and that
+   step 40 reserves the slot a wallet-scoped reader will need, and that
    wallet-scoped identity is a separate all-or-nothing cut-over, not this change.
 4. `infra/install-order-expiry-overlay.js` (step 35) installs order expiry settings.
 5. `infra/install-booking-expiry-overlay.js` (step 36) adds booking expiry fields.
    Both precede the account deletion overlay and the authentication installers.
-6. `infra/install-provider-observation-claim.js` (step 39) — creates
+6. `infra/install-app-schema-overlay.js` (step 38) — applies the app migrations
+   no other step applies (13 to 22 Dec 2026 and one from October). Each migration
+   is one transaction and is skipped when it is already there. A new migration
+   goes in its list, or in another installer; a test refuses one that is in
+   neither.
+7. `infra/install-provider-observation-claim.js` (step 40) — creates
    `ProviderObservationClaim` and backfills it, so it must follow step 12.
-7. `infra/install-app-unlock-totp-claim.js` (step 40).
-8. `infra/verify-authority-boundary.js` (step 41) — the final gate; nothing may
+8. `infra/install-app-unlock-totp-claim.js` (step 41).
+9. `infra/verify-authority-boundary.js` (step 42) — the final gate; nothing may
    be appended after it.
 
 Schema provisioning activates no authority and starts no provider
@@ -358,7 +363,7 @@ paths are:
   — `prisma generate` plus three overlays. It does NOT include the release
   chain, so no release-provisioned table exists because of a deploy.
 - **Build Command — PROPOSED (not applied):** `npm install && npm run build && npm run release`
-  — the full 41-step chain, once, after the build. Until an operator applies
+  — the full 42-step chain, once, after the build. Until an operator applies
   this, production schema comes from nothing automatic.
 - **Pre-Deploy Command:** configured as `npm run release` but NOT executed on
   the Free plan, so it is dead configuration today and must be removed rather

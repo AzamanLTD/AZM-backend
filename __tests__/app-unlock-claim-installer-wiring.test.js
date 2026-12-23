@@ -133,6 +133,7 @@ describe('WP-D packaging — the claim table is installed by the real release pa
             'infra/install-order-expiry-overlay.js',
             'infra/install-booking-expiry-overlay.js',
             'infra/install-account-deletion-overlay.js',
+            'infra/install-app-schema-overlay.js',
         ];
         expect(chain.slice(0, expectedExact.length)).toEqual(expectedExact);
         // Additions are inserted BETWEEN the overlays and the auth installer:
@@ -160,6 +161,7 @@ describe('WP-D packaging — the claim table is installed by the real release pa
                 'infra/install-order-expiry-overlay.js',
                 'infra/install-booking-expiry-overlay.js',
                 'infra/install-account-deletion-overlay.js',
+                'infra/install-app-schema-overlay.js',
             ];
             expect(sequence.filter((step) => expiry.includes(step))).toEqual(expiry);
         },

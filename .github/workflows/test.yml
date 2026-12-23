@@ -316,6 +316,10 @@ jobs:
         # Account deletion: the AccountDeletionRequest and AccountDeletionSetting tables.
         # Mirrors the release chain, after the overlays above.
         run: node infra/install-account-deletion-overlay.js
+      # The app migrations no other installer applies. After db push the tables
+      # are already there, so every one is skipped.
+      - name: Install app schema overlay
+        run: node infra/install-app-schema-overlay.js
 
       - name: Install provider-observation claim (§WP-I cross-path single use)
         run: node infra/install-provider-observation-claim.js
