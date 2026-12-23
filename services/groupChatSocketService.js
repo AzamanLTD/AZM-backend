@@ -1,6 +1,7 @@
 // services/groupChatSocketService.js
 // AZAMAN PREMIUM GROUP CHAT SOCKET SERVICE
 
+const { readMediaDimensions, withMediaDimensions } = require('./chat/mediaDimensions');
 const logger = require('../src/config/logger');
 const crypto = require('crypto');
 const { mutedUserIds } = require('./chatPreferenceService');
@@ -60,7 +61,7 @@ class GroupChatSocketService {
         const { groupId, content, type, messageType, localId,
                 replyToId, replyToText, replyToSenderName,
                 mediaUrl, mediaType, mediaMimeType, mediaSize,
-                mediaDuration, mediaWaveformPeaks, linkPreview,
+                mediaDuration, mediaWaveformPeaks, linkPreview, mediaWidth, mediaHeight,
                 stickerAssetPath, stickerIsAnimated, disappearAfterSeconds } = data;
         const senderId = authedId;
         if (!groupId || !senderId) return;
@@ -77,6 +78,7 @@ class GroupChatSocketService {
           ? new Date(Date.now() + disappearAfterSeconds * 1000)
           : null;
 
+        const mediaDims = readMediaDimensions(mediaWidth, mediaHeight);
         const message = await this.prisma.groupMessage.create({
           data: {
             groupId, senderId: parseInt(senderId),
@@ -92,6 +94,7 @@ class GroupChatSocketService {
             mediaDuration: mediaDuration || null,
             mediaWaveformPeaks: mediaWaveformPeaks || null,
             linkPreview: linkPreview ? linkPreview : null,
+            ...(mediaDims ? { metadata: withMediaDimensions(null, mediaDims) } : {}),
             stickerAssetPath: stickerAssetPath || null,
             stickerIsAnimated: stickerIsAnimated === true ? true : null,
             disappearAfterSeconds: disappearAfterSeconds || null,
@@ -115,6 +118,8 @@ class GroupChatSocketService {
           replyToId, replyToText, replyToSenderName,
           mediaUrl, mediaType, mediaMimeType, mediaSize,
           mediaDuration, mediaWaveformPeaks, linkPreview,
+          mediaWidth: mediaDims ? mediaDims.width : null,
+          mediaHeight: mediaDims ? mediaDims.height : null,
           stickerAssetPath, stickerIsAnimated,
           disappearAfterSeconds: disappearAfterSeconds || null,
           expiresAt,

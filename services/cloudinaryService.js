@@ -78,7 +78,7 @@ function resolveFolder(key) {
  * @param {object} file - multer file object (has .path or .buffer)
  * @param {string} folder - entity/type key ('avatars', 'chat/images', etc.)
  * @param {object} [options] - Extra Cloudinary upload options
- * @returns {Promise<{url: string, publicId: string}>}
+ * @returns {Promise<{url: string, publicId: string, width?: number|null, height?: number|null}>}
  */
 async function uploadToCloudinary(file, folder = 'others', options = {}) {
     const isMock = !IS_CONFIGURED ||
@@ -134,6 +134,10 @@ async function uploadToCloudinary(file, folder = 'others', options = {}) {
                     resolve({
                         url: result.secure_url,
                         publicId: result.public_id,
+                        // Pixel size for photos and videos (absent for raw
+                        // files); chat lays a photo out at its own shape.
+                        width: Number.isInteger(result.width) ? result.width : null,
+                        height: Number.isInteger(result.height) ? result.height : null,
                     });
                 }
             }

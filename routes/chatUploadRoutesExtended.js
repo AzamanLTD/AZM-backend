@@ -4,7 +4,7 @@
  * Extracted from server.js to reduce its line count.
  * Handles:
  *   POST /api/chat/upload/image    — 10MB image upload → Cloudinary
- *   POST /api/chat/upload/audio    — 5MB audio upload → Cloudinary
+ *   POST /api/chat/upload/audio    — 15MB audio upload → Cloudinary
  *   POST /api/chat/upload/video    — 50MB video upload → Cloudinary
  *   POST /api/chat/upload/document — 25MB document upload → Cloudinary
  *   POST /api/chat/upload-media    — Legacy 8MB image-only, signed in (kept for old builds)
@@ -43,10 +43,14 @@ const chatImageUpload = multer({
 });
 const chatAudioUpload = multer({
     storage: _chatStorageFor('audio'),
-    limits: { fileSize: 5 * 1024 * 1024 },
+    // 15 MB is about 20 minutes of the app's 96 kbps AAC voice notes; 5 MB
+    // refused anything past about 7 minutes.
+    limits: { fileSize: 15 * 1024 * 1024 },
     fileFilter: _chatMimeFilter([
         'audio/mp4', 'audio/m4a', 'audio/x-m4a',
-        'audio/mpeg', 'audio/webm', 'audio/ogg', 'audio/wav', 'audio/aac'
+        'audio/mpeg', 'audio/webm', 'audio/ogg', 'audio/wav', 'audio/aac',
+        // Names other recorders and browsers give the same formats.
+        'audio/x-aac', 'audio/opus', 'audio/x-wav', 'audio/wave', 'audio/3gpp'
     ])
 });
 const chatVideoUpload = multer({
@@ -70,20 +74,21 @@ const chatDocumentUpload = multer({
 });
 
 // Helper: upload a buffered multer file to Cloudinary and return its secure_url.
-const _uploadChatMediaUrl = async (file, kind) => {
+const _uploadChatMedia = async (file, kind) => {
     const opts = kind === 'document' ? { resource_type: 'raw' } : {};
-    const { url } = await uploadToCloudinary(file, _chatFolderFor[kind], opts);
-    return url;
+    return uploadToCloudinary(file, _chatFolderFor[kind], opts);
 };
+const _uploadChatMediaUrl = async (file, kind) => (await _uploadChatMedia(file, kind)).url;
 
 // ── POST /api/chat/upload/image ─────────────────────────────────────────────
 router.post('/upload/image', protect, chatImageUpload.single('file'), async (req, res) => {
     if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
     try {
-        const url = await _uploadChatMediaUrl(req.file, 'image');
+        const { url, width, height } = await _uploadChatMedia(req.file, 'image');
         res.status(200).json({
             success: true, url, mimeType: req.file.mimetype,
-            size: req.file.size, filename: req.file.originalname
+            size: req.file.size, filename: req.file.originalname,
+            width: width ?? null, height: height ?? null
         });
     } catch (err) {
         logger.error({ err, mediaType: 'image' }, 'Chat media upload error');
@@ -120,10 +125,11 @@ router.post('/upload/video', protect, chatVideoUpload.single('file'), async (req
     if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
     const duration = parseInt(req.body.duration, 10);
     try {
-        const url = await _uploadChatMediaUrl(req.file, 'video');
+        const { url, width, height } = await _uploadChatMedia(req.file, 'video');
         res.status(200).json({
             success: true, url, mimeType: req.file.mimetype,
-            size: req.file.size, duration: Number.isFinite(duration) ? duration : null
+            size: req.file.size, duration: Number.isFinite(duration) ? duration : null,
+            width: width ?? null, height: height ?? null
         });
     } catch (err) {
         logger.error({ err, mediaType: 'video' }, 'Chat media upload error');
