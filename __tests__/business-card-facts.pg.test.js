@@ -173,7 +173,11 @@ run('marketplace cardFacts (PostgreSQL)', () => {
         await trip(b, { departureAt: new Date(Date.now() + 2 * 60 * 60 * 1000), status: 'DEPARTED', availableSeats: 20 });
         await trip(b, { departureAt: soon, availableSeats: 7 });
         await trip(b, { departureAt: new Date(Date.now() + 2 * DAY), availableSeats: 50 });
-        expect(await facts(b)).toEqual({ nextDepartureAt: soon.toISOString(), seatsLeft: 7 });
+        expect(await facts(b)).toEqual({
+            nextDepartureAt: soon.toISOString(),
+            seatsLeft: 7,
+            routes: [{ origin: 'A', destination: 'B' }],
+        });
     });
 
     test('Ride with no upcoming trip, and Fuel (no data exists): no cardFacts', async () => {
@@ -200,7 +204,8 @@ run('marketplace cardFacts (PostgreSQL)', () => {
         const seen = queries.slice();
         const touching = (re) => seen.filter((q) => re.test(q)).length;
         expect(touching(/FROM "public"."HotelRoom"/)).toBeLessThanOrEqual(3);
-        expect(touching(/FROM "TransitTrip"|FROM "public"."TransitTrip"/)).toBe(1);
+        // Two reads for the whole page: the next departure, and the town pairs.
+        expect(touching(/FROM "TransitTrip"|FROM "public"."TransitTrip"/)).toBe(2);
         expect(seen.length).toBeLessThan(25);
     });
 });
