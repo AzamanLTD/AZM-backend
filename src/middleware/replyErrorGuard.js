@@ -128,6 +128,9 @@ function _clean(value, status, found, depth = 0) {
     return copy || value;
 }
 
+// The user name and password in a connection address are not for the log either.
+const _forLog = (text) => text.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1***@');
+
 function replyErrorGuard(req, res, next) {
     const sendJson = res.json.bind(res);
     res.json = (body) => {
@@ -140,7 +143,7 @@ function replyErrorGuard(req, res, next) {
                 method: req.method,
                 path: (req.originalUrl || req.url || '').split('?')[0],
                 status,
-                internalText: found,
+                internalText: found.map(_forLog),
             }, 'Internal error text kept out of a reply');
         }
         return sendJson(cleaned);

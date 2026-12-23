@@ -138,6 +138,11 @@ describe('replies', () => {
         );
     });
 
+    test('the log does not get the password of a connection address', async () => {
+        await reply(500, { message: 'cannot open postgresql://owner:s3cret@db.example/azaman' });
+        expect(logger.error.mock.calls[0][0].internalText).toEqual(['cannot open postgresql://***@db.example/azaman']);
+    });
+
     test.each([
         [500, { success: false, message: 'We could not load this store. Try again.' }],
         [503, { success: false, code: 'NATIVE_GHS_WITHDRAWAL_DISABLED', message: 'Native-GHS withdrawals are not enabled.' }],
