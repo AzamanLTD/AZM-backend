@@ -113,9 +113,10 @@ and deploying are separate actions:
    it is the commit you mean: it is on `main` after your approved merge, its CI
    lanes are green on that SHA, and its tree is the one you reviewed. Convert to
    the full 40-character SHA; that is what the authorization will name.
-2. **Mint the authorization on an operator-controlled machine.** The private key
-   lives outside the repository, outside CI, outside chat and outside any agent
-   workspace; it is never copied into Render.
+2. **Mint the authorization on an operator-controlled machine.** Sign with the
+   operator's key or the release deputy's key (see "Who may sign" below). Either
+   private key lives outside the repository, outside CI and outside chat; it is
+   never copied into Render, and never printed.
 
    ```
    node infra/sign-deploy-authorization.js --key /secure/offline/azm-release-auth.key --commit <full-sha> --ttl-minutes 10
@@ -185,12 +186,27 @@ most). It cannot authorize any other release. Do not describe it as one-time.
 
 **Key rotated on 2026-12-01.** The key pinned on 2026-11-17 was generated in an agent workspace, and its private half was left readable there. It is retired (`RETIRED_DEPLOY_AUTH_KEYS` in `infra/lib/releaseTargetGuard.js`), and a release signed with it is refused. The new private key was generated on the operator's own machine; it has never been in this repository, in CI or in an agent workspace.
 
-**Trust assumption, not implied.** The signature proves possession of the
-operator's private key. It is NOT cryptographic proof that Render started the
-process; that cannot be established from inside a process. If the private key
-leaks, the guard is defeated, which is why the deploy action keeps independent
-operator authorization, the key lives outside the repository and outside any
-agent workspace, and rotation is a reviewed change to the public key pinned in
+**Who may sign (owner's decision, 2026-12-23).** Two keys are pinned, and either one authorizes a release:
+
+| Signer | Pinned as | Where the private half is |
+| --- | --- | --- |
+| Operator (the owner) | `DEPLOY_AUTH.publicKeyPem` | With the owner |
+| Release deputy | `DEPLOY_AUTH.deputyPublicKeyPem` | On the owner's computer, in the owner's Windows profile, outside every repository and worktree, readable only by that Windows account |
+
+The owner asked for the deputy to run backend deploys, so that a release does not depend on the owner signing by hand.
+This changes the earlier rule that only the operator could sign. It changes nothing else: the deputy's token is bound
+to the same single service, branch, commit and database, for sixty minutes at most, and the six steps above still
+apply. The guard's `RELEASE_TARGET_PRODUCTION` line in the build log says which of the two signed.
+
+The cost is that anything running as that Windows user can read the deputy key. So treat a compromise of that computer
+as a leak of the key. To withdraw it, delete `deputyPublicKeyPem`, add its body to `RETIRED_DEPLOY_AUTH_KEYS`, and
+delete the private file; the operator's key keeps working.
+
+**Trust assumption, not implied.** The signature proves possession of one of the
+two pinned private keys. It is NOT cryptographic proof that Render started the
+process; that cannot be established from inside a process. If either private key
+leaks, the guard is defeated, which is why both keys live outside the
+repository, and rotation is a reviewed change to the public keys pinned in
 `infra/lib/releaseTargetGuard.js`.
 
 ### Account deletion: run its release step in a quiet window

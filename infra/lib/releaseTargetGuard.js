@@ -119,8 +119,10 @@ const NAMEABLE_URL_PARAMS = Object.freeze([
  * branch, the same commit and the same database, and only until it expires
  * (15 minutes by default, 60 at most). It cannot authorize any other release.
  *
- * The private key is held by the operator and is never committed, never in CI
- * and never in the application runtime.
+ * Two signers are accepted: the operator, and the release deputy the owner added
+ * on 2026-12-23. Each has its own private key, neither key is ever
+ * committed, in CI or in the application runtime, and either can be withdrawn
+ * without touching the other.
  */
 const DEPLOY_AUTH_TOKEN_ENV = 'AZM_DEPLOY_AUTH_TOKEN';
 const DEPLOY_AUTH_CONTEXT = 'release:v2';
@@ -129,8 +131,8 @@ const DEPLOY_AUTH_CLOCK_SKEW_SECONDS = 120;
 const DEPLOY_COMMIT_ENV = 'RENDER_GIT_COMMIT';
 
 /**
- * Pinned verification key. Rotating it is a deliberate, reviewable code change;
- * the matching private key lives with the operator. `DEPLOY_AUTH` is exported so
+ * Pinned verification keys. Changing one is a deliberate, reviewable code change;
+ * the matching private keys live with their holders. `DEPLOY_AUTH` is exported so
  * a test can substitute its own keypair; there is no environment override, so a
  * forger cannot supply a different verification key at runtime.
  *
@@ -139,10 +141,20 @@ const DEPLOY_COMMIT_ENV = 'RENDER_GIT_COMMIT';
  * retired (RETIRED_DEPLOY_AUTH_KEYS): a release signed with it is refused. The
  * new private key was generated on the operator's own machine and has never
  * left it.
+ *
+ * The second key was added on 2026-12-23, by the owner's decision, so that the
+ * release deputy can sign and run deploys. Its private half is kept on the
+ * owner's computer, outside every repository, readable only by that Windows
+ * account. It has exactly the operator key's power and limits: one commit, one
+ * service, one database, sixty minutes at most. To withdraw it, delete
+ * `deputyPublicKeyPem` and add its body to RETIRED_DEPLOY_AUTH_KEYS.
  */
 const DEPLOY_AUTH = {
     publicKeyPem: `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAyw87FQl4ATDCMQiyuMCYQFApu45visEyrISJaFfS8Rc=
+-----END PUBLIC KEY-----`,
+    deputyPublicKeyPem: `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAo8GMvsGx3gDcQ+sdOniBRDw9U/usSNoD+/6J3AEJNAk=
 -----END PUBLIC KEY-----`,
 };
 
@@ -150,6 +162,12 @@ MCowBQYDK2VwAyEAyw87FQl4ATDCMQiyuMCYQFApu45visEyrISJaFfS8Rc=
 const RETIRED_DEPLOY_AUTH_KEYS = Object.freeze([
     'MCowBQYDK2VwAyEA3Q9g+IPL7HAoD4AgixIBR7KGmi4MQsZoUjvspWyRkYA=',
 ]);
+
+/** Who may sign, in the order tried. The name is what a build log shows. */
+const releaseSigners = () => [
+    { signer: 'operator', publicKeyPem: DEPLOY_AUTH.publicKeyPem },
+    { signer: 'release deputy', publicKeyPem: DEPLOY_AUTH.deputyPublicKeyPem },
+].filter((s) => s.publicKeyPem);
 
 const b64url = (buf) => Buffer.from(buf).toString('base64url');
 
@@ -240,13 +258,14 @@ function deployAuthorizationVerdict(env) {
     if (!signature.length || !payload) return deny(AUTH_REFUSALS.INVALID, { reason: 'empty token part' });
 
     const crypto = require('crypto');
-    let verified = false;
-    try {
-        verified = crypto.verify(null, Buffer.from(payload), DEPLOY_AUTH.publicKeyPem, signature);
-    } catch {
-        verified = false;
-    }
-    if (!verified) return deny(AUTH_REFUSALS.INVALID, { reason: 'signature does not verify against the pinned release key' });
+    const signedBy = releaseSigners().find(({ publicKeyPem }) => {
+        try {
+            return crypto.verify(null, Buffer.from(payload), publicKeyPem, signature);
+        } catch {
+            return false;
+        }
+    });
+    if (!signedBy) return deny(AUTH_REFUSALS.INVALID, { reason: 'signature does not verify against a pinned release key' });
 
     const f = payload.split('|');
     if (f.length !== 9 || f[0] !== DEPLOY_AUTH_CONTEXT) return deny(AUTH_REFUSALS.INVALID, { reason: 'payload is not a supported release authorization' });
@@ -279,7 +298,7 @@ function deployAuthorizationVerdict(env) {
     }
     if (now >= expires) return deny(AUTH_REFUSALS.EXPIRED, { reason: 'the authorization has expired' });
 
-    return { ok: true, code: null, detail: { commit, expiresAt } };
+    return { ok: true, code: null, detail: { commit, expiresAt, signer: signedBy.signer } };
 }
 
 function normaliseUrl(value) {
@@ -467,7 +486,7 @@ function evaluateReleaseTarget(env = process.env) {
         // 5. Independent authorization for THIS release. The identity tuple
         //    above is forgeable by any local process; a signature that binds the
         //    service, branch, commit, database and a short validity window is
-        //    not, because it needs a private key only the operator holds.
+        //    not, because it needs a private key only the operator or the release deputy holds.
         const auth = deployAuthorizationVerdict(env);
         if (!auth.ok) {
             return refuse(auth.code,
@@ -476,7 +495,7 @@ function evaluateReleaseTarget(env = process.env) {
         }
 
         return allow('RELEASE_TARGET_PRODUCTION',
-            'approved production deploy: approved Render service, canonical branch, approved database identity, deploy authorization token verified',
+            `approved production deploy: approved Render service, canonical branch, approved database identity, deploy authorization token verified (signed by the ${auth.detail.signer})`,
             { context, target: 'approved-production' });
     }
 
