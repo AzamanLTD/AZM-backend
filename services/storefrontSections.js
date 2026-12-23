@@ -63,7 +63,9 @@ const forms = {
     "classic",
     "alternating",
     "diner",
-    "framed"
+    "framed",
+    "swipeStack",
+    "swipeMosaic"
   ],
   "basket": [
     "classic",
