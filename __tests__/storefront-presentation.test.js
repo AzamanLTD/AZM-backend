@@ -878,6 +878,15 @@ describe('Ordered storefront sections', () => {
         expect(items).toEqual([{businessId:'open',discoveryPhoto:'portrait'}, {businessId:'paused'}, {businessId:'open',discoveryPhoto:'portrait'}]);
     });
 
+    test.each(['swipeStack', 'swipeMosaic'])('publishes the %s product form', async (card) => {
+        const { save, publish, stored, publicRead } = lab();
+        const variant = { ...sections, forms: { card } };
+        expect((await save(full({ sections: variant }))).status).toBe(200);
+        expect(stored().sections.forms.card).toBe(card);
+        await publish();
+        expect((await publicRead()).body.data.sections).toEqual(variant);
+    });
+
     test('publishes independent banner transforms and a cropped category photo', async () => {
         const { save, get, publish, publicRead, stored } = lab();
         const layer = { x: 15, y: 80, size: 70, rotation: -30, sticker: 'pizza', opacity: 85, blur: 1 };
