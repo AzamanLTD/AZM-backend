@@ -10,6 +10,7 @@ const row = (id, category) => ({ id, category });
 
 function stubPrisma(over = {}) {
     return {
+        transitTrip: { groupBy: jest.fn(async () => []) },
         businessProduct: {
             groupBy: jest.fn(async ({ _avg, _count }) => (_avg
                 ? [{ businessProfileId: 'e1', _avg: { preparationMins: 14.6 } }]
@@ -79,5 +80,27 @@ describe('attachCardFacts (stubbed client)', () => {
         expect(prisma.hotelRoom.findMany).toHaveBeenCalledTimes(1);
         expect(prisma.hotelRoom.groupBy).toHaveBeenCalledTimes(1);
         expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+        expect(prisma.transitTrip.groupBy).toHaveBeenCalledTimes(1);
     });
+});
+
+test('route facts are directional, bounded and isolated by operator', async () => {
+    const prisma = stubPrisma();
+    prisma.transitTrip.groupBy.mockResolvedValue([
+        { businessProfileId: 'l1', origin: 'Tamale', destination: 'Kumasi' },
+        ...Array.from({ length: 8 }, (_, i) => ({ businessProfileId: 'l2', origin: 'Accra', destination: 'Stop ' + i })),
+    ]);
+    const rows = [row('l1', 'LOGISTICS'), row('l2', 'LOGISTICS')];
+    await attachCardFacts(prisma, rows, { now: NOW });
+    expect(prisma.transitTrip.groupBy.mock.calls[0][0].where).toEqual({
+        businessProfileId: { in: ['l1', 'l2'] }, departureAt: { gt: NOW },
+        status: { in: ['SCHEDULED', 'BOARDING', 'DELAYED', 'ACTIVE'] },
+    });
+    expect(rows[0].cardFacts.routes).toEqual([{ origin: 'Tamale', destination: 'Kumasi' }]);
+    expect(rows[1].cardFacts.routes).toHaveLength(6);
+    prisma.transitTrip.groupBy.mockRejectedValue(new Error('unavailable'));
+    const fallback = [row('l1', 'LOGISTICS')];
+    await attachCardFacts(prisma, fallback, { now: NOW });
+    expect(fallback[0].cardFacts.seatsLeft).toBe(9);
+    expect(fallback[0].cardFacts.routes).toBeUndefined();
 });

@@ -132,6 +132,26 @@ async function stayPriceFacts(prisma, ids, out) {
     }
 }
 
+const { OPEN_STATUSES } = require('./transitSearchService');
+
+// A single grouped read covers the page, including operators whose next
+// service is tomorrow. Keep the direction and the original terminal names.
+async function rideRoutes(prisma, ids, out, now) {
+    if (!ids.length) return;
+    const pairs = await prisma.transitTrip.groupBy({
+        by: ['businessProfileId', 'origin', 'destination'],
+        where: { businessProfileId: { in: ids }, status: { in: OPEN_STATUSES }, departureAt: { gt: now } },
+        _min: { departureAt: true },
+        orderBy: [{ _min: { departureAt: 'asc' } }, { origin: 'asc' }, { destination: 'asc' }],
+    });
+    for (const { businessProfileId, origin, destination } of pairs) {
+        const facts = out.get(businessProfileId);
+        if (!facts || !origin.trim() || !destination.trim()) continue;
+        const routes = facts.routes ??= [];
+        if (routes.length < 6) routes.push({ origin: origin.trim(), destination: destination.trim() });
+    }
+}
+
 async function rideFacts(prisma, ids, out, now) {
     if (!ids.length) return;
     // One row per business: its earliest bookable trip. Served by the existing
@@ -173,6 +193,7 @@ async function attachCardFacts(prisma, rows, { now = new Date(), logger = null }
         guard('shop', () => shopFacts(prisma, byCategory(SHOP_CATEGORIES), out)),
         guard('stay', () => stayFacts(prisma, byCategory(['HOSPITALITY']), out, now)),
         guard('stayPrice', () => stayPriceFacts(prisma, byCategory(['HOSPITALITY']), out)),
+        guard('rideRoutes', () => rideRoutes(prisma, byCategory(['LOGISTICS']), out, now)),
         guard('ride', () => rideFacts(prisma, byCategory(['LOGISTICS']), out, now)),
     ]);
     for (const row of rows) {
