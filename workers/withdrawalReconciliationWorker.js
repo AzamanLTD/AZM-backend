@@ -96,8 +96,14 @@ class WithdrawalReconciliationWorker {
                 orderBy: { createdAt: 'asc' },
                 take: MAX_BATCH_SIZE
             });
-            if (stuck.length === 0) return;
-            logger.info(`[WithdrawalReconciliation] reconciling ${stuck.length} pending/processing withdrawal(s).`);
+            if (stuck.length === 0) { this._lastWaiting = ''; return; }
+            // Every 30 seconds: say it when the set changes, not on each pass.
+            const waiting = stuck.map((w) => `${w.id}:${w.status}`).join(',');
+            logger[waiting === this._lastWaiting ? 'debug' : 'info'](
+                { withdrawalIds: stuck.map((w) => w.id) },
+                `[WithdrawalReconciliation] reconciling ${stuck.length} pending/processing withdrawal(s).`
+            );
+            this._lastWaiting = waiting;
             for (const w of stuck) {
                 await this._reconcileOne(w).catch((err) => {
                     logger.error(`[WithdrawalReconciliation] row id=${w.id} reconcile error:`, err.message);

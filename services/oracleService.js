@@ -347,9 +347,13 @@ class OracleService {
     async fetchKotaniUsdcToGhsRate() {
         const cfg = this.kotaniConfigState();
         if (!cfg.armed) {
-            // Distinct, greppable per-cycle tag: an operator can tell a
+            // Distinct, greppable tag: an operator can tell a
             // DISABLED-BY-CONFIG deployment from a Kotani outage instantly.
-            logger.error(
+            // Said once as an error when it starts; the same fact every ten
+            // minutes is not news, so later cycles are debug lines.
+            const level = this._saidKotaniDisabled ? 'debug' : 'error';
+            this._saidKotaniDisabled = true;
+            logger[level](
                 `[Oracle] [KOTANI_CONFIG_DISABLED] ${cfg.state}: no Kotani observation will be attempted this cycle. ${cfg.detail}`
             );
             return null;
@@ -451,8 +455,13 @@ class OracleService {
         let stablecoins = null;
         try {
             stablecoins = await this.fetchStablecoinUsdPrices();
+            this._stablecoinPricesDown = false;
         } catch (err) {
-            logger.warn(
+            // Display-only prices from a free service that often says "too many
+            // requests". One warning per outage; the last values stay in place.
+            const level = this._stablecoinPricesDown ? 'debug' : 'warn';
+            this._stablecoinPricesDown = true;
+            logger[level](
                 { err },
                 '[Oracle] Supplementary stablecoin prices unavailable; prior display values preserved.'
             );
@@ -500,7 +509,9 @@ class OracleService {
                 // canonical rate, its source and every freshness timestamp
                 // stay untouched, so the 271C gate fails new quotes closed
                 // once the last genuine Kotani observation ages out.
-                logger.error(
+                // A live provider that gives no rate is a failure. One that is
+                // switched off has already been reported above.
+                logger[this.kotaniConfigState().armed ? 'error' : 'debug'](
                     '[Oracle] No valid Kotani USDC/GHS observation — canonical retail rate, source and freshness preserved (fail-closed; no fallback rate).'
                 );
                 await this._updateSupplementaryDisplayRates();
