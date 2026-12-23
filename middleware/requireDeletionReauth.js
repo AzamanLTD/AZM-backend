@@ -51,15 +51,15 @@ async function verifyProviderSignIn({ provider, idToken, user, nowSeconds }) {
         // Firebase Admin is the only authority for a provider sign-in. If it is
         // not running, the answer is "cannot confirm", never "confirmed".
         if (getApps().length === 0) return { ok: false, status: 503, code: 'REAUTH_UNAVAILABLE', message: 'Sign-in confirmation is unavailable. Nothing was changed.' };
-        decoded = await getAuth().verifyIdToken(idToken);
+        decoded = await getAuth().verifyIdToken(idToken, true);
     } catch (err) {
         logger.warn({ err: err && err.code }, '[deletion-reauth] provider token refused');
         return { ok: false, status: 401, code: 'REAUTH_FAILED', message: 'That sign-in could not be confirmed.' };
     }
     const uid = decoded.uid || decoded.sub;
     const authTime = Number(decoded.auth_time);
-    if (uid !== linked) return { ok: false, status: 401, code: 'REAUTH_FAILED', message: 'That sign-in is not linked to this account.' };
-    if (!Number.isFinite(authTime) || nowSeconds - authTime > FRESH_SIGN_IN_SECONDS) {
+    if (uid !== linked || decoded.firebase?.sign_in_provider !== provider + '.com') return { ok: false, status: 401, code: 'REAUTH_FAILED', message: 'That sign-in is not linked to this account.' };
+    if (!Number.isFinite(authTime) || authTime > nowSeconds + 60 || nowSeconds - authTime > FRESH_SIGN_IN_SECONDS) {
         return { ok: false, status: 401, code: 'REAUTH_STALE', message: 'Sign in again to confirm; this sign-in is too old.' };
     }
     return { ok: true };

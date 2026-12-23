@@ -186,11 +186,15 @@ describe('POST /api/users/me/deletion-request', () => {
         fbAuth.getAuth.mockReturnValue({ verifyIdToken: verify });
         const nowSeconds = Math.floor(Date.now() / 1000);
 
-        verify.mockResolvedValueOnce({ uid: 'someone-else', auth_time: nowSeconds });
+        verify.mockResolvedValueOnce({ uid: 'someone-else', firebase: { sign_in_provider: 'google.com' }, auth_time: nowSeconds });
         expect((await ask(a, { ssoProvider: 'google', ssoIdToken: 't' })).body.code).toBe('REAUTH_FAILED');
 
-        verify.mockResolvedValueOnce({ uid: 'g-uid-1', auth_time: nowSeconds - 3600 });
+        verify.mockResolvedValueOnce({ uid: 'g-uid-1', firebase: { sign_in_provider: 'google.com' }, auth_time: nowSeconds - 3600 });
         expect((await ask(a, { ssoProvider: 'google', ssoIdToken: 't' })).body.code).toBe('REAUTH_STALE');
+
+        verify.mockResolvedValueOnce({ uid: 'g-uid-1', firebase: { sign_in_provider: 'apple.com' }, auth_time: nowSeconds });
+        expect((await ask(a, { ssoProvider: 'google', ssoIdToken: 't' })).body.code).toBe('REAUTH_FAILED');
+        expect(verify).toHaveBeenCalledWith('t', true);
 
         verify.mockRejectedValueOnce(new Error('expired'));
         expect((await ask(a, { ssoProvider: 'google', ssoIdToken: 't' })).body.code).toBe('REAUTH_FAILED');
@@ -199,7 +203,7 @@ describe('POST /api/users/me/deletion-request', () => {
         expect((await ask(a, { ssoProvider: 'apple', ssoIdToken: 't' })).body.code).toBe('REAUTH_FAILED');
         expect(prisma.tables.accountDeletionRequest).toHaveLength(0);
 
-        verify.mockResolvedValueOnce({ uid: 'g-uid-1', auth_time: nowSeconds - 30 });
+        verify.mockResolvedValueOnce({ uid: 'g-uid-1', firebase: { sign_in_provider: 'google.com' }, auth_time: nowSeconds - 30 });
         const ok = await ask(a, { ssoProvider: 'google', ssoIdToken: 't' });
         expect(ok.status).toBe(201);
         expect(prisma.tables.accountDeletionRequest).toHaveLength(1);

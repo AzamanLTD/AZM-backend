@@ -20,6 +20,18 @@ const { issueTokenPair } = require('../services/authTokenService');
 // adds a second comparison when explicitly configured.
 const SSO_EXPECTED_AUD = process.env.FIREBASE_PROJECT_ID || process.env.SSO_EXPECTED_AUD || '';
 
+// What the request calls a provider, what Firebase calls it in the verified
+// token, and the User column that holds the linked Firebase UID.
+const PROVIDERS = {
+    google: { signInProvider: 'google.com', column: 'googleId', otherColumn: 'appleId' },
+    apple: { signInProvider: 'apple.com', column: 'appleId', otherColumn: 'googleId' },
+};
+
+const refuse = (res, status, code, message) => res.status(status).json({ success: false, code, message });
+
+const linkConflict = (res) => refuse(res, 409, 'SSO_LINK_CONFLICT',
+    'This account is linked to a different sign-in. Use the one you used before or contact support.');
+
 /**
  * POST /api/auth/sso
  * Body: { idToken, provider: 'google' | 'apple', referredByCode? }
@@ -73,7 +85,7 @@ exports.ssoLogin = async (req, res) => {
 
             // verifyIdToken already checks signature, expiry, and aud (it must
             // equal the initialised project id), so we get all three for free.
-            decodedToken = await getAuth().verifyIdToken(idToken);
+            decodedToken = await getAuth().verifyIdToken(idToken, true);
             // Defence-in-depth: if SSO_EXPECTED_AUD is configured,
             // double-check it. The SDK's check is project-scoped
             // already, so this is mostly a belt-and-braces on
@@ -95,14 +107,25 @@ exports.ssoLogin = async (req, res) => {
 
         // ── Extract user info from token ─────────────────────────────────
         const firebaseUid = decodedToken.uid || decodedToken.sub;
+        const { signInProvider, column, otherColumn } = PROVIDERS[provider];
+
+        if (!firebaseUid) {
+            return refuse(res, 401, 'SSO_TOKEN_INVALID', 'Invalid or expired ID token.');
+        }
+        // The request body only says which button was pressed. The signed
+        // token says how the person actually signed in, and the two must agree.
+        if (decodedToken.firebase?.sign_in_provider !== signInProvider) {
+            return refuse(res, 401, 'SSO_PROVIDER_MISMATCH', 'That sign-in does not match the chosen provider.');
+        }
         const email = decodedToken.email || '';
+        const { automaticHandle, accountName } = require('../services/accountNames');
         const name = decodedToken.name || decodedToken.displayName || '';
         const picture = decodedToken.picture || decodedToken.photoURL || null;
 
         if (!email) {
             return res.status(400).json({
                 success: false,
-                message: 'Email not available from SSO provider. Please use email/password login.'
+                message: 'The provider did not share an email address. Please try the other sign-in option.'
             });
         }
 
@@ -110,16 +133,64 @@ exports.ssoLogin = async (req, res) => {
         let user;
         const normalizedEmail = email.toLowerCase().trim();
 
-        // Check by provider-specific ID first
-        if (provider === 'google') {
-            user = await prisma.user.findUnique({ where: { googleId: firebaseUid } });
-        } else {
-            user = await prisma.user.findUnique({ where: { appleId: firebaseUid } });
+        // Check by provider-specific ID first, then by the same Firebase UID
+        // under the other provider (Firebase keeps one UID across providers it
+        // has linked itself).
+        user = await prisma.user.findUnique({ where: { [column]: firebaseUid } });
+        if (!user) {
+            user = await prisma.user.findUnique({ where: { [otherColumn]: firebaseUid } });
+        }
+        const knownIdentity = Boolean(user);
+
+        // Everything past this point trusts the email address, to reach an
+        // existing account or to claim it for a new one.
+        if (!knownIdentity) {
+            if (decodedToken.email_verified !== true) {
+                return refuse(res, 403, 'SSO_EMAIL_UNVERIFIED', 'The provider has not verified this email address.');
+            }
+            user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
         }
 
-        // If not found by provider ID, check by email
-        if (!user) {
-            user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+        if (user) {
+            if (user.isDeleted || (user.banStatus && user.banStatus !== 'ACTIVE')) {
+                return refuse(res, 403, 'ACCOUNT_UNAVAILABLE', 'This account is not available.');
+            }
+            // A linked identity is never replaced.
+            if (user[column] && user[column] !== firebaseUid) return linkConflict(res);
+            if (!knownIdentity) {
+                if (user[otherColumn]) return linkConflict(res);
+                // A verified provider email alone cannot establish ownership of
+                // a legacy account whose original email was never verified.
+                if (user.password) {
+                    const password = req.body.password;
+                    if (!password) {
+                        return refuse(res, 409, user.isTwoFactorEnabled ? 'SSO_LINK_AND_TOTP_REQUIRED' : 'SSO_LINK_REQUIRED',
+                            'Confirm your existing account password to link this sign-in.');
+                    }
+                    const { checkLockout, recordFailedAttempt } = require('../middleware/accountLockout');
+                    try {
+                        await checkLockout(prisma, normalizedEmail);
+                    } catch (err) {
+                        if (!err.isLocked) throw err;
+                        return refuse(res, 423, 'SSO_LINK_LOCKED', err.message);
+                    }
+                    if (typeof password !== 'string' || password.length > 1024 ||
+                        !(await require('bcryptjs').compare(password, user.password))) {
+                        await recordFailedAttempt(prisma, user.id);
+                        return refuse(res, 403, 'SSO_LINK_DENIED', 'Could not confirm the existing account password.');
+                    }
+                }
+            }
+            if (user.isTwoFactorEnabled) {
+                if (!req.body.totpToken) {
+                    return refuse(res, 403, 'SSO_TOTP_REQUIRED', 'Enter your authenticator code.');
+                }
+                const { verifyAndClaimTotp } = require('../src/services/totpStepClaimService');
+                const verdict = await verifyAndClaimTotp({
+                    prisma, userId: user.id, secret: user.twoFactorSecret, token: req.body.totpToken,
+                });
+                if (!verdict.ok) return refuse(res, 403, 'SSO_TOTP_DENIED', 'Use a fresh authenticator code and try again.');
+            }
         }
 
         let isNewUser = false;
@@ -132,10 +203,13 @@ exports.ssoLogin = async (req, res) => {
         if (!user) {
             // Auto-register new user
             isNewUser = true;
-            const username = _generateUsername(name, normalizedEmail);
+            const { IdentityService } = require('../services/identity/identity.service');
+            const azamanId = await new IdentityService(prisma).generateUniqueAzamanId();
 
             const createData = {
-                username,
+                username: automaticHandle(),
+                displayName: accountName(name, normalizedEmail),
+                azamanId,
                 email: normalizedEmail,
                 password: '', // SSO users don't have a password
                 availableBalance: 0.0,
@@ -173,11 +247,15 @@ exports.ssoLogin = async (req, res) => {
             if (sentCode) referral = { code: sentCode, applied: false, reason: 'EXISTING_ACCOUNT' };
             // Existing user — link provider if not already linked
             const updateData = { lastLoginAt: new Date() };
+            if (!user.displayName && typeof name === 'string' && name.trim()) {
+                updateData.displayName = accountName(name, normalizedEmail);
+            }
 
-            if (provider === 'google' && !user.googleId) {
-                updateData.googleId = firebaseUid;
-            } else if (provider === 'apple' && !user.appleId) {
-                updateData.appleId = firebaseUid;
+            const linking = !user[column];
+            if (linking) updateData[column] = firebaseUid;
+            if (!knownIdentity && user.password) {
+                updateData.failedLoginAttempts = 0;
+                updateData.lockedUntil = null;
             }
 
             // Update profile picture if not set
@@ -198,8 +276,15 @@ exports.ssoLogin = async (req, res) => {
                 updateData.loginStreak = 1;
             }
 
+            // When linking, write only while the column is still empty, so a
+            // concurrent sign-in cannot be overwritten.
             user = await prisma.user.update({
-                where: { id: user.id },
+                where: linking ? {
+                    id: user.id, [column]: null, [otherColumn]: user[otherColumn] ?? null,
+                    password: user.password, email: user.email,
+                    isTwoFactorEnabled: user.isTwoFactorEnabled, isDeleted: false, banStatus: 'ACTIVE',
+                } : { id: user.id, [column]: firebaseUid, isDeleted: false, banStatus: 'ACTIVE',
+                    isTwoFactorEnabled: user.isTwoFactorEnabled },
                 data: updateData
             });
         }
@@ -224,6 +309,7 @@ exports.ssoLogin = async (req, res) => {
             user: {
                 id: user.id,
                 username: user.username,
+                azamanId: user.azamanId || null,
                 email: user.email,
                 role: user.role,
                 displayName: user.displayName || null,
@@ -243,11 +329,14 @@ exports.ssoLogin = async (req, res) => {
     } catch (error) {
         logger.error({ err: error }, '[SSO] error');
 
+        // Another request linked this account between our read and write.
+        if (error.code === 'P2025') return linkConflict(res);
+
         // Handle unique constraint violations (race condition on double-tap)
         if (error.code === 'P2002') {
             return res.status(409).json({
                 success: false,
-                message: 'Account already exists with this email. Please use email login.'
+                message: 'An account already exists for this address. Try the provider you used before or contact support.'
             });
         }
 
@@ -260,23 +349,3 @@ exports.ssoLogin = async (req, res) => {
 
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
-
-/**
- * Generate a unique username from the user's name or email.
- * Format: FirstName_RandomSuffix (e.g., "John_8f2a")
- */
-function _generateUsername(name, email) {
-    const crypto = require('crypto');
-    const suffix = crypto.randomBytes(2).toString('hex');
-
-    if (name && name.trim().length > 0) {
-        const cleanName = name.trim().split(' ')[0].replace(/[^a-zA-Z0-9_]/g, '');
-        if (cleanName.length >= 2) {
-            return `${cleanName}_${suffix}`;
-        }
-    }
-
-    // Fallback to email prefix
-    const emailPrefix = email.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '').substring(0, 12);
-    return `${emailPrefix}_${suffix}`;
-}
