@@ -15,6 +15,8 @@
 
 const logger = require('../src/config/logger');
 const { sendPushNotification } = require('../utils/firebaseService');
+const { mutedUserIds } = require('./chatPreferenceService');
+const { ordinaryType, checkOrdinaryMessage } = require('./ordinaryChatMessage');
 const crypto = require('crypto');
 
 class FriendSocketService {
@@ -24,12 +26,16 @@ class FriendSocketService {
     }
 
     registerHandlers(socket) {
-
+        // Who is acting is the verified socket user, never a userId or
+        // senderId in the payload. The user's own user_<id> room is joined
+        // on connect (src/sockets/connectionHandler.js).
+        const authedId = socket.user && socket.user.id;
 
         // ── 1. JOIN FRIEND CHAT ROOM ────────────────────────────────────────
         socket.on('join_friend_chat', async (data) => {
             try {
-                const { friendshipId, userId } = data;
+                const { friendshipId } = data || {};
+                const userId = authedId;
                 if (!friendshipId || !userId) return;
 
                 // Verify user is part of this friendship
@@ -56,7 +62,6 @@ class FriendSocketService {
 
                 const room = `friend_chat_${friendshipId}`;
                 socket.join(room);
-                socket.join(`user_${userId}`);
 
                 logger.info(`👥 ${socket.id} → friend chat room ${room}`);
 
@@ -84,10 +89,13 @@ class FriendSocketService {
 
         // ── 2. LEAVE FRIEND CHAT ROOM ───────────────────────────────────────
         socket.on('leave_friend_chat', (data) => {
-            const { friendshipId, userId } = data || {};
+            const { friendshipId } = data || {};
+            const userId = authedId;
             if (!friendshipId) return;
 
             const room = `friend_chat_${friendshipId}`;
+            // Only someone who was in the chat room announces leaving it.
+            if (!socket.rooms || !socket.rooms.has(room)) return;
             socket.leave(room);
             logger.info(`👥 ${socket.id} left friend chat room ${room}`);
 
@@ -103,9 +111,22 @@ class FriendSocketService {
         // This socket handler provides real-time delivery for clients that want
         // immediate optimistic updates.
         socket.on('send_friend_message', async (data) => {
+            data = data || {};
             try {
-                const { friendshipId, senderId, content, messageType, metadata, tempId, disappearAfterSeconds } = data;
+                const { friendshipId, content, messageType, tempId, disappearAfterSeconds } = data;
+                const senderId = authedId;
                 if (!friendshipId || !senderId || !content) return;
+
+                // Only the type is checked: this older event has no media
+                // fields, so a picture arrives as its address in `content`.
+                const finalType = ordinaryType(messageType);
+                if (!finalType || typeof content !== 'string') {
+                    socket.emit('friend_message_error', {
+                        reason: finalType ? 'INVALID_MESSAGE' : 'MESSAGE_TYPE_NOT_ALLOWED',
+                        tempId: tempId || null
+                    });
+                    return;
+                }
 
                 const parsedSenderId = parseInt(senderId);
 
@@ -141,8 +162,7 @@ class FriendSocketService {
                         senderId: parsedSenderId,
                         receiverId,
                         content: content.trim(),
-                        messageType: messageType || 'TEXT',
-                        metadata: metadata || null,
+                        messageType: finalType,
                         disappearAfterSeconds: disappearAfterSeconds || null,
                         expiresAt,
                     },
@@ -192,7 +212,9 @@ class FriendSocketService {
                 // FCM push if offline
                 try {
                     const receiverSockets = await this.io.in(`user_${receiverId}`).allSockets();
-                    if (receiverSockets.size === 0) {
+                    // No push to a receiver who muted this chat (2026-12-08).
+                    if (receiverSockets.size === 0
+                        && !(await mutedUserIds(this.prisma, { friendshipId }, [receiverId])).has(receiverId)) {
                         const receiver = await this.prisma.user.findUnique({
                             where: { id: receiverId },
                             select: { fcmToken: true }
@@ -227,15 +249,23 @@ class FriendSocketService {
 
         // ── 3.5 SEND FRIEND MESSAGE V2 (Premium) ───────────────────────────
         socket.on('send_friend_message_v2', async (data) => {
+            data = data || {};
             try {
                 const {
-                    friendshipId, senderId, content, type, localId,
+                    friendshipId, content, type, messageType, localId,
                     replyToId, replyToText, replyToSenderName,
                     mediaUrl, mediaType, mediaMimeType, mediaSize,
                     mediaDuration, mediaWaveformPeaks, linkPreview,
-                    metadata, disappearAfterSeconds
+                    stickerAssetPath, stickerIsAnimated, disappearAfterSeconds
                 } = data;
-                if (!friendshipId || !senderId || (!content && !mediaUrl && !metadata)) return;
+                const senderId = authedId;
+                if (!friendshipId || !senderId) return;
+
+                // The app names the type `messageType` here; older clients say `type`.
+                const checked = checkOrdinaryMessage({ type: type || messageType, content, mediaUrl, stickerAssetPath });
+                if (!checked.ok) {
+                    return socket.emit('message_error', { reason: checked.code, localId });
+                }
 
                 const friendship = await this.prisma.friendship.findUnique({
                     where: { id: friendshipId },
@@ -244,6 +274,10 @@ class FriendSocketService {
                 if (!friendship) return socket.emit('friend_error', { reason: 'not_found' });
                 if (friendship.status !== 'ACCEPTED') {
                     return socket.emit('friend_error', { reason: 'not_friends' });
+                }
+                // Only the two friends write in their chat.
+                if (friendship.requesterId !== parseInt(senderId) && friendship.addresseeId !== parseInt(senderId)) {
+                    return socket.emit('friend_error', { reason: 'not_participant' });
                 }
 
                 const receiverId = friendship.requesterId === parseInt(senderId)
@@ -259,7 +293,7 @@ class FriendSocketService {
                         senderId: parseInt(senderId),
                         receiverId,
                         content: content || '',
-                        messageType: type || 'TEXT',
+                        messageType: checked.type,
                         localId: localId || crypto.randomUUID(),
                         status: 'sent',
                         replyToId: replyToId || null,
@@ -270,7 +304,8 @@ class FriendSocketService {
                         mediaDuration: mediaDuration || null,
                         mediaWaveformPeaks: mediaWaveformPeaks || null,
                         linkPreview: linkPreview ? linkPreview : null,
-                        metadata: metadata || null,
+                        stickerAssetPath: stickerAssetPath || null,
+                        stickerIsAnimated: stickerIsAnimated === true ? true : null,
                         disappearAfterSeconds: disappearAfterSeconds || null,
                         expiresAt,
                     },
@@ -290,7 +325,8 @@ class FriendSocketService {
                     createdAt: message.createdAt, status: 'sent',
                     replyToId, replyToText, replyToSenderName,
                     mediaUrl, mediaType, mediaMimeType, mediaSize,
-                    mediaDuration, mediaWaveformPeaks, linkPreview, metadata,
+                    mediaDuration, mediaWaveformPeaks, linkPreview,
+                    stickerAssetPath, stickerIsAnimated,
                 };
 
                 this.io.to(`friend_chat_${friendshipId}`).emit('new_friend_message', payload);
@@ -313,7 +349,9 @@ class FriendSocketService {
                 } else {
                     const receiver = friendship.requesterId === receiverId
                         ? friendship.requester : friendship.addressee;
-                    if (receiver?.fcmToken) {
+                    // No push to a receiver who muted this chat (2026-12-08).
+                    if (receiver?.fcmToken
+                        && !(await mutedUserIds(this.prisma, { friendshipId }, [receiverId])).has(receiverId)) {
                         const { sendPushNotification } = require('../utils/firebaseService');
                         await sendPushNotification(
                             receiver.fcmToken,
@@ -330,10 +368,14 @@ class FriendSocketService {
 
         // ── 4. TYPING INDICATORS ────────────────────────────────────────────
         socket.on('typing_friend', (data) => {
-            const { friendshipId, userId, isTyping } = data || {};
+            const { friendshipId, isTyping } = data || {};
+            const userId = authedId;
             if (!friendshipId || !userId) return;
 
             const room = `friend_chat_${friendshipId}`;
+            // Typing goes only to a chat the sender joined (joining checks
+            // the friendship).
+            if (!socket.rooms || !socket.rooms.has(room)) return;
             socket.to(room).emit('friend_typing', {
                 userId: parseInt(userId),
                 friendshipId,
@@ -344,7 +386,8 @@ class FriendSocketService {
         // ── 5. MARK MESSAGES READ (socket path) ─────────────────────────────
         socket.on('mark_friend_messages_read', async (data) => {
             try {
-                const { friendshipId, userId } = data || {};
+                const { friendshipId } = data || {};
+                const userId = authedId;
                 if (!friendshipId || !userId) return;
 
                 const parsedUserId = parseInt(userId);

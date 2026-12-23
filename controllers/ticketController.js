@@ -30,9 +30,11 @@ const VALID_MESSAGE_TYPES = new Set([
 // Smart Escrow & Business Accounts (2026-06-14): ESCROW-type tickets auto-create
 // a SmartEscrow record; business-mode tickets bypass the friendship requirement.
 const logger = require('../src/config/logger');
+const { cediTextFor } = require('../services/merchantCediText');
 const escrowService = require('../services/escrowService');
 const businessOrderService = require('../services/businessOrderService');
 const bizNotificationService = require('../services/bizNotificationService');
+const { findOrderRefusal, sendOrderRefusal, OrderAvailabilityError } = require('../services/menuAvailabilityService');
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
@@ -173,8 +175,24 @@ exports.createTicket = async (req, res) => {
                 return res.status(409).json({ success: false, message: 'This product is no longer available.' });
             }
             if (!escrowAmount) {
+                // A product priced only in cedis has no USDC price (priceUsdc
+                // NULL). This escrow is USDC, so it is refused with a code
+                // rather than read as 0 or converted from the cedi price.
+                if (product.priceUsdc === null || product.priceUsdc === undefined) {
+                    return res.status(422).json({
+                        success: false,
+                        code: 'USDC_PRICE_UNAVAILABLE',
+                        message: 'This item is priced in cedis only. Pay for it in cedis.',
+                    });
+                }
                 escrowAmount = Number(product.priceUsdc);
             }
+            // An ESCROW ticket for a product is an order for it: a sold-out
+            // dish is refused before the ticket and its escrow exist. Other
+            // ticket types order nothing, so asking about one stays possible.
+            if (type === 'ESCROW' && sendOrderRefusal(res, await findOrderRefusal(prisma, {
+                businessProfileId: resolvedBusinessProfileId, productIds: [productId], refuseOutOfStock: true,
+            }))) return undefined;
         }
 
         // ── ESCROW pre-validation (before creating the ticket) ────────────────
@@ -265,6 +283,15 @@ exports.createTicket = async (req, res) => {
                         customerNotes:     customerNotes || null
                     });
                 } catch (orderErr) {
+                    // Sold out since the check above: withdraw the unfunded
+                    // escrow and its ticket, so nobody pays for no order.
+                    if (orderErr instanceof OrderAvailabilityError) {
+                        await prisma.$transaction([
+                            prisma.smartEscrow.delete({ where: { id: escrow.id, status: 'DRAFT' } }),
+                            prisma.ticket.delete({ where: { id: ticket.id } }),
+                        ]);
+                        return sendOrderRefusal(res, orderErr);
+                    }
                     logger.error({ err: orderErr }, '[createTicket] BusinessOrder creation failed');
                 }
             }
@@ -276,14 +303,19 @@ exports.createTicket = async (req, res) => {
                     select: { userId: true, businessName: true }
                 });
                 if (bizProfile && notificationService) {
+                    // In cedis only (services/merchantCediText.js): a ticket order is
+                    // kept in USDC, so its cedi value at the current rate, or no amount.
+                    const amountText = await cediTextFor(prisma, { usdc: escrowAmount });
                     setImmediate(() => {
                         notificationService.sendNotification({
                             userId:   bizProfile.userId,
                             title:    'New Order',
-                            body:     `${cleanName} -- ${Number(escrowAmount).toFixed(2)} USDC. Awaiting payment.`,
+                            body:     amountText ? `${cleanName} · ${amountText}. Awaiting payment.` : `${cleanName}. Awaiting payment.`,
                             category: 'GENERAL',
                             actionPayload: {
-                                route:   '/business/orders',
+                                // The app's owner surface for this (there is no
+                                // '/business/orders' route: it matched /business/:bizId).
+                                route:   '/business/notifications',
                                 action:  'VIEW_BUSINESS_ORDER',
                                 orderId: businessOrder.id
                             }

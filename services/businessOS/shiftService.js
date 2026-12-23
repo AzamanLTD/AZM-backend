@@ -6,11 +6,32 @@
 // =============================================================================
 
 const { getBusinessRequestContext } = require('../../src/lib/businessRequestContext');
+const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT } = require('./employeeFields');
 
 const SERIALIZABLE_RETRY_LIMIT = 3;
 const SERIALIZABLE_BACKOFF_MS = 10;
 
-const isSerializableConflict = (error) => error?.code === 'P2034';
+const isSerializableConflict = (error) => error?.code === 'P2034' || error?.code === 'SCHEDULE_BUSY';
+
+// A shift that still occupies its worker's time.
+const ACTIVE_SHIFT_STATUSES = ['SCHEDULED', 'CLOCKED_IN', 'LATE'];
+const SWAP_REASON_MAX = 500; // ShiftSwap.reason VarChar(500)
+
+// What a swap answer carries beside its own columns.
+const SWAP_INCLUDE = {
+    requestingShift: true,
+    claimingShift: true,
+    requestingEmployee: { select: EMPLOYEE_PEER_SELECT },
+    claimingEmployee: { select: EMPLOYEE_PEER_SELECT },
+};
+
+// A refusal the route wrapper passes on as { code, message } with its status,
+// so the app branches on the code and never on the wording.
+const swapRefusal = (statusCode, code, message) => Object.assign(new Error(message), { statusCode, code });
+
+const hasStarted = (shift, now = new Date()) => !(new Date(shift.startTime) > now);
+
+const overlaps = (a, b) => new Date(a.startTime) < new Date(b.endTime) && new Date(a.endTime) > new Date(b.startTime);
 
 const waitForSerializableRetry = (attempt) => new Promise((resolve) => {
     setTimeout(resolve, SERIALIZABLE_BACKOFF_MS * (2 ** attempt));
@@ -51,6 +72,30 @@ class ShiftService {
             'SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext($1))',
             'business_shift_schedule:' + String(employeeId),
         );
+    }
+
+    // The same locks for several employees, always in the same order so two
+    // swaps over the same pair cannot deadlock.
+    async _lockEmployeeSchedules(tx, employeeIds) {
+        for (const id of [...new Set(employeeIds)].sort()) {
+            await this._lockEmployeeSchedule(tx, id);
+        }
+    }
+
+    // For a Serializable transaction, whose snapshot is taken by its first
+    // statement: waiting for the lock would leave it reading the schedule as
+    // it was BEFORE the other change committed. It takes a free lock or gives
+    // up, and the caller starts again with a fresh snapshot.
+    async _tryLockEmployeeSchedules(tx, employeeIds) {
+        for (const id of [...new Set(employeeIds)].sort()) {
+            const rows = await tx.$queryRawUnsafe(
+                'SELECT pg_try_advisory_xact_lock(hashtext($1)) AS locked',
+                'business_shift_schedule:' + String(id),
+            );
+            if (rows?.[0]?.locked !== true) {
+                throw swapRefusal(409, 'SCHEDULE_BUSY', 'This schedule is being changed right now. Try again.');
+            }
+        }
     }
 
     // ── Create Shift ───────────────────────────────────────────────────────
@@ -101,9 +146,7 @@ class ShiftService {
                     notes,
                 },
                 include: {
-                    employee: {
-                        include: { user: { select: { username: true } } },
-                    },
+                    employee: { select: EMPLOYEE_PEER_SELECT },
                 },
             });
         });
@@ -152,6 +195,9 @@ class ShiftService {
                 where: {
                     id: shiftId,
                     businessProfileId: context.businessProfileId,
+                    // Still the worker read above: an approved swap may have
+                    // handed the shift to someone else in between.
+                    employeeId: shift.employeeId,
                     status: 'SCHEDULED',
                 },
                 data: {
@@ -271,9 +317,7 @@ class ShiftService {
         return this.prisma.shift.findMany({
             where,
             include: {
-                employee: {
-                    include: { user: { select: { username: true, email: true } } },
-                },
+                employee: { select: EMPLOYEE_PEER_SELECT },
             },
             orderBy: { startTime: 'asc' },
         });
@@ -287,15 +331,18 @@ class ShiftService {
         return this.prisma.shift.findMany({ where, orderBy: { startTime: 'asc' } });
     }
 
-    async getUserSchedule(userId, { startDate, endDate } = {}) {
+    async getUserSchedule(userId, { startDate, endDate, businessProfileId } = {}) {
         const where = { userId };
+        if (businessProfileId) where.businessProfileId = businessProfileId;
         if (startDate && endDate) {
             where.shiftDate = { gte: new Date(startDate), lte: new Date(endDate) };
         }
         return this.prisma.shift.findMany({
             where,
             include: {
+                // The caller's own employee record: all but the PIN hash.
                 employee: {
+                    omit: OWN_EMPLOYEE_OMIT,
                     include: {
                         businessProfile: { select: { businessName: true, logoUrl: true } },
                     },
@@ -312,9 +359,7 @@ class ShiftService {
                 status: { in: ['CLOCKED_IN', 'LATE'] },
             },
             include: {
-                employee: {
-                    include: { user: { select: { username: true, email: true } } },
-                },
+                employee: { select: EMPLOYEE_PEER_SELECT },
             },
             orderBy: { clockInTime: 'asc' },
         });
@@ -329,9 +374,7 @@ class ShiftService {
                 shiftDate: { gte: now },
             },
             include: {
-                employee: {
-                    include: { user: { select: { username: true, email: true } } },
-                },
+                employee: { select: EMPLOYEE_PEER_SELECT },
             },
             orderBy: { startTime: 'asc' },
             take: 20,
@@ -365,6 +408,19 @@ class ShiftService {
                 // updateShift calls for this employee, then check the overlap
                 // INSIDE the transaction — never from a pre-read snapshot.
                 await this._lockEmployeeSchedule(tx, existing.employeeId);
+
+                // An approved swap may have handed the shift over while this
+                // waited for the lock; the overlap check below would then
+                // read the wrong worker's schedule.
+                const current = await tx.shift.findFirst({
+                    where: { id: shiftId, businessProfileId: context.businessProfileId },
+                    select: { employeeId: true, startTime: true, endTime: true },
+                });
+                if (!current || current.employeeId !== existing.employeeId) {
+                    throw swapRefusal(409, 'SHIFT_CHANGED', 'This shift was just given to someone else. Check it and try again.');
+                }
+                existing.startTime = current.startTime;
+                existing.endTime = current.endTime;
 
                 const candidateStart = data.startTime instanceof Date ? data.startTime : existing.startTime;
                 const candidateEnd   = data.endTime   instanceof Date ? data.endTime   : existing.endTime;
@@ -420,51 +476,144 @@ class ShiftService {
     }
 
     // ── Shift Swaps ────────────────────────────────────────────────────────
+    // A swap is a request for cover: PENDING and unclaimed (open), then
+    // PENDING and claimed (a colleague has agreed), then APPROVED or REJECTED
+    // by a manager. The shift changes hands only at the approval.
+
+    // Another shift of this worker, at any workplace of theirs when userId is
+    // given, that takes up the same time.
+    async _findOverlappingShift(tx, owner, shift, exceptIds = []) {
+        return tx.shift.findFirst({
+            where: {
+                ...owner,
+                id: { notIn: [shift.id, ...exceptIds] },
+                status: { in: ACTIVE_SHIFT_STATUSES },
+                startTime: { lt: shift.endTime },
+                endTime: { gt: shift.startTime },
+            },
+            select: { id: true },
+        });
+    }
+
     async requestShiftSwap({ businessProfileId, shiftId, requestingEmployeeId, reason }) {
         const context = this._getBusinessContext();
         if (businessProfileId !== context.businessProfileId) {
             throw new Error('Shift swap business scope mismatch.');
         }
+        if (reason !== undefined && reason !== null && typeof reason !== 'string') {
+            throw swapRefusal(400, 'INVALID_REASON', 'The reason must be text.');
+        }
+        const cleanReason = reason?.trim() || null;
+        if (cleanReason && cleanReason.length > SWAP_REASON_MAX) {
+            throw swapRefusal(400, 'INVALID_REASON', `Keep the reason under ${SWAP_REASON_MAX} characters.`);
+        }
 
-        const shift = await this.prisma.shift.findFirst({
-            where: { id: shiftId, businessProfileId: context.businessProfileId },
-        });
-        if (!shift) throw new Error('Shift not found.');
-        if (shift.status !== 'SCHEDULED') throw new Error('Can only swap scheduled shifts.');
+        return this.prisma.$transaction(async (tx) => {
+            const employee = await tx.businessEmployee.findFirst({
+                where: { id: requestingEmployeeId, businessProfileId: context.businessProfileId, status: 'ACTIVE' },
+            });
+            if (!employee) throw swapRefusal(403, 'NOT_ACTIVE_EMPLOYEE', 'You are not an active employee at this business.');
+            this._assertActorCanOperateEmployee(employee.userId, context);
 
-        const employee = await this.prisma.businessEmployee.findFirst({
-            where: { id: requestingEmployeeId, businessProfileId: context.businessProfileId },
-        });
-        if (!employee) throw new Error('Employee not found in this business.');
-        this._assertActorCanOperateEmployee(employee.userId, context);
-        if (employee.id !== shift.employeeId) throw new Error('Only the employee assigned to the shift can request its swap.');
+            // Two taps, or two devices, ask one after the other: the second
+            // sees the first one's request and is refused.
+            await this._lockEmployeeSchedule(tx, employee.id);
 
-        return this.prisma.shiftSwap.create({
-            data: {
-                businessProfileId: context.businessProfileId,
-                requestingShiftId: shiftId,
-                requestingEmployeeId,
-                requestingUserId: employee.userId,
-                reason,
-            },
+            const shift = await tx.shift.findFirst({
+                where: { id: shiftId, businessProfileId: context.businessProfileId },
+            });
+            if (!shift) throw swapRefusal(404, 'SHIFT_NOT_FOUND', 'Shift not found.');
+            if (shift.employeeId !== employee.id) {
+                throw swapRefusal(403, 'NOT_YOUR_SHIFT', 'Only the employee assigned to the shift can request its swap.');
+            }
+            if (shift.status !== 'SCHEDULED') throw swapRefusal(409, 'SHIFT_NOT_SCHEDULED', 'Can only swap scheduled shifts.');
+            if (hasStarted(shift)) throw swapRefusal(409, 'SHIFT_STARTED', 'This shift has already started.');
+
+            const waiting = await tx.shiftSwap.count({
+                where: { requestingShiftId: shift.id, requestingEmployeeId: employee.id, status: 'PENDING' },
+            });
+            if (waiting > 0) throw swapRefusal(409, 'SWAP_ALREADY_REQUESTED', 'You have already asked for cover for this shift.');
+
+            return tx.shiftSwap.create({
+                data: {
+                    businessProfileId: context.businessProfileId,
+                    requestingShiftId: shift.id,
+                    requestingEmployeeId: employee.id,
+                    requestingUserId: employee.userId,
+                    reason: cleanReason,
+                },
+                include: SWAP_INCLUDE,
+            });
         });
     }
 
-    async claimShiftSwap({ swapId, claimingEmployeeId, claimingShiftId }) {
+    // claimingEmployeeId is the caller's own employment, resolved by the route
+    // from the session. Nobody, the owner included, agrees to a shift for
+    // someone else. expectedStartTime/expectedEndTime are the times the worker
+    // was shown and agreed to; the claim is refused when they have moved.
+    async claimShiftSwap({ swapId, claimingEmployeeId, claimingShiftId, expectedStartTime, expectedEndTime }) {
         const context = this._getBusinessContext();
+        const expected = [expectedStartTime, expectedEndTime].map((value) => {
+            if (value === undefined || value === null) return null;
+            const at = typeof value === 'string' || value instanceof Date ? new Date(value) : new Date(NaN);
+            if (Number.isNaN(at.getTime())) throw swapRefusal(400, 'INVALID_TIME', 'The shift time is not valid.');
+            return at.getTime();
+        });
+        if (claimingShiftId !== undefined && claimingShiftId !== null && typeof claimingShiftId !== 'string') {
+            throw swapRefusal(400, 'INVALID_SHIFT', 'The shift to give back is not valid.');
+        }
+
         return this.prisma.$transaction(async (tx) => {
-            const swap = await tx.shiftSwap.findFirst({
+            const readSwap = () => tx.shiftSwap.findFirst({
                 where: { id: swapId, businessProfileId: context.businessProfileId },
+                include: {
+                    requestingShift: true,
+                    requestingEmployee: { select: { id: true, status: true } },
+                },
             });
-            if (!swap) throw new Error('Swap request not found.');
-            if (swap.status !== 'PENDING' && swap.status !== 'OPEN') throw new Error('Swap is no longer pending.');
+            const refuseUnlessOpen = (row) => {
+                if (!row) throw swapRefusal(404, 'SWAP_NOT_FOUND', 'Swap request not found.');
+                if (row.status !== 'PENDING') throw swapRefusal(409, 'SWAP_CLOSED', 'Swap is no longer pending.');
+                // A swap stays PENDING once claimed (until a manager decides),
+                // so PENDING alone let a second worker replace the first.
+                if (row.claimingEmployeeId && row.claimingEmployeeId === claimingEmployeeId) {
+                    throw swapRefusal(409, 'SWAP_CLAIMED_BY_YOU', 'You have already offered to cover this shift.');
+                }
+                if (row.claimingEmployeeId) throw swapRefusal(409, 'SWAP_ALREADY_CLAIMED', 'Swap has already been claimed.');
+            };
+
+            let swap = await readSwap();
+            refuseUnlessOpen(swap);
 
             const employee = await tx.businessEmployee.findFirst({
-                where: { id: claimingEmployeeId, businessProfileId: context.businessProfileId },
+                where: { id: claimingEmployeeId, businessProfileId: context.businessProfileId, status: 'ACTIVE' },
             });
-            if (!employee) throw new Error('Employee not found in this business.');
-            this._assertActorCanOperateEmployee(employee.userId, context);
+            if (!employee) throw swapRefusal(403, 'NOT_ACTIVE_EMPLOYEE', 'You are not an active employee at this business.');
+            if (String(employee.userId) !== String(context.userId)) {
+                throw swapRefusal(403, 'NOT_YOUR_RECORD', 'You can only perform this action for your own employee record.');
+            }
+            if (employee.id === swap.requestingEmployeeId) {
+                throw swapRefusal(409, 'OWN_SWAP', 'You cannot cover your own shift.');
+            }
 
+            // Hold both schedules, then read again: neither worker's shifts
+            // can be created, moved or handed over until this commits.
+            await this._lockEmployeeSchedules(tx, [employee.id, swap.requestingEmployeeId]);
+            swap = await readSwap();
+            refuseUnlessOpen(swap);
+
+            const shift = swap.requestingShift;
+            if (!shift || shift.employeeId !== swap.requestingEmployeeId || shift.status !== 'SCHEDULED'
+                || swap.requestingEmployee?.status !== 'ACTIVE') {
+                throw swapRefusal(409, 'SHIFT_CHANGED', 'This shift is no longer available for cover.');
+            }
+            if (hasStarted(shift)) throw swapRefusal(409, 'SHIFT_STARTED', 'This shift has already started.');
+            const actual = [new Date(shift.startTime).getTime(), new Date(shift.endTime).getTime()];
+            if (expected.some((at, i) => at !== null && at !== actual[i])) {
+                throw swapRefusal(409, 'SHIFT_CHANGED', 'The time of this shift has changed. Check it before you agree.');
+            }
+
+            const giveBackIds = [];
             if (claimingShiftId) {
                 const claimingShift = await tx.shift.findFirst({
                     where: {
@@ -474,19 +623,41 @@ class ShiftService {
                         status: 'SCHEDULED',
                     },
                 });
-                if (!claimingShift) throw new Error('Claiming shift not found in this business.');
+                if (!claimingShift) throw swapRefusal(404, 'SHIFT_NOT_FOUND', 'Claiming shift not found in this business.');
+                if (hasStarted(claimingShift)) throw swapRefusal(409, 'SHIFT_STARTED', 'The shift to give back has already started.');
+                giveBackIds.push(claimingShift.id);
             }
 
+            if (await this._findOverlappingShift(tx, { userId: employee.userId }, shift, giveBackIds)) {
+                throw swapRefusal(409, 'SHIFT_OVERLAP', 'You already have a shift at this time.');
+            }
+            const otherOffers = await tx.shiftSwap.count({
+                where: {
+                    id: { not: swap.id },
+                    claimingUserId: employee.userId,
+                    status: 'PENDING',
+                    requestingShift: { startTime: { lt: shift.endTime }, endTime: { gt: shift.startTime } },
+                },
+            });
+            if (otherOffers > 0) {
+                throw swapRefusal(409, 'SHIFT_OVERLAP', 'You have already offered to cover another shift at this time.');
+            }
+
+            // Conditional on still being pending AND unclaimed: of two
+            // workers claiming at once, one wins and the other is refused.
             const claimed = await tx.shiftSwap.updateMany({
                 where: {
                     id: swapId,
                     businessProfileId: context.businessProfileId,
-                    status: { in: ['PENDING', 'OPEN'] },
+                    status: 'PENDING',
+                    claimingEmployeeId: null,
                 },
-                data: { claimingEmployeeId, claimingUserId: employee.userId, claimingShiftId },
+                data: { claimingEmployeeId: employee.id, claimingUserId: employee.userId, claimingShiftId: claimingShiftId || null },
             });
-            if (claimed.count !== 1) throw new Error('Swap is no longer pending.');
-            return tx.shiftSwap.findUnique({ where: { id: swapId } });
+            if (claimed.count !== 1) {
+                throw swapRefusal(409, 'SWAP_ALREADY_CLAIMED', 'Swap is no longer pending or has already been claimed.');
+            }
+            return tx.shiftSwap.findUnique({ where: { id: swapId }, include: SWAP_INCLUDE });
         });
     }
 
@@ -501,7 +672,7 @@ class ShiftService {
                         include: { requestingShift: true, claimingShift: true },
                     });
                     if (!swap) throw new Error('Swap not found.');
-                    if (swap.status !== 'PENDING' && swap.status !== 'OPEN') throw new Error('Swap is no longer pending.');
+                    if (swap.status !== 'PENDING') throw new Error('Swap is no longer pending.');
                     if (!swap.claimingEmployeeId) throw new Error('No employee has claimed this swap yet.');
 
                     const origShift = swap.requestingShift;
@@ -534,6 +705,27 @@ class ShiftService {
                     if (claimShift && claimShift.status !== 'SCHEDULED') {
                         throw new Error('The claiming shift must still be scheduled.');
                     }
+                    if (origShift.status !== 'SCHEDULED') {
+                        throw swapRefusal(409, 'SHIFT_NOT_SCHEDULED', 'The requested shift is no longer scheduled.');
+                    }
+                    if (hasStarted(origShift) || (claimShift && hasStarted(claimShift))) {
+                        throw swapRefusal(409, 'SHIFT_STARTED', 'This shift has already started, so it can no longer change hands.');
+                    }
+                    // The claim is the swap's last write while it waits, so a
+                    // shift written after it is not the one agreed to.
+                    if ([origShift, claimShift].some((shift) => shift && shift.updatedAt > swap.updatedAt)) {
+                        throw swapRefusal(409, 'SHIFT_CHANGED', 'The shift was edited after a colleague agreed to take it. Turn this request down so it can be asked again.');
+                    }
+
+                    // The claimer's schedule may have filled up since.
+                    await this._tryLockEmployeeSchedules(tx, [claimedEmployee.id, requestingEmployee.id]);
+                    const swapping = claimShift ? [origShift.id, claimShift.id] : [origShift.id];
+                    if (await this._findOverlappingShift(tx, { businessProfileId: context.businessProfileId, employeeId: claimedEmployee.id }, origShift, swapping)) {
+                        throw swapRefusal(409, 'SHIFT_OVERLAP', 'The colleague covering this shift now has another shift at that time.');
+                    }
+                    if (claimShift && await this._findOverlappingShift(tx, { businessProfileId: context.businessProfileId, employeeId: requestingEmployee.id }, claimShift, swapping)) {
+                        throw swapRefusal(409, 'SHIFT_OVERLAP', 'The employee asking for cover has another shift at the time given back.');
+                    }
 
                     await tx.shift.update({
                         where: { id: origShift.id },
@@ -551,7 +743,7 @@ class ShiftService {
                         where: {
                             id: swapId,
                             businessProfileId: context.businessProfileId,
-                            status: { in: ['PENDING', 'OPEN'] },
+                            status: 'PENDING',
                         },
                         data: { status: 'APPROVED', managerNote, respondedAt: new Date() },
                     });
@@ -575,7 +767,7 @@ class ShiftService {
             where: {
                 id: swapId,
                 businessProfileId: context.businessProfileId,
-                status: { in: ['PENDING', 'OPEN'] },
+                status: 'PENDING',
             },
             data: { status: 'REJECTED', managerNote, respondedAt: new Date() },
         });
@@ -583,19 +775,70 @@ class ShiftService {
         return this.prisma.shiftSwap.findUnique({ where: { id: swapId } });
     }
 
-    async getShiftSwaps(businessProfileId, { status } = {}) {
+    // unclaimed: only swaps nobody has claimed yet (claimingEmployeeId null),
+    // the ones a worker can still take.
+    async getShiftSwaps(businessProfileId, { status, unclaimed = false } = {}) {
         const where = { businessProfileId };
         if (status) where.status = status;
+        if (unclaimed) where.claimingEmployeeId = null;
         return this.prisma.shiftSwap.findMany({
             where,
-            include: {
-                requestingShift: true,
-                claimingShift: true,
-                requestingEmployee: { include: { user: { select: { username: true } } } },
-                claimingEmployee: { include: { user: { select: { username: true } } } },
-            },
+            include: SWAP_INCLUDE,
             orderBy: { createdAt: 'desc' },
         });
+    }
+
+    // The open swaps as one worker sees them, soonest first. A swap whose
+    // shift has started, changed hands or lost its worker cannot be claimed,
+    // so it is left out. Each row says whether THIS worker may claim it; the
+    // claim itself checks everything again.
+    async getOpenShiftSwaps({ businessProfileId, employeeId, userId }) {
+        const now = new Date();
+        const rows = (await this.getShiftSwaps(businessProfileId, { status: 'PENDING', unclaimed: true }))
+            .filter((swap) => swap.requestingShift
+                && swap.requestingShift.employeeId === swap.requestingEmployeeId
+                && swap.requestingShift.status === 'SCHEDULED'
+                && swap.requestingEmployee?.status === 'ACTIVE'
+                && !hasStarted(swap.requestingShift, now))
+            .sort((a, b) => new Date(a.requestingShift.startTime) - new Date(b.requestingShift.startTime));
+        if (rows.length === 0) return [];
+
+        const [own, offers] = await Promise.all([
+            this.prisma.shift.findMany({
+                where: { userId, status: { in: ACTIVE_SHIFT_STATUSES }, endTime: { gt: now } },
+                select: { id: true, startTime: true, endTime: true },
+            }),
+            this.prisma.shiftSwap.findMany({
+                where: { claimingUserId: userId, status: 'PENDING', requestingShift: { endTime: { gt: now } } },
+                select: { requestingShift: { select: { startTime: true, endTime: true } } },
+            }),
+        ]);
+        const taken = [...own, ...offers.map((offer) => offer.requestingShift)];
+        return rows.map((swap) => {
+            const isMine = swap.requestingEmployeeId === employeeId;
+            const clash = !isMine && taken.some((shift) => overlaps(shift, swap.requestingShift));
+            return {
+                ...swap,
+                isMine,
+                canClaim: !isMine && !clash,
+                blockedCode: isMine ? 'OWN_SWAP' : clash ? 'SHIFT_OVERLAP' : null,
+            };
+        });
+    }
+
+    // The swaps this person asked for or offered to cover, newest first, so
+    // the app shows the server's state and never its own guess.
+    async getUserShiftSwaps(userId, businessProfileId) {
+        const rows = await this.prisma.shiftSwap.findMany({
+            where: {
+                ...(businessProfileId ? { businessProfileId } : {}),
+                OR: [{ requestingUserId: userId }, { claimingUserId: userId }],
+            },
+            include: SWAP_INCLUDE,
+            orderBy: { createdAt: 'desc' },
+            take: 100,
+        });
+        return rows.map((swap) => ({ ...swap, isMine: swap.requestingUserId === userId }));
     }
 }
 

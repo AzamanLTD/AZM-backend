@@ -76,7 +76,10 @@ router.get('/application-status', protect, vendorApplicationController.getApplic
 
 // Admin: List all applications (filterable by status)
 // GET /api/vendor/applications?status=PENDING&page=1&limit=20
-router.get('/applications', protect, isAdmin, vendorApplicationController.listApplications);
+// Each application carries the applicant's account (email, KYC status): it
+// needs users.view, as the admin user and KYB lists do, not just any admin.
+const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
+router.get('/applications', protect, isAdmin, requireEffectivePermission('users.view'), vendorApplicationController.listApplications);
 
 // Admin: Approve or reject an application
 // POST /api/vendor/applications/:id/review

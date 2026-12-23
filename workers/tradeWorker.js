@@ -14,6 +14,7 @@ const logger = require('../src/config/logger');
 const NotificationService = require('../services/notificationService');
 const { Prisma } = require('@prisma/client');
 const ledger = require('../services/ledgerService');
+const { isClosedAccountRefusal, flagClosedAccount, isFlagged } = require('../services/accountDeletion/lateMoney');
 const _exact = (n) => (n instanceof Prisma.Decimal ? n.toFixed(8) : Number(n).toFixed(8));
 
 class TradeWorker {
@@ -205,6 +206,7 @@ class TradeWorker {
     }
 
     async _autoCancelTrade(trade) {
+        if (await isFlagged(this.prisma, 'TRADE_EXPIRY', trade.id)) return;
         try {
             await this.prisma.$transaction(async (tx) => {
                 // Phase H9 BUGFIX (2026-05-27): atomic conditional flip.
@@ -336,6 +338,7 @@ class TradeWorker {
                 logger.info(`[tradeWorker] Trade #${trade.id} already finalized — skipping auto-cancel.`);
                 return;
             }
+            if (isClosedAccountRefusal(err)) await flagClosedAccount(this.prisma, { userId: trade.userId, source: 'TRADE_EXPIRY', ref: trade.id, amount: trade.amountCrypto != null ? String(trade.amountCrypto) : 0, currency: 'USDC', note: 'Trade auto-cancel could not return funds to a closed account; skipped.' });
             logger.error(`Auto-cancel error for Trade #${trade.id}:`, err.message);
         }
     }

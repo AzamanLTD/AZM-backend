@@ -13,14 +13,16 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const { requireConsumedStepUp, isStepUpRejection, respondStepUpRejected } = require('../middleware/requireActionStepUp');
 const { Prisma } = require('@prisma/client');
 const ledger = require('../services/ledgerService');
 const _exact = (n) => (n instanceof Prisma.Decimal ? n.toFixed(8) : Number(n).toFixed(8));
 const { sendPushNotification } = require('../utils/firebaseService');
 const gamification = require('../services/vendorGamificationService');
-const { parsePagination, buildPageEnvelope } = require('../utils/pagination');
+const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 const { resolveFeeProfile } = require('../services/feeProfileService');
 const { audit } = require('../utils/audit');
+const { withOwnStars } = require('../services/messageStarService');
 
 /**
  * Phase N helper: retrieve the singleton NotificationService from app context.
@@ -61,6 +63,16 @@ const _getOrCreateTradeConversation = async (tx, trade) => {
         }
     });
 };
+
+// A trade as its answer carries it: the buyer and vendor are { id, username }.
+// Their rows are read with fcmToken for push notifications; the other party's
+// push token was sent back in the initiate and accept answers.
+const _publicParty = (party, id) => (party ? { id: party.id ?? id, username: party.username } : party);
+const _tradeForResponse = (trade) => ({
+    ...trade,
+    user: _publicParty(trade.user, trade.userId),
+    vendor: _publicParty(trade.vendor, trade.vendorId),
+});
 
 // =============================================================================
 // 1. INITIATE TRADE — Smart Queue State Machine
@@ -219,16 +231,77 @@ exports.initiateTrade = async (req, res) => {
         // single atomic transaction to prevent race conditions where two requests
         // both pass the capacity check simultaneously.
         const tradeResult = await prisma.$transaction(async (tx) => {
+            // QUEUE-ADMISSION / TRADE-CREATION RE-CHECK UNDER LOCK
+            // (2026-10-20 final review): the ad was read OUTSIDE this
+            // transaction; a vendor may have deactivated/archived it since.
+            // Lock the Ad row (the same terminal lock archiveAd /
+            // deactivateAd / toggleAdStatus take) as the FIRST statement and
+            // re-read its current status: no WAITING queue entry and no
+            // trade may be created against an ad that is no longer ACTIVE
+            // (or is legacy-marked archived via archivedAt). This
+            // transaction never takes the TradeAccount lock, so the
+            // TradeAccount→Ad lock order cannot invert.
+            const lockedAd = await tx.$queryRaw`
+                SELECT "status", "archivedAt" FROM "Ad"
+                WHERE "id" = ${ad.id}
+                FOR UPDATE`;
+            if (!lockedAd[0] || lockedAd[0].status !== 'ACTIVE' || lockedAd[0].archivedAt) {
+                return { adInactive: true };
+            }
+
+            // §WP-H G — the grant (when enforced) is spent once the ad is
+            // known to be ACTIVE: the queue entry or the trade it authorises
+            // commits with it, or neither does. A rejection above spends nothing.
+            await requireConsumedStepUp(tx, req);
+
             // Count active trades INSIDE the transaction (prevents race condition)
+            //
+            // CAPACITY POLICY (2026-10-20 A2, audited against the real state
+            // machine): every UNFINALIZED trade consumes one
+            // maxConcurrentTrades slot from creation to a terminal state.
+            // V2 vendor-approval flow creates trades as PENDING (this file,
+            // trade.create below), and acceptTrade transitions
+            // PENDING → PENDING_PAYMENT. The previous filter omitted PENDING,
+            // which made vendor-pending requests invisible to the gate: a
+            // buyer could initiate unlimited PENDING trades past a busy ad
+            // and the vendor could accept them all into PENDING_PAYMENT —
+            // exceeding maxConcurrentTrades and bypassing the waiting queue.
+            // acceptTrade never re-checks capacity (it must not strand an
+            // accepted request), so INITIATION is the single capacity gate
+            // and it must count PENDING. PENDING_PAYMENT/PAID/DISPUTED keep
+            // counting; terminal states (CANCELLED/COMPLETED/EXPIRED) never do.
+            const ACTIVE_TRADE_STATUSES = ['PENDING', 'PENDING_PAYMENT', 'PAID', 'DISPUTED'];
             const activeTradeCount = await tx.trade.count({
                 where: {
                     vendorId,
-                    status: { in: ['PENDING_PAYMENT', 'PAID', 'DISPUTED'] }
+                    status: { in: ACTIVE_TRADE_STATUSES }
                 }
             });
 
             if (activeTradeCount >= ad.maxConcurrentTrades) {
                 // QUEUE PATH — return special marker
+                //
+                // A1 — ONE WAITING ENTRY PER (buyer, ad) INVARIANT.
+                // The canonical path previously created a queue row
+                // unconditionally, so a buyer already WAITING on this ad who
+                // re-initiated (fresh idempotency key, e.g. after a client
+                // retry storm or a second device) got a SECOND row: their
+                // queue position inflated and both rows later promoted the
+                // same buyer twice. Dedup runs HERE, inside the same
+                // transaction and under the same Ad-row FOR UPDATE lock that
+                // serializes every queue-entry insert on this ad (the queue
+                // route takes the identical lock), so the check-then-insert
+                // pair is race-free per ad across BOTH initiation paths.
+                const existingEntry = await tx.tradeQueue.findFirst({
+                    where: { buyerId: userId, adId: ad.id, status: 'WAITING' }
+                });
+                if (existingEntry) {
+                    const existingPosition = await tx.tradeQueue.count({
+                        where: { adId: ad.id, status: 'WAITING', joinedAt: { lte: existingEntry.joinedAt } }
+                    });
+                    return { alreadyQueued: true, queueEntry: existingEntry, queuePosition: existingPosition };
+                }
+
                 const queueEntry = await tx.tradeQueue.create({
                     data: { buyerId: userId, adId: ad.id, status: 'WAITING' }
                 });
@@ -286,7 +359,44 @@ exports.initiateTrade = async (req, res) => {
             return { queued: false, trade: newTrade };
         });
 
+        // A1 — already-WAITING on this ad via ANY path (queue route or a
+        // previous canonical admission that queued): converge on the queue
+        // route's already-queued contract. NO new row was created; the
+        // 200 is COMMITTED by the idempotency middleware (2xx bookkeeping)
+        // so a same-key retry replays byte-meaningfully — one entry, ever.
+        if (tradeResult.alreadyQueued) {
+            return res.status(200).json({
+                success: true,
+                queued: true,
+                alreadyQueued: true,
+                message: 'You are already in the queue for this ad.',
+                queuePosition: tradeResult.queuePosition,
+                queueId: tradeResult.queueEntry.id,
+                joinedAt: tradeResult.queueEntry.joinedAt
+            });
+        }
+
         // ── Handle queue result (post-transaction side effects) ───────────────
+        // The ad went inactive (deactivated/archived) between the
+        // optimistic read and the locked re-check inside the transaction:
+        // refuse truthfully. Per §r42 the financial claim is RETAINED —
+        // the key stays consumed for this attempt.
+        if (tradeResult.adInactive) {
+            // PROVABLY PRE-ECONOMIC RELEASE (2026-10-20 review): the marker
+            // is produced ONLY by the transaction's FIRST statement — the
+            // locked ad-status recheck. When it returns, zero trades or
+            // queue entries have been written and zero economics ran; the
+            // transaction committed as a read-only no-op. §r42 requires the
+            // claim be RELEASED here, not retained — otherwise the key is
+            // permanently poisoned for a request that never proceeded.
+            // ONLY this exact branch marks releasable; every other 4xx
+            // after the transaction (and any thrown path) keeps RETAIN
+            // semantics, so a committed mutation can never release its own
+            // claim.
+            res.locals.financialClaimRelease = true;
+            return res.status(400).json({ success: false, message: 'This advertisement is not active.' });
+        }
+
         if (tradeResult.queued) {
             io.to(`user_${userId}`).emit('queued', {
                 adId: ad.id,
@@ -365,16 +475,28 @@ exports.initiateTrade = async (req, res) => {
         
         const earningsSettings = await prisma.globalSettings.findUnique({ where: { id: 1 } });
         const tierThreshold = Number(earningsSettings?.tierThreshold ?? 1000);
-        const platformFeePct = feeProfile.platformFeePct || Number(earningsSettings?.p2pFeePct ?? 0.02);
-        const vendorSplit = Number(newTrade.amountCrypto) >= tierThreshold
-            ? (feeProfile.vendorSplitPct || Number(earningsSettings?.vendorShareOver1k ?? 0.50))
-            : (feeProfile.vendorSplitPct || Number(earningsSettings?.vendorShareUnder1k ?? 0.40));
+        // Must agree with settlement: a matched profile's values apply exactly,
+        // including a legitimate 0; otherwise the GlobalSettings tier defaults.
+        // Same resolver as settlement: a matched profile applies exactly
+        // (including 0), and the fallback path honours the payment-method
+        // override, so the advertised estimate cannot drift from what the
+        // completed trade actually pays.
+        const { resolveP2pFeePolicy } = require('../services/p2p/feePolicy');
+        const feePolicy = resolveP2pFeePolicy({
+            settings: earningsSettings,
+            feeProfile,
+            paymentMethod: newTrade.paymentMethod,
+            amountCrypto: newTrade.amountCrypto,
+            defaults: { p2pFeePct: 0.02, tierThreshold: 1000, adminOver1k: 0.50, adminUnder1k: 0.60 },
+        });
+        const platformFeePct = feePolicy.feePct;
+        const vendorSplit = feePolicy.vendorPct;
         const expectedVendorEarningsUsdc = parseFloat((Number(newTrade.amountCrypto) * platformFeePct * vendorSplit).toFixed(6));
 
         res.status(201).json({
             success: true,
             queued: false,
-            trade: newTrade,
+            trade: _tradeForResponse(newTrade),
             earnings: {
                 expectedVendorEarningsUsdc,
                 vendorSplitPct: vendorSplit,
@@ -384,6 +506,8 @@ exports.initiateTrade = async (req, res) => {
         });
 
     } catch (error) {
+        // The throw rolled the whole transaction back: nothing was created.
+        if (isStepUpRejection(error)) return respondStepUpRejected(res, error);
         logger.error('Initiate Trade Error:', error);
         res.status(400).json({ success: false, message: error.message });
     }
@@ -418,6 +542,8 @@ exports.acceptTrade = async (req, res) => {
         }
 
         const updatedTrade = await prisma.$transaction(async (tx) => {
+            // §WP-H G — spend the grant (when enforced) before the escrow lock.
+            await requireConsumedStepUp(tx, req);
             const trade = await tx.trade.findUnique({
                 where: { id: tradeIdInt },
                 include: {
@@ -561,9 +687,10 @@ exports.acceptTrade = async (req, res) => {
             }
         });
 
-        res.status(200).json({ success: true, trade: updatedTrade });
+        res.status(200).json({ success: true, trade: _tradeForResponse(updatedTrade) });
 
     } catch (error) {
+        if (isStepUpRejection(error)) return respondStepUpRejected(res, error);
         logger.error({ err: error }, 'acceptTrade error');
         const status = error.message.includes('not found') ? 404
             : error.message.includes('Only') || error.message.includes('Cannot') ? 403
@@ -659,6 +786,10 @@ exports.declineTrade = async (req, res) => {
 // =============================================================================
 // 2. GET TRADE DETAILS
 // =============================================================================
+const _isAdmin = (user) => user?.role === 'ADMIN' || user?.role === 'SUPER_ADMIN';
+const _isTradeParty = (trade, user) => user?.id != null && (trade.userId === user.id || trade.vendorId === user.id);
+const _mayReadTrade = (trade, user) => _isTradeParty(trade, user) || _isAdmin(user);
+
 exports.getTradeDetails = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
@@ -675,6 +806,12 @@ exports.getTradeDetails = async (req, res) => {
         });
 
         if (!trade) return res.status(404).json({ success: false, message: 'Trade not found.' });
+        // Only the buyer, the vendor or an admin may see a trade: it carries
+        // the vendor's payout details, the chat and the payment proof. Anyone
+        // else is answered as if it did not exist.
+        if (!_mayReadTrade(trade, req.user)) {
+            return res.status(404).json({ success: false, message: 'Trade not found.' });
+        }
 
         // Pull conversation messages via the V2 Conversation row.
         const conversation = await prisma.conversation.findUnique({
@@ -708,7 +845,7 @@ exports.getTradeDetails = async (req, res) => {
             createdAt: trade.createdAt,
             expiresAt: trade.expiresAt,
             selectedTimeframe: trade.selectedTimeframe,
-            messages: conversation ? conversation.messages : []
+            messages: await withOwnStars(prisma, 'trade', req.user.id, conversation ? conversation.messages : [])
         });
     } catch (error) {
         logger.error({ err: error }, 'getTradeDetails error');
@@ -870,7 +1007,7 @@ exports.getTradeHistory = async (req, res) => {
     const userId = req.user.id;
 
     try {
-        const { take, cursor, mode, page } = parsePagination(req.query);
+        const { take, cursor, mode, page, skip } = parsePagination(req.query);
 
         const where = { OR: [{ userId }, { vendorId: userId }] };
         if (req.query.status) {
@@ -882,10 +1019,13 @@ exports.getTradeHistory = async (req, res) => {
             else if (statuses.length > 1) where.status = { in: statuses };
         }
 
+        // Offset mode (?page=, no cursor) skips the pages before this one.
+        // It was not skipped, so ?page=2 answered page 1 again.
         const findArgs = {
             where,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            take,
+            take: probeTake(take),
+            ...(mode === 'offset' && skip > 0 ? { skip } : {}),
         };
         if (cursor) {
             // Phase H10 BUGFIX (2026-05-27): the previous code called
@@ -910,9 +1050,9 @@ exports.getTradeHistory = async (req, res) => {
             findArgs.skip = 1;
         }
 
-        const history = await prisma.trade.findMany(findArgs);
+        const { rows: history, more } = splitProbe(await prisma.trade.findMany(findArgs), take);
 
-        const envelope = buildPageEnvelope(history, take, mode, page);
+        const envelope = buildPageEnvelope(history, take, mode, page, undefined, { more });
         // Backwards-compat: legacy callers (no pagination params at all)
         // get the bare `history` array shape. Opted-in callers get the
         // cursor envelope.
@@ -942,6 +1082,12 @@ exports.disputeTrade = async (req, res) => {
         const id     = parseInt(tradeId, 10);
         if (isNaN(id)) return res.status(400).json({ success: false, message: 'Invalid trade id.' });
 
+        // Only the buyer or the vendor may dispute (freeze) a trade.
+        const parties = await prisma.trade.findUnique({ where: { id }, select: { userId: true, vendorId: true } });
+        if (!parties || !_isTradeParty(parties, req.user)) {
+            return res.status(404).json({ success: false, message: 'Trade not found.' });
+        }
+
         const trade = await prisma.trade.update({
             where: { id },
             data:  { status: 'DISPUTED' },
@@ -965,7 +1111,7 @@ exports.disputeTrade = async (req, res) => {
             count:   1,
         });
 
-        io.emit('admin_alert', { type: 'DISPUTE', tradeId: id, reason });
+        io.to('admin_ops_room').emit('admin_alert', { type: 'DISPUTE', tradeId: id, reason });
 
         // B-11: structured alert to the admin spy room + email (fire-and-forget).
         // This is the shape the admin portal's AlertBanner / Notification Center

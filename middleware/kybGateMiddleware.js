@@ -12,6 +12,9 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const { resolveBusinessContext } = require('./requirePermission');
+const { requestedBusinessIdOf } = require('../services/businessSelection');
+
 const kybGate = async (req, res, next) => {
     try {
         // Skip if no authenticated user (let auth middleware handle that)
@@ -29,12 +32,28 @@ const kybGate = async (req, res, next) => {
             });
         }
 
-        const business = await prisma.businessProfile.findFirst({
-            where: { userId: req.user.id },
-            select: { id: true, kybStatus: true, isSuspended: true },
+        // The business the caller acts for, resolved by the one resolver
+        // requirePermission and services/businessActor use (so it is the
+        // business the handler then acts for): an admin looking in
+        // (req.adminBusinessScope) acts for the business looked at, an owner
+        // for their own, staff for their employer (ACTIVE employment). The
+        // check below is about that business, whoever the caller is. Before,
+        // only the caller's own business or employment was checked; an admin
+        // has neither, so the gate let them through to act for an unverified
+        // or suspended business.
+        const context = await resolveBusinessContext(prisma, req.user, {
+            adminScoped: Boolean(req.adminBusinessScope),
+            adminScopedBusinessId: (req.adminBusinessScope && req.adminBusinessScope.businessProfileId) || null,
+            requestedBusinessId: req.adminBusinessScope ? null : requestedBusinessIdOf(req),
         });
+        const business = context && context.businessProfileId
+            ? await prisma.businessProfile.findFirst({
+                where: { id: context.businessProfileId },
+                select: { id: true, kybStatus: true, isSuspended: true },
+            })
+            : null;
 
-        // If no business profile, this user isn't a business owner — skip
+        // Not acting for any business — skip (the handler decides)
         if (!business) return next();
 
         // If suspended, block everything

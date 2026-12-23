@@ -61,7 +61,11 @@ async function startWorkers(app, {
         io,
         paymentFailoverService || mtnDisbursementService,
         emailService,
-        smsService
+        smsService,
+        // §P0-2: the bank payout port is dependency-injected and default-off.
+        // When it is not wired, BANK rows park with durable evidence instead of
+        // being polled on the MoMo rail.
+        app.get('moolreBankPayoutPort') || null
     );
 
     const PayoutBatchWorker = require('../../workers/payoutBatchWorker');
@@ -89,7 +93,7 @@ async function startWorkers(app, {
 
     await register('leaderboard', '0 0 * * 0', () => leaderboardWorker.computeWeeklyLeaderboard());
     await register('analytics', '0 * * * *', () => analyticsWorker.aggregateDailySnapshot());
-    await register('cfo', '0 * * * *', () => cfoWorker.runCfoCycle());
+    await register('cfo', '0 * * * *', () => cfoWorker.analyzeExpenses());
     await register('savings', String(60 * 60 * 1000), () => savingsWorker._checkReminders());
     // Settlement is a user-visible financial lifecycle. Keep the reconciliation
     // cadence short enough that a missed provider webhook is repaired quickly.
@@ -118,18 +122,60 @@ async function startWorkers(app, {
 
     const noShowWorker = require('../../workers/reservationNoShowWorker');
     await register('no-show-sweep', '0 * * * *', async () => {
-        const results = await noShowWorker.sweepAll(prisma);
+        const notify = notificationService && typeof notificationService.sendNotification === 'function'
+            ? (n) => notificationService.sendNotification(n)
+            : null;
+        const results = await noShowWorker.sweepAll(prisma, { notify });
         logger.info({ results }, 'NoShowWorker: sweep complete');
     });
 
     const { sweepTransitReminders } = require('../../workers/transitReminderWorker');
     const { sweepExpiredAds } = require('../../workers/businessAdExpiryWorker');
     await register('transit-reminders', '*/15 * * * *', () => sweepTransitReminders(prisma));
+    // Ride: an arrived trip settles once its wait is over (a conductor's
+    // Arrived pays nobody straight away).
+    const { sweepDueTripSettlements } = require('../../workers/transitSettlementWorker');
+    await register('transit-settlements', '*/5 * * * *', () => sweepDueTripSettlements(prisma));
     await register('expired-ads', '*/30 * * * *', () => sweepExpiredAds(prisma));
 
     const TransitBookingExpiryWorker = require('../../workers/transitBookingExpiryWorker');
     const transitBookingExpiryWorker = new TransitBookingExpiryWorker(prisma, io, notificationService);
     await register('transit-booking-expiry', String(5 * 60 * 1000), () => transitBookingExpiryWorker._tick());
+
+    // Store rewards: lapsed vouchers are marked expired, and each business that
+    // has the weekly draw on gets it for the week that just closed. Both stop
+    // under the platform kill switch; a repeat draw for a week changes nothing.
+    const StoreRewardsWorker = require('../../workers/storeRewardsWorker');
+    const storeRewardsWorker = new StoreRewardsWorker(prisma);
+    // Account deletion (15 Dec 2026): hourly. Does nothing until an admin switches deletion on, and only checks and reports until the dry run is switched off.
+    const AccountDeletionWorker = require('../../workers/accountDeletionWorker');
+    const { createNotifier: createDeletionNotifier } = require('../../services/accountDeletion/notices');
+    const accountDeletionWorker = new AccountDeletionWorker(prisma, {
+        notifier: createDeletionNotifier({ notificationService, emailService: require('../../services/emailService') }),
+        // An erased person's live sockets are closed at once (the room is joined at connect and only checks isDeleted then).
+        disconnectUser: async (userId) => { const io = app.get('socketio'); if (io) io.in(`user_${userId}`).disconnectSockets(true); },
+    });
+    await register('account-deletion', '17 * * * *', () => accountDeletionWorker.tick());
+    await register('store-rewards-expiry', '*/15 * * * *', () => storeRewardsWorker._expiryTick());
+    await register('store-rewards-draw', '5 * * * *', () => storeRewardsWorker._drawTick());
+    await register('store-rewards-reconcile', '*/10 * * * *', () => storeRewardsWorker._reconcileTick());
+
+    // Unpaid orders past their window are cancelled and the customer told why
+    // (services/orderExpiryService; windows are settings). Every minute is cheap:
+    // the scan is indexed on status and each cancel is a conditional claim.
+    const { sweepUnpaidOrders } = require('../../services/orderExpiryService');
+    await register('order-expiry', String(60 * 1000), async () => {
+        const r = await sweepUnpaidOrders(prisma, { io, notificationService });
+        if (r.cancelled || r.errors) logger.info({ r }, 'OrderExpiry: sweep complete');
+    });
+
+    // Stay requests the hotel did not answer, or guests who did not pay, in time
+    // (services/bookingExpiryService; windows are settings).
+    const { sweepPendingStays } = require('../../services/bookingExpiryService');
+    await register('stay-expiry', String(60 * 1000), async () => {
+        const r = await sweepPendingStays(prisma, { notificationService });
+        if (r.released || r.errors) logger.info({ r }, 'StayExpiry: sweep complete');
+    });
 
     const webhookDispatcher = require('../../services/webhookDispatcher');
     await register('webhook-retry', '*/2 * * * *', async () => {
@@ -207,6 +253,8 @@ async function startWorkers(app, {
         azmAuctionWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         onchainSweepWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         disappearingMessageWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
+        storeRewardsWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
+        accountDeletionWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         proofOfReservesWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         // transit-reminders is registered below on the same scheduler as the
         // workers above; surfaced here so /health can observe the job at all

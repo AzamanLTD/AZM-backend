@@ -16,8 +16,8 @@ const PERMISSION_KEYS = {
   governance: [
     { key: 'settings.manage',        label: 'Manage business settings',  module: 'Governance' },
     { key: 'locations.manage',        label: 'Manage locations',          module: 'Governance' },
-    { key: 'team_access.manage',      label: 'Manage portal access',       module: 'Governance' },
     { key: 'audit.view',              label: 'View activity log',         module: 'Governance' },
+    { key: 'devices.manage',          label: 'Pair staff phones to the portal and end them', module: 'Governance' },
   ],
   employees: [
     { key: 'employees.view',          label: 'View employees',            module: 'Workforce' },
@@ -54,6 +54,10 @@ const PERMISSION_KEYS = {
     { key: 'hotel.housekeeping.manage', label: 'Manage housekeeping',   module: 'Hotels' },
     { key: 'hotel.housekeeping.inspect', label: 'Inspect housekeeping',  module: 'Hotels' },
     { key: 'hotel.guests.view',       label: 'View guests',              module: 'Hotels' },
+    // The room bill (services/stayFolioService).
+    { key: 'hotel.folio.view',        label: 'View room bills',          module: 'Hotels' },
+    { key: 'hotel.folio.post',        label: 'Charge to a room',         module: 'Hotels' },
+    { key: 'hotel.folio.settle',      label: 'Bring and settle room bills', module: 'Hotels' },
   ],
   restaurants: [
     { key: 'restaurant.menu.view',   label: 'View menu',                module: 'Restaurants' },
@@ -64,6 +68,12 @@ const PERMISSION_KEYS = {
     { key: 'restaurant.inventory.view', label: 'View inventory',       module: 'Restaurants' },
     { key: 'restaurant.inventory.manage', label: 'Manage inventory',   module: 'Restaurants' },
     { key: 'restaurant.dinein.manage', label: 'Manage dine-in tabs',    module: 'Restaurants' },
+    // The waiter's phone (2026-12-08): their tables, adding dishes, confirming
+    // them to the kitchen and serving from the pass. Holders of
+    // restaurant.dinein.manage keep doing all of this too.
+    { key: 'restaurant.floor.serve',  label: 'Wait tables (my tables, confirm to kitchen, serve)', module: 'Restaurants' },
+    { key: 'restaurant.floor.assign', label: 'Give tables to waiters',  module: 'Restaurants' },
+    { key: 'restaurant.reports.view', label: 'See restaurant reports (covers, table turns, sellers, waiters)', module: 'Restaurants' },
   ],
   transit: [
     { key: 'transit.fleet.view',     label: 'View fleet',               module: 'Transit' },
@@ -73,6 +83,9 @@ const PERMISSION_KEYS = {
     { key: 'transit.drivers.manage',  label: 'Manage drivers',           module: 'Transit' },
     { key: 'transit.manifests.view',  label: 'View manifests',           module: 'Transit' },
     { key: 'transit.manifests.manage', label: 'Manage boarding',        module: 'Transit' },
+    // The station counter (2026-12-08): sell seats for cash, or hold them in
+    // a passenger's name for them to pay in the app; print or SMS the ticket.
+    { key: 'transit.counter.sell',   label: 'Sell tickets at the counter', module: 'Transit' },
     { key: 'transit.cargo.view',     label: 'View cargo',               module: 'Transit' },
     { key: 'transit.cargo.manage',   label: 'Manage cargo',             module: 'Transit' },
     { key: 'transit.maintenance.manage', label: 'Manage maintenance',   module: 'Transit' },
@@ -102,6 +115,8 @@ const PERMISSION_KEYS = {
     { key: 'reviews.respond',        label: 'Respond to reviews',       module: 'Marketing' },
     { key: 'showcase.manage',        label: 'Manage showcase',           module: 'Marketing' },
     { key: 'followers.broadcast',   label: 'Broadcast to followers',     module: 'Marketing' },
+    // Customer chats are private: every active employee could read them.
+    { key: 'customers.messages',     label: 'Read and answer customer messages', module: 'Marketing' },
     { key: 'storefront.manage',      label: 'Manage storefront',         module: 'Marketing' },
   ],
   notifications: [
@@ -114,6 +129,18 @@ const PERMISSION_KEYS = {
   retail: [
     { key: 'retail.view',           label: 'View retail (suppliers, POs, stock)', module: 'Retail' },
     { key: 'retail.manage',         label: 'Manage retail (suppliers, POs, stock)', module: 'Retail' },
+  ],
+  // Product photos are a job of their own: the person who shoots and edits
+  // the catalogue's pictures need not be able to change a price or a name.
+  // This right covers product pictures and nothing else.
+  catalogue: [
+    { key: 'products.photos.manage', label: 'Take and edit product photos', module: 'Catalogue' },
+  ],
+  // Presence (2026-12-07): who is at the business now, and the Bluetooth
+  // beacons that tell the app where a person is.
+  presence: [
+    { key: 'presence.view',           label: 'See who is here',          module: 'Presence' },
+    { key: 'presence.beacons.manage', label: 'Manage beacons',           module: 'Presence' },
   ],
 };
 
@@ -134,7 +161,7 @@ const ROLE_TEMPLATES = {
     label: 'General Manager',
     description: 'Full operational access across all locations, except business deletion and billing changes.',
     permissions: [
-      'locations.manage', 'audit.view',
+      'locations.manage', 'audit.view', 'devices.manage',
       'employees.view', 'employees.create', 'employees.update', 'employees.terminate',
       'employees.permissions',
       'shifts.view', 'shifts.create', 'shifts.publish', 'shifts.update', 'shifts.delete',
@@ -145,11 +172,14 @@ const ROLE_TEMPLATES = {
       'hotel.rooms.view', 'hotel.rooms.manage', 'hotel.rates.manage',
       'hotel.front_desk.manage', 'hotel.housekeeping.manage', 'hotel.housekeeping.inspect',
       'hotel.guests.view',
+      'hotel.folio.view', 'hotel.folio.post', 'hotel.folio.settle',
       'restaurant.menu.view', 'restaurant.menu.manage', 'restaurant.tables.manage',
       'restaurant.kitchen.view', 'restaurant.kitchen.manage',
       'restaurant.inventory.view', 'restaurant.inventory.manage', 'restaurant.dinein.manage',
+      'restaurant.floor.serve', 'restaurant.floor.assign', 'restaurant.reports.view',
       'transit.fleet.view', 'transit.fleet.manage', 'transit.trips.view', 'transit.trips.manage',
       'transit.drivers.manage', 'transit.manifests.view', 'transit.manifests.manage',
+      'transit.counter.sell',
       'transit.cargo.view', 'transit.cargo.manage', 'transit.maintenance.manage',
       'reservations.view', 'reservations.manage', 'reservations.override_price',
       'orders.view', 'orders.manage', 'orders.refund',
@@ -157,7 +187,12 @@ const ROLE_TEMPLATES = {
       'finance.view', 'finance.export', 'finance.ledger.manage',
       'marketing.view', 'marketing.publish', 'marketing.promotions.manage',
       'reviews.view', 'reviews.respond', 'showcase.manage', 'followers.broadcast', 'storefront.manage',
+      'customers.messages',
       'notifications.view', 'analytics.view',
+      // A manager of a shop runs its stock too (the template had no retail
+      // rights at all).
+      'retail.view', 'retail.manage',
+      'presence.view', 'presence.beacons.manage',
     ],
     system: true,
   },
@@ -165,6 +200,7 @@ const ROLE_TEMPLATES = {
     label: 'Branch Manager',
     description: 'Operational management scoped to their assigned location.',
     permissions: [
+      'devices.manage',
       'employees.view', 'employees.create', 'employees.update',
       'shifts.view', 'shifts.create', 'shifts.publish', 'shifts.update',
       'shifts.approve_swap', 'shifts.approve_timeoff',
@@ -173,8 +209,10 @@ const ROLE_TEMPLATES = {
       'hotel.rooms.view', 'hotel.rooms.manage',
       'hotel.front_desk.manage', 'hotel.housekeeping.manage',
       'hotel.guests.view',
+      'hotel.folio.view', 'hotel.folio.post', 'hotel.folio.settle',
       'restaurant.menu.view', 'restaurant.tables.manage',
       'restaurant.kitchen.view', 'restaurant.inventory.view',
+      'restaurant.floor.serve', 'restaurant.floor.assign', 'restaurant.reports.view',
       'transit.fleet.view', 'transit.trips.view', 'transit.manifests.view',
       'transit.cargo.view',
       'reservations.view', 'reservations.manage',
@@ -182,7 +220,9 @@ const ROLE_TEMPLATES = {
       'invoices.view', 'invoices.manage',
       'finance.view',
       'marketing.view', 'reviews.view', 'reviews.respond', 'storefront.manage',
+      'customers.messages',
       'notifications.view', 'analytics.view',
+      'presence.view', 'presence.beacons.manage',
     ],
     system: true,
   },
@@ -195,9 +235,12 @@ const ROLE_TEMPLATES = {
       'hotel.rooms.view',
       'hotel.front_desk.manage',
       'hotel.guests.view',
+      'hotel.folio.view', 'hotel.folio.post', 'hotel.folio.settle',
       'orders.view', 'orders.manage',
       'invoices.view',
+      'customers.messages',
       'notifications.view',
+      'presence.view',
     ],
     system: true,
   },
@@ -226,12 +269,32 @@ const ROLE_TEMPLATES = {
   },
   SERVER: {
     label: 'Server',
-    description: 'Takes orders, manages dine-in tabs.',
+    description: 'Takes orders, runs dine-in tabs, confirms dishes to the kitchen and serves from the pass.',
     permissions: [
       'shifts.view',
       'restaurant.menu.view',
       'restaurant.dinein.manage',
+      'restaurant.floor.serve',
+      // Sees the kitchen board: dishes waiting for confirmation, and dishes
+      // ready on the pass.
+      'restaurant.kitchen.view',
+      'restaurant.tables.manage',
       'orders.view',
+      'notifications.view',
+      'presence.view',
+    ],
+    system: true,
+  },
+  CASHIER: {
+    label: 'Cashier',
+    description: 'Restaurant till: settles tabs, takes counter sales, confirms dishes to the kitchen.',
+    permissions: [
+      'shifts.view',
+      'restaurant.menu.view',
+      'restaurant.dinein.manage',
+      'restaurant.kitchen.view',
+      'orders.view', 'orders.manage',
+      'invoices.view',
       'notifications.view',
     ],
     system: true,
@@ -268,6 +331,7 @@ const ROLE_TEMPLATES = {
       'marketing.view', 'marketing.publish', 'marketing.promotions.manage',
       'reviews.view', 'reviews.respond',
       'showcase.manage', 'followers.broadcast', 'storefront.manage',
+      'customers.messages',
       'notifications.view',
     ],
     system: true,
@@ -283,6 +347,11 @@ const ROLE_TEMPLATES = {
 // preserved as-is (harmless — they simply never match a route key).
 const LEGACY_ALIASES = {
   '*': ['*'],
+  // Retired 28 Nov 2026: 'Manage portal access' duplicated 'Change
+  // permissions' (employees.permissions) and no route ever checked it. A
+  // stored copy normalizes to nothing, so it grants nothing and does not
+  // block later edits to that person's permissions.
+  'team_access.manage': [],
   manage_employees: ['employees.view', 'employees.create', 'employees.update', 'employees.terminate'],
   view_finance: ['finance.view'],
   process_payroll: ['payroll.process'],
@@ -354,7 +423,13 @@ const EMPLOYEE_ROLE_TEMPLATES = {
   WAITER: {
     label: 'Waiter',
     description: 'Restaurant floor: tables, menu, order entry.',
-    permissions: ['shifts.view', 'restaurant.menu.view', 'orders.view', 'orders.manage', 'feedback.give', 'feedback.view'],
+    // A waiter opens and runs table tabs (dine-in) and seats guests (tables);
+    // without these a default waiter could not take a table's order.
+    // restaurant.kitchen.view: the kitchen board, so a waiter sees the dishes
+    // waiting for their confirmation and the dishes ready on the pass
+    // (confirming and serving need only restaurant.dinein.manage).
+    // restaurant.floor.serve: the waiter's phone (my tables, confirm, serve).
+    permissions: ['shifts.view', 'restaurant.menu.view', 'orders.view', 'orders.manage', 'restaurant.dinein.manage', 'restaurant.floor.serve', 'restaurant.tables.manage', 'restaurant.kitchen.view', 'feedback.give', 'feedback.view', 'presence.view'],
     system: true,
   },
   CHEF: {
@@ -363,16 +438,27 @@ const EMPLOYEE_ROLE_TEMPLATES = {
     permissions: ['shifts.view', 'restaurant.kitchen.view', 'restaurant.kitchen.manage', 'restaurant.inventory.view', 'feedback.give', 'feedback.view'],
     system: true,
   },
+  // The restaurant till. Templates seed a new employee's rights only; a
+  // manager can still give or take any right within their own (the
+  // delegation ceiling in services/businessOS/employeeService.js).
+  CASHIER: {
+    label: 'Cashier',
+    description: 'Restaurant till: settles tabs, takes counter sales, confirms dishes to the kitchen.',
+    // hotel.folio.post: at a hotel's restaurant, the till charges a table
+    // to a guest's room.
+    permissions: ['shifts.view', 'restaurant.menu.view', 'restaurant.dinein.manage', 'restaurant.kitchen.view', 'orders.view', 'orders.manage', 'invoices.view', 'notifications.view', 'feedback.give', 'feedback.view', 'hotel.folio.post'],
+    system: true,
+  },
   RECEPTIONIST: {
     label: 'Receptionist',
     description: 'Front desk: reservations, check-in, guest view.',
-    permissions: ['shifts.view', 'reservations.view', 'reservations.manage', 'hotel.front_desk.manage', 'hotel.guests.view', 'feedback.give', 'feedback.view'],
+    permissions: ['shifts.view', 'reservations.view', 'reservations.manage', 'hotel.front_desk.manage', 'hotel.guests.view', 'hotel.folio.view', 'hotel.folio.post', 'hotel.folio.settle', 'customers.messages', 'feedback.give', 'feedback.view', 'presence.view'],
     system: true,
   },
   CONCIERGE: {
     label: 'Concierge',
     description: 'Guest assistance surface.',
-    permissions: ['shifts.view', 'hotel.guests.view', 'hotel.front_desk.manage', 'feedback.give', 'feedback.view'],
+    permissions: ['shifts.view', 'hotel.guests.view', 'hotel.front_desk.manage', 'customers.messages', 'feedback.give', 'feedback.view'],
     system: true,
   },
   SECURITY: {

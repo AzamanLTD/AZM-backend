@@ -36,20 +36,28 @@ $$`);
 
   await run('install atomic inventory reservation trigger', `CREATE OR REPLACE TRIGGER azaman_retail_reserve_stock BEFORE INSERT ON "BusinessOrderItem" FOR EACH ROW EXECUTE FUNCTION azaman_retail_reserve_stock()`,);
 
+  // Stock held by an online order goes back on the shelf only when the order
+  // ends (CANCELLED / REFUNDED) before it was handed over: never delivered
+  // (deliveredAt NULL) and not ending from DELIVERED or COMPLETED. A refund
+  // after delivery does not return the goods, so the hold is just closed.
+  // "stockReserved" makes the release exactly-once; a product whose tracking
+  // was switched off meanwhile (stockQty NULL) stays NULL.
   await run('install inventory release function', `CREATE OR REPLACE FUNCTION azaman_retail_release_stock()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
   IF NEW.status IN ('CANCELLED', 'REFUNDED') AND OLD.status NOT IN ('CANCELLED', 'REFUNDED') THEN
-    WITH release_totals AS (
-      SELECT "productId", SUM(quantity) AS quantity
-      FROM "BusinessOrderItem"
-      WHERE "orderId" = NEW.id AND "stockReserved" = TRUE
-      GROUP BY "productId"
-    )
-    UPDATE "BusinessProduct" p SET "stockQty" = p."stockQty" + release_totals.quantity
-    FROM release_totals WHERE p.id = release_totals."productId";
+    IF OLD."deliveredAt" IS NULL AND NEW."deliveredAt" IS NULL AND OLD.status NOT IN ('DELIVERED', 'COMPLETED') THEN
+      WITH release_totals AS (
+        SELECT "productId", SUM(quantity) AS quantity
+        FROM "BusinessOrderItem"
+        WHERE "orderId" = NEW.id AND "stockReserved" = TRUE
+        GROUP BY "productId"
+      )
+      UPDATE "BusinessProduct" p SET "stockQty" = p."stockQty" + release_totals.quantity
+      FROM release_totals WHERE p.id = release_totals."productId" AND p."stockQty" IS NOT NULL;
+    END IF;
     UPDATE "BusinessOrderItem" SET "stockReserved" = FALSE WHERE "orderId" = NEW.id AND "stockReserved" = TRUE;
   END IF;
   RETURN NEW;
@@ -70,6 +78,56 @@ END;
 $$`);
 
   await run('install SmartEscrow funding/state guard trigger', `CREATE OR REPLACE TRIGGER azm_guard_smart_escrow_funding_transition BEFORE UPDATE OF status ON "SmartEscrow" FOR EACH ROW WHEN (NEW.status = 'FUNDED' OR NEW.status = 'PENDING_SETTLEMENT') EXECUTE FUNCTION azm_guard_smart_escrow_funding_transition()`,);
+
+  // stockQty NULL means "not tracked" (the stock-count and low-stock routes,
+  // the till and the reservation trigger all read it so), but the column was
+  // created DEFAULT 0, so every product started as tracked with nothing in
+  // stock and could not be sold online. Owner decision 2026-12-07: products
+  // are not tracked until the owner counts them. So, ONCE, in the same
+  // statement that drops the default: a product still at 0 that no stock
+  // count ever counted goes to NULL. Positive counts and zeros a count
+  // produced stay. Keyed on the default still being there, so a re-run
+  // changes nothing and takes no lock; skipped if the column is absent.
+  await run('make products untracked until counted', `DO $$ BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+     WHERE table_schema = current_schema()
+       AND table_name = 'BusinessProduct'
+       AND column_name = 'stockQty'
+       AND column_default IS NOT NULL
+  ) THEN
+    IF to_regclass('"StockCountItem"') IS NOT NULL THEN
+      UPDATE "BusinessProduct" p SET "stockQty" = NULL
+       WHERE p."stockQty" = 0
+         AND NOT EXISTS (SELECT 1 FROM "StockCountItem" i WHERE i."productId" = p.id AND i."countedQty" IS NOT NULL);
+    ELSE
+      UPDATE "BusinessProduct" SET "stockQty" = NULL WHERE "stockQty" = 0;
+    END IF;
+    ALTER TABLE "BusinessProduct" ALTER COLUMN "stockQty" DROP DEFAULT;
+  END IF;
+END $$`);
+
+  // The owner's choice for a tracked product at zero: SHOW_SOLD_OUT (listed,
+  // flagged sold out) or HIDE (off the public shelf). Same DDL as migration
+  // 20261207170000. Catalogue-guarded so a re-run takes no lock.
+  await run('add out-of-stock display choice', `DO $$ BEGIN
+  IF to_regclass('"BusinessProduct"') IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+     WHERE table_schema = current_schema()
+       AND table_name = 'BusinessProduct'
+       AND column_name = 'outOfStockDisplay'
+  ) THEN
+    ALTER TABLE "BusinessProduct" ADD COLUMN "outOfStockDisplay" VARCHAR(16) NOT NULL DEFAULT 'SHOW_SOLD_OUT';
+  END IF;
+  IF to_regclass('"BusinessProduct"') IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conname = 'BusinessProduct_outOfStockDisplay_check'
+       AND conrelid = to_regclass('"BusinessProduct"')
+  ) THEN
+    ALTER TABLE "BusinessProduct" ADD CONSTRAINT "BusinessProduct_outOfStockDisplay_check"
+      CHECK ("outOfStockDisplay" IN ('SHOW_SOLD_OUT', 'HIDE'));
+  END IF;
+END $$`);
 
   return { ok: true, steps };
 }

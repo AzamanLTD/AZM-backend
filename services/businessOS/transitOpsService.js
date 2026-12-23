@@ -5,6 +5,31 @@
 // route/trip management, and live manifests.
 // =============================================================================
 
+// The driver beside an assignment: the drivers page reads user.username,
+// title and id. Never the PIN hash, pay or contacts.
+const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT } = require('./employeeFields');
+
+const _status = (err, statusCode, code) => Object.assign(err, { statusCode, ...(code ? { code } : {}) });
+const _withStatus = async (fn) => {
+    try { return await fn(); } catch (err) {
+        if (err && Number.isInteger(err.httpStatus) && !err.statusCode) err.statusCode = err.httpStatus;
+        throw err;
+    }
+};
+
+// A typed cedi amount that fails to parse is a 400, not a 500.
+const _cedi = (fn) => {
+    try { return fn(); } catch (err) {
+        if (err && Number.isInteger(err.httpStatus) && !err.statusCode) err.statusCode = err.httpStatus;
+        throw err;
+    }
+};
+
+const ENDED_TRIP_STATUSES = ['CANCELLED', 'ARRIVED', 'COMPLETED'];
+// A trip nobody has tapped as departed stays on the driver's work list this
+// long after its departure; older untapped trips are not upcoming work.
+const WORK_VIEW_LATE_MS = 24 * 60 * 60 * 1000;
+
 class TransitOpsService {
     constructor(prisma) {
         this.prisma = prisma;
@@ -39,12 +64,16 @@ class TransitOpsService {
             throw new Error('Only drivers or managers can be assigned to trips.');
         }
 
+        const closedTripStatuses = ['CANCELLED', 'ARRIVED', 'COMPLETED'];
         let trip = null;
         if (tripId) {
             trip = await this.prisma.transitTrip.findFirst({
                 where: { id: tripId, businessProfileId },
             });
             if (!trip) throw new Error('Trip not found for this business.');
+            if (closedTripStatuses.includes(trip.status)) {
+                throw _status(new Error('Cannot assign a driver to a closed trip.'), 409);
+            }
         }
 
         if (vehicleId) {
@@ -54,23 +83,23 @@ class TransitOpsService {
             if (!vehicle) throw new Error('Vehicle not found for this business.');
         }
 
-        // Check for conflicts — same date, overlapping trips
-        if (tripId && trip) {
-            const existing = await this.prisma.driverAssignment.findFirst({
+        // Match the intervals in the database so an earlier, non-overlapping
+        // assignment cannot mask a conflict, including one across midnight.
+        if (trip?.departureAt && trip.arrivalAt) {
+            const conflict = await this.prisma.driverAssignment.findFirst({
                 where: {
                     businessProfileId,
                     employeeId,
-                    assignmentDate: new Date(assignmentDate),
                     status: { in: ['ASSIGNED', 'CHECKED_IN', 'ON_DUTY'] },
+                    trip: { is: {
+                        status: { notIn: closedTripStatuses },
+                        departureAt: { lt: trip.arrivalAt },
+                        arrivalAt: { gt: trip.departureAt },
+                    } },
                 },
-                include: { trip: true },
+                select: { id: true },
             });
-            if (existing && existing.trip) {
-                // Check time overlap
-                if (existing.trip.departureAt < trip.arrivalTime && existing.trip.arrivalTime > trip.departureAt) {
-                    throw new Error('Driver has a conflicting trip at this time.');
-                }
-            }
+            if (conflict) throw _status(new Error('Driver has a conflicting trip at this time.'), 409);
         }
 
         return this.prisma.driverAssignment.create({
@@ -84,7 +113,7 @@ class TransitOpsService {
                 role,
             },
             include: {
-                employee: { include: { user: { select: { username: true } } } },
+                employee: { select: EMPLOYEE_PEER_SELECT },
                 trip: true,
                 vehicle: true,
             },
@@ -102,7 +131,7 @@ class TransitOpsService {
         return this.prisma.driverAssignment.findMany({
             where,
             include: {
-                employee: { include: { user: { select: { username: true, email: true } } } },
+                employee: { select: EMPLOYEE_PEER_SELECT },
                 trip: true,
                 vehicle: true,
             },
@@ -127,19 +156,40 @@ class TransitOpsService {
         });
     }
 
-    // Get driver's schedule (for worker sub-portal)
-    async getDriverSchedule(userId, { startDate, endDate } = {}) {
-        const where = { userId };
+    // The caller's assignments at the workplaces where they are ACTIVE now:
+    // one when `businessProfileId` is named, else all of them. The assignment's
+    // userId, employee and workplace are separate columns, so all three must
+    // agree; a row where they do not is never answered.
+    async getDriverSchedule(userId, { startDate, endDate, view } = {}, { businessProfileId = null, now = new Date() } = {}) {
+        if (userId === undefined || userId === null) throw _status(new Error('Authentication required.'), 401);
+        const jobs = await this.prisma.businessEmployee.findMany({
+            where: { userId, status: 'ACTIVE', ...(businessProfileId ? { businessProfileId } : {}) },
+            select: { id: true, businessProfileId: true },
+        });
+        if (!jobs.length) {
+            if (businessProfileId) {
+                throw _status(new Error('You are not an active employee at this business.'), 403, 'NOT_ACTIVE_EMPLOYEE');
+            }
+            return [];
+        }
+        if (view === 'work') return this._driverWorkView(userId, jobs, now);
+
+        const where = {
+            userId,
+            OR: jobs.map((job) => ({ employeeId: job.id, businessProfileId: job.businessProfileId })),
+        };
         if (startDate && endDate) {
             where.assignmentDate = { gte: new Date(startDate), lte: new Date(endDate) };
         }
 
-        return this.prisma.driverAssignment.findMany({
+        const rows = await this.prisma.driverAssignment.findMany({
             where,
             include: {
                 trip: true,
                 vehicle: true,
+                // The caller's own employee record: all but the PIN hash.
                 employee: {
+                    omit: OWN_EMPLOYEE_OMIT,
                     include: {
                         businessProfile: { select: { businessName: true, logoUrl: true } },
                     },
@@ -147,16 +197,72 @@ class TransitOpsService {
             },
             orderBy: { assignmentDate: 'asc' },
         });
+        // Another business's trip or vehicle is never shown.
+        const own = (row, linked) => (linked && linked.businessProfileId === row.businessProfileId ? linked : null);
+        return rows.map((row) => ({ ...row, trip: own(row, row.trip), vehicle: own(row, row.vehicle) }));
+    }
+
+    // What a driver still has to do, in the fields the work screen shows.
+    // A trip's own times decide, not assignmentDate: that stays at the first
+    // plan when a departure is moved or delayed.
+    async _driverWorkView(userId, jobs, now) {
+        const recent = new Date(now.getTime() - WORK_VIEW_LATE_MS);
+        const today = new Date(now);
+        today.setUTCHours(0, 0, 0, 0); // Ghana keeps UTC all year.
+
+        const rows = await this.prisma.driverAssignment.findMany({
+            where: {
+                userId,
+                status: { in: ['ASSIGNED', 'CHECKED_IN', 'ON_DUTY'] },
+                OR: jobs.flatMap((job) => {
+                    const mine = { employeeId: job.id, businessProfileId: job.businessProfileId };
+                    const trip = (when) => ({ trip: { is: {
+                        businessProfileId: job.businessProfileId,
+                        status: { notIn: ENDED_TRIP_STATUSES },
+                        ...when,
+                    } } });
+                    return [
+                        { ...mine, ...trip({ OR: [
+                            { status: 'DEPARTED' },
+                            { departureAt: { gte: recent } },
+                            { arrivalAt: { gte: now } },
+                        ] }) },
+                        { ...mine, status: 'ON_DUTY', ...trip({}) },
+                        { ...mine, tripId: null, OR: [{ assignmentDate: { gte: today } }, { status: 'ON_DUTY' }] },
+                    ];
+                }),
+            },
+            select: {
+                id: true, businessProfileId: true, status: true, role: true, assignmentDate: true,
+                trip: { select: {
+                    id: true, routeName: true, origin: true, destination: true,
+                    departureAt: true, arrivalAt: true, status: true,
+                } },
+                vehicle: { select: { businessProfileId: true, licensePlate: true } },
+            },
+        });
+        const startsAt = (row) => new Date(row.trip ? row.trip.departureAt : row.assignmentDate).getTime();
+        return rows
+            .map(({ vehicle, ...row }) => ({
+                ...row,
+                vehicle: vehicle && vehicle.businessProfileId === row.businessProfileId
+                    ? { licensePlate: vehicle.licensePlate } : null,
+            }))
+            .sort((a, b) => startsAt(a) - startsAt(b) || a.id.localeCompare(b.id));
     }
 
     // ═══ FLEET MANAGEMENT ═════════════════════════════════════════════════════
 
-    async createMaintenanceRecord({ businessProfileId, vehicleId, type, scheduledDate, description, cost, odometer, serviceProvider, notes }) {
+    async createMaintenanceRecord({ businessProfileId, vehicleId, type, scheduledDate, description, cost, costGhs, odometer, serviceProvider, notes }) {
         const vehicle = await this.prisma.transitVehicle.findFirst({
             where: { id: vehicleId, businessProfileId },
             select: { id: true },
         });
         if (!vehicle) throw new Error('Vehicle not found for this business.');
+
+        // The cost in cedis (authoritative), stored as typed; never converted.
+        const { parseCediAmount, isSent } = require('../cediAmount');
+        const cediCost = isSent(costGhs) ? _cedi(() => parseCediAmount(costGhs, 'The cost', { allowZero: true })) : null;
 
         // VehicleMaintenance uses `description` not `notes`; merge if both provided
         const finalDescription = description || notes;
@@ -168,6 +274,7 @@ class TransitOpsService {
                 scheduledDate: new Date(scheduledDate),
                 description: finalDescription,
                 cost: parseFloat(cost) || 0,
+                costGhs: cediCost,
                 odometerAtService: odometer ? parseInt(odometer) : null,
                 serviceProvider,
                 status: 'SCHEDULED',
@@ -188,7 +295,7 @@ class TransitOpsService {
         });
     }
 
-    async updateMaintenanceStatus(maintenanceId, { status, completedDate, actualCost, notes, performedBy }, businessProfileId) {
+    async updateMaintenanceStatus(maintenanceId, { status, completedDate, actualCost, costGhs, notes, performedBy }, businessProfileId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         const maintenance = await this.prisma.vehicleMaintenance.findFirst({
             where: { id: maintenanceId, businessProfileId },
@@ -196,7 +303,10 @@ class TransitOpsService {
         });
         if (!maintenance) throw new Error('Maintenance record not found.');
 
+        const { parseCediAmount, isSent } = require('../cediAmount');
         const updates = { status };
+        // The cost in cedis can be set or corrected at any status.
+        if (isSent(costGhs)) updates.costGhs = _cedi(() => parseCediAmount(costGhs, 'The cost', { allowZero: true }));
         if (status === 'COMPLETED') {
             updates.completedDate = completedDate ? new Date(completedDate) : new Date();
             if (actualCost) updates.cost = parseFloat(actualCost);
@@ -204,10 +314,19 @@ class TransitOpsService {
         if (notes) updates.description = notes;
         // if (performedBy) — no performedBy field in schema, skip
 
-        return this.prisma.vehicleMaintenance.update({
-            where: { id: maintenanceId },
-            data: updates,
-        });
+        // Once a quote exists the journal owns completion and actual cost.
+        // Include the version in the write so a concurrent first quote wins safely.
+        try {
+            return await this.prisma.vehicleMaintenance.update({
+                where: { id: maintenanceId, businessProfileId, journalVersion: 0 },
+                data: updates,
+            });
+        } catch (err) {
+            if (err.code !== 'P2025') throw err;
+            throw Object.assign(new Error('Open the repair journal to update this service.'), {
+                statusCode: 409, code: 'REPAIR_JOURNAL_REQUIRED',
+            });
+        }
     }
 
     async getFleetOverview(businessProfileId) {
@@ -222,6 +341,7 @@ class TransitOpsService {
                     where: { status: { in: ['ASSIGNED', 'CHECKED_IN', 'ON_DUTY'] } },
                     take: 1,
                 },
+                seatMap: { select: { layout: true, rows: true, cols: true, updatedAt: true } },
             },
         });
 
@@ -242,83 +362,63 @@ class TransitOpsService {
             activeAssignment: v.driverAssignments?.[0] || null,
             pendingMaintenance: v.maintenances || [],
             needsMaintenance: (v.maintenances || []).length > 0,
+            seatMap: v.seatMap || null,
         }));
+    }
+
+    // A vehicle's seat map, saved from the fleet page. Same checks as the
+    // trip seat-map save (transitSeatLayout): a valid grid, and never
+    // removing, blanking or blocking a seat that has an active booking.
+    async saveSeatMap(vehicleId, { layout, rows, cols } = {}, businessProfileId) {
+        if (!businessProfileId) throw new Error('Business profile context is required.');
+        const vehicle = await this.prisma.transitVehicle.findFirst({
+            where: { id: vehicleId, businessProfileId },
+            select: { id: true },
+        });
+        if (!vehicle) throw _status(new Error('Vehicle not found.'), 404);
+        const { saveVehicleSeatMap } = require('../transitSeatLayout');
+        const { seatMap } = await _withStatus(() => saveVehicleSeatMap(this.prisma, { vehicleId, layout, rows, cols }));
+        return seatMap;
     }
 
     // ═══ LIVE MANIFESTS ═══════════════════════════════════════════════════════
 
+    // The business's passenger list for one of its trips: the same manifest
+    // the owner's app shows (transitBoardingService.buildTripManifest), built
+    // from the trip's transit bookings, by seat. Staff reach it through the
+    // business routes' permission check (transit.manifests.view); the trip
+    // must belong to the business in context. (It used to read
+    // trip.reservations, a relation transit trips do not have, so every
+    // manifest request failed.)
     async getTripManifest(tripId, businessProfileId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         const trip = await this.prisma.transitTrip.findFirst({
             where: { id: tripId, businessProfileId },
-            include: {
-                vehicle: { select: { id: true, capacity: true } },
-                reservations: {
-                    where: { status: { in: ['CONFIRMED', 'CHECKED_IN', 'BOARDED'] } },
-                    include: {
-                        customer: { select: { username: true, email: true, phone: true } },
-                    },
-                    orderBy: { seatNumber: 'asc' },
-                },
-                driverAssignments: {
-                    where: { businessProfileId, status: { in: ['ASSIGNED', 'CHECKED_IN', 'ON_DUTY'] } },
-                    include: {
-                        employee: { include: { user: { select: { username: true, phone: true } } } },
-                        vehicle: true,
-                    },
-                },
-            },
+            select: { id: true },
         });
-        if (!trip) throw new Error('Trip not found.');
-
-        const totalSeats = trip.totalSeats || (trip.vehicle?.capacity || 0);
-        const bookedSeats = trip.reservations.length;
-        const availableSeats = totalSeats - bookedSeats;
-
-        return {
-            trip,
-            driver: trip.driverAssignments[0]?.employee || null,
-            vehicle: trip.driverAssignments[0]?.vehicle || null,
-            passengers: trip.reservations.map(r => ({
-                id: r.id,
-                name: r.customer?.username || 'Unknown',
-                phone: r.customer?.phone || null,
-                seatNumber: r.seatNumber,
-                status: r.status,
-                checkedIn: r.status === 'CHECKED_IN' || r.status === 'BOARDED',
-                azamanId: r.customer?.azamanId || null,
-            })),
-            stats: {
-                totalSeats,
-                bookedSeats,
-                availableSeats,
-                checkedIn: trip.reservations.filter(r => r.status === 'CHECKED_IN' || r.status === 'BOARDED').length,
-                occupancyRate: totalSeats > 0 ? (bookedSeats / totalSeats) * 100 : 0,
-            },
-        };
+        if (!trip) throw _status(new Error('Trip not found.'), 404);
+        // The business in context, by id (it was the owner's user id, which
+        // matches every business that owner has).
+        const { buildTripManifest } = require('../transitBoardingService');
+        return _withStatus(() => buildTripManifest(this.prisma, { tripId, businessProfileId }));
     }
 
-    // Boarding — mark passenger as boarded (called by driver scanner)
-    async boardPassenger(reservationId, businessProfileId) {
+    // Boarding from the manifest by ID check: staff compared the passenger's
+    // photo and ID with the booking. Same rule as the owner's app
+    // (transitBoardingService.boardByIdCheck): the business must allow ID
+    // check boarding, the AZM-ID must be the passenger's, and the booking must
+    // be CONFIRMED. The booking must belong to the business in context;
+    // actorUserId (who boarded them) is recorded on the boarding.
+    async boardPassenger({ bookingId, azamanId, actorUserId = null } = {}, businessProfileId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
-        const reservation = await this.prisma.reservation.findFirst({
-            where: { id: reservationId, businessProfileId },
-            include: { trip: { select: { id: true, businessProfileId: true } } },
+        if (!bookingId) throw _status(new Error('bookingId is required.'), 400);
+        const booking = await this.prisma.transitBooking.findFirst({
+            where: { id: bookingId, businessProfileId },
+            select: { id: true },
         });
-        if (!reservation) throw new Error('Reservation not found.');
-        if (reservation.trip && reservation.trip.businessProfileId !== businessProfileId) {
-            throw new Error('Reservation does not belong to this business.');
-        }
-        if (reservation.status === 'BOARDED') throw new Error('Passenger already boarded.');
-        if (reservation.status === 'CANCELLED') throw new Error('Reservation was cancelled.');
-        if (!['CONFIRMED', 'CHECKED_IN'].includes(reservation.status)) {
-            throw new Error('Passenger is not eligible for boarding.');
-        }
-
-        return this.prisma.reservation.update({
-            where: { id: reservationId },
-            data: { status: 'BOARDED' },
-        });
+        if (!booking) throw _status(new Error('Booking not found.'), 404);
+        const { boardByIdCheck } = require('../transitBoardingService');
+        return _withStatus(() => boardByIdCheck(this.prisma, { bookingId, businessProfileId, actorUserId, azamanId }));
     }
 
     // Get all manifests for a date

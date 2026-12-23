@@ -96,54 +96,70 @@ const _failOpen = (limiter) => (req, res, next) => {
     });
 };
 
-// ── Fail-SAFE wrapper (financial tier only) ─────────────────────────────────
+// ── Fail-SAFE wrapper (money tiers and the E2EE bundle tier) ────────────────
 // r15 follow-up: the financial tier previously shared the fail-open posture,
 // which DISABLED financial rate limiting entirely for as long as Redis was
 // unavailable (quota exhaustion lasted days in practice) — trade/withdraw/
 // escrow endpoints became unlimited for attackers. Protection of financial
 // endpoints must not be given up merely to keep availability: when the shared
-// store is unavailable, the financial limiter degrades to an IN-PROCESS memory
-// limiter with the same thresholds. That restores the per-instance bound
-// (N instances → N× the cap — the documented no-Redis posture) instead of an
-// unbounded window with NO protection at all.
-const _memoryFinancialLimiter = () => {
-    let cached = null;
-    return (opts) => {
-        if (!cached) {
-            // Same thresholds; explicitly memory store, no Redis store.
-            const { store, ...rest } = opts;
-            cached = rateLimit(rest);
-        }
-        return cached;
-    };
-};
-const _financialMemory = _memoryFinancialLimiter();
-const _failSafeFinancial = (limiter, opts) => (req, res, next) => {
-    const fallback = () => {
-        logger.warn('[RateLimit] Financial tier degrading to in-process memory limiter (Redis unavailable)');
-        _financialMemory(opts)(req, res, (err) => {
-            // The memory store cannot fail; any error here is a bug — fail open
-            // rather than 500 a financial request over our own protection bug.
+// store is unavailable, the limiter degrades to an IN-PROCESS memory limiter
+// with the same thresholds. That restores the per-instance bound (N instances
+// → N× the cap — the documented no-Redis posture) instead of an unbounded
+// window with NO protection at all.
+//
+// Each tier gets its own memory limiter, built from its own options. A shared
+// one would key one tier's requests with another's key generator and count
+// two tiers' requests against one counter. It is built here, when the module
+// loads: express-rate-limit expects its limiters to be created up front, not
+// during a request (it logs ERR_ERL_CREATED_IN_REQUEST_HANDLER otherwise).
+const _failSafe = (label, limiter, opts) => {
+    // Same thresholds; explicitly memory store, no Redis store.
+    const { store, ...memoryOpts } = opts;
+    const memory = rateLimit(memoryOpts);
+    return (req, res, next) => {
+        const fallback = () => {
+            logger.warn(`[RateLimit] ${label} tier degrading to in-process memory limiter (Redis unavailable)`);
+            memory(req, res, (err) => {
+                // The memory store cannot fail; any error here is a bug — fail
+                // open rather than 500 a request over our own protection bug.
+                if (err) {
+                    logger.error({ err: err.message }, `[RateLimit] ${label} memory limiter error — failing open`);
+                    return next();
+                }
+                next();
+            });
+        };
+        // Fast path: Redis already known erroring → memory limiter directly.
+        // (No _storeFactory guard: _redisErroring only becomes true through a
+        // real store error or the test hook, and when no Redis is configured
+        // at all the limiter is already memory-based — the fallback is
+        // equivalent.)
+        if (_redisErroring) return fallback();
+        limiter(req, res, (err) => {
             if (err) {
-                logger.error({ err: err.message }, '[RateLimit] Financial memory limiter error — failing open');
-                return next();
+                _redisErroring = true;
+                logger.warn({ err: err.message }, `[RateLimit] Store error — ${label} tier degrading to memory limiter`);
+                return fallback();
             }
             next();
         });
     };
-    // Fast path: Redis already known erroring → memory limiter directly.
-    // (No _storeFactory guard: _redisErroring only becomes true through a
-    // real store error or the test hook, and when no Redis is configured at
-    // all the limiter is already memory-based — the fallback is equivalent.)
-    if (_redisErroring) return fallback();
-    limiter(req, res, (err) => {
-        if (err) {
-            _redisErroring = true;
-            logger.warn({ err: err.message }, '[RateLimit] Store error — financial tier degrading to memory limiter');
-            return fallback();
-        }
-        next();
-    });
+};
+
+// ── One count per request ────────────────────────────────────────────────────
+// The route registry mounts several routers on one prefix (/api/admin,
+// /api/storefront, /api/business-os), each behind a limiter. A request that
+// fell through one router to the next passed the same limiter again and was
+// counted again: a request served by the last Business OS router used three
+// of the address's 60 general requests a minute (and, while the money limiter
+// sat on the whole prefix, two of the person's 10). Each limiter now counts a
+// request at most once, however many mounts it passes through.
+const COUNTED = Symbol('rateLimitCounted');
+const _countOnce = (name, limiter) => (req, res, next) => {
+    if (!req[COUNTED]) req[COUNTED] = new Set();
+    if (req[COUNTED].has(name)) return next();
+    req[COUNTED].add(name);
+    return limiter(req, res, next);
 };
 
 // Build the standard options for a limiter, attaching a Redis store (with a
@@ -158,25 +174,28 @@ const _opts = ({ windowMs, max, message, keyGenerator, prefix }) => ({
     ...(_storeFactory ? { store: _storeFactory(prefix) } : {}),
 });
 
-// ── AUTH: 5 requests per minute per IP (brute-force protection) ───────────────
-const authLimiter = _failOpen(rateLimit(_opts({
-    windowMs: 60_000,
-    max: 5,
-    prefix: 'rl:auth:',
-    message: 'Too many login attempts. Please wait 60 seconds before trying again.',
-})));
+// The underlying express-rate-limit instance of each tier, by tier name, so a
+// test can read how many times a key was counted (__hitsForTest).
+const _tiers = new Map();
+const _tier = (name, limiter) => {
+    _tiers.set(name, limiter);
+    return limiter;
+};
 
-// ── FINANCIAL: 10 requests per minute per USER (trade/withdraw/deposit) ───────
-// keyGenerator runs BEFORE `protect` sets req.user, so we inspect the JWT here
-// directly. r15 follow-up (bucket-poisoning fix): the claim is now VERIFIED
-// (signature + expiry, same JWT_SECRET `protect` enforces). The previous
-// unverified `jwt.decode` let ANY client forge an Authorization header naming
-// a victim's id and exhaust the victim's 10/min financial bucket — a targeted
+// ── Who a request is counted against ─────────────────────────────────────────
+// The signed-in person when the request carries a valid token, else the
+// address. keyGenerator runs BEFORE `protect` sets req.user, so the JWT is
+// checked here directly (adminBusinessScope, mounted ahead of most prefixes,
+// may already have verified it into req.user).
+// r15 follow-up (bucket-poisoning fix): the claim is VERIFIED (signature +
+// expiry, same JWT_SECRET `protect` enforces). The previous unverified
+// `jwt.decode` let ANY client forge an Authorization header naming a
+// victim's id and exhaust the victim's 10/min financial bucket — a targeted
 // denial-of-service on someone's withdrawals/trades/savings/escrow. A forged
 // or expired token now falls back to the attacker's own IP bucket, never the
 // claimed victim's.
 const jwt = require('jsonwebtoken');
-const _financialKey = (req, res) => {
+const _personKey = (req, res) => {
     if (req.user?.id) return `user_${req.user.id}`;
     const auth = req.headers.authorization || '';
     if (auth.startsWith('Bearer ')) {
@@ -192,22 +211,152 @@ const _financialKey = (req, res) => {
     return ipKeyGenerator(req.ip || req.socket?.remoteAddress || 'unknown');
 };
 
+// ── AUTH: 5 requests per minute per IP (brute-force protection) ───────────────
+// Password attempts only (login, the portals' session logins, register, SSO):
+// see src/routes/index.js mountAuth.
+const authLimiter = _countOnce('auth', _failOpen(_tier('auth', rateLimit(_opts({
+    windowMs: 60_000,
+    max: 5,
+    prefix: 'rl:auth:',
+    message: 'Too many login attempts. Please wait 60 seconds before trying again.',
+})))));
+
+// ── SESSION: 60 requests per minute per IP (restore, refresh, sign out) ──────
+// Restoring a portal session (each page load), refreshing the app's token and
+// signing out are not password attempts: the credential is the refresh token
+// itself, a random value no one can guess. They shared the 5-a-minute login
+// limiter, so the sixth page load in a minute was refused and the admin
+// signed out. They have their own bucket, at the general API rate; the login
+// limiter is kept for password attempts.
+const sessionLimiter = _countOnce('session', _failOpen(_tier('session', rateLimit(_opts({
+    windowMs: 60_000,
+    max: 60,
+    prefix: 'rl:session:',
+    message: 'Too many session requests. Please wait a moment and try again.',
+})))));
+
+// ── FINANCIAL: 10 requests per minute per USER (the person's own money) ──────
+// Wallet, trades, withdrawals, deposits, savings, escrow, and the payments a
+// customer makes from their wallet (a dine-in tab, an invoice).
 const financialOpts = _opts({
     windowMs: 60_000,
     max: 10,
     prefix: 'rl:fin:',
-    keyGenerator: _financialKey,
+    keyGenerator: _personKey,
     message: 'Too many financial requests. Please slow down.',
 });
-const financialLimiter = _failSafeFinancial(rateLimit(financialOpts), financialOpts);
+const financialLimiter = _countOnce('financial', _failSafe('Financial', _tier('financial', rateLimit(financialOpts)), financialOpts));
 
-// ── GENERAL API: 60 requests per minute per IP ───────────────────────────────
-const generalLimiter = _failOpen(rateLimit(_opts({
+// ── BUSINESS MONEY: 10 requests per minute per USER (a business's money) ─────
+// The Business OS requests that move a business's money: till sales and cash
+// closes, payroll, earned wage access, refunds, payouts, trip refunds (see
+// BUSINESS_OS_MONEY_ROUTES in src/routes/index.js). Same limit and keying as
+// the financial tier, in a bucket of its own: they shared the financial
+// bucket, so a cashier's sales used up the 10 a minute of their own wallet,
+// and the waiter's dine-in screen (all of /api/dine-in, reads included, sat
+// on that bucket) used up the till's. Fail-safe like the financial tier.
+const businessMoneyOpts = _opts({
+    windowMs: 60_000,
+    max: 10,
+    prefix: 'rl:bizfin:',
+    keyGenerator: _personKey,
+    message: 'Too many payment requests for this business. Please slow down.',
+});
+const businessMoneyLimiter = _countOnce('businessMoney', _failSafe('Business money', _tier('businessMoney', rateLimit(businessMoneyOpts)), businessMoneyOpts));
+
+// ── GENERAL API: 60 requests per minute per PERSON (per IP when signed out) ──
+// Counted against the signed-in person, like the money tiers; a request
+// without a valid token is counted against its address. It was counted per
+// address only, so everyone behind one address shared one 60: a restaurant
+// whose dashboard, kitchen screen and dine-in screen share the venue's
+// connection sends about 50 requests a minute between them with nobody
+// touching anything, and the next page load was refused.
+//
+// One address is still held to GENERAL_ADDRESS_CEILING requests a minute,
+// signed in or not, so that tokens from many accounts cannot multiply what
+// one address may send. The ceiling counts in each instance's memory (no
+// Redis store, so it adds no Redis command to every request; N instances →
+// N× the ceiling). It sets the standard rate-limit headers, so its 429
+// carries Retry-After; on a request it lets through, the person's limit runs
+// next and its headers replace the ceiling's, so the person's limit is the
+// one a client sees until the ceiling refuses.
+const GENERAL_ADDRESS_CEILING = 600;
+const _addressKey = (req) => ipKeyGenerator(req.ip || req.socket?.remoteAddress || 'unknown');
+const generalAddressCeiling = _tier('generalAddress', rateLimit({
+    windowMs: 60_000,
+    max: GENERAL_ADDRESS_CEILING,
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: _addressKey,
+    message: { success: false, message: 'Too many requests from this network. Please try again shortly.' },
+}));
+const generalPerPerson = _failOpen(_tier('general', rateLimit(_opts({
     windowMs: 60_000,
     max: 60,
     prefix: 'rl:gen:',
+    keyGenerator: _personKey,
     message: 'Rate limit exceeded. Please try again shortly.',
-})));
+}))));
+const generalLimiter = _countOnce('general', (req, res, next) => generalAddressCeiling(req, res, (err) => {
+    // The memory store cannot fail; any error here is a bug — fail open.
+    if (err) {
+        logger.error({ err: err.message }, '[RateLimit] General address ceiling error — failing open');
+    }
+    return generalPerPerson(req, res, next);
+}));
+
+// ── ONBOARDING: handle check, handle hold, referral code tries (14 Dec 2026) ──
+// Handle check and hold are called before anyone has an account, so they are
+// counted by network address. The check is called as a person types (after a
+// pause), so it gets room; the hold is one call per name chosen. Both stop
+// someone walking the whole name space to learn which handles exist.
+const handleCheckLimiter = _countOnce('handleCheck', _failOpen(_tier('handleCheck', rateLimit(_opts({
+    windowMs: 60_000,
+    max: 30,
+    prefix: 'rl:handle-check:',
+    keyGenerator: _addressKey,
+    message: 'One moment, then try again.',
+})))));
+const handleHoldLimiter = _countOnce('handleHold', _failOpen(_tier('handleHold', rateLimit(_opts({
+    windowMs: 60_000,
+    max: 10,
+    prefix: 'rl:handle-hold:',
+    keyGenerator: _addressKey,
+    message: 'One moment, then try again.',
+})))));
+// ── EARLY ACCESS: asking to be told when a locked feature opens (15 Dec 2026) ──
+// Called signed in or not, so it is counted by person when a valid token is
+// sent and by network address otherwise. 10 a minute is room for a person
+// choosing several features and not for filling the list with made-up contacts.
+const earlyAccessLimiter = _countOnce('earlyAccess', _failOpen(_tier('earlyAccess', rateLimit(_opts({
+    windowMs: 60_000,
+    max: 10,
+    prefix: 'rl:early-access:',
+    keyGenerator: _personKey,
+    message: 'One moment, then try again.',
+})))));
+// ── ACCOUNT DELETION: the one action that cannot be taken back (15 Dec 2026) ──
+// Every try counts, the password and code checks included, so the password
+// behind it cannot be guessed: 8 tries per person in 15 minutes.
+const accountDeletionLimiter = _countOnce('accountDeletion', _failOpen(_tier('accountDeletion', rateLimit(_opts({
+    windowMs: 15 * 60_000,
+    max: 8,
+    prefix: 'rl:account-deletion:',
+    keyGenerator: _personKey,
+    message: 'Too many tries. Please wait a few minutes.',
+})))));
+// A referral code: 5 FAILED tries per person in 10 minutes (a try that is
+// accepted is not counted), so a code cannot be guessed.
+const referralAttemptLimiter = _countOnce('referralAttempt', _failOpen(_tier('referralAttempt', rateLimit({
+    ..._opts({
+        windowMs: 10 * 60_000,
+        max: 5,
+        prefix: 'rl:referral-try:',
+        keyGenerator: _personKey,
+        message: 'Too many tries. Please wait a few minutes and try again.',
+    }),
+    skipSuccessfulRequests: true,
+}))));
 
 // ── E2EE BUNDLE CLAIM: 10 claims per 15 min per (claimant, target) pair ──────
 // r40.3 (audit P1 — OPK exhaustion): every successful GET /api/e2ee/keys/:userId
@@ -220,44 +369,9 @@ const generalLimiter = _failOpen(rateLimit(_opts({
 // r40.4 (audit P2 — fail-open was unsafe): OPKs are a CONSUMPTIVE
 // cryptographic resource — during a Redis outage, fail-open meant a
 // conversation peer could drain a victim's OPK pool without any rate bound.
-// This limiter is now FAIL-SAFE (same posture as the financial tier): a
-// store error degrades to an in-process memory limiter with identical
-// thresholds (per-instance bound) instead of unlimited claims.
-// r40.4: dedicated fail-safe machinery for the bundle tier. It must NOT
-// share the financial tier's cached memory limiter — the financial fallback
-// singleton is built from FINANCIAL options (window/keying), and reusing it
-// would key bundle claims with the financial key generator (or vice versa).
-const _memoryBundleLimiter = (() => {
-    let cached = null;
-    return (opts) => {
-        if (!cached) {
-            const { store, ...rest } = opts;
-            cached = rateLimit(rest);
-        }
-        return cached;
-    };
-})();
-const _failSafeBundle = (limiter, opts) => (req, res, next) => {
-    const fallback = () => {
-        logger.warn('[RateLimit] E2EE bundle tier degrading to in-process memory limiter (Redis unavailable)');
-        _memoryBundleLimiter(opts)(req, res, (err) => {
-            if (err) {
-                logger.error({ err: err.message }, '[RateLimit] E2EE bundle memory limiter error — failing open');
-                return next();
-            }
-            next();
-        });
-    };
-    if (_redisErroring) return fallback();
-    limiter(req, res, (err) => {
-        if (err) {
-            _redisErroring = true;
-            logger.warn({ err: err.message }, '[RateLimit] Store error — E2EE bundle tier degrading to memory limiter');
-            return fallback();
-        }
-        next();
-    });
-};
+// This limiter is FAIL-SAFE (same posture as the money tiers): a store error
+// degrades to an in-process memory limiter with identical thresholds
+// (per-instance bound) instead of unlimited claims.
 const e2eeBundleOpts = _opts({
     windowMs: 15 * 60_000,
     max: 10,
@@ -265,34 +379,97 @@ const e2eeBundleOpts = _opts({
     keyGenerator: (req) => `pair_${req.user?.id ?? 'anon'}_${req.params?.userId ?? 'x'}`,
     message: 'Too many key bundle requests for this user. Please wait before retrying.',
 });
-const e2eeBundleLimiter = _failSafeBundle(rateLimit(e2eeBundleOpts), e2eeBundleOpts);
+const e2eeBundleLimiter = _countOnce('e2eeBundle', _failSafe('E2EE bundle', _tier('e2eeBundle', rateLimit(e2eeBundleOpts)), e2eeBundleOpts));
+
+// ── RIDE SEAT HOLDS: 20 per 10 minutes per person ─────────────────────────────
+// A seat hold keeps seats from everyone else for a few minutes, so holding
+// is bounded per person (a passenger picking seats needs a handful). FAIL-SAFE
+// like the money tiers: a store error degrades to an in-process limiter with
+// the same bound instead of unlimited holds. The per-trip cap on fresh holds
+// is in services/transitSeatHoldService.
+const seatHoldOpts = _opts({
+    windowMs: 10 * 60_000,
+    max: 20,
+    prefix: 'rl:seat-hold:',
+    keyGenerator: _personKey,
+    message: 'Too many seat holds. Please wait a few minutes, or book the seats you have.',
+});
+const seatHoldLimiter = _countOnce('seatHold', _failSafe('Seat hold', _tier('seatHold', rateLimit(seatHoldOpts)), seatHoldOpts));
+
+// ── RIDE COUNTER WALLET HOLDS: per agent and per passenger ───────────────────
+// A counter agent holds seats in a passenger's name (AZM-ID) and the
+// passenger is notified, so it is bounded twice: 30 per 10 minutes per agent,
+// and 5 per 10 minutes per passenger whoever the agent is. FAIL-SAFE like the
+// seat holds. The per-trip cap is in services/transitSeatHoldService.
+const counterHoldAgentOpts = _opts({
+    windowMs: 10 * 60_000,
+    max: 30,
+    prefix: 'rl:counter-hold-agent:',
+    keyGenerator: _personKey,
+    message: 'Too many seats held for passengers from this account. Please wait a few minutes.',
+});
+const counterHoldAgentLimiter = _countOnce('counterHoldAgent', _failSafe('Counter hold (agent)', _tier('counterHoldAgent', rateLimit(counterHoldAgentOpts)), counterHoldAgentOpts));
+const _passengerKey = (req) => {
+    const id = String((req.body && req.body.azamanId) || '').trim().toUpperCase().replace(/\s+/g, '');
+    return `azm_${id.slice(0, 32) || 'none'}`;
+};
+const counterHoldPassengerOpts = _opts({
+    windowMs: 10 * 60_000,
+    max: 5,
+    prefix: 'rl:counter-hold-passenger:',
+    keyGenerator: _passengerKey,
+    message: 'Seats have been held for this passenger too often just now. Please wait a few minutes, or sell for cash.',
+});
+const counterHoldPassengerLimiter = _countOnce('counterHoldPassenger', _failSafe('Counter hold (passenger)', _tier('counterHoldPassenger', rateLimit(counterHoldPassengerOpts)), counterHoldPassengerOpts));
 
 // ── WEBHOOK: 30 requests per minute per IP (payment provider callbacks) ───────
-const webhookLimiter = _failOpen(rateLimit(_opts({
+const webhookLimiter = _countOnce('webhook', _failOpen(_tier('webhook', rateLimit(_opts({
     windowMs: 60_000,
     max: 30,
     prefix: 'rl:hook:',
     message: 'Webhook rate limit exceeded.',
-})));
+})))));
 
 // ── STRICT: 3 requests per minute (account deletion, security changes) ────────
-const strictLimiter = _failOpen(rateLimit(_opts({
+const strictLimiter = _countOnce('strict', _failOpen(_tier('strict', rateLimit(_opts({
     windowMs: 60_000,
     max: 3,
     prefix: 'rl:strict:',
     message: 'This action is rate-limited for security. Please wait.',
-})));
+})))));
 
 // Test hook: force the Redis-erroring state to prove the financial tier's
 // degraded (memory-limiter) behavior without needing a real failing Redis.
 const __setRedisErroringForTest = (v) => { _redisErroring = v === true; };
 
+// Test hook: how many requests a tier has counted against a key in the
+// current window (0 when none).
+const __hitsForTest = async (tier, key) => {
+    const limiter = _tiers.get(tier);
+    if (!limiter) throw new Error(`No rate-limit tier named ${tier}`);
+    const info = await limiter.getKey(key);
+    return info?.totalHits ?? 0;
+};
+
 module.exports = {
     __setRedisErroringForTest,
+    __hitsForTest,
+    TIERS: Object.freeze([..._tiers.keys()]),
+    GENERAL_ADDRESS_CEILING,
     authLimiter,
+    sessionLimiter,
     financialLimiter,
+    businessMoneyLimiter,
     generalLimiter,
+    handleCheckLimiter,
+    handleHoldLimiter,
+    earlyAccessLimiter,
+    accountDeletionLimiter,
+    referralAttemptLimiter,
     webhookLimiter,
     strictLimiter,
     e2eeBundleLimiter,
+    seatHoldLimiter,
+    counterHoldAgentLimiter,
+    counterHoldPassengerLimiter,
 };

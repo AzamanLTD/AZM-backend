@@ -44,10 +44,10 @@ run('r32 C — employee feedback read tenancy (real PostgreSQL)', () => {
 
         // Same-business feedback in A, and feedback in B.
         await db.employeeFeedback.create({
-            data: { businessProfileId: bizA.id, giverEmployeeId: empA2.id, receiverEmployeeId: empA1.id, givenByUserId: extraUserA.id, receivedByUserId: ownerA.id, rating: 5, tags: [], periodStart: new Date(), periodEnd: new Date() },
+            data: { businessProfileId: bizA.id, giverEmployeeId: empA2.id, receiverEmployeeId: empA1.id, givenByUserId: extraUserA.id, receivedByUserId: ownerA.id, rating: 5, tags: [], isAnonymous: false, periodStart: new Date(), periodEnd: new Date() },
         });
         await db.employeeFeedback.create({
-            data: { businessProfileId: bizB.id, giverEmployeeId: empB2.id, receiverEmployeeId: empB1.id, givenByUserId: extraUserB.id, receivedByUserId: ownerB.id, rating: 1, tags: [], periodStart: new Date(), periodEnd: new Date() },
+            data: { businessProfileId: bizB.id, giverEmployeeId: empB2.id, receiverEmployeeId: empB1.id, givenByUserId: extraUserB.id, receivedByUserId: ownerB.id, rating: 1, tags: [], isAnonymous: false, periodStart: new Date(), periodEnd: new Date() },
         });
 
         const svc = new EmployeeFeedbackService(db);
@@ -71,7 +71,7 @@ run('r32 C — employee feedback read tenancy (real PostgreSQL)', () => {
         const empB1 = await mkEmp(bizB, ownerB);
         const giverB = await mkEmp(bizB, await db.user.create({ data: { username: `fbgiver_${++seq}`, email: `fbgiver_${seq}@test.com`, password: 'x', azamanId: `AZM-FBG-${seq}` } }));
         await db.employeeFeedback.create({
-            data: { businessProfileId: bizB.id, giverEmployeeId: giverB.id, receiverEmployeeId: empB1.id, givenByUserId: giverB.userId, receivedByUserId: ownerB.id, rating: 1, tags: [], periodStart: new Date(), periodEnd: new Date() },
+            data: { businessProfileId: bizB.id, giverEmployeeId: giverB.id, receiverEmployeeId: empB1.id, givenByUserId: giverB.userId, receivedByUserId: ownerB.id, rating: 1, tags: [], isAnonymous: false, periodStart: new Date(), periodEnd: new Date() },
         });
 
         const svc = new EmployeeFeedbackService(db);
@@ -99,7 +99,7 @@ run('r32 C — employee feedback read tenancy (real PostgreSQL)', () => {
         const empA1 = await db.businessEmployee.create({ data: { businessProfileId: bizA.id, userId: ownerA.id, role: 'STAFF', permissions: [] } });
         const empB1 = await db.businessEmployee.create({ data: { businessProfileId: bizB.id, userId: ownerB.id, role: 'STAFF', permissions: [] } });
         await db.employeeFeedback.create({
-            data: { businessProfileId: bizA.id, giverEmployeeId: empA1.id, receiverEmployeeId: empB1.id, givenByUserId: ownerA.id, receivedByUserId: ownerB.id, rating: 4, tags: [], periodStart: new Date(), periodEnd: new Date() },
+            data: { businessProfileId: bizA.id, giverEmployeeId: empA1.id, receiverEmployeeId: empB1.id, givenByUserId: ownerA.id, receivedByUserId: ownerB.id, rating: 4, tags: [], isAnonymous: false, periodStart: new Date(), periodEnd: new Date() },
         });
 
         const svc = new EmployeeFeedbackService(db);

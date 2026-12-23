@@ -16,6 +16,8 @@
 const logger = require('../src/config/logger');
 const { protect } = require('./authMiddleware');
 const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
+const { findOwnedBusiness } = require('../services/ownedBusiness');
+const { requestedBusinessIdOf, resolveSelectedBusiness, findActiveEmployment } = require('../services/businessSelection');
 
 const APPEAL_EMAIL = process.env.APPEAL_EMAIL || 'support@azaman.me';
 
@@ -52,21 +54,24 @@ const establishBusinessRequestContext = async (req, res, next) => {
             });
             isBusinessOwner = Boolean(scopedBusiness);
         } else {
-            const ownedBusiness = await prisma.businessProfile.findFirst({
-                where: { userId },
-                select: { id: true },
-            });
+            const ownedBusiness = await findOwnedBusiness(prisma, userId, { select: { id: true } });
             if (ownedBusiness) {
                 businessProfileId = ownedBusiness.id;
                 isBusinessOwner = true;
             }
         }
 
-        if (!businessProfileId) {
-            const employee = await prisma.businessEmployee.findFirst({
-                where: { userId, status: 'ACTIVE' },
-                select: { businessProfileId: true },
-            });
+        // A person who works across businesses names the one they act on
+        // (x-azaman-business). Honoured only for an owned or ACTIVE-employed
+        // business; any other id leaves no context, and requirePermission
+        // refuses the request.
+        const requested = requestedBusinessIdOf(req);
+        if (requested && !req.adminBusinessScope?.businessProfileId) {
+            const selected = await resolveSelectedBusiness(prisma, userId, requested);
+            businessProfileId = selected ? selected.businessProfileId : null;
+            isBusinessOwner = Boolean(selected && selected.isBusinessOwner);
+        } else if (!businessProfileId) {
+            const employee = await findActiveEmployment(prisma, userId, { select: { businessProfileId: true } });
             businessProfileId = employee?.businessProfileId || null;
         }
 

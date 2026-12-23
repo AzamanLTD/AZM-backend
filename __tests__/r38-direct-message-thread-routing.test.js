@@ -43,7 +43,7 @@ run('r38/P1 — staff thread routing (participantA is never the customer)', () =
         owner = A.owner;
         staffUser = await seedUser(db);
         await db.businessEmployee.create({
-            data: { businessProfileId: A.biz.id, userId: staffUser.id, role: 'STAFF', status: 'ACTIVE', permissions: [] },
+            data: { businessProfileId: A.biz.id, userId: staffUser.id, role: 'STAFF', status: 'ACTIVE', permissions: ['customers.messages'] },
         });
         customer = await seedUser(db);
         otherUser = await seedUser(db);

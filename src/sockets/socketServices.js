@@ -19,6 +19,7 @@ const WebRTCSocketService = require('../../services/webrtcSocketService');
 const { setSocketIO: setBusinessNotificationSocketIO } = require('../../services/bizNotificationService');
 const { setSocketIO: setEscrowSocketIO } = require('../../services/escrowService');
 const { attachFinancialCorrelation } = require('./financialCorrelation');
+const { setLiveIO } = require('./liveChannels');
 
 const vendorStatus = new Map();
 
@@ -34,6 +35,8 @@ function createSocketServices(io, prisma, app) {
     // Refund convergence is emitted by the canonical escrow financial service
     // after its atomic transaction commits.
     setEscrowSocketIO(io);
+    // Kitchen, dine-in tab, table and trip rooms (src/sockets/liveChannels.js).
+    setLiveIO(io);
 
     const tradeSocketService = new TradeSocketService(io, prisma);
     const chatSocketService = new ChatSocketService(io, prisma);

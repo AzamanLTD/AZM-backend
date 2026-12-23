@@ -50,7 +50,7 @@ describe('r25: fundEscrow refuses a ledger exact replay inside a won funding cla
             user: {
                 updateMany: jest.fn().mockResolvedValue({ count: debitCount }),
                 update: jest.fn().mockResolvedValue({}),
-                findUnique: jest.fn().mockResolvedValue({ availableBalance: 500 }),
+                findUnique: jest.fn().mockResolvedValue({ kycStatus: 'VERIFIED', availableBalance: 500 }),
             },
             systemProfitFees: {
                 upsert: jest.fn().mockResolvedValue({}),

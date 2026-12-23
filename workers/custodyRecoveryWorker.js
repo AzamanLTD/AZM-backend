@@ -62,7 +62,7 @@ class CustodyRecoveryWorker {
         for (const bucket of ['reserving', 'submitted', 'reconciliations']) {
             for (const r of results[bucket] || []) {
                 if (quarantineActions.has(r.action)) {
-                    this.io.emit('admin_alert', {
+                    this.io.to('admin_ops_room').emit('admin_alert', {
                         type: 'CUSTODY_EXECUTION_QUARANTINED',
                         executionId: r.executionId,
                         status: r.status,
@@ -71,7 +71,7 @@ class CustodyRecoveryWorker {
                     });
                 }
                 if (refundActions.has(r.action)) {
-                    this.io.emit('admin_alert', {
+                    this.io.to('admin_ops_room').emit('admin_alert', {
                         type: 'CUSTODY_EXECUTION_REFUNDED',
                         executionId: r.executionId,
                         status: r.status,

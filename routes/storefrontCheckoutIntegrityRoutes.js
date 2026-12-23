@@ -4,17 +4,58 @@ const { Prisma } = require('@prisma/client');
 const router = require('express').Router();
 const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
-const {
-  validateConfiguredProduct,
-  configuredUnitPrice,
-  normalizedSelection,
-} = require('../services/storefrontProductConfigurationService');
+// A customer's own orders never include a till sale: old ones carry the
+// cashier's id, and they are not the cashier's purchases.
+const { excludingTillOrders } = require('../src/lib/tillOrder');
+const { validateConfiguredProduct } = require('../services/storefrontProductConfigurationService');
+const { priceConfiguredLine } = require('../services/storefrontCheckoutLines');
 const {
   scopedIdempotencyKey,
   checkoutFingerprint,
   orderFingerprint,
   findExistingByScopedKey,
 } = require('../utils/storefrontOrderIdentity');
+// Sold-out (86'd) dishes and dishes outside their section's serving window
+// are refused with a typed code before any order is written.
+const { findOrderRefusal, sendOrderRefusal } = require('../services/menuAvailabilityService');
+// Promotions: chosen (code or automatic) before the order is written, applied
+// atomically once its line prices are final (services/promotionService).
+const promotionService = require('../services/promotionService');
+// Holiday closures the owner recorded refuse an online order while every
+// branch is closed (services/storeClosureService).
+const { findClosureRefusal, sendClosureRefusal } = require('../services/storeClosureService');
+const { priceConfiguredGhsLine } = require('../services/storefrontCheckoutLines');
+const priceService = require('../services/businessPriceService');
+const ghsStoreEscrow = require('../services/ghsStoreEscrowService');
+const shopFulfilment = require('../services/shopFulfilmentService');
+
+// A cedi cart paid under ESCROW gets its cedi escrow once the order's final
+// (discounted) amount is known. Returns { order } or { refusal }; a refusal
+// withdraws the unpaid order (its stock hold is given back by the release
+// trigger) so nothing is left half-made.
+async function attachCediEscrow(prisma, order, { customerId, paymentMode, logger }) {
+  if (!order || order.currency !== 'GHS' || order.escrowId) return { order };
+  if (String(paymentMode || 'DIRECT').toUpperCase() !== 'ESCROW') return { order };
+  if (order.status !== 'AWAITING_PAYMENT') return { order };
+  try {
+    const { escrow, ticketId } = await ghsStoreEscrow.createGhsEscrowForOrder(prisma, { orderId: order.id, customerId });
+    order.escrowId = escrow.id;
+    order.ticketId = ticketId;
+    order.escrow = escrow;
+    return { order };
+  } catch (err) {
+    logger?.warn?.({ err, orderId: order.id }, 'Cedi escrow could not be created; unpaid order withdrawn');
+    // Withdrawn whether or not a promotion was applied (the customer has not
+    // paid; the promotion's use stays counted, as for any cancelled order).
+    // The idempotency key is released so a retry is a fresh checkout.
+    await prisma.businessOrder.updateMany({
+      where: { id: order.id, status: 'AWAITING_PAYMENT', escrowId: null },
+      data: { status: 'CANCELLED', cancelledAt: new Date(), idempotencyKey: null, idempotencyRequestHash: null },
+    });
+    const status = err?.code === 'NATIVE_GHS_PURCHASE_DISABLED' ? 503 : 409;
+    return { refusal: { status, code: err?.code || 'CEDI_ESCROW_FAILED', message: err?.message || 'The cedi payment could not be prepared. Nothing was charged.' } };
+  }
+}
 
 const ORDER_STATUSES = new Set([
   'AWAITING_PAYMENT', 'PAID', 'DELIVERED', 'COMPLETED', 'DISPUTED', 'REFUNDED', 'CANCELLED',
@@ -79,85 +120,13 @@ function persistenceFailure(res, originalStatus, originalJson, logger, err) {
   });
 }
 
-async function finalizeConfiguredCheckout(prisma, order, preparedItems, paymentMode, logger) {
-  if (!order?.id || !Array.isArray(preparedItems) || preparedItems.length === 0) return order;
-
-  const currentItems = Array.isArray(order.items) ? order.items : [];
-  const configuredTotals = preparedItems.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0);
-  const baseTotals = currentItems.reduce((sum, item) => sum + Number(item.unitPrice || 0) * Number(item.quantity || 0), 0);
-  const revenueAdjustments = new Map();
-
-  const updated = await prisma.$transaction(async tx => {
-    for (let index = 0; index < currentItems.length && index < preparedItems.length; index += 1) {
-      const returnedItem = currentItems[index];
-      const prepared = preparedItems[index];
-      const lineTotal = Number((prepared.unitPrice * prepared.quantity).toFixed(6));
-      const baseLineTotal = Number((Number(returnedItem.unitPrice || 0) * Number(returnedItem.quantity || 0)).toFixed(6));
-      const delta = Number((lineTotal - baseLineTotal).toFixed(6));
-      if (delta !== 0) revenueAdjustments.set(prepared.productId, (revenueAdjustments.get(prepared.productId) || 0) + delta);
-
-      await tx.$executeRaw`
-        UPDATE "BusinessOrderItem"
-        SET "unitPrice" = ${prepared.unitPrice},
-            "lineTotal" = ${lineTotal},
-            variants = ${JSON.stringify(prepared.selection)}::jsonb
-        WHERE id = ${returnedItem.id}
-          AND "orderId" = ${order.id}
-      `;
-
-      returnedItem.unitPrice = prepared.unitPrice;
-      returnedItem.lineTotal = lineTotal;
-      returnedItem.variants = prepared.selection;
-    }
-
-    const authoritativeTotal = Number(configuredTotals.toFixed(6));
-    await tx.$executeRaw`
-      UPDATE "BusinessOrder"
-      SET "amountUsdc" = ${authoritativeTotal}
-      WHERE id = ${order.id}
-    `;
-    order.amountUsdc = authoritativeTotal;
-
-    for (const [productId, delta] of revenueAdjustments.entries()) {
-      await tx.businessProduct.updateMany({
-        where: { id: productId },
-        data: { totalRevenue: { increment: delta } },
-      });
-    }
-
-    if (String(paymentMode || 'DIRECT').toUpperCase() === 'ESCROW') {
-      let feePct = null;
-      const settings = await tx.globalSettings.findUnique({ where: { id: 1 }, select: { smartEscrowFeePct: true } });
-      if (settings?.smartEscrowFeePct != null) feePct = Number(settings.smartEscrowFeePct);
-      if (!Number.isFinite(feePct)) feePct = 0.01;
-      const feeUsdc = Number((authoritativeTotal * feePct).toFixed(6));
-      if (order.escrow?.id) {
-        await tx.$executeRaw`
-          UPDATE "SmartEscrow"
-          SET "amountUsdc" = ${authoritativeTotal},
-              "feeUsdc" = ${feeUsdc}
-          WHERE id = ${order.escrow.id}
-        `;
-        order.escrow.amountUsdc = authoritativeTotal;
-        order.escrow.feeUsdc = feeUsdc;
-      }
-      if (order.ticketId) {
-        await tx.$executeRaw`
-          UPDATE "Ticket"
-          SET "targetAmount" = ${authoritativeTotal}
-          WHERE id = ${order.ticketId}
-        `;
-      }
-    }
-
-    return order;
-  });
-
-  if (configuredTotals !== baseTotals) {
-    logger?.info?.({ orderId: updated.id, baseTotals, configuredTotals }, 'Storefront checkout amount reconciled from authoritative product configuration');
-  }
-  return updated;
-}
+// Pricing a configured cart (base price + chosen options, exact decimals),
+// recording the chosen options on each line and holding tracked stock all
+// happen in the legacy handler's own transaction (routes/storefrontRoutes.js,
+// services/storefrontCheckoutLines.js). This boundary used to re-price the
+// committed order afterwards in a second transaction, in JS numbers; an order
+// could then be left at the base price if that second step failed. It now
+// only refuses an invalid selection early and owns the durable identity.
 
 router.post('/:businessProfileId/checkout', protect, protectActive, async (req, res, next) => {
   try {
@@ -178,35 +147,9 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
       return res.status(400).json({ success: false, message: 'All items must have a productId.' });
     }
 
-    const products = await prisma.businessProduct.findMany({
-      where: { id: { in: productIds }, businessProfileId, isActive: true, isAvailable: true },
-      select: { id: true, priceUsdc: true, variants: true, modifierGroups: true },
-    });
-    const productMap = new Map(products.map(product => [product.id, product]));
-    const preparedItems = [];
-
-    for (const item of body.items) {
-      const product = productMap.get(item.productId);
-      if (!product) {
-        return res.status(404).json({ success: false, message: `Product ${item.productId} not available.` });
-      }
-
-      const quantity = Number(item.quantity);
-      if (!Number.isInteger(quantity) || quantity < 1 || quantity > 1000) {
-        return res.status(400).json({ success: false, message: `Invalid quantity for product ${item.productId}.` });
-      }
-
-      const validation = validateConfiguredProduct(product, item.variants);
-      if (validation.error) return res.status(400).json({ success: false, message: validation.error });
-
-      preparedItems.push({
-        productId: product.id,
-        quantity,
-        unitPrice: configuredUnitPrice(product, item.variants),
-        selection: normalizedSelection(product, item.variants),
-      });
-    }
-
+    // A replay is answered before the menu checks: a retry of a checkout
+    // that already succeeded must get its order back even if a dish has
+    // since sold out or its serving window closed.
     const clientKey = body.idempotencyKey == null ? null : String(body.idempotencyKey).trim();
     const idempotencyKey = clientKey ? scopedIdempotencyKey(businessProfileId, userId, clientKey) : null;
     const requestHash = checkoutFingerprint(body);
@@ -219,6 +162,19 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
         }
         try {
           const order = await prisma.businessOrder.findUnique({ where: { id: existing.id }, include: { items: true, escrow: true } });
+          const promoted = await promotionService.completeReplayedPromotion(prisma, {
+            order, code: body.promotionCode, customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
+          });
+          if (promoted.refusal) {
+            return res.status(promoted.refusal.status).json({ success: false, code: promoted.refusal.code, message: promoted.refusal.message });
+          }
+          // A replay of a cedi cart whose escrow step did not finish.
+          const paid = await attachCediEscrow(prisma, promoted.order || order, {
+            customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
+          });
+          if (paid.refusal) {
+            return res.status(paid.refusal.status).json({ success: false, code: paid.refusal.code, message: paid.refusal.message });
+          }
           await attachVariantSnapshots(prisma, order);
           return res.status(200).json({ success: true, data: { order, idempotent: true } });
         } catch (err) {
@@ -227,8 +183,79 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
       }
     }
 
+    if (sendOrderRefusal(res, await findOrderRefusal(prisma, { businessProfileId, productIds }))) return undefined;
+    if (sendClosureRefusal(res, await findClosureRefusal(prisma, { businessProfileId }))) return undefined;
+
+    const cedi = body.currency != null && String(body.currency).trim().toUpperCase() === 'GHS';
+    const products = await prisma.businessProduct.findMany({
+      where: { id: { in: productIds }, businessProfileId, isActive: true, isAvailable: true },
+      select: { id: true, name: true, priceUsdc: true, variants: true, modifierGroups: true },
+    });
+    const productMap = new Map(products.map(product => [product.id, product]));
+    // A product priced only in cedis has no USDC price (priceUsdc NULL). This
+    // checkout charges USDC, so it refuses such an item with a typed code
+    // rather than charging 0, its options alone, or a converted figure. The
+    // select above always returns the column, so a missing price is NULL.
+    // A cedi cart (currency 'GHS') is priced in cedis instead; the handler
+    // (routes/storefrontRoutes.js) refuses any line with no cedi figure.
+    const ghsPrices = cedi
+      ? await priceService.resolveEffectiveGhsPrices(prisma, products.map(product => product.id))
+      : null;
+    const noUsdc = cedi ? [] : products.filter(product => product.priceUsdc === null);
+    if (noUsdc.length > 0) {
+      return res.status(422).json({
+        success: false,
+        code: 'USDC_PRICE_UNAVAILABLE',
+        message: 'Some items are priced in cedis only and cannot be paid in USDC here.',
+        productIds: noUsdc.map(product => product.id),
+      });
+    }
+
+    const preparedItems = [];
+    for (const item of body.items) {
+      const product = productMap.get(item.productId);
+      if (!product) {
+        return res.status(404).json({ success: false, message: `Product ${item.productId} not available.` });
+      }
+
+      const quantity = Number(item.quantity);
+      if (!Number.isInteger(quantity) || quantity < 1 || quantity > 1000) {
+        return res.status(400).json({ success: false, message: `Invalid quantity for product ${item.productId}.` });
+      }
+
+      const validation = validateConfiguredProduct(product, item.variants);
+      if (validation.error) return res.status(400).json({ success: false, code: 'INVALID_PRODUCT_OPTIONS', message: validation.error });
+
+      // Priced exactly as the order's own lines will be (base price plus the
+      // chosen options, Decimal), so the promotion chosen here is judged on
+      // the figures the customer is charged.
+      if (cedi) {
+        const base = ghsPrices.get(product.id);
+        // No cedi price: left to the handler, which names every such product.
+        if (!base) continue;
+        const ghsLine = priceConfiguredGhsLine(product, item.variants, quantity, base.amountExact);
+        if (ghsLine.error) continue;
+        preparedItems.push({ productId: product.id, quantity, unitPrice: ghsLine.unitPriceGhs });
+        continue;
+      }
+      const line = priceConfiguredLine(product, item.variants, quantity);
+      if (line.error) return res.status(400).json({ success: false, code: line.code, message: line.error });
+      preparedItems.push({ productId: product.id, quantity, unitPrice: line.unitPrice });
+    }
+
+    const promotionCodeSent = body.promotionCode != null && String(body.promotionCode).trim() !== '';
+    let promotionChoice = null;
+    try {
+      promotionChoice = await promotionService.selectPromotion(prisma, {
+        businessProfileId, customerId: userId, code: body.promotionCode, items: preparedItems,
+        currency: cedi ? 'GHS' : 'USDC',
+      });
+    } catch (err) {
+      if (!(err instanceof promotionService.PromotionError)) throw err;
+      return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+    }
+
     req.body = { ...body, ...(idempotencyKey ? { idempotencyKey } : {}) };
-    req._storefrontConfiguredItems = preparedItems;
 
     let statusCode = 200;
     const originalStatus = res.status.bind(res);
@@ -248,6 +275,20 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
             }
             try {
               const order = await prisma.businessOrder.findUnique({ where: { id: existing.id }, include: { items: true, escrow: true } });
+              const promoted = await promotionService.completeReplayedPromotion(prisma, {
+                order, code: body.promotionCode, customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
+              });
+              if (promoted.refusal) {
+                originalStatus(promoted.refusal.status);
+                return originalJson({ success: false, code: promoted.refusal.code, message: promoted.refusal.message });
+              }
+              const paid = await attachCediEscrow(prisma, promoted.order || order, {
+                customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
+              });
+              if (paid.refusal) {
+                originalStatus(paid.refusal.status);
+                return originalJson({ success: false, code: paid.refusal.code, message: paid.refusal.message });
+              }
               await attachVariantSnapshots(prisma, order);
               originalStatus(200);
               return originalJson({ success: true, data: { order, idempotent: true } });
@@ -269,16 +310,35 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
             `;
           }
 
-          const returnedItems = Array.isArray(order.items) ? order.items : [];
-          const configuredOrder = await finalizeConfiguredCheckout(
-            prisma,
+          // The discount is worked out on the lines the order was committed
+          // with: the server's own price for each product and chosen options
+          // (services/storefrontCheckoutLines.js), the same figures the
+          // customer is charged. The cart's priced lines are only the
+          // fallback if the order came back without its lines.
+          const committedLines = promotionService.orderPromotionLines(order);
+          const promoted = await promotionService.applyCheckoutPromotion(prisma, {
             order,
-            req._storefrontConfiguredItems,
-            body.paymentMode,
-            req.app.get('logger'),
-          );
-
-          if (configuredOrder?.items) payload.data.order = configuredOrder;
+            choice: promotionChoice,
+            codeSent: promotionCodeSent,
+            customerId: userId,
+            items: committedLines.length > 0 ? committedLines : preparedItems,
+            paymentMode: body.paymentMode,
+            logger: req.app.get('logger'),
+          });
+          if (promoted.refusal) {
+            originalStatus(promoted.refusal.status);
+            return originalJson({ success: false, code: promoted.refusal.code, message: promoted.refusal.message });
+          }
+          if (promoted.order) payload.data.order = promoted.order;
+          const paid = await attachCediEscrow(prisma, payload.data.order, {
+            customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
+          });
+          if (paid.refusal) {
+            originalStatus(paid.refusal.status);
+            return originalJson({ success: false, code: paid.refusal.code, message: paid.refusal.message });
+          }
+          // The staff buzz, now the amount is final (after the promotion).
+          shopFulfilment.announceNewOrder(payload.data.order);
         }
       } catch (err) {
         return persistenceFailure(res, originalStatus, originalJson, req.app.get('logger'), err);
@@ -329,6 +389,9 @@ router.post('/:businessProfileId/order', protect, protectActive, async (req, res
         return res.status(200).json({ success: true, data: { order, idempotent: true } });
       }
     }
+
+    if (sendOrderRefusal(res, await findOrderRefusal(prisma, { businessProfileId, productIds: [body.productId] }))) return undefined;
+    if (sendClosureRefusal(res, await findClosureRefusal(prisma, { businessProfileId }))) return undefined;
 
     req.body = { ...body, ...(idempotencyKey ? { idempotencyKey } : {}) };
 
@@ -391,6 +454,7 @@ router.get('/me/orders', protect, protectActive, async (req, res, next) => {
 
     const where = {
       customerId: req.user.id,
+      ...excludingTillOrders(),
       ...(status ? { status } : {}),
       ...(cursor ? { OR: [{ createdAt: { lt: cursor.createdAt } }, { createdAt: cursor.createdAt, id: { lt: cursor.id } }] } : {}),
     };
@@ -413,7 +477,7 @@ router.get('/me/orders/:orderId', protect, protectActive, async (req, res, next)
   try {
     const prisma = req.app.get('prisma');
     const order = await prisma.businessOrder.findFirst({
-      where: { id: req.params.orderId, customerId: req.user.id },
+      where: { id: req.params.orderId, customerId: req.user.id, ...excludingTillOrders() },
       include: { items: true, escrow: true, ticket: true, businessProfile: { select: { id: true, businessName: true, category: true, logoUrl: true } } },
     });
     if (!order) return res.status(404).json({ success: false, message: 'Order not found.' });
@@ -430,9 +494,10 @@ router.get('/:businessProfileId/orders', protect, protectActive, async (req, res
     const { businessProfileId } = req.params;
     const take = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 50);
     const skip = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+    const where = { businessProfileId, customerId: req.user.id, ...excludingTillOrders() };
     const [orders, total] = await Promise.all([
-      prisma.businessOrder.findMany({ where: { businessProfileId, customerId: req.user.id }, include: { items: true, escrow: true }, orderBy: { createdAt: 'desc' }, take, skip }),
-      prisma.businessOrder.count({ where: { businessProfileId, customerId: req.user.id } }),
+      prisma.businessOrder.findMany({ where, include: { items: true, escrow: true }, orderBy: { createdAt: 'desc' }, take, skip }),
+      prisma.businessOrder.count({ where }),
     ]);
     await attachVariantSnapshotsToOrders(prisma, orders);
     return res.json({ success: true, data: { orders, total, hasMore: skip + orders.length < total } });
@@ -444,7 +509,7 @@ router.get('/:businessProfileId/orders', protect, protectActive, async (req, res
 router.get('/:businessProfileId/orders/:orderId', protect, protectActive, async (req, res, next) => {
   try {
     const prisma = req.app.get('prisma');
-    const order = await prisma.businessOrder.findFirst({ where: { id: req.params.orderId, businessProfileId: req.params.businessProfileId, customerId: req.user.id }, include: { items: true, escrow: true, ticket: true } });
+    const order = await prisma.businessOrder.findFirst({ where: { id: req.params.orderId, businessProfileId: req.params.businessProfileId, customerId: req.user.id, ...excludingTillOrders() }, include: { items: true, escrow: true, ticket: true } });
     if (!order) return res.status(404).json({ success: false, message: 'Order not found.' });
     await attachVariantSnapshots(prisma, order);
     return res.json({ success: true, data: { order } });

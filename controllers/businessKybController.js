@@ -28,9 +28,8 @@ const VALID_KYB_DOC_TYPES = new Set([
 
 /** Load the BusinessProfile owned by the calling user (null if none). */
 async function _ownedProfile(prisma, userId) {
-    return prisma.businessProfile.findFirst({
-        where: { userId },
-        select: { id: true, businessName: true, kybStatus: true }
+    return require('../services/ownedBusiness').findOwnedBusiness(prisma, userId, {
+        select: { id: true, businessName: true, kybStatus: true },
     });
 }
 

@@ -25,7 +25,9 @@
 
 const { Prisma } = require('@prisma/client');
 const priceService = require('../businessPriceService');
+const { publicStockFields, isSoldOut } = require('../productStockDisplay');
 const logger = require('../../src/config/logger');
+const categoryAvailability = require('../businessCategoryAvailability');
 
 // ─── configuration (pre-calibration honesty: §5.2 labels/scores are
 // "proposed" until the P3 engagement rollups + A/B calibration land) ─────────
@@ -77,7 +79,7 @@ const RANK_TOTAL_ORDERS_NORM = 1000;
 const VALID_CATEGORIES = new Set([
     'FREELANCE_SERVICES', 'RETAIL', 'FOOD_BEVERAGE', 'TECHNOLOGY', 'REAL_ESTATE',
     'EDUCATION', 'HEALTH_WELLNESS', 'ENTERTAINMENT', 'LOGISTICS',
-    'FINANCIAL_SERVICES', 'OTHER', 'HOSPITALITY',
+    'FINANCIAL_SERVICES', 'OTHER', 'HOSPITALITY', 'FUEL',
 ]);
 
 // Action/capability truth (§5.3): computed server-side from what the business
@@ -91,6 +93,7 @@ const ACTION_BY_CATEGORY = {
     RETAIL: 'ADD_TO_CART',
     HOSPITALITY: 'BOOK',
     LOGISTICS: 'VIEW_SEATS',
+    FUEL: 'ENQUIRE', // its own vertical; fuel actions come with the Fuel features
 };
 const DEFAULT_ACTION = 'ENQUIRE';
 const PAYABLE_IN = ['USDC'];
@@ -216,18 +219,14 @@ function afterKeyWhere(key) {
 let redisClient = null;
 const memoryCache = new Map();
 
+// Shared cache connection (src/lib/redisConnection.js). The previous local
+// client disabled TLS certificate verification (rejectUnauthorized: false) and
+// stopped retrying permanently after three attempts; both are fixed centrally.
 try {
-    const Redis = require('ioredis');
-    if (process.env.REDIS_URL) {
-        const isTLS = process.env.REDIS_URL.startsWith('rediss://');
-        redisClient = new Redis(process.env.REDIS_URL, {
-            maxRetriesPerRequest: 2,
-            tls: isTLS ? { rejectUnauthorized: false } : undefined,
-            retryStrategy: (times) => (times > 3 ? null : Math.min(times * 200, 1000)),
-        });
-        redisClient.on('error', (e) => logger.warn('[DiscoveryFeed] Redis cache error:', e.message));
-    }
-} catch {
+    const { getRedis } = require('../../src/lib/redisConnection');
+    redisClient = getRedis('cache');
+} catch (e) {
+    logger.warn('[DiscoveryFeed] Redis cache unavailable:', e.message);
     redisClient = null;
 }
 
@@ -247,7 +246,7 @@ function cacheKey(params) {
         params.region || '',
         String(params.limit),
     ].join('|');
-    return `discovery:mix:items:v1:${Buffer.from(normalized).toString('base64url')}`;
+    return `discovery:mix:items:v2:${Buffer.from(normalized).toString('base64url')}`;
 }
 
 async function getCached(key) {
@@ -281,7 +280,7 @@ function invalidateDiscoveryFeedCache() {
     memoryCache.clear();
     if (isRedisReady(redisClient)) {
         // Best-effort pattern delete; the TTL bounds any stragglers.
-        redisClient.keys('discovery:mix:items:v1:*')
+        redisClient.keys('discovery:mix:items:v2:*')
             .then((keys) => keys.length && redisClient.del(keys))
             .catch(() => {});
     }
@@ -372,6 +371,12 @@ function buildWhere({ category, q, taxonomies, city, region, key }) {
         ],
     });
 
+    // A tracked product with no stock left follows the owner's own setting
+    // (services/productStockDisplay): SHOW_SOLD_OUT keeps it in the feed,
+    // flagged sold out (availability.stockState, capabilities.orderable
+    // false); HIDE takes it out until stock returns.
+    AND.push(require('../productStockDisplay').shelfVisibleWhere());
+
     const after = afterKeyWhere(key);
     if (after) AND.push(after);
 
@@ -392,7 +397,15 @@ function buildWhere({ category, q, taxonomies, city, region, key }) {
 // ─── fetch + refill loop ─────────────────────────────────────────────────────
 
 const INCLUDE = {
-    businessProfile: { select: { id: true, bizId: true, businessName: true, category: true } },
+    businessProfile: {
+        select: {
+            id: true, bizId: true, businessName: true, category: true,
+            // Merchant identity on each Mix offer (businessLogoUrl,
+            // businessAccentColor). Read here, published only after the
+            // checks in publicLogoUrl / publicAccentColor below.
+            logoUrl: true, brandAccentColor: true, adAccentColor: true,
+        },
+    },
     location: { select: { id: true, label: true, city: true, region: true } },
     catalogSection: {
         select: { id: true, name: true, taxonomy: true, isActive: true, availableFrom: true, availableTo: true },
@@ -409,6 +422,31 @@ async function fetchRound(prisma, where, take) {
 }
 
 // ─── DTO assembly (§3.1) ─────────────────────────────────────────────────────
+
+// The business logo is free text the owner saves, so it is published only as
+// a public https address with a host and no user name or password (the same
+// rule as story media and team-chat avatars). Anything else is null.
+function publicLogoUrl(value) {
+    if (typeof value !== 'string' || value.length === 0) return null;
+    try {
+        const url = new URL(value);
+        return url.protocol === 'https:' && url.hostname && !url.username && !url.password ? value : null;
+    } catch {
+        return null;
+    }
+}
+
+// The colour the offer card is tinted with: the owner's saved brand accent,
+// else their ad accent, else null (the client keeps its own default). Both are
+// checked against the profile's six-digit hex rule again on read and sent
+// upper-case, so a hand-edited or legacy row never reaches a client as CSS.
+const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+function publicAccentColor(business) {
+    for (const value of [business.brandAccentColor, business.adAccentColor]) {
+        if (typeof value === 'string' && HEX_COLOR_RE.test(value)) return value.toUpperCase();
+    }
+    return null;
+}
 
 function serializeRank(product) {
     const score = Math.min(1, Math.log1p(product.totalOrders) / Math.log1p(RANK_TOTAL_ORDERS_NORM));
@@ -723,6 +761,8 @@ function buildItemDto(product, priceRow, windowOpenBySection) {
         businessId: product.businessProfile.id,
         bizId: product.businessProfile.bizId,
         businessName: product.businessProfile.businessName,
+        businessLogoUrl: publicLogoUrl(product.businessProfile.logoUrl),
+        businessAccentColor: publicAccentColor(product.businessProfile),
         businessCategory,
         item: {
             name: product.name,
@@ -737,6 +777,10 @@ function buildItemDto(product, priceRow, windowOpenBySection) {
         modifierGroups: variantData?.modifierGroups ?? null,
         availability: {
             isAvailable: product.isAvailable, // where-enforced true; stored truth reported
+            // soldOut, stockState, stockLeft, restockExpected, restockEta
+            // (services/productStockDisplay.publicStockFields). The feed does
+            // not look up purchase orders: restockExpected is null (unknown).
+            ...publicStockFields(product, null),
             sectionWindowOpen,
             preparationMins: product.preparationMins,
             deliveryTerms: product.deliveryTerms,
@@ -748,7 +792,9 @@ function buildItemDto(product, priceRow, windowOpenBySection) {
             : null,
         action,
         capabilities: {
-            orderable: true, // active product of an eligible business (single-item order path exists)
+            // Active product of an eligible business, unless its counted stock
+            // has run out (it stays listed as sold out).
+            orderable: !isSoldOut(product),
             bookable: businessCategory === 'HOSPITALITY',
             deliverable: Boolean(product.deliveryTerms), // declared per-item delivery support
             dineIn: false, // P1: dine-in capability detection not wired — never claim it
@@ -826,6 +872,13 @@ class DiscoveryParamError extends Error {
 
 async function searchDiscoveryItems(prisma, rawParams, { useCache = true } = {}) {
     const params = parseParams(rawParams);
+
+    // A category the database cannot store yet (FUEL before its enum value is
+    // installed) is refused like an unknown category, a 422, rather than sent
+    // to Postgres as an enum it rejects. See businessCategoryAvailability.js.
+    if (params.category && !(await categoryAvailability.isCategoryAvailable(prisma, params.category))) {
+        throw new DiscoveryParamError('category', `category not available yet: ${params.category}`);
+    }
 
     // Taxonomy chips are validated against the canonical mapping table so a
     // typo never silently degrades to an empty feed, and an unknown chip is
@@ -984,6 +1037,9 @@ module.exports = {
         decodeCursor,
         buildWhere,
         serializeVariantGhs,
+        publicLogoUrl,
+        publicAccentColor,
+        cacheKey,
         parseParams,
         VALID_CATEGORIES,
     },

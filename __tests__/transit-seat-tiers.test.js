@@ -62,7 +62,7 @@ describeOrSkip('Transit seat tiers', () => {
   }
 
   test('A. saveSeatMap persists tier tags + tier fares additively', async () => {
-    const { trip } = await seedTrip(prisma, { fareUsdc: 10 });
+    const { trip, owner } = await seedTrip(prisma, { fareUsdc: 10 });
     const layout = [
       { seatId: '1A', row: 1, col: 1, type: 'WINDOW', tier: 'VIP' },
       { seatId: '1B', row: 1, col: 2, type: 'AISLE', tier: 'STANDARD' },
@@ -70,7 +70,8 @@ describeOrSkip('Transit seat tiers', () => {
     const tierFares = { VIP: 25, STANDARD: 15, ECONOMY: 8 };
 
     let statusCode, payload;
-    const req = { params: { tripId: trip.id }, body: { layout, rows: 1, cols: 2, tierFares }, prisma };
+    // Saving a seat map needs the trip's business (here its owner).
+    const req = { params: { tripId: trip.id }, body: { layout, rows: 1, cols: 2, tierFares }, prisma, user: { id: owner.id } };
     const res = {
       status(c) { statusCode = c; return this; },
       json(p) { payload = p; return this; },
@@ -127,11 +128,11 @@ describeOrSkip('Transit seat tiers', () => {
   });
 
   test('D. controller rejects invalid tier values', async () => {
-    const { trip } = await seedTrip(prisma, { fareUsdc: 10 });
+    const { trip, owner } = await seedTrip(prisma, { fareUsdc: 10 });
     const layout = [{ seatId: '1A', row: 1, col: 1, type: 'WINDOW', tier: 'GOLD_CLASS' }];
 
     let statusCode, payload;
-    const req = { params: { tripId: trip.id }, body: { layout, rows: 1, cols: 1 }, prisma };
+    const req = { params: { tripId: trip.id }, body: { layout, rows: 1, cols: 1 }, prisma, user: { id: owner.id } };
     const res = {
       status(c) { statusCode = c; return this; },
       json(p) { payload = p; return this; },

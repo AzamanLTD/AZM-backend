@@ -1,5 +1,11 @@
 const dineInTabService = require('../services/dineInTabService');
+const billRequests = require('../services/dineInBillRequestService');
 const { resolvePermissions, resolveBusinessContext } = require('../middleware/requirePermission');
+const tableScan = require('../services/dineInTableScanService');
+const { requestedBusinessIdOf } = require('../services/businessSelection');
+const { notifyDineInEvent } = require('../services/bizNotificationService');
+const logger = require('../src/config/logger');
+const sharedBills = require('../services/sharedBillService');
 
 const serviceOptions = (req, extra = {}) => ({
     ...extra,
@@ -21,6 +27,7 @@ const getEffectiveBusinessProfileId = async (req, prisma) => {
     const context = await resolveBusinessContext(prisma, req.user, {
         adminScoped: Boolean(req.adminBusinessScope),
         adminScopedBusinessId: req.adminBusinessScope?.businessProfileId ?? null,
+        requestedBusinessId: req.adminBusinessScope ? null : requestedBusinessIdOf(req),
     });
     return context ? context.businessProfileId : null;
 };
@@ -35,9 +42,20 @@ exports.openTab = async (req, res) => {
             customerAzamanId: req.body.customerAzamanId,
             locationId: req.body.locationId,
             tableId: req.body.tableId,
+            // 'GHS' opens a cedi tab (priced from confirmed GHS prices, closed
+            // in cedis). Omitted keeps the legacy USDC tab.
+            currency: req.body.currency,
+            // walkIn: true opens a tab for a guest without the Azaman app: no
+            // customer account, labelled with guestLabel or the table's label,
+            // settled in cash at the till.
+            walkIn: req.body.walkIn,
+            guestLabel: req.body.guestLabel,
         }));
         res.status(201).json(result);
-    } catch (err) { res.status(400).json({ success: false, message: err.message }); }
+    } catch (err) {
+        const status = err.code === 'TABLE_NOT_CLEARED' ? 409 : 400;
+        res.status(status).json({ success: false, code: err.code || undefined, message: err.message });
+    }
 };
 
 exports.addItem = async (req, res) => {
@@ -55,10 +73,14 @@ exports.addItem = async (req, res) => {
             productId: req.body.productId,
             name: req.body.name,
             unitPriceUsdc: req.body.unitPriceUsdc,
+            priceGhs: req.body.priceGhs,
             quantity: req.body.quantity,
         }));
         res.json(result);
-    } catch (err) { res.status(400).json({ success: false, message: err.message }); }
+    } catch (err) {
+        const status = err.code === 'GHS_PRICE_UNAVAILABLE' || err.code === 'GHS_OPTION_PRICE_UNAVAILABLE' ? 422 : 400;
+        res.status(status).json({ success: false, code: err.code || undefined, message: err.message });
+    }
 };
 
 exports.addCustomerItem = async (req, res) => {
@@ -72,7 +94,10 @@ exports.addCustomerItem = async (req, res) => {
             quantity: req.body.quantity,
         }));
         res.status(201).json({ success: true, item: result });
-    } catch (err) { res.status(err.status || 400).json({ success: false, message: err.message }); }
+    } catch (err) {
+        const ghsRefusal = err.code === 'GHS_PRICE_UNAVAILABLE' || err.code === 'GHS_OPTION_PRICE_UNAVAILABLE';
+        res.status(ghsRefusal ? 422 : (err.status || 400)).json({ success: false, code: err.code || undefined, message: err.message });
+    }
 };
 
 exports.finalizeTab = async (req, res) => {
@@ -92,7 +117,13 @@ exports.finalizeTab = async (req, res) => {
             tipUsdc: req.body.tipUsdc,
         }));
         res.json(result);
-    } catch (err) { res.status(400).json({ success: false, message: err.message }); }
+    } catch (err) {
+        // WALK_IN_CASH_ONLY: a walk-in tab is closed in cash at the till
+        // (POST /api/business-os/pos/cash-close-tab), never finalized for a
+        // wallet payment nobody can make.
+        const status = err.code === 'WALK_IN_CASH_ONLY' ? 409 : 400;
+        res.status(status).json({ success: false, code: err.code || undefined, message: err.message });
+    }
 };
 
 exports.confirmAndPay = async (req, res) => {
@@ -104,7 +135,52 @@ exports.confirmAndPay = async (req, res) => {
             tipUsdc: req.body.tipUsdc,
         }));
         res.json({ success: true, ...result });
-    } catch (err) { res.status(400).json({ success: false, message: err.message }); }
+    } catch (err) { res.status(400).json({ success: false, code: err.code || undefined, message: err.message }); }
+};
+
+// GET /api/dine-in/my-tabs?set=active|closed — the caller's own tabs.
+exports.getMyTabs = async (req, res) => {
+    try {
+        const prisma = req.prisma || req.app.get('prisma');
+        const tabs = await dineInTabService.listCustomerTabs(prisma, {
+            customerId: req.user.id,
+            set: req.query.set || 'active',
+            limit: req.query.limit,
+        });
+        return res.json({ success: true, tabs: await billRequests.withBillRequests(prisma, tabs) });
+    } catch (err) {
+        return res.status(err.httpStatus || 500).json({ success: false, message: err.httpStatus ? err.message : 'Your tabs could not load.' });
+    }
+};
+
+// The tab as GET /tabs/:tabId answers it: the tab with its table, its
+// business (id, bizId, name, logo) and billRequestedAt. Shared with the table
+// QR join so the app parses one shape.
+const readTabView = async (req, prisma, { tabId, customerId, businessProfileId = null }) => {
+    const tab = await dineInTabService.getTab(prisma, serviceOptions(req, {
+        tabId,
+        customerId,
+        businessProfileId,
+    }));
+    const table = tab?.tableId
+        ? await prisma.businessTable.findUnique({
+            where: { id: tab.tableId },
+            select: { id: true, label: true, locationId: true, isActive: true },
+        })
+        : null;
+    const business = tab?.businessProfile?.id
+        ? await prisma.businessProfile.findUnique({
+            where: { id: tab.businessProfile.id },
+            select: { id: true, bizId: true, businessName: true, logoUrl: true },
+        })
+        : tab?.businessProfile;
+    const [marked] = tab ? await billRequests.withBillRequests(prisma, [{ ...tab, businessProfileId: tab.businessProfileId || business?.id }]) : [tab];
+    if (!tab) return tab;
+    // Guests at the table and the shared bill, if any (shared bills).
+    const [withBill] = await sharedBills.withSharedBills(prisma, [
+        { ...tab, table, businessProfile: business, billRequestedAt: marked ? marked.billRequestedAt || null : null },
+    ]);
+    return withBill;
 };
 
 exports.getTab = async (req, res) => {
@@ -122,25 +198,72 @@ exports.getTab = async (req, res) => {
                 businessProfileId = candidateBusinessProfileId;
             }
         }
-        const tab = await dineInTabService.getTab(prisma, serviceOptions(req, {
+        const tab = await readTabView(req, prisma, {
             tabId: req.params.tabId,
             customerId: req.user.id,
             businessProfileId,
-        }));
-        const table = tab?.tableId
-            ? await prisma.businessTable.findUnique({
-                where: { id: tab.tableId },
-                select: { id: true, label: true, locationId: true, isActive: true },
-            })
-            : null;
-        const business = tab?.businessProfile?.id
-            ? await prisma.businessProfile.findUnique({
-                where: { id: tab.businessProfile.id },
-                select: { id: true, bizId: true, businessName: true, logoUrl: true },
-            })
-            : tab?.businessProfile;
-        res.json({ success: true, tab: tab ? { ...tab, table, businessProfile: business } : tab });
+        });
+        res.json({ success: true, tab });
     } catch (err) { res.status(400).json({ success: false, message: err.message }); }
+};
+
+// POST /api/dine-in/tables/:token/join — the customer scanned the QR code on
+// a table. Answers { success, created, tab } with `tab` exactly as
+// GET /tabs/:tabId gives it: 201 when a tab was opened, 200 when the
+// customer's own tab at this table was returned. Refusals carry a `code`
+// (services/dineInTableScanService).
+exports.joinTable = async (req, res) => {
+    const prisma = req.prisma || req.app.get('prisma');
+    let joined;
+    try {
+        joined = await tableScan.joinTable(prisma, { token: req.params.token, customerId: req.user?.id });
+    } catch (err) {
+        if (err.httpStatus) {
+            return res.status(err.httpStatus).json({
+                success: false,
+                code: err.code,
+                message: err.message,
+                ...(err.tabId ? { tabId: err.tabId } : {}),
+            });
+        }
+        logger.error({ err }, '[dineIn.joinTable] failed');
+        return res.status(500).json({ success: false, message: 'We could not open your tab just now. Please ask a waiter.' });
+    }
+    if (joined.created) {
+        // The waiter's screen hears about a table that opened its own tab.
+        notifyDineInEvent(prisma, {
+            businessProfileId: joined.businessProfileId,
+            tabId: joined.tabId,
+            type: 'DINE_IN_TAB_OPENED',
+            title: 'A table opened its own tab',
+            body: `${joined.tableLabel || 'A table'} opened a tab by scanning the table QR code.`,
+            extraMetadata: { openedVia: tableScan.OPENED_VIA_TABLE_QR, tableId: joined.tableId, tableLabel: joined.tableLabel || null },
+            io: serviceOptions(req).io,
+        }).catch(() => null);
+        const io = serviceOptions(req).io;
+        io?.to(`user_${req.user.id}`).emit('dine_in_tab_opened', {
+            tabId: joined.tabId,
+            businessProfileId: joined.businessProfileId,
+            locationId: joined.locationId || null,
+            tableId: joined.tableId,
+        });
+    }
+    if (joined.guestJoined) {
+        // A friend sat down at the host's table: the host hears about it and
+        // can remove them from the bill screen.
+        sharedBills.announceGuestJoined(prisma, serviceOptions(req).io, {
+            tabId: joined.tabId, hostId: joined.hostId, guestId: req.user.id,
+        }).catch(() => null);
+    }
+    const role = joined.role || 'HOST';
+    try {
+        const tab = await readTabView(req, prisma, { tabId: joined.tabId, customerId: req.user.id });
+        return res.status(joined.created ? 201 : 200).json({ success: true, created: joined.created, role, tab });
+    } catch (err) {
+        logger.error({ err }, '[dineIn.joinTable] tab read failed');
+        // The tab exists; the app can read it by id.
+        return res.status(joined.created ? 201 : 200).json({ success: true, created: joined.created, role, tab: { id: joined.tabId } });
+    }
 };
 
 exports.getOpenTabs = async (req, res) => {
@@ -153,8 +276,28 @@ exports.getOpenTabs = async (req, res) => {
             userId: req.user.id,
             status: req.query.status,
         }));
-        res.json({ success: true, tabs });
+        // Which tables asked for the bill (the waiter's screen shows them).
+        const marked = await billRequests.withBillRequests(prisma, (tabs || []).map((t) => ({ ...t, businessProfileId: t.businessProfileId || businessProfileId })));
+        // Guests at each table and the shared bill (shares, who paid, "paid by
+        // X for Y"), for the waiter's and the counter's screens.
+        res.json({ success: true, tabs: await sharedBills.withSharedBills(prisma, marked) });
     } catch (err) { res.status(400).json({ success: false, message: err.message });
+    }
+};
+
+// POST /api/dine-in/tabs/:tabId/request-bill — the customer asks for the bill.
+exports.requestBill = async (req, res) => {
+    try {
+        const prisma = req.prisma || req.app.get('prisma');
+        const out = await billRequests.requestBill(prisma, {
+            tabId: req.params.tabId,
+            customerId: req.user.id,
+            io: req.app.get('io') || null,
+        });
+        return res.json(out);
+    } catch (err) {
+        if (err.httpStatus) return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+        return res.status(500).json({ success: false, message: 'We could not ask for the bill just now. Please ask your waiter.' });
     }
 };
 
@@ -181,8 +324,10 @@ exports.getGuests = async (req, res) => {
         const businessId = await getEffectiveBusinessProfileId(req, prisma);
         if (!businessId) return res.status(404).json({ success: false, message: 'No business profile.' });
 
+        // Guests are Azaman customers. A walk-in tab has no customer account
+        // and is not a guest record.
         const guests = await prisma.dineInTab.findMany({
-            where: { businessProfileId: businessId },
+            where: { businessProfileId: businessId, customerId: { not: null } },
             include: { customer: { select: { id: true, username: true, azamanId: true } } },
             distinct: ['customerId'],
             take: 50,

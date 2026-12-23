@@ -1,9 +1,9 @@
+const { findOwnedBusiness } = require('../services/ownedBusiness');
+
 exports.getStats = async (req, res) => {
     try {
         const prisma = req.prisma || req.app.get('prisma');
-        const business = await prisma.businessProfile.findFirst({
-            where: { userId: req.user.id }, select: { id: true },
-        });
+        const business = await findOwnedBusiness(prisma, req.user.id, { select: { id: true } });
         if (!business) return res.status(404).json({ success: false, message: 'No business profile.' });
 
         const [escrows, orders, invoices] = await Promise.all([
@@ -48,9 +48,7 @@ exports.getStats = async (req, res) => {
 exports.getTransactions = async (req, res) => {
     try {
         const prisma = req.prisma || req.app.get('prisma');
-        const business = await prisma.businessProfile.findFirst({
-            where: { userId: req.user.id }, select: { id: true },
-        });
+        const business = await findOwnedBusiness(prisma, req.user.id, { select: { id: true } });
         if (!business) return res.status(404).json({ success: false, message: 'No business profile.' });
 
         const escrows = await prisma.smartEscrow.findMany({

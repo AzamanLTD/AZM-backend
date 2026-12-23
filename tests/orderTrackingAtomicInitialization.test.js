@@ -66,9 +66,13 @@ describe('order tracking atomic initialization', () => {
                     orderRef: 'ORD-1',
                 }),
             },
+            // BusinessProfile has userId (not ownerId); the business check also
+            // finds the caller's business (findFirst) or their employment.
             businessProfile: {
-                findUnique: jest.fn().mockResolvedValue({ ownerId: 11 }),
+                findUnique: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 11 }),
+                findFirst: jest.fn(async ({ where } = {}) => (where && where.userId === 11 ? { id: 'biz-1', userId: 11 } : null)),
             },
+            businessEmployee: { findFirst: jest.fn().mockResolvedValue(null) },
             orderTracking,
         };
         const req = {

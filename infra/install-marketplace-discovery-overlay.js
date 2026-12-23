@@ -45,12 +45,26 @@
 //      (leaving an INVALID index) is detected via pg_index.indisvalid,
 //      dropped, and rebuilt on the next run — IF NOT EXISTS alone would
 //      silently keep an invalid index forever.
+//   6. BusinessProfile."isFeatured" (BOOLEAN NOT NULL DEFAULT false) and
+//      "featuredUntil" (TIMESTAMP(3), nullable) — the admin-set marketplace
+//      banner flag (2026-12-07, services/marketplace/featuredBusiness).
+//      Additive; every existing business starts not featured. Same DDL as
+//      prisma/migrations/20261207120000_business_profile_featured.
 //
 // Idempotent: safe to re-run on every deploy. CI runs this installer after
 // `db push` (probes no-op); the production release chain runs it standalone.
 // The installer is exported as installMarketplaceDiscoveryOverlay(prisma) so
 // boot-time autoRelease can converge the same surface without a subprocess,
 // and runs as a CLI when invoked directly (`node infra/install-...`).
+//
+// Cedi-only products (2026-12-07): this installer also makes
+// BusinessProduct."priceUsdc" nullable, so a product priced only in cedis
+// (BusinessPrice) keeps NULL there instead of a made-up USDC price. Same DDL
+// as prisma/migrations/20261207140000_business_product_price_usdc_optional.
+// DROP NOT NULL changes no row and scans nothing; the catalogue is asked
+// first, so a re-run takes no lock. It lives here, not in the BusinessPrice
+// installer, because this one also runs at boot (infra/autoRelease.js) and
+// code that writes a NULL priceUsdc must never meet a NOT NULL column.
 //
 // LIVE-SERVICE PROVISIONING PATH (DEPLOY_RUNBOOK.md, read before
 // enabling anything): on the Render Free plan the release chain
@@ -114,6 +128,20 @@ const STATEMENTS = [
   `ALTER TABLE "BusinessProfile"
      ADD COLUMN IF NOT EXISTS "isPubliclyDiscoverable" BOOLEAN NOT NULL DEFAULT true;`,
 
+  // Cedi-only products: priceUsdc becomes optional (see the header). Only
+  // when the column is still NOT NULL, so a re-run is a catalogue read.
+  `DO $$ BEGIN
+     IF EXISTS (
+       SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'BusinessProduct'
+          AND column_name = 'priceUsdc'
+          AND is_nullable = 'NO'
+     ) THEN
+       ALTER TABLE "BusinessProduct" ALTER COLUMN "priceUsdc" DROP NOT NULL;
+     END IF;
+   END $$;`,
+
   // 2. Canonical taxonomy id on the section (D-2) — additive, default UNMAPPED.
   `ALTER TABLE "CatalogSection"
      ADD COLUMN IF NOT EXISTS "taxonomy" TEXT NOT NULL DEFAULT 'UNMAPPED';`,
@@ -130,6 +158,15 @@ const STATEMENTS = [
     "updatedAt" TIMESTAMP(3) NOT NULL,
     CONSTRAINT "CatalogSectionTaxonomy_pkey" PRIMARY KEY ("id")
   );`,
+
+  // 6. Marketplace banner flag (admin-set) — additive columns. The NOT NULL
+  // DEFAULT false column is added in one statement (no table rewrite on
+  // PostgreSQL 11+). Prisma selects every declared BusinessProfile column, so
+  // these must exist before code that declares them serves traffic.
+  `ALTER TABLE "BusinessProfile"
+     ADD COLUMN IF NOT EXISTS "isFeatured" BOOLEAN NOT NULL DEFAULT false;`,
+  `ALTER TABLE "BusinessProfile"
+     ADD COLUMN IF NOT EXISTS "featuredUntil" TIMESTAMP(3);`,
 ];
 
 // Discovery indexes (§3.3) — built CONCURRENTLY (no write-blocking lock), so

@@ -9,7 +9,8 @@
 const logger = require('../src/config/logger');
 const { getReadPrisma } = require('../src/config/readReplica');
 const NotificationService = require('../services/notificationService');
-const { parsePagination, buildPageEnvelope } = require('../utils/pagination');
+const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
+const chatPreferenceService = require('../services/chatPreferenceService');
 
 let notificationService;
 function getNotificationService(req) {
@@ -42,7 +43,9 @@ exports.searchUsers = async (req, res) => {
         }
 
         const query = q.trim();
-        const isNumericQuery = /^\d+$/.test(query);
+        // A longer number (a typed phone number) is not a user id, and one
+        // past the column's range would fail the whole search.
+        const isNumericQuery = /^\d+$/.test(query) && Number(query) <= 2147483647;
 
         let users = [];
 
@@ -582,7 +585,7 @@ exports.getFriends = async (req, res) => {
         const userId = req.user.id;
         const { take, cursor, mode, page } = parsePagination(req.query);
 
-        const friendships = await prisma.friendship.findMany({
+        const fetchedFriendships = await prisma.friendship.findMany({
             where: {
                 status: 'ACCEPTED',
                 OR: [
@@ -619,9 +622,10 @@ exports.getFriends = async (req, res) => {
                 }
             },
             orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
-            take,
+            take: probeTake(take),
             ...(cursor ? { cursor: { id: String(cursor) }, skip: 1 } : {})
         });
+        const { rows: friendships, more } = splitProbe(fetchedFriendships, take);
 
         // ── Two-query enrichment (was 2N before Phase I) ──────────────────
         let enriched = [];
@@ -631,8 +635,9 @@ exports.getFriends = async (req, res) => {
             // distinct on friendshipId returns one row per friendship — the
             // newest, because we order by createdAt DESC. Postgres uses
             // DirectMessage_friendshipId_createdAt_idx for this.
+            const visible = { deletedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] };
             const latestMessagesPromise = prisma.directMessage.findMany({
-                where: { friendshipId: { in: friendshipIds } },
+                where: { friendshipId: { in: friendshipIds }, ...visible },
                 orderBy: [{ friendshipId: 'asc' }, { createdAt: 'desc' }, { id: 'desc' }],
                 distinct: ['friendshipId'],
                 select: {
@@ -649,15 +654,22 @@ exports.getFriends = async (req, res) => {
                 by: ['friendshipId'],
                 where: {
                     friendshipId: { in: friendshipIds },
+                    ...visible,
                     receiverId: userId,
                     isRead: false
                 },
                 _count: { _all: true }
             });
 
-            const [latestMessages, unreadCounts] = await Promise.all([
+            // The caller's own mute / archive per chat: one query for the page.
+            const preferencesPromise = chatPreferenceService.preferencesFor(
+                prisma, userId, 'friendshipId', friendshipIds
+            );
+
+            const [latestMessages, unreadCounts, preferences] = await Promise.all([
                 latestMessagesPromise,
-                unreadCountsPromise
+                unreadCountsPromise,
+                preferencesPromise
             ]);
 
             const latestByFriendship = new Map(latestMessages.map(m => [m.friendshipId, m]));
@@ -772,15 +784,21 @@ exports.getFriends = async (req, res) => {
                             ? latest.content
                             : `[${latest.messageType.replace(/_/g, ' ')}]`,
                         createdAt: latest.createdAt,
-                        isFromMe: latest.senderId === userId
+                        isFromMe: latest.senderId === userId,
+                        // The app's inbox shows money and request messages
+                        // with their own signal; it needs the type.
+                        messageType: latest.messageType,
                     } : null,
                     unreadCount: unreadByFriendship.get(f.id) || 0,
+                    // The caller's own choices for this chat (2026-12-08).
+                    muted: (preferences.get(f.id) || chatPreferenceService.NONE).muted,
+                    archived: (preferences.get(f.id) || chatPreferenceService.NONE).archived,
                     friendSince: f.createdAt
                 };
             });
         }
 
-        const envelope = buildPageEnvelope(enriched, take, mode, page);
+        const envelope = buildPageEnvelope(enriched, take, mode, page, undefined, { more });
 
         return res.status(200).json({
             success: true,
@@ -816,6 +834,12 @@ exports.removeFriend = async (req, res) => {
         // Only participants can remove the friendship
         if (friendship.requesterId !== userId && friendship.addresseeId !== userId) {
             return res.status(403).json({ success: false, message: 'Not authorized.' });
+        }
+
+        // The row IS the block: deleting it would let the blocked person
+        // clear it and send a new request.
+        if (friendship.status === 'BLOCKED') {
+            return res.status(403).json({ success: false, message: 'This friendship cannot be removed.' });
         }
 
         await prisma.friendship.delete({ where: { id } });

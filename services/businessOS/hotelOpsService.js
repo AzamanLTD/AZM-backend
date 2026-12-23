@@ -7,6 +7,19 @@
 
 const { Prisma } = require('@prisma/client');
 const { randomBytes } = require('crypto');
+const { EMPLOYEE_PEER_SELECT } = require('./employeeFields');
+const roomAvailability = require('../hotelRoomAvailability');
+
+// The housekeeping tasks that clean a room (and the inspection of a clean):
+// only these put a CLEANING room back on sale (_freeAfterTask).
+// The task type is free text: any "..._CLEAN" a hotel uses (STAYOVER_CLEAN)
+// is a clean too. A repair (MAINTENANCE) or something brought to the room
+// (GUEST_TOWELS, GUEST_AMENITY) is not.
+const ROOM_CLEAN_TASKS = Object.freeze(['CHECKOUT_CLEAN', 'DAILY_REFRESH', 'DEEP_CLEAN', 'GUEST_HOUSEKEEPING', 'INSPECTION']);
+const isRoomClean = (taskType) => typeof taskType === 'string' && (ROOM_CLEAN_TASKS.includes(taskType) || /_CLEAN$/.test(taskType));
+
+const MAX_INSPECTION_NOTE = 500; // HotelHousekeepingTask.inspectionNote
+const refusal = (statusCode, code, message) => Object.assign(new Error(message), { statusCode, code });
 
 class HotelOpsService {
     constructor(prisma) {
@@ -15,7 +28,15 @@ class HotelOpsService {
 
     // ═══ ROOM MANAGEMENT ═══════════════════════════════════════════════════
 
-    async createRoom({ businessProfileId, locationId, roomNumber, floor, roomType, basePrice, capacity, amenities = [], description }) {
+    // Cedis first (2026-12-08): basePriceGhs / weekendPriceGhs are the
+    // hotel's nightly rates. The older USDC rate (basePrice) is optional; a
+    // room with neither is stored with basePriceUsdc 0, which every reader
+    // treats as "no USDC price" (unknown), never as free.
+    async createRoom({ businessProfileId, locationId, roomNumber, floor, roomType, basePrice, basePriceGhs, weekendPriceGhs, capacity, amenities = [], description }) {
+        const { parseGhsRate } = require('../hotelPricingService');
+        const ghs = parseGhsRate(basePriceGhs, 'basePriceGhs');
+        const weekendGhs = parseGhsRate(weekendPriceGhs, 'weekendPriceGhs');
+        const usdc = Number.parseFloat(basePrice);
         return this.prisma.hotelRoom.create({
             data: {
                 businessProfileId,
@@ -23,7 +44,9 @@ class HotelOpsService {
                 roomNumber,
                 floor,
                 roomType,
-                basePriceUsdc: parseFloat(basePrice),
+                basePriceUsdc: Number.isFinite(usdc) && usdc > 0 ? usdc : 0,
+                ...(ghs ? { basePriceGhs: ghs } : {}),
+                ...(weekendGhs ? { weekendPriceGhs: weekendGhs } : {}),
                 capacity,
                 amenities,
                 description,
@@ -112,24 +135,36 @@ class HotelOpsService {
         const nextDay = new Date(targetDate);
         nextDay.setDate(nextDay.getDate() + 1);
 
-        // Get all active reservations for this date
+        // Stays that cover this date: they start before the next day begins
+        // and end after this one begins. The window used `lte: nextDay`, so a
+        // stay arriving at midnight tomorrow (stays are whole days) was
+        // counted as occupying the room today.
         const reservations = await this.prisma.reservation.findMany({
             where: {
                 businessProfileId,
                 status: { in: ['CONFIRMED', 'CHECKED_IN', 'PENDING'] },
-                startDatetime: { lte: nextDay },
+                startDatetime: { lt: nextDay },
                 endDatetime: { gt: targetDate },
             },
+            include: { customer: { select: { username: true } } },
         });
 
-        // Map rooms to their reservation status
+        // A room is occupied on the date when a checked-in or confirmed stay
+        // covers it; a pending request is shown but does not occupy it. When
+        // several stays touch the date (one leaving, one arriving), the
+        // checked-in one is shown first, then a confirmed one.
+        const RANK = { CHECKED_IN: 0, CONFIRMED: 1, PENDING: 2 };
+        const OCCUPYING = new Set(['CHECKED_IN', 'CONFIRMED']);
         return rooms.map(room => {
-            const reservation = reservations.find(r => r.serviceItemId === room.id);
+            const reservation = reservations
+                .filter(r => r.serviceItemId === room.id)
+                .sort((a, b) => RANK[a.status] - RANK[b.status])[0];
             return {
                 ...room,
                 reservation: reservation || null,
-                isOccupied: !!reservation,
-                guestName: reservation?.customerName || null,
+                isOccupied: !!reservation && OCCUPYING.has(reservation.status),
+                // Reservation has no customerName; the guest is the customer.
+                guestName: reservation?.customer?.username || null,
             };
         });
     }
@@ -152,7 +187,21 @@ class HotelOpsService {
         });
         if (!room) throw new Error('Reservation room not found for this business.');
 
-        // Check if there's already a pending task for this room
+        // The room's state while a clean is open: CLEANING, the state
+        // completing the task returns to AVAILABLE from. Only when the room
+        // is genuinely free (r34/F: no holding reservation; a blind update
+        // could clobber a room a guest was checked or moved into meanwhile)
+        // and not out of service: a MAINTENANCE room stays MAINTENANCE, so
+        // finishing the clean does not put it back on sale.
+        const markCleaning = () => this.prisma.hotelRoom.updateMany({
+            where: { id: room.id, businessProfileId, currentReservationId: null, status: { not: 'MAINTENANCE' } },
+            data: { status: 'CLEANING' },
+        });
+
+        // A clean already open for this room is this checkout's clean. The
+        // room is moved to CLEANING for it too: it used to stay as check-out
+        // left it (DIRTY), and finishing a task frees only a CLEANING room,
+        // so the room stayed DIRTY for good.
         const existing = await this.prisma.hotelHousekeepingTask.findFirst({
             where: {
                 roomId: reservation.serviceItemId,
@@ -160,7 +209,10 @@ class HotelOpsService {
                 status: { in: ['PENDING', 'IN_PROGRESS'] },
             },
         });
-        if (existing) return existing;
+        if (existing) {
+            await markCleaning();
+            return existing;
+        }
 
         // Generate task items based on room type
         const defaultItems = [
@@ -184,15 +236,9 @@ class HotelOpsService {
             },
         });
 
-        // r34/F — set the room to CLEANING only when it is genuinely free
-        // (no holding reservation): a blind update here could clobber an
-        // OCCUPIED room if a guest re-checked-in/was moved into it while the
-        // checkout clean was being generated. The task is created either way;
-        // only the room projection stays truthful.
-        await this.prisma.hotelRoom.updateMany({
-            where: { id: room.id, businessProfileId, currentReservationId: null },
-            data: { status: 'CLEANING' },
-        });
+        // The task is created either way; only the room projection stays
+        // truthful (see markCleaning).
+        await markCleaning();
 
         return task;
     }
@@ -224,29 +270,86 @@ class HotelOpsService {
         });
     }
 
-    async updateChecklist(taskId, itemIndex, done, businessProfileId) {
+    async updateChecklist(taskId, itemIndex, done, businessProfileId, actorId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         const task = await this.prisma.hotelHousekeepingTask.findFirst({
             where: { id: taskId, businessProfileId },
         });
         if (!task) throw new Error('Task not found.');
 
+        const guarded = arguments.length >= 5;
+        const conflict = () => Object.assign(new Error('The task changed or is no longer yours. Refresh your rooms.'), {
+            statusCode: 409, code: 'NOT_YOUR_TASK',
+        });
+        if (guarded && (!actorId || task.userId !== actorId || task.status !== 'IN_PROGRESS')) throw conflict();
+        if (!Array.isArray(task.checklistItems) || !Number.isInteger(itemIndex) || itemIndex < 0 ||
+            itemIndex >= task.checklistItems.length || typeof done !== 'boolean') {
+            throw Object.assign(new Error('Choose a checklist item and its checked state.'), { statusCode: 400, code: 'INVALID_CHECKLIST_ITEM' });
+        }
         const checklist = [...task.checklistItems];
         if (itemIndex >= 0 && itemIndex < checklist.length) {
             checklist[itemIndex] = { ...checklist[itemIndex], done };
         }
 
         const allDone = checklist.every(item => item.done);
+        const completesNow = allDone && task.status !== 'COMPLETED' && task.status !== 'INSPECTED';
+        const at = new Date();
 
-        return this.prisma.hotelHousekeepingTask.update({
-            where: { id: taskId },
-            data: {
-                checklistItems: checklist,
-                ...(allDone && { status: 'COMPLETED', completedAt: new Date() }),
-            },
+        const data = { checklistItems: checklist, ...(completesNow && { status: 'COMPLETED', completedAt: at }) };
+        let updated;
+        if (guarded) {
+            // A reassignment or another tick between the read and the write must not be overwritten.
+            const result = await this.prisma.hotelHousekeepingTask.updateMany({
+                where: { id: taskId, businessProfileId, userId: actorId, status: 'IN_PROGRESS',
+                    checklistItems: { equals: task.checklistItems } },
+                data,
+            });
+            if (result.count !== 1) throw conflict();
+            updated = { ...task, ...data };
+        } else {
+            updated = await this.prisma.hotelHousekeepingTask.update({ where: { id: taskId }, data });
+        }
+        // Ticking the last item completes the task: the room moves on as
+        // when /complete is used. It used to stay CLEANING, off sale.
+        if (completesNow) await this._freeAfterTask(task, businessProfileId, at);
+        return updated;
+    }
+
+    // The one step every way of finishing a clean shares (/complete, the last
+    // checklist item, a passed inspection): the room goes from CLEANING back
+    // to AVAILABLE. r34/F — a CONDITIONAL transition: if the room was
+    // re-occupied (walk-in/move) or re-blocked while housekeeping ran, the
+    // task completes but the room is NOT forced AVAILABLE — a bare update
+    // used to be able to mark a currently-occupied room as available,
+    // silently desyncing the occupancy projection.
+    //
+    // completedAt, when given, is the task's completion time, written as the
+    // room's updatedAt: the room then records that this task's clean is what
+    // put it on sale, until anything else writes to the room (a failed
+    // inspection relies on it; see inspectHousekeeping).
+    // Only a clean puts a room back on sale: finishing a repair, towels or
+    // something brought to the room leaves the room as it is. And only the
+    // last open clean of the room does: with another clean still waiting or
+    // under way, the room stays CLEANING.
+    async _freeAfterTask(task, businessProfileId, completedAt = null) {
+        if (!task || !isRoomClean(task.taskType)) return { count: 0 };
+        const open = await this.prisma.hotelHousekeepingTask.findMany({
+            where: { businessProfileId, roomId: task.roomId, id: { not: task.id }, status: { in: ['PENDING', 'IN_PROGRESS'] } },
+            select: { id: true, taskType: true },
+        });
+        if (open.some((t) => isRoomClean(t.taskType))) return { count: 0 };
+        return this._freeCleanedRoom(task.roomId, businessProfileId, completedAt);
+    }
+
+    async _freeCleanedRoom(roomId, businessProfileId, completedAt = null) {
+        return this.prisma.hotelRoom.updateMany({
+            where: { id: roomId, businessProfileId, status: 'CLEANING', currentReservationId: null },
+            data: { status: 'AVAILABLE', ...(completedAt ? { updatedAt: completedAt } : {}) },
         });
     }
 
+    // No route calls this: it does not check whose task it is. A person's
+    // "done" goes through hotelStaffService (finishTask, completeTask).
     async completeHousekeeping(taskId, { photoProofUrl, notes }, businessProfileId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         const task = await this.prisma.hotelHousekeepingTask.findFirst({
@@ -257,58 +360,111 @@ class HotelOpsService {
         const room = await this.prisma.hotelRoom.findFirst({ where: { id: task.roomId, businessProfileId }, select: { id: true } });
         if (!room) throw new Error('Task room not found for this business.');
 
+        const at = new Date();
         const updated = await this.prisma.hotelHousekeepingTask.update({
             where: { id: taskId },
             data: {
                 status: 'COMPLETED',
-                completedAt: new Date(),
+                completedAt: at,
                 afterPhotoUrl: photoProofUrl,
                 description: notes,
             },
         });
 
-        // r34/F — CLEANING→AVAILABLE is a CONDITIONAL transition: if the
-        // room was re-occupied (walk-in/move) or re-blocked while housekeeping
-        // ran, the task completes but the room is NOT forced AVAILABLE — a
-        // bare update here used to be able to mark a currently-occupied room
-        // as available, silently desyncing the occupancy projection.
-        await this.prisma.hotelRoom.updateMany({
-            where: { id: room.id, businessProfileId, status: 'CLEANING', currentReservationId: null },
-            data: { status: 'AVAILABLE' },
-        });
+        await this._freeAfterTask(task, businessProfileId, at);
 
         return updated;
     }
 
-    async inspectHousekeeping(taskId, { passed, inspectorId, notes }, businessProfileId) {
+    /**
+     * POST /api/business-os/hotel/housekeeping/:id/inspect { passed, notes } —
+     * an inspector's answer on finished work. Only a COMPLETED task can be
+     * inspected, once per clean, and failing it needs a reason for whoever
+     * must do it again.
+     */
+    async inspectCompletedTask(taskId, { passed, notes } = {}, businessProfileId) {
+        if (!businessProfileId) throw new Error('Business profile context is required.');
+        if (typeof passed !== 'boolean') throw refusal(400, 'INSPECTION_RESULT_REQUIRED', 'Say whether the task passed or failed.');
+        if (notes != null && typeof notes !== 'string') throw refusal(400, 'INVALID_NOTE', 'The inspection note must be text.');
+        const reason = (notes || '').trim();
+        if (!passed && !reason) throw refusal(400, 'REASON_REQUIRED', 'Say why it failed, so it can be put right.');
+        if (reason.length > MAX_INSPECTION_NOTE) throw refusal(400, 'NOTE_TOO_LONG', `Keep it under ${MAX_INSPECTION_NOTE} characters.`);
+
+        const where = { id: String(taskId), businessProfileId };
+        const task = await this.prisma.hotelHousekeepingTask.findFirst({ where });
+        if (!task) throw refusal(404, 'TASK_NOT_FOUND', 'Task not found.');
+        const notReady = () => refusal(409, 'NOT_READY_TO_INSPECT', 'Only a finished task that has not been inspected yet can be inspected.');
+        if (task.status !== 'COMPLETED') throw notReady();
+        // completedAt too: this answer is about the clean that was read, not
+        // one sent back and done again in the meantime.
+        const written = await this.prisma.hotelHousekeepingTask.updateMany({
+            where: { ...where, status: 'COMPLETED', completedAt: task.completedAt },
+            data: {
+                status: passed ? 'INSPECTED' : 'IN_PROGRESS',
+                inspectedAt: new Date(),
+                inspectionNote: reason || null,
+                inspectionPassed: passed,
+            },
+        });
+        if (written.count === 0) throw notReady();
+        await this._roomAfterInspection(task, passed, businessProfileId);
+        return this.prisma.hotelHousekeepingTask.findFirst({ where });
+    }
+
+    // No route calls this: it takes a task in any state (inspectCompletedTask).
+    async inspectHousekeeping(taskId, { passed, notes }, businessProfileId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         const task = await this.prisma.hotelHousekeepingTask.findFirst({
             where: { id: taskId, businessProfileId },
         });
         if (!task) throw new Error('Task not found.');
 
-        const newStatus = passed ? 'INSPECTED' : 'FAILED';
+        // A failed inspection reopens the task in the same write. The userId
+        // belongs to the assignee, including an owner working without a staff row.
+        const newStatus = passed ? 'INSPECTED' : 'IN_PROGRESS';
 
         const updated = await this.prisma.hotelHousekeepingTask.update({
             where: { id: taskId },
             data: {
                 status: newStatus,
-                userId: inspectorId,
                 inspectedAt: new Date(),
-                inspectionNote: notes,
+                inspectionNote: notes ?? null,
                 inspectionPassed: passed,
             },
         });
-
-        // If failed, reopen the task
-        if (!passed) {
-            await this.prisma.hotelHousekeepingTask.update({
-                where: { id: taskId },
-                data: { status: 'IN_PROGRESS' },
-            });
-        }
-
+        await this._roomAfterInspection(task, passed, businessProfileId);
         return updated;
+    }
+
+    // task is the row as it was before the inspection was written.
+    async _roomAfterInspection(task, passed, businessProfileId) {
+        if (passed) {
+            // A passed inspection finishes the clean however the task got
+            // here (an inspector may pass a task nobody marked complete): the
+            // room moves on as with /complete. It used to stay CLEANING.
+            await this._freeAfterTask(task, businessProfileId);
+        } else {
+            // If failed, reopen the task. The room comes off sale (back to
+            // CLEANING) only when this task's clean is what put it on sale:
+            // its completion freed the room (the room's updatedAt is the
+            // task's completedAt, written together by _freeCleanedRoom) and
+            // nothing has written to the room since. It used to take any free
+            // AVAILABLE room off sale: a room that was already on sale before
+            // the task (a refresh of an available room), or one a later clean
+            // or stay has moved on since this stale task.
+            if (task.completedAt) {
+                await this.prisma.hotelRoom.updateMany({
+                    where: {
+                        id: task.roomId,
+                        businessProfileId,
+                        status: 'AVAILABLE',
+                        currentReservationId: null,
+                        updatedAt: task.completedAt,
+                    },
+                    data: { status: 'CLEANING' },
+                });
+            }
+        }
     }
 
     async getHousekeepingBoard(businessProfileId) {
@@ -320,12 +476,12 @@ class HotelOpsService {
             }),
             this.prisma.hotelHousekeepingTask.findMany({
                 where: { businessProfileId, status: 'IN_PROGRESS' },
-                include: { room: true, employee: { include: { user: { select: { username: true } } } } },
+                include: { room: true, employee: { select: EMPLOYEE_PEER_SELECT } },
                 orderBy: { startedAt: 'asc' },
             }),
             this.prisma.hotelHousekeepingTask.findMany({
                 where: { businessProfileId, status: 'COMPLETED' },
-                include: { room: true, employee: { include: { user: { select: { username: true } } } } },
+                include: { room: true, employee: { select: EMPLOYEE_PEER_SELECT } },
                 orderBy: { completedAt: 'desc' },
                 take: 20,
             }),
@@ -422,7 +578,7 @@ class HotelOpsService {
     }
 }
 
-module.exports = { HotelOpsService };
+module.exports = { HotelOpsService, ROOM_CLEAN_TASKS, isRoomClean };
 
 
 // ═══ RATE OVERRIDES (injected at module level) ═════════════════════════════
@@ -436,7 +592,7 @@ HotelOpsService.prototype.getRateCalendar = async function(businessProfileId, da
     const [rooms, overrides] = await Promise.all([
         this.prisma.hotelRoom.findMany({
             where: { businessProfileId },
-            select: { roomType: true, basePriceUsdc: true, weekendPriceUsdc: true },
+            select: { roomType: true, basePriceUsdc: true, weekendPriceUsdc: true, basePriceGhs: true, weekendPriceGhs: true },
             distinct: ['roomType'],
         }),
         this.prisma.hotelRateOverride.findMany({
@@ -450,7 +606,8 @@ HotelOpsService.prototype.getRateCalendar = async function(businessProfileId, da
     }
 
     const roomTypes = [...new Set(rooms.map(r => r.roomType).filter(Boolean))];
-    const baseMap = Object.fromEntries(rooms.map(r => [r.roomType, { base: r.basePriceUsdc, weekend: r.weekendPriceUsdc }]));
+    const baseMap = Object.fromEntries(rooms.map(r => [r.roomType, { base: r.basePriceUsdc, weekend: r.weekendPriceUsdc, baseGhs: r.basePriceGhs, weekendGhs: r.weekendPriceGhs }]));
+    const ghsText = (v) => (v == null ? null : new Prisma.Decimal(String(v)).toFixed(2));
 
     const calendar = dates.map(date => {
         const dow = new Date(date).getDay();
@@ -459,7 +616,14 @@ HotelOpsService.prototype.getRateCalendar = async function(businessProfileId, da
         roomTypes.forEach(rt => {
             const override = overrides.find(o => o.date.toISOString().split('T')[0] === date && (o.roomType === rt || o.roomType === null));
             const base = baseMap[rt];
+            // The night's cedi price by the booking rule (hotelPricingService):
+            // an override's own cedi price, else the weekend or base cedi
+            // rate; null when there is none (never a converted USDC price).
+            const priceGhs = override
+                ? ghsText(override.priceGhs)
+                : ghsText(isWeekend && base?.weekendGhs != null ? base.weekendGhs : base?.baseGhs);
             cells[rt] = {
+                priceGhs,
                 price: override ? override.priceUsdc : (isWeekend && base?.weekend ? base.weekend : base?.base),
                 hasOverride: !!override,
                 overrideNote: override?.note || null,
@@ -472,19 +636,30 @@ HotelOpsService.prototype.getRateCalendar = async function(businessProfileId, da
     return { roomTypes, calendar };
 };
 
-HotelOpsService.prototype.upsertRateOverride = async function(businessProfileId, { roomType, date, priceUsdc, note }) {
+// A night's price: priceGhs (cedis, the hotel's own) and/or the older
+// priceUsdc. At least one is needed; a cedi-only override leaves priceUsdc
+// NULL (2026-12-08).
+HotelOpsService.prototype.upsertRateOverride = async function(businessProfileId, { roomType, date, priceUsdc, priceGhs, note }) {
+    const { parseGhsRate } = require('../hotelPricingService');
+    const ghs = parseGhsRate(priceGhs, 'priceGhs');
+    const usdcRaw = Number.parseFloat(priceUsdc);
+    const usdc = Number.isFinite(usdcRaw) && usdcRaw > 0 ? usdcRaw : null;
+    if (!ghs && usdc == null) {
+        throw Object.assign(new Error('Set the price for that night in cedis.'), { code: 'PRICE_REQUIRED', statusCode: 400 });
+    }
     const dateObj = new Date(date);
+    const data = { priceUsdc: usdc, priceGhs: ghs || null, note };
     const existing = await this.prisma.hotelRateOverride.findFirst({
         where: { businessProfileId, roomType: roomType || null, roomId: null, date: dateObj },
     });
     if (existing) {
         return this.prisma.hotelRateOverride.update({
             where: { id: existing.id },
-            data: { priceUsdc: parseFloat(priceUsdc), note },
+            data,
         });
     }
     return this.prisma.hotelRateOverride.create({
-        data: { businessProfileId, roomType: roomType || null, date: dateObj, priceUsdc: parseFloat(priceUsdc), note },
+        data: { businessProfileId, roomType: roomType || null, date: dateObj, ...data },
     });
 };
 
@@ -511,7 +686,9 @@ HotelOpsService.prototype.deleteRoomBlock = async function(blockId, businessProf
     return this.prisma.hotelRoomBlock.delete({ where: { id: blockId } });
 };
 
-HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { customerId, phone, roomId, nights, depositUsdc, notes }) {
+HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { customerId, phone, roomId, nights, depositUsdc, depositGhs, notes }) {
+    // A deposit the desk took in cedis (positive, at most 2 decimals); validated before anything is read.
+    const depositCedis = require('../hotelPricingService').parseGhsRate(depositGhs, 'depositGhs') || null;
     if (!businessProfileId) throw new Error('Business profile context is required.');
     if (!customerId) throw new Error('A registered Azaman customer is required for a walk-in booking.');
     const [room, customer] = await Promise.all([
@@ -520,7 +697,9 @@ HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { cus
     ]);
     if (!room) throw new Error('Room not found');
     if (!customer) throw new Error('Customer not found.');
-    if (room.status !== 'AVAILABLE') throw new Error('Room is not available');
+    // The guest moves in now, so the room must be ready now: not occupied,
+    // not being cleaned, not out of service.
+    if (room.status !== 'AVAILABLE') throw new Error('Room is not available: it is not ready for a guest now.');
     // r34/F — the availability check above is only a friendly pre-read. The
     // authoritative claim is the CONDITIONAL updateMany inside the
     // transaction below ({ status: 'AVAILABLE' }): a concurrent walk-in or
@@ -531,19 +710,42 @@ HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { cus
     const endDatetime = new Date(startDatetime);
     endDatetime.setDate(endDatetime.getDate() + (parseInt(nights) || 1));
 
+    // The nights asked for must be free, like any booking
+    // (hotelRoomAvailability): a closure or another guest's booking inside
+    // them is refused with a clear reason. The capacity trigger stays the
+    // authority under a race; this is the friendly answer.
+    const block = await roomAvailability.findBlock(this.prisma, roomId, startDatetime, endDatetime);
+    if (block) throw new Error(`Room is closed for part of those nights${block.reason ? ` (${block.reason})` : ''}.`);
+    const booked = await roomAvailability.findOverlappingStay(this.prisma, { businessProfileId, roomId, start: startDatetime, end: endDatetime });
+    if (booked) throw new Error('Room is booked by another guest for part of those nights.');
+
+    // Cedis first: nights with the hotel's cedi rates make a cedi stay.
+    const { findNightlyRates, nightlyGhsTotal, startOfUtcDay } = require('../hotelPricingService');
+    const nightCount = Math.max(1, parseInt(nights, 10) || 1);
+    const firstNight = startOfUtcDay(startDatetime);
+    const lastNight = new Date(firstNight); lastNight.setUTCDate(lastNight.getUTCDate() + nightCount);
+    const cediTotal = nightlyGhsTotal(await findNightlyRates(this.prisma, room, firstNight, lastNight));
+
     return this.prisma.$transaction(async (tx) => {
         const reservation = await tx.reservation.create({
             data: {
                 reservationRef: `RES-${randomBytes(8).toString('hex').toUpperCase()}`,
+                ...(cediTotal ? { currency: 'GHS', amountGhs: cediTotal } : {}),
                 businessProfileId,
                 serviceItemId: roomId,
                 customerId,
                 customerNotes: `Phone: ${phone || 'N/A'}. ${notes || ''}`.trim(),
                 status: 'CHECKED_IN',
+                // The guest is at the desk: they arrive now. A walk-in used to
+                // be checked in with no arrival time recorded, so anything
+                // reading when a guest arrived had to guess it from when the
+                // booking was made.
+                checkedInAt: startDatetime,
                 startDatetime,
                 endDatetime,
                 depositUsdc: depositUsdc ? new Prisma.Decimal(depositUsdc) : new Prisma.Decimal(0),
-                amountUsdc: new Prisma.Decimal(room.basePriceUsdc).mul(Math.max(1, parseInt(nights, 10) || 1)),
+                ...(depositCedis ? { depositGhs: depositCedis } : {}),
+                amountUsdc: cediTotal ? new Prisma.Decimal(0) : new Prisma.Decimal(room.basePriceUsdc).mul(nightCount),
                 metadata: { channel: 'FRONT_DESK', phone },
             },
         });
@@ -568,6 +770,20 @@ HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { cus
 
 const MOVE_ROOM_RETRY_LIMIT = 3;
 const isPgConflict = (error) => error?.code === 'P2034' || error?.code === 'P2028';
+
+/**
+ * When the room must be free: the stay's end, or, with late checkout taken
+ * (services/stayRequestService), that day at the late checkout time (UTC,
+ * Ghana time). A room move keeps it.
+ */
+function checkoutDueOf(reservation) {
+    const late = reservation?.metadata && typeof reservation.metadata === 'object' ? reservation.metadata.lateCheckout : null;
+    const m = late && typeof late.until === 'string' ? /^([01]\d|2[0-3]):([0-5]\d)$/.exec(late.until) : null;
+    if (!m || !reservation.endDatetime) return reservation.endDatetime;
+    const due = new Date(reservation.endDatetime);
+    due.setUTCHours(Number(m[1]), Number(m[2]), 0, 0);
+    return due;
+}
 
 HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, reason }, businessProfileId) {
     // r33/Wave1.2 — room-move concurrency authority.
@@ -649,7 +865,7 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                 // only produces an accurate error message.
                 const targetRoom = await tx.hotelRoom.findFirst({
                     where: { id: newRoomId, businessProfileId },
-                    select: { status: true },
+                    select: { status: true, roomNumber: true },
                 });
                 if (!targetRoom) throw new Error('New room not found');
                 if (targetRoom.status !== 'AVAILABLE') throw new Error('New room is not available');
@@ -679,7 +895,7 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                         status: 'OCCUPIED',
                         currentReservationId: reservationId,
                         checkedInAt: reservation.checkedInAt || new Date(),
-                        checkoutDueAt: reservation.endDatetime,
+                        checkoutDueAt: checkoutDueOf(reservation),
                     },
                 });
                 if (claim.count === 0) throw new Error('New room is not available');
@@ -690,6 +906,15 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                     await tx.hotelRoom.updateMany({
                         where: { id: originRoomId, businessProfileId, currentReservationId: reservationId },
                         data: { status: 'DIRTY', currentReservationId: null },
+                    });
+                }
+
+                // 5. The room bill follows the guest: it is labelled with the
+                //    new room, so room service goes to the right door.
+                if (tx.dineInTab && typeof tx.dineInTab.updateMany === 'function') {
+                    await tx.dineInTab.updateMany({
+                        where: { reservationId, businessProfileId },
+                        data: { guestLabel: require('../stayFolioService').roomLabel(targetRoom) },
                     });
                 }
 
@@ -708,8 +933,11 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
     throw new Error('Room move failed after retries.');
 };
 
-HotelOpsService.prototype.bulkCreateRooms = async function(businessProfileId, { startNumber, endNumber, roomType, floor, basePrice, weekendPrice, capacity, locationId }) {
+HotelOpsService.prototype.bulkCreateRooms = async function(businessProfileId, { startNumber, endNumber, roomType, floor, basePrice, weekendPrice, basePriceGhs, weekendPriceGhs, capacity, locationId }) {
     if (!businessProfileId) throw new Error('Business profile context is required.');
+    const { parseGhsRate } = require('../hotelPricingService');
+    const ghs = parseGhsRate(basePriceGhs, 'basePriceGhs');
+    const weekendGhs = parseGhsRate(weekendPriceGhs, 'weekendPriceGhs');
     const start = Number.parseInt(startNumber, 10);
     const end = Number.parseInt(endNumber, 10);
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) {
@@ -735,6 +963,8 @@ HotelOpsService.prototype.bulkCreateRooms = async function(businessProfileId, { 
             floor: floor ? parseInt(floor) : null,
             basePriceUsdc: parseFloat(basePrice) || 0,
             weekendPriceUsdc: weekendPrice ? parseFloat(weekendPrice) : null,
+            basePriceGhs: ghs || null,
+            weekendPriceGhs: weekendGhs || null,
             capacity: parseInt(capacity) || 2,
             status: 'AVAILABLE',
         });
@@ -769,6 +999,12 @@ HotelOpsService.prototype.updateRoom = async function(roomId, data, businessProf
     allowed.forEach(k => { if (data[k] !== undefined) update[k] = data[k]; });
     if (data.basePrice) update.basePriceUsdc = parseFloat(data.basePrice);
     if (data.weekendPrice) update.weekendPriceUsdc = parseFloat(data.weekendPrice);
+    // Cedi rates: undefined leaves them, null or '' clears them.
+    const { parseGhsRate } = require('../hotelPricingService');
+    const ghs = parseGhsRate(data.basePriceGhs, 'basePriceGhs');
+    const weekendGhs = parseGhsRate(data.weekendPriceGhs, 'weekendPriceGhs');
+    if (ghs !== undefined) update.basePriceGhs = ghs;
+    if (weekendGhs !== undefined) update.weekendPriceGhs = weekendGhs;
 
     // Tenant-constrained mutation: exactly this business's room or nothing.
     const result = await this.prisma.hotelRoom.updateMany({

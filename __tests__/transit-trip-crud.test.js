@@ -95,6 +95,50 @@ describeOrSkip('Transit trip CRUD (business portal)', () => {
     expect(res.payload.trip.status).toBe('BOARDING');
   });
 
+  test('B1b. a status is not set by hand: only the crew taps, in order', async () => {
+    const { owner, biz } = await seedBusiness(prisma);
+    const { trip } = await seedTripFor(biz, { status: 'DEPARTED' });
+
+    const reopen = mockReqRes({ user: { id: owner.id }, params: { id: trip.id }, body: { status: 'SCHEDULED' } });
+    await ctrl.updateTransitTrip(reopen.req, reopen.res);
+    expect(reopen.res.statusCode).toBe(400);
+    expect(reopen.res.payload.code).toBe('STATUS_INVALID');
+
+    const back = mockReqRes({ user: { id: owner.id }, params: { id: trip.id }, body: { status: 'BOARDING' } });
+    await ctrl.updateTransitTrip(back.req, back.res);
+    expect(back.res.statusCode).toBe(409);
+    expect(back.res.payload.code).toBe('STATUS_NOT_ALLOWED');
+    expect((await prisma.transitTrip.findUnique({ where: { id: trip.id } })).status).toBe('DEPARTED');
+  });
+
+  test('B1c. the older "mark delayed" (a new arrival only) becomes a delay in minutes', async () => {
+    const { owner, biz } = await seedBusiness(prisma);
+    const departureAt = new Date(Date.now() + 3600_000);
+    const arrivalAt = new Date(departureAt.getTime() + 4 * 3600_000);
+    const { trip } = await seedTripFor(biz, { departureAt, arrivalAt });
+
+    const later = new Date(arrivalAt.getTime() + 30 * 60_000);
+    const { req, res } = mockReqRes({ user: { id: owner.id }, params: { id: trip.id }, body: { status: 'DELAYED', arrivalAt: later.toISOString() } });
+    await ctrl.updateTransitTrip(req, res);
+    expect(res.payload.success).toBe(true);
+    expect(res.payload.trip.status).toBe('DELAYED');
+    expect(res.payload.trip.metadata.delay).toMatchObject({ minutes: 30, reason: 'Running late' });
+    expect(new Date(res.payload.trip.arrivalAt).toISOString()).toBe(later.toISOString());
+    expect(new Date(res.payload.trip.departureAt).toISOString()).toBe(new Date(departureAt.getTime() + 30 * 60_000).toISOString());
+  });
+
+  test('B1d. a "delay" whose arrival is not later than the timetable is refused', async () => {
+    const { owner, biz } = await seedBusiness(prisma);
+    const departureAt = new Date(Date.now() + 3600_000);
+    const arrivalAt = new Date(departureAt.getTime() + 4 * 3600_000);
+    const { trip } = await seedTripFor(biz, { departureAt, arrivalAt });
+    const { req, res } = mockReqRes({ user: { id: owner.id }, params: { id: trip.id }, body: { status: 'DELAYED', arrivalAt: arrivalAt.toISOString() } });
+    await ctrl.updateTransitTrip(req, res);
+    expect(res.statusCode).toBe(400);
+    expect(res.payload.code).toBe('DELAY_MINUTES_INVALID');
+    expect((await prisma.transitTrip.findUnique({ where: { id: trip.id } })).status).toBe('SCHEDULED');
+  });
+
   test('B2. updateTransitTrip rejects edits from a business that does not own the trip', async () => {
     const { biz: bizA } = await seedBusiness(prisma);
     const { owner: ownerB } = await seedBusiness(prisma);

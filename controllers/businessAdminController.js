@@ -10,10 +10,27 @@
 //   POST /api/admin/businesses/:bizId/suspend      body: { reason }
 const logger = require('../src/config/logger');
 //   POST /api/admin/businesses/:bizId/unsuspend
+//   PUT  /api/admin/businesses/:bizId/featured     body: { featured, featuredUntil? }
 //
 // :bizId is the public BIZ-XXXXXXXXX identifier (BusinessProfile.bizId), not the
 // internal uuid.
 // =============================================================================
+
+// The owner's account as an admin business list or page may show it. Every
+// verified admin role may list businesses and look in on one (the business
+// portal's chooser loads the list), but the owner's contact details (their
+// account email) go only to a role holding users.view, as the user list and
+// the KYB queue do. Without it they are left out, not sent empty, and the
+// answer says so (contactsHidden: true).
+const ownerView = (req) => {
+    const { adminRoleHolds } = require('../middleware/requireEffectivePermission');
+    const contacts = adminRoleHolds(req, 'users.view');
+    return {
+        contactsHidden: !contacts,
+        select: { id: true, username: true, ...(contacts ? { email: true } : {}) },
+    };
+};
+exports.ownerView = ownerView;
 
 // GET /api/admin/businesses?page=&limit=&kybStatus=&suspended=&q=
 exports.getBusinesses = async (req, res) => {
@@ -42,6 +59,7 @@ exports.getBusinesses = async (req, res) => {
             ];
         }
 
+        const owner = ownerView(req);
         const [rows, total] = await Promise.all([
             prisma.businessProfile.findMany({
                 where,
@@ -52,25 +70,33 @@ exports.getBusinesses = async (req, res) => {
                     id: true,
                     bizId: true,
                     businessName: true,
+                    category: true,
                     kybStatus: true,
                     isVerified: true,
                     isSuspended: true,
                     suspendReason: true,
+                    isFeatured: true,
+                    featuredUntil: true,
                     totalEscrows: true,
                     completedEscrows: true,
                     totalVolume: true,
                     createdAt: true,
-                    user: { select: { id: true, username: true, email: true } },
+                    user: { select: owner.select },
                 },
             }),
             prisma.businessProfile.count({ where }),
         ]);
 
-        const businesses = rows.map(({ user, ...b }) => ({ ...b, owner: user }));
+        // `featured` is the marketplace read rule (services/marketplace/
+        // featuredBusiness): what the app shows now, next to the stored flag.
+        const { isFeaturedNow } = require('../services/marketplace/featuredBusiness');
+        const now = new Date();
+        const businesses = rows.map(({ user, ...b }) => ({ ...b, featured: isFeaturedNow(b, now), owner: user }));
 
         return res.status(200).json({
             success: true,
             businesses,
+            contactsHidden: owner.contactsHidden,
             total,
             page,
             pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
@@ -106,6 +132,41 @@ exports.suspendBusiness = async (req, res) => {
     } catch (error) {
         logger.error({ err: error }, '[suspendBusiness] error');
         return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// =============================================================================
+// PUT /api/admin/businesses/:bizId/featured
+//   body: { featured: true, featuredUntil?: ISO date-time | null }
+//       | { featured: false }
+//
+// Sets or clears the marketplace banner flag. A business is shown as featured
+// while the flag is on and featuredUntil is null or still ahead
+// (services/marketplace/featuredBusiness). The change and its AuditLog row
+// (BUSINESS_FEATURED / BUSINESS_UNFEATURED, with before and after) commit
+// together. Guarded by business.manage in routes/adminRoutes.js.
+// =============================================================================
+exports.setBusinessFeatured = async (req, res) => {
+    const prisma = req.app.get('prisma');
+    const {
+        FeaturedBusinessError, parseFeaturedRequest, setBusinessFeatured,
+    } = require('../services/marketplace/featuredBusiness');
+    try {
+        const { isFeatured, featuredUntil } = parseFeaturedRequest(req.body);
+        const business = await setBusinessFeatured(prisma, {
+            bizId: req.params.bizId,
+            isFeatured,
+            featuredUntil,
+            actor: req.user,
+            ipAddress: req.ip,
+        });
+        return res.status(200).json({ success: true, business });
+    } catch (error) {
+        if (error instanceof FeaturedBusinessError) {
+            return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+        }
+        logger.error({ err: error }, '[setBusinessFeatured] error');
+        return res.status(500).json({ success: false, message: 'The featured flag could not be changed. Try again.' });
     }
 };
 
@@ -211,7 +272,8 @@ exports.deleteAdPost = async (req, res) => {
         });
         if (!post) return res.status(404).json({ success: false, message: 'Ad post not found.' });
 
-        await prisma.businessAdPost.delete({ where: { id } });
+        const AdPostService = require('../services/marketplace/adPostService');
+        await new AdPostService(prisma).deleteAdPost(id, post.businessProfileId);
 
         return res.status(200).json({
             success: true,

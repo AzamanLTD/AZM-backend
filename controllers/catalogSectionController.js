@@ -3,12 +3,16 @@
 // Owner-facing: CRUD for their own catalog sections.
 // Public-facing: GET sections + products for a business profile.
 
+const logger = require('../src/config/logger');
+const priceService = require('../services/businessPriceService');
+const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
+const { normalizeWindowValue } = require('../services/menuAvailabilityService');
+
 // ── Owner: create section ─────────────────────────────────────────────────────
 /**
  * Resolve which BusinessProfile a write should target.
  * - Normal users: always their own profile (unchanged behavior/security).
  * - ADMIN role only: may pass an explicit `businessProfileId` in the body to
-const logger = require('../src/config/logger');
  *   manage/seed another business's catalogue (oversight/support use, same
  *   trust tier as the existing admin suspend/KYB routes).
  */
@@ -16,8 +20,14 @@ async function _resolveTargetProfile(prisma, req) {
     if (req.user.role === 'ADMIN' && req.body.businessProfileId) {
         return prisma.businessProfile.findUnique({ where: { id: req.body.businessProfileId } });
     }
-    return prisma.businessProfile.findFirst({ where: { userId: req.user.id } });
+    const { actorProfile } = require('../services/businessActor');
+    return actorProfile(prisma, req, SECTION_WORK);
 }
+// The business the caller acts for (services/businessActor): menu or retail
+// rights, as for products.
+const SECTION_READ = ['restaurant.menu.view', 'restaurant.menu.manage', 'retail.view', 'retail.manage'];
+const SECTION_WORK = ['restaurant.menu.manage', 'retail.manage'];
+const _actorProfile = (prisma, req, anyOf) => require('../services/businessActor').actorProfile(prisma, req, anyOf);
 
 exports.createSection = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -28,6 +38,11 @@ exports.createSection = async (req, res) => {
         const { name, description, displayOrder, availableFrom, availableTo, imageUrl, locationId } = req.body;
         if (!name || !String(name).trim())
             return res.status(400).json({ success: false, message: 'Section name is required.' });
+        // Serving times are enforced at order time, so they must be readable.
+        const fromCheck = normalizeWindowValue(availableFrom);
+        const toCheck = normalizeWindowValue(availableTo);
+        const windowError = fromCheck.error || toCheck.error;
+        if (windowError) return res.status(400).json({ success: false, code: 'INVALID_SERVING_TIME', message: windowError });
 
         const section = await prisma.catalogSection.create({
             data: {
@@ -35,8 +50,8 @@ exports.createSection = async (req, res) => {
                 name:              String(name).trim().slice(0, 100),
                 description:       description ? String(description).trim().slice(0, 300) : null,
                 displayOrder:      parseInt(displayOrder, 10) || 0,
-                availableFrom:     availableFrom || null,
-                availableTo:       availableTo   || null,
+                availableFrom:     fromCheck.value ?? null,
+                availableTo:       toCheck.value ?? null,
                 imageUrl:          imageUrl      || null,
                 locationId:        locationId    || null,
             },
@@ -52,7 +67,7 @@ exports.createSection = async (req, res) => {
 exports.listMySections = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const profile = await prisma.businessProfile.findFirst({ where: { userId: req.user.id } });
+        const profile = await _actorProfile(prisma, req, SECTION_READ);
         if (!profile) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
         const sections = await prisma.catalogSection.findMany({
@@ -76,7 +91,7 @@ exports.listMySections = async (req, res) => {
 exports.updateSection = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const profile = await prisma.businessProfile.findFirst({ where: { userId: req.user.id } });
+        const profile = await _actorProfile(prisma, req, SECTION_WORK);
         if (!profile) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
         const { sectionId } = req.params;
@@ -90,6 +105,12 @@ exports.updateSection = async (req, res) => {
             if (ALLOWED.includes(k)) data[k] = v;
         }
         if (data.name) data.name = String(data.name).trim().slice(0, 100);
+        for (const field of ['availableFrom', 'availableTo']) {
+            if (!(field in data)) continue;
+            const checked = normalizeWindowValue(data[field]);
+            if (checked.error) return res.status(400).json({ success: false, code: 'INVALID_SERVING_TIME', message: checked.error });
+            data[field] = checked.value;
+        }
 
         const section = await prisma.catalogSection.update({ where: { id: sectionId }, data });
         return res.status(200).json({ success: true, section });
@@ -103,7 +124,7 @@ exports.updateSection = async (req, res) => {
 exports.deleteSection = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const profile = await prisma.businessProfile.findFirst({ where: { userId: req.user.id } });
+        const profile = await _actorProfile(prisma, req, SECTION_WORK);
         if (!profile) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
         const { sectionId } = req.params;
@@ -160,8 +181,10 @@ exports.getPublicMenu = async (req, res) => {
             where:   { businessProfileId: profile.id, isActive: true, ...locationFilter },
             orderBy: { displayOrder: 'asc' },
             include: {
+                // Sold-out (86'd) dishes stay on the menu, flagged soldOut
+                // below; only deactivated/deleted products are hidden.
                 products: {
-                    where: { isActive: true, isAvailable: true, ...locationFilter },
+                    where: { isActive: true, ...locationFilter, AND: [shelfVisibleWhere()] },
                     // BusinessProduct has no displayOrder — sort by popularity
                     orderBy: { totalOrders: 'desc' },
                 },
@@ -170,18 +193,68 @@ exports.getPublicMenu = async (req, res) => {
 
         // Products not assigned to any section
         const uncategorised = await prisma.businessProduct.findMany({
-            where:   { businessProfileId: profile.id, isActive: true, isAvailable: true, catalogSectionId: null, ...locationFilter },
+            where:   { businessProfileId: profile.id, isActive: true, catalogSectionId: null, ...locationFilter, AND: [shelfVisibleWhere()] },
             orderBy: { totalOrders: 'desc' },
         });
+
+        // PUBLIC: the public view of each product (services/productMedia).
+        const { publicProductView } = require('../services/productMedia');
+        // soldOut: the dish cannot be ordered right now, either because the
+        // kitchen marked it 86 (isAvailable false) or because its tracked
+        // stock has run out and the owner keeps it listed (outOfStockDisplay
+        // SHOW_SOLD_OUT; HIDE ones were left out above). It is shown so
+        // customers see the full menu; ordering it is refused (ITEM_SOLD_OUT
+        // from services/menuAvailabilityService, INSUFFICIENT_STOCK from the
+        // stock hold). See services/productStockDisplay.isSoldOut.
+        // stockState / stockLeft ("only 2 left") and restockExpected /
+        // restockEta ("back soon") ride beside it (publicStockFields).
+        const restock = await restockFor(
+            prisma, [...sections.flatMap((s) => s.products || []), ...uncategorised], logger);
+        const menuItemView = (p) => ({ ...publicProductView(p), ...publicStockFields(p, restock) });
+        // availableNow: is the section inside its serving window right now
+        // (availableFrom/availableTo, "HH:mm" in Africa/Accra time)? A
+        // section with no window is always serving. Ordering a dish from a
+        // section that is not serving is refused with
+        // ITEM_OUTSIDE_SERVING_HOURS. Dishes in no section are never limited.
+        const { sectionAvailableNow } = require('../services/menuAvailabilityService');
+        const menuNow = new Date();
+        const sectionsOut = sections.map((s) => ({
+            ...s,
+            availableNow: sectionAvailableNow(s, menuNow),
+            products: (s.products || []).map(menuItemView),
+        }));
+        const uncategorisedOut = uncategorised.map(menuItemView);
+
+        // Authoritative GHS listing price per item: the same shared resolver
+        // and serialization as every other product read (storefront products,
+        // marketplace business detail, businessProductService._attachGhsPrices).
+        // Exact 2dp string when an eligible current BusinessPrice row exists,
+        // null otherwise; never 0 and never a conversion of priceUsdc. The
+        // resolver answers the global (DEFAULT) price only, so a
+        // location-scoped menu carries the same priceGhs as the full menu.
+        // Option prices: variants/modifierGroups pass through as stored; an
+        // option's own priceDeltaGhs (if the business set one) is the only
+        // cedi figure for it. The resolver has no per-option price.
+        const allItems = [...sectionsOut.flatMap((s) => s.products), ...uncategorisedOut];
+        const resolvedGhs = allItems.length > 0
+            ? await priceService.resolveEffectiveGhsPrices(prisma, [...new Set(allItems.map((p) => p.id))])
+            : new Map();
+        for (const item of allItems) {
+            const row = resolvedGhs.get(item.id);
+            item.priceGhs = row
+                ? priceService.pesewasToGhsString(priceService.toPesewas(row.amountExact))
+                : null;
+        }
 
         return res.status(200).json({
             success: true,
             locationId: requestedLocationId,
-            sections,
-            uncategorised,
+            sections: sectionsOut,
+            uncategorised: uncategorisedOut,
         });
     } catch (err) {
+        // PUBLIC: logged, and a generic answer; no database text goes out.
         logger.error({ err: err }, '[getPublicMenu]');
-        return res.status(500).json({ success: false, message: err.message });
+        return res.status(500).json({ success: false, message: 'We could not load this menu. Try again.' });
     }
 };

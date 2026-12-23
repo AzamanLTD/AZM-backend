@@ -14,15 +14,18 @@
 
 const logger = require('../src/config/logger');
 const businessOrderService = require('../services/businessOrderService');
+const { isTillOrder } = require('../src/lib/tillOrder');
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-/** Load the BusinessProfile owned by the calling user (null if none). */
-async function _ownedProfile(prisma, userId) {
-    return prisma.businessProfile.findFirst({
-        where: { userId },
-        select: { id: true, businessName: true, kybStatus: true }
-    });
+// The business the caller acts for: the owner, or staff holding the right
+// (services/businessActor). Reading orders needs orders.view or
+// orders.manage; handing an order over needs orders.manage.
+const ORDER_READ = ['orders.view', 'orders.manage'];
+const ORDER_WORK = ['orders.manage'];
+async function _ownedProfile(prisma, user, anyOf) {
+    const { actorProfile } = require('../services/businessActor');
+    return actorProfile(prisma, user, anyOf, { id: true, businessName: true, kybStatus: true });
 }
 
 // =============================================================================
@@ -33,9 +36,9 @@ exports.getBusinessStats = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const userId = req.user.id;
-        const profile = await _ownedProfile(prisma, userId);
+        const profile = await _ownedProfile(prisma, req, ORDER_READ);
         if (!profile) {
-            return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
+            return res.status(403).json({ success: false, message: 'You do not have permission for this business\'s orders.' });
         }
 
         const stats = await businessOrderService.getBusinessStats(prisma, {
@@ -55,9 +58,9 @@ exports.listBusinessOrders = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const userId = req.user.id;
-        const profile = await _ownedProfile(prisma, userId);
+        const profile = await _ownedProfile(prisma, req, ORDER_READ);
         if (!profile) {
-            return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
+            return res.status(403).json({ success: false, message: 'You do not have permission for this business\'s orders.' });
         }
 
         const { status, customerId, productId, dateFrom, dateTo, limit, cursor } = req.query;
@@ -89,15 +92,15 @@ exports.getOrder = async (req, res) => {
         const { orderId } = req.params;
 
         const order = await businessOrderService.getOrder(prisma, { orderId });
-        if (!order) {
-            return res.status(404).json({ success: false, message: 'Order not found.' });
-        }
-
-        const profile = await _ownedProfile(prisma, userId);
-        const isOwner = profile && profile.id === order.businessProfileId;
-        const isCustomer = userId === order.customerId;
+        const profile = order ? await _ownedProfile(prisma, req, ORDER_READ) : null;
+        const isOwner = Boolean(order && profile && profile.id === order.businessProfileId);
+        // An old till sale carries the cashier's id: it is not their purchase.
+        const isCustomer = Boolean(order && userId === order.customerId && !isTillOrder(order));
+        // Someone who may not see the order is answered exactly as if it did
+        // not exist: a 403 for a real order and a 404 for a missing one told
+        // anyone which order ids exist.
         if (!isOwner && !isCustomer) {
-            return res.status(403).json({ success: false, message: 'Not authorized to view this order.' });
+            return res.status(404).json({ success: false, message: 'Order not found.' });
         }
 
         return res.status(200).json({ success: true, order });
@@ -117,9 +120,9 @@ exports.markDelivered = async (req, res) => {
         const { orderId } = req.params;
         const { deliveryNotes } = req.body;
 
-        const profile = await _ownedProfile(prisma, userId);
+        const profile = await _ownedProfile(prisma, req, ORDER_WORK);
         if (!profile) {
-            return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
+            return res.status(403).json({ success: false, message: 'You do not have permission for this business\'s orders.' });
         }
 
         const order = await businessOrderService.markDelivered(prisma, {
@@ -128,21 +131,36 @@ exports.markDelivered = async (req, res) => {
             deliveryNotes
         });
 
-        if (io) {
+        // A walk-in sale (customerId NULL) has no one to tell.
+        if (io && order.customerId != null) {
             io.to(`user_${order.customerId}`).emit('business_order_delivered', { order });
         }
 
+        // Did the hand-over settle it (the buyer had already confirmed)?
+        let settledNow = false;
+        if (order.escrowId) {
+            try {
+                const e = await prisma.smartEscrow.findUnique({ where: { id: order.escrowId }, select: { status: true } });
+                settledNow = !!e && e.status === 'SETTLED';
+            } catch (_) { /* the notice falls back to the window wording */ }
+        }
         const notificationService = req.app.get('notificationService');
-        if (notificationService) {
+        if (notificationService && order.customerId != null) {
             setImmediate(() => {
+                // An escrow-paid order: the buyer has the release window to
+                // confirm or report a problem (businessOrderService).
+                const hours = Math.round(businessOrderService.ORDER_RELEASE_AFTER_DELIVERY_MS / 3600000);
                 notificationService.sendNotification({
                     userId:   order.customerId,
-                    title:    'Order Delivered',
-                    body:     `${profile.businessName} has marked your order "${order.title}" as delivered. Confirm to release payment.`,
+                    title:    'Order handed over',
+                    body:     !order.escrowId
+                        ? `${profile.businessName} has marked your order "${order.title}" as delivered.`
+                        : (settledNow
+                            ? `${profile.businessName} handed over "${order.title}". You had already confirmed, so the store has been paid.`
+                            : `${profile.businessName} says "${order.title}" was handed over. Tap Got it, or report a problem within ${Math.round(hours / 24)} days. After that the store is paid.`),
                     category: 'GENERAL',
                     actionPayload: {
-                        route:   order.ticketId ? `/tickets/${order.ticketId}` : '/business/my-orders',
-                        action:  'VIEW_TICKET',
+                        route:   '/my-orders',
                         orderId: order.id
                     }
                 }).catch((e) => logger.error({ err: e }, '[markDelivered] notification'));
@@ -151,7 +169,9 @@ exports.markDelivered = async (req, res) => {
 
         return res.status(200).json({ success: true, order });
     } catch (err) {
-        return res.status(400).json({ success: false, message: err.message });
+        const status = err && err.code === 'STORE_SUSPENDED' ? 403
+            : (err && err.code === 'ORDER_NOT_PAID' ? 409 : 400);
+        return res.status(status).json({ success: false, code: err && err.code, message: err.message });
     }
 };
 

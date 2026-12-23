@@ -90,6 +90,23 @@ exports.getSettings = async (req, res) => {
                 smartEscrowFeePct: Number(settings.smartEscrowFeePct),
                 escrowDraftExpiryHours: Number(settings.escrowDraftExpiryHours),
                 escrowFundedExpiryDays: Number(settings.escrowFundedExpiryDays),
+
+                // Shared bills and "pay for me" (off by default).
+                sharedBillsEnabled: settings.sharedBillsEnabled === true,
+                // Cedi store purchases (native cedi wallet → cedi escrow).
+                // The switch is off unless an admin turned it on; the cedi fee
+                // is null when it follows the USDC percentage.
+                nativeGhsPurchaseEnabled: settings.nativeGhsPurchaseEnabled === true,
+                smartEscrowFeePctGhs: settings.smartEscrowFeePctGhs == null ? null : Number(settings.smartEscrowFeePctGhs),
+                // The room bill for hotel stays (off by default).
+                stayFolioEnabled: settings.stayFolioEnabled === true,
+                // Ride: when an arrived trip pays out (whole minutes).
+                rideArrivalMinMinutes: settings.rideArrivalMinMinutes ?? null,
+                rideSettleDelayMinutes: settings.rideSettleDelayMinutes ?? null,
+                // Ride: counter tickets may go by SMS (off by default).
+                rideCounterSmsEnabled: settings.rideCounterSmsEnabled === true,
+                // Referral: days after sign-up a customer may still add a code.
+                referralApplyWindowDays: settings.referralApplyWindowDays ?? null,
             }
         });
     } catch (error) {
@@ -103,6 +120,58 @@ exports.getSettings = async (req, res) => {
  * Partial update — only provided fields are changed.
  * Writes an audit log entry with old→new diffs.
  */
+// Fee rates the Fee Lab owns (src/lib/feeLabCatalog.js, its publishable
+// targets): changed only through POST /api/admin/fee-lab/publish, which
+// needs a second factor, refuses a value someone changed meanwhile, and
+// audits both trails. This writer refuses a CHANGE to them (409
+// FEE_MANAGED_IN_FEE_LAB), so an open old page can never silently undo a
+// publish. A form that resends them unchanged still saves its other fields,
+// and entries of a rate map the Fee Lab does not list (a new payment
+// method) can still be set here.
+const feeLabCatalog = require('../src/lib/feeLabCatalog');
+// Ride timings (minutes): at most four hours before arrival counts, and at
+// most a day's wait before an arrived trip settles.
+const RIDE_MINUTE_LIMITS = Object.freeze({ rideArrivalMinMinutes: 240, rideSettleDelayMinutes: 1440 });
+const FEE_LAB_OWNED = (() => {
+    const scalars = new Set();
+    const maps = {};
+    for (const point of feeLabCatalog.FEE_POINTS) {
+        for (const param of point.params) {
+            if (!feeLabCatalog.isPublishable(param)) continue;
+            const t = param.target;
+            if (t.kind === 'globalSettings') scalars.add(t.field);
+            if (t.kind === 'globalSettingsJson') (maps[t.field] = maps[t.field] || new Set()).add(t.path);
+        }
+    }
+    return { scalars, maps };
+})();
+const _num = (v) => (v == null || v === '' ? null : Number(v));
+const _sameRate = (a, b) => {
+    const x = _num(a); const y = _num(b);
+    if (x == null || y == null) return x == null && y == null;
+    return Number.isFinite(x) && Number.isFinite(y) && Math.abs(x - y) < 1e-9;
+};
+const _asMap = (v) => {
+    if (v == null) return {};
+    if (typeof v === 'string') { try { return JSON.parse(v) || {}; } catch { return null; } }
+    return typeof v === 'object' ? v : null;
+};
+const _feeLabOwnedChanges = (body, current) => {
+    const changed = [];
+    if (!body) return changed;
+    for (const field of FEE_LAB_OWNED.scalars) {
+        if (body[field] !== undefined && !_sameRate(body[field], current[field])) changed.push(field);
+    }
+    for (const [field, keys] of Object.entries(FEE_LAB_OWNED.maps)) {
+        if (body[field] === undefined) continue;
+        const next = _asMap(body[field]);
+        const now = _asMap(current[field]);
+        if (!next || !now) { changed.push(field); continue; }
+        for (const key of keys) if (!_sameRate(next[key], now[key])) changed.push(`${field}.${key}`);
+    }
+    return changed;
+};
+
 exports.updateSettings = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
@@ -113,6 +182,17 @@ exports.updateSettings = async (req, res) => {
         let current = await prisma.globalSettings.findUnique({ where: { id: 1 } });
         if (!current) {
             current = await prisma.globalSettings.create({ data: { id: 1 } });
+        }
+
+        const owned = _feeLabOwnedChanges(req.body, current);
+        if (owned.length) {
+            return res.status(409).json({
+                success: false,
+                code: 'FEE_MANAGED_IN_FEE_LAB',
+                fields: owned,
+                message: `Fee rates are changed in the Fee Lab (with a second factor): ${owned.join(', ')}. `
+                    + 'Reload this page: it may show an old value.',
+            });
         }
 
         // Whitelist of updatable fields
@@ -127,6 +207,12 @@ exports.updateSettings = async (req, res) => {
             'minAppVersion', 'forceUpdateUrl', 'updateMessage',
             'susuProfitPct',
             'smartEscrowFeePct', 'escrowDraftExpiryHours', 'escrowFundedExpiryDays',
+            'sharedBillsEnabled',
+            'nativeGhsPurchaseEnabled', 'smartEscrowFeePctGhs',
+            'stayFolioEnabled',
+            'rideArrivalMinMinutes', 'rideSettleDelayMinutes',
+            'rideCounterSmsEnabled',
+            'referralApplyWindowDays',
         ];
 
         const updateData = {};
@@ -154,9 +240,78 @@ exports.updateSettings = async (req, res) => {
 
         for (const field of ALLOWED_FIELDS) {
             if (req.body[field] === undefined) continue;
+            // A Fee Lab rate resent unchanged (checked above): nothing to
+            // write or audit. (Rate maps pass through: their Fee Lab entries
+            // are unchanged, other entries may be new.)
+            if (FEE_LAB_OWNED.scalars.has(field)) continue;
 
             let newValue = req.body[field];
             const oldValue = current[field];
+
+            // On/off switches: a real boolean only (never "true" or 1),
+            // audited like every other field below. sharedBillsEnabled is
+            // shared bills and "pay for me"; nativeGhsPurchaseEnabled is the
+            // cedi purchase kill switch; stayFolioEnabled is the room bill;
+            // rideCounterSmsEnabled lets counter tickets go by SMS.
+            if (field === 'sharedBillsEnabled' || field === 'nativeGhsPurchaseEnabled' || field === 'stayFolioEnabled'
+                || field === 'rideCounterSmsEnabled') {
+                if (typeof newValue !== 'boolean') {
+                    return res.status(400).json({
+                        success: false,
+                        message: `${field} must be true or false.`
+                    });
+                }
+                updateData[field] = newValue;
+                changes[field] = { old: oldValue, new: newValue };
+                continue;
+            }
+
+            // Referral apply window, whole days: a real number from 1 to 60.
+            if (field === 'referralApplyWindowDays') {
+                if (!Number.isInteger(newValue) || newValue < 1 || newValue > 60) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `referralApplyWindowDays must be a whole number of days from 1 to 60 (got ${newValue}).`
+                    });
+                }
+                updateData[field] = newValue;
+                changes[field] = { old: oldValue, new: newValue };
+                continue;
+            }
+
+            // Ride timings, whole minutes: how soon after leaving a coach may
+            // be marked arrived, and how long a conductor's arrival waits
+            // before the trip settles. A real whole number only.
+            if (field === 'rideArrivalMinMinutes' || field === 'rideSettleDelayMinutes') {
+                const max = RIDE_MINUTE_LIMITS[field];
+                if (!Number.isInteger(newValue) || newValue < 0 || newValue > max) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `${field} must be a whole number of minutes from 0 to ${max} (got ${newValue}).`
+                    });
+                }
+                updateData[field] = newValue;
+                changes[field] = { old: oldValue, new: newValue };
+                continue;
+            }
+
+            // The escrow fee on a cedi sale, a fraction 0..1. null clears it,
+            // so the cedi fee follows the USDC percentage (smartEscrowFeePct).
+            if (field === 'smartEscrowFeePctGhs') {
+                if (newValue !== null) {
+                    const n = typeof newValue === 'string' && newValue.trim() !== '' ? Number(newValue) : newValue;
+                    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0 || n > 1) {
+                        return res.status(400).json({
+                            success: false,
+                            message: `smartEscrowFeePctGhs must be a number between 0 and 1, or null to follow smartEscrowFeePct (got ${newValue}).`
+                        });
+                    }
+                    newValue = n;
+                }
+                updateData[field] = newValue;
+                changes[field] = { old: oldValue, new: newValue };
+                continue;
+            }
 
             // Type coercion for Decimal fields. Preserve integer expiry settings.
             if (typeof newValue === 'number' || (typeof newValue === 'string' && !isNaN(parseFloat(newValue)))) {

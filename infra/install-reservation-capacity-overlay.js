@@ -12,6 +12,7 @@ const ddl = [
 DECLARE
   room_status text;
   room_location text;
+  room_holder text;
 BEGIN
   IF NEW."status" NOT IN ('PENDING', 'CONFIRMED', 'CHECKED_IN') THEN RETURN NEW; END IF;
   IF TG_OP = 'UPDATE' AND OLD."status" IN ('PENDING', 'CONFIRMED', 'CHECKED_IN')
@@ -40,14 +41,22 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'Reservation interval already claimed' USING ERRCODE = '23505', CONSTRAINT = 'reservation_capacity_claim';
   END IF;
-  SELECT hr."status"::text, hr."locationId" INTO room_status, room_location FROM "HotelRoom" hr
+  SELECT hr."status"::text, hr."locationId", hr."currentReservationId" INTO room_status, room_location, room_holder FROM "HotelRoom" hr
     WHERE hr."id" = NEW."serviceItemId" AND hr."businessProfileId" = NEW."businessProfileId";
   IF room_status IS NOT NULL THEN
     IF NEW."locationId" IS NOT NULL AND NEW."locationId" IS DISTINCT FROM room_location THEN
       RAISE EXCEPTION 'Room is not at the requested location' USING ERRCODE = '23505', CONSTRAINT = 'reservation_room_location';
     END IF;
-    IF room_status <> 'AVAILABLE' THEN
+    -- A room is booked for its dates, not for today's status: occupied or
+    -- being cleaned today, it is free for other dates. Out of service
+    -- (MAINTENANCE) refuses every date; a guest still in the room (not yet
+    -- checked out) keeps it for stays starting today (UTC day) or earlier.
+    IF room_status = 'MAINTENANCE' THEN
       RAISE EXCEPTION 'Hotel room is unavailable' USING ERRCODE = '23505', CONSTRAINT = 'reservation_room_unavailable';
+    END IF;
+    IF room_holder IS NOT NULL AND room_holder IS DISTINCT FROM NEW."id"
+       AND NEW."startDatetime" < date_trunc('day', now() AT TIME ZONE 'UTC') + interval '1 day' THEN
+      RAISE EXCEPTION 'Hotel room is occupied' USING ERRCODE = '23505', CONSTRAINT = 'reservation_room_unavailable';
     END IF;
     IF EXISTS (SELECT 1 FROM "HotelRoomBlock" b WHERE b."roomId" = NEW."serviceItemId"
                AND b."startDate" < NEW."endDatetime" AND b."endDate" > NEW."startDatetime") THEN

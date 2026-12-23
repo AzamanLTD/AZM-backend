@@ -3,6 +3,8 @@ const {
     runWithBusinessRequestContext,
 } = require('../src/lib/businessRequestContext');
 
+const upcoming = { status: 'SCHEDULED', startTime: new Date(Date.now() + 864e5), endTime: new Date(Date.now() + 864e5 + 288e5) };
+
 describe('ShiftService Serializable retry', () => {
     test('retries a transient P2034 approval conflict and succeeds', async () => {
         const tx = {
@@ -15,12 +17,13 @@ describe('ShiftService Serializable retry', () => {
                         id: 'shift-a',
                         businessProfileId: 'business-a',
                         employeeId: 'employee-1',
+                        ...upcoming,
                     },
                     claimingShift: {
                         id: 'shift-b',
                         businessProfileId: 'business-a',
                         employeeId: 'employee-2',
-                        status: 'SCHEDULED',
+                        ...upcoming,
                     },
                     claimingEmployeeId: 'employee-2',
                     requestingEmployeeId: 'employee-1',
@@ -34,7 +37,9 @@ describe('ShiftService Serializable retry', () => {
                     .mockResolvedValueOnce({ id: 'employee-2', userId: 202, status: 'ACTIVE' })
                     .mockResolvedValueOnce({ id: 'employee-1', userId: 101, status: 'ACTIVE' }),
             },
+            $queryRawUnsafe: jest.fn().mockResolvedValue([{ locked: true }]),
             shift: {
+                findFirst: jest.fn().mockResolvedValue(null),
                 update: jest.fn().mockResolvedValue({}),
             },
         };

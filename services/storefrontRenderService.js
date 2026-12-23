@@ -11,18 +11,11 @@ let redisClient = null;
 const memoryCache = new Map();
 const CACHE_TTL = 200; // seconds
 
+// Shared cache connection (src/lib/redisConnection.js) — TLS verification is
+// never disabled, and retry is bounded backoff rather than permanent surrender.
 try {
-  const Redis = require('ioredis');
-  if (process.env.REDIS_URL) {
-    const isTLS = process.env.REDIS_URL.startsWith('rediss://');
-    redisClient = new Redis(process.env.REDIS_URL, {
-      maxRetriesPerRequest: 2,
-      tls: isTLS ? { rejectUnauthorized: false } : undefined,
-      retryStrategy: (times) => (times > 3 ? null : Math.min(times * 200, 1000)),
-    });
-    redisClient.on('error', (e) => logger.warn('[StorefrontRender] Redis cache error:', e.message));
-    redisClient.on('connect', () => logger.info('[StorefrontRender] Redis cache connected'));
-  }
+  const { getRedis } = require('../src/lib/redisConnection');
+  redisClient = getRedis('cache');
 } catch (e) {
   logger.warn('[StorefrontRender] Redis not available, using in-memory cache');
 }
@@ -90,12 +83,25 @@ async function invalidateCache(businessProfileId) {
  * businessMeta JSON. Only the explicit boolean at this namespaced location
  * is authoritative.
  */
+// On unless the store turned it off (businessService._escrowProtectionAvailable
+// explains why): escrow is how a store order is paid from the wallet.
 function _escrowProtectionAvailable(business) {
-  if (!business?.businessMeta) return false;
+  if (!business) return false;
+  if (!business.businessMeta) return true;
   const meta = typeof business.businessMeta === 'string'
     ? (() => { try { return JSON.parse(business.businessMeta); } catch { return {}; } })()
     : business.businessMeta;
-  return meta?.escrowProtection?.enabled === true;
+  return meta?.escrowProtection?.enabled !== false;
+}
+
+/**
+ * The theme's colours with the owner's brand accent laid over `accent` when the
+ * owner chose one. Never mutates the theme row; with no brand accent the theme's
+ * own tokens go out untouched (no default colour is invented).
+ */
+function withBrandAccent(tokenSet, brandAccentColor) {
+  if (!brandAccentColor) return tokenSet;
+  return { ...(tokenSet || {}), accent: brandAccentColor };
 }
 
 /**
@@ -117,12 +123,15 @@ async function renderStorefront(prisma, businessProfileId) {
   const business = await prisma.businessProfile.findUnique({
     where: { id: businessProfileId },
     select: {
+      bizId: true,
       storefrontDisabled: true,
       isSuspended: true,
       businessName: true,
       category: true,
       logoUrl: true,
       coverPhotoUrl: true,
+      brandAccentColor: true,
+      brandNeutralColor: true,
       averageRating: true,
       phoneNumber: true,
       businessMeta: true,
@@ -194,10 +203,14 @@ async function renderStorefront(prisma, businessProfileId) {
 
   const result = {
     business: {
+      bizId: business.bizId,
       name: business.businessName,
       category: business.category,
       logoUrl: business.logoUrl,
       coverPhotoUrl: business.coverPhotoUrl || null,
+      // The owner's brand kit colours; null when never chosen (no default).
+      brandAccentColor: business.brandAccentColor || null,
+      brandNeutralColor: business.brandNeutralColor || null,
       averageRating: business.averageRating != null ? Number(business.averageRating) : null,
       phoneNumber: business.phoneNumber || null,
       escrowProtectionAvailable: _escrowProtectionAvailable(business),
@@ -207,7 +220,7 @@ async function renderStorefront(prisma, businessProfileId) {
       id: themeOverride.id,
       key: themeOverride.key,
       name: themeOverride.name,
-      tokenSet: themeOverride.tokenSet,
+      tokenSet: withBrandAccent(themeOverride.tokenSet, business.brandAccentColor),
       typography: themeOverride.typography,
       borderRadius: themeOverride.borderRadius,
       spacingScale: themeOverride.spacingScale,
@@ -215,7 +228,7 @@ async function renderStorefront(prisma, businessProfileId) {
       id: layout.theme.id,
       key: layout.theme.key,
       name: layout.theme.name,
-      tokenSet: layout.theme.tokenSet,
+      tokenSet: withBrandAccent(layout.theme.tokenSet, business.brandAccentColor),
       typography: layout.theme.typography,
       borderRadius: layout.theme.borderRadius,
       spacingScale: layout.theme.spacingScale,

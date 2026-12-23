@@ -12,7 +12,11 @@
 const logger = require('../src/config/logger');
 
 const FIVE_MIN_MS = 5 * 60 * 1000;
-const PENDING_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes
+const settings = require('../services/orderExpirySettingsService');
+// The seat hold is a setting (ride.seatHoldMinutes, default 8, per-business
+// override within bounds). The candidate scan uses the smallest allowed hold;
+// each booking is then judged against its own business's window.
+const MIN_HOLD_MS = settings.WINDOWS['ride.seatHoldMinutes'].min * 60 * 1000;
 
 class TransitBookingExpiryWorker {
     constructor(prisma, io, notificationService, { intervalMs = FIVE_MIN_MS } = {}) {
@@ -45,9 +49,11 @@ class TransitBookingExpiryWorker {
         if (this._running) return;
         this._running = true;
         try {
-            const cutoff = new Date(Date.now() - PENDING_TIMEOUT_MS);
+            const now = Date.now();
+            const cutoff = new Date(now - MIN_HOLD_MS);
+            const graceMin = await settings.resolveMinutes(this.prisma, 'momo.promptMinutes');
 
-            // Find PENDING transit bookings older than 15 minutes
+            // Find PENDING transit bookings that may be past their seat hold
             const staleBookings = await this.prisma.transitBooking.findMany({
                 where: {
                     status: 'PENDING',
@@ -55,7 +61,7 @@ class TransitBookingExpiryWorker {
                 },
                 include: {
                     seats: true,
-                    businessProfile: { select: { id: true, businessName: true } },
+                    businessProfile: { select: { id: true, businessName: true, userId: true } },
                 },
             });
 
@@ -66,6 +72,12 @@ class TransitBookingExpiryWorker {
             const { cancelTransitBooking } = require('../services/transitBookingService');
             for (const booking of staleBookings) {
                 try {
+                    const holdMin = await settings.resolveMinutes(this.prisma, 'ride.seatHoldMinutes', booking.businessProfileId);
+                    // The hold plus the MoMo prompt grace: a payment approved in
+                    // the last seconds is allowed to land first.
+                    const dueAt = new Date(booking.createdAt).getTime() + (holdMin + graceMin) * 60 * 1000;
+                    if (dueAt > now) continue;
+                    const noteText = `Payment not completed within ${holdMin} minutes`;
                     // r28: route expiry through the canonical cancellation
                     // service — one transaction claims the booking, releases
                     // its seat assignments AND restores trip.availableSeats
@@ -74,11 +86,17 @@ class TransitBookingExpiryWorker {
                     // resolves any escrow through the canonical economics.
                     // PENDING bookings are unpaid, so no money can move; a
                     // racing confirmation simply makes the claim lose.
-                    await cancelTransitBooking(this.prisma, {
+                    // PENDING only: a booking paid since the read above is
+                    // CONFIRMED and must not be cancelled (and refunded) out
+                    // from under the passenger who just paid.
+                    const result = await cancelTransitBooking(this.prisma, {
                         bookingId: booking.id,
                         cancelledBy: booking.customerId,
-                        note: 'Payment not completed within 15 minutes',
+                        note: noteText,
+                        onlyFromStatuses: ['PENDING'],
+                        cancelReason: 'UNPAID_TIMEOUT',
                     });
+                    if (result && result.alreadyCancelled) continue;
 
                     logger.info({ bookingId: booking.id, bookingRef: booking.bookingRef },
                         '[TransitBookingExpiryWorker] expired pending booking');
@@ -88,25 +106,47 @@ class TransitBookingExpiryWorker {
                         this.io.to(`user_${booking.customerId}`).emit('transit_booking_expired', {
                             bookingId: booking.id,
                             bookingRef: booking.bookingRef,
-                            reason: 'Payment not completed within 15 minutes',
+                            reason: 'UNPAID_TIMEOUT',
                         });
                     }
 
                     // Push notification
                     if (this.notificationService && booking.customerId) {
                         try {
-                            await this.notificationService.send({
+                            await this.notificationService.sendNotification({
                                 userId: booking.customerId,
-                                title: 'Transit Booking Expired',
-                                body: `Your booking ${booking.bookingRef} expired — seat released. Please book again.`,
-                                type: 'TRANSIT_BOOKING_EXPIRED',
-                                metadata: { bookingId: booking.id },
+                                title: 'Seat released',
+                                body: `We released your seat on booking ${booking.bookingRef} because it was not paid in time. You have not been charged.`,
+                                category: 'GENERAL',
+                                actionPayload: {
+                                    type: 'BOOKING_RELEASED', bookingId: booking.id, bookingRef: booking.bookingRef,
+                                    reason: 'UNPAID_TIMEOUT', route: '/my-bookings',
+                                },
                             });
+                            if (booking.businessProfile?.userId) {
+                                await this.notificationService.sendNotification({
+                                    userId: booking.businessProfile.userId,
+                                    title: 'Seat released',
+                                    body: `Booking ${booking.bookingRef} was released because the passenger did not pay in time. The seat is free again.`,
+                                    category: 'GENERAL',
+                                    actionPayload: {
+                                        type: 'BOOKING_RELEASED', bookingId: booking.id, bookingRef: booking.bookingRef,
+                                        reason: 'UNPAID_TIMEOUT', route: '/business/bookings',
+                                    },
+                                });
+                            }
                         } catch (notifErr) {
                             logger.warn({ err: notifErr }, '[TransitBookingExpiryWorker] notification send failed');
                         }
                     }
                 } catch (err) {
+                    // Paid (or otherwise moved on) since the read: nothing to
+                    // expire. Not an error.
+                    if (err && err.code === 'NOT_CANCELLABLE') {
+                        logger.info({ bookingId: booking.id },
+                            '[TransitBookingExpiryWorker] booking left PENDING before expiry; skipped');
+                        continue;
+                    }
                     logger.error({ err, bookingId: booking.id },
                         '[TransitBookingExpiryWorker] failed to expire booking');
                 }

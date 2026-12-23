@@ -89,6 +89,9 @@ async function cleanupAll() {
     await prisma.businessProfile.deleteMany();
     await prisma.transactionHistory.deleteMany();
     await prisma.notification.deleteMany();
+    // Withdrawal rows carry a Withdrawal_userId_fkey, so a user cannot be
+    // deleted while a later suite left one behind for the same fixture user.
+    await prisma.withdrawal.deleteMany({ where: { user: { username: { startsWith: 'user_' } } } });
     await prisma.user.deleteMany({ where: { username: { startsWith: 'user_' } } });
 }
 
@@ -185,6 +188,7 @@ describe('Group 2: Ad Posts', () => {
             body: '20% off all meals!',
             ctaLabel: 'Order Now',
             ctaTarget: '/menu',
+            mediaUrl: 'https://res.cloudinary.com/azaman/image/upload/marketing_ads/ad.jpg',
         });
         expect(post.id).toBeDefined();
         expect(post.templateType).toBe('PROMOTION');
@@ -214,6 +218,7 @@ describe('Group 2: Ad Posts', () => {
         const post = await adPostService.createAdPost({
             businessProfileId: biz.id, type: 'EVENT',
             title: 'Live Music', body: 'Jazz night!',
+            mediaUrl: 'https://res.cloudinary.com/azaman/image/upload/marketing_ads/ad.jpg',
         });
         const result = await adPostService.deleteAdPost(post.id, biz.id);
         expect(result.success).toBe(true);
@@ -223,6 +228,7 @@ describe('Group 2: Ad Posts', () => {
         const post = await adPostService.createAdPost({
             businessProfileId: biz.id, type: 'GENERAL',
             title: 'Test', body: 'Test',
+            mediaUrl: 'https://res.cloudinary.com/azaman/image/upload/marketing_ads/ad.jpg',
         });
         const otherBiz = await seedBusiness((await seedUser()).id);
         await expect(adPostService.deleteAdPost(post.id, otherBiz.id)).rejects.toThrow('Not authorized');
@@ -506,7 +512,7 @@ describe('Group 7: QR Check-In', () => {
             reservationId: reservation.id, customerId: customer.id,
         });
         const result = await verifyAndCheckIn(prisma, {
-            token: gen.token, businessUserId: bizOwner.id,
+            token: gen.token, businessProfileId: biz.id,
         });
         expect(result.success).toBe(true);
         expect(result.reservation.status).toBe('CHECKED_IN');

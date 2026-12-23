@@ -9,10 +9,21 @@
 // =============================================================================
 'use strict';
 
+const { isTillOrder, excludingTillOrders } = require('../src/lib/tillOrder');
+
+// What can be reviewed. createReview enforces these and listReviewableSources
+// offers by them, so the customer is never offered a purchase that is refused.
+const REVIEWABLE_ORDER_STATUS = 'COMPLETED';
+const REVIEWABLE_INVOICE_STATUS = 'PAID';
+const REVIEWABLE_SOURCES_PER_KIND = 20;
+
 // ── createReview ───────────────────────────────────────────────────────────
 const createReview = async (prisma, {
   businessProfileId, locationId, reviewerId, rating, comment, sourceType, orderId, invoiceId
 }) => {
+  if (orderId != null && invoiceId != null) {
+    throw new Error('Choose one order or one invoice for a review.');
+  }
   const r = parseInt(rating, 10);
   if (isNaN(r) || r < 1 || r > 5) throw new Error('Rating must be an integer between 1 and 5.');
   const cleanComment = comment ? String(comment).slice(0, 1000) : null;
@@ -22,14 +33,20 @@ const createReview = async (prisma, {
     const order = await prisma.businessOrder.findUnique({ where: { id: orderId } });
     if (!order) throw new Error('Order not found.');
     if (order.businessProfileId !== businessProfileId) throw new Error('Order does not belong to this business.');
-    if (order.status !== 'COMPLETED') throw new Error('Can only review completed orders.');
+    if (order.status !== REVIEWABLE_ORDER_STATUS) throw new Error('Can only review completed orders.');
+    // A till sale is never the reviewer's purchase. A new one belongs to no one
+    // (customerId NULL); an old one was recorded against the cashier who rang
+    // it up, and would let staff post a "verified purchase" review of their
+    // own business. Both are refused, whoever asks.
+    if (isTillOrder(order)) throw new Error('A till sale cannot be reviewed.');
+    if (order.customerId == null) throw new Error('This sale has no customer, so it cannot be reviewed.');
     if (order.customerId !== reviewerId) throw new Error('Only the customer can review this order.');
   } else if (sourceType === 'INVOICE') {
     if (!invoiceId) throw new Error("invoiceId required for INVOICE review.");
     const invoice = await prisma.businessInvoice.findUnique({ where: { id: invoiceId } });
     if (!invoice) throw new Error('Invoice not found.');
     if (invoice.businessProfileId !== businessProfileId) throw new Error('Invoice does not belong to this business.');
-    if (invoice.status !== 'PAID') throw new Error('Can only review paid invoices.');
+    if (invoice.status !== REVIEWABLE_INVOICE_STATUS) throw new Error('Can only review paid invoices.');
     if (invoice.customerId !== reviewerId) throw new Error('Only the customer can review this invoice.');
   } else {
     throw new Error('Invalid sourceType. Must be ORDER or INVOICE.');
@@ -78,10 +95,8 @@ const createReview = async (prisma, {
                 update: {},
                 create: { businessProfileId, customerId: reviewerId }
             });
-            await tx.businessProfile.update({
-                where: { id: businessProfileId },
-                data: { followerCount: { increment: 1 } }
-            });
+            // No counter to bump: BusinessProfile has no followerCount column.
+            // The count is read from BusinessFollower rows.
         } catch (e) {
             // Non-blocking — don't fail the review if the follow fails
         }
@@ -106,15 +121,25 @@ const createReview = async (prisma, {
           select: { userId: true, businessName: true }
       });
       if (business) {
+          // The Notification model has no `type`/`metadata` columns and
+          // `MARKETPLACE` is not a NotificationCategory value — the previous
+          // create could never validate, and the silent catch meant the
+          // business NEVER received a review notification. The event type
+          // rides inside actionPayload (the model's Json column) and the
+          // category uses a real enum value (transit-reminder precedent #270).
           await prisma.notification.create({
               data: {
                   userId: business.userId,
-                  type: 'REVIEW_RECEIVED',
-                  category: 'MARKETPLACE',
+                  category: 'STOREFRONT',
                   title: 'New review',
                   body: `${r}★ review from a customer.`,
-                  metadata: { reviewId: transactionResult.id, businessProfileId, rating: r },
-                  isRead: false,
+                  actionPayload: {
+                      action: 'REVIEW_RECEIVED',
+                      type: 'REVIEW_RECEIVED',
+                      reviewId: transactionResult.id,
+                      businessProfileId: businessProfileId,
+                      rating: r,
+                  },
               }
           });
       }
@@ -140,4 +165,37 @@ const listReviews = async (prisma, { businessProfileId, limit, cursor }) => {
   return { reviews: reviews.slice(0, take), hasMore, nextCursor: hasMore ? reviews[take-1].id : null };
 };
 
-module.exports = { createReview, listReviews };
+// ── listReviewableSources ──────────────────────────────────────────────────
+// The signed-in customer's own purchases at one business that createReview
+// would accept: completed orders that are not till sales, and paid invoices,
+// with no review yet. The newest of each kind, orders first.
+//
+// "No review yet" means no review at all, whichever business it names: orderId
+// and invoiceId are unique on BusinessReview, so any existing row refuses a
+// second one.
+const listReviewableSources = async (prisma, { businessProfileId, customerId }) => {
+  // Prisma drops an undefined filter, which would list other customers' rows.
+  if (typeof businessProfileId !== 'string' || !businessProfileId) throw new Error('businessProfileId is required.');
+  if (!Number.isInteger(customerId)) throw new Error('customerId is required.');
+
+  const mine = { businessProfileId, customerId, review: { is: null } };
+  const newest = { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: REVIEWABLE_SOURCES_PER_KIND };
+  const [orders, invoices] = await Promise.all([
+    prisma.businessOrder.findMany({
+      where: { ...mine, status: REVIEWABLE_ORDER_STATUS, ...excludingTillOrders() },
+      select: { id: true, orderRef: true },
+      ...newest,
+    }),
+    prisma.businessInvoice.findMany({
+      where: { ...mine, status: REVIEWABLE_INVOICE_STATUS },
+      select: { id: true, invoiceRef: true },
+      ...newest,
+    }),
+  ]);
+  return [
+    ...orders.map((o) => ({ sourceType: 'ORDER', id: o.id, reference: o.orderRef })),
+    ...invoices.map((i) => ({ sourceType: 'INVOICE', id: i.id, reference: i.invoiceRef })),
+  ];
+};
+
+module.exports = { createReview, listReviews, listReviewableSources };

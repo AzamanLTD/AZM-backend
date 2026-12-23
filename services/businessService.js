@@ -8,18 +8,39 @@
 // BusinessProfile record, so a user can be both a regular user and an owner.
 // =============================================================================
 
+const { findOwnedBusiness } = require('./ownedBusiness');
+const categoryAvailability = require('./businessCategoryAvailability');
+const { attachCardFacts } = require('./businessCardFactsService');
+
 const VALID_CATEGORIES = new Set([
     'FREELANCE_SERVICES', 'RETAIL', 'FOOD_BEVERAGE', 'TECHNOLOGY', 'REAL_ESTATE',
     'EDUCATION', 'HEALTH_WELLNESS', 'ENTERTAINMENT', 'LOGISTICS',
-    'FINANCIAL_SERVICES', 'OTHER', 'HOSPITALITY' // Workstream D: Prisma-enum parity (see businessSchemas.js note)
+    'FINANCIAL_SERVICES', 'OTHER', 'HOSPITALITY', // Workstream D: Prisma-enum parity (see businessSchemas.js note)
+    'FUEL' // the Fuel vertical; storable only once the enum value exists (businessCategoryAvailability.js)
 ]);
 
 // Fields a business owner may self-edit after registration.
 const UPDATABLE_FIELDS = new Set([
     'businessName', 'description', 'website', 'logoUrl', 'phoneNumber',
     'contactEmail', 'address', 'country', 'category', 'coverPhotoUrl',
-    'adAccentColor', 'offerEscrowProtection', 'offeredCategories'
+    'adAccentColor', 'brandAccentColor', 'brandNeutralColor',
+    'offerEscrowProtection', 'offeredCategories',
+    // Table QR dine-in (2026-12-07): owner opt-ins, booleans only.
+    'selfServiceDineIn', 'acceptsReservations',
+    // Ride livery (2026-12-21): the short name printed on a generic vehicle.
+    // Stored inside businessMeta (no new column); see the handler below.
+    'rideLiveryName'
 ]);
+
+// Ride livery name — the short text an operator's vehicles carry when the app
+// paints a generic silhouette (no operator photo). Kept short because it is
+// printed on a vehicle body; businessName is the fallback when it is unset.
+const MAX_RIDE_LIVERY_NAME = 24;
+
+// Owner switches stored as their own BusinessProfile columns. Only a real
+// boolean is accepted: "true", 1 or null would otherwise be coerced or
+// refused by the database with a 500.
+const BOOLEAN_SWITCHES = new Set(['selfServiceDineIn', 'acceptsReservations']);
 
 // WORKSTREAM D — maximum ADDITIONAL offerings a profile may declare. The
 // marketplace card renders a handful of icons; 8 is a hard, truthful cap.
@@ -37,10 +58,21 @@ const MAX_OFFERED_CATEGORIES = 8;
 // plain message-regex classifier silently misses new validation messages
 // (exactly how the primary/offering overlap error leaked out as a 500).
 class ProfileValidationError extends Error {
-    constructor(message) {
+    constructor(message, code) {
         super(message);
         this.name = 'ProfileValidationError';
         this.statusCode = 400;
+        if (code) this.code = code;
+    }
+}
+
+// A category the code knows but the database cannot store yet (FUEL before its
+// enum value is installed) is refused here with a clear 400, never sent to
+// Postgres where it would fail as a 500. See businessCategoryAvailability.js.
+async function _assertStorable(prisma, categories) {
+    const missing = await categoryAvailability.unavailableCategories(prisma, categories.filter(Boolean));
+    if (missing.length) {
+        throw new ProfileValidationError(categoryAvailability.unavailableMessage(missing[0]), 'CATEGORY_NOT_AVAILABLE');
     }
 }
 
@@ -72,6 +104,7 @@ function _validateOfferedCategories(value, primaryCategory) {
 // with leading '#', or null/empty string to clear the override and fall
 // back to the category-default tint.
 const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+const BRAND_COLOUR_FIELDS = new Set(['brandAccentColor', 'brandNeutralColor']);
 
 /** Generate a BIZ-XXXXXXXXX id (literal prefix + 9 digits). */
 const _generateBizId = () =>
@@ -83,14 +116,27 @@ const _generateBizId = () =>
  * schema migration. Only the explicit boolean at this namespaced location is
  * authoritative; all other businessMeta content is preserved.
  */
+// Escrow-protected wallet checkout is on for every store unless the owner
+// turned it off: it is the only way an order can be paid in the app (a
+// DIRECT order has no payment step). The buyer's money is held until the
+// order is handed over, then released to the store.
 const _escrowProtectionAvailable = (profile) =>
-    profile?.businessMeta?.escrowProtection?.enabled === true;
+    profile?.businessMeta?.escrowProtection?.enabled !== false;
+
+// The short Ride livery name, read back from businessMeta as a plain top-level
+// field so the portal and the profile responses do not have to dig through the
+// JSON. Unset reads as null (never an invented value, never businessName).
+const _rideLiveryName = (profile) => {
+    const name = profile?.businessMeta?.rideLivery?.name;
+    return typeof name === 'string' && name.length ? name : null;
+};
 
 const _withEscrowProtectionCapability = (profile) => {
     if (!profile) return profile;
     return {
         ...profile,
-        escrowProtectionAvailable: _escrowProtectionAvailable(profile)
+        escrowProtectionAvailable: _escrowProtectionAvailable(profile),
+        rideLiveryName: _rideLiveryName(profile)
     };
 };
 
@@ -104,7 +150,7 @@ const registerBusiness = async (prisma, {
     if (!userId) throw new Error('userId is required.');
 
     // 1. If the user already owns a business profile, return it (idempotent).
-    const existing = await prisma.businessProfile.findFirst({ where: { userId } });
+    const existing = await findOwnedBusiness(prisma, userId);
     if (existing) {
         return { businessProfile: _withEscrowProtectionCapability(existing), bizId: existing.bizId, alreadyRegistered: true };
     }
@@ -130,6 +176,7 @@ const registerBusiness = async (prisma, {
     // registration (never a silent drop); deduped; never repeats the
     // effective primary category; [] is a valid no-offerings state.
     const offered = _validateOfferedCategories(offeredCategories, cat);
+    await _assertStorable(prisma, [cat, ...offered]);
     const businessProfile = await prisma.businessProfile.create({
         data: {
             userId,
@@ -154,27 +201,35 @@ const registerBusiness = async (prisma, {
 // =============================================================================
 // 2. GET BUSINESS PROFILE — by bizId OR userId.
 // =============================================================================
-const getBusinessProfile = async (prisma, { bizId, userId }) => {
-    if (!bizId && !userId) throw new Error('Either bizId or userId is required.');
-    const profile = await prisma.businessProfile.findFirst({
-        where: bizId ? { bizId } : { userId },
-        include: {
-            user: {
-                select: {
-                    id: true, username: true, profilePictureUrl: true,
-                    azamanId: true, kycStatus: true
-                }
+const getBusinessProfile = async (prisma, { bizId, userId, businessProfileId }) => {
+    if (!bizId && !userId && !businessProfileId) throw new Error('Either bizId, userId or businessProfileId is required.');
+    const include = {
+        user: {
+            select: {
+                id: true, username: true, profilePictureUrl: true,
+                azamanId: true, kycStatus: true
             }
         }
-    });
+    };
+    // By owner: the same business every other owner lookup answers with.
+    const profile = (businessProfileId || bizId)
+        ? await prisma.businessProfile.findFirst({ where: businessProfileId ? { id: businessProfileId } : { bizId }, include })
+        : await findOwnedBusiness(prisma, userId, { include });
     return _withEscrowProtectionCapability(profile);
 };
 
 // =============================================================================
 // 3. SEARCH BUSINESSES — name / bizId / description, optional filters.
 // =============================================================================
-const searchBusinesses = async (prisma, { query, category, verified, limit, cursor, subcategory, priceRange, minRating, sort }) => {
+const searchBusinesses = async (prisma, { query, category, verified, limit, cursor, subcategory, priceRange, minRating, sort, viewerId }) => {
     const take = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
+
+    // A category filter the database cannot store yet matches nothing; asking
+    // Postgres for it would be an error. See businessCategoryAvailability.js.
+    if (category && VALID_CATEGORIES.has(category)
+        && !(await categoryAvailability.isCategoryAvailable(prisma, category))) {
+        return { rows: [], hasMore: false, nextCursor: null };
+    }
 
     // Names that must never appear in the public marketplace feed (test/seed accounts).
     const EXCLUDED_NAMES = ['test portal biz', 'azaman', 'test chop bar', 'az-qa transit test co'];
@@ -209,7 +264,7 @@ const searchBusinesses = async (prisma, { query, category, verified, limit, curs
     }
 
     const useTrending = sort === 'trending';
-    const rows = await prisma.businessProfile.findMany({
+    const fetched = await prisma.businessProfile.findMany({
         where,
         take: take + 1,
         orderBy: useTrending ? { averageRating: 'desc' } : { totalEscrows: 'desc' },
@@ -218,6 +273,18 @@ const searchBusinesses = async (prisma, { query, category, verified, limit, curs
         },
         ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {})
     });
+
+    // PAGE-BOUNDARY CONTRACT: hasMore and nextCursor are derived from the
+    // RAW DB-ordered query result — BEFORE any display reordering (trending
+    // score sort, "Show less" demotion) touches it. Display reordering then
+    // applies ONLY to the actual page rows, so a suppressed or
+    // score-shifted row can never cross the page boundary, the take+1
+    // sentinel can never become visible, and nextCursor always points at
+    // the true DB-order boundary row. Without this, a reordered boundary
+    // makes consecutive pages skip or repeat rows.
+    const hasMore = fetched.length > take;
+    const rows = fetched.slice(0, take);
+    const nextCursor = hasMore ? rows[rows.length - 1].id : null;
 
     if (useTrending) {
         const logger = require('../src/config/logger');
@@ -242,7 +309,35 @@ const searchBusinesses = async (prisma, { query, category, verified, limit, curs
         }
     }
 
-    return rows.map(_withEscrowProtectionCapability);
+    // Backend D — RANKING EFFECT: for an authenticated viewer, businesses
+    // they suppressed with "Show less like this" are DEMOTED to the end of
+    // the page (one batched query; relative order preserved in both
+    // groups). Demotion only: the business is never removed, hidden or
+    // altered — hard eligibility/suspension filters above still apply, and
+    // the caller can still open the profile or follow/bookmark it freely.
+    if (viewerId != null && rows.length > 0) {
+        const RecommendationFeedbackService = require('./marketplace/recommendationFeedbackService');
+        const svc = new RecommendationFeedbackService(prisma);
+        const suppressed = await svc.getSuppressedIds(viewerId, rows.map(r => r.id));
+        if (suppressed.size > 0) {
+            const demoted = svc.demoteSuppressed(rows, suppressed);
+            rows.length = 0;
+            rows.push(...demoted);
+        }
+    }
+
+    // Per-vertical place-card facts (additive `cardFacts`; omitted when unknown).
+    await attachCardFacts(prisma, rows, { logger: require('../src/config/logger') });
+
+    // Marketplace banner: `featured` from the one read rule (flag on, and no
+    // end or an end still ahead); the stored columns are not published.
+    const { withPublicFeatured } = require('./marketplace/featuredBusiness');
+    const now = new Date();
+    return {
+        rows: rows.map((row) => withPublicFeatured(_withEscrowProtectionCapability(row), now)),
+        hasMore,
+        nextCursor,
+    };
 };
 
 // =============================================================================
@@ -261,7 +356,18 @@ const getSubcategories = async (prisma, { parentWire } = {}) => {
 // =============================================================================
 // 4. UPDATE BUSINESS PROFILE — owner-only, whitelisted fields.
 // =============================================================================
-const updateBusinessProfile = async (prisma, { userId, updates }) => {
+// The business edited: `businessProfileId` when the caller resolved it (the
+// owner's, an employer's, or the one an admin looks in on), else the
+// business `userId` owns, chosen as every owner lookup chooses it
+// (services/ownedBusiness: oldest by createdAt, then id). The lock used to
+// take whichever of the owner's rows PostgreSQL read first.
+const updateBusinessProfile = async (prisma, { businessProfileId = null, userId, updates }) => {
+    // A category the database cannot store yet is refused before any lock is taken.
+    await _assertStorable(prisma, [
+        VALID_CATEGORIES.has(updates && updates.category) ? updates.category : null,
+        ...(updates && Array.isArray(updates.offeredCategories)
+            ? updates.offeredCategories.filter((c) => VALID_CATEGORIES.has(c)) : []),
+    ]);
     // CONCURRENCY CONTRACT (review pass on 46d0b5d): two concurrent PATCHes
     // can each read the OLD row, each pass the final-profile validation,
     // and each commit its own column — leaving the stored profile with
@@ -272,11 +378,17 @@ const updateBusinessProfile = async (prisma, { userId, updates }) => {
     // committed state and validates against THAT. Whichever order the
     // two requests serialize in, the invariant holds on every commit.
     return prisma.$transaction(async (tx) => {
-        const locked = await tx.$queryRaw`
-            SELECT id FROM "BusinessProfile"
-            WHERE "userId" = ${userId}
-            LIMIT 1
-            FOR UPDATE`;
+        const locked = businessProfileId
+            ? await tx.$queryRaw`
+                SELECT id FROM "BusinessProfile"
+                WHERE "id" = ${businessProfileId}
+                FOR UPDATE`
+            : await tx.$queryRaw`
+                SELECT id FROM "BusinessProfile"
+                WHERE "userId" = ${userId}
+                ORDER BY "createdAt" ASC, "id" ASC
+                LIMIT 1
+                FOR UPDATE`;
         if (!locked || locked.length === 0) {
             throw new ProfileValidationError('No business profile found for this user.');
         }
@@ -309,6 +421,20 @@ const updateBusinessProfile = async (prisma, { userId, updates }) => {
                 data.adAccentColor = value;
                 continue;
             }
+            if (BRAND_COLOUR_FIELDS.has(key)) {
+                // The Studio brand kit's colours. null or '' clears (back to
+                // "never chosen"); anything else must be a six-digit hex and is
+                // stored upper-case. There is no default colour to fall back to.
+                if (value === null || value === '') {
+                    data[key] = null;
+                    continue;
+                }
+                if (typeof value !== 'string' || !HEX_COLOR_RE.test(value)) {
+                    throw new ProfileValidationError(`${key} must be a 6-digit hex color like "#1E6FD9".`);
+                }
+                data[key] = value.toUpperCase();
+                continue;
+            }
             if (key === 'offeredCategories') {
                 // Canonical-enum validated, deduped, capped. Unknown categories
                 // 400 (this field is OUR contract — nothing silently dropped).
@@ -319,22 +445,59 @@ const updateBusinessProfile = async (prisma, { userId, updates }) => {
                 data.offeredCategories = _validateOfferedCategories(value);
                 continue;
             }
+            if (BOOLEAN_SWITCHES.has(key)) {
+                if (typeof value !== 'boolean') {
+                    throw new ProfileValidationError(`${key} must be true or false.`);
+                }
+                data[key] = value;
+                continue;
+            }
             if (key === 'offerEscrowProtection') {
                 if (typeof value !== 'boolean') {
                     throw new ProfileValidationError('offerEscrowProtection must be a boolean.');
                 }
-                const existingMeta = profile.businessMeta && typeof profile.businessMeta === 'object'
-                    ? profile.businessMeta
-                    : {};
+                // Chain from data.businessMeta so a PATCH that also sets another
+                // businessMeta-backed field (e.g. rideLiveryName) keeps both.
+                const base = (data.businessMeta && typeof data.businessMeta === 'object')
+                    ? data.businessMeta
+                    : (profile.businessMeta && typeof profile.businessMeta === 'object' ? profile.businessMeta : {});
                 data.businessMeta = {
-                    ...existingMeta,
+                    ...base,
                     escrowProtection: {
-                        ...(existingMeta.escrowProtection && typeof existingMeta.escrowProtection === 'object'
-                            ? existingMeta.escrowProtection
+                        ...(base.escrowProtection && typeof base.escrowProtection === 'object'
+                            ? base.escrowProtection
                             : {}),
                         enabled: value
                     }
                 };
+                continue;
+            }
+            if (key === 'rideLiveryName') {
+                // The short name printed on a generic Ride vehicle. Stored at
+                // businessMeta.rideLivery.name (no new column). null or '' (or
+                // whitespace) clears it back to "unset"; businessName is then the
+                // printed fallback. Anything else must be a short string.
+                const base = (data.businessMeta && typeof data.businessMeta === 'object')
+                    ? data.businessMeta
+                    : (profile.businessMeta && typeof profile.businessMeta === 'object' ? profile.businessMeta : {});
+                let clean;
+                if (value === null) {
+                    clean = '';
+                } else if (typeof value === 'string') {
+                    clean = value.trim();
+                } else {
+                    throw new ProfileValidationError('rideLiveryName must be a string, or null to clear it.');
+                }
+                if (clean.length > MAX_RIDE_LIVERY_NAME) {
+                    throw new ProfileValidationError(`rideLiveryName must be at most ${MAX_RIDE_LIVERY_NAME} characters.`);
+                }
+                const rideLivery = { ...(base.rideLivery && typeof base.rideLivery === 'object' ? base.rideLivery : {}) };
+                if (clean.length) rideLivery.name = clean;
+                else delete rideLivery.name;
+                const nextMeta = { ...base };
+                if (Object.keys(rideLivery).length) nextMeta.rideLivery = rideLivery;
+                else delete nextMeta.rideLivery;
+                data.businessMeta = nextMeta;
                 continue;
             }
             data[key] = value;

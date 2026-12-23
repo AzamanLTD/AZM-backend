@@ -54,6 +54,12 @@ describe('EmployeeService worker dashboard attendance state', () => {
         expect(result.teamOnDuty).toEqual([
             { name: 'worker', role: 'STAFF', shiftLabel: 'Opening' },
         ]);
+        // A shift later today can have midnight in shiftDate. Use the scheduled start.
+        for (const index of [0, 2]) {
+            const { where } = prisma.shift.findFirst.mock.calls[index][0];
+            expect(where).toMatchObject({ startTime: { gte: expect.any(Date) }, status: 'SCHEDULED' });
+            expect(where.shiftDate).toBeUndefined();
+        }
         expect(prisma.shift.findFirst.mock.calls[1][0]).toEqual(expect.objectContaining({
             where: {
                 employeeId: 'employee-1',

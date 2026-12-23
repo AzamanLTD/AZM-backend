@@ -19,8 +19,10 @@ describe('Order tracking controller boundaries', () => {
                 }),
             },
             businessProfile: {
-                findUnique: jest.fn().mockResolvedValue({ ownerId: 'owner-1' }),
+                findUnique: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 'owner-1' }),
+                findFirst: jest.fn(async ({ where } = {}) => (where && where.userId === 'owner-1' ? { id: 'biz-1', userId: 'owner-1' } : null)),
             },
+            businessEmployee: { findFirst: jest.fn().mockResolvedValue(null) },
         };
         const req = {
             params: { orderId: 'order-1' },
@@ -33,6 +35,38 @@ describe('Order tracking controller boundaries', () => {
 
         expect(res.status).toHaveBeenCalledWith(403);
         expect(res.json).toHaveBeenCalledWith({ success: false, message: 'Not authorized' });
+        expect(prisma.orderTracking).toBeUndefined();
+    });
+
+    test('an old till sale recorded against the cashier is not theirs to track as its customer', async () => {
+        // The live till recorded each cash sale against the cashier who rang it
+        // up. A till sale is nobody's purchase: that cashier, now with no
+        // orders right (former staff, say), gets no customer access.
+        const prisma = {
+            businessOrder: {
+                findUnique: jest.fn().mockResolvedValue({
+                    customerId: 'cashier-1',
+                    businessProfileId: 'biz-1',
+                    status: 'COMPLETED',
+                    orderRef: 'POS-LX3K-ABCDE',
+                }),
+            },
+            businessProfile: {
+                findUnique: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 'owner-1' }),
+                findFirst: jest.fn().mockResolvedValue(null),
+            },
+            businessEmployee: { findFirst: jest.fn().mockResolvedValue(null) },
+        };
+        const req = {
+            params: { orderId: 'order-1' },
+            user: { id: 'cashier-1' },
+            app: { get: jest.fn((key) => key === 'prisma' ? prisma : undefined) },
+        };
+        const res = makeResponse();
+
+        await controller.getTimeline(req, res);
+
+        expect(res.status).toHaveBeenCalledWith(403);
         expect(prisma.orderTracking).toBeUndefined();
     });
 
@@ -73,8 +107,10 @@ describe('Order tracking controller boundaries', () => {
                 findUnique: jest.fn().mockResolvedValue({ businessProfileId: 'biz-1' }),
             },
             businessProfile: {
-                findUnique: jest.fn().mockResolvedValue({ ownerId: 'owner-1' }),
+                findUnique: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 'owner-1' }),
+                findFirst: jest.fn(async ({ where } = {}) => (where && where.userId === 'owner-1' ? { id: 'biz-1', userId: 'owner-1' } : null)),
             },
+            businessEmployee: { findFirst: jest.fn().mockResolvedValue(null) },
             orderTracking: {
                 upsert: jest.fn().mockResolvedValue(tracking),
                 update: jest.fn().mockResolvedValue(tracking),
@@ -154,8 +190,10 @@ describe('Order tracking controller boundaries', () => {
                 findUnique: jest.fn().mockResolvedValue({ businessProfileId: 'biz-1' }),
             },
             businessProfile: {
-                findUnique: jest.fn().mockResolvedValue({ ownerId: 'owner-1' }),
+                findUnique: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 'owner-1' }),
+                findFirst: jest.fn(async ({ where } = {}) => (where && where.userId === 'owner-1' ? { id: 'biz-1', userId: 'owner-1' } : null)),
             },
+            businessEmployee: { findFirst: jest.fn().mockResolvedValue(null) },
             orderTracking: {
                 upsert: jest.fn().mockResolvedValue(tracking),
                 update: jest.fn().mockResolvedValue({ ...tracking, estimatedArrival: new Date('2026-09-05T04:00:00.000Z') }),
@@ -224,7 +262,8 @@ describe('Order tracking controller boundaries', () => {
                     orderRef: 'ORD-1',
                 }),
             },
-            businessProfile: { findUnique: jest.fn().mockResolvedValue({ ownerId: 'owner-1' }) },
+            businessProfile: { findUnique: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 'owner-1' }), findFirst: jest.fn(async ({ where } = {}) => (where && where.userId === 'owner-1' ? { id: 'biz-1', userId: 'owner-1' } : null)), },
+            businessEmployee: { findFirst: jest.fn().mockResolvedValue(null) },
             orderTracking,
         };
         const req = {
@@ -257,7 +296,8 @@ describe('Order tracking controller boundaries', () => {
             businessOrder: {
                 findUnique: jest.fn().mockResolvedValue({ businessProfileId: 'biz-1' }),
             },
-            businessProfile: { findUnique: jest.fn().mockResolvedValue({ ownerId: 'owner-1' }) },
+            businessProfile: { findUnique: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 'owner-1' }), findFirst: jest.fn(async ({ where } = {}) => (where && where.userId === 'owner-1' ? { id: 'biz-1', userId: 'owner-1' } : null)), },
+            businessEmployee: { findFirst: jest.fn().mockResolvedValue(null) },
             orderTracking: { upsert: jest.fn(), update: jest.fn() },
         };
         const req = {

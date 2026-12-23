@@ -74,7 +74,7 @@ describe('financial realtime extension contracts', () => {
         expect(io.to.mock.calls.map(([room]) => room)).toEqual([
             'user_101',
             'user_202',
-            'admin_spy_room',
+            'admin_ops_room',
         ]);
         const refundCalls = emit.mock.calls.filter(([event]) => event === 'escrow_refunded');
         expect(refundCalls).toHaveLength(3);
@@ -150,18 +150,24 @@ describe('financial realtime extension contracts', () => {
             payerSatisfied: true,
             payeeSatisfied: false,
         };
+        // markSatisfied is one transaction (§WP-H G): the flag claim and the
+        // PENDING_SETTLEMENT transition commit together. "Committed" is the
+        // moment the transaction resolves, so that is when the state update
+        // counts as complete; the event must not be emitted before it.
         const prisma = {
             smartEscrow: {
                 findUnique: jest.fn()
-                    .mockResolvedValueOnce(escrow)
-                    .mockResolvedValueOnce(pending),
+                    .mockResolvedValueOnce(escrow)    // pre-read
+                    .mockResolvedValueOnce(pending)   // post-claim read (one party)
+                    .mockResolvedValueOnce(pending),  // after PENDING_SETTLEMENT
                 updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-                update: jest.fn(async () => {
-                    stateUpdateComplete = true;
-                    return pending;
-                }),
             },
         };
+        prisma.$transaction = jest.fn(async (fn) => {
+            const out = await fn(prisma);
+            stateUpdateComplete = true;
+            return out;
+        });
 
         const result = await escrowService.markSatisfied(prisma, {
             escrowId: escrow.id,
@@ -173,7 +179,7 @@ describe('financial realtime extension contracts', () => {
         expect(io.to.mock.calls.map(([room]) => room)).toEqual([
             'user_11',
             'user_22',
-            'admin_spy_room',
+            'admin_ops_room',
         ]);
         const pendingCalls = emit.mock.calls.filter(([event]) => event === 'escrow_pending_settlement');
         expect(pendingCalls).toHaveLength(3);

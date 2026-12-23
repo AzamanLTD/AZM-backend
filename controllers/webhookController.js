@@ -25,9 +25,11 @@ exports.listEndpoints = async (req, res) => {
             return res.status(403).json({ success: false, message: 'No business profile' });
         }
 
+        // The signing secret is shown once, when it is made (create, rotate).
         const endpoints = await prisma.businessWebhook.findMany({
             where: { businessProfileId: profile.id },
             orderBy: { createdAt: 'desc' },
+            omit: { secret: true },
             include: {
                 deliveries: {
                     orderBy: { createdAt: 'desc' },
@@ -115,6 +117,7 @@ exports.updateEndpoint = async (req, res) => {
         const updated = await prisma.businessWebhook.update({
             where: { id },
             data,
+            omit: { secret: true },
         });
 
         return res.json({ success: true, data: updated });
@@ -189,6 +192,18 @@ exports.getDeliveries = async (req, res) => {
         const prisma = req.app.get('prisma');
         const { webhookId } = req.params;
         const { status, limit = 50 } = req.query;
+
+        // Only the owner of the endpoint reads its deliveries (the payloads
+        // carry the business's orders and reservations). Anyone else is
+        // answered as if it did not exist.
+        const profile = await _ownedProfile(prisma, req.user.id);
+        const owned = profile && await prisma.businessWebhook.findFirst({
+            where: { id: webhookId, businessProfileId: profile.id },
+            select: { id: true },
+        });
+        if (!owned) {
+            return res.status(404).json({ success: false, message: 'Endpoint not found' });
+        }
 
         const where = { webhookId };
         if (status) where.status = String(status).toUpperCase();
@@ -433,8 +448,7 @@ exports.processRetries = async (prisma) => {
 // ── Helper: get owned business profile ───────────────────────────────────────
 
 async function _ownedProfile(prisma, userId) {
-    return prisma.businessProfile.findFirst({
-        where: { userId },
+    return require('../services/ownedBusiness').findOwnedBusiness(prisma, userId, {
         select: { id: true, bizId: true, businessName: true },
     });
 }

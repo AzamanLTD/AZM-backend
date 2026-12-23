@@ -16,6 +16,7 @@
 
 const logger = require('../src/config/logger');
 const escrowService = require('../services/escrowService');
+const { requireConsumedStepUp, isStepUpRejection, respondStepUpRejected } = require('../middleware/requireActionStepUp');
 const bizNotificationService = require('../services/bizNotificationService');
 const { audit } = require('../utils/audit');
 
@@ -25,13 +26,30 @@ const { audit } = require('../utils/audit');
 async function _loadEscrowForParticipant(prisma, escrowId, userId) {
     const escrow = await prisma.smartEscrow.findUnique({
         where: { id: escrowId },
-        include: { ticket: true }
+        include: { ticket: true, reservation: { select: { id: true } }, transitBooking: { select: { id: true } } }
     });
     if (!escrow) return { ok: false, code: 404, message: 'Escrow not found.' };
     if (escrow.payerId !== userId && escrow.payeeId !== userId) {
         return { ok: false, code: 403, message: 'Not a participant in this escrow.' };
     }
     return { ok: true, escrow };
+}
+
+/**
+ * A stay's or a trip's escrow is settled by the booking itself: the guest's
+ * QR check-in, the passenger's boarding, a cancellation or the no-show sweep.
+ * Marking it complete or disputing it here would pay the hotel before
+ * check-in, or freeze a refund the guest is owed. Store orders still use
+ * these endpoints.
+ */
+function _bookingEscrowRefusal(escrow) {
+    if (escrow && escrow.reservation) {
+        return "This stay's payment is released when the guest checks in with their QR, and refunded if the stay is cancelled. It can't be completed or disputed here.";
+    }
+    if (escrow && escrow.transitBooking) {
+        return "This trip's fare is released when the passenger boards. Report a boarding problem from the trip itself.";
+    }
+    return null;
 }
 
 /** Inject a SYSTEM TicketMessage and fan it out on the ticket room. */
@@ -62,6 +80,12 @@ async function _injectSystemMessage(prisma, io, ticket, content, metadata = {}) 
         logger.error({ err: err }, '[escrow._injectSystemMessage] error');
         return null;
     }
+}
+
+/** The held amount in the escrow's own money: "GHS 12.50" or "12.50 USDC". */
+function _heldAmountLabel(escrow) {
+    if (escrowService.isGhsEscrow(escrow)) return `GHS ${Number(escrow.amountGhs).toFixed(2)}`;
+    return `${Number(escrow.amountUsdc).toFixed(2)} USDC`;
 }
 
 function _emitToParties(io, escrow, event, payload) {
@@ -123,7 +147,9 @@ exports.fundEscrow = async (req, res) => {
         // §r42.1 wired claim: committed INSIDE the funding transaction.
         const result = await escrowService.fundEscrow(prisma, {
             escrowId, payerId: userId,
+            fundingSource: req.body.fundingSource ?? null,
             financialOperation: res.locals?.financialOperation || null,
+            authorize: (tx) => requireConsumedStepUp(tx, req),
         });
         const escrow = result.escrow;
 
@@ -137,20 +163,24 @@ exports.fundEscrow = async (req, res) => {
 
         await _injectSystemMessage(
             prisma, io, loaded.escrow.ticket,
-            `💰 Escrow funded — ${Number(escrow.amountUsdc).toFixed(2)} USDC is now locked. Deal is live.`,
+            `💰 Escrow funded — ${_heldAmountLabel(escrow)} is now locked. Deal is live.`,
             { event: 'ESCROW_FUNDED', escrowId: escrow.id }
         );
 
         await audit(prisma, {
             actorId: req.user.id, actorName: req.user.username,
             action: 'ESCROW_FUNDED', targetType: 'SMARTESCROW', targetId: String(escrow.id),
-            metadata: { amountUsdc: escrow.amountUsdc }, ipAddress: req.ip,
+            metadata: escrowService.isGhsEscrow(escrow)
+                ? { currency: 'GHS', amountGhs: escrow.amountGhs, feeGhs: escrow.feeGhs, fundingSource: escrow.fundingSource }
+                : { amountUsdc: escrow.amountUsdc },
+            ipAddress: req.ip,
         });
 
         // The wired service committed the claim with THIS exact body — the
         // committed replay and the live response are byte-identical.
         return res.status(200).json(result.body);
     } catch (err) {
+        if (isStepUpRejection(err)) return respondStepUpRejected(res, err);
         logger.error({ err: err }, '[fundEscrow] error');
         // §r42.1 failure semantics: a lost funding CAS (state changed /
         // already funded) or an insufficient-balance loss provably committed
@@ -160,8 +190,34 @@ exports.fundEscrow = async (req, res) => {
         if (err.code === 'ESCROW_ALREADY_FUNDED' || err.code === 'ESCROW_STATE_CHANGED') {
             return res.status(409).json({ success: false, code: err.code, message: err.message });
         }
+        // Limit-based KYC: refused inside the funding transaction, so nothing
+        // was committed. 4xx releases the idempotency key.
+        if (err && err.name === 'KycLimitError') {
+            return res.status(err.httpStatus).json(require('../services/kycLimitService').refusalBody(err));
+        }
+        // Cedi escrows. Each of these provably committed nothing (refused
+        // before the transaction, or rolled back inside it).
+        if (err.code === escrowService.NATIVE_GHS_PURCHASE_DISABLED) {
+            return res.status(503).json({ success: false, code: err.code, message: err.message });
+        }
+        if (err.code === 'GHS_INSUFFICIENT_BALANCE') {
+            return res.status(400).json({ success: false, code: err.code, message: err.message });
+        }
+        if (err.code === 'FUNDING_SOURCE_NOT_AVAILABLE') {
+            return res.status(422).json({ success: false, code: err.code, message: err.message });
+        }
+        if (err.code === 'GHS_WALLET_UNRECONCILED') {
+            return res.status(409).json({ success: false, code: err.code, message: err.message });
+        }
         const code = /insufficient/i.test(err.message) ? 400 : 500;
-        return res.status(code).json({ success: false, message: err.message });
+        // The app offers "Add money" on a short balance: say so by code
+        // (the status stays 400, which releases the idempotency key).
+        const shortBalance = code === 400 && err.code === 'INSUFFICIENT_BALANCE';
+        return res.status(code).json({
+            success: false,
+            ...(shortBalance ? { code: 'INSUFFICIENT_BALANCE' } : {}),
+            message: err.message,
+        });
     }
 };
 
@@ -180,8 +236,16 @@ exports.markSatisfied = async (req, res) => {
 
         const loaded = await _loadEscrowForParticipant(prisma, escrowId, userId);
         if (!loaded.ok) return res.status(loaded.code).json({ success: false, message: loaded.message });
+        const bookingRefusal = _bookingEscrowRefusal(loaded.escrow);
+        if (bookingRefusal) {
+            if (res.locals) res.locals.financialClaimRelease = true; // nothing ran
+            return res.status(409).json({ success: false, code: 'BOOKING_ESCROW', message: bookingRefusal });
+        }
 
-        const result = await escrowService.markSatisfied(prisma, { escrowId, userId });
+        const result = await escrowService.markSatisfied(prisma, {
+            escrowId, userId,
+            authorize: (tx) => requireConsumedStepUp(tx, req),
+        });
         const escrow = result.escrow;
 
         const actor = await prisma.user.findUnique({
@@ -239,6 +303,14 @@ exports.markSatisfied = async (req, res) => {
 
         return res.status(200).json({ success: true, settled: result.settled, escrow });
     } catch (err) {
+        if (isStepUpRejection(err)) return respondStepUpRejected(res, err);
+        // Satisfaction is one transaction: these refusals provably committed
+        // nothing, so the idempotency claim is released for a corrected retry
+        // instead of poisoning the key behind a 500.
+        if (err && (err.code === 'ESCROW_STATE_CHANGED' || /already marked this escrow/i.test(err.message || ''))) {
+            res.locals.financialClaimRelease = true;
+            return res.status(409).json({ success: false, code: err.code || 'ESCROW_ALREADY_SATISFIED', message: err.message });
+        }
         logger.error({ err: err }, '[markSatisfied] error');
         return res.status(500).json({ success: false, message: err.message });
     }
@@ -278,6 +350,11 @@ exports.raiseDispute = async (req, res) => {
 
         const loaded = await _loadEscrowForParticipant(prisma, escrowId, userId);
         if (!loaded.ok) return res.status(loaded.code).json({ success: false, message: loaded.message });
+        const bookingRefusal = _bookingEscrowRefusal(loaded.escrow);
+        if (bookingRefusal) {
+            if (res.locals) res.locals.financialClaimRelease = true; // nothing ran
+            return res.status(409).json({ success: false, code: 'BOOKING_ESCROW', message: bookingRefusal });
+        }
 
         const result = await escrowService.raiseDispute(prisma, {
             escrowId, raisedById: userId, reason: cleanReason, evidenceUrls: urls
@@ -299,7 +376,7 @@ exports.raiseDispute = async (req, res) => {
             raisedById: userId
         });
         if (io) {
-            io.to('admin_spy_room').emit('escrow_disputed', {
+            io.to('admin_ops_room').emit('escrow_disputed', {
                 escrowId: escrow.id,
                 ticketId: escrow.ticketId,
                 disputeId: result.dispute.id,
@@ -315,7 +392,9 @@ exports.raiseDispute = async (req, res) => {
                 ticketId: escrow.ticketId,
                 disputeId: result.dispute.id,
                 raisedByUsername: raiserName,
-                amount: Number(escrow.amountUsdc)
+                ...(escrowService.isGhsEscrow(escrow)
+                    ? { currency: 'GHS', amount: Number(escrow.amountGhs) }
+                    : { amount: Number(escrow.amountUsdc) })
             }));
         }
 
@@ -409,10 +488,21 @@ exports.cancelEscrow = async (req, res) => {
         }
 
         const result = await prisma.$transaction(async (tx) => {
-            const escrow = await tx.smartEscrow.update({
-                where: { id: escrowId },
+            // Conditional claim: a funding that committed after the check
+            // above wins, and this cancel changes nothing (an unconditional
+            // write here stranded the locked principal under EXPIRED).
+            const claimed = await tx.smartEscrow.updateMany({
+                where: { id: escrowId, status: 'DRAFT' },
                 data: { status: 'EXPIRED' }
             });
+            if (claimed.count !== 1) {
+                const current = await tx.smartEscrow.findUnique({ where: { id: escrowId }, select: { status: true } });
+                throw Object.assign(
+                    new Error(`Only a DRAFT escrow can be cancelled (current: ${current ? current.status : 'UNKNOWN'}).`),
+                    { code: 'ESCROW_STATE_CHANGED' }
+                );
+            }
+            const escrow = await tx.smartEscrow.findUnique({ where: { id: escrowId } });
             // Close the parent ticket (CANCELLED) — standard ticket status flow.
             await tx.ticket.update({
                 where: { id: loaded.escrow.ticketId },
@@ -424,8 +514,8 @@ exports.cancelEscrow = async (req, res) => {
             // only correct for the worker's funded-escrow sweep. updateMany is a no-op for
             // peer-to-peer escrows with no order.
             await tx.businessOrder.updateMany({
-                where: { escrowId },
-                data: { status: 'CANCELLED' }
+                where: { escrowId, status: 'AWAITING_PAYMENT' },
+                data: { status: 'CANCELLED', cancelledAt: new Date() }
             });
             return escrow;
         });
@@ -454,6 +544,9 @@ exports.cancelEscrow = async (req, res) => {
 
         return res.status(200).json({ success: true, escrow: result });
     } catch (err) {
+        if (err && err.code === 'ESCROW_STATE_CHANGED') {
+            return res.status(409).json({ success: false, code: err.code, message: err.message });
+        }
         logger.error({ err: err }, '[cancelEscrow] error');
         return res.status(500).json({ success: false, message: err.message });
     }

@@ -91,15 +91,13 @@ const getMyLoyaltyCards = async (prisma, { userId }) => {
 };
 
 const addStamp = async (prisma, { programId, userId, businessProfileId }) => {
-  // Verify business ownership
-  const prog = await prisma.loyaltyProgram.findUnique({
-    where: { id: programId },
-    include: { businessProfile: { select: { ownerId: true } } },
-  });
-  if (!prog) throw new Error('Program not found');
-  if (prog.businessProfile.ownerId !== businessProfileId && !businessProfileId) {
-    throw new Error('Not authorized');
-  }
+  // The route has already checked that the caller acts for businessProfileId;
+  // the programme must belong to that same business.
+  if (!businessProfileId) throw new Error('Not authorized');
+  if (!userId) throw new Error('Customer is required');
+  const prog = await prisma.loyaltyProgram.findUnique({ where: { id: programId } });
+  if (!prog || prog.businessProfileId !== businessProfileId) throw new Error('Program not found');
+  if (!prog.isActive) throw new Error('Program is not active');
 
   let card = await prisma.loyaltyCard.findUnique({
     where: { loyaltyProgramId_userId: { loyaltyProgramId: programId, userId } },
@@ -108,13 +106,10 @@ const addStamp = async (prisma, { programId, userId, businessProfileId }) => {
     card = await prisma.loyaltyCard.create({ data: { loyaltyProgramId: programId, userId } });
   }
 
-  const newStamps = card.stampsCollected + 1;
-  const isRedeemable = prog.type === 'STAMP' && newStamps >= prog.stampsRequired;
-
   return prisma.loyaltyCard.update({
     where: { id: card.id },
     data: {
-      stampsCollected: newStamps,
+      stampsCollected: { increment: 1 },
       lastStampAt: new Date(),
     },
     include: { loyaltyProgram: true },
@@ -132,15 +127,19 @@ const redeemReward = async (prisma, { programId, userId }) => {
     throw new Error(`Need ${card.loyaltyProgram.stampsRequired} stamps to redeem (you have ${card.stampsCollected})`);
   }
 
-  return prisma.loyaltyCard.update({
-    where: { id: card.id },
+  // Conditional decrement: two redeems racing on the same card cannot both
+  // spend the same stamps (the second finds too few and is refused).
+  const required = card.loyaltyProgram.stampsRequired;
+  const spent = await prisma.loyaltyCard.updateMany({
+    where: { id: card.id, userId, stampsCollected: { gte: required } },
     data: {
-      stampsCollected: card.stampsCollected - card.loyaltyProgram.stampsRequired,
+      stampsCollected: { decrement: required },
       totalRewardsRedeemed: { increment: 1 },
       redeemedAt: new Date(),
     },
-    include: { loyaltyProgram: true },
   });
+  if (!spent.count) throw new Error(`Need ${required} stamps to redeem`);
+  return prisma.loyaltyCard.findUnique({ where: { id: card.id }, include: { loyaltyProgram: true } });
 };
 
 // ── Auto-stamp on order completion ────────────────────────────────────────────────

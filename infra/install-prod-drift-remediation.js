@@ -30,6 +30,8 @@
 // mirrors docs/PHASE_J2_CHECK_CONSTRAINTS.md guidance.
 // =============================================================================
 
+const fs = require('fs');
+const path = require('path');
 const { PrismaClient } = require('@prisma/client');
 
 // Standalone client used only when this file is run as a CLI. When called
@@ -61,10 +63,25 @@ async function stage1(db) {
   console.log('[stage 1] Prisma-model objects required by deployed code');
   let ok = true;
 
+  // Every column and index here asks the catalogue before it alters: this
+  // installer runs at every boot, and ALTER TABLE ... ADD COLUMN IF NOT
+  // EXISTS takes its ACCESS EXCLUSIVE lock (CREATE INDEX IF NOT EXISTS its
+  // SHARE lock) even when the object exists. AzmRewardLog and AzmSpendLog
+  // take a row on every AZM credit and debit.
   ok &= await run(db, 'AzmRewardLog.dedupKey column',
-    'ALTER TABLE "AzmRewardLog" ADD COLUMN IF NOT EXISTS "dedupKey" TEXT');
+    `DO $$ BEGIN
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'AzmRewardLog' AND column_name = 'dedupKey') THEN
+         ALTER TABLE "AzmRewardLog" ADD COLUMN "dedupKey" TEXT;
+       END IF;
+     END $$;`);
   ok &= await run(db, 'AzmSpendLog.dedupKey column',
-    'ALTER TABLE "AzmSpendLog" ADD COLUMN IF NOT EXISTS "dedupKey" TEXT');
+    `DO $$ BEGIN
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'AzmSpendLog' AND column_name = 'dedupKey') THEN
+         ALTER TABLE "AzmSpendLog" ADD COLUMN "dedupKey" TEXT;
+       END IF;
+     END $$;`);
 
   // Backfill dedupKey from the legacy metadata location (first row per
   // identity wins; duplicates — none found in production — would stay NULL
@@ -99,15 +116,48 @@ async function stage1(db) {
      WHERE r.id = ranked.id AND ranked.rn = 1 AND r."dedupKey" IS NULL`);
 
   ok &= await run(db, 'AzmRewardLog dedup unique index',
-    'CREATE UNIQUE INDEX IF NOT EXISTS "AzmRewardLog_userId_source_dedupKey_key" ON "AzmRewardLog"("userId", "source", "dedupKey")');
+    `DO $$ BEGIN
+       IF to_regclass(format('%I.%I', current_schema(), 'AzmRewardLog_userId_source_dedupKey_key')) IS NULL THEN
+         CREATE UNIQUE INDEX "AzmRewardLog_userId_source_dedupKey_key" ON "AzmRewardLog"("userId", "source", "dedupKey");
+       END IF;
+     END $$;`);
   ok &= await run(db, 'AzmSpendLog dedup unique index',
-    'CREATE UNIQUE INDEX IF NOT EXISTS "AzmSpendLog_userId_source_dedupKey_key" ON "AzmSpendLog"("userId", "source", "dedupKey")');
+    `DO $$ BEGIN
+       IF to_regclass(format('%I.%I', current_schema(), 'AzmSpendLog_userId_source_dedupKey_key')) IS NULL THEN
+         CREATE UNIQUE INDEX "AzmSpendLog_userId_source_dedupKey_key" ON "AzmSpendLog"("userId", "source", "dedupKey");
+       END IF;
+     END $$;`);
 
   ok &= await run(db, 'TransactionType.OVERPAYMENT_FREEZE enum value',
     'ALTER TYPE "TransactionType" ADD VALUE IF NOT EXISTS \'OVERPAYMENT_FREEZE\'');
 
+  // Product Photo Studio: the cut-out and the edit record kept beside a
+  // product's pictures (services/productMedia.js). Additive and nullable.
+  // Asks the catalogue first, like the User and FraudAssessment columns
+  // below: this installer runs at every boot, and ADD COLUMN IF NOT EXISTS
+  // still takes its ACCESS EXCLUSIVE lock on BusinessProduct when the column
+  // exists, queueing every menu and till read behind any long transaction.
+  ok &= await run(db, 'BusinessProduct.media column',
+    `DO $$ BEGIN
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'BusinessProduct' AND column_name = 'media') THEN
+         ALTER TABLE "BusinessProduct" ADD COLUMN "media" JSONB;
+       END IF;
+     END $$;`);
+
+  // A customer at an open dine-in tab asks for the bill (services/dineInBillRequestService).
+  ok &= await run(db, 'BizNotifType.DINE_IN_BILL_REQUESTED enum value',
+    'ALTER TYPE "BizNotifType" ADD VALUE IF NOT EXISTS \'DINE_IN_BILL_REQUESTED\'');
+
+  // Asks the catalogue first: BusinessProfile is read by nearly every
+  // business request.
   ok &= await run(db, 'BusinessProfile.stakeBalance column',
-    'ALTER TABLE "BusinessProfile" ADD COLUMN IF NOT EXISTS "stakeBalance" DECIMAL(20,8) NOT NULL DEFAULT 0');
+    `DO $$ BEGIN
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'BusinessProfile' AND column_name = 'stakeBalance') THEN
+         ALTER TABLE "BusinessProfile" ADD COLUMN "stakeBalance" DECIMAL(20,8) NOT NULL DEFAULT 0;
+       END IF;
+     END $$;`);
 
   ok &= await run(db, 'BusinessOrderItem table',
     `CREATE TABLE IF NOT EXISTS "BusinessOrderItem" (
@@ -123,10 +173,20 @@ async function stage1(db) {
        "updatedAt" TIMESTAMP(3) NOT NULL,
        CONSTRAINT "BusinessOrderItem_pkey" PRIMARY KEY ("id")
      )`);
+  // Ask the catalogue first: CREATE INDEX IF NOT EXISTS takes its SHARE lock
+  // (blocking every order-line write) even when the index exists.
   ok &= await run(db, 'BusinessOrderItem.orderId index',
-    'CREATE INDEX IF NOT EXISTS "BusinessOrderItem_orderId_idx" ON "BusinessOrderItem"("orderId")');
+    `DO $$ BEGIN
+       IF to_regclass(format('%I.%I', current_schema(), 'BusinessOrderItem_orderId_idx')) IS NULL THEN
+         CREATE INDEX "BusinessOrderItem_orderId_idx" ON "BusinessOrderItem"("orderId");
+       END IF;
+     END $$;`);
   ok &= await run(db, 'BusinessOrderItem.productId index',
-    'CREATE INDEX IF NOT EXISTS "BusinessOrderItem_productId_idx" ON "BusinessOrderItem"("productId")');
+    `DO $$ BEGIN
+       IF to_regclass(format('%I.%I', current_schema(), 'BusinessOrderItem_productId_idx')) IS NULL THEN
+         CREATE INDEX "BusinessOrderItem_productId_idx" ON "BusinessOrderItem"("productId");
+       END IF;
+     END $$;`);
   ok &= await run(db, 'BusinessOrderItem.orderId FK', `DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BusinessOrderItem_orderId_fkey') THEN
       ALTER TABLE "BusinessOrderItem"
@@ -145,13 +205,202 @@ async function stage1(db) {
   // Gift economic atomicity (2026-09-17): AzmGift.dedupKey is the exactly-once
   // gift-row claim for idempotent gift sends. Production AzmGift is empty — no
   // backfill. Additive + idempotent; runs in the release chain before the new
-  // gift code can execute.
+  // gift code can execute. Asks the catalogue first, as above.
   ok &= await run(db, 'AzmGift.dedupKey column',
-    'ALTER TABLE "AzmGift" ADD COLUMN IF NOT EXISTS "dedupKey" TEXT');
+    `DO $$ BEGIN
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'AzmGift' AND column_name = 'dedupKey') THEN
+         ALTER TABLE "AzmGift" ADD COLUMN "dedupKey" TEXT;
+       END IF;
+     END $$;`);
   ok &= await run(db, 'AzmGift dedup unique index',
-    'CREATE UNIQUE INDEX IF NOT EXISTS "AzmGift_dedupKey_key" ON "AzmGift"("dedupKey")');
+    `DO $$ BEGIN
+       IF to_regclass(format('%I.%I', current_schema(), 'AzmGift_dedupKey_key')) IS NULL THEN
+         CREATE UNIQUE INDEX "AzmGift_dedupKey_key" ON "AzmGift"("dedupKey");
+       END IF;
+     END $$;`);
+
+  // Declared in the schema after the 15 Oct production commit, created by
+  // nothing on the production path (CI's `db push` made them, so CI never
+  // noticed). Prisma selects every declared column, so until these exist:
+  //   - User.nativeGhsBalance: every User read that names no columns fails,
+  //     login and sign-up included, and the release chain stops at its first
+  //     Prisma step (seed-susu-foundation, step 4). The CHECK on it is
+  //     install-ghs-wallet-overlay's.
+  //   - FraudAssessment.asset / amountExact: every new assessment write
+  //     fails (and is swallowed) and the admin fraud list errors.
+  //     Mirrors prisma/migrations/20261103220000_fraud_assessment_asset_semantics.
+  // Adding a column with a constant default rewrites nothing (PostgreSQL 11+).
+  // Each statement asks the catalogue first: this installer also runs at
+  // every boot, and ALTER TABLE ... IF NOT EXISTS (and CREATE INDEX IF NOT
+  // EXISTS) still take their lock when the object exists, so a long
+  // transaction on User during a boot would queue every login behind it.
+  ok &= await run(db, 'User.nativeGhsBalance column',
+    `DO $$ BEGIN
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'User' AND column_name = 'nativeGhsBalance') THEN
+         ALTER TABLE "User" ADD COLUMN "nativeGhsBalance" DECIMAL(20,8) NOT NULL DEFAULT 0;
+       END IF;
+     END $$;`);
+  ok &= await run(db, 'FraudAssessment.asset and amountExact columns',
+    `DO $$ BEGIN
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'FraudAssessment' AND column_name = 'asset') THEN
+         ALTER TABLE "FraudAssessment" ADD COLUMN "asset" VARCHAR(10) NOT NULL DEFAULT 'USDC';
+       END IF;
+       IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'FraudAssessment' AND column_name = 'amountExact') THEN
+         ALTER TABLE "FraudAssessment" ADD COLUMN "amountExact" DECIMAL(30,8) NOT NULL DEFAULT 0;
+       END IF;
+     END $$;`);
+  // Rows written before the columns existed were all USDC: their exact
+  // amount is their USDC amount. Idempotent: only rows still at 0, and the
+  // writer always sets it, so after the first run this matches nothing.
+  ok &= await run(db, 'FraudAssessment.amountExact backfill',
+    `UPDATE "FraudAssessment" SET "amountExact" = "amountUsdc"
+      WHERE "amountExact" = 0 AND "amountUsdc" <> 0`);
+  ok &= await run(db, 'FraudAssessment asset index',
+    `DO $$ BEGIN
+       IF to_regclass(format('%I.%I', current_schema(), 'FraudAssessment_asset_createdAt_idx')) IS NULL THEN
+         CREATE INDEX "FraudAssessment_asset_createdAt_idx" ON "FraudAssessment" ("asset", "createdAt" DESC);
+       END IF;
+     END $$;`);
+
+  // The admin role tables. Found on 1 Dec 2026, after the release of the
+  // backend that reads them: production had NEVER had AdminRoleAssignment
+  // (declared 9 Oct, in migration 20261009100000_r272_admin_role_assignment)
+  // or the control-plane tables (migration 20260828040000), because CI's
+  // `db push` and a psql step in financial-durability.yml made them there and
+  // so CI never noticed. Every admin request checks the admin's role first
+  // (middleware/requireEffectivePermission.js, adminRbacController
+  // .resolveEffectiveAdminRole reads AdminRoleAssignment); with the table
+  // absent that check fails closed with 503, so the admin portal, and the
+  // business portal's business picker for an admin, got no data at all.
+  ok &= await adminRoleAssignment(db);
+  ok &= await controlPlane(db);
 
   return !!ok;
+}
+
+// ---------------------------------------------------------------------------
+// AdminRoleAssignment: one specialized admin role per account. Mirrors
+// prisma/migrations/20261009100000_r272_admin_role_assignment and the model in
+// prisma/schema.prisma. `updatedAt` has no database default (Prisma sets it).
+// ---------------------------------------------------------------------------
+async function adminRoleAssignment(db) {
+  let ok = true;
+  ok &= await run(db, 'AdminRoleAssignment table',
+    `CREATE TABLE IF NOT EXISTS "AdminRoleAssignment" (
+       "id" INTEGER GENERATED BY DEFAULT AS IDENTITY NOT NULL,
+       "userId" INTEGER NOT NULL,
+       "role" VARCHAR(30) NOT NULL,
+       "assignedBy" INTEGER,
+       "assignedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+       "updatedAt" TIMESTAMP(3) NOT NULL,
+       CONSTRAINT "AdminRoleAssignment_pkey" PRIMARY KEY ("id")
+     )`);
+  // Asks the catalogue first, as above: this runs at every boot.
+  ok &= await run(db, 'AdminRoleAssignment.userId unique index',
+    `DO $$ BEGIN
+       IF to_regclass(format('%I.%I', current_schema(), 'AdminRoleAssignment_userId_key')) IS NULL THEN
+         CREATE UNIQUE INDEX "AdminRoleAssignment_userId_key" ON "AdminRoleAssignment"("userId");
+       END IF;
+     END $$;`);
+  return !!ok;
+}
+
+// ---------------------------------------------------------------------------
+// Control plane (staff, departments, duties, permission grants): raw tables
+// that exist in no Prisma model, so only the migration creates them. The
+// migration file is the one source: additive, every statement is IF NOT
+// EXISTS / ON CONFLICT DO NOTHING.
+//
+// It is applied only while a table is missing. Once they exist, an admin may
+// have deactivated a permission or removed a duty, and re-running its seed
+// statements at every boot would put them back.
+// ---------------------------------------------------------------------------
+const CONTROL_PLANE_TABLES = [
+  'ControlDepartment', 'ControlPermission', 'ControlDuty', 'StaffProfile',
+  'StaffPermissionGrant', 'StaffDutyAssignment', 'StaffActivityEvent',
+];
+const CONTROL_PLANE_MIGRATION = path.join(
+  __dirname, '..', 'prisma', 'migrations', '20260828040000_control_plane_staff_access', 'migration.sql',
+);
+
+// Comment lines go BEFORE the split: a comment may hold a semicolon.
+function statementsFromMigration(file) {
+  return fs.readFileSync(file, 'utf8')
+    .split('\n')
+    .filter((line) => !line.trim().startsWith('--'))
+    .join('\n')
+    .split(';')
+    .map((statement) => statement.trim())
+    .filter(Boolean);
+}
+
+// Which table a statement of that migration is about, so only the statements
+// for a missing table run. A statement of a kind not listed here stops the
+// installer rather than run for the wrong table or be skipped: the migration
+// file is its one source, and a later edit of it must be looked at.
+function targetTable(statement) {
+  const m = /^CREATE TABLE IF NOT EXISTS "(\w+)"/.exec(statement)
+    || /^CREATE (?:UNIQUE )?INDEX IF NOT EXISTS "\w+" ON "(\w+)"/.exec(statement)
+    || /^INSERT INTO "(\w+)"/.exec(statement);
+  if (!m) {
+    throw new Error(`a statement this installer cannot place in a table: ${statement.split('\n')[0].slice(0, 80)}`);
+  }
+  return m[1];
+}
+
+// A table's creation waits for a lock on "User" (four of them point at it). It
+// gives up quickly rather than queue every write to "User" behind a long open
+// transaction; the release (or the next boot) then tries again.
+const CONTROL_PLANE_LOCK_TIMEOUT = '5s';
+
+// ONE transaction, for ONLY the tables that are missing:
+//  - all or nothing: tables without their seed rows can never be left behind
+//    for a later run to skip (the gate below reads the tables alone);
+//  - a table that exists, and the rows an admin has changed in it, are not
+//    touched, even when another table is still missing.
+async function controlPlane(db) {
+  let present;
+  try {
+    const rows = await db.$queryRawUnsafe(
+      `SELECT t.name AS name
+         FROM unnest(ARRAY[${CONTROL_PLANE_TABLES.map((t) => `'${t}'`).join(', ')}]::text[]) AS t(name)
+        WHERE to_regclass(format('%I.%I', current_schema(), t.name)) IS NOT NULL`
+    );
+    present = new Set(rows.map((r) => r.name));
+  } catch (err) {
+    console.error(`  FAIL: control-plane tables, catalogue read: ${err.message}`);
+    return false;
+  }
+  const missing = CONTROL_PLANE_TABLES.filter((t) => !present.has(t));
+  if (missing.length === 0) {
+    console.log('  ok: control-plane tables already present');
+    return true;
+  }
+
+  let statements;
+  try {
+    statements = statementsFromMigration(CONTROL_PLANE_MIGRATION)
+      .map((sql) => ({ sql, table: targetTable(sql) }))
+      .filter(({ table }) => missing.includes(table));
+  } catch (err) {
+    console.error(`  FAIL: control-plane migration (${CONTROL_PLANE_MIGRATION}): ${err.message}`);
+    return false;
+  }
+  try {
+    await db.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '${CONTROL_PLANE_LOCK_TIMEOUT}'`);
+      for (const { sql } of statements) await tx.$executeRawUnsafe(sql);
+    }, { timeout: 60_000, maxWait: 10_000 });
+  } catch (err) {
+    console.error(`  FAIL: control-plane tables (rolled back, nothing created): ${err.message}`);
+    return false;
+  }
+  console.log(`  ok: control-plane tables created: ${missing.join(', ')} (${statements.length} statements, one transaction)`);
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -325,7 +574,17 @@ async function install(client) {
   };
 }
 
-module.exports = { installProdDriftRemediation: install };
+module.exports = {
+  installProdDriftRemediation: install,
+  // For the tests that pin this installer to the migration files it mirrors,
+  // and the database test that runs these two parts alone.
+  installAdminRoleAssignment: adminRoleAssignment,
+  installControlPlane: controlPlane,
+  targetTable,
+  CONTROL_PLANE_TABLES,
+  CONTROL_PLANE_MIGRATION,
+  statementsFromMigration,
+};
 
 // Allow running standalone: `node infra/install-prod-drift-remediation.js`
 if (require.main === module) {

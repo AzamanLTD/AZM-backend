@@ -9,14 +9,25 @@
 // =============================================================================
 'use strict';
 const logger = require('../src/config/logger');
+const { cediTextFor } = require('../services/merchantCediText');
 const invoiceSvc = require('../services/businessInvoiceService');
 const invoiceCreationBoundary = require('../services/businessInvoiceCreationBoundary');
 const reviewSvc  = require('../services/businessReviewService');
 const emailSvc   = require('../services/emailService');
 
-const _ownedProfile = async (prisma, userId) => {
-  const p = await prisma.businessProfile.findFirst({ where: { userId } });
-  if (!p) throw Object.assign(new Error('No business profile found.'), { status: 404 });
+// The business the caller acts for (services/businessActor): the owner, or
+// staff with invoices.view (read), invoices.manage (create, send, email,
+// look up customers) or invoices.void (void).
+const INVOICE_READ = ['invoices.view', 'invoices.manage'];
+const INVOICE_WORK = ['invoices.manage'];
+const INVOICE_VOID = ['invoices.void'];
+const _ownedProfile = async (prisma, user, anyOf = INVOICE_WORK) => {
+  const { resolveBusinessActor, actorProfile } = require('../services/businessActor');
+  if (!(await resolveBusinessActor(prisma, user))) {
+    throw Object.assign(new Error('No business profile found.'), { status: 404 });
+  }
+  const p = await actorProfile(prisma, user, anyOf);
+  if (!p) throw Object.assign(new Error('You do not have permission for this.'), { status: 403 });
   if (p.isSuspended) {
     throw Object.assign(
       new Error('Your business account is suspended. Contact support.'),
@@ -31,8 +42,19 @@ const _err = (res, err) => res.status(err.status || 400).json({ success: false, 
 exports.createInvoice = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    const profile = await _ownedProfile(prisma, req.user.id);
+    const profile = await _ownedProfile(prisma, req, INVOICE_WORK);
     const { customerId, locationId, tableId, lineItems, taxLines, businessNote, idempotencyKey: bodyIdempotencyKey } = req.body;
+    // The bill's currency: 'GHS' bills in cedis (the figures sent are cedis),
+    // 'USDC' or nothing keeps the USDC bill. It used to be dropped here, so a
+    // cedi invoice was saved as USDC carrying cedi figures.
+    const rawCurrency = req.body.currency;
+    let currency = null;
+    if (rawCurrency !== undefined && rawCurrency !== null && rawCurrency !== '') {
+      currency = typeof rawCurrency === 'string' ? rawCurrency.trim().toUpperCase() : null;
+      if (currency !== 'GHS' && currency !== 'USDC') {
+        return res.status(400).json({ success: false, message: 'currency must be GHS or USDC.' });
+      }
+    }
     const headerIdempotencyKey = req.get('Idempotency-Key');
     const hasHeaderIdempotencyKey = headerIdempotencyKey !== undefined && headerIdempotencyKey !== null;
     const normalizedHeader = hasHeaderIdempotencyKey ? String(headerIdempotencyKey).trim() : null;
@@ -47,7 +69,7 @@ exports.createInvoice = async (req, res) => {
     if (!customerId) return res.status(400).json({ success: false, message: "customerId required." });
     const result = await invoiceCreationBoundary.createInvoice(prisma, {
       businessProfileId: profile.id, customerId, locationId, tableId,
-      lineItems, taxLines, businessNote, idempotencyKey,
+      lineItems, taxLines, businessNote, idempotencyKey, currency,
     });
     return res.status(result.replayed ? 200 : 201).json({
       success: true,
@@ -61,7 +83,7 @@ exports.createInvoice = async (req, res) => {
 exports.lookupCustomer = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    await _ownedProfile(prisma, req.user.id); // must own a business to use this
+    await _ownedProfile(prisma, req, INVOICE_WORK); // must own a business to use this
     const customer = await invoiceSvc.lookupCustomerByAzamanId(prisma, { azamanId: req.query.azamanId });
     if (!customer) return res.status(404).json({ success: false, message: 'Customer not found.' });
     return res.json({ success: true, customer });
@@ -72,7 +94,7 @@ exports.lookupCustomer = async (req, res) => {
 exports.listInvoices = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    const profile = await _ownedProfile(prisma, req.user.id);
+    const profile = await _ownedProfile(prisma, req, INVOICE_READ);
     const result = await invoiceSvc.listInvoicesForBusiness(prisma, {
       businessProfileId: profile.id,
       status: req.query.status,
@@ -87,7 +109,7 @@ exports.listInvoices = async (req, res) => {
 exports.lookupByAzmId = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    await _ownedProfile(prisma, req.user.id);
+    await _ownedProfile(prisma, req, INVOICE_WORK);
     const { azmId } = req.params;
     if (!azmId || !azmId.startsWith("AZM-")) {
       return res.status(400).json({ success: false, message: "Valid AZM-ID required (AZM-XXXXXXXXX)." });
@@ -110,10 +132,14 @@ exports.getInvoice = async (req, res) => {
   try {
     const invoice = await invoiceSvc.getInvoice(prisma, { invoiceId: req.params.invoiceId });
     if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found.' });
-    // Authorize: only business owner or the customer
-    const profile = await prisma.businessProfile.findUnique({ where: { id: invoice.businessProfileId } });
-    if (invoice.customerId !== req.user.id && profile?.userId !== req.user.id) {
-      return res.status(403).json({ success: false, message: 'Not authorized.' });
+    // Authorize: the customer, or the business (owner or staff with an
+    // invoice right).
+    if (invoice.customerId !== req.user.id) {
+      const { resolveBusinessActor } = require('../services/businessActor');
+      const actor = await resolveBusinessActor(prisma, req, { anyOf: INVOICE_READ });
+      if (!actor || actor.businessProfileId !== invoice.businessProfileId) {
+        return res.status(403).json({ success: false, message: 'Not authorized.' });
+      }
     }
     return res.json({ success: true, invoice });
   } catch (err) { return _err(res, err); }
@@ -124,7 +150,7 @@ exports.sendInvoice = async (req, res) => {
   const prisma = req.app.get("prisma");
   const io = req.app.get("socketio");
   try {
-    const profile = await _ownedProfile(prisma, req.user.id);
+    const profile = await _ownedProfile(prisma, req, INVOICE_WORK);
     const invoice = await invoiceSvc.sendInvoice(prisma, {
       invoiceId: req.params.invoiceId, businessProfileId: profile.id,
     });
@@ -159,7 +185,7 @@ exports.sendInvoice = async (req, res) => {
 exports.emailInvoice = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
-    const profile = await _ownedProfile(prisma, req.user.id);
+    const profile = await _ownedProfile(prisma, req, INVOICE_WORK);
     const { email } = req.body;
     const invoice = await invoiceSvc.getInvoice(prisma, { invoiceId: req.params.invoiceId });
     if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found.' });
@@ -214,7 +240,7 @@ exports.voidInvoice = async (req, res) => {
   const prisma = req.app.get("prisma");
   const io = req.app.get("socketio");
   try {
-    const profile = await _ownedProfile(prisma, req.user.id);
+    const profile = await _ownedProfile(prisma, req, INVOICE_VOID);
     const invoice = await invoiceSvc.voidInvoice(prisma, {
       invoiceId: req.params.invoiceId, businessProfileId: profile.id,
     });
@@ -244,6 +270,10 @@ exports.payInvoice = async (req, res) => {
       return res.json({ success: true, invoice, customerPays, alreadyPaid: true });
     }
     const bizOwnerId = invoice.businessProfile?.userId ?? null;
+    // In cedis only (services/merchantCediText.js): what the business received
+    // is kept in USDC, so its cedi value at the current rate, or no amount.
+    // A cedi invoice is said without an amount rather than with a wrong one.
+    const receivedText = invoice.currency === 'GHS' ? null : await cediTextFor(prisma, { usdc: businessReceives });
     setImmediate(() => {
       try {
         // Real-time balance update to both parties
@@ -257,7 +287,9 @@ exports.payInvoice = async (req, res) => {
           notificationService.sendNotification({
             userId: bizOwnerId,
             title: '💰 Invoice Paid',
-            body: `${invoice.businessProfile.businessName}: Invoice ${invoice.invoiceRef} paid — you received ${Number(businessReceives).toFixed(2)} USDC`,
+            body: receivedText
+              ? `${invoice.businessProfile.businessName}: Invoice ${invoice.invoiceRef} paid — you received ${receivedText}`
+              : `${invoice.businessProfile.businessName}: Invoice ${invoice.invoiceRef} paid`,
             category: 'GENERAL',
             actionPayload: { action: 'OPEN_INVOICE', invoiceId: invoice.id, route: `/business/invoices/${invoice.id}` },
           });
@@ -309,6 +341,25 @@ exports.createReview = async (req, res) => {
     });
     return res.status(201).json({ success: true, review });
   } catch (err) { return _err(res, err); }
+};
+
+// GET /api/business/reviews/eligible?businessProfileId= — the signed-in
+// customer's own purchases at this business that they can still review.
+// Takes the internal id, as POST /api/business/reviews does.
+exports.listReviewableSources = async (req, res) => {
+  const { businessProfileId } = req.query;
+  if (typeof businessProfileId !== 'string' || !businessProfileId.trim()) {
+    return res.status(400).json({ success: false, message: 'businessProfileId is required.' });
+  }
+  try {
+    const sources = await reviewSvc.listReviewableSources(req.app.get('prisma'), {
+      businessProfileId: businessProfileId.trim(), customerId: req.user.id,
+    });
+    return res.status(200).json({ success: true, sources });
+  } catch (err) {
+    logger.error({ err }, '[listReviewableSources]');
+    return res.status(500).json({ success: false, message: 'We could not load what you can review. Try again.' });
+  }
 };
 
 // GET /api/business/:bizId/reviews — public listing

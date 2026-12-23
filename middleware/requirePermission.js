@@ -24,6 +24,10 @@ const logger = require('../src/config/logger');
 const { ROLE_TEMPLATES, EMPLOYEE_ROLE_TEMPLATES, normalizePermissions } = require('../config/permissionTemplates');
 const { runWithRequestContext } = require('../utils/requestContext');
 const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
+const { findOwnedBusiness } = require('../services/ownedBusiness');
+const { requestedBusinessIdOf, resolveSelectedBusiness, findActiveEmployment } = require('../services/businessSelection');
+const { outletScopingEnabled } = require('../config/accessFlags');
+const { resolveOutletScope } = require('../services/access/outletScope');
 
 /**
  * r26/P0-1 — AUTHORITATIVE BUSINESS CONTEXT RESOLUTION.
@@ -36,7 +40,8 @@ const { runWithBusinessRequestContext } = require('../src/lib/businessRequestCon
  *      the user as ADMIN and resolved a real business from the
  *      x-admin-business-id header (req.adminBusinessScope is set ONLY there).
  *      An ordinary user sending the header gets NOTHING from it.
- *   2. OWNER — the user owns the BusinessProfile (bp.userId === user.id).
+ *   2. OWNER — the user owns the BusinessProfile (bp.userId === user.id);
+ *      an owner of several acts for the oldest (services/ownedBusiness).
  *   3. ACTIVE EMPLOYEE — the user has an ACTIVE BusinessEmployee row; the
  *      employment's businessProfileId is the authoritative context. A
  *      suspended/terminated employment resolves to NO context (no
@@ -45,15 +50,19 @@ const { runWithBusinessRequestContext } = require('../src/lib/businessRequestCon
  * An employee of business A therefore cannot manufacture a context for
  * business B: their resolution is derived from their own employment row,
  * and any caller-supplied businessProfileId from a non-admin is ignored.
- * (Multiple simultaneous employments are structurally prevented by
- * addEmployee's cross-business guard; if a legacy user somehow holds two
- * ACTIVE rows the resolution is deterministic: ownership first, then the
- * oldest employment — and requirePermission still enforces the permission
- * key against THAT business only.)
+ * One person may own or work at several businesses (13 Dec 2026). The
+ * default is deterministic: ownership first (the oldest owned business), then
+ * the oldest ACTIVE employment, so a person with one business sees no change.
+ * A person who works across businesses names the one they mean with
+ * `requestedBusinessId` (the x-azaman-business header, see
+ * services/businessSelection): honoured ONLY when they own that business or
+ * are an ACTIVE employee of it, otherwise there is NO context (never a quiet
+ * fall back to another business). requirePermission still enforces the
+ * permission key against THAT business only.
  *
  * Returns { businessProfileId, isBusinessOwner, isEmployee } or null.
  */
-async function resolveBusinessContext(prisma, user, { adminScopedBusinessId = null, adminScoped = false } = {}) {
+async function resolveBusinessContext(prisma, user, { adminScopedBusinessId = null, adminScoped = false, requestedBusinessId = null } = {}) {
     if (!user?.id) return null;
 
     // 1. Admin impersonation — the explicitly authorized, validated scope.
@@ -68,19 +77,22 @@ async function resolveBusinessContext(prisma, user, { adminScopedBusinessId = nu
         return null;
     }
 
-    // 2. Owner — the user's own business.
-    const owned = await prisma.businessProfile.findFirst({
-        where: { userId: user.id },
-        select: { id: true, userId: true },
-    });
+    // 1b. A business the caller named: their own relationship to exactly it.
+    if (requestedBusinessId) {
+        const selected = await resolveSelectedBusiness(prisma, user.id, requestedBusinessId);
+        if (!selected) return null;
+        return { ...selected, isAdminImpersonation: false, selectedBy: 'header' };
+    }
+
+    // 2. Owner — the user's own business (the oldest, when they own several:
+    // services/ownedBusiness, the same choice everywhere).
+    const owned = await findOwnedBusiness(prisma, user.id, { select: { id: true, userId: true } });
     if (owned) {
         return { businessProfileId: owned.id, isBusinessOwner: true, isEmployee: false, isAdminImpersonation: false };
     }
 
     // 3. Active employee — resolution through their own employment.
-    const employment = await prisma.businessEmployee.findFirst({
-        where: { userId: user.id, status: 'ACTIVE' },
-        orderBy: { hireDate: 'asc' },
+    const employment = await findActiveEmployment(prisma, user.id, {
         select: { businessProfileId: true, businessProfile: { select: { id: true } } },
     });
     if (employment && employment.businessProfile) {
@@ -136,10 +148,93 @@ async function resolvePermissions(prisma, userId, businessProfileId) {
 }
 
 /**
+ * May an admin scoped to a business (x-admin-business-id, validated by
+ * adminBusinessScope) act for it with this request method?
+ *
+ * An ADMIN-role JWT is not enough to act AS a business. The acting admin's
+ * effective role is resolved from database state (the same authority as
+ * requireEffectivePermission):
+ *   • SUPER_ADMIN, or a legacy ADMIN with no specialised assignment, keeps
+ *     full access (documented legacy policy);
+ *   • a specialised role (finance, support, compliance, read-only) may READ
+ *     a business but never mutate it — payroll, EWA, ledger, refunds and
+ *     payouts included;
+ *   • no resolvable role is refused.
+ *
+ * Returns { ok: true, effectiveRole, fullAccess, isRead, permissions } —
+ * permissions ['*'] for full access, [] for a read-only role — or
+ * { ok: false, status, body } with the refusal to send. requirePermission
+ * and services/businessActor both decide with this one rule.
+ */
+async function authorizeAdminImpersonation(prisma, user, method) {
+    const rbac = require('../controllers/adminRbacController');
+    let effectiveRole;
+    try {
+        effectiveRole = await rbac.resolveEffectiveAdminRole(prisma, user.id);
+    } catch (err) {
+        logger.error({ err }, '[requirePermission] admin effective-role resolution failed');
+        return { ok: false, status: 503, body: { success: false, message: 'Admin authorization unavailable. Nothing was changed.' } };
+    }
+    const roleDef = effectiveRole ? rbac.ADMIN_ROLES[effectiveRole] : null;
+    const fullAccess = effectiveRole === 'ADMIN' || Boolean(roleDef && roleDef.permissions.includes('*'));
+    const isRead = method === 'GET' || method === 'HEAD';
+    if (!effectiveRole || (!fullAccess && !isRead)) {
+        return {
+            ok: false,
+            status: 403,
+            body: {
+                success: false,
+                code: 'ADMIN_IMPERSONATION_FORBIDDEN',
+                message: effectiveRole
+                    ? 'Your admin role can view this business but not change it. Nothing was changed.'
+                    : 'Not authorized to act for this business.',
+            },
+        };
+    }
+    return { ok: true, effectiveRole, fullAccess, isRead, permissions: fullAccess ? ['*'] : [] };
+}
+
+// The outlet id a converted route names (see requirePermission options.outlet).
+async function outletIdFor(spec, req) {
+    let value = null;
+    if (typeof spec === 'function') value = await spec(req);
+    else if (spec === 'optional') value = (req.params && req.params.locationId) || (req.query && req.query.locationId) || (req.body && req.body.locationId) || null;
+    else if (typeof spec === 'string' && /^(param|query|body):/.test(spec)) {
+        const [where, name] = spec.split(':');
+        const source = where === 'param' ? req.params : where === 'query' ? req.query : req.body;
+        value = source ? source[name] : null;
+    }
+    if (value === undefined || value === null || value === '') return null;
+    return String(value).slice(0, 64);
+}
+
+/**
  * Express middleware factory: requirePermission(key)
  * Usage: router.post('/...', requirePermission('...'), wrap(...))
+ *
+ * `key` may be a list: requirePermission(['marketing.publish', 'reviews.respond'])
+ * lets through anyone holding ANY of the keys. A broad key and the precise
+ * key for one job sit side by side this way, so the owner can hand out just
+ * that job (reply to reviews) without the broad right (publish anything).
+ *
+ * `options.outlet` names the outlet the route acts in (13 Dec 2026):
+ *   'param:x' | 'query:x' | 'body:x'  the id is read from the request,
+ *   'optional'                        locationId from param/query/body if any,
+ *   (req) => id                       computed (may be async),
+ *   'business'                        the default: whole-business rights only.
+ * A route that names its outlet is "converted": the outlet must belong to the
+ * business, and a person limited to some outlets must hold the right AT that
+ * outlet. A route that names nothing is unconverted. With
+ * ACCESS_OUTLET_SCOPING on, a person limited to some outlets is refused
+ * (OUTLET_FORBIDDEN) on every unconverted route. With it off (the default)
+ * nothing changes for anyone on a route without `options.outlet`.
  */
-function requirePermission(key) {
+function requirePermission(key, options = {}) {
+    const keys = Array.isArray(key) ? key : [key];
+    if (!keys.length || keys.some((k) => typeof k !== 'string' || !k)) {
+        throw new Error('requirePermission needs a permission key or a non-empty list of keys.');
+    }
+    const required = keys.length === 1 ? keys[0] : keys;
     return async (req, res, next) => {
         try {
             if (!req.user?.id) {
@@ -156,8 +251,16 @@ function requirePermission(key) {
             const context = await resolveBusinessContext(prisma, req.user, {
                 adminScoped: Boolean(req.adminBusinessScope),
                 adminScopedBusinessId: req.adminBusinessScope?.businessProfileId ?? null,
+                requestedBusinessId: req.adminBusinessScope ? null : requestedBusinessIdOf(req),
             });
             if (!context) {
+                if (!req.adminBusinessScope && requestedBusinessIdOf(req)) {
+                    return res.status(403).json({
+                        success: false,
+                        code: 'BUSINESS_NOT_ALLOWED',
+                        message: 'You do not act for the business you named. Nothing was changed.',
+                    });
+                }
                 return res.status(403).json({ success: false, message: 'No business context found for this account.' });
             }
             const businessProfileId = context.businessProfileId;
@@ -202,22 +305,74 @@ function requirePermission(key) {
             // EVERY branch, so a handler never has to guess whether the
             // caller is an owner/admin.
             if (context.isAdminImpersonation) {
-                req.resolvedPermissions = ['*'];
+                const decision = await authorizeAdminImpersonation(prisma, req.user, req.method);
+                if (!decision.ok) return res.status(decision.status).json(decision.body);
+                if (!decision.isRead) {
+                    logger.warn({
+                        adminUserId: req.user.id,
+                        effectiveRole: decision.effectiveRole,
+                        businessProfileId,
+                        method: req.method,
+                        path: req.originalUrl,
+                        permission: required,
+                    }, '[requirePermission] admin impersonation mutation');
+                }
+                req.resolvedPermissions = decision.permissions;
                 return runAuthorized();
             }
 
-            const perms = await resolvePermissions(prisma, req.user.id, businessProfileId);
+            let perms = await resolvePermissions(prisma, req.user.id, businessProfileId);
             req.resolvedPermissions = perms;
+
+            // Outlet scope: only when the route names its outlet, or the
+            // default-deny flag is on. Otherwise no extra work and no change.
+            if (options.outlet || outletScopingEnabled()) {
+                const scope = await resolveOutletScope(prisma, {
+                    userId: req.user.id, businessProfileId, isOwner: context.isBusinessOwner,
+                });
+                if (!options.outlet && scope.limited) {
+                    return res.status(403).json({
+                        success: false,
+                        code: 'OUTLET_FORBIDDEN',
+                        message: 'Your access is limited to some outlets and this action is not yet available at an outlet. Ask the business owner. Nothing was changed.',
+                    });
+                }
+                let outletId = null;
+                if (options.outlet) {
+                    outletId = await outletIdFor(options.outlet, req);
+                    if (outletId) {
+                        const outlet = await prisma.businessLocation.findFirst({
+                            where: { id: outletId, businessProfileId },
+                            select: { id: true },
+                        });
+                        // Unknown and another business's look the same.
+                        if (!outlet) return res.status(403).json({ success: false, code: 'OUTLET_FORBIDDEN', message: 'That outlet is not available to you. Nothing was changed.' });
+                    } else if (options.outlet !== 'optional' && options.outlet !== 'business' && scope.limited) {
+                        return res.status(400).json({ success: false, code: 'OUTLET_REQUIRED', message: 'Say which outlet this is for.' });
+                    }
+                    if (scope.limited && outletId && !scope.outletIds.includes(outletId)) {
+                        return res.status(403).json({ success: false, code: 'OUTLET_FORBIDDEN', message: 'You do not have access to that outlet. Nothing was changed.' });
+                    }
+                    if (scope.limited) perms = scope.keysAt(outletId);
+                }
+                req.access = {
+                    outletId,
+                    can: (k, at) => scope.can(k, at === undefined ? outletId : at),
+                    outletFilter: scope.outletFilter,
+                    limits: scope.limits,
+                };
+                if (scope.limited) req.resolvedPermissions = perms;
+            }
 
             if (perms.includes('*')) {
                 return runAuthorized();
             }
 
-            if (!perms.includes(key)) {
+            if (!keys.some((k) => perms.includes(k))) {
                 return res.status(403).json({
                     success: false,
-                    message: `You do not have permission to perform this action. Required: ${key}`,
-                    requiredPermission: key,
+                    message: `You do not have permission to perform this action. Required: ${keys.join(' or ')}`,
+                    requiredPermission: required,
                 });
             }
 
@@ -231,4 +386,4 @@ function requirePermission(key) {
     };
 }
 
-module.exports = { requirePermission, resolvePermissions, resolveBusinessContext };
+module.exports = { requirePermission, resolvePermissions, resolveBusinessContext, authorizeAdminImpersonation };

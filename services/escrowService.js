@@ -87,6 +87,71 @@ const DAY_MS = 24 * HOUR_MS;
 const { Prisma } = require('@prisma/client');
 const ledger = require('./ledgerService');
 
+// ── Cedi store checkout (phase 1) ────────────────────────────────────────────
+// A SmartEscrow with currency 'GHS' holds native cedis: it is funded from the
+// payer's native cedi wallet (User.nativeGhsBalance / ghs:user:{id}:liability)
+// and released in cedis to the payee's. It goes through the SAME lifecycle as a
+// USDC escrow below — the same states, the same single-winner status claims,
+// the same idempotency keys — and only the money movement differs: each
+// financial primitive hands a cedi escrow to services/ghsEscrowPostings.js,
+// which moves cedis between ledger accounts instead of USDC User columns.
+// A USDC escrow (currency NULL or 'USDC') never reaches that code.
+const ghsPostings = require('./ghsEscrowPostings');
+
+const NATIVE_GHS_PURCHASE_DISABLED = 'NATIVE_GHS_PURCHASE_DISABLED';
+
+/** True for a cedi escrow. Every row written before the column is USDC. */
+const isGhsEscrow = (escrow) => Boolean(escrow) && escrow.currency === ghsPostings.SETTLEMENT_CURRENCY;
+
+const _typedError = (code, message, extra = {}) => Object.assign(new Error(message), { code, ...extra });
+
+/**
+ * The cedi purchase kill switch (GlobalSettings.nativeGhsPurchaseEnabled,
+ * default OFF). Creating or funding a cedi escrow is refused while it is off —
+ * fail closed when the settings row is missing. Release, refund and dispute
+ * of an escrow that is ALREADY funded are not gated, so held cedis can always
+ * reach the merchant or come back to the customer.
+ */
+const assertNativeGhsPurchaseEnabled = async (db) => {
+    const settings = await db.globalSettings.findUnique({ where: { id: 1 }, select: { nativeGhsPurchaseEnabled: true } });
+    if (!settings || settings.nativeGhsPurchaseEnabled !== true) {
+        throw _typedError(NATIVE_GHS_PURCHASE_DISABLED,
+            'Paying in cedis from the cedi wallet is switched off at the moment. Nothing was charged.',
+            { status: 503 });
+    }
+};
+
+/**
+ * The escrow fee percentage on a cedi sale: GlobalSettings.smartEscrowFeePctGhs
+ * when an admin set one, otherwise the same percentage as USDC
+ * (smartEscrowFeePct), otherwise the schema default 0.005. Exact Decimal.
+ */
+const resolveGhsEscrowFeePct = (settings) => {
+    let raw = SMART_ESCROW_FEE_PCT_DEFAULT;
+    if (settings && settings.smartEscrowFeePctGhs != null) raw = settings.smartEscrowFeePctGhs;
+    else if (settings && settings.smartEscrowFeePct != null) raw = settings.smartEscrowFeePct;
+    let pct;
+    try { pct = new Prisma.Decimal(String(raw)); } catch (_) { pct = null; }
+    if (!pct || !pct.isFinite() || pct.lt(0) || pct.gt(1)) {
+        throw _typedError('GHS_ESCROW_FEE_INVALID', `The cedi escrow fee setting is not a fraction between 0 and 1 (got ${raw}).`);
+    }
+    return pct;
+};
+
+/** An exact, positive, at most 2dp cedi amount, or a typed refusal. */
+const _exactGhsAmount = (value) => {
+    let d = null;
+    try {
+        if (value instanceof Prisma.Decimal) d = value;
+        else if (typeof value === 'string' || typeof value === 'number') d = new Prisma.Decimal(String(value));
+        else if (value != null && typeof value.toString === 'function') d = new Prisma.Decimal(value.toString());
+    } catch (_) { d = null; }
+    if (!d || !d.isFinite() || !d.gt(0) || d.decimalPlaces() > 2) {
+        throw _typedError('GHS_INVALID_AMOUNT', `amountGhs must be a positive cedi amount with at most 2 decimals, got: ${String(value)}`);
+    }
+    return d;
+};
+
 /**
  * §P.4 helper: exact decimal strings for ledger postings, derived from the
  * DB-stored SmartEscrow Decimals (amountUsdc/feeUsdc) or the service's
@@ -157,9 +222,52 @@ const createEscrow = async (prisma, { ticketId, payerId, payeeId, amountUsdc, de
 };
 
 // =============================================================================
+// 1b. CREATE CEDI ESCROW — DRAFT state, no money moves. The cedi twin of
+//     createEscrow, for a cedi-priced store order (services/ghsStoreEscrowService).
+//     The fee is the same percentage, charged in cedis, rounded to the pesewa.
+//     `db` may be the Prisma client or a caller's transaction.
+// =============================================================================
+const createGhsEscrow = async (db, { ticketId, payerId, payeeId, amountGhs, deliveryTerms, dueDate }) => {
+    if (!ticketId) throw new Error('ticketId is required.');
+    if (!payerId || !payeeId) throw new Error('payerId and payeeId are required.');
+    if (payerId === payeeId) throw new Error('Payer and payee cannot be the same user.');
+    const amount = _exactGhsAmount(amountGhs);
+
+    await assertNativeGhsPurchaseEnabled(db);
+
+    const existing = await db.smartEscrow.findUnique({ where: { ticketId } });
+    if (existing) throw new Error('An escrow already exists for this ticket.');
+
+    const settings = await db.globalSettings.findUnique({ where: { id: 1 } });
+    const feePct = resolveGhsEscrowFeePct(settings);
+    const feeGhs = amount.times(feePct).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+    const draftExpiryHours = settings && settings.escrowDraftExpiryHours != null
+        ? Number(settings.escrowDraftExpiryHours)
+        : DRAFT_EXPIRY_HOURS;
+
+    return db.smartEscrow.create({
+        data: {
+            ticketId,
+            payerId,
+            payeeId,
+            currency: ghsPostings.SETTLEMENT_CURRENCY,
+            amountGhs: amount,
+            feeGhs,
+            // A cedi escrow holds no USDC: NULL, never a fake 0.
+            amountUsdc: null,
+            feeUsdc: null,
+            status: 'DRAFT',
+            deliveryTerms: deliveryTerms || null,
+            dueDate: dueDate || null,
+            expiresAt: new Date(Date.now() + draftExpiryHours * HOUR_MS),
+        },
+    });
+};
+
+// =============================================================================
 // 2. FUND ESCROW — payer locks USDC. The critical financial step.
 // =============================================================================
-const fundEscrow = async (prisma, { escrowId, payerId, financialOperation = null }) => {
+const fundEscrow = async (prisma, { escrowId, payerId, financialOperation = null, authorize = null, fundingSource = null }) => {
     const escrow = await prisma.smartEscrow.findUnique({
         where: { id: escrowId },
         include: { ticket: true }
@@ -170,6 +278,11 @@ const fundEscrow = async (prisma, { escrowId, payerId, financialOperation = null
     }
     if (escrow.payerId !== payerId) {
         throw new Error('Only the payer can fund this escrow.');
+    }
+
+    // A cedi escrow is funded from the cedi wallet (same claim, same keys).
+    if (isGhsEscrow(escrow)) {
+        return _fundGhsEscrow(prisma, escrow, { escrowId, payerId, financialOperation, authorize, fundingSource });
     }
 
     // Pre-flight ledger audit (read-only, outside the tx) — same as withdrawal.
@@ -192,6 +305,10 @@ const fundEscrow = async (prisma, { escrowId, payerId, financialOperation = null
     const reference = randomUUID();
 
     const updatedEscrow = await prisma.$transaction(async (tx) => {
+        // §WP-H G — the caller's authorisation (the action-bound step-up grant
+        // when enforced) is spent first, inside this transaction: a rollback of
+        // the funding leaves it unspent, a commit spends it with the money.
+        if (authorize) await authorize(tx);
         // r25 P0 — ATOMIC FUNDING CLAIM (the single-winner boundary for the
         // ENTIRE economic operation): the DRAFT→FUNDED transition is claimed
         // by an exact-lifecycle CAS on the durable escrow identity. The
@@ -216,6 +333,10 @@ const fundEscrow = async (prisma, { escrowId, payerId, financialOperation = null
             err.code = current?.status === 'FUNDED' ? 'ESCROW_ALREADY_FUNDED' : 'ESCROW_STATE_CHANGED';
             throw err;
         }
+
+        // LIMIT-BASED KYC: paying in USDC needs a verified identity. The cap
+        // only opens cedi payments, so a limited account is refused here.
+        await require('./kycLimitService').assertFundingAllowedTx(tx, { userId: payerId, currency: 'USDC' });
 
         // r25 — ATOMIC BALANCE CLAIM: a conditional decrement on the payer
         // row makes the insufficient-balance race deterministic (the DB
@@ -352,7 +473,7 @@ const fundEscrow = async (prisma, { escrowId, payerId, financialOperation = null
         try {
             _socketIo.to(`user_${updatedEscrow.payerId}`).emit('escrow_funded', payload);
             _socketIo.to(`user_${updatedEscrow.payeeId}`).emit('escrow_funded', payload);
-            _socketIo.to('admin_spy_room').emit('escrow_funded', payload);
+            _socketIo.to('admin_ops_room').emit('escrow_funded', payload);
         } catch (err) {
             logger.warn({ err, escrowId: updatedEscrow.id }, '[escrowService.fundEscrow] realtime emit failed');
         }
@@ -362,9 +483,118 @@ const fundEscrow = async (prisma, { escrowId, payerId, financialOperation = null
 };
 
 // =============================================================================
+// 2b. FUND A CEDI ESCROW — the payer's cedis move from the cedi wallet into the
+//     escrow hold. Mirrors fundEscrow step for step: the caller's grant is
+//     spent first, the DRAFT→FUNDED claim is the single winner, the debit is a
+//     floor-guarded compare-and-set, the posting's identity is
+//     ledger:escrow:fund:{id}, and the idempotency claim commits with the money.
+//     Refused (nothing written) while the cedi purchase switch is off.
+// =============================================================================
+const _fundGhsEscrow = async (prisma, escrow, { escrowId, payerId, financialOperation, authorize, fundingSource = null }) => {
+    // Fast fail before any work; the authoritative check runs inside the tx.
+    await assertNativeGhsPurchaseEnabled(prisma);
+    // The payer's side only: the escrow stays cedis whatever the source. Only
+    // the cedi wallet is accepted today (USDC_CONVERTED is reserved).
+    const source = ghsPostings.acceptedFundingSource(fundingSource);
+    ghsPostings.ghsAmountsOf(escrow);
+
+    // Pre-flight (read-only, outside the tx) — the cedi twin of runDoubleCheck:
+    // the payer's cedi projection must equal their cedi ledger liability before
+    // any of it is spent. A disagreement is a bookkeeping defect to investigate,
+    // never something to pay through.
+    const { ghsWalletReconciliation } = require('../src/services/nativeGhsWalletService');
+    const preflight = await ghsWalletReconciliation({ db: prisma, userId: payerId });
+    if (!preflight.reconciled) {
+        throw _typedError('GHS_WALLET_UNRECONCILED',
+            'Your cedi wallet is being checked and cannot pay right now. Nothing was charged.',
+            { details: { residualGhs: preflight.residualExact.toFixed(8) } });
+    }
+
+    const settings = await prisma.globalSettings.findUnique({ where: { id: 1 } });
+    const fundedExpiryDays = settings && settings.escrowFundedExpiryDays != null
+        ? Number(settings.escrowFundedExpiryDays)
+        : FUNDED_EXPIRY_DAYS;
+    const reference = randomUUID();
+
+    const updatedEscrow = await prisma.$transaction(async (tx) => {
+        if (authorize) await authorize(tx);
+        // Authoritative kill-switch read, inside the economic transaction.
+        await assertNativeGhsPurchaseEnabled(tx);
+
+        const claim = await tx.smartEscrow.updateMany({
+            // The amount and fee read before this transaction are part of the claim: a
+            // voucher applied to the order in between (which reprices a DRAFT cedi
+            // escrow) makes this claim miss, so the payer is never charged a price
+            // they were not shown. They simply fund again at the new price.
+            where: { id: escrowId, status: 'DRAFT', payerId, currency: ghsPostings.SETTLEMENT_CURRENCY, amountGhs: escrow.amountGhs, feeGhs: escrow.feeGhs },
+            data: {
+                status: 'FUNDED',
+                fundedAt: new Date(),
+                expiresAt: new Date(Date.now() + fundedExpiryDays * DAY_MS),
+                fundTxHash: reference,
+                fundingSource: source,
+            }
+        });
+        if (claim.count !== 1) {
+            const current = await tx.smartEscrow.findUnique({ where: { id: escrowId }, select: { status: true } });
+            if (current?.status === 'DRAFT') {
+                // Still unpaid, so the price moved under the payer (a voucher was applied or let go).
+                throw _typedError('ESCROW_PRICE_CHANGED', 'The price of this order changed. Check the new total and pay again. Nothing was charged.');
+            }
+            throw _typedError(
+                current?.status === 'FUNDED' ? 'ESCROW_ALREADY_FUNDED' : 'ESCROW_STATE_CHANGED',
+                `Escrow cannot be funded from status ${current?.status || 'UNKNOWN'}.`);
+        }
+
+        // Debit + hold + fee in one balanced cedi posting (throws
+        // GHS_INSUFFICIENT_BALANCE and rolls the claim back on a short wallet).
+        await ghsPostings.fundGhsEscrowTx(tx, escrow, { reference });
+
+        const updated = await tx.smartEscrow.findUnique({ where: { id: escrowId } });
+        const response = { success: true, escrow: updated };
+        await commitOperation(tx, financialOperation, 200, response);
+        return updated;
+    });
+
+    setImmediate(() => {
+        _getBizOrderService()
+            .updateOrderStatusFromEscrow(prisma, escrowId, 'FUNDED')
+            .catch((err) => logger.error({ err: err }, '[escrowService.fundGhsEscrow] order sync'));
+    });
+    setImmediate(() => {
+        _getBizNotificationService().notifyOrderEvent(prisma, {
+            escrowId,
+            type: 'ORDER_FUNDED'
+        }).catch((err) => logger.error({ err: err }, '[escrowService.fundGhsEscrow] biz notif'));
+    });
+    if (_socketIo) {
+        const payload = {
+            escrowId: updatedEscrow.id,
+            ticketId: updatedEscrow.ticketId,
+            status: updatedEscrow.status,
+            currency: updatedEscrow.currency,
+            amountGhs: updatedEscrow.amountGhs,
+            amountUsdc: updatedEscrow.amountUsdc,
+            payerId: updatedEscrow.payerId,
+            payeeId: updatedEscrow.payeeId,
+            fundedAt: updatedEscrow.fundedAt,
+        };
+        try {
+            _socketIo.to(`user_${updatedEscrow.payerId}`).emit('escrow_funded', payload);
+            _socketIo.to(`user_${updatedEscrow.payeeId}`).emit('escrow_funded', payload);
+            _socketIo.to('admin_ops_room').emit('escrow_funded', payload);
+        } catch (err) {
+            logger.warn({ err, escrowId: updatedEscrow.id }, '[escrowService.fundGhsEscrow] realtime emit failed');
+        }
+    }
+
+    return { success: true, escrow: updatedEscrow, reference, body: { success: true, escrow: updatedEscrow } };
+};
+
+// =============================================================================
 // 3. MARK SATISFIED — a party signals completion. Both true → auto-settle.
 // =============================================================================
-const markSatisfied = async (prisma, { escrowId, userId }) => {
+const markSatisfied = async (prisma, { escrowId, userId, authorize = null }) => {
     const escrow = await prisma.smartEscrow.findUnique({ where: { id: escrowId } });
     if (!escrow) throw new Error('Escrow not found.');
     if (escrow.status === 'SETTLED') {
@@ -385,57 +615,87 @@ const markSatisfied = async (prisma, { escrowId, userId }) => {
 
     const isPayer = escrow.payerId === userId;
     const data = isPayer ? { payerSatisfied: true } : { payeeSatisfied: true };
-
-    // TOCTOU guard: claim this party's satisfaction flag with a conditional
-    // update so two concurrent markSatisfied calls for the SAME party cannot
-    // both "win" (the loser sees count=0 and bails). Combined with the
-    // single-winner claim inside _releaseEscrow, this makes double-settlement
-    // (and therefore double-payout) impossible even under concurrent calls
-    // from both parties at once. Mirrors the completeTrade atomic-flip pattern.
-    // §r41: the claim is also STATUS-BOUND — a flag can only be claimed while
-    // the escrow is still in a satisfaction-capable state, so a terminal
-    // refund/dispute resolution that committed after the stale pre-read can
-    // never have a satisfaction flag (or a pending write) land on top of it.
     const guard = isPayer ? { payerSatisfied: false } : { payeeSatisfied: false };
-    const claimed = await prisma.smartEscrow.updateMany({
-        where: {
-            id: escrowId,
-            ...guard,
-            status: { in: ['FUNDED', 'IN_PROGRESS', 'PENDING_SETTLEMENT'] }
-        },
-        data
-    });
-    if (claimed.count === 0) {
+    const SATISFIABLE = ['FUNDED', 'IN_PROGRESS', 'PENDING_SETTLEMENT'];
+
+    // ONE TRANSACTION (§WP-H G). The action-bound grant (when enforced), this
+    // party's satisfaction flag and — if both parties are now satisfied — the
+    // release to the payee commit together or not at all. Previously the flag
+    // was written in its own statement and the release opened a second
+    // transaction, so a grant could never be spent atomically with the money,
+    // and a failed release left a committed flag behind.
+    //
+    // Concurrency: both parties' flag claims UPDATE the same escrow row, so
+    // PostgreSQL serialises them. The second claim runs after the first
+    // commits and its read sees both flags, so exactly one transaction
+    // performs the release; _releaseEscrowTx's own status claim is the final
+    // single-winner guard.
+    //
+    // A claim that loses (already marked, terminal state won, already settled)
+    // throws a sentinel so the transaction rolls back and a grant is NOT spent
+    // on an operation that did nothing.
+    const LOST = 'ESCROW_SATISFY_CLAIM_LOST';
+    let outcome;
+    try {
+        outcome = await prisma.$transaction(async (tx) => {
+            if (authorize) await authorize(tx);
+
+            // TOCTOU + terminal-state guard: status-bound conditional claim of
+            // this party's flag (§r41).
+            const claimed = await tx.smartEscrow.updateMany({
+                where: { id: escrowId, ...guard, status: { in: SATISFIABLE } },
+                data,
+            });
+            if (claimed.count === 0) {
+                const lost = new Error(LOST);
+                lost.code = LOST;
+                throw lost;
+            }
+            const current = await tx.smartEscrow.findUnique({ where: { id: escrowId } });
+
+            if (current.payerSatisfied && current.payeeSatisfied) {
+                const settled = await _releaseEscrowTx(tx, current, 'SETTLED');
+                return { kind: 'SETTLED', escrow: settled };
+            }
+
+            // Awaiting the other side: PENDING_SETTLEMENT, status-bound so a
+            // terminal escrow is never reverted to pending.
+            const pending = await tx.smartEscrow.updateMany({
+                where: { id: escrowId, status: { in: SATISFIABLE } },
+                data: { status: 'PENDING_SETTLEMENT' },
+            });
+            if (pending.count !== 1) {
+                const lost = new Error(LOST);
+                lost.code = LOST;
+                throw lost;
+            }
+            const marked = await tx.smartEscrow.findUnique({ where: { id: escrowId } });
+            return { kind: 'PENDING', escrow: marked };
+        });
+    } catch (err) {
+        const lostClaim = err && (err.code === LOST || err.message === 'ESCROW_ALREADY_FINALIZED');
+        if (!lostClaim) throw err;
+        // Nothing committed. Converge to the truth of the row as it stands now.
         const current = await prisma.smartEscrow.findUnique({ where: { id: escrowId } });
         if (current && current.status === 'SETTLED') {
             return { settled: true, alreadySettled: true, escrow: current };
         }
-        if (current && ['FUNDED', 'IN_PROGRESS', 'PENDING_SETTLEMENT'].includes(current.status)) {
-            throw new Error('You have already marked this escrow as satisfied.');
+        if (current && SATISFIABLE.includes(current.status)) {
+            const already = isPayer ? current.payerSatisfied : current.payeeSatisfied;
+            if (already) throw new Error('You have already marked this escrow as satisfied.');
         }
-        // §r41: the escrow left the satisfaction-capable states between the
-        // stale pre-read and the claim (refund / dispute resolution won).
-        const err = new Error(`Cannot mark satisfied from status ${current ? current.status : 'UNKNOWN'}.`);
-        err.code = 'ESCROW_STATE_CHANGED';
-        throw err;
+        const conflict = new Error(
+            `Cannot mark satisfied from status ${current ? current.status : 'UNKNOWN'}.`
+        );
+        conflict.code = 'ESCROW_STATE_CHANGED';
+        throw conflict;
     }
-    const updated = await prisma.smartEscrow.findUnique({ where: { id: escrowId } });
 
-    // Both satisfied → release to payee (SETTLED). _releaseEscrow fires
-    // ORDER_SETTLED itself, so we do NOT also fire ORDER_SATISFIED here.
-    if (updated.payerSatisfied && updated.payeeSatisfied) {
-        try {
-            const settled = await _releaseEscrow(prisma, escrowId, 'SETTLED');
-            return { settled: true, escrow: settled };
-        } catch (err) {
-            if (err && err.message === 'ESCROW_ALREADY_FINALIZED') {
-                const current = await prisma.smartEscrow.findUnique({ where: { id: escrowId } });
-                if (current && current.status === 'SETTLED') {
-                    return { settled: true, alreadySettled: true, escrow: current };
-                }
-            }
-            throw err;
-        }
+    if (outcome.kind === 'SETTLED') {
+        // _releaseEscrow's post-commit effects (realtime, order sync, business
+        // stats and the owner feed), run only after the commit above.
+        _afterReleaseCommitted(prisma, outcome.escrow, escrowId, 'SETTLED');
+        return { settled: true, escrow: outcome.escrow };
     }
 
     // Buyer (payer) signalled completion but the owner hasn't confirmed yet —
@@ -450,72 +710,27 @@ const markSatisfied = async (prisma, { escrowId, userId }) => {
         });
     }
 
-    // Otherwise mark we are awaiting the other side.
-    try {
-        // §r41 — TERMINAL-STATE CAS (final-audit: satisfaction resurrection).
-        // The stale pre-read above is only a fast-fail. A concurrent
-        // opposite-party satisfaction can commit SETTLED, and a racing
-        // refund/dispute resolution can commit REFUNDED/RELEASED, between
-        // that read and this write. The PENDING_SETTLEMENT transition is
-        // therefore a DB-boundary conditional claim (extended-unique update:
-        // the status predicate is part of the row's own WHERE, and Prisma
-        // raises P2025 when the terminal state won the race): it may only
-        // land on a still-satisfaction-capable escrow, and a terminal escrow
-        // is NEVER reverted to pending.
-        let pending;
+    // Realtime convergence: emit only after the PENDING_SETTLEMENT commit.
+    const pending = outcome.escrow;
+    if (_socketIo) {
+        const payload = {
+            escrowId: pending.id,
+            ticketId: pending.ticketId,
+            status: pending.status,
+            amountUsdc: pending.amountUsdc,
+            payerId: pending.payerId,
+            payeeId: pending.payeeId,
+        };
         try {
-            pending = await prisma.smartEscrow.update({
-                where: {
-                    id: escrowId,
-                    status: { in: ['FUNDED', 'IN_PROGRESS', 'PENDING_SETTLEMENT'] }
-                },
-                data: { status: 'PENDING_SETTLEMENT' }
-            });
+            _socketIo.to(`user_${pending.payerId}`).emit('escrow_pending_settlement', payload);
+            _socketIo.to(`user_${pending.payeeId}`).emit('escrow_pending_settlement', payload);
+            _socketIo.to('admin_ops_room').emit('escrow_pending_settlement', payload);
         } catch (err) {
-            if (err && err.code === 'P2025') {
-                const current = await prisma.smartEscrow.findUnique({ where: { id: escrowId } });
-                if (current && current.status === 'SETTLED') {
-                    return { settled: true, alreadySettled: true, escrow: current };
-                }
-                const conflict = new Error(
-                    `Cannot mark satisfied from status ${current ? current.status : 'UNKNOWN'} (terminal state won the race).`
-                );
-                conflict.code = 'ESCROW_STATE_CHANGED';
-                throw conflict;
-            }
-            throw err;
+            logger.warn({ err, escrowId: pending.id }, '[escrowService.markSatisfied] realtime emit failed');
         }
-        // Realtime convergence: emit only after the PENDING_SETTLEMENT update commits.
-        if (_socketIo) {
-            const payload = {
-                escrowId: pending.id,
-                ticketId: pending.ticketId,
-                status: pending.status,
-                amountUsdc: pending.amountUsdc,
-                payerId: pending.payerId,
-                payeeId: pending.payeeId,
-            };
-            try {
-                _socketIo.to(`user_${pending.payerId}`).emit('escrow_pending_settlement', payload);
-                _socketIo.to(`user_${pending.payeeId}`).emit('escrow_pending_settlement', payload);
-                _socketIo.to('admin_spy_room').emit('escrow_pending_settlement', payload);
-            } catch (err) {
-                logger.warn({ err, escrowId: pending.id }, '[escrowService.markSatisfied] realtime emit failed');
-            }
-        }
-
-        return { settled: false, escrow: pending };
-    } catch (err) {
-        // A concurrent opposite-party request can settle between the read above
-        // and this pending-state write. The database terminal-state guard must
-        // remain intact; converge to the committed settlement instead of turning
-        // a successful concurrent settlement into a misleading 500.
-        const current = await prisma.smartEscrow.findUnique({ where: { id: escrowId } });
-        if (current && current.status === 'SETTLED') {
-            return { settled: true, alreadySettled: true, escrow: current };
-        }
-        throw err;
     }
+
+    return { settled: false, escrow: pending };
 };
 
 // =============================================================================
@@ -570,6 +785,11 @@ const raiseDispute = async (prisma, { escrowId, raisedById, reason, evidenceUrls
             throw new Error('Escrow not found.');
         }
 
+        if (isGhsEscrow(escrow)) {
+            // A cedi escrow: the held cedis move from the funded hold to the
+            // dispute hold (ledger only — there is no User column for them).
+            await ghsPostings.disputeGhsEscrowTx(tx, escrow, { raisedById });
+        } else {
         // Move the locked principal into the dispute bucket on the payer —
         // atomically guarded (escrowLockedBalance >= amount) so a bucket can
         // never go negative, even on a checkless database. The claim above
@@ -610,6 +830,7 @@ const raiseDispute = async (prisma, { escrowId, raisedById, reason, evidenceUrls
                 { account: `user:${escrow.payerId}:dispute`, credit: _exact(amount) },
             ],
         });
+        }
 
         // EscrowDispute.escrowId is UNIQUE in Prisma/Postgres — the final
         // database-level one-dispute-per-escrow backstop. A collision here
@@ -715,7 +936,7 @@ const resolveDispute = async (prisma, { escrowId, adminId, ruling, rulingNotes, 
         }
 
         if (ruling === 'FULL_REFUND') {
-            const updatedEscrow = await _refundEscrowTx(tx, escrow, 'REFUNDED');
+            const updatedEscrow = await _refundEscrowTx(tx, escrow, 'REFUNDED', { feeCause: 'DISPUTE_REFUNDED' });
             const updatedDispute = await tx.escrowDispute.update({
                 where: { id: escrow.dispute.id, status: { not: 'RESOLVED' } },
                 data: {
@@ -752,6 +973,27 @@ const resolveDispute = async (prisma, { escrowId, adminId, ruling, rulingNotes, 
                 refundTxHash: refundRef
             }
         );
+
+        if (isGhsEscrow(escrow)) {
+            // A cedi escrow: the disputed cedis are shared out of the dispute
+            // hold into both cedi wallets in one balanced posting (same key,
+            // same rounding rule at the pesewa: the payee gets the remainder).
+            // The fee stays realized, as for a USDC split.
+            await ghsPostings.splitGhsEscrowTx(tx, escrow, { payerPct: pPct, payeePct: qPct, releaseRef, refundRef });
+            const updatedGhsDispute = await tx.escrowDispute.update({
+                where: { id: escrow.dispute.id, status: { not: 'RESOLVED' } },
+                data: {
+                    ruling: 'SPLIT',
+                    rulingNotes: rulingNotes || null,
+                    payerPct: pPct,
+                    payeePct: qPct,
+                    resolvedAt,
+                    status: 'RESOLVED',
+                    assignedToId: escrow.dispute.assignedToId || adminId
+                }
+            });
+            return { escrow: updatedEscrow, dispute: updatedGhsDispute };
+        }
 
         // Drain the full principal out of the payer's dispute bucket —
         // atomically guarded against a short bucket.
@@ -870,14 +1112,16 @@ const resolveDispute = async (prisma, { escrowId, adminId, ruling, rulingNotes, 
                         select: { businessProfileId: true, amountUsdc: true, productId: true }
                     });
                     if (!order) return;
+                    // A cedi escrow adds no cedis to the USDC volume counters.
+                    const ghs = isGhsEscrow(result.escrow);
                     await prisma.businessProfile.update({
                         where: { id: order.businessProfileId },
-                        data: {
+                        data: ghs ? { completedEscrows: { increment: 1 } } : {
                             completedEscrows: { increment: 1 },
                             totalVolume: { increment: Number(result.escrow.amountUsdc) }
                         }
                     });
-                    if (order.productId) {
+                    if (order.productId && !ghs) {
                         await prisma.businessProduct.update({
                             where: { id: order.productId },
                             data: {
@@ -919,7 +1163,7 @@ const resolveDispute = async (prisma, { escrowId, adminId, ruling, rulingNotes, 
                 try {
                     _socketIo.to(`user_${result.escrow.payerId}`).emit('escrow_refunded', payload);
                     _socketIo.to(`user_${result.escrow.payeeId}`).emit('escrow_refunded', payload);
-                    _socketIo.to('admin_spy_room').emit('escrow_refunded', payload);
+                    _socketIo.to('admin_ops_room').emit('escrow_refunded', payload);
                 } catch (err) {
                     logger.warn(
                         { err: err, escrowId: result.escrow.id },
@@ -978,6 +1222,7 @@ const _claimEscrowStatusTx = async (tx, escrowId, claimableStatuses, data) => {
 
 // Release (pay the payee) on the caller's transaction.
 const _releaseEscrowTx = async (tx, escrow, finalStatus = 'SETTLED') => {
+    if (isGhsEscrow(escrow)) return _releaseGhsEscrowTx(tx, escrow, finalStatus);
     const amount = Number(escrow.amountUsdc);
     const fromDispute =
         escrow.status === 'DISPUTED' || escrow.status === 'ADMIN_REVIEW';
@@ -1055,7 +1300,14 @@ const _releaseEscrowTx = async (tx, escrow, finalStatus = 'SETTLED') => {
 };
 
 // Refund (return the principal to the payer) on the caller's transaction.
-const _refundEscrowTx = async (tx, escrow, finalStatus = 'REFUNDED') => {
+// feeCause (services/feeRefundPolicy REFUND_CAUSE): why it is refunded; the
+// published rule for that cause decides whether the Azaman fee realized at
+// funding comes back too (taken out of the profit bucket by a guarded
+// decrement; if the bucket is short, the fee is recorded as owed on the
+// reconciliation queue and the refund still goes through). No cause: the
+// principal only, as before.
+const _refundEscrowTx = async (tx, escrow, finalStatus = 'REFUNDED', { feeCause = null } = {}) => {
+    if (isGhsEscrow(escrow)) return _refundGhsEscrowTx(tx, escrow, finalStatus, { feeCause });
     const amount = Number(escrow.amountUsdc);
     const fromDispute =
         escrow.status === 'DISPUTED' || escrow.status === 'ADMIN_REVIEW';
@@ -1092,6 +1344,26 @@ const _refundEscrowTx = async (tx, escrow, finalStatus = 'REFUNDED') => {
         );
     }
 
+    const feeExact = new Prisma.Decimal(escrow.feeUsdc == null ? 0 : String(escrow.feeUsdc));
+    let feeBack = new Prisma.Decimal(0);
+    let feeOwed = new Prisma.Decimal(0);
+    if (feeCause && feeExact.gt(0)) {
+        const { refundsFeeNow } = require('./feeRefundPolicy');
+        if (await refundsFeeNow(tx, feeCause)) {
+            const taken = await tx.systemProfitFees.updateMany({
+                where: { id: 1, balance: { gte: feeExact } },
+                data: { balance: { decrement: feeExact } },
+            });
+            if (taken.count === 1) {
+                feeBack = feeExact;
+                await tx.user.update({ where: { id: escrow.payerId }, data: { availableBalance: { increment: feeExact } } });
+            } else {
+                feeOwed = feeExact;
+            }
+        }
+    }
+    const creditedExact = new Prisma.Decimal(String(escrow.amountUsdc)).add(feeBack);
+
     // §P.4 AUTHORITATIVE LEDGER — restricted principal returned to the payer,
     // same tx, idempotent on (escrow, final status):
     //   D escrow:{id}:locked | user:{payer}:dispute  — restriction released
@@ -1107,42 +1379,98 @@ const _refundEscrowTx = async (tx, escrow, finalStatus = 'REFUNDED') => {
         userId: escrow.payerId,
         relatedEntity: 'smartEscrow',
         relatedEntityId: escrow.id,
-        metadata: { source: refundSourceAccount },
+        metadata: { source: refundSourceAccount, ...(feeCause ? { feeCause } : {}) },
         lines: [
             { account: refundSourceAccount, debit: _exact(amount) },
-            { account: `user:${escrow.payerId}:liability`, credit: _exact(amount) },
+            // When the fee comes back, its revenue is reversed.
+            ...(feeBack.gt(0) ? [{ account: 'revenue:fees', debit: _exact(feeBack) }] : []),
+            { account: `user:${escrow.payerId}:liability`, credit: _exact(feeBack.gt(0) ? creditedExact : amount) },
         ],
     });
+    if (feeBack.gt(0)) {
+        await tx.adminProfitLog.create({
+            data: { amountUsdc: feeBack.negated(), source: 'SMART_ESCROW_FEE', relatedTxId: `escrow_fee_refund_${escrow.id}` },
+        });
+    }
 
     await tx.transactionHistory.create({
         data: {
             userId: escrow.payerId,
             type: 'TICKET_ESCROW_REFUND',
-            amountUsdc: amount,
+            amountUsdc: feeBack.gt(0) ? creditedExact : amount,
             feeUsdc: 0,
             txHash: reference,
-            status: 'COMPLETED'
+            status: 'COMPLETED',
+            ...(feeCause && feeExact.gt(0)
+                ? { metadata: { priceUsdc: amount, feeRefundedUsdc: feeBack.toNumber(), feeRefundOwedUsdc: feeOwed.toNumber(), feeCause } }
+                : {}),
         }
     });
+    if (feeOwed.gt(0)) {
+        const { recordReconciliationExceptionLoud } = require('./reconciliationExceptionService');
+        await recordReconciliationExceptionLoud(tx, {
+            entityType: 'ESCROW_FEE_REFUND',
+            entityId: escrow.id,
+            reference,
+            reason: 'FEE_REFUND_OWED',
+            details: {
+                payerId: escrow.payerId,
+                feeUsdc: feeOwed.toFixed(8),
+                cause: feeCause,
+                action: 'The payment was refunded and the fee is owed back, but the profit bucket could not cover it. Pay the customer the fee, then resolve this.',
+            },
+        });
+    }
 
     return tx.smartEscrow.findUnique({ where: { id: escrow.id } });
 };
 
-// =============================================================================
-// PRIVATE: _releaseEscrow — principal → payee.availableBalance.
-//   finalStatus 'SETTLED' (auto, source escrowLockedBalance) or
-//   'RELEASED' (admin from a dispute, source disputeEscrowBalance).
-// =============================================================================
-const _releaseEscrow = async (prisma, escrowId, finalStatus = 'SETTLED') => {
-    // The authoritative escrow row is read INSIDE the transaction that claims
-    // it — closing the helper's own TOCTOU window (a status change between the
-    // old outer read and the claim no longer misdirects the balance mutation).
-    const updated = await prisma.$transaction(async (tx) => {
-        const escrow = await tx.smartEscrow.findUnique({ where: { id: escrowId } });
-        if (!escrow) throw new Error('Escrow not found.');
-        return _releaseEscrowTx(tx, escrow, finalStatus);
-    });
+// Cedi twins of the two primitives above: the same claimable statuses, the
+// same single-winner claim and the same final-status columns; the money moves
+// between cedi ledger accounts and cedi wallets (services/ghsEscrowPostings).
+const _ghsSource = (escrow) => {
+    const fromDispute = escrow.status === 'DISPUTED' || escrow.status === 'ADMIN_REVIEW';
+    return {
+        fromDispute,
+        claimableStatuses: fromDispute ? ['DISPUTED', 'ADMIN_REVIEW'] : ['FUNDED', 'IN_PROGRESS', 'PENDING_SETTLEMENT'],
+    };
+};
 
+const _releaseGhsEscrowTx = async (tx, escrow, finalStatus) => {
+    const { fromDispute, claimableStatuses } = _ghsSource(escrow);
+    const reference = randomUUID();
+    await _claimEscrowStatusTx(tx, escrow.id, claimableStatuses, {
+        status: finalStatus,
+        settledAt: new Date(),
+        releaseTxHash: reference
+    });
+    // Always to the merchant's cedi wallet, whatever the payer funded with.
+    await ghsPostings.releaseGhsEscrowTx(tx, escrow, { fromDispute, finalStatus, reference });
+    return tx.smartEscrow.findUnique({ where: { id: escrow.id } });
+};
+
+const _refundGhsEscrowTx = async (tx, escrow, finalStatus, { feeCause = null } = {}) => {
+    const { fromDispute, claimableStatuses } = _ghsSource(escrow);
+    // A refund goes back to the payer's own funding source. Only the cedi
+    // wallet exists today; any other source is refused before anything moves.
+    ghsPostings.assertRefundableFundingSource(escrow);
+    const reference = randomUUID();
+    await _claimEscrowStatusTx(tx, escrow.id, claimableStatuses, {
+        status: finalStatus,
+        refundedAt: new Date(),
+        refundTxHash: reference
+    });
+    await ghsPostings.refundGhsEscrowTx(tx, escrow, { fromDispute, finalStatus, reference, feeCause });
+    return tx.smartEscrow.findUnique({ where: { id: escrow.id } });
+};
+
+// =============================================================================
+// PRIVATE: _afterReleaseCommitted — the post-commit effects of a release.
+// Shared by _releaseEscrow and the atomic markSatisfied transaction so both
+// emit, sync the order, update business stats and notify the owner exactly
+// the same way, and only after the money has committed.
+// =============================================================================
+const _afterReleaseCommitted = (prisma, updated, escrowId, finalStatus) => {
     // Realtime convergence: emit only after the $transaction commits.
     if (_socketIo && finalStatus === 'SETTLED') {
         const payload = {
@@ -1157,7 +1485,7 @@ const _releaseEscrow = async (prisma, escrowId, finalStatus = 'SETTLED') => {
         try {
             _socketIo.to(`user_${updated.payerId}`).emit('escrow_settled', payload);
             _socketIo.to(`user_${updated.payeeId}`).emit('escrow_settled', payload);
-            _socketIo.to('admin_spy_room').emit('escrow_settled', payload);
+            _socketIo.to('admin_ops_room').emit('escrow_settled', payload);
         } catch (err) {
             logger.warn({ err: err, escrowId: updated.id }, '[escrowService._releaseEscrow] realtime emit failed');
         }
@@ -1177,14 +1505,16 @@ const _releaseEscrow = async (prisma, escrowId, finalStatus = 'SETTLED') => {
                     select: { businessProfileId: true, amountUsdc: true, productId: true }
                 });
                 if (!order) return;
+                // A cedi escrow adds no cedis to the USDC volume counters.
+                const ghs = isGhsEscrow(updated);
                 await prisma.businessProfile.update({
                     where: { id: order.businessProfileId },
-                    data: {
+                    data: ghs ? { completedEscrows: { increment: 1 } } : {
                         completedEscrows: { increment: 1 },
                         totalVolume:      { increment: Number(updated.amountUsdc) }
                     }
                 });
-                if (order.productId) {
+                if (order.productId && !ghs) {
                     await prisma.businessProduct.update({
                         where: { id: order.productId },
                         data: {
@@ -1207,6 +1537,24 @@ const _releaseEscrow = async (prisma, escrowId, finalStatus = 'SETTLED') => {
         });
     }
 
+};
+
+// =============================================================================
+// PRIVATE: _releaseEscrow — principal → payee.availableBalance.
+//   finalStatus 'SETTLED' (auto, source escrowLockedBalance) or
+//   'RELEASED' (admin from a dispute, source disputeEscrowBalance).
+// =============================================================================
+const _releaseEscrow = async (prisma, escrowId, finalStatus = 'SETTLED') => {
+    // The authoritative escrow row is read INSIDE the transaction that claims
+    // it — closing the helper's own TOCTOU window (a status change between the
+    // old outer read and the claim no longer misdirects the balance mutation).
+    const updated = await prisma.$transaction(async (tx) => {
+        const escrow = await tx.smartEscrow.findUnique({ where: { id: escrowId } });
+        if (!escrow) throw new Error('Escrow not found.');
+        return _releaseEscrowTx(tx, escrow, finalStatus);
+    });
+
+    _afterReleaseCommitted(prisma, updated, escrowId, finalStatus);
     return updated;
 };
 
@@ -1215,12 +1563,12 @@ const _releaseEscrow = async (prisma, escrowId, finalStatus = 'SETTLED') => {
 //   Source bucket depends on whether the escrow passed through a dispute.
 //   finalStatus 'REFUNDED' (admin/auto refund) or 'EXPIRED' (worker sweep).
 // =============================================================================
-const _refundEscrow = async (prisma, escrowId, finalStatus = 'REFUNDED') => {
+const _refundEscrow = async (prisma, escrowId, finalStatus = 'REFUNDED', opts = {}) => {
     // Authoritative read inside the claiming transaction (TOCTOU-safe).
     const updated = await prisma.$transaction(async (tx) => {
         const escrow = await tx.smartEscrow.findUnique({ where: { id: escrowId } });
         if (!escrow) throw new Error('Escrow not found.');
-        return _refundEscrowTx(tx, escrow, finalStatus);
+        return _refundEscrowTx(tx, escrow, finalStatus, opts);
     });
 
     // The transaction callback has completed, so the financial claim is
@@ -1240,7 +1588,7 @@ const _refundEscrow = async (prisma, escrowId, finalStatus = 'REFUNDED') => {
         try {
             _socketIo.to(`user_${updated.payerId}`).emit('escrow_refunded', payload);
             _socketIo.to(`user_${updated.payeeId}`).emit('escrow_refunded', payload);
-            _socketIo.to('admin_spy_room').emit('escrow_refunded', payload);
+            _socketIo.to('admin_ops_room').emit('escrow_refunded', payload);
         } catch (err) {
             logger.warn({ err: err, escrowId: updated.id }, '[escrowService._refundEscrow] realtime emit failed');
         }
@@ -1375,7 +1723,8 @@ const cancelEscrow = async (prisma, { escrowId, userId }) => {
 
     if (['FUNDED', 'IN_PROGRESS', 'PENDING_SETTLEMENT'].includes(escrow.status)) {
         // _refundEscrow performs the atomic claim + balance move + history row.
-        return _refundEscrow(prisma, escrowId, 'REFUNDED');
+        // The payer cancelled: the fee follows the customer-cancel rule.
+        return _refundEscrow(prisma, escrowId, 'REFUNDED', { feeCause: 'CUSTOMER_CANCELLED' });
     }
 
     throw new Error(`Escrow cannot be cancelled from status ${escrow.status}.`);
@@ -1389,6 +1738,7 @@ const refundEscrowInTransaction = _refundEscrowTx;
 
 module.exports = {
     createEscrow,
+    createGhsEscrow,
     fundEscrow,
     markSatisfied,
     raiseDispute,
@@ -1404,8 +1754,14 @@ module.exports = {
     // reimplement escrow money movement in another service.
     _claimEscrowStatusTx,
     _releaseEscrowTx,
+    _afterReleaseCommitted,
     _refundEscrowTx,
     refundEscrowInTransaction,
+    // Cedi store checkout (phase 1).
+    isGhsEscrow,
+    assertNativeGhsPurchaseEnabled,
+    resolveGhsEscrowFeePct,
+    NATIVE_GHS_PURCHASE_DISABLED,
     // Constants for reuse/testing.
     SMART_ESCROW_FEE_PCT_DEFAULT,
     DRAFT_EXPIRY_HOURS,

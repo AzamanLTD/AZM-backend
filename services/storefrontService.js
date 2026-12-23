@@ -1,5 +1,7 @@
 'use strict';
 
+const { nextPublicationVersion } = require('./storefrontHistory');
+
 // =============================================================================
 // AZAMAN — Storefront SDUI Service
 //
@@ -9,6 +11,8 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const { Prisma } = require('@prisma/client');
+const { excludingTillOrders } = require('../src/lib/tillOrder');
 const { migrateLayout, generateEmptyLayout } = require('./storefrontSchemaMigration');
 const { validateStudioDocument } = require('./storefrontStudioValidation');
 
@@ -35,6 +39,22 @@ function validateStudioExperience(layoutJson) {
     const err = new Error('Storefront Studio document validation failed.');
     err.code = error.code || 'STOREFRONT_DOCUMENT_INVALID';
     err.validationCode = err.code;
+    err.statusCode = 422;
+    throw err;
+  }
+}
+
+// layoutJson.experience belongs to Experience Studio: the category-native
+// blueprint (schemaVersion 1) the app renders. A Storefront Studio V2 page
+// document (schemaVersion 2) is not taken into it: decided 28 Nov 2026 —
+// Studio V2 is parked (the app has no renderer for its pages, and it shared
+// this slot, so either save replaced the other). One already stored is kept
+// and still validated at publish; a new one is refused.
+function refuseStudioDocument(layoutJson) {
+  const experience = layoutJson?.experience;
+  if (experience && typeof experience === 'object' && experience.schemaVersion === 2) {
+    const err = new Error('Storefront Studio V2 pages are not supported. Set how your store works in Experience Studio.');
+    err.code = 'STOREFRONT_STUDIO_PARKED';
     err.statusCode = 422;
     throw err;
   }
@@ -82,8 +102,11 @@ function generateDefaultLayout(businessProfileId, category = 'UNIVERSAL') {
     props: { showHours: true, showRating: true, showCategory: true, customInfo: '' },
   });
 
-  // Category-specific tiles
-  if (category === 'RESTAURANT' || category === 'FOOD') {
+  // Category-specific tiles. BusinessCategory values are FOOD_BEVERAGE and
+  // HOSPITALITY; the older names are kept for layouts made before the enum.
+  // (Only the older names were matched, so every restaurant and hotel got the
+  // retail layout.)
+  if (category === 'FOOD_BEVERAGE' || category === 'RESTAURANT' || category === 'FOOD') {
     tiles.push({
       id: `tile_${Math.random().toString(36).substring(2, 10)}`,
       widgetType: 'product_grid',
@@ -96,7 +119,7 @@ function generateDefaultLayout(businessProfileId, category = 'UNIVERSAL') {
       position: { row: 6, col: 0, rowSpan: 2, colSpan: 4 },
       props: { title: 'What People Say', maxReviews: 5, minRating: 4 },
     });
-  } else if (category === 'HOTEL' || category === 'LODGING') {
+  } else if (category === 'HOSPITALITY' || category === 'HOTEL' || category === 'LODGING') {
     tiles.push({
       id: `tile_${Math.random().toString(36).substring(2, 10)}`,
       widgetType: 'showcase_gallery',
@@ -138,8 +161,37 @@ function generateDefaultLayout(businessProfileId, category = 'UNIVERSAL') {
   };
 }
 
+// No storefront theme is installed, so no first draft can be made: a setup
+// problem the caller is told about. Marked so a route can tell it from any
+// other failure (isNoThemesError); the message is unchanged.
+const noThemesError = (message) => Object.assign(new Error(message), { noThemes: true });
+const isNoThemesError = (err) => Boolean(err && err.noThemes === true);
+
+// A deep copy, so the reopened draft never shares nested objects with the
+// published row the caller may still hold.
+function cloneLayoutJson(layoutJson) {
+  if (layoutJson === null || layoutJson === undefined) return layoutJson;
+  return JSON.parse(JSON.stringify(layoutJson));
+}
+
 /**
  * Get or create a draft layout for a business.
+ *
+ * Publishing deletes the draft (publishLayout), so the next editor load finds
+ * no DRAFT row. When the business already has a PUBLISHED layout, the new
+ * draft reopens it exactly: the same themeId and a verbatim copy of its
+ * layoutJson, which carries the tile grid with its tile ids, the Experience
+ * blueprint (`layoutJson.experience`) and any stored page document with its
+ * page ids. It used to fall through to the category default, so the editor
+ * showed a blank starter store after every publish and the next publish
+ * replaced the live storefront with it. The category default is used only for
+ * a business that has never published.
+ *
+ * The published row is only read, never written, and an existing draft is
+ * returned as it is. Callers that can race on first creation run this through
+ * withDraftMutation (storefrontDraftBootstrapSafeService), whose advisory lock
+ * makes the absent-draft check and the create one step per business.
+ *
  * @param {object} prisma - Prisma client instance (req.app.get('prisma'))
  * @param {string} businessProfileId
  * @param {string} [category]
@@ -149,6 +201,24 @@ async function getOrCreateDraft(prisma, businessProfileId, category) {
     where: { businessProfileId_status: { businessProfileId, status: 'DRAFT' } },
     include: { theme: true },
   });
+
+  if (draft) return draft;
+
+  const published = await prisma.businessStorefrontLayout.findUnique({
+    where: { businessProfileId_status: { businessProfileId, status: 'PUBLISHED' } },
+  });
+
+  if (published) {
+    return prisma.businessStorefrontLayout.create({
+      data: {
+        businessProfileId,
+        status: 'DRAFT',
+        themeId: published.themeId,
+        layoutJson: cloneLayoutJson(published.layoutJson),
+      },
+      include: { theme: true },
+    });
+  }
 
   if (!draft) {
     // Get the default theme
@@ -163,7 +233,7 @@ async function getOrCreateDraft(prisma, businessProfileId, category) {
         orderBy: { displayOrder: 'asc' },
       });
       if (!anyTheme) {
-        throw new Error('No active themes found. Run seed scripts: node scripts/seed-storefront-catalog.js');
+        throw noThemesError('No active themes found. Run seed scripts: node scripts/seed-storefront-catalog.js');
       }
     }
 
@@ -172,7 +242,7 @@ async function getOrCreateDraft(prisma, businessProfileId, category) {
     }) || await prisma.businessStorefrontTheme.findFirst({ where: { isActive: true } });
 
     if (!themeToUse) {
-      throw new Error('No active themes found. Run: node scripts/seed-storefront-catalog.js');
+      throw noThemesError('No active themes found. Run: node scripts/seed-storefront-catalog.js');
     }
 
     const layoutJson = generateDefaultLayout(businessProfileId, category);
@@ -211,17 +281,21 @@ async function getPublishedLayout(prisma, businessProfileId) {
  * @param {string} [expectedUpdatedAt]
  */
 async function saveDraft(prisma, businessProfileId, layoutJson, themeId, expectedUpdatedAt) {
+  const existing = await prisma.businessStorefrontLayout.findUnique({
+    where: { businessProfileId_status: { businessProfileId, status: 'DRAFT' } },
+  });
   // Optimistic concurrency: reject if draft changed since client loaded it
-  if (expectedUpdatedAt) {
-    const existing = await prisma.businessStorefrontLayout.findUnique({
-      where: { businessProfileId_status: { businessProfileId, status: 'DRAFT' } },
-    });
-    if (existing && existing.updatedAt.toISOString() !== expectedUpdatedAt) {
-      throw new Error('Draft was modified by another editor. Please refresh.');
-    }
+  if (expectedUpdatedAt && existing && existing.updatedAt.toISOString() !== expectedUpdatedAt) {
+    throw new Error('Draft was modified by another editor. Please refresh.');
   }
 
-  const migratedLayout = migrateLayout(layoutJson);
+  // The draft schema (saveDraftSchema) keeps only the tile grid, so an editor
+  // save never carries layoutJson.experience: keep the draft's own (the
+  // Experience Studio blueprint or Studio document). It used to be replaced
+  // by the stripped layout, so every tile edit wiped a saved Experience.
+  const incomingLayout = migrateLayout(layoutJson);
+  refuseStudioDocument(incomingLayout);
+  const migratedLayout = preserveExperienceSnapshot(incomingLayout, existing && existing.layoutJson);
   validateStudioExperience(migratedLayout);
 
   const draft = await prisma.businessStorefrontLayout.upsert({
@@ -285,24 +359,8 @@ async function publishLayout(prisma, businessProfileId, userId) {
     where: { businessProfileId_status: { businessProfileId, status: 'PUBLISHED' } },
   });
 
+  const nextVersion = await nextPublicationVersion(prisma, businessProfileId, currentPublished);
   if (currentPublished) {
-    const maxVersion = await prisma.businessStorefrontLayoutVersion.aggregate({
-      where: { businessProfileId },
-      _max: { version: true },
-    });
-    const nextVersion = (maxVersion._max.version || 0) + 1;
-
-    await prisma.businessStorefrontLayoutVersion.create({
-      data: {
-        businessProfileId,
-        version: nextVersion,
-        themeId: currentPublished.themeId,
-        layoutJson: currentPublished.layoutJson,
-        publishedAt: currentPublished.publishedAt,
-        publishedBy: currentPublished.publishedBy,
-      },
-    });
-
     // Delete the old published layout
     await prisma.businessStorefrontLayout.delete({ where: { id: currentPublished.id } });
   }
@@ -321,16 +379,10 @@ async function publishLayout(prisma, businessProfileId, userId) {
   });
 
   // Also archive the new published version for history
-  const maxVersion2 = await prisma.businessStorefrontLayoutVersion.aggregate({
-    where: { businessProfileId },
-    _max: { version: true },
-  });
-  const nextVersion2 = (maxVersion2._max.version || 0) + 1;
-
   await prisma.businessStorefrontLayoutVersion.create({
     data: {
       businessProfileId,
-      version: nextVersion2,
+      version: nextVersion,
       themeId: draft.themeId,
       layoutJson: draft.layoutJson,
       publishedAt: published.publishedAt,
@@ -355,7 +407,8 @@ async function getHistory(prisma, businessProfileId, limit = 20) {
     where: { businessProfileId },
     orderBy: { version: 'desc' },
     take: Math.min(limit, 100),
-    include: { theme: true },
+    // A version has no theme relation, only its themeId (sent with the row);
+    // `include: { theme: true }` made every history read fail with a 400.
   });
 }
 
@@ -614,18 +667,30 @@ async function getAnalytics(prisma, businessProfileId, options = {}) {
     if (ev.metadata?.visitorId) visitorIds.add(ev.metadata.visitorId);
   }
 
-  // Order stats: count orders placed from the storefront in the date range
-  const orderStats = { totalOrders: 0, totalOrderValue: 0, pendingOrders: 0 };
+  // Order stats: count orders placed from the storefront in the date range.
+  // totalOrderValue is the USDC figure it always was; a cedi order carries no
+  // USDC amount, so the cedis are their own exact figure beside it, never added in.
+  // Till sales were not placed from the storefront and are left out: every
+  // cedi till sale would otherwise land in the storefront's cedi figure.
+  // BusinessOrder has no field that names the storefront itself, so "not a
+  // till sale" is the limit that can be stated (src/lib/tillOrder.js).
+  const orderStats = { totalOrders: 0, totalOrderValue: 0, totalOrderValueByCurrency: { USDC: '0.00000000', GHS: '0.00' }, pendingOrders: 0 };
   try {
     const orders = await prisma.businessOrder.findMany({
       where: {
         businessProfileId,
         createdAt: { gte: startDate },
+        ...excludingTillOrders(),
       },
-      select: { id: true, status: true, amountUsdc: true },
+      select: { id: true, status: true, amountUsdc: true, amountGhs: true, currency: true },
     });
     orderStats.totalOrders = orders.length;
     orderStats.totalOrderValue = orders.reduce((sum, o) => sum + (parseFloat(o.amountUsdc) || 0), 0);
+    const exactSum = (rows, field) => rows.reduce((s, o) => s.plus(new Prisma.Decimal(String(o[field] ?? 0))), new Prisma.Decimal(0));
+    orderStats.totalOrderValueByCurrency = {
+      USDC: exactSum(orders.filter((o) => o.currency !== 'GHS'), 'amountUsdc').toFixed(8),
+      GHS: exactSum(orders.filter((o) => o.currency === 'GHS'), 'amountGhs').toFixed(2),
+    };
     orderStats.pendingOrders = orders.filter(o => o.status === 'AWAITING_PAYMENT').length;
   } catch (_) { /* order stats are best-effort */ }
 
@@ -657,6 +722,7 @@ async function getAnalytics(prisma, businessProfileId, options = {}) {
 module.exports = {
   generateDefaultLayout,
   getOrCreateDraft,
+  isNoThemesError,
   getPublishedLayout,
   saveDraft,
   publishLayout,

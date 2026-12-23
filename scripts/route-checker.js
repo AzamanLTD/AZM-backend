@@ -78,9 +78,16 @@ function extractBackendRoutes(mounts) {
     for (const { prefix, file } of mounts) {
         const filePath = path.join(BACKEND_ROOT, 'routes', file + '.js');
         if (!fs.existsSync(filePath)) continue;
-        const code = fs.readFileSync(filePath, 'utf8');
+        let code = fs.readFileSync(filePath, 'utf8');
+        // A sibling module registered directly on this router inherits its mount.
+        // Read its declarations as source without running the registration code.
+        const registrations = /^\s*require\(['"]\.\/([\w-]+)['"]\)\(router\s*[,)]/gm;
+        for (const [, sibling] of code.matchAll(registrations)) {
+            code += '\n' + fs.readFileSync(path.join(path.dirname(filePath), sibling + '.js'), 'utf8');
+        }
 
-        const routeRegex = /router\.(get|post|put|patch|delete)\(\s*['"`]([^'"`]+)['"`]/g;
+        // `staff` is the staff router of routes/shopFulfilmentRoutes.js, mounted at /api/business-os.
+        const routeRegex = /(?:router|staff)\.(get|post|put|patch|delete)\(\s*['"`]([^'"`]+)['"`]/g;
         let m;
         while ((m = routeRegex.exec(code)) !== null) {
             const method = m[1].toUpperCase();
@@ -238,7 +245,7 @@ function main() {
         if (REQUIRE_FRONTEND) {
             console.error('FAIL: route-check is running as a frontend/backend compatibility gate,');
             console.error('but the expected authoritative frontend sources are ABSENT:');
-            for (const f of missingFiles) console.error(`  ${f}`);
+            for (const f of missingFiles) console.error(`  ${f.split(path.sep).join("/")}`);
             console.error(`FRONTEND_ROOT resolved to: ${FRONTEND_ROOT}`);
             console.error('Supply the AZM-businessPortal checkout via ROUTE_CHECK_FRONTEND_ROOT');
             console.error('(CI checks the repository out explicitly for this step).');

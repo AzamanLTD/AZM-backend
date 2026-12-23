@@ -8,6 +8,7 @@
 
 const logger = require('../src/config/logger');
 const { withOrderTrackingMutation } = require('../services/orderTrackingMutationSafeService');
+const { isTillOrder } = require('../src/lib/tillOrder');
 
 const wrap = (fn) => async (req, res) => {
     try { await fn(req, res); }
@@ -28,14 +29,25 @@ const assertOrderParticipant = async (prisma, orderId, userId) => {
     });
 
     if (!order) return { order: null, authorized: false };
-    if (order.customerId === userId) return { order, authorized: true };
+    // A till sale is nobody's purchase: the person an old till sale was
+    // recorded against (the cashier) is not its customer.
+    if (order.customerId === userId && !isTillOrder(order)) return { order, authorized: true };
 
-    const biz = await prisma.businessProfile.findUnique({
-        where: { id: order.businessProfileId },
-        select: { ownerId: true }
-    });
+    // The business's side: the owner, or staff with an orders right
+    // (services/businessActor). It used to select BusinessProfile.ownerId,
+    // which does not exist, so every business-side call failed.
+    const { resolveBusinessActor } = require('../services/businessActor');
+    const actor = await resolveBusinessActor(prisma, { id: userId }, { anyOf: ['orders.view', 'orders.manage'] });
+    return { order, authorized: Boolean(actor && actor.businessProfileId === order.businessProfileId) };
+};
 
-    return { order, authorized: Boolean(biz && biz.ownerId === userId) };
+// The business updates tracking: its owner, or staff with orders.manage (the
+// people delivering). Each update used to select BusinessProfile.ownerId,
+// which does not exist, so no business could ever update tracking.
+const _businessCanUpdate = async (prisma, userId, businessProfileId) => {
+    const { resolveBusinessActor } = require('../services/businessActor');
+    const actor = await resolveBusinessActor(prisma, { id: userId }, { anyOf: ['orders.manage'] });
+    return Boolean(actor && actor.businessProfileId === businessProfileId);
 };
 
 const ensureTracking = async (prisma, orderId, businessProfileId) => {
@@ -95,11 +107,7 @@ exports.updateLocation = wrap(async function updateLocation(req, res) {
 
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
-    const biz = await prisma.businessProfile.findUnique({
-        where: { id: order.businessProfileId },
-        select: { ownerId: true }
-    });
-    if (!biz || biz.ownerId !== userId) {
+    if (!(await _businessCanUpdate(prisma, userId, order.businessProfileId))) {
         return res.status(403).json({ success: false, message: 'Only the business can update location' });
     }
 
@@ -149,11 +157,7 @@ exports.updateEta = wrap(async function updateEta(req, res) {
     });
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
-    const biz = await prisma.businessProfile.findUnique({
-        where: { id: order.businessProfileId },
-        select: { ownerId: true }
-    });
-    if (!biz || biz.ownerId !== userId) {
+    if (!(await _businessCanUpdate(prisma, userId, order.businessProfileId))) {
         return res.status(403).json({ success: false, message: 'Not authorized' });
     }
 
@@ -194,11 +198,7 @@ exports.updateStatus = wrap(async function updateStatus(req, res) {
     });
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
 
-    const biz = await prisma.businessProfile.findUnique({
-        where: { id: order.businessProfileId },
-        select: { ownerId: true }
-    });
-    if (!biz || biz.ownerId !== userId) {
+    if (!(await _businessCanUpdate(prisma, userId, order.businessProfileId))) {
         return res.status(403).json({ success: false, message: 'Not authorized' });
     }
 
@@ -240,7 +240,9 @@ exports.updateStatus = wrap(async function updateStatus(req, res) {
     );
 
     const notificationService = req.app.get('notificationService');
-    if (notificationService) {
+    // A walk-in sale (customerId NULL) has no customer to notify, and an old
+    // till sale's recorded customer is the cashier, not a customer.
+    if (notificationService && order.customerId != null && !isTillOrder(order)) {
         await notificationService.sendToUser(order.customerId, {
             type: 'ORDER_TRACKING',
             title: `Order ${order.orderRef} — ${status.trim()}`,

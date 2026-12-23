@@ -21,6 +21,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const challenges = require('../src/lib/webauthnChallenges');
 const {
     generateRegistrationOptions,
     verifyRegistrationResponse,
@@ -100,12 +101,7 @@ exports.beginRegistration = async (req, res) => {
 
         // Store the challenge temporarily (in-memory — single instance is fine for the challenge,
         // the verification is stateless via the signed challenge)
-        req.app.set(`webauthn:challenge:${userId}`, options.challenge);
-
-        // Expire challenge after 5 minutes
-        setTimeout(() => {
-            req.app.delete(`webauthn:challenge:${userId}`);
-        }, 5 * 60 * 1000);
+        challenges.remember(`webauthn:challenge:${userId}`, options.challenge);
 
         return res.json({ success: true, options });
     } catch (err) {
@@ -129,7 +125,7 @@ exports.finishRegistration = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Missing credential response' });
         }
 
-        const storedChallenge = req.app.get(`webauthn:challenge:${userId}`);
+        const storedChallenge = challenges.recall(`webauthn:challenge:${userId}`);
         if (!storedChallenge) {
             return res.status(400).json({ success: false, message: 'No active registration challenge. Please start again.' });
         }
@@ -166,7 +162,7 @@ exports.finishRegistration = async (req, res) => {
         });
 
         // Clean up challenge
-        req.app.delete(`webauthn:challenge:${userId}`);
+        challenges.forget(`webauthn:challenge:${userId}`);
 
         logger.info({ userId, credentialID }, 'WebAuthn: passkey registered');
 
@@ -221,11 +217,7 @@ exports.beginLogin = async (req, res) => {
 
         // Store challenge keyed by a random session token
         const challengeToken = `login:${Date.now()}:${Math.random().toString(36).slice(2)}`;
-        req.app.set(`webauthn:challenge:${challengeToken}`, options.challenge);
-
-        setTimeout(() => {
-            req.app.delete(`webauthn:challenge:${challengeToken}`);
-        }, 5 * 60 * 1000);
+        challenges.remember(`webauthn:challenge:${challengeToken}`, options.challenge);
 
         return res.json({ success: true, options, challengeToken });
     } catch (err) {
@@ -248,7 +240,7 @@ exports.finishLogin = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Missing credential assertion' });
         }
 
-        const storedChallenge = req.app.get(`webauthn:challenge:${challengeToken}`);
+        const storedChallenge = challenges.recall(`webauthn:challenge:${challengeToken}`);
         if (!storedChallenge) {
             return res.status(400).json({ success: false, message: 'Challenge expired. Please start again.' });
         }
@@ -298,7 +290,7 @@ exports.finishLogin = async (req, res) => {
         });
 
         // Clean up challenge
-        req.app.delete(`webauthn:challenge:${challengeToken}`);
+        challenges.forget(`webauthn:challenge:${challengeToken}`);
 
         // Issue JWT + refresh token (reuse existing auth flow)
         const jwt = require('jsonwebtoken');

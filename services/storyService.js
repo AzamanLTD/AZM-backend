@@ -1,3 +1,10 @@
+class ProductStoryError extends Error {
+    constructor(message) {
+        super(message);
+        this.code = 'PRODUCT_STORY_UNAVAILABLE';
+    }
+}
+
 class StoryService {
     constructor(io, prisma, azmSpendService, uploadStorage) {
         this.io = io;
@@ -28,6 +35,78 @@ class StoryService {
         return story;
     }
  
+    // Share a PUBLIC marketplace product to the sharer's OWN personal story.
+    //
+    // Reuses the single story authority (create → Story row + friend fanout).
+    // The story stays PERSONAL: businessProfileId is never set, so the feed
+    // never mis-attributes it to the shop (no business impersonation — the
+    // viewer only gets an "open product" deep link). The product reference
+    // travels as a canonical azaman.me link appended to the caption, which the
+    // feed already carries; no Story column and no DDL are added.
+    //
+    // The product must be publicly shareable, mirroring the public shelf gate
+    // (storefront route + services/productStockDisplay.shelfVisibleWhere):
+    //   - its business exists and is not suspended,
+    //   - the product is active and available,
+    //   - it is not a tracked item at zero stock the owner set to HIDE,
+    //   - it has at least one public https photo (stories are visual).
+    async createFromProduct({ authorId, productId, caption }) {
+        if (!productId || typeof productId !== 'string') {
+            throw new ProductStoryError('A product is required to share.');
+        }
+        const product = await this.prisma.businessProduct.findUnique({
+            where: { id: productId },
+            select: {
+                id: true,
+                isActive: true,
+                isAvailable: true,
+                stockQty: true,
+                outOfStockDisplay: true,
+                imageUrls: true,
+                businessProfile: {
+                    select: { id: true, bizId: true, isSuspended: true, isPausedByOwner: true },
+                },
+            },
+        });
+
+        const biz = product && product.businessProfile;
+        const notShareable = 'This product cannot be shared right now.';
+        if (!product || !biz || !biz.bizId || biz.isSuspended || biz.isPausedByOwner) throw new ProductStoryError(notShareable);
+        if (product.isActive !== true || product.isAvailable === false) throw new ProductStoryError(notShareable);
+        // Tracked product the owner hides at zero stock (shelfVisibleWhere).
+        const hiddenAtZero =
+            product.outOfStockDisplay === 'HIDE' &&
+            typeof product.stockQty === 'number' &&
+            product.stockQty <= 0;
+        if (hiddenAtZero) throw new ProductStoryError(notShareable);
+
+        const images = Array.isArray(product.imageUrls) ? product.imageUrls : [];
+        const mediaUrl = images.find(value => {
+            if (typeof value !== 'string') return false;
+            try {
+                const url = new URL(value);
+                return url.protocol === 'https:' && url.hostname && !url.username && !url.password;
+            } catch {
+                return false;
+            }
+        });
+        if (!mediaUrl) throw new ProductStoryError('This product has no public photo to share.');
+
+        const link =
+            `https://azaman.me/business/${encodeURIComponent(biz.bizId)}` +
+            `?product=${encodeURIComponent(product.id)}`;
+        const note = typeof caption === 'string' ? caption.trim().slice(0, 500) : '';
+        const composedCaption = note ? `${note}\n${link}` : link;
+
+        return this.create({
+            authorId,
+            mediaUrl,
+            mediaType: 'IMAGE',
+            caption: composedCaption,
+            linkedBizId: null, // personal story: never attribute it to the shop
+        });
+    }
+
     async _getFriendIds(userId) {
         const friendships = await this.prisma.friendship.findMany({
             where: { status: 'ACCEPTED', OR: [{ requesterId: userId }, { addresseeId: userId }] },
@@ -133,9 +212,18 @@ class StoryService {
     }
  
     async remove(storyId, userId) {
-        const story = await this.prisma.story.findUnique({ where: { id: parseInt(storyId) } });
-        if (!story || story.userId !== userId) throw new Error('Not authorized');
-        return this.prisma.story.delete({ where: { id: parseInt(storyId) } });
+        const id = Number(storyId);
+        if (!Number.isSafeInteger(id) || id < 1 || !Number.isInteger(userId)) throw new Error('Not authorized');
+        // Check the exact linked business at deletion time. A manager's
+        // personal posts never become property of their employer.
+        try {
+            return await this.prisma.story.delete({
+                where: { id, OR: [{ userId }, { businessProfile: { is: { userId } } }] },
+            });
+        } catch (err) {
+            if (err.code === 'P2025') throw new Error('Not authorized');
+            throw err;
+        }
     }
  
     // Cron target -- run every 15 min: DELETE FROM "Story" WHERE "expiresAt" < now()

@@ -292,10 +292,11 @@ Body: `{ amountUsdc }`. Atomically moves USDC from `SystemProfitFees` →
 `SystemFiatPool`. Writes an `AdminProfitLog` entry with
 `source = 'ARBITRAGE_SPREAD'`.
 
-### `POST /finance/webhook/deposit` (no auth, idempotent)
-Body: `{ amount, txHash, address?, userId }`. Crypto deposit listener
-(Tatum / Alchemy). Idempotent on `txHash`. Credits user, debits master
-crypto and hot wallet, writes `TransactionHistory(DEPOSIT_CRYPTO)`.
+### `POST /finance/webhook/deposit` — **retired (410 `DEPOSIT_WEBHOOK_RETIRED`)**
+Previously credited a body-supplied `userId` with no authentication. It now
+refuses every request before any read or write. Crypto deposits arrive only
+through the verified Tatum webhook (`POST /finance/webhook/tatum`), which
+resolves the owner from the `WalletAddress` registry.
 
 ### `POST /finance/webhook/mtn-disbursement` (no auth, **shared-secret guarded**) — *Phase B v2*
 Header: `X-Mtn-Webhook-Secret: <MTN_WEBHOOK_SECRET>`.
@@ -651,10 +652,29 @@ Returns `{ unreadCount }`.
 
 ---
 
+## Message actions — `/messages`
+
+Search, pins, stars and forwarding for direct, group and trade messages.
+`:context` is `direct`, `group` or `trade`.
+
+A star is private: `isStarred` in any message read or search result is the
+caller's own star, and nobody else is told or shown it.
+
+### `PATCH /messages/:context/:id/star` (auth)
+Adds or removes the caller's star. Returns `{ success, data: { id, isStarred } }`.
+404 when the caller cannot read the message, 503 `STARS_UNAVAILABLE` while the
+storage is missing.
+
+### `GET /messages/starred` (auth, read-only)
+The messages the caller starred, newest message first, up to 100 of each
+context, only from conversations they can still read. 503 as above.
+
+---
+
 ## Friends — `/friends`  *(social CRUD + 1:1 DM + peer transfer)*
 
 > **Path note:** the 1:1 direct-message routes live under `/api/friends/chat/*`,
-> NOT `/api/messages/*`. Any reference to `/messages/*` is stale.
+> NOT `/api/messages/*`, which holds only the message actions (below).
 
 ### Discovery
 
@@ -1034,6 +1054,29 @@ The audit row surfaces in **Account Activity** via
 Returns `{ kyc: { kycStatus, legalName } }`. `kycStatus ∈ {UNVERIFIED,
 PENDING, VERIFIED, REJECTED}`.
 
+Limit-based KYC (14 Dec 2026) adds, to the same `kyc` object, the cedi
+limit state of the account. All are decimal strings, or `null` when not
+known (never `0` for unknown):
+`limitApplies` (`true` for UNVERIFIED and PENDING; `false` for VERIFIED
+and REJECTED; `null` unknown), `limit` (rolling 30-day cap), `used`
+(paid in the last 30 days, from the server journal), `remaining` (the
+most that can be paid now: the smaller of the per-payment cap and what is
+left of the 30 days), `perTransactionLimit`, `limitWindowDays` (30),
+`limitCurrency` (`GHS`).
+
+**Who may do what.** A VERIFIED account (and an ADMIN) is never limited.
+An UNVERIFIED or PENDING account may pay and deposit in CEDIS inside two
+admin-set caps (money settings `kycUnverifiedPerTransactionGhs`, default
+`200.00`, and `kycUnverifiedRolling30DayGhs`, default `1000.00`); payments
+and deposits are totalled separately. Over a cap the request is refused
+`403` with `code: "KYC_LIMIT_EXCEEDED"` and `reason`
+(`PER_TRANSACTION` | `ROLLING_30_DAY`), `cap`, `used`, `remaining`,
+`perTransactionLimit`, `rolling30DayLimit`, `windowDays`, `currency`,
+`kycStatus`, `requiredFor` and `kycUrl` (an app link hint). Still
+VERIFIED-only, exactly as before: withdrawals and payouts, P2P, trades,
+susu, every USDC payment, and the seller flows. REJECTED stays refused
+(`KYC_REJECTED`).
+
 ### `POST /kyc/submit` (auth, multipart)
 Form: `legalName`, `idType`, `idNumber`, plus up to 2 image files
 under the `idImages` key (front + optional back). Files pass through
@@ -1303,7 +1346,8 @@ via `npm run release` and via the boot-time `infra/autoRelease.js` chain
 - `balance_room_<id>`      — granular balance updates (drives the Hologram)
 - `trade_<id>`             — escrow chat + trade lifecycle
 - `personal_<sha256>`      — V2 personal P2P chat hash
-- `admin_spy_room`         — admin spy-glass mirror
+- `admin_ops_room`         — operational admin events (`admin_alert`, `escrow_*`, `vendor_application_new`, `approval_completed`, trade timer events); every verified admin joins it on `join_admin_spy`
+- `admin_spy_room`         — admin spy-glass mirror: copies of trade and personal chat messages; joined on `join_admin_spy` only by an admin holding `messages.view`
 
 ### Server → client events
 - `balance_update`         — `{ availableBalance, escrowLockedBalance, vendorUnallocatedBalance, disputeEscrowBalance, azmBalance }`
@@ -1318,12 +1362,15 @@ via `npm run release` and via the boot-time `infra/autoRelease.js` chain
 - `withdrawal_progress`    — fiat off-ramp progress for the Flutter `WithdrawalProgressSheet`, emitted to `user_<id>` from the Moolre settlement webhook. `{ reference, status, stage, label, pct, amountGhs?, providerTxId?, timestamp }` where `stage ∈ {PROCESSING, COMPLETED, FAILED}` (PENDING→pct 60, SUCCESS→pct 100, FAILED→pct 0). Polling fallback: `GET /withdraw/status/:reference`.
 - `withdrawal_settled`     — terminal settlement from the reconciliation worker — `{ reference, status, amount, refunded? }`
 - `admin_alert`            — `{ type, ... }` (DISPUTE, OVERPAYMENT_DISPUTE, LIQUIDITY_LOW, PROFIT_LIQUIDATION, ...)
+- `group_messages_read`    — to `group_<groupId>` when a member's read mark moves forward: `{ groupId, readerUserId, upToMessageId, readAt }`
+- `group_read_cursor_updated` — sent with it, the same change as `{ groupId, userId, lastMessageId, readAt }`
 - `account_restricted`     — fired when the strike threshold trips a ban
 
 ### Client → server events
 - `join_user_room` / `join_balance_room` / `join_trade`
 - `send_message`           — uses V2 `Conversation` lazily; persists to `Message`
-- `mark_messages_read`
+- `mark_messages_read`     — for a group chat: `{ context: 'group', contextId: <groupId>, upToMessageId }`. Only an active member, and only a message of that group. An older or repeated message changes nothing and announces nothing.
+- `group_mark_read`        — `{ groupId, lastMessageId }`, the same action under its other name
 - `typing`
 - `vendor_accept`          — vendor accepts a new trade request
 

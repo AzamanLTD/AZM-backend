@@ -9,21 +9,31 @@
  * canonical reservationController after authoritative room/rate validation.
  */
 
+const logger = require('../src/config/logger');
 const { Prisma } = require('@prisma/client');
 const reservationController = require('./reservationController');
+// One pricing for the quote, the reservation and the paid stay.
+const { startOfUtcDay, findNightlyRates, nightlyGhsTotal } = require('../services/hotelPricingService');
+const { bookingEscrowFee } = require('../services/bookingEscrowService');
 const priceService = require('../services/businessPriceService');
+const { publicProductView } = require('../services/productMedia');
+const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
+// A room is sold for its dates, not for today's housekeeping status.
+const roomAvailability = require('../services/hotelRoomAvailability');
+const { withPublicFeatured } = require('../services/marketplace/featuredBusiness');
+const { withPublicDineInSwitches } = require('../services/marketplace/dineInSwitches');
+const { toPublicBusinessMeta } = require('../services/marketplace/publicBusinessProfile');
 
-function startOfUtcDay(value) {
-    const d = new Date(value);
-    if (Number.isNaN(d.getTime())) return null;
-    return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
-}
-
-function addUtcDays(value, days) {
-    const d = new Date(value);
-    d.setUTCDate(d.getUTCDate() + days);
-    return d;
-}
+const usdcOrNull = (value) => {
+    if (value == null) return null;
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : null;
+};
+const ghsOrNull = (value) => {
+    if (value == null) return null;
+    const d = new Prisma.Decimal(String(value));
+    return d.gt(0) ? d.toFixed(2) : null;
+};
 
 function toPublicRoom(room) {
     return {
@@ -36,78 +46,34 @@ function toPublicRoom(room) {
         capacity: room.capacity,
         bedConfig: room.bedConfig,
         status: room.status,
-        basePriceUsdc: Number(room.basePriceUsdc),
-        weekendPriceUsdc: room.weekendPriceUsdc == null ? null : Number(room.weekendPriceUsdc),
+        // A rate that was never set is unknown (null), never 0 (2026-12-08).
+        basePriceUsdc: usdcOrNull(room.basePriceUsdc),
+        weekendPriceUsdc: usdcOrNull(room.weekendPriceUsdc),
+        // The hotel's nightly cedi rates (HotelRoom.basePriceGhs /
+        // weekendPriceGhs): exact 2dp strings, null when the hotel has not
+        // set one. Never a conversion of the USDC rate.
+        priceGhs: ghsOrNull(room.basePriceGhs),
+        weekendPriceGhs: ghsOrNull(room.weekendPriceGhs),
         amenities: room.amenities || [],
         imageUrls: room.imageUrls || [],
     };
 }
 
-function toPublicBusinessMeta(meta) {
-    if (!meta || typeof meta !== 'object') return null;
-    const publicMeta = {};
-    if (Array.isArray(meta.showcaseUrls)) {
-        publicMeta.showcaseUrls = meta.showcaseUrls.filter((url) => typeof url === 'string').slice(0, 20);
-    }
-    if (meta.penaltyPolicy && typeof meta.penaltyPolicy === 'object') {
-        const penaltyPct = Number(meta.penaltyPolicy.penaltyPct);
-        const gracePeriodMins = Number(meta.penaltyPolicy.gracePeriodMins);
-        if (Number.isFinite(penaltyPct) || Number.isFinite(gracePeriodMins)) {
-            publicMeta.penaltyPolicy = {
-                ...(Number.isFinite(penaltyPct) ? { penaltyPct } : {}),
-                ...(Number.isFinite(gracePeriodMins) ? { gracePeriodMins } : {}),
-            };
-        }
-    }
-    return Object.keys(publicMeta).length ? publicMeta : null;
-}
 
-async function findNightlyRates(prisma, room, checkInDay, checkOutDay) {
-    const nights = [];
-    for (let cursor = new Date(checkInDay); cursor < checkOutDay; cursor = addUtcDays(cursor, 1)) {
-        nights.push(new Date(cursor));
-    }
 
-    const overrides = await prisma.hotelRateOverride.findMany({
-        where: {
-            businessProfileId: room.businessProfileId,
-            date: { gte: checkInDay, lt: checkOutDay },
-            OR: [
-                { roomId: room.id },
-                { roomId: null, roomType: room.roomType },
-                { roomId: null, roomType: null },
-            ],
-        },
-        orderBy: [{ date: 'asc' }],
-    });
-
-    const overrideMap = new Map();
-    for (const override of overrides) {
-        const dateKey = new Date(override.date).toISOString().slice(0, 10);
-        const priority = override.roomId === room.id ? 3 : override.roomType === room.roomType ? 2 : 1;
-        const existing = overrideMap.get(dateKey);
-        if (!existing || priority > existing.priority) {
-            overrideMap.set(dateKey, { override, priority });
-        }
-    }
-
-    return nights.map((date) => {
-        const dateKey = date.toISOString().slice(0, 10);
-        const override = overrideMap.get(dateKey)?.override;
-        const day = date.getUTCDay();
-        const weekend = day === 0 || day === 6;
-        const base = weekend && room.weekendPriceUsdc != null
-            ? room.weekendPriceUsdc
-            : room.basePriceUsdc;
-        return {
-            date: dateKey,
-            priceUsdc: override ? override.priceUsdc : base,
-            source: override ? 'OVERRIDE' : weekend && room.weekendPriceUsdc != null ? 'WEEKEND' : 'BASE',
-        };
-    });
-}
-
+// PUBLIC: a failure is logged and answered with a generic message. Without
+// this it reached the global error handler, which adds err.message
+// (database text) outside production.
 exports.getBusinessDetail = async (req, res) => {
+    try {
+        return await businessDetail(req, res);
+    } catch (err) {
+        logger.error({ err }, '[getBusinessDetail] error');
+        return res.status(500).json({ success: false, message: 'We could not load this business. Try again.' });
+    }
+};
+
+async function businessDetail(req, res) {
     const prisma = req.app.get('prisma');
     const { bizId } = req.params;
 
@@ -122,6 +88,12 @@ exports.getBusinessDetail = async (req, res) => {
             website: true,
             logoUrl: true,
             coverPhotoUrl: true,
+            // The owner's brand kit and ad colours (validated hex on save;
+            // null when never chosen). Already public on the profile allowlist
+            // (services/marketplace/publicBusinessProfile).
+            brandAccentColor: true,
+            brandNeutralColor: true,
+            adAccentColor: true,
             phoneNumber: true,
             contactEmail: true,
             address: true,
@@ -129,19 +101,21 @@ exports.getBusinessDetail = async (req, res) => {
             isVerified: true,
             isSuspended: true,
             isPausedByOwner: true,
-            kybStatus: true,
             totalEscrows: true,
             completedEscrows: true,
-            totalVolume: true,
             averageRating: true,
             reviewCount: true,
             businessMeta: true,
+            isFeatured: true,
+            featuredUntil: true,
+            selfServiceDineIn: true,
+            acceptsReservations: true,
             locations: {
                 where: { isActive: true },
                 orderBy: [{ isPrimary: 'desc' }, { label: 'asc' }],
             },
             products: {
-                where: { isActive: true, isAvailable: true },
+                where: { isActive: true, isAvailable: true, AND: [shelfVisibleWhere()] },
                 orderBy: [{ catalogSectionId: 'asc' }, { name: 'asc' }],
             },
             hotelRooms: {
@@ -156,10 +130,17 @@ exports.getBusinessDetail = async (req, res) => {
     }
 
     const isHotel = business.category === 'HOSPITALITY';
-    const products = business.products.map((product) => ({
+    // Tracked stock at zero: listed as sold out unless the owner chose HIDE
+    // (those were left out by the query). services/productStockDisplay.
+    // stockState / stockLeft / restock ride beside soldOut.
+    const restock = await restockFor(prisma, business.products, req.app.get('logger'));
+    for (const p of business.products) Object.assign(p, publicStockFields(p, restock));
+    // PUBLIC: no cost, supplier, sales, reorder level or media.studio
+    // (services/productMedia publicProductView).
+    const products = business.products.map(publicProductView).map((product) => ({
         ...product,
-        priceUsdc: Number(product.priceUsdc),
-        totalRevenue: Number(product.totalRevenue),
+        // null for a product priced only in cedis, never 0.
+        priceUsdc: product.priceUsdc === null || product.priceUsdc === undefined ? null : Number(product.priceUsdc),
         imageUrls: Array.isArray(product.imageUrls) ? product.imageUrls : [],
         variants: product.variants ?? null,
         modifierGroups: product.modifierGroups ?? null,
@@ -189,9 +170,10 @@ exports.getBusinessDetail = async (req, res) => {
         success: true,
         data: {
             business: {
-                ...business,
+                // `featured` from the one read rule; the stored columns are
+                // not published (services/marketplace/featuredBusiness).
+                ...withPublicDineInSwitches(withPublicFeatured(business)),
                 businessMeta: toPublicBusinessMeta(business.businessMeta),
-                totalVolume: Number(business.totalVolume),
                 averageRating: Number(business.averageRating),
                 products,
                 locations: business.locations,
@@ -200,13 +182,249 @@ exports.getBusinessDetail = async (req, res) => {
             hotelRooms: isHotel ? business.hotelRooms.map(toPublicRoom) : [],
         },
     });
+}
+
+// =============================================================================
+// GET /api/marketplace/business/:bizId/stay-quote?checkIn&checkOut&guests
+//
+// Read-only. For the chosen dates and guests, every room's exact total (the
+// same per-night pricing the reservation charges: overrides, weekend rate,
+// base rate) and whether it can be booked, with the reason when not. The app
+// showed nights x base rate, which differed from the server total whenever a
+// weekend or an override fell inside the stay, and offered rooms that the
+// reservation then refused (too small, blocked, already booked).
+// Mirrors createHotelReservation's checks and reservationController's
+// double-booking rule (active reservation on the same room overlapping).
+// =============================================================================
+const MAX_QUOTE_NIGHTS = 60;
+const { ACTIVE_RESERVATION_STATUSES } = roomAvailability;
+
+exports.getStayQuote = async (req, res) => {
+    const prisma = req.app.get('prisma');
+    try {
+        const { bizId } = req.params;
+        const checkInDay = startOfUtcDay(req.query.checkIn);
+        const checkOutDay = startOfUtcDay(req.query.checkOut);
+        if (!checkInDay || !checkOutDay || checkOutDay <= checkInDay) {
+            return res.status(400).json({ success: false, code: 'DATES_INVALID', message: 'Check-out must be after check-in.' });
+        }
+        if (checkInDay < startOfUtcDay(Date.now())) {
+            return res.status(400).json({ success: false, code: 'DATES_PAST', message: 'Check-in cannot be in the past.' });
+        }
+        const nightsCount = Math.round((checkOutDay - checkInDay) / 86400000);
+        if (nightsCount > MAX_QUOTE_NIGHTS) {
+            return res.status(400).json({ success: false, code: 'STAY_TOO_LONG', message: `A stay can be at most ${MAX_QUOTE_NIGHTS} nights.` });
+        }
+        const guests = Math.min(Math.max(parseInt(req.query.guests, 10) || 1, 1), 50);
+        // Optional: quote only the rooms of one room type (the app opens
+        // booking on a type the guest picked). Room types are the hotel's own
+        // HotelRoom.roomType labels, matched exactly; a type this hotel has
+        // no room of is a 400, never an empty list.
+        let roomTypeFilter = null;
+        if (req.query.roomType !== undefined) {
+            roomTypeFilter = typeof req.query.roomType === 'string' ? req.query.roomType.trim() : '';
+            if (!roomTypeFilter || roomTypeFilter.length > 50) {
+                return res.status(400).json({ success: false, code: 'ROOM_TYPE_INVALID', message: 'roomType must be a room type name of up to 50 characters.' });
+            }
+        }
+
+        const business = await prisma.businessProfile.findUnique({
+            where: { bizId },
+            select: { id: true, category: true, isSuspended: true, isPausedByOwner: true, businessMeta: true },
+        });
+        if (!business || business.isSuspended) {
+            return res.status(404).json({ success: false, message: 'Business not found.' });
+        }
+        if (business.category !== 'HOSPITALITY') {
+            return res.status(409).json({ success: false, message: 'This business is not configured as a hotel.' });
+        }
+
+        const allRooms = await prisma.hotelRoom.findMany({
+            where: { businessProfileId: business.id },
+            orderBy: [{ floor: 'asc' }, { roomNumber: 'asc' }],
+        });
+        const rooms = roomTypeFilter === null
+            ? allRooms
+            : allRooms.filter((r) => r.roomType === roomTypeFilter);
+        if (roomTypeFilter !== null && rooms.length === 0) {
+            return res.status(400).json({ success: false, code: 'ROOM_TYPE_UNKNOWN', message: 'This hotel has no rooms of that type.' });
+        }
+        const ids = rooms.map((r) => r.id);
+        const [blocks, booked] = ids.length === 0 ? [[], []] : await Promise.all([
+            prisma.hotelRoomBlock.findMany({
+                where: { roomId: { in: ids }, startDate: { lt: checkOutDay }, endDate: { gt: checkInDay } },
+                select: { roomId: true },
+            }),
+            prisma.reservation.findMany({
+                where: {
+                    businessProfileId: business.id,
+                    serviceItemId: { in: ids },
+                    status: { in: ACTIVE_RESERVATION_STATUSES },
+                    startDatetime: { lt: checkOutDay },
+                    endDatetime: { gt: checkInDay },
+                },
+                select: { serviceItemId: true },
+            }),
+        ]);
+        const blocked = new Set(blocks.map((b) => b.roomId));
+        const taken = new Set(booked.map((b) => b.serviceItemId));
+        // The Azaman fee on a stay paid in the app, from the same function
+        // the payment charges with.
+        const settings = await prisma.globalSettings.findUnique({ where: { id: 1 } });
+        const round6 = (n) => parseFloat(Number(n).toFixed(6));
+        const { stayPayCurrency, stayFeeGhs } = require('../services/stayPaymentService');
+
+        const quoted = [];
+        for (const room of rooms) {
+            const nightly = await findNightlyRates(prisma, room, checkInDay, checkOutDay);
+            const total = nightly.reduce((sum, n) => sum.add(n.priceUsdc), new Prisma.Decimal(0));
+            // Cedis first: every night priced in cedis makes a cedi stay.
+            const totalGhs = nightlyGhsTotal(nightly);
+            const payCurrency = stayPayCurrency({ totalGhs, totalUsdc: total, settings });
+            // Today's status (occupied, being cleaned) does not decide other
+            // dates: only out of service, the dates' closures and bookings,
+            // and a guest not yet checked out for tonight do.
+            const reason = roomAvailability.isOutOfService(room) ? 'ROOM_UNAVAILABLE'
+                : guests > room.capacity ? 'TOO_SMALL'
+                    : blocked.has(room.id) ? 'BLOCKED'
+                        : taken.has(room.id) ? 'BOOKED'
+                            : roomAvailability.isHeldTonight(room, checkInDay) ? 'OCCUPIED'
+                                : (totalGhs == null && total.lte(0)) ? 'NO_PRICE'
+                                    : null;
+            const feeGhs = totalGhs ? stayFeeGhs(settings, totalGhs) : null;
+            quoted.push({
+                roomId: room.id,
+                roomNumber: room.roomNumber,
+                floor: room.floor,
+                roomType: room.roomType,
+                bookable: reason === null,
+                reason,
+                capacity: room.capacity,
+                // Unknown is null, never 0.
+                totalUsdc: total.gt(0) ? Number(total.toFixed(8)) : null,
+                // The exact cedi total of the hotel's cedi rates; null when
+                // any night has none (never a conversion of the USDC total).
+                totalGhs: totalGhs ? totalGhs.toFixed(2) : null,
+                // How a stay paid in the app is paid: GHS (the cedi wallet,
+                // when every night has a cedi price), USDC (the older rate),
+                // or null (it cannot be paid in the app; book and pay at
+                // the hotel).
+                payCurrency,
+                feeGhs: feeGhs ? feeGhs.toFixed(2) : null,
+                payTotalGhs: feeGhs ? totalGhs.add(feeGhs).toFixed(2) : null,
+                // Paying in the app: the price plus the Azaman fee, held
+                // until check-in. payTotalUsdc is what the guest approves.
+                feeUsdc: total.gt(0) ? bookingEscrowFee(settings, round6(Number(total))).feeUsdc : null,
+                payTotalUsdc: total.gt(0) ? round6(round6(Number(total)) + bookingEscrowFee(settings, round6(Number(total))).feeUsdc) : null,
+                nightly: nightly.map((n) => ({
+                    date: n.date,
+                    priceUsdc: Number(n.priceUsdc) > 0 ? Number(n.priceUsdc) : null,
+                    priceGhs: n.priceGhs,
+                    source: n.source,
+                })),
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            checkIn: checkInDay.toISOString().slice(0, 10),
+            checkOut: checkOutDay.toISOString().slice(0, 10),
+            nights: nightsCount,
+            guests,
+            roomType: roomTypeFilter,
+            // Paid in the app from the wallet and held until the guest checks
+            // in with their QR (POST .../reservations with payWith WALLET).
+            payAt: 'APP',
+            heldUntil: 'CHECK_IN',
+            // The hotel's cancellation and no-show terms a stay paid now
+            // carries (basis points of the stay price; the fee is separate).
+            terms: await require('../services/stayPenaltyTerms').termsForBooking(prisma, business, new Date(), { startDatetime: checkInDay }),
+            rooms: quoted,
+        });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: 'Could not price this stay. Try again.' });
+    }
 };
 
 exports.createHotelReservation = async (req, res) => {
     const prisma = req.app.get('prisma');
     const { bizId } = req.params;
-    const { checkInDate, checkOutDate, roomId, productId, partySize, customerNotes } = req.body || {};
+    const { checkInDate, checkOutDate, roomId, productId, partySize, customerNotes, payWith, expectedTotalUsdc, expectedTotalGhs, expectedTerms } = req.body || {};
     const selectedRoomId = roomId || productId;
+
+    // Paid from the wallet, held until check-in (stayPaymentService): one
+    // transaction books, pays and confirms. The route's gates (active
+    // account, KYC pay, Idempotency-Key, second factor) ran before this.
+    if (payWith != null) {
+        if (payWith !== 'WALLET') {
+            return res.status(400).json({ success: false, code: 'UNSUPPORTED_PAYMENT_METHOD', message: `Unsupported payment method: ${payWith}.` });
+        }
+        try {
+            const { bookPaidStay } = require('../services/stayPaymentService');
+            const result = await bookPaidStay(prisma, {
+                bizId,
+                roomId: selectedRoomId,
+                customerId: req.user.id,
+                checkInDate,
+                checkOutDate,
+                partySize,
+                customerNotes,
+                expectedTotalUsdc: expectedTotalUsdc ?? null,
+                // A cedi stay: the cedi total the guest approved (quote payTotalGhs).
+                expectedTotalGhs: expectedTotalGhs ?? null,
+                // The cancellation terms the app showed (stay-quote terms).
+                expectedTerms: expectedTerms ?? null,
+                clientRequestKey: req.get('idempotency-key'),
+                financialOperation: res.locals?.financialOperation || null,
+            });
+            // The hotel hears of the new stay (best effort, post-commit).
+            if (!result.replayed) {
+                try {
+                    const notifier = req.app.get('notificationService');
+                    const owner = await prisma.businessProfile.findUnique({ where: { bizId }, select: { userId: true } });
+                    if (notifier && owner && typeof notifier.sendNotification === 'function') {
+                        await notifier.sendNotification({
+                            userId: owner.userId,
+                            title: 'New paid stay',
+                            body: `${result.reservation.reservationRef}: paid in Azaman and held until the guest checks in with their QR.`,
+                            category: 'MONEY',
+                            actionPayload: { route: '/marketplace/business/checkin', reservationId: result.reservation.id },
+                        });
+                    }
+                } catch (_) { /* the stay stands either way */ }
+            }
+            return res.status(result.replayed ? 200 : 201).json(result);
+        } catch (err) {
+            const code = err && typeof err.code === 'string' ? err.code : null;
+            if (code === 'GHS_INSUFFICIENT_BALANCE') {
+                return res.status(402).json({ success: false, code: 'INSUFFICIENT_BALANCE', message: 'Not enough in your cedi wallet for this stay. Nothing was charged.' });
+            }
+            if (code === 'INSUFFICIENT_BALANCE') {
+                return res.status(402).json({ success: false, code, message: 'Not enough in your wallet for this stay. Nothing was charged.' });
+            }
+            // The capacity trigger (P2004) or a unique index (P2002) refused
+            // the insert: the transaction rolled back, so nothing was charged.
+            if (code === 'P2002' || (code === 'P2004' && String(err.message).includes('reservation_'))) {
+                return res.status(409).json({ success: false, code: 'BOOKED', message: 'This room was just booked for those dates. Nothing was charged.' });
+            }
+            // Our own refusals carry a code and an HTTP status.
+            if (code && !/^P\d{4}$/.test(code) && Number.isInteger(err.httpStatus) && err.httpStatus >= 400 && err.httpStatus < 500) {
+                // STAY_TERMS_CHANGED / _NOT_SHOWN carry the terms in force, to show.
+                return res.status(err.httpStatus).json({ success: false, code, message: err.message, ...(err.terms ? { terms: err.terms } : {}), ...(err.kycLimit ? err.kycLimit : {}) });
+            }
+            // Anything else: never a raw database message, and no claim that
+            // nothing was charged (the outcome is not proven). A retry with
+            // the same Idempotency-Key cannot pay twice: if the stay was
+            // paid, its reservation carries that key and the retry replays it
+            // (stayPaymentService), whatever the claim's disposition.
+            logger.error({ err: err && err.message, code, bizId }, '[createHotelReservation] paid stay failed');
+            return res.status(500).json({
+                success: false,
+                code: 'PAYMENT_UNCONFIRMED',
+                message: 'We could not confirm the payment. Check Orders & bookings before trying again; retrying the same stay never charges twice.',
+            });
+        }
+    }
 
     if (!selectedRoomId) {
         return res.status(400).json({ success: false, message: 'roomId is required.' });
@@ -236,8 +454,10 @@ exports.createHotelReservation = async (req, res) => {
         where: { id: selectedRoomId, businessProfileId: business.id },
     });
     if (!room) return res.status(404).json({ success: false, message: 'Room not found.' });
-    if (room.status !== 'AVAILABLE') {
-        return res.status(409).json({ success: false, message: `Room ${room.roomNumber} is currently ${room.status.toLowerCase()}.` });
+    // Out of service for every date. A room occupied or being cleaned today
+    // can still be booked for dates it is free (hotelRoomAvailability).
+    if (roomAvailability.isOutOfService(room)) {
+        return res.status(409).json({ success: false, code: 'ROOM_UNAVAILABLE', message: `Room ${room.roomNumber} is out of service.` });
     }
 
     const guests = Math.max(parseInt(partySize, 10) || 1, 1);
@@ -245,23 +465,24 @@ exports.createHotelReservation = async (req, res) => {
         return res.status(409).json({ success: false, message: `Room ${room.roomNumber} accommodates up to ${room.capacity} guest${room.capacity === 1 ? '' : 's'}.` });
     }
 
-    const block = await prisma.hotelRoomBlock.findFirst({
-        where: {
-            roomId: room.id,
-            startDate: { lt: checkOutDay },
-            endDate: { gt: checkInDay },
-        },
-        select: { id: true, reason: true },
-    });
+    const block = await roomAvailability.findBlock(prisma, room.id, checkInDay, checkOutDay);
     if (block) {
-        return res.status(409).json({ success: false, message: block.reason ? `Room unavailable: ${block.reason}` : 'Room is unavailable for those dates.' });
+        return res.status(409).json({ success: false, code: 'BLOCKED', message: block.reason ? `Room unavailable: ${block.reason}` : 'Room is unavailable for those dates.' });
+    }
+    // A guest still in the room keeps it for tonight. Overlapping bookings
+    // are refused by reservationController (and the capacity trigger).
+    if (roomAvailability.isHeldTonight(room, checkInDay)) {
+        return res.status(409).json({ success: false, code: 'OCCUPIED', message: `A guest is still in room ${room.roomNumber} tonight.` });
     }
 
     const nightlyRates = await findNightlyRates(prisma, room, checkInDay, checkOutDay);
     const total = nightlyRates.reduce((sum, night) => sum.add(night.priceUsdc), new Prisma.Decimal(0));
+    // Cedis first: a stay with a cedi price for every night is booked in
+    // cedis (Reservation.currency GHS, amountGhs), whatever its USDC rate.
+    const totalGhs = nightlyGhsTotal(nightlyRates);
 
-    if (total.lte(0)) {
-        return res.status(409).json({ success: false, message: 'Room pricing is not configured.' });
+    if (!totalGhs && total.lte(0)) {
+        return res.status(409).json({ success: false, code: 'NO_PRICE', message: 'Room pricing is not configured.' });
     }
 
     // Delegate the actual Reservation creation to the existing canonical
@@ -273,10 +494,13 @@ exports.createHotelReservation = async (req, res) => {
         startDatetime: checkInDay.toISOString(),
         endDatetime: checkOutDay.toISOString(),
         partySize: guests,
-        amountUsdc: total.toFixed(8),
+        amountUsdc: totalGhs ? '0' : total.toFixed(8),
         depositUsdc: '0',
         customerNotes: customerNotes || undefined,
     };
+    // Set here, by the server's own pricing, never from the request body.
+    res.locals = res.locals || {};
+    if (totalGhs) res.locals.stayCediAmount = totalGhs.toFixed(2);
 
     return reservationController.createReservation(req, res);
 };

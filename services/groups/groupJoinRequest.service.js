@@ -469,7 +469,7 @@ class GroupJoinRequestService {
       const msg = await this.prisma.groupMessage.create({
         data: { groupId, senderId: null, type: 'SYSTEM', content, metadata },
       });
-      if (this.io) this.io.to(`group_${groupId}`).emit('group:message', msg);
+      if (this.io) this.io.to(`group_${groupId}`).emit('new_group_message', msg);
     } catch (err) {
       logger.error({ err: err }, '[GroupJoinRequestService] system message error');
     }

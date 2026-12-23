@@ -10,6 +10,10 @@
 
 const logger = require('../src/config/logger');
 const businessService = require('../services/businessService');
+const { attachStoryState } = require('../services/marketplace/businessStoryStateService');
+const { withPublicFeatured } = require('../services/marketplace/featuredBusiness');
+const { withPublicDineInSwitches } = require('../services/marketplace/dineInSwitches');
+const { toPublicBusinessProfile } = require('../services/marketplace/publicBusinessProfile');
 const storefrontRenderService = require('../services/storefrontRenderService');
 
 // =============================================================================
@@ -78,10 +82,50 @@ exports.getBusinessByBizId = async (req, res) => {
         if (business.isSuspended) {
             return res.status(404).json({ success: false, message: 'Business not found.' });
         }
-        return res.status(200).json({ success: true, business });
+        // Backend B (storefront hero avatar): the storefront profile surface
+        // draws the SAME authoritative story ring as the listing cards, from
+        // the SAME single story authority — one business, one attach call.
+        // optionalAuth resolves the viewer when a valid token is present
+        // (personalising hasUnseenStory); anonymous callers get the public
+        // shape with hasUnseenStory: null. Additive: no existing field
+        // changes; privacy is unchanged (booleans + one timestamp only).
+        await attachStoryState(prisma, [business], req.user ? req.user.id : null);
+        // Marketplace banner: the public `featured` outcome, not the stored
+        // columns (services/marketplace/featuredBusiness).
+        // Table QR dine-in: whether the app offers table scanning and Book
+        // for this store. Always booleans (false when not switched on).
+        return res.status(200).json({ success: true, business: toPublicBusinessProfile(withPublicDineInSwitches(withPublicFeatured(business))) });
     } catch (err) {
         logger.error({ err: err }, '[getBusinessByBizId] error');
         return res.status(500).json({ success: false, message: err.message });
+    }
+};
+
+// =============================================================================
+// GET /api/business/:bizId/experience — PUBLIC.
+//
+// Which vertical experience the app opens this store into:
+//   { success, bizId, vertical, source: 'merchant' | 'category', options }
+// vertical is a BusinessCategory value; source says whether the business
+// chose it or it is the business's category (services/marketplace/
+// merchantExperience). A suspended or unknown business is 404, as the menu.
+// =============================================================================
+exports.getPublicExperience = async (req, res) => {
+    const prisma = req.app.get('prisma');
+    try {
+        const { PROFILE_SELECT, resolveExperience } = require('../services/marketplace/merchantExperience');
+        const business = await prisma.businessProfile.findUnique({
+            where: { bizId: req.params.bizId },
+            select: { ...PROFILE_SELECT, bizId: true, isSuspended: true },
+        });
+        if (!business || business.isSuspended) {
+            return res.status(404).json({ success: false, message: 'Business not found.' });
+        }
+        return res.status(200).json({ success: true, bizId: business.bizId, ...resolveExperience(business) });
+    } catch (err) {
+        // PUBLIC: logged, and a generic answer; no database text goes out.
+        logger.error({ err }, '[getPublicExperience] error');
+        return res.status(500).json({ success: false, message: 'We could not load this store. Try again.' });
     }
 };
 
@@ -103,12 +147,24 @@ exports.searchBusinesses = async (req, res) => {
             subcategory: subcategory || null,
             priceRange: priceRange || null,
             minRating: minRating || null,
-            sort: sort || null
+            sort: sort || null,
+            // Backend D: per-viewer "Show less" demotion. The search route
+            // resolves the viewer through optionalAuth; null when anonymous.
+            viewerId: req.user ? req.user.id : null
         });
 
-        const hasMore = rows.length > take;
-        const businesses = hasMore ? rows.slice(0, take) : rows;
-        const nextCursor = hasMore ? businesses[businesses.length - 1].id : null;
+        // searchBusinesses now derives hasMore/nextCursor from the RAW
+        // DB-ordered page boundary (before trending/show-less display
+        // reordering) and returns exactly the page rows — the take+1
+        // sentinel is never visible and the cursor is always the true
+        // DB-order boundary row.
+        const { rows: businesses, hasMore, nextCursor } = rows;
+
+        // Backend B: authoritative active/unseen story state for the ring —
+        // attached only from the Story/StoryView authorities (additive
+        // `storyState` block; anonymous viewers get hasUnseenStory: null).
+        const viewerId = req.user ? req.user.id : null;
+        await attachStoryState(prisma, businesses, viewerId);
 
         return res.status(200).json({ success: true, businesses, hasMore, nextCursor });
     } catch (err) {
@@ -123,14 +179,25 @@ exports.searchBusinesses = async (req, res) => {
 exports.updateBusinessProfile = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const userId = req.user.id;
+        // The owner, or staff with settings.manage, edit the business profile
+        // (services/businessActor): the business the actor acts for, by its id.
+        const { resolveBusinessActor } = require('../services/businessActor');
+        const actor = await resolveBusinessActor(prisma, req, { anyOf: ['settings.manage'] });
+        if (!actor) return res.status(403).json({ success: false, message: 'You do not have permission to edit this business.' });
         const updates = req.body || {};
-        const businessProfile = await businessService.updateBusinessProfile(prisma, { userId, updates });
+        const businessProfile = await businessService.updateBusinessProfile(prisma, {
+            businessProfileId: actor.businessProfileId,
+            userId: actor.ownerUserId,
+            updates,
+        });
 
         // The public storefront response is cached and includes the merchant's
-        // escrow-protection capability. Invalidate only when that capability
-        // changes so customers see the merchant's current choice immediately.
-        if (Object.prototype.hasOwnProperty.call(updates, 'offerEscrowProtection')) {
+        // escrow-protection capability, the store's brand colours, its name and
+        // its logo. Invalidate only when one of those changes so customers see
+        // the merchant's current choice immediately.
+        const has = (k) => Object.prototype.hasOwnProperty.call(updates, k);
+        const RENDERED_FIELDS = ['offerEscrowProtection', 'brandAccentColor', 'brandNeutralColor', 'logoUrl', 'businessName'];
+        if (RENDERED_FIELDS.some(has)) {
             await storefrontRenderService.invalidateCache(businessProfile.id);
         }
 
@@ -156,15 +223,31 @@ exports.updateBusinessProfile = async (req, res) => {
 // =============================================================================
 // 5. GET /api/business/me — calling user's own business profile.
 // =============================================================================
+// The business the caller works for: their own, or — for staff — their
+// employer's (ACTIVE employment; services/businessActor). Staff used to get
+// 404 here, so the business portal sent every employee to sign-up. `access`
+// says who the caller is to the business; staff do not receive the owner's
+// personal account details.
 exports.getMyBusiness = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const userId = req.user.id;
-        const business = await businessService.getBusinessProfile(prisma, { userId });
+        const { resolveBusinessActor } = require('../services/businessActor');
+        const actor = await resolveBusinessActor(prisma, req);
+        if (!actor) {
+            return res.status(404).json({ success: false, message: 'You have no business profile.' });
+        }
+        const business = await businessService.getBusinessProfile(prisma, { businessProfileId: actor.businessProfileId });
         if (!business) {
             return res.status(404).json({ success: false, message: 'You have no business profile.' });
         }
-        return res.status(200).json({ success: true, business });
+        if (!actor.isOwner && business.user) {
+            business.user = { username: business.user.username || null };
+        }
+        return res.status(200).json({
+            success: true,
+            business,
+            access: { isOwner: actor.isOwner, permissions: actor.permissions },
+        });
     } catch (err) {
         logger.error({ err: err }, '[getMyBusiness] error');
         return res.status(500).json({ success: false, message: err.message });
@@ -197,10 +280,8 @@ exports.getSubcategories = async (req, res) => {
 exports.listVehicles = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const profile = await prisma.businessProfile.findFirst({
-            where: { userId: req.user.id },
-            select: { id: true }
-        });
+        // The owner, or staff holding the right (services/businessActor).
+        const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.fleet.view', 'transit.fleet.manage'], { id: true });
         if (!profile) return res.status(404).json({ success: false, message: 'No business profile.' });
 
         const vehicles = await prisma.transitVehicle.findMany({
@@ -219,10 +300,8 @@ exports.listVehicles = async (req, res) => {
 exports.createVehicle = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const profile = await prisma.businessProfile.findFirst({
-            where: { userId: req.user.id },
-            select: { id: true, isSuspended: true }
-        });
+        // The owner, or staff holding the right (services/businessActor).
+        const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.fleet.manage'], { id: true, isSuspended: true });
         if (!profile) return res.status(404).json({ success: false, message: 'No business profile.' });
         if (profile.isSuspended) return res.status(403).json({ success: false, message: 'Business is suspended.' });
 
@@ -260,10 +339,8 @@ exports.createVehicle = async (req, res) => {
 exports.updateVehicle = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const profile = await prisma.businessProfile.findFirst({
-            where: { userId: req.user.id },
-            select: { id: true }
-        });
+        // The owner, or staff holding the right (services/businessActor).
+        const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.fleet.manage'], { id: true });
         if (!profile) return res.status(404).json({ success: false, message: 'No business profile.' });
 
         const { vehicleId } = req.params;
@@ -308,10 +385,8 @@ exports.updateVehicle = async (req, res) => {
 exports.deleteVehicle = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const profile = await prisma.businessProfile.findFirst({
-            where: { userId: req.user.id },
-            select: { id: true }
-        });
+        // The owner, or staff holding the right (services/businessActor).
+        const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.fleet.manage'], { id: true });
         if (!profile) return res.status(404).json({ success: false, message: 'No business profile.' });
 
         const { vehicleId } = req.params;

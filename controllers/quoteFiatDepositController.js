@@ -3,6 +3,7 @@
 const crypto = require('crypto');
 const { audit } = require('../utils/audit');
 const logger = require('../src/config/logger');
+const kycLimit = require('../services/kycLimitService');
 const ledger = require('../services/ledgerService'); // §P.4 authoritative ledger (shadow journalIntegration no longer used on this path)
 const {
   createServerTransactionQuote,
@@ -19,6 +20,7 @@ const { recordReconciliationException } = require('../services/reconciliationExc
 const modelBSettlement = require('../services/modelBSettlementService'); // §P.5-E
 const routePolicy = require('../src/services/routePolicyService');
 const { Prisma } = require('@prisma/client');
+const { isClosedAccountRefusal, flagClosedAccount } = require('../services/accountDeletion/lateMoney');
 const Decimal = Prisma.Decimal;
 
 const FIAT_REF_PREFIX = 'FIAT_DEPOSIT_';
@@ -101,6 +103,9 @@ exports.initiate = async (req, res) => {
 
     const { quote, tx } = await prisma.$transaction(async (db) => {
       const quote = await createServerTransactionQuote({ prisma: db, marketOracle: req.app.get('marketOracle'), userId, purpose: 'deposit', amountGhs, ttlSeconds: QUOTE_TTL_SECONDS, routeIdentity, quoteIdentity });
+      // Limit-based KYC: checked and recorded under the per-account lock, so
+      // parallel initiations cannot all pass one cap.
+      await kycLimit.assertDepositAllowedTx(db, { userId, amountGhs: quote._amountGhsExact ?? String(quote.amountGhs) });
       const reference = `${FIAT_REF_PREFIX}${userId}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
       const tx = await db.transactionHistory.create({
         data: {
@@ -133,6 +138,9 @@ exports.initiate = async (req, res) => {
     // retries first; this closes its fail-open hole at the database.
     if (error instanceof QuoteIdentityConflictError) {
       return res.status(409).json({ success: false, message: 'This idempotency key is already bound to a deposit initiation.', code: 'DEPOSIT_IDEMPOTENCY_CONFLICT' });
+    }
+    if (error && error.name === 'KycLimitError') {
+      return res.status(error.httpStatus).json(kycLimit.refusalBody(error));
     }
     logger.error({ err: error }, '[quoteFiatDeposit] initiation error');
     return res.status(500).json({ success: false, message: 'Unable to create deposit quote.' });
@@ -542,6 +550,13 @@ exports.webhook = async (req, res) => {
     // gives ops the record; the response names the exact condition. The
     // economics stay the quote's own — reconciliation settles at the SAME
     // original terms, never at the current oracle.
+    // Account deletion: the person closed the account before the provider settled. Nothing was
+    // credited (the database refuses it). Hold it for a person and answer 200, so the provider
+    // does not retry for ever.
+    if (isClosedAccountRefusal(error) && existing) {
+      await flagClosedAccount(prisma, { userId: existing.userId, source: 'FIAT_DEPOSIT', ref: reference, amount: settledGhs != null ? Number(settledGhs).toFixed(2) : 0, currency: 'GHS', note: 'A mobile-money deposit settled for a closed account; not credited.' });
+      return res.status(200).json({ success: true, message: 'Deposit received for a closed account; held for review, not credited.', data: { reference, held: true } });
+    }
     if (error instanceof QuoteConsumptionError && error.code === 'QUOTE_EXPIRED') {
       let flagged = false;
       try {

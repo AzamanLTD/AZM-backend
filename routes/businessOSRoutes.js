@@ -10,6 +10,7 @@
 const logger = require('../src/config/logger');
 const { downloadInvoicePdf } = require('../controllers/invoiceController');
 const { Prisma } = require('@prisma/client'); // r39 exact-decimal aggregation
+const { isTillOrder } = require('../src/lib/tillOrder');
 const express = require('express');
 const router = express.Router();
 
@@ -23,12 +24,16 @@ const { TimeOffService } = require('../services/businessOS/timeOffService');
 const { HotelOpsService } = require('../services/businessOS/hotelOpsService');
 const { RestaurantOpsService } = require('../services/businessOS/restaurantOpsService');
 const { TransitOpsService } = require('../services/businessOS/transitOpsService');
-const { EmployeeFeedbackService } = require('../services/businessOS/employeeFeedbackService');
+const { EmployeeFeedbackService, withoutHiddenGiver } = require('../services/businessOS/employeeFeedbackService');
 const { BusinessGroupService } = require("../services/businessOS/businessGroupService");
+const { OWN_EMPLOYEE_OMIT } = require('../services/businessOS/employeeFields');
+const { BUSINESS_HEADER, findCurrentEmployment, requestedBusinessIdOf, listWorkplaces } = require('../services/businessSelection');
+const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
 
 // Auth middleware — the existing backend exports { protect, adminOnly }
 const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
+const refuseStickers = require('../middleware/refuseStickers');
 const { requirePermission } = require("../middleware/requirePermission");
 const webhookDispatcher = require('../services/webhookDispatcher');
 
@@ -48,14 +53,23 @@ function getPrisma(req) {
 // adminBusinessScope validated it (req.adminBusinessScope is set there ONLY
 // for a genuine ADMIN + a real business id).
 const { resolveBusinessContext } = require('../middleware/requirePermission');
+const { findOwnedBusiness } = require('../services/ownedBusiness');
 const { nextDocumentNumber } = require('../services/businessOS/documentNumberService');
+const retailCost = require('../services/retailCostService');
+const stockMovements = require('../services/businessOS/stockMovementService');
+const stockCounts = require('../services/businessOS/stockCountService');
+const stockReservations = require('../services/businessOS/stockReservationService');
+const hotelStaff = require('../services/hotelStaffService');
 const { audit } = require('../utils/audit');
+const { withOwnStars } = require('../services/messageStarService');
 async function getBusinessProfileId(req) {
     if (!req.user?.id) throw new Error('Authentication required.');
     const prisma = getPrisma(req);
     const context = await resolveBusinessContext(prisma, req.user, {
         adminScoped: Boolean(req.adminBusinessScope),
         adminScopedBusinessId: req.adminBusinessScope?.businessProfileId ?? null,
+        // The same business requirePermission checked the right for.
+        requestedBusinessId: req.adminBusinessScope ? null : requestedBusinessIdOf(req),
     });
     return context ? context.businessProfileId : null;
 }
@@ -117,7 +131,12 @@ function wrap(handler) {
             }
             // Handlers may attach a specific statusCode (e.g. kiosk 404/409);
             // the default remains a conservative 400.
-            res.status(err.statusCode || 400).json({ success: false, message: err.message });
+            // A typed refusal (err.code with err.statusCode) keeps its code.
+            res.status(err.statusCode || 400).json({
+                success: false,
+                ...(err.statusCode && typeof err.code === 'string' ? { code: err.code } : {}),
+                message: err.message,
+            });
         }
     };
 }
@@ -132,12 +151,20 @@ router.use(protect, protectActive);
 // A user tagged as an active employee can access these without owning a business.
 // ═══════════════════════════════════════════════════════════════════════════
 
+router.get('/employees/my-workplaces', wrap(async (req, res) => {
+    if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
+    const workplaces = await listWorkplaces(getPrisma(req), req.user.id);
+    res.set('Cache-Control', 'private, no-store');
+    res.json({ success: true, workplaces });
+}));
+
 // GET /api/business-os/employees/me — get current user's employee record
 router.get('/employees/me', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
+        // The caller's own record, all but the kiosk PIN hash.
+        omit: OWN_EMPLOYEE_OMIT,
         include: {
             businessProfile: {
                 select: { id: true, businessName: true, category: true, logoUrl: true },
@@ -171,7 +198,7 @@ router.get('/employees/me', wrap(async (req, res) => {
 router.get('/employees/my-dashboard', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const svc = getServices(req);
-    const dashboard = await svc.employeeService.getWorkerDashboard(req.user.id);
+    const dashboard = await svc.employeeService.getWorkerDashboard(req.user.id, { requestedBusinessId: requestedBusinessIdOf(req) });
     if (!dashboard) return res.json({ success: true, dashboard: null });
     res.json({ success: true, dashboard });
 }));
@@ -181,6 +208,7 @@ router.get('/employees/my-shifts', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const svc = getServices(req);
     const shifts = await svc.shiftService.getUserSchedule(req.user.id, {
+        businessProfileId: requestedBusinessIdOf(req),
         startDate: req.query.startDate,
         endDate: req.query.endDate,
     });
@@ -192,8 +220,7 @@ router.get('/employees/my-team', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
     // Find the user's active employment
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) return res.json({ success: true, teamOnDuty: [], upcomingTeam: null });
     const svc = getServices(req);
@@ -206,8 +233,7 @@ router.get('/employees/my-team', wrap(async (req, res) => {
 router.get('/employees/my-payroll', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) return res.json({ success: true, records: [] });
     const svc = getServices(req);
@@ -222,13 +248,12 @@ router.get('/employees/my-payroll', wrap(async (req, res) => {
 router.get('/employees/my-earnings', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) return res.json({ success: true, ewaHistory: [], ewaSummary: null });
     const svc = getServices(req);
-    const ewaHistory = await svc.ewaService.getEwaHistory(employee.id);
-    const ewaEligible = await svc.ewaService.checkEligibility(employee.id);
+    const ewaHistory = await svc.ewaService.getEwaHistory(employee.id, employee.businessProfileId);
+    const ewaEligible = await svc.ewaService.checkEligibility(employee.id, employee.businessProfileId);
     const accrued = parseFloat(employee.accruedWages);
     const withdrawn = parseFloat(employee.withdrawnEarly);
     res.json({
@@ -245,8 +270,7 @@ router.get('/employees/my-earnings', wrap(async (req, res) => {
 router.post('/employees/my-ewa-request', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) throw new Error('You are not an active employee.');
     const svc = getServices(req);
@@ -274,7 +298,16 @@ router.post('/employees/my-ewa-request', wrap(async (req, res) => {
             message: 'clientRequestId is required for EWA withdrawals (send a stable UUID per withdrawal action).',
         });
     }
-    const result = await svc.employeeService.requestEWA(employee.id, req.body.amount, idempotencyKey);
+    // As an employee of that workplace: under the default context a worker who
+    // also owns a business was refused as "Employee not found."
+    const result = await asEmployee(req, employee, () => (
+        svc.employeeService.requestEWA(employee.id, req.body.amount, idempotencyKey)
+    ));
+    // The caller's own record, all but the kiosk PIN hash.
+    if (result.employee) {
+        const { pinCode: _pinCode, ...own } = result.employee;
+        result.employee = own;
+    }
     res.json({ success: true, ...result });
 }));
 
@@ -287,8 +320,7 @@ router.post('/employees/my-ewa-request', wrap(async (req, res) => {
 router.get('/employees/my-ewa-intents', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) throw new Error('You are not an active employee.');
     const svc = getServices(req);
@@ -300,8 +332,7 @@ router.get('/employees/my-ewa-intents', wrap(async (req, res) => {
 router.get('/employees/my-feedback', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) return res.json({ success: true, feedback: [] });
     const svc = getServices(req);
@@ -313,14 +344,40 @@ router.get('/employees/my-feedback', wrap(async (req, res) => {
 router.get('/employees/shifts/open', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) return res.json({ success: true, swaps: [] });
     const svc = getServices(req);
-    const swaps = await svc.shiftService.getShiftSwaps(employee.businessProfileId, { status: 'OPEN' });
+    // A swap waiting to be taken is PENDING (ShiftSwapStatus has no OPEN;
+    // asking for OPEN made this answer 400) and not yet claimed: a claimed
+    // swap stays PENDING until a manager decides, and is not open.
+    const swaps = await svc.shiftService.getOpenShiftSwaps({
+        businessProfileId: employee.businessProfileId,
+        employeeId: employee.id,
+        userId: req.user.id,
+    });
     res.json({ success: true, swaps });
 }));
+
+// GET /api/business-os/employees/my-shift-swaps — the swaps the caller asked for or offered to cover
+router.get('/employees/my-shift-swaps', wrap(async (req, res) => {
+    if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
+    const svc = getServices(req);
+    const swaps = await svc.shiftService.getUserShiftSwaps(req.user.id, requestedBusinessIdOf(req));
+    res.json({ success: true, swaps });
+}));
+
+// A worker acting on their own shifts acts as an employee of the workplace
+// their session resolves to, never as the owner of another business they may
+// also have (the request context prefers an owned business).
+function asEmployee(req, employee, fn) {
+    return runWithBusinessRequestContext({
+        userId: req.user.id,
+        businessProfileId: employee.businessProfileId,
+        isBusinessOwner: false,
+        isAdmin: false,
+    }, fn);
+}
 
 // POST /api/business-os/employees/shifts/:shiftId/clock-in — worker clocks themselves in
 router.post('/employees/shifts/:shiftId/clock-in', wrap(async (req, res) => {
@@ -357,17 +414,16 @@ router.post('/employees/shifts/:shiftId/clock-out', wrap(async (req, res) => {
 router.post('/employees/shifts/:shiftId/request-swap', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) throw new Error('You are not an active employee.');
     const svc = getServices(req);
-    const swap = await svc.shiftService.requestShiftSwap({
+    const swap = await asEmployee(req, employee, () => svc.shiftService.requestShiftSwap({
         businessProfileId: employee.businessProfileId,
         shiftId: req.params.shiftId,
         requestingEmployeeId: employee.id,
-        reason: req.body.reason,
-    });
+        reason: req.body?.reason,
+    }));
     res.status(201).json({ success: true, swap });
 }));
 
@@ -375,8 +431,7 @@ router.post('/employees/shifts/:shiftId/request-swap', wrap(async (req, res) => 
 router.post('/employees/time-off', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await prisma.businessEmployee.findFirst({
-        where: { userId: req.user.id, status: 'ACTIVE' },
+    const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) throw new Error('You are not an active employee.');
     const svc = getServices(req);
@@ -401,7 +456,7 @@ router.get('/employees', requirePermission('employees.view'), wrap(async (req, r
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const { role, status, search } = req.query;
-    const employees = await svc.employeeService.listEmployees(bpId, { role, status });
+    const employees = await svc.employeeService.listEmployees(bpId, { role, status }, { viewerPermissions: req.resolvedPermissions });
     res.json({ success: true, employees });
 }));
 
@@ -413,7 +468,7 @@ router.post('/employees', requirePermission('employees.create'), wrap(async (req
     // r26/P0-A — pass the authenticated actor context: the service enforces
     // the creation delegation ceiling against the actor's EFFECTIVE set
     // (server-derived; never req.body).
-    const creationActor = { id: req.user.id, permissions: req.resolvedPermissions || [] };
+    const creationActor = { id: req.user.id, permissions: req.resolvedPermissions || [], adminScoped: Boolean(req.adminBusinessScope && req.adminBusinessScope.businessProfileId === bpId) };
     const employee = await svc.employeeService.addEmployee({ ...req.body, businessProfileId: bpId }, { actor: creationActor });
     await logBusinessAudit(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'EMPLOYEE_CREATED', targetType: 'Employee', targetId: employee.id, metadata: { name: employee.fullName, email: employee.email, role: employee.role }, ipAddress: req.ip });
     res.status(201).json({ success: true, employee });
@@ -423,7 +478,7 @@ router.post('/employees', requirePermission('employees.create'), wrap(async (req
 router.get('/employees/:id', requirePermission('employees.view'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const employee = await svc.employeeService.getEmployee(req.params.id, bpId);
+    const employee = await svc.employeeService.getEmployee(req.params.id, bpId, { viewerPermissions: req.resolvedPermissions });
     res.json({ success: true, employee });
 }));
 
@@ -431,7 +486,9 @@ router.get('/employees/:id', requirePermission('employees.view'), wrap(async (re
 router.patch('/employees/:id', requirePermission('employees.update'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const employee = await svc.employeeService.updateEmployee(req.params.id, bpId, req.body);
+    // The actor decides who may change pay fields (never their own).
+    const actor = { id: req.user.id, permissions: req.resolvedPermissions || [] };
+    const employee = await svc.employeeService.updateEmployee(req.params.id, bpId, req.body, { actor });
     res.json({ success: true, employee });
 }));
 
@@ -440,7 +497,9 @@ router.delete('/employees/:id', requirePermission('employees.terminate'), wrap(a
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const { logBusinessAudit } = require('../utils/businessAudit');
-    await svc.employeeService.removeEmployee(req.params.id, bpId);
+    // The actor acts only on people within their own rights (never themselves).
+    const actor = { id: req.user.id, permissions: req.resolvedPermissions || [] };
+    await svc.employeeService.removeEmployee(req.params.id, bpId, undefined, { actor });
     await logBusinessAudit(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'EMPLOYEE_TERMINATED', targetType: 'Employee', targetId: req.params.id, metadata: {}, ipAddress: req.ip });
     res.status(200).json({ success: true });
 }));
@@ -454,7 +513,8 @@ router.delete('/employees/:id', requirePermission('employees.terminate'), wrap(a
 router.patch('/employees/:id/status', requirePermission('employees.terminate'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const employee = await svc.employeeService.updateStatus(req.params.id, bpId, req.body.status);
+    const actor = { id: req.user.id, permissions: req.resolvedPermissions || [] };
+    const employee = await svc.employeeService.updateStatus(req.params.id, bpId, req.body.status, { actor });
     const { logBusinessAudit } = require('../utils/businessAudit');
     await logBusinessAudit(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'EMPLOYEE_STATUS_CHANGED', targetType: 'Employee', targetId: req.params.id, metadata: { status: req.body.status }, ipAddress: req.ip });
     res.status(200).json({ success: true, employee });
@@ -513,7 +573,7 @@ router.post('/shifts', requirePermission('shifts.create'), wrap(async (req, res)
 }));
 
 // POST /api/business-os/shifts/rotation
-router.post('/shifts/rotation', requirePermission('shifts.create'), wrap(async (req, res) => {
+router.post('/shifts/rotation', requirePermission(['shifts.create', 'shifts.publish']), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const shifts = await svc.shiftService.createShiftRotation({ ...req.body, businessProfileId: bpId });
@@ -574,7 +634,11 @@ router.get('/shifts/team/upcoming', requirePermission('shifts.view'), wrap(async
 // GET /api/business-os/shifts/my-schedule
 router.get('/shifts/my-schedule', wrap(async (req, res) => {
     const svc = getServices(req);
-    const shifts = await svc.shiftService.getUserSchedule(req.user.id, req.query);
+    const requested = requestedBusinessIdOf(req);
+    const shifts = await svc.shiftService.getUserSchedule(req.user.id, {
+        ...req.query,
+        ...(requested ? { businessProfileId: requested } : {}),
+    });
     res.json({ success: true, shifts });
 }));
 
@@ -587,8 +651,20 @@ router.post('/shifts/swaps', wrap(async (req, res) => {
 }));
 
 router.post('/shifts/swaps/:id/claim', wrap(async (req, res) => {
+    if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
+    // The claimer is always the caller: an employee id in the body is ignored.
+    const employee = await findCurrentEmployment(getPrisma(req), req);
+    if (!employee) {
+        return res.status(403).json({ success: false, code: 'NOT_ACTIVE_EMPLOYEE', message: 'You are not an active employee at this business.' });
+    }
     const svc = getServices(req);
-    const swap = await svc.shiftService.claimShiftSwap({ swapId: req.params.id, ...req.body });
+    const swap = await asEmployee(req, employee, () => svc.shiftService.claimShiftSwap({
+        swapId: req.params.id,
+        claimingEmployeeId: employee.id,
+        claimingShiftId: req.body?.claimingShiftId,
+        expectedStartTime: req.body?.expectedStartTime,
+        expectedEndTime: req.body?.expectedEndTime,
+    }));
     res.json({ success: true, swap });
 }));
 
@@ -604,7 +680,9 @@ router.post('/shifts/swaps/:id/reject', requirePermission('shifts.approve_swap')
     res.json({ success: true, swap });
 }));
 
-router.get('/shifts/swaps', wrap(async (req, res) => {
+// Read like the other shift lists (GET /shifts, /shifts/team/*): it had no
+// permission check, so anyone at the business could list every swap.
+router.get('/shifts/swaps', requirePermission('shifts.view'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const swaps = await svc.shiftService.getShiftSwaps(bpId, req.query);
@@ -618,14 +696,49 @@ router.get('/shifts/swaps', wrap(async (req, res) => {
 router.get('/time-off', requirePermission('shifts.view'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const requests = await svc.timeOffService.getTimeOffRequests(bpId, req.query);
+    const requests = await svc.timeOffService.getTimeOffRequests(bpId, req.query, {
+        viewer: { userId: req.user.id, permissions: req.resolvedPermissions || [] },
+    });
     res.json({ success: true, requests });
 }));
 
-router.post('/time-off', wrap(async (req, res) => {
+// Who a time-off request is for. It had no permission check and took the
+// employee from the body, so any member of staff could file leave for any
+// colleague. A member of staff files for themselves (their own active staff
+// record here); filing for someone else needs the right to decide time off
+// (shifts.approve_timeoff, checked by requirePermission, so the owner and a
+// full-access admin looking in may too).
+const timeOffFor = async (req, res, next) => {
+    try {
+        const bpId = await getBusinessProfileId(req);
+        const own = bpId
+            ? await getPrisma(req).businessEmployee.findFirst({
+                where: { businessProfileId: bpId, userId: req.user.id, status: 'ACTIVE' },
+                select: { id: true },
+            })
+            : null;
+        const named = req.body && req.body.employeeId ? String(req.body.employeeId) : null;
+        if (own && (!named || named === own.id)) {
+            req.timeOffEmployeeId = own.id;
+            return next();
+        }
+        if (!named) {
+            return res.status(403).json({ success: false, code: 'TIME_OFF_NOT_STAFF', message: 'You can request time off only as a member of staff of this business.' });
+        }
+        return requirePermission('shifts.approve_timeoff')(req, res, () => {
+            req.timeOffEmployeeId = named;
+            next();
+        });
+    } catch (err) {
+        logger.error({ err }, '[BusinessOS] time-off filer');
+        return res.status(500).json({ success: false, message: 'We could not check who this request is for. Try again.' });
+    }
+};
+
+router.post('/time-off', timeOffFor, wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const request = await svc.timeOffService.requestTimeOff({ ...req.body, businessProfileId: bpId });
+    const request = await svc.timeOffService.requestTimeOff({ ...req.body, employeeId: req.timeOffEmployeeId, businessProfileId: bpId });
     res.status(201).json({ success: true, request });
 }));
 
@@ -643,7 +756,7 @@ router.post('/time-off/:id/reject', requirePermission('shifts.approve_timeoff'),
 
 router.get('/time-off/my-requests', wrap(async (req, res) => {
     const svc = getServices(req);
-    const requests = await svc.timeOffService.getUserTimeOffRequests(req.user.id);
+    const requests = await svc.timeOffService.getUserTimeOffRequests(req.user.id, requestedBusinessIdOf(req));
     res.json({ success: true, requests });
 }));
 
@@ -864,26 +977,28 @@ router.post('/hotel/housekeeping/:id/assign', requirePermission('hotel.housekeep
 router.patch('/hotel/housekeeping/:id/checklist', requirePermission('hotel.housekeeping.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const task = await svc.hotelOpsService.updateChecklist(req.params.id, req.body.itemIndex, req.body.done, bpId);
+    const task = await svc.hotelOpsService.updateChecklist(req.params.id, req.body?.itemIndex, req.body?.done, bpId, req.user.id);
     res.json({ success: true, task });
 }));
 
 router.post('/hotel/housekeeping/:id/complete', requirePermission('hotel.housekeeping.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const task = await svc.hotelOpsService.completeHousekeeping(req.params.id, req.body, bpId);
+    const task = await hotelStaff.completeTask(svc.prisma, {
+        taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, notes: req.body?.notes, photoProofUrl: req.body?.photoProofUrl,
+    });
     res.json({ success: true, task });
 }));
 
 router.post('/hotel/housekeeping/:id/inspect', requirePermission('hotel.housekeeping.inspect'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const task = await svc.hotelOpsService.inspectHousekeeping(req.params.id, req.body, bpId);
+    const task = await svc.hotelOpsService.inspectCompletedTask(req.params.id, req.body, bpId);
     res.json({ success: true, task });
 }));
 
 // Front Desk
-router.get('/hotel/front-desk', requirePermission('hotel.front_desk.manage'), wrap(async (req, res) => {
+router.get('/hotel/front-desk', requirePermission(['hotel.front_desk.manage', 'hotel.guests.view']), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const overview = await svc.hotelOpsService.getFrontDeskOverview(bpId, req.query.date);
@@ -1008,7 +1123,9 @@ router.post('/hotel/housekeeping', requirePermission('hotel.housekeeping.manage'
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     const { roomId, taskType, priority, notes, checklistItems } = req.body;
-    const room = await prisma.hotelRoom.findFirst({ where: { id: roomId, businessProfileId }, select: { id: true } });
+    // The business is bpId; `businessProfileId` was never declared here, so
+    // every create answered 400 "businessProfileId is not defined".
+    const room = await prisma.hotelRoom.findFirst({ where: { id: roomId, businessProfileId: bpId }, select: { id: true } });
     if (!room) return res.status(404).json({ success: false, message: 'Room not found' });
     const task = await prisma.hotelHousekeepingTask.create({
         data: {
@@ -1025,17 +1142,32 @@ router.post('/hotel/housekeeping', requirePermission('hotel.housekeeping.manage'
 }));
 
 
-router.get('/restaurant/kds', requirePermission('restaurant.kitchen.view'), wrap(async (req, res) => {
+// The board: kitchen staff, and waiters (who confirm PENDING tickets and take
+// READY ones from the pass).
+router.get('/restaurant/kds', requirePermission(['restaurant.kitchen.view', 'restaurant.dinein.manage']), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const board = await svc.restaurantOpsService.getKDSBoard(bpId, req.query);
     res.json({ success: true, board });
 }));
 
+// A ticket from a dine-in tab sends { dineInTabId, items?: [{ tabItemId,
+// quantity?, modifiers?, station? }] }; no items sends every tab line not yet
+// in the kitchen. Its refusals carry a code (TAB_NOT_FOUND, TAB_NOT_OPEN,
+// TAB_LOCATION_MISMATCH, TAB_TABLE_MISMATCH, TAB_ITEM_NOT_ON_TAB,
+// TAB_ITEM_ALREADY_SENT, NOTHING_TO_SEND, INVALID_INPUT).
 router.post('/restaurant/kds', requirePermission('restaurant.kitchen.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const order = await svc.restaurantOpsService.createKitchenOrder({ ...req.body, businessProfileId: bpId });
+    let order;
+    try {
+        order = await svc.restaurantOpsService.createKitchenOrder({ ...req.body, businessProfileId: bpId, actorId: req.user.id });
+    } catch (err) {
+        if (err.code && err.statusCode) {
+            return res.status(err.statusCode).json({ success: false, code: err.code, message: err.message });
+        }
+        throw err;
+    }
     res.status(201).json({ success: true, order });
 }));
 
@@ -1072,6 +1204,111 @@ router.post('/restaurant/kds/:id/assign-chef', requirePermission('restaurant.kit
     const bpId = await getBusinessProfileId(req);
     const order = await svc.restaurantOpsService.assignChef(req.params.id, req.body.employeeId, bpId);
     res.json({ success: true, order });
+}));
+
+// ── Kitchen routing, the hold, the pass (kitchenRoutingService) ──────────────
+// Owner decision 7 Dec 2026: a restaurant sends dishes straight to the kitchen
+// (AUTO) or waits for a waiter (CONFIRM), and the pass can hold the kitchen in
+// a rush and release the queue. Events: docs/live-events.md.
+const kitchenRouting = require('../services/businessOS/kitchenRoutingService');
+
+router.get('/restaurant/kitchen/settings', requirePermission(['restaurant.kitchen.view', 'restaurant.dinein.manage', 'settings.manage']), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const settings = await kitchenRouting.getSettings(getPrisma(req), bpId, { locationId: req.query.locationId });
+    res.json({ success: true, settings });
+}));
+
+router.put('/restaurant/kitchen/settings', requirePermission('settings.manage'), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const settings = await kitchenRouting.setRouting(getPrisma(req), bpId, req.body?.kitchenRouting);
+    await audit(getPrisma(req), {
+        actorId: req.user.id, actorName: req.user.username || null, action: 'KITCHEN_ROUTING_SET',
+        targetType: 'BUSINESS', targetId: bpId, metadata: { kitchenRouting: settings.kitchenRouting }, ipAddress: req.ip,
+    });
+    res.json({ success: true, settings });
+}));
+
+router.post('/restaurant/kitchen/hold', requirePermission('restaurant.kitchen.manage'), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const result = await kitchenRouting.setHold(getPrisma(req), bpId, {
+        on: req.body?.on,
+        locationId: req.body?.locationId,
+        releaseQueued: req.body?.releaseQueued,
+        actorId: req.user.id,
+    });
+    await audit(getPrisma(req), {
+        actorId: req.user.id, actorName: req.user.username || null, action: req.body.on ? 'KITCHEN_HOLD_ON' : 'KITCHEN_HOLD_OFF',
+        targetType: 'BUSINESS', targetId: bpId, metadata: { locationId: req.body?.locationId || null, released: result.released.length }, ipAddress: req.ip,
+    });
+    res.json({ success: true, ...result });
+}));
+
+router.post('/restaurant/kitchen/release', requirePermission('restaurant.kitchen.manage'), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const result = await kitchenRouting.release(getPrisma(req), bpId, {
+        orderIds: req.body?.orderIds,
+        locationId: req.body?.locationId,
+        actorId: req.user.id,
+    });
+    res.json({ success: true, ...result });
+}));
+
+router.post('/restaurant/kds/confirm-tab', requirePermission(['restaurant.dinein.manage', 'restaurant.kitchen.manage']), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const tabId = req.body?.dineInTabId;
+    if (typeof tabId !== 'string' || !tabId) {
+        return res.status(400).json({ success: false, code: 'INVALID_INPUT', message: 'dineInTabId is required.' });
+    }
+    const { tickets } = await kitchenRouting.confirm(getPrisma(req), bpId, { dineInTabId: tabId, actorId: req.user.id });
+    res.json({ success: true, confirmed: tickets });
+}));
+
+router.post('/restaurant/kds/:id/confirm', requirePermission(['restaurant.dinein.manage', 'restaurant.kitchen.manage']), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const order = await kitchenRouting.confirmOne(getPrisma(req), bpId, req.params.id, req.user.id);
+    res.json({ success: true, order });
+}));
+
+router.post('/restaurant/kds/:id/decline', requirePermission(['restaurant.dinein.manage', 'restaurant.kitchen.manage']), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const result = await kitchenRouting.decline(getPrisma(req), bpId, req.params.id);
+    res.json({ success: true, ...result });
+}));
+
+// The pass hands a READY ticket to the floor.
+router.post('/restaurant/kds/:id/served', requirePermission(['restaurant.dinein.manage', 'restaurant.kitchen.manage']), wrap(async (req, res) => {
+    const svc = getServices(req);
+    const bpId = await getBusinessProfileId(req);
+    const current = await getPrisma(req).kitchenOrder.findFirst({ where: { id: req.params.id, businessProfileId: bpId }, select: { status: true } });
+    if (!current) return res.status(404).json({ success: false, code: 'NOT_FOUND', message: 'Kitchen order not found.' });
+    if (current.status !== 'READY' && current.status !== 'SERVED') {
+        return res.status(409).json({ success: false, code: 'NOT_READY', message: 'Only a ticket on the pass (ready) can be served.' });
+    }
+    await svc.restaurantOpsService.updateOrderStatus(req.params.id, 'SERVED', bpId);
+    const [order] = await kitchenRouting.loadTickets(getPrisma(req), [req.params.id]);
+    res.json({ success: true, order });
+}));
+
+// The kitchen has run out: cancel that line and sell the dish out at once.
+router.post('/restaurant/kds/:id/items/:itemId/out', requirePermission(['restaurant.kitchen.manage', 'restaurant.menu.manage']), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const result = await kitchenRouting.markItemOut(getPrisma(req), bpId, req.params.id, req.params.itemId);
+    res.json({ success: true, ...result });
+}));
+
+// A menu section's kitchen station (GRILL, DRINKS, ...); null clears it.
+router.patch('/restaurant/sections/:id/station', requirePermission('restaurant.menu.manage'), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    const station = kitchenRouting.normalizeStation(req.body?.station ?? null);
+    const prisma = getPrisma(req);
+    const found = await prisma.catalogSection.findFirst({ where: { id: req.params.id, businessProfileId: bpId }, select: { id: true } });
+    if (!found) return res.status(404).json({ success: false, code: 'NOT_FOUND', message: 'Section not found.' });
+    const section = await prisma.catalogSection.update({
+        where: { id: found.id },
+        data: { station },
+        select: { id: true, name: true, station: true },
+    });
+    res.json({ success: true, section });
 }));
 
 router.get('/restaurant/kds/stats', requirePermission('restaurant.kitchen.view'), wrap(async (req, res) => {
@@ -1141,25 +1378,23 @@ router.patch('/restaurant/tables/:id/status', requirePermission('restaurant.tabl
             await tx.dineInTab.update({ where: { id: activeTab.id }, data: { status } });
             return status;
         }
-        // No active tab — create one with this status. The guest walk-in
-        // customer must exist; it is resolved INSIDE the transaction.
-        const guestUser = await tx.user.findFirst({
-            where: { email: 'guest-walkin@azaman.azm' },
-            select: { id: true },
-        });
-        if (!guestUser) {
-            throw Object.assign(
-                new Error('No active tab found and no guest user available. Open a tab first.'),
-                { status: 400 }
-            );
-        }
+        // No active tab — create one with this status. It belongs to no
+        // customer account (it used to borrow a shared "guest-walkin" user,
+        // which only worked if that account existed and gave that account every
+        // walk-in's tab), is labelled with the table, and is in cedis like every
+        // walk-in tab. NOTE: this route stores the TABLE's state (SEATED,
+        // ORDERED, ...) in the tab's status, and only an OPEN tab takes lines
+        // or a cash close; a tab created here cannot be served until that is
+        // separated. Open a serviceable walk-in tab with POST /api/dine-in/tabs.
         try {
             await tx.dineInTab.create({
                 data: {
                     businessProfileId: bpId,
                     locationId: table.locationId,
                     tableId: table.id,
-                    customerId: guestUser.id,
+                    customerId: null,
+                    guestLabel: (String(table.label || '').trim() || 'Walk-in').slice(0, 100),
+                    currency: 'GHS',
                     status,
                 },
             });
@@ -1280,6 +1515,52 @@ router.delete('/restaurant/waitlist/:id', requirePermission('restaurant.tables.m
     res.json({ success: true });
 }));
 
+// ── Table QR codes (table QR dine-in) ─────────────────────────────────────────
+// The code printed on a table encodes https://azaman.app/t/<token>; a customer
+// who scans it opens or rejoins their tab there when the business has switched
+// on selfServiceDineIn (POST /api/dine-in/tables/:token/join). The token is
+// random, stored on the table, and issued on the first read here.
+
+// GET /api/business-os/restaurant/tables/:id/qr — { tableId, label, token, url }
+router.get('/restaurant/tables/:id/qr', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
+    const tableScan = require('../services/dineInTableScanService');
+    const bpId = await getBusinessProfileId(req);
+    try {
+        const qr = await tableScan.getTableQr(getPrisma(req), { businessProfileId: bpId, tableId: req.params.id });
+        return res.json({ success: true, qr });
+    } catch (err) {
+        if (!err.httpStatus) throw err;
+        return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+    }
+}));
+
+// POST /api/business-os/restaurant/tables/:id/qr/rotate — a new token; the
+// code printed before stops working at once. A tab already open at the table
+// is not touched.
+router.post('/restaurant/tables/:id/qr/rotate', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
+    const tableScan = require('../services/dineInTableScanService');
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    let qr;
+    try {
+        qr = await tableScan.rotateTableQr(prisma, { businessProfileId: bpId, tableId: req.params.id });
+    } catch (err) {
+        if (!err.httpStatus) throw err;
+        return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+    }
+    // Who retired a printed code, and when. The token itself is not logged.
+    await audit(prisma, {
+        actorId: req.user?.id || null,
+        actorName: req.user?.username || null,
+        action: 'TABLE_QR_ROTATED',
+        targetType: 'BUSINESS_TABLE',
+        targetId: qr.tableId,
+        metadata: { businessProfileId: bpId, previousTokenRetired: qr.previousTokenRetired },
+        ipAddress: req.ip,
+    });
+    return res.json({ success: true, qr });
+}));
+
 // ── Table metadata / floor plan (Module 04) ───────────────────────────────────
 
 // PATCH /api/business-os/restaurant/tables/:id/metadata — update table floor-plan metadata
@@ -1300,21 +1581,41 @@ router.patch('/restaurant/tables/:id/metadata', requirePermission('restaurant.ta
 
 // ── Catalog section reorder (Module 04) ───────────────────────────────────────
 
-// PATCH /api/business-os/restaurant/sections/reorder — reorder catalog sections
-router.patch('/restaurant/sections/reorder', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { orderedIds } = req.body;
-    if (!Array.isArray(orderedIds)) return res.status(400).json({ success: false, message: 'orderedIds must be an array' });
+// Arranging the catalogue's sections is arranging the menu or the shop's
+// shelves: the menu or retail right, not the floor plan's. The old floor-plan
+// right is still accepted so nobody who could do it before loses it.
+// The rights are written inline on each route (not a shared constant) so the
+// route-coverage guards (__tests__/module01-route-coverage.test.js) can read
+// them: arranging takes the menu, retail or floor-plan right; featuring a
+// shelf takes the menu, retail or storefront right.
 
-    for (let i = 0; i < orderedIds.length; i++) {
-        await prisma.catalogSection.updateMany({
-            where: { id: orderedIds[i], businessProfileId: bpId },
-            data: { displayOrder: i },
-        });
-    }
-    res.json({ success: true });
-}))
+// PATCH /api/business-os/restaurant/sections/reorder (the menu) and
+// PATCH /api/business-os/catalog/sections/reorder (the shop's shelves):
+// { orderedIds }. Every id must be the business's (404 SECTION_NOT_FOUND
+// names the others); sections left out follow in their current order; all
+// in one transaction.
+const arrangeSectionsHandler = wrap(async (req, res) => {
+    const out = await require('../services/shopShelvesService').arrangeSections(getPrisma(req), {
+        businessProfileId: await getBusinessProfileId(req),
+        orderedIds: req.body?.orderedIds,
+    });
+    if (out.status !== 200) return res.status(out.status).json({ success: false, code: out.code, message: out.message, sectionIds: out.sectionIds });
+    return res.json(out.body);
+});
+router.patch('/restaurant/sections/reorder', requirePermission(['restaurant.menu.manage', 'retail.manage', 'restaurant.tables.manage']), arrangeSectionsHandler);
+router.patch('/catalog/sections/reorder', requirePermission(['restaurant.menu.manage', 'retail.manage', 'restaurant.tables.manage']), arrangeSectionsHandler);
+
+// PATCH /api/business-os/catalog/sections/:id/featured { featured } — the
+// shop's featured shelf, shown first on the store page. At most one.
+router.patch('/catalog/sections/:id/featured', requirePermission(['restaurant.menu.manage', 'retail.manage', 'storefront.manage']), wrap(async (req, res) => {
+    const out = await require('../services/shopShelvesService').featureSection(getPrisma(req), {
+        businessProfileId: await getBusinessProfileId(req),
+        sectionId: req.params.id,
+        featured: req.body?.featured,
+    });
+    if (out.status !== 200) return res.status(out.status).json({ success: false, code: out.code, message: out.message });
+    return res.json(out.body);
+}));
 
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1345,7 +1646,12 @@ router.patch('/transit/drivers/:id/status', requirePermission('transit.drivers.m
 
 router.get('/transit/drivers/my-schedule', wrap(async (req, res) => {
     const svc = getServices(req);
-    const schedule = await svc.transitOpsService.getDriverSchedule(req.user.id, req.query);
+    const requested = requestedBusinessIdOf(req);
+    // A header that is sent but unusable is refused, never read as "no header".
+    if (req.headers[BUSINESS_HEADER] !== undefined && !/^[A-Za-z0-9_-]+$/.test(requested || '')) {
+        return res.status(400).json({ success: false, code: 'INVALID_BUSINESS', message: 'The selected workplace is not valid.' });
+    }
+    const schedule = await svc.transitOpsService.getDriverSchedule(req.user.id, req.query, { businessProfileId: requested });
     res.json({ success: true, schedule });
 }));
 
@@ -1355,6 +1661,13 @@ router.get('/transit/fleet', requirePermission('transit.fleet.view'), wrap(async
     const bpId = await getBusinessProfileId(req);
     const fleet = await svc.transitOpsService.getFleetOverview(bpId);
     res.json({ success: true, fleet });
+}));
+
+router.put('/transit/vehicles/:id/seat-map', requirePermission('transit.fleet.manage'), wrap(async (req, res) => {
+    const svc = getServices(req);
+    const bpId = await getBusinessProfileId(req);
+    const seatMap = await svc.transitOpsService.saveSeatMap(req.params.id, req.body || {}, bpId);
+    res.json({ success: true, seatMap });
 }));
 
 router.post('/transit/fleet', requirePermission('transit.fleet.manage'), wrap(async (req, res) => {
@@ -1377,6 +1690,20 @@ router.post('/transit/fleet/maintenance', requirePermission('transit.maintenance
     const record = await svc.transitOpsService.createMaintenanceRecord({ ...req.body, businessProfileId: bpId });
     res.status(201).json({ success: true, record });
 }));
+
+require('./repairReceiptRoutes')(router, requirePermission, getBusinessProfileId, getPrisma);
+const repairJournal = require('../services/businessOS/repairJournal');
+const journalRoute = (write) => wrap(async (req, res) => {
+    if (req.adminBusinessScope) return res.status(403).json({ success: false, message: 'Use a workplace account.' });
+    const businessId = await getBusinessProfileId(req);
+    const journal = await repairJournal(getPrisma(req), {
+        businessId, recordId: req.params.id, user: req.user, command: write ? (req.body || {}) : null,
+    });
+    res.set('Cache-Control', 'private, no-store');
+    res.json({ success: true, journal });
+});
+router.get('/transit/fleet/maintenance/:id/journal', requirePermission('transit.maintenance.manage'), journalRoute(false));
+router.post('/transit/fleet/maintenance/:id/journal', requirePermission('transit.maintenance.manage'), journalRoute(true));
 
 router.patch('/transit/fleet/maintenance/:id', requirePermission('transit.maintenance.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
@@ -1404,8 +1731,15 @@ router.get('/transit/manifests', requirePermission('transit.manifests.view'), wr
 router.post('/transit/manifests/board', requirePermission('transit.manifests.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const result = await svc.transitOpsService.boardPassenger(req.body.reservationId, bpId);
-    res.json({ success: true, result });
+    const result = await svc.transitOpsService.boardPassenger({
+        bookingId: req.body && req.body.bookingId,
+        azamanId: req.body && req.body.azamanId,
+        actorUserId: req.user.id,
+    }, bpId);
+    // The passenger hears at once (best effort): a boarding that was not them
+    // is reported before the held fare is released.
+    await require('../controllers/transitController')._noticeIdCheckBoarding(req.app, result);
+    res.json({ success: true, ...result });
 }));
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1419,11 +1753,29 @@ router.get('/feedback', requirePermission('feedback.view'), wrap(async (req, res
     res.json({ success: true, summary });
 }));
 
+// Feedback is given in the caller's own name: the giver is the caller's own
+// active staff record in this business. It was req.body.fromEmployeeId, so
+// anyone with feedback.give could file feedback as a colleague. A body
+// naming someone else is refused; a caller with no staff record here (the
+// owner, an admin looking in) cannot give staff feedback, since a giver must
+// be a member of staff (EmployeeFeedback.giverEmployeeId). isAnonymous (true or
+// false, false when left out) keeps that name out of every answer.
 router.post('/feedback', requirePermission('feedback.give'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const feedback = await svc.feedbackService.createFeedback({ ...req.body, businessProfileId: bpId });
-    res.status(201).json({ success: true, feedback });
+    const own = await svc.prisma.businessEmployee.findFirst({
+        where: { businessProfileId: bpId, userId: req.user.id, status: 'ACTIVE' },
+        select: { id: true },
+    });
+    if (!own) {
+        return res.status(403).json({ success: false, code: 'FEEDBACK_GIVER_NOT_STAFF', message: 'Feedback is given in your own name as a member of staff, and you have no active staff record in this business.' });
+    }
+    const named = req.body && req.body.fromEmployeeId;
+    if (named && String(named) !== own.id) {
+        return res.status(403).json({ success: false, code: 'FEEDBACK_GIVER_NOT_YOU', message: 'You can only give feedback as yourself.' });
+    }
+    const feedback = await svc.feedbackService.createFeedback({ ...req.body, fromEmployeeId: own.id, businessProfileId: bpId });
+    res.status(201).json({ success: true, feedback: withoutHiddenGiver(feedback) });
 }));
 
 router.get('/feedback/for/:employeeId', requirePermission('feedback.view'), wrap(async (req, res) => {
@@ -1436,7 +1788,7 @@ router.get('/feedback/for/:employeeId', requirePermission('feedback.view'), wrap
 router.get('/feedback/by/:employeeId', requirePermission('feedback.view'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const feedback = await svc.feedbackService.getFeedbackByEmployee(req.params.employeeId, bpId);
+    const feedback = await svc.feedbackService.getFeedbackByEmployee(req.params.employeeId, bpId, req.user.id);
     res.json({ success: true, feedback });
 }));
 
@@ -1471,8 +1823,26 @@ router.post('/transit/cargo', requirePermission('transit.cargo.manage'), wrap(as
     const bpId = await getBusinessProfileId(req);
     const {
         transitTripId, senderName, senderPhone, receiverName, receiverPhone,
-        receiverAddress, description, weightKg, priceUsdc, fragile, notes,
+        receiverAddress, description, weightKg, priceUsdc, priceGhs, fragile, notes,
     } = req.body;
+    // Cedi first: a parcel's price is entered in cedis (priceGhs). priceUsdc is
+    // the legacy figure and is only stored when sent; nothing is converted.
+    const { parseCediAmount, isSent } = require('../services/cediAmount');
+    let parcelPriceGhs = null;
+    if (isSent(priceGhs)) {
+        try {
+            parcelPriceGhs = parseCediAmount(priceGhs, 'The parcel price', { allowZero: true });
+        } catch (e) {
+            return res.status(400).json({ success: false, code: e.code, message: e.message });
+        }
+    }
+    const legacyUsdc = isSent(priceUsdc) ? parseFloat(priceUsdc) : null;
+    if (legacyUsdc !== null && !Number.isFinite(legacyUsdc)) {
+        return res.status(400).json({ success: false, message: 'priceUsdc must be a number' });
+    }
+    if (parcelPriceGhs === null && legacyUsdc === null) {
+        return res.status(400).json({ success: false, code: 'CEDI_AMOUNT_INVALID', message: 'The parcel price is required, in cedis.' });
+    }
     const trip = await prisma.transitTrip.findFirst({
         where: { id: transitTripId, businessProfileId: bpId },
     });
@@ -1482,10 +1852,34 @@ router.post('/transit/cargo', requirePermission('transit.cargo.manage'), wrap(as
             transitTripId, businessProfileId: bpId,
             senderName, senderPhone, receiverName, receiverPhone,
             receiverAddress, description,
-            weightKg: parseFloat(weightKg), priceUsdc: parseFloat(priceUsdc),
+            weightKg: parseFloat(weightKg), priceUsdc: legacyUsdc, priceGhs: parcelPriceGhs,
             fragile: fragile === true || fragile === 'true', notes,
         },
     });
+    res.json({ success: true, parcel });
+}));
+
+// PATCH /api/business-os/transit/cargo/:id — set the parcel's price in cedis
+// (also clears the dash on a parcel entered before cedi prices).
+router.patch('/transit/cargo/:id', requirePermission('transit.cargo.manage'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const { parseCediAmount, isSent } = require('../services/cediAmount');
+    if (!isSent(req.body.priceGhs)) {
+        return res.status(400).json({ success: false, code: 'CEDI_AMOUNT_INVALID', message: 'priceGhs is required.' });
+    }
+    let priceGhs;
+    try {
+        priceGhs = parseCediAmount(req.body.priceGhs, 'The parcel price', { allowZero: true });
+    } catch (e) {
+        return res.status(400).json({ success: false, code: e.code, message: e.message });
+    }
+    const result = await prisma.cargoParcel.updateMany({
+        where: { id: req.params.id, businessProfileId: bpId },
+        data: { priceGhs },
+    });
+    if (!result.count) return res.status(404).json({ success: false, message: 'Parcel not found' });
+    const parcel = await prisma.cargoParcel.findFirst({ where: { id: req.params.id, businessProfileId: bpId } });
     res.json({ success: true, parcel });
 }));
 
@@ -1524,16 +1918,21 @@ router.delete('/transit/cargo/:id', requirePermission('transit.cargo.manage'), w
 router.post('/transit/irops/reassign', requirePermission('transit.trips.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    const { sourceTripId, targetVehicleId, reason } = req.body;
+    const { sourceTripId, targetVehicleId, reason, departureAt } = req.body;
     if (!sourceTripId || !targetVehicleId) {
         return res.status(400).json({ success: false, message: 'sourceTripId and targetVehicleId are required' });
     }
+    // The moved passengers' boarding windows and payout holds follow this
+    // departure: it may not be in the past.
+    if (departureAt !== undefined && departureAt !== null) {
+        const at = new Date(departureAt);
+        if (Number.isNaN(at.getTime()) || at.getTime() < Date.now() - 5 * 60 * 1000) {
+            return res.status(400).json({ success: false, code: 'DEPARTURE_IN_PAST', message: 'departureAt must be a valid time that has not passed.' });
+        }
+    }
     const sourceTrip = await prisma.transitTrip.findFirst({
         where: { id: sourceTripId, businessProfileId: bpId },
-        include: {
-            bookings: { where: { status: { in: ['CONFIRMED'] } } },
-            cargoParcels: { where: { status: { in: ['PENDING', 'LOADED'] } } },
-        },
+        select: { id: true },
     });
     if (!sourceTrip) return res.status(404).json({ success: false, message: 'Source trip not found' });
     const targetVehicle = await prisma.transitVehicle.findFirst({
@@ -1541,45 +1940,53 @@ router.post('/transit/irops/reassign', requirePermission('transit.trips.manage')
     });
     if (!targetVehicle) return res.status(404).json({ success: false, message: 'Target vehicle not found or not active' });
 
-    const result = await prisma.$transaction(async (tx) => {
-        const newTrip = await tx.transitTrip.create({
-            data: {
-                businessProfileId: bpId, vehicleId: targetVehicleId,
-                routeName: `${sourceTrip.routeName} [REPLACEMENT]`,
-                origin: sourceTrip.origin, destination: sourceTrip.destination,
-                departureAt: new Date(), fareUsdc: sourceTrip.fareUsdc,
-                availableSeats: targetVehicle.capacity ?? sourceTrip.availableSeats,
-                status: 'ACTIVE',
-            },
-        });
-        await tx.transitTrip.update({
-            where: { id: sourceTripId },
-            data: { status: 'CANCELLED' },
-        });
-        let passengerCount = 0;
-        if (sourceTrip.bookings.length > 0) {
-            const moved = await tx.transitBooking.updateMany({
-                where: { tripId: sourceTripId, status: { in: ['CONFIRMED'] } },
-                data: { tripId: newTrip.id },
-            });
-            passengerCount = moved.count;
+    // Seats, bookings (PENDING, CONFIRMED and boarded), vehicle, departures,
+    // escrows, cargo and both seat counters move together, or nothing does
+    // (services/transitTripReassign documents every rule).
+    const { reassignTripTx } = require('../services/transitTripReassign');
+    let result;
+    try {
+        result = await prisma.$transaction((tx) => reassignTripTx(tx, {
+            businessProfileId: bpId, sourceTripId, targetVehicle, departureAt, reason,
+        }));
+    } catch (err) {
+        if (err && err.code && err.httpStatus) {
+            return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message, ...(err.detail ? { detail: err.detail } : {}) });
         }
-        let cargoCount = 0;
-        if (sourceTrip.cargoParcels.length > 0) {
-            const movedCargo = await tx.cargoParcel.updateMany({
-                where: { transitTripId: sourceTripId, status: { in: ['PENDING', 'LOADED'] } },
-                data: { transitTripId: newTrip.id },
-            });
-            cargoCount = movedCargo.count;
-        }
-        return { newTrip, passengerCount, cargoCount };
-    });
+        throw err;
+    }
 
+    // After the commit: every moved passenger is told the coach changed, their
+    // seat (if it moved), the departure, and that they may cancel with
+    // everything back. Never rolls the reassignment back.
+    let told = null;
+    try {
+        const seatMoves = new Map(result.seatChanges.map((c) => [c.bookingId, c]));
+        const plate = targetVehicle.licensePlate ? ` (${targetVehicle.licensePlate})` : '';
+        const when = new Date(result.newTrip.departureAt).toISOString().slice(11, 16);
+        told = await require('../services/transitPassengerNotice').notifyTripPassengers(prisma, {
+            tripId: result.newTrip.id,
+            title: 'Your coach has changed',
+            action: 'TRANSIT_TRIP_REASSIGNED',
+            extra: { fromTripId: sourceTripId, newTripId: result.newTrip.id, departureAt: result.newTrip.departureAt, ...(reason ? { reason: String(reason).slice(0, 200) } : {}) },
+            bodyFor: (b) => require('../services/transitPassengerNotice').reassignedBody(b, {
+                trip: result.newTrip, plate, when, moved: seatMoves.get(b.id),
+            }),
+        });
+    } catch (err) {
+        logger.warn({ err: err.message, newTripId: result.newTrip.id }, '[irops/reassign] passenger notice failed');
+    }
     res.json({
         success: true,
+        passengersTold: told ? told.told : null,
+        // Counter tickets without the app: told by SMS, or not reachable.
+        passengersToldBySms: told ? (told.bySms || 0) : null,
+        passengersNotReached: told ? (told.notReached || 0) : null,
         message: `Reassigned ${result.passengerCount} passengers and ${result.cargoCount} cargo items to replacement vehicle`,
         newTripId: result.newTrip.id,
         passengerCount: result.passengerCount, cargoCount: result.cargoCount,
+        // Passengers who now sit somewhere else, so the operator can tell them.
+        seatChanges: result.seatChanges,
     });
 }));
 
@@ -1602,6 +2009,15 @@ router.get('/transit/routes', requirePermission('transit.trips.view'), wrap(asyn
 router.post('/transit/routes', requirePermission('transit.trips.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
+    // Cedi first: a route's fare is entered in cedis (typicalFareGhs).
+    let typicalFareGhs = null;
+    if (req.body.typicalFareGhs != null && req.body.typicalFareGhs !== '') {
+        try {
+            typicalFareGhs = require('../services/transitFares').parseFareGhs(req.body.typicalFareGhs, 'The route fare');
+        } catch (e) {
+            return res.status(400).json({ success: false, code: e.code, message: e.message });
+        }
+    }
     const tpl = await prisma.transitRouteTemplate.create({
         data: {
             businessProfileId: bpId,
@@ -1609,6 +2025,7 @@ router.post('/transit/routes', requirePermission('transit.trips.manage'), wrap(a
             origin: req.body.origin,
             destination: req.body.destination,
             typicalFareUsdc: req.body.typicalFareUsdc || 0,
+            typicalFareGhs,
             typicalDurationMins: req.body.typicalDurationMins || null,
             vehicleId: req.body.vehicleId || null,
             defaultDepartureTimes: req.body.defaultDepartureTimes || null,
@@ -1644,32 +2061,373 @@ router.post('/transit/routes/generate-trips', requirePermission('transit.trips.m
         where: { id: templateId, businessProfileId: bpId },
     });
     if (!tpl) return res.status(404).json({ success: false, message: 'Route template not found' });
-    const start = new Date(startDate);
-    const days = daysAhead || 30;
+    // A trip needs a coach: a template without one cannot make trips.
+    if (!tpl.vehicleId) {
+        return res.status(409).json({ success: false, code: 'TEMPLATE_NO_VEHICLE', message: 'Pick a vehicle for this route first, then make its trips.' });
+    }
+    if (tpl.typicalFareGhs == null && !(Number(tpl.typicalFareUsdc) > 0)) {
+        return res.status(409).json({ success: false, code: 'TEMPLATE_NO_FARE', message: 'Set this route fare in cedis first, then make its trips.' });
+    }
+    // Days are Ghana days (UTC all year): times are HH:MM in Accra.
+    const start = /^\d{4}-\d{2}-\d{2}$/.test(String(startDate)) ? new Date(`${startDate}T00:00:00.000Z`) : new Date(startDate);
+    if (Number.isNaN(start.getTime())) return res.status(400).json({ success: false, code: 'DATE_INVALID', message: 'startDate is not a valid day.' });
+    const days = Math.min(Math.max(parseInt(daysAhead, 10) || 30, 1), 90);
+    const departureTimes = (Array.isArray(tpl.defaultDepartureTimes) && tpl.defaultDepartureTimes.length)
+        ? tpl.defaultDepartureTimes : ['07:00'];
+    // Seats from the coach's seat map (real seats only), as for a single trip.
+    const vehicle = await prisma.transitVehicle.findUnique({ where: { id: tpl.vehicleId }, include: { seatMap: true } });
+    const seatsPerTrip = vehicle && vehicle.seatMap
+        ? require('../services/transitSeatLayout').bookableSeats(vehicle.seatMap.layout).length
+        : (vehicle ? vehicle.capacity : 0);
     const created = [];
-    const departureTimes = tpl.defaultDepartureTimes || ['07:00'];
+    let skipped = 0;
+    const now = Date.now();
     for (let d = 0; d < days; d++) {
-        const day = new Date(start);
-        day.setDate(day.getDate() + d);
         for (const timeStr of departureTimes) {
-            const [hh, mm] = timeStr.split(':').map(Number);
-            const departureAt = new Date(day);
-            departureAt.setHours(hh, mm || 0, 0, 0);
+            const m = /^(\d{1,2}):(\d{2})$/.exec(String(timeStr));
+            if (!m) { skipped++; continue; }
+            const departureAt = new Date(start.getTime() + d * 86400000 + (Number(m[1]) * 60 + Number(m[2])) * 60000);
+            // A departure that has passed, or one the coach already makes, is skipped.
+            if (departureAt.getTime() <= now) { skipped++; continue; }
+            const exists = await prisma.transitTrip.findFirst({
+                where: { vehicleId: tpl.vehicleId, departureAt, status: { not: 'CANCELLED' } }, select: { id: true },
+            });
+            if (exists) { skipped++; continue; }
             const arrivalAt = tpl.typicalDurationMins
                 ? new Date(departureAt.getTime() + tpl.typicalDurationMins * 60000) : null;
             const trip = await prisma.transitTrip.create({
                 data: {
                     businessProfileId: bpId, vehicleId: tpl.vehicleId,
                     routeName: tpl.name, origin: tpl.origin, destination: tpl.destination,
-                    departureAt, arrivalAt, fareUsdc: tpl.typicalFareUsdc,
-                    availableSeats: tpl.vehicleId ? (await prisma.transitVehicle.findUnique({ where: { id: tpl.vehicleId }, select: { capacity: true } }))?.capacity || 0 : 0,
+                    departureAt, arrivalAt, fareUsdc: tpl.typicalFareUsdc, fareGhs: tpl.typicalFareGhs,
+                    availableSeats: seatsPerTrip,
                     status: 'SCHEDULED',
                 },
             });
             created.push(trip);
         }
     }
-    res.status(201).json({ success: true, count: created.length, trips: created });
+    res.status(201).json({ success: true, count: created.length, skipped, trips: created });
+}));
+
+// POST /api/business-os/transit/trips/:id/status — the crew's taps
+// { status: BOARDING | DELAYED | DEPARTED | ARRIVED, reason?, minutes?, eventId?, at? }
+// The conductor or driver (Manage boarding) or the desk (Manage trips). Every
+// passenger is told after the change commits. A replayed eventId (an offline
+// phone syncing twice) changes nothing and tells nobody again
+// (services/transitTripStatusService documents every rule).
+router.post('/transit/trips/:id/status', requirePermission(['transit.trips.manage', 'transit.manifests.manage']), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const { applyTripStatus, tellPassengers } = require('../services/transitTripStatusService');
+    let result;
+    try {
+        result = await applyTripStatus(prisma, {
+            tripId: req.params.id, businessProfileId: bpId, body: req.body || {}, actorUserId: req.user.id,
+        });
+    } catch (err) {
+        if (err && err.code && err.httpStatus) {
+            return res.status(err.httpStatus).json({
+                success: false, code: err.code, message: err.message,
+                ...(err.trip ? { trip: err.trip } : {}),
+                ...(err.earliestAt ? { earliestAt: err.earliestAt } : {}),
+            });
+        }
+        throw err;
+    }
+    let told = null;
+    if (!result.replayed) {
+        try {
+            told = await tellPassengers(prisma, result, { notify: req.app.get('notificationService') });
+        } catch (err) {
+            logger.warn({ err: err.message, tripId: result.trip.id }, '[transit/status] passenger notice failed');
+        }
+    }
+    // Arrived: the operator's money for the trip settles in one go
+    // (services/transitTripSettlement). Straight away only for someone who
+    // manages trips; a conductor's Arrived settles at metadata.settleAfter
+    // (workers/transitSettlementWorker), unless a manager settles sooner. A
+    // failure here never undoes the arrival; Settle trip runs it again.
+    let settlement = null;
+    const perms = Array.isArray(req.resolvedPermissions) ? req.resolvedPermissions : [];
+    const managesTrips = perms.includes('*') || perms.includes('transit.trips.manage');
+    if (!result.replayed && result.event === 'ARRIVED' && !managesTrips) {
+        const after = result.trip.metadata && result.trip.metadata.settleAfter;
+        settlement = { scheduled: true, settleAfter: after || null };
+    } else if (!result.replayed && result.event === 'ARRIVED') {
+        try {
+            const { settleTrip } = require('../services/transitTripSettlement');
+            const s = await settleTrip(prisma, { tripId: result.trip.id, businessProfileId: bpId, actorUserId: req.user.id });
+            settlement = { settled: s.settled.length, failed: s.settled.filter((x) => x.outcome === 'FAILED').length, money: s.report.money };
+        } catch (err) {
+            logger.warn({ err: err.message, tripId: result.trip.id }, '[transit/status] settlement on arrival failed');
+        }
+    }
+    const { metadata, ...trip } = result.trip;
+    const meta = metadata && typeof metadata === 'object' ? metadata : {};
+    res.json({
+        success: true,
+        replayed: result.replayed,
+        passengersTold: told ? told.told : 0,
+        // Counter tickets without the app: told by SMS, or not reachable.
+        passengersToldBySms: told ? (told.bySms || 0) : 0,
+        passengersNotReached: told ? (told.notReached || 0) : 0,
+        settlement,
+        trip: {
+            ...trip,
+            delay: meta.delay || null,
+            boardingAt: meta.boardingAt || null,
+            departedAt: meta.departedAt || null,
+            arrivedAt: meta.arrivedAt || null,
+            settleAfter: meta.settleAfter || null,
+        },
+    });
+}));
+
+// POST /api/business-os/transit/trips/:id/settle — settle an arrived trip
+// again (bookings boarded or fixed after the first run). Safe to repeat.
+router.post('/transit/trips/:id/settle', requirePermission('transit.trips.manage'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const { settleTrip } = require('../services/transitTripSettlement');
+    try {
+        const result = await settleTrip(prisma, { tripId: req.params.id, businessProfileId: bpId, actorUserId: req.user.id });
+        res.json({ success: true, ...result });
+    } catch (err) {
+        if (err && err.code && err.httpStatus) return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+        throw err;
+    }
+}));
+
+// GET /api/business-os/transit/trips/:id/report — seats filled, app vs
+// counter, boarded and not, and the trip's money in cedis.
+router.get('/transit/trips/:id/report', requirePermission(['transit.trips.view', 'transit.trips.manage']), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const { tripReport } = require('../services/transitTripSettlement');
+    try {
+        res.json({ success: true, report: await tripReport(prisma, { tripId: req.params.id, businessProfileId: bpId }) });
+    } catch (err) {
+        if (err && err.code && err.httpStatus) return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+        throw err;
+    }
+}));
+
+// GET /api/business-os/transit/manifests/:tripId/export — the passenger list
+// as CSV (one row per seat), to print or open in a spreadsheet.
+router.get('/transit/manifests/:tripId/export', requirePermission('transit.manifests.view'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const { manifestCsv } = require('../services/transitTripSettlement');
+    try {
+        const csv = await manifestCsv(prisma, { tripId: req.params.tripId, businessProfileId: bpId });
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="passengers-${String(req.params.tripId).replace(/[^A-Za-z0-9_-]/g, '')}.csv"`);
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(csv);
+    } catch (err) {
+        const status = err && (err.httpStatus || err.status);
+        if (status) return res.status(status).json({ success: false, code: err.code, message: err.message });
+        throw err;
+    }
+}));
+
+// ═══════════════════════════════════════════════════════════════════════════
+// RIDE: THE STATION COUNTER (services/transitCounterSaleService.js)
+// An agent with 'transit.counter.sell' sells seats on the same seat map and
+// holds as the app: cash at the counter, or held in the passenger's name for
+// them to pay from their own wallet in the app.
+// ═══════════════════════════════════════════════════════════════════════════
+const _counterFail = (res, err) => {
+    const status = err && (err.httpStatus || err.status);
+    if (!status || !err.code) throw err;
+    return res.status(status).json({
+        success: false, code: err.code, message: err.message,
+        ...(err.seats ? { seats: err.seats } : {}),
+        ...(err.totalGhs ? { totalGhs: err.totalGhs } : {}),
+    });
+};
+const _counterSvc = () => require('../services/transitCounterSaleService');
+
+// GET /api/business-os/transit/counter/setup — what the counter can do here:
+// whether tickets can go by SMS (the admin switch AND this business's SMS
+// channel).
+router.get('/transit/counter/setup', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const [settings, config] = await Promise.all([
+        prisma.globalSettings.findUnique({ where: { id: 1 }, select: { rideCounterSmsEnabled: true } }),
+        prisma.businessMessagingConfig.findUnique({ where: { businessProfileId: bpId }, select: { smsConnected: true } }),
+    ]);
+    const smsSwitch = !!(settings && settings.rideCounterSmsEnabled);
+    const smsConnected = !!(config && config.smsConnected);
+    res.json({
+        success: true,
+        currency: 'GHS',
+        paidBy: ['CASH', 'WALLET'],
+        sms: { available: smsSwitch && smsConnected, adminSwitch: smsSwitch, channelConnected: smsConnected },
+    });
+}));
+
+// GET /api/business-os/transit/counter/trips?date=YYYY-MM-DD — this
+// business's departures still on sale that day (default: today), in cedis.
+router.get('/transit/counter/trips', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const raw = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date) ? req.query.date : null;
+    const day = raw ? new Date(`${raw}T00:00:00.000Z`) : new Date(new Date().toISOString().slice(0, 10) + 'T00:00:00.000Z');
+    if (Number.isNaN(day.getTime())) return res.status(400).json({ success: false, code: 'BAD_DATE', message: 'Use a date like 2026-12-24.' });
+    const next = new Date(day.getTime() + 24 * 60 * 60 * 1000);
+    const now = new Date();
+    const trips = await prisma.transitTrip.findMany({
+        where: {
+            businessProfileId: bpId,
+            departureAt: { gte: day > now ? day : now, lt: next },
+            status: { notIn: ['CANCELLED', 'DEPARTED', 'ARRIVED', 'COMPLETED'] },
+        },
+        orderBy: { departureAt: 'asc' },
+        select: {
+            id: true, routeName: true, origin: true, destination: true, departureAt: true, status: true,
+            availableSeats: true, fareGhs: true,
+            vehicle: { select: { capacity: true, licensePlate: true, type: true } },
+        },
+    });
+    const fares = require('../services/transitFares');
+    res.json({
+        success: true,
+        trips: trips.map((t) => {
+            const fareGhs = fares.ghsOrNull(t.fareGhs);
+            return {
+                id: t.id, routeName: t.routeName || null, origin: t.origin, destination: t.destination,
+                departureAt: t.departureAt, status: t.status, availableSeats: t.availableSeats,
+                capacity: t.vehicle ? t.vehicle.capacity : null,
+                vehicle: t.vehicle ? { licensePlate: t.vehicle.licensePlate || null, type: t.vehicle.type || null } : null,
+                // A trip with no cedi fare cannot be sold at the counter.
+                fareGhs: fareGhs ? fareGhs.toFixed(2) : null,
+                sellable: !!fareGhs,
+            };
+        }),
+    });
+}));
+
+// GET /api/business-os/transit/counter/trips/:id/seats — the seat map as the
+// app sees it (taken, held, free), the agent's own hold marked, cedi fares.
+router.get('/transit/counter/trips/:id/seats', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const trip = await prisma.transitTrip.findUnique({ where: { id: String(req.params.id) }, select: { businessProfileId: true } });
+    if (!trip || trip.businessProfileId !== bpId) return res.status(404).json({ success: false, code: 'NOT_FOUND', message: 'Trip not found.' });
+    const { getTripSeatAvailability } = require('../services/transitBookingService');
+    const out = await getTripSeatAvailability(prisma, { tripId: String(req.params.id), viewerId: req.user.id });
+    // Cedi only at the counter: the USDC figures are left out.
+    const seats = out.seats.map(({ fare, ...seat }) => seat);
+    res.json({
+        success: true,
+        tripId: out.tripId,
+        tripStatus: out.tripStatus || null,
+        currency: 'GHS',
+        availableCount: out.availableCount,
+        totalSeats: out.totalSeats,
+        seats,
+    });
+}));
+
+// POST /api/business-os/transit/counter/holds — hold seats while the buyer
+// pays cash. Body { tripId, seatIds }.
+router.post('/transit/counter/holds', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    try {
+        const hold = await _counterSvc().holdAtCounter(prisma, {
+            tripId: req.body && req.body.tripId, businessProfileId: bpId, sellerUserId: req.user.id, seatIds: req.body && req.body.seatIds,
+        });
+        res.status(201).json({ success: true, hold });
+    } catch (err) { _counterFail(res, err); }
+}));
+
+// DELETE /api/business-os/transit/counter/holds/:holdId — the agent lets
+// their own counter hold go.
+router.delete('/transit/counter/holds/:holdId', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    try {
+        const out = await _counterSvc().releaseCounterHold(prisma, { holdId: req.params.holdId, sellerUserId: req.user.id });
+        res.json({ success: true, ...out });
+    } catch (err) { _counterFail(res, err); }
+}));
+
+// POST /api/business-os/transit/counter/sales — sell seats for cash.
+// Body { tripId, seatIds, passengerNames?, buyerName, buyerPhone?, sendSms?,
+// expectedTotalGhs? }. Returns the booking, the printable ticket and the SMS
+// status.
+router.post('/transit/counter/sales', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const b = req.body || {};
+    try {
+        const out = await _counterSvc().sellForCash(prisma, {
+            tripId: b.tripId, businessProfileId: bpId, sellerUserId: req.user.id, seatIds: b.seatIds,
+            passengerNames: b.passengerNames, buyerName: b.buyerName, buyerPhone: b.buyerPhone,
+            sendSms: b.sendSms === true, expectedTotalGhs: b.expectedTotalGhs,
+        });
+        try {
+            require('../src/sockets/liveChannels').emitTrip(out.booking.tripId, { tripId: out.booking.tripId, seatsChanged: true });
+        } catch (_) { /* the live channel is best effort */ }
+        res.status(201).json({ success: true, booking: { id: out.booking.id, bookingRef: out.booking.bookingRef, status: out.booking.status }, ticket: out.ticket, sms: out.sms });
+    } catch (err) { _counterFail(res, err); }
+}));
+
+// POST /api/business-os/transit/counter/wallet-holds — hold seats in a
+// passenger's name (AZM-ID) for them to pay from their own wallet in the
+// app. Body { tripId, seatIds, azamanId }.
+router.post('/transit/counter/wallet-holds', requirePermission('transit.counter.sell'),
+    require('../middleware/rateLimitMiddleware').counterHoldAgentLimiter,
+    require('../middleware/rateLimitMiddleware').counterHoldPassengerLimiter, wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const b = req.body || {};
+    try {
+        const out = await _counterSvc().holdForPassenger(prisma, {
+            tripId: b.tripId, businessProfileId: bpId, sellerUserId: req.user.id, seatIds: b.seatIds, azamanId: b.azamanId,
+            notify: req.app.get('notificationService'),
+        });
+        res.status(201).json({ success: true, ...out });
+    } catch (err) { _counterFail(res, err); }
+}));
+
+// GET /api/business-os/transit/counter/sales/:bookingId/ticket — the ticket
+// again, to reprint. POST …/ticket/sms sends it by SMS again.
+router.get('/transit/counter/sales/:bookingId/ticket', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    try {
+        const out = await _counterSvc().counterTicket(prisma, { bookingId: req.params.bookingId, businessProfileId: bpId });
+        res.json({ success: true, ticket: out.ticket });
+    } catch (err) { _counterFail(res, err); }
+}));
+
+router.post('/transit/counter/sales/:bookingId/ticket/sms', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    try {
+        const out = await _counterSvc().counterTicket(prisma, { bookingId: req.params.bookingId, businessProfileId: bpId, sendSms: true });
+        res.json({ success: true, ticket: out.ticket, sms: out.sms });
+    } catch (err) { _counterFail(res, err); }
+}));
+
+// POST /api/business-os/transit/manifests/board-ticket — the conductor boards
+// a counter ticket by its QR or its booking ref and code. Body { ticket } or
+// { bookingRef, code }, with scannedAt when a phone scanned it offline.
+router.post('/transit/manifests/board-ticket', requirePermission('transit.manifests.manage'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const b = req.body || {};
+    try {
+        const out = await _counterSvc().boardCounterTicket(prisma, {
+            businessProfileId: bpId, ticket: b.ticket, bookingRef: b.bookingRef, code: b.code, actorUserId: req.user.id,
+            scannedAt: b.scannedAt,
+        });
+        res.json(out);
+    } catch (err) { _counterFail(res, err); }
 }));
 
 // POST /api/business-os/transit/trips/:id/cancel — cancel trip with refund handling
@@ -1684,8 +2442,10 @@ router.post('/transit/trips/:id/cancel', requirePermission('transit.trips.manage
     const result = await cancelTripWithRefunds(prisma, { tripId: req.params.id, businessProfileId: bpId });
     if (result.notFound) return res.status(404).json({ success: false, message: 'Trip not found' });
     if (result.summary.failed > 0) {
-        // Explicit partial failure: the trip stays active, failed bookings
-        // remain in their prior state, and nothing was silently stranded.
+        // Explicit partial failure: failed bookings remain in their prior
+        // state (the trip may already be CANCELLED if a late booking failed
+        // in the second sweep), nothing was silently stranded, and retrying
+        // reprocesses them.
         return res.status(502).json({
             success: false,
             message: 'Trip cancellation partially failed — retry to resolve the remaining bookings. No booking was cancelled without its escrow being resolved.',
@@ -1795,8 +2555,8 @@ router.patch('/restaurant/inventory/:id', requirePermission('restaurant.inventor
     // GREATEST(0, currentStock + adjustment) preserves the documented
     // floor-at-zero adjustment semantics, and the tenant predicate is
     // mutation-level (a foreign item is indistinguishable from a missing
-    // one). An explicit `currentStock` body value stays an INTENTIONAL
-    // absolute replacement (unchanged semantics).
+    // one). An explicit `currentStock` total no longer replaces the stock
+    // (see below).
     if (adjustment !== undefined) {
         const adj = parseFloat(adjustment);
         if (!Number.isFinite(adj)) {
@@ -1814,8 +2574,25 @@ router.patch('/restaurant/inventory/:id', requirePermission('restaurant.inventor
         return res.json({ success: true, item });
     }
 
+    // Stock changes only through a restock (which books its cost) or an
+    // adjustment (the atomic change above). A `currentStock` total from the
+    // edit form was written as given: an edit saved after a restock put the
+    // old total back, wiping the restock while its supply-ledger entry
+    // stayed. A total that would change the stock is now refused, with
+    // nothing changed; the total the item already holds (an edit form sends
+    // it back with the other fields) is accepted and changes nothing.
+    if (currentStock !== undefined) {
+        const sent = parseFloat(currentStock);
+        if (!Number.isFinite(sent) || sent !== Number(existing.currentStock)) {
+            return res.status(409).json({
+                success: false,
+                code: 'STOCK_CHANGE_NEEDS_ADJUSTMENT',
+                message: 'Stock is changed by a restock or an adjustment (send adjustment: the change, such as -3), not by a new total: a total from an edit form can undo a restock made meanwhile. Nothing was changed.',
+                currentStock: existing.currentStock,
+            });
+        }
+    }
     const updateData = {};
-    if (currentStock !== undefined) updateData.currentStock = parseFloat(currentStock);
     if (minimumStock !== undefined) updateData.minimumStock = parseFloat(minimumStock);
     if (costPerUnit !== undefined) updateData.costPerUnit = parseFloat(costPerUnit);
     if (category !== undefined) updateData.category = category;
@@ -1834,8 +2611,16 @@ router.get('/restaurant/recipes', requirePermission('restaurant.inventory.view')
         where: { businessProfileId: bpId },
         include: { recipeIngredients: { include: { inventoryItem: true } } },
     });
+    // The dish's price in cedis: the merchant's confirmed cedi price, an exact
+    // 2dp string through the same resolver the till uses. null when the dish has
+    // no cedi price (shown as a dash); never derived from priceUsdc.
+    const priceService = require('../services/businessPriceService');
+    const resolvedGhs = await priceService.resolveEffectiveGhsPrices(prisma, products.map(p => p.id));
     const withCost = products.map(p => ({
         id: p.id, name: p.name, priceUsdc: p.priceUsdc,
+        priceGhs: resolvedGhs.get(p.id)
+            ? priceService.pesewasToGhsString(priceService.toPesewas(resolvedGhs.get(p.id).amountExact))
+            : null,
         ingredients: p.recipeIngredients.map(ri => ({
             id: ri.id, inventoryItemId: ri.inventoryItemId,
             inventoryItemName: ri.inventoryItem.name, unit: ri.inventoryItem.unit,
@@ -2048,19 +2833,25 @@ router.post('/permission-templates', requirePermission('settings.manage'), wrap(
     if (!name || !Array.isArray(permissions)) {
         return res.status(400).json({ success: false, message: 'name and permissions[] are required.' });
     }
-    const bp = await prisma.businessProfile.findFirst({ where: { id: bpId }, select: { businessMeta: true } });
-    const meta = bp.businessMeta || {};
-    const customTemplates = meta.customPermissionTemplates || [];
-    const existing = customTemplates.findIndex(t => t.name === name);
     const template = { name, permissions, description: description || '', system: false, createdAt: new Date().toISOString() };
-    if (existing >= 0) {
-        customTemplates[existing] = { ...customTemplates[existing], ...template };
-    } else {
-        customTemplates.push(template);
-    }
-    await prisma.businessProfile.update({
-        where: { id: bpId },
-        data: { businessMeta: { ...meta, customPermissionTemplates: customTemplates } },
+    // Read, change and write the templates with the row locked, so another
+    // writer of businessMeta (the portal look, the experience blueprint) at
+    // the same moment is neither lost nor loses this.
+    await prisma.$transaction(async (tx) => {
+        const locked = await tx.$queryRaw`SELECT "businessMeta" FROM "BusinessProfile" WHERE "id" = ${bpId} FOR UPDATE`;
+        const raw = locked[0]?.businessMeta;
+        const meta = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+        const customTemplates = Array.isArray(meta.customPermissionTemplates) ? [...meta.customPermissionTemplates] : [];
+        const existing = customTemplates.findIndex(t => t.name === name);
+        if (existing >= 0) {
+            customTemplates[existing] = { ...customTemplates[existing], ...template };
+        } else {
+            customTemplates.push(template);
+        }
+        await tx.businessProfile.update({
+            where: { id: bpId },
+            data: { businessMeta: { ...meta, customPermissionTemplates: customTemplates } },
+        });
     });
     res.json({ success: true, template });
 }));
@@ -2243,6 +3034,114 @@ router.patch('/pause', requirePermission('settings.manage'), wrap(async (req, re
     res.json({ success: true, isPausedByOwner: bp.isPausedByOwner });
 }));
 
+// ── The business's look in its portals ─────────────────────────────────────
+// PUT /api/business-os/portal-look — keep the look (businessMeta.portalLook);
+// DELETE goes back to the starting look. Anyone who may manage the business's
+// settings may change it; every device of everyone who works there then sees
+// it (GET /api/business/me carries businessMeta). An Azaman admin looking in
+// is refused: a business's look is its own to choose.
+function refuseAdminLook(req, res) {
+    if (req.businessContext?.isAdminImpersonation) {
+        res.status(403).json({ success: false, code: 'PORTAL_LOOK_ADMIN_SCOPE', message: "A business's look is its own to choose." });
+        return true;
+    }
+    return false;
+}
+
+router.put('/portal-look', requirePermission('settings.manage'), wrap(async (req, res) => {
+    if (refuseAdminLook(req, res)) return;
+    const { parsePortalLook, savePortalLook, PortalLookError } = require('../services/businessOS/portalLook');
+    const prisma = getPrisma(req);
+    const bpId = req.businessProfileId;
+    let look;
+    try {
+        look = parsePortalLook(req.body?.look);
+        await savePortalLook(prisma, bpId, look);
+    } catch (err) {
+        if (err instanceof PortalLookError) {
+            return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        }
+        throw err;
+    }
+    const { logBusinessAudit } = require('../utils/businessAudit');
+    await logBusinessAudit(prisma, {
+        businessProfileId: bpId,
+        actorId: req.user.id,
+        actorName: req.user.username,
+        action: 'PORTAL_LOOK_CHANGED',
+        targetType: 'BUSINESS_PROFILE',
+        targetId: bpId,
+        metadata: { look },
+        ipAddress: req.ip,
+    });
+    res.json({ success: true, look });
+}));
+
+router.delete('/portal-look', requirePermission('settings.manage'), wrap(async (req, res) => {
+    if (refuseAdminLook(req, res)) return;
+    const { clearPortalLook, PortalLookError } = require('../services/businessOS/portalLook');
+    const prisma = getPrisma(req);
+    const bpId = req.businessProfileId;
+    try {
+        await clearPortalLook(prisma, bpId);
+    } catch (err) {
+        if (err instanceof PortalLookError) {
+            return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        }
+        throw err;
+    }
+    const { logBusinessAudit } = require('../utils/businessAudit');
+    await logBusinessAudit(prisma, {
+        businessProfileId: bpId,
+        actorId: req.user.id,
+        actorName: req.user.username,
+        action: 'PORTAL_LOOK_RESET',
+        targetType: 'BUSINESS_PROFILE',
+        targetId: bpId,
+        metadata: {},
+        ipAddress: req.ip,
+    });
+    res.json({ success: true, look: null });
+}));
+
+
+// ── The vertical experience the app opens the store into ───────────────────
+// PUT /api/business-os/experience-vertical  body: { vertical: <category> | null }
+// Chooses which of the business's own categories (primary or declared
+// offering) the app opens the store as; null goes back to the category. Kept
+// under businessMeta.experienceVertical; read publicly at
+// GET /api/business/:bizId/experience (services/marketplace/merchantExperience).
+// storefront.manage: the same right as the storefront experience settings.
+router.put('/experience-vertical', requirePermission('storefront.manage'), wrap(async (req, res) => {
+    const {
+        parseVerticalRequest, saveExperienceVertical, MerchantExperienceError,
+    } = require('../services/marketplace/merchantExperience');
+    const prisma = getPrisma(req);
+    const bpId = req.businessProfileId;
+    let vertical;
+    let experience;
+    try {
+        vertical = parseVerticalRequest(req.body);
+        experience = await saveExperienceVertical(prisma, bpId, vertical);
+    } catch (err) {
+        if (err instanceof MerchantExperienceError) {
+            return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        }
+        throw err;
+    }
+    const { logBusinessAudit } = require('../utils/businessAudit');
+    await logBusinessAudit(prisma, {
+        businessProfileId: bpId,
+        actorId: req.user.id,
+        actorName: req.user.username,
+        action: vertical === null ? 'EXPERIENCE_VERTICAL_CLEARED' : 'EXPERIENCE_VERTICAL_SET',
+        targetType: 'BUSINESS_PROFILE',
+        targetId: bpId,
+        metadata: { vertical },
+        ipAddress: req.ip,
+    });
+    res.json({ success: true, ...experience });
+}));
 
 // ── MODULE 06: UNIVERSAL BOOKING, ORDERS & INVOICING ────────────────────────
 
@@ -2363,15 +3262,27 @@ router.post('/reservations/:id/propose-reschedule', requirePermission('reservati
     if (reservation.status !== 'PENDING' && reservation.status !== 'CONFIRMED') {
         return res.status(400).json({ success: false, message: 'Can only reschedule PENDING or CONFIRMED reservations.' });
     }
-    const updated = await prisma.reservation.update({
-        where: { id: req.params.id },
-        data: {
-            proposedStartDatetime: new Date(proposedStartDatetime),
-            proposedEndDatetime: proposedEndDatetime ? new Date(proposedEndDatetime) : null,
-            counterProposeMessage: message || null,
-            counterProposedAt: new Date(),
-        },
-    });
+    // A booking paid in Azaman keeps its dates: its price, its escrow's expiry
+    // and its no-show timing were fixed for them. Checked under the row lock.
+    const { assertDatesMovableTx } = require('../services/stayPaymentService');
+    let updated;
+    try {
+        updated = await prisma.$transaction(async (tx) => {
+            await assertDatesMovableTx(tx, reservation.id);
+            return tx.reservation.update({
+                where: { id: reservation.id },
+                data: {
+                    proposedStartDatetime: new Date(proposedStartDatetime),
+                    proposedEndDatetime: proposedEndDatetime ? new Date(proposedEndDatetime) : null,
+                    counterProposeMessage: message || null,
+                    counterProposedAt: new Date(),
+                },
+            });
+        });
+    } catch (err) {
+        if (err && err.code === 'PAID_DATES_FIXED') return res.status(409).json({ success: false, code: err.code, message: err.message });
+        throw err;
+    }
     res.json({ success: true, reservation: updated });
 }));
 
@@ -2388,18 +3299,29 @@ router.post('/reservations/:id/respond-reschedule', requirePermission('reservati
         return res.status(400).json({ success: false, message: 'No pending reschedule proposal.' });
     }
     if (accept) {
-        // Apply the proposed times
-        const updated = await prisma.reservation.update({
-            where: { id: req.params.id },
-            data: {
-                startDatetime: reservation.proposedStartDatetime,
-                endDatetime: reservation.proposedEndDatetime || reservation.endDatetime,
-                proposedStartDatetime: null,
-                proposedEndDatetime: null,
-                counterProposeMessage: null,
-                counterProposedAt: null,
-            },
-        });
+        // Apply the proposed times. A booking paid in Azaman keeps its dates
+        // (PAID_DATES_FIXED), checked under the reservation's row lock.
+        const { assertDatesMovableTx } = require('../services/stayPaymentService');
+        let updated;
+        try {
+            updated = await prisma.$transaction(async (tx) => {
+                await assertDatesMovableTx(tx, reservation.id);
+                return tx.reservation.update({
+                    where: { id: reservation.id },
+                    data: {
+                        startDatetime: reservation.proposedStartDatetime,
+                        endDatetime: reservation.proposedEndDatetime || reservation.endDatetime,
+                        proposedStartDatetime: null,
+                        proposedEndDatetime: null,
+                        counterProposeMessage: null,
+                        counterProposedAt: null,
+                    },
+                });
+            });
+        } catch (err) {
+            if (err && err.code === 'PAID_DATES_FIXED') return res.status(409).json({ success: false, code: err.code, message: err.message });
+            throw err;
+        }
         res.json({ success: true, reservation: updated, action: 'accepted' });
     } else {
         // Reject the proposal
@@ -2453,7 +3375,10 @@ router.get('/availability/slots-preview', requirePermission('reservations.view')
         const date = new Date(startDate);
         date.setDate(date.getDate() + d);
         const dayOfWeek = dayNames[date.getDay()];
-        const dayRules = rules.filter(r => r.dayOfWeek === dayOfWeek);
+        // AvailabilityRule.dayOfWeek is a list of day numbers (0 = Sunday ..
+        // 6 = Saturday; empty = every day). It used to be compared with the
+        // day's name, so no day was ever open.
+        const dayRules = rules.filter(r => !Array.isArray(r.dayOfWeek) || r.dayOfWeek.length === 0 || r.dayOfWeek.includes(date.getDay()));
         const daySlot = {
             date: date.toISOString().slice(0, 10),
             dayName: dayOfWeek.charAt(0) + dayOfWeek.slice(1).toLowerCase(),
@@ -2509,12 +3434,13 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
         businessProfileId: bpId,
         status: { in: allowedFrom },
     };
-    if (status === 'CANCELLED') {
-        // Escrow-backed orders must go through the canonical refund path
-        // (POST /orders/:id/refund — escrow dispute + refund economics).
-        // A bulk cancel that skipped the escrow would strand locked funds.
-        bulkWhere.escrowId = null;
-    }
+    // Escrow-backed orders move only through the escrow: paid by the buyer's
+    // funding, handed over by markDelivered (which checks the payment is
+    // held and starts the buyer's window), completed by release, cancelled
+    // through the canonical refund path (POST /orders/:id/refund). A bulk
+    // write would mark an unpaid order PAID, start the release clock with
+    // no notice to the buyer, or say COMPLETED over an unreleased escrow.
+    bulkWhere.escrowId = null;
 
     const updateData = { status };
     if (status === 'DELIVERED') updateData.deliveredAt = new Date();
@@ -2533,6 +3459,23 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
                 (status === 'CANCELLED' ? ' Escrow-backed orders must be cancelled via the refund path.' : ''),
             skipped,
         });
+    }
+
+    // Store rewards: a paid order may earn a voucher, a cancelled one takes back
+    // what only it earned. Run for the orders now in the requested status (one
+    // already there was handled before, and the keys make a repeat do nothing).
+    // Fail-soft: a rewards problem never changes this response.
+    if (result.count > 0 && ['PAID', 'DELIVERED', 'COMPLETED', 'CANCELLED'].includes(status)) {
+        try {
+            const hooks = require('../services/storeRewards/orderHooks');
+            const moved = await prisma.businessOrder.findMany({ where: { id: { in: orderIds }, businessProfileId: bpId, status, escrowId: null }, select: { id: true }, take: 500 });
+            for (const m of moved) {
+                if (status === 'CANCELLED') await hooks.afterOrderReversed(prisma, m.id);
+                else await hooks.afterOrderPaid(prisma, m.id);
+            }
+        } catch (err) {
+            logger.warn({ err: err && err.message }, '[storeRewards] bulk-status hook failed');
+        }
     }
 
     // Audit log
@@ -2621,8 +3564,9 @@ router.post('/orders/:id/refund', requirePermission('orders.refund'), wrap(async
 router.get('/invoices/stats', requirePermission('invoices.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    if (!bpId) return res.json({ success: true, stats: { draft: 0, sent: 0, paid: 0, voided: 0, totalRevenueUsdc: '0' } });
-    const [draft, sent, paid, voided, totalRevenue] = await Promise.all([
+    // No business: say so, never zeros that read as "no invoices".
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business found for this account.' });
+    const [draft, sent, paid, voided, totalRevenue, totalRevenueGhs] = await Promise.all([
         prisma.businessInvoice.count({ where: { businessProfileId: bpId, status: 'DRAFT' } }),
         prisma.businessInvoice.count({ where: { businessProfileId: bpId, status: 'SENT' } }),
         prisma.businessInvoice.count({ where: { businessProfileId: bpId, status: 'PAID' } }),
@@ -2634,12 +3578,20 @@ router.get('/invoices/stats', requirePermission('invoices.view'), wrap(async (re
             where: { businessProfileId: bpId, status: 'PAID' },
             _sum: { billTotalUsdc: true },
         }),
+        // A cedi invoice (currency 'GHS') keeps its money in the *Ghs
+        // columns with the *Usdc columns at zero, so the USDC total never
+        // counted it and there was no cedi figure at all.
+        prisma.businessInvoice.aggregate({
+            where: { businessProfileId: bpId, status: 'PAID', currency: 'GHS' },
+            _sum: { billTotalGhs: true },
+        }),
     ]);
     res.json({
         success: true,
         stats: {
             draft, sent, paid, voided,
             totalRevenueUsdc: totalRevenue._sum.billTotalUsdc?.toString() || '0',
+            totalRevenueGhs: totalRevenueGhs._sum.billTotalGhs != null ? new Prisma.Decimal(totalRevenueGhs._sum.billTotalGhs).toFixed(2) : '0.00',
         },
     });
 }));
@@ -2655,7 +3607,9 @@ router.get('/invoices/recurring', requirePermission('invoices.view'), wrap(async
 
     const invoices = await prisma.businessInvoice.findMany({
         where: { businessProfileId: bpId, isRecurring: true },
-        include: { lineItems: true, customer: { select: { id: true, email: true, full_name: true } } },
+        // User has no full_name column (the select made this answer 400);
+        // the recurring panel shows the customer's name, else their email.
+        include: { lineItems: true, customer: { select: { id: true, email: true, username: true } } },
         orderBy: { recurringNextDate: 'asc' },
     });
     res.json({ success: true, invoices });
@@ -2728,6 +3682,13 @@ router.post('/invoices/process-recurring', requirePermission('invoices.manage'),
         const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
         const newRef = `INV-${dateStr}-${rand}`;
 
+        // The copy carries the template's money as it is stored. A tax line
+        // is { name, type, value, computedAmount(, computedAmountGhs) }: the
+        // copy wrote `label` and `amount`, which BusinessInvoiceTaxLine does
+        // not have, so a template with taxes could not be processed. A cedi
+        // template (currency 'GHS') keeps its money in the *Ghs columns with
+        // the *Usdc columns at zero; the copy took only the USDC figures and
+        // came out as a zero-value invoice in no currency.
         const newInvoice = await prisma.businessInvoice.create({
             data: {
                 businessProfileId: template.businessProfileId,
@@ -2736,6 +3697,10 @@ router.post('/invoices/process-recurring', requirePermission('invoices.manage'),
                 customerId: template.customerId,
                 invoiceRef: newRef,
                 status: 'DRAFT',
+                currency: template.currency,
+                subtotalGhs: template.subtotalGhs,
+                taxTotalGhs: template.taxTotalGhs,
+                billTotalGhs: template.billTotalGhs,
                 subtotalUsdc: template.subtotalUsdc,
                 taxTotalUsdc: template.taxTotalUsdc,
                 billTotalUsdc: template.billTotalUsdc,
@@ -2745,16 +3710,19 @@ router.post('/invoices/process-recurring', requirePermission('invoices.manage'),
                     create: template.lineItems.map(li => ({
                         description: li.description,
                         quantity: li.quantity,
+                        unitPriceGhs: li.unitPriceGhs,
+                        lineTotalGhs: li.lineTotalGhs,
                         unitPrice: li.unitPrice,
                         lineTotal: li.lineTotal,
                     })),
                 },
                 taxLines: {
                     create: template.taxLines.map(tl => ({
-                        label: tl.label,
+                        name: tl.name,
                         type: tl.type,
                         value: tl.value,
-                        amount: tl.amount,
+                        computedAmountGhs: tl.computedAmountGhs,
+                        computedAmount: tl.computedAmount,
                     })),
                 },
             },
@@ -2786,15 +3754,22 @@ router.post('/invoices/process-recurring', requirePermission('invoices.manage'),
 router.get('/booking/dashboard', requirePermission('reservations.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    if (!bpId) return res.json({ success: true, stats: { totalOrders: 0, pending: 0, confirmed: 0, completed: 0, cancelled: 0, revenueUsdc: '0' }, overbookingAllowed: false });
+    if (!bpId) return res.json({ success: true, stats: { totalOrders: 0, pending: 0, confirmed: 0, completed: 0, cancelled: 0, revenueUsdc: '0', revenueGhs: '0.00' }, overbookingAllowed: false });
 
-    const [totalOrders, pending, confirmed, completed, cancelled, revenueAgg, bp] = await Promise.all([
+    // An order waits as AWAITING_PAYMENT and is accepted (funded, to be
+    // fulfilled) as PAID (BusinessOrderStatus). The counts asked for PENDING
+    // and CONFIRMED, which the enum does not have, so the route answered 400.
+    const [totalOrders, pending, confirmed, completed, cancelled, revenueAgg, revenueGhsAgg, bp] = await Promise.all([
         prisma.businessOrder.count({ where: { businessProfileId: bpId } }),
-        prisma.businessOrder.count({ where: { businessProfileId: bpId, status: 'PENDING' } }),
-        prisma.businessOrder.count({ where: { businessProfileId: bpId, status: 'CONFIRMED' } }),
+        prisma.businessOrder.count({ where: { businessProfileId: bpId, status: 'AWAITING_PAYMENT' } }),
+        prisma.businessOrder.count({ where: { businessProfileId: bpId, status: 'PAID' } }),
         prisma.businessOrder.count({ where: { businessProfileId: bpId, status: 'COMPLETED' } }),
         prisma.businessOrder.count({ where: { businessProfileId: bpId, status: 'CANCELLED' } }),
         prisma.businessOrder.aggregate({ where: { businessProfileId: bpId, status: 'COMPLETED' }, _sum: { amountUsdc: true } }),
+        // Cedi orders carry their money in amountGhs and none in amountUsdc,
+        // so the USDC sum left them out: they get their own figure, never
+        // added to the USDC one.
+        prisma.businessOrder.aggregate({ where: { businessProfileId: bpId, status: 'COMPLETED', currency: 'GHS' }, _sum: { amountGhs: true } }),
         prisma.businessProfile.findFirst({ where: { id: bpId }, select: { allowOverbooking: true } }),
     ]);
 
@@ -2803,6 +3778,7 @@ router.get('/booking/dashboard', requirePermission('reservations.view'), wrap(as
         stats: {
             totalOrders, pending, confirmed, completed, cancelled,
             revenueUsdc: (revenueAgg._sum?.amountUsdc || 0).toString(),
+            revenueGhs: new Prisma.Decimal(String(revenueGhsAgg._sum?.amountGhs ?? 0)).toFixed(2),
         },
         overbookingAllowed: bp?.allowOverbooking || false,
     });
@@ -2821,10 +3797,17 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
 
     const items = [];
 
-    // 1. Overdue housekeeping tasks (>4h, not done)
+    // Each alert's `link` is a page of the business portal, by the portal's
+    // own address (its route list: src/App.jsx in AZM-businessPortal). An
+    // address the portal does not have sends the reader back to its home page.
+
+    // 1. Overdue housekeeping tasks (>4h, not done). Done is COMPLETED, or
+    // INSPECTED once checked. This asked for "not 'DONE'", a status
+    // HousekeepingStatus does not have; Prisma refused it, the catch below
+    // swallowed that, and the alert never appeared.
     try {
         const overdueHousekeeping = await prisma.hotelHousekeepingTask.findMany({
-            where: { businessProfileId: bpId, status: { not: 'DONE' }, createdAt: { lt: fourHoursAgo } },
+            where: { businessProfileId: bpId, status: { notIn: ['COMPLETED', 'INSPECTED'] }, createdAt: { lt: fourHoursAgo } },
             select: { id: true, taskType: true, priority: true, createdAt: true, roomId: true },
             take: 5,
         });
@@ -2834,7 +3817,7 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 severity: t.priority <= 2 ? 'urgent' : 'warning',
                 title: `Overdue housekeeping: ${t.taskType}`,
                 subtitle: `Room ${t.roomId?.slice(-6) || 'N/A'} — pending ${Math.round((now - t.createdAt) / 60000)}min`,
-                link: '/hotel/housekeeping',
+                link: '/hotel-housekeeping',
                 createdAt: t.createdAt,
             });
         }
@@ -2853,7 +3836,7 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 severity: 'urgent',
                 title: `Kitchen ticket #${t.ticketNumber} aging`,
                 subtitle: `${t.tableNumber || 'Takeout'} — ${Math.round((now - t.sentAt) / 60000)}min in kitchen`,
-                link: '/restaurant/kitchen',
+                link: '/restaurant-kitchen',
                 createdAt: t.sentAt,
             });
         }
@@ -2872,7 +3855,7 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 severity: 'warning',
                 title: `Vehicle maintenance overdue`,
                 subtitle: `${m.type}: ${m.description?.slice(0, 60) || 'Scheduled service'}`,
-                link: '/transit/fleet',
+                link: '/transit-fleet',
                 createdAt: m.scheduledDate,
             });
         }
@@ -2891,17 +3874,22 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 severity: 'warning',
                 title: 'Pending shift swap request',
                 subtitle: s.reason?.slice(0, 60) || 'Awaiting response',
-                link: '/employees',
+                link: '/scheduling',
                 createdAt: s.requestedAt,
             });
         }
     } catch (e) { /* model may not exist */ }
 
-    // 5. Pending time-off requests
+    // 5. Pending time-off requests. This list is open to analytics.view, so a
+    // request's reason (often medical or family) is shown only to someone who
+    // decides time off (shifts.approve_timeoff, or the owner / full access);
+    // anyone else sees the start date instead and the reason is not read.
     try {
+        const perms = Array.isArray(req.resolvedPermissions) ? req.resolvedPermissions : [];
+        const mayReadReason = perms.includes('*') || perms.includes('shifts.approve_timeoff');
         const pendingTimeOff = await prisma.timeOffRequest.findMany({
             where: { businessProfileId: bpId, status: 'PENDING' },
-            select: { id: true, type: true, startDate: true, isEmergency: true, reason: true },
+            select: { id: true, type: true, startDate: true, isEmergency: true, ...(mayReadReason ? { reason: true } : {}) },
             take: 5,
         });
         for (const t of pendingTimeOff) {
@@ -2909,8 +3897,8 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 type: 'TIME_OFF_PENDING',
                 severity: t.isEmergency ? 'urgent' : 'warning',
                 title: `${t.isEmergency ? 'Emergency ' : ''}Time-off request: ${t.type}`,
-                subtitle: t.reason?.slice(0, 60) || `Starting ${t.startDate.toLocaleDateString()}`,
-                link: '/employees',
+                subtitle: (mayReadReason && t.reason?.slice(0, 60)) || `Starting ${t.startDate.toLocaleDateString()}`,
+                link: '/time-off',
                 createdAt: t.startDate,
             });
         }
@@ -2967,7 +3955,7 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
                 severity: i.currentStock <= 0 ? 'urgent' : 'warning',
                 title: `Low stock: ${i.name}`,
                 subtitle: `${i.currentStock} ${i.unit} left (min: ${i.minimumStock})`,
-                link: '/restaurant/inventory',
+                link: '/restaurant-inventory',
                 createdAt: now,
             });
         }
@@ -2987,28 +3975,39 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
 router.get('/dashboard/employee-stats', requirePermission('analytics.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    if (!bpId) return res.json({ success: true, stats: { totalEmployees: 0, activeShifts: 0, pendingTimeOff: 0, monthlyPayroll: 0 } });
+    // No business: say so, never zeros that read as "no staff, no payroll".
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business found for this account.' });
 
     const now = new Date();
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    // A payroll period is its month, "YYYY-MM" (PayrollRecord.period).
+    const thisPeriod = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 
+    // These used to ask for BusinessEmployee.isActive, PayrollRecord
+    // .netAmountUsdc / .periodStart and payroll status PAID, none of which
+    // exist, and each .catch turned the failure into 0, so the dashboard
+    // showed no staff and no payroll. Now they use the real fields, and a
+    // failing count fails the route (500 with a message) instead of a zero.
     const [totalEmployees, activeShifts, pendingTimeOff, payrollRecords] = await Promise.all([
-        prisma.businessEmployee.count({ where: { businessProfileId: bpId, isActive: true } }).catch(() => 0),
+        prisma.businessEmployee.count({ where: { businessProfileId: bpId, status: 'ACTIVE' } }),
+        // On duty now: clocked in (on time or late), as the team-on-duty list counts.
         prisma.shift.findMany({
-            where: { businessProfileId: bpId, status: 'SCHEDULED', startTime: { lte: now }, endTime: { gte: now } },
+            where: { businessProfileId: bpId, status: { in: ['CLOCKED_IN', 'LATE'] } },
             select: { id: true },
-        }).catch(() => []),
-        prisma.timeOffRequest.count({ where: { businessProfileId: bpId, status: 'PENDING' } }).catch(() => 0),
+        }),
+        prisma.timeOffRequest.count({ where: { businessProfileId: bpId, status: 'PENDING' } }),
+        // This month's payroll that has been paid (PROCESSED).
         prisma.payrollRecord.findMany({
-            where: { businessProfileId: bpId, status: 'PAID', periodStart: { gte: monthStart } },
-            select: { netAmountUsdc: true },
-        }).catch(() => []),
-    ]);
+            where: { businessProfileId: bpId, status: 'PROCESSED', period: thisPeriod },
+            select: { netAmount: true },
+        }),
+    ]).catch((err) => {
+        throw Object.assign(new Error(`The staff figures could not be counted: ${err.message}`), { statusCode: 500 });
+    });
 
     // r39/P1 — exact Decimal aggregation (no float accumulate), with a
     // Number() display mirror for the toFixed(2) report string only.
     const monthlyPayroll = payrollRecords.reduce(
-        (sum, r) => sum.plus(new Prisma.Decimal(r.netAmountUsdc ?? 0)),
+        (sum, r) => sum.plus(new Prisma.Decimal(r.netAmount ?? 0)),
         new Prisma.Decimal(0)
     );
 
@@ -3395,28 +4394,45 @@ router.post('/pos/cash-sale', requirePermission('orders.manage'), wrap(async (re
     const bpId = await getBusinessProfileId(req);
     const { items, idempotencyKey, cashReceived, tipAmount, source, locationId, tableId, customerId } = req.body;
 
-    const { PosOrderService } = require('../services/businessOS/posOrderService');
-    const result = await new PosOrderService(prisma).createOrder({
-        businessProfileId: bpId,
-        actorId: req.user.id,
-        items,
-        paymentMethod: 'CASH',
-        cashGiven: cashReceived,
-        idempotencyKey,
-        tipAmount,
-        source: source || 'POS_CASH_SALE',
-        locationId,
-        tableId,
-        customerId,
-    });
+    const { PosOrderService, applyPosErrorResponse, isPosOrderError } = require('../services/businessOS/posOrderService');
+    let result;
+    try {
+        result = await new PosOrderService(prisma).createOrder({
+            businessProfileId: bpId,
+            actorId: req.user.id,
+            items,
+            paymentMethod: 'CASH',
+            cashGiven: cashReceived,
+            idempotencyKey,
+            tipAmount,
+            source: source || 'POS_CASH_SALE',
+            locationId,
+            tableId,
+            customerId,
+        });
+    } catch (err) {
+        // WP-POS-C0 — this legacy alias delegates to the same settlement
+        // authority, so it must answer with the same typed contract instead of
+        // flattening the refusal into the generic 400 below.
+        if (isPosOrderError(err)) return applyPosErrorResponse(res, err);
+        throw err;
+    }
 
+    // The service decides every figure and its currency; this alias only
+    // keeps the legacy envelope. Money values are exact decimal strings in
+    // `currency` — never re-derived here from the order's cash columns, which
+    // carry no currency of their own.
     const payload = {
         success: true,
         order: result.order,
+        duplicate: result.duplicate,
+        currency: result.currency,
         computedSubtotal: result.computedSubtotal,
         computedTax: result.computedTax,
         computedGrand: result.computedGrand,
-        change: result.change ?? Number(result.order.cashChange || 0),
+        change: result.change,
+        taxLines: result.taxLines,
+        lines: result.lines,
     };
     if (result.duplicate) payload.message = 'Duplicate (idempotent)';
     res.status(result.duplicate ? 200 : 201).json(payload);
@@ -3436,7 +4452,7 @@ router.post('/pos/cash-sale', requirePermission('orders.manage'), wrap(async (re
 router.post('/pos/cash-close-tab', requirePermission('orders.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    const { tabId, cashReceived, tipAmount, idempotencyKey } = req.body;
+    const { tabId, cashReceived, tipAmount, idempotencyKey, currency } = req.body;
     if (!tabId) return res.status(400).json({ success: false, message: 'Tab ID required' });
 
     const { DineInCashCloseService } = require('../services/businessOS/dineInCashCloseService');
@@ -3448,14 +4464,20 @@ router.post('/pos/cash-close-tab', requirePermission('orders.manage'), wrap(asyn
             cashReceived,
             tipAmount,
             idempotencyKey,
+            // Explicit at the boundary: a Ghana till closes in cedis. Omitted keeps
+            // the legacy behaviour for callers that have not opted in.
+            currency,
         });
         const payload = {
             success: true,
             tab: result.tab,
+            currency: result.currency,
             subtotal: result.subtotal,
             taxTotal: result.taxTotal,
             grandTotal: result.grandTotal,
             change: result.change,
+            // Each default tax preset, applied or not (a replay does not carry them).
+            ...(result.taxLines ? { taxLines: result.taxLines } : {}),
         };
         if (result.duplicate) payload.message = 'Duplicate (idempotent)';
         res.json(payload);
@@ -3467,10 +4489,12 @@ router.post('/pos/cash-close-tab', requirePermission('orders.manage'), wrap(asyn
             TAB_ALREADY_CLOSED: 409,
             IDEMPOTENCY_KEY_FOREIGN: 409,
             IDEMPOTENCY_KEY_CONFLICT: 409,
+            CURRENCY_MISMATCH: 409,
+            GHS_PRICE_UNAVAILABLE: 422,
         };
         const status = statusByCode[err.code] || 400;
         if (status >= 500) logger.error({ err }, '[pos/cash-close-tab]');
-        res.status(status).json({ success: false, message: err.message });
+        res.status(status).json({ success: false, code: err.code || undefined, message: err.message });
     }
 }));
 
@@ -3488,6 +4512,11 @@ router.post('/employees/:id/set-pin', protect, protectActive, requirePermission(
         where: { id: req.params.id, businessProfileId: bpId },
     });
     if (!emp) return res.status(404).json({ success: false, message: 'Employee not found' });
+    // A PIN clocks you in as that person: set one only for people within
+    // your own rights (your own PIN is fine).
+    if (emp.userId !== req.user.id) {
+        require('../services/businessOS/employeeService').assertMayManage(emp, { id: req.user.id, permissions: req.resolvedPermissions || [] }, 'Setting this PIN');
+    }
 
     const bcrypt = require('bcryptjs');
     const hashedPin = await bcrypt.hash(pinCode, 10);
@@ -3509,6 +4538,9 @@ router.delete('/employees/:id/pin', protect, protectActive, requirePermission('e
         where: { id: req.params.id, businessProfileId: bpId },
     });
     if (!emp) return res.status(404).json({ success: false, message: 'Employee not found' });
+    if (emp.userId !== req.user.id) {
+        require('../services/businessOS/employeeService').assertMayManage(emp, { id: req.user.id, permissions: req.resolvedPermissions || [] }, 'Removing this PIN');
+    }
 
     await prisma.businessEmployee.update({
         where: { id: emp.id },
@@ -3629,11 +4661,11 @@ router.get('/messages/:conversationId', wrap(async (req, res) => {
         take: 100,
     });
 
-    res.json({ success: true, messages });
+    res.json({ success: true, messages: await withOwnStars(prisma, 'trade', req.user.id, messages) });
 }));
 
 // POST /api/business-os/messages/:conversationId/send — send a message
-router.post('/messages/:conversationId/send', wrap(async (req, res) => {
+router.post('/messages/:conversationId/send', refuseStickers, wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     const { conversationId } = req.params;
@@ -3735,17 +4767,29 @@ router.get('/finance/expenses', requirePermission('finance.view'), wrap(async (r
 router.get('/finance/escrow-held', requirePermission('finance.view'), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
-    // Sum all open escrow balances for this business
-    const escrows = await svc.prisma.escrow.findMany({
+    // The business's money held in escrow until release: a SmartEscrow tied
+    // to one of its orders, reservations, transit bookings or dine-in tabs,
+    // funded and not yet paid out or refunded (disputed money is still held).
+    // This used to read a model (`escrow`) and statuses (HELD, HOLDING,
+    // PENDING_RELEASE) the schema does not have, so it answered 400 to
+    // everyone. SmartEscrow keeps one currency, USDC (amountUsdc), so the
+    // total is USDC.
+    const { HELD_ESCROW_STATUSES } = require('../services/stayPaymentService');
+    const escrows = await svc.prisma.smartEscrow.findMany({
         where: {
-            status: { in: ['HELD', 'HOLDING', 'PENDING_RELEASE'] },
-            order: { businessProfileId: bpId },
+            status: { in: HELD_ESCROW_STATUSES },
+            OR: [
+                { businessOrder: { is: { businessProfileId: bpId } } },
+                { reservation: { is: { businessProfileId: bpId } } },
+                { transitBooking: { is: { businessProfileId: bpId } } },
+                { dineInTab: { is: { businessProfileId: bpId } } },
+            ],
         },
-        select: { amountUsdc: true, status: true },
+        select: { id: true, amountUsdc: true, status: true },
     });
     // r39/P1 — exact Decimal sum over DB decimals (parseFloat never here).
     const totalHeld = escrows.reduce((s, e) => s.plus(new Prisma.Decimal(e.amountUsdc ?? 0)), new Prisma.Decimal(0));
-    res.json({ data: { totalHeld, escrowCount: escrows.length, escrows } });
+    res.json({ success: true, data: { totalHeld, escrowCount: escrows.length, escrows } });
 }));
 
 // ── Recurring Expense Templates ────────────────────────────────────────────────
@@ -3811,24 +4855,34 @@ router.delete('/finance/recurring/:id', requirePermission('finance.ledger.manage
 router.get('/finance/payroll-position', requirePermission('finance.view'), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
-    const [payrolls, ewaRequests] = await Promise.all([
+    // This used to read a model (eWARequest), a column (netPayUsdc) and a
+    // status (APPROVED) the schema does not have, so it answered 400 to
+    // everyone. The real models:
+    //   - PayrollRecord: PENDING is prepared and not yet paid; PROCESSED is
+    //     paid. There is no approval step, so nothing is ever "approved and
+    //     waiting": approvedPayroll is 0.
+    //   - Early wage access is paid out of the business's balance when the
+    //     employee draws it (EwaService) and is taken off their next net pay.
+    //     BusinessEmployee.withdrawnEarly is what has been drawn since the
+    //     last payroll: the EWA float. It is already paid, so it is not owed.
+    // What the business still owes is the net of its prepared, unpaid payroll.
+    const [payrolls, employees] = await Promise.all([
         svc.prisma.payrollRecord.findMany({
-            where: { businessProfileId: bpId, status: { in: ['PENDING', 'APPROVED'] } },
-            select: { netPayUsdc: true, status: true, periodEnd: true },
+            where: { businessProfileId: bpId, status: 'PENDING' },
+            select: { netAmount: true },
         }),
-        svc.prisma.eWARequest.findMany({
-            where: { businessProfileId: bpId, status: 'APPROVED' },
-            select: { requestedAmountUsdc: true },
+        svc.prisma.businessEmployee.findMany({
+            where: { businessProfileId: bpId, withdrawnEarly: { gt: 0 } },
+            select: { withdrawnEarly: true },
         }),
     ]);
     // r39/P1 — exact Decimal liability aggregation (parseFloat never here).
-    const pendingPayroll = payrolls.filter(p => p.status === 'PENDING')
-        .reduce((s, p) => s.plus(new Prisma.Decimal(p.netPayUsdc ?? 0)), new Prisma.Decimal(0));
-    const approvedPayroll = payrolls.filter(p => p.status === 'APPROVED')
-        .reduce((s, p) => s.plus(new Prisma.Decimal(p.netPayUsdc ?? 0)), new Prisma.Decimal(0));
-    const ewaFloat = ewaRequests
-        .reduce((s, e) => s.plus(new Prisma.Decimal(e.requestedAmountUsdc ?? 0)), new Prisma.Decimal(0));
-    const totalLiability = pendingPayroll.plus(approvedPayroll).plus(ewaFloat);
+    const pendingPayroll = payrolls
+        .reduce((s, p) => s.plus(new Prisma.Decimal(p.netAmount ?? 0)), new Prisma.Decimal(0));
+    const approvedPayroll = new Prisma.Decimal(0);
+    const ewaFloat = employees
+        .reduce((s, e) => s.plus(new Prisma.Decimal(e.withdrawnEarly ?? 0)), new Prisma.Decimal(0));
+    const totalLiability = pendingPayroll.plus(approvedPayroll);
     res.json({ data: { pendingPayroll, approvedPayroll, ewaFloat, totalLiability } });
 }));
 
@@ -3837,7 +4891,7 @@ router.get('/finance/payroll-position', requirePermission('finance.view'), wrap(
 // ═══════════════════════════════════════════════════════════════════════════════
 
 // ── Promotions CRUD ───────────────────────────────────────────────────────────
-router.get('/marketing/promotions', requirePermission('marketing.view'), wrap(async (req, res) => {
+router.get('/marketing/promotions', requirePermission(['marketing.view', 'marketing.promotions.manage']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
     const promos = await svc.prisma.businessPromotion.findMany({
@@ -3847,40 +4901,52 @@ router.get('/marketing/promotions', requirePermission('marketing.view'), wrap(as
     res.json({ data: promos });
 }));
 
-router.post('/marketing/promotions', requirePermission('marketing.publish'), wrap(async (req, res) => {
+router.post('/marketing/promotions', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
+    // Only whitelisted, validated fields are written (services/promotionService):
+    // a client can never set businessProfileId, usageCount or anything else.
+    const promotionService = require('../services/promotionService');
+    let data;
+    try {
+        data = promotionService.promotionWriteData(req.body);
+        await promotionService.assertPromotionReferences(svc.prisma, { businessProfileId: bpId, data });
+    } catch (err) {
+        if (!(err instanceof promotionService.PromotionError)) throw err;
+        return res.status(err.status).json({ code: err.code, message: err.message });
+    }
     const promo = await svc.prisma.businessPromotion.create({
-        data: { ...req.body, businessProfileId: bpId, discountValue: parseFloat(req.body.discountValue) },
+        data: { ...data, businessProfileId: bpId },
     });
     res.json({ data: promo });
 }));
 
-router.patch('/marketing/promotions/:id', requirePermission('marketing.publish'), wrap(async (req, res) => {
+router.patch('/marketing/promotions/:id', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     // r34/B — the permission proves the caller may manage promotions in their
     // effective business; the RESOURCE boundary must still hold. The update
-    // is a conditional mutation on { id, businessProfileId } and, unlike the
-    // previous { ...req.body } spread, only whitelisted fields can change —
-    // a caller-supplied businessProfileId can no longer ride the patch.
+    // is a conditional mutation on { id, businessProfileId }, and only
+    // whitelisted, validated fields can change (services/promotionService) —
+    // a caller-supplied businessProfileId or usageCount can never ride it.
     const bpId = req.businessProfileId;
-    const b = req.body;
-    const data = {};
-    if (b.name !== undefined) data.name = b.name;
-    if (b.code !== undefined) data.code = b.code;
-    if (b.discountType !== undefined) data.discountType = b.discountType;
-    if (b.discountValue !== undefined) data.discountValue = parseFloat(b.discountValue);
-    if (b.buyQuantity !== undefined) data.buyQuantity = b.buyQuantity;
-    if (b.getQuantity !== undefined) data.getQuantity = b.getQuantity;
-    if (b.scope !== undefined) data.scope = b.scope;
-    if (b.minSpendUsdc !== undefined) data.minSpendUsdc = b.minSpendUsdc;
-    if (b.applicableProductIds !== undefined) data.applicableProductIds = b.applicableProductIds;
-    if (b.startDate !== undefined) data.startDate = b.startDate;
-    if (b.endDate !== undefined) data.endDate = b.endDate;
-    if (b.usageLimit !== undefined) data.usageLimit = b.usageLimit;
-    if (b.perCustomerLimit !== undefined) data.perCustomerLimit = b.perCustomerLimit;
-    if (b.isActive !== undefined) data.isActive = b.isActive;
-    if (b.notes !== undefined) data.notes = b.notes;
+    const promotionService = require('../services/promotionService');
+    const existing = await svc.prisma.businessPromotion.findFirst({
+        where: { id: req.params.id, businessProfileId: bpId },
+    });
+    if (!existing) return res.status(404).json({ message: 'Promotion not found' });
+    let data;
+    try {
+        data = promotionService.promotionWriteData(req.body, { partial: true, existing });
+        await promotionService.assertPromotionReferences(svc.prisma, {
+            businessProfileId: bpId,
+            // A code only clashes if this promotion will be active with it.
+            data: { ...data, code: (data.isActive ?? existing.isActive) ? (data.code !== undefined ? data.code : existing.code) : null },
+            excludeId: existing.id,
+        });
+    } catch (err) {
+        if (!(err instanceof promotionService.PromotionError)) throw err;
+        return res.status(err.status).json({ code: err.code, message: err.message });
+    }
     const updated = await svc.prisma.businessPromotion.updateMany({
         where: { id: req.params.id, businessProfileId: bpId },
         data,
@@ -3892,7 +4958,7 @@ router.patch('/marketing/promotions/:id', requirePermission('marketing.publish')
     res.json({ data: promo });
 }));
 
-router.delete('/marketing/promotions/:id', requirePermission('marketing.publish'), wrap(async (req, res) => {
+router.delete('/marketing/promotions/:id', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     // Soft-delete: deactivate instead of hard delete to preserve audit trail.
     // r34/B — the deactivation itself carries the tenant predicate; a
@@ -3906,8 +4972,61 @@ router.delete('/marketing/promotions/:id', requirePermission('marketing.publish'
     res.json({ ok: true });
 }));
 
+// ── Reviews: the business's own list ───────────────────────────────────────────
+// GET /api/business-os/marketing/reviews?rating=1..5&source=order|invoice|reservation|transit&cursor=
+// The portal's Reviews page. Anyone who reads or answers reviews for the
+// business: marketing.view, reviews.view or reviews.respond.
+const REVIEW_SOURCES = { order: 'ORDER', invoice: 'INVOICE', reservation: 'RESERVATION', transit: 'TRANSIT' };
+router.get('/marketing/reviews', requirePermission(['marketing.view', 'reviews.view', 'reviews.respond']), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = req.businessProfileId;
+    const where = { businessProfileId: bpId };
+    if (req.query.rating !== undefined && req.query.rating !== 'all') {
+        const rating = Number(req.query.rating);
+        if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+            return res.status(400).json({ success: false, message: 'Rating must be 1 to 5.' });
+        }
+        where.rating = rating;
+    }
+    if (req.query.source !== undefined && req.query.source !== 'all') {
+        const sourceType = REVIEW_SOURCES[String(req.query.source).toLowerCase()];
+        if (!sourceType) return res.status(400).json({ success: false, message: 'Unknown review source.' });
+        where.sourceType = sourceType;
+    }
+    const take = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
+    const cursor = typeof req.query.cursor === 'string' && req.query.cursor ? req.query.cursor : null;
+    const rows = await prisma.businessReview.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: take + 1,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        include: {
+            reviewer: { select: { username: true, displayName: true, azamanId: true } },
+            location: { select: { label: true } },
+        },
+    });
+    const hasMore = rows.length > take;
+    const reviews = rows.slice(0, take).map((r) => ({
+        id: r.id,
+        rating: r.rating,
+        comment: r.comment,
+        photoUrls: r.photoUrls || [],
+        createdAt: r.createdAt,
+        source: r.sourceType ? String(r.sourceType).toLowerCase() : null,
+        // Every review is tied to a completed order, paid invoice, stay or trip.
+        verified: Boolean(r.orderId || r.invoiceId || r.reservationId || r.transitBookingId),
+        hasOrderRef: Boolean(r.orderId || r.invoiceId),
+        customerName: (r.reviewer && (r.reviewer.displayName || r.reviewer.username)) || null,
+        customerAzamanId: (r.reviewer && r.reviewer.azamanId) || null,
+        location: (r.location && r.location.label) || null,
+        ownerResponse: r.businessResponse || null,
+        ownerResponseAt: r.businessResponseAt || null,
+    }));
+    res.json({ success: true, reviews, hasMore, nextCursor: hasMore ? reviews[reviews.length - 1].id : null });
+}));
+
 // ── Reviews: owner respond ─────────────────────────────────────────────────────
-router.post('/marketing/reviews/:id/respond', requirePermission('marketing.publish'), wrap(async (req, res) => {
+router.post('/marketing/reviews/:id/respond', requirePermission(['marketing.publish', 'reviews.respond']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     // r34/B — the response write is a conditional mutation on
     // { id, businessProfileId }: a business can only ever answer reviews OF
@@ -3927,10 +5046,17 @@ router.post('/marketing/reviews/:id/respond', requirePermission('marketing.publi
 }));
 
 // ── Reviews: flag/dispute ──────────────────────────────────────────────────────
-router.post('/marketing/reviews/:id/flag', requirePermission('marketing.publish'), wrap(async (req, res) => {
+router.post('/marketing/reviews/:id/flag', requirePermission(['marketing.publish', 'reviews.respond']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const { reason } = req.body;
     const bpId = req.businessProfileId;
+    // A business reports only reviews of itself. Any review id was accepted,
+    // so a business could file reports against other businesses' reviews.
+    const ownReview = await svc.prisma.businessReview.findFirst({
+        where: { id: req.params.id, businessProfileId: bpId },
+        select: { id: true },
+    });
+    if (!ownReview) return res.status(404).json({ success: false, message: 'Review not found.' });
     // Write an audit log entry for admin review
     const { audit } = require('../utils/audit');
     await audit(svc.prisma, {
@@ -3946,8 +5072,18 @@ router.post('/marketing/reviews/:id/flag', requirePermission('marketing.publish'
 }));
 
 // ── Followers broadcast ────────────────────────────────────────────────────────
+// Where a broadcast is recorded. Both routes used BusinessNotification type
+// 'BROADCAST', which BizNotifType does not have, so history and send answered
+// 400 and no broadcast was ever sent or stored. The schema is not changed
+// here: a broadcast is recorded as an AuditLog row (action
+// FOLLOWERS_BROADCAST, target this business; title, message and recipient
+// count in metadata), written before anything is sent. History reads those
+// rows, so it lists exactly the broadcasts that were sent.
+const BROADCAST_ACTION = 'FOLLOWERS_BROADCAST';
+const broadcastRecords = (bpId) => ({ action: BROADCAST_ACTION, targetType: 'BUSINESS', targetId: String(bpId) });
+
 // GET /api/business-os/marketing/broadcast/history — list past broadcasts
-router.get('/marketing/broadcast/history', requirePermission('marketing.view'), wrap(async (req, res) => {
+router.get('/marketing/broadcast/history', requirePermission(['marketing.view', 'followers.broadcast']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
     const page = parseInt(req.query.page) || 1;
@@ -3955,30 +5091,22 @@ router.get('/marketing/broadcast/history', requirePermission('marketing.view'), 
     const skip = (page - 1) * limit;
 
     const [broadcasts, total] = await Promise.all([
-        svc.prisma.businessNotification.findMany({
-            where: { businessProfileId: bpId, type: 'BROADCAST' },
+        svc.prisma.auditLog.findMany({
+            where: broadcastRecords(bpId),
             orderBy: { createdAt: 'desc' },
             skip,
             take: limit,
-            select: {
-                id: true,
-                title: true,
-                body: true,
-                metadata: true,
-                createdAt: true,
-            },
+            select: { id: true, metadata: true, createdAt: true },
         }),
-        svc.prisma.businessNotification.count({
-            where: { businessProfileId: bpId, type: 'BROADCAST' },
-        }),
+        svc.prisma.auditLog.count({ where: broadcastRecords(bpId) }),
     ]);
 
     res.json({
         success: true,
         broadcasts: broadcasts.map(b => ({
             id: b.id,
-            title: b.title,
-            message: b.body,
+            title: b.metadata?.title ?? null,
+            message: b.metadata?.message ?? '',
             recipientCount: b.metadata?.recipientCount || 0,
             sentAt: b.createdAt,
         })),
@@ -3988,47 +5116,70 @@ router.get('/marketing/broadcast/history', requirePermission('marketing.view'), 
     });
 }));
 
-router.post('/marketing/broadcast', requirePermission('marketing.publish'), wrap(async (req, res) => {
+// A broadcast reaches every follower: its title and message are capped.
+const BROADCAST_TITLE_MAX = 120;
+const BROADCAST_MESSAGE_MAX = 1000;
+const BROADCASTS_PER_WEEK = 3;
+
+router.post('/marketing/broadcast', requirePermission(['marketing.publish', 'followers.broadcast']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
-    const { message, title } = req.body;
-    if (!message?.trim()) return res.status(400).json({ message: 'Message required' });
+    const { message, title } = req.body || {};
+    if (typeof message !== 'string' || !message.trim()) return res.status(400).json({ message: 'Message required' });
+    if (message.length > BROADCAST_MESSAGE_MAX) {
+        return res.status(400).json({ message: `Message is too long (at most ${BROADCAST_MESSAGE_MAX} characters).` });
+    }
+    if (title != null && (typeof title !== 'string' || title.length > BROADCAST_TITLE_MAX)) {
+        return res.status(400).json({ message: `Title must be text of at most ${BROADCAST_TITLE_MAX} characters.` });
+    }
 
-    // Rate limit: max 3 broadcasts per 7 days
-    const weekAgo = new Date(); weekAgo.setDate(weekAgo.getDate() - 7);
-    const recentCount = await svc.prisma.businessNotification.count({
-        where: { businessProfileId: bpId, type: 'BROADCAST', createdAt: { gte: weekAgo } },
-    });
-    if (recentCount >= 3) return res.status(429).json({ message: 'Broadcast limit reached (3 per week). Try again later.' });
-
-    // Get all followers
+    // Get all followers (a follower is BusinessFollower.customerId; there is
+    // no userId column).
     const followers = await svc.prisma.businessFollower.findMany({
         where: { businessProfileId: bpId },
-        select: { userId: true },
+        select: { customerId: true },
     });
 
-    // Create a notification record for tracking (business-side)
-    await svc.prisma.businessNotification.create({
-        data: {
-            businessProfileId: bpId,
-            type: 'BROADCAST',
-            title: title || 'Update from your business',
-            body: message,
-            metadata: { recipientCount: followers.length },
-        },
+    // Rate limit: max 3 broadcasts per 7 days. The count and the record are
+    // one step under a row lock on the business: counted and recorded
+    // separately, parallel requests all counted the same number and all
+    // went out. A second broadcast of the same business waits here for the
+    // first to commit, then counts it. Record first; if it cannot be
+    // recorded nothing is sent.
+    const { audit: recordBroadcast } = require('../utils/audit');
+    const weekAgo = new Date(); weekAgo.setDate(weekAgo.getDate() - 7);
+    const recorded = await svc.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT id FROM "BusinessProfile" WHERE "id" = ${bpId} FOR UPDATE`;
+        const recentCount = await tx.auditLog.count({
+            where: { ...broadcastRecords(bpId), createdAt: { gte: weekAgo } },
+        });
+        if (recentCount >= BROADCASTS_PER_WEEK) return false;
+        await recordBroadcast(tx, {
+            actorId: req.user?.id || null,
+            actorName: req.user?.username || null,
+            action: BROADCAST_ACTION,
+            targetType: 'BUSINESS',
+            targetId: String(bpId),
+            metadata: { businessProfileId: bpId, title: title || 'Update from your business', message, recipientCount: followers.length },
+            ipAddress: req.ip,
+        }, { throwOnError: true });
+        return true;
     });
+    if (!recorded) return res.status(429).json({ message: 'Broadcast limit reached (3 per week). Try again later.' });
 
-    // Emit socket events to each follower (best-effort)
-    const io = req.app.get('io');
+    // Emit socket events to each follower (best-effort). The socket server
+    // is set on the app as 'socketio' (server.js); 'io' was never set, so no
+    // follower was ever sent a broadcast.
+    const io = req.app.get('socketio');
     if (io) {
-        followers.forEach(f => io.to(`user_${f.userId}`).emit('business_broadcast', { businessProfileId: bpId, title, message }));
+        followers.forEach(f => io.to(`user_${f.customerId}`).emit('business_broadcast', { businessProfileId: bpId, title, message }));
     }
 
     res.json({ ok: true, sentTo: followers.length });
 }));
 
 // ── Follower stats ─────────────────────────────────────────────────────────────
-router.get('/marketing/followers', requirePermission('marketing.view'), wrap(async (req, res) => {
+router.get('/marketing/followers', requirePermission(['marketing.view', 'followers.broadcast']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
     const [total, recent] = await Promise.all([
@@ -4046,18 +5197,56 @@ router.get('/analytics/customer', requirePermission('analytics.view'), wrap(asyn
     const dateFilter = startDate && endDate ? { gte: new Date(startDate), lte: new Date(endDate) } : undefined;
     const where = { businessProfileId: bpId, ...(dateFilter ? { createdAt: dateFilter } : {}) };
 
+    // Only orders the business was paid for count: PAID, DELIVERED and
+    // COMPLETED. Unpaid, cancelled, refunded and disputed orders were counted
+    // as orders and as revenue. Each currency is averaged over its own
+    // orders: the USDC average (avgOrderValue) divided the USDC total by the
+    // cedi orders too, whose money is in amountGhs. A NULL currency is a
+    // legacy USDC order.
+    const PAID_STATUSES = ['PAID', 'DELIVERED', 'COMPLETED'];
     const [orders, reviews] = await Promise.all([
-        svc.prisma.businessOrder.findMany({ where, select: { customerId: true, amountUsdc: true, createdAt: true, status: true } }),
+        svc.prisma.businessOrder.findMany({
+            where: { ...where, status: { in: PAID_STATUSES } },
+            select: { customerId: true, orderRef: true, amountUsdc: true, amountGhs: true, currency: true, createdAt: true, status: true },
+        }),
         svc.prisma.businessReview.findMany({ where: { businessProfileId: bpId }, select: { rating: true, createdAt: true } }),
     ]);
 
+    // Customers are people: a till sale is nobody's, so it is an order and
+    // revenue but never a customer, and never a repeat. A new one has no
+    // customer (it used to be grouped under the key "null" as one very loyal
+    // customer); an old one carries the cashier's id (src/lib/tillOrder.js).
+    // With no named customer there is no repeat rate to state: null, not 0.
+    const walkIn = (o) => o.customerId == null || isTillOrder(o);
     const customerMap = {};
-    orders.forEach(o => { if (!customerMap[o.customerId]) customerMap[o.customerId] = []; customerMap[o.customerId].push(o); });
-    const repeatRate = Object.values(customerMap).filter(arr => arr.length > 1).length / Math.max(Object.keys(customerMap).length, 1) * 100;
-    const avgOrderValue = orders.reduce((s, o) => s + parseFloat(o.amountUsdc || 0), 0) / Math.max(orders.length, 1);
+    orders.forEach(o => { if (walkIn(o)) return; if (!customerMap[o.customerId]) customerMap[o.customerId] = []; customerMap[o.customerId].push(o); });
+    const customerCount = Object.keys(customerMap).length;
+    const repeatRate = customerCount > 0 ? Object.values(customerMap).filter(arr => arr.length > 1).length / customerCount * 100 : null;
+    const walkInOrders = orders.filter(walkIn).length;
+    const ghsOrders = orders.filter(o => o.currency === 'GHS');
+    const usdcOrders = orders.filter(o => o.currency !== 'GHS');
+    const sum = (rows, field) => rows.reduce((s, o) => s.plus(new Prisma.Decimal(String(o[field] ?? 0))), new Prisma.Decimal(0));
+    const revenueUsdc = sum(usdcOrders, 'amountUsdc');
+    const revenueGhs = sum(ghsOrders, 'amountGhs');
+    // An average over no orders cannot be computed: null, never 0.
+    const avgOrderValue = usdcOrders.length ? revenueUsdc.div(usdcOrders.length).toNumber() : null;
+    const avgOrderValueGhs = ghsOrders.length ? revenueGhs.div(ghsOrders.length).toDecimalPlaces(2).toNumber() : null;
     const avgRating = reviews.reduce((s, r) => s + r.rating, 0) / Math.max(reviews.length, 1);
 
-    res.json({ data: { totalOrders: orders.length, uniqueCustomers: Object.keys(customerMap).length, repeatRate, avgOrderValue, avgRating, reviewCount: reviews.length } });
+    res.json({ data: {
+        totalOrders: orders.length,
+        uniqueCustomers: customerCount,
+        walkInOrders,
+        repeatRate,
+        avgOrderValue,
+        avgOrderValueGhs,
+        ordersUsdc: usdcOrders.length,
+        ordersGhs: ghsOrders.length,
+        revenueUsdc: revenueUsdc.toNumber(),
+        revenueGhs: revenueGhs.toNumber(),
+        avgRating,
+        reviewCount: reviews.length,
+    } });
 }));
 
 router.get('/analytics/operational', requirePermission('analytics.view'), wrap(async (req, res) => {
@@ -4092,7 +5281,7 @@ router.get('/analytics/predictive', requirePermission('analytics.view'), wrap(as
     
     const recentOrders = await prisma.businessOrder.findMany({
         where: { businessProfileId: bpId, createdAt: { gte: thirtyDaysAgo } },
-        select: { createdAt: true, customerId: true, amountUsdc: true, status: true, productId: true }
+        select: { createdAt: true, customerId: true, orderRef: true, amountUsdc: true, status: true, productId: true }
     });
     
     // Implement trailing-average algorithm for next 7 days
@@ -4120,9 +5309,12 @@ router.get('/analytics/predictive', requirePermission('analytics.view'), wrap(as
         });
     }
 
-    // 2. Churn Risk (customers who ordered before but not recently)
+    // 2. Churn Risk (customers who ordered before but not recently). A till
+    // sale is nobody's (no customer, or the cashier on an old one): it is not
+    // a customer at risk.
     const byCustomer = {};
     recentOrders.forEach(o => {
+        if (o.customerId == null || isTillOrder(o)) return;
         if (!byCustomer[o.customerId]) byCustomer[o.customerId] = { orders: [], uid: o.customerId };
         byCustomer[o.customerId].orders.push(o);
     });
@@ -4178,57 +5370,21 @@ router.post('/sync-outbox', requirePermission('orders.manage'), wrap(async (req,
         
         try {
             if (type === 'create_order') {
-                // Check if already processed — scoped to this business's
-                // outbox (§r42: the durable identity is business + customer +
-                // key; a colliding POS action id from ANOTHER business's
-                // outbox is never silently swallowed as "already processed").
-                const existing = await prisma.businessOrder.findFirst({
-                    where: { idempotencyKey, businessProfileId: bpId },
+                // RETIRED, and it stays retired now that the till sells
+                // again. This branch wrote a COMPLETED order (and a ledger
+                // income row) from a client-supplied float total, with a
+                // default customer id of 1, a client-controlled createdAt and
+                // no transaction, bypassing everything /pos/order enforces:
+                // confirmed cedi prices, server-computed tax, stock, and one
+                // serializable transaction for the order and its ledger row.
+                // The portal's offline outbox replays through /pos/order, so
+                // no client relies on it. It records nothing.
+                results.push({
+                    id: idempotencyKey,
+                    status: 'FAILED',
+                    code: 'POS_SYNC_CREATE_RETIRED',
+                    message: 'Offline orders replay through /api/business-os/pos/order. Nothing was recorded.',
                 });
-                if (existing) {
-                    results.push({ id: idempotencyKey, status: 'SYNCED', message: 'Already processed' });
-                    continue;
-                }
-                
-                // Create order (CASH payments bypass escrow)
-                const order = await prisma.businessOrder.create({
-                    data: {
-                        idempotencyKey,
-                        businessProfileId: bpId,
-                        customerId: payload.customerId || 1, // Fallback if guest
-                        amountUsdc: parseFloat(payload.totalAmount || 0),
-                        title: payload.title || 'POS Order',
-                        status: payload.paymentMethod === 'CASH' ? 'COMPLETED' : 'AWAITING_PAYMENT',
-                        orderRef: `POS-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-                        paymentMethod: payload.paymentMethod, // e.g. "CASH"
-                        cashReceived: payload.cashReceived ? parseFloat(payload.cashReceived) : null,
-                        cashChange: payload.cashChange ? parseFloat(payload.cashChange) : null,
-                        createdAt: timestamp ? new Date(timestamp) : new Date(),
-                    }
-                });
-                
-                // If it's a CASH order, record it in Ledger directly so it shows up in Finance
-                if (payload.paymentMethod === 'CASH') {
-                    await prisma.businessLedgerEntry.create({
-                        data: {
-                            businessProfileId: bpId,
-                            amount: parseFloat(payload.totalAmount || 0),
-                            type: 'INCOME',
-                            category: 'POS Sales',
-                            description: `POS Cash Order - ${order.orderRef}`,
-                            sourceType: 'ORDER',
-                            sourceId: order.id,
-                            createdAt: timestamp ? new Date(timestamp) : new Date()
-                        }
-                    });
-                }
-                // Fire webhook event for synced order
-                webhookDispatcher.dispatch(bpId, 'order.created', {
-                    orderId: order.id, orderRef: order.orderRef,
-                    amount: parseFloat(payload.totalAmount || 0),
-                    paymentMethod: payload.paymentMethod,
-                }).catch(() => {});
-                results.push({ id: idempotencyKey, status: 'SYNCED' });
             } else if (type === 'clock_in' || type === 'clock_out') {
                 // Ignore for now or implement similarly
                 results.push({ id: idempotencyKey, status: 'SYNCED' });
@@ -4254,11 +5410,14 @@ router.post('/sync-outbox', requirePermission('orders.manage'), wrap(async (req,
 // ═══════════════════════════════════════════════════════════════════════════
 
 // GET /api/business-os/messaging-config — get current messaging channel connections
-router.get("/messaging-config", wrap(async (req, res) => {
+// The three messaging reads (this one, /messaging-config/preferences and
+// /messaging-stats) had no permission check and found the business by the
+// caller's ownership, so staff with settings.manage and an admin looking in
+// were told "not connected" and zeros. They now run the same check as the
+// messaging writes (settings.manage) and read the business it resolved.
+router.get("/messaging-config", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId;
     if (!bpId) return res.json({ waConnected: false, smsConnected: false });
 
     const config = await prisma.businessMessagingConfig.findUnique({
@@ -4279,9 +5438,7 @@ router.get("/messaging-config", wrap(async (req, res) => {
 // POST /api/business-os/messaging-config/whatsapp — connect/disconnect WhatsApp
 router.post("/messaging-config/whatsapp", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
     const { action, phoneNumber, apiKey } = req.body; // action: 'connect' | 'disconnect'
@@ -4314,9 +5471,7 @@ router.post("/messaging-config/whatsapp", requirePermission("settings.manage"), 
 // POST /api/business-os/messaging-config/sms — connect/disconnect SMS
 router.post("/messaging-config/sms", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
     const { action, apiKey, senderId, provider } = req.body;
@@ -4347,9 +5502,7 @@ router.post("/messaging-config/sms", requirePermission("settings.manage"), wrap(
 // POST /api/business-os/messaging-config/test — send a test message
 router.post("/messaging-config/test", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
     const { phoneNumber, channel } = req.body; // channel: 'whatsapp' | 'sms'
@@ -4405,9 +5558,7 @@ router.post("/messaging-config/test", requirePermission("settings.manage"), wrap
 // PATCH /api/business-os/messaging-config/preferences — update notification routing
 router.patch("/messaging-config/preferences", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
     const { preferences } = req.body; // { order_ready: { whatsapp: true, sms: false }, ... }
@@ -4428,11 +5579,9 @@ router.patch("/messaging-config/preferences", requirePermission("settings.manage
 }));
 
 // GET /api/business-os/messaging-config/preferences — get notification routing
-router.get("/messaging-config/preferences", wrap(async (req, res) => {
+router.get("/messaging-config/preferences", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bpId = req.businessProfileId;
     if (!bpId) return res.json({ preferences: {} });
 
     const pref = await prisma.businessNotificationPreference.findUnique({ where: { businessProfileId: bpId } });
@@ -4440,11 +5589,9 @@ router.get("/messaging-config/preferences", wrap(async (req, res) => {
 }));
 
 // GET /api/business-os/messaging-stats — this month's messaging cost breakdown
-router.get("/messaging-stats", wrap(async (req, res) => {
+router.get("/messaging-stats", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
-    const bizProfileId = req.businessProfileId || (await prisma.businessProfile.findFirst({
-        where: { userId: req.user.id }, select: { id: true },
-    }))?.id;
+    const bizProfileId = req.businessProfileId;
     if (!bizProfileId) return res.json({ whatsapp: 0, sms: 0, messages: 0 });
 
     const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
@@ -4452,7 +5599,8 @@ router.get("/messaging-stats", wrap(async (req, res) => {
 
     // Use real message logs for accurate stats
     const logs = await prisma.businessMessageLog.findMany({
-        where: { businessProfileId, createdAt: { gte: monthStartISO } },
+        // (It read an undefined `businessProfileId`, so the route always threw.)
+        where: { businessProfileId: bizProfileId, createdAt: { gte: monthStartISO } },
         select: { channel: true, costGhs: true, status: true },
     });
 
@@ -4479,11 +5627,30 @@ router.get("/group-stats", wrap(async (req, res) => {
     res.json({ success: true, ...stats });
 }));
 
+// The employee columns an export may carry (see GET /export).
+const EXPORT_EMPLOYEE_BASE = [
+    'id', 'userId', 'role', 'status', 'title', 'department', 'hireDate', 'terminationDate',
+    'totalShifts', 'totalHours', 'lateCount', 'noShowCount', 'rating', 'ratingCount', 'createdAt',
+];
+const EXPORT_EMPLOYEE_PAY = [
+    'payrollType', 'salaryAmount', 'hourlyRate', 'paymentPreference', 'accruedWages', 'withdrawnEarly', 'ewaEligible',
+];
+const EXPORT_PAY_RIGHTS = ['payroll.view', 'payroll.process'];
+function exportEmployeeSelect(permissions) {
+    const perms = permissions || [];
+    const pay = perms.includes('*') || EXPORT_PAY_RIGHTS.some((k) => perms.includes(k));
+    const cols = pay ? EXPORT_EMPLOYEE_BASE.concat(EXPORT_EMPLOYEE_PAY) : EXPORT_EMPLOYEE_BASE;
+    return Object.fromEntries(cols.map((c) => [c, true]));
+}
+
 // GET /api/business-os/export — export business data as zip (orders, invoices, reviews, employees)
-router.get('/export', requirePermission('settings.manage'), wrap(async (req, res) => {
+// settings.manage, or finance.export. Employee pay columns go only to the owner
+// or payroll staff; kiosk PINs (hashes), emergency contacts and private notes
+// are never exported.
+router.get('/export', requirePermission(['settings.manage', 'finance.export']), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = req.businessProfileId;
-    const archiver = require('archiver');
+    const { buildZipStream } = require('../utils/exportZip');
 
     // Fetch data
     const [orders, invoices, reviews, employees, products] = await Promise.all([
@@ -4502,6 +5669,7 @@ router.get('/export', requirePermission('settings.manage'), wrap(async (req, res
         prisma.businessEmployee.findMany({
             where: { businessProfileId: bpId },
             orderBy: { createdAt: 'desc' },
+            select: exportEmployeeSelect(req.resolvedPermissions),
         }),
         prisma.businessProduct.findMany({
             where: { businessProfileId: bpId },
@@ -4525,24 +5693,7 @@ router.get('/export', requirePermission('settings.manage'), wrap(async (req, res
         return [header, ...lines].join('\n');
     }
 
-    const zip = archiver('zip', { zlib: { level: 5 } });
-
-    const bizName = (req.businessProfile?.name || 'business').replace(/[^a-zA-Z0-9]/g, '_');
-    const dateStr = new Date().toISOString().split('T')[0];
-    const filename = `${bizName}_export_${dateStr}.zip`;
-
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    zip.pipe(res);
-
-    zip.append(toCSV(orders), { name: 'orders.csv' });
-    zip.append(toCSV(invoices), { name: 'invoices.csv' });
-    zip.append(toCSV(reviews), { name: 'reviews.csv' });
-    zip.append(toCSV(employees), { name: 'employees.csv' });
-    zip.append(toCSV(products), { name: 'products.csv' });
-
-    // Also include a JSON manifest
-    zip.append(JSON.stringify({
+    const manifest = JSON.stringify({
         businessId: bpId,
         businessName: req.businessProfile?.name,
         exportDate: new Date().toISOString(),
@@ -4553,9 +5704,29 @@ router.get('/export', requirePermission('settings.manage'), wrap(async (req, res
             employees: employees.length,
             products: products.length,
         },
-    }, null, 2), { name: 'manifest.json' });
+    }, null, 2);
 
-    await zip.finalize();
+    // Same six documents, same names as before the archiver replacement.
+    const { stream } = buildZipStream([
+        { name: 'orders.csv', data: toCSV(orders) },
+        { name: 'invoices.csv', data: toCSV(invoices) },
+        { name: 'reviews.csv', data: toCSV(reviews) },
+        { name: 'employees.csv', data: toCSV(employees) },
+        { name: 'products.csv', data: toCSV(products) },
+        { name: 'manifest.json', data: manifest },
+    ]);
+
+    const bizName = (req.businessProfile?.name || 'business').replace(/[^a-zA-Z0-9]/g, '_');
+    const dateStr = new Date().toISOString().split('T')[0];
+    const filename = `${bizName}_export_${dateStr}.zip`;
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    stream.on('error', () => {
+        // Headers are already sent; end the response rather than hanging.
+        if (!res.writableEnded) res.end();
+    });
+    stream.pipe(res);
 }));
 
 // ── Missing routes found by route-checker ──────────────────────────────────
@@ -4567,7 +5738,7 @@ router.get('/export', requirePermission('settings.manage'), wrap(async (req, res
 // the audit log, and the response says exactly what happened: a request was
 // recorded. No balance, ledger, settlement, or external transfer is mutated
 // merely because the endpoint was called.
-router.post('/finance/payout', requirePermission('settings.manage'), wrap(async (req, res) => {
+router.post('/finance/payout', requirePermission(['settings.manage', 'finance.payouts.manage']), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req); // r36: the helper is async — getBizProfileId never existed
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
@@ -4581,9 +5752,13 @@ router.post('/finance/payout', requirePermission('settings.manage'), wrap(async 
         return res.status(400).json({ success: false, message: 'Destination required' });
     }
 
-    // Look up the payout destination (user-scoped)
+    // The business's money goes to the OWNER's own payout destinations only.
+    // (It looked the destination up among the caller's own, so a staff member
+    // with settings.manage could direct a business payout to their account.)
+    const business = await prisma.businessProfile.findUnique({ where: { id: bpId }, select: { userId: true } });
+    if (!business || !business.userId) return res.status(404).json({ success: false, message: 'No business profile found.' });
     const dest = await prisma.payoutDestination.findFirst({
-        where: { id: destination, userId: req.user.id },
+        where: { id: destination, userId: business.userId },
     });
     if (!dest) return res.status(404).json({ success: false, message: 'Payout destination not found' });
 
@@ -4705,9 +5880,20 @@ router.patch('/retail/suppliers/:id', requirePermission('retail.manage'), wrap(a
     const bpId = await getBusinessProfileId(req);
     const { id } = req.params;
 
+    // Only a supplier's own details are editable. The body used to be written
+    // as it came, so it could move the supplier to another business
+    // (businessProfileId) or attach products and purchase orders through
+    // nested writes.
+    const EDITABLE = ['name', 'contactName', 'email', 'phone', 'address', 'notes', 'isActive'];
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const data = Object.fromEntries(EDITABLE.filter((k) => body[k] !== undefined).map((k) => [k, body[k]]));
+    if (data.name !== undefined && !String(data.name).trim()) {
+        return res.status(400).json({ success: false, message: 'Supplier name is required.' });
+    }
+
     const supplier = await prisma.supplier.update({
         where: { id, businessProfileId: bpId },
-        data: req.body,
+        data,
     });
     res.json({ success: true, supplier });
 }));
@@ -4750,6 +5936,16 @@ router.post('/retail/purchase-orders', requirePermission('retail.manage'), wrap(
     if (!items || !Array.isArray(items) || items.length === 0)
         return res.status(400).json({ success: false, message: 'At least one item is required.' });
 
+    let cediOrder = null;
+    if (retailCost.isCediOrder(items)) {
+        try {
+            cediOrder = retailCost.buildCediPurchaseOrder(items);
+        } catch (err) {
+            if (!(err instanceof retailCost.RetailCostError)) throw err;
+            return res.status(400).json({ success: false, code: err.code, field: err.field, error: err.message, message: err.message });
+        }
+    }
+
     // r32/G: the supplier must belong to the effective business — otherwise a
     // foreign supplier id could be attached to this business's PO.
     const supplier = await prisma.supplier.findFirst({
@@ -4773,7 +5969,10 @@ router.post('/retail/purchase-orders', requirePermission('retail.manage'), wrap(
 
 
     // Calculate totals
-    const processedItems = items.map(item => ({
+    // A cedi order (any line carries unitCostGhs, as the portal sends since
+    // 2026-12-08): exact pesewas per line and in total, USDC columns left at 0.
+    // An order with no cedi line is the older USDC shape, kept for old clients.
+    const processedItems = cediOrder ? cediOrder.items : items.map(item => ({
         productId: item.productId || null,
         productName: item.productName,
         sku: item.sku || null,
@@ -4781,7 +5980,7 @@ router.post('/retail/purchase-orders', requirePermission('retail.manage'), wrap(
         unitCost: parseFloat(item.unitCost) || 0,
         lineTotal: (parseInt(item.quantity, 10) || 1) * (parseFloat(item.unitCost) || 0),
     }));
-    const totalCost = processedItems.reduce((sum, item) => sum + item.lineTotal, 0);
+    const totalCost = cediOrder ? 0 : processedItems.reduce((sum, item) => sum + item.lineTotal, 0);
 
     // r36/P1: poNumber comes from the durable per-(business, docType)
     // sequence INSIDE the creation transaction — concurrent creations get
@@ -4796,6 +5995,7 @@ router.post('/retail/purchase-orders', requirePermission('retail.manage'), wrap(
                 supplierId,
                 status: 'SUBMITTED',
                 totalCost,
+                ...(cediOrder ? { totalCostGhs: cediOrder.totalCostGhs } : {}),
                 notes,
                 expectedDate: expectedDate ? new Date(expectedDate) : null,
                 createdById: req.user.id,
@@ -4858,26 +6058,53 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage'), 
 
     const po = await prisma.$transaction(async (tx) => {
         if (status === 'RECEIVED') {
-            // CAS: only the first receiver flips a non-RECEIVED PO to RECEIVED.
+            // CAS: only the first receiver flips an open PO to RECEIVED. Open
+            // only, so a receive can never overtake a cancellation that landed
+            // after the check above.
             const claimed = await tx.purchaseOrder.updateMany({
-                where: { id, businessProfileId: bpId, status: { not: 'RECEIVED' } },
+                where: { id, businessProfileId: bpId, status: { in: ['DRAFT', 'SUBMITTED'] } },
                 data: updateData,
             });
             if (claimed.count !== 1) {
-                throw new Error('Purchase order already received.');
+                const now = await tx.purchaseOrder.findFirst({ where: { id, businessProfileId: bpId }, select: { status: true } });
+                throw new Error(now?.status === 'CANCELLED'
+                    ? 'Purchase order was cancelled. No stock was added.'
+                    : 'Purchase order already received.');
             }
             const items = await tx.purchaseOrderItem.findMany({ where: { purchaseOrderId: id } });
+            const held = await stockMovements.lockProducts(tx, bpId, items.map((i) => i.productId));
+            const received = [];
             for (const item of items) {
-                if (item.productId) {
-                    // Increment atomically, scoped to the effective business.
-                    await tx.businessProduct.updateMany({
-                        where: { id: item.productId, businessProfileId: bpId },
-                        data: { stockQty: { increment: item.quantity } },
-                    });
-                }
+                const product = item.productId ? held.get(item.productId) : null;
+                if (!product) continue;
+                // Increment atomically, scoped to the effective business. A
+                // product nobody counts (stockQty NULL) stays uncounted.
+                // A line ordered in packs adds packs x units per pack.
+                const units = retailCost.unitsOf(item);
+                await tx.businessProduct.updateMany({
+                    where: { id: item.productId, businessProfileId: bpId },
+                    data: { stockQty: { increment: units } },
+                });
+                const before = product.stockQty;
+                product.stockQty = before === null ? null : before + units;
+                // `quantity` is always units here; packs say how they came.
+                received.push({
+                    itemId: item.id, productId: item.productId, quantity: units,
+                    ...(item.unitsPerPack ? { packs: item.quantity, unitsPerPack: item.unitsPerPack } : {}),
+                    before, after: product.stockQty,
+                });
             }
+            await stockMovements.recordStockChange(tx, 'RECEIPT', {
+                businessProfileId: bpId, actor: req.user, targetId: id, ipAddress: req.ip, metadata: { lines: received },
+            });
         } else {
-            await tx.purchaseOrder.update({ where: { id }, data: updateData });
+            // Conditional on the status checked above: a cancellation or a note
+            // that arrives late can never reopen or overwrite a received order,
+            // whose stock would then be added a second time.
+            const changed = await tx.purchaseOrder.updateMany({
+                where: { id, businessProfileId: bpId, status: existing.status }, data: updateData,
+            });
+            if (changed.count !== 1) throw new Error('Purchase order was changed by someone else. Open it again.');
         }
 
         return tx.purchaseOrder.findUnique({ where: { id }, include: { supplier: true, items: true } });
@@ -4894,13 +6121,7 @@ router.get('/retail/stock-counts', requirePermission('retail.view'), wrap(async 
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
 
-    const counts = await prisma.stockCount.findMany({
-        where: { businessProfileId: bpId },
-        include: { items: { include: { } } },
-        orderBy: { createdAt: 'desc' },
-        take: 50,
-    });
-    res.json({ success: true, stockCounts: counts });
+    res.json({ success: true, stockCounts: await stockCounts.listStockCounts(prisma, bpId) });
 }));
 
 // POST /api/business-os/retail/stock-counts — create a new count with all products
@@ -4941,91 +6162,65 @@ router.post('/retail/stock-counts', requirePermission('retail.manage'), wrap(asy
     res.json({ success: true, stockCount });
 }));
 
-// PATCH /api/business-os/retail/stock-counts/:id/items/:itemId — record counted qty
+// PATCH /api/business-os/retail/stock-counts/:id/items/:itemId — record a counted quantity.
+// { countedQty, systemQty?, notes? }: systemQty is the figure the person was
+// shown when counting. 409 STOCK_COUNT_CHANGED when the product no longer has
+// it; send the new count with the new figure. services/businessOS/stockCountService.js.
 router.patch('/retail/stock-counts/:id/items/:itemId', requirePermission('retail.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    const { id, itemId } = req.params;
-    const { countedQty, notes: itemNotes } = req.body;
-
-    const item = await prisma.stockCountItem.findFirst({
-        where: { id: itemId, stockCountId: id, stockCount: { businessProfileId: bpId } },
-        include: { stockCount: true },
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+    const { countedQty, systemQty, notes } = req.body;
+    const item = await stockCounts.recordCountLine(getPrisma(req), {
+        businessProfileId: bpId, countId: req.params.id, itemId: req.params.itemId,
+        countedQty, systemQty, notes, actor: req.user, ipAddress: req.ip,
     });
-    if (!item) return res.status(404).json({ success: false, message: 'Stock count item not found.' });
-
-    // r32/H: a reconciled count is a settled financial record — counting into
-    // it afterwards silently diverges from the stock that was applied.
-    if (item.stockCount.status === 'RECONCILED') {
-        return res.status(400).json({ success: false, message: 'This stock count has already been reconciled.' });
-    }
-
-    const discrepancy = countedQty !== null && countedQty !== undefined
-        ? parseInt(countedQty, 10) - item.systemQty
-        : null;
-
-    const updated = await prisma.stockCountItem.update({
-        where: { id: itemId },
-        data: { countedQty: countedQty !== null && countedQty !== undefined ? parseInt(countedQty, 10) : null, discrepancy, notes: itemNotes },
-    });
-    res.json({ success: true, item: updated });
+    res.json({ success: true, item });
 }));
 
-// POST /api/business-os/retail/stock-counts/:id/reconcile — apply adjustments to product stock
+// POST /api/business-os/retail/stock-counts/:id/reconcile — apply the counted figures, all or none, once.
+// 409 STOCK_COUNT_CHANGED when stock moved after a line was counted; the count
+// stays open, and GET names the lines to count again (stockState).
 router.post('/retail/stock-counts/:id/reconcile', requirePermission('retail.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    const { id } = req.params;
-
-    const stockCount = await prisma.stockCount.findFirst({
-        where: { id, businessProfileId: bpId },
-        include: { items: true },
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+    const stockCount = await stockCounts.reconcileStockCount(getPrisma(req), {
+        businessProfileId: bpId, countId: req.params.id, actor: req.user, ipAddress: req.ip,
     });
-    if (!stockCount) return res.status(404).json({ success: false, message: 'Stock count not found.' });
-    if (stockCount.status === 'RECONCILED') return res.status(400).json({ success: false, message: 'Already reconciled.' });
+    res.json({ success: true, stockCount });
+}));
 
-    // r32/H — RECONCILE-ONCE: the status flip is a CAS on a non-RECONCILED
-    // count and the product writes live in the SAME transaction, so two
-    // concurrent reconciles converge on one application, and items cannot be
-    // re-counted between the product writes and the flip.
-    await prisma.$transaction(async (tx) => {
-        // Fresh items read INSIDE the transaction.
-        const items = await tx.stockCountItem.findMany({ where: { stockCountId: id } });
-        // r36/P1: ALL-OR-NOTHING reconciliation. A product deleted after the
-        // count was opened previously made updateMany silently match 0 rows —
-        // the count then closed with PARTIAL stock application. Now every
-        // counted item must resolve to EXACTLY one business-scoped product
-        // write; a single mismatch throws and the whole transaction (and the
-        // status flip) rolls back — the count stays OPEN, stock stays intact.
-        for (const item of items) {
-            if (item.countedQty !== null && item.countedQty !== undefined) {
-                // Scoped to the effective business (defense in depth).
-                const applied = await tx.businessProduct.updateMany({
-                    where: { id: item.productId, businessProfileId: bpId },
-                    data: { stockQty: item.countedQty },
-                });
-                if (applied.count !== 1) {
-                    throw Object.assign(
-                        new Error('Product ' + item.productId + ' no longer belongs to this business — reconciliation aborted with no stock changes applied.'),
-                        { status: 400, code: 'PRODUCT_MISSING' }
-                    );
-                }
-            }
-        }
-        const claimed = await tx.stockCount.updateMany({
-            where: { id, businessProfileId: bpId, status: { not: 'RECONCILED' } },
-            data: { status: 'RECONCILED', reconciledAt: new Date() },
-        });
-        if (claimed.count !== 1) throw new Error('Already reconciled.');
-    });
+// ── Stock Movements ──────────────────────────────────────────────────────────
 
-    const updated = await prisma.stockCount.findUnique({ where: { id }, include: { items: true } });
-    res.json({ success: true, stockCount: updated });
+// GET /api/business-os/retail/stock-movements?productId=&type=SALE|RECEIPT|COUNT&limit=&cursor=
+// What went out and came in for this business, newest first: till and app
+// sales, orders that came back, receipts, counts and corrections. No money and
+// no customer. services/businessOS/stockMovementService.js.
+router.get('/retail/stock-movements', requirePermission('retail.view'), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+    const { productId, type, limit, cursor } = req.query;
+    const page = await stockMovements.listStockMovements(getPrisma(req), { businessProfileId: bpId, productId, type, limit, cursor });
+    res.json({ success: true, ...page });
+}));
+
+// ── Reserved Stock ───────────────────────────────────────────────────────────
+
+// GET /api/business-os/retail/reserved-stock
+// { items: [{ id, stockQty, reservedQty }] }, every tracked product, both
+// figures from one read. reservedQty is the units set aside for app orders
+// awaiting handover; stockQty already leaves them out.
+// services/businessOS/stockReservationService.js.
+router.get('/retail/reserved-stock', requirePermission('retail.view'), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+    res.json({ success: true, items: await stockReservations.readReservedStock(getPrisma(req), { businessProfileId: bpId }) });
 }));
 
 // ── Low Stock Alert ──────────────────────────────────────────────────────────
 
 // GET /api/business-os/retail/low-stock
+// Low is judged on stockQty, what can still be sold. reservedQty (units set
+// aside for orders awaiting handover) is already off it; null when unknown.
 router.get('/retail/low-stock', requirePermission('retail.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
@@ -5037,11 +6232,12 @@ router.get('/retail/low-stock', requirePermission('retail.view'), wrap(async (re
             isActive: true,
             stockQty: { not: null },
         },
-        select: { id: true, name: true, sku: true, stockQty: true, lowStockThreshold: true, priceUsdc: true },
+        select: { id: true, name: true, sku: true, stockQty: true, lowStockThreshold: true, priceUsdc: true, imageUrls: true },
     });
 
     const lowStockItems = products.filter(p => (p.stockQty || 0) <= (p.lowStockThreshold || 5));
-    res.json({ success: true, items: lowStockItems });
+    const reservedOf = await stockReservations.reservedLookup(prisma, { businessProfileId: bpId });
+    res.json({ success: true, items: lowStockItems.map((p) => ({ ...p, reservedQty: reservedOf(p) })) });
 }));
 
 // ── Product Barcode/SKU Update ────────────────────────────────────────────────
@@ -5051,27 +6247,65 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     const { id } = req.params;
-    const { sku, barcode, costPrice, stockQty, lowStockThreshold, supplierId } = req.body;
+    const { sku, barcode, costPrice, costPriceGhs, stockQty, outOfStockDisplay, lowStockThreshold, supplierId } = req.body;
 
-    const updateData = {};
+    // Cost is entered in cedis (exact 2dp string, 0 or more; null clears it).
+    // costPrice (USDC) is still accepted from older clients and never shown.
+    let costGhs;
+    if (costPriceGhs !== undefined) {
+        try {
+            costGhs = retailCost.parseCostGhs(costPriceGhs);
+        } catch (err) {
+            if (!(err instanceof retailCost.RetailCostError)) throw err;
+            return res.status(400).json({ success: false, code: err.code, field: err.field, error: err.message, message: err.message });
+        }
+    }
+
+    // Stock tracking is per product: stockQty null = not tracked, a whole
+    // number = tracked at that count. outOfStockDisplay is what the public
+    // sees at zero: SHOW_SOLD_OUT (default) or HIDE.
+    const stock = require('../services/productStockDisplay').cleanStockSettings({ stockQty, outOfStockDisplay });
+    if (stock.error) return res.status(400).json({ success: false, code: 'INVALID_STOCK_SETTING', error: stock.error, message: stock.error });
+
+    const updateData = { ...stock.data };
     if (sku !== undefined) updateData.sku = sku;
     if (barcode !== undefined) updateData.barcode = barcode;
     if (costPrice !== undefined) updateData.costPrice = costPrice;
-    if (stockQty !== undefined) updateData.stockQty = stockQty;
+    if (costPriceGhs !== undefined) updateData.costPriceGhs = costGhs;
     if (lowStockThreshold !== undefined) updateData.lowStockThreshold = lowStockThreshold;
     if (supplierId !== undefined) updateData.supplierId = supplierId;
 
-    const product = await prisma.businessProduct.update({
+    const write = (client) => client.businessProduct.update({
         where: { id, businessProfileId: bpId },
         data: updateData,
-        select: { id: true, name: true, sku: true, barcode: true, costPrice: true, stockQty: true, lowStockThreshold: true, supplierId: true },
+        select: { id: true, name: true, sku: true, barcode: true, costPrice: true, costPriceGhs: true, stockQty: true, outOfStockDisplay: true, lowStockThreshold: true, supplierId: true },
+    });
+    // A new figure is recorded with who typed it and what it replaced, in the
+    // transaction that writes it; the same figure again is not a movement.
+    const product = stock.data.stockQty === undefined ? await write(prisma) : await prisma.$transaction(async (tx) => {
+        const row = (await stockMovements.lockProducts(tx, bpId, [id])).get(id);
+        if (!row) {
+            throw Object.assign(new Error('Product not found.'), { statusCode: 404, code: 'PRODUCT_NOT_FOUND' });
+        }
+        const before = row.stockQty ?? null;
+        stockCounts.checkCorrection(req.body, before);
+        const saved = await write(tx);
+        if (before !== saved.stockQty) {
+            await stockMovements.recordStockChange(tx, 'ADJUST', {
+                businessProfileId: bpId, actor: req.user, targetId: bpId, ipAddress: req.ip,
+                metadata: { productId: id, name: saved.name, before, after: saved.stockQty },
+            });
+        }
+        return saved;
     });
     res.json({ success: true, product });
 }));
 
 
 // GET /api/business-os/retail/products/lookup?barcode=XXX or ?sku=XXX
-// Quick lookup product by barcode or SKU — used by barcode scanner
+// Quick lookup product by barcode or SKU — used by barcode scanner.
+// reservedQty: units set aside for orders awaiting handover, already off
+// stockQty; null when the product is not tracked or the figure is unknown.
 router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
@@ -5087,7 +6321,7 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
         where,
         select: {
             id: true, name: true, priceUsdc: true, sku: true, barcode: true,
-            stockQty: true, lowStockThreshold: true, costPrice: true,
+            stockQty: true, outOfStockDisplay: true, lowStockThreshold: true, costPrice: true, costPriceGhs: true,
             supplierId: true, isActive: true, isAvailable: true,
             imageUrls: true, category: true,
         },
@@ -5095,8 +6329,19 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
 
     if (!product) return res.status(404).json({ error: 'No product matches that barcode/SKU' });
 
+    // The price the till will charge: the merchant's confirmed cedi price, as
+    // an exact 2dp string, through the same resolver the sale itself uses
+    // (POST /pos/order). null means the item has no eligible cedi price and the
+    // till will refuse it (GHS_PRICE_UNAVAILABLE). Never derived from priceUsdc.
+    const priceService = require('../services/businessPriceService');
+    const resolvedGhs = await priceService.resolveEffectiveGhsPrices(prisma, [product.id]);
+    const ghsRow = resolvedGhs.get(product.id);
+    const priceGhs = ghsRow ? priceService.pesewasToGhsString(priceService.toPesewas(ghsRow.amountExact)) : null;
+
     const isLowStock = product.stockQty !== null && product.stockQty <= (product.lowStockThreshold || 5);
-    res.json({ ...product, isLowStock });
+    const reservedOf = await stockReservations.reservedLookup(prisma, { businessProfileId: bpId, productId: product.id });
+    res.json({ ...product, reservedQty: reservedOf(product), priceGhs, isLowStock });
 }));
 
 module.exports = router;
+module.exports._exportEmployeeSelect = exportEmployeeSelect;

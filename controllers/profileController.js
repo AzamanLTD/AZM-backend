@@ -1,4 +1,15 @@
 const logger = require('../src/config/logger');
+const { buildBalanceValuation } = require('../src/services/balanceValuationService');
+const { parseOnboardingAnswers, answersFromRow } = require('../services/onboarding/onboardingAnswers');
+
+// What the onboarding routes read back from the saved row.
+const ONBOARDING_SELECT = {
+    onboardingCompleted: true,
+    onboardingStep: true,
+    howHeard: true,
+    howHeardDetail: true,
+    onboardingInterests: true
+};
 // controllers/profileController.js
 // =============================================================================
 // AZAMAN V4 — PROFILE CONTROLLER
@@ -122,7 +133,7 @@ exports.getProfile = async (req, res) => {
                 ...user,
                 rating,
                 totalReviews,
-                totalBalance: user.availableBalance + user.vendorUnallocatedBalance,
+                totalBalance: user.availableBalance.plus(user.vendorUnallocatedBalance),
                 unreadNotifications: user._count.notifications,
                 totalFriends: user._count.sentFriendRequests + user._count.receivedFriendRequests,
                 memberSince: user.createdAt,
@@ -265,13 +276,39 @@ exports.getBalance = async (req, res) => {
             return res.status(404).json({ success: false, message: 'User not found.' });
         }
 
+        // FX-balance workstream — the authoritative balance VALUATION
+        // contract (additive: every legacy field above is untouched). The
+        // valuation is a READ-ONLY model: it can never mutate balances, and
+        // an FX revaluation only changes the DISPLAY estimate. GHS-first
+        // contract: the headline is the native-GHS wallet balance ONLY;
+        // usdcEquivalent is the estimate of that balance in USDC. Full contract:
+        // docs/native-ghs-fx-audit.md §Valuation contract.
+        let valuation = null;
+        let valuationError = null;
+        try {
+            valuation = await buildBalanceValuation({ prisma, userId });
+        } catch (valuationErr) {
+            // Honest degradation: the legacy balance fields remain
+            // authoritative and available; a valuation failure is never
+            // hidden as a fabricated zero/complete valuation.
+            valuationError = valuationErr.message;
+            logger.warn({ err: valuationErr }, '[profile.getBalance] valuation unavailable (legacy fields still returned)');
+        }
+
         return res.status(200).json({
             success: true,
             data: {
                 ...user,
-                totalBalance: user.availableBalance + user.vendorUnallocatedBalance,
+                totalBalance: user.availableBalance.plus(user.vendorUnallocatedBalance),
                 currency: 'USDC',
-                lastUpdated: new Date().toISOString()
+                lastUpdated: new Date().toISOString(),
+                // Additive valuation block. `available` when null-free;
+                // `valuationError` names the honest reason otherwise.
+                valuation,
+                valuationStatus: valuation
+                    ? valuation.valuationStatus
+                    : 'VALUATION_UNAVAILABLE',
+                ...(valuationError ? { valuationError } : {})
             }
         });
 
@@ -297,7 +334,10 @@ exports.getOnboarding = async (req, res) => {
             select: {
                 onboardingCompleted: true,
                 onboardingStep: true,
-                createdAt: true
+                createdAt: true,
+                howHeard: true,
+                howHeardDetail: true,
+                onboardingInterests: true
             }
         });
 
@@ -316,7 +356,8 @@ exports.getOnboarding = async (req, res) => {
                     { step: 2, title: 'Secure Your Account', description: 'Set up 2FA and PIN', completed: user.onboardingStep >= 2 },
                     { step: 3, title: 'Make Your First Trade', description: 'Fund your wallet and start trading', completed: user.onboardingStep >= 3 }
                 ],
-                accountAge: Math.floor((Date.now() - new Date(user.createdAt).getTime()) / (1000 * 60 * 60 * 24))
+                accountAge: Math.floor((Date.now() - new Date(user.createdAt).getTime()) / (1000 * 60 * 60 * 24)),
+                answers: answersFromRow(user)
             }
         });
 
@@ -330,40 +371,61 @@ exports.getOnboarding = async (req, res) => {
 // =============================================================================
 // 5. UPDATE ONBOARDING PROGRESS
 //    PUT /api/users/onboarding
-//    Body: { step: number }
+//    Body: { step?: number, howHeard?: string, howHeardDetail?: string,
+//            interests?: string[], primaryUseCase?: string }
+//    step is needed only when the call moves the step. An answer alone (the
+//    conversational flow saves each answer as it is given) saves just the
+//    answer. The reply carries what the database now holds under data.answers.
 // =============================================================================
 exports.updateOnboarding = async (req, res) => {
     const prisma = req.app.get('prisma');
 
     try {
         const userId = req.user.id;
-        const { step } = req.body;
+        const body = req.body || {};
+        const { step } = body;
+        const { data: answerData, errors, ignored } = parseOnboardingAnswers(body);
+        const hasAnswers = Object.keys(answerData).length > 0;
 
-        if (typeof step !== 'number' || step < 0 || step > 3) {
+        if (errors.length > 0) {
+            return res.status(400).json({ success: false, message: errors[0], errors });
+        }
+        if (step === undefined && !hasAnswers) {
+            return res.status(400).json({
+                success: false,
+                message: 'step must be a number between 0 and 3.'
+            });
+        }
+        if (step !== undefined && (typeof step !== 'number' || step < 0 || step > 3)) {
             return res.status(400).json({
                 success: false,
                 message: 'step must be a number between 0 and 3.'
             });
         }
 
-        const updateData = { onboardingStep: step };
-
-        // If all 3 steps are done, mark onboarding as completed
-        if (step >= 3) {
-            updateData.onboardingCompleted = true;
+        const updateData = { ...answerData };
+        if (step !== undefined) {
+            updateData.onboardingStep = step;
+            // If all 3 steps are done, mark onboarding as completed
+            if (step >= 3) {
+                updateData.onboardingCompleted = true;
+            }
         }
 
-        await prisma.user.update({
+        const saved = await prisma.user.update({
             where: { id: userId },
-            data: updateData
+            data: updateData,
+            select: ONBOARDING_SELECT
         });
 
         return res.status(200).json({
             success: true,
-            message: step >= 3 ? 'Onboarding completed!' : `Step ${step} completed.`,
+            message: step === undefined ? 'Saved.' : step >= 3 ? 'Onboarding completed!' : `Step ${step} completed.`,
             data: {
-                currentStep: step,
-                completed: step >= 3
+                currentStep: saved.onboardingStep,
+                completed: saved.onboardingCompleted,
+                answers: answersFromRow(saved),
+                ...(ignored.length ? { ignored } : {})
             }
         });
 
@@ -378,24 +440,43 @@ exports.updateOnboarding = async (req, res) => {
 // 6. COMPLETE ONBOARDING
 //    POST /api/users/onboarding/complete
 // =============================================================================
+//    Body (all optional): { primaryUseCase?: 'EAT'|'SHOP'|'STAY'|'RIDE'|'FUEL',
+//      interests?: those values as a list, howHeard?: a code, howHeardDetail?: text }
+//    primaryUseCase used to be dropped; it is now saved, and only the five
+//    verticals are stored. The old values (P2P, Susu, Remittances) from old
+//    app builds are not stored and not an error: the reply lists them under
+//    data.ignored. Everything the reply shows under data.answers is read back
+//    from the saved row.
+// =============================================================================
 exports.completeOnboarding = async (req, res) => {
     const prisma = req.app.get('prisma');
 
     try {
         const userId = req.user.id;
+        const { data: answerData, errors, ignored } = parseOnboardingAnswers(req.body);
+        if (errors.length > 0) {
+            return res.status(400).json({ success: false, message: errors[0], errors });
+        }
 
-        await prisma.user.update({
+        const saved = await prisma.user.update({
             where: { id: userId },
             data: {
+                ...answerData,
                 onboardingCompleted: true,
                 onboardingStep: 3
-            }
+            },
+            select: ONBOARDING_SELECT
         });
 
         return res.status(200).json({
             success: true,
             message: 'Onboarding marked as completed.',
-            data: { completed: true, currentStep: 3 }
+            data: {
+                completed: true,
+                currentStep: 3,
+                answers: answersFromRow(saved),
+                ...(ignored.length ? { ignored } : {})
+            }
         });
 
     } catch (error) {
@@ -531,7 +612,7 @@ exports.getDashboard = async (req, res) => {
                     available: user.availableBalance,
                     vendorUnallocated: user.vendorUnallocatedBalance,
                     escrowLocked: user.escrowLockedBalance,
-                    total: user.availableBalance + user.vendorUnallocatedBalance,
+                    total: user.availableBalance.plus(user.vendorUnallocatedBalance),
                     currency: 'USDC'
                 },
 

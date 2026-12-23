@@ -17,12 +17,15 @@ const bizNotificationService = require('../services/bizNotificationService');
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-/** Load the BusinessProfile owned by the calling user (null if none). */
+/**
+ * Load the BusinessProfile owned by the calling user (null if none).
+ * Owner-only on purpose: the feed carries settlement amounts, invoice
+ * payments, penalties and KYB rejection reasons, and its read state is
+ * shared, while notifications.view is in every staff template. Which staff
+ * may see it is for the owner to decide.
+ */
 async function _ownedProfile(prisma, userId) {
-    return prisma.businessProfile.findFirst({
-        where: { userId },
-        select: { id: true }
-    });
+    return require('../services/ownedBusiness').findOwnedBusiness(prisma, userId, { select: { id: true } });
 }
 
 // =============================================================================

@@ -40,7 +40,7 @@ run('r35/P1 — direct-message authority', () => {
     let db;
     let app;
     let A, B;
-    let customer, stranger, employeeA;
+    let customer, stranger, employeeA, employeeNoRight;
     let seq = 0;
 
     const asUser = (user) => { global.__R35_DM_USER__ = user ? { id: user.id } : null; };
@@ -93,16 +93,25 @@ run('r35/P1 — direct-message authority', () => {
         stranger = await db.user.create({
             data: { username: `str_${seq}`, email: `str_${seq}@test.com`, password: 'x', azamanId: `AZM-S-${seq}` },
         });
-        // An ACTIVE employee of business A (staff authority without ownership).
+        // An ACTIVE employee of business A holding the customer-messages
+        // right (staff authority without ownership).
         const staffUser = await db.user.create({
             data: { username: `staff_${seq}`, email: `staff_${seq}@test.com`, password: 'x', azamanId: `AZM-EMP-${seq}` },
         });
         employeeA = await db.businessEmployee.create({
-            data: { businessProfileId: A.biz.id, userId: staffUser.id, role: 'STAFF', status: 'ACTIVE', permissions: [] },
+            data: { businessProfileId: A.biz.id, userId: staffUser.id, role: 'STAFF', status: 'ACTIVE', permissions: ['customers.messages'] },
         }).then(() => staffUser);
-        // A SUSPENDED employee of business B — must hold no authority.
+        // An ACTIVE employee of A WITHOUT that right: customer chats are private.
+        const cookUser = await db.user.create({
+            data: { username: `cook_${seq}`, email: `cook_${seq}@test.com`, password: 'x', azamanId: `AZM-COOK-${seq}` },
+        });
+        employeeNoRight = await db.businessEmployee.create({
+            data: { businessProfileId: A.biz.id, userId: cookUser.id, role: 'CHEF', status: 'ACTIVE', permissions: ['restaurant.kitchen.view'] },
+        }).then(() => cookUser);
+        // A SUSPENDED employee of business B — must hold no authority, even
+        // with the right on the row.
         await db.businessEmployee.create({
-            data: { businessProfileId: B.biz.id, userId: stranger.id, role: 'STAFF', status: 'SUSPENDED', permissions: [] },
+            data: { businessProfileId: B.biz.id, userId: stranger.id, role: 'STAFF', status: 'SUSPENDED', permissions: ['customers.messages'] },
         });
         asUser(A.owner);
     });
@@ -229,6 +238,21 @@ run('r35/P1 — direct-message authority', () => {
         asUser(employeeA);
         const emp = await send({ businessId: A.biz.id, userId: customer.id, text: 'from staff' });
         expect(emp.status).toBe(200);
+    });
+
+    test('9b. an employee without the customer-messages right reads and opens no customer chat', async () => {
+        await seedConversation(A.biz, A.owner, customer, [[A.owner.id, 'private to the business']]);
+        asUser(employeeNoRight);
+        const inboxRes = await inbox(A.biz.id);
+        expect(inboxRes.status).toBe(403);
+        const threadRes = await thread(customer.id, A.biz.id);
+        expect(threadRes.status).toBe(403);
+        const fresh = await db.user.create({
+            data: { username: `fresh_${Date.now()}`, email: `fresh_${Date.now()}@test.com`, password: 'x', azamanId: `AZM-F-${Date.now()}` },
+        });
+        const sendRes = await send({ businessId: A.biz.id, userId: fresh.id, text: 'hello' });
+        expect(sendRes.status).toBe(403);
+        expect(await db.businessConversation.count({ where: { participantBId: fresh.id } })).toBe(0);
     });
 
     test('10. concurrent duplicate conversation creation converges', async () => {

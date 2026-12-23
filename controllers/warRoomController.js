@@ -314,7 +314,7 @@ const liquidateProfits = async (req, res) => {
         );
 
         try {
-            io.emit('admin_alert', {
+            io.to('admin_ops_room').emit('admin_alert', {
                 type:             'PROFIT_LIQUIDATION',
                 amountLiquidated: data.amountLiquidated,
                 newProfitFees:    data.newProfitFees,

@@ -8,6 +8,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const { requireKyc } = require('../middleware/requireKyc');
 const express = require('express');
 const router = express.Router();
 const authMiddleware = require('../middleware/authMiddleware');
@@ -15,7 +16,9 @@ const friendController = require('../controllers/friendController');
 const directMessageController = require('../controllers/directMessageController');
 const chatProfileController = require('../controllers/chatProfileController');
 const peerTransferController = require('../controllers/peerTransferController');
+const chatPreferenceController = require('../controllers/chatPreferenceController');
 
+const { externalPaymentsOnly } = require('../middleware/externalPaymentsOnly');
 const protect = authMiddleware.protect;
 const { require2FA } = require('../middleware/require2FA');
 const { idempotency } = require('../middleware/idempotency');
@@ -70,16 +73,23 @@ router.get('/:friendshipId/media', protect, chatProfileController.getMedia);
 router.get('/:friendshipId/docs-links', protect, chatProfileController.getDocsAndLinks);
 router.get('/:friendshipId/receipts', protect, chatProfileController.getReceipts);
 router.get('/:friendshipId/trust-metrics', protect, chatProfileController.getTrustMetrics);
+// Mute / archive this chat for the caller only (2026-12-08). Two segments with
+// a fixed second one, so it never meets DELETE /:id or the /chat/... routes.
+router.put('/:friendshipId/chat-preferences', protect, chatPreferenceController.setFriendChatPreferences);
 
 // =============================================================================
 // PEER TRANSFERS
 // =============================================================================
-router.post('/transfer/send', protect, require2FA(), idempotency({ failurePolicy: 'RELEASE', releaseOn4xx: true }), peerTransferController.sendFunds);
-router.post('/transfer/request', protect, peerTransferController.requestFunds);
+router.post('/transfer/send', protect, externalPaymentsOnly, requireKyc('p2p'), require2FA(), idempotency({ failurePolicy: 'RELEASE', releaseOn4xx: true }), peerTransferController.sendFunds);
+router.post('/transfer/request', protect, externalPaymentsOnly, peerTransferController.requestFunds);
 router.get('/transfer/pending', protect, peerTransferController.getPendingTransferRequests);
 router.get('/transfer/history/:friendshipId', protect, peerTransferController.getTransferHistory);
 router.get('/transfer/:id', protect, peerTransferController.getTransferDetails);
-router.put('/transfer/:id/fulfill', protect, peerTransferController.fulfillTransferRequest);
+// Fulfilling a request debits the payer, so it carries the same second factor
+// as /transfer/send. Without it, anyone holding a payer's session could raise a
+// request from their own account and fulfil it as the payer. Replay safety comes
+// from the request's own single-winner PENDING -> COMPLETED claim.
+router.put('/transfer/:id/fulfill', protect, externalPaymentsOnly, requireKyc('p2p'), require2FA(), peerTransferController.fulfillTransferRequest);
 router.put('/transfer/:id/decline', protect, peerTransferController.declineTransferRequest);
 
 module.exports = router;

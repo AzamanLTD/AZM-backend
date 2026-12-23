@@ -16,6 +16,7 @@ const express = require('express');
 const router = express.Router();
 const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
+const refuseStickers = require('../middleware/refuseStickers');
 const { BusinessDirectMessageService } = require('../services/businessOS/businessDirectMessageService');
 
 const wrap = (handler) => async (req, res) => {
@@ -31,6 +32,17 @@ const getService = (req) => new BusinessDirectMessageService(
     req.app.get('prisma') || require('../prisma/client'),
     req.app.get('socketio') || null,
 );
+
+router.get('/my-inbox', protect, protectActive, wrap(async (req, res) => {
+    const result = await getService(req).customerInbox({ user: req.user });
+    res.json({ success: true, ...result });
+}));
+
+router.post('/my-thread', protect, protectActive, refuseStickers, wrap(async (req, res) => {
+    const { businessId, text } = req.body;
+    const result = await getService(req).customerReply({ user: req.user, businessId, text });
+    res.json({ success: true, ...result });
+}));
 
 // GET /api/direct-messages/business-inbox
 // businessId is ADVISORY: the inbox is always the caller's server-resolved
@@ -62,7 +74,7 @@ router.get('/thread', protect, protectActive, wrap(async (req, res) => {
 // Only business-side authority (owner / active employee of that exact
 // business) may CREATE a conversation. Everyone else may only write into a
 // conversation they already participate in.
-router.post('/send', protect, protectActive, wrap(async (req, res) => {
+router.post('/send', protect, protectActive, refuseStickers, wrap(async (req, res) => {
     const { businessId, userId, text } = req.body;
     const result = await getService(req).send({
         adminScope: req.adminBusinessScope ?? null,
@@ -72,6 +84,22 @@ router.post('/send', protect, protectActive, wrap(async (req, res) => {
         text,
     });
     res.json({ success: true, message: result.message });
+}));
+
+// POST /api/direct-messages/product-question { businessId, productId, text }
+// The signed-in customer asks a shop about a product on its public shelf.
+// The customer is always the caller; a userId in the body is not read.
+router.post('/product-question', protect, protectActive, refuseStickers, wrap(async (req, res) => {
+    const { businessId, productId, text } = req.body || {};
+    const result = await getService(req).askAboutProduct({ user: req.user, businessId, productId, text });
+    res.json({ success: true, message: result.message });
+}));
+
+// GET /api/direct-messages/my-thread?businessId=...
+// The signed-in customer's own support thread with a business.
+router.get('/my-thread', protect, protectActive, wrap(async (req, res) => {
+    const result = await getService(req).myThread({ user: req.user, businessId: req.query.businessId });
+    res.json({ success: true, messages: result.messages });
 }));
 
 module.exports = router;

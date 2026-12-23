@@ -69,7 +69,8 @@ describe('order tracking controller payload validation', () => {
         const prisma = {
             $transaction: jest.fn((callback) => callback(tx)),
             businessOrder: { findUnique: jest.fn().mockResolvedValue({ businessProfileId: 'biz-1', customerId: 'customer-1', orderRef: 'ORD-1' }) },
-            businessProfile: { findUnique: jest.fn().mockResolvedValue({ ownerId: 'owner-1' }) },
+            businessProfile: { findUnique: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 'owner-1' }), findFirst: jest.fn(async ({ where } = {}) => (where && where.userId === 'owner-1' ? { id: 'biz-1', userId: 'owner-1' } : null)) },
+            businessEmployee: { findFirst: jest.fn().mockResolvedValue(null) },
             orderTracking,
         };
         const req = {

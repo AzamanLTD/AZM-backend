@@ -31,7 +31,8 @@ describe('storefront checkout integrity boundary', () => {
           { id: 'product-1', variants: { Size: ['Small', 'Large'] } },
         ]),
       },
-      $queryRaw: jest.fn(),
+      // No earlier order under this key (the replay lookup runs first).
+      $queryRaw: jest.fn().mockResolvedValue([]),
     };
 
     const response = await request(makeApp(prisma))
@@ -98,9 +99,7 @@ describe('storefront checkout integrity boundary', () => {
     expect(String(values[2])).toMatch(/^v1:business-1:7:/);
   });
 
-  test('forwards a valid checkout to the existing transaction and persists authoritative configuration', async () => {
-    const transactionExecuteRaw = jest.fn().mockResolvedValue(1);
-    const transactionProductUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
+  test('forwards a valid checkout with the scoped key and leaves the priced order as the handler wrote it', async () => {
     const prisma = {
       businessProduct: {
         findMany: jest.fn().mockResolvedValue([
@@ -112,27 +111,25 @@ describe('storefront checkout integrity boundary', () => {
           },
         ]),
       },
+      // No automatic promotion runs for this business.
+      businessPromotion: { findMany: jest.fn().mockResolvedValue([]) },
       $queryRaw: jest.fn().mockResolvedValue([]),
       $executeRaw: jest.fn().mockResolvedValue(1),
-      $transaction: jest.fn(async callback => callback({
-        $executeRaw: transactionExecuteRaw,
-        businessProduct: { updateMany: transactionProductUpdateMany },
-        globalSettings: { findUnique: jest.fn().mockResolvedValue(null) },
-      })),
+      $transaction: jest.fn(),
     };
 
+    // The legacy handler prices options, records them and holds stock in its
+    // own transaction (routes/storefrontRoutes.js); the boundary must not
+    // re-price the committed order afterwards.
+    const handlerOrder = {
+      id: 'order-1',
+      amountUsdc: '13',
+      items: [{ id: 'line-1', productId: 'product-1', unitPrice: '13', lineTotal: '13', quantity: 1, variants: { Size: 'Large', Sauce: ['Pepper'] } }],
+      escrow: null,
+    };
     const downstream = (req, res) => {
       expect(req.body.idempotencyKey).toMatch(/^v1:business-1:7:/);
-      return res.status(201).json({
-        success: true,
-        data: {
-          order: {
-            id: 'order-1',
-            items: [{ id: 'line-1', productId: 'product-1', unitPrice: 10, quantity: 1 }],
-            escrow: null,
-          },
-        },
-      });
+      return res.status(201).json({ success: true, data: { order: handlerOrder } });
     };
 
     const response = await request(makeApp(prisma, downstream))
@@ -143,14 +140,10 @@ describe('storefront checkout integrity boundary', () => {
       });
 
     expect(response.status).toBe(201);
-    expect(response.body.data.order.items[0].variants).toEqual({ Size: 'Large', Sauce: ['Pepper'] });
-    expect(response.body.data.order.items[0].unitPrice).toBe(13);
-    expect(response.body.data.order.amountUsdc).toBe(13);
+    expect(response.body.data.order).toEqual(handlerOrder);
+    // Only the request fingerprint is persisted; no second pricing transaction.
     expect(prisma.$executeRaw).toHaveBeenCalledTimes(1);
-    expect(transactionExecuteRaw).toHaveBeenCalledTimes(2);
-    expect(transactionProductUpdateMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: 'product-1' },
-    }));
+    expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
   test('converts a concurrent idempotency collision into a safe retry response', async () => {
@@ -160,6 +153,7 @@ describe('storefront checkout integrity boundary', () => {
           { id: 'product-1', variants: {} },
         ]),
       },
+      businessPromotion: { findMany: jest.fn().mockResolvedValue([]) },
       $queryRaw: jest.fn()
         .mockResolvedValueOnce([])
         .mockResolvedValueOnce([{
@@ -220,9 +214,11 @@ describe('storefront checkout integrity boundary', () => {
     expect(response.body.data.total).toBe(1);
     expect(response.body.data.orders[0].items).toHaveLength(1);
     expect(response.body.data.orders[0].items[0].variants).toEqual({ Size: 'Large' });
-    expect(prisma.businessOrder.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { businessProfileId: 'business-1', customerId: 7 },
-    }));
+    // Never a till sale: an old one carries the cashier's id, and is not the
+    // cashier's purchase. The count is asked the same question.
+    const where = { businessProfileId: 'business-1', customerId: 7, orderRef: { not: { startsWith: 'POS-' } } };
+    expect(prisma.businessOrder.findMany).toHaveBeenCalledWith(expect.objectContaining({ where }));
+    expect(prisma.businessOrder.count).toHaveBeenCalledWith({ where });
   });
 
   test('supports the existing /me/orders frontend contract with cursor pagination', async () => {
@@ -253,6 +249,8 @@ describe('storefront checkout integrity boundary', () => {
     expect(response.body.data.orders[0].businessProfile.businessName).toBe('Store');
     expect(response.body.data.orders[0].items[0].variants).toEqual({ Size: 'Large' });
     expect(response.body.data.nextCursor).toBeNull();
+    // The customer's own history never holds a till sale.
+    expect(prisma.businessOrder.findMany.mock.calls[0][0].where).toEqual({ customerId: 7, orderRef: { not: { startsWith: 'POS-' } } });
   });
 
   test('protects order detail from cross-customer access', async () => {
@@ -267,7 +265,7 @@ describe('storefront checkout integrity boundary', () => {
 
     expect(response.status).toBe(404);
     expect(prisma.businessOrder.findFirst).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: 'order-owned-by-someone-else', customerId: 7 },
+      where: { id: 'order-owned-by-someone-else', customerId: 7, orderRef: { not: { startsWith: 'POS-' } } },
     }));
   });
 });

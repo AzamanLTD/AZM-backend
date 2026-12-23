@@ -234,6 +234,9 @@ enum DirectMessageType {
   TICKET_LINK
   // B-1 (2026-06-28): sticker message support
   STICKER
+  // Shared bills (2026-12-07): "pay for me" — a bill or share sent to a friend
+  // in chat for them to pay from their wallet (SharedBillPayRequest).
+  BILL_PAY_REQUEST
 }
 
 enum VendorLevel {
@@ -311,6 +314,7 @@ enum BusinessCategory {
   FINANCIAL_SERVICES
   OTHER
   HOSPITALITY
+  FUEL
 }
 
 // B-14 (2026-06-28): category image lookup — one image URL per category
@@ -401,6 +405,7 @@ enum BizNotifType {
   DINE_IN_TAB_OPENED
   DINE_IN_TAB_FINALIZED
   DINE_IN_TAB_PAID
+  DINE_IN_BILL_REQUESTED // a customer at an open tab asked for the bill
   PENALTY_CHARGED
   PENALTY_REFUNDED
   TRUST_LEVEL_CHANGED
@@ -634,7 +639,13 @@ enum AzmBidStatus {
 // =============================================================================
 
 model User {
+  rideSearchHistory RideSearchHistory?
+  externalReceivingMethod ExternalReceivingMethod?
+  teamMessagesSent     BusinessTeamMessage[] @relation("TeamMessageSender")
+  teamMessagesReceived BusinessTeamMessage[] @relation("TeamMessageRecipient")
   id       Int    @id @default(autoincrement())
+  earlyAccessSignups EarlyAccessSignup[] @relation("EarlyAccessSignups")
+  savedAddresses CustomerAddress[] @relation("CustomerAddresses")
   username String @unique
   email    String @unique
   password String
@@ -652,6 +663,14 @@ model User {
   vendorUnallocatedBalance Decimal @default(0.0) @db.Decimal(20, 8) // USDT returned to vendor post auto-cancel
   escrowLockedBalance      Decimal @default(0.0) @db.Decimal(20, 8) // USDT locked in escrow for active trades
   disputeEscrowBalance     Decimal @default(0.0) @db.Decimal(20, 8) // USDT frozen during an open dispute
+  // Native-GHS customer wallet (FX-balance workstream). This is REAL GHS
+  // owed to the customer — a separate liability from the USDC wallet, never
+  // a display conversion of availableBalance. Additive column: existing
+  // USDC balances and every existing flow are untouched. The DB-level
+  // CHECK (nativeGhsBalance >= 0) lives in
+  // infra/install-ghs-wallet-overlay.js (Prisma cannot express CHECKs).
+  // Mirrored by the dynamic ledger account ghs:user:{id}:liability.
+  nativeGhsBalance         Decimal @default(0.0) @db.Decimal(20, 8)
 
   // --- AZM LOYALTY POINTS (independent reward ledger) ---
   // AZM is an internal platform loyalty-point currency (like BNB or airline
@@ -787,6 +806,22 @@ model User {
   // backfill; null until the user verifies a phone.
   phoneHash    String?
 
+  // --- ONBOARDING ANSWERS + REFERRAL LINK (14 Dec 2026) ---
+  // All nullable, no default: null means "never answered" and nothing
+  // substitutes a value. Plain columns, no foreign key (like the other overlay
+  // tables), so the DDL is additive and takes no table rewrite.
+  // howHeard is one of the codes in services/onboarding/onboardingAnswers.js;
+  // howHeardDetail is the optional one-line free text (only with OTHER).
+  howHeard            String?   @db.VarChar(24)
+  howHeardDetail      String?   @db.VarChar(80)
+  // The verticals the person picked, in order, e.g. ["EAT","RIDE"]. The first is
+  // the primary use case. Only EAT, SHOP, STAY, RIDE, FUEL are ever stored.
+  onboardingInterests Json?
+  // The referral link: the account whose influencerCode was applied, and when.
+  // referredByCode (above) stays the field fee profiles read.
+  referredByUserId    Int?
+  referralAppliedAt   DateTime?
+
   // ==========================================================================
   // RELATIONSHIPS
   // ==========================================================================
@@ -827,12 +862,13 @@ model User {
   receivedReviews Review[] @relation("ReceivedReviews")
 
   // Misc
-  savedWallets       SavedWallet[]
-  savedMomoAccounts  SavedMomoAccount[]
-  notifications      Notification[]
-  earnedBadges       Badge[]             @relation("UserBadges")
-  leaderboardRecords LeaderboardRecord[]
-  accountFeedbacks   AccountFeedback[]
+  savedWallets         SavedWallet[]
+  savedMomoAccounts    SavedMomoAccount[]
+  savedServiceAccounts SavedServiceAccount[]
+  notifications        Notification[]
+  earnedBadges         Badge[]               @relation("UserBadges")
+  leaderboardRecords   LeaderboardRecord[]
+  accountFeedbacks     AccountFeedback[]
 
   // V3: Social Friend System
   sentFriendRequests     Friendship[]    @relation("FriendshipRequester")
@@ -981,15 +1017,26 @@ model User {
   storyViews          StoryView[]             @relation("StoryViewer")
   storyReactions      StoryReaction[]         @relation("StoryReactor")
   followingBusinesses BusinessFollower[]      @relation("BusinessFollower")
+  savedBusinesses    BusinessBookmark[]       @relation("BusinessBookmark")
+  recommendationFeedback BusinessRecommendationFeedback[] @relation("BusinessRecommendationFeedback")
   dineInTabs          DineInTab[]             @relation("DineInTabCustomer")
   dineInTabItems      DineInTabItem[]         @relation("DineInTabStaff")
   trustScore          CustomerTrustScore?
   businessGroups      BusinessGroup[]
 
   // AZM Staking for Nitro
-  azmStakes      AzmStake[]
-  changelogViews ChangelogView[]
-  onchainSweeps  OnchainSweep[]
+  azmStakes              AzmStake[]
+  changelogViews         ChangelogView[]
+  onchainSweeps          OnchainSweep[]
+  savedBankBeneficiaries SavedBankBeneficiary[]
+
+  presenceChallenges  PresenceChallenge[]
+  presenceSessions    PresenceSession[]
+  presencePreference  PresencePreference?
+  presenceEvents      PresenceEvent[]
+  chatPreferences     ChatPreference[]
+  groupReadCursors    GroupReadCursor[]
+  messageStars        MessageStar[]
 
   @@index([phoneHash])
 }
@@ -1264,6 +1311,29 @@ model BusinessConversation {
   @@index([participantBId])
 }
 
+// Private one-to-one messages between two people who work at the same business.
+// Kept apart from BusinessConversation, whose threads other staff can open.
+// Read only through services/businessOS/teamChatService.js. The database also
+// refuses a message to oneself (CHECK, SQL only, see the migration).
+model BusinessTeamMessage {
+  id                String   @id @default(uuid())
+  businessProfileId String
+  senderId          Int
+  recipientId       Int
+  requestId         String   @db.VarChar(100)
+  text              String   @db.VarChar(1000)
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
+  readAt            DateTime? @db.Timestamptz(3) // when the recipient said they read it; never shown to the sender
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  sender          User            @relation("TeamMessageSender", fields: [senderId], references: [id], onDelete: Cascade)
+  recipient       User            @relation("TeamMessageRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+
+  @@unique([senderId, requestId])
+  @@index([businessProfileId, senderId, recipientId, createdAt])
+  @@index([businessProfileId, recipientId, createdAt])
+}
+
 model Conversation {
   id        String           @id @default(uuid())
   type      ConversationType
@@ -1320,12 +1390,13 @@ model Message {
 
   // Phase 3.3.4: pin, star, forward
   isPinned  Boolean   @default(false)
-  isStarred Boolean   @default(false)
+  isStarred Boolean   @default(false) // not used: one flag for everyone, see MessageStar
   pinnedAt  DateTime?
 
   conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   sender       User?        @relation("MessageSender", fields: [senderId], references: [id])
   trade        Trade?       @relation("TradeMessages", fields: [tradeId], references: [id])
+  stars        MessageStar[]
 
   @@index([conversationId])
   @@index([senderId])
@@ -1368,6 +1439,8 @@ model Withdrawal {
   // infra overlay) — a Withdrawal row can never exist without its
   // canonical row.
   transactionHistoryId String?  @db.VarChar(36)
+  amountGhs            Decimal? @db.Decimal(20, 2)
+  settlementCurrency   String?
   totalGasFee          Decimal  @default(0.0) @db.Decimal(20, 8)
   vendorGasShare       Decimal  @default(0.0) @db.Decimal(20, 8)
   adminGasShare        Decimal  @default(0.0) @db.Decimal(20, 8)
@@ -1507,6 +1580,65 @@ model GlobalSettings {
   // durable realized economics (cost basis + customer spread).
   modelBSettlementEnabled Boolean @default(false)
 
+  // Native-GHS settlement rollout flag (owner intent, #369): OFF (default)
+  // keeps the legacy USDC conversion credit for settled Moolre collections;
+  // ON credits the customer's native-GHS wallet in exact pesewas instead —
+  // GHS stays GHS. Mutually exclusive with Model B (fail-closed).
+  nativeGhsSettlementEnabled Boolean @default(false)
+
+  nativeGhsWithdrawalEnabled Boolean @default(false)
+
+  // The till's cedi cash sales (#419). OFF (default): every new sale is
+  // refused with POS_SETTLEMENT_NOT_ENABLED and nothing is written. Like the
+  // other rollout flags it has no writer in the API. It is read on every
+  // sale, so the till can be closed while the service runs.
+  posCashTillEnabled Boolean @default(false)
+
+  // Shared bills and "pay for me" (2026-12-07). OFF (default): a second
+  // person scanning an occupied table is refused as before, and every
+  // shared-bill route refuses with SHARED_BILLS_DISABLED, nothing written.
+  // Set by an admin through PUT /api/admin/settings; read on every request.
+  sharedBillsEnabled Boolean @default(false)
+  // The room bill (2026-12-08). OFF (default): no room bill is opened for a
+  // stay, nothing is posted to a room, and checkout is not held for one.
+  // Set through PUT /api/admin/settings (audited).
+  stayFolioEnabled Boolean @default(false)
+  /// Ride: a coach cannot be marked arrived sooner than this many minutes
+  /// after it left (admin-settable).
+  rideArrivalMinMinutes  Int @default(10)
+  /// Ride: a conductor's Arrived settles the trip this many minutes after the
+  /// arrival, unless a manager settles it sooner (admin-settable).
+  rideSettleDelayMinutes Int @default(60)
+  /// Ride: tickets sold at the station counter can be sent by SMS. OFF
+  /// (default): the ticket is printed only. ON: the SMS is queued in the
+  /// business's message log; no provider is called from the sale.
+  rideCounterSmsEnabled  Boolean @default(false)
+  // Referral (14 Dec 2026): how many days after sign-up a customer may still
+  // add a referral code. Admin-settable (PUT /api/admin/settings).
+  referralApplyWindowDays Int @default(7)
+  // Cedi store purchases paid from the native cedi wallet into a GHS escrow.
+  // OFF (default): creating or funding a GHS escrow is refused with 503
+  // NATIVE_GHS_PURCHASE_DISABLED and nothing is written. Release, refund and
+  // dispute of a GHS escrow that is already funded keep working, so held
+  // cedis are never stranded. Set through PUT /api/admin/settings (audited).
+  nativeGhsPurchaseEnabled Boolean @default(false)
+  // The escrow fee on a cedi sale. NULL: the same percentage as USDC
+  // (smartEscrowFeePct). Range [0..1]. Set through PUT /api/admin/settings.
+  smartEscrowFeePctGhs Decimal? @db.Decimal(6, 4)
+
+  // Presence (2026-12-07): venue presence from Bluetooth beacons, with GPS
+  // and recent venue signals (an open dine-in tab, a checked-in stay, a
+  // clocked-in shift) as fallbacks. OFF (default): every /api/presence route
+  // except GET /api/presence/status answers 404 PRESENCE_DISABLED, business
+  // presence writes are refused and business reads say enabled:false. Like
+  // the other rollout flags it has no writer in the API.
+  //
+  // @ignore: the Prisma client never selects this column, so GlobalSettings
+  // reads keep working on a database where infra/lib/presenceDdl.js has not
+  // run yet. services/presence/presenceFlag.js reads it with raw SQL and
+  // treats a missing column as OFF. `prisma db push` still creates it.
+  presenceEnabled Boolean @default(false) @ignore
+
   // Phase Q15: App Version Gate
   minAppVersion  String @default("1.0.0") // Minimum supported app version (semver)
   forceUpdateUrl String @default("https://play.google.com/store/apps/details?id=com.azaman.app")
@@ -1541,6 +1673,48 @@ model GlobalSettings {
   qrLabel       String @default("Azaman Vote Page")
 
   updatedAt DateTime @updatedAt
+}
+
+// =============================================================================
+// FX SAVED-RATE SNAPSHOT (FX-balance workstream)
+//
+// The LAST SUCCESSFULLY VALIDATED external USDC/GHS observation, kept
+// SEPARATE from GlobalSettings.liveRetailRate (the canonical CURRENT rate
+// whose freshness the 271C gate judges). This row is a DISPLAY-ONLY
+// fallback: it may never make a transaction gate pass and is never
+// presented as a fresh/live rate.
+//
+// Write path: fxRateSnapshotService.saveValidatedRateSnapshot — called only
+// from the oracle's success-only external write. A failed, stale,
+// malformed, noncanonical or partial observation never overwrites a valid
+// saved snapshot. A DEMO seed (isDemoSeed = true, source 'DEMO_SEED') is
+// written only by the explicit demo/test seeder and never overwrites a
+// genuine observation.
+// =============================================================================
+model FxSavedRate {
+  id         String   @id @default(uuid())
+  // Exact pair and direction: 'USDC/GHS' — GHS per 1 USDC.
+  pair       String   @unique @db.VarChar(16)
+  rate       Decimal  @db.Decimal(20, 8)
+  // Provenance: KOTANI_PAY | FALLBACK_FX | DEMO_SEED | ... (never 'Binance'
+  // unless a real observation from that provider passed validation).
+  source     String   @db.VarChar(32)
+  // External observation timestamp (UTC) — when the market was observed.
+  observedAt DateTime
+  // Successful receipt/save timestamp (UTC) — when WE persisted it.
+  savedAt    DateTime @default(now())
+  // True only for the explicit demo/test seed (1 USDC = GHS 12.03). Demo
+  // rows are display-eligible only in demo/test environments and NEVER
+  // authorize transactions.
+  isDemoSeed Boolean  @default(false)
+  // Freshness/canonicality metadata at save time (validation verdict, max
+  // age policy version, oracle mode) — enough to revalidate the snapshot.
+  validation Json?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([pair, savedAt(sort: Desc)])
 }
 
 // QR Forge scan tracking (Phase 3)
@@ -1684,6 +1858,13 @@ model Notification {
   body          String
   category      NotificationCategory
   isRead        Boolean              @default(false)
+  // Marketplace personalisation (Backend E): owner-scoped soft dismissal.
+  // A dismissed notification is HIDDEN from the owner's list and unread
+  // count but the EVENT RECORD IS PRESERVED (financial/security audit
+  // trails keep their Notification rows; nothing is deleted). isRead and
+  // isDismissed are independent, explicit states.
+  isDismissed   Boolean              @default(false)
+  dismissedAt   DateTime?
   actionPayload Json
   createdAt     DateTime             @default(now())
   updatedAt     DateTime             @updatedAt
@@ -1699,6 +1880,9 @@ model Notification {
   // with any ad-hoc admin queries.
   @@index([userId, createdAt(sort: Desc)])
   @@index([userId, isRead, createdAt(sort: Desc)])
+  // Backend E: powers the isDismissed=false filters on the owner's list
+  // and unread-count reads.
+  @@index([userId, isDismissed])
 }
 
 // =============================================================================
@@ -1757,6 +1941,28 @@ model SystemFiatPool {
 /// Append-only raw provider observations. Never rewritten; contradictory
 /// terminal evidence is preserved here and quarantined via
 /// ReconciliationException, never silently dropped (§P.5-D docs §3.3).
+/// WP-D → WP-F: durable, GLOBAL single-use TOTP time-step claims. One row per
+/// accepted code, keyed by the 30-second step index — the code itself is never
+/// stored. The unique (userId, step) index is what makes "exactly one winner" a
+/// database guarantee instead of an application-level check.
+///
+/// WP-F renamed the model to the neutral `TotpStepClaim` because every general
+/// second-factor path (require2FA, 2FA enable/disable, saved-MoMo, payout
+/// address, admin actions) now shares it, not just app-unlock. The physical
+/// table name is preserved by `@@map`, so existing claim rows survive and no
+/// data migration is involved. The claim is NOT partitioned by route: a step
+/// spent on one path is spent on all of them.
+model TotpStepClaim {
+  id        String   @id @default(uuid())
+  userId    Int
+  step      Int
+  createdAt DateTime @default(now())
+
+  @@unique([userId, step], map: "AppUnlockTotpClaim_userId_step_key")
+  @@index([userId, createdAt], map: "AppUnlockTotpClaim_userId_createdAt_idx")
+  @@map("AppUnlockTotpClaim")
+}
+
 model FiatProviderEvent {
   id               String   @id @default(uuid())
   provider         String // MOOLRE | MTN_MOMO | AZM_WEBHOOK | AZM_TREASURY (audited internal)
@@ -1775,6 +1981,7 @@ model FiatProviderEvent {
   @@index([provider, providerRef])
   @@index([relatedReference])
   @@index([direction, status])
+  walletAccount    String? // WP-I: trusted server-side wallet that received this payment; NULL = unknown, never a default
 }
 
 /// Inbound GHS evidence. RECEIVED is durable evidence only; AVAILABLE arises
@@ -1789,6 +1996,7 @@ model FiatLiquidityReceipt {
   dedupKey             String    @unique // economic identity — replays converge
   amountGhs            Decimal   @db.Decimal(20, 2)
   status               String    @default("RECEIVED") // RECEIVED | AVAILABLE | UNMATCHED | RECONCILIATION_REQUIRED | REVERSED
+  walletAccount        String? // WP-I: the Moolre wallet this money lands in — server-side, never caller JSON
   route                String? // §P.5-C selectedRoute — evidence-linked, never invented
   reference            String? // §P.5-D r14 (§B): deposit txHash identity — durable replay identity, never caller JSON
   eventDedupKey        String? // §P.5-D r14 (§B): the durable FiatProviderEvent observation backing this receipt
@@ -1830,17 +2038,45 @@ model FiatLiquidityReservation {
 /// Singleton aggregate of claimable GHS liquidity. Every transition is a
 /// guarded conditional update in the same transaction as its evidence/state
 /// row; sums over receipts/reservations are the reconciliation target.
+/// §WP-E — DATABASE-ENFORCED, APPEND-ONLY AUTHORITY ACTIVATION RECORD.
+///
+/// Deliberately NOT a column on FiatLiquidityState. That table is owned by the
+/// application runtime role, so a "one-way latch" stored there is a code
+/// convention the runtime role can undo (UPDATE ... SET NULL) or delete. This
+/// record is owned by a dedicated role, the runtime role holds SELECT only, and
+/// BEFORE UPDATE/DELETE/TRUNCATE triggers refuse mutation as defence in depth
+/// (see prisma/migrations/20261110230000_p5d_enforced_authority_activation).
+///
+/// id = 1 is enforced by a CHECK, so activation happens at most once and a
+/// second activation cannot silently replace the first. Every evidence column
+/// is NOT NULL and non-blank: an activation row is a control decision with a
+/// named approver, never an anonymous flag flip and never proof that customer
+/// money or GHS assets exist.
+model FiatLiquidityAuthorityActivation {
+  id                Int      @id
+  activatedAt       DateTime @default(now())
+  activatedBy       String
+  approvedBy        String
+  evidenceReference String
+  evidenceDigest    String
+}
+
 model FiatLiquidityState {
-  id                    Int     @id @default(1)
-  availableGhs          Decimal @default(0) @db.Decimal(20, 2)
-  reservedGhs           Decimal @default(0) @db.Decimal(20, 2)
-  inTransitGhs          Decimal @default(0) @db.Decimal(20, 2)
-  paidOutGhs            Decimal @default(0) @db.Decimal(20, 2)
+  id                    Int       @id @default(1)
+  // §P.5-D ONE-WAY ACTIVATION LATCH (docs §4.1). Written ONCE by
+  // fiatLiquidityActivationService.activateAuthority() and never cleared: once
+  // SystemFiatPool has been written as a GHS projection, clearing the
+  // GlobalSettings Boolean must NOT reinterpret those pesewas as USDC.
+  authorityActivatedAt  DateTime?
+  availableGhs          Decimal   @default(0) @db.Decimal(20, 2)
+  reservedGhs           Decimal   @default(0) @db.Decimal(20, 2)
+  inTransitGhs          Decimal   @default(0) @db.Decimal(20, 2)
+  paidOutGhs            Decimal   @default(0) @db.Decimal(20, 2)
   // §P.5-D quarantine bucket: GHS claimed by a quarantined reservation
   // (RECONCILIATION_REQUIRED). Held funds are counted but NEVER spendable —
   // a released-then-contradicted payout moves its returned amount here
   // instead of leaving it claimable (docs §3.4).
-  reconciliationHeldGhs Decimal @default(0) @db.Decimal(20, 2)
+  reconciliationHeldGhs Decimal   @default(0) @db.Decimal(20, 2)
 
   updatedAt DateTime @updatedAt
 }
@@ -1901,19 +2137,21 @@ model EwaWithdrawalIntent {
 }
 
 model TransactionHistory {
-  id                String            @id @default(uuid())
-  userId            Int
-  type              TransactionType
-  amountUsdc        Decimal           @db.Decimal(20, 8)
-  feeUsdc           Decimal           @default(0) @db.Decimal(20, 8)
-  txHash            String?           @unique
+  id                 String            @id @default(uuid())
+  userId             Int
+  type               TransactionType
+  amountUsdc         Decimal           @db.Decimal(20, 8)
+  feeUsdc            Decimal           @default(0) @db.Decimal(20, 8)
+  txHash             String?           @unique
   // --- Moolre collection on-ramp (2026-06-23) — all nullable/additive ---
-  providerRef       String? // Moolre tracking UUID (TR099 data field)
-  payerMsisdn       String? // MSISDN that paid — stored raw, masked before display
-  initiatedByUserId Int? // User who triggered this deposit (null = USSD walk-up)
-  metadata          Json? // { provider, network, amountGhs, rateAtInitiation, ... }
-  status            TransactionStatus @default(PENDING)
-  createdAt         DateTime          @default(now())
+  providerRef        String? // Moolre tracking UUID (TR099 data field)
+  payerMsisdn        String? // MSISDN that paid — stored raw, masked before display
+  initiatedByUserId  Int? // User who triggered this deposit (null = USSD walk-up)
+  metadata           Json? // { provider, network, amountGhs, rateAtInitiation, ... }
+  amountGhs          Decimal?          @db.Decimal(20, 2)
+  settlementCurrency String?
+  status             TransactionStatus @default(PENDING)
+  createdAt          DateTime          @default(now())
 
   user User @relation(fields: [userId], references: [id])
 
@@ -2049,6 +2287,7 @@ model OperationalExpense {
 // =============================================================================
 
 model Friendship {
+  externalPayments ExternalPayment[]
   id          String           @id @default(uuid())
   requesterId Int
   addresseeId Int
@@ -2068,6 +2307,8 @@ model Friendship {
   peerTransfers  PeerTransfer[]
   // Phase UI-4 (2026-05-26): Tickets Engine
   tickets        Ticket[]
+  // Each friend's own mute / archive of this chat (2026-12-08)
+  chatPreferences ChatPreference[]
 
   createdAt DateTime @default(now())
 
@@ -2130,12 +2371,13 @@ model DirectMessage {
 
   // Phase 3.3.4: pin, star, forward
   isPinned  Boolean   @default(false)
-  isStarred Boolean   @default(false)
+  isStarred Boolean   @default(false) // not used: one flag for everyone, see MessageStar
   pinnedAt  DateTime?
 
   friendship Friendship @relation(fields: [friendshipId], references: [id], onDelete: Cascade)
   sender     User       @relation("DirectMessageSender", fields: [senderId], references: [id], onDelete: Cascade)
   receiver   User       @relation("DirectMessageReceiver", fields: [receiverId], references: [id], onDelete: Cascade)
+  stars      MessageStar[]
 
   createdAt DateTime @default(now())
 
@@ -2657,9 +2899,36 @@ model SmartEscrow {
   ticketId   String       @unique
   payerId    Int
   payeeId    Int
-  amountUsdc Decimal      @db.Decimal(20, 8)
-  feeUsdc    Decimal      @default(0.0) @db.Decimal(20, 8)
+  // amountUsdc/feeUsdc admit NULL for a native-GHS escrow, which holds no
+  // USDC at all (never a fake 0). The pairing is a CHECK in
+  // prisma/sql/2026-12-07-smart-escrow-currency-contract.sql.
+  amountUsdc Decimal?     @db.Decimal(20, 8)
+  feeUsdc    Decimal?     @default(0.0) @db.Decimal(20, 8)
   status     EscrowStatus @default(DRAFT)
+
+  /// NULL (every row written before this column) or 'USDC': a USDC escrow,
+  /// exactly as before. 'GHS': a cedi escrow funded from the payer's native
+  /// cedi wallet; the money is amountGhs/feeGhs and the hold lives in the
+  /// ledger (ghs:escrow:escrow-<id>:locked or :dispute), not in a User column.
+  currency String?  @db.VarChar(8)
+  /// Exact cedis, 2dp pesewas. Only on a GHS escrow.
+  amountGhs Decimal? @db.Decimal(20, 2)
+  feeGhs    Decimal? @db.Decimal(20, 2)
+  /// How the payer funded a GHS escrow (set at funding, NULL before it and on
+  /// every USDC escrow). The escrow itself is always cedis: the merchant is
+  /// released cedis whatever the source, and a refund goes back to this source.
+  ///   'GHS_WALLET'     — the payer's native cedi wallet (the only source today)
+  ///   'USDC_CONVERTED' — reserved: USDC converted at a server-locked rate. Not
+  ///                      accepted yet. For it the three fields below record the
+  ///                      exact USDC debited, the locked GHS-per-USDC rate and the
+  ///                      quote id (CHECK in 2026-12-07-smart-escrow-currency-contract.sql),
+  ///                      because its refund returns that original USDC (pro rata
+  ///                      for a partial refund or split) while the merchant side
+  ///                      unwinds in cedis.
+  fundingSource         String?  @db.VarChar(16)
+  fundingUsdc           Decimal? @db.Decimal(20, 8)
+  fundingRateGhsPerUsdc Decimal? @db.Decimal(20, 8)
+  fundingQuoteId        String?  @db.VarChar(64)
 
   // Satisfaction tracking — BOTH must be true for auto-settlement
   payerSatisfied Boolean @default(false)
@@ -2759,10 +3028,11 @@ model BusinessSubcategory {
 }
 
 model BusinessProfile {
-  id              String           @id @default(uuid())
-  userId          Int
-  bizId           String           @unique // BIZ-XXXXXXXXX (9 digits after prefix)
-  moolrePaymentId String?          @unique // *203*<id># USSD payment ID for businesses (Moolre on-ramp, 2026-06-23)
+  shopReceivingAccount ShopReceivingAccount?
+  id                String             @id @default(uuid())
+  userId            Int
+  bizId             String             @unique // BIZ-XXXXXXXXX (9 digits after prefix)
+  moolrePaymentId   String?            @unique // *203*<id># USSD payment ID for businesses (Moolre on-ramp, 2026-06-23)
   // Marketplace hierarchy additions (2026-06-24)
   // WORKSTREAM D (2026-10-21) — the business's ADDITIONAL declared offerings,
   // a subset of the canonical BusinessCategory enum. The PRIMARY category
@@ -2771,22 +3041,27 @@ model BusinessProfile {
   // types or description words). Backward compatible: existing records keep
   // an empty list, which is a VALID state (no additional offerings).
   offeredCategories BusinessCategory[] @default([])
-  subcategory     String? // wire value from BusinessSubcategory (e.g. "RESTAURANT_FINE_DINING")
-  priceRange      Int? // 1=₵  2=₵₵  3=₵₵₵  4=₵₵₵₵
-  amenities       String[] // ["WIFI","PARKING","AC","POOL"] — profile-level amenities
-  cuisineTypes    String[] // Food & Bev only: ["GHANAIAN","CHINESE","CONTINENTAL"]
-  businessMeta    Json? // category-specific extended fields
-  businessName    String           @db.VarChar(100)
-  category        BusinessCategory @default(OTHER)
-  description     String?          @db.VarChar(500)
-  website         String?          @db.VarChar(255)
-  logoUrl         String?
-  coverPhotoUrl   String?          @db.VarChar(500) // Marketplace UI: business cover photo
+  subcategory       String? // wire value from BusinessSubcategory (e.g. "RESTAURANT_FINE_DINING")
+  priceRange        Int? // 1=₵  2=₵₵  3=₵₵₵  4=₵₵₵₵
+  amenities         String[] // ["WIFI","PARKING","AC","POOL"] — profile-level amenities
+  cuisineTypes      String[] // Food & Bev only: ["GHANAIAN","CHINESE","CONTINENTAL"]
+  businessMeta      Json? // category-specific extended fields
+  businessName      String             @db.VarChar(100)
+  category          BusinessCategory   @default(OTHER)
+  description       String?            @db.VarChar(500)
+  website           String?            @db.VarChar(255)
+  logoUrl           String?
+  coverPhotoUrl     String?            @db.VarChar(500) // Marketplace UI: business cover photo
   // Ad appearance customization (2026-07-06): lets a business pick its own
   // marketplace card tint from the business portal instead of always
   // inheriting the category-default tint. Hex string e.g. "#FFAA00", null
   // falls back to category tint (existing behavior in collapsible_business_bar.dart).
-  adAccentColor   String?          @db.VarChar(7)
+  adAccentColor     String?            @db.VarChar(7)
+  // Brand colours (14 Dec 2026): the Studio brand kit's two colours, shown on
+  // the storefront and on shared receipts. Six-digit hex such as "#1E6FD9".
+  // null = the owner never chose one; nothing substitutes a default.
+  brandAccentColor  String?            @db.VarChar(7)
+  brandNeutralColor String?            @db.VarChar(7)
 
   // Business stake balance (2026-09-14): the reserable security deposit a
   // business posts; business no-show penalties are deducted from it with a
@@ -2800,12 +3075,12 @@ model BusinessProfile {
 
   // Admin moderation (WS4): a suspended business is hidden/blocked from new
   // activity until an admin unsuspends it. suspendReason is operator-facing.
-  isSuspended      Boolean        @default(false)
-  isPausedByOwner  Boolean        @default(false) // owner-initiated pause — stops new orders/bookings without admin suspension
-  allowOverbooking Boolean        @default(false) // Module 06: opt-in overbooking against expected no-shows
-  groupId          String? // optional FK to BusinessGroup for multi-brand owners
-  group            BusinessGroup? @relation(fields: [groupId], references: [id], onDelete: SetNull)
-  suspendReason    String?        @db.VarChar(500)
+  isSuspended            Boolean        @default(false)
+  isPausedByOwner        Boolean        @default(false) // owner-initiated pause — stops new orders/bookings without admin suspension
+  allowOverbooking       Boolean        @default(false) // Module 06: opt-in overbooking against expected no-shows
+  groupId                String? // optional FK to BusinessGroup for multi-brand owners
+  group                  BusinessGroup? @relation(fields: [groupId], references: [id], onDelete: SetNull)
+  suspendReason          String?        @db.VarChar(500)
   // MARKETPLACE MIX P1 (§9 D-5, MARKETPLACE_MIX_REDESIGN_2026-10-10.md):
   // explicit marketplace-visibility capability — the business's eligibility
   // for the public cross-business discovery feed (Mix). This is a SEPARATE
@@ -2814,7 +3089,28 @@ model BusinessProfile {
   // other. Default true preserves today's "every unsuspended, unpaused
   // business is publicly discoverable" behavior — flipping it to false hides
   // the business from Mix WITHOUT touching its custom storefront.
-  isPubliclyDiscoverable Boolean @default(true)
+  isPubliclyDiscoverable Boolean        @default(true)
+  // Marketplace banner (2026-12-07): an Azaman admin features a business as a
+  // full-width banner in the app's marketplace grid (PUT
+  // /api/admin/businesses/:bizId/featured, business.manage, audit-logged).
+  // It is featured while isFeatured is true AND featuredUntil is null or
+  // still ahead (services/marketplace/featuredBusiness). Public reads publish
+  // only that outcome as `featured`. Installed by
+  // infra/install-marketplace-discovery-overlay.js.
+  isFeatured             Boolean        @default(false)
+  featuredUntil          DateTime?
+  // Table QR dine-in (2026-12-07). selfServiceDineIn: the restaurant lets a
+  // customer open (or rejoin) a cedi tab by scanning the QR code on a table
+  // and order to it from the app (POST /api/dine-in/tables/:token/join).
+  // acceptsReservations: the app shows Book for this business. Both default
+  // false (a restaurant opts in), are set through PATCH /api/business/profile
+  // and are published on the public profile reads. Installed by
+  // infra/install-business-os-overlay.js (infra/lib/tableScanDdl.js).
+  selfServiceDineIn      Boolean        @default(false)
+  acceptsReservations    Boolean        @default(false)
+  // Permissions and outlets (13 Dec 2026): bumped on every rights write so a
+  // client's cached access can tell it is out of date. See AccessChangeLog.
+  accessEpoch            Int            @default(0)
 
   // Public contact info
   phoneNumber  String? @db.VarChar(20)
@@ -2859,6 +3155,8 @@ model BusinessProfile {
   loyaltyPrograms            LoyaltyProgram[]
   transitTrips               TransitTrip[]
   followers                  BusinessFollower[]
+  customerBookmarks          BusinessBookmark[]
+  recommendationFeedback     BusinessRecommendationFeedback[]
   adPosts                    BusinessAdPost[]
   taxPresets                 BusinessTaxPreset[]
   dineInTabs                 DineInTab[]
@@ -2868,6 +3166,7 @@ model BusinessProfile {
   // Business OS relations
   employees                  BusinessEmployee[]
   businessConversations      BusinessConversation[]
+  teamMessages               BusinessTeamMessage[]
   suppliers                  Supplier[]
   purchaseOrders             PurchaseOrder[]
   stockCounts                StockCount[]
@@ -2883,9 +3182,11 @@ model BusinessProfile {
   housekeepingTemplates      HotelHousekeepingTemplate[]
   hotelRateOverrides         HotelRateOverride[]
   promotions                 BusinessPromotion[]
+  storeRewardProgram         StoreRewardProgram?
   recurringExpenses          RecurringExpenseTemplate[]
   waitlistEntries            RestaurantWaitlistEntry[]
   kitchenOrders              KitchenOrder[]
+  kitchenControls            KitchenControl[]
   driverAssignments          DriverAssignment[]
   orderTracking              OrderTracking[]
   vehicleMaintenances        VehicleMaintenance[]
@@ -2906,6 +3207,9 @@ model BusinessProfile {
   storefrontDisabled        Boolean                           @default(false)
   storefrontAnalyticsEvents StorefrontAnalyticsEvent[]
   ewaWithdrawalIntents      EwaWithdrawalIntent[] // issue #330: server-owned intent lifecycle
+
+  presenceBeacons            PresenceBeacon[]
+  presenceSessions           PresenceSession[]
 
   @@index([bizId])
   @@index([category])
@@ -2959,6 +3263,12 @@ model BusinessTaxPreset {
   name              String      @db.VarChar(100) // e.g. "VAT", "NHIL", "Service Charge"
   type              TaxLineType // PERCENTAGE or FLAT
   value             Decimal     @db.Decimal(10, 4) // percent (15.0) or flat amount (5.00)
+  /// The currency of a FLAT amount: 'GHS' | 'USDC' | NULL (not stated). A flat
+  /// preset with a currency is applied to a sale only in that currency; one
+  /// with none applies in the sale's currency, marked currencyAssumed
+  /// (services/businessOS/saleTax.js). A percentage needs none. Installed by
+  /// infra/install-business-currency-overlay.js.
+  currency          String?     @db.VarChar(8)
   isDefault         Boolean     @default(false)
 
   businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
@@ -2970,6 +3280,9 @@ model BusinessTaxPreset {
 }
 
 model BusinessLocation {
+  shopQuotes ShopOrderQuote[]
+  shopReceiptGrants ShopReceiptGrant[]
+  shopReceipts ShopReceipt[]
   id                String  @id @default(uuid())
   businessProfileId String
   label             String  @db.VarChar(100) // e.g. "Osu Branch", "Main Office"
@@ -2977,8 +3290,8 @@ model BusinessLocation {
   city              String? @db.VarChar(100)
   region            String? @db.VarChar(100)
   country           String? @db.VarChar(2)
-  latitude          Decimal @db.Decimal(10, 7) // GPS lat — required for nearby search
-  longitude         Decimal @db.Decimal(10, 7) // GPS lng — required for nearby search
+  latitude          Decimal? @db.Decimal(10, 7) // GPS lat — optional (an online-only shop or a route office has none); nearby search skips outlets without it
+  longitude         Decimal? @db.Decimal(10, 7) // GPS lng — optional, set together with latitude
   phoneNumber       String? @db.VarChar(20)
   operatingHours    Json? // { mon:"8:00-22:00", tue:"8:00-22:00", ... sun:"closed" }
   galleryUrls       Json? // String[] of Cloudinary URLs — ambiance/storefront photos
@@ -2994,6 +3307,13 @@ model BusinessLocation {
   reviews         BusinessReview[]
   sections        CatalogSection[] // catalog sections scoped to this branch (2026-06-24)
   hoursExceptions BusinessLocationHoursException[]
+  presenceBeacons  PresenceBeacon[]
+  presenceSessions PresenceSession[]
+
+  // Outlets and permissions (13 Dec 2026): the outlet's vertical, and the
+  // role assignments that are limited to this outlet. Additive, nullable.
+  vertical        OutletVertical?
+  roleAssignments EmployeeRoleAssignment[]
 
   createdAt       DateTime                  @default(now())
   updatedAt       DateTime                  @updatedAt
@@ -3012,6 +3332,11 @@ model BusinessTable {
   label      String  @db.VarChar(50) // e.g. "Table 4", "Counter 1", "VIP Room"
   isActive   Boolean @default(true)
   metadata   Json? // floor-plan layout: { positionX, positionY, shape, seats, rotation }
+  // Table QR dine-in (2026-12-07): the random token printed in the table's QR
+  // code (https://azaman.app/t/<token>). Never derived from the id; created on
+  // first read of the QR payload and replaced when staff rotate it, which
+  // retires the old code at once. Installed by infra/lib/tableScanDdl.js.
+  scanToken  String? @unique @db.VarChar(64)
 
   location BusinessLocation  @relation(fields: [locationId], references: [id], onDelete: Cascade)
   invoices BusinessInvoice[]
@@ -3038,6 +3363,10 @@ model RestaurantWaitlistEntry {
   notifiedAt        DateTime?
   seatedAt          DateTime?
   tableId           String? // which table they were seated at
+  // The Azaman user who joined the waitlist from the app (2026-12-08); NULL
+  // for a party staff added by name. Plain column, no foreign key. Installed
+  // by infra/lib/tableBookingDdl.js.
+  customerId        Int?
 
   businessProfile BusinessProfile   @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location        BusinessLocation? @relation(fields: [locationId], references: [id])
@@ -3050,6 +3379,50 @@ model RestaurantWaitlistEntry {
   @@index([locationId, status])
 }
 
+// =============================================================================
+// TABLE BOOKINGS (2026-12-08)
+//
+// A guest books a table at a restaurant for a time and a party size. The
+// server picks the table: the smallest free table with enough seats
+// (BusinessTable.metadata.seats) that no other booking holds over the same
+// time, so bookings never exceed what the floor can seat. When the party
+// arrives, staff seat it: a cedi dine-in tab opens at the booked table and
+// the booking points to it. Only for businesses that switched on
+// BusinessProfile.acceptsReservations. Plain columns, no foreign keys
+// (KitchenOrder.confirmedById style). Installed by infra/lib/tableBookingDdl.js
+// and prisma/migrations/20261208140000_table_bookings.
+// =============================================================================
+model TableBooking {
+  id                String    @id @default(uuid())
+  bookingRef        String    @unique @db.VarChar(16)
+  businessProfileId String
+  locationId        String?
+  tableId           String?
+  /// The Azaman user who booked; NULL for a booking staff took by phone.
+  customerId        Int?
+  guestName         String?   @db.VarChar(100)
+  phone             String?   @db.VarChar(20)
+  partySize         Int
+  startsAt          DateTime
+  endsAt            DateTime
+  /// BOOKED | SEATED | CANCELLED | NO_SHOW
+  status            String    @default("BOOKED") @db.VarChar(16)
+  note              String?   @db.VarChar(300)
+  /// The tab opened when the party was seated.
+  dineInTabId       String?   @unique
+  createdById       Int?
+  seatedAt          DateTime?
+  cancelledAt       DateTime?
+  /// GUEST | STAFF
+  cancelledBy       String?   @db.VarChar(16)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([businessProfileId, startsAt])
+  @@index([tableId, startsAt])
+  @@index([customerId, startsAt])
+}
+
 model BusinessInvoice {
   id                 String        @id @default(uuid())
   businessProfileId  String
@@ -3058,6 +3431,16 @@ model BusinessInvoice {
   customerId         Int // the Azaman user being billed
   invoiceRef         String        @unique // e.g. "INV-260620-A3F2"
   status             InvoiceStatus @default(DRAFT)
+  // Native currency. NULL = legacy/untagged USDC (the historical meaning).
+  // 'GHS' = the bill is cedis: the *Ghs columns carry the money at exact 2dp
+  // and the *Usdc columns stay at zero. See
+  // 2026-11-16-dine-in-currency-contract.sql.
+  currency           String?       @db.VarChar(8)
+  subtotalGhs        Decimal?      @db.Decimal(20, 2)
+  taxTotalGhs        Decimal?      @db.Decimal(20, 2)
+  tipGhs             Decimal?      @db.Decimal(20, 2)
+  billTotalGhs       Decimal?      @db.Decimal(20, 2)
+  customerPaidGhs    Decimal?      @db.Decimal(20, 2)
   subtotalUsdc       Decimal       @db.Decimal(20, 8) // sum of lineItem totals
   taxTotalUsdc       Decimal       @default(0.0) @db.Decimal(20, 8) // sum of all tax lines
   tipUsdc            Decimal       @default(0.0) @db.Decimal(20, 8) // set at payment time
@@ -3103,6 +3486,9 @@ model BusinessInvoiceLineItem {
   invoiceId   String
   description String  @db.VarChar(200) // e.g. "Jollof Special", "1hr Web Dev"
   quantity    Int     @default(1)
+  // Native-GHS line money at exact 2dp (see BusinessInvoice.currency).
+  unitPriceGhs Decimal? @db.Decimal(20, 2)
+  lineTotalGhs Decimal? @db.Decimal(20, 2)
   unitPrice   Decimal @db.Decimal(20, 8)
   lineTotal   Decimal @db.Decimal(20, 8) // quantity * unitPrice, snapshotted at creation
 
@@ -3117,6 +3503,7 @@ model BusinessInvoiceTaxLine {
   name           String      @db.VarChar(100) // e.g. "VAT", "NHIL", "Service Charge"
   type           TaxLineType
   value          Decimal     @db.Decimal(10, 4) // percent (15.0) or flat amount (5.00)
+  computedAmountGhs Decimal? @db.Decimal(20, 2) // native-GHS tax at exact 2dp
   computedAmount Decimal     @db.Decimal(20, 8) // snapshotted at creation — never re-calc later
 
   invoice BusinessInvoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
@@ -3225,6 +3612,11 @@ model CatalogSection {
   availableTo       String? // "11:00"
   imageUrl          String?
   isActive          Boolean @default(true)
+  // The kitchen station this section's dishes are cooked at ("GRILL",
+  // "DRINKS"); NULL sends them to the default station. Upper-case, set by
+  // PATCH /api/business-os/restaurant/sections/:id/station. Installed by
+  // infra/lib/kitchenRoutingDdl.js.
+  station           String? @db.VarChar(50)
   // MARKETPLACE MIX P1 taxonomy (§4, D-2 DECIDED): canonical taxonomy id
   // (MEALS/STARTERS/SIDES/DRINKS/DESSERTS/ROOMS/RIDES/RETAIL_ITEMS/SERVICES/
   // UNMAPPED). The value is owned by the catalog_section_taxonomy mapping
@@ -3235,6 +3627,10 @@ model CatalogSection {
   // discoverable in the category's general feed but never under a specific
   // taxonomy chip.
   taxonomy          String  @default("UNMAPPED")
+  // The shop's featured shelf, shown first on the store page. At most one
+  // per business (services/shopShelvesService.featureSection switches it in
+  // one transaction). Installed by infra/lib/shopShelvesDdl.js.
+  isFeatured        Boolean @default(false)
 
   businessProfile BusinessProfile   @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location        BusinessLocation? @relation(fields: [locationId], references: [id])
@@ -3262,14 +3658,14 @@ model CatalogSection {
 // =============================================================================
 
 model CatalogSectionTaxonomy {
-  id                  String  @id // MEALS | STARTERS | SIDES | DRINKS | DESSERTS | ROOMS | RIDES | RETAIL_ITEMS | SERVICES | UNMAPPED
-  label               String  @db.VarChar(60) // display metadata ("Main dishes")
-  description         String? @db.VarChar(200)
+  id                   String   @id // MEALS | STARTERS | SIDES | DRINKS | DESSERTS | ROOMS | RIDES | RETAIL_ITEMS | SERVICES | UNMAPPED
+  label                String   @db.VarChar(60) // display metadata ("Main dishes")
+  description          String?  @db.VarChar(200)
   // Per-category validity (D-2): the categories whose feeds may surface this
   // chip (wire values). Empty = applies to every category.
   applicableCategories String[]
-  displayOrder        Int     @default(0)
-  isActive            Boolean @default(true)
+  displayOrder         Int      @default(0)
+  isActive             Boolean  @default(true)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -3284,8 +3680,17 @@ model BusinessProduct {
   businessProfileId String
   name              String            @db.VarChar(200)
   description       String?           @db.VarChar(1000)
-  priceUsdc         Decimal           @db.Decimal(20, 8)
+  // The optional USDC list price. NULL for a product priced only in cedis
+  // (BusinessPrice holds the merchant's cedi price); never 0 and never a
+  // conversion. Every USDC charging path refuses a NULL price
+  // (USDC_PRICE_UNAVAILABLE). Nullable since 2026-12-07 (installer:
+  // infra/install-marketplace-discovery-overlay.js).
+  priceUsdc         Decimal?          @db.Decimal(20, 8)
   imageUrls         Json? // String[] of Cloudinary URLs
+  // Product Photo Studio: { cutoutUrl, studio }. cutoutUrl is the product
+  // alone on a transparent background; studio is the edit that made the
+  // first picture in imageUrls. See services/productMedia.js.
+  media             Json?
   category          BusinessCategory? // null inherits from profile
   isActive          Boolean           @default(true)
   slug              String            @unique
@@ -3306,7 +3711,20 @@ model BusinessProduct {
   sku               String?  @unique @db.VarChar(50) // Stock Keeping Unit
   barcode           String?  @db.VarChar(100) // Barcode (EAN/UPC/QR)
   costPrice         Decimal? @db.Decimal(20, 8) // Cost for margin calculation
-  stockQty          Int?     @default(0) // Current stock (null = untracked)
+  // What one unit costs the business, in cedis (exact pesewas, 2dp). The
+  // merchant enters and reads cost in cedis only (2026-12-08); costPrice above
+  // is the old USDC field, kept for rows written before then and never shown
+  // to a merchant. NULL = no cedi cost yet. CHECK >= 0 (infra/lib/retailCostGhsDdl.js).
+  costPriceGhs      Decimal? @db.Decimal(20, 2)
+  // Current stock; NULL = not tracked (never refused, never decremented).
+  // No default since 2026-12-07: a new product is untracked until the merchant
+  // enters a count (installer: infra/install-retail-checkout-integrity.js).
+  stockQty          Int?
+  // What the public sees when a tracked product reaches zero (owner's choice,
+  // 2026-12-07): SHOW_SOLD_OUT (stays listed, flagged soldOut) or HIDE (off
+  // the public shelf until restocked). CHECK-constrained by the installer.
+  // services/productStockDisplay.js.
+  outOfStockDisplay String   @default("SHOW_SOLD_OUT") @db.VarChar(16)
   lowStockThreshold Int?     @default(5) // Low-stock alert threshold
   supplierId        String? // Linked Supplier for POs
   calorieCount      Int?
@@ -3348,21 +3766,21 @@ model BusinessProduct {
 // =============================================================================
 
 model BusinessPrice {
-  id                String          @id @default(uuid())
+  id                String    @id @default(uuid())
   businessProductId String
-  currency          String          @db.VarChar(3) // "GHS" today; multi-country-ready
-  amountExact       Decimal         @db.Decimal(20, 2) // canonical 2dp; never a float; > 0 (free-item model separately approved, not in v1)
-  scope             String          @default("DEFAULT") // DEFAULT | BRANCH
+  currency          String    @db.VarChar(3) // "GHS" today; multi-country-ready
+  amountExact       Decimal   @db.Decimal(20, 2) // canonical 2dp; never a float; > 0 (free-item model separately approved, not in v1)
+  scope             String    @default("DEFAULT") // DEFAULT | BRANCH
   locationId        String? // null = all branches; set for BRANCH scope
-  status            String          @default("ACTIVE") // ACTIVE | ARCHIVED (soft, keeps history)
-  confirmedByType   String          @default("BUSINESS") // BUSINESS | ADMIN | MIGRATION
+  status            String    @default("ACTIVE") // ACTIVE | ARCHIVED (soft, keeps history)
+  confirmedByType   String    @default("BUSINESS") // BUSINESS | ADMIN | MIGRATION
   confirmedById     String? // auditable confirming actor (userId / adminId)
   confirmedAt       DateTime? // set on every confirmation; part of the audit trail
   note              String? // audit note (e.g. backfill batch id)
-  effectiveFrom     DateTime        @default(now())
+  effectiveFrom     DateTime  @default(now())
   effectiveTo       DateTime? // null = current
 
-  businessProduct   BusinessProduct @relation(fields: [businessProductId], references: [id], onDelete: Cascade)
+  businessProduct BusinessProduct @relation(fields: [businessProductId], references: [id], onDelete: Cascade)
 
   @@index([businessProductId, currency, status, effectiveTo])
 }
@@ -3407,6 +3825,10 @@ model PurchaseOrder {
   supplierId        String
   status            String              @default("DRAFT") // DRAFT, SUBMITTED, RECEIVED, CANCELLED
   totalCost         Decimal             @default(0) @db.Decimal(20, 8)
+  // A cedi purchase order (2026-12-08): the sum of its lines' lineTotalGhs,
+  // exact pesewas. NULL = an older USDC order (totalCost); a cedi order keeps
+  // totalCost at 0, which then means nothing.
+  totalCostGhs      Decimal?            @db.Decimal(20, 2)
   notes             String?             @db.VarChar(1000)
   expectedDate      DateTime?
   receivedDate      DateTime?
@@ -3429,9 +3851,19 @@ model PurchaseOrderItem {
   productId       String?
   productName     String        @db.VarChar(200)
   sku             String?       @db.VarChar(50)
+  // What was ordered: packs when unitsPerPack is set, single units when it is
+  // NULL (every line made before 2026-12-21). Stock always moves in units:
+  // quantity x unitsPerPack (services/retailCostService.js unitsOf).
   quantity        Int           @default(1)
+  unitsPerPack    Int?
   unitCost        Decimal       @default(0) @db.Decimal(20, 8)
   lineTotal       Decimal       @default(0) @db.Decimal(20, 8)
+  // Cedi line cost (2026-12-08), exact pesewas: unitCostGhs x quantity =
+  // lineTotalGhs; on a pack line unitCostGhs is what one pack costs. Both NULL
+  // on an older USDC line; on a cedi line unitCost and
+  // lineTotal stay 0 and mean nothing.
+  unitCostGhs     Decimal?      @db.Decimal(20, 2)
+  lineTotalGhs    Decimal?      @db.Decimal(20, 2)
   receivedQty     Int           @default(0)
   purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
   createdAt       DateTime      @default(now())
@@ -3546,9 +3978,14 @@ model ConversationMoneyTicket {
 }
 
 model BusinessOrder {
+  shopQuotes ShopOrderQuote[]
+  shopReceipt ShopReceipt?
   id                String              @id @default(uuid())
   businessProfileId String
-  customerId        Int
+  /// NULL on a walk-in till sale: it belongs to no account, so it shows in no
+  /// one's order history and unlocks no review. Every other order has its buyer.
+  /// Made nullable by infra/install-business-currency-overlay.js.
+  customerId        Int?
   productId         String?
   escrowId          String?             @unique
   ticketId          String?             @unique
@@ -3556,7 +3993,12 @@ model BusinessOrder {
   orderRef          String              @unique
   title             String              @db.VarChar(200)
   description       String?             @db.VarChar(500)
-  amountUsdc        Decimal             @db.Decimal(20, 8)
+  amountUsdc        Decimal?            @db.Decimal(20, 8) // nullable: a native-GHS order carries no USDC amount at all
+  /// 'GHS' | 'USDC' | NULL. NULL means a legacy row whose meaning is USDC by history.
+  /// Never infer currency from which column is populated: the DB CHECK enforces the pairing.
+  currency          String?             @db.VarChar(8) // 8, not 3: the asset is "USDC" (4 chars), not ISO "USD"
+  /// Exact native GHS, 2dp pesewas. NOT a valuation: this is the amount the merchant charged.
+  amountGhs         Decimal?            @db.Decimal(20, 2)
   customerNotes     String?             @db.VarChar(500)
   deliveryNotes     String?             @db.VarChar(500)
   deliveredAt       DateTime?
@@ -3575,17 +4017,63 @@ model BusinessOrder {
   // reuse of a key fails closed with 409.
   idempotencyKey         String? // client-supplied durable key (scoped by the storefront boundary)
   idempotencyRequestHash String?   @db.VarChar(64) // sha256 of the canonical economic request
+  // Cash tendered and change given back, IN THE ORDER'S OWN CURRENCY. These two
+  // columns carry no currency of their own: on a `currency: 'GHS'` order they
+  // are cedis, exact to the pesewa (the till refuses sub-pesewa cash before the
+  // write, so the 8dp scale holds a 2dp value); on a legacy or USDC order they
+  // keep their historical meaning. Read them through readOrderCash
+  // (src/lib/businessOrderCurrency.js), which returns the currency with them.
   cashReceived           Decimal?  @db.Decimal(20, 8) // for CASH payments — actual cash tendered
   cashChange             Decimal?  @db.Decimal(20, 8) // change given back
   // r36/P1: durable marker that recipe inventory was deducted for this order.
   // The deduction route claims it atomically; a retry or concurrent duplicate
   // can never double-reduce stock.
   inventoryDeductedAt    DateTime?
+  // The promotion applied at storefront checkout (services/promotionService),
+  // if any: its id, the code the customer used (null for an automatic one),
+  // and the discount taken off, in the order's own currency (only USDC
+  // orders are discounted today). amountUsdc is already net of the discount.
+  // Plain columns, not a relation: a promotion is soft-deleted, never removed.
+  // Installed in production by infra/install-business-os-overlay.js.
+  promotionId            String?
+  promotionCode          String?   @db.VarChar(50)
+  discountAmount         Decimal?  @db.Decimal(20, 8)
+  // Shop fulfilment (services/shopFulfilmentService). fulfilment is PICKUP or
+  // DELIVERY, chosen at checkout (NULL for older and non-shop orders).
+  // shopStage is the step the customer sees: ACCEPTED, PACKED, READY (pickup)
+  // or OUT_FOR_DELIVERY (delivery), then HANDED_OVER; NULL until staff act.
+  // deliveryAddress is a copy of the customer's saved address at checkout.
+  // The pickup code is never stored: it is derived from the order id and
+  // pickupCodeVersion with a server secret and shown only to the customer.
+  // paymentMode is how checkout said the order is paid: ESCROW or DIRECT
+  // (NULL for older orders, which staff never work on here). Five wrong
+  // codes set pickupLockedAt; the customer's new code (version + 1) unlocks.
+  // Installed by infra/lib/shopFulfilmentDdl.js.
+  fulfilment             String?   @db.VarChar(10)
+  shopStage              String?   @db.VarChar(24)
+  shopStageAt            DateTime?
+  deliveryAddress        Json?
+  handedOverById         Int?
+  paymentMode            String?   @db.VarChar(10)
+  pickupCodeVersion      Int       @default(0)
+  pickupFailedAttempts   Int       @default(0)
+  pickupLockedAt         DateTime?
+
+  // Order expiry (17 Dec 2026): the instant after which an unpaid order is
+  // cancelled automatically, and why a cancelled order was cancelled
+  // ('UNPAID_TIMEOUT' | 'NOT_ACCEPTED_TIMEOUT'; null for a manual cancel).
+  // Both nullable: legacy rows fall back to createdAt + the window.
+  // Installed by infra/lib/orderExpiryDdl.js.
+  expiresAt              DateTime?
+  cancelReason           String?   @db.VarChar(40)
 
   updatedAt DateTime @updatedAt
 
   businessProfile BusinessProfile     @relation(fields: [businessProfileId], references: [id])
-  customer        User                @relation("OrderCustomer", fields: [customerId], references: [id])
+  // Restrict, as when the relation was required (and as the database has it):
+  // an optional relation would default to SetNull, and a deleted user's
+  // orders would then read as walk-in sales that belong to no one.
+  customer        User?               @relation("OrderCustomer", fields: [customerId], references: [id], onDelete: Restrict)
   product         BusinessProduct?    @relation(fields: [productId], references: [id])
   escrow          SmartEscrow?        @relation(fields: [escrowId], references: [id])
   ticket          Ticket?             @relation(fields: [ticketId], references: [id])
@@ -3599,6 +4087,11 @@ model BusinessOrder {
   // convergence installer infra/install-retail-checkout-integrity.js, so
   // `prisma db push` converges to the same shape instead of recreating the
   // legacy global unique. NULLS DISTINCT keeps keyless rows exempt.
+  // NULLS DISTINCT also exempts a walk-in sale (customerId NULL), so the till's
+  // exactly-once guarantee is a second, PARTIAL unique index that Prisma cannot
+  // declare: "BusinessOrder_walkIn_businessProfileId_idempotencyKey_key" on
+  // (businessProfileId, idempotencyKey) WHERE customerId IS NULL AND
+  // idempotencyKey IS NOT NULL, installed by infra/install-business-currency-overlay.js.
   @@unique([businessProfileId, customerId, idempotencyKey], map: "BusinessOrder_businessProfileId_customerId_idempotencyKey_key")
   @@index([businessProfileId])
   @@index([businessProfileId, status])
@@ -3611,6 +4104,8 @@ model BusinessOrder {
   // the paginated list read straight from the index.
   @@index([businessProfileId, status, createdAt(sort: Desc)])
   @@index([customerId, status, createdAt(sort: Desc)])
+  // Per-customer promotion limits count a customer's orders under a promotion.
+  @@index([promotionId, customerId])
   @@index([customerId, createdAt(sort: Desc)])
 }
 
@@ -3620,15 +4115,29 @@ model BusinessOrder {
 // orders placed via the legacy single-item endpoint keep productId on the
 // BusinessOrder itself and have zero BusinessOrderItem rows.
 // =============================================================================
+//
+// Line money follows the order's currency (BusinessOrder.currency) and is held
+// in exactly one of two representations, enforced by
+// prisma/sql/2026-11-28-business-order-item-currency-contract.sql:
+//   • a USDC or legacy order's line: unitPrice + lineTotal (USDC), cedi columns NULL;
+//   • a GHS order's line: unitPriceGhs + lineTotalGhs (exact pesewas), USDC columns NULL.
+// Read a line through readOrderLineAmount (src/lib/businessOrderCurrency.js),
+// never by guessing from which column is filled.
 model BusinessOrderItem {
-  id        String  @id @default(uuid())
-  orderId   String
-  productId String
-  name      String  @db.VarChar(200)
-  unitPrice Decimal @db.Decimal(20, 8)
-  quantity  Int     @default(1)
-  notes     String? @db.VarChar(500)
-  lineTotal Decimal @db.Decimal(20, 8)
+  id           String   @id @default(uuid())
+  orderId      String
+  productId    String
+  name         String   @db.VarChar(200)
+  unitPrice    Decimal? @db.Decimal(20, 8) // USDC. NULL on a native-GHS line
+  /// At least 1: CHECK ck_businessorderitem_quantity_positive (quantity > 0),
+  /// installed by infra/install-business-currency-overlay.js.
+  quantity     Int      @default(1)
+  notes        String?  @db.VarChar(500)
+  lineTotal    Decimal? @db.Decimal(20, 8) // USDC. NULL on a native-GHS line
+  /// Exact native GHS, 2dp pesewas: the merchant's confirmed cedi price for one unit.
+  unitPriceGhs Decimal? @db.Decimal(20, 2)
+  /// Exact native GHS, 2dp pesewas: unitPriceGhs x quantity.
+  lineTotalGhs Decimal? @db.Decimal(20, 2)
 
   order   BusinessOrder   @relation(fields: [orderId], references: [id], onDelete: Cascade)
   product BusinessProduct @relation(fields: [productId], references: [id])
@@ -3736,6 +4245,13 @@ model Reservation {
   partySize          Int?              @default(1)
   amountUsdc         Decimal           @db.Decimal(20, 8)
   depositUsdc        Decimal           @default(0) @db.Decimal(20, 8)
+  // A stay priced in cedis (2026-12-08): currency 'GHS' and the price in
+  // amountGhs (exact pesewas); amountUsdc is then 0 and means nothing.
+  // NULL currency: the older USDC price. infra/lib/stayCediDdl.js.
+  currency           String?           @db.VarChar(8)
+  amountGhs          Decimal?          @db.Decimal(20, 2)
+  penaltyAmountGhs   Decimal?          @db.Decimal(20, 2)
+  depositGhs         Decimal?          @db.Decimal(20, 2)
   cancellationPolicy String?           @db.VarChar(500)
   customerNotes      String?           @db.VarChar(500)
   businessNotes      String?           @db.VarChar(500)
@@ -3749,6 +4265,8 @@ model Reservation {
   businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id])
   customer        User            @relation("CustomerReservations", fields: [customerId], references: [id])
   escrow          SmartEscrow?    @relation(fields: [escrowId], references: [id])
+  // The room bill of this stay, once it is checked in (stayFolioEnabled).
+  roomBill        DineInTab?
 
   createdAt         DateTime        @default(now())
   updatedAt         DateTime        @updatedAt
@@ -3759,6 +4277,12 @@ model Reservation {
   ticketId          String?         @unique
   ticket            Ticket?         @relation(fields: [ticketId], references: [id])
   review            BusinessReview?
+
+  // Booking expiry (17 Dec 2026): when an unaccepted or unpaid stay is released
+  // automatically, and why a released stay was released ('UNPAID_TIMEOUT' |
+  // 'NOT_ACCEPTED_TIMEOUT'). Both nullable. Installed by infra/lib/bookingExpiryDdl.js.
+  expiresAt    DateTime?
+  cancelReason String?   @db.VarChar(40)
 
   proposedStartDatetime DateTime?
   proposedEndDatetime   DateTime?
@@ -3825,7 +4349,10 @@ model TransitBooking {
   id                String               @id @default(uuid())
   businessProfileId String
   vehicleId         String?
-  customerId        Int
+  /// The passenger's account. NULL for a ticket sold at the station counter
+  /// to someone without the app (metadata.channel = 'COUNTER'; the buyer's
+  /// name and phone are in metadata.buyer).
+  customerId        Int?
   status            TransitBookingStatus @default(PENDING)
   pickupAddress     String               @db.VarChar(255)
   dropoffAddress    String               @db.VarChar(255)
@@ -3838,8 +4365,19 @@ model TransitBooking {
   dropoffTime       DateTime?
   amountUsdc        Decimal              @db.Decimal(20, 8)
   feeUsdc           Decimal              @default(0) @db.Decimal(20, 8)
+  /// 'GHS' for a seat booked at a cedi fare (amountGhs/feeGhs are the money,
+  /// amountUsdc/feeUsdc are 0); NULL or 'USDC' for a USDC booking.
+  currency          String?              @db.VarChar(8)
+  amountGhs         Decimal?             @db.Decimal(20, 2)
+  feeGhs            Decimal?             @db.Decimal(20, 2)
+  /// The cedi no-show penalty kept by the operator (a cedi booking only).
+  penaltyAmountGhs  Decimal?             @db.Decimal(20, 2)
   customerNote      String?              @db.VarChar(500)
   driverNote        String?              @db.VarChar(500)
+  // Booking expiry (17 Dec 2026): when an unpaid seat hold is released
+  // automatically, and why ('UNPAID_TIMEOUT'). Installed by infra/lib/bookingExpiryDdl.js.
+  expiresAt         DateTime?
+  cancelReason      String?              @db.VarChar(40)
   rating            Int? // 1–5 customer rating after completion
   reviewComment     String?              @db.VarChar(1000)
   bookingRef        String               @unique // e.g. "TRN-2806-A1B2"
@@ -3847,7 +4385,7 @@ model TransitBooking {
 
   businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   vehicle         TransitVehicle? @relation(fields: [vehicleId], references: [id], onDelete: SetNull)
-  customer        User            @relation("TransitBookingCustomer", fields: [customerId], references: [id])
+  customer        User?           @relation("TransitBookingCustomer", fields: [customerId], references: [id], onDelete: Restrict)
 
   createdAt         DateTime             @default(now())
   updatedAt         DateTime             @updatedAt
@@ -4023,6 +4561,9 @@ model GroupChat {
   messages     GroupMessage[]
   vouchRecords VouchRecord[]
   joinRequests GroupJoinRequest[]
+  // Each member's own mute / archive of this group chat (2026-12-08)
+  chatPreferences ChatPreference[]
+  readCursors     GroupReadCursor[]
   susuGroup    SusuGroup?         @relation("GroupSusu", fields: [susuGroupId], references: [id], onDelete: SetNull)
   createdBy    User               @relation("GroupChatCreator", fields: [createdById], references: [id])
 
@@ -4057,6 +4598,37 @@ model GroupMember {
   @@unique([groupId, userId])
   @@index([userId])
   @@index([groupId, role])
+}
+
+// ── CHAT PREFERENCES (2026-12-08) ───────────────────────────────────────────
+// One person's own mute and archive of one conversation: a direct chat
+// (friendshipId) or a group chat (groupId), never both. Nothing here changes
+// messages, unread counts or live delivery.
+//   • mutedAt set: chat pushes for that conversation are not sent to this
+//     person (the message is still stored, counted unread and delivered live).
+//   • archivedAt set: the app lists the conversation under Archived. A new
+//     message does not unarchive it.
+// No row means neither. The CHECK ck_chatpreference_one_conversation (exactly
+// one of friendshipId / groupId is set) cannot be written in Prisma; it lives
+// in infra/lib/chatPreferenceDdl.js and
+// prisma/migrations/20261208100000_chat_preferences.
+model ChatPreference {
+  id           String    @id @default(uuid())
+  userId       Int
+  friendshipId String?
+  groupId      String?
+  mutedAt      DateTime?
+  archivedAt   DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  user       User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  friendship Friendship? @relation(fields: [friendshipId], references: [id], onDelete: Cascade)
+  group      GroupChat?  @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, friendshipId])
+  @@unique([userId, groupId])
+  @@index([userId])
 }
 
 // ── PHASE 6: GROUP JOIN REQUEST (member-proposed add → admin approval) ──────
@@ -4123,11 +4695,12 @@ model GroupMessage {
 
   // Phase 3.3.4: pin, star, forward
   isPinned  Boolean   @default(false)
-  isStarred Boolean   @default(false)
+  isStarred Boolean   @default(false) // not used: one flag for everyone, see MessageStar
   pinnedAt  DateTime?
 
   group  GroupChat @relation(fields: [groupId], references: [id], onDelete: Cascade)
   sender User?     @relation("GroupMessageSender", fields: [senderId], references: [id], onDelete: SetNull)
+  stars  MessageStar[]
 
   createdAt DateTime @default(now())
 
@@ -4136,6 +4709,49 @@ model GroupMessage {
   @@index([groupId, type])
   @@index([localId])
   @@index([expiresAt])
+}
+
+// How far one member has read one group chat. Written only through
+// services/groupReadCursorService.js, which never moves it back. lastReadMsgId
+// is not a foreign key: a disappearing message is deleted, and lastReadMsgAt
+// (that message's createdAt) keeps the position after it is gone.
+model GroupReadCursor {
+  groupId       String
+  userId        Int
+  lastReadMsgId String
+  lastReadMsgAt DateTime
+  lastReadAt    DateTime @db.Timestamptz(3) // when the member said they read it
+
+  group GroupChat @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  user  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([groupId, userId])
+  @@index([userId])
+}
+
+// One person's private star on one message. Written and read only for that
+// person, through services/messageStarService.js. Exactly one of the three
+// message columns is set (ck_messagestar_one_message, in the migration: Prisma
+// cannot declare it). The isStarred columns on the message tables were shared
+// by everyone in a chat and did not record who starred, so they are neither
+// read nor copied here.
+model MessageStar {
+  id              String   @id @default(uuid())
+  userId          Int
+  directMessageId String?
+  groupMessageId  String?
+  tradeMessageId  String? // a Message row: trade, personal or business conversation
+  createdAt       DateTime @default(now())
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  directMessage DirectMessage? @relation(fields: [directMessageId], references: [id], onDelete: Cascade)
+  groupMessage  GroupMessage?  @relation(fields: [groupMessageId], references: [id], onDelete: Cascade)
+  tradeMessage  Message?       @relation(fields: [tradeMessageId], references: [id], onDelete: Cascade)
+
+  @@unique([directMessageId, userId])
+  @@unique([groupMessageId, userId])
+  @@unique([tradeMessageId, userId])
+  @@index([userId])
 }
 
 model VouchRecord {
@@ -4708,6 +5324,10 @@ model TransitTrip {
   departureAt       DateTime
   arrivalAt         DateTime?
   fareUsdc          Decimal   @db.Decimal(20, 8)
+  /// The authoritative fare in cedis (2dp). NULL on a trip priced only in
+  /// USDC (every trip made before cedi fares); fareUsdc is then the fare.
+  /// Tier fares in cedis live in metadata.tierFaresGhs.
+  fareGhs           Decimal?  @db.Decimal(20, 2)
   availableSeats    Int       @default(0)
   status            String    @default("SCHEDULED")
   metadata          Json?
@@ -4718,6 +5338,8 @@ model TransitTrip {
   vehicle           TransitVehicle       @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
   bookings          TransitBooking[]
   seats             TransitBookingSeat[]
+  seatHolds         TransitSeatHold[]
+  seatHoldTallies   TransitSeatHoldTally[]
   cargoParcels      CargoParcel[]
   driverAssignments DriverAssignment[]
 
@@ -4737,6 +5359,51 @@ model TransitSeatMap {
   updatedAt DateTime @updatedAt
 
   vehicle TransitVehicle @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+}
+
+// A seat held for a passenger while they pay (Ride R2). One row per held
+// seat; a seat is held by one passenger at a time (unique trip + seat). A
+// hold counts only until expiresAt: an expired row is ignored and removed by
+// the next hold on that seat. A booking uses up the passenger's own hold.
+model TransitSeatHold {
+  id         String   @id @default(uuid())
+  tripId     String
+  seatId     String   @db.VarChar(16)
+  customerId Int
+  /// The seats held together share one holdGroup (the hold id the app sees).
+  holdGroup  String   @db.VarChar(36)
+  expiresAt  DateTime
+  /// A counter agent who held these seats in the passenger's name for the
+  /// passenger to pay from their own wallet: the booking that uses the hold
+  /// is a counter sale (metadata.channel = 'COUNTER', soldBy).
+  soldById   Int?
+  createdAt  DateTime @default(now())
+
+  trip TransitTrip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@unique([tripId, seatId])
+  @@index([holdGroup])
+  @@index([customerId])
+  @@index([expiresAt])
+}
+
+/// How many fresh seat holds a passenger has started on a trip. A hold that is
+/// still live is changed in place and keeps its expiry; only a hold started
+/// after the last one ended counts. Capped per passenger per trip, so nobody
+/// keeps seats blocked by holding again and again; a booking clears it.
+model TransitSeatHoldTally {
+  tripId      String
+  customerId  Int
+  holds       Int      @default(0)
+  // Holds a counter agent made in this passenger's name for wallet pay
+  // (capped per trip apart from the passenger's own). rideCounterDdl.js.
+  counterHolds Int     @default(0)
+  firstHeldAt DateTime @default(now())
+  lastHeldAt  DateTime @default(now())
+
+  trip TransitTrip @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@id([tripId, customerId])
 }
 
 model TransitBookingSeat {
@@ -4773,6 +5440,49 @@ model BusinessFollower {
   @@index([businessProfileId])
 }
 
+// Marketplace personalisation (Backend A): a user-scoped business
+// bookmark ("saved business"). Distinct from BusinessFollower by design:
+// following drives the story/ad feed; bookmarking is a private, personal
+// collection. Owner-scoped: every route resolves customerId from the
+// authenticated user, and the @@unique pair makes repeated save/unsave
+// requests idempotent at the database level.
+model BusinessBookmark {
+  id                String   @id @default(uuid())
+  businessProfileId String
+  customerId        Int
+  createdAt         DateTime @default(now())
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  customer        User            @relation("BusinessBookmark", fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@unique([businessProfileId, customerId])
+  @@index([customerId])
+  @@index([businessProfileId])
+}
+
+// Marketplace personalisation (Backend D): per-user recommendation feedback
+// for business discovery ("Show less like this"). User-scoped suppression
+// that DEMOTES a business in the caller's personalised ranking; it never
+// deletes or archives the business globally, never touches follows,
+// bookmarks or reviews, and never overrides hard eligibility/availability
+// rules. The @@unique pair makes repeated feedback idempotent at the
+// database level; DELETE of the row is the reliable undo (restores the
+// prior ranking, as the row was the only personalisation signal).
+model BusinessRecommendationFeedback {
+  id                String   @id @default(uuid())
+  userId            Int
+  businessProfileId String
+  feedbackType      String   @default("SHOW_LESS")
+  createdAt         DateTime @default(now())
+
+  user            User            @relation("BusinessRecommendationFeedback", fields: [userId], references: [id], onDelete: Cascade)
+  businessProfile  BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, businessProfileId])
+  @@index([userId])
+  @@index([businessProfileId])
+}
+
 model BusinessAdPost {
   id                String   @id @default(uuid())
   businessProfileId String
@@ -4799,10 +5509,31 @@ model DineInTab {
   businessProfileId String
   locationId        String?
   tableId           String?
-  customerId        Int
+  // NULL for a walk-in: a guest without the Azaman app. A walk-in tab belongs
+  // to no account, so it can never unlock a review, appear in anyone's tab or
+  // order history, or be paid from a wallet; it settles in cash at the till.
+  // Installed by infra/install-business-os-overlay.js, which also adds the
+  // CHECK that a walk-in tab carries a guestLabel.
+  customerId        Int?
+  // What staff call a walk-in: a display name ("Ama") or the table label.
+  guestLabel        String?   @db.VarChar(100)
+  // Who opened the tab: NULL for staff (every tab before 2026-12-07), or
+  // 'TABLE_QR' when the customer opened it by scanning the table's QR code.
+  // A TABLE_QR tab always has a customer and a table (CHECK in
+  // infra/lib/tableScanDdl.js).
+  openedVia         String?   @db.VarChar(20)
   status            String    @default("OPEN")
   openedAt          DateTime  @default(now())
   closedAt          DateTime?
+  // Currency contract (2026-11-16): a tab is EITHER legacy/untagged USDC
+  // (currency NULL, the *Usdc columns) OR native GHS (currency 'GHS', the *Ghs
+  // columns at exact 2dp). The sets are mutually exclusive, enforced by
+  // 2026-11-16-dine-in-currency-contract.sql — never by convention alone.
+  currency          String?   @db.VarChar(8)
+  subtotalGhs       Decimal?  @db.Decimal(20, 2)
+  taxTotalGhs       Decimal?  @db.Decimal(20, 2)
+  tipGhs            Decimal?  @db.Decimal(20, 2)
+  grandTotalGhs     Decimal?  @db.Decimal(20, 2)
   subtotalUsdc      Decimal   @default(0.0) @db.Decimal(20, 8)
   taxTotalUsdc      Decimal   @default(0.0) @db.Decimal(20, 8)
   tipUsdc           Decimal   @default(0.0) @db.Decimal(20, 8)
@@ -4812,17 +5543,35 @@ model DineInTab {
   paymentMethod     String?   @db.VarChar(20) // "AZAMAN_BALANCE" | "CASH" | "SPLIT"
   idempotencyKey    String?   @unique // for offline sync dedup
   cashReceived      Decimal?  @db.Decimal(20, 8)
+  // The room bill (2026-12-08): the checked-in stay this tab is the bill of.
+  // NULL for every restaurant tab. infra/lib/stayFolioDdl.js.
+  reservationId     String?   @unique
+  // The waiter looking after this table (a User id: the owner or an
+  // employee), NULL while nobody has taken it. Set from the waiter's phone
+  // (claim, or opening the tab from the floor) or by a manager holding
+  // restaurant.floor.assign. Plain column, no foreign key, like
+  // KitchenOrder.confirmedById. Installed by infra/lib/waiterFloorDdl.js.
+  waiterUserId      Int?
+  waiterAssignedAt  DateTime?
+  // How many people sit at the table (covers), as the waiter or counter
+  // entered it; NULL when nobody said. Reports fall back to the Azaman
+  // guests on the tab. Installed by infra/lib/restaurantReportsDdl.js.
+  partySize         Int?
 
   businessProfile BusinessProfile   @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location        BusinessLocation? @relation(fields: [locationId], references: [id])
+  reservation     Reservation?      @relation(fields: [reservationId], references: [id], onDelete: SetNull)
   table           BusinessTable?    @relation(fields: [tableId], references: [id])
-  customer        User              @relation("DineInTabCustomer", fields: [customerId], references: [id])
+  customer        User?             @relation("DineInTabCustomer", fields: [customerId], references: [id], onDelete: Restrict)
   invoice         BusinessInvoice?  @relation(fields: [invoiceId], references: [id])
   escrow          SmartEscrow?      @relation(fields: [escrowId], references: [id])
   items           DineInTabItem[]
+  kitchenOrders   KitchenOrder[]
+  guests          DineInTabGuest[]
 
   @@index([businessProfileId, status])
   @@index([customerId, status])
+  @@index([businessProfileId, waiterUserId])
 }
 
 model DineInTabItem {
@@ -4830,17 +5579,174 @@ model DineInTabItem {
   dineInTabId   String
   productId     String?
   name          String   @db.VarChar(200)
+  // Native-GHS line money, exact 2dp (see DineInTab.currency). A GHS tab's
+  // line totals live here; the *Usdc columns stay for legacy tabs only.
+  unitPriceGhs  Decimal? @db.Decimal(20, 2)
+  lineTotalGhs  Decimal? @db.Decimal(20, 2)
   unitPriceUsdc Decimal  @db.Decimal(20, 8)
   quantity      Int      @default(1)
   lineTotalUsdc Decimal  @db.Decimal(20, 8)
   addedAt       DateTime @default(now())
   addedBy       Int
 
-  dineInTab   DineInTab        @relation(fields: [dineInTabId], references: [id], onDelete: Cascade)
-  product     BusinessProduct? @relation(fields: [productId], references: [id])
-  addedByUser User             @relation("DineInTabStaff", fields: [addedBy], references: [id])
+  dineInTab    DineInTab          @relation(fields: [dineInTabId], references: [id], onDelete: Cascade)
+  product      BusinessProduct?   @relation(fields: [productId], references: [id])
+  addedByUser  User               @relation("DineInTabStaff", fields: [addedBy], references: [id])
+  kitchenItems KitchenOrderItem[]
 
   @@index([dineInTabId])
+}
+
+// =============================================================================
+// SHARED BILLS AND "PAY FOR ME" (2026-12-07)
+//
+// One mechanism for any bill several Azaman users share or that one user asks
+// a friend to pay: a restaurant table's tab today (subjectType DINE_IN_TAB),
+// later a hotel room bill or a business invoice. Cedis only. Installed by
+// infra/lib/sharedBillDdl.js (business-os overlay) and
+// prisma/migrations/20261207200000_shared_bills. Behind
+// GlobalSettings.sharedBillsEnabled (off).
+// =============================================================================
+
+/// A guest at someone else's table: the second (third...) Azaman user who
+/// scanned the table QR code while the host's tab was open. The host is the
+/// tab's customer and has no row here.
+model DineInTabGuest {
+  id          String    @id @default(uuid())
+  dineInTabId String
+  userId      Int
+  /// ACTIVE | REMOVED (by the host) | LEFT (by the guest)
+  status      String    @default("ACTIVE") @db.VarChar(16)
+  joinedAt    DateTime  @default(now())
+  endedAt     DateTime?
+  endedBy     Int?
+
+  dineInTab DineInTab @relation(fields: [dineInTabId], references: [id], onDelete: Cascade)
+
+  @@unique([dineInTabId, userId])
+  @@index([userId, status])
+}
+
+/// The bill of one subject (one tab), in cedis, with how it is split.
+model SharedBill {
+  id                String    @id @default(uuid())
+  /// DINE_IN_TAB (later HOTEL_FOLIO, BUSINESS_INVOICE)
+  subjectType       String    @db.VarChar(32)
+  subjectId         String
+  businessProfileId String
+  /// The bill is in this user's name (the tab's customer). Every payment,
+  /// whoever makes it, is recorded against this bill.
+  ownerId           Int
+  currency          String    @default("GHS") @db.VarChar(8)
+  subtotalGhs       Decimal   @db.Decimal(20, 2)
+  taxTotalGhs       Decimal   @default(0) @db.Decimal(20, 2)
+  totalGhs          Decimal   @db.Decimal(20, 2)
+  paidGhs           Decimal   @default(0) @db.Decimal(20, 2)
+  /// BY_ITEM (default: each pays what they ordered) | EVEN | CUSTOM.
+  /// WHOLE is an older value, read as BY_ITEM.
+  splitMode         String    @default("BY_ITEM") @db.VarChar(16)
+  /// OPEN | PAID
+  status            String    @default("OPEN") @db.VarChar(16)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  paidAt            DateTime?
+
+  shares   SharedBillShare[]
+  payments SharedBillPayment[]
+  requests SharedBillPayRequest[]
+
+  @@unique([subjectType, subjectId])
+  @@index([businessProfileId, status])
+  @@index([ownerId])
+}
+
+/// Who had a line on a shared table bill, when someone at the table said so
+/// ("I had that", "I didn't", "we all shared it"). Without a row a line is its
+/// orderer's. ownerIds empty: the whole table shares it. Fixed once money has
+/// been paid on the line.
+model DineInTabLineSplit {
+  id          String   @id @default(uuid())
+  dineInTabId String
+  /// DineInTabItem.id (one row per line).
+  itemId      String   @unique
+  ownerIds    Int[]
+  updatedById Int
+  updatedAt   DateTime @updatedAt
+
+  @@index([dineInTabId])
+}
+
+/// One person's part of a bill. Paid once, in full, by that person or by a
+/// friend they asked.
+model SharedBillShare {
+  id        String    @id @default(uuid())
+  billId    String
+  /// Whose part this is (the bill owner or a guest).
+  userId    Int
+  amountGhs Decimal   @db.Decimal(20, 2)
+  /// UNPAID | PAID
+  status    String    @default("UNPAID") @db.VarChar(16)
+  /// The item lines behind a by-item share: [{ itemId, name, amountGhs }].
+  breakdown Json?
+  paidById  Int?
+  paidAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  bill     SharedBill             @relation(fields: [billId], references: [id], onDelete: Cascade)
+  payment  SharedBillPayment?
+  requests SharedBillPayRequest[]
+
+  @@unique([billId, userId])
+  @@index([billId, status])
+}
+
+/// Money that moved for a share: from the payer's cedi wallet to the
+/// business, "paid by <payer> for <onBehalfOf>" when they differ.
+model SharedBillPayment {
+  id                  String   @id @default(uuid())
+  billId              String
+  /// One payment per share: the database refuses a second.
+  shareId             String   @unique
+  payerId             Int
+  onBehalfOfId        Int
+  amountGhs           Decimal  @db.Decimal(20, 2)
+  feeGhs              Decimal  @default(0) @db.Decimal(20, 2)
+  businessReceivesGhs Decimal  @db.Decimal(20, 2)
+  payRequestId        String?  @unique
+  receiptRef          String   @unique @db.VarChar(32)
+  ledgerKey           String   @unique
+  createdAt           DateTime @default(now())
+
+  bill  SharedBill      @relation(fields: [billId], references: [id], onDelete: Restrict)
+  share SharedBillShare @relation(fields: [shareId], references: [id], onDelete: Restrict)
+
+  @@index([billId])
+  @@index([payerId])
+  @@index([onBehalfOfId])
+}
+
+/// "Pay for me": a share sent to a friend in chat (a BILL_PAY_REQUEST
+/// message). Azaman users only; there is no outside link.
+model SharedBillPayRequest {
+  id           String    @id @default(uuid())
+  billId       String
+  shareId      String
+  requesterId  Int
+  payerId      Int
+  friendshipId String
+  messageId    String?   @unique
+  amountGhs    Decimal   @db.Decimal(20, 2)
+  /// PENDING | PAID | DECLINED | CANCELLED | EXPIRED
+  status       String    @default("PENDING") @db.VarChar(16)
+  createdAt    DateTime  @default(now())
+  respondedAt  DateTime?
+
+  bill  SharedBill      @relation(fields: [billId], references: [id], onDelete: Cascade)
+  share SharedBillShare @relation(fields: [shareId], references: [id], onDelete: Cascade)
+
+  @@index([shareId, status])
+  @@index([payerId, status])
+  @@index([requesterId])
 }
 
 model PenaltyPolicy {
@@ -4915,6 +5821,9 @@ enum EmployeeRole {
   RECEPTIONIST
   CONCIERGE
   SECURITY
+  // Restaurant till: settles tabs and takes counter sales. Installed by
+  // infra/lib/kitchenRoutingDdl.js.
+  CASHIER
 }
 
 enum EmployeeStatus {
@@ -5019,6 +5928,12 @@ enum RoomStatus {
 }
 
 enum KitchenOrderStatus {
+  // Waiting for a waiter to confirm (the restaurant's kitchen routing is
+  // CONFIRM). Installed by infra/lib/kitchenRoutingDdl.js.
+  PENDING
+  // Queued while the kitchen is on hold (KitchenControl.holdActive); released
+  // to NEW. Installed by infra/lib/kitchenRoutingDdl.js.
+  HELD
   NEW
   PREPARING
   READY
@@ -5054,6 +5969,7 @@ enum MaintenanceType {
 // ── Employee Management Models ────────────────────────────────────────────────
 
 model BusinessEmployee {
+  shopReceiptGrants ShopReceiptGrant[]
   id                String         @id @default(uuid())
   businessProfileId String
   userId            Int
@@ -5109,6 +6025,7 @@ model BusinessEmployee {
   housekeepingTasks HotelHousekeepingTask[]
   kitchenOrders     KitchenOrder[]          @relation("KitchenChefEmployee")
   driverAssignments DriverAssignment[]
+  roleAssignments   EmployeeRoleAssignment[]
 
   createdAt DateTime @default(now())
 
@@ -5288,8 +6205,12 @@ model BusinessLedgerEntry {
   type        LedgerEntryType
   category    String          @db.VarChar(100) // sub-category e.g. "Room Revenue", "Food Sales", "Fuel", "Salaries"
   description String          @db.VarChar(500)
-  amount      Decimal         @db.Decimal(20, 8) // positive for income, negative for expense
-  amountGhs   Decimal?        @db.Decimal(20, 8) // GHS equivalent at time of entry
+  // Native currency of this entry. NULL = legacy/untagged USDC (the historical
+  // meaning). 'GHS' = the amount is cedis, carried in amountGhs at exact 2dp,
+  // and amount is NULL. A cedi sale must never be stored as USDC income.
+  currency    String?         @db.VarChar(8)
+  amount      Decimal?        @db.Decimal(20, 8) // positive income, negative expense; NULL on a native-GHS row
+  amountGhs   Decimal?        @db.Decimal(20, 8) // native GHS amount when currency='GHS'; legacy rows use it as a valuation
 
   // Source tracking
   sourceType String? @db.VarChar(50) // "ORDER", "PAYROLL", "MANUAL", "ESCROW", "AD"
@@ -5327,6 +6248,10 @@ model EmployeeFeedback {
   tags    FeedbackTag[]
   comment String?       @db.VarChar(500)
 
+  // true: the giver asked not to be named. null: given before the choice was
+  // stored, so unknown; only false may name the giver.
+  isAnonymous Boolean?
+
   // Period this feedback covers
   periodStart DateTime
   periodEnd   DateTime
@@ -5363,6 +6288,12 @@ model HotelRoom {
   // Pricing (per night in USDC)
   basePriceUsdc    Decimal  @db.Decimal(20, 8)
   weekendPriceUsdc Decimal? @db.Decimal(20, 8)
+  // The hotel's own nightly rates in cedis (2026-12-08), exact pesewas.
+  // Authoritative when set: a stay whose every night has a cedi price is
+  // quoted and paid in cedis. NULL is unknown, never 0. Installed by
+  // infra/lib/stayCediDdl.js.
+  basePriceGhs     Decimal? @db.Decimal(20, 2)
+  weekendPriceGhs  Decimal? @db.Decimal(20, 2)
 
   // Amenities
   amenities String[] // ["AC", "WIFI", "TV", "MINIBAR", "BALCONY", "OCEAN_VIEW"]
@@ -5407,6 +6338,10 @@ model HotelHousekeepingTask {
   taskType    String  @db.VarChar(50) // "CHECKOUT_CLEAN", "DAILY_REFRESH", "DEEP_CLEAN", "INSPECTION"
   priority    Int     @default(5) // 1=urgent, 5=normal
   description String? @db.VarChar(500)
+  // A guest's request (services/stayRequestService): the guest's own words,
+  // kept apart from the description staff may add to. Only this is shown
+  // back to the guest. infra/lib/stayRequestDdl.js.
+  guestNote   String? @db.VarChar(300)
 
   // Checklist + reservation link (added for housekeeping workflow)
   checklistItems Json? // [{ task: 'Strip beds', done: false }, ...]
@@ -5467,7 +6402,10 @@ model HotelRateOverride {
   roomType          String?  @db.VarChar(50) // null = applies to all types
   roomId            String? // null = applies to whole room type
   date              DateTime @db.Date
-  priceUsdc         Decimal  @db.Decimal(20, 8)
+  // NULL on an override set in cedis only (2026-12-08).
+  priceUsdc         Decimal? @db.Decimal(20, 8)
+  // The night's cedi price, exact pesewas. NULL: no cedi price that night.
+  priceGhs          Decimal? @db.Decimal(20, 2)
   note              String?  @db.VarChar(255) // "Christmas Eve", "Event weekend"
 
   businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
@@ -5505,6 +6443,10 @@ model KitchenOrder {
   businessProfileId String
   locationId        String?
   businessOrderId   String? @unique // FK to BusinessOrder
+  // The dine-in tab the ticket was sent from (NULL for an order ticket). A tab
+  // ticket's location, table and lines are the tab's own; see
+  // RestaurantOpsService.createKitchenOrder.
+  dineInTabId       String?
 
   // Kitchen ticket number (sequential per location per day)
   ticketNumber Int
@@ -5533,9 +6475,18 @@ model KitchenOrder {
   // Chef assignment
   employeeId String?
 
+  // Kitchen routing (services/businessOS/kitchenRoutingService.js). Who let a
+  // PENDING ticket into the kitchen, and when a HELD one was released.
+  // Installed by infra/lib/kitchenRoutingDdl.js.
+  confirmedAt   DateTime?
+  confirmedById Int?
+  releasedAt    DateTime?
+  releasedById  Int?
+
   businessProfile BusinessProfile    @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location        BusinessLocation?  @relation(fields: [locationId], references: [id])
   businessOrder   BusinessOrder?     @relation(fields: [businessOrderId], references: [id])
+  dineInTab       DineInTab?         @relation(fields: [dineInTabId], references: [id], onDelete: SetNull)
   chef            BusinessEmployee?  @relation("KitchenChefEmployee", fields: [employeeId], references: [id])
   items           KitchenOrderItem[]
 
@@ -5546,12 +6497,16 @@ model KitchenOrder {
   @@index([businessProfileId, status])
   @@index([locationId, status])
   @@index([station, status])
+  @@index([dineInTabId])
 }
 
 model KitchenOrderItem {
-  id             String  @id @default(uuid())
-  kitchenOrderId String
-  productId      String?
+  id              String  @id @default(uuid())
+  kitchenOrderId  String
+  productId       String?
+  // The tab line this ticket line cooks (NULL for an order ticket). A tab line
+  // is sent to the kitchen at most up to its own quantity.
+  dineInTabItemId String?
 
   name      String   @db.VarChar(200)
   quantity  Int      @default(1)
@@ -5561,13 +6516,42 @@ model KitchenOrderItem {
   status   KitchenOrderStatus @default(NEW)
   bumpedAt DateTime? // when chef taps "bump" (dismiss)
 
-  kitchenOrder KitchenOrder     @relation(fields: [kitchenOrderId], references: [id], onDelete: Cascade)
-  product      BusinessProduct? @relation(fields: [productId], references: [id])
+  kitchenOrder  KitchenOrder     @relation(fields: [kitchenOrderId], references: [id], onDelete: Cascade)
+  product       BusinessProduct? @relation(fields: [productId], references: [id])
+  dineInTabItem DineInTabItem?   @relation(fields: [dineInTabItemId], references: [id], onDelete: SetNull)
 
   createdAt DateTime @default(now())
 
   @@index([kitchenOrderId])
   @@index([station, status])
+  @@index([dineInTabItemId])
+}
+
+// How a restaurant's kitchen takes new dishes (services/businessOS/
+// kitchenRoutingService.js). One row per business and scope: scopeKey '*' is
+// the whole business, otherwise a BusinessLocation id (that branch's kitchen).
+//   kitchenRouting  'AUTO' (a dish added to a tab goes straight to the
+//                   kitchen) or 'CONFIRM' (it waits for a waiter). Read from
+//                   the '*' row; NULL or no row means CONFIRM, which is how
+//                   every restaurant worked before this setting existed.
+//   holdActive      the pass has paused the kitchen: new tickets queue as HELD
+//                   until someone releases them. A business-wide hold covers
+//                   every branch; a branch hold covers that branch.
+// Installed by infra/lib/kitchenRoutingDdl.js.
+model KitchenControl {
+  id                String    @id @default(uuid())
+  businessProfileId String
+  scopeKey          String    @db.VarChar(64)
+  kitchenRouting    String?   @db.VarChar(16)
+  holdActive        Boolean   @default(false)
+  holdSetById       Int?
+  holdSetAt         DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+
+  @@unique([businessProfileId, scopeKey])
 }
 
 // ── Transit Operations Models ─────────────────────────────────────────────────
@@ -5611,7 +6595,53 @@ model DriverAssignment {
   @@index([vehicleId])
 }
 
+model VehicleRepairReceipt {
+  maintenanceId String
+  revision      Int
+  uploadedBy    Int
+  uploadedAt    DateTime @default(now())
+  sealedImage   String
+  corrections   VehicleRepairReceiptCorrection[]
+  event         VehicleRepairEvent @relation(fields: [maintenanceId, revision], references: [maintenanceId, revision], onDelete: Cascade)
+
+  @@id([maintenanceId, revision])
+}
+
+// The first receipt is version 1 and is never changed. Each correction by the
+// owner is a further row with its reason; the highest version is current.
+model VehicleRepairReceiptCorrection {
+  maintenanceId String
+  revision      Int
+  version       Int
+  reason        String   @db.VarChar(300)
+  correctedBy   Int
+  actor         String   @db.VarChar(120)
+  at            DateTime @default(now())
+  sealedImage   String
+  receipt       VehicleRepairReceipt @relation(fields: [maintenanceId, revision], references: [maintenanceId, revision], onDelete: Cascade)
+
+  @@id([maintenanceId, revision, version])
+}
+
+model VehicleRepairEvent {
+  maintenanceId String
+  revision      Int
+  action        String @db.VarChar(12)
+  actorId       Int
+  actor         String @db.VarChar(120)
+  amountGhs     Decimal? @db.Decimal(14, 2)
+  workshop      String? @db.VarChar(120)
+  note          String? @db.VarChar(300)
+  at            DateTime @default(now())
+  receipt       VehicleRepairReceipt?
+  maintenance   VehicleMaintenance @relation(fields: [maintenanceId], references: [id], onDelete: Cascade)
+
+  @@id([maintenanceId, revision])
+}
+
 model VehicleMaintenance {
+  journalVersion Int @default(0)
+  repairEvents VehicleRepairEvent[]
   id                String @id @default(uuid())
   businessProfileId String
   vehicleId         String
@@ -5677,7 +6707,11 @@ model CargoParcel {
   receiverAddress    String?
   description        String
   weightKg           Float
-  priceUsdc          Decimal     @db.Decimal(20, 8)
+  // Legacy USDC price; NULL on a parcel priced only in cedis (never 0).
+  priceUsdc          Decimal?    @db.Decimal(20, 8)
+  // The parcel's price in cedis, exact 2dp, authoritative. NULL on a parcel
+  // entered before cedi prices. Installer: infra/lib/cargoCediDdl.js.
+  priceGhs           Decimal?    @db.Decimal(20, 2)
   fragile            Boolean     @default(false)
   notes              String?
   status             CargoStatus @default(PENDING)
@@ -5702,6 +6736,8 @@ model TransitRouteTemplate {
   origin                String   @db.VarChar(255)
   destination           String   @db.VarChar(255)
   typicalFareUsdc       Decimal  @default(0) @db.Decimal(20, 8)
+  /// The route's fare in cedis (2dp); trips generated from it are priced in cedis.
+  typicalFareGhs        Decimal? @db.Decimal(20, 2)
   typicalDurationMins   Int?
   vehicleId             String?
   defaultDepartureTimes Json? // e.g. ["07:00", "14:00"]
@@ -6760,6 +7796,13 @@ model FraudAssessment {
   id              String  @id @default(uuid())
   userId          Int
   transactionType String  @db.VarChar(50)
+  /// Asset the assessed amount is denominated in. Historical rows were always
+  /// USDC; new rows name their asset so a GHS amount is never read as dollars.
+  asset           String  @default("USDC") @db.VarChar(10)
+  /// The assessed amount in `asset`, exactly as the decision saw it.
+  amountExact     Decimal @default(0) @db.Decimal(30, 8)
+  /// LEGACY, USDC-ONLY. Kept so existing consumers and historical rows keep
+  /// their meaning. A non-USDC assessment writes 0 here and its amount above.
   amountUsdc      Decimal @default(0) @db.Decimal(20, 8)
   riskScore       Int     @default(0)
   triggeredRules  String  @db.VarChar(500)
@@ -7395,4 +8438,980 @@ model CustodyEvidence {
   @@index([custodyAccountId, createdAt(sort: Desc)])
   @@index([status])
   @@index([scope, status])
+}
+
+/// Saved bill/top-up service accounts (meter, smartcard, customer reference…).
+/// The identifier payload is AES-256-GCM ciphertext; only the keyed fingerprint
+/// and a short display mask are queryable. This model cannot pay anything.
+model SavedServiceAccount {
+  id           String @id @default(uuid())
+  userId       Int
+  serviceCode  String @db.VarChar(64)
+  providerCode String @db.VarChar(64)
+  nickname     String @db.VarChar(64)
+
+  accountDataCiphertext  String @db.Text
+  accountDataKeyVersion  String @db.VarChar(16)
+  serviceTemplateVersion String @default("1") @db.VarChar(16) // registry schemaVersion that validated the fields
+  accountFingerprint     String @db.Char(64)
+  accountMask            String @db.VarChar(32)
+
+  verificationStatus String    @default("UNVERIFIED")
+  verifiedAt         DateTime?
+  isPrimary          Boolean   @default(false)
+  lastUsedAt         DateTime?
+
+  /// The member's OWN reminder: "this bill is usually due on day N of the
+  /// month". Typed by the member, never a provider fact, and published as such.
+  /// Null means the member set none. 1-31; the database refuses anything else.
+  reminderDayOfMonth Int?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, serviceCode, accountFingerprint])
+  @@index([userId, serviceCode, createdAt(sort: Desc)])
+}
+
+/// Saved BANK payout beneficiary (issue #389). The account number exists only
+/// as a versioned AES-256-GCM envelope plus an HMAC-SHA256 fingerprint under a
+/// DISTINCT key; plaintext is never persisted, logged or returned after save.
+/// accountName is a provider-validated fact, never a client claim.
+model SavedBankBeneficiary {
+  id                  String    @id @default(uuid())
+  userId              Int
+  bankCode            String    @db.VarChar(16)
+  bankName            String    @db.VarChar(80)
+  accountName         String?   @db.VarChar(120)
+  accountNumberEnc    String
+  accountNumberMasked String    @db.VarChar(32)
+  accountNumberHmac   String    @db.VarChar(64)
+  nickname            String?   @db.VarChar(40)
+  status              String    @default("ACTIVE")
+  /// §P1-3 At most ONE ACTIVE primary per user. Enforced by the partial unique
+  /// index SavedBankBeneficiary_one_primary_per_user (raw SQL in the
+  /// 20261103190000 migration — Prisma cannot express a partial index). The
+  /// service demotes-then-writes inside a transaction and retries once on a
+  /// primary collision; the index is the backstop for every other writer.
+  isPrimary           Boolean   @default(false)
+  validatedAt         DateTime?
+  keyId               String?   @db.VarChar(32)
+  envelopeVersion     Int       @default(2)
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+  user                User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, accountNumberHmac])
+  @@index([userId, status])
+}
+
+
+/// WP-I — independently fetched provider settlement witness.
+/// The ONLY authority that may make a treasury opening AVAILABLE. Written by
+/// the reconciliation process under its own database identity; the API runtime
+/// has no write path to this table. Immutable by convention (no update path is
+/// exposed) and single-use per treasury opening.
+/// §WP-I — ONE provider observation, ONE economic use, ACROSS PATHS.
+///
+/// The cross-path guard used to be a READ of the other path's records inside a
+/// different transaction. Two concurrent operations could each read "not used
+/// yet" and both commit, so one Moolre collection could fund a customer deposit
+/// AND a treasury opening. Both paths now INSERT a claim for the same canonical
+/// observation inside their own economic transaction; the unique index is the
+/// only arbiter and the loser's transaction is discarded whole.
+model ProviderObservationClaim {
+  id             String   @id @default(uuid())
+  /// Canonical identity: "<provider>|collection|<provider reference>".
+  /// Derived only from validated provider data — never caller amount/currency.
+  observationKey String   @unique
+  /// CUSTOMER_DEPOSIT | TREASURY_WITNESS
+  purpose        String
+  /// Owner of the claim inside that purpose (deposit id / opening dedup key),
+  /// so a retry of the SAME operation is idempotent and a second use is not.
+  claimedByRef   String?
+  provider       String
+  /// Observed account, when the provider exposed one. Not part of the key
+  /// (references are provider-global); a same-key/different-account collision is
+  /// refused for operator review rather than merged.
+  accountKey     String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([purpose])
+  @@index([provider, createdAt])
+}
+
+model ProviderSettlementWitness {
+  id               String   @id @default(uuid())
+  openingDedupKey  String   @unique // single-use binding to exactly one opening
+  // Single-use binding on the OBSERVATION itself: the digest identity of the
+  // provider lookup (provider|fundingType|endpoint|requested reference). It is
+  // unique so one provider settlement can never fund two treasury openings;
+  // null only for witnesses written before this binding existed.
+  observationKey   String?  @unique
+  provider         String
+  fundingType      String // COLLECTION | BANK_VIRTUAL_ACCOUNT | PAYMENT_ID | WALLET_INFLOW
+  witnessKind      String // which provider lookup produced this witness
+  walletAccount    String
+  currency         String // GHS only
+  netPesewas       BigInt // NET credited value — never the payer gross
+  grossPesewas     BigInt?
+  providerState    String // provider-reported settled state (documented txstatus, normalised)
+  adapterRule      String? // which provider adapter rule produced this witness; null = legacy sniffing
+  endpoint         String
+  requestParams    Json
+  rawResponseDigest String
+  rawResponse      String
+  fetchedAt        DateTime
+  createdAt        DateTime @default(now())
+
+  @@index([provider, openingDedupKey])
+}
+
+// §WP-H G — action-bound step-up grant. See
+// prisma/migrations/20261115120000_action_step_up_grant and
+// src/services/actionStepUpService.js. Stored as a hash: the plaintext token
+// exists only in the response to the client that earned it.
+model ActionStepUpGrant {
+    id             String    @id
+    tokenHash      String    @unique
+    userId         String
+    actionType     String
+    actionDigest   String
+    routeScope     String
+    idempotencyKey String?
+    issuedAt       DateTime  @default(now())
+    expiresAt      DateTime
+    consumedAt     DateTime?
+
+    @@index([userId])
+    @@index([expiresAt])
+}
+
+/// ── Money-settings revision log (append-only) ────────────────────────────────
+/// WHY A DEDICATED MODEL rather than AdminSettingsAuditLog or GlobalSettings:
+///
+///  • GlobalSettings is a fixed-column singleton (id = 1). These settings have
+///    dynamic keys with future-effective revisions, which a column-per-setting
+///    table cannot express without a schema change per new key.
+///  • AdminSettingsAuditLog is a DISPLAY trail: its payload is a free-form Json
+///    `changes` blob with no ordering guarantee and no queryable current value.
+///    Reconstructing "what was in force at T" from it would be guesswork, and
+///    its rows are also written for non-money admin actions.
+///
+/// Invariants this model exists to make enforceable:
+///  • append-only: no update/delete path exists anywhere in the codebase;
+///  • exactness: GHS lives in valueText as a canonical decimal STRING, never a
+///    Float; TTLs and basis points live in valueInt as integers;
+///  • one row can never be read as two currencies, because `kind` is required;
+///  • current value = the newest revision whose effectiveAt is in the past, so a
+///    scheduled change cannot be mistaken for an active one.
+model AdminMoneySettingRevision {
+  id          String   @id @default(uuid())
+  key         String
+  kind        String
+  valueInt    Int?
+  valueText   String?
+  valueEnum   String?
+  effectiveAt DateTime
+  createdAt   DateTime @default(now())
+  adminId     Int
+  adminName   String?
+  reason      String
+
+  @@index([key, effectiveAt(sort: Desc), createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+}
+
+// =============================================================================
+// PRESENCE (2026-12-07)
+//
+// "You're at <venue>": the app proves it is near a business location and the
+// server opens a short presence session there. The primary signal is a
+// Bluetooth beacon registered to the location (iBeacon UUID/major/minor or
+// Eddystone-UID namespace/instance); until the beacons are installed the
+// server falls back to recent venue signals and to GPS near the location.
+// Nothing here moves money: a presence token is context, never payment
+// authority. Everything sits behind GlobalSettings.presenceEnabled (off).
+// Installed by infra/install-business-os-overlay.js (infra/lib/presenceDdl.js),
+// same DDL as prisma/migrations/20261207200000_presence.
+// =============================================================================
+
+// A beacon registered to a business location. beaconKey is the canonical
+// identity the app reports (services/presence/beaconKey.js, mirrored by the
+// app's beacon_key.dart): IBEACON:<uuid32>:<major>:<minor> or
+// EDDYSTONE_UID:<namespace20>:<instance12>. A live key (retiredAt NULL) is
+// unique across the platform (partial index PresenceBeacon_live_beaconKey_key,
+// SQL only). Rotating a beacon retires the row and creates a new one with
+// rotatedFromId, so the old identifiers stop matching at once.
+model PresenceBeacon {
+  id                 String    @id @default(uuid())
+  businessProfileId  String
+  locationId         String
+  label              String    @db.VarChar(80)
+  frameType          String    @db.VarChar(16)
+  beaconKey          String    @db.VarChar(80)
+  ibeaconUuid        String?   @db.VarChar(32)
+  major              Int?
+  minor              Int?
+  eddystoneNamespace String?   @db.VarChar(20)
+  eddystoneInstance  String?   @db.VarChar(12)
+  zone               String?   @db.VarChar(60)
+  floor              String?   @db.VarChar(20)
+  isActive           Boolean   @default(true)
+  lastSeenAt         DateTime?
+  retiredAt          DateTime?
+  rotatedFromId      String?   @db.VarChar(36)
+  createdById        Int?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  businessProfile BusinessProfile  @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  location        BusinessLocation @relation(fields: [locationId], references: [id], onDelete: Cascade)
+
+  @@index([businessProfileId, locationId])
+  @@index([beaconKey])
+}
+
+// One issued presence challenge. The nonce goes to the app once; only its
+// SHA-256 is kept. A resolve consumes the challenge atomically (one use, the
+// same user, before expiresAt).
+model PresenceChallenge {
+  id         String    @id @default(uuid())
+  userId     Int
+  nonceHash  String    @db.VarChar(64)
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+// A person at a business location for a while. role CUSTOMER or STAFF;
+// method BEACON, VENUE_SIGNAL or GPS; signal names the exact evidence
+// (BEACON, DINE_IN_TAB, STAY_CHECKIN, SHIFT, GPS). Open while endedAt is NULL
+// and expiresAt is ahead. A person has at most one open session: a new one
+// ends the others.
+model PresenceSession {
+  id                String    @id @default(uuid())
+  userId            Int
+  businessProfileId String
+  locationId        String
+  role              String    @db.VarChar(16)
+  method            String    @db.VarChar(16)
+  signal            String    @db.VarChar(20)
+  beaconId          String?   @db.VarChar(36)
+  employeeId        String?   @db.VarChar(36)
+  tokenHash         String?   @db.VarChar(64)
+  startedAt         DateTime  @default(now())
+  lastSeenAt        DateTime  @default(now())
+  expiresAt         DateTime
+  endedAt           DateTime?
+
+  user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  businessProfile BusinessProfile  @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  location        BusinessLocation @relation(fields: [locationId], references: [id], onDelete: Cascade)
+
+  @@index([userId, endedAt])
+  @@index([businessProfileId, locationId, expiresAt])
+}
+
+// A person's presence choices. All off until they agree (consentVersion and
+// consentedAt are stamped by the server). shareWithVenue lets the business
+// they are at see them in its "Present now" list.
+model PresencePreference {
+  userId          Int       @id
+  nearbyDiscovery Boolean   @default(false)
+  notifications   Boolean   @default(false)
+  personalisation Boolean   @default(false)
+  shareWithVenue  Boolean   @default(false)
+  consentVersion  Int       @default(0)
+  consentedAt     DateTime?
+  updatedAt       DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// What the app reports about discovery (candidate shown, storefront opened).
+// dedupeKey = eventType|occurredAt|locationId, unique per user, so a retried
+// batch is safe.
+model PresenceEvent {
+  id         String   @id @default(uuid())
+  userId     Int
+  eventType  String   @db.VarChar(40)
+  locationId String?  @db.VarChar(36)
+  occurredAt DateTime
+  dedupeKey  String   @db.VarChar(160)
+  createdAt  DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, dedupeKey])
+  @@index([locationId, occurredAt])
+}
+
+// A phone paired to a portal session as its companion for a shift
+// (2026-12-08). The portal shows a QR (the token, stored only as its SHA-256);
+// a staff member of the same business scans it in the app and the phone then
+// sends what it scans (barcodes, customers' QR codes) straight into that
+// portal page. PENDING lasts two minutes; PAIRED lasts until endsAt (a shift,
+// at most 12 hours) or until the portal or the phone ends it. Plain columns,
+// no foreign keys, like the other business-os overlay tables.
+model DevicePairing {
+  id                String    @id @default(uuid())
+  businessProfileId String
+  createdById       Int
+  label             String    @db.VarChar(60)
+  tokenHash         String    @unique @db.VarChar(64)
+  status            String    @default("PENDING") @db.VarChar(16)
+  expiresAt         DateTime
+  staffUserId       Int?
+  // The outlet this phone or terminal is paired to (13 Dec 2026). Optional.
+  locationId        String?
+  deviceName        String?   @db.VarChar(60)
+  pairedAt          DateTime?
+  endsAt            DateTime?
+  endedAt           DateTime?
+  endedById         Int?
+  lastScanAt        DateTime?
+  scanCount         Int       @default(0)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([businessProfileId, status])
+  @@index([staffUserId, status])
+}
+
+// A customer's saved delivery address (shop delivery at checkout). Owned by
+// the user; an order keeps its own copy (BusinessOrder.deliveryAddress), so
+// editing or deleting an address never changes a past order. Installed by
+// infra/lib/shopFulfilmentDdl.js.
+model CustomerAddress {
+  id        String   @id @default(uuid())
+  userId    Int
+  label     String?  @db.VarChar(40)
+  line1     String   @db.VarChar(200)
+  area      String?  @db.VarChar(100)
+  city      String?  @db.VarChar(100)
+  landmark  String?  @db.VarChar(200)
+  phone     String?  @db.VarChar(20)
+  latitude  Float?
+  longitude Float?
+  isDefault Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation("CustomerAddresses", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// =============================================================================
+// Permissions, custom roles and outlets (13 Dec 2026), step one: additive only.
+// Design note: AZM-Planning/design-notes/2026-12-13_permissions-and-outlets.md
+// Nothing reads these tables to decide a request until ACCESS_MODEL is turned
+// on. The stored BusinessEmployee.permissions[] stays authoritative.
+// Migration: prisma/migrations/20261213120000_access_model_foundation.
+// =============================================================================
+
+enum OutletVertical {
+  EAT
+  SHOP
+  STAY
+  RIDE
+  FUEL
+}
+
+// A bundle of permission keys. businessProfileId null = a built-in (system)
+// role, read-only, copied from config/permissionTemplates.js. A custom role
+// belongs to one business. Partial unique indexes (SQL only, see the migration):
+// one built-in per key; one custom role per key per business.
+model BusinessRole {
+  id                String          @id @default(uuid())
+  businessProfileId String?
+  key               String          @db.VarChar(60)
+  label             String          @db.VarChar(80)
+  description       String?         @db.VarChar(300)
+  vertical          OutletVertical?
+  permissions       String[]
+  limits            Json            @default("{}")
+  isSystem          Boolean         @default(false)
+  basedOnRoleId     String?
+  archivedAt        DateTime?
+  createdById       Int?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  assignments   EmployeeRoleAssignment[]
+  collaborators BusinessCollaborator[]
+
+  @@index([businessProfileId, archivedAt])
+}
+
+// One person holding one role, at the whole business (locationId null) or at
+// one outlet. grants and revokes are that person's differences from the role.
+// Unique (employeeId, roleId, outlet) is SQL only, see the migration.
+model EmployeeRoleAssignment {
+  id                String    @id @default(uuid())
+  employeeId        String
+  businessProfileId String
+  roleId            String
+  locationId        String?
+  grants            String[]  @default([])
+  revokes           String[]  @default([])
+  limits            Json      @default("{}")
+  startsAt          DateTime?
+  expiresAt         DateTime?
+  createdById       Int?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  employee BusinessEmployee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  role     BusinessRole      @relation(fields: [roleId], references: [id])
+  location BusinessLocation? @relation(fields: [locationId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId])
+  @@index([businessProfileId, locationId])
+  @@index([roleId])
+}
+
+// A person who works on a business without being an employee (a Designer):
+// no pay, no wage advance, no kiosk. Access ends at expiresAt or revokedAt.
+model BusinessCollaborator {
+  id                String    @id @default(uuid())
+  businessProfileId String
+  userId            Int
+  roleId            String
+  status            String    @default("INVITED") @db.VarChar(16) // INVITED | REQUESTED | ACTIVE | REVOKED | EXPIRED
+  locationIds       String[]  @default([])                       // empty = all outlets
+  inviteCodeHash    String?   @db.VarChar(64)
+  invitedById       Int?
+  approvedById      Int?
+  approvedAt        DateTime?
+  expiresAt         DateTime?
+  revokedAt         DateTime?
+  revokedById       Int?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  role BusinessRole @relation(fields: [roleId], references: [id])
+
+  @@unique([businessProfileId, userId])
+  @@index([userId, status])
+}
+
+// Append-only record of every rights change. Written in the same database
+// transaction as the change (services/access/accessAuditService.js), so a
+// rights change without its row cannot commit. UPDATE and DELETE are refused
+// by a trigger created in the migration.
+model AccessChangeLog {
+  id                String   @id @default(uuid())
+  businessProfileId String
+  locationId        String?
+  actorId           Int?
+  actorKind         String   @db.VarChar(16) // OWNER | EMPLOYEE | COLLABORATOR | ADMIN | SYSTEM
+  subjectUserId     Int?
+  subjectEmployeeId String?
+  action            String   @db.VarChar(40)
+  before            Json?
+  after             Json?
+  reason            String?  @db.VarChar(300)
+  ipAddress         String?
+  deviceId          String?
+  requestId         String?
+  createdAt         DateTime @default(now())
+
+  @@index([businessProfileId, createdAt(sort: Desc)])
+  @@index([subjectUserId, createdAt(sort: Desc)])
+}
+
+// ─── Store rewards (14 Dec 2026) ─────────────────────────────────────────────
+// Design note: AZM-Planning/design-notes/2026-12-14_store-rewards.md
+// A business rewards customers who keep coming back to it. Cedi only; a reward
+// is a discount voucher, never stored money. Progress is never stored: it is
+// computed from the business's PAID orders. Installed by
+// infra/install-store-rewards-overlay.js (and prisma/migrations/
+// 20261214140000_store_rewards). Users are plain integer columns (no relation
+// back to User), so deleting an account never cascades into the audit trail.
+
+/// The platform limits that bound every program. One row (id 1), edited by an
+/// admin with an AuditLog row; a missing row means the code defaults apply.
+model StoreRewardLimits {
+  id                              Int      @id @default(1)
+  killSwitch                      Boolean  @default(false)
+  requireKybVerified              Boolean  @default(true)
+  maxPercentOff                   Decimal  @default(30) @db.Decimal(5, 2)
+  maxRewardValueCedi              Decimal  @default(200) @db.Decimal(12, 2)
+  minOrderCedi                    Decimal  @default(1) @db.Decimal(12, 2)
+  minThreshold                    Int      @default(2)
+  maxThreshold                    Int      @default(100)
+  maxGraceUnits                   Int      @default(1)
+  minValidDays                    Int      @default(1)
+  maxValidDays                    Int      @default(14)
+  maxRewardsPerProgram            Int      @default(10)
+  maxRulesPerProgram              Int      @default(5)
+  maxGrantsPerCustomerPerWeek     Int      @default(2)
+  maxRedemptionsPerCustomerPerDay Int      @default(2)
+  drawEntryCapPerCustomer         Int      @default(10)
+  drawCooloffDays                 Int      @default(7)
+  drawMonthlyWinCap               Int      @default(2)
+  maxDrawWinnersPerWeek           Int      @default(3)
+  maxDrawWeeklyBudgetCedi         Decimal  @default(300) @db.Decimal(12, 2)
+  codeTtlMinutes                  Int      @default(10)
+  updatedById                     Int?
+  updatedAt                       DateTime @updatedAt
+}
+
+model StoreRewardProgram {
+  id                   String    @id @default(uuid())
+  businessProfileId    String    @unique
+  enabled              Boolean   @default(false)
+  timezone             String    @default("Africa/Accra") @db.VarChar(60)
+  startsAt             DateTime?
+  endsAt               DateTime?
+  termsText            String?   @db.VarChar(1000)
+  /// Bumped on every edit, so a grant can be traced to the rules that were live.
+  version              Int       @default(1)
+  drawEnabled          Boolean   @default(false)
+  drawWeeklyBudgetCedi Decimal   @default(0) @db.Decimal(12, 2)
+  drawWinnersPerWeek   Int       @default(1)
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  businessProfile BusinessProfile    @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  rules           StoreRewardRule[]
+  rewards         StoreReward[]
+  grants          StoreRewardGrant[]
+}
+
+/// kind: ORDER_COUNT | SPEND_CEDI | ORDER_STREAK. status: ACTIVE | ARCHIVED.
+model StoreRewardRule {
+  id            String   @id @default(uuid())
+  programId     String
+  kind          String   @db.VarChar(20)
+  /// Orders (ORDER_COUNT) or consecutive periods (ORDER_STREAK). Unused for SPEND_CEDI.
+  threshold     Int      @default(0)
+  thresholdCedi Decimal? @db.Decimal(12, 2)
+  /// DAY | WEEK, for ORDER_STREAK.
+  streakUnit    String   @default("WEEK") @db.VarChar(5)
+  graceUnits    Int      @default(0)
+  rewardId      String
+  repeatable    Boolean  @default(false)
+  cooldownDays  Int      @default(0)
+  /// Only paid orders from this moment count, so switching a rule on never
+  /// pays out for history. Set by the server when the rule is created.
+  countFrom     DateTime @default(now())
+  status        String   @default("ACTIVE") @db.VarChar(10)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  program StoreRewardProgram @relation(fields: [programId], references: [id], onDelete: Cascade)
+
+  @@index([programId, status])
+}
+
+/// type: DISCOUNT_PERCENT | DISCOUNT_FIXED | FREE_ITEM | BUNDLE. status: ACTIVE | ARCHIVED.
+model StoreReward {
+  id              String   @id @default(uuid())
+  programId       String
+  type            String   @db.VarChar(20)
+  title           String   @db.VarChar(120)
+  description     String?  @db.VarChar(300)
+  percentOff      Decimal? @db.Decimal(5, 2)
+  amountOffCedi   Decimal? @db.Decimal(12, 2)
+  minSpendCedi    Decimal? @db.Decimal(12, 2)
+  productId       String?
+  itemName        String?  @db.VarChar(120)
+  bundleItems     Json?
+  bundlePriceCedi Decimal? @db.Decimal(12, 2)
+  /// What the reward costs the business at face value, in cedi.
+  faceValueCedi   Decimal  @db.Decimal(12, 2)
+  validDays       Int
+  totalIssueCap   Int?
+  perCustomerCap  Int?
+  issuedCount     Int      @default(0)
+  /// May be used as the prize of the weekly draw.
+  drawPrize       Boolean  @default(false)
+  status          String   @default("ACTIVE") @db.VarChar(10)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  program StoreRewardProgram @relation(fields: [programId], references: [id], onDelete: Cascade)
+
+  @@index([programId, status])
+}
+
+/// A voucher a customer holds. status: AVAILABLE | REDEEMED | EXPIRED | REVOKED.
+/// source: RULE | DRAW. The redemption code is never stored, only its hash.
+model StoreRewardGrant {
+  id                String    @id @default(uuid())
+  programId         String
+  businessProfileId String
+  userId            Int
+  rewardId          String
+  ruleId            String?
+  drawId            String?
+  source            String    @default("RULE") @db.VarChar(10)
+  /// One issuance per qualifying event: a replay hits this unique key.
+  idempotencyKey    String    @unique @db.VarChar(200)
+  programVersion    Int
+  faceValueCedi     Decimal   @db.Decimal(12, 2)
+  status            String    @default("AVAILABLE") @db.VarChar(10)
+  grantedAt         DateTime  @default(now())
+  expiresAt         DateTime
+  codeHash          String?   @unique @db.VarChar(64)
+  codeExpiresAt     DateTime?
+  redeemedAt        DateTime?
+  redeemedByUserId  Int?
+  redeemedOrderId   String?
+  redemptionKey     String?   @db.VarChar(100)
+  discountCedi      Decimal?  @db.Decimal(12, 2)
+  revokedAt         DateTime?
+  revokedReason     String?   @db.VarChar(300)
+  createdAt         DateTime  @default(now())
+  /// Applied to one unpaid order at checkout (phase C): the order, when, the
+  /// cedi taken off its total and the client's Idempotency-Key. The unique
+  /// order id means one voucher per order and one order per voucher; releasing
+  /// the voucher clears all four. A used voucher keeps them as the audit link.
+  reservedOrderId     String?   @unique
+  reservedAt          DateTime?
+  reservedDiscountGhs Decimal?  @db.Decimal(12, 2)
+  reservationKey      String?   @db.VarChar(100)
+
+  program StoreRewardProgram @relation(fields: [programId], references: [id], onDelete: Cascade)
+
+  @@unique([businessProfileId, redemptionKey])
+  @@unique([userId, reservationKey])
+  @@index([userId, status])
+  @@index([businessProfileId, status])
+  @@index([businessProfileId, userId, grantedAt])
+}
+
+/// Append-only audit trail: GRANTED, REDEEMED, REDEEM_FAILED, REVOKED,
+/// EXPIRED, DRAW_RUN, DRAW_SKIPPED, PROGRAM_CHANGED.
+model StoreRewardEvent {
+  id                String   @id @default(uuid())
+  businessProfileId String?
+  userId            Int?
+  actorUserId       Int?
+  type              String   @db.VarChar(30)
+  grantId           String?
+  drawId            String?
+  detail            Json     @default("{}")
+  createdAt         DateTime @default(now())
+
+  @@index([businessProfileId, createdAt])
+  @@index([actorUserId, type, createdAt])
+  @@index([grantId])
+}
+
+/// One draw per business per week. The seed and the full entry list are kept,
+/// so any draw can be re-run and checked. status: DONE | SKIPPED.
+model StoreRewardDraw {
+  id                String   @id @default(uuid())
+  businessProfileId String
+  weekKey           String   @db.VarChar(10)
+  weekStart         DateTime
+  weekEnd           DateTime
+  status            String   @db.VarChar(10)
+  skipReason        String?  @db.VarChar(100)
+  algorithm         String   @db.VarChar(30)
+  seed              String   @db.VarChar(64)
+  seedCommitment    String   @db.VarChar(64)
+  entries           Json     @default("[]")
+  winners           Json     @default("[]")
+  budgetCedi        Decimal  @default(0) @db.Decimal(12, 2)
+  spentCedi         Decimal  @default(0) @db.Decimal(12, 2)
+  triggeredById     Int?
+  createdAt         DateTime @default(now())
+
+  @@unique([businessProfileId, weekKey])
+  @@index([businessProfileId, createdAt])
+}
+
+/// A customer's own reward choices.
+model StoreRewardPreference {
+  userId     Int      @id
+  nameInDraw Boolean  @default(false)
+  notify     Boolean  @default(true)
+  updatedAt  DateTime @updatedAt
+}
+
+// A handle held for a person who has not finished signing up (14 Dec 2026).
+// POST /api/handles/hold writes one for 10 minutes; registration claims it by
+// holdId and deletes it. Anonymous: bound to a random device nonce the app
+// makes, not to an account. One hold per device (deviceId unique) so a device
+// cannot hoard names, and one hold per handle (handleKey unique, the handle
+// lower-cased), so two people cannot hold the same name. Expired rows are
+// replaced on the next hold for the same handle or device. Plain columns, no
+// foreign keys.
+model HandleHold {
+  id        String   @id @default(uuid())
+  handle    String   @db.VarChar(30)
+  handleKey String   @unique @db.VarChar(30)
+  deviceId  String   @unique @db.VarChar(64)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([expiresAt])
+}
+
+// A person asking to be told when a locked launch feature opens (15 Dec 2026).
+// One row per (signed-in user, feature), or per (contact, feature) when the
+// person has no account yet. A signed-in row keeps only the user id: the email
+// or phone is read from the account when the feature opens, never copied here.
+// An anonymous row keeps the one contact the person gave (email or phone) and
+// contactKey, its normalised form, so the same contact cannot join twice.
+// feature is one of services/earlyAccess/features.js (checked in code, so a new
+// feature needs no migration). The row goes with the user.
+model EarlyAccessSignup {
+  id         String   @id @default(uuid())
+  feature    String   @db.VarChar(30)
+  userId     Int?
+  contactKey String?  @db.VarChar(260)
+  email      String?  @db.VarChar(254)
+  phone      String?  @db.VarChar(20)
+  createdAt  DateTime @default(now())
+  user       User?    @relation("EarlyAccessSignups", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, feature])
+  @@unique([contactKey, feature])
+  @@index([feature, createdAt])
+}
+
+// The launch-edition switch, one row (id 1), edited by an admin with
+// platform.settings and audited. launchEdition false is the instant off switch:
+// every feature is open. A missing row means the defaults here: launch edition
+// on, the five early-access features locked.
+model LaunchEditionSetting {
+  id             Int      @id @default(1)
+  launchEdition  Boolean  @default(true)
+  lockedFeatures String[] @default(["save", "susu", "bills", "send", "wallet_tools"])
+  updatedById    Int?
+  updatedAt      DateTime @updatedAt
+}
+
+// A person's request to delete their account (15 Dec 2026), the store-required
+// in-app deletion. One row per request. The account stays fully usable for the
+// grace period (scheduledFor, 30 days by default) and the person can cancel; the
+// scheduled worker then erases personal data and keeps the money records, keyed
+// to the same user id, which by then identifies nobody. The User row itself is
+// never deleted, so no financial table loses a row. userId is a plain column,
+// no foreign key (like the other overlay tables), so the DDL takes no lock on
+// "User".
+// activeKey is the user id as text while the request is open (PENDING or
+// PROCESSING) and NULL after, so the unique index allows one open request per
+// person and any number of closed ones.
+// erasureRef is the opaque reference that replaces the username and email once
+// the account is erased. reasonCode is one of a short list, never free text.
+// lastBlockers and dryRunReport hold codes and counts only, never personal data.
+model AccountDeletionRequest {
+  id                  String    @id @default(uuid())
+  userId              Int
+  activeKey           String?   @unique @db.VarChar(20)
+  erasureRef          String    @unique @db.VarChar(40)
+  status              String    @default("PENDING") @db.VarChar(16)
+  reasonCode          String?   @db.VarChar(30)
+  requestedAt         DateTime  @default(now())
+  scheduledFor        DateTime
+  nextAttemptAt       DateTime?
+  attempts            Int       @default(0)
+  lastError           String?   @db.VarChar(300)
+  lastBlockers        Json?
+  lastCheckedAt       DateTime?
+  dryRunReport        Json?
+  processingStartedAt DateTime?
+  cancelledAt         DateTime?
+  completedAt         DateTime?
+  summary             Json?
+  // The person agreed that points and discount credit are lost with the account.
+  forfeitAcknowledgedAt DateTime?
+  forfeitSnapshot       Json?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  @@index([userId, requestedAt])
+  @@index([status, scheduledFor])
+}
+
+// The account-deletion switch, one row (id 1), edited by an admin with
+// platform.settings and audited. enabled false (the default, and what a missing
+// row means) refuses new requests and stops the worker. dryRun true (the
+// default) lets the worker check and report what it would erase without
+// erasing anything: an admin turns it off on purpose, after reading a report.
+// graceDays is the wait between a request and the erasure.
+model AccountDeletionSetting {
+  id          Int      @id @default(1)
+  enabled     Boolean  @default(false)
+  dryRun      Boolean  @default(true)
+  graceDays   Int      @default(30)
+  // Two-person rule for real erasure: one admin arms it, a different admin confirms.
+  armedById   Int?
+  armedAt     DateTime?
+  armedHash   String?  @db.VarChar(64)
+  updatedById Int?
+  updatedAt   DateTime @updatedAt
+}
+
+// Money that arrived for an account that has been erased (a late deposit to its
+// old address or reference). It is NOT credited: it waits here for a person at
+// Azaman to refund or dismiss it. The (source, providerRef, outputRef) key makes a
+// provider retry land on the same row while keeping every output of a multi-output
+// transaction.
+model UnresolvedInboundFund {
+  id           String    @id @default(uuid())
+  userId       Int
+  source       String    @db.VarChar(24)
+  providerRef  String    @db.VarChar(120)
+  outputRef    String    @default("") @db.VarChar(80)
+  amount       Decimal   @db.Decimal(20, 8)
+  currency     String    @db.VarChar(8)
+  status       String    @default("OPEN") @db.VarChar(16)
+  note         String?   @db.VarChar(300)
+  resolvedAt   DateTime?
+  resolvedById Int?
+  resolutionNote  String? @db.VarChar(300)
+  refundReference String? @db.VarChar(120)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@unique([source, providerRef, outputRef])
+  @@index([status, createdAt])
+}
+
+/// Only the six most recent city pairs intentionally opened by the passenger.
+model RideSearchHistory {
+  ownerId   Int      @id
+  owner     User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  routes    Json
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+}
+
+model ExternalReceivingMethod {
+  ownerId   Int      @id
+  owner     User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  revision  String   @unique
+  details   String
+  updatedAt DateTime @default(now()) @db.Timestamptz(3)
+}
+
+model ExternalPayment {
+  id           String                 @id
+  sequence     BigInt                 @unique @default(autoincrement())
+  friendshipId String
+  friendship   Friendship             @relation(fields: [friendshipId], references: [id], onDelete: Cascade)
+  creatorId    Int
+  requestId    String
+  version      Int
+  payload      String?
+  createdAt    DateTime               @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime               @default(now()) @db.Timestamptz(3)
+  events       ExternalPaymentEvent[]
+
+  @@unique([creatorId, requestId])
+  @@index([friendshipId, sequence])
+}
+
+model ExternalPaymentEvent {
+  recordId  String
+  record    ExternalPayment @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  version   Int
+  actorId   Int
+  status    String
+  friendshipId String
+  figures   String
+  receipt   String?
+  createdAt DateTime        @default(now()) @db.Timestamptz(3)
+
+  @@id([recordId, version])
+  @@index([actorId, version, createdAt])
+  @@index([friendshipId])
+}
+
+model ShopReceivingAccount {
+  profile BusinessProfile @relation(fields: [business], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  business String @id
+  owner Int
+  revision String @unique
+  details String
+  approved Boolean @default(false)
+}
+model ShopReceiptGrant {
+  location BusinessLocation @relation(fields: [outlet], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  employment BusinessEmployee @relation(fields: [employee], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  outlet String
+  employee String
+  owner Int
+  holder Int
+  @@id([outlet,employee])
+}
+model ShopReceipt {
+  location BusinessLocation @relation(fields: [outlet], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  order BusinessOrder @relation(fields: [orderId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  orderId String @id
+  business String
+  outlet String
+  owner Int
+  buyer Int
+  amount Decimal @db.Decimal(20,2)
+  revision String?
+  version Int @default(1)
+  payload String?
+  image String?
+  created DateTime @default(now()) @db.Timestamptz(3)
+  updated DateTime @default(now()) @db.Timestamptz(3)
+  @@index([business,outlet])
+}
+model ShopPaymentActivity {
+  id BigInt @id @default(autoincrement())
+  business String
+  actor Int
+  outlet String?
+  orderId String?
+  employee String?
+  action String
+  revision String?
+  amount Decimal? @db.Decimal(20,2)
+  reason String?
+  created DateTime @default(now()) @db.Timestamptz(3)
+  @@index([orderId])
+}
+
+model ShopOrderQuote {
+  orderId String
+  version Int
+  owner Int
+  buyer Int
+  outlet String
+  original Decimal @db.Decimal(20,2)
+  total Decimal @db.Decimal(20,2)
+  created DateTime @default(now()) @db.Timestamptz(3)
+  expiresAt DateTime @db.Timestamptz(3)
+  decision String?
+  decidedAt DateTime? @db.Timestamptz(3)
+  order BusinessOrder @relation(fields:[orderId], references:[id], onDelete:NoAction, onUpdate:NoAction)
+  location BusinessLocation @relation(fields:[outlet], references:[id], onDelete:NoAction, onUpdate:NoAction)
+  @@id([orderId,version])
+}
+
+// Order expiry windows (17 Dec 2026). One row per (windowKey, scope). scopeKey
+// is 'PLATFORM' for the platform default or a BusinessProfile id for a
+// per-business override; a sentinel string instead of a nullable column so the
+// unique constraint really is unique. minutes is always clamped to the code
+// bounds at read time (services/orderExpirySettingsService.js).
+model OrderExpirySetting {
+  id          String   @id @default(uuid())
+  windowKey   String   @db.VarChar(60)
+  scopeKey    String   @db.VarChar(64)
+  minutes     Int
+  updatedById Int?
+  updatedAt   DateTime @updatedAt
+  createdAt   DateTime @default(now())
+
+  @@unique([windowKey, scopeKey])
+  @@index([scopeKey])
 }

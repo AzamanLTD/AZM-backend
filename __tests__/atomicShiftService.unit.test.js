@@ -8,6 +8,13 @@ const context = {
     isAdmin: false,
 };
 
+// The shift a swap offers: tomorrow, still with the worker who asked.
+const openSwap = {
+    id: 'swap-1', businessProfileId: 'biz-1', status: 'PENDING', claimingEmployeeId: null,
+    requestingEmployeeId: 'emp-1', requestingEmployee: { id: 'emp-1', status: 'ACTIVE' },
+    requestingShift: { id: 'shift-1', employeeId: 'emp-1', ...{ status: 'SCHEDULED', startTime: new Date(Date.now() + 864e5), endTime: new Date(Date.now() + 864e5 + 288e5) } },
+};
+
 const withContext = (fn, overrides = {}) => runWithBusinessRequestContext({ ...context, ...overrides }, fn);
 
 describe('ShiftService atomic state transitions', () => {
@@ -128,15 +135,20 @@ describe('ShiftService atomic state transitions', () => {
     });
 
     test('swap claim is a conditional write in the same transaction as its validation', async () => {
+        // A swap waiting to be claimed is PENDING: ShiftSwapStatus
+        // (prisma/schema.prisma) has no OPEN.
         const tx = {
             shiftSwap: {
-                findFirst: jest.fn().mockResolvedValue({ id: 'swap-1', businessProfileId: 'biz-1', status: 'OPEN' }),
+                findFirst: jest.fn().mockResolvedValue(openSwap),
+                count: jest.fn().mockResolvedValue(0),
                 updateMany: jest.fn().mockResolvedValue({ count: 1 }),
                 findUnique: jest.fn().mockResolvedValue({ id: 'swap-1', claimingEmployeeId: 'emp-2' }),
             },
             businessEmployee: {
                 findFirst: jest.fn().mockResolvedValue({ id: 'emp-2', userId: 101, businessProfileId: 'biz-1' }),
             },
+            shift: { findFirst: jest.fn().mockResolvedValue(null) },
+            $queryRawUnsafe: jest.fn().mockResolvedValue([{ locked: 1 }]),
         };
         const prisma = { $transaction: jest.fn(async callback => callback(tx)) };
 
@@ -147,8 +159,29 @@ describe('ShiftService atomic state transitions', () => {
 
         expect(result.claimingEmployeeId).toBe('emp-2');
         expect(tx.shiftSwap.updateMany).toHaveBeenCalledWith(expect.objectContaining({
-            where: expect.objectContaining({ status: { in: ['PENDING', 'OPEN'] }, businessProfileId: 'biz-1' }),
+            where: expect.objectContaining({ id: 'swap-1', status: 'PENDING', businessProfileId: 'biz-1' }),
         }));
+        expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    });
+
+    test('a swap claim that loses the conditional write is refused', async () => {
+        const tx = {
+            shiftSwap: {
+                findFirst: jest.fn().mockResolvedValue(openSwap),
+                count: jest.fn().mockResolvedValue(0),
+                updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+                findUnique: jest.fn(),
+            },
+            businessEmployee: {
+                findFirst: jest.fn().mockResolvedValue({ id: 'emp-2', userId: 101, businessProfileId: 'biz-1' }),
+            },
+            shift: { findFirst: jest.fn().mockResolvedValue(null) },
+            $queryRawUnsafe: jest.fn().mockResolvedValue([{ locked: 1 }]),
+        };
+        const prisma = { $transaction: jest.fn(async callback => callback(tx)) };
+        await expect(withContext(() => new ShiftService(prisma).claimShiftSwap({ swapId: 'swap-1', claimingEmployeeId: 'emp-2' })))
+            .rejects.toThrow(/no longer pending/i);
+        expect(tx.shiftSwap.findUnique).not.toHaveBeenCalled();
     });
 
     test('generic shift updates reject lifecycle status mutation before touching the database', async () => {

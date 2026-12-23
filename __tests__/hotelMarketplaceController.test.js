@@ -78,6 +78,9 @@ describe('hotelMarketplaceController', () => {
                     roomType: 'SUITE',
                     status: 'AVAILABLE',
                     basePriceUsdc: 110,
+                    // No GHS room rate exists: null, never a conversion.
+                    priceGhs: null,
+                    weekendPriceGhs: null,
                     weekendPriceUsdc: 135,
                 })],
             }),

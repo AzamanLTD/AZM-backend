@@ -9,6 +9,8 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const { cediTextFor } = require('../services/merchantCediText');
+const { Prisma } = require('@prisma/client');
 const router = require('express').Router();
 const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
@@ -16,6 +18,7 @@ const { requirePermission } = require('../middleware/requirePermission');
 const multer = require('multer');
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 const storefrontService = require('../services/storefrontService');
+const { excludingTillOrders } = require('../src/lib/tillOrder');
 const storefrontPublishSafeService = require('../services/storefrontPublishSafeService');
 const renderService = require('../services/storefrontRenderService');
 // Shared GHS price authority (final acceptance follow-up 2026-10-19): the
@@ -26,6 +29,7 @@ const renderService = require('../services/storefrontRenderService');
 // rail amount, byte-identical — never converted, never a substitute listing
 // price.
 const priceService = require('../services/businessPriceService');
+const shopShelves = require('../services/shopShelvesService');
 const {
   checkoutFingerprint,
   orderFingerprint,
@@ -33,6 +37,19 @@ const {
   isExactReplay,
 } = require('../utils/storefrontOrderIdentity');
 const { saveDraftSchema, applyTemplateSchema, revertSchema } = require('../services/validation/storefrontSchemas');
+const { selectionChangesPrice } = require('../services/storefrontProductConfigurationService');
+const {
+  priceConfiguredLine,
+  priceConfiguredGhsLine,
+  stockShortfalls,
+  insufficientStockFromError,
+  insufficientStockResponse,
+  recordLineSelections,
+} = require('../services/storefrontCheckoutLines');
+const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
+const shopFulfilment = require('../services/shopFulfilmentService');
+// The menu check repeated inside the order's own transaction, on locked rows.
+const { findOrderRefusalLocked, sendOrderRefusal, OrderAvailabilityError } = require('../services/menuAvailabilityService');
 
 
 // §r42 storefront durable identity (docs/retail-checkout-integrity.md).
@@ -127,6 +144,8 @@ router.get('/discover', wrap(async (req, res) => {
             category: true,
             logoUrl: true,
             coverPhotoUrl: true,
+            brandAccentColor: true,
+            brandNeutralColor: true,
             averageRating: true,
             reviewCount: true,
             description: true,
@@ -178,11 +197,14 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
   }
 
   // Return active products even if no published storefront (for ordering)
-  const products = await prisma.businessProduct.findMany({
+  const listing = {
     where: {
       businessProfileId,
       isActive: true,
       isAvailable: true,
+      // A tracked product at zero stays listed (soldOut) unless the owner set
+      // it to HIDE (services/productStockDisplay).
+      AND: [shelfVisibleWhere()],
       ...(category ? { category } : {}),
     },
     select: {
@@ -197,10 +219,47 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
       variants: true,
       modifierGroups: true,
       slug: true,
+      stockQty: true,
+      isAvailable: true,
     },
     orderBy: [{ catalogSectionId: 'asc' }, { name: 'asc' }],
-    take,
-  });
+  };
+  // soldOut, stockState ("only 2 left"), restock ("back soon"):
+  // services/productStockDisplay.publicStockFields.
+  const products = await prisma.businessProduct.findMany({ ...listing, take });
+  const pageSize = products.length;
+  // Only a full default page can be missing picks because of pagination.
+  // Keep these separate so ordinary clients keep their existing page size.
+  if (hasStorefront && pageSize === take && req.query.limit === undefined && !category) {
+    const published = await prisma.businessStorefrontLayout.findUnique({
+      where: { businessProfileId_status: { businessProfileId, status: 'PUBLISHED' } },
+      select: { layoutJson: true },
+    });
+    const tiles = published?.layoutJson?.tiles;
+    const present = new Set(products.map(p => p.id));
+    const missing = new Set();
+    for (const tile of Array.isArray(tiles) ? tiles : []) {
+      if (tile?.widgetType !== 'product_grid' || !Array.isArray(tile.props?.productIds)) continue;
+      const picks = new Set();
+      for (const id of tile.props.productIds) {
+        if (typeof id !== 'string' || !id || id.length > 128) continue;
+        picks.add(id);
+        if (!present.has(id)) missing.add(id);
+        if (picks.size >= 12 || missing.size >= 50) break;
+      }
+      if (missing.size >= 50) break;
+    }
+    if (missing.size) {
+      const rows = await prisma.businessProduct.findMany({
+        ...listing,
+        where: { ...listing.where, id: { in: [...missing] } },
+        take: missing.size,
+      });
+      products.push(...rows);
+    }
+  }
+  const restock = await restockFor(prisma, products, req.app.get('logger'));
+  for (const p of products) Object.assign(p, publicStockFields(p, restock));
 
   // Authoritative GHS listing price per product — the same shared resolver
   // and serialization as the business-detail route (priceService is the
@@ -210,24 +269,56 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
     products.map((p) => p.id),
   );
 
+  const rows = products.map(p => ({
+    ...p,
+    // null for a product priced only in cedis, never 0.
+    priceUsdc: p.priceUsdc === null || p.priceUsdc === undefined ? null : Number(p.priceUsdc),
+    imageUrls: p.imageUrls || [],
+    priceGhs: (() => {
+      const row = resolvedGhs.get(p.id);
+      return row
+        ? priceService.pesewasToGhsString(priceService.toPesewas(row.amountExact))
+        : null;
+    })(),
+  }));
   res.json({
     success: true,
     data: {
       business: { id: business.id, name: business.businessName, category: business.category },
       hasStorefront: !!hasStorefront,
-      products: products.map(p => ({
-        ...p,
-        priceUsdc: Number(p.priceUsdc),
-        imageUrls: p.imageUrls || [],
-        priceGhs: (() => {
-          const row = resolvedGhs.get(p.id);
-          return row
-            ? priceService.pesewasToGhsString(priceService.toPesewas(row.amountExact))
-            : null;
-        })(),
-      })),
+      products: rows.slice(0, pageSize),
+      ...(rows.length > pageSize ? { collectionProducts: rows.slice(pageSize) } : {}),
     },
   });
+}));
+
+// GET /api/storefront/:businessProfileId/shelves?perShelf=12 — the store page
+// as shelves: one per active catalogue section in the merchant's order, the
+// featured one first, then "More" for products no section holds. Live cedi
+// prices, stock and cut-outs (services/shopShelvesService).
+router.get('/:businessProfileId/shelves', wrap(async (req, res) => {
+  const data = await shopShelves.shelves(req.app.get('prisma'), {
+    businessProfileId: req.params.businessProfileId,
+    perShelf: req.query.perShelf,
+    logger: req.app.get('logger'),
+  });
+  if (!data) return res.status(404).json({ success: false, code: 'BUSINESS_NOT_FOUND', message: 'Business not found.' });
+  return res.json({ success: true, data });
+}));
+
+// GET /api/storefront/:businessProfileId/shelves/:sectionId — one shelf as a
+// full wall: q, colour, size, minGhs, maxGhs, inStock, sort
+// (popular | price_asc | price_desc | newest), offset, limit. "more" is the
+// shelf of products no section holds.
+router.get('/:businessProfileId/shelves/:sectionId', wrap(async (req, res) => {
+  const out = await shopShelves.sectionWall(req.app.get('prisma'), {
+    businessProfileId: req.params.businessProfileId,
+    sectionId: req.params.sectionId,
+    query: req.query,
+    logger: req.app.get('logger'),
+  });
+  if (out.status !== 200) return res.status(out.status).json({ success: false, code: out.code, message: out.message });
+  return res.json(out.body);
 }));
 
 router.get('/:businessProfileId/render', wrap(async (req, res) => {
@@ -315,42 +406,8 @@ router.put('/me/draft', protect, protectActive, requirePermission('storefront.ma
   res.json({ success: true, data: draft });
 }));
 
-// POST /api/storefront/me/publish — publish the draft
-router.post('/me/publish', protect, protectActive, requirePermission('storefront.manage'), wrap(async (req, res) => {
-  const prisma = req.app.get('prisma');
-  const businessProfileId = req.businessProfileId || req.user.businessProfileId;
-  if (!businessProfileId) return res.status(400).json({ success: false, message: 'No business profile found.' });
-  try {
-    const published = await storefrontService.publishLayout(prisma, businessProfileId, req.user.id);
-    // Invalidate render cache
-    await renderService.invalidateCache(businessProfileId);
-
-    // PHASE 8: Track analytics event
-    await prisma.storefrontAnalyticsEvent.create({
-      data: {
-        businessProfileId,
-        eventType: 'layout_published',
-        metadata: { themeId: published.themeId, tileCount: published.layoutJson?.tiles?.length || 0, tier: published.tier || 'FREE' },
-      },
-    }).catch(() => {}); // non-blocking
-
-    res.json({ success: true, data: published, message: 'Storefront published successfully.' });
-  } catch (err) {
-    if (err.statusCode === 402) {
-      return res.status(402).json({
-        success: false,
-        message: err.message,
-        violations: err.violations,
-        tier: err.tier,
-        stakedBalance: err.stakedBalance,
-      });
-    }
-    throw err;
-  }
-}));
-
-// POST /api/storefront/me/publish-safe — transactional compare-and-swap publish
-router.post('/me/publish-safe', protect, protectActive, requirePermission('storefront.manage'), wrap(async (req, res) => {
+// Mobile and web must compare the same draft snapshot inside the same transaction.
+const publishDraft = wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
   const businessProfileId = req.businessProfileId || req.user.businessProfileId;
   if (!businessProfileId) return res.status(400).json({ success: false, message: 'No business profile found.' });
@@ -392,7 +449,9 @@ router.post('/me/publish-safe', protect, protectActive, requirePermission('store
     }
     throw err;
   }
-}));
+});
+router.post('/me/publish', protect, protectActive, requirePermission('storefront.manage'), publishDraft);
+router.post('/me/publish-safe', protect, protectActive, requirePermission('storefront.manage'), publishDraft);
 
 // GET /api/storefront/me/history — get version history
 router.get('/me/history', protect, protectActive, requirePermission('storefront.manage'), wrap(async (req, res) => {
@@ -467,7 +526,10 @@ router.post('/:businessProfileId/events', wrap(async (req, res) => {
 // GET /api/storefront/me/analytics — get aggregated storefront analytics
 router.get('/me/analytics', protect, protectActive, requirePermission('storefront.manage'), wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
-  const businessProfileId = req.user.businessProfileId;
+  // The business the permission check resolved, as every other /me route
+  // reads it. The token never carries businessProfileId, so reading only
+  // req.user.businessProfileId answered 400 to everyone.
+  const businessProfileId = req.businessProfileId || req.user.businessProfileId;
   if (!businessProfileId) return res.status(400).json({ success: false, message: 'Business profile required.' });
 
   const days = parseInt(req.query.days, 10) || 30;
@@ -500,9 +562,11 @@ router.post('/me/media', protect, protectActive, requirePermission('storefront.m
 }));
 
 // POST /api/storefront/:businessProfileId/checkout — multi-item cart checkout (Phase C)
-// Accepts an array of items [{ productId, quantity, notes }] and creates a single
-// BusinessOrder with multiple BusinessOrderItem rows. Falls back to single-item
-// behavior if only one item is provided.
+// Accepts an array of items [{ productId, quantity, notes, variants }] and
+// creates a single BusinessOrder with multiple BusinessOrderItem rows. Each
+// line is priced on the server from the product row plus the options picked in
+// `variants` (services/storefrontCheckoutLines.js), and tracked stock is held
+// in the same transaction (409 INSUFFICIENT_STOCK when there is not enough).
 router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
   const { businessProfileId } = req.params;
@@ -516,6 +580,22 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   if (items.length > 50) {
     return res.status(400).json({ success: false, message: 'Maximum 50 items per order.' });
   }
+
+  // ── Currency ────────────────────────────────────────────────────────────────
+  // currency 'GHS': a cedi cart. Every line is priced from the merchant's own
+  // confirmed cedi price (BusinessPrice) plus the picked options' own cedi
+  // price changes (priceConfiguredGhsLine); a line with no cedi figure is
+  // refused, never converted. The order is kept in cedis (currency 'GHS',
+  // amountGhs, the lines' unitPriceGhs / lineTotalGhs) and, under ESCROW, is
+  // paid through a cedi escrow funded from the cedi wallet (created by the
+  // identity boundary once any promotion has been applied:
+  // routes/storefrontCheckoutIntegrityRoutes.js). Omitted or 'USDC': the
+  // USDC cart exactly as before.
+  const requestedCurrency = req.body.currency == null ? null : String(req.body.currency).trim().toUpperCase();
+  if (requestedCurrency && !['GHS', 'USDC'].includes(requestedCurrency)) {
+    return res.status(400).json({ success: false, code: 'INVALID_CURRENCY', message: 'currency must be GHS or USDC.' });
+  }
+  const cedi = requestedCurrency === 'GHS';
 
   // §r42 scoped + fingerprint-aware replay (docs/retail-checkout-integrity.md):
   // the mounted boundary scopes the key upstream; scoped to the authenticated
@@ -534,7 +614,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   // Verify business exists and is active
   const business = await prisma.businessProfile.findUnique({
     where: { id: businessProfileId },
-    select: { id: true, businessName: true, userId: true, isSuspended: true, isPausedByOwner: true, businessMeta: true },
+    select: { id: true, businessName: true, userId: true, isSuspended: true, isPausedByOwner: true, businessMeta: true, category: true },
   });
   if (!business || business.isSuspended) {
     return res.status(404).json({ success: false, message: 'Business not available.' });
@@ -547,6 +627,12 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   // The server is authoritative: never trust the client's paymentMode alone.
   // Omitted paymentMode defaults to DIRECT for backward compatibility.
   const mode = (paymentMode || 'DIRECT').toUpperCase();
+  if (mode === 'ESCROW' && business.userId === userId) {
+    // The escrow is created here directly (not through createEscrow), so its
+    // payer != payee rule is checked here: an owner paying their own store
+    // would pay themselves and inflate the store's completed-escrow stats.
+    return res.status(409).json({ success: false, code: 'SELF_PAYMENT', message: 'You cannot buy from your own store.' });
+  }
   if (mode === 'ESCROW') {
     const { _escrowProtectionAvailable } = require('../services/storefrontRenderService');
     if (!_escrowProtectionAvailable(business)) {
@@ -556,6 +642,37 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
       });
     }
   }
+  if (cedi && mode === 'ESCROW') {
+    // Paying from the cedi wallet is behind the admin switch
+    // (GlobalSettings.nativeGhsPurchaseEnabled). Checked before anything is
+    // written, so a refused cart holds no stock.
+    try {
+      await require('../services/escrowService').assertNativeGhsPurchaseEnabled(prisma);
+    } catch (err) {
+      if (err?.code !== 'NATIVE_GHS_PURCHASE_DISABLED') throw err;
+      return res.status(503).json({ success: false, code: err.code, message: err.message });
+    }
+  }
+
+  // Pickup or delivery (services/shopFulfilmentService). Omitted is a
+  // pickup; a delivery copies one of the customer's own saved addresses onto
+  // the order. Checked before anything is written.
+  let fulfilmentFields;
+  try {
+    fulfilmentFields = await shopFulfilment.fulfilmentForCheckout(prisma, {
+      userId, business, fulfilment: req.body.fulfilment, addressId: req.body.addressId,
+    });
+  } catch (err) {
+    if (!(err instanceof shopFulfilment.ShopFulfilmentError)) throw err;
+    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+  }
+
+  // The instant an unpaid order is cancelled automatically (settings:
+  // services/orderExpirySettingsService). Null when settings cannot be read;
+  // the sweep then falls back to createdAt plus the window.
+  const orderExpiresAt = await require('../services/orderExpiryService').deadlineOrNull(prisma, {
+    businessProfileId, category: business.category, paymentMode: mode === 'ESCROW' ? 'ESCROW' : 'DIRECT',
+  });
 
   // Fetch all products in one query
   const productIds = items.map(i => i.productId).filter(Boolean);
@@ -565,7 +682,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
 
   const products = await prisma.businessProduct.findMany({
     where: { id: { in: productIds }, businessProfileId, isActive: true, isAvailable: true },
-    select: { id: true, name: true, priceUsdc: true },
+    select: { id: true, name: true, priceUsdc: true, variants: true, modifierGroups: true, stockQty: true },
   });
 
   const productMap = new Map(products.map(p => [p.id, p]));
@@ -574,52 +691,110 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
       return res.status(404).json({ success: false, message: `Product ${item.productId} not available.` });
     }
   }
+  // Cedi cart: the merchant's confirmed cedi price per product, or a refusal
+  // naming every product that has none (no conversion, no 0).
+  const ghsPrices = cedi
+    ? await priceService.resolveEffectiveGhsPrices(prisma, products.map(p => p.id))
+    : null;
+  if (cedi) {
+    const noGhs = products.filter(p => !ghsPrices.get(p.id));
+    if (noGhs.length > 0) {
+      return res.status(422).json({
+        success: false,
+        code: 'GHS_PRICE_UNAVAILABLE',
+        message: 'Some items have no confirmed price in cedis yet.',
+        productIds: noGhs.map(p => p.id),
+      });
+    }
+  }
+  // A product priced only in cedis has no USDC price (priceUsdc NULL). This
+  // checkout charges USDC, so it refuses such an item with a typed code
+  // rather than charging 0, its options alone, or a converted figure.
+  const noUsdc = cedi ? [] : products.filter(p => p.priceUsdc === null || p.priceUsdc === undefined);
+  if (noUsdc.length > 0) {
+    return res.status(422).json({
+      success: false,
+      code: 'USDC_PRICE_UNAVAILABLE',
+      message: 'Some items are priced in cedis only and cannot be paid in USDC here.',
+      productIds: noUsdc.map(p => p.id),
+    });
+  }
 
   // Calculate totals and build order items
-  let totalAmount = 0;
-  const orderItemsData = items.map(item => {
+  // Exact decimals throughout: unit = product price + the picked options'
+  // price changes, read from the product row; the client sends no price.
+  let totalAmount = new Prisma.Decimal(0);
+  const pricedLines = [];
+  for (const item of items) {
     const product = productMap.get(item.productId);
-    const qty = Math.max(1, parseInt(item.quantity, 10) || 1);
-    const unitPrice = parseFloat(product.priceUsdc);
-    const lineTotal = unitPrice * qty;
-    totalAmount += lineTotal;
+    const qty = Number(item.quantity);
+    if (!Number.isInteger(qty) || qty < 1 || qty > 1000) {
+      return res.status(400).json({ success: false, message: `Invalid quantity for product ${item.productId}.` });
+    }
+    const line = cedi
+      ? priceConfiguredGhsLine(product, item.variants, qty, ghsPrices.get(product.id).amountExact)
+      : priceConfiguredLine(product, item.variants, qty);
+    if (line.error) {
+      const status = line.code === 'INVALID_PRODUCT_OPTIONS' ? 400 : 422;
+      return res.status(status).json({ success: false, code: line.code, message: line.error, productId: item.productId });
+    }
+    totalAmount = totalAmount.plus(cedi ? line.lineTotalGhs : line.lineTotal);
+    pricedLines.push({ ...line, productId: item.productId, notes: item.notes ? String(item.notes).slice(0, 500) : null });
+  }
 
-    return {
-      productId: item.productId,
-      name: product.name,
-      unitPrice: unitPrice,
-      quantity: qty,
-      notes: item.notes ? String(item.notes).slice(0, 500) : null,
-      lineTotal: lineTotal,
-    };
-  });
+  // Tracked stock (stockQty not NULL) must cover every product's total across
+  // the cart. The reservation trigger re-checks under a row lock at insert.
+  const shortfalls = stockShortfalls(productMap, pricedLines);
+  if (shortfalls.length > 0) return insufficientStockResponse(res, shortfalls);
+
+  const orderItemsData = pricedLines.map(line => ({
+    productId: line.productId,
+    name: line.name,
+    unitPrice: line.unitPrice,
+    quantity: line.quantity,
+    notes: line.notes,
+    lineTotal: line.lineTotal,
+    ...(cedi ? { unitPriceGhs: line.unitPriceGhs, lineTotalGhs: line.lineTotalGhs } : {}),
+  }));
+  // Display-only copies (analytics, notification metadata, socket): the order
+  // row itself holds the exact Decimal.
+  const totalAmountNumber = Number(totalAmount.toFixed(8));
 
   // Build order title (summary of items)
   const itemSummary = orderItemsData.length === 1
     ? `${orderItemsData[0].name}${orderItemsData[0].quantity > 1 ? ' x' + orderItemsData[0].quantity : ''}`
     : `${orderItemsData.length} items`;
-  const orderTitle = itemSummary;
+  // Line names carry the chosen options, so keep within the columns' widths.
+  const orderTitle = itemSummary.slice(0, 200);
 
   // Create the order with items in a transaction
   const { v4: uuidv4 } = require('uuid');
   const orderRef = `ORD-${Date.now().toString(36).toUpperCase()}-${uuidv4().slice(0, 6).toUpperCase()}`;
 
   const result = await prisma.$transaction(async (tx) => {
+    // A dish marked sold out since the checks above is refused here, before
+    // the ticket, escrow or order is written.
+    const refusal = await findOrderRefusalLocked(tx, { businessProfileId, productIds, lock: 'UPDATE' });
+    if (refusal) throw refusal;
+
     // For ESCROW mode, create a Ticket (communication channel) + SmartEscrow
     // and link the order to the escrow. This follows the same pattern as
     // bookingEscrowService: Ticket → SmartEscrow → link to parent entity.
     let escrowId = null;
     let ticketId = null;
 
-    if (mode === 'ESCROW') {
+    // A cedi cart's escrow is a cedi escrow, created after the promotion step
+    // (see the Currency note above); only the USDC cart builds one here.
+    if (mode === 'ESCROW' && !cedi) {
       const merchantId = business.userId;
 
       // Fee resolution (same as escrowService / bookingEscrowService)
       const settings = await tx.globalSettings.findUnique({ where: { id: 1 } });
+      // Fallback: the schema default (0.5%), the same constant escrowService uses.
       const feePct = settings && settings.smartEscrowFeePct != null
-        ? Number(settings.smartEscrowFeePct)
-        : 0.01; // fallback 1%
-      const feeUsdc = parseFloat((totalAmount * feePct).toFixed(6));
+        ? new Prisma.Decimal(String(settings.smartEscrowFeePct))
+        : new Prisma.Decimal(String(require('../services/escrowService').SMART_ESCROW_FEE_PCT_DEFAULT));
+      const feeUsdc = totalAmount.times(feePct).toDecimalPlaces(6, Prisma.Decimal.ROUND_HALF_UP);
 
       // Create the ticket (escrow communication channel)
       const ticket = await tx.ticket.create({
@@ -660,10 +835,18 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         status: 'AWAITING_PAYMENT',
         orderRef,
         title: orderTitle,
-        description: `Multi-item storefront order: ${orderItemsData.map(i => i.name + ' x' + i.quantity).join(', ')}`,
-        amountUsdc: totalAmount,
+        description: `Multi-item storefront order: ${orderItemsData.map(i => i.name + ' x' + i.quantity).join(', ')}`.slice(0, 500),
+        ...(cedi
+          ? { currency: 'GHS', amountGhs: totalAmount, amountUsdc: null }
+          : { amountUsdc: totalAmount }),
         customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null,
         deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
+        fulfilment: fulfilmentFields.fulfilment,
+        ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
+        // How checkout said it is paid. Staff treat an unpaid order as
+        // pay-at-the-store only when this says DIRECT (shopFulfilmentService).
+        paymentMode: mode === 'ESCROW' ? 'ESCROW' : 'DIRECT',
+        expiresAt: orderExpiresAt,
         idempotencyKey: idempotencyKey || null,
         idempotencyRequestHash: idempotencyKey ? checkoutRequestHash : null,
         escrowId,
@@ -675,27 +858,50 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
       include: { items: true, escrow: true },
     });
 
-    // Update product order counts
+    // The chosen size/colour/add-ons, on each line, in the same transaction.
+    await recordLineSelections(tx, order, pricedLines);
+
+    // Update product order counts. totalRevenue is the product's USDC
+    // revenue (its historical meaning); a cedi line does not add to it. A
+    // promotion applied afterwards takes its share back off
+    // (services/promotionService.applyPromotionToOrder).
     for (const item of orderItemsData) {
       await tx.businessProduct.update({
         where: { id: item.productId },
         data: {
           totalOrders: { increment: item.quantity },
-          totalRevenue: { increment: item.lineTotal },
+          ...(cedi ? {} : { totalRevenue: { increment: item.lineTotal } }),
         },
       });
     }
 
     return order;
   }).catch(async (err) => {
+    // The reservation trigger refused a line: someone else took the stock
+    // between the pre-check and the insert. Everything rolled back.
+    const stockRefusal = insufficientStockFromError(err);
+    if (stockRefusal) {
+      const product = productMap.get(stockRefusal.productId);
+      return {
+        insufficientStock: [{
+          productId: stockRefusal.productId,
+          name: product ? product.name : null,
+          requested: pricedLines.filter(l => l.productId === stockRefusal.productId).reduce((n, l) => n + l.quantity, 0),
+          available: stockRefusal.available,
+        }],
+      };
+    }
     // r42 convergence: a concurrent request with the SAME durable identity
     // (business + customer + key) won the composite unique race. The whole
     // transaction (ticket, escrow, order, product counters) rolled back —
     // converge on the winner ONLY if it is an exact replay of THIS request;
     // a materially different winner fails closed (409), never a 5xx and
     // never a silent convergence onto the wrong order.
+    // The same holds when the menu check refused: the winner may have been
+    // written just before the dish sold out, and its retry gets that order.
     const isUniqueViolation = err?.code === 'P2002' || /unique constraint/i.test(err?.message || '');
-    if (isUniqueViolation && idempotencyKey) {
+    const isMenuRefusal = err instanceof OrderAvailabilityError;
+    if ((isUniqueViolation || isMenuRefusal) && idempotencyKey) {
       const winner = await prisma.businessOrder.findFirst({
         where: { businessProfileId, customerId: userId, idempotencyKey },
         select: { id: true, orderRef: true, status: true, idempotencyRequestHash: true },
@@ -707,9 +913,17 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         return { idempotencyConflict: winner };
       }
     }
+    if (isMenuRefusal) return { menuRefusal: err };
     throw err;
   });
 
+  if (result.menuRefusal) {
+    return sendOrderRefusal(res, result.menuRefusal);
+  }
+
+  if (result.insufficientStock) {
+    return insufficientStockResponse(res, result.insufficientStock);
+  }
   if (result.idempotentWinner) {
     return storefrontReplayOrConflict(res, result.idempotentWinner, checkoutRequestHash);
   }
@@ -727,7 +941,10 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         businessProfileId,
         eventType: 'order_placed',
         visitorId: `user_${userId}`,
-        metadata: { orderId: result.id, orderRef, itemCount: items.length, amount: totalAmount, source: 'cart_checkout' },
+        metadata: {
+          orderId: result.id, orderRef, itemCount: items.length, source: 'cart_checkout',
+          ...(cedi ? { currency: 'GHS', amount: totalAmount.toFixed(2) } : { amount: totalAmountNumber }),
+        },
       },
     });
   } catch (_) { /* analytics is best-effort */ }
@@ -743,35 +960,36 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         businessProfileId,
         type: 'NEW_ORDER',
         title: `New Storefront Order — ${orderRef}`,
-        body: `${customer?.displayName || 'A customer'} ordered ${itemSummary} (${totalAmount.toFixed(2)} USDC). Status: Awaiting Payment.`,
-        metadata: { orderId: result.id, orderRef, amount: totalAmount, itemCount: items.length, source: 'cart_checkout' },
+        // In cedis only (services/merchantCediText.js): this order is kept in
+        // USDC, so its cedi value at the current rate, or no amount.
+        body: await (async () => {
+          const amountText = await cediTextFor(prisma, cedi ? { ghs: totalAmount } : { usdc: totalAmount });
+          return `${customer?.displayName || 'A customer'} ordered ${itemSummary}${amountText ? ` (${amountText})` : ''}. Status: Awaiting Payment.`;
+        })(),
+        metadata: {
+          orderId: result.id, orderRef, itemCount: items.length, source: 'cart_checkout',
+          ...(cedi ? { currency: 'GHS', amount: totalAmount.toFixed(2) } : { amount: totalAmountNumber }),
+        },
       },
     });
   } catch (_) { /* notification is best-effort */ }
 
-  // Emit real-time event to the business
-  try {
-    const io = req.app.get('socketio');
-    if (io) {
-      io.to(`business:${businessProfileId}`).emit('storefront:order:new', {
-        orderId: result.id,
-        orderRef,
-        amount: totalAmount,
-        itemCount: items.length,
-      });
-    }
-  } catch (_) { /* socket is best-effort */ }
+  // The staff buzz (shopFulfilment.announceNewOrder) is sent by the checkout
+  // boundary (routes/storefrontCheckoutIntegrityRoutes.js) once any
+  // promotion has been applied, so its amount is what the customer pays.
 
   res.status(201).json({ success: true, data: { order: result } });
 }));
 
 // POST /api/storefront/:businessProfileId/order — customer places an order from the storefront
-// Requires authentication. Creates a BusinessOrder with status AWAITING_PAYMENT.
+// Requires authentication. Creates a BusinessOrder with status AWAITING_PAYMENT
+// and one BusinessOrderItem line carrying the chosen options (`variants`, the
+// same shape as a cart line) and holding tracked stock, as /checkout does.
 router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
   const { businessProfileId } = req.params;
   const userId = req.user.id;
-  const { productId, quantity = 1, customerNotes, deliveryNotes, idempotencyKey } = req.body;
+  const { productId, quantity = 1, customerNotes, deliveryNotes, idempotencyKey, variants } = req.body;
 
   if (!productId) return res.status(400).json({ success: false, message: 'productId is required.' });
 
@@ -789,7 +1007,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   // Verify business exists and is active
   const business = await prisma.businessProfile.findUnique({
     where: { id: businessProfileId },
-    select: { id: true, isSuspended: true, isPausedByOwner: true },
+    select: { id: true, isSuspended: true, isPausedByOwner: true, businessMeta: true, category: true },
   });
   if (!business || business.isSuspended) {
     return res.status(404).json({ success: false, message: 'Business not available.' });
@@ -798,18 +1016,115 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
     return res.status(400).json({ success: false, message: 'This business is currently not accepting orders.' });
   }
 
+  // Pickup or delivery, as at the cart checkout: omitted is a pickup. This
+  // order has no escrow, so it is paid at the store (paymentMode DIRECT).
+  let fulfilmentFields;
+  try {
+    fulfilmentFields = await shopFulfilment.fulfilmentForCheckout(prisma, {
+      userId, business, fulfilment: req.body.fulfilment, addressId: req.body.addressId,
+    });
+  } catch (err) {
+    if (!(err instanceof shopFulfilment.ShopFulfilmentError)) throw err;
+    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+  }
+
+  // The instant an unpaid order is cancelled automatically (settings:
+  // services/orderExpirySettingsService). Null when settings cannot be read;
+  // the sweep then falls back to createdAt plus the window.
+  const orderExpiresAt = await require('../services/orderExpiryService').deadlineOrNull(prisma, {
+    businessProfileId, category: business.category, paymentMode: 'DIRECT',
+  });
+
   // Get product and validate
   const product = await prisma.businessProduct.findFirst({
     where: { id: productId, businessProfileId, isActive: true, isAvailable: true },
-    select: { id: true, name: true, priceUsdc: true, isActive: true, isAvailable: true },
+    select: { id: true, name: true, priceUsdc: true, isActive: true, isAvailable: true, variants: true, modifierGroups: true, stockQty: true },
   });
   if (!product) {
     return res.status(404).json({ success: false, message: 'Product not available.' });
   }
 
   const qty = Math.max(1, parseInt(quantity, 10) || 1);
-  const amount = parseFloat(product.priceUsdc) * qty;
-  const orderTitle = qty > 1 ? `${product.name} x${qty}` : product.name;
+
+  // The chosen options must exist on the product; their price changes are
+  // read from the product row (services/storefrontCheckoutLines.js).
+  const line = priceConfiguredLine(product, variants, qty);
+  if (line.error) {
+    return res.status(400).json({ success: false, code: line.code, message: line.error });
+  }
+  const shortfalls = stockShortfalls(new Map([[product.id, product]]), [{ productId: product.id, quantity: qty }]);
+  if (shortfalls.length > 0) return insufficientStockResponse(res, shortfalls);
+
+  // ── Currency is explicit, server-priced and durable ───────────────────────
+  // The customer never supplies the economic amount; it is always derived here
+  // from the merchant's own price row for the requested currency.
+  //
+  //   currency: 'GHS'  -> the merchant's confirmed BusinessPrice.amountExact,
+  //                       exact 2dp x quantity. No confirmed cedi price means a
+  //                       refusal, NEVER a silent USDC fallback.
+  //   currency: 'USDC' -> product.priceUsdc, exact Decimal x quantity, tagged.
+  //   omitted          -> the pre-contract legacy path: USDC from priceUsdc,
+  //                       left untagged (currency null) exactly as before, so
+  //                       existing clients are unaffected.
+  const requestedCurrency = req.body.currency == null ? null : String(req.body.currency).trim().toUpperCase();
+  if (requestedCurrency && !['GHS', 'USDC'].includes(requestedCurrency)) {
+    return res.status(400).json({ success: false, code: 'INVALID_CURRENCY', message: 'currency must be GHS or USDC.' });
+  }
+
+  let moneyFields;
+  let lineMoney;
+  if (requestedCurrency === 'GHS') {
+    // Option price changes are USDC numbers, and no checkout charges a cedi
+    // option price (priceDeltaGhs) yet. A selection that changes the price is
+    // refused rather than converted or ignored, as on the till and cedi tabs.
+    if (selectionChangesPrice(product, line.selection)) {
+      return res.status(422).json({
+        success: false,
+        code: 'GHS_OPTION_PRICE_UNAVAILABLE',
+        message: 'These options change the price and are not yet priced in GHS.',
+      });
+    }
+    const ghsPrice = await priceService.resolveEffectiveGhsPrice(prisma, productId);
+    if (!ghsPrice) {
+      // Fail closed with a typed code: the merchant has not published a
+      // confirmed cedi price, so there is no honest cedi amount to charge.
+      return res.status(422).json({
+        success: false,
+        code: 'GHS_PRICE_UNAVAILABLE',
+        message: 'This item has no confirmed GHS price yet.',
+      });
+    }
+    moneyFields = {
+      currency: 'GHS',
+      amountGhs: new Prisma.Decimal(ghsPrice.amountExact).times(qty),
+      amountUsdc: null,
+    };
+    lineMoney = {
+      unitPrice: null,
+      lineTotal: null,
+      unitPriceGhs: new Prisma.Decimal(ghsPrice.amountExact),
+      lineTotalGhs: new Prisma.Decimal(ghsPrice.amountExact).times(qty),
+    };
+  } else {
+    // A product priced only in cedis has no USDC price (priceUsdc NULL). This
+    // checkout charges USDC, so it refuses such an item with a typed code
+    // rather than charging 0, its options alone, or a converted figure.
+    if (product.priceUsdc === null || product.priceUsdc === undefined) {
+      return res.status(422).json({
+        success: false,
+        code: 'USDC_PRICE_UNAVAILABLE',
+        message: 'This item is priced in cedis only. Pay for it in cedis.',
+      });
+    }
+    moneyFields = {
+      currency: requestedCurrency === 'USDC' ? 'USDC' : null,
+      amountUsdc: line.lineTotal,
+      amountGhs: null,
+    };
+    lineMoney = { unitPrice: line.unitPrice, lineTotal: line.lineTotal };
+  }
+
+  const orderTitle = (qty > 1 ? `${line.name} x${qty}` : line.name).slice(0, 200);
 
   // Create the order
   const { v4: uuidv4 } = require('uuid');
@@ -817,30 +1132,57 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
 
   let order;
   try {
-    order = await prisma.businessOrder.create({
-      data: {
-        businessProfileId,
-        customerId: userId,
-        productId,
-        status: 'AWAITING_PAYMENT',
-        orderRef,
-        title: orderTitle,
-        description: `Storefront order for ${orderTitle}`,
-        amountUsdc: amount,
-        customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null,
-        deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
-        idempotencyKey: idempotencyKey || null,
-        idempotencyRequestHash: idempotencyKey ? requestHash : null,
-      },
+    order = await prisma.$transaction(async (tx) => {
+      // As at the cart checkout: the dish may have sold out since the checks above.
+      const refusal = await findOrderRefusalLocked(tx, { businessProfileId, productIds: [productId], lock: 'UPDATE' });
+      if (refusal) throw refusal;
+      const created = await tx.businessOrder.create({
+        data: {
+          businessProfileId,
+          customerId: userId,
+          productId,
+          status: 'AWAITING_PAYMENT',
+          orderRef,
+          title: orderTitle,
+          description: `Storefront order for ${orderTitle}`.slice(0, 500),
+          ...moneyFields,
+          customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null,
+          deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
+          fulfilment: fulfilmentFields.fulfilment,
+          ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
+          paymentMode: 'DIRECT',
+          expiresAt: orderExpiresAt,
+          idempotencyKey: idempotencyKey || null,
+          idempotencyRequestHash: idempotencyKey ? requestHash : null,
+          // The line: what was bought, with its options, in the order's own
+          // currency. Inserting it holds tracked stock (reservation trigger).
+          items: {
+            create: [{ productId, name: line.name, quantity: qty, ...lineMoney }],
+          },
+        },
+        include: { items: true },
+      });
+      await recordLineSelections(tx, created, [{ productId, name: line.name, selection: line.selection }]);
+      return created;
     });
   } catch (err) {
+    // The reservation trigger refused: the last units went to someone else
+    // after the pre-check. Nothing was written.
+    const stockRefusal = insufficientStockFromError(err);
+    if (stockRefusal) {
+      return insufficientStockResponse(res, [{
+        productId: stockRefusal.productId, name: product.name, requested: qty, available: stockRefusal.available,
+      }]);
+    }
     // Race convergence: a concurrent request with the SAME durable identity
     // (business + customer + key) committed first — the composite unique
     // refused ours. Converge ONLY if the winner is an exact replay of THIS
     // request (fingerprint match); a materially different winner fails
     // closed with 409, never a silent convergence onto the wrong order.
+    // A menu refusal looks for that winner too, as at the cart checkout.
     const isUniqueViolation = err?.code === 'P2002' || /unique constraint/i.test(err?.message || '');
-    if (isUniqueViolation && idempotencyKey) {
+    const isMenuRefusal = err instanceof OrderAvailabilityError;
+    if ((isUniqueViolation || isMenuRefusal) && idempotencyKey) {
       const winner = await prisma.businessOrder.findFirst({
         where: { businessProfileId, customerId: userId, idempotencyKey },
         select: { id: true, orderRef: true, status: true, idempotencyRequestHash: true },
@@ -849,8 +1191,15 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
         return storefrontReplayOrConflict(res, winner, requestHash);
       }
     }
+    if (isMenuRefusal) return sendOrderRefusal(res, err);
     throw err;
   }
+
+  // The amount a human reads must state its own currency: cedis are never
+  // printed with a USDC label, and vice versa.
+  const moneyText = order.currency === 'GHS'
+    ? `${new Prisma.Decimal(String(order.amountGhs)).toFixed(2)} GHS`
+    : `${new Prisma.Decimal(String(order.amountUsdc)).toFixed(2)} USDC`;
 
   // Track order event
   try {
@@ -859,7 +1208,13 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
         businessProfileId,
         eventType: 'order_placed',
         visitorId: `user_${userId}`,
-        metadata: { orderId: order.id, productId, quantity: qty, amount },
+        metadata: {
+          orderId: order.id,
+          productId,
+          quantity: qty,
+          currency: order.currency || null,
+          amount: String(order.currency === 'GHS' ? order.amountGhs : order.amountUsdc),
+        },
       },
     });
   } catch (_) { /* analytics is best-effort */ }
@@ -875,11 +1230,22 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
         businessProfileId,
         type: 'NEW_ORDER',
         title: `New Storefront Order — ${orderRef}`,
-        body: `${customer?.displayName || 'A customer'} ordered ${orderTitle} (${amount.toFixed(2)} USDC). Status: Awaiting Payment.`,
-        metadata: { orderId: order.id, orderRef, amount, productId, quantity: qty, source: 'storefront' },
+        body: `${customer?.displayName || 'A customer'} ordered ${orderTitle} (${moneyText}). Status: Awaiting Payment.`,
+        metadata: {
+          orderId: order.id,
+          orderRef,
+          currency: order.currency || null,
+          amount: String(order.currency === 'GHS' ? order.amountGhs : order.amountUsdc),
+          productId,
+          quantity: qty,
+          source: 'storefront',
+        },
       },
     });
   } catch (_) { /* notification is best-effort */ }
+
+  // No promotion applies to a single-item order: its amount is final here.
+  shopFulfilment.announceNewOrder(order);
 
   res.status(201).json({ success: true, data: { order } });
 }));
@@ -891,7 +1257,8 @@ router.get('/me/orders', protect, protectActive, wrap(async (req, res) => {
   const { status, limit: limitStr, cursor } = req.query;
   const limit = Math.min(parseInt(limitStr, 10) || 20, 50);
 
-  const where = { customerId: userId };
+  // Never a till sale: old ones carry the cashier's id (src/lib/tillOrder.js).
+  const where = { customerId: userId, ...excludingTillOrders() };
   if (status) where.status = String(status).toUpperCase();
 
   const orders = await prisma.businessOrder.findMany({
@@ -925,7 +1292,7 @@ router.get('/me/orders/:orderId', protect, protectActive, wrap(async (req, res) 
   const { orderId } = req.params;
 
   const order = await prisma.businessOrder.findFirst({
-    where: { id: orderId, customerId: userId },
+    where: { id: orderId, customerId: userId, ...excludingTillOrders() },
     include: {
       businessProfile: {
         select: { id: true, businessName: true, businessType: true, logoUrl: true, contactPhone: true },

@@ -10,9 +10,12 @@
 
 const ledger = require('../ledgerService');
 const logger = require('../../src/config/logger');
-const { PrismaClient } = require('@prisma/client');
+const { PrismaClient, Prisma } = require('@prisma/client');
 const { EwaService } = require('./ewaService');
+const { withoutHiddenGiver } = require('./employeeFeedbackService');
+const { findActiveEmployment } = require('../businessSelection');
 const { EMPLOYEE_ROLE_TEMPLATES, normalizePermissions, ASSIGNABLE_EMPLOYEE_ROLES, ALL_PERMISSION_KEYS } = require('../../config/permissionTemplates');
+const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT, employeeOmit, holdsPayRight, answerOmit } = require('./employeeFields');
 
 // r26/P0-2 — OWNER is never assignable through the employee service. The
 // business owner's authority derives from BusinessProfile ownership
@@ -42,6 +45,12 @@ const EMPLOYEE_UPDATE_FORBIDDEN_FIELDS = ['role', 'permissions', 'status', 'term
 // mutation. It lives on the dedicated role authority (updateRole) behind
 // employees.permissions, with its own delegation ceiling.
 const EMPLOYEE_UPDATE_ALLOWED_FIELDS = ['title', 'department', 'payrollType', 'salaryAmount', 'hourlyRate', 'paymentPreference', 'emergencyContact', 'notes', 'ewaEligible'];
+// Pay fields decide how much of the owner's money an employee earns and can
+// draw early (EWA). Changing them needs the payroll right (payroll.process),
+// and nobody but the owner changes their own: a manager holding
+// employees.update could otherwise raise their own rate and draw it.
+const EMPLOYEE_PAY_FIELDS = ['payrollType', 'salaryAmount', 'hourlyRate', 'ewaEligible'];
+const PAY_AUTHORITY = 'payroll.process';
 
 // r26/P0-B (follow-up review) — ROLE CHANGES ARE AUTHORITY-BEARING. Changing
 // an employee's role reseeds their permission set from the role template, so
@@ -65,6 +74,28 @@ const assertWithinCeiling = (granted, actor, contextLabel) => {
         throw new Error(
             `${contextLabel}: delegation ceiling exceeded — you cannot grant permission(s) you do not hold (${beyond.join(', ')}).`
         );
+    }
+};
+
+// Who a manager may act ON. Suspending, terminating, editing someone and
+// resetting their kiosk PIN act on a person, and the actor's own right was
+// the only check: a manager could suspend another manager, or reset a
+// superior's PIN and clock in as them. Now, unless the actor is the owner or
+// a full-access admin: never yourself, and only someone whose every right
+// the actor also holds (the same ceiling as granting rights).
+const assertMayManage = (target, actor, contextLabel) => {
+    const actorPerms = Array.isArray(actor && actor.permissions) ? actor.permissions : [];
+    if (actorPerms.includes('*')) return;
+    if (target.userId != null && actor && target.userId === actor.id) {
+        throw Object.assign(new Error(`${contextLabel}: you can't do this to yourself. Ask the owner.`),
+            { statusCode: 403, code: 'SELF_ACTION_FORBIDDEN' });
+    }
+    const targetPerms = Array.isArray(target.permissions) ? target.permissions : [];
+    const ceiling = new Set(normalizePermissions(actorPerms));
+    const above = targetPerms.includes('*') ? ['*'] : normalizePermissions(targetPerms).filter((p) => !ceiling.has(p));
+    if (above.length > 0) {
+        throw Object.assign(new Error(`${contextLabel}: this person holds rights you don't (${above.join(', ')}). Ask the owner.`),
+            { statusCode: 403, code: 'ABOVE_YOUR_AUTHORITY' });
     }
 };
 
@@ -130,6 +161,18 @@ class EmployeeService {
         // Role defaults count too: a lower-authority actor cannot select a
         // role whose template grants permissions beyond their own authority.
         assertWithinCeiling(candidatePermissions, actor, 'Employee creation');
+        // Pay is set with the payroll right (payroll.process), as on the
+        // update (EMPLOYEE_PAY_FIELDS). Creation took salary, hourly rate and
+        // pay type from anyone with employees.create, so a manager without
+        // the payroll right could hire someone at any rate. Leaving pay
+        // unset (no amount, the default SALARY type) needs no payroll right.
+        const given = (v) => v !== undefined && v !== null && v !== '' && Number(v) !== 0;
+        const setsPay = given(salaryAmount) || given(hourlyRate) || (payrollType !== undefined && payrollType !== 'SALARY');
+        const creatorPerms = Array.isArray(actor.permissions) ? actor.permissions : [];
+        if (setsPay && !creatorPerms.includes('*') && !normalizePermissions(creatorPerms).includes(PAY_AUTHORITY)) {
+            throw Object.assign(new Error('Setting pay needs the payroll permission (Process payroll). Add the employee without pay, or ask someone who holds it.'),
+                { statusCode: 403, code: 'PAY_AUTHORITY_REQUIRED' });
+        }
         // ── Module 01: resolve the worker's identity ─────────────────────────
         // The portal's "AZM-ID" field is the worker's Azaman @username (or
         // email). Accept a numeric userId as before, and additionally resolve
@@ -147,6 +190,23 @@ class EmployeeService {
         }
         userId = resolvedUserId;
 
+        // The actor must belong to the business they are adding to: its owner,
+        // or an active member of its staff (the route has already checked the
+        // right itself). Without this, someone with rights at one business
+        // could name another business's id. This is the guarantee the removed
+        // "already employed elsewhere" refusal used to provide by accident.
+        const target = await this.prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { id: true, userId: true } });
+        if (!target) throw new Error('Business not found.');
+        if (target.userId !== actor.id && !actor.adminScoped) {
+            const actorRow = await this.prisma.businessEmployee.findUnique({
+                where: { businessProfileId_userId: { businessProfileId, userId: actor.id } },
+                select: { status: true },
+            });
+            if (!actorRow || actorRow.status !== 'ACTIVE') {
+                throw Object.assign(new Error('You can only add employees to a business you own or work for.'), { statusCode: 403, code: 'BUSINESS_NOT_ALLOWED' });
+            }
+        }
+
         // Check if user is already an employee of this business
         const existing = await this.prisma.businessEmployee.findUnique({
             where: { businessProfileId_userId: { businessProfileId, userId } },
@@ -155,13 +215,11 @@ class EmployeeService {
             throw new Error('User is already an employee of this business.');
         }
 
-        // Check if user is already an employee of ANOTHER business (cross-business guard)
-        const existingElsewhere = await this.prisma.businessEmployee.findFirst({
-            where: { userId, NOT: { businessProfileId } },
-        });
-        if (existingElsewhere) {
-            throw new Error('User is already employed at another business.');
-        }
+        // A person may work at several businesses (owner decision, 13 Dec 2026):
+        // each employment is its own row with its own pay, wage advance, PIN and
+        // rights, and every lookup of "the" employee names the business (see
+        // services/businessSelection). The one-employment-per-business rule
+        // above stays.
 
         // Verify the user exists
         const user = await this.prisma.user.findUnique({ where: { id: userId } });
@@ -192,6 +250,7 @@ class EmployeeService {
                 emergencyContact,
                 notes,
             },
+            omit: employeeOmit(actor.permissions),
             include: {
                 user: { select: { id: true, username: true, email: true } },
             },
@@ -203,14 +262,19 @@ class EmployeeService {
     // ── Get Employee by ID ─────────────────────────────────────────────────
     // Business profile is part of the authorization boundary; callers must
     // provide the server-derived tenant ID instead of relying on employee ID.
-    async getEmployee(employeeId, businessProfileId) {
+    // viewerPermissions: the caller's resolved rights. Pay columns and payroll
+    // records go only to payroll staff (employeeFields.js).
+    async getEmployee(employeeId, businessProfileId, { viewerPermissions = [] } = {}) {
         if (!businessProfileId) throw new Error('Business context required.');
         return this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
+            omit: employeeOmit(viewerPermissions),
             include: {
                 user: { select: { id: true, username: true, email: true } },
                 shifts: { orderBy: { shiftDate: 'desc' }, take: 10 },
-                payrollRecords: { orderBy: { period: 'desc' }, take: 5 },
+                ...(holdsPayRight(viewerPermissions)
+                    ? { payrollRecords: { orderBy: { period: 'desc' }, take: 5 } }
+                    : {}),
             },
         });
     }
@@ -223,7 +287,7 @@ class EmployeeService {
     }
 
     // ── List Employees for a Business ──────────────────────────────────────
-    async listEmployees(businessProfileId, { status, role, department } = {}) {
+    async listEmployees(businessProfileId, { status, role, department } = {}, { viewerPermissions = [] } = {}) {
         const where = { businessProfileId };
         if (status) where.status = status;
         if (role) where.role = role;
@@ -231,6 +295,7 @@ class EmployeeService {
 
         return this.prisma.businessEmployee.findMany({
             where,
+            omit: employeeOmit(viewerPermissions),
             include: {
                 user: { select: { id: true, username: true, email: true } },
             },
@@ -243,7 +308,9 @@ class EmployeeService {
     }
 
     // ── Update Employee ────────────────────────────────────────────────────
-    async updateEmployee(employeeId, businessProfileId, updates) {
+    // actor ({ id, permissions }, server-derived) — the routes always pass it;
+    // it decides who may change pay fields (EMPLOYEE_PAY_FIELDS).
+    async updateEmployee(employeeId, businessProfileId, updates, { actor = null } = {}) {
         if (!businessProfileId) throw new Error('Business context required.');
 
         // r26/P0-3 — the generic PATCH has an EXPLICIT, narrow contract.
@@ -276,13 +343,57 @@ class EmployeeService {
 
         const existing = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
-            select: { id: true },
+            select: { id: true, userId: true, permissions: true, payrollType: true, salaryAmount: true, hourlyRate: true, ewaEligible: true },
         });
         if (!existing) throw new Error('Employee not found.');
+        // A pay field sent with the value it already has is not a change: a
+        // client resending the current payrollType (the edit form sends every
+        // field) was refused PAY_AUTHORITY_REQUIRED. Unchanged pay fields are
+        // dropped; only a real change needs the payroll right.
+        //
+        // Only for a caller who may already read this pay: a payroll right
+        // (payroll.view or payroll.process), the owner or a full-access
+        // admin ('*'), or the employee on their own record. For anyone else
+        // the answer (200 when the value matched, 403 when not) let them
+        // confirm guesses of pay they are not shown; any pay field from
+        // them is a pay change and needs the pay right, as before.
+        const actorPerms = actor && Array.isArray(actor.permissions) ? actor.permissions : [];
+        const mayReadPay = !actor
+            || (existing.userId != null && existing.userId === actor.id)
+            || holdsPayRight(actorPerms)
+            || holdsPayRight(normalizePermissions(actorPerms));
+        const samePay = (a, b) => {
+            if (a == null || b == null) return a == null && b == null;
+            if (Prisma.Decimal.isDecimal(a) || Prisma.Decimal.isDecimal(b)) return new Prisma.Decimal(a).equals(new Prisma.Decimal(b));
+            return a === b;
+        };
+        if (mayReadPay) {
+            for (const key of EMPLOYEE_PAY_FIELDS) {
+                if (key in data && samePay(data[key], existing[key])) delete data[key];
+            }
+        }
+        // Editing someone else: only within your own rights. Your own record
+        // you may edit (pay excepted, below).
+        if (actor && !(existing.userId != null && existing.userId === actor.id)) {
+            assertMayManage(existing, actor, 'Editing this employee');
+        }
+
+        const touchesPay = EMPLOYEE_PAY_FIELDS.some((k) => k in data);
+        if (touchesPay && actor) {
+            const perms = Array.isArray(actor.permissions) ? actor.permissions : [];
+            const unlimited = perms.includes('*');
+            if (!unlimited && existing.userId != null && existing.userId === actor.id) {
+                throw Object.assign(new Error('You cannot change your own pay or early-wage access. Ask the owner.'), { statusCode: 403, code: 'OWN_PAY_LOCKED' });
+            }
+            if (!unlimited && !normalizePermissions(perms).includes(PAY_AUTHORITY)) {
+                throw Object.assign(new Error('Changing pay needs the payroll permission (Process payroll).'), { statusCode: 403, code: 'PAY_AUTHORITY_REQUIRED' });
+            }
+        }
 
         return this.prisma.businessEmployee.update({
             where: { id: existing.id },
             data,
+            omit: answerOmit(actor),
             include: {
                 user: { select: { id: true, username: true, email: true } },
             },
@@ -290,13 +401,14 @@ class EmployeeService {
     }
 
     // ── Remove / Terminate Employee ────────────────────────────────────────
-    async terminateEmployee(employeeId, businessProfileId, reason) {
+    async terminateEmployee(employeeId, businessProfileId, reason, { actor = null } = {}) {
         if (!businessProfileId) throw new Error('Business context required.');
         const existing = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
-            select: { id: true },
+            select: { id: true, userId: true, permissions: true },
         });
         if (!existing) throw new Error('Employee not found.');
+        if (actor) assertMayManage(existing, actor, 'Terminating this employee');
 
         return this.prisma.businessEmployee.update({
             where: { id: existing.id },
@@ -305,16 +417,17 @@ class EmployeeService {
                 terminationDate: new Date(),
                 notes: reason ? `Terminated: ${reason}` : undefined,
             },
+            omit: answerOmit(actor),
         });
     }
 
     // Route-compatible alias used by the Business OS API.
-    async removeEmployee(employeeId, businessProfileId, reason) {
-        return this.terminateEmployee(employeeId, businessProfileId, reason);
+    async removeEmployee(employeeId, businessProfileId, reason, opts = {}) {
+        return this.terminateEmployee(employeeId, businessProfileId, reason, opts);
     }
 
     // ── Re-activate Employee ───────────────────────────────────────────────
-    async reactivateEmployee(employeeId, businessProfileId) {
+    async reactivateEmployee(employeeId, businessProfileId, { actor = null } = {}) {
         if (!businessProfileId) throw new Error('Business context required.');
         const existing = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
@@ -328,6 +441,7 @@ class EmployeeService {
                 status: 'ACTIVE',
                 terminationDate: null,
             },
+            omit: answerOmit(actor),
         });
     }
 
@@ -372,14 +486,20 @@ class EmployeeService {
 
         const existing = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
-            select: { id: true },
+            select: { id: true, userId: true, permissions: true },
         });
         if (!existing) throw new Error('Employee not found.');
+        // Whose role: only someone the actor may manage (never themselves,
+        // never someone holding a right the actor lacks), as for editing,
+        // suspending or terminating. Without it a manager could reseed a
+        // superior's rights down to a template, or change their own role.
+        assertMayManage(existing, actor, 'Changing this employee\'s role');
 
         // Single atomic write: exactly the intended role + reseeded set.
         return this.prisma.businessEmployee.update({
             where: { id: existing.id },
             data: { role, permissions: resultingPermissions },
+            omit: employeeOmit(actor.permissions),
             include: {
                 user: { select: { id: true, username: true, email: true } },
             },
@@ -431,6 +551,13 @@ class EmployeeService {
             const actorPerms = Array.isArray(actor.permissions) ? actor.permissions : [];
             const actorIsUnlimited = actorPerms.includes('*');
             if (!actorIsUnlimited) {
+                // Whose rights: only someone the actor may manage, as for
+                // editing (assertMayManage): never someone who holds a right
+                // the actor lacks, whose grants they could otherwise strip.
+                // Their own record stays theirs to narrow (below).
+                if (existing.userId !== actor.id) {
+                    assertMayManage(existing, actor, 'Changing this employee\'s permissions');
+                }
                 // Delegation ceiling: NEW grants must be permissions the actor
                 // holds. PRESERVING a permission the target already holds is
                 // allowed (the actor may keep or drop an existing grant, but
@@ -463,6 +590,7 @@ class EmployeeService {
         return this.prisma.businessEmployee.update({
             where: { id: existing.id },
             data: { permissions: normalized },
+            omit: employeeOmit(actor.permissions),
             include: {
                 user: { select: { id: true, username: true, email: true } },
             },
@@ -473,19 +601,21 @@ class EmployeeService {
     // ACTIVE <-> SUSPENDED transitions live behind the termination authority;
     // TERMINATED itself goes through terminateEmployee (the DELETE route).
     // This is the ONLY path (besides termination) that may write `status`.
-    async updateStatus(employeeId, businessProfileId, status) {
+    async updateStatus(employeeId, businessProfileId, status, { actor = null } = {}) {
         if (!businessProfileId) throw new Error('Business context required.');
         if (status !== 'ACTIVE' && status !== 'SUSPENDED') {
             throw new Error('Status must be ACTIVE or SUSPENDED (termination uses the dedicated terminate authority).');
         }
         const existing = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
-            select: { id: true },
+            select: { id: true, userId: true, permissions: true },
         });
         if (!existing) throw new Error('Employee not found.');
+        if (actor) assertMayManage(existing, actor, status === 'SUSPENDED' ? 'Suspending this employee' : 'Reactivating this employee');
         return this.prisma.businessEmployee.update({
             where: { id: existing.id },
             data: { status },
+            omit: answerOmit(actor),
             include: { user: { select: { id: true, username: true, email: true } } },
         });
     }
@@ -499,9 +629,10 @@ class EmployeeService {
     }
 
     // ── Get Employees by Role ──────────────────────────────────────────────
-    async getEmployeesByRole(businessProfileId, role) {
+    async getEmployeesByRole(businessProfileId, role, { viewerPermissions = [] } = {}) {
         return this.prisma.businessEmployee.findMany({
             where: { businessProfileId, role, status: 'ACTIVE' },
+            omit: employeeOmit(viewerPermissions),
             include: {
                 user: { select: { id: true, username: true, email: true } },
             },
@@ -606,9 +737,10 @@ class EmployeeService {
     }
 
     // ── Get Employee Dashboard Data (for worker sub-portal) ────────────────
-    async getWorkerDashboard(userId) {
-        const employee = await this.prisma.businessEmployee.findFirst({
-            where: { userId, status: 'ACTIVE' },
+    async getWorkerDashboard(userId, { requestedBusinessId = null } = {}) {
+        const employee = await findActiveEmployment(this.prisma, userId, {
+            requestedBusinessId,
+            omit: OWN_EMPLOYEE_OMIT,
             include: {
                 businessProfile: {
                     select: { id: true, businessName: true, category: true, logoUrl: true },
@@ -622,8 +754,8 @@ class EmployeeService {
         const nextShift = await this.prisma.shift.findFirst({
             where: {
                 employeeId: employee.id,
-                shiftDate: { gte: now },
-                status: { in: ['SCHEDULED', 'LATE'] },
+                startTime: { gte: now },
+                status: 'SCHEDULED',
             },
             orderBy: { startTime: 'asc' },
         });
@@ -655,7 +787,7 @@ class EmployeeService {
         const upcomingTeam = await this.prisma.shift.findFirst({
             where: {
                 businessProfileId: employee.businessProfileId,
-                shiftDate: { gte: now },
+                startTime: { gte: now },
                 status: 'SCHEDULED',
             },
             orderBy: { startTime: 'asc' },
@@ -680,9 +812,7 @@ class EmployeeService {
             orderBy: { createdAt: 'desc' },
             take: 3,
             include: {
-                giverEmployee: {
-                    include: { user: { select: { username: true } } },
-                },
+                giverEmployee: { select: EMPLOYEE_PEER_SELECT },
             },
         });
 
@@ -702,7 +832,7 @@ class EmployeeService {
             } : null,
             salaryInfo,
             ewaAvailable: Math.max(0, ewaAvailable),
-            recentFeedback,
+            recentFeedback: recentFeedback.map(withoutHiddenGiver),
         };
     }
 
@@ -744,4 +874,4 @@ class EmployeeService {
     }
 }
 
-module.exports = { EmployeeService, ROLE_PERMISSIONS };
+module.exports = { EmployeeService, ROLE_PERMISSIONS, assertMayManage };

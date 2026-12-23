@@ -1,5 +1,13 @@
 'use strict';
 
+// A new line's kitchen ticket (services/businessOS/kitchenRoutingService.js)
+// has its own tests (kitchen-routing.unit.test.js, kitchen-routing.pg.test.js).
+jest.mock('../services/businessOS/kitchenRoutingService', () => ({
+    ...jest.requireActual('../services/businessOS/kitchenRoutingService'),
+    ticketForTabLine: jest.fn(async () => 'kitchen-ticket-1'),
+    announce: jest.fn(async () => []),
+}));
+
 const assert = require('node:assert/strict');
 const {
     addItem,
@@ -17,6 +25,8 @@ function prismaForTab(tab, product = null, item = null) {
         businessProduct: {
             findFirst: async () => product,
         },
+        kitchenOrder: { updateMany: async () => ({ count: 0 }) },
+        kitchenOrderItem: { updateMany: async () => ({ count: 0 }) },
         dineInTabItem: {
             create: async ({ data }) => {
                 calls.push(['create', data]);

@@ -67,23 +67,57 @@ function parsePagination(query = {}) {
 }
 
 /**
+ * Prisma `take` for a page of `take` rows: one row more, so the page knows
+ * whether another follows (splitProbe).
+ */
+function probeTake(take) {
+    return take + 1;
+}
+
+/**
+ * Split rows fetched with probeTake into the page's own rows and whether
+ * more follow: the extra row, when it came back, is the proof of a next page
+ * and is not part of this one.
+ *
+ * @returns {{ rows: Array, more: boolean }}
+ */
+function splitProbe(fetched, take) {
+    return fetched.length > take
+        ? { rows: fetched.slice(0, take), more: true }
+        : { rows: fetched, more: false };
+}
+
+/**
  * Wrap a result array in the envelope shape every Phase-I list endpoint
- * returns. `nextCursor` is the id of the last row when there might be more
- * data; null when the page is the final one.
+ * returns. `nextCursor` is the id of the last row when there is more data;
+ * null when the page is the final one.
+ *
+ * Whether more follow: `options.more` when the caller fetched one row beyond
+ * the page (probeTake / splitProbe), else proven by rows still holding that
+ * row, else by `total` in offset mode. Only without any of these does a full
+ * page count as "maybe more". It used to be `rows.length === take` always,
+ * so a page that held exactly the last `take` rows said hasMore: true (a
+ * KYC queue of 1 at limit 1 offered a second, empty page).
  *
  * In offset mode we also surface `page`/`limit` so legacy clients keep
  * working without code changes.
  *
- * @param {Array} rows         the fetched rows (already trimmed to `take`)
+ * @param {Array} rows         the page's rows (or the fetched rows with the extra one)
  * @param {number} take        the page size we asked for
  * @param {'cursor'|'offset'} mode
  * @param {number} [page]      legacy offset-mode page number
  * @param {number|null} [total] optional total count for offset-mode UIs
+ * @param {{ more?: boolean }} [options]
  * @returns {{ nextCursor: string|number|null, hasMore: boolean, limit: number, page?: number, total?: number }}
  */
-function buildPageEnvelope(rows, take, mode, page, total) {
-    const hasMore = rows.length === take;
-    const lastRow = rows.length > 0 ? rows[rows.length - 1] : null;
+function buildPageEnvelope(rows, take, mode, page, total, options = {}) {
+    const pageRows = rows.length > take ? rows.slice(0, take) : rows;
+    let hasMore;
+    if (typeof options.more === 'boolean') hasMore = options.more;
+    else if (rows.length > take) hasMore = true;
+    else if (mode === 'offset' && typeof total === 'number') hasMore = ((page ?? 1) - 1) * take + pageRows.length < total;
+    else hasMore = rows.length === take;
+    const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
     const nextCursor = hasMore && lastRow != null ? lastRow.id : null;
 
     const env = { nextCursor, hasMore, limit: take };
@@ -94,4 +128,4 @@ function buildPageEnvelope(rows, take, mode, page, total) {
     return env;
 }
 
-module.exports = { parsePagination, buildPageEnvelope, DEFAULT_LIMIT, MAX_LIMIT };
+module.exports = { parsePagination, buildPageEnvelope, probeTake, splitProbe, DEFAULT_LIMIT, MAX_LIMIT };

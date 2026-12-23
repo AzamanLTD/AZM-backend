@@ -46,7 +46,7 @@ function scopedIdempotencyKey(businessProfileId, userId, clientKey) {
 // variants, notes, payment mode). Byte-identical to the original boundary
 // implementation (docs/retail-checkout-integrity.md).
 function checkoutFingerprint(body) {
-  return sha256(stableJson({
+  const material = {
     items: (body.items || []).map(item => ({
       productId: item.productId,
       quantity: item.quantity,
@@ -56,18 +56,49 @@ function checkoutFingerprint(body) {
     customerNotes: body.customerNotes ?? null,
     deliveryNotes: body.deliveryNotes ?? null,
     paymentMode: String(body.paymentMode || 'DIRECT').toUpperCase(),
-  }));
+  };
+  // A promotion code changes the money, so it belongs to the identity. Only
+  // when one was sent, which keeps a code-less request's hash byte-identical
+  // to before (an in-flight retry still converges).
+  const promotionCode = body.promotionCode == null ? '' : String(body.promotionCode).trim().toUpperCase();
+  if (promotionCode !== '') material.promotionCode = promotionCode;
+  // Pickup or delivery, and which saved address, decide what is handed over
+  // and where. Same rule: only when sent, so older requests keep their hash.
+  const fulfilment = body.fulfilment == null ? '' : String(body.fulfilment).trim().toUpperCase();
+  if (fulfilment !== '') material.fulfilment = fulfilment;
+  if (body.addressId != null && String(body.addressId) !== '') material.addressId = String(body.addressId);
+  return sha256(stableJson(material));
 }
 
 // Single-item /order fingerprint — same discipline as the cart fingerprint:
 // every parameter that determines the created order, as sent by the client.
 function orderFingerprint(body) {
-  return sha256(stableJson({
+  const material = {
     productId: body.productId,
     quantity: body.quantity,
     customerNotes: body.customerNotes ?? null,
     deliveryNotes: body.deliveryNotes ?? null,
-  }));
+  };
+  // Currency is material to the money, so it belongs to the durable identity:
+  // without it, a retry that switched currency would be read as an exact replay
+  // and the customer would silently receive the original order's currency.
+  //
+  // Included ONLY when the caller actually chose one, which keeps the hash of a
+  // legacy (currency-less) request byte-identical: an in-flight retry issued
+  // before this change still converges instead of failing closed with a 409.
+  const currency = body.currency == null ? null : String(body.currency).trim().toUpperCase();
+  if (currency !== null) material.currency = currency;
+  // The chosen options decide the price and what is shipped, so they are
+  // material too. Same rule as currency: only when the caller sent some, so a
+  // request without options keeps its earlier hash.
+  if (body.variants && typeof body.variants === 'object' && Object.keys(body.variants).length > 0) {
+    material.variants = body.variants;
+  }
+  // Pickup or delivery and the saved address, only when sent (as for the cart).
+  const fulfilment = body.fulfilment == null ? '' : String(body.fulfilment).trim().toUpperCase();
+  if (fulfilment !== '') material.fulfilment = fulfilment;
+  if (body.addressId != null && String(body.addressId) !== '') material.addressId = String(body.addressId);
+  return sha256(stableJson(material));
 }
 
 // Find the order that owns this durable identity (business + customer +

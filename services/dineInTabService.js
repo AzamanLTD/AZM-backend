@@ -1,6 +1,9 @@
 // Adapter: bridges dineInController to DineInService class
 const DineInService = require('./marketplace/dineInService');
+const { assertCustomerId } = require('./dineInWalkIn');
+const sharedBills = require('./sharedBillService');
 const { notifyDineInEvent } = require('./bizNotificationService');
+const { lineKitchenStates } = require('./businessOS/kitchenRoutingService');
 const {
     addItem: addItemAtomically,
     addCustomerItem: addCustomerItemAtomically,
@@ -57,7 +60,17 @@ const notifyRecoveredPayment = async (prisma, tab, io) => {
 };
 
 exports.openTab = async (prisma, opts) => {
-    const result = await service(prisma, opts).openTab({ businessProfileId: opts.businessProfileId, azamanId: opts.azamanId || opts.customerAzamanId, locationId: opts.locationId, tableId: opts.tableId });
+    const result = await service(prisma, opts).openTab({
+        businessProfileId: opts.businessProfileId,
+        azamanId: opts.azamanId || opts.customerAzamanId,
+        locationId: opts.locationId,
+        tableId: opts.tableId,
+        currency: opts.currency,
+        // A guest without the Azaman app: a tab with no customer account.
+        // Only the boolean true opens one.
+        walkIn: opts.walkIn === true ? true : undefined,
+        guestLabel: opts.guestLabel,
+    });
     await notify(prisma, opts, result, 'DINE_IN_TAB_OPENED');
     return result;
 };
@@ -68,6 +81,7 @@ exports.addItem = async (prisma, opts) => addItemAtomically(prisma, {
     productId: opts.productId,
     name: opts.name,
     price: opts.price ?? opts.unitPriceUsdc,
+    priceGhs: opts.priceGhs,
     quantity: normalizeQuantity(opts.quantity),
     notes: opts.notes,
     addedBy: opts.addedBy ?? opts.userId,
@@ -93,14 +107,60 @@ exports.getTabs = async (prisma, opts) => service(prisma, opts).getBusinessTabs(
 exports.getOpenTabs = exports.getTabs;
 exports.getCustomerTabs = async (prisma, opts) => service(prisma, opts).getCustomerTabs(opts.userId, opts.status);
 
+// The customer's own tabs for the app's Orders & bookings hub: the ones that
+// still need them (OPEN: being served; FINALIZED: the bill is ready to pay)
+// by default, or the recent closed ones. Newest first, bounded.
+const CUSTOMER_TAB_SETS = Object.freeze({
+    active: ['OPEN', 'FINALIZED'],
+    closed: ['CLOSED', 'CANCELLED'],
+});
+exports.listCustomerTabs = async (prisma, { customerId, set = 'active', limit = 30 }) => {
+    // Never "no filter" or "customerId IS NULL": a walk-in tab is in nobody's
+    // list.
+    assertCustomerId(customerId);
+    const statuses = CUSTOMER_TAB_SETS[set];
+    if (!statuses) throw Object.assign(new Error('set must be active or closed.'), { httpStatus: 400 });
+    // Their own tabs, and the tabs they sit at as a guest (shared bills).
+    return prisma.dineInTab.findMany({
+        where: {
+            status: { in: statuses },
+            OR: [
+                { customerId },
+                { guests: { some: { userId: customerId, status: 'ACTIVE' } } },
+            ],
+        },
+        include: {
+            items: true,
+            businessProfile: { select: { id: true, bizId: true, businessName: true, logoUrl: true } },
+            table: { select: { id: true, label: true } },
+        },
+        orderBy: { openedAt: 'desc' },
+        take: Math.min(Math.max(parseInt(limit, 10) || 30, 1), 50),
+    });
+};
+
 exports.getTab = async (prisma, { tabId, customerId, businessProfileId, io }) => {
     const svc = new DineInService(prisma, io);
     const tab = await svc.getTab(tabId);
     if (!tab) throw new Error('Tab not found.');
     const isBusinessReader = businessProfileId != null && tab.businessProfile?.id === businessProfileId;
     const isCustomerReader = customerId != null && tab.customerId === customerId;
-    if (!isBusinessReader && !isCustomerReader) throw new Error('Not authorized to view this tab.');
-    return tab;
+    // A guest at the host's table (shared bills) reads the same tab.
+    const isGuestReader = !isBusinessReader && !isCustomerReader && customerId != null
+        && await sharedBills.isActiveGuest(prisma, tab.id, customerId);
+    if (!isBusinessReader && !isCustomerReader && !isGuestReader) throw new Error('Not authorized to view this tab.');
+    // Each line says how far it got in the kitchen (kitchenRoutingService
+    // lineKitchenStates): the customer's bill shows it, live over the tab room.
+    const states = new Map(lineKitchenStates(tab.items, tab.kitchenOrders).map((l) => [l.tabItemId, l]));
+    return {
+        ...tab,
+        items: (tab.items || []).map((item) => ({
+            ...item,
+            kitchenState: states.get(item.id)?.kitchenState || 'NOT_SENT',
+            // When the line reached that state; null when the server did not store the moment.
+            kitchenStateSince: states.get(item.id)?.kitchenStateSince || null,
+        })),
+    };
 };
 
 exports.confirmTab = async (prisma, { tabId, customerId, io }) => service(prisma, { io }).confirmTab(tabId, customerId);

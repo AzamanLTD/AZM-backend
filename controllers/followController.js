@@ -58,10 +58,7 @@ exports.myFollowing = async (req, res) => {
 
 exports.myFollowers = async (req, res) => {
     try {
-        const business = await req.prisma.businessProfile.findFirst({
-            where: { userId: req.user.id },
-            select: { id: true }
-        });
+        const business = await require('../services/ownedBusiness').findOwnedBusiness(req.prisma, req.user.id, { select: { id: true } });
         if (!business) return res.status(404).json({ success: false, message: 'Business profile not found.' });
         const result = await getFollowers(req.prisma, {
             businessProfileId: business.id,

@@ -2,7 +2,7 @@
 const logger = require('../src/config/logger');
 const { getReadPrisma } = require('../src/config/readReplica');
 const { sendPushNotification } = require('../utils/firebaseService');
-const { parsePagination, buildPageEnvelope } = require('../utils/pagination');
+const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 const { audit } = require('../utils/audit');
 const { Prisma } = require('@prisma/client');
 const ledger = require('../services/ledgerService');
@@ -11,8 +11,10 @@ const withdrawalBridge = require('../services/withdrawalBridgeService'); // r18 
 const rbac = require('./adminRbacController'); // r272 finding 3 — the declared approval-tier authority
 const _exact = (n) => (n instanceof Prisma.Decimal ? n.toFixed(8) : Number(n).toFixed(8));
 const financeService = require('../services/finance.service');
+const nativeGhsWithdrawalService = require('../src/services/nativeGhsWithdrawalService');
 const { resolvePayoutOwner } = require('../services/payoutProviderOwnership');
 const { recordReconciliationException } = require('../services/reconciliationExceptionService');
+const { withdrawalNoticeFigure } = require('../utils/withdrawalNoticeAmount');
 
 /**
  * Helper: retrieve the singleton NotificationService from app context.
@@ -70,11 +72,12 @@ exports.getAllDisputes = async (req, res) => {
         const findArgs = {
             where,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            take,
+            take: probeTake(take),
             include: {
                 user: { select: { id: true, username: true, email: true } },
                 vendor: { select: { id: true, username: true, email: true } },
-                messages: { orderBy: { createdAt: 'asc' } }
+                // Who starred a message is private to them.
+                messages: { orderBy: { createdAt: 'asc' }, omit: { isStarred: true } }
             }
         };
         if (cursor) {
@@ -88,12 +91,35 @@ exports.getAllDisputes = async (req, res) => {
         // pagination chips, but we don't need to recompute the total on
         // every page navigation. Cursor mode never needs a total.
         const wantsTotal = mode === 'offset' && page === 1;
-        const [disputes, total] = await Promise.all([
+        const [fetched, total] = await Promise.all([
             prisma.trade.findMany(findArgs),
             wantsTotal ? prisma.trade.count({ where }) : Promise.resolve(undefined)
         ]);
+        const { rows: pageTrades, more } = splitProbe(fetched, take);
 
-        const envelope = buildPageEnvelope(disputes, take, mode, page, total);
+        // The exact amount a ruling moves: the trade's frozen dispute amount,
+        // the TransactionHistory OVERPAYMENT_FREEZE_<tradeId> row that
+        // disputeResolutionService.resolveDispute settles (rounded down to
+        // 8 places, as it does). The admin portal's ruling confirmation must
+        // state it. null when the trade has no freeze (a ruling then refuses).
+        const freezes = pageTrades.length
+            ? await prisma.transactionHistory.findMany({
+                where: { txHash: { in: pageTrades.map((t) => `OVERPAYMENT_FREEZE_${t.id}`) } },
+                select: { txHash: true, amountUsdc: true },
+            })
+            : [];
+        const frozenByTrade = new Map(freezes.map((f) => [f.txHash, f.amountUsdc]));
+        const disputes = pageTrades.map((t) => {
+            const amount = frozenByTrade.get(`OVERPAYMENT_FREEZE_${t.id}`);
+            return {
+                ...t,
+                frozenAmountUsdc: amount == null
+                    ? null
+                    : new Prisma.Decimal(String(amount)).toDecimalPlaces(8, Prisma.Decimal.ROUND_DOWN).toFixed(8),
+            };
+        });
+
+        const envelope = buildPageEnvelope(disputes, take, mode, page, total, { more });
         res.status(200).json({ success: true, disputes, pagination: envelope });
     } catch (error) {
         logger.error("Fetch Disputes Error:", error);
@@ -135,11 +161,12 @@ exports.getLiveTrades = async (req, res) => {
         const findArgs = {
             where,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            take,
+            take: probeTake(take),
             include: {
                 user: { select: { id: true, username: true, email: true } },
                 vendor: { select: { id: true, username: true, email: true } },
-                messages: { orderBy: { createdAt: 'asc' } }
+                // Who starred a message is private to them.
+                messages: { orderBy: { createdAt: 'asc' }, omit: { isStarred: true } }
             }
         };
         if (cursor) {
@@ -150,14 +177,15 @@ exports.getLiveTrades = async (req, res) => {
         }
 
         const wantsTotal = mode === 'offset' && page === 1;
-        const [trades, total] = await Promise.all([
+        const [fetched, total] = await Promise.all([
             prisma.trade.findMany(findArgs),
             wantsTotal ? prisma.trade.count({ where }) : Promise.resolve(undefined)
         ]);
+        const { rows: trades, more } = splitProbe(fetched, take);
 
         logger.info(`📊 Admin War Room: Returning ${trades.length} live trades (page ${page}, mode ${mode})`);
 
-        const envelope = buildPageEnvelope(trades, take, mode, page, total);
+        const envelope = buildPageEnvelope(trades, take, mode, page, total, { more });
         res.status(200).json({ success: true, trades, pagination: envelope });
     } catch (error) {
         logger.error("Fetch Live Trades Error:", error);
@@ -462,7 +490,7 @@ exports.getPendingKyc = async (req, res) => {
         const findArgs = {
             where,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            take,
+            take: probeTake(take),
             select: {
                 id: true,
                 username: true,
@@ -484,10 +512,11 @@ exports.getPendingKyc = async (req, res) => {
         }
 
         const wantsTotal = mode === 'offset' && page === 1;
-        const [applications, total] = await Promise.all([
+        const [fetched, total] = await Promise.all([
             prisma.user.findMany(findArgs),
             wantsTotal ? prisma.user.count({ where }) : Promise.resolve(undefined)
         ]);
+        const { rows: applications, more } = splitProbe(fetched, take);
 
         // Decrypt the at-rest-encrypted idNumber for the authorized admin
         // review view (this endpoint is adminOnly). Legacy plaintext rows
@@ -499,7 +528,7 @@ exports.getPendingKyc = async (req, res) => {
             idNumber: u.idNumber ? fieldCipher.tryDecrypt(u.idNumber) : null,
         }));
 
-        const envelope = buildPageEnvelope(decrypted, take, mode, page, total);
+        const envelope = buildPageEnvelope(decrypted, take, mode, page, total, { more });
         res.status(200).json({ success: true, applications: decrypted, pagination: envelope });
     } catch (error) {
         logger.error("Fetch KYC Error:", error);
@@ -762,11 +791,15 @@ exports.liquidateProfits = async (req, res) => {
         );
 
         try {
-            io.emit('admin_alert', {
+            io.to('admin_ops_room').emit('admin_alert', {
                 type:             'PROFIT_LIQUIDATION',
                 amountLiquidated: data.amountLiquidated,
                 newProfitFees:    data.newProfitFees,
                 newFiatPool:      data.newFiatPool,
+                newFiatPoolUnit:   data.newFiatPoolUnit,
+                newFiatPoolRegime: data.newFiatPoolRegime,
+                fiatPoolCredited:  data.fiatPoolCredited,
+                treasuryOpeningRecorded: data.treasuryOpeningRecorded,
                 timestamp:        new Date().toISOString()
             });
         } catch (socketErr) {
@@ -775,7 +808,9 @@ exports.liquidateProfits = async (req, res) => {
 
         return res.status(200).json({
             success: true,
-            message: `Liquidated ${data.amountLiquidated} USDC from profit fees to fiat pool.`,
+            message: data.treasuryOpeningRecorded
+                ? `Liquidated ${data.amountLiquidated} USDC from profit fees and recorded a NON-AVAILABLE AZM treasury opening. No spendable GHS entered the fiat pool.`
+                : `Liquidated ${data.amountLiquidated} USDC from profit fees to fiat pool.`,
             data
         });
     } catch (error) {
@@ -939,109 +974,13 @@ exports.getPlatformStats = async (req, res) => {
 
 /**
  * 12. PROFIT BREAKDOWN
- *     GET /api/admin/profit-breakdown
- *     Returns real PnL data from AdminProfitLog + SystemProfitFees.
- *     Includes daily breakdown for charting and source categorization.
+ *     GET /api/admin/profit-breakdown is served by
+ *     controllers/adminProfitBreakdownController (period-aware, revenue only).
+ *     This export delegates to it so no second, older calculation exists: the
+ *     one that lived here summed every AdminProfitLog row, withdrawal
+ *     principal and referrer payouts included.
  */
-exports.getProfitBreakdown = async (req, res) => {
-    const prisma = getReadPrisma(req.app);
-
-    try {
-        const now = new Date();
-        const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-
-        const [profitFees, fiatPool, hotWallet, masterCrypto, profitLogs, dailySnapshots] = await Promise.all([
-            prisma.systemProfitFees.findUnique({ where: { id: 1 } }).catch(() => ({ balance: 0 })),
-            prisma.systemFiatPool.findUnique({ where: { id: 1 } }).catch(() => ({ balance: 0 })),
-            prisma.systemHotWallet.findUnique({ where: { id: 1 } }).catch(() => ({ balance: 0 })),
-            prisma.systemMasterCrypto.findUnique({ where: { id: 1 } }).catch(() => ({ balance: 0 })),
-            // Last 30 days of profit logs grouped by source
-            prisma.adminProfitLog.groupBy({
-                by: ['source'],
-                where: { createdAt: { gte: thirtyDaysAgo } },
-                _sum: { amountUsdc: true },
-                _count: true
-            }),
-            // Daily snapshots for charting
-            prisma.dailySnapshot.findMany({
-                where: { date: { gte: thirtyDaysAgo } },
-                orderBy: { date: 'asc' },
-                select: { date: true, totalProfitUsdc: true, totalVolumeUsdc: true, activeUsers: true, profitBySource: true }
-            })
-        ]);
-
-        // Build source breakdown
-        const sourceBreakdown = {};
-        for (const log of profitLogs) {
-            sourceBreakdown[log.source] = {
-                totalUsdc: log._sum.amountUsdc || 0,
-                count: log._count
-            };
-        }
-
-        // Build daily PnL array for charting (last 30 days)
-        const dailyPnl = dailySnapshots.map(s => ({
-            date: s.date,
-            profit: s.totalProfitUsdc,
-            volume: s.totalVolumeUsdc,
-            users: s.activeUsers,
-            bySource: s.profitBySource
-        }));
-
-        // If no daily snapshots exist, generate from profit logs
-        if (dailyPnl.length === 0) {
-            const recentLogs = await prisma.adminProfitLog.findMany({
-                where: { createdAt: { gte: thirtyDaysAgo } },
-                orderBy: { createdAt: 'asc' },
-                select: { amountUsdc: true, source: true, createdAt: true }
-            });
-
-            // Group by day
-            const dayMap = {};
-            for (const log of recentLogs) {
-                const dayKey = log.createdAt.toISOString().split('T')[0];
-                if (!dayMap[dayKey]) dayMap[dayKey] = { profit: 0, count: 0 };
-                dayMap[dayKey].profit += log.amountUsdc;
-                dayMap[dayKey].count += 1;
-            }
-
-            for (const [date, data] of Object.entries(dayMap)) {
-                dailyPnl.push({ date, profit: data.profit, volume: 0, users: 0 });
-            }
-        }
-
-        return res.status(200).json({
-            success: true,
-            data: {
-                // Current system pool balances
-                pools: {
-                    profitFees: profitFees?.balance || 0,
-                    fiatPool: fiatPool?.balance || 0,
-                    hotWallet: hotWallet?.balance || 0,
-                    masterCrypto: masterCrypto?.balance || 0
-                },
-
-                // Revenue by source (last 30 days)
-                sourceBreakdown,
-
-                // Daily PnL for charting
-                dailyPnl,
-
-                // Summary
-                totalProfitLast30Days: profitLogs.reduce((sum, l) => sum + (l._sum.amountUsdc || 0), 0),
-                totalTransactionsLast30Days: profitLogs.reduce((sum, l) => sum + l._count, 0),
-
-                period: {
-                    from: thirtyDaysAgo.toISOString(),
-                    to: now.toISOString()
-                }
-            }
-        });
-    } catch (error) {
-        logger.error({ err: error }, '[getProfitBreakdown] error');
-        return res.status(500).json({ success: false, message: error.message });
-    }
-};
+exports.getProfitBreakdown = (req, res) => require('./adminProfitBreakdownController').getProfitBreakdown(req, res);
 
 
 /**
@@ -1395,7 +1334,7 @@ exports.getPendingWithdrawals = async (req, res) => {
         const findArgs = {
             where,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            take,
+            take: probeTake(take),
             include: {
                 user: {
                     select: {
@@ -1419,7 +1358,7 @@ exports.getPendingWithdrawals = async (req, res) => {
 
         const wantsTotal = mode === 'offset' && page === 1;
         // Run pending list + frozen list + count in parallel.
-        const [pending, frozen, totalPending] = await Promise.all([
+        const [fetchedPending, frozen, totalPending] = await Promise.all([
             prisma.withdrawal.findMany(findArgs),
             prisma.transactionHistory.findMany({
                 where: { status: 'FROZEN_DISPUTE' },
@@ -1432,12 +1371,13 @@ exports.getPendingWithdrawals = async (req, res) => {
             wantsTotal ? prisma.withdrawal.count({ where }) : Promise.resolve(undefined)
         ]);
 
-        const envelope = buildPageEnvelope(pending, take, mode, page, totalPending);
+        const { rows: pending, more } = splitProbe(fetchedPending, take);
+        const envelope = buildPageEnvelope(pending, take, mode, page, totalPending, { more });
 
         return res.status(200).json({
             success: true,
             data: {
-                pending,
+                pending: pending.map(projectWithdrawalForOperator),
                 frozen,
                 counts: {
                     // Page length only — the original contract.
@@ -1528,7 +1468,7 @@ exports.approveWithdrawal = async (req, res) => {
             // client-supplied value.
             const authoritative = await tx.withdrawal.findUnique({
                 where: { id: withdrawalId },
-                select: { amount: true, status: true }
+                select: { amount: true, amountGhs: true, settlementCurrency: true, status: true }
             });
             if (!authoritative) {
                 const err = new Error('Withdrawal not found.');
@@ -1544,7 +1484,11 @@ exports.approveWithdrawal = async (req, res) => {
                 err.statusCode = 409;
                 throw err;
             }
-            const requirement = rbac.getApprovalRequirement('WITHDRAWAL', Number(authoritative.amount));
+            // The tier is sized from the payout's real value: a native cedi
+            // payout is stored with amount 0 and its value in amountGhs, so
+            // sizing it from `amount` let one admin approve any cedi payout.
+            const tierValue = await rbac.withdrawalApprovalValue(tx, authoritative);
+            const requirement = rbac.getApprovalRequirement('WITHDRAWAL', tierValue);
 
             if (requirement.requiredApprovals > 1) {
                 // P0 (r272 follow-up) — approval-evidence binding. The old
@@ -1555,7 +1499,7 @@ exports.approveWithdrawal = async (req, res) => {
                 // must now prove, per request, that it was approved for THIS
                 // withdrawal exactly:
                 const withdrawalAmount = new Prisma.Decimal(authoritative.amount);
-                const requiresFinCompliance = Number(authoritative.amount) >= 50000;
+                const requiresFinCompliance = tierValue >= 50000;
                 const candidates = await tx.adminApprovalRequest.findMany({
                     where: { type: 'WITHDRAWAL', entityId: String(withdrawalId), status: 'APPROVED' },
                     orderBy: { id: 'asc' },
@@ -1680,11 +1624,15 @@ exports.approveWithdrawal = async (req, res) => {
             });
         }
 
-        // Notify user
+        // Notify user. Same figure rule as the rejection notice: a native-GHS
+        // payout's `amount` is a zero USDC mirror and must never be shown.
+        const approvedFigure = withdrawalNoticeFigure(withdrawal);
         await _getNotificationService(req).sendNotification({
             userId: withdrawal.userId,
             title: 'Withdrawal Approved',
-            body: `Your withdrawal of ${withdrawal.amount} ${withdrawal.payoutMethod} has been approved and is being processed.`,
+            body: approvedFigure
+                ? `Your withdrawal of ${approvedFigure} has been approved and is being processed.`
+                : 'Your withdrawal has been approved and is being processed.',
             category: 'GENERAL',
             actionPayload: { action: 'WITHDRAWAL_STATUS', withdrawalId: String(withdrawalId), status: 'APPROVED' }
         });
@@ -1785,27 +1733,54 @@ exports.rejectWithdrawal = async (req, res) => {
             // rolls the whole rejection back.
             let reversed;
             try {
-                reversed = await prisma.$transaction(async (tx) => {
-                    const claimed = await tx.withdrawal.updateMany({
-                        where: { id: withdrawalId, status: { in: ['PENDING', 'APPROVED'] } },
-                        data: { status: 'REJECTED' }
-                    });
-                    if (claimed.count === 0) {
-                        throw new Error('WITHDRAWAL_ALREADY_FINALIZED');
-                    }
-                    const result = await financeService.reverseFiatWithdrawal(prisma, canonical.txHash, {
-                        tx,
+                if (canonical.settlementCurrency === 'GHS_NATIVE') {
+                    // Native GHS: the USDC reversal would refund zero (the
+                    // canonical amount is 0 — the money is in amountGhs).
+                    // §P1-1: NO pre-claim here. Moving the mirror out of its
+                    // admin state outside the reversal's transaction left it
+                    // sitting at PENDING after a refusal — claimable by the
+                    // dispatcher — while the operator was told nothing was
+                    // refunded. The reversal now claims the state it observes,
+                    // atomically, and a refusal leaves the row untouched.
+                    reversed = await _reverseCanonicalForAdmin(prisma, {
+                        canonical,
+                        withdrawalId,
                         reason: `admin_rejection:${reason}`
                     });
-                    if (!result || result.alreadyReversed) {
-                        // The canonical row moved under us (settled or
-                        // already reversed) — the mirror claim must roll back.
-                        throw new Error('WITHDRAWAL_CANONICAL_ALREADY_FINALIZED');
-                    }
-                    return result;
-                });
+                    // No status write here: the GHS reversal already marked the
+                    // mirror FAILED inside its own transaction, which is the
+                    // honest label (the payout failed and the money came back).
+                    // Forcing REJECTED afterwards would contradict it.
+                } else {
+                    reversed = await prisma.$transaction(async (tx) => {
+                        const claimed = await tx.withdrawal.updateMany({
+                            where: { id: withdrawalId, status: { in: ['PENDING', 'APPROVED'] } },
+                            data: { status: 'REJECTED' }
+                        });
+                        if (claimed.count === 0) {
+                            throw new Error('WITHDRAWAL_ALREADY_FINALIZED');
+                        }
+                        const result = await financeService.reverseFiatWithdrawal(prisma, canonical.txHash, {
+                            tx,
+                            reason: `admin_rejection:${reason}`
+                        });
+                        if (!result || result.alreadyReversed) {
+                            // The canonical row moved under us (settled or
+                            // already reversed) — the mirror claim must roll back.
+                            throw new Error('WITHDRAWAL_CANONICAL_ALREADY_FINALIZED');
+                        }
+                        return result;
+                    });
+                }
             } catch (err) {
                 if (err.message === 'WITHDRAWAL_ALREADY_FINALIZED') throw err;
+                if (err.message === 'NATIVE_GHS_REVERSAL_REFUSED') {
+                    return res.status(409).json({
+                        success: false,
+                        message: 'The GHS payout could not be reversed safely; nothing was refunded. It stays visible for reconciliation.',
+                        data: { withdrawalId, canonicalStatus: canonical.status, evidence: err.detail || null }
+                    });
+                }
                 if (err.message === 'WITHDRAWAL_CANONICAL_ALREADY_FINALIZED') {
                     return res.status(409).json({
                         success: false,
@@ -1815,7 +1790,7 @@ exports.rejectWithdrawal = async (req, res) => {
                 throw err;
             }
 
-            await _notifyRejection(req, { withdrawal, withdrawalId, reason, io, emitBalanceUpdate, refundedAmount: reversed.refundedAmount });
+            await _notifyRejection(req, { withdrawal, withdrawalId, reason, io, emitBalanceUpdate, refundedAmount: reversed.refundedAmount, refundedCurrency: reversed.refundedCurrency });
 
             await audit(prisma, {
                 actorId: req.user.id, actorName: req.user.username,
@@ -1875,6 +1850,16 @@ exports.rejectWithdrawal = async (req, res) => {
             // path in the repository's history) is gone, and no
             // prefix/startsWith guessing remains anywhere on this path.
             const activeObligation = await restrictedObligations.findActiveForSource(tx, 'withdrawal', withdrawal.id);
+            // A wallet withdrawal reserved the amount less its platform fee;
+            // the fee went to revenue at the request. The customer gets the
+            // full amount back: the reserve returns what it holds, and the
+            // fee comes back out of revenue (equity, the profit bucket, and a
+            // reversing profit-log entry), so Azaman never books a fee it
+            // returned.
+            const reservedExact = activeObligation ? new Prisma.Decimal(activeObligation.amount) : null;
+            const feeBackExact = reservedExact && refundExact.gt(reservedExact)
+                ? refundExact.minus(reservedExact)
+                : new Prisma.Decimal(0);
             const refundPost = await ledger.post(tx, {
                 idempotencyKey: `ledger:admin:reject-withdrawal:${withdrawal.id}`,
                 entryType: 'WITHDRAWAL',
@@ -1884,10 +1869,14 @@ exports.rejectWithdrawal = async (req, res) => {
                 userId: withdrawal.userId,
                 relatedEntity: 'withdrawal',
                 relatedEntityId: String(withdrawal.id),
-                metadata: { status: 'REJECTED', reason: reason || null, reserved: Boolean(activeObligation) },
+                metadata: {
+                    status: 'REJECTED', reason: reason || null, reserved: Boolean(activeObligation),
+                    ...(feeBackExact.gt(0) ? { platformFeeRefundedUsdc: feeBackExact.toFixed(8) } : {}),
+                },
                 lines: activeObligation
                     ? [
-                        { account: 'restricted:reserves', debit: refundExact.toFixed(8) },
+                        { account: 'restricted:reserves', debit: (feeBackExact.gt(0) ? reservedExact : refundExact).toFixed(8) },
+                        ...(feeBackExact.gt(0) ? [{ account: 'equity:treasury', debit: feeBackExact.toFixed(8) }] : []),
                         { account: `user:${withdrawal.userId}:liability`, credit: refundExact.toFixed(8) },
                     ]
                     : [
@@ -1895,6 +1884,35 @@ exports.rejectWithdrawal = async (req, res) => {
                         { account: `user:${withdrawal.userId}:liability`, credit: refundExact.toFixed(8) },
                     ],
             });
+            if (feeBackExact.gt(0)) {
+                const bucket = await tx.systemProfitFees.updateMany({
+                    where: { id: 1, balance: { gte: feeBackExact } },
+                    data: { balance: { decrement: feeBackExact } },
+                });
+                await tx.adminProfitLog.create({
+                    data: {
+                        amountUsdc: feeBackExact.negated(),
+                        source: 'WITHDRAWAL_FEE',
+                        relatedTxId: `wallet_wd_fee_reversal_${withdrawal.id}`,
+                    },
+                });
+                if (bucket.count !== 1) {
+                    // The fee already left the profit bucket (swept): the
+                    // customer is refunded in full either way; finance
+                    // settles the bucket.
+                    const { recordReconciliationExceptionLoud } = require('../services/reconciliationExceptionService');
+                    await recordReconciliationExceptionLoud(tx, {
+                        entityType: 'WITHDRAWAL',
+                        entityId: String(withdrawal.id),
+                        reference: `wallet_wd_fee_reversal_${withdrawal.id}`,
+                        reason: 'PROFIT_BUCKET_SHORT',
+                        details: {
+                            feeUsdc: feeBackExact.toFixed(8),
+                            action: 'A rejected withdrawal returned its platform fee, but the profit bucket no longer held it. Reduce the bucket by this amount when funds allow, then resolve this.',
+                        },
+                    });
+                }
+            }
             if (activeObligation) {
                 await restrictedObligations.cancelOnReversal(tx, {
                     reference: activeObligation.reference,
@@ -1958,7 +1976,16 @@ async function _excludeBridgeLinked(prisma, candidates) {
     return candidates.filter((c) => !linkedSet.has(c.id));
 }
 
-async function _resolveCanonicalWithdrawalTx(prisma, withdrawal) {
+/**
+ * The canonical TransactionHistory row for a withdrawal mirror.
+ *
+ * opts.readOnly: never write. A legacy row with a single orphan candidate is
+ * normally ADOPTED here through a durable claim; read-only callers (the
+ * review listing) get the candidate back without claiming it. Evaluating
+ * eligibility against the candidate is the stricter view (canonical checks
+ * only add blockers), so a listing never offers more than resolve allows.
+ */
+async function _resolveCanonicalWithdrawalTx(prisma, withdrawal, opts = {}) {
     let linkedId = null;
     if (typeof prisma.$queryRawUnsafe === 'function') {
         const rows = await prisma.$queryRawUnsafe(
@@ -2014,6 +2041,7 @@ async function _resolveCanonicalWithdrawalTx(prisma, withdrawal) {
 
     if (txRows.length === 1) {
         const txRow = txRows[0];
+        if (opts.readOnly) return txRow;
         // r18: adopting the orphan is a DURABLE OWNERSHIP CLAIM, not a
         // fire-and-forget backfill. Exactly one concurrent caller can win
         // the unique bridge per canonical; a loser (another mirror claimed
@@ -2109,12 +2137,17 @@ async function _rejectionSafetyGate(prisma, withdrawal, canonical) {
     return { safe: true };
 }
 
-async function _notifyRejection(req, { withdrawal, withdrawalId, reason, io, emitBalanceUpdate, refundedAmount }) {
-    const prisma = req.app.get('prisma');
+async function _notifyRejection(req, { withdrawal, withdrawalId, reason, io, emitBalanceUpdate, refundedAmount, refundedCurrency }) {
+    // A native-GHS payout's `amount` is a zero USDC mirror; the figure comes
+    // from what was refunded (or amountGhs). With no known figure the notice
+    // is worded without one rather than saying 0.
+    const figure = withdrawalNoticeFigure(withdrawal, { refundedAmount, refundedCurrency });
     await _getNotificationService(req).sendNotification({
         userId: withdrawal.userId,
         title: 'Withdrawal Rejected',
-        body: `Your withdrawal of ${withdrawal.amount} was rejected: ${reason}. Funds have been returned to your wallet.`,
+        body: figure
+            ? `Your withdrawal of ${figure} was rejected: ${reason}. Funds have been returned to your wallet.`
+            : `Your withdrawal was rejected: ${reason}. Funds have been returned to your wallet.`,
         category: 'GENERAL',
         actionPayload: { action: 'WITHDRAWAL_STATUS', withdrawalId: String(withdrawalId), status: 'REJECTED' }
     });
@@ -2140,6 +2173,7 @@ exports.getSystemHealth = async (req, res) => {
     const prisma = getReadPrisma(req.app);
 
     try {
+        const fiatPoolMode = await require('../src/services/fiatLiquidityActivationService').readModeAndPool(prisma);
         const [masterCrypto, hotWallet, fiatPool, profitFees, settings, recentTrades, recentDeposits] = await Promise.all([
             prisma.systemMasterCrypto.findUnique({ where: { id: 1 } }).catch(() => null),
             prisma.systemHotWallet.findUnique({ where: { id: 1 } }).catch(() => null),
@@ -2168,13 +2202,32 @@ exports.getSystemHealth = async (req, res) => {
         return res.status(200).json({
             success: true,
             data: {
-                pools: {
-                    masterCrypto: masterCrypto?.balance || 0,
-                    hotWallet: hotWallet?.balance || 0,
-                    fiatPool: fiatPool?.balance || 0,
-                    profitFees: profitFees?.balance || 0,
-                    totalSystemValue: (masterCrypto?.balance || 0) + (hotWallet?.balance || 0) + (fiatPool?.balance || 0) + (profitFees?.balance || 0)
-                },
+                ...(require('../src/observability/operations').enabled && { operationsAvailable: true }),
+                ...(process.env.LOCAL_TRACE_SUMMARY === '1' && { traceSummaryAvailable: true }),
+                pools: (() => {
+                    // §P.5-D UNIT DISCIPLINE: once the GHS authority is latched,
+                    // SystemFiatPool is a GHS projection. Adding it to a USDC total
+                    // would silently mix units, so it is reported separately and
+                    // excluded from the USDC total.
+                    const mode = fiatPoolMode;
+                    // The USDC contribution comes from the SAME snapshot as the
+                    // displayed value. A separately fetched SystemFiatPool could
+                    // already hold GHS if activation committed in between, and
+                    // adding that to a USDC total is a mixed-unit lie.
+                    const fiatPoolInUsdc = mode.active ? 0 : (Number(mode.balance) || 0);
+                    return {
+                        masterCrypto: masterCrypto?.balance || 0,
+                        hotWallet: hotWallet?.balance || 0,
+                        fiatPool: mode.balance,
+                        fiatPoolUnit: mode.currency,
+                        fiatPoolRegime: mode.active ? 'GHS_AUTHORITY' : 'LEGACY_USDC_POOL',
+                        profitFees: profitFees?.balance || 0,
+                        totalSystemValue: (Number(masterCrypto?.balance) || 0) + (Number(hotWallet?.balance) || 0)
+                            + fiatPoolInUsdc + (Number(profitFees?.balance) || 0),
+                        totalSystemValueUnit: 'USDC',
+                        fiatPoolExcludedFromUsdcTotal: mode.active,
+                    };
+                })(),
 
                 oracle: {
                     liveUsdToGhs: settings?.liveUsdToGhs || 0,
@@ -2258,7 +2311,17 @@ exports.getPayoutSettings = async (req, res) => {
             return res.status(404).json({ success: false, message: 'GlobalSettings not found.' });
         }
 
-        const fiatPool = await prisma.systemFiatPool.findUnique({ where: { id: 1 } });
+        // ONE snapshot: a concurrent activation must never make the admin UI
+        // show a GHS projection under a USDC label (or the reverse).
+        const fiatPoolView = await require('../src/services/fiatLiquidityActivationService').readModeAndPool(prisma);
+        const fiatPool = { balance: fiatPoolView.balance };
+        const fiatPoolMode = fiatPoolView;
+        const fiatPoolUnit = fiatPoolView.currency;
+        const fiatPoolAlertThreshold = fiatPoolUnit === 'GHS'
+            ? new Prisma.Decimal(require('../services/finance.service').FIAT_POOL_ALERT_THRESH)
+                .times(new Prisma.Decimal(String(settings?.liveRetailRate || 0)))
+                .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP)
+            : new Prisma.Decimal(require('../services/finance.service').FIAT_POOL_ALERT_THRESH);
 
         return res.status(200).json({
             success: true,
@@ -2270,7 +2333,14 @@ exports.getPayoutSettings = async (req, res) => {
             },
             pool: {
                 balance: fiatPool ? fiatPool.balance : 0,
-                alertThreshold: 5000 // FIAT_POOL_ALERT_THRESH from finance.service
+                // §P.5-D: this column is a GHS projection once the authority is
+                // latched; the unit is stated rather than assumed.
+                currency: fiatPoolUnit,
+                // The floor is stated IN THE POOL'S UNIT: a GHS projection is
+                // never compared with (or published beside) a 5000 USDC floor.
+                alertThreshold: fiatPoolAlertThreshold,
+                alertThresholdUsdc: 5000,
+                alertThresholdCurrency: fiatPoolUnit,
             }
         });
     } catch (error) {
@@ -2354,6 +2424,42 @@ exports.updatePayoutSettings = async (req, res) => {
  * Returns withdrawals flagged as NEEDS_MANUAL_REVIEW.
  * Supports cursor pagination.
  */
+// ── OPERATOR DISPLAY PROJECTION ─────────────────────────────────────────────
+// A legacy BANK withdrawal row can store a FULL account number in `destination`
+// (masking was added later; old rows were never rewritten). Both operator read
+// paths return the stored Withdrawal object, so without a projection the queue
+// hands the review client a complete account number. This is a DISPLAY
+// projection: it never touches the row, the beneficiary, dispatch, the provider
+// or reconciliation — only what an operator is shown.
+const ACCOUNT_MASK_VISIBLE_DIGITS = 4;
+
+function maskBankDestinationForDisplay(value) {
+    if (value === null || value === undefined) return null;
+    const raw = String(value).trim();
+    if (raw === '') return null;
+    // Already masked: preserve the existing representation rather than
+    // degrading it (re-masking "*********0123" would shorten its shield).
+    if (raw.includes('*')) return raw;
+    const digits = raw.replace(/\D/g, '');
+    if (!digits) return null; // nothing displayable, and nothing to guess at
+    if (digits.length <= ACCOUNT_MASK_VISIBLE_DIGITS) return `****${digits}`;
+    const visible = digits.slice(-ACCOUNT_MASK_VISIBLE_DIGITS);
+    const hidden = Math.min(12, digits.length - ACCOUNT_MASK_VISIBLE_DIGITS);
+    return `${'*'.repeat(hidden)}${visible}`;
+}
+
+/**
+ * Returns the withdrawal safe for an operator response. BANK destinations are
+ * masked; every other payout type (MoMo, crypto) is passed through untouched so
+ * a wallet address or phone number is never mangled into a bank mask.
+ */
+function projectWithdrawalForOperator(withdrawal) {
+    if (!withdrawal) return withdrawal;
+    const isBank = String(withdrawal.payoutMethod || '').toUpperCase() === 'BANK';
+    if (!isBank) return { ...withdrawal };
+    return { ...withdrawal, destination: maskBankDestinationForDisplay(withdrawal.destination) };
+}
+
 exports.getNeedsManualReview = async (req, res) => {
     const prisma = getReadPrisma(req.app);
 
@@ -2370,7 +2476,7 @@ exports.getNeedsManualReview = async (req, res) => {
         const findArgs = {
             where,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-            take,
+            take: probeTake(take),
             include: {
                 user: {
                     select: {
@@ -2393,26 +2499,40 @@ exports.getNeedsManualReview = async (req, res) => {
         }
 
         const wantsTotal = mode === 'offset' && page === 1;
-        const [withdrawals, total] = await Promise.all([
+        const [fetched, total] = await Promise.all([
             prisma.withdrawal.findMany(findArgs),
             wantsTotal ? prisma.withdrawal.count({ where }) : Promise.resolve(undefined)
         ]);
+        const { rows: withdrawals, more } = splitProbe(fetched, take);
 
-        const envelope = buildPageEnvelope(withdrawals, take, mode, page, total);
+        const envelope = buildPageEnvelope(withdrawals, take, mode, page, total, { more });
 
         // P0 (NEEDS_MANUAL_REVIEW dead-end): attach the durable parking
         // evidence (reason + phase) so the operator can see WHY the row is
         // parked and which resolution actions are backend-provable. Rows
         // parked before the fail-closed evidence fix carry no phase — the
         // backend then only ever proves ESCALATE for them.
-        const parkingEvidence = await _manualReviewParkingEvidence(prisma, withdrawals.map((w) => w.id));
+        //
+        // The options come from _reviewEligibility, the same rule the resolve
+        // endpoint enforces, so the listing offers exactly what resolve would
+        // accept for each row at the time of reading. Resolve re-checks on
+        // the primary, so a stale listing can never move money.
+        const parkingEvidence = await _manualReviewParkingEvidence(prisma, withdrawals);
+        const eligibilityById = await _reviewEligibilityForListing(prisma, withdrawals);
         for (const w of withdrawals) {
-            w.manualReview = parkingEvidence.get(w.id) || { reasons: [], resolutionOptions: ['ESCALATE'] };
+            const evidence = parkingEvidence.get(w.id) || { reasons: [] };
+            const eligibility = eligibilityById.get(w.id);
+            w.manualReview = {
+                ...evidence,
+                resolutionOptions: eligibility ? eligibility.resolutionOptions : ['ESCALATE'],
+                blockers: eligibility ? [...eligibility.blockers, ...eligibility.resumeBlockers] : [],
+            };
         }
+        const projected = withdrawals.map(projectWithdrawalForOperator);
 
         return res.status(200).json({
             success: true,
-            withdrawals,
+            withdrawals: projected,
             count: withdrawals.length,
             pagination: envelope
         });
@@ -2421,6 +2541,57 @@ exports.getNeedsManualReview = async (req, res) => {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
+
+/**
+ * Admin-side canonical reversal, rail-aware.
+ *
+ * A native-GHS payout is NOT a USDC withdrawal: its canonical row carries
+ * amountUsdc 0 and the real money in amountGhs, so the legacy USDC reversal
+ * would mark the payout FAILED while refunding nothing — the customer's GHS
+ * stays debited and the operator sees a "refunded" payout. The GHS authority
+ * refunds the exact GHS and is atomic across the liability, any USDC shortfall
+ * funding, the conversion posting and the reservation.
+ *
+ * The GHS reversal only accepts a payout it can still claim (PENDING /
+ * DISPATCHING). Admin states (APPROVED, NEEDS_MANUAL_REVIEW) are moved to
+ * PENDING as the claim and put back if the reversal refuses, so a refusal can
+ * never destroy the row's state.
+ */
+async function _reverseCanonicalForAdmin(prisma, { canonical, withdrawalId, reason }) {
+    if (canonical.settlementCurrency !== 'GHS_NATIVE') {
+        return { nativeGhs: false };
+    }
+    const mirror = await prisma.withdrawal.findFirst({
+        where: { id: withdrawalId },
+        select: { status: true },
+    });
+    // §P1-1: the observed admin/review state is the state the reversal is
+    // allowed to claim. There is no separate claim and therefore no
+    // compensation to get wrong: success, refusal and failure are all decided
+    // inside the reversal's single transaction, and a refusal mutates nothing.
+    const observed = mirror?.status ? String(mirror.status) : null;
+    const result = await nativeGhsWithdrawalService.reverseNativeGhsWithdrawal(prisma, {
+        reference: canonical.txHash,
+        reason,
+        allowedMirrorStatuses: observed ? [observed] : [],
+    });
+    if (!result || result.reversed !== true) {
+        // One message for every refusal reason: the caller (and the operator)
+        // need "nothing was refunded", not a taxonomy. The specific reason
+        // travels in `code` and in the evidence payload.
+        const err = new Error('NATIVE_GHS_REVERSAL_REFUSED');
+        err.code = result?.reason || 'NATIVE_GHS_REVERSAL_REFUSED';
+        err.detail = result || null;
+        throw err;
+    }
+    return {
+        nativeGhs: true,
+        alreadyReversed: false,
+        refundedAmount: Number(result.amountGhs),
+        refundedCurrency: 'GHS',
+        amountGhs: result.amountGhs,
+    };
+}
 
 // =============================================================================
 // NEEDS_MANUAL_REVIEW RESOLUTION (P0 dead-end fix, 2026-10-08)
@@ -2455,7 +2626,11 @@ const REVIEW_SAFE_PARKING_REASONS = new Set([
     'MISSING_RECIPIENT_PHONE',
     'AUTHORITY_HEADROOM_BELOW_THRESHOLD',
     'INSUFFICIENT_POOL_LIQUIDITY',
-    'DISBURSEMENT_DISPATCH_FAILED'
+    'DISBURSEMENT_DISPATCH_FAILED',
+    // §6: the saved payee no longer matches the destination confirmed at
+    // acceptance. The check runs BEFORE the dispatch claim, so the provider
+    // was provably never called — RESUME/REJECT are both provable.
+    'BANK_DESTINATION_CHANGED'
 ]);
 
 // Anomaly reasons where the provider MAY have paid and the external outcome
@@ -2481,28 +2656,129 @@ const REVIEW_SAFE_PHASES = new Set(['PRE_DISPATCH', 'DISPATCH_FAILED_PROVEN']);
  * bucketed for the review listing. Raw SQL — the exception queue is a
  * migration-backed table without a Prisma model.
  */
-async function _manualReviewParkingEvidence(prisma, withdrawalIds) {
+/**
+ * Allowlist for the post-dispatch bookkeeping steps an operator may see. Any
+ * value that is not a known step name is dropped rather than echoed: the
+ * projection must never become a channel for raw error text.
+ */
+const BOOKKEEPING_STEPS = new Set(['PARK_METADATA', 'PROVIDER_EVENT', 'OWNERSHIP', 'IN_TRANSIT']);
+
+function _allowlistedBookkeepingSteps(value) {
+    if (!Array.isArray(value)) return [];
+    return value
+        .map((step) => String(step))
+        .filter((step) => BOOKKEEPING_STEPS.has(step));
+}
+
+async function _manualReviewParkingEvidence(prisma, withdrawals) {
     const evidence = new Map();
-    if (!Array.isArray(withdrawalIds) || withdrawalIds.length === 0) return evidence;
-    const rows = await prisma.$queryRawUnsafe(
+    const rows = Array.isArray(withdrawals) ? withdrawals : [];
+    if (rows.length === 0) return evidence;
+
+    // §P1-2 EVIDENCE MUST NAME THIS PAYOUT. ReconciliationException.entityId is
+    // a bare string with no foreign key, so rows survive the payout they were
+    // written for, and a re-provisioned database can hand a fresh withdrawal an
+    // id an old row already names. Grouping by entityId alone therefore showed
+    // one payout's exception reason and resolution options on another's review
+    // card. The canonical reference is the durable identity, so evidence is
+    // matched on it.
+    const txIds = rows.map((w) => w.transactionHistoryId).filter((v) => v !== null && v !== undefined);
+    const referenceByWithdrawal = new Map();
+    if (txIds.length > 0) {
+        const txs = await prisma.transactionHistory.findMany({
+            where: { id: { in: txIds } },
+            select: { id: true, txHash: true },
+        });
+        const refByTxId = new Map((txs || []).map((t) => [t.id, t.txHash || null]));
+        for (const w of rows) {
+            referenceByWithdrawal.set(w.id, refByTxId.get(w.transactionHistoryId) || null);
+        }
+    }
+
+    const raw = await prisma.$queryRawUnsafe(
         'SELECT "entityId", "reason", "reference", "details", "firstSeenAt", "lastSeenAt" FROM "ReconciliationException" ' +
         'WHERE "status" = \'OPEN\' AND "entityType" = $1 AND "entityId" = ANY($2::text[]) ' +
         'ORDER BY "lastSeenAt" DESC',
-        'WITHDRAWAL', withdrawalIds.map(String)
+        'WITHDRAWAL', rows.map((w) => String(w.id))
     );
-    for (const row of rows || []) {
+
+    for (const row of raw || []) {
         const id = Number(row.entityId);
-        const entry = evidence.get(id) || { reasons: [], resolutionOptions: ['ESCALATE'] };
-        entry.reasons.push({
+        const expectedReference = referenceByWithdrawal.get(id) || null;
+        const rowReference = row.reference ? String(row.reference) : null;
+        if (expectedReference) {
+            // The payout's identity is known: only evidence naming it describes
+            // it. A null-reference row cannot be shown to belong here.
+            if (rowReference !== expectedReference) continue;
+        } else if (rowReference) {
+            // No canonical reference of our own, but the evidence names one:
+            // it belongs to some other payout, provably not this one.
+            continue;
+        }
+        const entry = evidence.get(id) || { reasons: [] };
+        const projected = {
             reason: String(row.reason),
             phase: row.details?.phase || null,
-            reference: row.reference || null,
+            reference: rowReference,
             firstSeenAt: row.firstSeenAt,
             lastSeenAt: row.lastSeenAt
-        });
+        };
+        // §1 OPERATOR VISIBILITY. A bookkeeping failure after a transfer POST is
+        // only useful to an operator if they can see WHICH steps landed. Read-only
+        // projection: allowlisted step names and a decision only. Raw database
+        // errors, SQL, payloads, account numbers and beneficiary data stay in the
+        // durable row and are never sent to the review client.
+        if (String(row.reason) === 'PARK_BOOKKEEPING_INCOMPLETE') {
+            const detail = row.details || {};
+            projected.failedSteps = _allowlistedBookkeepingSteps(detail.failedSteps);
+            projected.recordedSteps = _allowlistedBookkeepingSteps(detail.recordedSteps);
+            projected.decision = typeof detail.decision === 'string' ? detail.decision.slice(0, 40) : null;
+        }
+        entry.reasons.push(projected);
         evidence.set(id, entry);
     }
     return evidence;
+}
+
+/**
+ * The actions resolveManualReview accepts, given an eligibility verdict.
+ * ESCALATE is always available; REJECT needs positive proof the provider
+ * never dispatched (mayMove); RESUME additionally needs a real redispatch
+ * path. This is the ONE place the rule lives: resolve gates on it and the
+ * review listing reports it.
+ */
+function _resolutionOptionsFor({ mayMove, resumeBlocked }) {
+    if (!mayMove) return ['ESCALATE'];
+    return resumeBlocked ? ['REJECT', 'ESCALATE'] : ['RESUME', 'REJECT', 'ESCALATE'];
+}
+
+// How many rows' eligibility the listing evaluates at once. Each row is a
+// handful of reads; a bound keeps one listing from taking the whole pool.
+const REVIEW_LISTING_ELIGIBILITY_CONCURRENCY = 5;
+
+/**
+ * Eligibility for every row on a review-listing page, keyed by withdrawal id.
+ * A row whose eligibility cannot be read is left out, so the listing falls
+ * back to ESCALATE for it (fail closed) instead of failing the whole page.
+ */
+async function _reviewEligibilityForListing(prisma, withdrawals) {
+    const out = new Map();
+    const rows = Array.isArray(withdrawals) ? withdrawals : [];
+    let next = 0;
+    async function worker() {
+        while (next < rows.length) {
+            const w = rows[next++];
+            try {
+                const canonical = await _resolveCanonicalWithdrawalTx(prisma, w, { readOnly: true });
+                out.set(w.id, await _reviewEligibility(prisma, w, canonical));
+            } catch (err) {
+                logger.warn({ err, withdrawalId: w.id }, '[getNeedsManualReview] eligibility unavailable; offering ESCALATE only');
+            }
+        }
+    }
+    const workers = Array.from({ length: Math.min(REVIEW_LISTING_ELIGIBILITY_CONCURRENCY, rows.length) }, worker);
+    await Promise.all(workers);
+    return out;
 }
 
 /**
@@ -2516,11 +2792,21 @@ async function _manualReviewParkingEvidence(prisma, withdrawalIds) {
 async function _reviewEligibility(prisma, withdrawal, canonical) {
     const blockers = [];
 
+    // IDENTITY SCOPING. entityId is a bare string with no foreign key, and the
+    // queue is raw SQL: rows survive row deletes, and a reprovisioned or
+    // swept database can hand a fresh withdrawal a numeric id that an older
+    // row already names. Binding another payout's anomaly to THIS withdrawal
+    // would either block a provably-safe reversal or, worse, present the wrong
+    // evidence to an operator. So when the payout's durable reference is known,
+    // only rows naming that reference (or naming none, which is the legacy
+    // shape) may describe it.
+    const canonicalReference = canonical?.txHash ? String(canonical.txHash) : null;
     const withdrawalExceptions = await prisma.$queryRawUnsafe(
         'SELECT "reason", "reference", "details", "lastSeenAt" FROM "ReconciliationException" ' +
         'WHERE "status" = \'OPEN\' AND "entityType" = $1 AND "entityId" = $2 ' +
+        'AND ($3::text IS NULL OR "reference" IS NULL OR "reference" = $3) ' +
         'ORDER BY "lastSeenAt" DESC',
-        'WITHDRAWAL', String(withdrawal.id)
+        'WITHDRAWAL', String(withdrawal.id), canonicalReference
     );
 
     const safeReasons = [];
@@ -2570,10 +2856,43 @@ async function _reviewEligibility(prisma, withdrawal, canonical) {
         }
     }
 
+    // §P1-1 A RESUME NEEDS A DISPATCHER. Setting NEEDS_MANUAL_REVIEW back to
+    // PENDING only re-enters a pipeline that actually selects the row. Two cases
+    // have no such consumer:
+    //   - native-GHS rows: the fiat batch worker deliberately excludes them
+    //     (their amount is a zero-valued USDC mirror), and native GHS is
+    //     dispatched inline at acceptance, so nothing re-runs that gate. RESUME
+    //     would leave the customer's money reserved forever while the operator
+    //     was told the payout "resumed".
+    //   - BANK_DESTINATION_CHANGED: the saved payee no longer matches the
+    //     destination accepted with the quote. Re-running dispatch against the
+    //     NEW payee would silently redirect an accepted payout to an account the
+    //     customer never confirmed, and re-running it against the OLD details is
+    //     impossible (that is what changed). Neither is a redispatch path.
+    // Until a customer-confirmed destination-reconfirmation flow exists, these
+    // are rejected/reversed, never resumed.
+    const resumeBlockers = [];
+    const isNativeGhs = String(withdrawal.settlementCurrency || '') === 'GHS_NATIVE';
+    const destinationChanged = safeReasons.some((r) => r.reason === 'BANK_DESTINATION_CHANGED')
+        || (withdrawalExceptions || []).some((r) => String(r.reason) === 'BANK_DESTINATION_CHANGED');
+    if (isNativeGhs) {
+        resumeBlockers.push('No dispatcher claims native-GHS withdrawals: a resume would re-enter a pipeline that never selects this row.');
+    }
+    if (destinationChanged) {
+        resumeBlockers.push('The accepted destination changed. Re-dispatching would pay an account the customer never confirmed; reject and let the customer create a new withdrawal against the re-validated payee.');
+    }
+
+    const mayMove = blockers.length === 0;
+    const resumeBlocked = resumeBlockers.length > 0;
     return {
-        mayMove: blockers.length === 0,
+        mayMove,
         blockers,
         safeReasons,
+        resumeBlocked,
+        resumeBlockers,
+        // Previously REJECT was listed whenever RESUME was not, including
+        // when mayMove was false and resolve refuses REJECT.
+        resolutionOptions: _resolutionOptionsFor({ mayMove, resumeBlocked }),
         canonicalReference: canonical?.txHash || null,
         canonicalStatus: canonical ? canonical.status : null
     };
@@ -2622,14 +2941,29 @@ exports.resolveManualReview = async (req, res) => {
         const canonical = await _resolveCanonicalWithdrawalTx(prisma, withdrawal);
         const eligibility = await _reviewEligibility(prisma, withdrawal, canonical);
 
-        if (action === 'RESUME' || action === 'REJECT') {
-            if (!eligibility.mayMove) {
-                return res.status(409).json({
-                    success: false,
-                    message: 'Resolution is refused: the backend cannot prove the provider never dispatched this payout. Escalate to the reconciliation authority instead.',
-                    data: { withdrawalId, blockers: eligibility.blockers }
-                });
-            }
+        // The gate is the same option list the review listing reports, so the
+        // listing and this endpoint cannot disagree about what is allowed.
+        const actionAllowed = eligibility.resolutionOptions.includes(action);
+        if (!actionAllowed && !eligibility.mayMove) {
+            return res.status(409).json({
+                success: false,
+                message: 'Resolution is refused: the backend cannot prove the provider never dispatched this payout. Escalate to the reconciliation authority instead.',
+                data: { withdrawalId, blockers: eligibility.blockers, availableActions: eligibility.resolutionOptions }
+            });
+        }
+
+        // §P1-1 RESUME is only honest where a real redispatch path exists.
+        if (!actionAllowed) {
+            return res.status(409).json({
+                success: false,
+                code: 'RESUME_NOT_AVAILABLE',
+                message: 'Resuming is not available for this payout. Reject it to restore the customer\'s funds through the canonical reversal, and the customer can create a new withdrawal once the destination is confirmed.',
+                data: {
+                    withdrawalId,
+                    blockers: eligibility.resumeBlockers,
+                    availableActions: eligibility.resolutionOptions
+                }
+            });
         }
 
         // ── RESUME: provably-undispatched row re-enters the payout pipeline.
@@ -2730,26 +3064,51 @@ exports.resolveManualReview = async (req, res) => {
         if (canonical) {
             let reversed;
             try {
-                reversed = await prisma.$transaction(async (tx) => {
-                    const claimed = await tx.withdrawal.updateMany({
-                        where: { id: withdrawalId, status: 'NEEDS_MANUAL_REVIEW' },
-                        data: { status: 'REJECTED' }
-                    });
-                    if (claimed.count === 0) {
-                        throw new Error('WITHDRAWAL_ALREADY_FINALIZED');
-                    }
-                    const result = await financeService.reverseFiatWithdrawal(prisma, canonical.txHash, {
-                        tx,
+                if (canonical.settlementCurrency === 'GHS_NATIVE') {
+                    // Native GHS: refund the REAL GHS through its own authority
+                    // (the USDC reversal would refund zero). The reversal also
+                    // flips the canonical row FAILED, single-winner.
+                    // §P1-1: no pre-claim. A refusal used to leave this row at
+                    // PENDING (claimable by the dispatcher) while the operator
+                    // was told it "stays in review". The reversal now claims
+                    // NEEDS_MANUAL_REVIEW inside its own transaction, so a
+                    // refusal genuinely leaves the row in review.
+                    reversed = await _reverseCanonicalForAdmin(prisma, {
+                        canonical,
+                        withdrawalId,
                         reason: `manual_review_rejection:${reason}`
                     });
-                    if (!result || result.alreadyReversed) {
-                        throw new Error('WITHDRAWAL_CANONICAL_ALREADY_FINALIZED');
-                    }
-                    return result;
-                });
+                    // See above: the GHS reversal owns the terminal mirror
+                    // status (FAILED), so it is not overwritten here.
+                } else {
+                    reversed = await prisma.$transaction(async (tx) => {
+                        const claimed = await tx.withdrawal.updateMany({
+                            where: { id: withdrawalId, status: 'NEEDS_MANUAL_REVIEW' },
+                            data: { status: 'REJECTED' }
+                        });
+                        if (claimed.count === 0) {
+                            throw new Error('WITHDRAWAL_ALREADY_FINALIZED');
+                        }
+                        const result = await financeService.reverseFiatWithdrawal(prisma, canonical.txHash, {
+                            tx,
+                            reason: `manual_review_rejection:${reason}`
+                        });
+                        if (!result || result.alreadyReversed) {
+                            throw new Error('WITHDRAWAL_CANONICAL_ALREADY_FINALIZED');
+                        }
+                        return result;
+                    });
+                }
             } catch (err) {
                 if (err.message === 'WITHDRAWAL_ALREADY_FINALIZED') {
                     return res.status(409).json({ success: false, message: 'Withdrawal was resolved concurrently — refresh to see its final state.' });
+                }
+                if (err.message === 'NATIVE_GHS_REVERSAL_REFUSED') {
+                    return res.status(409).json({
+                        success: false,
+                        message: 'The GHS payout could not be reversed safely; nothing was refunded and the row stays in review.',
+                        data: { withdrawalId, canonicalStatus: canonical.status, evidence: err.detail || null }
+                    });
                 }
                 if (err.message === 'WITHDRAWAL_CANONICAL_ALREADY_FINALIZED') {
                     return res.status(409).json({ success: false, message: 'The linked withdrawal transaction was finalized concurrently. Refusing to refund twice — please refresh.' });
@@ -2757,7 +3116,7 @@ exports.resolveManualReview = async (req, res) => {
                 throw err;
             }
 
-            await _notifyRejection(req, { withdrawal, withdrawalId, reason, io, emitBalanceUpdate, refundedAmount: reversed.refundedAmount });
+            await _notifyRejection(req, { withdrawal, withdrawalId, reason, io, emitBalanceUpdate, refundedAmount: reversed.refundedAmount, refundedCurrency: reversed.refundedCurrency });
 
             await audit(prisma, {
                 actorId: req.user.id, actorName: req.user.username,

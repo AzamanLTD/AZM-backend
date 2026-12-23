@@ -348,13 +348,17 @@ describeIf('P0-4 — permission delegation ceiling', () => {
         expect(updated.permissions.length).toBe(ALL_PERMISSION_KEYS.length);
     });
 
-    test('preserving an existing grant outside the actor ceiling is allowed; minting it is not', async () => {
+    test('a target holding a grant outside the actor ceiling is not theirs to change; minting it is refused too', async () => {
         // Owner grants the target finance.view (above the manager's ceiling).
         await service.updatePermissions(target.id, businessA.id, ['finance.view'], { actor: { id: ownerUser.id, permissions: ['*'] } });
-        // The manager (no finance.view) resubmits WITH the existing grant
-        // preserved — allowed, nothing new is minted:
-        const kept = await service.updatePermissions(target.id, businessA.id, ['finance.view', 'employees.view'], { actor: managerActor });
-        expect(kept.permissions).toEqual(expect.arrayContaining(['finance.view', 'employees.view']));
+        // The manager (no finance.view) may not manage someone who holds a
+        // right they lack (assertMayManage, as for editing or suspending),
+        // so even resubmitting with the grant preserved is refused, and the
+        // target keeps exactly what the owner set:
+        await expect(service.updatePermissions(target.id, businessA.id, ['finance.view', 'employees.view'], { actor: managerActor }))
+            .rejects.toMatchObject({ code: 'ABOVE_YOUR_AUTHORITY' });
+        const unchanged = await prisma.businessEmployee.findUnique({ where: { id: target.id }, select: { permissions: true } });
+        expect(unchanged.permissions).toEqual(['finance.view']);
         // But ADDING finance.view to a target that lacks it is refused:
         const fresh = await prisma.businessEmployee.create({
             data: { businessProfileId: businessA.id, userId: otherEmployee.id, role: 'STAFF', permissions: [] },
@@ -495,6 +499,18 @@ describeIf('P0-6 — legacy rows and effective permissions agree', () => {
 // ═══════════════════════════════════════════════════════════════════════════
 describeIf('P0-A — creation delegation ceiling', () => {
     const ownerActor = () => ({ id: ownerUser.id, permissions: ['*'] });
+
+    // The limited creator really works at business A (creation now also checks
+    // that the actor belongs to the business they add to).
+    let creatorRow;
+    beforeAll(async () => {
+        creatorRow = await prisma.businessEmployee.create({
+            data: { businessProfileId: businessA.id, userId: employeeUser.id, role: 'STAFF', permissions: ['shifts.view'] },
+        });
+    });
+    afterAll(async () => {
+        if (creatorRow) await prisma.businessEmployee.delete({ where: { id: creatorRow.id } }).catch(() => {});
+    });
     // A realistic limited creator: can create employees, holds the STAFF-level
     // working set, but NOT the full MANAGER template (no finance.*, no
     // employees.terminate, no employees.permissions ...).
@@ -627,20 +643,32 @@ describeIf('P0-A — creation delegation ceiling', () => {
         }
     });
 
-    test('cross-business targets remain impossible (user already employed elsewhere)', async () => {
+    test('a person employed at another business can also be added here (owner decision, 13 Dec 2026)', async () => {
         const target = await mkTarget();
         let employeeId;
+        let addedId;
         try {
             // The target already works for business B.
             const bEmp = await prisma.businessEmployee.create({
                 data: { businessProfileId: businessB.id, userId: target.id, role: 'STAFF', permissions: ['shifts.view'] },
             });
             employeeId = bEmp.id;
+            const added = await service.addEmployee(
+                { businessProfileId: businessA.id, userId: target.id, role: 'STAFF' },
+                { actor: ownerActor() },
+            );
+            addedId = added.id;
+            // Two separate employments, each with its own row and rights.
+            expect(added.businessProfileId).toBe(businessA.id);
+            const rows = await prisma.businessEmployee.findMany({ where: { userId: target.id } });
+            expect(rows.map((r) => r.businessProfileId).sort()).toEqual([businessA.id, businessB.id].sort());
+            // The same business still refuses a second employment of one person.
             await expect(service.addEmployee(
                 { businessProfileId: businessA.id, userId: target.id, role: 'STAFF' },
                 { actor: ownerActor() },
-            )).rejects.toThrow(/already employed at another business/);
+            )).rejects.toThrow(/already an employee of this business/);
         } finally {
+            if (addedId) await prisma.businessEmployee.delete({ where: { id: addedId } }).catch(() => {});
             await cleanupTarget(target, employeeId);
         }
     });

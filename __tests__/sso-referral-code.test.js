@@ -1,0 +1,78 @@
+// =============================================================================
+// POST /api/auth/sso — the sign-up referral (influencer) code.
+//
+// The code was stored as typed, with no check that an influencer holds it,
+// and the app never sent it (its box said "Code applied" and did nothing).
+// Now: the code counts only when an influencer holds it (any letter case),
+// only for a new account, and the answer says whether it was applied.
+// =============================================================================
+
+jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
+let mockApps = [{ name: '[DEFAULT]' }];
+let mockVerify = jest.fn();
+jest.mock('firebase-admin/app', () => ({ getApps: () => mockApps }));
+jest.mock('firebase-admin/auth', () => ({ getAuth: () => ({ verifyIdToken: (...args) => mockVerify(...args) }) }));
+jest.mock('../services/authTokenService', () => ({
+    issueTokenPair: jest.fn(async () => ({ accessToken: 'a', refreshToken: 'r', refreshExpiresAt: new Date('2026-12-01T00:00:00Z') })),
+}));
+
+const PROJECT = 'azaman-app';
+
+function prismaStub({ existingUser = null, influencers = ['KOFI10'] } = {}) {
+    return {
+        user: {
+            findUnique: jest.fn(async () => existingUser),
+            findFirst: jest.fn(async ({ where }) => {
+                const wanted = where.influencerCode && where.influencerCode.equals;
+                const hit = influencers.find((c) => c.toLowerCase() === String(wanted).toLowerCase());
+                return hit ? { influencerCode: hit } : null;
+            }),
+            create: jest.fn(async ({ data }) => ({ id: 'new-user-1', ...data })),
+            update: jest.fn(async ({ data }) => ({ ...existingUser, ...data })),
+        },
+    };
+}
+
+async function signIn(body, prisma) {
+    const saved = { ...process.env };
+    process.env.SSO_EXPECTED_AUD = PROJECT;
+    mockVerify = jest.fn(async () => ({ uid: 'u-1', sub: 'u-1', email: 'new@example.com', name: 'New Person', aud: PROJECT }));
+    try {
+        let controller;
+        jest.isolateModules(() => { controller = require('../controllers/ssoController'); });
+        const res = { statusCode: 200, body: null, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; } };
+        await controller.ssoLogin({ body: { idToken: 'h.p.s', provider: 'google', ...body }, headers: {}, ip: '127.0.0.1', app: { get: () => prisma } }, res);
+        return res;
+    } finally {
+        process.env = saved;
+    }
+}
+
+test("a real influencer's code is applied to a new account, in the influencer's own spelling", async () => {
+    const prisma = prismaStub();
+    const res = await signIn({ referredByCode: '  kofi10 ' }, prisma);
+    expect(res.statusCode).toBe(201);
+    expect(prisma.user.create.mock.calls[0][0].data.referredByCode).toBe('KOFI10');
+    expect(res.body.referral).toEqual({ code: 'KOFI10', applied: true });
+});
+
+test('a code no influencer holds is not stored, and the answer says so', async () => {
+    const prisma = prismaStub();
+    const res = await signIn({ referredByCode: 'MADEUP' }, prisma);
+    expect(res.statusCode).toBe(201);
+    expect(prisma.user.create.mock.calls[0][0].data.referredByCode).toBeUndefined();
+    expect(res.body.referral).toEqual({ code: 'MADEUP', applied: false, reason: 'UNKNOWN_CODE' });
+});
+
+test('an existing account keeps its referrer; the answer says the code is for new accounts', async () => {
+    const prisma = prismaStub({ existingUser: { id: 'u-old', email: 'new@example.com', googleId: 'u-1', referredByCode: null, lastLoginAt: null } });
+    const res = await signIn({ referredByCode: 'KOFI10' }, prisma);
+    expect(res.statusCode).toBe(200);
+    expect(prisma.user.update.mock.calls[0][0].data.referredByCode).toBeUndefined();
+    expect(res.body.referral).toEqual({ code: 'KOFI10', applied: false, reason: 'EXISTING_ACCOUNT' });
+});
+
+test('no code sent, no referral in the answer', async () => {
+    const res = await signIn({}, prismaStub());
+    expect(res.body.referral).toBeUndefined();
+});

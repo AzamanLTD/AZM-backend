@@ -3,8 +3,244 @@
 const crypto = require('crypto');
 const logger = require('../../src/config/logger');
 const { Prisma } = require('@prisma/client');
-const ledger = require('../ledgerService');
-const { computeTaxLinesExact, parseExactDecimal, toWire, toFixed8 } = require('../../utils/exactInvoiceMath');
+const { parseExactDecimal, toFixed8 } = require('../../utils/exactInvoiceMath');
+const priceService = require('../businessPriceService');
+const { readOrderAmount, readOrderLineAmount } = require('../../src/lib/businessOrderCurrency');
+const saleTax = require('./saleTax');
+const { TILL_ORDER_REF_PREFIX, tillOrdersOnly } = require('../../src/lib/tillOrder');
+
+// =============================================================================
+// TILL (POS) SETTLEMENT CONTRACT
+//
+// A till sale is a walk-in CASH sale in cedis. What is true of every sale this
+// service records:
+//   • The order states its currency: BusinessOrder.currency = 'GHS', amountGhs
+//     exact to the pesewa, amountUsdc NULL. The pairing is a database CHECK
+//     (prisma/sql/2026-11-15-business-order-currency-contract.sql).
+//   • Every line is priced from the merchant's own CONFIRMED cedi price
+//     (BusinessPrice, through businessPriceService.resolveEffectiveGhsPrices).
+//     There is no USDC fallback and no conversion: one line without an eligible
+//     cedi price refuses the whole sale (GHS_PRICE_UNAVAILABLE), nothing written.
+//   • Lines carry cedi money in cedi columns (unitPriceGhs / lineTotalGhs), never
+//     in unitPrice / lineTotal, which every reader treats as USDC
+//     (prisma/sql/2026-11-28-business-order-item-currency-contract.sql).
+//   • Tax is every default tax preset of the business, oldest first, on the
+//     cedi subtotal, each line rounded HALF_UP to the pesewa: the same rule as
+//     the dine-in cash close (services/businessOS/saleTax.js). A flat preset in
+//     another currency is returned in `taxLines` as not applied, with the
+//     reason; one with no currency applies in cedis, marked currencyAssumed.
+//   • A walk-in sale belongs to no one: customerId is NULL, so it appears in no
+//     customer's history and unlocks no review. A sale that names a customer is
+//     refused: there is no way yet for the customer to agree to a purchase
+//     being put on their account, and a cashier must not be able to do it.
+//   • Every new sale carries an idempotency key, looked up within the business
+//     only. The database holds it to exactly once per business for walk-in
+//     sales (a partial unique index, installed by the currency overlay).
+//   • The merchant's income is ONE native-GHS ledger row (currency 'GHS', amount
+//     NULL, amountGhs) written in the SAME serializable transaction as the
+//     order, its lines and the stock decrement. They commit together or not at
+//     all.
+//   • Cash goes from the customer's hand to the merchant's drawer. Azaman never
+//     holds it and takes nothing from it: no platform fee, no escrow, no wallet
+//     movement and no profit-log row, exactly as the dine-in cash close.
+//
+// What stays refused:
+//   • AZM and SPLIT, permanently (POS_PAYMENT_METHOD_UNSUPPORTED). AZM is
+//     loyalty value, not a settlement currency: the code that used to be here
+//     debited the CASHIER's personal azmBalance to pay for a CUSTOMER's sale.
+//   • A tip (POS_TIP_UNSUPPORTED). BusinessOrder has no tip column, so a tip
+//     could only be folded into the sale total and booked as the merchant's
+//     sales income, which is not what a tip is.
+//   • A line that selects a variant or add-on (GHS_OPTION_PRICE_UNAVAILABLE).
+//     Option price deltas are USDC numbers with no confirmed cedi counterpart.
+//
+// The contract is a CODE gate and not an environment flag. It is deliberately
+// TWO conditions — `enabled` alone cannot open the till, because a contract
+// with no currency cannot represent a sale. Two more are read from the
+// database on every sale: the owner's switch (GlobalSettings.posCashTillEnabled,
+// off by default) and the cedi line columns, which must exist. Until the
+// release overlay (infra/install-business-currency-overlay.js) has run and the
+// owner has opened the till, a new sale is refused with
+// POS_SETTLEMENT_NOT_ENABLED and nothing is written.
+// =============================================================================
+const POS_SETTLEMENT_CONTRACT = Object.freeze({
+    enabled: true,
+    orderCurrency: 'GHS',
+});
+
+// The only way to pay at the till. Not configuration: adding a method means
+// writing a truthful settlement for it first.
+const POS_SETTLEMENT_METHODS = Object.freeze(['CASH']);
+
+const POS_SETTLEMENT_REFUSAL_CODE = 'POS_SETTLEMENT_NOT_ENABLED';
+const POS_PAYMENT_METHOD_UNSUPPORTED_CODE = 'POS_PAYMENT_METHOD_UNSUPPORTED';
+const POS_VALIDATION_CODE = 'POS_VALIDATION_ERROR';
+const POS_INTERNAL_CODE = 'POS_INTERNAL_ERROR';
+const POS_GHS_PRICE_UNAVAILABLE_CODE = 'GHS_PRICE_UNAVAILABLE';
+const POS_OPTION_PRICE_UNAVAILABLE_CODE = 'GHS_OPTION_PRICE_UNAVAILABLE';
+const POS_TIP_UNSUPPORTED_CODE = 'POS_TIP_UNSUPPORTED';
+const POS_INSUFFICIENT_CASH_CODE = 'POS_INSUFFICIENT_CASH';
+const POS_INSUFFICIENT_STOCK_CODE = 'POS_INSUFFICIENT_STOCK';
+
+/**
+ * A typed, client-safe POS refusal. Carries the status the API must return and,
+ * optionally, `details`: extra client-safe fields for the response body (the
+ * products a refusal is about, the exact amounts of a cash shortfall).
+ */
+class PosOrderError extends Error {
+    constructor(message, code, statusCode, details = null) {
+        super(message);
+        this.name = 'PosOrderError';
+        this.code = code;
+        this.statusCode = statusCode;
+        this.details = details;
+    }
+}
+
+/** A request-shaped problem: the client sent something invalid. */
+class PosOrderValidationError extends PosOrderError {
+    constructor(message) {
+        super(message, POS_VALIDATION_CODE, 400);
+        this.name = 'PosOrderValidationError';
+    }
+}
+
+/** POS settlement is unavailable. NOT a validation error, NOT a success. */
+class PosSettlementNotEnabledError extends PosOrderError {
+    constructor() {
+        super(
+            'POS settlement is not available: this deployment cannot yet record a POS sale in a '
+            + 'truthful order currency. No order was created, no payment was taken and no stock was '
+            + 'moved.',
+            POS_SETTLEMENT_REFUSAL_CODE,
+            422,
+        );
+        this.name = 'PosSettlementNotEnabledError';
+    }
+}
+
+/** AZM is loyalty value, not a settlement currency, and stays unavailable. */
+class PosPaymentMethodUnsupportedError extends PosOrderError {
+    constructor(method) {
+        super(
+            `Payment method ${method} is not supported for POS settlement. AZM is loyalty value, `
+            + 'not a settlement currency, and no AZM wallet, conversion or redemption exists for a '
+            + 'POS sale.',
+            POS_PAYMENT_METHOD_UNSUPPORTED_CODE,
+            422,
+        );
+        this.name = 'PosPaymentMethodUnsupportedError';
+        this.paymentMethod = method;
+    }
+}
+
+/**
+ * At least one line has no confirmed cedi price. The whole sale is refused:
+ * there is no USDC fallback and no conversion, and a sale with one line
+ * silently dropped or priced in another currency would not be the sale the
+ * customer is paying for.
+ */
+class PosGhsPriceUnavailableError extends PosOrderError {
+    constructor(products) {
+        const names = products.map((p) => p.name).join(', ');
+        super(
+            `No confirmed GHS price for: ${names}. Set and confirm a cedi price before selling `
+            + `${products.length === 1 ? 'this item' : 'these items'} at the till. Nothing was recorded.`,
+            POS_GHS_PRICE_UNAVAILABLE_CODE,
+            422,
+            { currency: 'GHS', products },
+        );
+        this.name = 'PosGhsPriceUnavailableError';
+    }
+}
+
+/** A line selects a variant or add-on, which has no confirmed cedi price. */
+class PosOptionPriceUnavailableError extends PosOrderError {
+    constructor(productIds) {
+        super(
+            'Variants and add-ons are not yet priced in GHS, so a till line cannot select them. '
+            + 'Sell the item without options. Nothing was recorded.',
+            POS_OPTION_PRICE_UNAVAILABLE_CODE,
+            422,
+            { currency: 'GHS', productIds },
+        );
+        this.name = 'PosOptionPriceUnavailableError';
+    }
+}
+
+/** A tip cannot be recorded truthfully on a till sale (no tip column). */
+class PosTipUnsupportedError extends PosOrderError {
+    constructor() {
+        super(
+            'A tip cannot be recorded on a till sale: it would be booked as sales income of the '
+            + 'business. Take the sale without a tip. Nothing was recorded.',
+            POS_TIP_UNSUPPORTED_CODE,
+            422,
+            { currency: 'GHS' },
+        );
+        this.name = 'PosTipUnsupportedError';
+    }
+}
+
+/** Cash handed over does not cover the total. Amounts are exact cedi strings. */
+class PosInsufficientCashError extends PosOrderError {
+    constructor({ required, received }) {
+        super('Insufficient cash received.', POS_INSUFFICIENT_CASH_CODE, 400, {
+            currency: 'GHS',
+            required: required.toFixed(2),
+            received: received.toFixed(2),
+            shortBy: required.minus(received).toFixed(2),
+        });
+        this.name = 'PosInsufficientCashError';
+    }
+}
+
+/** Tracked stock (a product's own, or a recipe ingredient's) cannot cover the sale. */
+class PosInsufficientStockError extends PosOrderError {
+    constructor(message, details) {
+        super(message, POS_INSUFFICIENT_STOCK_CODE, 409, details);
+        this.name = 'PosInsufficientStockError';
+    }
+}
+
+const posValidation = (message) => new PosOrderValidationError(message);
+
+// The idempotency key a till sale is identified by: a plain string of visible
+// ASCII, no spaces, 1 to 128 characters (a UUID is 36). Anything else is
+// refused before it reaches a query.
+const IDEMPOTENCY_KEY_MAX_LENGTH = 128;
+const IDEMPOTENCY_KEY_PATTERN = /^[\x21-\x7E]+$/;
+const validIdempotencyKey = (key) => typeof key === 'string'
+    && key.length >= 1 && key.length <= IDEMPOTENCY_KEY_MAX_LENGTH
+    && IDEMPOTENCY_KEY_PATTERN.test(key);
+
+/**
+ * The single response contract for a POS order failure, shared by the canonical
+ * router and the legacy delegation routes.
+ *
+ * Typed POS errors answer with their own status and stable code. Anything else
+ * is an infrastructure/database failure and answers 500 — never 400, because a
+ * broken database is not a client mistake — with no message, stack or secret
+ * from the underlying error.
+ */
+function applyPosErrorResponse(res, err) {
+    if (err instanceof PosOrderError) {
+        // `details` first: it can add fields but never restate the envelope.
+        const body = { ...(err.details || {}), success: false, code: err.code, message: err.message };
+        if (err.code === POS_SETTLEMENT_REFUSAL_CODE) {
+            body.settlement = { available: false, currency: null };
+        }
+        return res.status(err.statusCode).json(body);
+    }
+    logger.error({ err: err && err.message, code: err && err.code }, '[POS] unexpected order failure');
+    return res.status(500).json({
+        success: false,
+        code: POS_INTERNAL_CODE,
+        message: 'POS order could not be processed.',
+    });
+}
+
+const isPosOrderError = (err) => err instanceof PosOrderError;
 
 const SERIALIZABLE_RETRY_LIMIT = 3;
 const SERIALIZABLE_BACKOFF_MS = 10;
@@ -18,20 +254,85 @@ const waitForRetry = (attempt) => new Promise((resolve) => setTimeout(resolve, S
 const parsePosMoney = (value, field) => {
     if (value === null || value === undefined || value === '') return new Prisma.Decimal(0);
     if (typeof value === 'string' && value !== value.trim()) {
-        throw new Error(`${field}: whitespace-padded values are rejected.`);
+        throw posValidation(`${field}: whitespace-padded values are rejected.`);
     }
     try {
         return parseExactDecimal(value, field);
     } catch (e) {
-        throw new Error(`${field} must be a finite non-negative exact decimal (<= 8 decimals, no exponent, no padding).`);
+        throw posValidation(`${field} must be a finite non-negative exact decimal (<= 8 decimals, no exponent, no padding).`);
     }
 };
+
+// The pesewa is the smallest unit of a cedi sale. This is the ONE rounding in
+// the till's money path, applied to the tax and nowhere else: prices are
+// already exact 2dp and the cash handed over is refused if it is not.
+const GHS_DP = 2;
+const toPesewaExact = (dec) => new Prisma.Decimal(dec).toDecimalPlaces(GHS_DP, Prisma.Decimal.ROUND_HALF_UP);
+
+// A till line is a product and a quantity. A line that names a variant or an
+// add-on asks for a price the catalogue cannot state in cedis yet.
+const OPTION_FIELDS = Object.freeze(['variant', 'variants', 'selection', 'modifiers', 'modifierGroups', 'options', 'addOns']);
+const carriesSelection = (value) => {
+    if (value === null || value === undefined || value === '' || value === false) return false;
+    if (Array.isArray(value)) return value.length > 0;
+    if (typeof value === 'object') return Object.keys(value).length > 0;
+    return true;
+};
+const selectsOptions = (item) => OPTION_FIELDS.some((field) => carriesSelection(item[field]));
+
+// The cedi line columns are created by the release overlay, not by this code.
+// Once seen they are never looked for again: a release only adds them.
+const CEDI_LINE_SCHEMA_PROBE = `SELECT COUNT(*)::int AS n FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'BusinessOrderItem'
+      AND (column_name IN ('unitPriceGhs', 'lineTotalGhs')
+           OR (column_name IN ('unitPrice', 'lineTotal') AND is_nullable = 'YES'))`;
+const CEDI_LINE_SCHEMA_COLUMNS = 4;
+let cediLineSchemaSeen = false;
+
+async function cediLineSchemaInstalled(client) {
+    if (cediLineSchemaSeen) return true;
+    // A client that cannot be asked cannot vouch for the schema: fail closed.
+    if (typeof client?.$queryRawUnsafe !== 'function') return false;
+    const rows = await client.$queryRawUnsafe(CEDI_LINE_SCHEMA_PROBE);
+    // A column count, not money.
+    if (Number(rows?.[0]?.n ?? 0) === CEDI_LINE_SCHEMA_COLUMNS) cediLineSchemaSeen = true;
+    return cediLineSchemaSeen;
+}
+
+const settlementContractOpen = () => POS_SETTLEMENT_CONTRACT.enabled === true
+    && typeof POS_SETTLEMENT_CONTRACT.orderCurrency === 'string'
+    && POS_SETTLEMENT_CONTRACT.orderCurrency.length > 0;
+
+// The owner's switch for the till: GlobalSettings.posCashTillEnabled, off by
+// default and, like every money rollout flag, with no writer in this API. It
+// is read on every sale, so the till can be closed while the service runs.
+// Anything that cannot answer (no settings row, the column not installed
+// yet, an error) means closed.
+async function tillOpenedByOwner(client) {
+    if (typeof client?.globalSettings?.findUnique !== 'function') return false;
+    try {
+        const settings = await client.globalSettings.findUnique({ where: { id: 1 }, select: { posCashTillEnabled: true } });
+        return settings?.posCashTillEnabled === true;
+    } catch {
+        return false;
+    }
+}
+
+/** The till takes a new sale only when the contract, the owner and the schema all say so. */
+async function tillOpen(client) {
+    return settlementContractOpen()
+        && await tillOpenedByOwner(client)
+        && await cediLineSchemaInstalled(client);
+}
 
 function buildIdempotencyFingerprint({ businessProfileId, actorId, normalizedItems, paymentMethod, cash, requestedAzm, source, locationId, tableId, requestedCustomerId, tipAmount }) {
     // r39/P0 — money fields enter the fingerprint as their EXACT 8dp decimal
     // string forms, so one idempotency key can never be replayed against a
     // value that differs in the 7th/8th decimal (a lossy Number/float64 JSON
     // encoding would hide exactly that difference).
+    // The fingerprint is unchanged by the cedi contract on purpose: the request
+    // carries no currency (the contract decides it), and a sale committed
+    // before the contract must still replay under its stored fingerprint.
     const canonical = {
         businessProfileId: String(businessProfileId),
         actorId: Number(actorId),
@@ -53,209 +354,402 @@ function buildIdempotencyFingerprint({ businessProfileId, actorId, normalizedIte
 class PosOrderService {
     constructor(prisma) { this.prisma = prisma; }
 
+    /**
+     * Whether the till can record a sale right now, and in what. This is what
+     * a client asks instead of assuming: `available` is false while the
+     * contract is closed OR the cedi line columns have not been installed, and
+     * then no currency and no method is offered.
+     */
+    async getSettlement() {
+        const open = await tillOpen(this.prisma);
+        return open
+            ? { available: true, currency: POS_SETTLEMENT_CONTRACT.orderCurrency, methods: [...POS_SETTLEMENT_METHODS] }
+            : { available: false, currency: null, methods: [] };
+    }
+
     async createOrder(args) {
         const {
             businessProfileId, actorId, items, paymentMethod = 'CASH', cashGiven,
             azmAmount, idempotencyKey, source, locationId, tableId, customerId,
             tipAmount,
         } = args;
-        if (!businessProfileId) throw new Error('Business context required.');
-        if (!actorId) throw new Error('Authentication required.');
-        if (!Array.isArray(items) || items.length === 0) throw new Error('Items are required.');
+        if (!businessProfileId) throw posValidation('Business context required.');
+        if (!actorId) throw posValidation('Authentication required.');
+        if (!Array.isArray(items) || items.length === 0) throw posValidation('Items are required.');
 
         const pm = String(paymentMethod || 'CASH').toUpperCase();
-        if (!['CASH', 'AZM', 'SPLIT'].includes(pm)) throw new Error(`Invalid payment method: ${pm}`);
+        if (!['CASH', 'AZM', 'SPLIT'].includes(pm)) throw posValidation(`Invalid payment method: ${pm}`);
+        if (items.some((item) => !item || typeof item !== 'object')) throw posValidation('Each item requires a valid productId and integer quantity from 1 to 50.');
         const normalizedItems = items.map((item) => ({ productId: item.productId, quantity: Number(item.qty ?? item.quantity ?? 1) }));
         for (const item of normalizedItems) {
-            if (!item.productId || !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 50) throw new Error('Each item requires a valid productId and integer quantity from 1 to 50.');
+            if (!item.productId || !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 50) throw posValidation('Each item requires a valid productId and integer quantity from 1 to 50.');
         }
         // r39/P0 — EXACT MONEY: cash/AZM/tip enter as Prisma.Decimal through
         // the strict parser and NEVER round-trip through JS float arithmetic.
         const cash = parsePosMoney(cashGiven || 0, 'cashGiven');
         const requestedAzm = parsePosMoney(azmAmount || 0, 'azmAmount');
-        // r32/I: tips are accepted ONLY through this validated path — a
-        // non-negative, bounded amount that joins the fingerprint so one
-        // idempotency key can never be replayed with a different tip.
-        // The exact-decimal strictness is r39/P0; the DOMAIN error message
-        // is pinned client contract ('Invalid tip amount.') and unchanged.
+        // r32/I: a tip is still PARSED through this validated path — bounded,
+        // non-negative, part of the fingerprint — so a malformed tip answers
+        // 'Invalid tip amount.' (pinned client contract) and a sale committed
+        // with a tip before the cedi contract still replays under its key. A
+        // NEW cedi sale with a tip is refused further down.
         let tip;
         try {
             tip = parsePosMoney(tipAmount || 0, 'tipAmount');
-            if (tip.gt(new Prisma.Decimal(10000))) throw new Error('Invalid tip amount.');
+            if (tip.gt(new Prisma.Decimal(10000))) throw posValidation('Invalid tip amount.');
         } catch (e) {
-            throw new Error('Invalid tip amount.');
+            throw posValidation('Invalid tip amount.');
         }
 
         const requestedCustomerId = customerId == null ? null : Number(customerId);
-        if (requestedCustomerId != null && (!Number.isInteger(requestedCustomerId) || requestedCustomerId < 1)) throw new Error('Invalid customerId.');
+        if (requestedCustomerId != null && (!Number.isInteger(requestedCustomerId) || requestedCustomerId < 1)) throw posValidation('Invalid customerId.');
+        // A key that is sent must be a plain one before it reaches any query.
+        // A NEW sale without one is refused further down; a request that names
+        // one may still be the replay of a committed sale.
+        if (idempotencyKey !== undefined && idempotencyKey !== null && !validIdempotencyKey(idempotencyKey)) {
+            throw posValidation(`idempotencyKey must be a string of 1 to ${IDEMPOTENCY_KEY_MAX_LENGTH} visible characters, with no spaces.`);
+        }
         const idempotencyFingerprint = idempotencyKey
             ? buildIdempotencyFingerprint({
                 businessProfileId, actorId, normalizedItems, paymentMethod: pm,
                 cash, requestedAzm, source, locationId, tableId, requestedCustomerId, tipAmount: tip,
             })
             : null;
+        // (1) COMMITTED-ORDER REPLAY RUNS FIRST. A cashier recovering the result
+        // of a sale that is already committed must get that sale back, whatever
+        // has changed since (the catalogue, a price, the contract itself). It is
+        // decided purely on the durable order row.
         const existing = await this._findIdempotentOrder(businessProfileId, idempotencyKey, idempotencyFingerprint);
-        if (existing) return { order: existing, duplicate: true, computedSubtotal: null, computedTax: null, computedGrand: toWire(existing.amountUsdc || 0), change: toWire(existing.cashChange || 0) };
+        if (existing) return this._replayResult(existing);
 
-        const orderRef = `POS-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+        // (2) AZM/SPLIT are permanently unsupported, not merely gated: there is
+        // no AZM settlement currency and no AZM wallet to pay from.
+        if (pm !== 'CASH') throw new PosPaymentMethodUnsupportedError(pm);
+
+        // (3) SETTLEMENT GATE — before inventory, order, ledger or any other
+        // side effect. See POS_SETTLEMENT_CONTRACT.
+        const racedCommitted = await this._refuseNewSettlement({ businessProfileId, idempotencyKey, idempotencyFingerprint });
+        if (racedCommitted) return this._replayResult(racedCommitted);
+
+        // (4) WHAT A NEW CEDI CASH SALE CANNOT CARRY. Each is refused outright
+        // rather than dropped from the sale without the cashier knowing.
+        if (!tip.isZero()) throw new PosTipUnsupportedError();
+        const optioned = items.filter(selectsOptions);
+        if (optioned.length > 0) throw new PosOptionPriceUnavailableError([...new Set(optioned.map((item) => String(item.productId)))]);
+        // Sub-pesewa cash does not exist in a drawer. Postgres would round it to
+        // the column scale silently, so it is refused here, where it is still exact.
+        if (cash.decimalPlaces() > GHS_DP) throw posValidation('cashGiven must be a cedi amount with at most 2 decimal places.');
+        // A walk-in sale belongs to no one. Naming a customer would put a
+        // purchase on their account (their order history, a "verified
+        // purchase" review) without them agreeing to it, so it is refused until
+        // a customer-consent flow exists.
+        if (requestedCustomerId != null) {
+            throw posValidation('A till sale cannot be put on a customer\'s account yet. Ring it up as a walk-in sale, without customerId. Nothing was recorded.');
+        }
+        // Exactly once needs a key: without one, a retried request is a second sale.
+        if (!idempotencyKey) throw posValidation('idempotencyKey is required for a till sale. Nothing was recorded.');
+
+        const currency = POS_SETTLEMENT_CONTRACT.orderCurrency;
+        // The prefix is what marks a till sale everywhere else (src/lib/tillOrder.js).
+        const orderRef = `${TILL_ORDER_REF_PREFIX}${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
         for (let attempt = 0; attempt < SERIALIZABLE_RETRY_LIMIT; attempt += 1) {
             try {
                 const result = await this.prisma.$transaction(async (tx) => {
-                    if (idempotencyKey) {
-                        const txExisting = await this._findIdempotentOrder(businessProfileId, idempotencyKey, idempotencyFingerprint, tx);
-                        if (txExisting) return { order: txExisting, duplicate: true };
-                    }
+                    const txExisting = await this._findIdempotentOrder(businessProfileId, idempotencyKey, idempotencyFingerprint, tx);
+                    if (txExisting) return { order: txExisting, duplicate: true };
                     await this._validateOrderContext(tx, businessProfileId, locationId, tableId);
+                    // Cedi prices, read at transaction time. Throws — and so
+                    // rolls back with nothing written — if any line has none.
                     const computed = await this._priceItems(tx, businessProfileId, normalizedItems, locationId);
                     const taxResult = await this._computeTax(tx, businessProfileId, computed.subtotal);
-                    const computedTax = taxResult.taxTotal;
-                    const computedGrand = computed.subtotal.plus(computedTax).plus(tip);
+                    // A cedi sale settles to the pesewa. The subtotal is exact
+                    // 2dp already (2dp prices x integer quantities); each tax
+                    // line is rounded HALF_UP to the pesewa and the tax is their
+                    // sum (already 2dp: the quantization below changes nothing),
+                    // so the order, the ledger row and the receipt can never
+                    // differ by a fraction.
+                    const computedTax = toPesewaExact(taxResult.taxTotal);
+                    const computedGrand = computed.subtotal.plus(computedTax);
 
                     // r39/P0 — ALL comparisons/settlement arithmetic run on
-                    // Prisma.Decimal. The 7th/8th-decimal boundaries below are
-                    // exact: a cash value of grand - 1e-8 is insufficient,
-                    // grand exactly is sufficient.
-                    let azmPortion = new Prisma.Decimal(0);
-                    let cashChange = new Prisma.Decimal(0);
-                    if (pm === 'CASH') {
-                        if (cash.lt(computedGrand)) throw new Error('Insufficient cash received.');
-                        cashChange = cash.minus(computedGrand);
-                    } else if (pm === 'AZM') {
-                        azmPortion = computedGrand;
-                    } else {
-                        azmPortion = requestedAzm;
-                        if (azmPortion.lte(new Prisma.Decimal(0)) || azmPortion.gt(computedGrand)) throw new Error('Invalid AZM portion.');
-                        if (cash.plus(azmPortion).lt(computedGrand)) throw new Error('Insufficient payment (cash + AZM).');
-                        const cashOwed = computedGrand.minus(azmPortion);
-                        cashChange = cash.gt(cashOwed) ? cash.minus(cashOwed) : new Prisma.Decimal(0);
-                    }
+                    // Prisma.Decimal. The boundary is exact: cash one pesewa
+                    // short is insufficient, cash equal to the total is
+                    // sufficient and gives zero change.
+                    if (cash.lt(computedGrand)) throw new PosInsufficientCashError({ required: computedGrand, received: cash });
+                    const cashChange = cash.minus(computedGrand);
 
                     await this._consumeInventory(tx, businessProfileId, computed.items);
-                    if (azmPortion.gt(new Prisma.Decimal(0))) {
-                        const debit = await tx.user.updateMany({ where: { id: actorId, azmBalance: { gte: azmPortion } }, data: { azmBalance: { decrement: azmPortion } } });
-                        if (debit.count !== 1) throw new Error('Insufficient AZM balance.');
-                        const userAfterDebit = await tx.user.findUnique({ where: { id: actorId }, select: { azmBalance: true } });
-                        await tx.azmSpendLog.create({ data: { userId: actorId, amount: azmPortion, reason: `POS order (${source || 'POS'})`, source: 'POS_SALE', balanceAfter: userAfterDebit?.azmBalance ?? new Prisma.Decimal(0), metadata: { orderRef, businessProfileId } } });
-                    }
 
-                    const effectiveCustomerId = pm === 'CASH' ? (requestedCustomerId || actorId) : actorId;
-                    if (pm === 'CASH' && requestedCustomerId) {
-                        const customer = await tx.user.findUnique({ where: { id: requestedCustomerId }, select: { id: true } });
-                        if (!customer) throw new Error('Customer not found.');
-                    }
+                    // A walk-in sale is recorded against no one: customerId is
+                    // NULL. It used to be the cashier who rang it up, which put
+                    // the sale in the cashier's own order history and let them
+                    // post a "verified purchase" review of their own business.
+                    // cashReceived / cashChange carry no currency of their own:
+                    // they are in the ORDER's currency, so on this GHS order they
+                    // are cedis, exact to the pesewa (see readOrderCash in
+                    // src/lib/businessOrderCurrency.js). Zero change is stored as
+                    // 0.00, not NULL: "no change was due" is a fact about the
+                    // sale, not a missing value.
                     const order = await tx.businessOrder.create({ data: {
-                        businessProfileId, customerId: effectiveCustomerId, status: 'COMPLETED', orderRef,
-                        title: `POS Sale (${pm})`, amountUsdc: computedGrand, paymentMethod: pm, idempotencyKey,
-                        cashReceived: cash.isZero() ? null : cash, cashChange: cashChange.isZero() ? null : cashChange, completedAt: new Date(),
+                        businessProfileId, customerId: null, status: 'COMPLETED', orderRef,
+                        title: `POS Sale (${pm})`,
+                        currency, amountGhs: computedGrand, amountUsdc: null,
+                        paymentMethod: pm, idempotencyKey,
+                        cashReceived: cash, cashChange, completedAt: new Date(),
                     } });
-                    if (tx.businessOrderItem?.createMany) await tx.businessOrderItem.createMany({ data: computed.items.map((item) => ({ orderId: order.id, productId: item.productId, name: item.name, unitPrice: item.unitPrice, quantity: item.quantity, lineTotal: item.lineTotal })) });
+                    // Cedi lines in the cedi columns; the USDC line columns stay
+                    // NULL (ck_businessorderitem_currency_shape).
+                    await tx.businessOrderItem.createMany({ data: computed.items.map((item) => ({
+                        orderId: order.id, productId: item.productId, name: item.name, quantity: item.quantity,
+                        unitPrice: null, lineTotal: null,
+                        unitPriceGhs: item.unitPriceGhs, lineTotalGhs: item.lineTotalGhs,
+                    })) });
+                    // The financial record commits WITH the order or not at all.
+                    // Native GHS income carries NO USDC amount: `amount` stays
+                    // NULL and the cedi figure goes to its own column
+                    // (ck_businessledgerentry_currency_shape). The whole total is
+                    // the merchant's: Azaman takes no fee on cash it never holds.
                     await tx.businessLedgerEntry.create({ data: {
-                        businessProfileId, type: 'INCOME', category: 'SALES', description: `POS Sale (${orderRef} - ${pm})`, amount: computedGrand,
+                        businessProfileId, type: 'INCOME', category: 'SALES', description: `POS Sale (${orderRef} - ${pm})`,
+                        currency, amount: null, amountGhs: computedGrand,
                         sourceType: 'POS_SALE', sourceId: order.id,
                         metadata: {
-                            orderRef, paymentMethod: pm, subtotal: toFixed8(computed.subtotal), tax: toFixed8(computedTax), tipAmount: toFixed8(tip),
-                            taxLines: taxResult.taxLines.map((l) => ({ name: l.name, type: l.type, value: l.value.toString(), computedAmount: toFixed8(l.computedAmount) })),
-                            items: normalizedItems.length, locationId, tableId, azmPortion: toFixed8(azmPortion),
+                            orderRef, paymentMethod: pm, currency, source: source ?? null,
+                            subtotal: computed.subtotal.toFixed(GHS_DP), tax: computedTax.toFixed(GHS_DP),
+                            taxLines: saleTax.appliedLinesForLedger(taxResult.lines),
+                            ...(taxResult.lines.some((l) => !l.applied) ? { taxLinesNotApplied: saleTax.notAppliedLinesForLedger(taxResult.lines) } : {}),
+                            cashReceived: cash.toFixed(GHS_DP), cashChange: cashChange.toFixed(GHS_DP),
+                            items: normalizedItems.length, locationId, tableId,
+                            // The products whose counted stock this sale took
+                            // (_consumeInventory); the rest are not counted.
+                            stockTakenFor: [...new Set(computed.items.filter((i) => i.trackedStockQty != null).map((i) => i.productId))],
                             ...(idempotencyFingerprint ? { posIdempotencyFingerprint: idempotencyFingerprint } : {}),
                         },
                     } });
-                    return { order, duplicate: false, computedSubtotal: computed.subtotal, computedTax, computedGrand, change: cashChange };
+                    return { order, duplicate: false, lines: computed.items, taxLines: taxResult.lines, computedSubtotal: computed.subtotal, computedTax, computedGrand, change: cashChange };
                 }, { isolationLevel: 'Serializable' });
                 logger.info({ businessProfileId, actorId, orderId: result.order.id, duplicate: result.duplicate }, '[POS] order settled atomically');
-                if (result.duplicate) return { ...result, computedSubtotal: null, computedTax: null, computedGrand: toWire(result.order.amountUsdc || 0), change: toWire(result.order.cashChange || 0) };
-                // Wire serialization ONLY at the response boundary: the
-                // internal authority stays Decimal end-to-end.
+                if (result.duplicate) return this._replayResult(result.order);
+                // Wire serialization ONLY at the response boundary: the internal
+                // authority stays Decimal end-to-end, and every money value
+                // leaves as an exact decimal string in `currency`.
                 return {
-                    ...result,
-                    computedSubtotal: toWire(result.computedSubtotal),
-                    computedTax: toWire(result.computedTax),
-                    computedGrand: toWire(result.computedGrand),
-                    change: toWire(result.change),
+                    order: result.order,
+                    duplicate: false,
+                    currency,
+                    computedSubtotal: result.computedSubtotal.toFixed(GHS_DP),
+                    computedTax: result.computedTax.toFixed(GHS_DP),
+                    computedGrand: result.computedGrand.toFixed(GHS_DP),
+                    change: result.change.toFixed(GHS_DP),
+                    // Every default preset, applied or not: one that was not
+                    // applied says why, so no tax is left out silently.
+                    taxLines: saleTax.taxLinesForResponse(result.taxLines, currency),
+                    lines: result.lines.map((line) => ({
+                        productId: line.productId,
+                        name: line.name,
+                        quantity: line.quantity,
+                        unitPrice: line.unitPriceGhs.toFixed(GHS_DP),
+                        lineTotal: line.lineTotalGhs.toFixed(GHS_DP),
+                    })),
                 };
             } catch (error) {
                 if (error?.code === 'P2002' && idempotencyKey) {
                     const replay = await this._findIdempotentOrder(businessProfileId, idempotencyKey, idempotencyFingerprint);
-                    if (replay) return { order: replay, duplicate: true, computedSubtotal: null, computedTax: null, computedGrand: toWire(replay.amountUsdc || 0), change: toWire(replay.cashChange || 0) };
+                    if (replay) return this._replayResult(replay);
                 }
                 if (!isSerializableConflict(error) || attempt === SERIALIZABLE_RETRY_LIMIT - 1) throw error;
                 await waitForRetry(attempt);
             }
         }
-        throw new Error('Could not settle POS order after retries.');
+        throw posValidation('Could not settle POS order after retries.');
     }
 
+    /**
+     * The answer for a sale that is ALREADY COMMITTED, rebuilt from durable rows
+     * only: the order (its own currency and amount, through the one sanctioned
+     * reader), its ledger row (the subtotal and tax the sale was recorded with)
+     * and its lines. It never reprices and never reads the catalogue.
+     *
+     * Every money value is an exact decimal string in `currency`: 2dp for a GHS
+     * sale, 8dp for a sale committed in USDC before the cedi contract. The
+     * earlier code reported `amountUsdc || 0` here, which is 0 for a GHS sale.
+     */
+    async _replayResult(order, client = this.prisma) {
+        const money = readOrderAmount(order);
+        const dp = money.currency === 'GHS' ? GHS_DP : 8;
+        const exact = (value) => new Prisma.Decimal(String(value)).toFixed(dp);
+        const exactOrNull = (value) => (value === null || value === undefined ? null : exact(value));
+
+        let recorded = {};
+        if (client.businessLedgerEntry?.findFirst) {
+            const entry = await client.businessLedgerEntry.findFirst({
+                where: { sourceType: 'POS_SALE', sourceId: order.id, reversalOfId: null },
+                select: { metadata: true },
+            });
+            recorded = entry?.metadata || {};
+        }
+        let lines = [];
+        if (client.businessOrderItem?.findMany) {
+            const items = await client.businessOrderItem.findMany({
+                where: { orderId: order.id },
+                orderBy: [{ createdAt: 'asc' }, { name: 'asc' }, { id: 'asc' }],
+            });
+            lines = items.map((item) => {
+                const line = readOrderLineAmount(order, item);
+                return { productId: item.productId, name: item.name, quantity: item.quantity, unitPrice: line.unitPrice, lineTotal: line.lineTotal };
+            });
+        }
+        return {
+            order,
+            duplicate: true,
+            currency: money.currency,
+            computedSubtotal: exactOrNull(recorded.subtotal),
+            computedTax: exactOrNull(recorded.tax),
+            computedGrand: exact(money.currency === 'GHS' ? order.amountGhs : order.amountUsdc),
+            // No change recorded reads as none given, as it always has.
+            change: exact(order.cashChange ?? 0),
+            // As recorded with the sale; null for a sale that recorded none.
+            taxLines: saleTax.taxLinesFromLedger(recorded, money.currency),
+            lines,
+        };
+    }
+
+    /**
+     * Decide whether a NEW POS settlement may be created.
+     *
+     * Returns null when it may: the contract is open AND the cedi line columns
+     * are installed. Otherwise it returns a COMMITTED order only in the narrow
+     * race where another writer committed the same idempotency identity between
+     * the replay lookup above and this call, so that recovery still wins over
+     * the refusal; failing that it throws the typed refusal and the caller has
+     * written nothing: no order, no ledger entry, no stock movement and no
+     * idempotency claim — this service deduplicates on the durable order row,
+     * so a refused attempt leaves nothing behind that could look committed or
+     * in progress.
+     */
+    async _refuseNewSettlement({ businessProfileId, idempotencyKey, idempotencyFingerprint }) {
+        if (await tillOpen(this.prisma)) {
+            return null;
+        }
+        if (idempotencyKey) {
+            const committedMeanwhile = await this._findIdempotentOrder(businessProfileId, idempotencyKey, idempotencyFingerprint);
+            if (committedMeanwhile) return committedMeanwhile;
+        }
+        throw new PosSettlementNotEnabledError();
+    }
+
+    /**
+     * Tax on the cedi subtotal: every default preset of the business, oldest
+     * first, through the exact tax authority (services/businessOS/saleTax.js).
+     * A flat preset stated in another currency is returned as not applied,
+     * with the reason; one with no currency applies in cedis, marked
+     * currencyAssumed. Each applied line is already rounded to the pesewa. A client with
+     * no BusinessTaxPreset model (unit and compatibility adapters) has no
+     * configured tax; a real Prisma transaction always has it.
+     */
     async _computeTax(tx, businessProfileId, subtotal) {
-        // Real Prisma transactions always expose BusinessTaxPreset. Keep unit
-        // and compatibility adapters that predate the model usable by treating
-        // an absent model delegate as "no configured tax" rather than crashing.
-        // r39/P0: the subtotal is a Prisma.Decimal and the computation runs
-        // through the exact tax authority — no float path at all.
-        const taxPreset = tx.businessTaxPreset;
-        if (!taxPreset?.findFirst) return computeTaxLinesExact([], subtotal);
-        const defaultPreset = await taxPreset.findFirst({
-            where: { businessProfileId, isDefault: true },
-            orderBy: { createdAt: 'asc' },
-            select: { name: true, type: true, value: true },
-        });
-        return computeTaxLinesExact(defaultPreset ? [defaultPreset] : [], subtotal);
+        return saleTax.computeDefaultSaleTax(tx, businessProfileId, subtotal, POS_SETTLEMENT_CONTRACT.orderCurrency);
     }
 
+    /**
+     * The committed TILL sale this business already recorded under this key,
+     * or null. Looked up within the business only: a key another business
+     * used is its own and decides nothing here. (It was looked up across every
+     * business, so another business using the same key refused this sale for
+     * good.) And among till sales only (orderRef 'POS-', src/lib/tillOrder.js):
+     * a storefront order that happens to carry the same key is not this sale
+     * and is never replayed as one.
+     */
     async _findIdempotentOrder(businessProfileId, idempotencyKey, fingerprint = null, client = this.prisma) {
-        if (!idempotencyKey) return null;
-        const existing = await client.businessOrder.findFirst({ where: { idempotencyKey } });
+        if (!idempotencyKey || !businessProfileId) return null;
+        const existing = await client.businessOrder.findFirst({
+            where: { businessProfileId, idempotencyKey, ...tillOrdersOnly() },
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        });
         if (!existing) return null;
-        if (existing.businessProfileId !== businessProfileId) throw new Error('Idempotency key already belongs to another business.');
         if (fingerprint && client.businessLedgerEntry?.findFirst) {
-            const ledger = await client.businessLedgerEntry.findFirst({ where: { sourceType: 'POS_SALE', sourceId: existing.id }, select: { metadata: true } });
+            // The sale's own row, never a reversal of it: a reversal shares the
+            // source but carries no fingerprint, and reading it instead would
+            // let the key be reused for a different request.
+            const ledger = await client.businessLedgerEntry.findFirst({ where: { sourceType: 'POS_SALE', sourceId: existing.id, reversalOfId: null }, select: { metadata: true } });
             const storedFingerprint = ledger?.metadata?.posIdempotencyFingerprint;
-            if (storedFingerprint && storedFingerprint !== fingerprint) throw new Error('Idempotency key already used for a different POS request.');
+            if (storedFingerprint && storedFingerprint !== fingerprint) throw posValidation('Idempotency key already used for a different POS request.');
         }
         return existing;
     }
 
     async _validateOrderContext(tx, businessProfileId, locationId, tableId) {
-        if (tableId && !locationId) throw new Error('tableId requires locationId.');
+        if (tableId && !locationId) throw posValidation('tableId requires locationId.');
         if (locationId) {
             const location = await tx.businessLocation.findFirst({ where: { id: locationId, businessProfileId, isActive: true }, select: { id: true } });
-            if (!location) throw new Error('Invalid or inactive business location.');
+            if (!location) throw posValidation('Invalid or inactive business location.');
         }
         if (tableId) {
             const table = await tx.businessTable.findFirst({ where: { id: tableId, locationId, isActive: true }, select: { id: true } });
-            if (!table) throw new Error('Invalid or inactive business table for location.');
+            if (!table) throw posValidation('Invalid or inactive business table for location.');
         }
     }
 
+    /**
+     * Price every line IN CEDIS from the merchant's confirmed cedi price.
+     *
+     * The catalogue scoping is unchanged (the business's own active, available
+     * products; global ones, plus the branch's when a location is given). The
+     * product's USDC price is not even selected: nothing here could fall back to
+     * it or convert it. The resolver (businessPriceService) is the single
+     * eligibility authority — confirmed by the business or an admin, current,
+     * not future-dated, unambiguous — and a product it does not resolve has no
+     * cedi price as far as the till is concerned.
+     *
+     * All-or-nothing: if any line has no eligible cedi price the call throws
+     * GHS_PRICE_UNAVAILABLE naming every such product, so the caller's
+     * transaction rolls back with nothing written.
+     */
     async _priceItems(tx, businessProfileId, items, locationId) {
-        // r39/P0 — catalog prices enter financial arithmetic AS DECIMAL and
-        // the subtotal/line totals are exact decimal sums/products. No Number()
-        // conversion, no float multiplication, no rounding.
-        let subtotal = new Prisma.Decimal(0);
-        const priced = [];
+        const found = [];
         for (const item of items) {
             const where = { id: item.productId, businessProfileId, isActive: true, isAvailable: true };
             if (locationId) where.OR = [{ locationId: null }, { locationId }];
             else where.locationId = null;
-            const product = await tx.businessProduct.findFirst({ where, select: { id: true, name: true, priceUsdc: true, stockQty: true } });
+            const product = await tx.businessProduct.findFirst({ where, select: { id: true, name: true, stockQty: true } });
             if (!product) {
-                throw new Error(locationId ? `Invalid, unavailable, or out-of-location product: ${item.productId}` : `Invalid or unavailable global product: ${item.productId}`);
+                throw posValidation(locationId ? `Invalid, unavailable, or out-of-location product: ${item.productId}` : `Invalid or unavailable global product: ${item.productId}`);
             }
-            const price = new Prisma.Decimal(product.priceUsdc);
-            if (!price.isFinite() || !price.isPositive() || price.decimalPlaces() > 8) {
-                throw new Error(`Invalid catalog price for product: ${product.name}`);
-            }
-            // quantity is a validated integer — price × qty is exact at 8dp.
-            const lineTotal = price.times(item.quantity);
-            subtotal = subtotal.plus(lineTotal);
-            priced.push({ ...item, name: product.name, unitPrice: price, lineTotal, trackedStockQty: product.stockQty });
+            found.push({ item, product });
         }
-        return { subtotal, items: priced };
+
+        const resolved = await priceService.resolveEffectiveGhsPrices(tx, [...new Set(found.map(({ product }) => product.id))]);
+
+        // r39/P0 — prices enter financial arithmetic AS DECIMAL and the
+        // subtotal/line totals are exact decimal sums/products. No Number()
+        // conversion, no float multiplication, no rounding: a 2dp price times
+        // an integer quantity is exact at 2dp.
+        let subtotal = new Prisma.Decimal(0);
+        const priced = [];
+        const unpriced = new Map();
+        for (const { item, product } of found) {
+            const row = resolved.get(product.id);
+            const unit = row ? new Prisma.Decimal(row.amountExact) : null;
+            // A price that is not a positive pesewa amount is not a price the
+            // till can charge; the database forbids one, so this is a row that
+            // should not exist. It is treated as no price, never rounded.
+            if (!unit || !unit.isFinite() || !unit.gt(0) || unit.decimalPlaces() > GHS_DP) {
+                unpriced.set(product.id, { productId: product.id, name: product.name });
+                continue;
+            }
+            const lineTotal = unit.times(item.quantity);
+            subtotal = subtotal.plus(lineTotal);
+            priced.push({ ...item, name: product.name, unitPriceGhs: unit, lineTotalGhs: lineTotal, trackedStockQty: product.stockQty });
+        }
+        if (unpriced.size > 0) throw new PosGhsPriceUnavailableError([...unpriced.values()]);
+        return { currency: 'GHS', subtotal, items: priced };
     }
 
     async _consumeInventory(tx, businessProfileId, items) {
         for (const item of items) {
             if (item.trackedStockQty != null) {
                 const result = await tx.businessProduct.updateMany({ where: { id: item.productId, businessProfileId, isActive: true, isAvailable: true, stockQty: { gte: item.quantity } }, data: { stockQty: { decrement: item.quantity } } });
-                if (result.count !== 1) throw new Error(`Insufficient stock for product: ${item.name}`);
+                if (result.count !== 1) throw new PosInsufficientStockError(`Insufficient stock for product: ${item.name}`, { productId: item.productId, name: item.name });
             }
         }
         const recipes = await tx.recipeIngredient.findMany({ where: { productId: { in: items.map((item) => item.productId) } }, select: { productId: true, inventoryItemId: true, quantityRequired: true } });
@@ -287,9 +781,33 @@ class PosOrderService {
         for (const [inventoryItemId, required] of requiredByInventory.entries()) {
             if (required.isZero()) continue;
             const result = await tx.inventoryItem.updateMany({ where: { id: inventoryItemId, businessProfileId, isActive: true, currentStock: { gte: Number(required.toFixed(8)) } }, data: { currentStock: { decrement: Number(required.toFixed(8)) } } });
-            if (result.count !== 1) throw new Error(`Insufficient ingredient stock: ${inventoryItemId}`);
+            if (result.count !== 1) throw new PosInsufficientStockError(`Insufficient ingredient stock: ${inventoryItemId}`, { inventoryItemId });
         }
     }
 }
 
-module.exports = { PosOrderService };
+module.exports = {
+    PosOrderService,
+    POS_SETTLEMENT_CONTRACT,
+    POS_SETTLEMENT_METHODS,
+    POS_SETTLEMENT_REFUSAL_CODE,
+    POS_PAYMENT_METHOD_UNSUPPORTED_CODE,
+    POS_VALIDATION_CODE,
+    POS_INTERNAL_CODE,
+    POS_GHS_PRICE_UNAVAILABLE_CODE,
+    POS_OPTION_PRICE_UNAVAILABLE_CODE,
+    POS_TIP_UNSUPPORTED_CODE,
+    POS_INSUFFICIENT_CASH_CODE,
+    POS_INSUFFICIENT_STOCK_CODE,
+    PosOrderError,
+    PosOrderValidationError,
+    PosSettlementNotEnabledError,
+    PosPaymentMethodUnsupportedError,
+    PosGhsPriceUnavailableError,
+    PosOptionPriceUnavailableError,
+    PosTipUnsupportedError,
+    PosInsufficientCashError,
+    PosInsufficientStockError,
+    applyPosErrorResponse,
+    isPosOrderError,
+};

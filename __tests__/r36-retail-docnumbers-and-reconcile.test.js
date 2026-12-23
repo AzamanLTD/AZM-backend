@@ -153,8 +153,10 @@ run('r36/P1 — retail: business-local doc numbers + all-or-nothing reconcile', 
             const sc = await mkCount();
             const scId = sc.body.stockCount.id;
             const items = await db.stockCountItem.findMany({ where: { stockCountId: scId } });
-            // 2 products created here + the seedBusiness factory product (stockQty default 0)
-            expect(items.length).toBe(3);
+            // The 2 tracked products created here. The seedBusiness factory
+            // product sets no count, so it is untracked (stockQty NULL, no
+            // column default since 2026-12-07) and is not counted.
+            expect(items.length).toBe(2);
 
             const it1 = items.find((i) => i.productId === p1.id);
             const it2 = items.find((i) => i.productId === p2.id);

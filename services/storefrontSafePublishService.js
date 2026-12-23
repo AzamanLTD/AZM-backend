@@ -1,5 +1,7 @@
 'use strict';
 
+const { nextPublicationVersion } = require('./storefrontHistory');
+
 // Transactional publish boundary for storefront editing.
 // Unlike the legacy publishLayout path, this service consumes the editor's
 // expectedUpdatedAt snapshot and atomically claims that exact draft before
@@ -92,23 +94,8 @@ async function publishStorefrontSafely(prisma, businessProfileId, userId, expect
       where: { businessProfileId_status: { businessProfileId, status: 'PUBLISHED' } },
     });
 
-    const latestVersion = await tx.businessStorefrontLayoutVersion.aggregate({
-      where: { businessProfileId },
-      _max: { version: true },
-    });
-    let nextVersion = (latestVersion._max.version || 0) + 1;
-
+    const nextVersion = await nextPublicationVersion(tx, businessProfileId, currentPublished);
     if (currentPublished) {
-      await tx.businessStorefrontLayoutVersion.create({
-        data: {
-          businessProfileId,
-          version: nextVersion++,
-          themeId: currentPublished.themeId,
-          layoutJson: currentPublished.layoutJson,
-          publishedAt: currentPublished.publishedAt,
-          publishedBy: currentPublished.publishedBy,
-        },
-      });
       await tx.businessStorefrontLayout.delete({ where: { id: currentPublished.id } });
     }
 

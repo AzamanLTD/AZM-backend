@@ -28,29 +28,23 @@ const constantTimeEqual = (left, right) => {
     return a.length === b.length && crypto.timingSafeEqual(a, b);
 };
 
+// ONE verifier for every Moolre callback (src/services/moolreWebhookAuth): the
+// documented X-Moolre-Signature, or the legacy data.secret until Moolre's
+// sunset; the undocumented static header is accepted outside production only.
+const { verifyMoolreCallback } = require('../src/services/moolreWebhookAuth');
+const { isClosedAccountRefusal, flagClosedAccount } = require('../services/accountDeletion/lateMoney');
 const authenticateMoolre = (req) => {
-    const secret = process.env.MOOLRE_WEBHOOK_SECRET;
-    if (!secret) return { ok: false, code: 503, message: 'Webhook endpoint is not configured.' };
-
-    const suppliedSecret = req.headers['x-moolre-webhook-secret'];
-    if (typeof suppliedSecret === 'string' && constantTimeEqual(suppliedSecret, secret)) {
-        return { ok: true };
-    }
-
-    const signature = ['x-moolre-signature', 'x-signature', 'x-webhook-signature']
-        .map((header) => req.headers[header])
-        .find((value) => typeof value === 'string' && value.length > 0);
-    if (!signature) return { ok: false, code: 401, message: 'Missing webhook authentication.' };
-
-    const expected = crypto
-        .createHmac('sha256', secret)
-        .update(req.rawBody || '')
-        .digest('hex');
-    return constantTimeEqual(signature, expected)
-        ? { ok: true }
-        : { ok: false, code: 401, message: 'Invalid webhook signature.' };
+    const verdict = verifyMoolreCallback({
+        headers: req.headers,
+        rawBody: req.rawBody,
+        body: req.body,
+        secret: process.env.MOOLRE_WEBHOOK_SECRET,
+    });
+    if (verdict.ok) return { ok: true };
+    return verdict.status === 503
+        ? { ok: false, code: 503, message: 'Webhook endpoint is not configured.' }
+        : { ok: false, code: 401, message: 'Invalid webhook authentication.' };
 };
-
 const authenticateMtn = (req) => {
     const secret = process.env.MTN_WEBHOOK_SECRET;
     if (!secret) return { ok: false, code: 503, message: 'Webhook endpoint is not configured.' };
@@ -60,7 +54,29 @@ const authenticateMtn = (req) => {
 };
 
 const normalizeMoolre = (body) => {
-    const payload = body?.data && typeof body.data === 'object' ? body.data : (body || {});
+    // The transaction state lives in data (or, for a documented payout webhook,
+    // in its single hook's data). The envelope's own status/code describe the
+    // delivery, not the payout: Moolre documents a failed hook carrying
+    // "status": 1, so the envelope is never read as a payout outcome. A body
+    // with no data, or a multi-hook batch, normalises to no status (ignored);
+    // reconciliation then resolves the payout from Transfer Status.
+    const data = body?.data && typeof body.data === 'object' ? body.data : null;
+    let payload = null;
+    if (data && Array.isArray(data.hooks)) {
+        payload = data.hooks.length === 1 && data.hooks[0]?.data && typeof data.hooks[0].data === 'object'
+            ? data.hooks[0].data
+            : null;
+    } else if (data) {
+        payload = data;
+    } else if (body && body.txstatus !== undefined && body.txstatus !== null) {
+        // A flat body carrying the TRANSACTION field txstatus. Moolre's envelope
+        // has no txstatus, so this cannot be the delivery status; only txstatus
+        // is read from it below, never the envelope-level status.
+        payload = { ...body, status: undefined };
+    }
+    if (!payload) {
+        return { reference: null, status: null, providerTxId: null, reason: body?.message || null, amountGhs: null };
+    }
     const rawStatus = payload.txstatus ?? payload.status;
     const upper = String(rawStatus ?? '').toUpperCase();
     let status;
@@ -147,7 +163,7 @@ const handleSettlement = (provider, authenticate, normalize) => async (req, res)
                     reason: 'OUTBOUND_EVIDENCE_PERSISTENCE_FAILED',
                     details: { provider, observedStatus: 'PENDING' },
                 }, {
-                    escalate: () => io && io.emit('admin_alert', {
+                    escalate: () => io && io.to('admin_ops_room').emit('admin_alert', {
                         type: 'RECONCILIATION_EVIDENCE_WRITE_FAILED',
                         timestamp: new Date().toISOString(),
                     }),
@@ -207,7 +223,7 @@ const handleSettlement = (provider, authenticate, normalize) => async (req, res)
             // Admin is a projection of the same canonical settlement. Publish a
             // small invalidation signal to the admin room; the portal refetches
             // authoritative data instead of trusting this payload as ledger truth.
-            io.to('admin_spy').emit('admin_alert', {
+            io.to('admin_ops_room').emit('admin_alert', {
                 type: result.status === 'COMPLETED' ? 'WITHDRAWAL_SETTLED' : 'WITHDRAWAL_FAILED',
                 reference: result.reference,
                 status: result.status,
@@ -245,6 +261,14 @@ const handleSettlement = (provider, authenticate, normalize) => async (req, res)
         });
     } catch (error) {
         logger.error({ err: error, provider, reference: normalized.reference }, '[fiatSettlementWebhook] processing failed');
+        // Account deletion: a failed payout would be returned to a closed account. The database
+        // refuses the credit; hold the return for a person and acknowledge the provider.
+        if (isClosedAccountRefusal(error)) {
+            const prismaForHold = req.app.get('prisma');
+            const row = await prismaForHold.transactionHistory.findUnique({ where: { txHash: normalized.reference } }).catch(() => null);
+            await flagClosedAccount(prismaForHold, { userId: row ? row.userId : 0, source: 'PAYOUT_RETURN', ref: normalized.reference, amount: normalized.amountGhs != null ? Number(normalized.amountGhs).toFixed(2) : 0, currency: 'GHS', note: 'A failed payout was due back to a closed account; not credited.' });
+            return res.status(200).json({ success: true, message: 'Payout return for a closed account; held for review, not credited.', data: { reference: normalized.reference, held: true } });
+        }
         const status = error.code === 'UNKNOWN_REFERENCE' ? 404
             : (error.code === 'WRONG_TRANSACTION_TYPE' || error.code === 'SETTLEMENT_EVIDENCE_REJECTED') ? 409
             : 500;
@@ -259,5 +283,7 @@ module.exports = {
     // existing evidence rows are durable history and are never rewritten;
     // new observations converge under the canonical key).
     moolreDisbursementWebhook: handleSettlement('MOOLRE_DISBURSEMENT', authenticateMoolre, normalizeMoolre),
-    mtnDisbursementWebhook: handleSettlement('MTN_MOMO_DISBURSEMENT', authenticateMtn, normalizeMtn)
+    mtnDisbursementWebhook: handleSettlement('MTN_MOMO_DISBURSEMENT', authenticateMtn, normalizeMtn),
+    // Exported for the contract tests of the parser itself.
+    _normalizeMoolre: normalizeMoolre,
 };

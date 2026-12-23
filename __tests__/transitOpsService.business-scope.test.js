@@ -51,49 +51,29 @@ describe('TransitOpsService business scoping', () => {
             .rejects.toThrow('Trip not found.');
         expect(prisma.transitTrip.findFirst).toHaveBeenCalledWith({
             where: { id: 'trip-b', businessProfileId: bpA },
-            include: expect.any(Object),
+            select: { id: true },
         });
     });
 
-    test('rejects boarding a reservation outside the business', async () => {
+    // Boarding is by the trip's transit booking (not a Reservation): another
+    // business's booking reads as missing and nothing is written. The
+    // same-business path is in transit-manifest-vehicle-capacity.test.js.
+    test('rejects boarding a booking outside the business', async () => {
         const prisma = {
-            reservation: {
+            transitBooking: {
                 findFirst: jest.fn().mockResolvedValue(null),
                 update: jest.fn(),
             },
         };
         const svc = new TransitOpsService(prisma);
 
-        await expect(svc.boardPassenger('reservation-b', bpA))
-            .rejects.toThrow('Reservation not found.');
-        expect(prisma.reservation.findFirst).toHaveBeenCalledWith({
-            where: { id: 'reservation-b', businessProfileId: bpA },
-            include: { trip: { select: { id: true, businessProfileId: true } } },
+        await expect(svc.boardPassenger({ bookingId: 'booking-b', azamanId: 'AZM-1' }, bpA))
+            .rejects.toThrow('Booking not found.');
+        expect(prisma.transitBooking.findFirst).toHaveBeenCalledWith({
+            where: { id: 'booking-b', businessProfileId: bpA },
+            select: { id: true },
         });
-        expect(prisma.reservation.update).not.toHaveBeenCalled();
-    });
-
-    test('allows same-business boarding only for confirmed or checked-in passengers', async () => {
-        const reservation = {
-            id: 'reservation-a',
-            businessProfileId: bpA,
-            status: 'CHECKED_IN',
-            trip: { id: 'trip-a', businessProfileId: bpA },
-        };
-        const prisma = {
-            reservation: {
-                findFirst: jest.fn().mockResolvedValue(reservation),
-                update: jest.fn().mockResolvedValue({ ...reservation, status: 'BOARDED' }),
-            },
-        };
-        const svc = new TransitOpsService(prisma);
-
-        await expect(svc.boardPassenger('reservation-a', bpA))
-            .resolves.toEqual({ ...reservation, status: 'BOARDED' });
-        expect(prisma.reservation.update).toHaveBeenCalledWith({
-            where: { id: 'reservation-a' },
-            data: { status: 'BOARDED' },
-        });
+        expect(prisma.transitBooking.update).not.toHaveBeenCalled();
     });
 
     test('rejects assignment to a foreign trip or vehicle', async () => {
@@ -169,5 +149,48 @@ describe('TransitOpsService business scoping', () => {
             daysAhead: 1,
         })).rejects.toThrow('Route template vehicle no longer belongs to this business.');
         expect(prisma.transitTrip.create).not.toHaveBeenCalled();
+    });
+});
+
+describe('Driver schedule', () => {
+    test.each(['CANCELLED', 'ARRIVED', 'COMPLETED'])('refuses a new assignment on a %s trip', async status => {
+        const prisma = {
+            businessEmployee: { findUnique: jest.fn().mockResolvedValue({ businessProfileId: 'shop', userId: 'u', role: 'DRIVER' }) },
+            transitTrip: { findFirst: jest.fn().mockResolvedValue({ status }) },
+            driverAssignment: { create: jest.fn() },
+        };
+        await expect(new TransitOpsService(prisma).assignDriver({
+            businessProfileId: 'shop', employeeId: 'driver', tripId: 'closed', assignmentDate: '2026-12-21',
+        })).rejects.toThrow('Cannot assign a driver to a closed trip.');
+        expect(prisma.driverAssignment.create).not.toHaveBeenCalled();
+    });
+    const departureAt = new Date('2026-12-21T23:00:00Z');
+    const arrivalAt = new Date('2026-12-22T03:00:00Z');
+    test.each([true, false])('uses all active intervals across midnight (conflict %s)', async conflict => {
+        const prisma = {
+            businessEmployee: { findUnique: jest.fn().mockResolvedValue({ businessProfileId: 'shop', userId: 'u', role: 'DRIVER' }) },
+            transitTrip: { findFirst: jest.fn().mockResolvedValue({ departureAt, arrivalAt }) },
+            driverAssignment: {
+                findFirst: jest.fn().mockResolvedValue(conflict ? { id: 'overlap' } : null),
+                create: jest.fn().mockResolvedValue({ id: 'saved' }),
+            },
+        };
+        const result = new TransitOpsService(prisma).assignDriver({
+            businessProfileId: 'shop', employeeId: 'driver', tripId: 'night', assignmentDate: '2026-12-21',
+        });
+        if (conflict) {
+            await expect(result).rejects.toMatchObject({ statusCode: 409 });
+            expect(prisma.driverAssignment.create).not.toHaveBeenCalled();
+        } else {
+            await expect(result).resolves.toEqual({ id: 'saved' });
+        }
+        expect(prisma.driverAssignment.findFirst).toHaveBeenCalledWith({
+            where: {
+                businessProfileId: 'shop', employeeId: 'driver',
+                status: { in: ['ASSIGNED', 'CHECKED_IN', 'ON_DUTY'] },
+                trip: { is: { status: { notIn: ['CANCELLED', 'ARRIVED', 'COMPLETED'] }, departureAt: { lt: arrivalAt }, arrivalAt: { gt: departureAt } } },
+            },
+            select: { id: true },
+        });
     });
 });

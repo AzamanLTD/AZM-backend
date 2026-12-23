@@ -19,10 +19,13 @@ describe('dineInController.searchGuests', () => {
         await controller.searchGuests(req, res);
 
         // r32: scope resolution goes through the canonical resolver
-        // (select includes userId for the ownership derivation).
+        // (select includes userId for the ownership derivation), which
+        // always answers with the owner's oldest business
+        // (services/ownedBusiness.js).
         expect(prisma.businessProfile.findFirst).toHaveBeenCalledWith({
             where: { userId: 99 },
             select: { id: true, userId: true },
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         });
         expect(prisma.dineInTab.findMany).toHaveBeenCalledWith({
             where: {

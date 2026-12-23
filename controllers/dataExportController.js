@@ -32,7 +32,6 @@ exports.exportUserData = async (req, res) => {
                 role: true,
                 legalName: true,
                 idType: true,
-                idNumber: true,
                 profilePictureUrl: true,
                 phoneNumber: true,
                 phoneVerified: true,
@@ -62,9 +61,10 @@ exports.exportUserData = async (req, res) => {
                 isTwoFactorEnabled: true,
                 isDeleted: true,
                 createdAt: true,
-                // Sensitive fields — included for data portability completeness
-                twoFactorSecret: true,
-                pinHash: true,
+                // Never exported: twoFactorSecret (the authenticator seed),
+                // pinHash and idNumber (stored encrypted). Anyone holding a
+                // stolen access token could take the seed and pass 2FA for
+                // good; none of them is data the account holder can use.
                 loginStreak: true,
                 lastLoginAt: true,
             },
@@ -91,7 +91,9 @@ exports.exportUserData = async (req, res) => {
             // Active + revoked sessions
             prisma.refreshToken.findMany({
                 where: { userId },
-                select: { id: true, userAgent: true, ipAddress: true, createdAt: true, expiresAt: true, revokedAt: true },
+                // Never the id: a refresh token's id IS the token (authTokenService
+                // looks sessions up by it), so exporting it handed out live sessions.
+                select: { userAgent: true, ipAddress: true, createdAt: true, expiresAt: true, revokedAt: true },
                 orderBy: { createdAt: 'desc' },
                 take: limit,
             }),

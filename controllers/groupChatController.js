@@ -3,12 +3,18 @@
 // AZAMAN — GROUP CHAT CONTROLLER  (Master Sprint, 2026-05-27)
 // =============================================================================
 const logger = require('../src/config/logger');
+const { withOwnStars } = require('../services/messageStarService');
+const { listGroupReads, GroupReadsUnavailable } = require('../services/groupReadCursorService');
 
 const wrap = (fn) => async (req, res) => {
     try { await fn(req, res); }
     catch (err) {
         logger.error(`[groupChatController] ${fn.name || 'h'}:`, err.message);
-        res.status(400).json({ success: false, message: err.message });
+        res.status(400).json({
+            success: false,
+            ...(err.refusalCode ? { code: err.refusalCode } : {}),
+            message: err.message,
+        });
     }
 };
 
@@ -84,10 +90,14 @@ exports.sendMessage = wrap(async function sendMessage(req, res) {
     const msg = await svc.sendMessage({
         groupId: req.params.id,
         senderId: req.user.id,
-        type: req.body.type || 'TEXT',
+        type: req.body.type || req.body.messageType,
         content: req.body.content,
-        metadata: req.body.metadata,
         media: req.body.media,
+        replyToId: req.body.replyToId,
+        replyToText: req.body.replyToText,
+        replyToSenderName: req.body.replyToSenderName,
+        stickerAssetPath: req.body.stickerAssetPath,
+        stickerIsAnimated: req.body.stickerIsAnimated,
     });
     res.status(201).json({ success: true, message: msg });
 });
@@ -242,7 +252,7 @@ exports.getGroupMessagesPaginated = async (req, res) => {
     const messages = await prisma.groupMessage.findMany(query);
     const nextCursor = messages.length === parseInt(limit) ? messages[messages.length - 1].id : null;
 
-    res.json({ success: true, messages, nextCursor });
+    res.json({ success: true, messages: await withOwnStars(prisma, 'group', userId, messages), nextCursor });
   } catch (error) { res.status(500).json({ error: 'Server error' }); }
 };
 
@@ -250,10 +260,12 @@ exports.getGroupReadStatus = async (req, res) => {
   const prisma = req.app.get('prisma');
   try {
     const { groupId } = req.params;
-    const cursors = await prisma.groupReadCursor.findMany({
-      where: { groupId },
-      include: { user: { select: { id: true, username: true } } }
-    });
+    const cursors = await listGroupReads({ prisma, groupId, userId: req.user.id });
+    if (!cursors) return res.status(403).json({ error: 'Group membership required.' });
     res.json({ success: true, cursors });
-  } catch (error) { res.status(500).json({ error: 'Server error' }); }
+  } catch (error) {
+    if (error instanceof GroupReadsUnavailable) return res.status(503).json({ error: error.message });
+    logger.error({ err: error }, '[groupChatController] getGroupReadStatus');
+    res.status(500).json({ error: 'Server error' });
+  }
 };

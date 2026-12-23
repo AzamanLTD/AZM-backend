@@ -74,11 +74,13 @@ function buildInventory() {
         if (!m) continue;
         // A guard must appear within the route definition (same statement).
         const segment = lines.slice(i, i + 4).join('\n');
-        const guardMatch = /requirePermission\('([^']+)'\)/.exec(segment);
+        // requirePermission('key') or requirePermission(['key', 'other']).
+        const guardMatch = /requirePermission\((\[[^\]]*\]|'[^']+')\)/.exec(segment);
+        const keys = guardMatch ? [...guardMatch[1].matchAll(/'([^']+)'/g)].map((k) => k[1]) : [];
         inventory.push({
             method: m[1].toUpperCase(),
             path: m[2],
-            permission: guardMatch ? guardMatch[1] : null,
+            permission: guardMatch ? (keys.length ? keys : ['(empty list)']) : null,
         });
     }
     return inventory;
@@ -86,9 +88,10 @@ function buildInventory() {
 
 function classify(route) {
     if (route.permission) {
-        return ALL_KEYS.includes(route.permission)
+        const bad = route.permission.filter((k) => !ALL_KEYS.includes(k));
+        return bad.length === 0
             ? { kind: 'GUARDED', valid: true }
-            : { kind: 'GUDED-BAD-KEY', valid: false, reason: `unknown catalog key ${route.permission}` };
+            : { kind: 'GUARDED-BAD-KEY', valid: false, reason: `unknown catalog key ${bad.join(', ')}` };
     }
     if (SELF_SERVICE_PATH_PATTERNS.some((re) => re.test(route.path))) {
         return { kind: 'SELF_SERVICE', valid: true };
@@ -108,7 +111,7 @@ describe('r26/P1 — route-coverage inventory (businessOSRoutes.js)', () => {
     });
 
     test('every guarded route uses a known catalog key', () => {
-        const bad = inventory.filter((r) => r.permission && !ALL_KEYS.includes(r.permission));
+        const bad = inventory.filter((r) => r.permission && r.permission.some((k) => !ALL_KEYS.includes(k)));
         expect(bad).toEqual([]);
     });
 

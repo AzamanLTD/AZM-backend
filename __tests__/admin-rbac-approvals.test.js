@@ -585,6 +585,20 @@ describe('Admin RBAC — concurrency-safe writes (mocked CAS)', () => {
         expect(db.rows.get(10).status).toBe('APPROVED');
     });
 
+    test('a completed approval is announced in admin_ops_room, the room every admin joins', async () => {
+        // It read app 'io' (the server registers 'socketio') and sent to
+        // admin_room, a room nobody joins.
+        const db = makeMockDb([seedRequest({ amount: 500, requestedBy: users.support.id, requiredApprovals: 1 })]);
+        const sent = [];
+        const io = { to: (room) => ({ emit: (event, payload) => sent.push({ room, event, payload }) }) };
+        const req = makeReq({ user: users.finance, params: { id: '10' }, db });
+        req.app = { get: (k) => (k === 'prisma' ? db : k === 'socketio' ? io : null) };
+        const r = makeRes();
+        await ctrl.approveRequest(req, r);
+        expect(r._body.fullyApproved).toBe(true);
+        expect(sent).toEqual([expect.objectContaining({ room: 'admin_ops_room', event: 'approval_completed' })]);
+    });
+
     test('concurrent approve + reject leaves one terminal state, loser gets 409', async () => {
         const db = makeMockDb([seedRequest({ amount: 500, requestedBy: users.support.id, requiredApprovals: 1 })]);
 

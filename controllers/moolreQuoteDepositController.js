@@ -1,8 +1,10 @@
 'use strict';
 
 const crypto = require('crypto');
+const { verifyMoolreCallback } = require('../src/services/moolreWebhookAuth');
 const { audit } = require('../utils/audit');
 const logger = require('../src/config/logger');
+const kycLimit = require('../services/kycLimitService');
 const ledger = require('../services/ledgerService'); // §P.4 authoritative ledger (shadow journalIntegration no longer used on this path)
 const settlementCore = require('../src/services/moolreDepositSettlement');
 const { QuoteConsumptionError } = require('../src/services/transactionQuoteService');
@@ -18,9 +20,11 @@ const {
   getPersistedTransactionQuoteExact,
 } = require('../src/services/transactionQuoteService');
 const fiatLiquidity = require('../src/services/fiatLiquidityService'); // §P.5-D
+const { trustedCollectionWallet } = require('../src/services/moolreTrustedWallet');
 const modelBSettlement = require('../services/modelBSettlementService'); // §P.5-E
 const routePolicy = require('../src/services/routePolicyService');
 const { Prisma } = require('@prisma/client');
+const { isClosedAccountRefusal, flagClosedAccount } = require('../services/accountDeletion/lateMoney');
 const Decimal = Prisma.Decimal;
 
 // §P.5-C: rails are owned by the versioned route policy — this set mirrors
@@ -127,6 +131,9 @@ exports.initiate = async (req, res) => {
     // quote. Avoid a second, non-atomic lookup that could select an unrelated
     // pending deposit if multiple deposits are created concurrently.
     const pending = await prisma.$transaction(async (tx) => {
+      // Limit-based KYC: checked and recorded under the per-account lock, so
+      // parallel initiations cannot all pass one cap.
+      await kycLimit.assertDepositAllowedTx(tx, { userId, amountGhs: amountGhsCanonical });
       await persistTransactionQuote(tx, quote);
       return tx.transactionHistory.create({
         data: {
@@ -224,6 +231,7 @@ exports.initiate = async (req, res) => {
             dedupKey: `event:moolre-initiation:${pending.txHash}`,
             amountGhs: amountGhsCanonical,
             relatedReference: pending.txHash,
+            walletAccount: trustedCollectionWallet(),
             raw: { stage: 'INITIATE', ...attempt },
           });
         } catch (evidenceErr) {
@@ -311,6 +319,9 @@ exports.initiate = async (req, res) => {
     if (err instanceof QuoteIdentityConflictError) {
       return res.status(409).json({ success: false, message: 'This idempotency key is already bound to a deposit initiation.', code: 'DEPOSIT_IDEMPOTENCY_CONFLICT' });
     }
+    if (err && err.name === 'KycLimitError') {
+      return res.status(err.httpStatus).json(kycLimit.refusalBody(err));
+    }
     logger.error({ err }, '[moolreQuoteDeposit] initiation error');
     return res.status(500).json({ success: false, message: 'An unexpected error occurred.' });
   }
@@ -332,17 +343,22 @@ exports.webhook = async (req, res) => {
   let quoteId;
   let settlementProviderRef;
   try {
-    const expectedSecret = process.env.MOOLRE_WEBHOOK_SECRET;
-    if (!expectedSecret) return res.status(503).json({ success: false, message: 'Webhook endpoint not configured.' });
-
-    const rawBody = req.rawBody || JSON.stringify(req.body);
-    const signature = req.headers['x-moolre-signature'];
-    let authenticated = signature && safeEqual(
-      signature,
-      crypto.createHmac('sha256', expectedSecret).update(rawBody).digest('hex'),
-    );
-    if (!authenticated) authenticated = safeEqual(req.headers['x-moolre-webhook-secret'], expectedSecret);
-    if (!authenticated) return res.status(401).json({ success: false, message: 'Unauthorized.' });
+    // ONE verifier for every Moolre callback (src/services/moolreWebhookAuth):
+    // the documented X-Moolre-Signature (t=,v1= over "<t>.<raw body>", 5-minute
+    // window), or the legacy documented data.secret until Moolre's sunset. A
+    // body that asserts a secret must assert the right one (WP-I case 4). The
+    // undocumented static header / bare HMAC are accepted outside production
+    // only.
+    const auth = verifyMoolreCallback({
+      headers: req.headers,
+      rawBody: req.rawBody,
+      body: req.body,
+      secret: process.env.MOOLRE_WEBHOOK_SECRET,
+    });
+    if (!auth.ok) {
+      if (auth.status === 503) return res.status(503).json({ success: false, message: 'Webhook endpoint not configured.' });
+      return res.status(401).json({ success: false, message: 'Unauthorized.' });
+    }
 
     const { status, code, data } = req.body || {};
     if (Number(status) !== 1 || code !== 'P01') return res.status(200).json({ success: true, message: 'Event acknowledged.' });
@@ -357,8 +373,34 @@ exports.webhook = async (req, res) => {
     // and accepted input is never altered on its way to evidence/settlement
     // comparison.
 
+    // ── WP-I §9: gross vs net ───────────────────────────────────────────────
+    // Moolre's documented payload carries `amount` (what the payer sent) and
+    // `value` ("Transaction value after applicable fees"). Crediting `amount`
+    // when the provider deducted a fee overstates the money we actually hold.
+    //
+    // So: when the provider reports `value`, that is the settled figure and the
+    // difference is recorded as the fee. When `value` is ABSENT the provider has
+    // not told us the net, so we keep the pre-WP-I gross behaviour unchanged
+    // (existing money paths must not shift on an absence) and mark the evidence
+    // `netValueUnavailable`, which the treasury witness refuses to accept.
+    let providerFeeGhs = null;
+    let netValueUnavailable = false;
     try {
-        settledGhs = fiatLiquidity.toExactGhsDecimal(data?.amount, { field: 'amount' });
+        const grossGhs = fiatLiquidity.toExactGhsDecimal(data?.amount, { field: 'amount' });
+        const hasNet = data?.value !== undefined && data?.value !== null && String(data.value).trim() !== '';
+        if (hasNet) {
+            settledGhs = fiatLiquidity.toExactGhsDecimal(data.value, { field: 'value' });
+            const fee = grossGhs.minus(settledGhs);
+            // A fee can only be zero or positive; a negative one means the
+            // fields are not the pair we documented, so we do not invent a rule.
+            if (fee.isNegative()) {
+                return res.status(409).json({ success: false, message: 'Callback net value exceeds the gross amount — the payload does not match the documented contract, so it cannot be settled automatically.' });
+            }
+            providerFeeGhs = fee;
+        } else {
+            settledGhs = grossGhs;
+            netValueUnavailable = true;
+        }
     } catch (e) {
         return res.status(400).json({ success: false, message: 'Invalid settlement amount — must be a positive decimal exact to the pesewa (2 decimal places).' });
     }
@@ -448,6 +490,9 @@ exports.webhook = async (req, res) => {
             dedupKey: moolreEventDedupKey(externalRef),
             amountGhs: settledGhs,
             relatedReference: externalRef,
+            // §WP-I: the wallet is the one WE are configured to collect into. The
+            // callback body's accountnumber is never used to establish identity.
+            walletAccount: trustedCollectionWallet(),
             raw: req.body || null,
         });
         providerEvent = recorded.event;
@@ -547,6 +592,8 @@ exports.webhook = async (req, res) => {
         settlementProviderRef,
         payerMsisdn: data?.payer || null,
         providerData: data,
+        providerFeeGhs,
+        netValueUnavailable,
         evidenceSource: 'moolre_webhook',
     });
 
@@ -600,6 +647,13 @@ exports.webhook = async (req, res) => {
     // upsert) gives ops the record; the response names the condition. The
     // economics stay the quote's own — reconciliation settles at the SAME
     // original terms, never at the current oracle.
+    // Account deletion: the person closed the account before the provider settled. Nothing was
+    // credited (the database refuses it). Hold it for a person and answer 200, so the provider
+    // does not retry for ever.
+    if (isClosedAccountRefusal(err) && existing) {
+      await flagClosedAccount(prisma, { userId: existing.userId, source: 'MOOLRE_DEPOSIT', ref: externalRef, amount: settledGhs != null ? Number(settledGhs).toFixed(2) : 0, currency: 'GHS', note: 'A Moolre deposit settled for a closed account; not credited.' });
+      return res.status(200).json({ success: true, message: 'Deposit received for a closed account; held for review, not credited.', data: { reference: externalRef, held: true } });
+    }
     if (err instanceof QuoteConsumptionError && err.code === 'QUOTE_EXPIRED') {
       let flagged = false;
       try {
@@ -634,5 +688,87 @@ exports.webhook = async (req, res) => {
     }
     logger.error({ err }, '[moolreQuoteDeposit] webhook error');
     return res.status(409).json({ success: false, message: err.message });
+  }
+};
+
+// =============================================================================
+// BACKEND F — TRANSACTION CONTINUATION (session-interruption recovery)
+// =============================================================================
+// GET-ONLY re-observation of an in-flight fiat deposit. The deposit rails
+// historically exposed only mutations (initiate/OTP) and provider webhooks;
+// after a session interruption the client could only infer an in-flight
+// deposit from the broad history list. This endpoint is the single,
+// idempotent, ownership-checked way to re-observe ONE deposit by its
+// transaction id: status, settlement outcome, and the persisted
+// continuation payload (payment instructions metadata) — sufficient to
+// finish or abandon the flow with no dead ends.
+//
+// Contract rules:
+//   - READ-ONLY: never mutates the transaction, quote, balances or provider.
+//   - Ownership: the transaction must belong to the caller (404 otherwise,
+//     indistinguishable from absence — no existence leak).
+//   - Honest statuses: PENDING / COMPLETED / FAILED exactly as the ledger
+//     records them; no invented intermediate states.
+//   - The payload is ONLY what was persisted at initiation (metadata) —
+//     re-observation never regenerates quotes, references or rates.
+// =============================================================================
+
+function maskMsisdn(msisdn) {
+  if (!msisdn || typeof msisdn !== 'string') return null;
+  if (msisdn.length <= 4) return '****';
+  return msisdn.slice(0, 3) + '****' + msisdn.slice(-3);
+}
+
+exports.getDepositStatus = async (req, res) => {
+  const prisma = req.app.get('prisma');
+  const { transactionId } = req.params;
+  try {
+    const txn = await prisma.transactionHistory.findFirst({
+      where: {
+        id: transactionId,
+        userId: req.user.id,          // ownership — never another user's row
+        type: 'DEPOSIT_FIAT',
+      },
+    });
+    if (!txn) {
+      return res.status(404).json({ success: false, message: 'Not found.' });
+    }
+
+    const md = (txn.metadata && typeof txn.metadata === 'object') ? txn.metadata : {};
+
+    return res.json({
+      success: true,
+      transaction: {
+        id: txn.id,
+        type: txn.type,
+        status: txn.status,                 // PENDING | COMPLETED | FAILED (| FROZEN_DISPUTE — honest, unchanged enum)
+        amountUsdc: txn.amountUsdc,
+        createdAt: txn.createdAt,
+        // AUTHORITATIVE settlement timestamp only: metadata.settledAt is
+        // written by the real provider-reconciliation/settlement transition
+        // (moolreDepositSettlement / quoteFiatDeposit settle paths). It is
+        // never inferred from createdAt — initiation and settlement can
+        // differ materially, so a COMPLETED row without a persisted
+        // settlement stamp honestly reports null rather than fabricating
+        // initiation time as settlement time.
+        settledAt: md.settledAt ?? null,
+      },
+      // Continuation payload — ONLY persisted initiation data, sufficient
+      // for the client to finish (or safely abandon) the interrupted flow.
+      continuation: {
+        provider: md.provider ?? null,
+        network: md.network ?? null,
+        amountGhs: md.amountGhs ?? null,
+        amountGhsExact: md.amountGhsExact ?? null,
+        quoteId: md.quoteId ?? null,
+        quoteExpiresAt: md.quoteExpiresAt ?? null,
+        rateAtInitiation: md.rateAtInitiation ?? null,
+        payerPhoneMasked: maskMsisdn(md.payerPhone ?? txn.payerMsisdn ?? null),
+        providerRef: txn.providerRef ?? null,
+      },
+    });
+  } catch (err) {
+    req.app.get('logger')?.error?.({ err }, 'getDepositStatus error');
+    return res.status(500).json({ success: false, message: 'Internal error.' });
   }
 };

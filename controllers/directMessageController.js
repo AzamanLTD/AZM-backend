@@ -9,6 +9,9 @@
 
 const logger = require('../src/config/logger');
 const { sendPushNotification } = require('../utils/firebaseService');
+const { mutedUserIds } = require('../services/chatPreferenceService');
+const { checkOrdinaryMessage } = require('../services/ordinaryChatMessage');
+const { withOwnStars } = require('../services/messageStarService');
 
 // Phase UI-3 helper: render a one-line preview body for FCM pushes when the
 // message is a media artifact (no text content).
@@ -22,6 +25,49 @@ const _previewBodyForMedia = (type) => {
         case 'TICKET_LINK': return '🎟️ Created a ticket';
         default: return 'New message';
     }
+};
+
+// What is still sent of a message its author deleted: enough to hold its place
+// in the chat. A list of what may leave, so a column added later stays private.
+const DELETED_MESSAGE_FIELDS = [
+    'id', 'localId', 'friendshipId', 'senderId', 'receiverId', 'sender',
+    'messageType', 'status', 'isRead', 'isPinned', 'isStarred', 'pinnedAt',
+    'disappearAfterSeconds', 'expiresAt', 'createdAt', 'editedAt', 'deletedAt'
+];
+
+// A stored message as a participant may see it: never the text an edit
+// replaced, and nothing of what a deleted message said or carried.
+const _visibleMessage = (message) => {
+    if (message.deletedAt) {
+        const kept = DELETED_MESSAGE_FIELDS.filter((field) => message[field] !== undefined);
+        return { ...Object.fromEntries(kept.map((field) => [field, message[field]])), content: '' };
+    }
+    const { editedContent, ...visible } = message;
+    return visible;
+};
+
+// A reply stores a copy of the text it quotes, so the copy outlives an edit or
+// a deletion of the quoted message. Quotes are therefore checked against the
+// quoted message on every read: an edited one shows its current text, and one
+// that is deleted, swept away or not in this chat shows none.
+const _withCurrentQuotes = async (prisma, friendshipId, messages) => {
+    const quotedIds = [...new Set(
+        messages.filter((m) => m.replyToText && m.replyToId).map((m) => m.replyToId)
+    )];
+    // A reply sent before the quoted message was acknowledged names its localId.
+    const quoted = quotedIds.length === 0 ? [] : await prisma.directMessage.findMany({
+        where: { friendshipId, OR: [{ id: { in: quotedIds } }, { localId: { in: quotedIds } }] },
+        select: { id: true, localId: true, content: true, editedAt: true, deletedAt: true }
+    });
+    const byLocalId = new Map(quoted.map((q) => [q.localId, q]));
+    const byId = new Map(quoted.map((q) => [q.id, q]));
+
+    return messages.map((message) => {
+        if (!message.replyToText) return message;
+        const original = byId.get(message.replyToId) || byLocalId.get(message.replyToId);
+        if (!original || original.deletedAt) return { ...message, replyToText: null };
+        return original.editedAt ? { ...message, replyToText: original.content } : message;
+    });
 };
 
 // =============================================================================
@@ -73,7 +119,10 @@ exports.getMessages = async (req, res) => {
         ]);
 
         // Reverse so messages are in chronological order for the client
-        const chronological = messages.reverse();
+        const own = await withOwnStars(prisma, 'direct', userId, messages.reverse());
+        const chronological = await _withCurrentQuotes(
+            prisma, friendshipId, own.map(_visibleMessage)
+        );
 
         return res.status(200).json({
             success: true,
@@ -96,8 +145,10 @@ exports.getMessages = async (req, res) => {
 // POST /api/friends/chat/:friendshipId/messages
 // Body: {
 //   content,                      // optional for media-only messages
-//   messageType?,                 // TEXT | IMAGE | VIDEO | DOCUMENT | AUDIO | LINK | STICKER | TICKET_LINK | TRANSFER_*
-//   metadata?,                    // transfer details, ticket id, etc.
+//   messageType?,                 // TEXT | IMAGE | VIDEO | DOCUMENT | AUDIO | LINK | STICKER
+//                                 // Transfer, bill, ticket and system cards are written by the
+//                                 // server only (services/ordinaryChatMessage.js); a metadata
+//                                 // field is ignored.
 //   // Phase UI-3 (2026-05-26) media fields — required when messageType is media-typed
 //   mediaUrl?, mediaType?, mediaMimeType?, mediaSize?,
 //   mediaDuration?, mediaWaveformPeaks?, linkPreview?
@@ -117,7 +168,6 @@ exports.sendMessage = async (req, res) => {
         const {
             content,
             messageType,
-            metadata,
             mediaUrl,
             mediaType,
             mediaMimeType,
@@ -133,24 +183,21 @@ exports.sendMessage = async (req, res) => {
             stickerIsAnimated
         } = req.body;
 
-        const finalType = (messageType || 'TEXT').toString().toUpperCase();
+        const checked = checkOrdinaryMessage({ type: messageType, content, mediaUrl, stickerAssetPath });
+        if (!checked.ok) {
+            return res.status(400).json({ success: false, code: checked.code, message: checked.message });
+        }
+        const finalType = checked.type;
         const isMedia = ['IMAGE', 'VIDEO', 'DOCUMENT', 'AUDIO', 'LINK'].includes(finalType);
         const isSticker = finalType === 'STICKER';
-        const isTicketLink = finalType === 'TICKET_LINK';
 
         // Validation: text messages need content; media messages need a mediaUrl;
-        // sticker needs stickerAssetPath; ticket links need metadata.ticketId.
-        if (!isMedia && !isSticker && !isTicketLink && (!content || content.trim().length === 0)) {
+        // sticker needs stickerAssetPath (checked above).
+        if (!isMedia && !isSticker && (!content || content.trim().length === 0)) {
             return res.status(400).json({ success: false, message: 'Message content is required.' });
         }
         if (isMedia && !mediaUrl) {
             return res.status(400).json({ success: false, message: 'mediaUrl required for media messages.' });
-        }
-        if (isSticker && !stickerAssetPath) {
-            return res.status(400).json({ success: false, message: 'stickerAssetPath required for sticker messages.' });
-        }
-        if (isTicketLink && (!metadata || !metadata.ticketId)) {
-            return res.status(400).json({ success: false, message: 'metadata.ticketId required for ticket-link messages.' });
         }
 
         // Verify friendship exists and user is a participant
@@ -193,7 +240,6 @@ exports.sendMessage = async (req, res) => {
                 receiverId,
                 content: (content || '').trim(),
                 messageType: finalType,
-                metadata: metadata || null,
                 mediaUrl: mediaUrl || null,
                 mediaType: mediaType || null,
                 mediaMimeType: mediaMimeType || null,
@@ -247,17 +293,17 @@ exports.sendMessage = async (req, res) => {
         };
 
         if (io) {
-            // Emit to receiver's user room
-            io.to(`user_${receiverId}`).emit('friend_message', payload);
-            // Also emit to the friendship-specific room (for both parties if both are viewing)
-            io.to(`friend_chat_${friendshipId}`).emit('friend_message', payload);
+            // A receiver may be in both rooms. Socket.IO deduplicates their union.
+            io.to([`user_${receiverId}`, `friend_chat_${friendshipId}`]).emit('friend_message', payload);
         }
 
         // FCM push if receiver is offline
         try {
             if (io) {
                 const receiverSockets = await io.in(`user_${receiverId}`).allSockets();
-                if (receiverSockets.size === 0) {
+                // No push to a receiver who muted this chat (2026-12-08).
+                if (receiverSockets.size === 0
+                    && !(await mutedUserIds(prisma, { friendshipId }, [receiverId])).has(receiverId)) {
                     const receiver = await prisma.user.findUnique({
                         where: { id: receiverId },
                         select: { fcmToken: true }
@@ -486,15 +532,28 @@ exports.editMessage = async (req, res) => {
         const msg = await prisma.directMessage.findUnique({ where: { id } });
         if (!msg || msg.senderId !== userId) return res.status(403).json({ error: 'Unauthorized' });
 
+        if (msg.deletedAt || (msg.expiresAt && new Date(msg.expiresAt) <= new Date())) {
+            return res.status(409).json({ error: 'This message is no longer available.' });
+        }
+        if (typeof newContent !== 'string' || !newContent.trim()) return res.status(400).json({ error: 'Enter a message.' });
         // 15 minute limit
         const age = Date.now() - new Date(msg.createdAt).getTime();
         if (age > 15 * 60 * 1000) return res.status(400).json({ error: 'Time limit exceeded' });
 
+        // Read before the write, so a failed lookup cannot fail a stored edit.
+        const [{ isStarred }] = await withOwnStars(prisma, 'direct', userId, [msg]);
         const updated = await prisma.directMessage.update({
             where: { id },
             data: { content: newContent.trim(), editedAt: new Date(), editedContent: msg.content }
         });
-        res.json({ success: true, message: updated });
+        try {
+            req.app.get('socketio')?.to('friend_chat_' + msg.friendshipId).emit('message_edited', {
+                messageId: id, newContent: updated.content, editedAt: updated.editedAt, context: 'friend'
+            });
+        } catch (error) {
+            logger.warn({ err: error }, 'Could not announce message edit');
+        }
+        res.json({ success: true, message: _visibleMessage({ ...updated, isStarred }) });
     } catch (error) { res.status(500).json({ error: 'Server error' }); }
 };
 
@@ -511,11 +570,12 @@ exports.deleteMessage = async (req, res) => {
         const msg = await prisma.directMessage.findUnique({ where: { id } });
         if (!msg || msg.senderId !== userId) return res.status(403).json({ error: 'Unauthorized' });
 
+        const [{ isStarred }] = await withOwnStars(prisma, 'direct', userId, [msg]);
         const updated = await prisma.directMessage.update({
             where: { id },
             data: { deletedAt: new Date() }
         });
-        res.json({ success: true, message: updated });
+        res.json({ success: true, message: _visibleMessage({ ...updated, isStarred }) });
     } catch (error) { res.status(500).json({ error: 'Server error' }); }
 };
 
@@ -531,7 +591,9 @@ exports.reactToMessage = async (req, res) => {
         const userId = req.user.id;
 
         const msg = await prisma.directMessage.findUnique({ where: { id } });
-        if (!msg) return res.status(404).json({ error: 'Not found' });
+        // Only the two people in the chat react to its messages (the answer
+        // carries the reactions map); anyone else is answered as not found.
+        if (!msg || (msg.senderId !== userId && msg.receiverId !== userId)) return res.status(404).json({ error: 'Not found' });
 
         const reactions = msg.reactions || {};
         const list = reactions[emoji] || [];

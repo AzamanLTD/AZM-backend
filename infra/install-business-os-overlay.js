@@ -11,7 +11,9 @@
 //
 // All statements are additive (CREATE TABLE IF NOT EXISTS, ADD COLUMN IF
 // NOT EXISTS, CREATE INDEX IF NOT EXISTS) — no drops, no renames, no
-// alterations. Safe to run repeatedly.
+// alterations, with one relaxation: DineInTab.customerId becomes nullable for
+// walk-in tabs (infra/lib/walkInTabDdl.js), guarded by a CHECK that a walk-in
+// tab carries a label. Safe to run repeatedly.
 //
 // Schema additions installed:
 //   • ProfitSource enum value EWA_FEE  (Business OS P0 settlement repair,
@@ -21,6 +23,38 @@
 //   • BusinessNotificationPreference   table + indexes + FK
 //   • HotelRateOverride                 table + indexes + FK
 //   • HotelRoomBlock                    table + indexes + FK
+//   • BusinessTable.scanToken, BusinessProfile.selfServiceDineIn /
+//     acceptsReservations, DineInTab.openedVia  (table QR dine-in,
+//     infra/lib/tableScanDdl.js)
+//   • DineInTabGuest, DineInTabLineSplit, SharedBill, SharedBillShare, SharedBillPayment,
+//     SharedBillPayRequest, DirectMessageType BILL_PAY_REQUEST and
+//     GlobalSettings.sharedBillsEnabled  (shared bills and "pay for me",
+//     infra/lib/sharedBillDdl.js)
+//   • CatalogSection.isFeatured  (the shop's featured shelf,
+//     infra/lib/shopShelvesDdl.js)
+//   • GlobalSettings.presenceEnabled and the Presence tables
+//     (infra/lib/presenceDdl.js)
+//   • ChatPreference: each person's own mute / archive of a direct or group
+//     chat  (infra/lib/chatPreferenceDdl.js)
+//   • DineInTab.reservationId and GlobalSettings.stayFolioEnabled (the room
+//     bill, infra/lib/stayFolioDdl.js)
+//   • BusinessProduct.costPriceGhs, PurchaseOrder.totalCostGhs and
+//     PurchaseOrderItem.unitCostGhs / lineTotalGhs (cost prices in cedis,
+//     infra/lib/retailCostGhsDdl.js)
+//   • TransitTrip.fareGhs, TransitRouteTemplate.typicalFareGhs and the cedi
+//     amounts of a TransitBooking  (infra/lib/transitCediDdl.js)
+//   • BusinessOrder fulfilment columns and CustomerAddress  (shop pickup,
+//     delivery and order steps, infra/lib/shopFulfilmentDdl.js)
+//   • GlobalSettings.rideArrivalMinMinutes and rideSettleDelayMinutes (when an
+//     arrived trip pays out, infra/lib/rideSettlementDdl.js)
+//   • TransitBooking.customerId nullable, TransitSeatHold.soldById and
+//     GlobalSettings.rideCounterSmsEnabled (the station counter,
+//     infra/lib/rideCounterDdl.js)
+//   • BusinessCategory value FUEL (the Fuel vertical, infra/lib/fuelCategoryDdl.js)
+//   • BusinessProfile.brandAccentColor and brandNeutralColor, nullable hex
+//     (the Studio brand kit, infra/lib/brandColoursDdl.js)
+//   • CargoParcel.priceGhs and CargoParcel.priceUsdc nullable (parcel prices in
+//     cedis, infra/lib/cargoCediDdl.js)
 //
 // Usage:  node infra/install-business-os-overlay.js
 // =============================================================================
@@ -242,6 +276,46 @@ STATEMENTS.push('ALTER TABLE "DineInTab" ADD COLUMN IF NOT EXISTS "idempotencyKe
 STATEMENTS.push('ALTER TABLE "DineInTab" ADD COLUMN IF NOT EXISTS "cashReceived" DECIMAL(20,8);');
 STATEMENTS.push('CREATE UNIQUE INDEX IF NOT EXISTS "DineInTab_idempotencyKey_key" ON "DineInTab"("idempotencyKey") WHERE "idempotencyKey" IS NOT NULL;');
 
+// ── Walk-in dine-in tabs and kitchen tickets tied to their tab (2026-12-01) ──
+// DineInTab.customerId becomes nullable (a walk-in has no account) with a
+// guestLabel and a CHECK that a walk-in carries one; KitchenOrder.dineInTabId
+// and KitchenOrderItem.dineInTabItemId tie a ticket to its tab. Each statement
+// reads the catalogue before it alters anything, because this installer also
+// runs at boot. See infra/lib/walkInTabDdl.js.
+STATEMENTS.push(...require('./lib/walkInTabDdl').WALK_IN_TAB_DDL);
+
+// ── Table QR dine-in (2026-12-07) ───────────────────────────────────────────
+// BusinessTable.scanToken (unique, the token in a table's QR code),
+// BusinessProfile.selfServiceDineIn / acceptsReservations (owner opt-ins,
+// default false) and DineInTab.openedVia ('TABLE_QR' for a customer-opened
+// tab, with its CHECK). Catalogue-guarded like the walk-in DDL above, because
+// this installer also runs at boot. See infra/lib/tableScanDdl.js.
+STATEMENTS.push(...require('./lib/tableScanDdl').TABLE_SCAN_DDL);
+
+// ── Shared bills and "pay for me" (2026-12-07) ──────────────────────────────
+// DineInTabGuest (other Azaman users at a host's table), SharedBill /
+// SharedBillShare / SharedBillPayment / SharedBillPayRequest, the
+// BILL_PAY_REQUEST chat message type and GlobalSettings.sharedBillsEnabled
+// (the admin switch, default off). Catalogue-guarded where it touches an
+// existing table, because this installer also runs at boot. See
+// infra/lib/sharedBillDdl.js.
+STATEMENTS.push(...require('./lib/sharedBillDdl').SHARED_BILL_DDL);
+
+// ── Presence (2026-12-07) ───────────────────────────────────────────────────
+// GlobalSettings.presenceEnabled (the rollout switch, default false) and the
+// five Presence tables (beacons, challenges, sessions, preferences, events),
+// with the live-beacon-key unique index and the frame CHECK. Catalogue-guarded
+// like the walk-in DDL above, because this installer also runs at boot. See
+// infra/lib/presenceDdl.js.
+STATEMENTS.push(...require('./lib/presenceDdl').PRESENCE_DDL);
+
+// ── Chat mute and archive (2026-12-08) ──────────────────────────────────────
+// ChatPreference: one row per person per conversation (a friendship or a group
+// chat, the CHECK says exactly one), with mutedAt / archivedAt. A new table;
+// its foreign keys read the catalogue first, because this installer also runs
+// at boot. See infra/lib/chatPreferenceDdl.js.
+STATEMENTS.push(...require('./lib/chatPreferenceDdl').CHAT_PREFERENCE_DDL);
+
 // BusinessInvoice payment method + idempotency
 STATEMENTS.push('ALTER TABLE "BusinessInvoice" ADD COLUMN IF NOT EXISTS "paymentMethod" VARCHAR(20);');
 STATEMENTS.push('ALTER TABLE "BusinessInvoice" ADD COLUMN IF NOT EXISTS "idempotencyKey" TEXT;');
@@ -274,6 +348,90 @@ STATEMENTS.push('CREATE INDEX IF NOT EXISTS "BusinessConversation_participantBId
 // staff identity that created the thread).
 STATEMENTS.push('ALTER TABLE "BusinessConversation" ADD COLUMN IF NOT EXISTS "channel" VARCHAR(40);');
 STATEMENTS.push('CREATE UNIQUE INDEX IF NOT EXISTS "BusinessConversation_customer_support_key" ON "BusinessConversation"("businessProfileId", "participantBId") WHERE "channel" = $q$CUSTOMER_SUPPORT$q$;');
+
+// ── Kitchen routing, the kitchen hold and stations (2026-12-07) ─────────────
+// KitchenOrderStatus PENDING/HELD, EmployeeRole CASHIER, the KitchenControl
+// table, CatalogSection.station and who confirmed/released a ticket. Each
+// ALTER TABLE reads the catalogue first. See infra/lib/kitchenRoutingDdl.js.
+STATEMENTS.push(...require('./lib/kitchenRoutingDdl').KITCHEN_ROUTING_DDL);
+
+// ── Ride: cedi fares (2026-12-08) ───────────────────────────────────────────
+// TransitTrip.fareGhs, TransitRouteTemplate.typicalFareGhs and the cedi
+// amounts of a TransitBooking. Each step reads the catalogue first. See
+// infra/lib/transitCediDdl.js.
+STATEMENTS.push(...require('./lib/transitCediDdl').TRANSIT_CEDI_DDL);
+
+// ── Hotel stays in cedis (2026-12-08) ───────────────────────────────────────
+// HotelRoom cedi rates, HotelRateOverride.priceGhs (priceUsdc nullable) and
+// Reservation.currency / amountGhs / penaltyAmountGhs, with their CHECKs.
+// Catalogue-guarded, because this installer also runs at boot. See
+// infra/lib/stayCediDdl.js.
+STATEMENTS.push(...require('./lib/stayCediDdl').STAY_CEDI_DDL);
+
+// ── The room bill (2026-12-08) ──────────────────────────────────────────────
+// DineInTab.reservationId (unique, FK to Reservation, ON DELETE SET NULL): a
+// checked-in stay's bill is a cedi tab tied to the stay. And the admin switch
+// GlobalSettings.stayFolioEnabled (off). See infra/lib/stayFolioDdl.js.
+STATEMENTS.push(...require('./lib/stayFolioDdl').STAY_FOLIO_DDL);
+
+// ── Shop shelves (2026-12-08) ───────────────────────────────────────────────
+// CatalogSection.isFeatured (the shop's featured shelf, default false).
+// Catalogue-guarded. See infra/lib/shopShelvesDdl.js.
+STATEMENTS.push(...require('./lib/shopShelvesDdl').SHOP_SHELVES_DDL);
+
+// ── The waiter's floor (2026-12-08) ──────────────────────────────────────────
+// DineInTab.waiterUserId / waiterAssignedAt: the waiter looking after a table.
+// Catalogue-guarded. See infra/lib/waiterFloorDdl.js.
+STATEMENTS.push(...require('./lib/waiterFloorDdl').WAITER_FLOOR_DDL);
+// DineInTab.partySize: covers for the restaurant reports. Catalogue-guarded.
+// See infra/lib/restaurantReportsDdl.js.
+STATEMENTS.push(...require('./lib/restaurantReportsDdl').RESTAURANT_REPORTS_DDL);
+// TableBooking and RestaurantWaitlistEntry.customerId: booking a table.
+// Catalogue-guarded. See infra/lib/tableBookingDdl.js.
+STATEMENTS.push(...require('./lib/tableBookingDdl').TABLE_BOOKING_DDL);
+
+// ── Phone pairing (2026-12-08) ───────────────────────────────────────────────
+// DevicePairing: a staff phone paired to a portal session for a shift.
+// Catalogue-guarded. See infra/lib/devicePairingDdl.js.
+STATEMENTS.push(...require('./lib/devicePairingDdl').DEVICE_PAIRING_DDL);
+
+// ── A hotel guest's requests (2026-12-08) ───────────────────────────────────
+// HotelHousekeepingTask.guestNote: the guest's own words for a request, kept
+// apart from the description staff add to. See infra/lib/stayRequestDdl.js.
+STATEMENTS.push(...require('./lib/stayRequestDdl').STAY_REQUEST_DDL);
+
+// ── Shop fulfilment (2026-12-08) ────────────────────────────────────────────
+// BusinessOrder fulfilment / shopStage / shopStageAt / deliveryAddress /
+// handedOverById (nullable) and the CustomerAddress table. Catalogue-guarded.
+// See infra/lib/shopFulfilmentDdl.js.
+STATEMENTS.push(...require('./lib/shopFulfilmentDdl').SHOP_FULFILMENT_DDL);
+
+// ── Ride: when an arrived trip pays out (2026-12-08) ────────────────────────
+// GlobalSettings.rideArrivalMinMinutes (10) and rideSettleDelayMinutes (60),
+// both admin-settable. See infra/lib/rideSettlementDdl.js.
+STATEMENTS.push(...require('./lib/rideSettlementDdl').RIDE_SETTLEMENT_DDL);
+
+// ── Ride: the station counter (2026-12-08) ──────────────────────────────────
+// TransitBooking.customerId nullable (a walk-up ticket has no account),
+// TransitSeatHold.soldById, GlobalSettings.rideCounterSmsEnabled (false).
+// See infra/lib/rideCounterDdl.js.
+STATEMENTS.push(...require('./lib/rideCounterDdl').RIDE_COUNTER_DDL);
+
+// ── Fuel: the fifth vertical (2026-12-13) ───────────────────────────────────
+// BusinessCategory gains FUEL. One autocommitted ALTER TYPE ... ADD VALUE IF
+// NOT EXISTS (never inside a transaction block). See infra/lib/fuelCategoryDdl.js.
+STATEMENTS.push(...require('./lib/fuelCategoryDdl').FUEL_CATEGORY_DDL);
+
+// ── Brand colours (2026-12-14) ──────────────────────────────────────────────
+// BusinessProfile.brandAccentColor and brandNeutralColor, nullable, no default.
+// Catalogue-guarded. See infra/lib/brandColoursDdl.js.
+STATEMENTS.push(...require('./lib/brandColoursDdl').BRAND_COLOURS_DDL);
+
+// ── Onboarding endpoints (2026-12-14) ───────────────────────────────────────
+// User: howHeard, howHeardDetail, onboardingInterests, referredByUserId,
+// referralAppliedAt; GlobalSettings.referralApplyWindowDays; table HandleHold.
+// Catalogue-guarded. See infra/lib/onboardingEndpointsDdl.js.
+STATEMENTS.push(...require('./lib/onboardingEndpointsDdl').ONBOARDING_ENDPOINTS_DDL);
 
 // =============================================================================
 //  Execute all statements sequentially (autocommit — can't use $transaction
@@ -401,6 +559,13 @@ STATEMENTS.push(`DO $$ BEGIN
       ALTER TABLE "PurchaseOrderItem" ADD CONSTRAINT "PurchaseOrderItem_purchaseOrderId_fkey" FOREIGN KEY ("purchaseOrderId") REFERENCES "PurchaseOrder"("id") ON DELETE CASCADE;
     END IF;
   END $$;`);
+
+// ── Retail cost prices in cedis (2026-12-08) ────────────────────────────────
+// BusinessProduct.costPriceGhs, PurchaseOrder.totalCostGhs and
+// PurchaseOrderItem.unitCostGhs / lineTotalGhs, with their CHECKs. After the
+// two tables above exist. Catalogue-guarded, because this installer also runs
+// at boot. See infra/lib/retailCostGhsDdl.js.
+STATEMENTS.push(...require('./lib/retailCostGhsDdl').RETAIL_COST_GHS_DDL);
 
 // ── Phase 3 Retail: StockCount ───────────────────────────────────────────────
 STATEMENTS.push(`CREATE TABLE IF NOT EXISTS "StockCount" (
@@ -541,6 +706,11 @@ STATEMENTS.push(`DO $$ BEGIN
     END IF;
   END $$;`);
 
+// ── Ride: parcel prices in cedis (2026-12-14) ───────────────────────────────
+// CargoParcel.priceGhs (nullable) and CargoParcel.priceUsdc nullable. Each
+// step reads the catalogue first. See infra/lib/cargoCediDdl.js.
+STATEMENTS.push(...require('./lib/cargoCediDdl').CARGO_CEDI_DDL);
+
 // ── Module 05: CargoParcel.proofOfDeliveryUrl ────────────────────────────────
 STATEMENTS.push('ALTER TABLE "CargoParcel" ADD COLUMN IF NOT EXISTS "proofOfDeliveryUrl" TEXT;');
 
@@ -569,6 +739,15 @@ STATEMENTS.push(`DO $$ BEGIN
 
 // ── Module 06: BusinessProfile.allowOverbooking ─────────────────────────────
 STATEMENTS.push('ALTER TABLE "BusinessProfile" ADD COLUMN IF NOT EXISTS "allowOverbooking" BOOLEAN NOT NULL DEFAULT false;');
+
+// ── Module 08: promotion applied to a storefront checkout order ─────────────
+// Mirrors prisma/migrations/20261207130000_business_order_promotion and the
+// BusinessOrder.promotionId / promotionCode / discountAmount fields
+// (services/promotionService). Additive and nullable; rerun is a no-op.
+STATEMENTS.push('ALTER TABLE "BusinessOrder" ADD COLUMN IF NOT EXISTS "promotionId" TEXT;');
+STATEMENTS.push('ALTER TABLE "BusinessOrder" ADD COLUMN IF NOT EXISTS "promotionCode" VARCHAR(50);');
+STATEMENTS.push('ALTER TABLE "BusinessOrder" ADD COLUMN IF NOT EXISTS "discountAmount" DECIMAL(20,8);');
+STATEMENTS.push('CREATE INDEX IF NOT EXISTS "BusinessOrder_promotionId_customerId_idx" ON "BusinessOrder"("promotionId", "customerId");');
 
 
 main()

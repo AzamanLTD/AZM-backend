@@ -20,6 +20,9 @@
  * @param {function} deps.emitBalanceUpdate
  */
 const logger = require('../config/logger');
+const { isTillOrder } = require('../lib/tillOrder');
+const { registerLiveChannelHandlers } = require('./liveChannels');
+const { joinGroupRoom } = require('./groupRoom');
 
 function setupSocketHandlers(io, deps) {
     const {
@@ -89,12 +92,12 @@ function setupSocketHandlers(io, deps) {
         socket.on('join_group', async (groupId) => {
             if (!groupId) return;
             try {
-                const member = await prisma.groupMember.findUnique({
-                    where: { groupId_userId: { groupId, userId } },
+                await joinGroupRoom(socket, groupId, async () => {
+                    const member = await prisma.groupMember.findUnique({
+                        where: { groupId_userId: { groupId, userId } },
+                    });
+                    return Boolean(member && !member.removedAt);
                 });
-                if (member && !member.removedAt) {
-                    socket.join(`group_${groupId}`);
-                }
             } catch (_) { /* swallow */ }
         });
         socket.on('leave_group', (groupId) => {
@@ -135,15 +138,18 @@ function setupSocketHandlers(io, deps) {
             try {
                 const order = await prisma.businessOrder.findUnique({
                     where: { id: orderId.toString() },
-                    select: { customerId: true, businessProfileId: true }
+                    select: { customerId: true, businessProfileId: true, orderRef: true }
                 });
                 if (order) {
-                    // Check if user is the customer or the business owner
+                    // Check if user is the customer or the business owner. A
+                    // till sale has no customer: an old one recorded against
+                    // the cashier does not let the cashier in as its customer.
                     const bizProfile = await prisma.businessProfile.findUnique({
                         where: { id: order.businessProfileId },
                         select: { userId: true }
                     });
-                    if (order.customerId === userId || bizProfile?.userId === userId) {
+                    const asCustomer = order.customerId === userId && !isTillOrder(order);
+                    if (asCustomer || bizProfile?.userId === userId) {
                         socket.join(`order_${orderId}`);
                     }
                 }
@@ -154,6 +160,11 @@ function setupSocketHandlers(io, deps) {
             if (orderId) socket.leave(`order_${orderId}`);
         });
 
+        // Live channels: a business's kitchen, a dine-in tab, a table, a
+        // transit trip. Every join is checked against the database
+        // (src/sockets/liveChannels.js; events in docs/live-events.md).
+        registerLiveChannelHandlers(socket, { prisma, userId });
+
         // --- Socket Service Handlers ---
         tradeSocketService.registerHandlers(socket);
         chatSocketService.registerHandlers(socket);
@@ -163,7 +174,9 @@ function setupSocketHandlers(io, deps) {
 
         // 2. LIVE CHAT
         socket.on('typing', (data) => {
-            if (data && data.tradeId) {
+            // Only into a trade room the sender joined (join_trade checks the
+            // trade's parties).
+            if (data && data.tradeId && socket.rooms && socket.rooms.has(`trade_${data.tradeId}`)) {
                 socket.to(`trade_${data.tradeId}`).emit('vendor_typing', { isTyping: data.isTyping });
             }
         });
@@ -228,7 +241,7 @@ function setupSocketHandlers(io, deps) {
                     userId:        trade.userId,
                     title:         'Trade Accepted',
                     body:          `Vendor accepted your order #${tradeId}. Complete payment to continue.`,
-                    category:      'TRADE',
+                    category:      'MONEY', // a P2P trade event; 'TRADE' is not a NotificationCategory value
                     actionPayload: { action: 'OPEN_TRADE', tradeId: String(tradeId) }
                 });
                 pushIfOffline(
@@ -242,12 +255,31 @@ function setupSocketHandlers(io, deps) {
             }
         });
 
-        // HIGH-10: Admin spy room
-        socket.on('join_admin_spy', () => {
-            if (socket.user.role === 'ADMIN') {
-                socket.join('admin_spy_room');
-            } else {
-                socket.emit('error', { message: 'Access denied: Admin role required.' });
+        // HIGH-10: Admin rooms. The admin portal sends join_admin_spy on
+        // every connect. The admin's role is resolved from the database as
+        // requireEffectivePermission does (never the token's role claim,
+        // which says ADMIN for every specialized admin).
+        //  - admin_ops_room: operational events (admin_alert for withdrawals,
+        //    payouts, custody and the CFO worker, escrow_* events, vendor
+        //    applications, trade timer events). Every verified admin joins.
+        //  - admin_spy_room: the message mirror (copies of trade and personal
+        //    chat messages). Only an admin holding messages.view joins:
+        //    support admins, super admins and legacy full admins.
+        // A finance, compliance or read-only admin used to be refused the one
+        // admin room and so lost every live alert along with the messages.
+        socket.on('join_admin_spy', async () => {
+            const denied = () => socket.emit('error', { message: 'Access denied: an admin role is required.' });
+            try {
+                const rbac = require('../../controllers/adminRbacController');
+                const role = await rbac.resolveEffectiveAdminRole(prisma, userId);
+                if (!role) return denied();
+                socket.join('admin_ops_room');
+                if (rbac.checkAdminPermission({ id: userId, role }, 'messages.view')) {
+                    socket.join('admin_spy_room');
+                }
+            } catch (err) {
+                logger.error({ err }, 'join_admin_spy: admin role resolution failed');
+                denied();
             }
         });
 

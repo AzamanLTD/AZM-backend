@@ -50,7 +50,7 @@ run('r36/P1 — direct-message tenant rail', () => {
 
     const mkEmployee = async (biz, user, status = 'ACTIVE') => {
         await db.businessEmployee.create({
-            data: { businessProfileId: biz.id, userId: user.id, role: 'STAFF', status, permissions: [] },
+            data: { businessProfileId: biz.id, userId: user.id, role: 'STAFF', status, permissions: ['customers.messages'] },
         });
         return user;
     };

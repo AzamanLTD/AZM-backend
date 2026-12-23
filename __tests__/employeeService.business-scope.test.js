@@ -62,7 +62,7 @@ describe('EmployeeService business scoping', () => {
 
         await expect(service.removeEmployee('employee-a', 'business-a', 'policy violation'))
             .resolves.toEqual({ id: 'employee-a', status: 'TERMINATED' });
-        expect(service.terminateEmployee).toHaveBeenCalledWith('employee-a', 'business-a', 'policy violation');
+        expect(service.terminateEmployee).toHaveBeenCalledWith('employee-a', 'business-a', 'policy violation', {});
     });
 
     test('employee stats scopes every tenant-owned relation query', async () => {
