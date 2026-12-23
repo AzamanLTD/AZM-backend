@@ -23,6 +23,12 @@ test('proof must be ready and bound to this payer and record', () => {
     expect(() => report(pending, 'q', 1, evidence, asset)).toThrow();
     expect(() => review(pending, 'q', 1, confirm)).toThrow();
 });
+test('a receipt cannot report a payment that has not happened yet', () => {
+    const at = ms => ({ ...evidence, paidAt: new Date(Date.now() + ms).toISOString() });
+    expect(() => report(pending, 'p', 1, at(60 * 60 * 1000), asset)).toThrow(/payment time/);
+    expect(report(pending, 'p', 1, at(60 * 1000), asset).status).toBe('AWAITING_RECIPIENT');
+    expect(() => report(pending, 'p', 1, { ...evidence, paidAt: 'yesterday' }, asset)).toThrow(/payment time/);
+});
 test('only recipient may confirm matching reported funds at the current version', () => {
     expect(sent.status).toBe('AWAITING_RECIPIENT');
     expect(() => review(sent, 'p', 2, confirm)).toThrow();

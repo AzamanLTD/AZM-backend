@@ -219,6 +219,46 @@ async function payment(tx, actor, orderId, op, input = {}, file) {
     return payment(tx,actor,orderId,'read');
 }
 
+// Who hears about a committed step: the reviewers when a receipt arrives, the
+// buyer when a reviewer decides. Reviewers need the same live grant as payment().
+async function audience(db, orderId, status) {
+    const [row] = await db.$queryRaw`SELECT business,outlet,buyer,owner FROM "ShopReceipt" WHERE "orderId"=${orderId}`;
+    if (!row) return { owner:null, reviewers:[], buyer:null };
+    if (status !== 'AWAITING_RECIPIENT') return { owner:null, reviewers:[], buyer:row.buyer };
+    const grants = await db.$queryRaw`SELECT DISTINCT g.holder FROM "ShopReceiptGrant" g
+        JOIN "BusinessEmployee" e ON e.id=g.employee AND e."userId"=g.holder
+        JOIN "BusinessLocation" l ON l.id=g.outlet AND l."businessProfileId"=e."businessProfileId"
+        WHERE g.outlet=${row.outlet} AND g.owner=${row.owner}::int AND e."businessProfileId"=${row.business}
+        AND e.status='ACTIVE' AND l."isActive"`;
+    return { owner:row.owner, buyer:null,
+        reviewers:grants.map(g=>g.holder).filter(id=>id!==row.owner && id!==row.buyer) };
+}
+
+// Only the buyer's own submitted payments belong in personal history. The
+// business review queue and evidence still require their separate checks.
+async function buyerRecords(tx, actor, cursor = null) {
+    const rows = await tx.$queryRaw`SELECT r."orderId" AS id, o."orderRef", b."businessName",
+        r.amount::text AS amount, r.version, r.created, r.updated, r.payload
+        FROM "ShopReceipt" r JOIN "BusinessOrder" o ON o.id=r."orderId"
+        JOIN "BusinessProfile" b ON b.id=r.business AND o."businessProfileId"=b.id
+        WHERE r.buyer=${actor}::int AND o."customerId"=${actor}::int
+        AND o.currency='GHS' AND o."paymentMode"='DIRECT' AND o."escrowId" IS NULL
+        AND o."amountGhs"=r.amount AND r.owner=b."userId" AND r.buyer<>r.owner
+        AND r.version>=2 AND r.payload IS NOT NULL
+        AND (${cursor}::text IS NULL OR (r.created,r."orderId") < (
+            SELECT c.created,c."orderId" FROM "ShopReceipt" c
+            WHERE c."orderId"=${cursor}::text AND c.buyer=${actor}::int))
+        ORDER BY r.created DESC, r."orderId" DESC LIMIT 31`;
+    return {
+        records: rows.slice(0, 30).map(row => ({
+            id: row.id, kind: 'SHOP', role: 'PAYER', amount: row.amount, description: row.orderRef,
+            otherName: row.businessName, version: row.version, status: read(row.payload).status,
+            createdAt: row.created, updatedAt: row.updated,
+        })),
+        nextCursor: rows.length > 30 ? rows[29].id : null,
+    };
+}
+
 async function inbox(tx,actor,business,page=0) {
     const owner=await ownerOf(tx,business);
     const mine=actor===owner;
@@ -256,4 +296,4 @@ async function queue(tx,page=0) {
         ORDER BY a.approved,a.business LIMIT 101 OFFSET ${page*100}::int`;
     return { more:rows.length>100, accounts:rows.slice(0,100).map(({details,...row})=>({...row,method:read(details)})) };
 }
-module.exports={configure,approve,payment,inbox,queue};
+module.exports={buyerRecords,configure,approve,payment,audience,inbox,queue};
