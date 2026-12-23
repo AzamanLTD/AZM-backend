@@ -88,7 +88,7 @@ const PRESENTATION_TEMPLATES = Object.freeze({
   FOOD_BEVERAGE: Object.freeze(['dishbook', 'counter', 'tasting', 'combos', 'cafe', 'market']),
   HOSPITALITY: Object.freeze(['tower', 'villas', 'retreat']),
   LOGISTICS: Object.freeze(['departures', 'route', 'fleet']),
-  FUEL: Object.freeze(['station', 'services', 'finder']),
+  FUEL: Object.freeze(['station', 'services', 'finder', 'pump_board', 'pump_ticket']),
 });
 const PRESENTATION_PALETTES = Object.freeze(['brand', 'ink', 'clay', 'forest', 'plum', 'ocean']);
 const PRESENTATION_MEDIA = Object.freeze(['square', 'portrait', 'landscape']);
@@ -114,7 +114,7 @@ const STYLING_FIELDS = Object.freeze(['version', ...Object.keys(STYLING_OPTIONS)
 const PRICES_ON_PHOTO = Object.freeze(['tag', 'overlay']);
 const TEMPLATES_WITH_PRICE_ON_PHOTO = Object.freeze(['lookbook', 'drop', 'spotlight', 'boutique', 'dishbook', 'cafe']);
 // These list in words and have no photo to soften or hide.
-const TEMPLATES_WITHOUT_PHOTOS = Object.freeze(['tasting', 'departures', 'route', 'station', 'services', 'finder']);
+const TEMPLATES_WITHOUT_PHOTOS = Object.freeze(['tasting', 'departures', 'route', 'station', 'services', 'finder', 'pump_board', 'pump_ticket']);
 const PRODUCT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 // Control characters, line and paragraph separators, text-direction overrides,
 // and half surrogate pairs (which a jsonb column refuses).
