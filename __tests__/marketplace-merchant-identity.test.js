@@ -102,11 +102,15 @@ describe('Mix feed end to end (stub Prisma, no database)', () => {
 
     const run = async (businessProfile) => {
         const findMany = jest.fn().mockResolvedValue([row(businessProfile)]);
-        const prisma = { businessProduct: { findMany } };
+        const findLayouts = jest.fn().mockResolvedValue([]);
+        const prisma = {
+            businessProduct: { findMany },
+            businessStorefrontLayout: { findMany: findLayouts },
+        };
         jest.spyOn(priceService, 'resolveEffectiveGhsPrices')
             .mockResolvedValue(new Map([['prod-1', { amountExact: '25.50' }]]));
         const out = await discovery.searchDiscoveryItems(prisma, { limit: '5' }, { useCache: false });
-        return { out, findMany };
+        return { out, findMany, findLayouts };
     };
 
     afterEach(() => jest.restoreAllMocks());
@@ -115,6 +119,19 @@ describe('Mix feed end to end (stub Prisma, no database)', () => {
         const { findMany } = await run({});
         const { select } = findMany.mock.calls[0][0].include.businessProfile;
         expect(select).toMatchObject({ logoUrl: true, brandAccentColor: true, adAccentColor: true });
+    });
+
+    test('an unpublished store keeps its default card and a disabled store skips the layout lookup', async () => {
+        const { out, findLayouts } = await run({});
+        expect(findLayouts).toHaveBeenCalledTimes(1);
+        expect(findLayouts.mock.calls[0][0].where).toEqual({
+            status: 'PUBLISHED', businessProfileId: { in: ['biz-1'] },
+        });
+        expect(out.items[0]).not.toHaveProperty('discoveryPhoto');
+
+        const disabled = await run({ storefrontDisabled: true });
+        expect(disabled.findLayouts).not.toHaveBeenCalled();
+        expect(disabled.out.items[0]).not.toHaveProperty('discoveryPhoto');
     });
 
     test('each offer carries businessLogoUrl and businessAccentColor at the top level', async () => {
