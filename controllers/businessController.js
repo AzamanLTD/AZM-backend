@@ -13,7 +13,7 @@ const businessService = require('../services/businessService');
 const { attachStoryState } = require('../services/marketplace/businessStoryStateService');
 const { withPublicFeatured } = require('../services/marketplace/featuredBusiness');
 const { withPublicDineInSwitches } = require('../services/marketplace/dineInSwitches');
-const { toPublicBusinessProfile } = require('../services/marketplace/publicBusinessProfile');
+const { toPublicBusinessProfile, toPublicBusinessCard } = require('../services/marketplace/publicBusinessProfile');
 const storefrontRenderService = require('../services/storefrontRenderService');
 
 // =============================================================================
@@ -166,7 +166,8 @@ exports.searchBusinesses = async (req, res) => {
         const viewerId = req.user ? req.user.id : null;
         await attachStoryState(prisma, businesses, viewerId);
 
-        return res.status(200).json({ success: true, businesses, hasMore, nextCursor });
+        // PUBLIC: only the named public fields, never the stored row.
+        return res.status(200).json({ success: true, businesses: businesses.map(toPublicBusinessCard), hasMore, nextCursor });
     } catch (err) {
         logger.error({ err: err }, '[searchBusinesses] error');
         return res.status(500).json({ success: false, message: err.message });
