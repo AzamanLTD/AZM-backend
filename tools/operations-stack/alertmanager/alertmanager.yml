@@ -1,0 +1,22 @@
+# Local only. The single receiver is the Go service on this machine.
+route:
+  receiver: azaman-local
+  group_by: [alertname, area]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+
+receivers:
+  - name: azaman-local
+    webhook_configs:
+      - url: http://127.0.0.1:53125/alerts
+        send_resolved: true
+        max_alerts: 20
+        http_config:
+          follow_redirects: false
+
+inhibit_rules:
+  # While metrics cannot be read, the last error and latency values are not useful.
+  - source_matchers: ['alertname="AzamanApiDown"']
+    target_matchers: ['alertname=~"AzamanHighErrorRate|AzamanHighLatency"']
+    equal: [service]

@@ -2202,6 +2202,7 @@ exports.getSystemHealth = async (req, res) => {
         return res.status(200).json({
             success: true,
             data: {
+                ...(require('../src/observability/operations').enabled && { operationsAvailable: true }),
                 ...(process.env.LOCAL_TRACE_SUMMARY === '1' && { traceSummaryAvailable: true }),
                 pools: (() => {
                     // §P.5-D UNIT DISCIPLINE: once the GHS authority is latched,

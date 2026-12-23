@@ -23,6 +23,9 @@ function mountRoutes(app, {
     app.use('/api', prismaInjector);
     app.use('/api', require('../../middleware/phaseOnePayments'));
 
+    require('../observability/operations').mountClient(app, generalLimiter,
+        require('../../middleware/banGuardMiddleware').protectActive);
+
     app.use('/api/public', generalLimiter, require('../../routes/publicRoutes'));
     const { adminBusinessScope } = require('../../middleware/adminBusinessScope');
     app.use(adminBusinessScope);

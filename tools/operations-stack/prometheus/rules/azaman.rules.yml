@@ -1,0 +1,48 @@
+groups:
+  - name: azaman-api
+    interval: 15s
+    # Rules run in order, so each alert reads values recorded in the same pass.
+    # Rounding removes floating-point error at the exact 20 and 5% boundaries.
+    rules:
+      - record: azm:http_requests:increase5m
+        expr: round(sum by (area) (increase(azm_http_requests_total[5m])), 0.000001)
+
+      - record: azm:http_5xx:ratio5m
+        expr: >-
+          round(
+          sum by (area) (increase(azm_http_requests_total{status_class="5xx"}[5m]))
+          / (sum by (area) (increase(azm_http_requests_total[5m])) > 0),
+          0.000001)
+
+      - record: azm:http_request_duration_seconds:p95_5m
+        expr: >-
+          histogram_quantile(0.95,
+          sum by (area, le) (rate(azm_http_request_duration_seconds_bucket[5m])))
+
+      - alert: AzamanApiDown
+        expr: up{job="azaman-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: azaman-api
+        annotations:
+          summary: API metrics cannot be read
+          description: Prometheus has not read the API metrics endpoint for at least 1 minute. The process may be stopped, or the endpoint may be failing.
+
+      - alert: AzamanHighErrorRate
+        expr: azm:http_5xx:ratio5m >= 0.05 and on (area) azm:http_requests:increase5m >= 20
+        labels:
+          severity: critical
+          service: azaman-api
+        annotations:
+          summary: 'High server error rate in {{ $labels.area }}'
+          description: '{{ $value | humanizePercentage }} of requests returned 5xx over 5 minutes. The threshold is 5% with at least 20 requests.'
+
+      - alert: AzamanHighLatency
+        expr: azm:http_request_duration_seconds:p95_5m >= 1 and on (area) azm:http_requests:increase5m >= 20
+        labels:
+          severity: warning
+          service: azaman-api
+        annotations:
+          summary: 'Slow requests in {{ $labels.area }}'
+          description: 'Estimated p95 latency was {{ $value | printf "%.1f" }} s over 5 minutes. The threshold is 1 s with at least 20 requests. Estimates stop at 10 s.'
