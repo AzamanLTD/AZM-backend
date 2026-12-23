@@ -52,71 +52,109 @@ class TransitOpsService {
 
     // ═══ DRIVER ROSTERING ═════════════════════════════════════════════════════
 
+    // One transaction holds the trip row, then the employee row, until commit.
+    // The employee row puts two assignments of the same person one after the
+    // other, so the second sees the first; the trip row does the same with a
+    // cancellation, an arrival or a new departure time. Everything is read
+    // after the locks, so a suspension or a closed trip that committed while
+    // this waited is seen. Always trip first, so two calls cannot deadlock.
     async assignDriver({ businessProfileId, employeeId, tripId, vehicleId, assignmentDate, role = 'DRIVER', notes }) {
-        const employee = await this.prisma.businessEmployee.findUnique({
-            where: { id: employeeId },
-        });
-        if (!employee) throw new Error('Employee not found.');
-        if (employee.businessProfileId !== businessProfileId) {
-            throw new Error('Employee does not belong to this business.');
-        }
-        if (employee.role !== 'DRIVER' && employee.role !== 'MANAGER') {
-            throw new Error('Only drivers or managers can be assigned to trips.');
-        }
-
-        const closedTripStatuses = ['CANCELLED', 'ARRIVED', 'COMPLETED'];
-        let trip = null;
-        if (tripId) {
-            trip = await this.prisma.transitTrip.findFirst({
-                where: { id: tripId, businessProfileId },
-            });
-            if (!trip) throw new Error('Trip not found for this business.');
-            if (closedTripStatuses.includes(trip.status)) {
-                throw _status(new Error('Cannot assign a driver to a closed trip.'), 409);
+        return this.prisma.$transaction(async (tx) => {
+            if (tripId) {
+                await tx.$queryRawUnsafe(
+                    'SELECT "id" FROM "TransitTrip" WHERE "id" = $1 AND "businessProfileId" = $2 FOR UPDATE',
+                    String(tripId), businessProfileId,
+                );
             }
-        }
+            await tx.$queryRawUnsafe(
+                'SELECT "id" FROM "BusinessEmployee" WHERE "id" = $1 AND "businessProfileId" = $2 FOR UPDATE',
+                String(employeeId), businessProfileId,
+            );
 
-        if (vehicleId) {
-            const vehicle = await this.prisma.transitVehicle.findFirst({
-                where: { id: vehicleId, businessProfileId },
+            const employee = await tx.businessEmployee.findUnique({
+                where: { id: employeeId },
             });
-            if (!vehicle) throw new Error('Vehicle not found for this business.');
-        }
+            if (!employee) throw new Error('Employee not found.');
+            if (employee.businessProfileId !== businessProfileId) {
+                throw new Error('Employee does not belong to this business.');
+            }
+            if (employee.status !== 'ACTIVE') {
+                throw _status(new Error('Only active employees can be assigned to trips.'), 409, 'EMPLOYEE_NOT_ACTIVE');
+            }
+            if (employee.role !== 'DRIVER' && employee.role !== 'MANAGER') {
+                throw new Error('Only drivers or managers can be assigned to trips.');
+            }
 
-        // Match the intervals in the database so an earlier, non-overlapping
-        // assignment cannot mask a conflict, including one across midnight.
-        if (trip?.departureAt && trip.arrivalAt) {
-            const conflict = await this.prisma.driverAssignment.findFirst({
-                where: {
+            const closedTripStatuses = ['CANCELLED', 'ARRIVED', 'COMPLETED'];
+            const liveStatuses = ['ASSIGNED', 'CHECKED_IN', 'ON_DUTY'];
+            let trip = null;
+            if (tripId) {
+                trip = await tx.transitTrip.findFirst({
+                    where: { id: tripId, businessProfileId },
+                });
+                if (!trip) throw new Error('Trip not found for this business.');
+                if (closedTripStatuses.includes(trip.status)) {
+                    throw _status(new Error('Cannot assign a driver to a closed trip.'), 409, 'TRIP_CLOSED');
+                }
+            }
+
+            if (vehicleId) {
+                const vehicle = await tx.transitVehicle.findFirst({
+                    where: { id: vehicleId, businessProfileId },
+                });
+                if (!vehicle) throw new Error('Vehicle not found for this business.');
+                if (trip && trip.vehicleId !== vehicleId) {
+                    throw _status(new Error('This vehicle is not the one making the trip.'), 409, 'VEHICLE_NOT_ON_TRIP');
+                }
+            }
+
+            // Checked apart from the overlap below, which cannot see a trip
+            // without an arrival time.
+            if (trip) {
+                const already = await tx.driverAssignment.findFirst({
+                    where: { businessProfileId, employeeId, tripId, status: { in: liveStatuses } },
+                    select: { id: true },
+                });
+                if (already) {
+                    throw _status(new Error('This person is already assigned to this trip.'), 409, 'DRIVER_ALREADY_ASSIGNED');
+                }
+            }
+
+            // Match the intervals in the database so an earlier, non-overlapping
+            // assignment cannot mask a conflict, including one across midnight.
+            if (trip?.departureAt && trip.arrivalAt) {
+                const conflict = await tx.driverAssignment.findFirst({
+                    where: {
+                        businessProfileId,
+                        employeeId,
+                        status: { in: liveStatuses },
+                        trip: { is: {
+                            status: { notIn: closedTripStatuses },
+                            departureAt: { lt: trip.arrivalAt },
+                            arrivalAt: { gt: trip.departureAt },
+                        } },
+                    },
+                    select: { id: true },
+                });
+                if (conflict) throw _status(new Error('Driver has a conflicting trip at this time.'), 409, 'DRIVER_TRIP_CONFLICT');
+            }
+
+            return tx.driverAssignment.create({
+                data: {
                     businessProfileId,
                     employeeId,
-                    status: { in: ['ASSIGNED', 'CHECKED_IN', 'ON_DUTY'] },
-                    trip: { is: {
-                        status: { notIn: closedTripStatuses },
-                        departureAt: { lt: trip.arrivalAt },
-                        arrivalAt: { gt: trip.departureAt },
-                    } },
+                    userId: employee.userId,
+                    tripId,
+                    vehicleId,
+                    assignmentDate: new Date(assignmentDate),
+                    role,
                 },
-                select: { id: true },
+                include: {
+                    employee: { select: EMPLOYEE_PEER_SELECT },
+                    trip: true,
+                    vehicle: true,
+                },
             });
-            if (conflict) throw _status(new Error('Driver has a conflicting trip at this time.'), 409);
-        }
-
-        return this.prisma.driverAssignment.create({
-            data: {
-                businessProfileId,
-                employeeId,
-                userId: employee.userId,
-                tripId,
-                vehicleId,
-                assignmentDate: new Date(assignmentDate),
-                role,
-            },
-            include: {
-                employee: { select: EMPLOYEE_PEER_SELECT },
-                trip: true,
-                vehicle: true,
-            },
         });
     }
 
