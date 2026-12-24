@@ -12,7 +12,7 @@
 const logger = require('../src/config/logger');
 const bcrypt = require('bcryptjs');
 const { checkLockout, recordFailedAttempt, resetFailedAttempts } = require('../middleware/accountLockout');
-const { issueTokenPair } = require('../services/authTokenService');
+const { issueTokenPair, SessionsEndedError } = require('../services/authTokenService');
 const { sendTotpUnavailable, TotpClaimStoreUnavailableError } = require('../src/services/totpStepClaimService');
 const { checkSignInCode } = require('../services/signIn/signInCode');
 const { automaticHandle, accountName } = require('../services/accountNames');
@@ -565,6 +565,10 @@ exports.login = async (req, res) => {
             select: { ...LOGIN_ANSWER_SELECT },
         });
         const signedIn = refreshedUser || user;
+        // The password was right for the account as it was read. If every session
+        // was ended since then, it may be the old password.
+        if (Number.isInteger(user.tokenVersion) && Number.isInteger(signedIn.tokenVersion) &&
+            signedIn.tokenVersion !== user.tokenVersion) throw new SessionsEndedError();
 
         const { accessToken, refreshToken, refreshExpiresAt } = await issueTokenPair(
             prisma,
@@ -601,6 +605,9 @@ exports.login = async (req, res) => {
         });
 
     } catch (error) {
+        if (error.code === 'SIGN_IN_AGAIN') {
+            return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+        }
         logger.error({ err: error }, 'LOGIN ERROR');
         if (error.code === 'P1001') {
             return res.status(500).json({

@@ -343,6 +343,7 @@ exports.ssoLogin = async (req, res) => {
         });
 
     } catch (error) {
+        if (error.code === 'SIGN_IN_AGAIN') return refuse(res, error.status, error.code, error.message);
         logger.error({ err: error }, '[SSO] error');
 
         // Another request linked this account between our read and write.

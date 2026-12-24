@@ -140,7 +140,32 @@ async function issueTokenPair(prisma, user, meta = {}) {
         user.id,
         meta
     );
+    if (await endedMeanwhile(prisma, user)) {
+        await revokeRefreshToken(prisma, refreshToken);
+        throw new SessionsEndedError();
+    }
     return { accessToken, refreshToken, refreshExpiresAt };
+}
+
+/** Every session was ended (a password reset, for one) while this one was being opened. */
+class SessionsEndedError extends Error {
+    constructor() {
+        super('Your sign-in details changed just now. Sign in again.');
+        this.name = 'SessionsEndedError';
+        this.code = 'SIGN_IN_AGAIN';
+        this.status = 401;
+    }
+}
+
+// Whoever ends every session changes the account's row first and the refresh
+// tokens after it, in one transaction. FOR SHARE waits for that transaction,
+// so either it already saw the token just issued, or its new tokenVersion is
+// seen here. A plain read could miss both.
+async function endedMeanwhile(prisma, user) {
+    if (typeof prisma.$queryRaw !== 'function') return false;
+    const rows = await prisma.$queryRaw`SELECT "tokenVersion" FROM "User" WHERE "id" = ${user.id} FOR SHARE`;
+    const live = rows?.[0]?.tokenVersion;
+    return typeof live === 'number' && live !== user.tokenVersion;
 }
 
 /**
@@ -207,8 +232,13 @@ async function rotateRefreshToken(prisma, inboundRefreshToken, meta = {}) {
     });
     if (rotated.count !== 1) return null;
 
-    const pair = await issueTokenPair(prisma, row.user, meta);
-    return { ...pair, user: row.user };
+    try {
+        const pair = await issueTokenPair(prisma, row.user, meta);
+        return { ...pair, user: row.user };
+    } catch (err) {
+        if (err instanceof SessionsEndedError) return null;
+        throw err;
+    }
 }
 
 /**
@@ -269,6 +299,7 @@ module.exports = {
     rotateRefreshToken,
     revokeRefreshToken,
     revokeAllForUser,
+    SessionsEndedError,
     ACCESS_EXPIRY,
     REFRESH_EXPIRY_DAYS,
 };

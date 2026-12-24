@@ -23,20 +23,20 @@
 
 const { URL } = require('url');
 
-const VALIDATION_ERROR = 'PUBLIC_APP_URL must be an http(s) origin without path/query/fragment (e.g. https://azaman.tech).';
-
 /**
- * Validate and normalise the configured public app origin.
+ * Validate and normalise a configured origin.
+ * @param {'PUBLIC_APP_URL'|'BUSINESS_PORTAL_URL'|'ADMIN_PORTAL_URL'} name the setting
  * @returns {{ ok: true, origin: string } | { ok: false, reason: 'MISSING' | 'INVALID', message: string }}
  */
-function resolvePublicAppOrigin() {
-  const raw = (process.env.PUBLIC_APP_URL || '').trim();
+function resolveOrigin(name) {
+  const VALIDATION_ERROR = `${name} must be an http(s) origin without path/query/fragment (e.g. https://azaman.tech).`;
+  const raw = (process.env[name] || '').trim();
 
   if (!raw) {
     return {
       ok: false,
       reason: 'MISSING',
-      message: 'PUBLIC_APP_URL is not configured; the server cannot mint canonical share links.',
+      message: `${name} is not configured.`,
     };
   }
 
@@ -64,7 +64,7 @@ function resolvePublicAppOrigin() {
     return {
       ok: false,
       reason: 'INVALID',
-      message: 'PUBLIC_APP_URL must use https in production (http is only allowed for loopback hosts).',
+      message: `${name} must use https in production (http is only allowed for loopback hosts).`,
     };
   }
 
@@ -73,4 +73,14 @@ function resolvePublicAppOrigin() {
   return { ok: true, origin };
 }
 
-module.exports = { resolvePublicAppOrigin };
+function resolvePublicAppOrigin() {
+  const resolved = resolveOrigin('PUBLIC_APP_URL');
+  if (resolved.reason !== 'MISSING') return resolved;
+  return {
+    ok: false,
+    reason: 'MISSING',
+    message: 'PUBLIC_APP_URL is not configured; the server cannot mint canonical share links.',
+  };
+}
+
+module.exports = { resolvePublicAppOrigin, resolveOrigin };

@@ -2018,6 +2018,23 @@ model AttemptLimit {
   windowEndsAt DateTime @db.Timestamptz(3)
 }
 
+// A password reset that was asked for (24 Dec 2026). Written only by
+// services/signIn/passwordReset.js. "id" is the digest of the secret in the
+// link, or of the request a texted code belongs to.
+model PasswordReset {
+  id           String   @id
+  userId       Int
+  channel      String // LINK | TEXT
+  codeDigest   String?
+  sentToDigest String
+  tokenVersion Int
+  attempts     Int      @default(0)
+  createdAt    DateTime @default(now())
+  expiresAt    DateTime
+
+  @@index([userId, createdAt])
+}
+
 model FiatProviderEvent {
   id               String   @id @default(uuid())
   provider         String // MOOLRE | MTN_MOMO | AZM_WEBHOOK | AZM_TREASURY (audited internal)

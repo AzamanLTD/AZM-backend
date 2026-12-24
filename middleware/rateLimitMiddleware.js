@@ -345,6 +345,20 @@ const accountDeletionLimiter = _countOnce('accountDeletion', _failOpen(_tier('ac
     keyGenerator: _personKey,
     message: 'Too many tries. Please wait a few minutes.',
 })))));
+// ── PASSWORD RESET: 20 requests in 15 minutes per address (24 Dec 2026) ───────
+// Asking for a link or code and handing it in, together. A whole reset takes
+// three or four, and many phones can share one address. It comes on top of the
+// login limiter, and unlike it still counts when the shared store is down:
+// each request can send a message that costs money. What one account can be
+// sent is limited in services/signIn/passwordReset.js.
+const passwordResetOpts = _opts({
+    windowMs: 15 * 60_000,
+    max: 20,
+    prefix: 'rl:password-reset:',
+    keyGenerator: _addressKey,
+    message: 'Too many tries. Please wait a few minutes.',
+});
+const passwordResetLimiter = _countOnce('passwordReset', _failSafe('Password reset', _tier('passwordReset', rateLimit(passwordResetOpts)), passwordResetOpts));
 // A referral code: 5 FAILED tries per person in 10 minutes (a try that is
 // accepted is not counted), so a code cannot be guessed.
 const referralAttemptLimiter = _countOnce('referralAttempt', _failOpen(_tier('referralAttempt', rateLimit({
@@ -479,6 +493,7 @@ module.exports = {
     handleHoldLimiter,
     earlyAccessLimiter,
     accountDeletionLimiter,
+    passwordResetLimiter,
     referralAttemptLimiter,
     webhookLimiter,
     strictLimiter,

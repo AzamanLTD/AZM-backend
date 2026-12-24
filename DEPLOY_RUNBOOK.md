@@ -318,6 +318,9 @@ quoted without saying which convention it uses is ambiguous — say which.
    Put it in place before the new server starts: without it writing to support,
    exporting an account's data and deleting an account fail. It changes no
    existing table, and a rollback leaves it alone.
+   `20261224210000_password_reset` creates `PasswordReset` and touches no
+   existing table. If the server starts first, passwords cannot be reset and an
+   account cannot be erased until the table is there.
 7. `infra/install-provider-observation-claim.js` (step 40) — creates
    `ProviderObservationClaim` and backfills it, so it must follow step 12.
 8. `infra/install-app-unlock-totp-claim.js` (step 41).

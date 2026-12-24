@@ -1393,6 +1393,30 @@ one. Five wrong codes lock the account for 15 minutes (`423 ACCOUNT_LOCKED`).
 Backup codes stand in for the authenticator at sign-in only. Money steps,
 turning the authenticator off, app unlock and account deletion refuse them.
 
+### Forgotten passwords (no sign-in needed)
+`place` is `app` (default), `business` or `admin`: whose address the link opens.
+
+- `GET /auth/password-reset/options?place=` answers
+  `{ email, text, support }`: what this server can really send now. When both
+  are false, show the `support` address and nothing else.
+- `POST /auth/password-reset`: `{ channel: 'email', email, place }` or
+  `{ channel: 'text', phoneNumber, place }`. Always `202` with the same words,
+  whether or not there is an account; for a text also `{ requestId, codeLength }`.
+  `503 RESET_CHANNEL_UNAVAILABLE` when that channel cannot be used.
+- `POST /auth/password-reset/confirm`: `{ token, newPassword }` from the link
+  (`<place>/reset-password#<token>`), or `{ requestId, code, newPassword }` from
+  the text. `403 RESET_TOTP_REQUIRED`: send the same again with `totpToken`, an
+  authenticator code or a backup code; `403 RESET_TOTP_DENIED` when it is wrong.
+  `400 RESET_INVALID` for anything wrong, used or too old, `400 PASSWORD_INVALID`.
+  On success every session has ended and the person signs in.
+
+A link works for 30 minutes, a code for 10, each once and for at most five
+tries. One account is sent at most one of each in a minute, five in an hour and
+ten in a day; beyond that nothing is sent and the answer stays the same.
+
+A sign-in or refresh that crosses a reset answers `401 SIGN_IN_AGAIN` or
+`401 REFRESH_INVALID`.
+
 ### `POST /security/2fa/disable` (auth)
 Body: `{ token }`. Requires a valid current TOTP code to disable —
 prevents a passive attacker with a session cookie from silently
