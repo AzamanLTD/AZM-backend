@@ -5,6 +5,8 @@
 // and team view ("who's on now / who's next").
 // =============================================================================
 
+const crypto = require('crypto');
+const { audit } = require('../../utils/audit');
 const { getBusinessRequestContext } = require('../../src/lib/businessRequestContext');
 const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT } = require('./employeeFields');
 
@@ -16,6 +18,23 @@ const isSerializableConflict = (error) => error?.code === 'P2034' || error?.code
 // A shift that still occupies its worker's time.
 const ACTIVE_SHIFT_STATUSES = ['SCHEDULED', 'CLOCKED_IN', 'LATE'];
 const SWAP_REASON_MAX = 500; // ShiftSwap.reason VarChar(500)
+
+// Clocked in and not out: what "on shift" means everywhere.
+const OPEN_SHIFT = { status: { in: ['CLOCKED_IN', 'LATE'] }, clockInTime: { not: null }, clockOutTime: null };
+
+// endTime is required on a shift. An unplanned one has no planned end, so it
+// gets the same eight hours the kiosk gives (routes/businessOSRoutes.js,
+// /kiosk/clock-in). Pay is counted from the clock-out, never from this.
+const UNPLANNED_SHIFT_MS = 8 * 60 * 60 * 1000;
+
+// One clock-in request, one row: the shift's id is made from the person's
+// employment and the request's own key, so a resend can only find the shift
+// the first send made, even after it has ended.
+function unplannedShiftId(employeeId, idempotencyKey) {
+    if (!idempotencyKey) return crypto.randomUUID();
+    const h = crypto.createHash('sha256').update(`unplanned-clock-in:${employeeId}:${idempotencyKey}`).digest('hex');
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
 
 // What a swap answer carries beside its own columns.
 const SWAP_INCLUDE = {
@@ -172,7 +191,9 @@ class ShiftService {
     }
 
     // ── Clock In ───────────────────────────────────────────────────────────
-    async clockIn(shiftId) {
+    // oneAtATime: refuse while the worker has another shift open here (a worker
+    // clocking themselves in; the employee row is locked as in clockInUnplanned).
+    async clockIn(shiftId, { oneAtATime = false } = {}) {
         const context = this._getBusinessContext();
         const shift = await this.prisma.shift.findFirst({
             where: { id: shiftId, businessProfileId: context.businessProfileId },
@@ -191,6 +212,14 @@ class ShiftService {
             : 0;
 
         return this.prisma.$transaction(async (tx) => {
+            if (oneAtATime) {
+                await tx.$queryRaw`SELECT id FROM "BusinessEmployee" WHERE id = ${shift.employeeId} FOR UPDATE`;
+                const open = await tx.shift.findFirst({
+                    where: { employeeId: shift.employeeId, businessProfileId: context.businessProfileId, ...OPEN_SHIFT },
+                    select: { id: true },
+                });
+                if (open) throw swapRefusal(409, 'ALREADY_ON_SHIFT', 'Already clocked in. End the open shift first.');
+            }
             const transitioned = await tx.shift.updateMany({
                 where: {
                     id: shiftId,
@@ -217,6 +246,92 @@ class ShiftService {
             }
 
             return tx.shift.findUnique({ where: { id: shiftId } });
+        });
+    }
+
+    // ── Clock In without a planned shift ───────────────────────────────────
+    // Owner's decision, 16 Dec 2026: staff may clock in when nothing was
+    // planned for them. `employee` is the caller's own ACTIVE employment, found
+    // by the route. The employee row is locked first (the lock the kiosk
+    // takes), so two requests never open two shifts.
+    //
+    //   already on shift here      that shift, unchanged (alreadyOpen)
+    //   the same request again     the shift it made; refused once that ended
+    //   a shift planned for today  that shift is started, not a second one
+    //   otherwise                  a new shift, and an audit row with it
+    async clockInUnplanned({ employee, idempotencyKey = null, actorName = null, ipAddress = null, now = new Date() }) {
+        const { id: employeeId, businessProfileId, userId } = employee;
+        return this.prisma.$transaction(async (tx) => {
+            const held = await tx.$queryRaw`SELECT id FROM "BusinessEmployee" WHERE id = ${employeeId} AND "businessProfileId" = ${businessProfileId} AND "userId" = ${userId} AND status = 'ACTIVE' FOR UPDATE`;
+            if (held.length !== 1) throw swapRefusal(403, 'NOT_STAFF_HERE', 'Only active staff of this business can clock in here.');
+
+            const open = await tx.shift.findFirst({
+                where: { employeeId, businessProfileId, ...OPEN_SHIFT },
+                orderBy: { clockInTime: 'desc' },
+            });
+            if (open) return { shift: open, alreadyOpen: true };
+
+            const id = unplannedShiftId(employeeId, idempotencyKey);
+            if (await tx.shift.findUnique({ where: { id }, select: { id: true } })) {
+                throw swapRefusal(409, 'SHIFT_ALREADY_ENDED', 'That shift has already ended. Start a new one.');
+            }
+
+            const endOfDay = new Date(now);
+            endOfDay.setHours(23, 59, 59, 999);
+            const planned = await tx.shift.findFirst({
+                where: { employeeId, businessProfileId, status: 'SCHEDULED', startTime: { lte: endOfDay }, endTime: { gt: now } },
+                orderBy: { startTime: 'asc' },
+            });
+            if (planned) {
+                const lateMinutes = Math.max(0, Math.round((now - new Date(planned.startTime)) / 60000));
+                const isLate = now > new Date(planned.startTime);
+                const started = await tx.shift.updateMany({
+                    where: { id: planned.id, businessProfileId, employeeId, status: 'SCHEDULED' },
+                    data: { status: isLate ? 'LATE' : 'CLOCKED_IN', clockInTime: now, isLate, lateMinutes },
+                });
+                if (started.count !== 1) throw swapRefusal(409, 'SCHEDULE_BUSY', 'This schedule is being changed right now. Try again.');
+                if (isLate) {
+                    await tx.businessEmployee.update({ where: { id: employeeId }, data: { lateCount: { increment: 1 } } });
+                }
+                return { shift: await tx.shift.findUnique({ where: { id: planned.id } }), planned: true };
+            }
+
+            const shift = await tx.shift.create({
+                data: {
+                    id,
+                    businessProfileId,
+                    employeeId,
+                    userId,
+                    shiftDate: now,
+                    startTime: now,
+                    endTime: new Date(now.getTime() + UNPLANNED_SHIFT_MS),
+                    // Nobody planned a break, so none is taken off the pay.
+                    breakMinutes: 0,
+                    status: 'CLOCKED_IN',
+                    clockInTime: now,
+                    notes: 'Clocked in without a planned shift',
+                },
+            });
+            // In the same transaction: no unplanned hours without a record.
+            await audit(tx, {
+                actorId: userId,
+                actorName,
+                action: 'UNPLANNED_CLOCK_IN',
+                targetType: 'SHIFT',
+                targetId: shift.id,
+                metadata: { businessProfileId, employeeId, clockInTime: now.toISOString(), _bizAudit: true },
+                ipAddress,
+            }, { throwOnError: true });
+            return { shift };
+        });
+    }
+
+    /** The shift this employment has open now, or null. */
+    async openShiftOf({ id: employeeId, businessProfileId }) {
+        return this.prisma.shift.findFirst({
+            where: { employeeId, businessProfileId, ...OPEN_SHIFT },
+            orderBy: { clockInTime: 'desc' },
+            select: { id: true },
         });
     }
 
