@@ -17,6 +17,7 @@ const router = express.Router();
 const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 const refuseStickers = require('../middleware/refuseStickers');
+const { resolveBusinessActor, ADMIN_LOOK_ONLY } = require('../services/businessActor');
 const { BusinessDirectMessageService } = require('../services/businessOS/businessDirectMessageService');
 
 const wrap = (handler) => async (req, res) => {
@@ -76,6 +77,11 @@ router.get('/thread', protect, protectActive, wrap(async (req, res) => {
 // conversation they already participate in.
 router.post('/send', protect, protectActive, refuseStickers, wrap(async (req, res) => {
     const { businessId, userId, text } = req.body;
+    // An admin looking in reads a business's messages and never answers them;
+    // in one of Azaman's own testing businesses the admin works as the owner.
+    if (req.adminBusinessScope && !(await resolveBusinessActor(req.app.get('prisma'), req))) {
+        return res.status(403).json({ success: false, code: 'ADMIN_IMPERSONATION_FORBIDDEN', message: ADMIN_LOOK_ONLY });
+    }
     const result = await getService(req).send({
         adminScope: req.adminBusinessScope ?? null,
         user: req.user,
@@ -83,7 +89,7 @@ router.post('/send', protect, protectActive, refuseStickers, wrap(async (req, re
         userId,
         text,
     });
-    res.json({ success: true, message: result.message });
+    return res.json({ success: true, message: result.message });
 }));
 
 // POST /api/direct-messages/product-question { businessId, productId, text }

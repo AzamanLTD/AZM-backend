@@ -17,6 +17,7 @@
 
 const logger = require('../src/config/logger');
 const userBlocks = require('./userBlockService');
+const privacy = require('./privacyChoices');
 const { StoryError, storyIdOf } = require('./storyError');
 const { addTeamBadges } = require('./teamBadgeService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
@@ -66,6 +67,11 @@ async function openStory(prisma, id, senderId) {
     });
     if (!friendship) throw new StoryError(403, 'NOT_FRIENDS', 'You can only chat with accepted friends.');
     await userBlocks.assertCanContact(prisma, senderId, story.userId);
+    // An author may keep their stories from a friend, who is told no more than
+    // that it is not there.
+    if (!(await privacy.maySeeStories(prisma, senderId, story.userId))) {
+        throw new StoryError(410, 'STORY_GONE', 'This story is no longer available.');
+    }
     return { story, friendshipId: friendship.id };
 }
 
@@ -77,7 +83,9 @@ const answers = (message, storyId) => message.metadata?.storyReply?.storyId === 
 async function repeatAnswer(prisma, senderId, stored) {
     await addTeamBadges(prisma, [stored.sender]);
     if (stored.deletedAt) return friendMessagePayload({ ...stored, content: '', metadata: null });
-    const [message] = await withStoryPictures(prisma, senderId, [stored]);
+    const [message] = await withStoryPictures(
+        prisma, senderId, await privacy.withReadMarks(prisma, senderId, stored.receiverId, [stored]),
+    );
     return friendMessagePayload(message);
 }
 

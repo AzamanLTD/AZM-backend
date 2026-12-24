@@ -41,6 +41,11 @@ function createSocketAuthMiddleware(JWT_SECRET, prisma) {
             return next(new Error('Authentication failed: Invalid token structure.'));
         }
 
+        // Signed in for one part of Azaman only (middleware/authMiddleware.js).
+        if (decoded.scope) {
+            return next(new Error('Authentication failed: This sign-in has no live connection.'));
+        }
+
         // ── Phase K: live-user tokenVersion + ban check ──────────────
         // Prevents stale-token socket connections after privilege changes.
         try {
@@ -71,6 +76,8 @@ function createSocketAuthMiddleware(JWT_SECRET, prisma) {
         }
 
         socket.user = decoded;
+        // Which device this is, for signing one out (services/sessionHandle.js).
+        if (socket.data) socket.data.sid = decoded.sid ?? null;
         next();
     };
 }

@@ -11,8 +11,9 @@
 // to them answered.
 //
 // businessActor now honours the same scope with the same rule
-// (authorizeAdminImpersonation): full access reads and changes; a read-only
-// admin role reads and changes nothing; an admin without a resolvable role is
+// (authorizeAdminImpersonation): an admin reads any business and changes one
+// only when it is Azaman's own testing business and the admin holds
+// business.manage; a read-only admin role reads and changes nothing; an admin without a resolvable role is
 // refused. Owners and staff are unchanged, and a non-admin sending the header
 // gets nothing from it.
 // =============================================================================
@@ -30,10 +31,11 @@ const NOBODY = 7004;        // owns nothing, works nowhere
 const BIZ = 'biz-looked-at';
 const OWN = 'biz-outsiders-own';
 
-function stand(assignment, { demoted = false } = {}) {
+function stand(assignment, { demoted = false, testing = false } = {}) {
     const seen = new Set();
+    const audits = [];
     const businesses = {
-        [BIZ]: { id: BIZ, userId: OWNER, bizId: 'BIZ-000000001', businessName: 'Looked At', category: 'HOSPITALITY', kybStatus: 'VERIFIED', isSuspended: false, businessMeta: {}, createdAt: new Date('2026-01-01') },
+        [BIZ]: { id: BIZ, userId: OWNER, bizId: 'BIZ-000000001', businessName: 'Looked At', category: 'HOSPITALITY', kybStatus: testing ? 'UNVERIFIED' : 'VERIFIED', isTesting: testing, isSuspended: false, businessMeta: {}, createdAt: new Date('2026-01-01') },
         [OWN]: { id: OWN, userId: OUTSIDER, bizId: 'BIZ-000000002', businessName: 'Outsider Own', category: 'RETAIL', kybStatus: 'VERIFIED', isSuspended: false, businessMeta: {}, createdAt: new Date('2026-01-01') },
     };
     const users = {
@@ -81,6 +83,7 @@ function stand(assignment, { demoted = false } = {}) {
             findFirst: async (args = {}) => project(find(args.where), args),
         }),
         businessEmployee: table({ findFirst: async () => null, findUnique: async () => null }),
+        auditLog: table({ create: async ({ data }) => { audits.push(data); return data; } }),
     };
     const prisma = new Proxy(tables, {
         get: (target, key) => {
@@ -99,7 +102,7 @@ function stand(assignment, { demoted = false } = {}) {
     app.use('/api/business', require('../routes/businessRoutes'));
     app.use('/api/reservations', require('../routes/reservationRoutes'));
     app.use('/api/marketplace', require('../routes/marketplaceRoutes'));
-    return { app, seen };
+    return { app, seen, audits };
 }
 
 const token = (id) => `Bearer ${jwt.sign({ id, role: id === ADMIN ? 'ADMIN' : 'USER', tokenVersion: 0 }, process.env.JWT_SECRET)}`;
@@ -146,13 +149,25 @@ describe('an admin with full access, looking in on a business', () => {
         expect([...seen]).toEqual([BIZ]);
     });
 
-    test('may change it too, as behind requirePermission', async () => {
-        const { app } = stand('SUPER_ADMIN');
+    test('may change a testing business too, as behind requirePermission, and the audit says who did', async () => {
+        const { app, audits } = stand('SUPER_ADMIN', { testing: true });
         const res = await request(app).post('/api/business/locations')
             .set('Authorization', token(ADMIN)).set('x-admin-business-id', BIZ)
             .send({ name: 'Branch' });
         expect(res.status).not.toBe(403);
         expect(res.status).not.toBe(404);
+        expect(audits).toHaveLength(1);
+        expect(audits[0]).toMatchObject({ actorId: ADMIN, action: 'ADMIN_ACTED_IN_TESTING_BUSINESS', targetId: BIZ, metadata: { method: 'POST', path: '/api/business/locations' } });
+    });
+
+    test('changes nothing in any other business', async () => {
+        const { app, seen, audits } = stand('SUPER_ADMIN');
+        const res = await request(app).post('/api/business/locations')
+            .set('Authorization', token(ADMIN)).set('x-admin-business-id', BIZ)
+            .send({ name: 'Branch' });
+        expect([403, 404]).toContain(res.status);
+        expect(seen.size).toBe(0);
+        expect(audits).toHaveLength(0);
     });
 });
 

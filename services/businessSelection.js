@@ -18,6 +18,8 @@
 // =============================================================================
 'use strict';
 
+const { testingTag } = require('./testingBusiness');
+
 const BUSINESS_HEADER = 'x-azaman-business';
 
 // Same order everywhere: the oldest employment, then the id, so two active
@@ -86,13 +88,13 @@ async function listWorkplaces(prisma, userId) {
         orderBy: employmentOrder(),
         select: {
             role: true, title: true,
-            businessProfile: { select: { id: true, businessName: true, category: true } },
+            businessProfile: { select: { id: true, businessName: true, isTesting: true, category: true } },
         },
     });
     const verticals = { FOOD_BEVERAGE: 'Eat', RETAIL: 'Shop', HOSPITALITY: 'Stay',
         LOGISTICS: 'Ride', FUEL: 'Fuel' };
     return jobs.map(({ role, title, businessProfile: profile }) => ({
-        id: profile.id, businessName: profile.businessName,
+        id: profile.id, businessName: profile.businessName, ...testingTag(profile),
         vertical: verticals[profile.category] ?? '\u2014',
         highestRole: role === 'MANAGER',
         roleLabel: title?.trim() || role.charAt(0) + role.slice(1).toLowerCase(),

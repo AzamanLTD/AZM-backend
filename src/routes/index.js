@@ -21,6 +21,9 @@ function mountRoutes(app, {
 
     const prismaInjector = require('../../src/middleware/prismaInjector');
     app.use('/api', prismaInjector);
+    // Azaman's testing businesses move no money, and say so in their own words.
+    const { testingBusinessMoney } = require('../../middleware/testingBusinessMoney');
+    app.use('/api', testingBusinessMoney({ limitersOf: limitersOfMoneyRoute({ generalLimiter, financialLimiter, businessMoneyLimiter }) }));
     app.use('/api', require('../../middleware/phaseOnePayments'));
 
     require('../observability/operations').mountClient(app, generalLimiter,
@@ -161,6 +164,8 @@ function mountRoutes(app, {
     // Blocking a person, and reporting a person or something they posted.
     app.use('/api/blocks', generalLimiter, require('../../routes/blockRoutes'));
     app.use('/api/reports', generalLimiter, require('../../routes/contentReportRoutes'));
+    app.use('/api/support', generalLimiter, require('../../routes/supportRoutes'));
+    app.use('/api/support-desk', generalLimiter, require('../../routes/supportDeskRoutes'));
     app.use('/api/calls', generalLimiter, require('../../routes/callLogRoutes'));
     app.use('/api/messages', generalLimiter, require('../../routes/messageActionRoutes'));
     app.use('/api/webhooks', generalLimiter, require('../../routes/webhookRoutes'));
@@ -302,6 +307,25 @@ const SHARED_BILL_MONEY_ROUTES = Object.freeze([
 ]);
 
 /**
+ * The limiters of a route refused for a testing business, as its own mount
+ * applies them: [method, path under /api] → limiters.
+ */
+function limitersOfMoneyRoute({ generalLimiter, financialLimiter, businessMoneyLimiter }) {
+    const lists = [
+        ['/business-os', BUSINESS_OS_MONEY_ROUTES, businessMoneyLimiter],
+        ['/business', BUSINESS_MONEY_ROUTES, financialLimiter],
+        ['/dine-in', DINE_IN_MONEY_ROUTES, financialLimiter],
+        ['/shared-bills', SHARED_BILL_MONEY_ROUTES, financialLimiter],
+    ];
+    return (method, path) => {
+        if (path.startsWith('/escrow/')) return [financialLimiter];
+        const extra = lists.filter(([prefix, routes]) => path.startsWith(`${prefix}/`)
+            && routes.some(([m, p]) => m === method && prefix + p === path)).map(([, , limiter]) => limiter);
+        return [generalLimiter, ...extra];
+    };
+}
+
+/**
  * A router that applies `limiter` to the listed routes and passes every
  * request on to the routers mounted after it. Express matches the paths the
  * same way it matches them in the routers that serve them.
@@ -323,6 +347,9 @@ const AUTH_CREDENTIAL_ROUTES = Object.freeze([
     ['post', '/business-session/login'],
     ['post', '/business-session/sso'],
     ['post', '/admin-session/login'],
+    ['post', '/password-reset'],
+    ['post', '/password-reset/confirm'],
+    ['post', '/admin-session/sso'],
 ]);
 
 /**

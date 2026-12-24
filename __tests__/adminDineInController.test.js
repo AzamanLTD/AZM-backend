@@ -62,13 +62,14 @@ describe('adminDineInController.getDineInOverview', () => {
     // Recent tabs expose the business/invoice join needed for admin visibility.
     expect(overview.recentTabs).toEqual([recentTab]);
 
-    // Volumes are computed from canonical CLOSED state only.
+    // Volumes are computed from canonical CLOSED state only, and leave out
+    // Azaman's own testing businesses.
     expect(prisma.dineInTab.aggregate).toHaveBeenCalledWith({
-      where: { status: 'CLOSED', closedAt: { gte: expect.any(Date) } },
+      where: { status: 'CLOSED', closedAt: { gte: expect.any(Date) }, businessProfile: { isTesting: false } },
       _sum: { grandTotalUsdc: true, tipUsdc: true },
     });
     expect(prisma.dineInTab.count).toHaveBeenCalledWith({
-      where: { status: 'CLOSED', closedAt: { gte: expect.any(Date) } },
+      where: { status: 'CLOSED', closedAt: { gte: expect.any(Date) }, businessProfile: { isTesting: false } },
     });
     expect(prisma.dineInTab.findMany).toHaveBeenCalledWith(expect.objectContaining({
       orderBy: { openedAt: 'desc' },

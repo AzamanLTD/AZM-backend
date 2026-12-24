@@ -1,6 +1,7 @@
 'use strict';
 
 const { getReadPrisma } = require('../src/config/readReplica');
+const { OF_REAL_BUSINESS } = require('../services/testingBusiness');
 
 function numeric(value) {
     return Number(value || 0);
@@ -26,13 +27,15 @@ exports.getDineInOverview = async (req, res) => {
         sinceToday.setHours(0, 0, 0, 0);
 
         const [statusGroups, closedVolume24h, closedToday, recentTabs] = await Promise.all([
-            prisma.dineInTab.groupBy({ by: ['status'], _count: { _all: true } }),
+            // Tabs at Azaman's own testing businesses are not platform activity.
+            prisma.dineInTab.groupBy({ by: ['status'], where: { ...OF_REAL_BUSINESS }, _count: { _all: true } }),
             prisma.dineInTab.aggregate({
-                where: { status: 'CLOSED', closedAt: { gte: since24h } },
+                where: { status: 'CLOSED', closedAt: { gte: since24h }, ...OF_REAL_BUSINESS },
                 _sum: { grandTotalUsdc: true, tipUsdc: true },
             }),
-            prisma.dineInTab.count({ where: { status: 'CLOSED', closedAt: { gte: sinceToday } } }),
+            prisma.dineInTab.count({ where: { status: 'CLOSED', closedAt: { gte: sinceToday }, ...OF_REAL_BUSINESS } }),
             prisma.dineInTab.findMany({
+                where: { ...OF_REAL_BUSINESS },
                 orderBy: { openedAt: 'desc' },
                 take: 15,
                 select: {

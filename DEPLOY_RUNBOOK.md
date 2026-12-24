@@ -300,7 +300,10 @@ quoted without saying which convention it uses is ambiguous — say which.
    It touches no existing table. If the server starts first it refuses to text
    or check codes until the tables are there, and everything else works. Texting
    a code also needs `SMS_PROVIDER` with its keys, and `OTP_HASH_SECRET`.
-   The latest, `20261224200000_azaman_team_roles`, creates the empty table
+   `20261224230000_attempt_limits` creates `AttemptLimit`, where wrong PIN and
+   authenticator guesses are counted when `REDIS_URL` is not set. It touches no
+   existing table. Until it is there, app unlock by PIN is refused.
+   `20261224200000_azaman_team_roles` creates the empty table
    `AzamanTeamRole`. Put it in place before the new server starts: without it
    nobody shows a badge, and deleting an account fails because the server empties this table
    too. It changes no existing table, and a rollback leaves it alone. It
@@ -310,6 +313,14 @@ quoted without saying which convention it uses is ambiguous — say which.
    and touches no existing table. If the server starts first, backup codes can be
    neither made nor used and an account cannot be erased until the table is
    there; signing in with an authenticator code does not read it.
+   The latest, `20261224210000_support_desk`, creates the empty tables
+   `SupportConversation`, `SupportMessage`, `SupportAgent` and `SupportShift`.
+   Put it in place before the new server starts: without it writing to support,
+   exporting an account's data and deleting an account fail. It changes no
+   existing table, and a rollback leaves it alone.
+   `20261224210000_password_reset` creates `PasswordReset` and touches no
+   existing table. If the server starts first, passwords cannot be reset and an
+   account cannot be erased until the table is there.
 7. `infra/install-provider-observation-claim.js` (step 40) — creates
    `ProviderObservationClaim` and backfills it, so it must follow step 12.
 8. `infra/install-app-unlock-totp-claim.js` (step 41).

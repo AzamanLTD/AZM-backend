@@ -6,10 +6,13 @@
 
 const { isBlockedBetween } = require('./userBlockService');
 const { countStoryReplies } = require('./chat/storyReplies');
+const { THING, assertName } = require('./names/nameGuard');
+const { maySeeStories } = require('./privacyChoices');
 
 const createHighlight = async (prisma, { userId, title, coverUrl, storyIds }) => {
   if (!title?.trim()) throw new Error('Title is required');
   if (title.length > 50) throw new Error('Title must be 50 characters or less');
+  await assertName(prisma, { name: title.trim(), kind: THING, userId });
 
   return prisma.$transaction(async (tx) => {
     const highlight = await tx.storyHighlight.create({
@@ -48,8 +51,10 @@ const getHighlight = async (prisma, { highlightId, requesterId }) => {
     where: { id: highlightId },
     include: { items: { orderBy: { addedAt: 'asc' } } },
   });
-  // Highlights are kept stories: neither side of a block sees the other's.
-  if (!hl || await isBlockedBetween(prisma, requesterId, hl.userId)) throw new Error('Highlight not found');
+  // Highlights are kept stories: neither side of a block sees the other's, and
+  // nor does anyone the author keeps their stories from.
+  if (!hl || await isBlockedBetween(prisma, requesterId, hl.userId)
+    || !(await maySeeStories(prisma, requesterId, hl.userId))) throw new Error('Highlight not found');
   return hl;
 };
 

@@ -4,11 +4,24 @@
 
 'use strict';
 
+const { THING, assertName } = require('./names/nameGuard');
+
+// Customers see the programme's name on their card.
+const assertProgramName = (prisma, businessProfileId, name, stored) => assertName(prisma, {
+  name,
+  kind: THING,
+  userId: async () => (await prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { userId: true } }))?.userId,
+  stored,
+});
+
 // ── Loyalty Program CRUD (business side) ────────────────────────────────────────
 
 const createProgram = async (prisma, { businessProfileId, name, description, type, stampsRequired, rewardDescription, pointsPerCedi, cardColor }) => {
   if (!name?.trim()) throw new Error('Program name is required');
   if (!rewardDescription?.trim()) throw new Error('Reward description is required');
+
+  const programName = name.trim().slice(0, 100);
+  await assertProgramName(prisma, businessProfileId, programName);
 
   const existing = await prisma.loyaltyProgram.count({ where: { businessProfileId, isActive: true } });
   if (existing >= 5) throw new Error('Maximum 5 active loyalty programs per business');
@@ -16,7 +29,7 @@ const createProgram = async (prisma, { businessProfileId, name, description, typ
   return prisma.loyaltyProgram.create({
     data: {
       businessProfileId,
-      name: name.trim().slice(0, 100),
+      name: programName,
       description: description?.trim() || null,
       type: type || 'STAMP',
       stampsRequired: type === 'STAMP' ? Math.min(Math.max(stampsRequired || 10, 1), 50) : 10,
@@ -36,11 +49,14 @@ const listPrograms = async (prisma, { businessProfileId, includeInactive }) => {
 };
 
 const updateProgram = async (prisma, { programId, businessProfileId, ...updates }) => {
-  const prog = await prisma.loyaltyProgram.findUnique({ where: { id: programId }, select: { businessProfileId: true } });
+  const prog = await prisma.loyaltyProgram.findUnique({ where: { id: programId }, select: { businessProfileId: true, name: true } });
   if (!prog || prog.businessProfileId !== businessProfileId) throw new Error('Program not found');
 
   const allowed = {};
-  if (updates.name !== undefined) allowed.name = updates.name.trim().slice(0, 100);
+  if (updates.name !== undefined) {
+    allowed.name = updates.name.trim().slice(0, 100);
+    await assertProgramName(prisma, businessProfileId, allowed.name, prog.name);
+  }
   if (updates.description !== undefined) allowed.description = updates.description?.trim() || null;
   if (updates.stampsRequired !== undefined) allowed.stampsRequired = Math.min(Math.max(updates.stampsRequired, 1), 50);
   if (updates.rewardDescription !== undefined) allowed.rewardDescription = updates.rewardDescription.trim().slice(0, 200);
@@ -82,7 +98,7 @@ const getMyLoyaltyCards = async (prisma, { userId }) => {
         select: {
           id: true, name: true, description: true, type: true,
           stampsRequired: true, rewardDescription: true, cardColor: true,
-          businessProfile: { select: { id: true, businessName: true, logoUrl: true } },
+          businessProfile: { select: { id: true, businessName: true, isTesting: true, logoUrl: true } },
         },
       },
     },

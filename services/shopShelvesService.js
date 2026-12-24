@@ -21,6 +21,7 @@
 
 const priceService = require('./businessPriceService');
 const { shelfVisibleWhere, publicStockFields, restockFor } = require('./productStockDisplay');
+const { testingTag } = require('./testingBusiness');
 
 const SHELF_DEFAULT = 12;
 const SHELF_MAX = 24;
@@ -125,7 +126,7 @@ function clampInt(value, fallback, min, max) {
 async function findShop(prisma, businessProfileId) {
     const business = await prisma.businessProfile.findUnique({
         where: { id: businessProfileId },
-        select: { id: true, businessName: true, category: true, isSuspended: true },
+        select: { id: true, businessName: true, isTesting: true, category: true, isSuspended: true },
     });
     if (!business || business.isSuspended) return null;
     return business;
@@ -183,7 +184,7 @@ async function shelves(prisma, { businessProfileId, perShelf, logger }) {
     if (loose.length) out.push(shelfOf(null, loose));
 
     return {
-        business: { id: business.id, name: business.businessName, category: business.category },
+        business: { id: business.id, name: business.businessName, category: business.category, ...testingTag(business) },
         featuredSectionId: featured ? featured.id : null,
         shelves: out,
         truncated: rows.length >= WALL_MAX,
@@ -312,7 +313,7 @@ async function sectionWall(prisma, { businessProfileId, sectionId, query, logger
         body: {
             success: true,
             data: {
-                business: { id: business.id, name: business.businessName, category: business.category },
+                business: { id: business.id, name: business.businessName, category: business.category, ...testingTag(business) },
                 section: section
                     ? { id: section.id, name: section.name, description: section.description, imageUrl: section.imageUrl, featured: !!section.isFeatured }
                     : { id: null, name: MORE_SHELF_NAME, description: null, imageUrl: null, featured: false },

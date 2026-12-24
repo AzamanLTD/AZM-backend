@@ -11,10 +11,15 @@
 const logger = require('../src/config/logger');
 //   POST /api/admin/businesses/:bizId/unsuspend
 //   PUT  /api/admin/businesses/:bizId/featured     body: { featured, featuredUntil? }
+//   PUT  /api/admin/businesses/:bizId/testing      body: { testing }
+//   PATCH /api/admin/businesses/:bizId/name        body: { businessName }  (testing businesses)
+//   GET, POST /api/admin/testing-businesses        Azaman's own testing businesses
 //
 // :bizId is the public BIZ-XXXXXXXXX identifier (BusinessProfile.bizId), not the
 // internal uuid.
 // =============================================================================
+
+const { audit } = require('../utils/audit');
 
 // The owner's account as an admin business list or page may show it. Every
 // verified admin role may list businesses and look in on one (the business
@@ -32,7 +37,11 @@ const ownerView = (req) => {
 };
 exports.ownerView = ownerView;
 
-// GET /api/admin/businesses?page=&limit=&kybStatus=&suspended=&q=
+// The public store page is cached: a business taken down, brought back, marked
+// or renamed must show it at once.
+const refreshPublicPage = (businessProfileId) => require('../services/storefrontRenderService').invalidateCache(businessProfileId);
+
+// GET /api/admin/businesses?page=&limit=&kybStatus=&suspended=&testing=&q=
 exports.getBusinesses = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
@@ -52,6 +61,9 @@ exports.getBusinesses = async (req, res) => {
         if (req.query.suspended != null) {
             where.isSuspended = String(req.query.suspended) === 'true';
         }
+        if (req.query.testing != null) {
+            where.isTesting = String(req.query.testing) === 'true';
+        }
         if (req.query.q) {
             where.OR = [
                 { businessName: { contains: String(req.query.q), mode: 'insensitive' } },
@@ -69,7 +81,7 @@ exports.getBusinesses = async (req, res) => {
                 select: {
                     id: true,
                     bizId: true,
-                    businessName: true,
+                    businessName: true, isTesting: true,
                     category: true,
                     kybStatus: true,
                     isVerified: true,
@@ -124,8 +136,14 @@ exports.suspendBusiness = async (req, res) => {
         const updated = await prisma.businessProfile.update({
             where: { id: biz.id },
             data: { isSuspended: true, suspendReason: reason },
-            select: { id: true, bizId: true, businessName: true, isSuspended: true, suspendReason: true },
+            select: { id: true, bizId: true, businessName: true, isTesting: true, isSuspended: true, suspendReason: true },
         });
+
+        await audit(prisma, {
+            actorId: req.user.id, actorName: req.user.username, action: 'BUSINESS_SUSPENDED',
+            targetType: 'BUSINESS_PROFILE', targetId: biz.id, metadata: { bizId: updated.bizId, reason }, ipAddress: req.ip,
+        });
+        await refreshPublicPage(biz.id);
 
         if (io) io.to(`user_${biz.userId}`).emit('business_suspended', { bizId: updated.bizId, reason });
         return res.status(200).json({ success: true, business: updated });
@@ -170,6 +188,58 @@ exports.setBusinessFeatured = async (req, res) => {
     }
 };
 
+// =============================================================================
+// Azaman's own testing businesses (services/testingBusiness). All guarded by
+// business.manage in routes/adminRoutes.js; each change and its AuditLog row
+// commit together.
+//
+// PUT   /api/admin/businesses/:bizId/testing  { testing: true|false }
+// PATCH /api/admin/businesses/:bizId/name     { businessName }  (testing only)
+// GET   /api/admin/testing-businesses         the five verticals and the one each has
+// POST  /api/admin/testing-businesses         { vertical, businessName? }
+// =============================================================================
+const testing = require('../services/testingBusiness');
+
+const testingRoute = (name, failed, run) => async (req, res) => {
+    try {
+        return await run(req, res, req.app.get('prisma'));
+    } catch (error) {
+        if (error instanceof testing.TestingBusinessError) {
+            return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+        }
+        logger.error({ err: error }, `[${name}] error`);
+        return res.status(500).json({ success: false, message: failed });
+    }
+};
+
+exports.setBusinessTesting = testingRoute('setBusinessTesting', 'The testing mark could not be changed. Try again.', async (req, res, prisma) => {
+    const business = await testing.setTestingMark(prisma, {
+        bizId: req.params.bizId, testing: req.body && req.body.testing, actor: req.user, ipAddress: req.ip,
+    });
+    await refreshPublicPage(business.id);
+    return res.status(200).json({ success: true, business });
+});
+
+exports.renameTestingBusiness = testingRoute('renameTestingBusiness', 'The name could not be changed. Try again.', async (req, res, prisma) => {
+    const business = await testing.renameTestingBusiness(prisma, {
+        bizId: req.params.bizId, businessName: req.body && req.body.businessName, actor: req.user, ipAddress: req.ip,
+    });
+    await refreshPublicPage(business.id);
+    return res.status(200).json({ success: true, business });
+});
+
+exports.listTestingBusinesses = testingRoute('listTestingBusinesses', 'The testing businesses could not be loaded. Try again.', async (req, res, prisma) => {
+    const verticals = await require('../services/testingBusinessStarter').listVerticals(prisma);
+    return res.status(200).json({ success: true, verticals });
+});
+
+exports.createTestingBusiness = testingRoute('createTestingBusiness', 'The testing business could not be made. Check the list before trying again.', async (req, res, prisma) => {
+    const result = await require('../services/testingBusinessStarter').createTestingBusiness(prisma, {
+        body: req.body, actor: req.user, ipAddress: req.ip,
+    });
+    return res.status(201).json({ success: true, ...result });
+});
+
 // POST /api/admin/businesses/:bizId/unsuspend
 exports.unsuspendBusiness = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -186,8 +256,14 @@ exports.unsuspendBusiness = async (req, res) => {
         const updated = await prisma.businessProfile.update({
             where: { id: biz.id },
             data: { isSuspended: false, suspendReason: null },
-            select: { id: true, bizId: true, businessName: true, isSuspended: true, suspendReason: true },
+            select: { id: true, bizId: true, businessName: true, isTesting: true, isSuspended: true, suspendReason: true },
         });
+
+        await audit(prisma, {
+            actorId: req.user.id, actorName: req.user.username, action: 'BUSINESS_UNSUSPENDED',
+            targetType: 'BUSINESS_PROFILE', targetId: biz.id, metadata: { bizId: updated.bizId }, ipAddress: req.ip,
+        });
+        await refreshPublicPage(biz.id);
 
         if (io) io.to(`user_${biz.userId}`).emit('business_unsuspended', { bizId: updated.bizId });
         return res.status(200).json({ success: true, business: updated });

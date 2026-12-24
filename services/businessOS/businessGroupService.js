@@ -20,7 +20,7 @@ class BusinessGroupService {
             include: {
                 businessProfiles: {
                     select: {
-                        id: true, businessName: true, category: true,
+                        id: true, businessName: true, isTesting: true, category: true,
                         totalVolume: true, totalEscrows: true,
                         completedEscrows: true, averageRating: true,
                         reviewCount: true, isSuspended: true,
@@ -60,7 +60,7 @@ class BusinessGroupService {
 
             businesses = await prisma.businessProfile.findMany({
                 where: { groupId, userId },
-                select: { id: true, businessName: true, category: true, address: true,
+                select: { id: true, businessName: true, isTesting: true, category: true, address: true,
                           totalVolume: true, totalEscrows: true, completedEscrows: true,
                           averageRating: true, reviewCount: true },
             });
@@ -68,7 +68,7 @@ class BusinessGroupService {
             // All businesses owned by this user
             businesses = await prisma.businessProfile.findMany({
                 where: { userId },
-                select: { id: true, businessName: true, category: true, address: true,
+                select: { id: true, businessName: true, isTesting: true, category: true, address: true,
                           totalVolume: true, totalEscrows: true, completedEscrows: true,
                           averageRating: true, reviewCount: true },
             });

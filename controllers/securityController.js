@@ -327,7 +327,7 @@ exports.changePassword = async (req, res) => {
         // the post-commit tokenVersion. signAccessToken throws if the
         // user object is missing tokenVersion (Phase K invariant).
         const { signAccessToken } = require('../services/authTokenService');
-        const accessToken = signAccessToken(updatedUser);
+        const accessToken = signAccessToken(updatedUser, { refreshTokenId: newRefreshTokenId });
         const refreshToken = newRefreshTokenId;
 
         // Best-effort audit trail entry. Wrapped in try/catch so a logging
@@ -390,11 +390,20 @@ exports.verifyPin = async (req, res) => {
             return res.status(400).json({ success: false, message: 'No PIN has been set for this account.' });
         }
 
-        const verified = await bcrypt.compare(pin, user.pinHash);
+        // The same budget as app unlock, so this route is no way around it.
+        const { AppUnlockService } = require('../services/appUnlockService');
+        const verdict = await new AppUnlockService({ prisma, smsService: req.app.get('smsService') }).verifyPin(user, pin);
+        if (verdict.status === 429 || verdict.status === 503) {
+            return res.status(verdict.status).json({
+                success: false,
+                code: verdict.code,
+                message: verdict.status === 429 ? 'Too many wrong PINs. Try again later.' : 'The PIN could not be checked. Try again.',
+            });
+        }
 
         res.status(200).json({
             success: true,
-            verified,
+            verified: verdict.ok,
         });
     } catch (error) {
         res.status(500).json({ success: false, error: error.message });

@@ -69,7 +69,7 @@ router.get('/', wrap(async (req, res) => {
     prisma.businessStorefrontLayout.findMany({
       where: { status: 'PUBLISHED' },
       include: {
-        businessProfile: { select: { id: true, businessName: true, category: true, logoUrl: true, storefrontDisabled: true } },
+        businessProfile: { select: { id: true, businessName: true, isTesting: true, category: true, logoUrl: true, storefrontDisabled: true } },
         theme: { select: { id: true, name: true, key: true } },
       },
       orderBy: { publishedAt: 'desc' },

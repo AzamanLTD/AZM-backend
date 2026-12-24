@@ -12,11 +12,11 @@
 const logger = require('../src/config/logger');
 const bcrypt = require('bcryptjs');
 const { checkLockout, recordFailedAttempt, resetFailedAttempts } = require('../middleware/accountLockout');
-const { issueTokenPair } = require('../services/authTokenService');
+const { issueTokenPair, SessionsEndedError } = require('../services/authTokenService');
 const { sendTotpUnavailable, TotpClaimStoreUnavailableError } = require('../src/services/totpStepClaimService');
 const { checkSignInCode } = require('../services/signIn/signInCode');
 const { automaticHandle, accountName } = require('../services/accountNames');
-const { validateHandle } = require('../services/onboarding/handlePolicy');
+const { refuseNewHandle } = require('../services/onboarding/handlePolicy');
 const handleService = require('../services/onboarding/handleService');
 const { referralForNewAccount } = require('../services/onboarding/referralService');
 
@@ -144,12 +144,14 @@ exports.register = async (req, res) => {
         const normalizedEmail = email.trim().toLowerCase();
         const trimmedUsername = username.trim();
 
-        // Names the platform keeps for itself (admin, support, the verticals...).
-        if (!validateHandle(trimmedUsername).ok) {
+        // Names the platform keeps for itself (admin, support, the verticals...)
+        // and names that read as Azaman staff. The app shows the message.
+        const nameRefusal = automatic ? null : refuseNewHandle(trimmedUsername);
+        if (nameRefusal) {
             return res.status(400).json({
                 success: false,
-                message: "Validation failed",
-                errors: ['That username is not available']
+                ...nameRefusal,
+                ...(nameRefusal.code === 'NAME_RESERVED' ? { errors: ['That username is not available'] } : {}),
             });
         }
 
@@ -563,6 +565,10 @@ exports.login = async (req, res) => {
             select: { ...LOGIN_ANSWER_SELECT },
         });
         const signedIn = refreshedUser || user;
+        // The password was right for the account as it was read. If every session
+        // was ended since then, it may be the old password.
+        if (Number.isInteger(user.tokenVersion) && Number.isInteger(signedIn.tokenVersion) &&
+            signedIn.tokenVersion !== user.tokenVersion) throw new SessionsEndedError();
 
         const { accessToken, refreshToken, refreshExpiresAt } = await issueTokenPair(
             prisma,
@@ -599,6 +605,9 @@ exports.login = async (req, res) => {
         });
 
     } catch (error) {
+        if (error.code === 'SIGN_IN_AGAIN') {
+            return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+        }
         logger.error({ err: error }, 'LOGIN ERROR');
         if (error.code === 'P1001') {
             return res.status(500).json({

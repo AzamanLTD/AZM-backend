@@ -38,6 +38,8 @@ const optionalAuth = async (req, res, next) => {
         return next(); // invalid/expired token: anonymous
     }
     if (!decoded || !decoded.id) return next();
+    // Signed in for one part of Azaman only (middleware/authMiddleware.js).
+    if (decoded.scope) return next();
 
     const prisma = req.app.get('prisma');
     if (!prisma) return next();

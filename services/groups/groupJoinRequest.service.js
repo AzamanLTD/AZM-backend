@@ -31,6 +31,7 @@
 const logger = require('../../src/config/logger');
 const { assertCanContact } = require('../userBlockService');
 const { addTeamBadges } = require('../teamBadgeService');
+const { assertMayAddToGroup } = require('../privacyChoices');
 const { GroupError, GroupErrorCodes } = require('./errors');
 
 class GroupJoinRequestService {
@@ -144,6 +145,7 @@ class GroupJoinRequestService {
         );
       }
       await assertCanContact(this.prisma, proposerId, targetUserId);
+      await assertMayAddToGroup(this.prisma, proposerId, [targetUserId]);
       const existingPending = await this.prisma.groupJoinRequest.findFirst({
         where: { groupId, targetUserId, status: 'PENDING' },
       });
@@ -214,11 +216,19 @@ class GroupJoinRequestService {
     if (request.status !== 'PENDING') {
       return { request, member: null, alreadyResolved: true };
     }
+    // Asked again: a block or a choice made while the request waited holds.
+    await assertCanContact(this.prisma, request.proposerId, request.targetUserId);
+    await assertMayAddToGroup(this.prisma, request.proposerId, [request.targetUserId]);
 
     const { updated, member } = await this.prisma.$transaction(async (tx) => {
+      const seat = { groupId_userId: { groupId: request.groupId, userId: request.targetUserId } };
+      const before = await tx.groupMember.findUnique({ where: seat, select: { removedAt: true } });
       const member = await tx.groupMember.upsert({
-        where: { groupId_userId: { groupId: request.groupId, userId: request.targetUserId } },
+        where: seat,
         update: {
+          // Someone who was removed comes back as an ordinary member; someone
+          // added in the meantime keeps the role they have.
+          ...(before && !before.removedAt ? {} : { role: 'MEMBER', joinedAt: new Date() }),
           removedAt: null,
           removedReason: null,
           addedById: request.proposerId,
@@ -312,6 +322,7 @@ class GroupJoinRequestService {
       );
     }
     await assertCanContact(this.prisma, adminId, tId);
+    await assertMayAddToGroup(this.prisma, adminId, [tId]);
 
     // Quota gate: usage must be below resolveAddQuota(admin.azmBalance).
     const { used, quota } = await this.getAddQuota(groupId, adminId);
@@ -325,7 +336,10 @@ class GroupJoinRequestService {
 
     const member = await this.prisma.groupMember.upsert({
       where: { groupId_userId: { groupId, userId: tId } },
-      update: { removedAt: null, removedReason: null, addedById: adminId, vouchedById: adminId },
+      update: {
+        removedAt: null, removedReason: null, role: 'MEMBER', joinedAt: new Date(),
+        addedById: adminId, vouchedById: adminId,
+      },
       create: { groupId, userId: tId, role: 'MEMBER', addedById: adminId, vouchedById: adminId },
     });
 

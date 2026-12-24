@@ -82,7 +82,7 @@ router.get('/cfo-insights', protect, adminOnly, async (req, res) => {
             prisma.user.count(),
             prisma.trade.aggregate({ where: { status: 'COMPLETED' }, _sum: { amountCrypto: true } }),
             profitRevenue.readRevenue(prisma, { from: new Date(0), to: new Date() }),
-            prisma.businessInvoice.count({ where: { status: 'PAID' } }),
+            prisma.businessInvoice.count({ where: { status: 'PAID', businessProfile: { isTesting: false } } }),
             prisma.escrowDispute.count({ where: { status: { not: 'RESOLVED' } } }),
             prisma.susuGroup.count({ where: { status: 'ACTIVE' } }),
         ]);

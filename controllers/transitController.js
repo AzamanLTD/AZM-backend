@@ -1,4 +1,5 @@
 const logger = require('../src/config/logger');
+const { testingOwnerId } = require('../services/businessActor');
 // controllers/transitController.js
 // =============================================================================
 // AZAMAN — TRANSIT BOOKING CONTROLLER (B-11, 2026-06-28)
@@ -117,7 +118,7 @@ exports.createBooking = async (req, res) => {
             include: {
                 vehicle: true,
                 businessProfile: {
-                    select: { id: true, businessName: true, logoUrl: true }
+                    select: { id: true, businessName: true, isTesting: true, logoUrl: true }
                 }
             }
         });
@@ -154,7 +155,7 @@ exports.listBookings = async (req, res) => {
             take: limit + 1,
             include: {
                 vehicle: { select: { id: true, type: true, make: true, model: true, licensePlate: true, driverName: true, driverPhone: true } },
-                businessProfile: { select: { id: true, businessName: true, logoUrl: true } }
+                businessProfile: { select: { id: true, businessName: true, isTesting: true, logoUrl: true } }
             },
             ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {})
         });
@@ -211,7 +212,7 @@ exports.getBooking = async (req, res) => {
             where: { id },
             include: {
                 vehicle: true,
-                businessProfile: { select: { id: true, userId: true, businessName: true, logoUrl: true, phoneNumber: true } }
+                businessProfile: { select: { id: true, userId: true, businessName: true, isTesting: true, logoUrl: true, phoneNumber: true } }
             }
         });
 
@@ -220,7 +221,7 @@ exports.getBooking = async (req, res) => {
         }
 
         const isCustomer = booking.customerId === userId;
-        const isOwner = booking.businessProfile.userId === userId;
+        const isOwner = await _ownsBooking(prisma, req, booking);
         if (!isCustomer && !isOwner) {
             return res.status(403).json({ success: false, message: 'Not authorized.' });
         }
@@ -231,6 +232,13 @@ exports.getBooking = async (req, res) => {
         return res.status(500).json({ success: false, message: err.message });
     }
 };
+
+// The operator's owner, or an admin working as the owner of one of Azaman's own
+// testing businesses.
+async function _ownsBooking(prisma, req, booking) {
+    if (booking.businessProfile.userId === req.user.id) return true;
+    return (await testingOwnerId(prisma, req, booking.businessProfile.id)) !== null;
+}
 
 // PATCH /api/transit/bookings/:id/status
 exports.updateBookingStatus = async (req, res) => {
@@ -256,7 +264,7 @@ exports.updateBookingStatus = async (req, res) => {
         }
 
         const isCustomer = booking.customerId === userId;
-        const isOwner = booking.businessProfile.userId === userId;
+        const isOwner = await _ownsBooking(prisma, req, booking);
         if (!isCustomer && !isOwner) {
             return res.status(403).json({ success: false, message: 'Not authorized.' });
         }
@@ -290,7 +298,7 @@ exports.updateBookingStatus = async (req, res) => {
                     where: { id: booking.id },
                     include: {
                         vehicle: { select: { id: true, type: true, make: true, model: true, licensePlate: true, driverName: true } },
-                        businessProfile: { select: { id: true, businessName: true } },
+                        businessProfile: { select: { id: true, businessName: true, isTesting: true } },
                     },
                 });
                 if (io) io.to(`user_${booking.customerId}`).emit('transit_booking_update', updated);
@@ -406,7 +414,7 @@ exports.updateBookingStatus = async (req, res) => {
                         where: { id: booking.id },
                         include: {
                             vehicle: { select: { id: true, type: true, make: true, model: true, licensePlate: true, driverName: true } },
-                            businessProfile: { select: { id: true, businessName: true } }
+                            businessProfile: { select: { id: true, businessName: true, isTesting: true } }
                         }
                     });
                     if (io) {
@@ -489,7 +497,7 @@ exports.updateBookingStatus = async (req, res) => {
             data: updateData,
             include: {
                 vehicle: { select: { id: true, type: true, make: true, model: true, licensePlate: true, driverName: true } },
-                businessProfile: { select: { id: true, businessName: true } }
+                businessProfile: { select: { id: true, businessName: true, isTesting: true } }
             }
         }).catch((err) => {
             if (err && err.code === 'P2025') return null;

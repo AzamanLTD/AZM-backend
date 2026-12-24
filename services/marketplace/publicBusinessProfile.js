@@ -14,6 +14,8 @@
 // =============================================================================
 'use strict';
 
+const { withTestingTruth } = require('../testingBusiness');
+
 /** The public part of a business's extra settings (showcase photos, no-show policy). */
 function toPublicBusinessMeta(meta) {
     if (!meta || typeof meta !== 'object') return null;
@@ -39,6 +41,8 @@ function toPublicBusinessMeta(meta) {
 
 // Plain columns copied as they are when the row has them.
 const PUBLIC_FIELDS = [
+    // One of Azaman's own testing businesses: shown with a "Testing" tag.
+    'isTesting',
     'id', 'bizId', 'businessName', 'category', 'subcategory', 'offeredCategories',
     'description', 'website', 'logoUrl', 'coverPhotoUrl', 'adAccentColor', 'brandAccentColor', 'brandNeutralColor',
     'priceRange', 'amenities', 'cuisineTypes',
@@ -62,6 +66,7 @@ const PUBLIC_FIELDS = [
  */
 function toPublicBusinessProfile(row) {
     if (!row || typeof row !== 'object') return row;
+    row = withTestingTruth(row);
     const out = {};
     for (const key of PUBLIC_FIELDS) {
         if (row[key] !== undefined) out[key] = row[key];

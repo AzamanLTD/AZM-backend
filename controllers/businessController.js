@@ -64,7 +64,9 @@ exports.registerBusiness = async (req, res) => {
         // express) are client errors: 400, nothing created. Anything else
         // is a genuine unexpected failure and stays 500.
         const isTypedValidation = err && (err.statusCode === 400 || err.name === 'ProfileValidationError');
-        return res.status(isTypedValidation ? 400 : 500).json({ success: false, message: err.message });
+        return res.status(isTypedValidation ? 400 : 500).json({
+            success: false, ...(isTypedValidation && err.code ? { code: err.code } : {}), message: err.message,
+        });
     }
 };
 
@@ -150,7 +152,8 @@ exports.searchBusinesses = async (req, res) => {
             sort: sort || null,
             // Backend D: per-viewer "Show less" demotion. The search route
             // resolves the viewer through optionalAuth; null when anonymous.
-            viewerId: req.user ? req.user.id : null
+            viewerId: req.user ? req.user.id : null,
+            includeTesting: req.query.includeTesting === 'true',
         });
 
         // searchBusinesses now derives hasMore/nextCursor from the RAW
@@ -217,7 +220,7 @@ exports.updateBusinessProfile = async (req, res) => {
         const code = isTypedValidation
             || /no business profile|no valid fields|must be/i.test(err.message)
             ? 400 : 500;
-        return res.status(code).json({ success: false, message: err.message });
+        return res.status(code).json({ success: false, ...(isTypedValidation && err.code ? { code: err.code } : {}), message: err.message });
     }
 };
 

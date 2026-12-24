@@ -50,7 +50,14 @@ const JWT_SECRET = process.env.JWT_SECRET;
 const SKIP_TOKEN_VERSION_CHECK = process.env.AUTH_SKIP_TOKEN_VERSION_CHECK === '1';
 
 // --- 1. BASIC PROTECTION (Check if logged in) ---
-const protect = async (req, res, next) => {
+//
+// A token may carry a `scope`: it then works only where that scope is named,
+// and `protect` refuses it (services/support/access.js signs support people in
+// to the admin portal with one).
+//
+//   allowScope      — accept this scope, besides ordinary tokens.
+//   allowSuspended  — accept a suspended account. Only for writing to support.
+const protectWith = ({ allowScope = null, allowSuspended = false } = {}) => async (req, res, next) => {
     if (!(req.headers.authorization && req.headers.authorization.startsWith('Bearer'))) {
         return res.status(401).json({
             success: false,
@@ -103,6 +110,14 @@ const protect = async (req, res, next) => {
         });
     }
 
+    if (decoded.scope && decoded.scope !== allowScope) {
+        return res.status(403).json({
+            success: false,
+            message: 'This sign-in does not reach this part of Azaman.',
+            code: 'OUT_OF_SCOPE',
+        });
+    }
+
     // ── Phase K: live-user check (USER_GONE / BANNED / TOKEN_STALE) ────
     //
     // This is the single DB round-trip per request. If perf becomes an
@@ -133,7 +148,7 @@ const protect = async (req, res, next) => {
         // signing-wise but the account is no longer allowed to act.
         // This is a minimal hot-path check; the dedicated
         // banGuardMiddleware does fuller work for chat/trade endpoints.
-        if (liveUser.banStatus && liveUser.banStatus !== 'ACTIVE') {
+        if (!allowSuspended && liveUser.banStatus && liveUser.banStatus !== 'ACTIVE') {
             return res.status(403).json({
                 success: false,
                 message: "Account is banned.",
@@ -178,6 +193,8 @@ const protect = async (req, res, next) => {
     next();
 };
 
+const protect = protectWith();
+
 // --- 2. ADMIN ONLY PROTECTION ---
 const adminOnly = (req, res, next) => {
     if (!req.user) {
@@ -197,4 +214,4 @@ const adminOnly = (req, res, next) => {
     }
 };
 
-module.exports = { protect, adminOnly };
+module.exports = { protect, protectWith, adminOnly };

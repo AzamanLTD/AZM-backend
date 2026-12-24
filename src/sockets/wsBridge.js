@@ -38,6 +38,7 @@ const logger = require('../config/logger');
 const { ordinaryType, carriesSticker, knownSticker, STICKER_REFUSAL } = require('../../services/ordinaryChatMessage');
 const { createSocketAuthMiddleware } = require('./socketAuth');
 const userBlocks = require('../../services/userBlockService');
+const privacy = require('../../services/privacyChoices');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../../services/chat/sendOnce');
 const { addTeamBadges } = require('../../services/teamBadgeService');
 
@@ -142,7 +143,7 @@ function createWsBridge(server, deps) {
     // ── Tell Socket.IO clients that someone came or went ──
     async function announcePresence(userId, event) {
         if (!deps.io?.sockets?.emit) return;
-        await userBlocks.emitToAllowed(prisma, deps.io.sockets, userId, event,
+        await privacy.announcePresence(prisma, deps.io.sockets, Number(userId), event,
             { userId, lastSeenAt: new Date().toISOString() });
     }
 
@@ -199,6 +200,7 @@ function createWsBridge(server, deps) {
         }
 
         const userId = String(user.id);
+        ws.sid = user.sid ?? null; // which device this is (services/sessionHandle.js)
         addClient(userId, ws);
 
         logger.info({ userId }, '[wsBridge] Client connected');
@@ -213,7 +215,7 @@ function createWsBridge(server, deps) {
         }).catch(() => {});
 
         // Broadcast to Socket.IO that this user is online (so Socket.IO clients see it too)
-        // — everyone but the people in a block with them.
+        // — only those who may see it.
         const announcedOnline = announcePresence(userId, 'user_online');
 
         // ── Message routing ──
@@ -391,8 +393,11 @@ function createWsBridge(server, deps) {
                         });
 
                         // No receipt passes between two people in a block.
-                        const sender = readConv.type === 'PERSONAL' && readConv.participants.find(p => p.id !== parseInt(userId));
+                        const others = readConv.participants.filter(p => p.id !== parseInt(userId));
+                        const sender = readConv.type === 'PERSONAL' && others[0];
                         if (sender && !(await userBlocks.signalsAllowed(prisma, userId, sender.id))) return;
+                        // Nor when either of two people hides read marks.
+                        if (others.length === 1 && !(await privacy.readMarksShown(prisma, parseInt(userId), others[0].id))) return;
 
                         // Notify the original sender(s) that their messages
                         // were read (only messages in this conversation).
@@ -505,7 +510,14 @@ function createWsBridge(server, deps) {
 
     logger.info('[wsBridge] Raw WebSocket bridge listening on /ws');
 
-    return { wss, sendToUser, wsClients };
+    // Ends this person's connections whose device `ends(sid)` picks.
+    function closeUser(userId, ends) {
+        for (const ws of [...getClients(userId)]) {
+            if (ends(ws.sid ?? null)) ws.close(4001, 'Signed out');
+        }
+    }
+
+    return { wss, sendToUser, wsClients, closeUser };
 }
 
 module.exports = { createWsBridge };

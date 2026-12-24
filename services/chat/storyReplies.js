@@ -16,6 +16,7 @@
 
 const logger = require('../../src/config/logger');
 const userBlocks = require('../userBlockService');
+const privacy = require('../privacyChoices');
 const { storyMediaType } = require('../storyMedia');
 
 /** What a message answers, or null: { storyId, ownerId, reaction }. */
@@ -55,6 +56,8 @@ async function withStoryPictures(prisma, viewerId, messages, now = new Date()) {
             }),
             userBlocks.hiddenUserIds(prisma, viewerId),
         ]);
+        const authors = [...new Set(stories.map((s) => s.userId))];
+        for (const id of await privacy.authorsHidingStories(prisma, viewerId, authors)) hidden.add(id);
         live = new Map(stories.filter((s) => !hidden.has(s.userId)).map((s) => [s.id, s]));
     } catch (err) {
         logger.error({ err }, '[storyReplies] story lookup failed; no picture is shown');

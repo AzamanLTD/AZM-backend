@@ -8,7 +8,7 @@
 'use strict';
 
 const logger = require('../../src/config/logger');
-const { sendPushNotification } = require('../../utils/firebaseService');
+const { pushToUser } = require('../notificationChoices');
 const { mutedUserIds } = require('../chatPreferenceService');
 
 const WITH_SENDER = Object.freeze({ sender: { select: { id: true, username: true, profilePictureUrl: true } } });
@@ -66,23 +66,16 @@ async function deliverFriendMessage({ prisma, io, message, preview }) {
             // No push to a receiver who muted this chat (2026-12-08).
             if (receiverSockets.size === 0
                 && !(await mutedUserIds(prisma, { friendshipId }, [receiverId])).has(receiverId)) {
-                const receiver = await prisma.user.findUnique({
-                    where: { id: receiverId },
-                    select: { fcmToken: true }
+                await pushToUser(prisma, receiverId, {
+                    title: `Message from ${message.sender.username}`,
+                    body: preview,
+                    data: {
+                        type: 'FRIEND_CHAT',
+                        friendshipId,
+                        senderId: String(senderId),
+                        route: `/friends/chat/${friendshipId}`
+                    }
                 });
-                if (receiver?.fcmToken) {
-                    await sendPushNotification(
-                        receiver.fcmToken,
-                        `Message from ${message.sender.username}`,
-                        preview,
-                        {
-                            type: 'FRIEND_CHAT',
-                            friendshipId,
-                            senderId: String(senderId),
-                            route: `/friends/chat/${friendshipId}`
-                        }
-                    );
-                }
             }
         }
     } catch (pushErr) {

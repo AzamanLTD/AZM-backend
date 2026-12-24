@@ -26,6 +26,7 @@
 
 const logger = require('../src/config/logger');
 const jwt = require('jsonwebtoken');
+const { SUPPORT_SCOPE } = require('../services/support/access');
 
 exports.adminBusinessScope = async (req, res, next) => {
     let user = req.user;
@@ -36,8 +37,12 @@ exports.adminBusinessScope = async (req, res, next) => {
     if (!user && req.headers.authorization?.startsWith('Bearer')) {
         try {
             const token = req.headers.authorization.split(' ')[1];
-            user = jwt.verify(token, process.env.JWT_SECRET);
-            req.user = user;
+            const decoded = jwt.verify(token, process.env.JWT_SECRET);
+            // A support desk sign-in is nobody outside the desk's own routes.
+            if (decoded.scope !== SUPPORT_SCOPE) {
+                user = decoded;
+                req.user = user;
+            }
         } catch (e) {
             // ignore — the per-route `protect` middleware owns the 401.
         }
@@ -52,7 +57,7 @@ exports.adminBusinessScope = async (req, res, next) => {
 
             const business = await prisma.businessProfile.findUnique({
                 where: { id: bizId },
-                select: { id: true, businessName: true, category: true, kybStatus: true },
+                select: { id: true, businessName: true, category: true, kybStatus: true, isTesting: true },
             });
 
             if (business) {

@@ -23,7 +23,7 @@ const logger = require('../config/logger');
 const { isTillOrder } = require('../lib/tillOrder');
 const { registerLiveChannelHandlers } = require('./liveChannels');
 const { joinGroupRoom } = require('./groupRoom');
-const { emitToAllowed } = require('../../services/userBlockService');
+const privacy = require('../../services/privacyChoices');
 
 function setupSocketHandlers(io, deps) {
     const {
@@ -61,8 +61,8 @@ function setupSocketHandlers(io, deps) {
             data: { isOnline: true, lastSeenAt: new Date() },
         }).catch(() => {});
 
-        // Everyone but the people in a block with this person.
-        const announcedOnline = emitToAllowed(prisma, socket.broadcast, userId, 'user_online',
+        // Only the people who may see it (services/privacyChoices.js).
+        const announcedOnline = privacy.announcePresence(prisma, socket.broadcast, userId, 'user_online',
             { userId, lastSeenAt: new Date().toISOString() });
 
         socket.on('user_heartbeat', () => {
@@ -193,6 +193,7 @@ function setupSocketHandlers(io, deps) {
                 const trade = await prisma.trade.findUnique({ where: { id: tradeId } });
                 if (!trade) return;
                 if (trade.userId !== userId && trade.vendorId !== userId) return;
+                if (!(await privacy.readMarksShown(prisma, trade.userId, trade.vendorId))) return;
 
                 socket.to(`trade_${tradeId}`).emit('messages_read_update', {
                     readerId: userId === trade.userId ? 'buyer' : 'vendor',
@@ -298,7 +299,7 @@ function setupSocketHandlers(io, deps) {
                 data: { isOnline: false, lastSeenAt: now },
             }).catch(() => {});
             // After the online notice, so a short visit does not end as "online".
-            announcedOnline.then(() => emitToAllowed(prisma, socket.broadcast, userId, 'user_offline',
+            announcedOnline.then(() => privacy.announcePresence(prisma, socket.broadcast, userId, 'user_offline',
                 { userId, lastSeenAt: now.toISOString() }));
         });
     });

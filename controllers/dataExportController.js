@@ -6,11 +6,24 @@
 // Returns a comprehensive JSON export of the user's personal data across all
 // AZM tables, fulfilling GDPR data-portability requirements.
 //
-// The export is paginated for large datasets (transactions, trades, messages)
-// but the top-level structure covers every table that stores user PII.
+// This is the answer installed apps read: a summary, at most `limit` rows of
+// each list, without messages, orders or bookings.
+//
+// GET /api/security/data-export/file
+// The whole of it, as a file (services/dataExport). New screens use this one.
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const { ownTrade } = require('../services/dataExport/dataPlan');
+const { readAccount, writeDataFile } = require('../services/dataExport/dataFile');
+const { supportDataOf } = require('../services/support/dataExport');
+
+// A payer's phone number may be somebody else's, and the raw notes of a payment
+// can name them.
+function ownTransaction(row) {
+    const { payerMsisdn, initiatedByUserId, metadata, ...rest } = row;
+    return rest;
+}
 
 /**
  * GET /api/security/data-export
@@ -87,6 +100,7 @@ exports.exportUserData = async (req, res) => {
             escrowLocks,
             feedback,
             badges,
+            support,
         ] = await Promise.all([
             // Active + revoked sessions
             prisma.refreshToken.findMany({
@@ -165,6 +179,9 @@ exports.exportUserData = async (req, res) => {
                 select: { id: true, name: true, description: true, tier: true, xpAwarded: true, unlockedAt: true },
             }),
 
+            // What they wrote to Azaman and the answers
+            supportDataOf(prisma, userId, limit),
+
             // Account-level snapshot (no separate dailyLogin table; streak is on User)
             // Return null if the model doesn't exist — avoids 500 on fresh DBs.
             null,
@@ -176,8 +193,8 @@ exports.exportUserData = async (req, res) => {
             user,
             sessions: refreshTokens,
             contacts,
-            transactions,
-            trades,
+            transactions: transactions.map(ownTransaction),
+            trades: trades.map((t) => ownTrade(t, userId)),
             deposits,
             withdrawals,
             savingsAccounts: savings,
@@ -185,6 +202,7 @@ exports.exportUserData = async (req, res) => {
             escrowLocks,
             feedbackGiven: feedback,
             badges,
+            support,
             loginStreak: user.loginStreak,
             lastLoginAt: user.lastLoginAt,
             summary: {
@@ -214,3 +232,86 @@ exports.exportUserData = async (req, res) => {
     }
 };
 
+// One file at a time for each person on this server: a second one started
+// while the first is being read would double the work for nothing.
+const writing = new Set();
+
+/**
+ * GET /api/security/data-export/file
+ * The whole file, sent as it is read. A failure before the first byte answers
+ * with an error; after it, the connection is broken, so that the download
+ * fails instead of leaving a short file that looks whole.
+ */
+exports.downloadUserData = async (req, res) => {
+    const prisma = req.app.get('prisma');
+    const userId = req.user.id;
+
+    if (writing.has(userId)) {
+        return res.status(429).json({
+            success: false,
+            code: 'EXPORT_RUNNING',
+            message: 'Your file is already being prepared. Wait for it to finish.',
+        });
+    }
+    writing.add(userId);
+
+    try {
+        const account = await readAccount(prisma, userId);
+        if (!account) return res.status(404).json({ success: false, message: 'User not found.' });
+
+        const now = new Date();
+        res.set({
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Disposition': `attachment; filename="azaman-data-${now.toISOString().slice(0, 10)}.json"`,
+            'Cache-Control': 'private, no-store',
+        });
+        await writeDataFile(prisma, userId, account, now, (text) => send(res, text));
+        res.end();
+        logger.info({ userId }, '[data-export] file sent');
+        await tellOwner(prisma, req.app, userId);
+    } catch (e) {
+        if (e instanceof ReaderGone) return undefined;
+        logger.error({ err: e, userId }, '[data-export] file error');
+        if (res.headersSent) return res.destroy();
+        res.removeHeader('Content-Disposition');
+        return res.status(500).json({ success: false, message: 'Your file could not be prepared. Try again.' });
+    } finally {
+        writing.delete(userId);
+    }
+    return undefined;
+};
+
+class ReaderGone extends Error {}
+
+// Waits for a slow reader instead of piling the file up in memory.
+function send(res, text) {
+    if (res.destroyed) return Promise.reject(new ReaderGone());
+    if (res.write(text)) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+        const done = (settle) => () => {
+            res.off('drain', drained);
+            res.off('close', closed);
+            settle();
+        };
+        const drained = done(resolve);
+        const closed = done(() => reject(new ReaderGone()));
+        res.on('drain', drained);
+        res.on('close', closed);
+    });
+}
+
+// The file holds everything, so its owner is told when one was taken.
+async function tellOwner(prisma, app, userId) {
+    try {
+        const NotificationService = require('../services/notificationService');
+        await new NotificationService(prisma, app.get('socketio')).sendNotification({
+            userId,
+            title: 'Your data was downloaded',
+            body: 'A file with your account data was downloaded. If this was not you, sign out your other devices and change your password.',
+            category: 'SECURITY_ACCOUNT',
+            actionPayload: {},
+        });
+    } catch (err) {
+        logger.warn({ err: err?.message, userId }, '[data-export] notice could not be sent');
+    }
+}

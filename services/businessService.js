@@ -12,6 +12,7 @@ const crypto = require('crypto');
 const { findOwnedBusiness } = require('./ownedBusiness');
 const categoryAvailability = require('./businessCategoryAvailability');
 const { attachCardFacts } = require('./businessCardFactsService');
+const { THING, checkName } = require('./names/nameGuard');
 
 const VALID_CATEGORIES = new Set([
     'FREELANCE_SERVICES', 'RETAIL', 'FOOD_BEVERAGE', 'TECHNOLOGY', 'REAL_ESTATE',
@@ -65,6 +66,14 @@ class ProfileValidationError extends Error {
         this.statusCode = 400;
         if (code) this.code = code;
     }
+}
+
+// A store's name, or the name on its vehicles, must not read as Azaman's own.
+// The name it already has stays usable. `userId` is the owner, so that
+// Azaman's own business may carry the name.
+async function _assertNameAllowed(prisma, { name, userId, stored }) {
+    const refusal = await checkName(prisma, { name, kind: THING, userId, stored });
+    if (refusal) throw new ProfileValidationError(refusal.message, refusal.code);
 }
 
 // A category the code knows but the database cannot store yet (FUEL before its
@@ -130,8 +139,14 @@ const _isBizIdClash = (err) =>
 // turned it off: it is the only way an order can be paid in the app (a
 // DIRECT order has no payment step). The buyer's money is held until the
 // order is handed over, then released to the store.
+// Never on in a testing business: no money moves there (services/testingBusiness).
 const _escrowProtectionAvailable = (profile) =>
-    profile?.businessMeta?.escrowProtection?.enabled !== false;
+    profile?.isTesting !== true && profile?.businessMeta?.escrowProtection?.enabled !== false;
+
+// A business profile held by an Azaman admin account is not a store: customers
+// see the businesses Azaman runs only as testing ones, with their tag. (This
+// replaced a list of names kept out of the marketplace.)
+const ADMIN_OWN_PROFILE = Object.freeze({ isTesting: false, user: { is: { role: 'ADMIN' } } });
 
 // The short Ride livery name, read back from businessMeta as a plain top-level
 // field so the portal and the profile responses do not have to dig through the
@@ -169,6 +184,7 @@ const registerBusiness = async (prisma, {
     if (cleanName.length < 2 || cleanName.length > 100) {
         throw new ProfileValidationError('businessName must be 2–100 chars.');
     }
+    await _assertNameAllowed(prisma, { name: cleanName, userId });
     const cat = category && VALID_CATEGORIES.has(category) ? category : 'OTHER';
 
     // 2. Pick a bizId that is free right now. Two registrations can still
@@ -241,7 +257,7 @@ const getBusinessProfile = async (prisma, { bizId, userId, businessProfileId }) 
 // =============================================================================
 // 3. SEARCH BUSINESSES — name / bizId / description, optional filters.
 // =============================================================================
-const searchBusinesses = async (prisma, { query, category, verified, limit, cursor, subcategory, priceRange, minRating, sort, viewerId }) => {
+const searchBusinesses = async (prisma, { query, category, verified, limit, cursor, subcategory, priceRange, minRating, sort, viewerId, includeTesting }) => {
     const take = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
 
     // A category filter the database cannot store yet matches nothing; asking
@@ -251,17 +267,10 @@ const searchBusinesses = async (prisma, { query, category, verified, limit, curs
         return { rows: [], hasMore: false, nextCursor: null };
     }
 
-    // Names that must never appear in the public marketplace feed (test/seed accounts).
-    const EXCLUDED_NAMES = ['test portal biz', 'azaman', 'test chop bar', 'az-qa transit test co'];
     const where = {
         isSuspended: false, // CRITICAL: never show suspended businesses publicly
         isPausedByOwner: false, // owner-paused businesses are not discoverable (order/booking attempts are refused; search must not surface them either)
-        NOT: {
-            businessName: {
-                in: EXCLUDED_NAMES,
-                mode: 'insensitive',
-            },
-        },
+        NOT: ADMIN_OWN_PROFILE,
     };
     if (query) {
         where.OR = [
@@ -277,17 +286,23 @@ const searchBusinesses = async (prisma, { query, category, verified, limit, curs
         const pr = parseInt(priceRange, 10);
         if (!isNaN(pr)) where.priceRange = pr;
     }
-    if (verified === true) where.isVerified = true;
+    // `verified` alone means verified. A client that draws the "Testing" tag
+    // asks for Azaman's own testing businesses beside them (includeTesting).
+    if (verified === true && includeTesting === true) where.AND = [{ OR: [{ isVerified: true }, { isTesting: true }] }];
+    else if (verified === true) Object.assign(where, { isVerified: true, isTesting: false });
     // averageRating is a Decimal; Prisma handles gte comparison.
     if (minRating && !isNaN(parseFloat(minRating))) {
         where.averageRating = { gte: parseFloat(minRating) };
     }
 
     const useTrending = sort === 'trending';
+    // A testing business is never in a list that reads as praise.
+    if (useTrending || where.averageRating) where.isTesting = false;
     const fetched = await prisma.businessProfile.findMany({
         where,
         take: take + 1,
-        orderBy: useTrending ? { averageRating: 'desc' } : { totalEscrows: 'desc' },
+        // Testing businesses come after every real one.
+        orderBy: [{ isTesting: 'asc' }, useTrending ? { averageRating: 'desc' } : { totalEscrows: 'desc' }],
         include: {
             user: { select: { id: true, username: true, profilePictureUrl: true } }
         },
@@ -352,9 +367,10 @@ const searchBusinesses = async (prisma, { query, category, verified, limit, curs
     // Marketplace banner: `featured` from the one read rule (flag on, and no
     // end or an end still ahead); the stored columns are not published.
     const { withPublicFeatured } = require('./marketplace/featuredBusiness');
+    const { withTestingTruth } = require('./testingBusiness');
     const now = new Date();
     return {
-        rows: rows.map((row) => withPublicFeatured(_withEscrowProtectionCapability(row), now)),
+        rows: rows.map((row) => withTestingTruth(withPublicFeatured(_withEscrowProtectionCapability(row), now))),
         hasMore,
         nextCursor,
     };
@@ -427,6 +443,7 @@ const updateBusinessProfile = async (prisma, { businessProfileId = null, userId,
                 if (clean.length < 2 || clean.length > 100) {
                     throw new ProfileValidationError('businessName must be 2–100 chars.');
                 }
+                await _assertNameAllowed(tx, { name: clean, userId: profile.userId, stored: profile.businessName });
                 data.businessName = clean;
                 continue;
             }
@@ -511,6 +528,7 @@ const updateBusinessProfile = async (prisma, { businessProfileId = null, userId,
                 if (clean.length > MAX_RIDE_LIVERY_NAME) {
                     throw new ProfileValidationError(`rideLiveryName must be at most ${MAX_RIDE_LIVERY_NAME} characters.`);
                 }
+                await _assertNameAllowed(tx, { name: clean, userId: profile.userId, stored: _rideLiveryName(profile) });
                 const rideLivery = { ...(base.rideLivery && typeof base.rideLivery === 'object' ? base.rideLivery : {}) };
                 if (clean.length) rideLivery.name = clean;
                 else delete rideLivery.name;

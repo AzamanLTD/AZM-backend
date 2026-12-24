@@ -27,6 +27,8 @@ const express = require('express');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 const refuseStickers = require('../middleware/refuseStickers');
 const { resolveBusinessContext } = require('../middleware/requirePermission');
+const { isAdminLookingIn } = require('../services/testingBusiness');
+const { testingOwnerId } = require('../services/businessActor');
 const { requestedBusinessIdOf, BUSINESS_HEADER } = require('../services/businessSelection');
 const { TeamChatService, TeamChatError } = require('../services/businessOS/teamChatService');
 const logger = require('../src/config/logger');
@@ -47,16 +49,29 @@ function requestedBusiness(req) {
     return fromHeader || fromQuery;
 }
 
+const notAllowed = () => { throw new TeamChatError(403, 'BUSINESS_NOT_ALLOWED', 'You do not work at this business.'); };
+
+// Who is chatting. An admin working in one of Azaman's own testing businesses
+// speaks as its owner (there is no employee row for them); every other admin
+// scope is refused before this (handle, below).
+const speaker = async (req) => (req.adminBusinessScope
+    ? (await testingOwnerId(req.app.get('prisma'), req)) ?? notAllowed()
+    : req.user.id);
+
 async function atBusiness(req) {
+    const userId = await speaker(req);
+    if (req.adminBusinessScope) {
+        return { businessProfileId: req.adminBusinessScope.businessProfileId, userId, memberId: req.params.memberId };
+    }
     const context = await resolveBusinessContext(req.app.get('prisma'), req.user, { requestedBusinessId: requestedBusiness(req) });
-    if (!context) throw new TeamChatError(403, 'BUSINESS_NOT_ALLOWED', 'You do not work at this business.');
-    return { businessProfileId: context.businessProfileId, userId: req.user.id, memberId: req.params.memberId };
+    if (!context) notAllowed();
+    return { businessProfileId: context.businessProfileId, userId, memberId: req.params.memberId };
 }
 
 const handle = (action) => async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
     try {
-        if (req.adminBusinessScope) {
+        if (isAdminLookingIn(req)) {
             throw new TeamChatError(403, 'TEAM_CHAT_PRIVATE', 'Team messages are private to the people in them.');
         }
         const body = await action(new TeamChatService(req.app.get('prisma')), req);
@@ -73,9 +88,9 @@ const handle = (action) => async (req, res) => {
 
 router.get('/employees/team', protectActive, handle(async (chat, req) => chat.listMembers(await atBusiness(req))));
 
-router.get('/employees/team/inbox', protectActive, handle((chat, req) => chat.listInbox({ userId: req.user.id })));
+router.get('/employees/team/inbox', protectActive, handle(async (chat, req) => chat.listInbox({ userId: await speaker(req) })));
 
-router.get('/employees/team/unread', protectActive, handle((chat, req) => chat.unreadCounts({ userId: req.user.id })));
+router.get('/employees/team/unread', protectActive, handle(async (chat, req) => chat.unreadCounts({ userId: await speaker(req) })));
 
 router.post('/employees/team/:memberId/read', protectActive, handle(async (chat, req) => chat.markRead({
     ...(await atBusiness(req)), messageId: (req.body || {}).messageId,

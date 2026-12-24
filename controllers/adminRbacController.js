@@ -58,6 +58,8 @@ const ADMIN_ROLES = {
       'users.view', 'users.ban', 'users.unban', 'users.kyc_approve', 'users.kyc_reject',
       'disputes.view', 'disputes.resolve', 'disputes.escalate',
       'trades.view', 'messages.view',
+      // Answering what people write to Azaman (services/support/).
+      'support.desk',
       'audit.view',
     ],
     description: 'User support and dispute resolution',

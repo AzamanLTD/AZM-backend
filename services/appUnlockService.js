@@ -29,6 +29,7 @@ const {
     verifyAndClaimTotp,
     TOTP_CODES,
 } = require('../src/services/totpStepClaimService');
+const { AttemptLimitStore } = require('./attemptLimitStore');
 const logger = require('../src/config/logger');
 
 const PURPOSES = Object.freeze({
@@ -70,7 +71,7 @@ class AppUnlockStateUnavailableError extends Error {
     }
 }
 
-/** Attempt counter: Redis when present, synchronous Map otherwise (dev/test). */
+/** Attempt counter for development and tests, where no shared store exists. */
 const _memoryCounters = new Map();
 
 class AppUnlockService {
@@ -83,6 +84,10 @@ class AppUnlockService {
         this.prisma = prisma;
         this.smsService = smsService;
         this._redis = smsService && smsService._redisClient ? smsService._redisClient : null;
+        // Without REDIS_URL the texted codes live in PostgreSQL, and so do the
+        // budgets. A REDIS_URL that does not work leaves both empty: refuse.
+        this._database = !this._redis && smsService && smsService._codeStore
+            ? new AttemptLimitStore(smsService._codeStore.prisma) : null;
         // Same rule the SMS OTP store applies: process memory is a development
         // convenience, never a production attempt authority.
         this.isProduction = process.env.NODE_ENV === 'production'
@@ -93,13 +98,14 @@ class AppUnlockService {
      * The attempt budget MUST come from one shared, atomic store.
      *
      * - Redis present  -> the atomic INCR+PEXPIRE script is the authority.
+     * - No REDIS_URL   -> one row per budget in PostgreSQL is the authority.
      * - Not in prod    -> the synchronous Map is acceptable (single process).
      * - In prod        -> refuse: two instances would otherwise hand the same
      *                     account two independent budgets, and a restart would
      *                     clear a lockout.
      */
     _assertAuthoritativeStore() {
-        if (this._redis) return;
+        if (this._redis || this._database) return;
         if (this.isProduction) {
             throw new AppUnlockStateUnavailableError(
                 'Authoritative security state unavailable: no shared attempt store is configured.'
@@ -107,8 +113,8 @@ class AppUnlockService {
         }
     }
 
-    /** Run one Redis command, converting a driver failure into a typed refusal. */
-    async _redisCall(fn) {
+    /** Run one store command, converting a driver failure into a typed refusal. */
+    async _storeCall(fn) {
         try {
             return await fn();
         } catch (err) {
@@ -118,46 +124,40 @@ class AppUnlockService {
     }
 
     // ---------------------------------------------------------------- budgets
-    async _bumpAttempts(userId) {
-        const key = `appunlock:pin:attempts:${userId}`;
+    /** Count one attempt and say how many this window has seen. */
+    async _bump(key, windowMs) {
         this._assertAuthoritativeStore();
         if (this._redis) {
-            const n = await this._redisCall(
-                () => this._redis.eval(PIN_ATTEMPT_LUA, 1, key, String(PIN_WINDOW_MS))
-            );
-            return Number(n);
+            return Number(await this._storeCall(() => this._redis.eval(PIN_ATTEMPT_LUA, 1, key, String(windowMs))));
         }
+        if (this._database) return this._storeCall(() => this._database.count(key, windowMs));
         const now = Date.now();
-        const rec = _memoryCounters.get(key) || { n: 0, resetAt: now + PIN_WINDOW_MS };
-        if (now >= rec.resetAt) {
-            rec.n = 0;
-            rec.resetAt = now + PIN_WINDOW_MS;
-        }
+        const held = _memoryCounters.get(key);
+        const rec = held && now < held.resetAt ? held : { n: 0, resetAt: now + windowMs };
         rec.n += 1;
         _memoryCounters.set(key, rec);
         return rec.n;
     }
 
-    async _clearAttempts(userId) {
-        const key = `appunlock:pin:attempts:${userId}`;
+    /** A right answer gives the whole budget back. */
+    async _clear(key) {
         this._assertAuthoritativeStore();
-        if (this._redis) {
-            await this._redisCall(() => this._redis.eval(PIN_RESET_LUA, 1, key));
-        } else {
-            _memoryCounters.delete(key);
-        }
+        if (this._redis) await this._storeCall(() => this._redis.eval(PIN_RESET_LUA, 1, key));
+        else if (this._database) await this._storeCall(() => this._database.clear(key));
+        else _memoryCounters.delete(key);
     }
 
     async _attemptsLeft(userId) {
         const key = `appunlock:pin:attempts:${userId}`;
         this._assertAuthoritativeStore();
-        if (this._redis) {
-            const raw = await this._redisCall(() => this._redis.get(key));
-            return Math.max(0, PIN_MAX_ATTEMPTS - Number(raw || 0));
+        let used;
+        if (this._redis) used = await this._storeCall(() => this._redis.get(key));
+        else if (this._database) used = await this._storeCall(() => this._database.used(key));
+        else {
+            const rec = _memoryCounters.get(key);
+            used = rec && Date.now() < rec.resetAt ? rec.n : 0;
         }
-        const rec = _memoryCounters.get(key);
-        if (!rec || Date.now() >= rec.resetAt) return PIN_MAX_ATTEMPTS;
-        return Math.max(0, PIN_MAX_ATTEMPTS - rec.n);
+        return Math.max(0, PIN_MAX_ATTEMPTS - Number(used || 0));
     }
 
     // ----------------------------------------------------------- capabilities
@@ -220,7 +220,7 @@ class AppUnlockService {
         // lets concurrent callers all pass the budget and only charge the
         // failure afterwards, so parallel guesses each get bcrypt work for free.
         // The reservation IS the charge; it is never applied twice.
-        const used = await this._bumpAttempts(user.id);
+        const used = await this._bump(`appunlock:pin:attempts:${user.id}`, PIN_WINDOW_MS);
         if (used > PIN_MAX_ATTEMPTS) {
             logger.warn({ userId: user.id, attemptsLeft: 0 }, '[appUnlock] PIN budget exhausted');
             return { ok: false, code: 'PIN_LOCKED', status: 429, attemptsLeft: 0 };
@@ -238,7 +238,7 @@ class AppUnlockService {
             };
         }
 
-        await this._clearAttempts(user.id);
+        await this._clear(`appunlock:pin:attempts:${user.id}`);
         return { ok: true, code: 'PIN_OK', status: 200 };
     }
 
@@ -300,49 +300,6 @@ class AppUnlockService {
      * enrollment state, and refuses a code that has already been used for an
      * unlock inside its validity window (replay guard).
      */
-    /**
-     * Per-user TOTP attempt budget. A global IP limiter does not stop targeted
-     * abuse of one account, so this is its own counter in the shared store with
-     * the same atomic INCR+PEXPIRE script the PIN path uses.
-     */
-    async _totpAttemptsLeft(userId) {
-        const key = `appunlock:totp:attempts:${userId}`;
-        this._assertAuthoritativeStore();
-        if (this._redis) {
-            const raw = await this._redisCall(() => this._redis.get(key));
-            return Math.max(0, TOTP_MAX_ATTEMPTS - Number(raw || 0));
-        }
-        const rec = _memoryCounters.get(key);
-        if (!rec || Date.now() >= rec.resetAt) return TOTP_MAX_ATTEMPTS;
-        return Math.max(0, TOTP_MAX_ATTEMPTS - rec.n);
-    }
-
-    async _bumpTotpAttempts(userId) {
-        const key = `appunlock:totp:attempts:${userId}`;
-        this._assertAuthoritativeStore();
-        if (this._redis) {
-            return Number(await this._redisCall(
-                () => this._redis.eval(PIN_ATTEMPT_LUA, 1, key, String(TOTP_WINDOW_MS))
-            ));
-        }
-        const now = Date.now();
-        const rec = _memoryCounters.get(key);
-        if (!rec || now >= rec.resetAt) {
-            const fresh = { n: 1, resetAt: now + TOTP_WINDOW_MS };
-            _memoryCounters.set(key, fresh);
-            return 1;
-        }
-        rec.n += 1;
-        return rec.n;
-    }
-
-    async _clearTotpAttempts(userId) {
-        const key = `appunlock:totp:attempts:${userId}`;
-        this._assertAuthoritativeStore();
-        if (this._redis) await this._redisCall(() => this._redis.eval(PIN_RESET_LUA, 1, key));
-        else _memoryCounters.delete(key);
-    }
-
     async verifyTotp(user, token) {
         try {
             return await this._verifyTotpInner(user, token);
@@ -364,7 +321,7 @@ class AppUnlockService {
         }
 
         // Reserved up front for the same reason as verifyPin.
-        const used = await this._bumpTotpAttempts(user.id);
+        const used = await this._bump(`appunlock:totp:attempts:${user.id}`, TOTP_WINDOW_MS);
         if (used > TOTP_MAX_ATTEMPTS) {
             logger.warn({ userId: user.id, attemptsLeft: 0 }, '[appUnlock] TOTP budget exhausted');
             return { ok: false, code: 'TOTP_LOCKED', status: 429, attemptsLeft: 0 };
@@ -404,7 +361,7 @@ class AppUnlockService {
             };
         }
 
-        await this._clearTotpAttempts(user.id);
+        await this._clear(`appunlock:totp:attempts:${user.id}`);
         return { ok: true, code: 'TOTP_OK', status: 200 };
     }
 
@@ -505,7 +462,7 @@ class AppUnlockService {
 }
 
 // Test seam: the in-process counters are process-global by design (dev/test
-// only). Tests clear them between cases; production uses Redis.
+// only). Tests clear them between cases; production uses Redis or PostgreSQL.
 AppUnlockService._resetMemoryState = () => { _memoryCounters.clear(); };
 
 module.exports = {

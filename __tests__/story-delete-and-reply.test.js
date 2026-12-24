@@ -298,6 +298,16 @@ describe('replying to a person\'s story', () => {
         },
     );
 
+    test.each([
+        ['NOBODY', [], false], ['CLOSE_FRIENDS', [], false], ['CLOSE_FRIENDS', [KOJO], true], ['FRIENDS', [], true],
+    ])('an author who shows stories to %s (listed: %j) decides whether a friend may reply', async (stories, listed, may) => {
+        db.tables.privacyChoice.push({ userId: AMA, stories });
+        for (const friendId of listed) db.tables.storyCloseFriend.push({ id: friendId, userId: AMA, friendId });
+        const res = await reply(KOJO, 10, { text: 'Hi' });
+        expect([res.status, res.body.code]).toEqual(may ? [201, undefined] : [410, 'STORY_GONE']);
+        expect(db.tables.directMessage).toHaveLength(may ? 1 : 0);
+    });
+
     test('the longest reply allowed is stored whole, counting an emoji as one', async () => {
         const text = '😀'.repeat(MAX_REPLY_LENGTH);
         expect((await reply(KOJO, 10, { text })).body.message.content).toBe(text);
@@ -342,6 +352,12 @@ describe('a story reply in the chat', () => {
 
     test('a block hides the author\'s picture from the other person, not from the author', async () => {
         db.tables.userBlock.push({ id: 'b', blockerId: AMA, blockedId: KOJO });
+        expect(await picture(KOJO)).toBeNull();
+        expect((await picture(AMA)).mediaUrl).toBe(FILE);
+    });
+
+    test('an author who hides their stories later takes the picture back from the other person only', async () => {
+        db.tables.privacyChoice.push({ userId: AMA, stories: 'NOBODY' });
         expect(await picture(KOJO)).toBeNull();
         expect((await picture(AMA)).mediaUrl).toBe(FILE);
     });

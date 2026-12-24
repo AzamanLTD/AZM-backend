@@ -8,26 +8,14 @@
 // Routes:
 //   GET  /api/security/sessions          — list active sessions
 //   POST /api/security/sessions/revoke-all — sign out everywhere
+//   POST /api/security/sessions/revoke-others — sign out everywhere but here
 //   POST /api/security/sessions/:id/revoke — revoke a single session
 // =============================================================================
 
-const crypto = require('crypto');
 const logger = require('../src/config/logger');
-const { revokeAllForUser } = require('../services/authTokenService');
-
-// A session's handle. A refresh token's id IS the refresh token
-// (authTokenService issues { token: id } and looks sessions up by id), so
-// listing sessions by id handed every live token to whoever could read the
-// list. The list now shows a keyed hash of the id, computed when it is read,
-// and revoke finds the caller's session whose hash matches. The token itself
-// never leaves the server; no column is added.
-function sessionHandle(tokenId) {
-    return crypto
-        .createHmac('sha256', String(process.env.JWT_SECRET || ''))
-        .update(`azaman-session-handle:${tokenId}`)
-        .digest('hex')
-        .slice(0, 32);
-}
+const { revokeAllForUser, signAccessToken } = require('../services/authTokenService');
+// Sessions are listed and revoked by a hash, never by the refresh token's id.
+const { sessionHandle, currentHandle, closeConnections } = require('../services/sessionHandle');
 
 /**
  * GET /api/security/sessions
@@ -57,20 +45,27 @@ exports.listSessions = async (req, res) => {
         });
 
         // Format for the frontend — parse user agents into readable labels
-        const formatted = sessions.map(s => ({
-            id: sessionHandle(s.id),
-            device: _parseUserAgent(s.userAgent),
-            userAgent: s.userAgent,
-            ipAddress: s.ipAddress,
-            createdAt: s.createdAt,
-            expiresAt: s.expiresAt,
-            isCurrent: s.id === req.headers['x-refresh-token'],
-        }));
+        const here = currentHandle(req);
+        const formatted = sessions.map(s => {
+            const id = sessionHandle(s.id);
+            return {
+                id,
+                device: _parseUserAgent(s.userAgent),
+                userAgent: s.userAgent,
+                ipAddress: s.ipAddress,
+                ip: s.ipAddress, // the name installed apps read
+                createdAt: s.createdAt,
+                expiresAt: s.expiresAt,
+                isCurrent: id === here,
+            };
+        });
 
         return res.json({
             success: true,
             sessions: formatted,
             count: formatted.length,
+            // false: this device could not be told apart, so none is marked.
+            currentKnown: formatted.some(s => s.isCurrent),
         });
     } catch (e) {
         logger.error({ err: e }, '[sessions] list error');
@@ -95,6 +90,7 @@ exports.revokeAllSessions = async (req, res) => {
     try {
         const result = await revokeAllForUser(prisma, userId);
         logger.info({ userId, revokedCount: result.revokedCount }, '[sessions] revoked all sessions');
+        await closeConnections(req.app, userId, () => true, logger);
         return res.json({
             success: true,
             message: 'All sessions have been revoked. Please log in again.',
@@ -110,9 +106,82 @@ exports.revokeAllSessions = async (req, res) => {
 };
 
 /**
+ * POST /api/security/sessions/revoke-others
+ * Signs out every device but the one asking. All access tokens die at once
+ * (tokenVersion), the refresh tokens of the others are revoked, and the device
+ * asking gets a new access token; its refresh token stays as it is, so an app
+ * that ignores the new token simply refreshes.
+ *
+ * When the device asking cannot be told apart, nothing is changed: it must
+ * never sign out the phone in the person's hand.
+ */
+exports.revokeOtherSessions = async (req, res) => {
+    const prisma = req.app.get('prisma');
+    const userId = req.user.id;
+    const here = currentHandle(req);
+
+    try {
+        if (!here) throw new DeviceUnknown();
+        const result = await prisma.$transaction(async (tx) => {
+            const now = new Date();
+            // The account first, then its tokens: the order every sign-out
+            // of all devices uses, so two at once wait for each other.
+            const user = await tx.user.update({
+                where: { id: userId },
+                data: { tokenVersion: { increment: 1 } },
+                select: { id: true, username: true, role: true, tokenVersion: true },
+            });
+            const live = await tx.refreshToken.findMany({
+                where: { userId, revokedAt: null, expiresAt: { gt: now } },
+                select: { id: true },
+            });
+            const kept = live.find((t) => sessionHandle(t.id) === here);
+            if (!kept) throw new DeviceUnknown();
+            // Held until the end: a refresh by this device that lands now
+            // waits, instead of its new token being revoked as another's.
+            const held = await tx.refreshToken.updateMany({
+                where: { id: kept.id, revokedAt: null },
+                data: { revokedAt: null },
+            });
+            if (held.count !== 1) throw new DeviceUnknown();
+            await tx.refreshToken.updateMany({
+                where: { userId, revokedAt: null, id: { not: kept.id } },
+                data: { revokedAt: now },
+            });
+            return { signedOut: live.length - 1, accessToken: signAccessToken(user, { refreshTokenId: kept.id }) };
+        });
+
+        await closeConnections(req.app, userId, (sid) => sid !== here, logger);
+        logger.info({ userId, signedOut: result.signedOut }, '[sessions] revoked other sessions');
+        return res.json({
+            success: true,
+            message: 'Your other devices were signed out.',
+            revokedCount: result.signedOut,
+            token: result.accessToken,
+            accessToken: result.accessToken,
+        });
+    } catch (e) {
+        if (e instanceof DeviceUnknown) {
+            return res.status(409).json({
+                success: false,
+                code: 'DEVICE_UNKNOWN',
+                message: 'This device could not be recognised, so nothing was signed out. Try again in a moment.',
+            });
+        }
+        logger.error({ err: e }, '[sessions] revoke-others error');
+        return res.status(500).json({
+            success: false,
+            message: 'Could not sign out your other devices.',
+        });
+    }
+};
+
+/**
  * POST /api/security/sessions/:id/revoke
- * Revoke a single session by its refresh token ID. Only allows revoking
- * sessions that belong to the current user.
+ * Signs out one device by the handle the list shows. Only the caller's own
+ * sessions can match. The device is out at once: its refresh token is revoked
+ * and every access token of the account dies, which the person's other devices
+ * answer by refreshing.
  */
 exports.revokeSession = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -141,10 +210,19 @@ exports.revokeSession = async (req, res) => {
         }
 
         // Guarded: a revoke that lands at the same moment wins once.
-        const revoked = await prisma.refreshToken.updateMany({
-            where: { id, userId, revokedAt: null },
-            data: { revokedAt: now },
+        const revoked = await prisma.$transaction(async (tx) => {
+            // The account first, as every sign-out of all devices does.
+            await tx.user.update({
+                where: { id: userId },
+                data: { tokenVersion: { increment: 1 } },
+                select: { id: true },
+            });
+            return tx.refreshToken.updateMany({
+                where: { id, userId, revokedAt: null },
+                data: { revokedAt: now },
+            });
         });
+        await closeConnections(req.app, userId, (sid) => sid === handle, logger);
         if (revoked.count === 0) {
             return res.json({
                 success: true,
@@ -165,6 +243,9 @@ exports.revokeSession = async (req, res) => {
         });
     }
 };
+
+// Thrown inside the transaction, so that it rolls back.
+class DeviceUnknown extends Error {}
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 

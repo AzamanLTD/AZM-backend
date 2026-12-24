@@ -12,7 +12,9 @@
 //   1. an ADMIN scoped to business A reads A's inbox (no durable
 //      relationship with A required) and a mismatched advisory id is refused;
 //   2. the scoped ADMIN reads A's support thread as staff;
-//   3. the scoped ADMIN sends into A's thread as staff;
+//   3. the scoped ADMIN sends into A's thread as staff when A is one of
+//      Azaman's own testing businesses, and is refused, with nothing written,
+//      in every other business (an admin only looks there);
 //   4. the scope is EXACTLY one business: the ADMIN scoped to A gets
 //      nothing from business B;
 //   5. an ordinary user sending the same header gets NOTHING (no scope
@@ -143,6 +145,7 @@ run('r39/P1 — DM admin impersonation handoff', () => {
     });
 
     test('3. scoped ADMIN sends into the thread as staff', async () => {
+        await db.businessProfile.update({ where: { id: A.biz.id }, data: { isTesting: true } });
         asUser(admin);
         const res = await send(
             { businessId: A.biz.id, userId: customer.id, text: 'admin support here' },
@@ -155,6 +158,16 @@ run('r39/P1 — DM admin impersonation handoff', () => {
         });
         expect(rows).toHaveLength(1);
         expect(rows[0].senderId).toBe(admin.id);
+    });
+
+    test('3b. scoped ADMIN reads a real business and never answers for it', async () => {
+        asUser(admin);
+        const scope = { 'x-admin-business-id': A.biz.id };
+        expect((await thread(customer.id, A.biz.id, scope)).status).toBe(200);
+        const res = await send({ businessId: A.biz.id, userId: customer.id, text: 'not from the store' }, scope);
+        expect(res.status).toBe(403);
+        expect(res.body.code).toBe('ADMIN_IMPERSONATION_FORBIDDEN');
+        expect(await db.message.count({ where: { content: 'not from the store' } })).toBe(0);
     });
 
     test('4. the scope is exactly ONE business: scoped to A, B is invisible', async () => {

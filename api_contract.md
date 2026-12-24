@@ -73,7 +73,14 @@ gaps" table is preserved in PR #34's history.
 
 ### `POST /auth/register`
 Body: `{ username, email, password }`. Returns `201` with the new user's
-public profile.
+public profile. A username that could be mistaken for Azaman is refused as in
+"Names" below; a reserved one with `400 NAME_RESERVED`.
+
+### `GET /handles/check?handle=` and `POST /handles/hold` (public)
+A username refused for the reasons in "Names" below is `INVALID` with the
+`reason` `RESERVED`, as a reserved one always was. The check adds `code` and
+`message` (the words to show). The hold keeps its code `HANDLE_INVALID` and has
+the same words in `message`.
 
 ### `POST /auth/login`
 Body: `{ email, password, totpToken? }`. Returns `{ token, user }`.
@@ -96,6 +103,17 @@ towards the same lockout and answer `423 SSO_LOCKED` when the account is locked.
 A wrong password answers `401` whether or not a code was sent.
 `POST /auth/business-session/login` and `POST /auth/admin-session/login` take
 the same body and give the same refusals.
+
+`POST /auth/admin-session/login` and `POST /auth/admin-session` (restore) also
+let in someone with the support right who is not an admin. Their `user` is
+`{ id, username, displayName, role, access: "support" }`, without balances, and
+their access token works on `/support-desk` only: every other route that needs a
+sign-in answers `403 OUT_OF_SCOPE`.
+
+`POST /auth/admin-session/sso` (`{ idToken, provider, password?, totpToken? }`)
+is `/auth/sso` for the admin portal. It opens accounts that already are admins:
+anyone else, with or without an account, gets `403 ADMIN_REQUIRED`, and nothing
+is made or linked. The refresh token stays in the admin cookie.
 
 ### `GET /auth/settings/rates` (public)
 Returns the live oracle snapshot, including the canonical `USDC/GHS`
@@ -128,6 +146,8 @@ falling back to email), updates `lastLoginAt`, links the provider ID
 if not already linked, and increments the login streak. If not found,
 auto-registers a new user with a generated username
 (`<FirstName>_<4-hex>`) and applies the optional referral code.
+A provider name that could be mistaken for Azaman ("Names" below) is not an
+error: the display name comes from the email's words instead, or is `null`.
 Returns the standard `{ token, user }` envelope plus an `isNewUser`
 boolean. Status `201` for new accounts, `200` for existing.
 
@@ -711,6 +731,67 @@ context, only from conversations they can still read. 503 as above.
 
 ---
 
+## Names that could be mistaken for Azaman
+
+Every route that sets a name other people see refuses one that reads as Azaman
+or its staff: `400 { success: false, code, message }`. `message` is a sentence to
+show as it is. Nothing is saved.
+
+| `code` | The name |
+|---|---|
+| `NAME_USES_AZAMAN` | has "Azaman" in it, however it is spelled |
+| `NAME_LOOKS_OFFICIAL` | claims a staff role: admin, moderator, support, customer care, helpdesk, official, staff, verified, treasury, system and the like |
+| `NAME_HAS_BADGE_SYMBOL` | has a tick, badge, medal, shield or crown |
+| `NAME_HAS_HIDDEN_CHARACTERS` | has invisible, direction-changing or icon-font characters |
+
+- Case, accents, look-alike letters and digits, spaces and punctuation make no
+  difference. Ordinary emoji are fine.
+- For a person (username, display name) a staff word anywhere is refused. For a
+  group, business or other thing it is refused only when the name says nothing
+  else: "Customer Support" is refused, "Youth Support Group" is not. "Verified"
+  is always refused.
+- Admins, people with a team role (`/admin/team`), and the businesses, groups and
+  so on that they own may use these names.
+- A name someone already has stays, and sending it again unchanged is accepted.
+- Covered: `/auth/register`, `/handles/*`, `/auth/sso` (which never refuses),
+  `PUT /users/profile`, `/group-chats` (create and rename), `POST /susu` (the code
+  is in `errorCode`, as on every Susu route), `POST /shared-vaults`,
+  `POST /tickets`, `POST /stories/highlights`, `/business/register`,
+  `PATCH /business/profile` (`businessName`, `rideLiveryName`) and a loyalty
+  programme's name.
+
+---
+
+## Business invoices — `/business/invoices`
+
+A cedi invoice (`currency: "GHS"`) carries its money in the `*Ghs` fields; its
+`*Usdc` fields are zero and are never shown. Azaman takes no payment for one:
+the customer pays the shop directly and the shop records it here.
+
+### `GET /business/invoices/:invoiceId` (auth; the customer, or the shop with `invoices.view` / `invoices.manage`)
+`{ success, invoice, outsidePayment? }`. `invoice.businessProfile.accentColor` is
+the shop's own colour (`"#14513F"`) or null, here and in `GET /users/invoices`.
+`invoice.paymentMethod` is `CASH`, `MOMO` or `BANK` when the shop marked it paid.
+`outsidePayment` is sent to the shop only:
+`{ methods, canMark, canUndo, undoUntil, recorded: { method, by, note, at } | null }`.
+When it is missing the server has no such actions, so do not offer them.
+
+### `POST /business/invoices/:invoiceId/mark-paid` (auth + ban guard, `invoices.manage`)
+Body `{ method: "CASH" | "MOMO" | "BANK", note? }` (note: the shop's own, at most
+300 characters, never sent to the customer). A SENT cedi invoice becomes PAID with
+`customerPaidGhs` = its total. No balance, ledger, fee, reward or volume changes.
+`{ success, invoice }`; a repeat answers the same invoice with `alreadyPaid: true`.
+Refusals: 400 `INVALID_METHOD`, `INVALID_NOTE`; 404 `INVOICE_NOT_FOUND`; 409
+`INVOICE_STATE_CHANGED` (a draft or a cancelled one), `INVOICE_NOT_IN_CEDIS`,
+`INVOICE_BELONGS_TO_TAB` (paid at the till).
+
+### `POST /business/invoices/:invoiceId/undo-paid` (auth + ban guard, `invoices.manage`)
+Body `{ note? }`. Within 24 hours of the mark the invoice is SENT again. A repeat
+answers it with `alreadyOpen: true`. 409 `UNDO_WINDOW_PASSED`, `PAID_IN_AZAMAN`,
+`INVOICE_BELONGS_TO_TAB` or `INVOICE_STATE_CHANGED`.
+
+---
+
 ## Team badges — `teamBadge`
 
 The mark beside the name of someone from the Azaman team. The value is
@@ -913,6 +994,56 @@ Returns `{ success, blocked: false }`, also when there was no block.
 
 ---
 
+## Privacy — `/users/me/privacy-choices`
+
+Who may see and reach the caller. One saved answer, asked by the routes and by
+the live socket events. A block always comes first.
+
+#### `GET /users/me/privacy-choices` (auth, read-only)
+`{ success, data: { lastSeen, readMarks, friendRequests, groupAdds, stories }, options }`.
+Someone who never chose gets the defaults. `options` lists the values each field
+takes.
+
+| Field | Values | Default |
+| --- | --- | --- |
+| `lastSeen` | `EVERYONE`, `FRIENDS`, `NOBODY` | `FRIENDS` |
+| `readMarks` | `true`, `false` | `true` |
+| `friendRequests` | `EVERYONE`, `FRIENDS_OF_FRIENDS`, `NOBODY` | `EVERYONE` |
+| `groupAdds` | `EVERYONE`, `FRIENDS`, `NOBODY` | `EVERYONE` |
+| `stories` | `FRIENDS`, `CLOSE_FRIENDS`, `NOBODY` | `FRIENDS` |
+
+#### `PUT /users/me/privacy-choices` (auth)
+Body: any of the fields. What is not sent keeps its value. The answer is the
+same as the read. `400 NOTHING_TO_UPDATE`, `400 INVALID_VALUE`,
+`503 PRIVACY_UNAVAILABLE` when choices cannot be saved.
+
+What each one does:
+
+- `lastSeen`: `GET /users/:id/status` answers `isOnline: false, lastSeenAt: null`
+  to someone who may not see it, the same as for a block. Show "—" for a null
+  `lastSeenAt`, not "offline since". `user_online` and `user_offline` go only to
+  the people who may see it. The "is looking at this ticket" notice and typing
+  are not covered.
+- `readMarks`: works both ways. While either of two people has it off, neither
+  gets a live read event and neither's own messages say they were read
+  (`isRead: false`, `status: "delivered"`). In a group, someone with it off is
+  not listed as having read, and sees only their own mark. Unread counts are not
+  affected. Turning it on again shows the marks of earlier messages. Staff team
+  chat is not covered.
+- `friendRequests`: `POST /friends/request` answers `403 FRIEND_REQUESTS_CLOSED`.
+  A request that already waits is not removed.
+- `groupAdds`: creating a group, adding a member, proposing one and approving a
+  proposal answer `403 GROUP_ADDS_CLOSED` with `userIds`, the people who do not
+  allow it. Nobody is added. The person proposing is the one who is checked, not
+  the admin who approves. A Susu invitation is not covered, because the person
+  accepts it themselves.
+- `stories`: `CLOSE_FRIENDS` is the caller's list at `/stories/close-friends`.
+  A friend who may not see them gets no `new_story`, finds nothing in the feed or
+  the highlights, and a view is not recorded. Stories posted for a business stay
+  public.
+
+---
+
 ## Reports — `/reports`
 
 #### `POST /reports` (auth)
@@ -930,6 +1061,98 @@ again before staff finish answers `200` with the same report, whose status is
 caller cannot see the target, the same as when it does not exist. `400` with
 `INVALID_TARGET`, `INVALID_REASON`, `INVALID_DETAILS` or `CANNOT_REPORT_SELF`.
 The report keeps a copy of what was reported; the reported person is not told.
+
+---
+
+## Support — `/support`
+
+Writing to Azaman from the app. Everyone reads their own conversations only. A
+suspended account may use these routes.
+
+A conversation is `{ id, reference, kind, topic, status, createdAt,
+lastMessageAt, unread, lastMessage: { fromSupport, text, hasImage, at } }`.
+- `reference`: what people quote, like `S-1042`.
+- `kind`: `PROBLEM` or `FEEDBACK`. `topic`: `PAYMENTS`, `ORDER`, `TRIP_OR_STAY`,
+  `ACCOUNT`, `BUSINESS` or `OTHER`.
+- `status`: `NEW` (nobody has answered yet), `OPEN` (the person is owed an
+  answer), `WAITING` (Azaman waits for the person) or `SOLVED`.
+
+A message is `{ id, fromSupport, text, imageUrl, createdAt, seenBySupport }`.
+`seenBySupport` is `null` on Azaman's own messages. Who answered is not said.
+
+`desk` is `{ someoneOn, nextOnAt }`: whether someone is on now and, if not, when
+the next shift starts. `nextOnAt` is `null` when no shift says.
+
+#### `GET /support?cursor=` (auth)
+`{ success, desk, conversations, nextCursor }`, the newest message first, 20 a page.
+
+#### `POST /support` (auth)
+Body: `{ kind, topic, text, sendOnceId, imageUrl?, link?: { type, id } }`.
+- `text`: at most 4000 characters.
+- `sendOnceId`: the client's own id for this form, at most 100 characters. The
+  same id again answers `200` with the conversation already kept.
+- `imageUrl`: a picture already uploaded to Azaman (`POST /chat/upload/image`).
+- `link`: `ORDER`, `STAY`, `TRIP` or `PAYMENT` with the id of one of the
+  person's own; `404 LINK_NOT_FOUND` for anyone else's.
+
+`201` with `{ success, created, conversation, messages, olderCursor, desk }`.
+`429 SUPPORT_LIMIT` after 5 new conversations in a day, or 20 messages in an
+hour or 60 in a day.
+
+#### `GET /support/:id?cursor=` (auth)
+The same answer without `created`; `conversation` also has `link`. Up to 100
+messages, oldest first; `olderCursor` brings the ones before them. Marks the
+answers as read. `404 CONVERSATION_NOT_FOUND` for anyone else's.
+
+#### `POST /support/:id/messages` (auth)
+Body: `{ text, sendOnceId, imageUrl? }`. Answers as opening one does. Writing in
+a solved conversation opens it again.
+
+An answer sends the notification `OPEN_SUPPORT` with `route: "/support/:id"`. Its
+text never quotes the message.
+
+---
+
+## Support desk — `/support-desk`  *(admin portal)*
+
+For people with the support right, signed in to the admin portal, and for admins
+whose role holds `support.desk` (Support Admin, Super Admin and full admins). An
+access token from the app answers `403 SUPPORT_RIGHT_REQUIRED`. Nobody sees a
+conversation they wrote themselves.
+
+New conversations go to the person on now with the fewest unanswered ones. With
+nobody on, they wait and are given out when a shift starts. When someone's time
+on ends, what they have not answered goes back to the queue; what they are
+answering stays with them until they hand it over.
+
+- `GET /support-desk/me`: `{ userId, counts: { mine, waiting }, agent }`. `counts`
+  are unanswered ones. `agent` is the caller as in `people` below, or `null` for
+  an admin without the support right.
+- `PUT /support-desk/me/on` `{ on }`: "I am on now" or "I am off now". Off lasts
+  until the shift being left is over, on for 12 hours outside a shift, and both
+  give way to the timetable after that. `409 NOT_A_SUPPORT_PERSON` for an admin
+  without the support right.
+- `GET /support-desk/people`: `{ people: [{ user, active, on, byHand, onUntil,
+  nextOnAt, unanswered, shifts: [{ id, day, startMinute, endMinute }], givenAt,
+  givenBy }] }`. `day` 0 is Sunday; minutes are Ghana time; a shift that ends at
+  or before its start ends the next day.
+- `GET /support-desk/conversations?view=mine|waiting|all|solved&q=&cursor=`:
+  `waiting` has the longest wait first, the others the newest message first. `q`
+  is a reference, a name or an Azaman ID.
+- `GET /support-desk/conversations/:id?cursor=`: with `person` (public details),
+  `link`, and messages `{ id, from: PERSON|SUPPORT|NOTE, text, imageUrl,
+  createdAt, author, seenByPerson }`. Marks what was shown as seen by support.
+- `POST …/:id/replies` `{ text, sendOnceId, status?: WAITING|SOLVED }`: answers
+  and takes a conversation nobody has. It stays `OPEN` when the person wrote
+  something not yet read.
+- `POST …/:id/notes` `{ text, sendOnceId }`: for staff only.
+- `POST …/:id/hand-over` `{ toUserId }`: to oneself or anyone with the right.
+- `PATCH …/:id/status` `{ status: OPEN|WAITING|SOLVED }`: `409 NEW_MESSAGE` when
+  the person wrote something not yet read; `409 NOT_ANSWERED` for `WAITING`
+  before any answer.
+
+Answering and changing the status answer `409 HELD_BY_ANOTHER` when someone else
+has the conversation. Handing over and status changes are in the audit log.
 
 ---
 
@@ -1028,7 +1251,7 @@ Body: `{ displayName?, bio?, phoneNumber?, country?, profilePictureUrl?, fcmToke
 **Whitelist enforced** — only these six fields are mutable. Length caps:
 `displayName ≤ 50`, `bio ≤ 200`, `phoneNumber ≤ 20`, `country ≤ 5`.
 Returns the updated subset. Refuses with `400` if no valid fields are
-provided.
+provided, or for a `displayName` that could be mistaken for Azaman ("Names").
 
 ### Balance & dashboard
 
@@ -1090,7 +1313,62 @@ in the canonical shortcut list. Sanitises with sensible defaults
 Body: `{ theme?, shortcuts?, preferences? }`. Batch update — only the
 provided keys are touched. `preferences` is freeform JSON (e.g.
 `{ hapticFeedback, soundEffects, animationIntensity, currencyDisplay,
-language, biometricLock, showBalances, compactMode }`).
+language, biometricLock, showBalances, compactMode }`). It is merged into
+what is stored: a key that is not sent keeps its value. Over 20,000
+characters in all is `400 TOO_LARGE`.
+
+Two of its keys, `pushNotifications` and `chatNotifications`, are the older
+Settings page's view of the notification choices below. They are read from and
+saved to the same answer.
+
+#### `GET /users/me/notification-choices` (auth, read-only)
+What the person wants a push for, and their quiet hours.
+
+```json
+{ "success": true, "data": {
+  "pushEnabled": true,
+  "kinds": { "messages": true, "friends": true, "orders": true,
+             "payments": true, "work": true, "news": true },
+  "alwaysOn": ["security"],
+  "quietHours": { "enabled": false, "start": "22:00", "end": "07:00",
+    "timeZone": "Africa/Accra",
+    "allow": { "messages": false, "friends": false, "orders": false,
+               "payments": false, "work": false, "news": false } } } }
+```
+
+- `messages`: chats and group chats. `friends`: friend requests, groups and
+  stories. `orders`: orders, stays, rides and tables. `payments`: payments,
+  receipts, bills, savings, susu and trades. `work`: staff notices, such as a
+  dish waiting for the waiter. `news`: news and offers.
+- A choice holds back the push only. The notice is still stored and still in
+  `GET /notifications`, and an open app still gets its live event.
+- `security` (the account, and decisions about it) is always pushed, even with
+  `pushEnabled` false and inside quiet hours. A phone that has not allowed
+  notifications still shows none.
+- Quiet hours are read in `timeZone` and may pass midnight; `end` is the first
+  minute that is no longer quiet. `allow` names kinds that may still come
+  through. An order that is ready or out for delivery, a trip that is moving or
+  has changed, a held seat and a call to a waiter are never held back by quiet
+  hours, only by their own switch.
+
+#### `PUT /users/me/notification-choices` (auth)
+Body: any part of the object above, for example
+`{ "kinds": { "news": false } }` or
+`{ "quietHours": { "enabled": true, "timeZone": "Europe/London" } }`.
+What is not sent keeps its value. The app sends the phone's IANA time zone
+whenever quiet hours are saved. The answer is the whole object as saved.
+Refused with `400`: `INVALID_VALUE` (an unknown kind, a time that is not
+`HH:MM`, a start equal to the end, an unknown time zone, a value of the wrong
+type), `ALWAYS_ON`
+(`security`), `NOTHING_TO_UPDATE`.
+
+#### `GET` and `PUT /users/me/notification-preferences` (auth)
+The older notification page's view of the same answer: `{ data: { pushEnabled,
+inAppEnabled, emailEnabled, quietHoursEnabled, quietStart, quietEnd,
+categories, bypassQuiet } }`. `chat` is `messages`, `social` is `friends`,
+`money` is `payments`, `vendor` is `orders`, `system` is `news`; `security` and
+`admin` are always true. Kept for apps already installed. New apps use
+`notification-choices`.
 
 ### Milestones & security log
 
@@ -1150,6 +1428,30 @@ one. Five wrong codes lock the account for 15 minutes (`423 ACCOUNT_LOCKED`).
 Backup codes stand in for the authenticator at sign-in only. Money steps,
 turning the authenticator off, app unlock and account deletion refuse them.
 
+### Forgotten passwords (no sign-in needed)
+`place` is `app` (default), `business` or `admin`: whose address the link opens.
+
+- `GET /auth/password-reset/options?place=` answers
+  `{ email, text, support }`: what this server can really send now. When both
+  are false, show the `support` address and nothing else.
+- `POST /auth/password-reset`: `{ channel: 'email', email, place }` or
+  `{ channel: 'text', phoneNumber, place }`. Always `202` with the same words,
+  whether or not there is an account; for a text also `{ requestId, codeLength }`.
+  `503 RESET_CHANNEL_UNAVAILABLE` when that channel cannot be used.
+- `POST /auth/password-reset/confirm`: `{ token, newPassword }` from the link
+  (`<place>/reset-password#<token>`), or `{ requestId, code, newPassword }` from
+  the text. `403 RESET_TOTP_REQUIRED`: send the same again with `totpToken`, an
+  authenticator code or a backup code; `403 RESET_TOTP_DENIED` when it is wrong.
+  `400 RESET_INVALID` for anything wrong, used or too old, `400 PASSWORD_INVALID`.
+  On success every session has ended and the person signs in.
+
+A link works for 30 minutes, a code for 10, each once and for at most five
+tries. One account is sent at most one of each in a minute, five in an hour and
+ten in a day; beyond that nothing is sent and the answer stays the same.
+
+A sign-in or refresh that crosses a reset answers `401 SIGN_IN_AGAIN` or
+`401 REFRESH_INVALID`.
+
 ### `POST /security/2fa/disable` (auth)
 Body: `{ token }`. Requires a valid current TOTP code to disable —
 prevents a passive attacker with a session cookie from silently
@@ -1183,6 +1485,78 @@ On success writes a best-effort
 audit row (failure is logged but does not fail the password change).
 The audit row surfaces in **Account Activity** via
 `GET /users/me/security-logs`.
+
+### Signed-in devices
+
+An access token carries `sid`, the handle of the device it was issued to (a
+hash of its refresh token, never the token). That is how the server knows which
+device is asking; clients send nothing extra. A handle changes when its device
+refreshes, so load the list when it is shown and do not store handles.
+
+#### `GET /security/sessions` (auth)
+```json
+{ "success": true, "count": 2, "currentKnown": true,
+  "sessions": [{ "id": "<handle>", "device": "Chrome on Windows", "userAgent": "...",
+                 "ipAddress": "...", "ip": "...", "createdAt": "...", "expiresAt": "...",
+                 "isCurrent": true }] }
+```
+- `createdAt` is when the device last renewed its sign-in, which it does about
+  every 15 minutes while in use. Show it as "last active", not "signed in on".
+- `currentKnown: false` means no row could be marked: the access token is older
+  than this feature. Refresh once and load the list again.
+- `device` is a guess from the user agent. The app's own agent names no phone
+  type today, so an Android phone is listed as "iOS App".
+- `userAgent` and `ipAddress` can be `null`: show "—".
+
+#### `POST /security/sessions/revoke-others` (auth)
+"Sign out everywhere else." No body. Ends every other device at once (refresh
+tokens, access tokens and live connections) and keeps the one asking.
+```json
+{ "success": true, "revokedCount": 2, "accessToken": "...", "token": "..." }
+```
+- Store `accessToken` in place of the old one, which has stopped working. The
+  refresh token does not change. A client that ignores the new token gets
+  `401 TOKEN_STALE` on its next request and refreshes as usual.
+- `409 DEVICE_UNKNOWN`: this device could not be recognised and **nothing was
+  signed out**. Refresh and try once more.
+
+#### `POST /security/sessions/:id/revoke` (auth)
+Signs out one device by its handle, at once. The person's other devices get
+`401 TOKEN_STALE` once and refresh. `404` when the handle is no longer in the
+list: the device refreshed or was signed out meanwhile, so load the list again.
+
+#### `POST /security/sessions/revoke-all` (auth)
+Signs out every device, this one included.
+
+### Download my data
+
+#### `GET /security/data-export/file` (auth)
+The whole of a person's data as one JSON file, sent as it is read:
+`Content-Disposition: attachment; filename="azaman-data-YYYY-MM-DD.json"`,
+no `Content-Length`. At most 3 requests a minute. Save it to a file; do not hold
+it in memory.
+
+- **The file is whole only if it ends with `"complete": true`.** If a read
+  fails part of the way, the connection is broken: treat that as a failed
+  download, delete what arrived and offer to try again.
+- It opens with `exportedAt`, `notIncluded` (plain sentences on what is not in
+  it and where to find it) and `account`. Every other key is a list, `[]` when
+  there is nothing: messages, orders, bookings, bills, payments, savings, Susu,
+  devices, settings and the rest. `services/dataExport/dataPlan.js` is the full
+  table of lists and columns. A list has no limit and is not in date order; rows
+  carry their own dates.
+- Other people appear by username only. Two-sided chats hold both sides; of a
+  group only what this person wrote. Deleted and disappeared messages are not
+  in it.
+- The owner gets a `SECURITY_ACCOUNT` notification once the file was sent.
+- `429 EXPORT_RUNNING`: a file for this person is already being sent.
+- `404` and `500` are ordinary JSON answers and come before any of the file.
+
+#### `GET /security/data-export?limit=` (auth)
+The summary older apps read: at most 500 rows of each list (100 by default),
+without messages, orders or bookings. A trade shows only this person's own
+payment details, and a transaction no longer carries `payerMsisdn`,
+`initiatedByUserId` or `metadata`.
 
 ---
 
@@ -1445,6 +1819,21 @@ not know. `teamBadge` is what people see now: `null` while the account is
 suspended or closed. `admins` have their badge from their account's role and are
 members only if they were also given a team role.
 
+### `GET /admin/team/refused-names?kind=&cursor=` (admin, `users.role_change`)
+Names already in use that nobody could take now (see "Names that could be
+mistaken for Azaman"). It only reads; what to do about one is for staff to
+decide. `kind` is `PEOPLE` (the default), `BUSINESSES`, `GROUPS` (Susu groups
+too), `SHARED_SAVINGS`, `DEALS`, `HIGHLIGHTS` or `LOYALTY`. Returns
+`{ success, kind, names, checked, nextCursor }`. Each name is
+`{ id, field, name, code, owner }`: `id` is the person's or thing's own, `field`
+is `username`, `displayName`, `businessName`, `rideLiveryName`, `name` or
+`title`, `code` is why, or `NAME_RESERVED` for a reserved username, and `owner` is
+`{ id, azamanId, username, displayName }`, or `null` when unknown. Names that
+staff own are left out, and so are closed accounts. `checked` is how many rows
+this page read. A page can be empty with more to come: go on with
+`cursor=nextCursor` until `nextCursor` is `null`. `400 INVALID_KIND` or
+`INVALID_CURSOR`.
+
 ### `POST /admin/team/find` (admin, `users.role_change`)
 Body: `{ email }` or `{ azamanId }`, one of them. Returns
 `{ success, person, roles: ["DEV"] }`, the roles already held, and changes
@@ -1462,6 +1851,21 @@ account. Recorded in the audit log. `DEV` changes no permission.
 ### `DELETE /admin/team/:userId/roles/:role` (admin, `users.role_change`)
 Returns `{ success, removed }`; `removed` is `false` when the person did not hold
 the role. Recorded in the audit log when it was removed.
+
+### `/admin/support-people` (admin, `users.role_change`)
+Who may work at the support desk (`/support-desk`) and when. The right opens the
+desk and nothing else, and changes no role. Every change is in the audit log;
+repeating one changes and records nothing.
+- `GET /admin/support-people`: `{ people }`, as `GET /support-desk/people`.
+- `POST /admin/support-people/find` `{ email }` or `{ azamanId }`: `{ person,
+  hasSupportRight }`. Show this person before giving the right.
+- `POST /admin/support-people`, same body: `201` (or `200` when they already have
+  it) with `{ person, given }`. `409 ACCOUNT_NOT_ACTIVE` for a suspended account.
+- `DELETE /admin/support-people/:userId`: `{ removed }`. Their shifts go too, and
+  their unsolved conversations go back to the queue.
+- `POST /admin/support-people/:userId/shifts` `{ day, startMinute, endMinute }`:
+  `{ person, added }`. `400 INVALID_SHIFT`; at most 50 shifts a person.
+- `DELETE /admin/support-people/:userId/shifts/:shiftId`: `{ person, removed }`.
 
 ### `POST /war-room/corporate-purchase` (admin)
 Body: `{ usdcAmount, fiatSentTotal, discountRate, actualMarketRate, screenshotUrl?, purchaseMethod? }`.
@@ -1491,6 +1895,7 @@ hardware wallet.
 
 Creates the caller's `BusinessProfile` (idempotent: returns the existing
 profile with `alreadyRegistered: true` if one exists — no role flip).
+A `businessName` that could be mistaken for Azaman is refused ("Names" above).
 
 `offeredCategories` — **additional declared offerings** (Workstream D,
 2026-10-21):
@@ -1549,6 +1954,9 @@ via `npm run release` and via the boot-time `infra/autoRelease.js` chain
 - `admin_alert`            — `{ type, ... }` (DISPUTE, OVERPAYMENT_DISPUTE, LIQUIDITY_LOW, PROFIT_LIQUIDATION, ...)
 - `group_messages_read`    — to `group_<groupId>` when a member's read mark moves forward: `{ groupId, readerUserId, upToMessageId, readAt }`
 - `group_read_cursor_updated` — sent with it, the same change as `{ groupId, userId, lastMessageId, readAt }`
+- `invoice_received`       — to the customer: there is an invoice to pay. `{ invoiceId, invoiceRef, businessName, currency, billTotalGhs, billTotalUsdc? }`; `billTotalUsdc` is null on a cedi invoice. Also sent after an undo.
+- `invoice_paid`           — to the customer and the shop's owner. When the shop marked it: `{ invoiceId, invoiceRef, status, currency: "GHS", customerPaidGhs, paymentMethod, recordedByShop: true, ... }`. Read the invoice again rather than trusting the event.
+- `invoice_payment_undone` — to both, when the shop takes the mark back.
 - `account_restricted`     — fired when the strike threshold trips a ban
 
 ### Client → server events

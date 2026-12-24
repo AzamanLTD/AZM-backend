@@ -10,6 +10,7 @@
 'use strict';
 
 const floor = require('../services/dineInFloorService');
+const { isAdminLookingIn } = require('../services/testingBusiness');
 const dineInTabService = require('../services/dineInTabService');
 const logger = require('../src/config/logger');
 
@@ -39,7 +40,10 @@ const handle = (where, fn) => async (req, res) => {
 
 exports.attention = handle('attention', async (req, res, prisma) => {
     res.set('Cache-Control', 'private, no-store');
-    if (req.adminBusinessScope || req.get('x-azaman-business') !== req.businessProfileId) {
+    // An admin working in a testing business is named by its own header, which
+    // requirePermission has already turned into req.businessProfileId.
+    const chosen = req.adminBusinessScope ? req.adminBusinessScope.businessProfileId : req.get('x-azaman-business');
+    if (isAdminLookingIn(req) || chosen !== req.businessProfileId) {
         return res.status(403).json({ success: false, code: 'WORKPLACE_REQUIRED', message: 'Select your workplace.' });
     }
     const result = await require('../services/floorAttention').attention(prisma, req.businessProfileId, req.user.id);

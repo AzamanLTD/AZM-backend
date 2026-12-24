@@ -12,6 +12,7 @@ const logger = require('../config/logger');
 const { adminRoleHolds } = require('../../middleware/requireEffectivePermission');
 const reconciliation = require('../services/reconciliationOperatorService');
 const { cached, limited } = require('./cachedRead');
+const { REAL_BUSINESS } = require('../../services/testingBusiness');
 
 const HOUR = 3_600_000;
 const STUCK_AFTER_HOURS = 24;
@@ -53,7 +54,7 @@ const QUEUES = [
         } },
     { key: 'businesses', label: 'Businesses waiting to be verified', permission: 'users.view',
         async read(prisma) {
-            const [count] = await limited(prisma, [prisma.businessProfile.count({ where: { kybStatus: 'PENDING' } })]);
+            const [count] = await limited(prisma, [prisma.businessProfile.count({ where: { kybStatus: 'PENDING', ...REAL_BUSINESS } })]);
             return { count, oldestAt: null };
         } },
     { key: 'vendors', label: 'Vendor applications', permission: 'users.view',

@@ -135,7 +135,11 @@ describe('Session Management: revokeAllSessions', () => {
 });
 
 describe('Session Management: revokeSession', () => {
-  beforeEach(() => jest.clearAllMocks());
+  beforeEach(() => {
+    jest.clearAllMocks();
+    // As Prisma does with a function: runs it on a transaction client.
+    mockPrisma.$transaction.mockImplementation((fn) => fn(mockPrisma));
+  });
 
   // Sessions are revoked by the handle the list shows, looked up among the
   // caller's own tokens only.

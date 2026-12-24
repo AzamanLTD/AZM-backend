@@ -12,6 +12,7 @@
 
 const logger = require('../config/logger');
 const { protect, adminOnly } = require('../../middleware/authMiddleware');
+const { REAL_BUSINESS, OF_REAL_BUSINESS } = require('../../services/testingBusiness');
 
 /**
  * Mounts GET /health and POST /api/admin/susu/release onto the Express app.
@@ -97,10 +98,10 @@ function mountHealthRoutes(app, { prisma, workerStatus, redisStatusRef, APP_VERS
       let businessSystem = null;
       try {
         const [totalBusinesses, verifiedBusinesses, pendingKyb, activeOrders] = await Promise.all([
-          prisma.businessProfile.count(),
+          prisma.businessProfile.count({ where: { ...REAL_BUSINESS } }),
           prisma.businessProfile.count({ where: { kybStatus: 'VERIFIED' } }),
-          prisma.businessProfile.count({ where: { kybStatus: 'PENDING' } }),
-          prisma.businessOrder.count({ where: { status: { in: ['PAID', 'DELIVERED'] } } }),
+          prisma.businessProfile.count({ where: { kybStatus: 'PENDING', ...REAL_BUSINESS } }),
+          prisma.businessOrder.count({ where: { status: { in: ['PAID', 'DELIVERED'] }, ...OF_REAL_BUSINESS } }),
         ]);
         businessSystem = { totalBusinesses, verifiedBusinesses, pendingKyb, activeOrders };
       } catch (_) { /* non-fatal */ }

@@ -6,9 +6,11 @@ const logger = require('../src/config/logger');
 const crypto = require('crypto');
 const { markGroupRead } = require('./groupReadCursorService');
 const userBlocks = require('./userBlockService');
+const privacy = require('./privacyChoices');
 const { carriesSticker, checkOrdinaryMessage, STICKER_REFUSAL } = require('./ordinaryChatMessage');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 const { teamBadgesFor, addTeamBadges } = require('./teamBadgeService');
+const { pushToUser } = require('./notificationChoices');
 
 // The message mirror: copies of trade and personal chat messages. Only an
 // admin holding messages.view joins it (src/sockets/connectionHandler.js).
@@ -301,6 +303,7 @@ class ChatSocketService {
           const senderId = friendship.requesterId === readerIdInt
             ? friendship.addresseeId : friendship.requesterId;
           if (!(await userBlocks.signalsAllowed(this.prisma, readerIdInt, senderId))) return;
+          if (!(await privacy.readMarksShown(this.prisma, readerIdInt, senderId))) return;
           this.io.to(`user_${senderId}`).emit('messages_read', {
             context, contextId, readerUserId: readerIdInt, status: 'read'
           });
@@ -323,7 +326,7 @@ class ChatSocketService {
           });
           if (conv) {
             const sender = conv.participants.find(p => p.id !== readerIdInt);
-            if (sender) {
+            if (sender && await privacy.readMarksShown(this.prisma, readerIdInt, sender.id)) {
               this.io.to(`user_${sender.id}`).emit('messages_read', {
                 context, contextId, readerUserId: readerIdInt, status: 'read'
               });
@@ -373,7 +376,7 @@ class ChatSocketService {
           });
         } else if (context === 'group') {
           const msg = await this.prisma.groupMessage.findUnique({ where: { id: messageId } });
-          if (!msg) return;
+          if (!msg || msg.deletedAt) return;
           const member = await this.prisma.groupMember.findFirst({
             where: { groupId: msg.groupId, userId: numUserId, removedAt: null }
           });
@@ -448,7 +451,13 @@ class ChatSocketService {
           });
         } else if (context === 'group') {
           const msg = await this.prisma.groupMessage.findUnique({ where: { id: messageId } });
-          if (!msg || msg.senderId !== parseInt(userId)) return;
+          if (!msg || msg.deletedAt || msg.senderId !== parseInt(userId)) return;
+          // Someone who left or was removed no longer writes in the group,
+          // through an old message either.
+          const member = await this.prisma.groupMember.findFirst({
+            where: { groupId: msg.groupId, userId: parseInt(userId), removedAt: null }
+          });
+          if (!member) return socket.emit('edit_error', { reason: 'not_member', messageId });
           const age = Date.now() - new Date(msg.createdAt).getTime();
           if (age > 15 * 60 * 1000) {
             return socket.emit('edit_error', { reason: 'too_old', messageId });
@@ -493,8 +502,8 @@ class ChatSocketService {
           const member = await this.prisma.groupMember.findFirst({
             where: { groupId: msg.groupId, userId: parseInt(userId), removedAt: null }
           });
-          const canDelete = msg?.senderId === parseInt(userId) || member?.role === 'ADMIN';
-          if (!msg || !canDelete) return;
+          const canDelete = member && (msg.senderId === parseInt(userId) || member.role === 'ADMIN');
+          if (!canDelete) return;
           await this.prisma.groupMessage.update({
             where: { id: messageId }, data: { deletedAt: now }
           });
@@ -586,12 +595,7 @@ class ChatSocketService {
   // ── INTERNAL FCM HELPER ───────────────────────────────────────────────
   async _sendFcmIfOffline(userId, { title, body, data }) {
     try {
-      const user = await this.prisma.user.findUnique({
-        where: { id: userId }, select: { fcmToken: true }
-      });
-      if (!user?.fcmToken) return;
-      const { sendPushNotification } = require('../utils/firebaseService');
-      await sendPushNotification(user.fcmToken, title, body, data);
+      await pushToUser(this.prisma, userId, { title, body, data });
     } catch (e) { /* non-fatal */ }
   }
 }

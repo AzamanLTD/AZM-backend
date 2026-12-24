@@ -128,7 +128,7 @@ exports.setPassword = async (req, res) => {
             logger.warn({ err: err.message }, '[SECURITY] password-set notification failed');
         }
 
-        const accessToken = signAccessToken(updated);
+        const accessToken = signAccessToken(updated, { refreshTokenId: refreshToken });
         const body = {
             success: true,
             message: 'Password saved. You can now sign in with your email and password.',

@@ -12,6 +12,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const { isClearedToTrade } = require('../services/testingBusiness');
 const kybGate = async (req, res, next) => {
     try {
         // Skip if no authenticated user (let auth middleware handle that)
@@ -22,7 +23,7 @@ const kybGate = async (req, res, next) => {
         const prisma = req.app.get('prisma') || new PrismaClient();
 
         const business = await require('../services/ownedBusiness').findOwnedBusiness(prisma, req.user.id, {
-            select: { id: true, kybStatus: true, isSuspended: true },
+            select: { id: true, kybStatus: true, isSuspended: true, isTesting: true },
         });
 
         // If no business profile, this user isn't a business owner — skip
@@ -37,8 +38,9 @@ const kybGate = async (req, res, next) => {
             });
         }
 
-        // If KYB not verified, block marketplace activity
-        if (business.kybStatus !== 'VERIFIED') {
+        // If KYB not verified, block marketplace activity. Azaman's own testing
+        // businesses are never verified and work without it.
+        if (!isClearedToTrade(business)) {
             return res.status(403).json({
                 success: false,
                 message: 'KYB verification required before posting on the marketplace.',

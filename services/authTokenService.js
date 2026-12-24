@@ -26,6 +26,8 @@
 //       tokenVersion: number,        ← Phase K. Compared to user.tokenVersion
 //                                      in protect() to reject stale claims.
 //       typ: 'access',
+//       sid: string,                 ← which device this is (sessionHandle.js):
+//                                      a hash, never the refresh token.
 //     }
 //     expiresIn: 15 minutes (override via JWT_ACCESS_EXPIRY env var)
 //
@@ -46,6 +48,7 @@
 const logger = require('../src/config/logger');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
+const { sessionHandle } = require('./sessionHandle');
 
 const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET) {
@@ -62,9 +65,14 @@ const REFRESH_EXPIRY_DAYS = parseInt(process.env.JWT_REFRESH_EXPIRY_DAYS || '30'
  * Sign a fresh access token for the given user.
  *
  * @param {{id:number,username:string,role:string,tokenVersion:number}} user
+ * @param {object} [options]
+ * @param {string} [options.refreshTokenId] the refresh token this one is issued
+ *   with, so that a request can be told apart from the person's other devices
+ * @param {string} [options.scope] the only part of Azaman the token works in
+ *   (middleware/authMiddleware.js protectWith)
  * @returns {string} signed JWT
  */
-function signAccessToken(user) {
+function signAccessToken(user, { refreshTokenId, scope } = {}) {
     // Phase K review-pass: every callsite should pass an explicit
     // tokenVersion. Defaulting to 0 silently masks programmer error —
     // an updated user fetched without selecting tokenVersion would mint
@@ -86,6 +94,8 @@ function signAccessToken(user) {
             role: user.role,
             tokenVersion: user.tokenVersion,
             typ: 'access',
+            ...(refreshTokenId ? { sid: sessionHandle(refreshTokenId) } : {}),
+            ...(scope ? { scope } : {}),
         },
         JWT_SECRET,
         { expiresIn: ACCESS_EXPIRY }
@@ -98,11 +108,11 @@ function signAccessToken(user) {
  *
  * @param {object} prisma Prisma client (req.app.get('prisma'))
  * @param {number} userId
- * @param {{userAgent?:string, ipAddress?:string}} [meta]
+ * @param {{userAgent?:string, ipAddress?:string, tokenId?:string}} [meta]
  * @returns {Promise<{token:string, expiresAt:Date}>}
  */
 async function issueRefreshToken(prisma, userId, meta = {}) {
-    const id = crypto.randomUUID();
+    const id = meta.tokenId || crypto.randomUUID();
     const expiresAt = new Date(Date.now() + REFRESH_EXPIRY_DAYS * 24 * 60 * 60 * 1000);
     await prisma.refreshToken.create({
         data: {
@@ -122,13 +132,40 @@ async function issueRefreshToken(prisma, userId, meta = {}) {
  * @returns {Promise<{accessToken:string, refreshToken:string, refreshExpiresAt:Date}>}
  */
 async function issueTokenPair(prisma, user, meta = {}) {
-    const accessToken = signAccessToken(user);
+    const tokenId = crypto.randomUUID();
+    meta = { ...meta, tokenId };
+    const accessToken = signAccessToken(user, { refreshTokenId: tokenId });
     const { token: refreshToken, expiresAt: refreshExpiresAt } = await issueRefreshToken(
         prisma,
         user.id,
         meta
     );
+    if (await endedMeanwhile(prisma, user)) {
+        await revokeRefreshToken(prisma, refreshToken);
+        throw new SessionsEndedError();
+    }
     return { accessToken, refreshToken, refreshExpiresAt };
+}
+
+/** Every session was ended (a password reset, for one) while this one was being opened. */
+class SessionsEndedError extends Error {
+    constructor() {
+        super('Your sign-in details changed just now. Sign in again.');
+        this.name = 'SessionsEndedError';
+        this.code = 'SIGN_IN_AGAIN';
+        this.status = 401;
+    }
+}
+
+// Whoever ends every session changes the account's row first and the refresh
+// tokens after it, in one transaction. FOR SHARE waits for that transaction,
+// so either it already saw the token just issued, or its new tokenVersion is
+// seen here. A plain read could miss both.
+async function endedMeanwhile(prisma, user) {
+    if (typeof prisma.$queryRaw !== 'function') return false;
+    const rows = await prisma.$queryRaw`SELECT "tokenVersion" FROM "User" WHERE "id" = ${user.id} FOR SHARE`;
+    const live = rows?.[0]?.tokenVersion;
+    return typeof live === 'number' && live !== user.tokenVersion;
 }
 
 /**
@@ -195,8 +232,13 @@ async function rotateRefreshToken(prisma, inboundRefreshToken, meta = {}) {
     });
     if (rotated.count !== 1) return null;
 
-    const pair = await issueTokenPair(prisma, row.user, meta);
-    return { ...pair, user: row.user };
+    try {
+        const pair = await issueTokenPair(prisma, row.user, meta);
+        return { ...pair, user: row.user };
+    } catch (err) {
+        if (err instanceof SessionsEndedError) return null;
+        throw err;
+    }
 }
 
 /**
@@ -257,6 +299,7 @@ module.exports = {
     rotateRefreshToken,
     revokeRefreshToken,
     revokeAllForUser,
+    SessionsEndedError,
     ACCESS_EXPIRY,
     REFRESH_EXPIRY_DAYS,
 };

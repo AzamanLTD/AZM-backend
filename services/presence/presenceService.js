@@ -33,6 +33,7 @@
 
 const crypto = require('crypto');
 const { canonicalBeaconKey } = require('./beaconKey');
+const { testingTag } = require('../testingBusiness');
 
 const CONSENT_VERSION = 1;
 const CHALLENGE_TTL_MS = 120 * 1000;
@@ -299,7 +300,7 @@ const LOCATION_SELECT = {
     businessProfileId: true,
     businessProfile: {
         select: {
-            id: true, bizId: true, businessName: true, logoUrl: true, category: true,
+            id: true, bizId: true, businessName: true, isTesting: true, logoUrl: true, category: true,
             isSuspended: true, isPausedByOwner: true,
         },
     },
@@ -327,6 +328,7 @@ function candidateView(loc, { matchedBy, bucket = null, zone = null, floor = nul
         businessId: b.id,
         bizId: b.bizId,
         businessName: b.businessName,
+        ...testingTag(b),
         branchName: loc.label,
         logoUrl: b.logoUrl || null,
         floor: floor || null,
@@ -578,6 +580,7 @@ async function sessionView(prisma, session, now = new Date()) {
         businessId: b.id,
         bizId: b.bizId,
         businessName: b.businessName,
+        ...testingTag(b),
         branchName: loc.label,
         locationId: loc.id,
         category: b.category || 'OTHER',

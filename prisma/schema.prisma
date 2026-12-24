@@ -1035,6 +1035,7 @@ model User {
   presencePreference  PresencePreference?
   presenceEvents      PresenceEvent[]
   chatPreferences     ChatPreference[]
+  privacyChoice       PrivacyChoice?
   groupReadCursors    GroupReadCursor[]
   messageStars        MessageStar[]
   blocksMade          UserBlock[]             @relation("UserBlockBlocker")
@@ -1044,6 +1045,11 @@ model User {
   reportsReviewed     ContentReport[]         @relation("ContentReportReviewer")
   azamanTeamRoles      AzamanTeamRole[]       @relation("AzamanTeamRoleHolder")
   azamanTeamRolesGiven AzamanTeamRole[]       @relation("AzamanTeamRoleGiver")
+  supportConversations SupportConversation[]  @relation("SupportPerson")
+  supportAssigned     SupportConversation[]   @relation("SupportHolder")
+  supportMessages     SupportMessage[]
+  supportAgent        SupportAgent?           @relation("SupportAgentPerson")
+  supportAgentsGiven  SupportAgent[]          @relation("SupportAgentGiver")
 
   @@index([phoneHash])
 }
@@ -2002,6 +2008,31 @@ model AuthenticatorBackupCodes {
   secretDigest String
   digests      String[]
   createdAt    DateTime @default(now())
+}
+
+// Guesses counted for app unlock when no Redis is configured
+// (services/attemptLimitStore.js).
+model AttemptLimit {
+  key          String   @id
+  attempts     Int
+  windowEndsAt DateTime @db.Timestamptz(3)
+}
+
+// A password reset that was asked for (24 Dec 2026). Written only by
+// services/signIn/passwordReset.js. "id" is the digest of the secret in the
+// link, or of the request a texted code belongs to.
+model PasswordReset {
+  id           String   @id
+  userId       Int
+  channel      String // LINK | TEXT
+  codeDigest   String?
+  sentToDigest String
+  tokenVersion Int
+  attempts     Int      @default(0)
+  createdAt    DateTime @default(now())
+  expiresAt    DateTime
+
+  @@index([userId, createdAt])
 }
 
 model FiatProviderEvent {
@@ -3148,6 +3179,12 @@ model BusinessProfile {
   // infra/install-marketplace-discovery-overlay.js.
   isFeatured             Boolean        @default(false)
   featuredUntil          DateTime?
+  // Azaman's own testing business (2026-12-24): a business Azaman runs to try
+  // features. Shown to customers with a "Testing" tag and never as verified or
+  // featured, refused by every route that moves money, and left out of
+  // platform totals. Set and cleared only by an admin holding business.manage
+  // (services/testingBusiness.js), with an audit row.
+  isTesting              Boolean        @default(false)
   // Table QR dine-in (2026-12-07). selfServiceDineIn: the restaurant lets a
   // customer open (or rejoin) a cedi tab by scanning the QR code on a table
   // and order to it from the app (POST /api/dine-in/tables/:token/join).
@@ -3503,7 +3540,7 @@ model BusinessInvoice {
   paidAt             DateTime?
   voidedAt           DateTime?
   payTxHash          String?       @unique // idempotency anchor — set at PAID
-  paymentMethod      String?       @db.VarChar(20) // "AZAMAN_BALANCE" | "CASH" | "SPLIT"
+  paymentMethod      String?       @db.VarChar(20) // null, or how the shop says it was paid directly: "CASH" | "MOMO" | "BANK" (then payTxHash is null)
   idempotencyKey     String?       @unique // client-supplied dedup for offline sync
   // Phase 3: Recurring invoice support
   isRecurring        Boolean       @default(false)
@@ -4826,6 +4863,29 @@ model UserBlock {
   @@index([blockedId])
 }
 
+// ── PRIVACY (2026-12-24) ────────────────────────────────────────────────────
+// Who may see and reach a person. No row means the defaults below, which are
+// also in services/privacyChoices.js with the values each field may hold.
+enum PrivacyAudience {
+  EVERYONE
+  FRIENDS_OF_FRIENDS
+  FRIENDS
+  CLOSE_FRIENDS
+  NOBODY
+}
+
+model PrivacyChoice {
+  userId         Int             @id
+  lastSeen       PrivacyAudience @default(FRIENDS)
+  readMarks      Boolean         @default(true)
+  friendRequests PrivacyAudience @default(EVERYONE)
+  groupAdds      PrivacyAudience @default(EVERYONE)
+  stories        PrivacyAudience @default(FRIENDS)
+  updatedAt      DateTime        @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
 // ── AZAMAN TEAM (2026-12-24) ────────────────────────────────────────────────
 // What each person does on the Azaman team, who said so and when: one row per
 // person and role, so someone can hold several. DEV puts "Dev" beside the name
@@ -4913,6 +4973,138 @@ model ContentReport {
   @@index([targetType, targetId])
   @@index([reporterId])
   @@index([targetUserId])
+}
+
+// ── SUPPORT DESK (2026-12-24) ───────────────────────────────────────────────
+// Problems and feedback people write in the app, answered in the admin portal
+// (services/support/).
+
+enum SupportKind {
+  PROBLEM
+  FEEDBACK
+}
+
+enum SupportTopic {
+  PAYMENTS
+  ORDER
+  TRIP_OR_STAY
+  ACCOUNT
+  BUSINESS
+  OTHER
+}
+
+// NEW: nobody has answered yet. OPEN: the person is owed an answer.
+// WAITING: support answered and waits for the person.
+enum SupportStatus {
+  NEW
+  OPEN
+  WAITING
+  SOLVED
+}
+
+enum SupportLinkType {
+  ORDER
+  STAY
+  TRIP
+  PAYMENT
+}
+
+// NOTE is for staff only and never leaves the desk.
+enum SupportMessageFrom {
+  PERSON
+  SUPPORT
+  NOTE
+}
+
+//   • number: what people quote, shown as "S-1001" (services/support/rules.js).
+//   • linkType/linkId: something the person owned when they wrote.
+//   • waitingSince: when the message still owed an answer was written; null
+//     while nothing is owed.
+//   • assignedToId, answeredAt: who has it, and when that person first answered
+//     since being given it. Until they answer, it goes back to the queue when
+//     their shift ends.
+//   • keepWhileOff: handed by hand to someone who was off. It stays with them
+//     until they have been on.
+//   • sendOnceId: the app's id for the form, so sending twice opens one.
+model SupportConversation {
+  id            String           @id @default(uuid())
+  number        Int              @unique @default(autoincrement())
+  userId        Int
+  kind          SupportKind
+  topic         SupportTopic
+  status        SupportStatus    @default(NEW)
+  linkType      SupportLinkType?
+  linkId        String?
+  assignedToId  Int?
+  assignedAt    DateTime?
+  answeredAt    DateTime?
+  keepWhileOff  Boolean          @default(false)
+  waitingSince  DateTime?
+  lastMessageAt DateTime         @default(now())
+  supportSeenAt DateTime?
+  personSeenAt  DateTime?
+  sendOnceId    String?
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  user       User             @relation("SupportPerson", fields: [userId], references: [id], onDelete: Cascade)
+  assignedTo User?            @relation("SupportHolder", fields: [assignedToId], references: [id], onDelete: SetNull)
+  messages   SupportMessage[]
+
+  @@unique([userId, sendOnceId])
+  @@index([userId, lastMessageAt(sort: Desc)])
+  @@index([status, waitingSince])
+  @@index([assignedToId, status])
+}
+
+model SupportMessage {
+  id             String             @id @default(uuid())
+  conversationId String
+  from           SupportMessageFrom
+  authorId       Int?
+  text           String             @db.VarChar(4000)
+  imageUrl       String?            @db.VarChar(500)
+  sendOnceId     String?
+  createdAt      DateTime           @default(now())
+
+  conversation SupportConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  author       User?               @relation(fields: [authorId], references: [id], onDelete: SetNull)
+
+  @@unique([conversationId, authorId, sendOnceId])
+  @@index([conversationId, createdAt])
+  @@index([authorId, createdAt])
+}
+
+// The right to answer support, and nothing else. It is not an admin role and
+// not the Dev badge. switchedOn is the person's own "on" (true) or "off"
+// (false) until switchedUntil; after that, and when null, their shifts decide.
+model SupportAgent {
+  userId        Int       @id
+  givenById     Int?
+  givenAt       DateTime  @default(now())
+  switchedOn    Boolean?
+  switchedUntil DateTime?
+
+  user    User           @relation("SupportAgentPerson", fields: [userId], references: [id], onDelete: Cascade)
+  givenBy User?          @relation("SupportAgentGiver", fields: [givenById], references: [id], onDelete: SetNull)
+  shifts  SupportShift[]
+
+  @@index([givenById])
+}
+
+// One weekly shift in Ghana time. day 0 is Sunday; minutes count from midnight.
+// An endMinute at or before startMinute is on the next day.
+model SupportShift {
+  id          String   @id @default(uuid())
+  userId      Int
+  day         Int
+  startMinute Int
+  endMinute   Int
+  createdAt   DateTime @default(now())
+
+  agent SupportAgent @relation(fields: [userId], references: [userId], onDelete: Cascade)
+
+  @@unique([userId, day, startMinute, endMinute])
 }
 
 model VouchRecord {
