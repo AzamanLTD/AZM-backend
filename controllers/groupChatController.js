@@ -9,6 +9,7 @@ const userBlocks = require('../services/userBlockService');
 const privacy = require('../services/privacyChoices');
 const { LOCAL_ID_REFUSAL, readLocalId } = require('../services/chat/sendOnce');
 const { addTeamBadges } = require('../services/teamBadgeService');
+const { withGroupActivity } = require('../services/groupActivityService');
 
 const SERVER_FAULT = 'Something went wrong. Try again.';
 
@@ -52,7 +53,7 @@ exports.create = wrap(async function create(req, res) {
 exports.list = wrap(async function list(req, res) {
     const svc = req.app.get('groupChatService');
     const groups = await svc.listForUser(req.user.id);
-    res.json({ success: true, groups });
+    res.json({ success: true, groups: await withGroupActivity(req.app.get('prisma'), req.user.id, groups) });
 });
 
 exports.getDetail = wrap(async function getDetail(req, res) {

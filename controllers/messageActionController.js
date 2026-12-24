@@ -15,6 +15,7 @@
 
 const logger = require('../src/config/logger');
 const { pushDirectMessage, pushGroupMessage } = require('../services/chatOfflinePush');
+const { announceGroupActivity } = require('../services/groupActivityService');
 const { STICKER_REFUSAL, knownSticker } = require('../services/ordinaryChatMessage');
 const userBlocks = require('../services/userBlockService');
 const { teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
@@ -624,6 +625,7 @@ exports.forwardMessage = async (req, res) => {
                     where: { id: toConversationId }, data: { updatedAt: new Date() },
                 });
             });
+            announceGroupActivity({ prisma, io, groupId: toConversationId, message: forwardedMessage });
             pushGroupMessage({ prisma, io, groupId: toConversationId, senderId: userId });
         } else if (toContext === 'trade') {
             // r36 — EVERY destination requires participation. The legacy code
