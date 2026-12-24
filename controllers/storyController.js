@@ -135,6 +135,15 @@ exports.replyToStory = async (req, res) => {
     }
 };
 
+// What the viewer can do from a shop's story: see storyActionService.
+exports.getAction = async (req, res) => {
+    try {
+        const { storyAction } = require('../services/marketplace/storyActionService');
+        const action = await storyAction(req.app.get('prisma'), { storyId: req.params.id, viewerId: req.user.id });
+        res.json({ success: true, action });
+    } catch (err) { answerError(res, err, 'getStoryAction', 'We could not load this shop. Try again.'); }
+};
+
 exports.getViewers = async (req, res) => {
     const storyService = req.app.get('storyService');
     try {
