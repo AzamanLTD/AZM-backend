@@ -32,6 +32,9 @@ const SELF_SERVICE_PATH_PATTERNS = [
     /^\/employees\/my-/,
     /^\/employees\/shifts\/open$/,
     /^\/employees\/shifts\/[^/]+\/clock-(in|out)$/,
+    // Clocking in without a planned shift: the handler takes the caller's own
+    // active job at the named workplace (employmentToClock), never another's.
+    /^\/employees\/clock-(in|out)$/,
     /^\/employees\/shifts\/[^/]+\/request-swap$/,
     /^\/employees\/time-off$/,
     // Worker files an own time-off request; approvals stay guarded behind
