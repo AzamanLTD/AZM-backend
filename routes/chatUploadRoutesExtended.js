@@ -19,6 +19,7 @@ const path = require('path');
 const fs = require('fs');
 const logger = require('../src/config/logger');
 const { protect } = require('../middleware/authMiddleware');
+const { linkPreviewLimiter } = require('../middleware/rateLimitMiddleware');
 const { uploadToCloudinary } = require('../services/cloudinaryService');
 const LinkPreviewService = require('../services/linkPreviewService');
 
@@ -161,9 +162,9 @@ router.use((req, res, next) => {
     next();
 });
 
-router.post('/link-preview', protect, async (req, res) => {
+router.post('/link-preview', protect, linkPreviewLimiter, async (req, res) => {
     try {
-        const { url } = req.body;
+        const { url } = req.body || {};
         if (!url) return res.status(400).json({ success: false, message: 'url required' });
         const preview = await _linkPreviewService.fetch(url);
         if (!preview) return res.status(400).json({ success: false, message: 'invalid url' });
