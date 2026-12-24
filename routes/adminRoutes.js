@@ -659,6 +659,7 @@ router.get('/marketplace-businesses/:bizId', requireEffectiveAdminRole(), async 
 // ─── ADMIN 2FA (Phase 3) ─────────────────────────────────────────────────────
 const speakeasy = require('speakeasy');
 const qrcode = require('qrcode');
+const { firstBackupCodes } = require('../controllers/backupCodesController');
 
 // POST /api/admin/2fa/setup — generate TOTP secret + QR code
 router.post('/2fa/setup', async (req, res) => {
@@ -742,7 +743,11 @@ router.post('/2fa/verify', async (req, res) => {
             data: { isTwoFactorEnabled: true },
         });
 
-        res.json({ success: true, message: '2FA enabled successfully.' });
+        res.json({
+            success: true,
+            message: '2FA enabled successfully.',
+            ...(await firstBackupCodes(prisma, { userId, secret: user.twoFactorSecret, wanted: req.body.withBackupCodes === true })),
+        });
     } catch (err) {
         if (err && err.code === TOTP_CODES.UNAVAILABLE) return sendTotpUnavailable(res);
         logger.error('[AdminRoutes] 2FA verify error:', err);

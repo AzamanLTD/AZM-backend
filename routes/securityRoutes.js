@@ -4,6 +4,7 @@ const router = express.Router();
 const securityController = require('../controllers/securityController');
 const appUnlockController = require('../controllers/appUnlockController');
 const setPasswordController = require('../controllers/setPasswordController');
+const backupCodesController = require('../controllers/backupCodesController');
 const authMiddleware = require('../middleware/authMiddleware.js');
 const { validate } = require('../middleware/validate');
 const {
@@ -27,6 +28,8 @@ const protect = authMiddleware.protect;
 router.post('/2fa/setup', protect, securityController.setup2FA);
 router.post('/2fa/verify', protect, validate(verify2FASchema, 'singleMessage'), securityController.verify2FA);
 router.post('/2fa/disable', protect, validate(disable2FASchema, 'singleMessage'), securityController.disable2FA);
+router.get('/2fa/backup-codes', protect, backupCodesController.status);
+router.post('/2fa/backup-codes', protect, backupCodesController.create);
 // Rotation requires the current PIN once one exists (validated in service).
 router.post('/pin/set', protect, validate(setPinRotationSchema, 'singleMessage'), appUnlockController.setPinSecure);
 router.post('/pin/verify', protect, validate(verifyPinSchema, 'singleMessage'), securityController.verifyPin);

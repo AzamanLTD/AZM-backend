@@ -87,6 +87,12 @@ same way: ask for the code and send the same request again with it.
   passwords or codes in a row lock the account for 15 minutes (`423`).
 - `503 TOTP_CLAIM_STORE_UNAVAILABLE`: the code could not be checked just now.
 
+`totpToken` may also be one of the account's **backup codes** (`K7M2Q-9XR4T`;
+letter case, spaces and the dash do not matter). Each works once. The answer
+then also carries `backupCodesLeft`. `POST /auth/sso` and
+`POST /auth/business-session/sso` take them the same way, count wrong codes
+towards the same lockout and answer `423 SSO_LOCKED` when the account is locked.
+
 A wrong password answers `401` whether or not a code was sent.
 `POST /auth/business-session/login` and `POST /auth/admin-session/login` take
 the same body and give the same refusals.
@@ -1126,6 +1132,23 @@ verify the first code via `/2fa/verify` to flip
 Body: `{ token }` (6-digit TOTP code). Verifies with `speakeasy.totp.verify`
 (`window: 1`, ±30 s). On success sets `isTwoFactorEnabled = true`.
 `400` on missing token or invalid code, `400` if no secret is set.
+
+Send `withBackupCodes: true` to also get `backupCodes`, ten codes to show once,
+when this turns the authenticator on. `backupCodes: null` means they could not
+be made: the authenticator is on, and a set can be made with the route below.
+Leave it out and none are made. `POST /admin/2fa/verify` does the same.
+
+### `GET /security/2fa/backup-codes` (auth)
+`{ authenticatorOn, left, total, madeAt }`. Never the codes.
+
+### `POST /security/2fa/backup-codes` (auth)
+Body: `{ token }`, a fresh code from the authenticator (a backup code is not
+accepted). `201 { backupCodes: [ten codes] }`; the older set stops working.
+`409 AUTHENTICATOR_OFF`, `400` for a wrong code, `409 TOTP_REPLAYED` for a used
+one. Five wrong codes lock the account for 15 minutes (`423 ACCOUNT_LOCKED`).
+
+Backup codes stand in for the authenticator at sign-in only. Money steps,
+turning the authenticator off, app unlock and account deletion refuse them.
 
 ### `POST /security/2fa/disable` (auth)
 Body: `{ token }`. Requires a valid current TOTP code to disable —

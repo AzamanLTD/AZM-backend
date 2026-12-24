@@ -73,6 +73,8 @@ exports.login = async (req, res) => {
     accessToken: payload.accessToken,
     user: payload.user,
     refreshExpiresAt: payload.refreshExpiresAt,
+    // Set when a backup code opened this session.
+    ...(payload.backupCodesLeft === undefined ? {} : { backupCodesLeft: payload.backupCodesLeft }),
   });
 };
 

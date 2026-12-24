@@ -42,6 +42,7 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20261222100000_message_stars', created: ['MessageStar'] },
     { name: '20261224100000_block_and_report', created: ['ContentReport'] },
     { name: '20261224120000_chat_send_once', created: ['DirectMessage', 'sendOnceId'] },
+    { name: '20261224190000_authenticator_backup_codes', created: ['AuthenticatorBackupCodes'] },
     { name: '20261224200000_azaman_team_roles', created: ['AzamanTeamRole'] },
 ]);
 
