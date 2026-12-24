@@ -12,6 +12,7 @@ const NotificationService = require('../services/notificationService');
 const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 const chatPreferenceService = require('../services/chatPreferenceService');
 const userBlocks = require('../services/userBlockService');
+const privacy = require('../services/privacyChoices');
 const { teamBadgeOf, teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
 
 // A block counts from the moment it is made, so it is read from the primary.
@@ -243,6 +244,11 @@ exports.sendFriendRequest = async (req, res) => {
             if (existing.status === 'BLOCKED') {
                 return res.status(403).json({ success: false, message: 'Unable to send friend request to this user.' });
             }
+        }
+
+        await privacy.assertMayRequestFriend(primary(req), requesterId, targetId);
+
+        if (existing) {
             // If REJECTED, allow re-sending by updating the existing record
             if (existing.status === 'REJECTED') {
                 const updated = await prisma.friendship.update({
@@ -344,6 +350,7 @@ exports.sendFriendRequest = async (req, res) => {
         });
 
     } catch (error) {
+        if (error instanceof privacy.PrivacyError) return privacy.refuse(res, error);
         logger.error({ err: error }, '[sendFriendRequest] error');
         return res.status(500).json({ success: false, message: error.message });
     }

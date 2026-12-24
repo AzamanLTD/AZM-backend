@@ -907,6 +907,56 @@ Returns `{ success, blocked: false }`, also when there was no block.
 
 ---
 
+## Privacy — `/users/me/privacy-choices`
+
+Who may see and reach the caller. One saved answer, asked by the routes and by
+the live socket events. A block always comes first.
+
+#### `GET /users/me/privacy-choices` (auth, read-only)
+`{ success, data: { lastSeen, readMarks, friendRequests, groupAdds, stories }, options }`.
+Someone who never chose gets the defaults. `options` lists the values each field
+takes.
+
+| Field | Values | Default |
+| --- | --- | --- |
+| `lastSeen` | `EVERYONE`, `FRIENDS`, `NOBODY` | `FRIENDS` |
+| `readMarks` | `true`, `false` | `true` |
+| `friendRequests` | `EVERYONE`, `FRIENDS_OF_FRIENDS`, `NOBODY` | `EVERYONE` |
+| `groupAdds` | `EVERYONE`, `FRIENDS`, `NOBODY` | `EVERYONE` |
+| `stories` | `FRIENDS`, `CLOSE_FRIENDS`, `NOBODY` | `FRIENDS` |
+
+#### `PUT /users/me/privacy-choices` (auth)
+Body: any of the fields. What is not sent keeps its value. The answer is the
+same as the read. `400 NOTHING_TO_UPDATE`, `400 INVALID_VALUE`,
+`503 PRIVACY_UNAVAILABLE` when choices cannot be saved.
+
+What each one does:
+
+- `lastSeen`: `GET /users/:id/status` answers `isOnline: false, lastSeenAt: null`
+  to someone who may not see it, the same as for a block. Show "—" for a null
+  `lastSeenAt`, not "offline since". `user_online` and `user_offline` go only to
+  the people who may see it. The "is looking at this ticket" notice and typing
+  are not covered.
+- `readMarks`: works both ways. While either of two people has it off, neither
+  gets a live read event and neither's own messages say they were read
+  (`isRead: false`, `status: "delivered"`). In a group, someone with it off is
+  not listed as having read, and sees only their own mark. Unread counts are not
+  affected. Turning it on again shows the marks of earlier messages. Staff team
+  chat is not covered.
+- `friendRequests`: `POST /friends/request` answers `403 FRIEND_REQUESTS_CLOSED`.
+  A request that already waits is not removed.
+- `groupAdds`: creating a group, adding a member, proposing one and approving a
+  proposal answer `403 GROUP_ADDS_CLOSED` with `userIds`, the people who do not
+  allow it. Nobody is added. The person proposing is the one who is checked, not
+  the admin who approves. A Susu invitation is not covered, because the person
+  accepts it themselves.
+- `stories`: `CLOSE_FRIENDS` is the caller's list at `/stories/close-friends`.
+  A friend who may not see them gets no `new_story`, finds nothing in the feed or
+  the highlights, and a view is not recorded. Stories posted for a business stay
+  public.
+
+---
+
 ## Reports — `/reports`
 
 #### `POST /reports` (auth)

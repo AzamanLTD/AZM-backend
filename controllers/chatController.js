@@ -11,6 +11,7 @@
 const logger = require('../src/config/logger');
 const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 const { withOwnStars } = require('../services/messageStarService');
+const { withReadMarks } = require('../services/privacyChoices');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
 const { addTeamBadges } = require('../services/teamBadgeService');
 
@@ -226,6 +227,11 @@ exports.getChatHistory = async (req, res) => {
         if (!parties || (!isParty && !(await canAdminReadTradeChat(prisma, me.id)))) {
             return res.status(404).json({ success: false, message: 'Trade not found.' });
         }
+        // The trade's two people see read marks only when both share them.
+        const forReader = async (rows) => {
+            const own = await withOwnStars(prisma, 'trade', me.id, rows);
+            return isParty ? withReadMarks(prisma, me.id, parties.userId === me.id ? parties.vendorId : parties.userId, own) : own;
+        };
 
         const optedIn = ('cursor' in req.query) || ('limit' in req.query) || ('page' in req.query);
         const { take, cursor, mode, page } = parsePagination({
@@ -259,7 +265,7 @@ exports.getChatHistory = async (req, res) => {
                 include: { sender: { select: { id: true, username: true, role: true } } }
             });
             await addTeamBadges(prisma, messages.map((m) => m.sender));
-            return res.status(200).json({ success: true, messages: await withOwnStars(prisma, 'trade', req.user.id, messages) });
+            return res.status(200).json({ success: true, messages: await forReader(messages) });
         }
 
         // Cursor mode — newest-first window.
@@ -276,7 +282,7 @@ exports.getChatHistory = async (req, res) => {
 
         return res.status(200).json({
             success: true,
-            messages: await withOwnStars(prisma, 'trade', req.user.id, messages),
+            messages: await forReader(messages),
             ...envelope
         });
     } catch (error) {

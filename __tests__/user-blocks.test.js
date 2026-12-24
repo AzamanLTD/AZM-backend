@@ -55,6 +55,7 @@ const TicketSocketService = require('../services/ticketSocketService');
 const WebRTCSocketService = require('../services/webrtcSocketService');
 const { createWsBridge } = require('../src/sockets/wsBridge');
 const { setupSocketHandlers } = require('../src/sockets/connectionHandler');
+const { DEFAULTS } = require('../services/privacyChoices');
 
 const ME = 1;
 const KOJO = 2; // a friend, and the other side of the block
@@ -329,6 +330,8 @@ describe.each(DIRECTIONS)('what is hidden: %s', (_who, pairs) => {
     test('coming and going is announced to everyone but them', async () => {
         const both = [`user_${KOJO}`, `user_${KOFI}`];
         const w = world(pairs);
+        // Someone who shows it to everyone (services/privacyChoices.js).
+        w.db.tables.privacyChoice.push({ ...DEFAULTS, userId: ME, lastSeen: 'EVERYONE' });
         const s = socketFor(ME);
         let connect;
         const quiet = { registerHandlers: () => {}, register: () => {}, attach: () => {} };

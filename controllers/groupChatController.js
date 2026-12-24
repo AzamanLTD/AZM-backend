@@ -6,6 +6,7 @@ const logger = require('../src/config/logger');
 const { withOwnStars } = require('../services/messageStarService');
 const { listGroupReads, GroupReadsUnavailable } = require('../services/groupReadCursorService');
 const userBlocks = require('../services/userBlockService');
+const privacy = require('../services/privacyChoices');
 const { LOCAL_ID_REFUSAL, readLocalId } = require('../services/chat/sendOnce');
 const { addTeamBadges } = require('../services/teamBadgeService');
 
@@ -13,6 +14,7 @@ const wrap = (fn) => async (req, res) => {
     try { await fn(req, res); }
     catch (err) {
         if (userBlocks.isCannotContact(err)) return userBlocks.refuse(res);
+        if (err instanceof privacy.PrivacyError) return privacy.refuse(res, err);
         logger.error(`[groupChatController] ${fn.name || 'h'}:`, err.message);
         res.status(400).json({
             success: false,
@@ -160,6 +162,7 @@ exports.vouchMember = wrap(async function vouchMember(req, res) {
 
 function gjrFail(res, err) {
     if (userBlocks.isCannotContact(err)) return userBlocks.refuse(res);
+    if (err instanceof privacy.PrivacyError) return privacy.refuse(res, err);
     if (err && err.name === 'GroupError') {
         return res.status(err.httpStatus || 400).json({
             success: false, message: err.message, errorCode: err.code,

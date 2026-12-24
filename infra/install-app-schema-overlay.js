@@ -43,6 +43,7 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20261224100000_block_and_report', created: ['ContentReport'] },
     { name: '20261224120000_chat_send_once', created: ['DirectMessage', 'sendOnceId'] },
     { name: '20261224200000_azaman_team_roles', created: ['AzamanTeamRole'] },
+    { name: '20261224230000_privacy_choices', created: ['PrivacyChoice'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.
