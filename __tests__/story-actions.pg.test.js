@@ -135,4 +135,33 @@ run('stories (real PostgreSQL)', () => {
         await db.story.update({ where: { id: posted.id }, data: { caption: `Look\n${address}` } });
         expect(await action()).toMatchObject({ state: 'READY', item: { id, priceGhs: '45.50' } });
     });
+
+    test('a shop posts its own product and it is read as it is now, until it is deleted', async () => {
+        const [owner, kojo] = [await person('owner'), await person('kojo')];
+        seq += 1;
+        const business = await db.businessProfile.create({
+            data: { userId: owner.id, bizId: `BIZ-SO${Date.now()}${seq}`, businessName: 'Story shop', category: 'RETAIL' },
+        });
+        await db.businessFollower.create({ data: { businessProfileId: business.id, customerId: kojo.id } });
+        const products = [];
+        for (const name of ['Mug', 'Cap']) {
+            const made = await db.businessProduct.create({
+                data: { businessProfileId: business.id, name, slug: `so-${name}-${Date.now()}-${seq}`, stockQty: 2, imageUrls: [`https://cdn.example/${name}.jpg`] },
+            });
+            await db.businessPrice.create({ data: { businessProductId: made.id, currency: 'GHS', amountExact: '45.50', confirmedById: String(owner.id), confirmedAt: new Date() } });
+            products.push(made.id);
+        }
+        const posted = await as(owner).post('/api/stories').send({ linkedBizId: business.id, offers: products.map((id) => ({ kind: 'PRODUCT', id })) });
+        expect([posted.status, posted.body.story?.mediaUrl]).toEqual([201, 'https://cdn.example/Mug.jpg']);
+        const seen = async () => (await as(kojo).get('/api/stories/feed')).body.groups[0].stories[0].offers.map((o) => [o.name, o.priceGhs, o.state]);
+        expect(await seen()).toEqual([['Mug', '45.50', 'READY'], ['Cap', '45.50', 'READY']]);
+
+        await db.businessProduct.update({ where: { id: products[0] }, data: { stockQty: 0 } });
+        await db.businessPrice.updateMany({ where: { businessProductId: products[1] }, data: { amountExact: '50' } });
+        expect(await seen()).toEqual([['Mug', '45.50', 'SOLD_OUT'], ['Cap', '50.00', 'READY']]);
+        await db.businessProduct.delete({ where: { id: products[0] } });
+        expect(await seen()).toEqual([['Cap', '50.00', 'READY']]);
+        await as(owner).delete(`/api/stories/${posted.body.story.id}`);
+        expect(await db.storyOffer.count({ where: { productId: products[1] } })).toBe(0);
+    });
 });

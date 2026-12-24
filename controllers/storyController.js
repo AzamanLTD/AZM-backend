@@ -3,11 +3,20 @@ const { uploadToCloudinary } = require('../services/cloudinaryService');
 const { resolveBusinessActor } = require('../services/businessActor');
 const { BUSINESS_HEADER } = require('../services/businessSelection');
 const { storyMediaFrom } = require('../services/storyMedia');
-const { StoryError } = require('../services/storyService');
+const { StoryError } = require('../services/storyError');
+const { parseOffers, checkOffers, offersForStories } = require('../services/marketplace/storyItems');
 const { isCannotContact, refuse } = require('../services/userBlockService');
 
 // Publishing a story in a business's name is publishing its marketing.
 const STORY_WORK = ['marketing.publish'];
+
+const prismaOf = (req) => req.prisma || req.app.get('prisma');
+
+// The story is stored: what it sells is added when it can be read.
+const answerPosted = async (req, res, story) => {
+    const offers = await offersForStories(prismaOf(req), [story]);
+    return res.status(201).json({ success: true, story: { ...story, offers: offers ? offers.get(story.id) || [] : null } });
+};
 
 // May the caller publish for exactly this business? Its owner may, and so may
 // its ACTIVE staff holding marketing.publish. The story names the business, so
@@ -15,7 +24,7 @@ const STORY_WORK = ['marketing.publish'];
 // business is not included: the story would carry the admin's own account.
 const mayPublishFor = async (req, businessProfileId) => {
     if (typeof businessProfileId !== 'string') return false;
-    const prisma = req.prisma || req.app.get('prisma');
+    const prisma = prismaOf(req);
     const actor = await resolveBusinessActor(prisma, {
         user: req.user,
         method: req.method,
@@ -31,7 +40,7 @@ exports.createStory = async (req, res) => {
         // media upload, the product's public photo becomes the story media.
         // Public-product validation lives in the service; a bad/private
         // product is a 400, never a server error.
-        if (!req.file && req.body && req.body.productId) {
+        if (!req.file && req.body && req.body.productId && !req.body.offers) {
             try {
                 const story = await storyService.createFromProduct({
                     authorId: req.user.id,
@@ -44,7 +53,9 @@ exports.createStory = async (req, res) => {
                 return res.status(400).json({ success: false, message: err.message });
             }
         }
-        if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
+        // What a shop sells from the story. Its picture can be the story.
+        const offers = parseOffers(req.body?.offers);
+        if (!req.file && !offers) return res.status(400).json({ success: false, message: 'No file uploaded' });
 
         // Both checks come before the upload, so a refused story leaves no
         // file behind. An unknown business gets the same answer as one the
@@ -52,6 +63,19 @@ exports.createStory = async (req, res) => {
         const linkedBizId = req.body.linkedBizId || null;
         if (linkedBizId && !(await mayPublishFor(req, linkedBizId))) {
             return res.status(403).json({ success: false, message: 'You do not have permission to post stories for this business.' });
+        }
+        if (offers && !linkedBizId) {
+            throw new StoryError(400, 'OFFERS_NEED_A_BUSINESS', 'Only a business can sell from a story.');
+        }
+        const chosen = offers && await checkOffers(prismaOf(req), linkedBizId, offers, { picture: req.body.picture });
+        if (!req.file) {
+            if (!chosen.picture) {
+                throw new StoryError(400, 'OFFER_HAS_NO_PICTURE', 'What you chose has no picture. Add a photo to the story.');
+            }
+            return await answerPosted(req, res, await storyService.create({
+                authorId: req.user.id, mediaUrl: chosen.picture, mediaType: 'IMAGE',
+                caption: req.body.caption, linkedBizId, offers,
+            }));
         }
         const media = storyMediaFrom(req.file);
         if (!media) {
@@ -66,10 +90,11 @@ exports.createStory = async (req, res) => {
         const story = await storyService.create({
             authorId: req.user.id, mediaUrl, mediaType,
             caption: req.body.caption, linkedBizId,
-            durationSeconds: parseInt(req.body.durationSeconds, 10) || undefined,
+            durationSeconds: parseInt(req.body.durationSeconds, 10) || undefined, offers,
         });
-        res.status(201).json({ success: true, story });
+        await answerPosted(req, res, story);
     } catch (err) {
+        if (err instanceof StoryError) return answerError(res, err);
         logger.error({ err: err }, '[createStory]');
         res.status(500).json({ success: false, message: 'Could not confirm story publication.' });
     }

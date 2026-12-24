@@ -4,24 +4,10 @@ const { shareLink } = require('../src/config/shareLinks');
 const { deleteFromCloudinary } = require('./cloudinaryService');
 const { storyMediaType, uploadedStoryFile } = require('./storyMedia');
 const { addTeamBadges } = require('./teamBadgeService');
-
-/** A refusal the story routes answer with its own status and code. */
-class StoryError extends Error {
-    constructor(status, code, message) {
-        super(message);
-        this.name = 'StoryError';
-        this.status = status;
-        this.code = code;
-    }
-}
+const { StoryError, storyIdOf } = require('./storyError');
+const { offersForStories, offerRows } = require('./marketplace/storyItems');
 
 const MAX_VIEWERS = 200;
-
-const storyIdOf = (raw) => {
-    const id = /^\d{1,10}$/.test(String(raw)) ? Number(raw) : 0;
-    if (id < 1 || id > 2147483647) throw new StoryError(400, 'INVALID_STORY', 'This story does not exist.');
-    return id;
-};
 
 class ProductStoryError extends Error {
     constructor(message) {
@@ -38,7 +24,7 @@ class StoryService {
         this.uploadStorage = uploadStorage;
     }
  
-    async create({ authorId, mediaUrl, mediaType, thumbnailUrl, caption, linkedBizId, durationSeconds }) {
+    async create({ authorId, mediaUrl, mediaType, thumbnailUrl, caption, linkedBizId, durationSeconds, offers }) {
         const story = await this.prisma.story.create({
             data: {
                 userId: authorId, mediaUrl, 
@@ -46,6 +32,7 @@ class StoryService {
                 caption: caption || null,
                 businessProfileId: linkedBizId || null,
                 expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+                ...(offers ? { offers: { create: offerRows(offers) } } : {}),
             },
             include: { user: { select: { id: true, username: true, profilePictureUrl: true } } },
         });
@@ -194,6 +181,8 @@ class StoryService {
             },
         });
  
+        const offers = await offersForStories(this.prisma, stories);
+
         const byAuthor = new Map();
         for (const s of stories) {
             if (!byAuthor.has(s.userId)) byAuthor.set(s.userId, []);
@@ -217,6 +206,8 @@ class StoryService {
                 // Said by the server, so an app shows a reply field only where
                 // POST /api/stories/:id/reply exists and would take one.
                 canReply: i.userId !== viewerId && !i.businessProfileId,
+                // What the story sells, as it is now; null when it could not be read.
+                offers: offers ? offers.get(i.id) || [] : null,
             })),
         };});
  
@@ -377,5 +368,3 @@ class StoryService {
 }
  
 module.exports = StoryService;
-module.exports.StoryError = StoryError;
-module.exports.storyIdOf = storyIdOf;

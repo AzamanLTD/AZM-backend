@@ -3793,6 +3793,7 @@ model BusinessProduct {
   updatedAt      DateTime        @updatedAt
   dineInTabItems DineInTabItem[]
   prices         BusinessPrice[]
+  storyOffers    StoryOffer[]
 
   @@index([businessProfileId])
   @@index([businessProfileId, isActive])
@@ -5449,6 +5450,34 @@ model Story {
   adPost         BusinessAdPost?
   highlightItems StoryHighlightItem[]
   analytics      StoryAnalytics?
+  offers         StoryOffer[]
+}
+
+// What a shop sells from a story: one to five of its products, rooms or trips.
+// Only the ids are kept; the name, picture, price and stock are read when the
+// story is (services/marketplace/storyItems.js). Exactly one of the three ids
+// is set (ck_storyoffer_one_item, in the migration: Prisma cannot declare it).
+model StoryOffer {
+  id        String   @id @default(uuid())
+  storyId   Int
+  position  Int
+  productId String?
+  roomId    String?
+  tripId    String?
+  createdAt DateTime @default(now())
+
+  story   Story            @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  product BusinessProduct? @relation(fields: [productId], references: [id], onDelete: Cascade)
+  room    HotelRoom?       @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  trip    TransitTrip?     @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@unique([storyId, position])
+  @@unique([storyId, productId])
+  @@unique([storyId, roomId])
+  @@unique([storyId, tripId])
+  @@index([productId])
+  @@index([roomId])
+  @@index([tripId])
 }
 
 model StoryView {
@@ -5502,6 +5531,7 @@ model TransitTrip {
   seatHoldTallies   TransitSeatHoldTally[]
   cargoParcels      CargoParcel[]
   driverAssignments DriverAssignment[]
+  storyOffers       StoryOffer[]
 
   @@index([businessProfileId, departureAt])
   @@index([vehicleId, departureAt])
@@ -6474,6 +6504,7 @@ model HotelRoom {
   location          BusinessLocation?       @relation(fields: [locationId], references: [id])
   housekeepingTasks HotelHousekeepingTask[]
   roomBlocks        HotelRoomBlock[]
+  storyOffers       StoryOffer[]
 
   createdAt DateTime @default(now())
 

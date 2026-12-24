@@ -17,7 +17,7 @@
 
 const logger = require('../src/config/logger');
 const userBlocks = require('./userBlockService');
-const { StoryError, storyIdOf } = require('./storyService');
+const { StoryError, storyIdOf } = require('./storyError');
 const { addTeamBadges } = require('./teamBadgeService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 const { WITH_SENDER, friendMessagePayload, deliverFriendMessage } = require('./chat/friendMessageDelivery');
