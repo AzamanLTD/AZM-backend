@@ -13,6 +13,7 @@ const { pushToUser } = require('../services/notificationChoices');
 const { mutedUserIds } = require('../services/chatPreferenceService');
 const { checkOrdinaryMessage } = require('../services/ordinaryChatMessage');
 const { withOwnStars } = require('../services/messageStarService');
+const { visibleMessage, withCurrentQuotes } = require('../services/chat/messageView');
 const userBlocks = require('../services/userBlockService');
 const { teamBadgeOf, teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
@@ -29,49 +30,6 @@ const _previewBodyForMedia = (type) => {
         case 'TICKET_LINK': return '🎟️ Created a ticket';
         default: return 'New message';
     }
-};
-
-// What is still sent of a message its author deleted: enough to hold its place
-// in the chat. A list of what may leave, so a column added later stays private.
-const DELETED_MESSAGE_FIELDS = [
-    'id', 'localId', 'friendshipId', 'senderId', 'receiverId', 'sender',
-    'messageType', 'status', 'isRead', 'isPinned', 'isStarred', 'pinnedAt',
-    'disappearAfterSeconds', 'expiresAt', 'createdAt', 'editedAt', 'deletedAt'
-];
-
-// A stored message as a participant may see it: never the text an edit
-// replaced, and nothing of what a deleted message said or carried.
-const _visibleMessage = (message) => {
-    if (message.deletedAt) {
-        const kept = DELETED_MESSAGE_FIELDS.filter((field) => message[field] !== undefined);
-        return { ...Object.fromEntries(kept.map((field) => [field, message[field]])), content: '' };
-    }
-    const { editedContent, ...visible } = message;
-    return visible;
-};
-
-// A reply stores a copy of the text it quotes, so the copy outlives an edit or
-// a deletion of the quoted message. Quotes are therefore checked against the
-// quoted message on every read: an edited one shows its current text, and one
-// that is deleted, swept away or not in this chat shows none.
-const _withCurrentQuotes = async (prisma, friendshipId, messages) => {
-    const quotedIds = [...new Set(
-        messages.filter((m) => m.replyToText && m.replyToId).map((m) => m.replyToId)
-    )];
-    // A reply sent before the quoted message was acknowledged names its localId.
-    const quoted = quotedIds.length === 0 ? [] : await prisma.directMessage.findMany({
-        where: { friendshipId, OR: [{ id: { in: quotedIds } }, { localId: { in: quotedIds } }] },
-        select: { id: true, localId: true, content: true, editedAt: true, deletedAt: true }
-    });
-    const byLocalId = new Map(quoted.map((q) => [q.localId, q]));
-    const byId = new Map(quoted.map((q) => [q.id, q]));
-
-    return messages.map((message) => {
-        if (!message.replyToText) return message;
-        const original = byId.get(message.replyToId) || byLocalId.get(message.replyToId);
-        if (!original || original.deletedAt) return { ...message, replyToText: null };
-        return original.editedAt ? { ...message, replyToText: original.content } : message;
-    });
 };
 
 // =============================================================================
@@ -136,8 +94,8 @@ exports.getMessages = async (req, res) => {
         // Reverse so messages are in chronological order for the client
         await addTeamBadges(prisma, [friend, ...messages.map((m) => m.sender)]);
         const own = await withOwnStars(prisma, 'direct', userId, messages.reverse());
-        const chronological = await _withCurrentQuotes(
-            prisma, friendshipId, own.map(_visibleMessage)
+        const chronological = await withCurrentQuotes(
+            prisma.directMessage, { friendshipId }, own.map(visibleMessage)
         );
 
         return res.status(200).json({
@@ -276,7 +234,7 @@ exports.sendMessage = async (req, res) => {
         // A repeated send gets the first message and goes no further.
         const answerRepeat = async (stored) => {
             await addTeamBadges(prisma, [stored.sender]);
-            return res.status(201).json({ success: true, message: payloadOf(_visibleMessage(stored)) });
+            return res.status(201).json({ success: true, message: payloadOf(visibleMessage(stored)) });
         };
 
         const once = {
@@ -589,7 +547,7 @@ exports.editMessage = async (req, res) => {
         } catch (error) {
             logger.warn({ err: error }, 'Could not announce message edit');
         }
-        res.json({ success: true, message: _visibleMessage({ ...updated, isStarred }) });
+        res.json({ success: true, message: visibleMessage({ ...updated, isStarred }) });
     } catch (error) { res.status(500).json({ error: 'Server error' }); }
 };
 
@@ -611,7 +569,7 @@ exports.deleteMessage = async (req, res) => {
             where: { id },
             data: { deletedAt: new Date() }
         });
-        res.json({ success: true, message: _visibleMessage({ ...updated, isStarred }) });
+        res.json({ success: true, message: visibleMessage({ ...updated, isStarred }) });
     } catch (error) { res.status(500).json({ error: 'Server error' }); }
 };
 
