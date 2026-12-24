@@ -37,7 +37,7 @@ function memory() {
 
 function requests() {
     if (!operations.enabled) {
-        return { value: null, reason: 'Request timing is switched off on this server (OPERATIONS_ENABLED is not set).' };
+        return { value: null, reason: 'Request timing is switched off on this server. Turn on OPERATIONS_ENABLED to see it.' };
     }
     const { windowSeconds, overall, alerts, runtime } = operations.snapshot();
     return {
