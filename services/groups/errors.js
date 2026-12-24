@@ -24,6 +24,15 @@ const GroupErrorCodes = Object.freeze({
   ADD_QUOTA_EXCEEDED: 'ADD_QUOTA_EXCEEDED',                 // 409
   GROUP_NOT_FOUND: 'GROUP_NOT_FOUND',                       // 404
   NOT_A_MEMBER: 'NOT_A_MEMBER',                             // 403
+  ADMIN_ONLY: 'ADMIN_ONLY',                                 // 403
+  INVALID_GROUP: 'INVALID_GROUP',                           // 400
+  GROUP_FULL: 'GROUP_FULL',                                 // 409
+  MEMBER_NOT_FOUND: 'MEMBER_NOT_FOUND',                     // 404
+  ALREADY_A_MEMBER: 'ALREADY_A_MEMBER',                     // 409
+  TOO_MANY_ADMINS: 'TOO_MANY_ADMINS',                       // 409
+  LAST_ADMIN: 'LAST_ADMIN',                                 // 409
+  GROUP_CREATOR: 'GROUP_CREATOR',                           // 409
+  SUSU_RUNNING: 'SUSU_RUNNING',                             // 409
 });
 
 module.exports = { GroupError, GroupErrorCodes };

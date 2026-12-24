@@ -14,6 +14,8 @@ router.patch('/:id',                      protectActive, ctrl.update);
 
 router.post('/:id/members',               protectActive, ctrl.addMember);
 router.delete('/:id/members/:userId',     protectActive, ctrl.removeMember);
+// Leaving is the member's own choice; a banned account may still do it.
+router.post('/:id/leave',                 protect,       ctrl.leave);
 router.put('/:id/members/:userId/role',   protectActive, ctrl.setRole);
 
 router.get('/:id/messages',               protect,       ctrl.listMessages);
