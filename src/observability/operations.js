@@ -123,11 +123,18 @@ function createOperations(now = Date.now) {
                 r.bins.forEach((n, i) => { dest.bins[i] += n; });
             }
         }
-        for (const [area, r] of Object.entries(combined)) {
-            const p95 = percentile(r);
-            const serverErrors = r.statuses['5xx'];
-            combined[area] = { requests: r.requests, clientErrors: r.statuses['4xx'], serverErrors,
+        const present = r => {
+            const p95 = r.requests ? percentile(r) : null;
+            return { requests: r.requests, clientErrors: r.statuses['4xx'], serverErrors: r.statuses['5xx'],
                 aborted: r.statuses.aborted, p95Millis: Number.isFinite(p95) ? p95 : null };
+        };
+        const everything = row();
+        for (const [area, r] of Object.entries(combined)) {
+            everything.requests += r.requests;
+            for (const key of classes) everything.statuses[key] += r.statuses[key];
+            r.bins.forEach((n, i) => { everything.bins[i] += n; });
+            const serverErrors = r.statuses['5xx'];
+            combined[area] = present(r);
             if (r.requests >= 20) {
                 if (serverErrors / r.requests >= .05) alerts.push({ area, reason: 'errors' });
                 if (r.slow > r.requests * .05) alerts.push({ area, reason: 'latency' });
@@ -140,7 +147,7 @@ function createOperations(now = Date.now) {
             minutes.push({ at: new Date(t * 60000).toISOString(), requests: item?.tick === t ? item.requests : 0,
                 serverErrors: item?.tick === t ? item.serverErrors : 0 });
         }
-        return { generatedAt: new Date(time).toISOString(), windowSeconds: 300, areas: combined,
+        return { generatedAt: new Date(time).toISOString(), windowSeconds: 300, overall: present(everything), areas: combined,
             alerts, runtime: runtime(), history: minutes, client: reports ? { reports, ...counts } : null };
     }
 

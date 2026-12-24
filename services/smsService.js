@@ -8,6 +8,7 @@
 const logger = require('../src/config/logger');
 const crypto = require('crypto');
 const axios  = require('axios');
+const providerActivity = require('../src/observability/providerActivity');
 
 // ---------------------------------------------------------------------------
 // ATOMIC OTP PRIMITIVES
@@ -178,6 +179,10 @@ class SMSService {
      * @returns {Promise<Object>} SMS sending result
      */
     async sendSMS(phoneNumber, message, sender = 'AZAMAN') {
+        return providerActivity.observe('sms', () => this._sendSMS(phoneNumber, message, sender));
+    }
+
+    async _sendSMS(phoneNumber, message, sender) {
         // Never log the recipient in full or the body (OTP codes live in it).
         logger.info(
             { phone: this._maskPhone(phoneNumber), bodyLength: String(message || '').length, provider: this.provider },

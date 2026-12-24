@@ -70,6 +70,7 @@ const PROVIDER_OUTCOMES = {
 const PROVABLY_PRE_DISPATCH = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN']);
 
 const { mockRefused, warnIfMockInProduction, MOCK_REFUSED_CODE } = require('../src/config/providerModeGuard');
+const providerActivity = require('../src/observability/providerActivity');
 
 class MoolreCollectionService {
     constructor(opts = {}) {
@@ -172,8 +173,14 @@ class MoolreCollectionService {
     async _post(path, body, headers, timeout = 15000, { referenceId = null, stage = null } = {}) {
         try {
             const { data: envelope } = await axios.post(`${this.baseUrl}${path}`, body, { headers, timeout });
+            providerActivity.succeeded('collections');
             return envelope;
         } catch (err) {
+            // A refusal the provider explains (4xx) still means it is answering;
+            // refused credentials, a 5xx or no answer at all mean it is not working for us.
+            const httpStatus = err.response?.status;
+            if (httpStatus >= 400 && httpStatus < 500 && httpStatus !== 401 && httpStatus !== 403) providerActivity.succeeded('collections');
+            else providerActivity.failed('collections', httpStatus ? `The provider answered ${httpStatus}` : (err.code || err));
             const env = err.response?.data;
             if (env && typeof env === 'object') return env;
             throw this._classifyTransportError(err, { referenceId, stage });

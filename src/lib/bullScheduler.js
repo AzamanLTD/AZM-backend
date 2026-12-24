@@ -88,6 +88,7 @@
 
 const logger = require('../config/logger');
 const { createQueueClient } = require('./redisConnection');
+const { createJobRuns } = require('../observability/jobRuns');
 
 // ── Breaker / backoff constants (see hardening notes above) ──────────────────
 const BOOT_PING_TIMEOUT_MS = 5_000;      // boot gate: one PING decides the mode
@@ -136,6 +137,7 @@ class BullScheduler {
         this.workers = new Map();       // name → Worker
         this.fallbacks = new Map();     // name → { timer | cronJob }
         this.jobs = new Map();          // name → { cronExpr, handler, opts } — mode-independent registry
+        this.runs = createJobRuns();    // what each job last did in this process (admin System page)
         this.redisConnection = null;
         this.useBull = false;
         this.mode = null;               // 'distributed' | 'single_instance_fallback' | null (pre-init)
@@ -264,6 +266,12 @@ class BullScheduler {
      */
     getMode() {
         return this.mode || 'uninitialized';
+    }
+
+    /** Every registered job with its last run in this process. Read-only. */
+    getJobStatus() {
+        const scheduling = this.mode === 'distributed' || this.mode === 'single_instance_fallback';
+        return { mode: this.getMode(), scheduling, jobs: this.runs.list({ scheduling }) };
     }
 
     // ── Breaker plumbing ─────────────────────────────────────────────────────
@@ -476,7 +484,8 @@ class BullScheduler {
      * startup rather than silently omit a worker).
      */
     async register(name, cronExpr, handler, opts = {}) {
-        this.jobs.set(name, { cronExpr, handler, opts });
+        // Every mechanism runs the tracked handler, so its last run is known in any mode.
+        this.jobs.set(name, { cronExpr, handler: this.runs.track(name, cronExpr, handler), opts });
 
         // Before init() has chosen a mode there is nothing to schedule WITH.
         // The job is recorded, and init() schedules it once the mode is known.

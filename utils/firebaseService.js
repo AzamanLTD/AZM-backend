@@ -24,6 +24,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const providerActivity = require('../src/observability/providerActivity');
 const path = require('path');
 const { initializeApp, getApps, cert } = require('firebase-admin/app');
 const { getMessaging } = require('firebase-admin/messaging');
@@ -153,17 +154,25 @@ const sendPushNotification = async (fcmToken, title, body, data = {}) => {
 
     try {
         const response = await getMessaging().send(message);
+        providerActivity.succeeded('push');
         logger.info(`🚀 Notification sent! Message ID: ${response}`);
         return response;
     } catch (error) {
+        // A token the phone no longer uses is an answer about that phone, not a push outage.
+        if (error?.code === 'messaging/registration-token-not-registered') providerActivity.succeeded('push');
+        else providerActivity.failed('push', error);
         logger.error({ err: error }, '❌ Error sending notification');
         // Tip: If error is 'registration-token-not-registered', the user uninstalled the app.
         // You could add logic here to delete the bad token from your DB.
     }
 };
 
+/** True when push notifications can be sent from this process. */
+const isPushReady = () => getApps().length > 0;
+
 module.exports = {
     sendPushNotification,
+    isPushReady,
     initializeFirebase,
     _parseServiceAccount,
 };
