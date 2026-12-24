@@ -33,7 +33,6 @@ const SUPPORTED_CURRENCY = 'GHS';
 // Source: docs.moolre.com/ai/initiate-payment.md
 const PAYMENT_CHANNEL_MAP  = { MTN: 13, TELECEL: 6, VODAFONE: 6, AIRTELTIGO: 7 }; // VODAFONE = legacy alias for Telecel
 // Source: docs.moolre.com/ai/validate-name.md (same as initiate-transfer.md)
-const VALIDATE_CHANNEL_MAP = { MTN: 1,  TELECEL: 6, VODAFONE: 6, AIRTELTIGO: 7 }; // VODAFONE = legacy alias for Telecel
 
 // ── r15 R15-B: explicit provider OUTCOME classification ─────────────────────
 // Moolre guidance: ONE durable external reference per business action; after
@@ -71,6 +70,7 @@ const PROVABLY_PRE_DISPATCH = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN']
 
 const { mockRefused, warnIfMockInProduction, MOCK_REFUSED_CODE } = require('../src/config/providerModeGuard');
 const providerActivity = require('../src/observability/providerActivity');
+const { MoolreNameLookup, NameLookupUnavailable, CHANNELS } = require('./moolreNameLookup');
 
 class MoolreCollectionService {
     constructor(opts = {}) {
@@ -271,14 +271,19 @@ class MoolreCollectionService {
             return 'MOCK ACCOUNT HOLDER';
         }
 
-        const channel = VALIDATE_CHANNEL_MAP[network.toUpperCase()] ?? VALIDATE_CHANNEL_MAP.MTN;
-        const data = await this._post('/open/transact/validate', {
-            type: 1, receiver: this._sanitizeMsisdn(payerPhone),
-            channel, currency: SUPPORTED_CURRENCY, accountnumber: this.accountNumber,
-        }, this._publicHeaders());
-
-        if (Number(data.status) === 0) return null;   // not found — callers expect null
-        return typeof data.data === 'string' ? data.data : null;
+        const names = new MoolreNameLookup({
+            apiUser: this.apiUser, apiKey: this.apiKey, accountNumber: this.accountNumber, baseUrl: this.baseUrl,
+        });
+        try {
+            // null: the network says there is no such account.
+            return await names.nameOn({
+                channel: Object.hasOwn(CHANNELS, network.toUpperCase()) ? network : 'MTN',
+                receiver: this._sanitizeMsisdn(payerPhone),
+            });
+        } catch (err) {
+            if (!(err instanceof NameLookupUnavailable)) throw err;
+            throw this._outcomeError(err.message, PROVIDER_OUTCOMES.UNKNOWN_OUTCOME, { stage: 'VALIDATE_NAME', code: err.code });
+        }
     }
 
     /**
