@@ -105,7 +105,7 @@ run('blocking and reporting (real PostgreSQL)', () => {
         expect(await db.userBlock.count({ where: { blockerId: ama.id, blockedId: kojo.id } })).toBe(1);
 
         const { body } = await as(ama, 'get', '/api/blocks');
-        expect(body.blocks).toEqual([{ user: { id: kojo.id, username: kojo.username, displayName: null, profilePictureUrl: null }, blockedAt: expect.any(String) }]);
+        expect(body.blocks).toEqual([{ user: { id: kojo.id, username: kojo.username, displayName: null, profilePictureUrl: null, teamBadge: null }, blockedAt: expect.any(String) }]);
         expect((await as(kojo, 'get', '/api/blocks')).body.blocks).toEqual([]);
 
         for (let i = 0; i < 2; i += 1) {

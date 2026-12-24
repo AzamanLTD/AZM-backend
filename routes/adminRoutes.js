@@ -110,6 +110,16 @@ router.get('/users', requireEffectivePermission('users.view'), adminController.g
 router.post('/users/:id/ban', requireEffectivePermission('users.ban', 'users.unban'), validate(banUserSchema), adminController.banUser);
 router.post('/users/:id/role', requireEffectivePermission('users.role_change'), adminController.changeUserRole);
 
+// ─── DEV BADGES ──────────────────────────────────────────────────────────────
+// Who shows "Dev" beside their name. The badge grants nothing, but it speaks
+// for Azaman, so giving one takes the right to change roles. The Admin badge
+// follows the account's role and cannot be given here.
+const devBadgeController = require('../controllers/devBadgeController');
+router.get('/dev-badges', requireEffectivePermission('users.role_change'), devBadgeController.list);
+router.post('/dev-badges/find', requireEffectivePermission('users.role_change'), devBadgeController.find);
+router.post('/dev-badges', requireEffectivePermission('users.role_change'), devBadgeController.give);
+router.delete('/dev-badges/:userId', requireEffectivePermission('users.role_change'), devBadgeController.remove);
+
 // ─── KYC MANAGEMENT ──────────────────────────────────────────────────────────
 router.get('/kyc/pending', requireEffectivePermission('users.view'), adminController.getPendingKyc);
 router.post('/kyc/approve', requireEffectivePermission('users.kyc_approve'), validate(approveKycSchema), adminController.approveKyc);

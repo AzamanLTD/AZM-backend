@@ -30,6 +30,7 @@
 
 const logger = require('../../src/config/logger');
 const { assertCanContact } = require('../userBlockService');
+const { addTeamBadges } = require('../teamBadgeService');
 const { GroupError, GroupErrorCodes } = require('./errors');
 
 class GroupJoinRequestService {
@@ -182,7 +183,7 @@ class GroupJoinRequestService {
   // ── List pending (Req 8.5) ──────────────────────────────────────────────
   async listPending(groupId, adminId) {
     await this._assertAdmin(this.prisma, groupId, adminId);
-    return this.prisma.groupJoinRequest.findMany({
+    const requests = await this.prisma.groupJoinRequest.findMany({
       where: { groupId, status: 'PENDING' },
       include: {
         proposer: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
@@ -190,6 +191,8 @@ class GroupJoinRequestService {
       },
       orderBy: { createdAt: 'asc' },
     });
+    await addTeamBadges(this.prisma, requests.flatMap((r) => [r.proposer, r.target]));
+    return requests;
   }
 
   // ── Approve (Req 8.6) ───────────────────────────────────────────────────

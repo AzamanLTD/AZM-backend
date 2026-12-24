@@ -750,6 +750,7 @@ exports.sendAdminMessage = async (req, res) => {
             })
         ]);
 
+        await require('../services/teamBadgeService').addTeamBadges(prisma, [savedMessage.sender]);
         io.to(`trade_${id}`).emit('new_message', {
             id:          savedMessage.id,
             sender:      savedMessage.sender,

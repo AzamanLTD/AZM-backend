@@ -22,6 +22,8 @@ const logger = require('../src/config/logger');
 // receiptService.generateTransferReceipt).
 // =============================================================================
 
+const { teamBadgeOf } = require('../services/teamBadgeService');
+
 const VALID_MEDIA_TYPES = new Set(['IMAGE', 'VIDEO']);
 
 async function _verifyParticipant(prisma, friendshipId, userId) {
@@ -159,6 +161,7 @@ exports.getProfile = async (req, res) => {
                 friendshipStatus: auth.friendship.status,
                 friend: {
                     ...friend,
+                    teamBadge: await teamBadgeOf(prisma, friend.id),
                     // Phase UI-6: pre-computed trust signals so the chat
                     // header has no FE-side aggregation work to do.
                     completedTransactions,

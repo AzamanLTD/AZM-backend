@@ -18,6 +18,7 @@
 'use strict';
 
 const logger = require('../src/config/logger');
+const { addTeamBadges } = require('./teamBadgeService');
 
 const REFUSAL = Object.freeze({
     status: 403,
@@ -198,6 +199,7 @@ async function listBlocks(prisma, userId) {
             blocked: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
         },
     });
+    await addTeamBadges(prisma, rows.map((r) => r.blocked));
     return rows.map((r) => ({ user: r.blocked, blockedAt: r.createdAt }));
 }
 

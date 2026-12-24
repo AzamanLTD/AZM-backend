@@ -1,4 +1,5 @@
 const logger = require('../src/config/logger');
+const { teamBadgeOf } = require('./teamBadgeService');
 // Trade timer events (time_extended, milestone_warning) carry no message
 // content, so they go to the room every verified admin joins, not to
 // admin_spy_room, which holds the message copies.
@@ -144,7 +145,11 @@ class TradeSocketService {
             content: msg.content,
             messageType: msg.messageType,
             createdAt: msg.createdAt,
-            sender: { id: trade.userId, username: trade.user && trade.user.username },
+            sender: {
+                id: trade.userId,
+                username: trade.user && trade.user.username,
+                teamBadge: await teamBadgeOf(this.prisma, trade.userId),
+            },
         });
         const NotificationService = require('./notificationService');
         await new NotificationService(this.prisma, this.io).sendNotification({

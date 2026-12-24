@@ -267,14 +267,14 @@ describe('lists carry muted / archived', () => {
         const table = prefTable([{ userId: ME, groupId: 'g-a', mutedAt: new Date(), archivedAt: new Date() }]);
         const findMany = jest.fn(table.findMany);
         const db = schemaCheckedPrisma({
-            groupChat: { findMany: async () => [{ id: 'g-a', name: 'A' }, { id: 'g-b', name: 'B' }] },
+            groupChat: { findMany: async () => [{ id: 'g-a', name: 'A', members: [] }, { id: 'g-b', name: 'B', members: [] }] },
             chatPreference: { findMany },
         });
         const { GroupChatService } = require('../services/groupChatService');
         const groups = await new GroupChatService(db, null, null).listForUser(ME);
         expect(groups).toEqual([
-            { id: 'g-a', name: 'A', muted: true, archived: true },
-            { id: 'g-b', name: 'B', muted: false, archived: false },
+            { id: 'g-a', name: 'A', members: [], muted: true, archived: true },
+            { id: 'g-b', name: 'B', members: [], muted: false, archived: false },
         ]);
         expect(findMany).toHaveBeenCalledTimes(1);
     });

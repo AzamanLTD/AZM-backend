@@ -18,6 +18,7 @@ const logger = require('../src/config/logger');
 const { sendPushNotification } = require('../utils/firebaseService');
 const { mutedUserIds } = require('./chatPreferenceService');
 const userBlocks = require('./userBlockService');
+const { addTeamBadges } = require('./teamBadgeService');
 const { ordinaryType, checkOrdinaryMessage } = require('./ordinaryChatMessage');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 const crypto = require('crypto');
@@ -208,6 +209,7 @@ class FriendSocketService {
                     data: { updatedAt: new Date() }
                 });
 
+                await addTeamBadges(this.prisma, [message.sender]);
                 const payload = {
                     id: message.id,
                     friendshipId,
@@ -322,6 +324,7 @@ class FriendSocketService {
                     friendshipId, senderId: parseInt(senderId),
                     senderUsername: stored.sender?.username,
                     senderAvatar: stored.sender?.profilePictureUrl,
+                    senderTeamBadge: stored.sender?.teamBadge ?? null,
                     messageType: stored.messageType, content: stored.content,
                     createdAt: stored.createdAt, status: 'sent',
                     replyToId: stored.replyToId, replyToText: stored.replyToText,
@@ -338,16 +341,18 @@ class FriendSocketService {
                     localId, id: stored.id, status: 'sent', createdAt: stored.createdAt
                 });
                 // A repeat is answered on the connection that sent it, nowhere else.
-                const answerRepeat = (stored) => {
+                const answerRepeat = async (stored) => {
                     acknowledge(stored);
-                    if (!stored.deletedAt) socket.emit('new_friend_message', payloadOf(stored));
+                    if (stored.deletedAt) return;
+                    await addTeamBadges(this.prisma, [stored.sender]);
+                    socket.emit('new_friend_message', payloadOf(stored));
                 };
 
                 const once = {
                     scope: { friendshipId, senderId: parseInt(senderId) }, localId: key.localId, include: WITH_SENDER
                 };
                 const sent = await findSent(this.prisma.directMessage, once);
-                if (sent) return answerRepeat(sent);
+                if (sent) return await answerRepeat(sent);
 
                 if (await userBlocks.isBlockedBetween(this.prisma, senderId, receiverId)) {
                     return socket.emit('message_error', userBlocks.socketRefusal({ localId }));
@@ -381,9 +386,10 @@ class FriendSocketService {
                         expiresAt,
                     }
                 });
-                if (repeated) return answerRepeat(message);
+                if (repeated) return await answerRepeat(message);
 
                 acknowledge(message);
+                await addTeamBadges(this.prisma, [message.sender]);
                 const payload = payloadOf(message);
 
                 this.io.to(`friend_chat_${friendshipId}`).emit('new_friend_message', payload);

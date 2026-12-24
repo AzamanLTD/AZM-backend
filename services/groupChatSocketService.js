@@ -9,6 +9,7 @@ const { checkOrdinaryMessage } = require('./ordinaryChatMessage');
 const { joinGroupRoom } = require('../src/sockets/groupRoom');
 const { markGroupRead } = require('./groupReadCursorService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
+const { addTeamBadges } = require('./teamBadgeService');
 
 class GroupChatSocketService {
   constructor(io, prisma) {
@@ -85,6 +86,7 @@ class GroupChatSocketService {
           groupId, senderId: parseInt(senderId),
           senderUsername: stored.sender?.username,
           senderAvatar: stored.sender?.profilePictureUrl,
+          senderTeamBadge: stored.sender?.teamBadge ?? null,
           type: stored.type, content: stored.content,
           createdAt: stored.createdAt, status: 'sent',
           replyToId: stored.replyToId, replyToText: stored.replyToText,
@@ -103,9 +105,11 @@ class GroupChatSocketService {
           localId, id: stored.id, status: 'sent', createdAt: stored.createdAt
         });
         // A repeat is answered on the connection that sent it, nowhere else.
-        const answerRepeat = (stored) => {
+        const answerRepeat = async (stored) => {
           acknowledge(stored);
-          if (!stored.deletedAt) socket.emit('new_group_message', payloadOf(stored));
+          if (stored.deletedAt) return;
+          await addTeamBadges(this.prisma, [stored.sender]);
+          socket.emit('new_group_message', payloadOf(stored));
         };
 
         const once = {
@@ -113,7 +117,7 @@ class GroupChatSocketService {
           include: { sender: { select: { id: true, username: true, profilePictureUrl: true } } }
         };
         const sent = await findSent(this.prisma.groupMessage, once);
-        if (sent) return answerRepeat(sent);
+        if (sent) return await answerRepeat(sent);
 
         const expiresAt = disappearAfterSeconds
           ? new Date(Date.now() + disappearAfterSeconds * 1000)
@@ -142,11 +146,12 @@ class GroupChatSocketService {
             expiresAt,
           }
         });
-        if (repeated) return answerRepeat(message);
+        if (repeated) return await answerRepeat(message);
 
         // Optimistic ACK to sender
         acknowledge(message);
 
+        await addTeamBadges(this.prisma, [message.sender]);
         this.io.to(`group_${groupId}`).emit('new_group_message', payloadOf(message));
 
         // Update GroupChat.updatedAt for hub sorting
