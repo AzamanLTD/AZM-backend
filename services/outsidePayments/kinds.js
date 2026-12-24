@@ -13,6 +13,7 @@
 //
 // A loaded bill:
 //   kind, id, businessId, outlet, payer, reference, title, amount ("45.00" or null)
+//   issuedAt   since when the customer owes it
 //   paid       it is settled, however that happened
 //   open       it can still be paid
 //   blocked    { code, message, instead? } why it cannot be paid here now
@@ -63,6 +64,7 @@ const INVOICE = {
             kind: 'INVOICE', id: row.id, businessId: row.businessProfileId, outlet: row.locationId, payer: row.customerId,
             reference: row.invoiceRef, title: 'Invoice', amount, paid: row.status === 'PAID', open: row.status === 'SENT', blocked,
             closed: closedAs(row.status === 'VOIDED', null, row.voidedAt),
+            issuedAt: row.sentAt,
             rights: ['invoices.manage'], support: null, row,
         };
     },
@@ -116,6 +118,7 @@ const TABLE = {
             reference: tabReference(tab), title: tab.reservationId ? 'Room bill' : (tab.table?.label ? `Table ${tab.table.label}`.replace(/^Table Table/i, 'Table') : 'Table bill'),
             amount, paid: ['PAID', 'CLOSED'].includes(tab.status), open: tab.status === 'FINALIZED', blocked: blocked || (tab.status === 'FINALIZED' && !amount ? NO_AMOUNT : null),
             closed: closedAs(['CANCELLED', 'VOID', 'VOIDED'].includes(tab.status), null, tab.closedAt),
+            issuedAt: tab.closedAt,
             rights: tab.reservationId ? ['hotel.folio.settle'] : ['orders.manage'], support: null, row: tab, totals,
         };
     },
@@ -167,6 +170,7 @@ const TABLE_SHARE = {
             paid: share.status === 'PAID', open: share.status === 'UNPAID' && share.bill.status === 'OPEN' && tab.status === 'FINALIZED',
             blocked: wholeBill ? blockedBy('PAID_BY_HOST', 'Somebody is paying the whole bill.') : null,
             closed: closedAs(share.status === 'UNPAID' && ['CANCELLED', 'VOID', 'VOIDED'].includes(tab.status), null, tab.closedAt),
+            issuedAt: share.createdAt,
             rights: tab.reservationId ? ['hotel.folio.settle'] : ['orders.manage'], support: null, row: share, tab,
         };
     },
@@ -198,6 +202,7 @@ const STAY = {
             paid: Boolean(direct.at || held), open: ['PENDING', 'CONFIRMED', 'CHECKED_IN'].includes(row.status) && !direct.at,
             blocked: row.escrow && !['EXPIRED', 'REFUNDED'].includes(row.escrow.status) ? IN_AZAMAN : row.currency !== 'GHS' ? NOT_CEDIS : amount ? null : NO_AMOUNT,
             closed: closedAs(['CANCELLED_CUSTOMER', 'CANCELLED_BUSINESS'].includes(row.status) && !direct.at && !held, row.cancelReason, row.cancelledAt),
+            issuedAt: row.createdAt,
             rights: ['reservations.manage'], support: { type: 'STAY', id: row.id }, row,
         };
     },
@@ -243,6 +248,7 @@ const SEAT = {
             paid: Boolean(direct || counter || row.escrowId), open: ['PENDING', 'CONFIRMED'].includes(row.status) && !direct && !counter && Boolean(running),
             blocked: row.escrowId ? IN_AZAMAN : row.currency !== 'GHS' ? NOT_CEDIS : amount ? null : NO_AMOUNT,
             closed: closedAs(row.status === 'CANCELLED' && !direct && !counter, row.cancelReason, row.updatedAt),
+            issuedAt: row.createdAt,
             rights: ['transit.counter.sell', 'transit.trips.manage'], support: { type: 'TRIP', id: row.id }, row,
         };
     },

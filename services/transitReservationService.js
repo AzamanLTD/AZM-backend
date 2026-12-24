@@ -39,6 +39,7 @@
 const settings = require('./orderExpirySettingsService');
 const fares = require('./transitFares');
 const proofs = require('./outsidePayments/record');
+const { addIncome } = require('./outsidePayments/income');
 const { audit } = require('../utils/audit');
 const logger = require('../src/config/logger');
 
@@ -168,6 +169,13 @@ const confirmReservation = async (prisma, {
         const out = await confirmReservationTx(tx, { bookingId, businessProfileId, actorUserId, actorName, paid, how, ipAddress, now });
         // The passenger's own proof, when they sent one, is settled by this.
         if (out.paymentRecorded) {
+            const { bookingRef, currency, amountGhs } = out.booking;
+            if (currency === 'GHS' && amountGhs != null && amountGhs.gt(0)) {
+                await addIncome(tx, {
+                    business: businessProfileId, sourceType: 'SEAT_OUTSIDE', sourceId: out.booking.id, category: 'TRANSIT', amount: amountGhs.toFixed(2),
+                    description: `Coach seats ${bookingRef} paid by ${how}`, metadata: { reference: bookingRef, paymentMethod: how, recordedBy: actorUserId },
+                });
+            }
             await proofs.settledByHand(tx, 'SEAT', out.booking.id, { reviewer: actorUserId, method: ['CASH', 'BANK'].includes(how) ? how : 'MOMO' });
         }
         return out;

@@ -44,6 +44,7 @@ const KINDS = require('./kinds');
 const { bringBack, followReceipt, writeReceipt } = require('./orders');
 const { tellThoseWhoLost } = require('../itemHold');
 const { reviewerIn, mayReview, tell } = require('./people');
+const { issued, shown, fingerprintOf, historyOf } = require('./history');
 
 const { WAITING, PROBLEM, CONFIRMED, REFUND } = record;
 const KIND_NAMES = Object.freeze(Object.keys(KINDS));
@@ -215,7 +216,7 @@ const common = ({ bill, business, payment }) => {
     };
 };
 
-async function customerView(tx, { bill, business, payment }, now) {
+async function customerView(tx, { bill, business, payment }, now, { keep = false } = {}) {
     const base = common({ bill, business, payment });
     const toPay = ['TO_PAY', PROBLEM].includes(base.state) && !bill.closed;
     const why = toPay ? refusal(bill, business, payment) : null;
@@ -223,9 +224,12 @@ async function customerView(tx, { bill, business, payment }, now) {
     const account = owes ? await accountOf(tx, business) : null;
     const nudge = nudgeOf(payment, now);
     const ask = askAzamanOf(bill, payment, now);
+    // `keep`: this is the customer looking, with the bill held.
+    if (keep && account) await shown(tx, { bill, business, revision: account.revision, outlet: payment?.outlet ?? bill.outlet });
     return {
         ...base,
         role: 'PAYER',
+        fingerprint: await fingerprintOf(tx, bill),
         // Shown only while there is something to pay and it can be paid.
         details: account ? { ...account.details, revision: account.revision } : null,
         payAtBusiness: owes && !account,
@@ -288,6 +292,7 @@ async function shopView(tx, { bill, business, payment }, now, { latestOnly = fal
     return {
         ...common({ bill, business, payment }),
         role: 'BUSINESS',
+        fingerprint: await fingerprintOf(tx, bill),
         customer,
         // What must have arrived for the latest proof to settle the bill.
         expected: undecided ? record.expectedOf(bill.amount ?? payment.amount, payment) : null,
@@ -316,7 +321,7 @@ async function read(prisma, who, { kind, id, now = Date.now() }) {
     return prisma.$transaction(async (tx) => {
         const found = await open(tx, { kind, id });
         const { payer } = await sideOf(tx, who, found);
-        return { payment: await (payer ? customerView : shopView)(tx, found, now) };
+        return { payment: payer ? await customerView(tx, found, now, { keep: true }) : await shopView(tx, found, now) };
     }, TX);
 }
 
@@ -360,6 +365,7 @@ async function sendProof(prisma, who, { kind, id, proof, input, files = [], now 
             reject(409, 'DETAILS_CHANGED', 'The business changed its payment details. Do not pay to the earlier ones. If you already did, say so when you send your proof.');
         }
         const outlet = payment?.outlet ?? await outletOf(tx, bill);
+        await issued(tx, { bill, business, outlet });
         const saved = await record.addAttempt(tx, {
             payment, bill, business, outlet, proof, details, due, revision, paidToOldDetails: !tooLate && !current, test: business.isTesting,
             method: account?.details.channel ?? 'MOMO',
@@ -471,15 +477,21 @@ async function picture(prisma, who, { kind, id, number, position }) {
     }, TX);
 }
 
+/** The same for Azaman's operators, whoever the bill belongs to. */
+async function historyForAzaman(prisma, { kind, id }) {
+    return prisma.$transaction(async (tx) => {
+        const bill = KINDS[kind] ? await KINDS[kind].load(tx, id, { lock: false }) : null;
+        if (!bill) missing();
+        return { kind, id, reference: bill.reference, ...await historyOf(tx, bill) };
+    }, TX);
+}
+
 /** Who did what to this payment, for the shop. */
 async function history(prisma, who, { kind, id }) {
     return prisma.$transaction(async (tx) => {
         const found = await open(tx, { kind, id });
         if ((await sideOf(tx, who, found)).payer) missing();
-        return {
-            history: await tx.$queryRaw`SELECT a.actor,u.username,a.action,a.amount::text,a.reason,a.created AS at FROM "ShopPaymentActivity" a
-                LEFT JOIN "User" u ON u.id=a.actor WHERE a."billKind"=${kind} AND a."billId"=${id} ORDER BY a.id`,
-        };
+        return historyOf(tx, found.bill);
     }, TX);
 }
 
@@ -546,5 +558,5 @@ async function announce(app, { what, adapter, bill, business, payment, lost = []
 module.exports = {
     KIND_NAMES, DETAIL_FIELDS, MAX_ATTEMPTS, NUDGE_AFTER, ASK_AZAMAN_AFTER, TEST_NOTICE, TEST_DETAILS,
     REFUND_LONG_AFTER, TX, open, sideOf, customerView, shopView, stale, missing,
-    read, sendProof, review, nudge, picture, history, forBusiness, mine, announce,
+    historyForAzaman, read, sendProof, review, nudge, picture, history, forBusiness, mine, announce,
 };

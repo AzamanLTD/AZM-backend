@@ -277,7 +277,7 @@ run('holding an item (PostgreSQL)', () => {
         expect(await see(ama, order)).toMatchObject({ state: 'REFUNDED', refund: { state: 'RECEIVED' }, next: [], askAzaman: null });
         expect(await queued(Date.now())).toBeUndefined();
         const { history } = (await call(owner, 'get', `${at(order)}/history`)).body;
-        expect(history.map((h) => h.action)).toEqual(['TAKEN_OVER', 'LATE_PROOF_SENT', 'REFUND_OWED', 'REFUND_SENT', 'REFUND_RECEIVED']);
+        expect(history.map((h) => h.action)).toEqual(['TAKEN_OVER', 'ISSUED', 'LATE_PROOF_SENT', 'REFUND_OWED', 'REFUND_SENT', 'REFUND_RECEIVED']);
     });
 
     test('the shop has another one: the order comes back, paid, with its item counted again', async () => {

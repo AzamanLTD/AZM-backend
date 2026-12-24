@@ -9740,8 +9740,15 @@ model ShopPaymentActivity {
   /// Any kind of bill (services/outsidePayments/kinds); orderId stays for orders.
   billKind String? @db.VarChar(16)
   billId String?
+  /// Set by the database: the bill's chain, the place in it, and the fingerprints
+  /// (services/outsidePayments/history). Never written by a client.
+  chain String?
+  place Int?
+  prevHash String? @db.VarChar(64)
+  hash String? @db.VarChar(64)
   @@index([orderId])
   @@index([billKind, billId])
+  @@unique([chain, place])
 }
 /// A bill paid to a business outside Azaman: what is owed, what the business
 /// says it received, and where it stands (services/outsidePayments).

@@ -192,7 +192,7 @@ run('paying a business outside Azaman (PostgreSQL)', () => {
         expect(JSON.stringify(notices)).not.toMatch(/45\.00|40012345678|0240000001/);
         expect(emitted.filter((e) => e.event === 'outside_payment_updated').map((e) => e.payload.state)).toEqual(['WAITING', 'PAID']);
         const { history } = (await call(owner, 'get', `${at('INVOICE', bill)}/history`)).body;
-        expect(history.map((h) => h.action)).toEqual(['PROOF_SENT', 'CONFIRMED']);
+        expect(history.map((h) => h.action)).toEqual(['ISSUED', 'DETAILS_SHOWN', 'PROOF_SENT', 'CONFIRMED']);
         expect((await call(customer, 'get', `${at('INVOICE', bill)}/history`)).status).toBe(404);
     });
 

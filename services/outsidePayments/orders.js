@@ -140,9 +140,9 @@ async function bringBack(tx, bill) {
 
 const readOrder = (tx, id, lock) => (lock
     ? tx.$queryRaw`SELECT id,"businessProfileId" AS business,"customerId" AS buyer,"orderRef",title,"amountGhs"::text AS amount,status::text AS status,
-        currency,"paymentMode","escrowId","productId","cancelReason","cancelledAt","heldUntil" FROM "BusinessOrder" WHERE id=${id} FOR UPDATE`
+        currency,"paymentMode","escrowId","productId","cancelReason","cancelledAt","heldUntil","createdAt" FROM "BusinessOrder" WHERE id=${id} FOR UPDATE`
     : tx.$queryRaw`SELECT id,"businessProfileId" AS business,"customerId" AS buyer,"orderRef",title,"amountGhs"::text AS amount,status::text AS status,
-        currency,"paymentMode","escrowId","productId","cancelReason","cancelledAt","heldUntil" FROM "BusinessOrder" WHERE id=${id}`);
+        currency,"paymentMode","escrowId","productId","cancelReason","cancelledAt","heldUntil","createdAt" FROM "BusinessOrder" WHERE id=${id}`);
 
 async function refusalOf(tx, row, amount) {
     if (row.escrowId || row.paymentMode !== 'DIRECT') return { code: 'PAID_IN_AZAMAN', message: 'This is paid in Azaman, not to the business directly.' };
@@ -168,6 +168,7 @@ const ORDER = {
                 reason: { [TAKEN_OVER]: 'TAKEN', UNPAID_TIMEOUT: 'NOT_PAID_IN_TIME' }[row.cancelReason] ?? 'CANCELLED', at: row.cancelledAt,
             } : null,
             heldUntil: row.heldUntil,
+            issuedAt: row.createdAt,
             // Only the owner and those they named for the branch, as before.
             rights: [], support: { type: 'ORDER', id: row.id }, row,
         };

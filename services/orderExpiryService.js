@@ -21,6 +21,7 @@
 
 const logger = require('../src/config/logger');
 const settings = require('./orderExpirySettingsService');
+const { released } = require('./outsidePayments/history');
 
 const REASON_UNPAID = 'UNPAID_TIMEOUT';
 const REASON_NOT_ACCEPTED = 'NOT_ACCEPTED_TIMEOUT';
@@ -169,6 +170,9 @@ async function sweepUnpaidOrders(prisma, { notificationService = null, io = null
                     data: { status: 'CANCELLED', cancelledAt: now, cancelReason: REASON_UNPAID },
                 });
                 if (claimed.count !== 1) throw new Skip('order no longer awaiting payment');
+                if (order.paymentMode === 'DIRECT' && !order.escrowId) {
+                    await released(tx, { kind: 'ORDER', id: order.id, business: order.businessProfileId, reason: REASON_UNPAID });
+                }
                 if (order.ticketId) {
                     await tx.ticket.updateMany({
                         where: { id: order.ticketId, status: { not: 'CANCELLED' } },

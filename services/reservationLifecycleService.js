@@ -14,6 +14,7 @@ const { isPaidStay, noShowCutoff } = require('./paidStayPolicy');
 const { bookingTerms, cancellationShareBps } = require('./stayPenaltyTerms');
 const { randomUUID } = require('crypto');
 const { keepsBooking } = require('./outsidePayments/record');
+const { released } = require('./outsidePayments/history');
 const {
     _refundBookingEscrowTx,
     _releaseBookingEscrowTx,
@@ -202,12 +203,14 @@ const expirePendingReservation = async (prisma, { reservationId, reason, cutoff 
         } else if (escrow && !['REFUNDED', 'EXPIRED'].includes(escrow.status)) {
             throw fail('ESCROW_ECONOMIC_CONFLICT', `Escrow is already ${escrow.status}.`);
         }
-        return claimReservation(tx, {
+        const freed = await claimReservation(tx, {
             reservationId,
             from: ['PENDING'],
             where: { createdAt: { lte: cutoff } },
             data: { status: target, cancelledAt: new Date(), cancelReason: reason },
         });
+        if (!escrow) await released(tx, { kind: 'STAY', id: reservationId, business: reservation.businessProfileId, reason });
+        return freed;
     });
 };
 
