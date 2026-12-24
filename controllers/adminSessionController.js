@@ -30,8 +30,7 @@ function clearAdminSessionCookie(res) {
 // Browser login bridge for the Admin Portal. The refresh credential is never
 // returned to JavaScript and is stored only in an HttpOnly cookie. Unlike the
 // generic login endpoint, this bridge is deliberately ADMIN-only.
-exports.login = async (req, res) => {
-  const authController = require('./authController');
+const bridge = (signIn, failure) => async (req, res) => {
   let statusCode = 200;
   let payload = null;
   let sent = false;
@@ -43,14 +42,14 @@ exports.login = async (req, res) => {
   };
 
   try {
-    await authController.login(req, internalRes);
+    await signIn(req, internalRes);
   } catch (err) {
     logger.error({ err }, '[admin-session] login bridge error');
     return res.status(500).json({ success: false, message: 'Unable to sign in.' });
   }
 
   if (!sent || statusCode < 200 || statusCode >= 300 || !payload?.success) {
-    return res.status(statusCode || 401).json(payload || { success: false, message: 'Invalid email or password' });
+    return res.status(statusCode || 401).json(payload || { success: false, message: failure });
   }
 
   if (!payload.refreshToken || !payload.accessToken) {
@@ -77,6 +76,17 @@ exports.login = async (req, res) => {
     ...(payload.backupCodesLeft === undefined ? {} : { backupCodesLeft: payload.backupCodesLeft }),
   });
 };
+
+exports.login = bridge((req, res) => require('./authController').login(req, res), 'Invalid email or password');
+
+// Google and Apple, for accounts that already are admins. The same checks as
+// the app's sign-in (ssoController): linking to an account with a password asks
+// for that password, and the authenticator is still asked. It never makes an
+// account, and never links or changes one that is not an admin's.
+exports.sso = bridge((req, res) => {
+  req.ssoAdminOnly = true;
+  return require('./ssoController').ssoLogin(req, res);
+}, 'That sign-in could not be confirmed.');
 
 exports.bootstrap = async (req, res) => {
   const prisma = req.app.get('prisma');

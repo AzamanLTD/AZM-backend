@@ -31,6 +31,7 @@ router.post('/business-session/logout', businessSessionController.logout);
 // ADMIN at the session boundary. This prevents a vendor/customer refresh token
 // from being accepted by an administrative browser session.
 router.post('/admin-session/login', validate(loginSchema, 'authList'), adminSessionController.login);
+router.post('/admin-session/sso', adminSessionController.sso);
 router.post('/admin-session', adminSessionController.bootstrap);
 router.post('/admin-session/logout', adminSessionController.logout);
 

@@ -97,6 +97,11 @@ A wrong password answers `401` whether or not a code was sent.
 `POST /auth/business-session/login` and `POST /auth/admin-session/login` take
 the same body and give the same refusals.
 
+`POST /auth/admin-session/sso` (`{ idToken, provider, password?, totpToken? }`)
+is `/auth/sso` for the admin portal. It opens accounts that already are admins:
+anyone else, with or without an account, gets `403 ADMIN_REQUIRED`, and nothing
+is made or linked. The refresh token stays in the admin cookie.
+
 ### `GET /auth/settings/rates` (public)
 Returns the live oracle snapshot, including the canonical `USDC/GHS`
 retail rate (`liveRetailRate`), settlement/display currency metadata, source,
