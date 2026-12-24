@@ -91,6 +91,12 @@ A wrong password answers `401` whether or not a code was sent.
 `POST /auth/business-session/login` and `POST /auth/admin-session/login` take
 the same body and give the same refusals.
 
+`POST /auth/admin-session/login` and `POST /auth/admin-session` (restore) also
+let in someone with the support right who is not an admin. Their `user` is
+`{ id, username, displayName, role, access: "support" }`, without balances, and
+their access token works on `/support-desk` only: every other route that needs a
+sign-in answers `403 OUT_OF_SCOPE`.
+
 ### `GET /auth/settings/rates` (public)
 Returns the live oracle snapshot, including the canonical `USDC/GHS`
 retail rate (`liveRetailRate`), settlement/display currency metadata, source,
@@ -927,6 +933,98 @@ The report keeps a copy of what was reported; the reported person is not told.
 
 ---
 
+## Support — `/support`
+
+Writing to Azaman from the app. Everyone reads their own conversations only. A
+suspended account may use these routes.
+
+A conversation is `{ id, reference, kind, topic, status, createdAt,
+lastMessageAt, unread, lastMessage: { fromSupport, text, hasImage, at } }`.
+- `reference`: what people quote, like `S-1042`.
+- `kind`: `PROBLEM` or `FEEDBACK`. `topic`: `PAYMENTS`, `ORDER`, `TRIP_OR_STAY`,
+  `ACCOUNT`, `BUSINESS` or `OTHER`.
+- `status`: `NEW` (nobody has answered yet), `OPEN` (the person is owed an
+  answer), `WAITING` (Azaman waits for the person) or `SOLVED`.
+
+A message is `{ id, fromSupport, text, imageUrl, createdAt, seenBySupport }`.
+`seenBySupport` is `null` on Azaman's own messages. Who answered is not said.
+
+`desk` is `{ someoneOn, nextOnAt }`: whether someone is on now and, if not, when
+the next shift starts. `nextOnAt` is `null` when no shift says.
+
+#### `GET /support?cursor=` (auth)
+`{ success, desk, conversations, nextCursor }`, the newest message first, 20 a page.
+
+#### `POST /support` (auth)
+Body: `{ kind, topic, text, sendOnceId, imageUrl?, link?: { type, id } }`.
+- `text`: at most 4000 characters.
+- `sendOnceId`: the client's own id for this form, at most 100 characters. The
+  same id again answers `200` with the conversation already kept.
+- `imageUrl`: a picture already uploaded to Azaman (`POST /chat/upload/image`).
+- `link`: `ORDER`, `STAY`, `TRIP` or `PAYMENT` with the id of one of the
+  person's own; `404 LINK_NOT_FOUND` for anyone else's.
+
+`201` with `{ success, created, conversation, messages, olderCursor, desk }`.
+`429 SUPPORT_LIMIT` after 5 new conversations in a day, or 20 messages in an
+hour or 60 in a day.
+
+#### `GET /support/:id?cursor=` (auth)
+The same answer without `created`; `conversation` also has `link`. Up to 100
+messages, oldest first; `olderCursor` brings the ones before them. Marks the
+answers as read. `404 CONVERSATION_NOT_FOUND` for anyone else's.
+
+#### `POST /support/:id/messages` (auth)
+Body: `{ text, sendOnceId, imageUrl? }`. Answers as opening one does. Writing in
+a solved conversation opens it again.
+
+An answer sends the notification `OPEN_SUPPORT` with `route: "/support/:id"`. Its
+text never quotes the message.
+
+---
+
+## Support desk — `/support-desk`  *(admin portal)*
+
+For people with the support right, signed in to the admin portal, and for admins
+whose role holds `support.desk` (Support Admin, Super Admin and full admins). An
+access token from the app answers `403 SUPPORT_RIGHT_REQUIRED`. Nobody sees a
+conversation they wrote themselves.
+
+New conversations go to the person on now with the fewest unanswered ones. With
+nobody on, they wait and are given out when a shift starts. When someone's time
+on ends, what they have not answered goes back to the queue; what they are
+answering stays with them until they hand it over.
+
+- `GET /support-desk/me`: `{ userId, counts: { mine, waiting }, agent }`. `counts`
+  are unanswered ones. `agent` is the caller as in `people` below, or `null` for
+  an admin without the support right.
+- `PUT /support-desk/me/on` `{ on }`: "I am on now" or "I am off now". Off lasts
+  until the shift being left is over, on for 12 hours outside a shift, and both
+  give way to the timetable after that. `409 NOT_A_SUPPORT_PERSON` for an admin
+  without the support right.
+- `GET /support-desk/people`: `{ people: [{ user, active, on, byHand, onUntil,
+  nextOnAt, unanswered, shifts: [{ id, day, startMinute, endMinute }], givenAt,
+  givenBy }] }`. `day` 0 is Sunday; minutes are Ghana time; a shift that ends at
+  or before its start ends the next day.
+- `GET /support-desk/conversations?view=mine|waiting|all|solved&q=&cursor=`:
+  `waiting` has the longest wait first, the others the newest message first. `q`
+  is a reference, a name or an Azaman ID.
+- `GET /support-desk/conversations/:id?cursor=`: with `person` (public details),
+  `link`, and messages `{ id, from: PERSON|SUPPORT|NOTE, text, imageUrl,
+  createdAt, author, seenByPerson }`. Marks what was shown as seen by support.
+- `POST …/:id/replies` `{ text, sendOnceId, status?: WAITING|SOLVED }`: answers
+  and takes a conversation nobody has. It stays `OPEN` when the person wrote
+  something not yet read.
+- `POST …/:id/notes` `{ text, sendOnceId }`: for staff only.
+- `POST …/:id/hand-over` `{ toUserId }`: to oneself or anyone with the right.
+- `PATCH …/:id/status` `{ status: OPEN|WAITING|SOLVED }`: `409 NEW_MESSAGE` when
+  the person wrote something not yet read; `409 NOT_ANSWERED` for `WAITING`
+  before any answer.
+
+Answering and changing the status answer `409 HELD_BY_ANOTHER` when someone else
+has the conversation. Handing over and status changes are in the audit log.
+
+---
+
 ## Personal P2P chat — Socket.io
 
 The `/friends/chat/*` REST routes have a real-time companion via the
@@ -1439,6 +1537,21 @@ account. Recorded in the audit log. `DEV` changes no permission.
 ### `DELETE /admin/team/:userId/roles/:role` (admin, `users.role_change`)
 Returns `{ success, removed }`; `removed` is `false` when the person did not hold
 the role. Recorded in the audit log when it was removed.
+
+### `/admin/support-people` (admin, `users.role_change`)
+Who may work at the support desk (`/support-desk`) and when. The right opens the
+desk and nothing else, and changes no role. Every change is in the audit log;
+repeating one changes and records nothing.
+- `GET /admin/support-people`: `{ people }`, as `GET /support-desk/people`.
+- `POST /admin/support-people/find` `{ email }` or `{ azamanId }`: `{ person,
+  hasSupportRight }`. Show this person before giving the right.
+- `POST /admin/support-people`, same body: `201` (or `200` when they already have
+  it) with `{ person, given }`. `409 ACCOUNT_NOT_ACTIVE` for a suspended account.
+- `DELETE /admin/support-people/:userId`: `{ removed }`. Their shifts go too, and
+  their unsolved conversations go back to the queue.
+- `POST /admin/support-people/:userId/shifts` `{ day, startMinute, endMinute }`:
+  `{ person, added }`. `400 INVALID_SHIFT`; at most 50 shifts a person.
+- `DELETE /admin/support-people/:userId/shifts/:shiftId`: `{ person, removed }`.
 
 ### `POST /war-room/corporate-purchase` (admin)
 Body: `{ usdcAmount, fiatSentTotal, discountRate, actualMarketRate, screenshotUrl?, purchaseMethod? }`.

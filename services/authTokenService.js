@@ -62,9 +62,11 @@ const REFRESH_EXPIRY_DAYS = parseInt(process.env.JWT_REFRESH_EXPIRY_DAYS || '30'
  * Sign a fresh access token for the given user.
  *
  * @param {{id:number,username:string,role:string,tokenVersion:number}} user
+ * @param {{scope?:string}} [options] scope: the only part of Azaman the token
+ *   works in (middleware/authMiddleware.js protectWith)
  * @returns {string} signed JWT
  */
-function signAccessToken(user) {
+function signAccessToken(user, { scope } = {}) {
     // Phase K review-pass: every callsite should pass an explicit
     // tokenVersion. Defaulting to 0 silently masks programmer error —
     // an updated user fetched without selecting tokenVersion would mint
@@ -86,6 +88,7 @@ function signAccessToken(user) {
             role: user.role,
             tokenVersion: user.tokenVersion,
             typ: 'access',
+            ...(scope ? { scope } : {}),
         },
         JWT_SECRET,
         { expiresIn: ACCESS_EXPIRY }

@@ -161,6 +161,8 @@ function mountRoutes(app, {
     // Blocking a person, and reporting a person or something they posted.
     app.use('/api/blocks', generalLimiter, require('../../routes/blockRoutes'));
     app.use('/api/reports', generalLimiter, require('../../routes/contentReportRoutes'));
+    app.use('/api/support', generalLimiter, require('../../routes/supportRoutes'));
+    app.use('/api/support-desk', generalLimiter, require('../../routes/supportDeskRoutes'));
     app.use('/api/calls', generalLimiter, require('../../routes/callLogRoutes'));
     app.use('/api/messages', generalLimiter, require('../../routes/messageActionRoutes'));
     app.use('/api/webhooks', generalLimiter, require('../../routes/webhookRoutes'));

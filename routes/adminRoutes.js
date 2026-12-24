@@ -120,6 +120,18 @@ router.post('/team/find', requireEffectivePermission('users.role_change'), azama
 router.post('/team/roles', requireEffectivePermission('users.role_change'), azamanTeamController.give);
 router.delete('/team/:userId/roles/:role', requireEffectivePermission('users.role_change'), azamanTeamController.remove);
 
+// ─── SUPPORT PEOPLE ──────────────────────────────────────────────────────────
+// Who may answer at the support desk, and their weekly shifts. The right opens
+// the desk only, but it lets someone speak for Azaman, so it takes the right to
+// change roles.
+const supportPeople = require('../controllers/supportPeopleController');
+router.get('/support-people', requireEffectivePermission('users.role_change'), supportPeople.list);
+router.post('/support-people/find', requireEffectivePermission('users.role_change'), supportPeople.find);
+router.post('/support-people', requireEffectivePermission('users.role_change'), supportPeople.give);
+router.delete('/support-people/:userId', requireEffectivePermission('users.role_change'), supportPeople.remove);
+router.post('/support-people/:userId/shifts', requireEffectivePermission('users.role_change'), supportPeople.addShift);
+router.delete('/support-people/:userId/shifts/:shiftId', requireEffectivePermission('users.role_change'), supportPeople.removeShift);
+
 // ─── KYC MANAGEMENT ──────────────────────────────────────────────────────────
 router.get('/kyc/pending', requireEffectivePermission('users.view'), adminController.getPendingKyc);
 router.post('/kyc/approve', requireEffectivePermission('users.kyc_approve'), validate(approveKycSchema), adminController.approveKyc);
