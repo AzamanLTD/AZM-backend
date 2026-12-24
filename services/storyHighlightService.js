@@ -149,8 +149,8 @@ const getStoryAnalytics = async (prisma, { storyId, userId }) => {
 };
 
 const getBusinessStoryAnalytics = async (prisma, { businessProfileId, userId, dateFrom, dateTo }) => {
-  const biz = await prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { ownerId: true } });
-  if (!biz || biz.ownerId !== userId) throw new Error('Not authorized');
+  const biz = await prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { userId: true } });
+  if (!biz || biz.userId !== userId) throw new Error('Not authorized');
 
   const where = {
     businessProfileId,

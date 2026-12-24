@@ -34,7 +34,7 @@ const logger = require('../src/config/logger');
 const REMINDER_WINDOW_MINS = 60; // send reminder 60 min before departure
 const SWEEP_BUFFER_MINS = 15; // check bookings departing within 60-75 min
 
-const sweepTransitReminders = async (prisma) => {
+const sweepTransitReminders = async (prisma, { notificationService = null } = {}) => {
     const now = new Date();
     const windowStart = new Date(now.getTime() + REMINDER_WINDOW_MINS * 60 * 1000);
     const windowEnd = new Date(now.getTime() + (REMINDER_WINDOW_MINS + SWEEP_BUFFER_MINS) * 60 * 1000);
@@ -82,7 +82,7 @@ const sweepTransitReminders = async (prisma) => {
             // owns the reminder; the Notification is created inside the same
             // transaction, so if it fails the claim rolls back and the next
             // sweep retries cleanly.
-            const claimed = await prisma.$transaction(async (tx) => {
+            const record = await prisma.$transaction(async (tx) => {
                 const claim = await tx.transitBooking.updateMany({
                     where: {
                         id: booking.id,
@@ -90,7 +90,7 @@ const sweepTransitReminders = async (prisma) => {
                     },
                     data: { reminderSentAt: new Date() },
                 });
-                if (claim.count !== 1) return false; // a concurrent sweep won
+                if (claim.count !== 1) return null; // a concurrent sweep won
 
                 // Notification model has no `type`/`metadata` columns and
                 // `MARKETPLACE` is not a NotificationCategory value — the
@@ -100,7 +100,7 @@ const sweepTransitReminders = async (prisma) => {
                 // expects extra fields to travel, and the category falls back
                 // to GENERAL — the same normalization notificationService
                 // applies to unknown categories.
-                await tx.notification.create({
+                return tx.notification.create({
                     data: {
                         userId: booking.customerId,
                         category: 'GENERAL',
@@ -116,12 +116,10 @@ const sweepTransitReminders = async (prisma) => {
                         },
                     }
                 });
-
-                return true;
             });
 
             // Loser of the race: do nothing for this booking.
-            if (!claimed) continue;
+            if (!record) continue;
 
             // ── Post-commit: best-effort real-time push ────────────────────
             // Emitted only after the claim + notification have committed, so
@@ -138,6 +136,12 @@ const sweepTransitReminders = async (prisma) => {
             }
 
             results.sent++;
+
+            // The passenger is usually not in the app an hour before leaving,
+            // so the stored reminder also goes to the phone. The claim is
+            // already committed: a failure here must not count as unsent.
+            await Promise.resolve(notificationService?.announce(record)).catch((err) =>
+                logger.error({ err, bookingId: booking.id }, '[transitReminderWorker] push failed'));
         } catch (err) {
             // Claim rolled back with the notification failure — the booking
             // stays eligible and the next sweep retries.
