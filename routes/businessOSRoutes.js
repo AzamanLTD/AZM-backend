@@ -64,6 +64,7 @@ const stockReservations = require('../services/businessOS/stockReservationServic
 const hotelStaff = require('../services/hotelStaffService');
 const { audit } = require('../utils/audit');
 const { withOwnStars } = require('../services/messageStarService');
+const { withReadMarks } = require('../services/privacyChoices');
 async function getBusinessProfileId(req) {
     if (!req.user?.id) throw new Error('Authentication required.');
     const prisma = getPrisma(req);
@@ -4779,7 +4780,9 @@ router.get('/messages/:conversationId', wrap(async (req, res) => {
         take: 100,
     });
 
-    res.json({ success: true, messages: await withOwnStars(prisma, 'trade', req.user.id, messages) });
+    const other = bizConv.participantAId === req.user.id ? bizConv.participantBId : bizConv.participantAId;
+    const own = await withOwnStars(prisma, 'trade', req.user.id, messages);
+    res.json({ success: true, messages: await withReadMarks(prisma, req.user.id, other, own) });
 }));
 
 // POST /api/business-os/messages/:conversationId/send — send a message

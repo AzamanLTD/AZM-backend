@@ -15,6 +15,7 @@ const milestoneController = require('../controllers/milestoneController');
 const securityLogController = require('../controllers/securityLogController');
 const businessInvoiceController = require('../controllers/businessInvoiceController');
 const notificationChoices = require('../services/notificationChoices');
+const privacyController = require('../controllers/privacyController');
 const authMiddleware = require('../middleware/authMiddleware.js');
 const avatarUpload = require('../middleware/avatarUploadMiddleware.js');
 const { strictLimiter } = require('../middleware/rateLimitMiddleware');
@@ -87,6 +88,11 @@ router.get('/me/security-logs', protect, securityLogController.getSecurityLogs);
 // Customer-facing list of bills sent to this user by businesses.
 // Reachable at GET /api/users/invoices.
 router.get('/invoices', protect, businessInvoiceController.listMyInvoices);
+
+// ─── WHO MAY SEE AND REACH ME ────────────────────────────────────────────────
+// `protect`, not `protectActive`: a restricted account may still protect itself.
+router.get('/me/privacy-choices', protect, privacyController.get);
+router.put('/me/privacy-choices', protect, privacyController.put);
 
 // ─── C-9: User online status for chat top nav ────────────────────────────────
 router.get('/:id/status', protect, userController.getUserStatus);

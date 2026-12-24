@@ -1035,6 +1035,7 @@ model User {
   presencePreference  PresencePreference?
   presenceEvents      PresenceEvent[]
   chatPreferences     ChatPreference[]
+  privacyChoice       PrivacyChoice?
   groupReadCursors    GroupReadCursor[]
   messageStars        MessageStar[]
   blocksMade          UserBlock[]             @relation("UserBlockBlocker")
@@ -4831,6 +4832,29 @@ model UserBlock {
 
   @@unique([blockerId, blockedId])
   @@index([blockedId])
+}
+
+// ── PRIVACY (2026-12-24) ────────────────────────────────────────────────────
+// Who may see and reach a person. No row means the defaults below, which are
+// also in services/privacyChoices.js with the values each field may hold.
+enum PrivacyAudience {
+  EVERYONE
+  FRIENDS_OF_FRIENDS
+  FRIENDS
+  CLOSE_FRIENDS
+  NOBODY
+}
+
+model PrivacyChoice {
+  userId         Int             @id
+  lastSeen       PrivacyAudience @default(FRIENDS)
+  readMarks      Boolean         @default(true)
+  friendRequests PrivacyAudience @default(EVERYONE)
+  groupAdds      PrivacyAudience @default(EVERYONE)
+  stories        PrivacyAudience @default(FRIENDS)
+  updatedAt      DateTime        @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 // ── AZAMAN TEAM (2026-12-24) ────────────────────────────────────────────────

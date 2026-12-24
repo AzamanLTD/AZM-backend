@@ -23,6 +23,7 @@ const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('.
 const { resolveFeeProfile } = require('../services/feeProfileService');
 const { audit } = require('../utils/audit');
 const { withOwnStars } = require('../services/messageStarService');
+const { withReadMarks } = require('../services/privacyChoices');
 
 /**
  * Phase N helper: retrieve the singleton NotificationService from app context.
@@ -819,6 +820,10 @@ exports.getTradeDetails = async (req, res) => {
             include: { messages: { orderBy: { createdAt: 'asc' } } }
         });
 
+        const me = req.user.id;
+        const isParty = trade.userId === me || trade.vendorId === me;
+        const own = await withOwnStars(prisma, 'trade', me, conversation ? conversation.messages : []);
+
         const finalPaymentDetails = (trade.vendorPaymentDetails && Object.keys(trade.vendorPaymentDetails).length > 0)
             ? trade.vendorPaymentDetails
             : trade.vendor.paymentDetails;
@@ -845,7 +850,7 @@ exports.getTradeDetails = async (req, res) => {
             createdAt: trade.createdAt,
             expiresAt: trade.expiresAt,
             selectedTimeframe: trade.selectedTimeframe,
-            messages: await withOwnStars(prisma, 'trade', req.user.id, conversation ? conversation.messages : [])
+            messages: isParty ? await withReadMarks(prisma, me, trade.userId === me ? trade.vendorId : trade.userId, own) : own
         });
     } catch (error) {
         logger.error({ err: error }, 'getTradeDetails error');

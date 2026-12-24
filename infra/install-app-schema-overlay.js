@@ -46,6 +46,7 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20261224190000_authenticator_backup_codes', created: ['AuthenticatorBackupCodes'] },
     { name: '20261224200000_azaman_team_roles', created: ['AzamanTeamRole'] },
     { name: '20261224230000_attempt_limits', created: ['AttemptLimit'] },
+    { name: '20261224230000_privacy_choices', created: ['PrivacyChoice'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.

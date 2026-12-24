@@ -12,9 +12,16 @@
 //   - Only active members are listed. The mark of someone who left stays stored,
 //     so it does not go back if they are added again.
 //
+// Someone who hides read marks (services/privacyChoices.js) still has a stored
+// mark, for their own devices. The group is not told of it, and they are not told
+// of anyone else's.
+//
 // The condition for moving forward is part of the UPDATE itself, so two devices
 // marking at once cannot leave the older position behind.
 // =============================================================================
+
+const logger = require('../src/config/logger');
+const { hidingReadMarks } = require('./privacyChoices');
 
 const isId = (value) => typeof value === 'string' && value.length > 0 && value.length <= 100;
 
@@ -78,6 +85,23 @@ async function advance(prisma, { groupId, userId, message, readAt }) {
     }
 }
 
+const activeMemberIds = async (prisma, groupId) => (await prisma.groupMember.findMany({
+    where: { groupId, removedAt: null }, select: { userId: true },
+})).map((m) => m.userId);
+
+/** Whom to tell that this member read; nobody when it cannot be worked out. */
+async function listeners({ prisma, io, groupId, userId }) {
+    try {
+        const hiding = await hidingReadMarks(prisma, await activeMemberIds(prisma, groupId));
+        if (hiding.has(userId)) return io.to(`user_${userId}`);
+        const room = io.to(`group_${groupId}`);
+        return hiding.size > 0 ? room.except([...hiding].map((id) => `user_${id}`)) : room;
+    } catch (err) {
+        logger.error({ err }, '[groupReads] read mark lookup failed; the group is not told');
+        return null;
+    }
+}
+
 /**
  * Record that a member has read a group up to a message, then tell the group.
  * Nothing is announced unless the mark was stored and moved forward.
@@ -103,7 +127,8 @@ async function markGroupRead({ prisma, io, groupId, userId, messageId }) {
     const moved = await onStorage(() => advance(prisma, { groupId, userId, message, readAt }));
     if (!moved) return false;
 
-    const room = io.to(`group_${groupId}`);
+    const room = await listeners({ prisma, io, groupId, userId });
+    if (!room) return true;
     room.emit('group_messages_read', { groupId, readerUserId: userId, upToMessageId: message.id, readAt });
     room.emit('group_read_cursor_updated', { groupId, userId, lastMessageId: message.id, readAt });
     return true;
@@ -111,19 +136,19 @@ async function markGroupRead({ prisma, io, groupId, userId, messageId }) {
 
 /**
  * The marks of a group's active members, for one of those members. A member
- * who has not marked anything has no row; that is unknown, not "unread".
+ * who has not marked anything has no row; that is unknown, not "unread". Nor
+ * is anyone listed who hides read marks, and a caller who does sees only their own.
  *
  * @returns {Promise<object[]|null>} null when the caller is not an active member
  */
 async function listGroupReads({ prisma, groupId, userId }) {
     if (!isId(groupId) || !(await activeMember(prisma, groupId, userId))) return null;
     if (!prisma.groupReadCursor) throw new GroupReadsUnavailable();
-    const members = await prisma.groupMember.findMany({
-        where: { groupId, removedAt: null },
-        select: { userId: true },
-    });
+    const members = await activeMemberIds(prisma, groupId);
+    const hiding = await hidingReadMarks(prisma, members);
+    const shown = members.filter((id) => id === userId || (!hiding.has(id) && !hiding.has(userId)));
     return onStorage(() => prisma.groupReadCursor.findMany({
-        where: { groupId, userId: { in: members.map((m) => m.userId) } },
+        where: { groupId, userId: { in: shown } },
         orderBy: [{ lastReadMsgAt: 'desc' }, { userId: 'asc' }],
         select: {
             groupId: true,

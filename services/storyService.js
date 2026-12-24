@@ -1,5 +1,6 @@
 const logger = require('../src/config/logger');
 const userBlocks = require('./userBlockService');
+const privacy = require('./privacyChoices');
 const { shareLink } = require('../src/config/shareLinks');
 
 class ProductStoryError extends Error {
@@ -30,10 +31,10 @@ class StoryService {
         });
  
         // Real-time fanout: notify friends so their story rail updates live.
-        // A business's story is public; a personal one is hidden in a block.
+        // A business's story is public; a personal one is hidden in a block and
+        // told only to the friends the author shows it to.
         const friendIds = await this._getFriendIds(authorId);
-        const hidden = linkedBizId ? new Set() : await this._hiddenFrom(authorId);
-        for (const fid of friendIds.filter((id) => !hidden.has(id))) {
+        for (const fid of linkedBizId ? friendIds : await this._mayBeTold(authorId, friendIds)) {
             this.io?.to(`user_${fid}`).emit('new_story', {
                 storyId: story.id, authorId, createdAt: story.createdAt,
             });
@@ -114,13 +115,14 @@ class StoryService {
     }
 
     // The story is already stored when this runs, so a failed lookup must not
-    // fail it: nobody is told live, and the feed applies the block itself.
-    async _hiddenFrom(authorId) {
+    // fail it: nobody is told live, and the feed asks the same again.
+    async _mayBeTold(authorId, friendIds) {
         try {
-            return await userBlocks.hiddenUserIds(this.prisma, authorId);
+            const hidden = await userBlocks.hiddenUserIds(this.prisma, authorId);
+            return (await privacy.storyAudience(this.prisma, authorId, friendIds)).filter((id) => !hidden.has(id));
         } catch (err) {
-            logger.error({ err }, '[storyService] block lookup failed; new_story is not announced');
-            return { has: () => true };
+            logger.error({ err }, '[storyService] audience lookup failed; new_story is not announced');
+            return [];
         }
     }
 
@@ -140,9 +142,13 @@ class StoryService {
     //   3. most recent story first
     async getFeed(viewerId) {
         const allFriendIds = await this._getFriendIds(viewerId);
-        // Neither side of a block sees the other's personal stories. A story a
-        // friend posted for a business is that business's and stays.
-        const hidden = await userBlocks.hiddenUserIds(this.prisma, viewerId);
+        // Neither side of a block sees the other's personal stories, and a
+        // friend may keep theirs from the viewer. A story a friend posted for a
+        // business is that business's and stays.
+        const hidden = new Set([
+            ...await userBlocks.hiddenUserIds(this.prisma, viewerId),
+            ...await privacy.authorsHidingStories(this.prisma, viewerId, allFriendIds),
+        ]);
         const friendIds = allFriendIds.filter((id) => !hidden.has(id));
         const hiddenFriendIds = allFriendIds.filter((id) => hidden.has(id));
         friendIds.push(viewerId);
@@ -210,8 +216,9 @@ class StoryService {
  
     async markViewed(storyId, viewerId) {
         const story = await this.prisma.story.findUnique({ where: { id: parseInt(storyId) }, select: { userId: true, businessProfileId: true } });
-        // A story opened just before the block: the view is neither kept nor told.
-        if (story && !story.businessProfileId && await userBlocks.isBlockedBetween(this.prisma, viewerId, story.userId)) return;
+        // A story opened just before it was hidden: the view is neither kept nor told.
+        if (story && !story.businessProfileId && (await userBlocks.isBlockedBetween(this.prisma, viewerId, story.userId)
+            || !(await privacy.maySeeStories(this.prisma, viewerId, story.userId)))) return;
         await this.prisma.storyView.upsert({
             where: { storyId_viewerId: { storyId: parseInt(storyId), viewerId } },
             update: {},

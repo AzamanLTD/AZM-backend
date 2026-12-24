@@ -31,6 +31,7 @@
 const logger = require('../../src/config/logger');
 const { assertCanContact } = require('../userBlockService');
 const { addTeamBadges } = require('../teamBadgeService');
+const { assertMayAddToGroup } = require('../privacyChoices');
 const { GroupError, GroupErrorCodes } = require('./errors');
 
 class GroupJoinRequestService {
@@ -144,6 +145,7 @@ class GroupJoinRequestService {
         );
       }
       await assertCanContact(this.prisma, proposerId, targetUserId);
+      await assertMayAddToGroup(this.prisma, proposerId, [targetUserId]);
       const existingPending = await this.prisma.groupJoinRequest.findFirst({
         where: { groupId, targetUserId, status: 'PENDING' },
       });
@@ -214,6 +216,9 @@ class GroupJoinRequestService {
     if (request.status !== 'PENDING') {
       return { request, member: null, alreadyResolved: true };
     }
+    // Asked again: a block or a choice made while the request waited holds.
+    await assertCanContact(this.prisma, request.proposerId, request.targetUserId);
+    await assertMayAddToGroup(this.prisma, request.proposerId, [request.targetUserId]);
 
     const { updated, member } = await this.prisma.$transaction(async (tx) => {
       const member = await tx.groupMember.upsert({
@@ -312,6 +317,7 @@ class GroupJoinRequestService {
       );
     }
     await assertCanContact(this.prisma, adminId, tId);
+    await assertMayAddToGroup(this.prisma, adminId, [tId]);
 
     // Quota gate: usage must be below resolveAddQuota(admin.azmBalance).
     const { used, quota } = await this.getAddQuota(groupId, adminId);
