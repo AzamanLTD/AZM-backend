@@ -1279,6 +1279,78 @@ audit row (failure is logged but does not fail the password change).
 The audit row surfaces in **Account Activity** via
 `GET /users/me/security-logs`.
 
+### Signed-in devices
+
+An access token carries `sid`, the handle of the device it was issued to (a
+hash of its refresh token, never the token). That is how the server knows which
+device is asking; clients send nothing extra. A handle changes when its device
+refreshes, so load the list when it is shown and do not store handles.
+
+#### `GET /security/sessions` (auth)
+```json
+{ "success": true, "count": 2, "currentKnown": true,
+  "sessions": [{ "id": "<handle>", "device": "Chrome on Windows", "userAgent": "...",
+                 "ipAddress": "...", "ip": "...", "createdAt": "...", "expiresAt": "...",
+                 "isCurrent": true }] }
+```
+- `createdAt` is when the device last renewed its sign-in, which it does about
+  every 15 minutes while in use. Show it as "last active", not "signed in on".
+- `currentKnown: false` means no row could be marked: the access token is older
+  than this feature. Refresh once and load the list again.
+- `device` is a guess from the user agent. The app's own agent names no phone
+  type today, so an Android phone is listed as "iOS App".
+- `userAgent` and `ipAddress` can be `null`: show "—".
+
+#### `POST /security/sessions/revoke-others` (auth)
+"Sign out everywhere else." No body. Ends every other device at once (refresh
+tokens, access tokens and live connections) and keeps the one asking.
+```json
+{ "success": true, "revokedCount": 2, "accessToken": "...", "token": "..." }
+```
+- Store `accessToken` in place of the old one, which has stopped working. The
+  refresh token does not change. A client that ignores the new token gets
+  `401 TOKEN_STALE` on its next request and refreshes as usual.
+- `409 DEVICE_UNKNOWN`: this device could not be recognised and **nothing was
+  signed out**. Refresh and try once more.
+
+#### `POST /security/sessions/:id/revoke` (auth)
+Signs out one device by its handle, at once. The person's other devices get
+`401 TOKEN_STALE` once and refresh. `404` when the handle is no longer in the
+list: the device refreshed or was signed out meanwhile, so load the list again.
+
+#### `POST /security/sessions/revoke-all` (auth)
+Signs out every device, this one included.
+
+### Download my data
+
+#### `GET /security/data-export/file` (auth)
+The whole of a person's data as one JSON file, sent as it is read:
+`Content-Disposition: attachment; filename="azaman-data-YYYY-MM-DD.json"`,
+no `Content-Length`. At most 3 requests a minute. Save it to a file; do not hold
+it in memory.
+
+- **The file is whole only if it ends with `"complete": true`.** If a read
+  fails part of the way, the connection is broken: treat that as a failed
+  download, delete what arrived and offer to try again.
+- It opens with `exportedAt`, `notIncluded` (plain sentences on what is not in
+  it and where to find it) and `account`. Every other key is a list, `[]` when
+  there is nothing: messages, orders, bookings, bills, payments, savings, Susu,
+  devices, settings and the rest. `services/dataExport/dataPlan.js` is the full
+  table of lists and columns. A list has no limit and is not in date order; rows
+  carry their own dates.
+- Other people appear by username only. Two-sided chats hold both sides; of a
+  group only what this person wrote. Deleted and disappeared messages are not
+  in it.
+- The owner gets a `SECURITY_ACCOUNT` notification once the file was sent.
+- `429 EXPORT_RUNNING`: a file for this person is already being sent.
+- `404` and `500` are ordinary JSON answers and come before any of the file.
+
+#### `GET /security/data-export?limit=` (auth)
+The summary older apps read: at most 500 rows of each list (100 by default),
+without messages, orders or bookings. A trade shows only this person's own
+payment details, and a transaction no longer carries `payerMsisdn`,
+`initiatedByUserId` or `metadata`.
+
 ---
 
 ## KYC — `/kyc`
