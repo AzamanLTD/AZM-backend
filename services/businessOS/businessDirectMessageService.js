@@ -500,7 +500,7 @@ class BusinessDirectMessageService {
             },
             select: {
                 lastMessageAt: true, lastMessagePreview: true,
-                businessProfile: { select: { id: true, businessName: true, logoUrl: true, isSuspended: true } },
+                businessProfile: { select: { id: true, businessName: true, isTesting: true, logoUrl: true, isSuspended: true } },
             },
             orderBy: [{ lastMessageAt: 'desc' }, { id: 'desc' }],
             take: 50,

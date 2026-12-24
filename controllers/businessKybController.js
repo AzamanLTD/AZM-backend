@@ -26,10 +26,20 @@ const VALID_KYB_DOC_TYPES = new Set([
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
+const { isTesting, isAdminLookingIn } = require('../services/testingBusiness');
+
+// One of Azaman's own testing businesses is never verified, so nothing is
+// submitted, reviewed or approved for it.
+const TESTING_REFUSAL = Object.freeze({
+    success: false,
+    code: 'TESTING_BUSINESS_NOT_VERIFIED',
+    message: 'This is a testing business. It works without verification and can never be verified.',
+});
+
 /** Load the BusinessProfile owned by the calling user (null if none). */
 async function _ownedProfile(prisma, userId) {
     return require('../services/ownedBusiness').findOwnedBusiness(prisma, userId, {
-        select: { id: true, businessName: true, kybStatus: true },
+        select: { id: true, businessName: true, kybStatus: true, isTesting: true },
     });
 }
 
@@ -40,10 +50,14 @@ exports.submitKybDocuments = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const userId = req.user.id;
+        // An admin working in a testing business: the papers would otherwise
+        // be filed for the admin's own business.
+        if (req.adminBusinessScope && !isAdminLookingIn(req)) return res.status(409).json(TESTING_REFUSAL);
         const profile = await _ownedProfile(prisma, userId);
         if (!profile) {
             return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
         }
+        if (isTesting(profile)) return res.status(409).json(TESTING_REFUSAL);
         if (profile.kybStatus === 'VERIFIED') {
             return res.status(400).json({ success: false, message: 'KYB already approved.' });
         }
@@ -160,7 +174,7 @@ exports.getKybQueue = async (req, res) => {
         const cursor = req.query.cursor;
 
         const rows = await prisma.businessProfile.findMany({
-            where: { kybStatus: status },
+            where: { kybStatus: status, isTesting: false },
             take: take + 1,
             orderBy: { updatedAt: 'asc' },
             include: {
@@ -195,11 +209,12 @@ exports.reviewKybDocument = async (req, res) => {
 
         const existing = await prisma.businessVerificationDocument.findUnique({
             where: { id: documentId },
-            select: { id: true }
+            select: { id: true, businessProfile: { select: { isTesting: true } } }
         });
         if (!existing) {
             return res.status(404).json({ success: false, message: 'Document not found.' });
         }
+        if (isTesting(existing.businessProfile)) return res.status(409).json(TESTING_REFUSAL);
 
         const document = await prisma.businessVerificationDocument.update({
             where: { id: documentId },
@@ -233,6 +248,8 @@ exports.approveBusinessKyb = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Business not found.' });
         }
 
+        if (isTesting(profile)) return res.status(409).json(TESTING_REFUSAL);
+
         const unresolved = profile.verificationDocuments.filter(
             (d) => d.status === 'PENDING' || d.status === 'REJECTED'
         );
@@ -245,7 +262,8 @@ exports.approveBusinessKyb = async (req, res) => {
         }
 
         const updated = await prisma.businessProfile.update({
-            where: { id: profile.id },
+            // Not one marked as testing while this was being reviewed.
+            where: { id: profile.id, isTesting: false },
             data: { kybStatus: 'VERIFIED', isVerified: true, verifiedAt: new Date() }
         });
 

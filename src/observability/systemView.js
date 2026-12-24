@@ -10,6 +10,7 @@
 const logger = require('../config/logger');
 const operations = require('./operations');
 const { cached, limited } = require('./cachedRead');
+const { OF_REAL_BUSINESS } = require('../../services/testingBusiness');
 const { listProviders } = require('./providers');
 
 const DAY = 86_400_000;
@@ -78,9 +79,9 @@ function connected(io, bridge) {
 }
 
 const COUNTS = [
-    { key: 'orders', label: 'Orders', model: 'businessOrder', about: 'Every order started, including those still waiting for payment. Dine-in tables are not in this count.' },
-    { key: 'bookings', label: 'Bookings', model: 'reservation', about: 'Stays and table or service bookings made.' },
-    { key: 'rides', label: 'Rides', model: 'transitBooking', about: 'Rides and trips booked.' },
+    { key: 'orders', label: 'Orders', model: 'businessOrder', where: OF_REAL_BUSINESS, about: 'Every order started, including those still waiting for payment. Dine-in tables and testing businesses are not in this count.' },
+    { key: 'bookings', label: 'Bookings', model: 'reservation', where: OF_REAL_BUSINESS, about: 'Stays and table or service bookings made. Testing businesses are not in this count.' },
+    { key: 'rides', label: 'Rides', model: 'transitBooking', where: OF_REAL_BUSINESS, about: 'Rides and trips booked. Testing businesses are not in this count.' },
     { key: 'chats', label: 'Chat messages', model: 'directMessage', about: 'Messages between two people. Group messages are not in this count. What was said is never read.' },
     { key: 'signUps', label: 'Sign-ups', model: 'user', about: 'New accounts.' },
 ];
@@ -91,11 +92,11 @@ async function activity(prisma) {
     const start = now - (now % DAY);
     const items = [];
     // One after another, so an open admin page never takes more than one connection.
-    for (const { key, label, model, about } of COUNTS) {
+    for (const { key, label, model, where, about } of COUNTS) {
         const read = await part(`activity.${key}`, 'The count took too long or could not be read.', async () => {
             const [today, yesterday] = await limited(prisma, [
-                prisma[model].count({ where: { createdAt: { gte: new Date(start) } } }),
-                prisma[model].count({ where: { createdAt: { gte: new Date(start - DAY), lt: new Date(now - DAY) } } }),
+                prisma[model].count({ where: { ...where, createdAt: { gte: new Date(start) } } }),
+                prisma[model].count({ where: { ...where, createdAt: { gte: new Date(start - DAY), lt: new Date(now - DAY) } } }),
             ]);
             return { today, yesterday };
         });

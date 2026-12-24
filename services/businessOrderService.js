@@ -5,6 +5,7 @@ const { randomBytes } = require('crypto');
 const { Prisma } = require('@prisma/client');
 const { OrderCurrencyError, CODES: CURRENCY_CODES, readOrderAmount } = require('../src/lib/businessOrderCurrency');
 const { excludingTillOrders } = require('../src/lib/tillOrder');
+const { testingTag } = require('./testingBusiness');
 // Native-GHS pricing authority: a cedi order is priced from the merchant's own
 // confirmed price row, never from a client number and never from a conversion.
 const { resolveEffectiveGhsPrice, BusinessPriceError } = require('./businessPriceService');
@@ -348,9 +349,11 @@ const listOrdersForCustomer = async (prisma, { customerId, status, limit, cursor
     const boundary = await _cursorBoundary(prisma, cursor, scope);
     const where = { ...scope };
     if (boundary) where.AND = [{ OR: [{ createdAt: { lt: boundary.createdAt } }, { createdAt: boundary.createdAt, id: { lt: boundary.id } }] }];
-    const rows = await prisma.businessOrder.findMany({ where, take: take + 1, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], include: ORDER_INCLUDE });
+    const rows = await prisma.businessOrder.findMany({ where, take: take + 1, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], include: { ...ORDER_INCLUDE, businessProfile: { select: { isTesting: true } } } });
     const hasMore = rows.length > take;
-    const orders = hasMore ? rows.slice(0, take) : rows;
+    // An order at one of Azaman's testing businesses says so (testingTag).
+    const orders = (hasMore ? rows.slice(0, take) : rows)
+        .map(({ businessProfile, ...order }) => ({ ...order, ...testingTag(businessProfile) }));
     return { orders, hasMore, nextCursor: hasMore ? orders[orders.length - 1].id : null };
 };
 

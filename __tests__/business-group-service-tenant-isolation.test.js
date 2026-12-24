@@ -43,7 +43,7 @@ describe('BusinessGroupService tenant isolation', () => {
 
     expect(prisma.businessProfile.findMany).toHaveBeenCalledWith({
       where: { groupId: 'group-101', userId: 101 },
-      select: { id: true, businessName: true, category: true, address: true,
+      select: { id: true, businessName: true, isTesting: true, category: true, address: true,
                 totalVolume: true, totalEscrows: true, completedEscrows: true,
                 averageRating: true, reviewCount: true },
     });

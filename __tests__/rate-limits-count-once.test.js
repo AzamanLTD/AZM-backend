@@ -50,6 +50,10 @@ for (const mod of ROUTE_MODULES) jest.doMock(path.join(ROOT, 'routes', mod), () 
 jest.doMock(path.join(ROOT, 'middleware', 'authMiddleware'), () => ({ protect: pass, protectActive: pass, adminOnly: pass }));
 jest.doMock(path.join(ROOT, 'services', 'productMedia'), () => ({ requireProductPhotoUploader: pass, isAllowedPhotoMime: () => true }));
 
+// Whose business a money request is for is read before its handler
+// (middleware/testingBusinessMoney): here every row is absent.
+const EMPTY_DB = new Proxy({}, { get: (_, model) => (typeof model === 'string' && model !== 'then' ? { findUnique: async () => null, findFirst: async () => null } : undefined) });
+
 // The limiter contract covers retained handlers even while Phase 1 refuses
 // those requests before they reach a limiter. Exercise both registry modes.
 function buildRegistry({ launch = false } = {}) {
@@ -61,7 +65,7 @@ function buildRegistry({ launch = false } = {}) {
         const registry = require('../src/routes/index');
         const app = express();
         app.set('trust proxy', 1); // as server.js: the address is the one the proxy saw
-        app.set('prisma', {});
+        app.set('prisma', EMPTY_DB);
         app.use(express.json());
         registry.mountRoutes(app, limiters);
         app.use((req, res) => res.status(200).json({ ok: true }));

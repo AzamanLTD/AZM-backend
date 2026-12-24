@@ -127,13 +127,22 @@ describe('public menu', () => {
 describe('section writes', () => {
     test('createSection refuses an unreadable serving time', async () => {
         const prisma = {
-            businessProfile: { findUnique: jest.fn().mockResolvedValue({ id: 'biz-1' }) },
+            // A testing business: the only kind an admin may name and change.
+            businessProfile: {
+                findUnique: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 7, isTesting: true }),
+                findFirst: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 7, isTesting: true }),
+            },
+            user: { findUnique: jest.fn().mockResolvedValue({ id: 1, role: 'ADMIN' }) },
+            adminRoleAssignment: { findUnique: jest.fn().mockResolvedValue(null) },
+            auditLog: { create: jest.fn().mockResolvedValue({}) },
             catalogSection: { create: jest.fn() },
         };
         const r = res();
         await controller.createSection({
             app: { get: () => prisma },
-            user: { role: 'ADMIN' },
+            method: 'POST',
+            headers: {},
+            user: { id: 1, role: 'ADMIN' },
             body: { businessProfileId: 'biz-1', name: 'Breakfast', availableFrom: '6am' },
         }, r);
         expect(r.status).toHaveBeenCalledWith(400);

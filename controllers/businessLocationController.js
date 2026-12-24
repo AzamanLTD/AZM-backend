@@ -101,6 +101,7 @@ exports.searchNearby = async (req, res) => {
     const result = await locationSvc.searchNearby(prisma, {
       lat: latF, lng: lngF, radiusKm,
       category, q, verified: verified === "true",
+      includeTesting: req.query.includeTesting === "true",
       limit, page,
     });
     return res.json({ success: true, ...result });

@@ -3,6 +3,7 @@ const logger = require('../src/config/logger');
 const { getReadPrisma } = require('../src/config/readReplica');
 const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 const { audit } = require('../utils/audit');
+const { REAL_BUSINESS, OF_REAL_BUSINESS } = require('../services/testingBusiness');
 const { Prisma } = require('@prisma/client');
 const ledger = require('../services/ledgerService');
 const restrictedObligations = require('../services/restrictedObligationService');
@@ -905,13 +906,15 @@ exports.getPlatformStats = async (req, res) => {
             // Disputed escrows — escalated, awaiting/under admin ruling
             prisma.smartEscrow.count({ where: { status: { in: ['DISPUTED', 'ADMIN_REVIEW'] } } }),
             // Businesses awaiting KYB review
-            prisma.businessProfile.count({ where: { kybStatus: 'PENDING' } }),
+            // (Azaman's own testing businesses are in none of these totals. The
+            // escrow counts above need no filter: one can hold no escrow.)
+            prisma.businessProfile.count({ where: { kybStatus: 'PENDING', ...REAL_BUSINESS } }),
             // Discovery Sprint (2026-06-20): live invoices (sent or paid)
-            prisma.businessInvoice.count({ where: { status: { in: ['SENT', 'PAID'] } } }),
+            prisma.businessInvoice.count({ where: { status: { in: ['SENT', 'PAID'] }, ...OF_REAL_BUSINESS } }),
             // Invoices paid today
-            prisma.businessInvoice.count({ where: { status: 'PAID', paidAt: { gte: today } } }),
+            prisma.businessInvoice.count({ where: { status: 'PAID', paidAt: { gte: today }, ...OF_REAL_BUSINESS } }),
             // Active branch locations
-            prisma.businessLocation.count({ where: { isActive: true } })
+            prisma.businessLocation.count({ where: { isActive: true, ...OF_REAL_BUSINESS } })
         ]);
 
         const totalFiatVolume = volumeAllTime._sum.amountFiat || 0;

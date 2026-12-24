@@ -20,16 +20,18 @@
 // (x-admin-business-id, validated by adminBusinessScope into
 // req.adminBusinessScope) is then answered as requirePermission answers them:
 // the business must exist, and the admin's effective role decides
-// (authorizeAdminImpersonation): full access holds every right; a read-only
-// admin role may read (permissions []) and is refused any change. A bare user
+// (authorizeAdminImpersonation): an admin looks at any business and changes
+// nothing, except in one of Azaman's own testing businesses, where a holder
+// of business.manage acts as its owner would. A bare user
 // object (no request) never carries an admin scope. A non-admin sending the
 // header gets nothing from it: adminBusinessScope sets no scope for them, and
 // a scope is honoured here only for an ADMIN.
 // =============================================================================
 
 const logger = require('../src/config/logger');
-const { resolveBusinessContext, resolvePermissions, authorizeAdminImpersonation } = require('../middleware/requirePermission');
+const { resolveBusinessContext, resolvePermissions, authorizeAdminImpersonation, recordAdminAct } = require('../middleware/requirePermission');
 const { requestedBusinessIdOf } = require('./businessSelection');
+const { isAdminLookingIn } = require('./testingBusiness');
 
 const has = (permissions, keys) => Boolean(permissions && (permissions.includes('*')
     || (keys || []).some((k) => permissions.includes(k))));
@@ -43,7 +45,7 @@ const callerOf = (who) => (isRequest(who)
     : { user: who, scope: null, method: null, path: null, requestedBusinessId: null });
 
 // An admin scoped to a business: the same checks requirePermission makes.
-const resolveAdminActor = async (prisma, user, scope, method, path, anyOf) => {
+const resolveAdminActor = async (prisma, user, scope, method, path, anyOf, req) => {
     const context = await resolveBusinessContext(prisma, user, {
         adminScoped: true,
         adminScopedBusinessId: scope.businessProfileId,
@@ -54,7 +56,7 @@ const resolveAdminActor = async (prisma, user, scope, method, path, anyOf) => {
         select: { id: true, userId: true },
     });
     if (!business) return null;
-    const decision = await authorizeAdminImpersonation(prisma, user, method);
+    const decision = await authorizeAdminImpersonation(prisma, user, method, context);
     if (!decision.ok) {
         if (decision.status === 503) {
             throw Object.assign(new Error(decision.body.message), { status: 503, statusCode: 503 });
@@ -74,6 +76,7 @@ const resolveAdminActor = async (prisma, user, scope, method, path, anyOf) => {
             path,
             permission: anyOf,
         }, '[businessActor] admin impersonation mutation');
+        await recordAdminAct(prisma, req, { user, businessProfileId: business.id, effectiveRole: decision.effectiveRole, method, path });
     }
     return {
         businessProfileId: business.id,
@@ -85,11 +88,36 @@ const resolveAdminActor = async (prisma, user, scope, method, path, anyOf) => {
     };
 };
 
+/**
+ * An admin who names a business in the request itself (a body field) instead
+ * of by the scope header: the same rule and the same audit row. null when
+ * the business does not exist or the rule refuses.
+ */
+const resolveAdminNamedBusiness = (prisma, req, businessProfileId, { anyOf = [] } = {}) =>
+    resolveAdminActor(prisma, req.user, { businessProfileId: String(businessProfileId) }, req.method, req.originalUrl, anyOf, req);
+
+/**
+ * The owner's user id, for an admin working in one of Azaman's own testing
+ * businesses with every right, and null for everyone else. For the few pages
+ * that ask "are you the owner?" by user id and not by a right. The one rule
+ * decides (authorizeAdminImpersonation) and a change is audited under the
+ * admin's own name. With `businessProfileId`, only for that business.
+ */
+const testingOwnerId = async (prisma, req, businessProfileId = null) => {
+    const scope = req.adminBusinessScope;
+    if (!scope || isAdminLookingIn(req)) return null;
+    if (businessProfileId !== null && String(businessProfileId) !== scope.businessProfileId) return null;
+    const actor = await resolveBusinessActor(prisma, req);
+    return actor && actor.isAdmin && actor.permissions.includes('*') ? actor.ownerUserId : null;
+};
+
+const ADMIN_LOOK_ONLY = 'An admin can view this business but not change it. Nothing was changed.';
+
 const resolveBusinessActor = async (prisma, who, { anyOf = [] } = {}) => {
     const { user, scope, method, path, requestedBusinessId } = callerOf(who);
     if (!user || !user.id) return null;
     if (scope && scope.businessProfileId && String(user.role || '').toUpperCase() === 'ADMIN') {
-        return resolveAdminActor(prisma, user, scope, method, path, anyOf);
+        return resolveAdminActor(prisma, user, scope, method, path, anyOf, who);
     }
     const context = await resolveBusinessContext(prisma, user, { requestedBusinessId });
     if (!context || !context.businessProfileId) return null;
@@ -127,4 +155,4 @@ const actorProfile = async (prisma, who, anyOf = [], select = undefined) => {
     return profile ? Object.assign(profile, { _actor: actor }) : null;
 };
 
-module.exports = { resolveBusinessActor, actorProfile, hasPermission: has };
+module.exports = { resolveBusinessActor, resolveAdminNamedBusiness, testingOwnerId, ADMIN_LOOK_ONLY, actorProfile, hasPermission: has };

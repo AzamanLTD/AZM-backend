@@ -13,12 +13,18 @@ const { normalizeWindowValue } = require('../services/menuAvailabilityService');
  * Resolve which BusinessProfile a write should target.
  * - Normal users: always their own profile (unchanged behavior/security).
  * - ADMIN role only: may pass an explicit `businessProfileId` in the body to
- *   manage/seed another business's catalogue (oversight/support use, same
- *   trust tier as the existing admin suspend/KYB routes).
+ *   fill the catalogue of one of Azaman's own testing businesses. For any
+ *   other business an admin only looks (services/businessActor).
  */
 async function _resolveTargetProfile(prisma, req) {
     if (req.user.role === 'ADMIN' && req.body.businessProfileId) {
-        return prisma.businessProfile.findUnique({ where: { id: req.body.businessProfileId } });
+        const profile = await prisma.businessProfile.findUnique({ where: { id: String(req.body.businessProfileId) } });
+        if (!profile) return null;
+        const { resolveAdminNamedBusiness, ADMIN_LOOK_ONLY } = require('../services/businessActor');
+        if (!(await resolveAdminNamedBusiness(prisma, req, profile.id, { anyOf: SECTION_WORK }))) {
+            throw Object.assign(new Error(ADMIN_LOOK_ONLY), { status: 403, code: 'ADMIN_IMPERSONATION_FORBIDDEN' });
+        }
+        return profile;
     }
     const { actorProfile } = require('../services/businessActor');
     return actorProfile(prisma, req, SECTION_WORK);
@@ -58,6 +64,7 @@ exports.createSection = async (req, res) => {
         });
         return res.status(201).json({ success: true, section });
     } catch (err) {
+        if (err.status === 403) return res.status(403).json({ success: false, code: err.code, message: err.message });
         logger.error({ err: err }, '[createSection]');
         return res.status(500).json({ success: false, message: err.message });
     }

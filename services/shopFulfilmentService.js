@@ -38,6 +38,7 @@ const { excludingTillOrders } = require('../src/lib/tillOrder');
 const liveChannels = require('../src/sockets/liveChannels');
 const { emitBusinessOrder, EVENTS } = liveChannels;
 const logger = require('../src/config/logger');
+const { isTesting, testingTag } = require('./testingBusiness');
 
 const FULFILMENTS = Object.freeze(['PICKUP', 'DELIVERY']);
 const STAGES = Object.freeze(['ACCEPTED', 'PACKED', 'READY', 'OUT_FOR_DELIVERY', 'HANDED_OVER']);
@@ -176,6 +177,7 @@ const ORDER_SELECT = Object.freeze({
     createdAt: true,
     items: { select: { id: true, name: true, quantity: true, productId: true, unitPriceGhs: true, lineTotalGhs: true } },
     customer: { select: { id: true, displayName: true } },
+    businessProfile: { select: { isTesting: true } },
 });
 
 function staffView(order) {
@@ -185,7 +187,8 @@ function staffView(order) {
         title: order.title,
         status: order.status,
         payment: paymentOf(order),
-        externalReceiptRequired: order.currency === 'GHS' && paysAtStore(order),
+        // A testing business is never paid, so nothing has to be confirmed.
+        externalReceiptRequired: order.currency === 'GHS' && paysAtStore(order) && !isTesting(order.businessProfile),
         fulfilment: fulfilmentOf(order),
         stage: order.shopStage || null,
         stageAt: order.shopStageAt || null,
@@ -217,10 +220,10 @@ const cediText = (value) => (value == null ? null : new Prisma.Decimal(String(va
  * chose one, and no colour is substituted. Nothing else of the profile goes out.
  */
 function storeOf(profile) {
-    return { id: profile.id, name: profile.businessName, accentColor: profile.adAccentColor || null };
+    return { id: profile.id, name: profile.businessName, accentColor: profile.adAccentColor || null, ...testingTag(profile) };
 }
 
-const STORE_SELECT = Object.freeze({ id: true, businessName: true, adAccentColor: true });
+const STORE_SELECT = Object.freeze({ id: true, businessName: true, isTesting: true, adAccentColor: true });
 
 function customerView(order) {
     const view = staffView(order);
@@ -476,10 +479,11 @@ async function loadOwnOrder(prisma, businessProfileId, orderId) {
     if (typeof orderId !== 'string' || !orderId || orderId.length > 64) fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
     const order = await prisma.businessOrder.findFirst({
         where: { id: orderId, businessProfileId, ...shopOrders() },
-        select: { ...ORDER_SELECT, businessProfile: { select: { isSuspended: true } } },
+        select: { ...ORDER_SELECT, businessProfile: { select: { isSuspended: true, isTesting: true } } },
     });
     if (!order) fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
     order.isSuspendedStore = Boolean(order.businessProfile?.isSuspended);
+    order.isTestingStore = isTesting(order.businessProfile);
     return order;
 }
 
@@ -610,7 +614,10 @@ async function handOver(prisma, { businessProfileId, orderId, code, collected, a
         const { markDelivered } = require('./businessOrderService');
         await markDelivered(prisma, { orderId: order.id, businessProfileId, deliveryNotes: order.deliveryNotes, extraData: handedOver });
     } else {
-        if (requireExternalReceipt && order.currency === 'GHS') {
+        // A testing business is never paid, so there is no payment to confirm.
+        if (order.isTestingStore) {
+            logger.info({ orderId: order.id }, '[shopFulfilment] test order handed over without a payment');
+        } else if (requireExternalReceipt && order.currency === 'GHS') {
             const receipt = await prisma.shopReceipt.findUnique({
                 where: { orderId: order.id },
                 select: { business: true, buyer: true, version: true, payload: true },
@@ -637,7 +644,7 @@ async function handOver(prisma, { businessProfileId, orderId, code, collected, a
         if (claimed.count === 0) fail(409, 'ORDER_CHANGED', 'This order just changed. Refresh and try again.');
         // Paid at the store and handed over: the order is now a paid one for
         // store rewards (an escrow order is counted when its payment is held).
-        await require('./storeRewards/orderHooks').afterOrderPaid(prisma, order.id);
+        if (!order.isTestingStore) await require('./storeRewards/orderHooks').afterOrderPaid(prisma, order.id);
     }
     const fresh = await loadOwnOrder(prisma, businessProfileId, order.id);
     notify(fresh, EVENTS.SHOP_ORDER_UPDATED);

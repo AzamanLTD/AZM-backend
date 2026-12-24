@@ -52,7 +52,7 @@ exports.adminBusinessScope = async (req, res, next) => {
 
             const business = await prisma.businessProfile.findUnique({
                 where: { id: bizId },
-                select: { id: true, businessName: true, category: true, kybStatus: true },
+                select: { id: true, businessName: true, category: true, kybStatus: true, isTesting: true },
             });
 
             if (business) {

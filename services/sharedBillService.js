@@ -56,6 +56,7 @@ const logger = require('../src/config/logger');
 const { lineKitchenStates } = require('./businessOS/kitchenRoutingService');
 const userBlocks = require('./userBlockService');
 const { addTeamBadges } = require('./teamBadgeService');
+const { testingTag } = require('./testingBusiness');
 
 const SUBJECT_DINE_IN_TAB = 'DINE_IN_TAB';
 const SPLIT_MODES = Object.freeze(['BY_ITEM', 'EVEN', 'CUSTOM']);
@@ -589,7 +590,7 @@ async function buildDineInView(client, tab, { viewerId = null, role = null } = {
         status: tab.status,
         currency: tab.currency || null,
         business: tab.businessProfile
-            ? { id: tab.businessProfile.id, businessName: tab.businessProfile.businessName, logoUrl: tab.businessProfile.logoUrl || null }
+            ? { id: tab.businessProfile.id, businessName: tab.businessProfile.businessName, logoUrl: tab.businessProfile.logoUrl || null, ...testingTag(tab.businessProfile) }
             : null,
         table: tab.table ? { id: tab.table.id, label: tab.table.label } : null,
         viewer: viewerId != null ? {
@@ -672,7 +673,7 @@ const tabForView = (client, tabId) => client.dineInTab.findUnique({
     where: { id: tabId },
     include: {
         items: { orderBy: { addedAt: 'asc' } },
-        businessProfile: { select: { id: true, businessName: true, logoUrl: true, userId: true } },
+        businessProfile: { select: { id: true, businessName: true, isTesting: true, logoUrl: true, userId: true } },
         table: { select: { id: true, label: true } },
         kitchenOrders: {
             select: {
@@ -1344,7 +1345,7 @@ async function receiptFor(client, paymentId) {
         : null;
     const business = await client.businessProfile.findUnique({
         where: { id: p.bill.businessProfileId },
-        select: { id: true, businessName: true, logoUrl: true },
+        select: { id: true, businessName: true, isTesting: true, logoUrl: true },
     });
     const users = await usersById(client, [p.payerId, p.onBehalfOfId, p.bill.ownerId]);
     const total = D(p.bill.totalGhs);
@@ -1359,7 +1360,7 @@ async function receiptFor(client, paymentId) {
         paidFor: personOf(users, p.onBehalfOfId),
         onBehalf: p.payerId !== p.onBehalfOfId,
         billOwner: personOf(users, p.bill.ownerId),
-        business: business ? { id: business.id, businessName: business.businessName, logoUrl: business.logoUrl || null } : null,
+        business: business ? { id: business.id, businessName: business.businessName, logoUrl: business.logoUrl || null, ...testingTag(business) } : null,
         subject: { type: p.bill.subjectType, id: p.bill.subjectId, tableLabel: tab?.table?.label || null },
         breakdown: p.share?.breakdown || null,
         bill: {
@@ -1417,7 +1418,7 @@ async function askFriend(prisma, { tabId, requesterId, friendUserId, shareId = n
         if (await userBlocks.isBlockedBetween(tx, requesterId, friendId)) throw fail(403, userBlocks.REFUSAL.code, userBlocks.REFUSAL.message);
         const business = await tx.businessProfile.findUnique({
             where: { id: bill.businessProfileId },
-            select: { id: true, userId: true, businessName: true, logoUrl: true },
+            select: { id: true, userId: true, businessName: true, isTesting: true, logoUrl: true },
         });
         if (business.userId === friendId) throw fail(409, 'FRIEND_OWNS_BUSINESS', 'This friend owns the restaurant and cannot pay it from their wallet.');
 
@@ -1504,7 +1505,7 @@ async function getRequest(prisma, { requestId, userId }) {
     if (!r || (r.requesterId !== userId && r.payerId !== userId)) throw fail(404, 'REQUEST_NOT_FOUND', 'This request was not found.');
     const bill = await prisma.sharedBill.findUnique({ where: { id: r.billId } });
     const share = await prisma.sharedBillShare.findUnique({ where: { id: r.shareId } });
-    const business = await prisma.businessProfile.findUnique({ where: { id: bill.businessProfileId }, select: { id: true, businessName: true, logoUrl: true } });
+    const business = await prisma.businessProfile.findUnique({ where: { id: bill.businessProfileId }, select: { id: true, businessName: true, isTesting: true, logoUrl: true } });
     const tab = bill.subjectType === SUBJECT_DINE_IN_TAB
         ? await prisma.dineInTab.findUnique({ where: { id: bill.subjectId }, select: { status: true, table: { select: { label: true } } } })
         : null;
@@ -1516,7 +1517,7 @@ async function getRequest(prisma, { requestId, userId }) {
         ...requestView(r, users),
         wholeBill: Boolean(share) && D(share.amountGhs).eq(D(bill.totalGhs)) && share.userId === bill.ownerId,
         canPay: r.status === 'PENDING' && r.payerId === userId,
-        business: { id: business.id, businessName: business.businessName, logoUrl: business.logoUrl || null },
+        business: { id: business.id, businessName: business.businessName, logoUrl: business.logoUrl || null, ...testingTag(business) },
         tableLabel: tab?.table?.label || null,
         share: share ? { id: share.id, amountGhs: money(share.amountGhs), status: share.status, breakdown: share.breakdown || null } : null,
         bill: { id: bill.id, totalGhs: money(total), paidGhs: money(paid), remainingGhs: money(total.minus(paid)), status: bill.status },

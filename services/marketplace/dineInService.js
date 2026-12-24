@@ -535,7 +535,7 @@ class DineInService {
                 items: true,
                 invoice: true,
                 customer: { select: { id: true, username: true, azamanId: true } },
-                businessProfile: { select: { id: true, businessName: true, logoUrl: true } },
+                businessProfile: { select: { id: true, businessName: true, isTesting: true, logoUrl: true } },
                 // The tab's kitchen tickets, so the tab and the kitchen can be
                 // read side by side: which lines went, and how far each got.
                 kitchenOrders: {
@@ -554,7 +554,7 @@ class DineInService {
         // "customerId IS NULL" (every walk-in tab).
         assertCustomerId(userId);
         const where = { customerId: userId }; if (status) where.status = status;
-        return this.prisma.dineInTab.findMany({ where, include: { items: true, invoice: true, businessProfile: { select: { id: true, businessName: true, logoUrl: true } } }, orderBy: { openedAt: 'desc' } });
+        return this.prisma.dineInTab.findMany({ where, include: { items: true, invoice: true, businessProfile: { select: { id: true, businessName: true, isTesting: true, logoUrl: true } } }, orderBy: { openedAt: 'desc' } });
     }
 }
 

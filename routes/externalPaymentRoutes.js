@@ -156,8 +156,21 @@ router.post('/:id/review', handle(async (db, user, req) => ({
 })));
 
 const shop = require('../services/shopReceipts');
-const shopRoute = fn => handle((db, actor, req, res) =>
-    db.$transaction(tx => fn(tx, actor, req, res)));
+const { testingOwnerId } = require('../services/businessActor');
+// The store's side is its owner or a granted employee, by user id. An admin
+// working in one of Azaman's own testing businesses acts as its owner; any
+// other admin scope changes nothing here.
+const actorFor = async (db, user, req) => {
+    if (!req.adminBusinessScope || !req.params.id) return user;
+    const order = req.path.startsWith('/shop/orders/')
+        ? await db.businessOrder.findUnique({ where: { id: req.params.id }, select: { businessProfileId: true } })
+        : { businessProfileId: req.params.id };
+    return (order && await testingOwnerId(db, req, order.businessProfileId)) ?? user;
+};
+const shopRoute = fn => handle(async (db, user, req, res) => {
+    const actor = await actorFor(db, user, req);
+    return db.$transaction(tx => fn(tx, actor, req, res));
+});
 router.get('/shop/records', shopRoute((tx, user, req) =>
     shop.buyerRecords(tx, user, z.string().min(1).max(128).optional().parse(req.query.cursor))));
 router.get('/shop/business/:id',shopRoute((tx,user,req)=>shop.inbox(tx,user,req.params.id,z.coerce.number().int().min(0).max(100000).parse(req.query.page??0))));

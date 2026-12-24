@@ -70,6 +70,11 @@ async function _resolveTargetProfile(prisma, req) {
             select: { id: true, businessName: true, kybStatus: true }
         });
         if (!profile) throw Object.assign(new Error('businessProfileId not found.'), { status: 404 });
+        // Naming a business gives no more than looking in on it does.
+        const { resolveAdminNamedBusiness, ADMIN_LOOK_ONLY } = require('../services/businessActor');
+        if (!(await resolveAdminNamedBusiness(prisma, req, profile.id, { anyOf: PRODUCT_WORK }))) {
+            throw Object.assign(new Error(ADMIN_LOOK_ONLY), { status: 403, code: 'ADMIN_IMPERSONATION_FORBIDDEN' });
+        }
         return Object.assign(profile, { _asAdmin: true });
     }
     return _ownedProfile(prisma, req, PRODUCT_WORK);

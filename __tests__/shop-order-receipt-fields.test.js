@@ -81,11 +81,11 @@ describe('the customer order read', () => {
         expect(first.items[0].lineTotalGhs).toBe('25.00');
     });
 
-    test('asks the database for the colour and the line prices, and for no other profile column', async () => {
+    test('asks the database for the colour, the testing mark and the line prices, and for no other profile column', async () => {
         const prisma = prismaWith([orderRow()]);
         await service.customerOrder(prisma, { userId: 7, orderId: 'ord-1' });
         const { select } = prisma.businessOrder.findFirst.mock.calls[0][0];
-        expect(select.businessProfile.select).toEqual({ id: true, businessName: true, adAccentColor: true });
+        expect(select.businessProfile.select).toEqual({ id: true, businessName: true, isTesting: true, adAccentColor: true });
         expect(select.items.select.unitPriceGhs).toBe(true);
         expect(select.items.select.lineTotalGhs).toBe(true);
         expect(select.items.select.unitPrice).toBeUndefined();

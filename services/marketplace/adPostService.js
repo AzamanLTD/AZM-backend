@@ -172,7 +172,7 @@ class AdPostService {
             },
             include: {
                 businessProfile: {
-                    select: { id: true, businessName: true, logoUrl: true },
+                    select: { id: true, businessName: true, isTesting: true, logoUrl: true },
                 },
             },
             orderBy: { createdAt: 'desc' },
