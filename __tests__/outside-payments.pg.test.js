@@ -45,14 +45,15 @@ run('paying a business outside Azaman (PostgreSQL)', () => {
         app.use('/api', require('../middleware/testingBusinessMoney').testingBusinessMoney());
         app.use('/api', require('../middleware/phaseOnePayments'));
         app.use('/api/external-payments', require('../routes/externalPaymentRoutes'));
-    });
+    }, 120000);
     afterAll(async () => {
         require('../src/sockets/liveChannels').setLiveIO(null);
-        await clear();
+        // Nothing is left for suites that read every shop.
+        await db.$executeRawUnsafe('TRUNCATE TABLE "User", "BusinessProfile" RESTART IDENTITY CASCADE');
         await db.globalSettings.updateMany({ data: { sharedBillsEnabled: false } });
         await db.$disconnect();
         if (key === undefined) delete process.env.ENCRYPTION_KEY;
-    });
+    }, 120000);
     beforeEach(async () => {
         await clear();
         notices = []; emitted = [];
