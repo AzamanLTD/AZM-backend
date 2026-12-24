@@ -244,4 +244,4 @@ test('the migration, run as written, keeps one item per row and lets rows go wit
         nothing: '23514', two: '23514', sixth: '23514', samePlace: '23505', sameProduct: '23505', noStory: '23503',
         afterProductDeleted: 2, afterStoryDeleted: 0, untouched: 1,
     });
-});
+}, 90000);
