@@ -26,6 +26,8 @@ const express = require('express');
 const logger = require('../src/config/logger');
 const discoveryService = require('../services/marketplace/discoveryService');
 const { browseSubcategories } = require('../services/marketplace/browseSubcategories');
+const signals = require('../services/marketplace/itemSignals');
+const { protectActive } = require('../middleware/banGuardMiddleware');
 
 const router = express.Router();
 
@@ -86,5 +88,32 @@ const answer = (read) => async (req, res) => {
 
 router.get('/subcategories', whenEnabled, answer(async (prisma, req) => (
     { categories: await browseSubcategories(prisma, req.query) })));
+
+// ─── What a person did with things ───────────────────────────────────────────
+// Signed in, behind the same switch (services/marketplace/itemSignals.js).
+//
+//   POST   /signals           { batchId, events: [{ itemId, kind: SEEN | OPENED | ASKED }] }
+//   PUT    /items/:id/save    DELETE takes it back
+//   PUT    /items/:id/hide    DELETE takes it back
+
+const person = [whenEnabled, protectActive]; // signs in first, then refuses a banned person's writes
+const act = (run) => async (req, res) => {
+    try {
+        return res.status(200).json({ success: true, ...await run(req.app.get('prisma'), req) });
+    } catch (err) {
+        if (err instanceof signals.SignalError) {
+            return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        }
+        logger.error({ err }, `[discovery${req.route.path}] error`);
+        return res.status(500).json({ success: false, message: 'Internal server error' });
+    }
+};
+
+router.post('/signals', ...person, act((prisma, req) => signals.recordBatch(prisma, req.user.id, req.body)));
+for (const [name, mark] of [['save', 'savedAt'], ['hide', 'hiddenAt']]) {
+    const set = (on) => act(async (prisma, req) => ({ id: req.params.id, ...await signals.setMark(prisma, req.user.id, req.params.id, mark, on) }));
+    router.put(`/items/:id/${name}`, ...person, set(true));
+    router.delete(`/items/:id/${name}`, ...person, set(false));
+}
 
 module.exports = router;

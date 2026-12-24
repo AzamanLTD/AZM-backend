@@ -69,7 +69,7 @@ const SECTIONS = Object.freeze([
     // ── The account and its settings ─────────────────────────────────────────
     list('devices', 'RefreshToken', mine('userId'), 'userAgent ipAddress createdAt expiresAt revokedAt'),
     list('passkeys', 'WebAuthnCredential', mine('userId'), 'name deviceType createdAt lastUsedAt'),
-    list('privacyChoices', 'PrivacyChoice', mine('userId'), 'lastSeen readMarks friendRequests groupAdds stories updatedAt', { noId: true, whenPresent: true }),
+    list('privacyChoices', 'PrivacyChoice', mine('userId'), 'lastSeen readMarks friendRequests groupAdds stories personalFeed updatedAt', { noId: true, whenPresent: true }),
     list('nearbyChoices', 'PresencePreference', mine('userId'), 'nearbyDiscovery notifications personalisation shareWithVenue consentedAt updatedAt', { noId: true }),
     list('storeRewardChoices', 'StoreRewardPreference', mine('userId'), 'nameInDraw notify updatedAt', { noId: true }),
     list('chatEncryptionDevices', 'E2eeDevice', mine('userId'), 'isActive createdAt'),
@@ -188,6 +188,10 @@ const SECTIONS = Object.freeze([
     list('businessesYouFollow', 'BusinessFollower', mine('customerId'), 'createdAt', { with: { businessProfile: BUSINESS } }),
     list('savedBusinesses', 'BusinessBookmark', mine('customerId'), 'createdAt', { with: { businessProfile: BUSINESS } }),
     list('recommendationAnswers', 'BusinessRecommendationFeedback', mine('userId'), 'feedbackType createdAt', { with: { businessProfile: BUSINESS } }),
+    list('itemsYouLookedAt', 'ItemInterest', mine('userId'),
+        'seenCount openedCount askedCount lastSeenAt lastOpenedAt lastAskedAt savedAt hiddenAt createdAt', {
+            noId: true, whenPresent: true, with: { product: { select: { name: true, businessProfile: BUSINESS } } },
+        }),
     list('loyaltyCards', 'LoyaltyCard', mine('userId'), 'stampsCollected pointsBalance currentTier totalRewardsRedeemed lastStampAt redeemedAt createdAt'),
     list('storeRewards', 'StoreRewardGrant', mine('userId'), 'source faceValueCedi discountCedi status grantedAt expiresAt redeemedAt revokedAt'),
     list('customerRecord', 'CustomerTrustScore', mine('customerId'), 'totalBookings completedBookings noShowCount noShowRate trustLevel lastUpdated'),
@@ -302,6 +306,7 @@ const LEFT_OUT = Object.freeze({
     FinancialOperation: LEDGER, CustodyAccount: LEDGER, CustodyExecution: LEDGER, OnchainSweep: LEDGER, ModelBSettlement: LEDGER,
     JournalEntry: LEDGER, LedgerAccount: LEDGER, LedgerTransaction: LEDGER, RestrictedObligation: LEDGER, OrderBookTrade: LEDGER,
     StoreRewardEvent: 'the history behind rewards that are already listed',
+    ItemSignalBatch: 'random names of messages from the app; what they said is in itemsYouLookedAt',
 
     FraudAssessment: 'a safety check; showing how a person is scored would help fraud',
     ExternalReceivingMethod: 'kept encrypted; shown in the app where the person saved it',

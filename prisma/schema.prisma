@@ -1036,6 +1036,8 @@ model User {
   presenceEvents      PresenceEvent[]
   chatPreferences     ChatPreference[]
   privacyChoice       PrivacyChoice?
+  itemInterests       ItemInterest[]
+  itemSignalBatches   ItemSignalBatch[]
   groupReadCursors    GroupReadCursor[]
   messageStars        MessageStar[]
   blocksMade          UserBlock[]             @relation("UserBlockBlocker")
@@ -3855,6 +3857,7 @@ model BusinessProduct {
   updatedAt      DateTime        @updatedAt
   dineInTabItems DineInTabItem[]
   prices         BusinessPrice[]
+  itemInterests  ItemInterest[]
 
   @@index([businessProfileId])
   @@index([businessProfileId, isActive])
@@ -4908,8 +4911,52 @@ model PrivacyChoice {
   groupAdds      PrivacyAudience @default(EVERYONE)
   stories        PrivacyAudience @default(FRIENDS)
   updatedAt      DateTime        @updatedAt
+  // "Picks for you": may what they look at and buy shape what they are shown?
+  personalFeed   Boolean         @default(true)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ── WHAT A PERSON DID WITH A THING FOR SALE (2026-12-24) ────────────────────
+// One row per person and thing, counted up; never a log of moments. The counts
+// and times are passive (services/marketplace/itemSignals.js) and are not kept
+// for someone who switched PrivacyChoice.personalFeed off. savedAt and hiddenAt
+// are the person's own acts. What they bought is read from their orders.
+model ItemInterest {
+  userId            Int
+  productId         String
+  businessProfileId String
+  seenCount         Int       @default(0)
+  openedCount       Int       @default(0)
+  askedCount        Int       @default(0)
+  lastSeenAt        DateTime?
+  lastOpenedAt      DateTime?
+  lastAskedAt       DateTime?
+  savedAt           DateTime?
+  hiddenAt          DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  user    User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product BusinessProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([userId, productId])
+  @@index([userId, updatedAt(sort: Desc)])
+  @@index([updatedAt])
+  @@index([productId])
+}
+
+// A batch of the above that was already counted, so one sent again is not
+// counted twice. Kept for a few days.
+model ItemSignalBatch {
+  userId    Int
+  batchId   String   @db.VarChar(64)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, batchId])
+  @@index([createdAt])
 }
 
 // ── AZAMAN TEAM (2026-12-24) ────────────────────────────────────────────────

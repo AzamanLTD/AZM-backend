@@ -161,6 +161,12 @@ async function startWorkers(app, {
     if (smsService && typeof smsService.cleanUpCodes === 'function') {
         await register('sms-code-cleanup', '23 * * * *', () => smsService.cleanUpCodes());
     }
+    // What people looked at in Shop and Eat: forget what is old, and what was
+    // counted for people who switched "Picks for you" off. Counts only in the log.
+    await register('item-interest-tidy', '41 3 * * *', async () => {
+        const { old, off } = await require('../../services/marketplace/itemSignals').tidy(prisma);
+        if (old || off) logger.info({ old, off }, '[item-interest] tidied');
+    });
     await register('store-rewards-expiry', '*/15 * * * *', () => storeRewardsWorker._expiryTick());
     await register('store-rewards-draw', '5 * * * *', () => storeRewardsWorker._drawTick());
     await register('store-rewards-reconcile', '*/10 * * * *', () => storeRewardsWorker._reconcileTick());
