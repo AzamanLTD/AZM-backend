@@ -8,6 +8,7 @@
 const logger = require('../src/config/logger');
 const crypto = require('crypto');
 const axios  = require('axios');
+const { ipKeyGenerator } = require('express-rate-limit');
 const providerActivity = require('../src/observability/providerActivity');
 const { AttemptLimitStore } = require('./attemptLimitStore');
 const { SmsCodeStore } = require('./smsCodeStore');
@@ -176,6 +177,9 @@ class SMSService {
                 logger.warn('[SMSService] REDIS_URL not set — OTP codes stored in-process memory (development/test only).');
             }
         }
+        // The daily ceilings on what texts may cost are counted in PostgreSQL even
+        // where the codes live in Redis, so an emptied Redis does not lift them.
+        this._ceilingStore = this._codeStore || (this.isProduction && prisma ? new SmsCodeStore(prisma) : null);
         this.otpStore = new Map(); // development/test fallback only
         this._otpMaxAttempts = Math.max(1, Number(process.env.OTP_MAX_ATTEMPTS || 3));
         this._sendThrottle = new Map(); // development/test throttle state
@@ -184,13 +188,17 @@ class SMSService {
         this._sendMinIntervalMs = 30 * 1000;
         this._sendWindowMs = 60 * 60 * 1000;
         this._sendMaxPerWindow = 5;
-        // Every text costs money, and signing up is free. These three keep one
-        // person, or many, from spending it: a cap per account, a cap for the
-        // whole server, and only countries Azaman serves (premium numbers
-        // abroad are how such texts are turned into someone's income).
+        // Every text costs money, and signing up is free. These keep one person,
+        // or many, from spending it: a daily ceiling per account, per number, per
+        // address and for the whole platform, and only countries Azaman serves
+        // (premium numbers abroad are how such texts are turned into someone's
+        // income). Mobile networks put many people behind one address, so that
+        // ceiling is the widest of the first three.
         const whole = (value, fallback) => (/^\d+$/.test(String(value ?? '').trim()) ? Number(value) : fallback);
         this._codeWindowMs = 24 * 60 * 60 * 1000;
         this._codesPerAccount = whole(process.env.SMS_CODES_PER_ACCOUNT_DAILY, 10);
+        this._codesPerNumber = whole(process.env.SMS_CODES_PER_NUMBER_DAILY, 8);
+        this._codesPerAddress = whole(process.env.SMS_CODES_PER_ADDRESS_DAILY, 60);
         this._codesPerServer = whole(process.env.SMS_CODES_DAILY_CAP, 1000);
         this._codeCountries = String(process.env.SMS_CODE_COUNTRIES || '233')
             .split(',').map((c) => c.replace(/\D/g, '')).filter(Boolean);
@@ -402,9 +410,9 @@ class SMSService {
 
     /** Hourly housekeeping (src/workers/index.js). Redis expires its own keys. */
     async cleanUpCodes() {
-        if (!this._codeStore) return;
-        await this._codeStore.cleanUp();
-        await new AttemptLimitStore(this._codeStore.prisma).cleanUp();
+        if (!this._ceilingStore) return;
+        await this._ceilingStore.cleanUp();
+        if (this._codeStore) await new AttemptLimitStore(this._codeStore.prisma).cleanUp();
     }
 
     async _deleteOtp(phoneNumber, codeHash) {
@@ -442,12 +450,12 @@ class SMSService {
     }
 
     /**
-     * May this account have a code texted to this number? Asked before a code
-     * is made for a number nobody has proved yet. The account pays its turn
-     * first, so one that is refused does not use up the number's turns too.
-     * Unlock codes go only to a number already proved and are not counted here.
+     * May this account have a code texted to this number, asked for from this
+     * address? Asked before every code. The ceilings are paid from the narrowest
+     * to the widest, so someone who is refused does not use up what everybody
+     * else shares.
      */
-    async allowCodeText({ userId, phoneNumber }) {
+    async allowCodeText({ userId, phoneNumber, ipAddress = null }) {
         this._requireDurableOtpStore();
         if (!this._codeCountries.some((c) => String(phoneNumber).startsWith(`+${c}`))) {
             const err = new Error('We can only text Ghana numbers for now. Use a number that starts with +233.');
@@ -455,12 +463,21 @@ class SMSService {
             err.code = 'PHONE_COUNTRY_UNSUPPORTED';
             throw err;
         }
-        const daily = { minIntervalMs: 0, windowMs: this._codeWindowMs };
-        const account = await this._takeTurn(`account:${userId}`, { ...daily, maxPerWindow: this._codesPerAccount });
-        if (!account.ok) {
-            const err = new Error('You have asked for too many codes today. Try again tomorrow.');
-            err.code = 'OTP_ACCOUNT_LIMIT_EXCEEDED';
-            throw err;
+        const ceilings = [
+            [`account:${userId}`, 'account', this._codesPerAccount, 'OTP_ACCOUNT_LIMIT_EXCEEDED',
+                'You have asked for too many codes today. Try again tomorrow.'],
+            [`number:${phoneNumber}`, 'number', this._codesPerNumber, 'OTP_NUMBER_LIMIT_EXCEEDED',
+                'This number has been texted too many codes today. Try again tomorrow.'],
+            ...(ipAddress ? [[`address:${ipKeyGenerator(ipAddress)}`, 'address', this._codesPerAddress, 'OTP_ADDRESS_LIMIT_EXCEEDED',
+                'Too many codes were asked for from this network today. Try another network, or try again tomorrow.']] : []),
+        ];
+        const daily = { minIntervalMs: 0, windowMs: this._codeWindowMs, store: this._ceilingStore };
+        for (const [name, ceiling, maxPerWindow, code, message] of ceilings) {
+            const turn = await this._takeTurn(name, { ...daily, maxPerWindow });
+            if (turn.ok) continue;
+            logger.warn({ ceiling, cap: maxPerWindow, userId, phone: this._maskPhone(phoneNumber) },
+                '[SMSService] daily ceiling on texted codes reached — refused');
+            throw Object.assign(new Error(message), { code });
         }
         const server = await this._takeTurn('server', { ...daily, maxPerWindow: this._codesPerServer });
         if (!server.ok) {
@@ -473,14 +490,15 @@ class SMSService {
 
     /**
      * Take one turn under a name: a gap since the last one and a cap per window,
-     * decided and counted in one step in every store.
+     * decided and counted in one step in every store. `store` is the database to
+     * count in whatever else is configured.
      * @returns {Promise<{ok: boolean, why?: 'LIMIT'|'TOO_SOON', waitMs?: number}>}
      */
-    async _takeTurn(name, { minIntervalMs, windowMs, maxPerWindow }) {
+    async _takeTurn(name, { minIntervalMs, windowMs, maxPerWindow, store = this._codeStore }) {
         if (maxPerWindow < 1) return { ok: false, why: 'LIMIT' };
-        if (this._redisClient || this._codeStore) {
-            const [ok, why, wait] = this._codeStore
-                ? await this._codeStore.reserveSend(this._storedKey(`otp:rl:${name}`), { minIntervalMs, windowMs, maxPerWindow })
+        if (this._redisClient || store) {
+            const [ok, why, wait] = store
+                ? await store.reserveSend(this._storedKey(`otp:rl:${name}`), { minIntervalMs, windowMs, maxPerWindow })
                 : await this._storeEval(
                     OTP_RESERVE_LUA, 2, `otp:rl:i:${name}`, `otp:rl:w:${name}`,
                     String(minIntervalMs), String(windowMs), String(maxPerWindow), String(Date.now())

@@ -20,7 +20,7 @@ const { listProviders } = require('../src/observability/providers');
 
 const PHONE = '+233900123456';
 const ENV = ['NODE_ENV', 'REDIS_URL', 'SMS_PROVIDER', 'OTP_HASH_SECRET', 'ARKESEL_API_KEY', 'ARKESEL_SENDER_ID', 'SMS_FORCE_LIVE',
-    'SMS_CODES_PER_ACCOUNT_DAILY', 'SMS_CODES_DAILY_CAP', 'SMS_CODE_COUNTRIES'];
+    'SMS_CODES_PER_ACCOUNT_DAILY', 'SMS_CODES_PER_NUMBER_DAILY', 'SMS_CODES_PER_ADDRESS_DAILY', 'SMS_CODES_DAILY_CAP', 'SMS_CODE_COUNTRIES'];
 const saved = {};
 const READY = {
     NODE_ENV: 'production', SMS_PROVIDER: 'arkesel', OTP_HASH_SECRET: 'test-only-otp-digest-secret-32chars',
@@ -44,6 +44,7 @@ function setup({ env = {}, users = [{ id: 1 }], failSave = false, database = tru
         $queryRawUnsafe: async () => [{ locked: 1 }],
         $transaction: async (fn) => { if (failSave) throw Object.assign(new Error('gone'), { code: 'P1001' }); return fn(prisma); },
         user: {
+            findUnique: async ({ where }) => users.find((u) => u.id === where.id) || null,
             findMany: async ({ where }) => users.filter((u) => u.id !== where.id.not
                 && where.OR.some((c) => Object.entries(c).every(([k, v]) => u[k] === v))),
             updateMany: async ({ where, data }) => users.filter((u) => where.id.in.includes(u.id)).forEach((u) => Object.assign(u, data)),
@@ -99,7 +100,8 @@ test('with a provider and no Redis the code is kept in PostgreSQL and texted', a
     expect(res.status).toBe(200);
     expect(res.body).not.toHaveProperty('testOtp');
     expect(sql.map((s) => s.match(/INTO "(\w+)"/)[1])).toEqual([
-        'SmsCodeSendLimit', 'SmsCodeSendLimit', 'SmsCodeSendLimit', // the account's turn, the server's, the number's
+        'SmsCodeSendLimit', 'SmsCodeSendLimit', 'SmsCodeSendLimit', 'SmsCodeSendLimit', // the day's: account, number, address, platform
+        'SmsCodeSendLimit', // the number's gap and hour
         'SmsCode',
     ]);
     expect(texts).toHaveLength(1);
@@ -195,6 +197,60 @@ describe('texts cost money, so asking for them is limited', () => {
         for (let i = 0; i < 5; i += 1) answers.push(await send(`+23390012345${i}`));
         expect(answers.map((a) => a.status)).toEqual([200, 200, 200, 429, 429]);
         expect(answers[4].body).toEqual({ success: false, code: 'OTP_ACCOUNT_LIMIT_EXCEEDED', message: expect.stringContaining('tomorrow') });
+    });
+
+    test('one number cannot be flooded from many accounts, and the refusal is logged without the number', async () => {
+        const { send, smsService } = setup({ env: { ...DEV, SMS_CODES_PER_NUMBER_DAILY: '2' } });
+        await smsService.allowCodeText({ userId: 7, phoneNumber: PHONE });
+        await smsService.allowCodeText({ userId: 8, phoneNumber: PHONE });
+        const res = await send();
+        expect(res.status).toBe(429);
+        expect(res.body).toEqual({ success: false, code: 'OTP_NUMBER_LIMIT_EXCEEDED', message: expect.stringContaining('tomorrow') });
+        expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({ ceiling: 'number', cap: 2 }), expect.stringContaining('daily ceiling'));
+        expect(JSON.stringify(logger.warn.mock.calls)).not.toContain(PHONE);
+    });
+
+    test('one address cannot use many accounts and numbers', async () => {
+        const { send } = setup({ env: { ...DEV, SMS_CODES_PER_ADDRESS_DAILY: '2' } });
+        await send('+233900123451');
+        await send('+233900123452');
+        const res = await send('+233900123453');
+        expect(res.status).toBe(429);
+        expect(res.body).toEqual({ success: false, code: 'OTP_ADDRESS_LIMIT_EXCEEDED', message: expect.stringContaining('network') });
+    });
+
+    test('someone refused by a narrow ceiling does not use up a wider one', async () => {
+        const { smsService } = setup({ env: { ...DEV, SMS_CODES_PER_ACCOUNT_DAILY: '1', SMS_CODES_DAILY_CAP: '2' } });
+        const ask = (userId, n) => smsService.allowCodeText({ userId, phoneNumber: `+23390012340${n}`, ipAddress: '203.0.113.9' })
+            .then(() => 'SENT', (err) => err.code);
+        expect(await ask(1, 1)).toBe('SENT');
+        for (let i = 0; i < 5; i += 1) expect(await ask(1, 2)).toBe('OTP_ACCOUNT_LIMIT_EXCEEDED');
+        expect(await ask(2, 3)).toBe('SENT');
+        expect(await ask(3, 4)).toBe('SMS_DAILY_CAP_REACHED');
+    });
+
+    test('a number already proved on this account is not texted again', async () => {
+        const proved = { id: 1, phoneNumber: PHONE, phoneVerified: true, phoneHash: hashPhone(PHONE) };
+        const { send, sql, texts } = setup({ env: READY, users: [proved] });
+        const res = await send();
+        expect(res.status).toBe(409);
+        expect(res.body).toEqual({ success: false, code: 'PHONE_ALREADY_VERIFIED', message: 'This number is already confirmed on your account.' });
+        expect([sql, texts]).toEqual([[], []]);
+        // A different number, or one that was typed but never proved, still is.
+        expect((await send('+233900123457')).status).toBe(200);
+        Object.assign(proved, { phoneVerified: false });
+        expect((await send()).status).toBe(200);
+    });
+
+    test('the ceilings are counted in PostgreSQL even where the codes live in Redis', async () => {
+        const { smsService, sql } = setup({ env: READY });
+        smsService._codeStore = null;
+        smsService._redisClient = { eval: jest.fn(async () => [1, 'RESERVED', '1']) };
+        await smsService.allowCodeText({ userId: 1, phoneNumber: PHONE, ipAddress: '203.0.113.9' });
+        expect(sql).toHaveLength(4);
+        expect(smsService._redisClient.eval).not.toHaveBeenCalled();
+        await smsService._enforceSendThrottle(PHONE);
+        expect(smsService._redisClient.eval).toHaveBeenCalledTimes(1);
     });
 
     test('the whole server stops at its cap, says so plainly and logs it for the team', async () => {
