@@ -72,6 +72,11 @@ router.get('/stats', requireEffectivePermission('reports.view'), adminController
 router.get('/system-health', requireEffectivePermission('reports.view'), adminController.getSystemHealth);
 router.get('/system-health/operations', requireEffectivePermission('reports.view'), require('../src/observability/operations').getOperations);
 router.get('/system-health/traces', requireEffectivePermission('reports.view'), require('../src/observability/traceSummary').getSummary);
+// The admin System page (read-only). The overview is the whole system on one
+// answer; "attention" is the counts of work waiting for a person, each count
+// given only to an admin whose role may open the page where it is handled.
+router.get('/system-health/overview', requireEffectivePermission('reports.view'), require('../src/observability/systemView').getOverview);
+router.get('/system-health/attention', requireEffectiveAdminRole(), require('../src/observability/attention').getAttention);
 // ─── WP-I RECONCILIATION (read-only operator visibility) ─────────────────────
 // Read-only by construction: quarantined observations and unresolved evidence
 // cases are shown so they cannot stay invisible, and no route here can resolve,

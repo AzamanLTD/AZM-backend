@@ -269,6 +269,7 @@ app.set('emitBalanceUpdate', emitBalanceUpdate);
 // ── Storefront Stake + Stories cron (registered via scheduler) ────────────────
 const storefrontStakeWorker = require('./workers/storefrontStakeWorker');
 const { getScheduler } = require('./src/lib/bullScheduler');
+app.set('redisStatus', () => redisStatus);
 app.set('scheduler', getScheduler()); // surfaced in /health as `scheduler` (operating mode)
 (async () => {
     const scheduler = getScheduler();

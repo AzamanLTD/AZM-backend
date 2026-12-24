@@ -20,6 +20,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const providerActivity = require('../src/observability/providerActivity');
 const cloudinary = require('cloudinary').v2;
 const fs = require('fs');
 const path = require('path');
@@ -129,8 +130,10 @@ async function uploadToCloudinary(file, folder = 'others', options = {}) {
             (error, result) => {
                 if (error) {
                     logger.error({ err: error }, '[Cloudinary] Upload error');
+                    providerActivity.failed('storage', error);
                     reject(error);
                 } else {
+                    providerActivity.succeeded('storage');
                     resolve({
                         url: result.secure_url,
                         publicId: result.public_id,

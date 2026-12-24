@@ -13,6 +13,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const providerActivity = require('../src/observability/providerActivity');
 
 class EmailService {
     constructor() {
@@ -40,9 +41,9 @@ class EmailService {
         try {
             switch (this.provider) {
                 case 'resend':
-                    return await this._sendResend({ to, subject, html, text, from: sender, replyTo });
+                    return await providerActivity.observe('email', () => this._sendResend({ to, subject, html, text, from: sender, replyTo }));
                 case 'sendgrid':
-                    return await this._sendSendGrid({ to, subject, html, text, from: sender, replyTo });
+                    return await providerActivity.observe('email', () => this._sendSendGrid({ to, subject, html, text, from: sender, replyTo }));
                 default:
                     return this._sendMock({ to, subject, html, text, from: sender, replyTo });
             }
