@@ -146,6 +146,11 @@ run('Shop cedi cart, stock and closures (PostgreSQL)', () => {
         expect(new Prisma.Decimal(order.escrow.amountGhs).toFixed(2)).toBe('2001.00');
         expect(order.escrow.amountUsdc).toBeNull();
         expect((await prisma.businessProduct.findUnique({ where: { id: phone.id } })).stockQty).toBe(2);
+        // The shop hears of it. It never did: the read of the customer asked for a column that is gone.
+        const heard = await prisma.businessNotification.findMany({ where: { businessProfileId: biz.id, type: 'NEW_ORDER' } });
+        expect(heard).toHaveLength(1);
+        expect(heard[0].title).toContain(order.orderRef);
+        expect(heard[0].metadata).toMatchObject({ orderId: order.id, currency: 'GHS', amount: '2001.00' });
         // A cedi line does not add to the USDC revenue column.
         expect(new Prisma.Decimal((await prisma.businessProduct.findUnique({ where: { id: charger.id } })).totalRevenue).toFixed(2)).toBe('0.00');
     });
