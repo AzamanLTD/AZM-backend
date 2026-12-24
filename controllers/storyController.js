@@ -4,7 +4,7 @@ const { resolveBusinessActor } = require('../services/businessActor');
 const { BUSINESS_HEADER } = require('../services/businessSelection');
 const { storyMediaFrom } = require('../services/storyMedia');
 const { StoryError } = require('../services/storyError');
-const { parseOffers, checkOffers, offersForStories } = require('../services/marketplace/storyItems');
+const { MAX_ITEMS, parseOffers, checkOffers, offersForStories } = require('../services/marketplace/storyItems');
 const { isCannotContact, refuse } = require('../services/userBlockService');
 
 // Publishing a story in a business's name is publishing its marketing.
@@ -100,6 +100,11 @@ exports.createStory = async (req, res) => {
     }
 };
  
+// Can a shop put its items on a story here? An app or portal asks before it
+// offers that: a server without this route would post the photo and drop the
+// items without a word.
+exports.getSelling = (_req, res) => res.json({ success: true, maxItems: MAX_ITEMS });
+
 exports.getFeed = async (req, res) => {
     const storyService = req.app.get('storyService');
     try {

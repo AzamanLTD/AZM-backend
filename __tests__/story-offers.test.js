@@ -158,6 +158,11 @@ describe('posting', () => {
         expect((await post(of('mug'))).body.code).toBe('OFFER_NOT_AVAILABLE');
     });
 
+    test('a client can ask first whether items are taken here', async () => {
+        const res = await request(app).get('/api/stories/selling').set('x-user', String(FAN));
+        expect([res.status, res.body]).toEqual([200, { success: true, maxItems: 5 }]);
+    });
+
     test(`${MAX_ITEMS} items are allowed`, async () => {
         expect((await post(of('mug', 'cap', 'bag', 'pen', 'hat'))).status).toBe(201);
     });
