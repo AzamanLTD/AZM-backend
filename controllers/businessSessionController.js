@@ -36,8 +36,7 @@ exports.clearBusinessSessionCookie = clearBusinessSessionCookie;
 // refresh token for native clients. Browser clients must never receive that
 // credential: it is captured server-side and immediately moved into the
 // HttpOnly business-session cookie.
-exports.login = async (req, res) => {
-  const authController = require('./authController');
+const bridge = (signIn, failure) => async (req, res) => {
   let statusCode = 200;
   let payload = null;
   let sent = false;
@@ -49,14 +48,14 @@ exports.login = async (req, res) => {
   };
 
   try {
-    await authController.login(req, internalRes);
+    await signIn(req, internalRes);
   } catch (err) {
     logger.error({ err }, '[business-session] login bridge error');
     return res.status(500).json({ success: false, message: 'Unable to sign in.' });
   }
 
   if (!sent || statusCode < 200 || statusCode >= 300 || !payload?.success) {
-    return res.status(statusCode || 401).json(payload || { success: false, message: 'Invalid email or password' });
+    return res.status(statusCode || 401).json(payload || { success: false, message: failure });
   }
 
   if (!payload.refreshToken || !payload.accessToken) {
@@ -72,6 +71,16 @@ exports.login = async (req, res) => {
     refreshExpiresAt: payload.refreshExpiresAt,
   });
 };
+
+exports.login = bridge((req, res) => require('./authController').login(req, res), 'Invalid email or password');
+
+// Google and Apple, for owners and staff who joined through the app and have no
+// password. The same checks as the app's sign-in (ssoController), except that
+// it never creates an account.
+exports.sso = bridge((req, res) => {
+  req.ssoExistingAccountsOnly = true;
+  return require('./ssoController').ssoLogin(req, res);
+}, 'That sign-in could not be confirmed.');
 
 exports.bootstrap = async (req, res) => {
   const prisma = req.app.get('prisma');

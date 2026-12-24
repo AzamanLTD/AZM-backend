@@ -3,10 +3,12 @@ const express = require('express');
 const router = express.Router();
 const securityController = require('../controllers/securityController');
 const appUnlockController = require('../controllers/appUnlockController');
+const setPasswordController = require('../controllers/setPasswordController');
 const authMiddleware = require('../middleware/authMiddleware.js');
 const { validate } = require('../middleware/validate');
 const {
     changePasswordSchema,
+    setPasswordSchema,
     verify2FASchema,
     disable2FASchema,
     setPinSchema,
@@ -29,6 +31,10 @@ router.post('/2fa/disable', protect, validate(disable2FASchema, 'singleMessage')
 router.post('/pin/set', protect, validate(setPinRotationSchema, 'singleMessage'), appUnlockController.setPinSecure);
 router.post('/pin/verify', protect, validate(verifyPinSchema, 'singleMessage'), securityController.verifyPin);
 router.post('/change-password', protect, validate(changePasswordSchema, 'singleMessage'), securityController.changePassword);
+// How this account signs in, and a first password for one that joined with
+// Google or Apple and has none (controllers/setPasswordController.js).
+router.get('/sign-in-methods', protect, setPasswordController.signInMethods);
+router.post('/set-password', protect, validate(setPasswordSchema, 'singleMessage'), setPasswordController.setPassword);
 
 // Phase L2 — Phone OTP verification (gates SMS sends)
 router.post('/phone/send-otp', protect, validate(sendPhoneOtpSchema, 'singleMessage'), securityController.sendPhoneOtp);

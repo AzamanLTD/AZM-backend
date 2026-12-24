@@ -50,6 +50,18 @@ const changePasswordSchema = passthrough().superRefine((data, ctx) => {
   }
 });
 
+// ── SET A FIRST PASSWORD ─────────────────────────────────────────────────────
+const setPasswordSchema = passthrough().superRefine((data, ctx) => {
+  const { newPassword } = data;
+  if (!newPassword || !isStr(newPassword)) {
+    ctx.addIssue({ code: 'custom', path: ['newPassword'], message: 'New password is required.' });
+    return;
+  }
+  if (newPassword.length < 8 || newPassword.length > 1024) {
+    ctx.addIssue({ code: 'custom', path: ['newPassword'], message: 'New password must be at least 8 characters long.' });
+  }
+});
+
 // ── 2FA VERIFY ───────────────────────────────────────────────────────────────
 // verify2FA line 49: if (!token) → 'Token is required'.
 const verify2FASchema = passthrough().superRefine((data, ctx) => {
@@ -133,6 +145,7 @@ const verifyPhoneOtpSchema = passthrough().superRefine((data, ctx) => {
 
 module.exports = {
   changePasswordSchema,
+  setPasswordSchema,
   verify2FASchema,
   disable2FASchema,
   setPinSchema,

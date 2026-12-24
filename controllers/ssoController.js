@@ -194,6 +194,13 @@ exports.ssoLogin = async (req, res) => {
             }
         }
 
+        // The business portal opens existing accounts only: a stray Google
+        // account must not become an empty Azaman account there. Set by the
+        // route (businessSessionController.sso), never read from the body.
+        if (!user && req.ssoExistingAccountsOnly === true) {
+            return refuse(res, 404, 'SSO_NO_ACCOUNT', 'No Azaman account uses this sign-in. Join in the Azaman app first, then sign in here.');
+        }
+
         let isNewUser = false;
         // The referral code counts only when someone holds it (any letter
         // case), and only for a NEW account. The answer says what
