@@ -88,18 +88,24 @@ Intended for **multiple backend instances**.
 
 ## What still needs Redis (production)
 
-Money paths never use Redis, but two security paths refuse to work in
+Money paths never use Redis, but one security path refuses to work in
 production without it, by design (an in-process store would give each
 instance its own budget and a restart would clear lockouts):
 
-- SMS codes: `services/smsService.js` refuses with `OTP_STORE_UNAVAILABLE`
-  (phone verification, SMS-code app unlock).
 - App-unlock PIN and authenticator attempt budgets:
   `services/appUnlockService.js` `_assertAuthoritativeStore`.
 
-So production should run with `SCHEDULER_SINGLE_INSTANCE=true` AND
-`REDIS_URL` set: the scheduler stays in-process and Redis carries only these
-low-volume paths plus rate limits, Socket.IO and caches.
+Texted codes (phone verification, SMS-code app unlock) no longer need it.
+Updated 2026-12-24: with `REDIS_URL` unset in production they are kept in
+PostgreSQL (`services/smsCodeStore.js`, tables `SmsCode` and
+`SmsCodeSendLimit`) with the same limits: codes stored only as keyed digests,
+five minutes, one use, three attempts, 30 seconds between texts, five texts an
+hour per number. Each decision is one SQL statement, so it holds for any number
+of instances. Rows past use are deleted hourly. When `REDIS_URL` is set Redis
+stays the store, and if it is set but cannot be used the server refuses with
+`OTP_STORE_UNAVAILABLE` rather than changing store. If the database cannot
+answer, the refusal is the same. Sending also needs a text provider and
+`OTP_HASH_SECRET` (16 characters or more), which has no production default.
 
 ## Worker notes (Redis OFF)
 
