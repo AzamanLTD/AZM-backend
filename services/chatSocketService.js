@@ -373,7 +373,7 @@ class ChatSocketService {
           });
         } else if (context === 'group') {
           const msg = await this.prisma.groupMessage.findUnique({ where: { id: messageId } });
-          if (!msg) return;
+          if (!msg || msg.deletedAt) return;
           const member = await this.prisma.groupMember.findFirst({
             where: { groupId: msg.groupId, userId: numUserId, removedAt: null }
           });
@@ -448,7 +448,13 @@ class ChatSocketService {
           });
         } else if (context === 'group') {
           const msg = await this.prisma.groupMessage.findUnique({ where: { id: messageId } });
-          if (!msg || msg.senderId !== parseInt(userId)) return;
+          if (!msg || msg.deletedAt || msg.senderId !== parseInt(userId)) return;
+          // Someone who left or was removed no longer writes in the group,
+          // through an old message either.
+          const member = await this.prisma.groupMember.findFirst({
+            where: { groupId: msg.groupId, userId: parseInt(userId), removedAt: null }
+          });
+          if (!member) return socket.emit('edit_error', { reason: 'not_member', messageId });
           const age = Date.now() - new Date(msg.createdAt).getTime();
           if (age > 15 * 60 * 1000) {
             return socket.emit('edit_error', { reason: 'too_old', messageId });
@@ -493,8 +499,8 @@ class ChatSocketService {
           const member = await this.prisma.groupMember.findFirst({
             where: { groupId: msg.groupId, userId: parseInt(userId), removedAt: null }
           });
-          const canDelete = msg?.senderId === parseInt(userId) || member?.role === 'ADMIN';
-          if (!msg || !canDelete) return;
+          const canDelete = member && (msg.senderId === parseInt(userId) || member.role === 'ADMIN');
+          if (!canDelete) return;
           await this.prisma.groupMessage.update({
             where: { id: messageId }, data: { deletedAt: now }
           });

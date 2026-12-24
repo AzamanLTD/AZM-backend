@@ -4,6 +4,7 @@
 // =============================================================================
 const logger = require('../src/config/logger');
 const { withOwnStars } = require('../services/messageStarService');
+const { visibleMessage, withCurrentQuotes } = require('../services/chat/messageView');
 const { listGroupReads, GroupReadsUnavailable } = require('../services/groupReadCursorService');
 const userBlocks = require('../services/userBlockService');
 const { LOCAL_ID_REFUSAL, readLocalId } = require('../services/chat/sendOnce');
@@ -234,7 +235,8 @@ exports.getGroupMessagesPaginated = async (req, res) => {
   const prisma = req.app.get('prisma');
   try {
     const { groupId } = req.params;
-    const { cursor, limit = 50 } = req.query;
+    const { cursor } = req.query;
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
     const userId = req.user.id;
 
     // Verify membership
@@ -245,7 +247,7 @@ exports.getGroupMessagesPaginated = async (req, res) => {
 
     const query = {
       where: { groupId },
-      take: parseInt(limit),
+      take: limit,
       orderBy: { createdAt: 'desc' },
       include: {
         sender: { select: { id: true, username: true, profilePictureUrl: true } }
@@ -259,9 +261,14 @@ exports.getGroupMessagesPaginated = async (req, res) => {
 
     const messages = await prisma.groupMessage.findMany(query);
     await addTeamBadges(prisma, messages.map((m) => m.sender));
-    const nextCursor = messages.length === parseInt(limit) ? messages[messages.length - 1].id : null;
+    const nextCursor = messages.length === limit ? messages[messages.length - 1].id : null;
+    const own = await withOwnStars(prisma, 'group', userId, messages);
 
-    res.json({ success: true, messages: await withOwnStars(prisma, 'group', userId, messages), nextCursor });
+    res.json({
+      success: true,
+      messages: await withCurrentQuotes(prisma.groupMessage, { groupId }, own.map(visibleMessage)),
+      nextCursor,
+    });
   } catch (error) { res.status(500).json({ error: 'Server error' }); }
 };
 
