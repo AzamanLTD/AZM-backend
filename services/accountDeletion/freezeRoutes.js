@@ -42,6 +42,7 @@ const MOUNT_DEFAULTS = Object.freeze({
     '/api/referrals': ALLOW, '/api/early-access': ALLOW, '/api/config': ALLOW, '/api/kyc': ALLOW, '/api/notifications': ALLOW,
     '/api/chat': ALLOW, '/api/chat-upload': ALLOW, '/api/direct-messages': ALLOW, '/api/conversations': ALLOW, '/api/group-chats': ALLOW,
     '/api/messages': ALLOW, '/api/friends': ALLOW, '/api/contacts': ALLOW, '/api/follows': ALLOW, '/api/bookmarks': ALLOW,
+    '/api/blocks': ALLOW, '/api/reports': ALLOW,
     '/api/stories': ALLOW, '/api/showcases': ALLOW, '/api/social-proof': ALLOW, '/api/recommendation-feedback': ALLOW, '/api/discovery': ALLOW,
     '/api/ads': ALLOW, '/api/ad-posts': ALLOW, '/api/ai': ALLOW, '/api/oracle': ALLOW, '/api/credit-score': ALLOW, '/api/proof-of-reserves': ALLOW,
     '/api/fraud': ALLOW, '/api/governance': ALLOW, '/api/journal': ALLOW, '/api/e2ee': ALLOW, '/api/calls': ALLOW, '/api/webhooks': ALLOW,

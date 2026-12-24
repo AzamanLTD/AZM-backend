@@ -228,6 +228,13 @@ run('the room bill (real PostgreSQL)', () => {
         expect(notFriend.body.code).toBe('NOT_FRIENDS');
         await db.friendship.create({ data: { requesterId: ama.id, addresseeId: kofi.id, status: 'ACCEPTED' } });
         asUser(ama);
+        // Friends, but one of them blocked the other: refused without saying which.
+        for (const [blockerId, blockedId] of [[ama.id, kofi.id], [kofi.id, ama.id]]) {
+            await db.userBlock.create({ data: { blockerId, blockedId } });
+            const refused = await request(app).post(`/api/stays/${stay.id}/companions`).send({ userId: kofi.id });
+            expect([refused.status, refused.body.code, refused.body.message]).toEqual([403, 'CANNOT_CONTACT', 'You cannot send this to them.']);
+            await db.userBlock.deleteMany({ where: { blockerId, blockedId } });
+        }
         const added = await request(app).post(`/api/stays/${stay.id}/companions`).send({ userId: kofi.id });
         expect(added.status).toBe(201);
         expect(added.body.data.companions.map((c) => c.id)).toEqual([kofi.id]);

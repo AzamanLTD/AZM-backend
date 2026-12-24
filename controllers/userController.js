@@ -152,7 +152,7 @@ exports.getUserStatus = async (req, res) => {
         });
         if (!user) return res.status(404).json({ success: false, message: 'User not found' });
         // Neither person in a block sees when the other is or was here.
-        if (await isBlockedBetween(prisma, req.user.id, req.params.id)) {
+        if (await isBlockedBetween(prisma, req.user.id, parseInt(req.params.id, 10))) {
             return res.json({ success: true, ...user, isOnline: false, lastSeenAt: null });
         }
         return res.json({ success: true, ...user });

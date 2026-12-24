@@ -93,6 +93,13 @@ router.get('/disputes', requireEffectivePermission('disputes.view'), adminContro
 router.post('/disputes/force-release', requireEffectivePermission('disputes.resolve'), validate(forceReleaseSchema), adminController.forceRelease);
 router.post('/disputes/force-cancel', requireEffectivePermission('disputes.resolve'), validate(forceReleaseSchema), adminController.forceCancel);
 
+// ─── REPORTS OF PEOPLE AND CONTENT ───────────────────────────────────────────
+// A report can hold a private message, so reading them takes messages.view.
+// Deciding one is judging a person's conduct, which users.ban already covers.
+const contentReportController = require('../controllers/contentReportController');
+router.get('/reports', requireEffectivePermission('messages.view'), contentReportController.list);
+router.patch('/reports/:id', requireEffectivePermission('users.ban'), contentReportController.review);
+
 // ─── USER MANAGEMENT ─────────────────────────────────────────────────────────
 router.get('/users', requireEffectivePermission('users.view'), adminController.getUsers);
 router.post('/users/:id/ban', requireEffectivePermission('users.ban', 'users.unban'), validate(banUserSchema), adminController.banUser);
