@@ -3765,6 +3765,18 @@ model CatalogSectionTaxonomy {
   updatedAt DateTime @updatedAt
 }
 
+// What is known about a stored picture, so an app can lay it out before it has
+// loaded: size as a person sees it (turned upright) and its main colour. Taken
+// when the picture is uploaded (services/pictureInfo.js). No row, or a NULL,
+// means unknown. Holds nothing about who uploaded it.
+model PictureInfo {
+  url       String   @id @db.VarChar(2048)
+  width     Int?
+  height    Int?
+  color     String?  @db.VarChar(7) // "#A1B2C3"
+  checkedAt DateTime @default(now())
+}
+
 // =============================================================================
 // BUSINESS PRODUCT (2026-06-16)
 // A sellable item/service offered by a business. Soft-delete only (isActive).

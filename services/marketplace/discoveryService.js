@@ -26,6 +26,7 @@
 const { Prisma } = require('@prisma/client');
 const priceService = require('../businessPriceService');
 const { publicStockFields, isSoldOut } = require('../productStockDisplay');
+const { describePictures, pictureUrls, picturesOf } = require('../pictureInfo');
 const logger = require('../../src/config/logger');
 const categoryAvailability = require('../businessCategoryAvailability');
 
@@ -734,7 +735,7 @@ function serializeVariantGhs(rawVariants, rawModifierGroups, baseGhs) {
     return { variants: hasVariants ? variantsOut : null, modifierGroups: hasModifiers ? modifiersOut : null };
 }
 
-function buildItemDto(product, priceRow, windowOpenBySection) {
+function buildItemDto(product, priceRow, windowOpenBySection, knownPictures = new Map()) {
     // READ-TIME GHS delta authority (see serializeVariantGhs block): a corrupt
     // variant/modifier configuration throws here and the caller EXCLUDES the
     // item (fail closed per identity) — it never reaches the DTO partially
@@ -775,6 +776,9 @@ function buildItemDto(product, priceRow, windowOpenBySection) {
             images,
             tags: product.tags,
         },
+        // The same pictures with their sizes and colours where those are known
+        // (services/pictureInfo.js).
+        pictures: picturesOf(product.imageUrls, knownPictures),
         // The subcategory the shop chose, or null (then its section's counts).
         subcategory: product.subcategory ?? null,
         pricing,
@@ -1002,6 +1006,7 @@ async function runQuery(prisma, params) {
     // to priceUsdc, an estimate, or a conversion.
     const priceMap = await priceService.resolveEffectiveGhsPrices(
         prisma, emitted.map((r) => r.id));
+    const knownPictures = await describePictures(prisma, emitted.flatMap((row) => pictureUrls(row.imageUrls)));
     const items = [];
     for (const row of emitted) {
         const priceRow = priceMap.get(row.id);
@@ -1010,7 +1015,7 @@ async function runQuery(prisma, params) {
             continue;
         }
         try {
-            items.push(buildItemDto(row, priceRow, windowOpenBySection));
+            items.push(buildItemDto(row, priceRow, windowOpenBySection, knownPictures));
         } catch (err) {
             if (err instanceof priceService.BusinessPriceError) {
                 logger.warn(`[DiscoveryFeed] product ${row.id} excluded — corrupt variant/modifier GHS configuration (${err.code ?? err.message})`);
