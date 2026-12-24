@@ -3,7 +3,7 @@
 // Table QR dine-in.
 //
 // Each restaurant table can carry a QR code that encodes
-// https://azaman.app/t/<token>. The token is random (24 bytes, base64url, 32
+// https://azaman.me/t/<token>. The token is random (24 bytes, base64url, 32
 // characters) and stored on the table (BusinessTable.scanToken). It is never
 // derived from the table id, so knowing a table's id does not let anyone open
 // a tab there, and staff can retire a printed code by rotating the token.
@@ -28,7 +28,7 @@
 
 const crypto = require('crypto');
 
-const SCAN_URL_BASE = 'https://azaman.app/t/';
+const SCAN_URL_BASE = 'https://azaman.me/t/';
 const TOKEN_BYTES = 24;
 // base64url of 24 bytes is exactly 32 characters from [A-Za-z0-9_-].
 const TOKEN_RE = /^[A-Za-z0-9_-]{32}$/;

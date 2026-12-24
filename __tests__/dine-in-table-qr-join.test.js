@@ -359,13 +359,13 @@ describe('a customer-opened tab takes customer items', () => {
 });
 
 describe('staff: the table QR code', () => {
-    test('GET issues a random token on first read and returns the https://azaman.app/t/<token> payload', async () => {
+    test('GET issues a random token on first read and returns the https://azaman.me/t/<token> payload', async () => {
         const prisma = fakePrisma({ table: { scanToken: null } });
         const qr = await tableScan.getTableQr(prisma, { businessProfileId: 'bp-1', tableId: 'table-4' });
         expect(qr.tableId).toBe('table-4');
         expect(qr.label).toBe('Table 4');
         expect(qr.token).toMatch(/^[A-Za-z0-9_-]{32}$/);
-        expect(qr.url).toBe(`https://azaman.app/t/${qr.token}`);
+        expect(qr.url).toBe(`https://azaman.me/t/${qr.token}`);
         // Not derived from the table id.
         expect(qr.token).not.toContain('table-4');
         // Issued only where none exists, so two staff reading at once agree.
@@ -396,7 +396,7 @@ describe('staff: the table QR code', () => {
         const prisma = fakePrisma();
         const rotated = await tableScan.rotateTableQr(prisma, { businessProfileId: 'bp-1', tableId: 'table-4' });
         expect(rotated.token).not.toBe(TOKEN);
-        expect(rotated.url).toBe(`https://azaman.app/t/${rotated.token}`);
+        expect(rotated.url).toBe(`https://azaman.me/t/${rotated.token}`);
         expect(rotated.previousTokenRetired).toBe(true);
 
         const old = await callJoin(prisma, { token: TOKEN });

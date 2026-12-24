@@ -76,7 +76,7 @@ router.post('/bookings/waitlist/:id/leave',      protectActive, bookingCtrl.leav
 // merely by reaching the same URL.
 router.get('/my-tabs',                     protect, ctrl.getMyTabs);
 // Table QR dine-in: the customer scanned the code on a table
-// (https://azaman.app/t/<token>) and opens, or rejoins, their tab there. The
+// (https://azaman.me/t/<token>) and opens, or rejoins, their tab there. The
 // business must have switched on selfServiceDineIn; the same suspension and
 // KYB refusals as the staff open-tab apply (services/dineInTableScanService).
 // Rate-limited per person by the generalLimiter on the /api/dine-in mount.
