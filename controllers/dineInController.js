@@ -171,7 +171,7 @@ const readTabView = async (req, prisma, { tabId, customerId, businessProfileId =
     const business = tab?.businessProfile?.id
         ? await prisma.businessProfile.findUnique({
             where: { id: tab.businessProfile.id },
-            select: { id: true, bizId: true, businessName: true, logoUrl: true },
+            select: { id: true, bizId: true, businessName: true, isTesting: true, logoUrl: true },
         })
         : tab?.businessProfile;
     const [marked] = tab ? await billRequests.withBillRequests(prisma, [{ ...tab, businessProfileId: tab.businessProfileId || business?.id }]) : [tab];

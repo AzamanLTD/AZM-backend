@@ -11,6 +11,7 @@
 const logger = require('../src/config/logger');
 const { openStateAt } = require('./openStateService');
 const { isPresenceEnabled } = require('./presence/presenceFlag');
+const { isTesting, withTestingTruth } = require('./testingBusiness');
 
 const MAX_GALLERY_URLS = 10;
 const MAX_LOCATIONS_PER_BUSINESS = 20;
@@ -251,7 +252,7 @@ const branchesWithPresence = async (prisma, locationIds) => {
 // Each row also carries what a map pin shows: the business's cover photo and
 // brand colour, `openState` (open | closed | unknown, now, in Ghana) and
 // `hasPresence` (this branch has a working Azaman Presence beacon).
-const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, verified, limit, page, now = new Date() }) => {
+const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, verified, includeTesting, limit, page, now = new Date() }) => {
   const R = Math.min(parseFloat(radiusKm) || 10, 50);
   const latDelta = R / 111.0;
   const lngDelta = R / (111.0 * Math.cos((lat * Math.PI) / 180));
@@ -273,7 +274,10 @@ const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, veri
       isPausedByOwner: false,
       isPubliclyDiscoverable: true,
       ...(category ? { category } : {}),
-      ...(verified ? { isVerified: true } : {}),
+      // As in the marketplace search: `verified` alone means verified, and
+      // includeTesting asks for Azaman's own testing businesses beside them.
+      ...(verified && !includeTesting ? { isVerified: true, isTesting: false } : {}),
+      ...(verified && includeTesting ? { AND: [{ OR: [{ isVerified: true }, { isTesting: true }] }] } : {}),
       ...(q ? { OR: [
         { businessName: { contains: q, mode: 'insensitive' } },
         { description: { contains: q, mode: 'insensitive' } },
@@ -293,7 +297,7 @@ const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, veri
       businessProfile: {
         select: { id: true, bizId: true, businessName: true, category: true,
           logoUrl: true, coverPhotoUrl: true, brandAccentColor: true, storefrontDisabled: true,
-          isVerified: true, averageRating: true, totalEscrows: true },
+          isVerified: true, isTesting: true, averageRating: true, totalEscrows: true },
       },
       hoursExceptions: {
         where: { date: { gte: new Date(today.getTime() - DAY_MS), lte: today } },
@@ -311,7 +315,9 @@ const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, veri
     const dist = 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
     return { ...loc, distanceKm: Math.round(dist * 10) / 10 };
   });
-  allSorted.sort((a, b) => a.distanceKm - b.distanceKm);
+  // Testing businesses come after every real one, however near.
+  const after = (loc) => (isTesting(loc.businessProfile) ? 1 : 0);
+  allSorted.sort((a, b) => after(a) - after(b) || a.distanceKm - b.distanceKm);
 
   // Offset-based pagination over the sorted pool.
   const pageItems = allSorted.slice(pageNum * take, (pageNum + 1) * take);
@@ -321,7 +327,7 @@ const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, veri
   return {
     locations: pageItems.map(({ hoursExceptions, businessProfile, ...loc }) => {
       // A store page an admin switched off does not lend its look to the map.
-      const { storefrontDisabled, ...shop } = businessProfile || {};
+      const { storefrontDisabled, ...shop } = withTestingTruth(businessProfile) || {};
       if (storefrontDisabled) Object.assign(shop, { coverPhotoUrl: null, brandAccentColor: null });
       return {
         ...loc,

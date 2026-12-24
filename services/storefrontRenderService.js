@@ -5,6 +5,7 @@ const logger = require('../src/config/logger');
 const { migrateLayout } = require('./storefrontSchemaMigration');
 const storefrontService = require('./storefrontService');
 const experienceBlueprintService = require('./experienceBlueprintService');
+const { testingTag } = require('./testingBusiness');
 
 // Redis cache for rendered layouts (falls back to in-memory if Redis unavailable)
 let redisClient = null;
@@ -86,7 +87,7 @@ async function invalidateCache(businessProfileId) {
 // On unless the store turned it off (businessService._escrowProtectionAvailable
 // explains why): escrow is how a store order is paid from the wallet.
 function _escrowProtectionAvailable(business) {
-  if (!business) return false;
+  if (!business || business.isTesting === true) return false;
   if (!business.businessMeta) return true;
   const meta = typeof business.businessMeta === 'string'
     ? (() => { try { return JSON.parse(business.businessMeta); } catch { return {}; } })()
@@ -126,7 +127,7 @@ async function renderStorefront(prisma, businessProfileId) {
       bizId: true,
       storefrontDisabled: true,
       isSuspended: true,
-      businessName: true,
+      businessName: true, isTesting: true,
       category: true,
       logoUrl: true,
       coverPhotoUrl: true,
@@ -205,6 +206,7 @@ async function renderStorefront(prisma, businessProfileId) {
     business: {
       bizId: business.bizId,
       name: business.businessName,
+      ...testingTag(business),
       category: business.category,
       logoUrl: business.logoUrl,
       coverPhotoUrl: business.coverPhotoUrl || null,

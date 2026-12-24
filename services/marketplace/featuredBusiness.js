@@ -17,6 +17,8 @@
 // Nothing expires the flag in the database: an expired row keeps
 // isFeatured = true and simply reads as not featured. Clearing it is an admin
 // action (or setting it again with a new end).
+//
+// One of Azaman's own testing businesses is never featured, whatever is stored.
 // =============================================================================
 
 const { audit } = require('../../utils/audit');
@@ -32,7 +34,7 @@ class FeaturedBusinessError extends Error {
 
 /** Whether a business row is featured at `now`. A row without the columns is not. */
 function isFeaturedNow(profile, now = new Date()) {
-    if (!profile || profile.isFeatured !== true) return false;
+    if (!profile || profile.isFeatured !== true || profile.isTesting === true) return false;
     if (profile.featuredUntil === null || profile.featuredUntil === undefined) return true;
     const until = new Date(profile.featuredUntil);
     if (Number.isNaN(until.getTime())) return false;
@@ -87,9 +89,12 @@ async function setBusinessFeatured(prisma, { bizId, isFeatured, featuredUntil, a
     return prisma.$transaction(async (tx) => {
         const before = await tx.businessProfile.findUnique({
             where: { bizId },
-            select: { id: true, bizId: true, isFeatured: true, featuredUntil: true },
+            select: { id: true, bizId: true, isFeatured: true, featuredUntil: true, isTesting: true },
         });
         if (!before) throw new FeaturedBusinessError('Business not found.', 404, 'BUSINESS_NOT_FOUND');
+        if (isFeatured && before.isTesting) {
+            throw new FeaturedBusinessError('A testing business is never featured in the marketplace.', 409, 'TESTING_BUSINESS_NOT_FEATURED');
+        }
 
         const after = await tx.businessProfile.update({
             where: { id: before.id },

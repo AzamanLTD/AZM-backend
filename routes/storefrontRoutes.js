@@ -50,6 +50,7 @@ const { shelfVisibleWhere, publicStockFields, restockFor } = require('../service
 const shopFulfilment = require('../services/shopFulfilmentService');
 // The menu check repeated inside the order's own transaction, on locked rows.
 const { findOrderRefusalLocked, sendOrderRefusal, OrderAvailabilityError } = require('../services/menuAvailabilityService');
+const { testingTag } = require('../services/testingBusiness');
 
 
 // §r42 storefront durable identity (docs/retail-checkout-integrity.md).
@@ -140,7 +141,7 @@ router.get('/discover', wrap(async (req, res) => {
           select: {
             id: true,
             bizId: true,
-            businessName: true,
+            businessName: true, isTesting: true,
             category: true,
             logoUrl: true,
             coverPhotoUrl: true,
@@ -155,7 +156,8 @@ router.get('/discover', wrap(async (req, res) => {
         },
         theme: { select: { key: true, name: true, tokenSet: true } },
       },
-      orderBy: { publishedAt: 'desc' },
+      // Testing businesses come after every real one.
+      orderBy: [{ businessProfile: { isTesting: 'asc' } }, { publishedAt: 'desc' }],
       take,
       skip,
     }),
@@ -184,7 +186,7 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
   const [business, hasStorefront] = await Promise.all([
     prisma.businessProfile.findUnique({
       where: { id: businessProfileId },
-      select: { id: true, businessName: true, isSuspended: true, isPausedByOwner: true, category: true },
+      select: { id: true, businessName: true, isTesting: true, isSuspended: true, isPausedByOwner: true, category: true },
     }),
     prisma.businessStorefrontLayout.findUnique({
       where: { businessProfileId_status: { businessProfileId, status: 'PUBLISHED' } },
@@ -294,7 +296,7 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
   res.json({
     success: true,
     data: {
-      business: { id: business.id, name: business.businessName, category: business.category },
+      business: { id: business.id, name: business.businessName, category: business.category, ...testingTag(business) },
       hasStorefront: !!hasStorefront,
       products: rows.slice(0, pageSize),
       ...(rows.length > pageSize ? { collectionProducts: rows.slice(pageSize) } : {}),

@@ -21,6 +21,9 @@ function mountRoutes(app, {
 
     const prismaInjector = require('../../src/middleware/prismaInjector');
     app.use('/api', prismaInjector);
+    // Azaman's testing businesses move no money, and say so in their own words.
+    const { testingBusinessMoney } = require('../../middleware/testingBusinessMoney');
+    app.use('/api', testingBusinessMoney({ limitersOf: limitersOfMoneyRoute({ generalLimiter, financialLimiter, businessMoneyLimiter }) }));
     app.use('/api', require('../../middleware/phaseOnePayments'));
 
     require('../observability/operations').mountClient(app, generalLimiter,
@@ -300,6 +303,25 @@ const SHARED_BILL_MONEY_ROUTES = Object.freeze([
     ['post', '/dine-in/:tabId/pay-rest'],
     ['post', '/requests/:requestId/pay'],
 ]);
+
+/**
+ * The limiters of a route refused for a testing business, as its own mount
+ * applies them: [method, path under /api] → limiters.
+ */
+function limitersOfMoneyRoute({ generalLimiter, financialLimiter, businessMoneyLimiter }) {
+    const lists = [
+        ['/business-os', BUSINESS_OS_MONEY_ROUTES, businessMoneyLimiter],
+        ['/business', BUSINESS_MONEY_ROUTES, financialLimiter],
+        ['/dine-in', DINE_IN_MONEY_ROUTES, financialLimiter],
+        ['/shared-bills', SHARED_BILL_MONEY_ROUTES, financialLimiter],
+    ];
+    return (method, path) => {
+        if (path.startsWith('/escrow/')) return [financialLimiter];
+        const extra = lists.filter(([prefix, routes]) => path.startsWith(`${prefix}/`)
+            && routes.some(([m, p]) => m === method && prefix + p === path)).map(([, , limiter]) => limiter);
+        return [generalLimiter, ...extra];
+    };
+}
 
 /**
  * A router that applies `limiter` to the listed routes and passes every

@@ -115,8 +115,14 @@ describe('POST /api/ad-posts', () => {
         expect(created).toEqual([]);
     });
 
-    test('an admin looking in on a business posts for that business', async () => {
+    test('an admin looking in on a business that is not a testing one posts nothing', async () => {
         const { a, created } = app();
+        expect((await post(a, ADMIN, {}, VICTIMS_BIZ)).status).toBe(403);
+        expect(created).toEqual([]);
+    });
+
+    test('an admin working in a testing business posts for that business', async () => {
+        const { a, created } = app({ victim: { isTesting: true } });
         expect((await post(a, ADMIN, {}, VICTIMS_BIZ)).status).toBe(201);
         expect(adsFor(created)).toEqual([VICTIMS_BIZ]);
     });

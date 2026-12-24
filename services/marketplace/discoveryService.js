@@ -387,6 +387,8 @@ function buildWhere({ category, q, taxonomies, city, region, key }) {
             isSuspended: false,
             isPausedByOwner: false,
             isPubliclyDiscoverable: true,
+            // This feed is ranked by what sells: a testing business is not in it.
+            isTesting: false,
         },
         prices: { some: priceService.eligibleCurrentGhsPriceWhere() },
     };

@@ -35,6 +35,7 @@
 
 const { Prisma } = require('@prisma/client');
 const sharedBills = require('./sharedBillService');
+const { isTesting } = require('./testingBusiness');
 const saleTax = require('./businessOS/saleTax');
 const userBlocks = require('./userBlockService');
 const { confirmedGhsPesewas, customGhsPesewas, ghsLineData } = require('./dineInTabMutationService');
@@ -499,18 +500,24 @@ async function announceBillChange(prisma, io, { tabId, item = null }) {
 
 /**
  * Inside the checkout transaction: refuse while the room bill is open. A
- * room bill with nothing on it is closed here (there is nothing to pay).
+ * room bill with nothing on it is closed here (there is nothing to pay), and
+ * a testing business's is cancelled: it can never be paid, and must not read
+ * as if it had been.
  */
 async function assertSettledForCheckout(tx, reservationId) {
     if (!tx?.dineInTab || typeof tx.dineInTab.findUnique !== 'function') return;
     const tab = await tx.dineInTab.findUnique({
         where: { reservationId },
-        select: { id: true, status: true },
+        select: { id: true, status: true, businessProfile: { select: { isTesting: true } } },
     });
     if (!tab || !OPEN_STATES.includes(tab.status)) return;
     const count = await tx.dineInTabItem.count({ where: { dineInTabId: tab.id } });
     if (count === 0) {
         await tx.dineInTab.update({ where: { id: tab.id }, data: { status: 'CLOSED', closedAt: new Date() } });
+        return;
+    }
+    if (isTesting(tab.businessProfile)) {
+        await tx.dineInTab.update({ where: { id: tab.id }, data: { status: 'CANCELLED' } });
         return;
     }
     throw fail(409, 'ROOM_BILL_OPEN', 'The room bill is not settled yet. Bring the bill, or settle it at the desk, before checking out.', {

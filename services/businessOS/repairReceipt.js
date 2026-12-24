@@ -10,9 +10,10 @@ const sealed = (file) => seal({ mime: file.mimetype, image: file.buffer.toString
 const unavailable = () => refuse(404, 'RECEIPT_UNAVAILABLE', 'This receipt is unavailable.');
 const whole = (value) => Number.isInteger(value) && value >= 1 && value <= 2147483647;
 
-// The entry within this business, whether the person owns the business, and the
+// The entry within this business, whether the person owns the business (or is an
+// admin working as its owner: services/businessActor testingOwnerId), and the
 // version of its current receipt: 0 is none, 1 the first one, 2 and up a correction.
-async function entry(db, { businessId, maintenanceId, revision, userId }) {
+async function entry(db, { businessId, maintenanceId, revision, userId, asOwner = false }) {
     if (!businessId || !userId) refuse(403, 'WORKPLACE_REQUIRED', 'Choose a workplace.');
     if (!whole(revision)) refuse(400, 'INVALID_REVISION', 'Choose a service entry.');
     const event = await db.vehicleRepairEvent.findFirst({
@@ -27,7 +28,7 @@ async function entry(db, { businessId, maintenanceId, revision, userId }) {
     });
     if (!event) unavailable();
     return {
-        owner: event.maintenance.businessProfile.userId === userId,
+        owner: asOwner === true || event.maintenance.businessProfile.userId === userId,
         current: event.receipt ? event.receipt.corrections[0]?.version ?? 1 : 0,
     };
 }

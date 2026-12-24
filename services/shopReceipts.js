@@ -17,11 +17,12 @@ async function log(tx, actor, action, { business, outlet = null, orderId = null,
         VALUES (${actor}::int,${action},${business},${outlet},${orderId},${employee},${revision},${amount}::numeric,${reason})`;
 }
 
-async function ownerOf(tx, business) {
-    const [row] = await tx.$queryRaw`SELECT "userId" FROM "BusinessProfile" WHERE id=${business} FOR UPDATE`;
+async function shopRow(tx, business) {
+    const [row] = await tx.$queryRaw`SELECT "userId","isTesting" FROM "BusinessProfile" WHERE id=${business} FOR UPDATE`;
     requireThat(row);
-    return row.userId;
+    return row;
 }
+const ownerOf = async (tx, business) => (await shopRow(tx,business)).userId;
 
 async function configure(tx, actor, business, input) {
     requireThat(await ownerOf(tx,business) === actor);
@@ -87,9 +88,12 @@ async function payment(tx, actor, orderId, op, input = {}, file) {
         AND "customerId" IS NOT NULL AND "amountGhs">0 FOR UPDATE`;
     requireThat(order,404);
     const { business,buyer,amount } = order;
-    const owner = await ownerOf(tx,business);
+    const { userId:owner, isTesting } = await shopRow(tx,business);
     requireThat(buyer !== owner);
-    const [account] = await tx.$queryRaw`SELECT * FROM "ShopReceivingAccount"
+    // A testing business is never paid: a receiving account approved before it
+    // was marked is not shown to anyone (middleware/testingBusinessMoney
+    // refuses the rest).
+    const [account] = isTesting ? [] : await tx.$queryRaw`SELECT * FROM "ShopReceivingAccount"
         WHERE business=${business} AND owner=${owner}::int AND approved`;
     const [row] = await tx.$queryRaw`SELECT "orderId",business,buyer,owner,outlet,revision,
         amount::text,version,payload,created,updated FROM "ShopReceipt" WHERE "orderId"=${orderId}`;

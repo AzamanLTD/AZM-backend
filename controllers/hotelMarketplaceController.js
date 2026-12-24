@@ -20,6 +20,7 @@ const { publicProductView } = require('../services/productMedia');
 const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
 // A room is sold for its dates, not for today's housekeeping status.
 const roomAvailability = require('../services/hotelRoomAvailability');
+const { isTesting } = require('../services/testingBusiness');
 const { withPublicFeatured } = require('../services/marketplace/featuredBusiness');
 const { withPublicDineInSwitches } = require('../services/marketplace/dineInSwitches');
 const { toPublicBusinessMeta } = require('../services/marketplace/publicBusinessProfile');
@@ -82,7 +83,7 @@ async function businessDetail(req, res) {
         select: {
             id: true,
             bizId: true,
-            businessName: true,
+            businessName: true, isTesting: true,
             category: true,
             description: true,
             website: true,
@@ -128,6 +129,8 @@ async function businessDetail(req, res) {
     if (!business || business.isSuspended) {
         return res.status(404).json({ success: false, message: 'Business not found.' });
     }
+    // One of Azaman's own testing businesses never reads as verified.
+    if (isTesting(business)) business.isVerified = false;
 
     const isHotel = business.category === 'HOSPITALITY';
     // Tracked stock at zero: listed as sold out unless the owner chose HIDE

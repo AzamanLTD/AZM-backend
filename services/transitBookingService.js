@@ -865,7 +865,7 @@ const cancelTransitBooking = async (prisma, { bookingId, cancelledBy, note, only
                         where: { id: bookingId },
                         include: {
                             vehicle: { select: { id: true, type: true, make: true, model: true, licensePlate: true, driverName: true } },
-                            businessProfile: { select: { id: true, businessName: true } },
+                            businessProfile: { select: { id: true, businessName: true, isTesting: true } },
                         },
                     }),
                 };
@@ -960,7 +960,7 @@ const cancelTransitBooking = async (prisma, { bookingId, cancelledBy, note, only
                 where: { id: bookingId },
                 include: {
                     vehicle: { select: { id: true, type: true, make: true, model: true, licensePlate: true, driverName: true } },
-                    businessProfile: { select: { id: true, businessName: true } },
+                    businessProfile: { select: { id: true, businessName: true, isTesting: true } },
                 },
             }),
         };
@@ -984,7 +984,7 @@ const completeTransitBooking = async (prisma, { bookingId, now = Date.now() } = 
     if (!bookingId) throw new TransitCancellationError('BAD_REQUEST', 'bookingId is required.', 400);
     const include = {
         vehicle: { select: { id: true, type: true, make: true, model: true, licensePlate: true, driverName: true } },
-        businessProfile: { select: { id: true, businessName: true } },
+        businessProfile: { select: { id: true, businessName: true, isTesting: true } },
     };
     return prisma.$transaction(async (tx) => {
         const pre = await tx.transitBooking.findUnique({ where: { id: bookingId }, select: { escrowId: true } });
@@ -1198,7 +1198,7 @@ const noShowTransitBookingWithRefund = async (prisma, { bookingId, driverNote = 
     if (!bookingId) throw new TransitCancellationError('BAD_REQUEST', 'bookingId is required.', 400);
     const include = {
         vehicle: { select: { id: true, type: true, make: true, model: true, licensePlate: true, driverName: true } },
-        businessProfile: { select: { id: true, businessName: true } },
+        businessProfile: { select: { id: true, businessName: true, isTesting: true } },
     };
     return prisma.$transaction(async (tx) => {
         const link = await tx.transitBooking.findUnique({

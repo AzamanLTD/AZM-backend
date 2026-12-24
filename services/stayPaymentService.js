@@ -119,7 +119,7 @@ const priceStay = async (prisma, { bizId, roomId, checkInDate, checkOutDate, par
     }
     const business = await prisma.businessProfile.findUnique({
         where: { bizId },
-        select: { id: true, bizId: true, userId: true, businessName: true, category: true, isSuspended: true, isPausedByOwner: true, businessMeta: true },
+        select: { id: true, bizId: true, userId: true, businessName: true, isTesting: true, category: true, isSuspended: true, isPausedByOwner: true, businessMeta: true },
     });
     if (!business || business.isSuspended) throw _err('NOT_FOUND', 'Business not found.', 404);
     if (business.isPausedByOwner) throw _err('HOTEL_PAUSED', 'This hotel is temporarily unavailable for new bookings.', 409);

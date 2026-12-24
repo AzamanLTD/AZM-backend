@@ -1,5 +1,7 @@
 'use strict';
 
+const { isAdminLookingIn } = require('../services/testingBusiness');
+const { testingOwnerId } = require('../services/businessActor');
 const uploadReceipt = require('../middleware/receiptImage');
 const { attach, view, correct } = require('../services/businessOS/repairReceipt');
 
@@ -13,7 +15,7 @@ module.exports = function register(router, requirePermission, getBusinessProfile
     const guard = [
         (req, res, next) => {
             res.set('Cache-Control', 'private, no-store');
-            if (req.adminBusinessScope) return res.status(403).json({ success: false, message: 'Use a workplace account.' });
+            if (isAdminLookingIn(req)) return res.status(403).json({ success: false, message: 'Use a workplace account.' });
             next();
         },
         requirePermission('transit.maintenance.manage'),
@@ -22,7 +24,8 @@ module.exports = function register(router, requirePermission, getBusinessProfile
         try {
             const data = await act(getPrisma(req), {
                 businessId: await getBusinessProfileId(req), maintenanceId: req.params.id,
-                revision: whole(req.params.revision), userId: req.user.id, ...extra(req),
+                revision: whole(req.params.revision), userId: req.user.id,
+                asOwner: (await testingOwnerId(getPrisma(req), req)) !== null, ...extra(req),
             });
             return res.json({ success: true, ...data });
         } catch (error) {

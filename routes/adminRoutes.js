@@ -25,6 +25,7 @@ const adminController = require('../controllers/adminController');
 const profitBreakdownController = require('../controllers/adminProfitBreakdownController');
 const { protect, adminOnly } = require('../middleware/authMiddleware');
 const { requireEffectivePermission, requireEffectiveAdminRole } = require('../middleware/requireEffectivePermission');
+const { authorizeAdminImpersonation } = require('../middleware/requirePermission');
 const adminReconciliationController = require('../controllers/adminReconciliationController');
 const { idempotency } = require('../middleware/idempotency');
 const { validate } = require('../middleware/validate');
@@ -560,6 +561,11 @@ router.post('/businesses/:bizId/unsuspend',  requireEffectivePermission('busines
 // Marketplace banner flag (services/marketplace/featuredBusiness): the same
 // back-office right as suspending a business, audit-logged.
 router.put('/businesses/:bizId/featured',    requireEffectivePermission('business.manage'), businessAdminCtrl.setBusinessFeatured);
+// Azaman's own testing businesses: the mark, the name, and making one.
+router.put('/businesses/:bizId/testing',     requireEffectivePermission('business.manage'), businessAdminCtrl.setBusinessTesting);
+router.patch('/businesses/:bizId/name',      requireEffectivePermission('business.manage'), businessAdminCtrl.renameTestingBusiness);
+router.get('/testing-businesses',            requireEffectivePermission('business.manage'), businessAdminCtrl.listTestingBusinesses);
+router.post('/testing-businesses',           requireEffectivePermission('business.manage'), businessAdminCtrl.createTestingBusiness);
 router.delete('/businesses/:bizId',          requireEffectivePermission('business.manage'), businessAdminCtrl.deleteBusiness);
 router.delete('/ad-posts/:id',               requireEffectivePermission('business.manage'), businessAdminCtrl.deleteAdPost);
 
@@ -576,23 +582,15 @@ router.get('/marketplace-businesses', requireEffectiveAdminRole(), async (req, r
     try {
         const owner = businessAdminCtrl.ownerView(req);
         const { category, kybStatus, search } = req.query;
-        // Exclude test/seed businesses from the admin portal list (same list
-        // as the public searchBusinesses exclusion in businessService.js).
-        const EXCLUDED_NAMES = ['test portal biz', 'azaman', 'test chop bar', 'az-qa transit test co'];
-        const where = {
-            NOT: {
-                businessName: {
-                    in: EXCLUDED_NAMES,
-                    mode: 'insensitive',
-                },
-            },
-        };
+        // Every business, test ones included: an admin must see one to take it
+        // down or mark it as testing. Each row carries isTesting.
+        const where = {};
         if (category) where.category = category;
         if (kybStatus) where.kybStatus = kybStatus;
         if (search) {
             where.OR = [
                 { businessName: { contains: search, mode: 'insensitive' } },
-                { azamanId: { contains: search, mode: 'insensitive' } },
+                { bizId: { contains: search, mode: 'insensitive' } },
             ];
         }
 
@@ -648,7 +646,13 @@ router.get('/marketplace-businesses/:bizId', requireEffectiveAdminRole(), async 
 
         if (!business) return res.status(404).json({ success: false, message: 'Business not found.' });
 
-        return res.status(200).json({ success: true, business, contactsHidden: owner.contactsHidden });
+        // May this admin work in it as its owner would (one of Azaman's own
+        // testing businesses), or only look? The one rule answers; the
+        // business portal shows what it says.
+        const acting = business.isTesting === true
+            && (await authorizeAdminImpersonation(prisma, req.user, 'POST', { isTestingBusiness: true })).ok;
+
+        return res.status(200).json({ success: true, business, contactsHidden: owner.contactsHidden, access: { canChange: acting } });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });
     }

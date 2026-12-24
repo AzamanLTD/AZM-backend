@@ -150,7 +150,8 @@ exports.searchBusinesses = async (req, res) => {
             sort: sort || null,
             // Backend D: per-viewer "Show less" demotion. The search route
             // resolves the viewer through optionalAuth; null when anonymous.
-            viewerId: req.user ? req.user.id : null
+            viewerId: req.user ? req.user.id : null,
+            includeTesting: req.query.includeTesting === 'true',
         });
 
         // searchBusinesses now derives hasMore/nextCursor from the RAW

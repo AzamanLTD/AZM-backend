@@ -707,7 +707,7 @@ const getProduct = async (prisma, { productId, includeBusinessProfile }) => {
             ? {
                 include: {
                     businessProfile: {
-                        select: { bizId: true, businessName: true, isVerified: true, kybStatus: true },
+                        select: { bizId: true, businessName: true, isTesting: true, isVerified: true, kybStatus: true },
                     },
                 },
             }

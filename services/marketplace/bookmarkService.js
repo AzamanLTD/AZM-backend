@@ -14,6 +14,7 @@
 // means repeated saves cannot create duplicate relationships, and removes
 // of absent rows are honest no-ops.
 // =============================================================================
+const { testingTag, withTestingTruth } = require('../testingBusiness');
 
 class BookmarkService {
     constructor(prisma) {
@@ -151,7 +152,7 @@ class BookmarkService {
                 include: {
                     businessProfile: {
                         select: {
-                            id: true, bizId: true, businessName: true,
+                            id: true, bizId: true, businessName: true, isTesting: true,
                             logoUrl: true,
                             category: true, isVerified: true,
                             averageRating: true,
@@ -175,9 +176,10 @@ class BookmarkService {
                 // is additive read-side convenience for navigation only.
                 bizId: r.businessProfile.bizId,
                 businessName: r.businessProfile.businessName,
+                ...testingTag(r.businessProfile),
                 logoUrl: r.businessProfile.logoUrl,
                 category: r.businessProfile.category,
-                isVerified: r.businessProfile.isVerified,
+                isVerified: withTestingTruth(r.businessProfile).isVerified,
                 averageRating: r.businessProfile.averageRating,
                 // Explicit unavailable-state signal: a suspended profile
                 // 404s on the public route, so the client renders an

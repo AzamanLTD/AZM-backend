@@ -186,7 +186,7 @@ exports.listMyReservations = async (req, res) => {
             orderBy: { startDatetime: 'desc' },
             include: {
                 businessProfile: {
-                    select: { bizId: true, businessName: true, logoUrl: true, category: true },
+                    select: { bizId: true, businessName: true, isTesting: true, logoUrl: true, category: true },
                 },
                 // A stay paid in the app: where its money is (held until
                 // check-in, paid to the hotel, refunded) and what was paid.
@@ -645,7 +645,7 @@ exports.getReservation = async (req, res) => {
         const r = await prisma.reservation.findUnique({
             where:   { id: reservationId },
             include: {
-                businessProfile: { select: { bizId: true, businessName: true, logoUrl: true } },
+                businessProfile: { select: { bizId: true, businessName: true, isTesting: true, logoUrl: true } },
                 customer:        { select: { id: true, username: true } },
             },
         });

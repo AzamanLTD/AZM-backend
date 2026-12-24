@@ -82,7 +82,7 @@ const getMyLoyaltyCards = async (prisma, { userId }) => {
         select: {
           id: true, name: true, description: true, type: true,
           stampsRequired: true, rewardDescription: true, cardColor: true,
-          businessProfile: { select: { id: true, businessName: true, logoUrl: true } },
+          businessProfile: { select: { id: true, businessName: true, isTesting: true, logoUrl: true } },
         },
       },
     },

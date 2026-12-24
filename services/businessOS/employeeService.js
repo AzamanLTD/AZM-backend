@@ -743,7 +743,7 @@ class EmployeeService {
             omit: OWN_EMPLOYEE_OMIT,
             include: {
                 businessProfile: {
-                    select: { id: true, businessName: true, category: true, logoUrl: true },
+                    select: { id: true, businessName: true, isTesting: true, category: true, logoUrl: true },
                 },
             },
         });

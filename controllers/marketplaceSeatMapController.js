@@ -5,10 +5,14 @@
 // transit.fleet.manage. A save is validated (transitSeatLayout) and refused
 // when it would remove or block a seat that has an active booking.
 const { SEAT_TIERS, saveVehicleSeatMap } = require('../services/transitSeatLayout');
+const { testingOwnerId } = require('../services/businessActor');
 
 // The caller's permissions on the trip's business, or null when the caller is
 // not the owner or an active employee of it.
-const _tripPermissions = async (prisma, user, businessProfileId) => {
+const _tripPermissions = async (prisma, user, businessProfileId, req = null) => {
+    // An admin working in one of Azaman's own testing businesses holds every
+    // right in it (services/businessActor testingOwnerId).
+    if (req && (await testingOwnerId(prisma, req, businessProfileId)) !== null) return ['*'];
     const business = await prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { userId: true } });
     if (!business) return null;
     if (business.userId === user.id) return ['*'];
@@ -37,7 +41,7 @@ exports.getSeatMap = async (req, res) => {
         });
         if (!trip) return res.status(404).json({ success: false, message: 'Trip not found.' });
 
-        const permissions = await _tripPermissions(prisma, req.user, trip.businessProfileId);
+        const permissions = await _tripPermissions(prisma, req.user, trip.businessProfileId, req);
         const showNames = _has(permissions, 'transit.manifests.view', 'transit.trips.view', 'transit.fleet.manage');
 
         const bookedSeats = await prisma.transitBookingSeat.findMany({
@@ -75,7 +79,7 @@ exports.saveSeatMap = async (req, res) => {
         const trip = await prisma.transitTrip.findUnique({ where: { id: tripId } });
         if (!trip) return res.status(404).json({ success: false, message: 'Trip not found.' });
 
-        const permissions = await _tripPermissions(prisma, req.user, trip.businessProfileId);
+        const permissions = await _tripPermissions(prisma, req.user, trip.businessProfileId, req);
         if (!_has(permissions, 'transit.fleet.manage')) {
             return res.status(403).json({ success: false, code: 'SEAT_MAP_FORBIDDEN', message: 'Only this business can change its seat map.' });
         }

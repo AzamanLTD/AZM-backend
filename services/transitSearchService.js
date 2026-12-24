@@ -19,6 +19,7 @@
 
 const { bookableSeats } = require('./transitSeatLayout');
 const fares = require('./transitFares');
+const { isTesting, testingTag } = require('./testingBusiness');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_STRIP_DAYS = 21;
@@ -84,12 +85,13 @@ const operatorLiveryName = (businessProfile) => {
     return typeof name === 'string' && name.length ? name : null;
 };
 
-const operatorSelect = { id: true, businessName: true, logoUrl: true, brandAccentColor: true, adAccentColor: true, businessMeta: true };
+const operatorSelect = { id: true, businessName: true, isTesting: true, logoUrl: true, brandAccentColor: true, adAccentColor: true, businessMeta: true };
 
 const tripBranding = (trip) => ({
     operator: trip.businessProfile ? {
         id: trip.businessProfile.id,
         name: trip.businessProfile.businessName,
+        ...testingTag(trip.businessProfile),
         logoUrl: trip.businessProfile.logoUrl || null,
         // The livery colour painted on a generic vehicle (brand accent, else
         // the ad tint); null when the operator has chosen neither.
@@ -149,7 +151,8 @@ const _include = {
 
 /**
  * Departures on one day. Past departures are hidden: on today, only trips
- * leaving from now on. Soonest first.
+ * leaving from now on. Soonest first; a testing operator's come after every
+ * real one's.
  */
 const search = async (prisma, { from, to, date, businessProfileId = null, now = new Date() }) => {
     const f = _place(from, 'from');
@@ -162,7 +165,7 @@ const search = async (prisma, { from, to, date, businessProfileId = null, now = 
     const trips = await prisma.transitTrip.findMany({
         where: _where({ from: f, to: t, gte, lt: new Date(start.getTime() + DAY_MS), businessProfileId }),
         include: _include,
-        orderBy: [{ departureAt: 'asc' }, { id: 'asc' }],
+        orderBy: [{ businessProfile: { isTesting: 'asc' } }, { departureAt: 'asc' }, { id: 'asc' }],
         take: MAX_RESULTS,
     });
     return {
@@ -174,7 +177,8 @@ const search = async (prisma, { from, to, date, businessProfileId = null, now = 
 /**
  * The date strip: `days` days from `start` (default today), each with the
  * count of departures still to leave and the lowest cedi fare among those
- * with seats (null when none is priced in cedis or none has seats).
+ * with seats (null when none is priced in cedis or none has seats). A testing
+ * operator's fare is given only for a day no real one has priced.
  */
 const days = async (prisma, { from, to, start, days: n = 14, businessProfileId = null, now = new Date() }) => {
     const f = _place(from, 'from');
@@ -188,6 +192,7 @@ const days = async (prisma, { from, to, start, days: n = 14, businessProfileId =
         where: _where({ from: f, to: t, gte: new Date(Math.max(first.getTime(), now.getTime())), lt: end, businessProfileId }),
         select: {
             departureAt: true, availableSeats: true, fareGhs: true, fareUsdc: true, metadata: true,
+            businessProfile: { select: { isTesting: true } },
             vehicle: { select: { capacity: true, seatMap: { select: { layout: true } } } },
         },
         take: 2000,
@@ -197,15 +202,19 @@ const days = async (prisma, { from, to, start, days: n = 14, businessProfileId =
         const k = dayKey(new Date(first.getTime() + i * DAY_MS));
         byDay.set(k, { date: k, departures: 0, withSeats: 0, fromGhs: null });
     }
-    for (const trip of trips) {
+    const realFirst = [...trips].sort((a, b) => Number(isTesting(a.businessProfile)) - Number(isTesting(b.businessProfile)));
+    const pricedByReal = new Set();
+    for (const trip of realFirst) {
         const row = byDay.get(dayKey(trip.departureAt));
         if (!row) continue;
         row.departures += 1;
         if (Number(trip.availableSeats) > 0) {
             row.withSeats += 1;
             const summary = fares.fareSummary(trip);
-            if (summary.currency === 'GHS' && (row.fromGhs == null || Number(summary.fromGhs) < Number(row.fromGhs))) {
+            const testing = isTesting(trip.businessProfile);
+            if (summary.currency === 'GHS' && !(testing && pricedByReal.has(row.date)) && (row.fromGhs == null || Number(summary.fromGhs) < Number(row.fromGhs))) {
                 row.fromGhs = summary.fromGhs;
+                if (!testing) pricedByReal.add(row.date);
             }
         }
     }

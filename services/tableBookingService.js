@@ -25,6 +25,7 @@
 const crypto = require('crypto');
 const live = require('../src/sockets/liveChannels');
 const logger = require('../src/config/logger');
+const { testingTag } = require('./testingBusiness');
 
 const BOOKING_MINUTES = 90;      // how long a booking holds its table
 const DEFAULT_STEP = 30;         // minutes between slots when a rule says none
@@ -132,7 +133,7 @@ async function businessFor(prisma, bizId) {
     if (!bizId || typeof bizId !== 'string') throw fail('BUSINESS_REQUIRED', 'Which restaurant?', 400);
     const biz = await prisma.businessProfile.findFirst({
         where: { OR: [{ id: bizId }, { bizId }] },
-        select: { id: true, bizId: true, businessName: true, acceptsReservations: true, userId: true },
+        select: { id: true, bizId: true, businessName: true, isTesting: true, acceptsReservations: true, userId: true },
     });
     if (!biz) throw fail('BUSINESS_NOT_FOUND', 'Restaurant not found.', 404);
     return biz;
@@ -179,7 +180,7 @@ async function readSlots(prisma, { bizId, date, partySize, locationId = null, no
     const largest = tables.reduce((m, t) => Math.max(m, seatsOf(t)), 0);
     const { slots, defaultHours } = slotsFor({ day, rules, tables, busy, partySize, now, openTableIds: open });
     return {
-        business: { id: biz.id, bizId: biz.bizId, name: biz.businessName },
+        business: { id: biz.id, bizId: biz.bizId, name: biz.businessName, ...testingTag(biz) },
         date,
         partySize,
         bookingMinutes: BOOKING_MINUTES,
@@ -238,7 +239,7 @@ async function book(prisma, { businessProfileId, bizId, startsAt, partySize, not
     const start = new Date(String(startsAt || ''));
     if (Number.isNaN(start.getTime())) throw fail('INVALID_TIME', 'Choose a time.', 422);
     const biz = businessProfileId
-        ? await prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { id: true, bizId: true, businessName: true, acceptsReservations: true, userId: true } })
+        ? await prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { id: true, bizId: true, businessName: true, isTesting: true, acceptsReservations: true, userId: true } })
         : await businessFor(prisma, bizId);
     if (!biz) throw fail('BUSINESS_NOT_FOUND', 'Restaurant not found.', 404);
     const fromGuest = by && by.customerId != null;
@@ -337,11 +338,11 @@ async function listMine(prisma, { customerId, now = new Date() }) {
     });
     const labels = await labelsFor(prisma, rows);
     const bizIds = [...new Set(rows.map((r) => r.businessProfileId))];
-    const bizs = bizIds.length ? await prisma.businessProfile.findMany({ where: { id: { in: bizIds } }, select: { id: true, bizId: true, businessName: true } }) : [];
+    const bizs = bizIds.length ? await prisma.businessProfile.findMany({ where: { id: { in: bizIds } }, select: { id: true, bizId: true, businessName: true, isTesting: true } }) : [];
     const byBiz = new Map(bizs.map((b) => [b.id, b]));
     return rows.map((r) => ({
         ...bookingView(r, { tableLabel: labels.get(r.tableId) || null }),
-        business: byBiz.get(r.businessProfileId) ? { id: r.businessProfileId, bizId: byBiz.get(r.businessProfileId).bizId, name: byBiz.get(r.businessProfileId).businessName } : null,
+        business: byBiz.get(r.businessProfileId) ? { id: r.businessProfileId, bizId: byBiz.get(r.businessProfileId).bizId, name: byBiz.get(r.businessProfileId).businessName, ...testingTag(byBiz.get(r.businessProfileId)) } : null,
     }));
 }
 
@@ -442,7 +443,7 @@ async function waitlistView(prisma, entry, biz) {
         : null;
     return {
         id: entry.id,
-        business: biz ? { id: biz.id, bizId: biz.bizId, name: biz.businessName } : { id: entry.businessProfileId },
+        business: biz ? { id: biz.id, bizId: biz.bizId, name: biz.businessName, ...testingTag(biz) } : { id: entry.businessProfileId },
         partySize: entry.partySize,
         status: entry.status,
         position: ahead == null ? null : ahead + 1,
@@ -486,7 +487,7 @@ async function myWaitlist(prisma, { customerId }) {
         take: 20,
     });
     const bizs = rows.length
-        ? await prisma.businessProfile.findMany({ where: { id: { in: [...new Set(rows.map((r) => r.businessProfileId))] } }, select: { id: true, bizId: true, businessName: true } })
+        ? await prisma.businessProfile.findMany({ where: { id: { in: [...new Set(rows.map((r) => r.businessProfileId))] } }, select: { id: true, bizId: true, businessName: true, isTesting: true } })
         : [];
     const byBiz = new Map(bizs.map((b) => [b.id, b]));
     return Promise.all(rows.map((r) => waitlistView(prisma, r, byBiz.get(r.businessProfileId))));

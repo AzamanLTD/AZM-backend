@@ -12,7 +12,8 @@
 //
 // The middleware resolves the user's effective permission set:
 //   1. If the user IS the BusinessProfile owner (userId === bp.userId) → all perms
-//   2. If the user is an admin impersonating a business → all perms (admin override)
+//   2. If the user is an admin looking in on a business → reads only, or all
+//      perms in one of Azaman's own testing businesses (authorizeAdminImpersonation)
 //   3. If the user is a BusinessEmployee → check their resolved permissions[]
 //   4. Otherwise → 403
 //
@@ -28,6 +29,7 @@ const { findOwnedBusiness } = require('../services/ownedBusiness');
 const { requestedBusinessIdOf, resolveSelectedBusiness, findActiveEmployment } = require('../services/businessSelection');
 const { outletScopingEnabled } = require('../config/accessFlags');
 const { resolveOutletScope } = require('../services/access/outletScope');
+const { audit } = require('../utils/audit');
 
 /**
  * r26/P0-1 — AUTHORITATIVE BUSINESS CONTEXT RESOLUTION.
@@ -69,10 +71,14 @@ async function resolveBusinessContext(prisma, user, { adminScopedBusinessId = nu
     if (adminScoped && user.role === 'ADMIN' && adminScopedBusinessId) {
         const business = await prisma.businessProfile.findFirst({
             where: { id: adminScopedBusinessId },
-            select: { id: true, userId: true },
+            select: { id: true, userId: true, isTesting: true },
         });
         if (business) {
-            return { businessProfileId: business.id, isBusinessOwner: business.userId === user.id, isEmployee: false, isAdminImpersonation: true };
+            return {
+                businessProfileId: business.id, isBusinessOwner: business.userId === user.id, isEmployee: false, isAdminImpersonation: true,
+                // One of Azaman's own testing businesses: authorizeAdminImpersonation.
+                isTestingBusiness: business.isTesting === true,
+            };
         }
         return null;
     }
@@ -151,22 +157,27 @@ async function resolvePermissions(prisma, userId, businessProfileId) {
  * May an admin scoped to a business (x-admin-business-id, validated by
  * adminBusinessScope) act for it with this request method?
  *
- * An ADMIN-role JWT is not enough to act AS a business. The acting admin's
- * effective role is resolved from database state (the same authority as
- * requireEffectivePermission):
- *   • SUPER_ADMIN, or a legacy ADMIN with no specialised assignment, keeps
- *     full access (documented legacy policy);
- *   • a specialised role (finance, support, compliance, read-only) may READ
- *     a business but never mutate it — payroll, EWA, ledger, refunds and
- *     payouts included;
- *   • no resolvable role is refused.
+ * THE ONE RULE (24 Dec 2026):
+ *   • In one of Azaman's own testing businesses (BusinessProfile.isTesting)
+ *     an admin who holds business.manage acts fully, as its owner would.
+ *   • In every other business an admin only looks. Nothing can be changed,
+ *     whatever the admin's role. (Until this date SUPER_ADMIN and a legacy
+ *     ADMIN could change any business; the business portal never offered it.)
+ *
+ * An ADMIN-role JWT is not enough for either. The acting admin's effective
+ * role is resolved from database state (the same authority as
+ * requireEffectivePermission); no resolvable role is refused.
+ *
+ * `context` is what resolveBusinessContext answered for the scoped business.
+ * Without it the business is unknown and only reading is allowed.
  *
  * Returns { ok: true, effectiveRole, fullAccess, isRead, permissions } —
- * permissions ['*'] for full access, [] for a read-only role — or
- * { ok: false, status, body } with the refusal to send. requirePermission
- * and services/businessActor both decide with this one rule.
+ * permissions ['*'] for a role that may see everything, [] for a specialised
+ * one, whose gated fields stay hidden — or { ok: false, status, body } with
+ * the refusal to send. requirePermission, services/businessActor and the
+ * routes that take a business id from an admin all decide with this rule.
  */
-async function authorizeAdminImpersonation(prisma, user, method) {
+async function authorizeAdminImpersonation(prisma, user, method, context = null) {
     const rbac = require('../controllers/adminRbacController');
     let effectiveRole;
     try {
@@ -178,7 +189,9 @@ async function authorizeAdminImpersonation(prisma, user, method) {
     const roleDef = effectiveRole ? rbac.ADMIN_ROLES[effectiveRole] : null;
     const fullAccess = effectiveRole === 'ADMIN' || Boolean(roleDef && roleDef.permissions.includes('*'));
     const isRead = method === 'GET' || method === 'HEAD';
-    if (!effectiveRole || (!fullAccess && !isRead)) {
+    const mayManage = fullAccess || Boolean(roleDef && roleDef.permissions.includes('business.manage'));
+    const mayChange = mayManage && Boolean(context && context.isTestingBusiness);
+    if (!effectiveRole || (!mayChange && !isRead)) {
         return {
             ok: false,
             status: 403,
@@ -186,12 +199,38 @@ async function authorizeAdminImpersonation(prisma, user, method) {
                 success: false,
                 code: 'ADMIN_IMPERSONATION_FORBIDDEN',
                 message: effectiveRole
-                    ? 'Your admin role can view this business but not change it. Nothing was changed.'
+                    ? (mayManage
+                        ? 'An admin can view this business but not change it. Nothing was changed.'
+                        : 'Your admin role can view this business but not change it. Nothing was changed.')
                     : 'Not authorized to act for this business.',
             },
         };
     }
     return { ok: true, effectiveRole, fullAccess, isRead, permissions: fullAccess ? ['*'] : [] };
+}
+
+// One audit row per request, however many times its handler asks who is acting.
+const recordedActs = new WeakSet();
+
+/**
+ * Who changed a testing business through the admin scope: one AuditLog row
+ * for the request (targetId is the business). The address is kept without its
+ * query string.
+ */
+async function recordAdminAct(prisma, req, { user, businessProfileId, effectiveRole, method, path }) {
+    if (req && typeof req === 'object') {
+        if (recordedActs.has(req)) return;
+        recordedActs.add(req);
+    }
+    await audit(prisma, {
+        actorId: user.id,
+        actorName: user.username || null,
+        action: 'ADMIN_ACTED_IN_TESTING_BUSINESS',
+        targetType: 'BUSINESS_PROFILE',
+        targetId: businessProfileId,
+        metadata: { method, path: String(path || '').split('?')[0], effectiveRole },
+        ipAddress: (req && req.ip) || null,
+    });
 }
 
 // The outlet id a converted route names (see requirePermission options.outlet).
@@ -305,7 +344,7 @@ function requirePermission(key, options = {}) {
             // EVERY branch, so a handler never has to guess whether the
             // caller is an owner/admin.
             if (context.isAdminImpersonation) {
-                const decision = await authorizeAdminImpersonation(prisma, req.user, req.method);
+                const decision = await authorizeAdminImpersonation(prisma, req.user, req.method, context);
                 if (!decision.ok) return res.status(decision.status).json(decision.body);
                 if (!decision.isRead) {
                     logger.warn({
@@ -316,6 +355,9 @@ function requirePermission(key, options = {}) {
                         path: req.originalUrl,
                         permission: required,
                     }, '[requirePermission] admin impersonation mutation');
+                    await recordAdminAct(prisma, req, {
+                        user: req.user, businessProfileId, effectiveRole: decision.effectiveRole, method: req.method, path: req.originalUrl,
+                    });
                 }
                 req.resolvedPermissions = decision.permissions;
                 return runAuthorized();
@@ -386,4 +428,4 @@ function requirePermission(key, options = {}) {
     };
 }
 
-module.exports = { requirePermission, resolvePermissions, resolveBusinessContext, authorizeAdminImpersonation };
+module.exports = { requirePermission, resolvePermissions, resolveBusinessContext, authorizeAdminImpersonation, recordAdminAct };
