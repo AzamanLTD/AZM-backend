@@ -3,6 +3,8 @@ const { uploadToCloudinary } = require('../services/cloudinaryService');
 const { resolveBusinessActor } = require('../services/businessActor');
 const { BUSINESS_HEADER } = require('../services/businessSelection');
 const { storyMediaFrom } = require('../services/storyMedia');
+const { StoryError } = require('../services/storyService');
+const { isCannotContact, refuse } = require('../services/userBlockService');
 
 // Publishing a story in a business's name is publishing its marketing.
 const STORY_WORK = ['marketing.publish'];
@@ -98,10 +100,44 @@ exports.boostStory = async (req, res) => {
     } catch (err) { res.status(400).json({ success: false, message: err.message }); }
 };
  
+// A refusal is answered in its own words; anything else is logged, and no
+// database text goes out.
+const answerError = (res, err, where, message) => {
+    if (err instanceof StoryError) {
+        return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+    }
+    logger.error({ err }, `[${where}]`);
+    return res.status(500).json({ success: false, message });
+};
+
 exports.deleteStory = async (req, res) => {
     const storyService = req.app.get('storyService');
     try {
-        await storyService.remove(req.params.id, req.user.id);
-        res.json({ success: true });
-    } catch (err) { res.status(400).json({ success: false, message: err.message }); }
+        const { alreadyGone } = await storyService.remove(req.params.id, req.user.id);
+        res.json({ success: true, alreadyGone });
+    } catch (err) { answerError(res, err, 'deleteStory', 'The story was not deleted. Try again.'); }
+};
+
+// A reply or quick reaction to a person's story: a message in their chat.
+exports.replyToStory = async (req, res) => {
+    try {
+        // Read here because it brings the push sender with it, which the other
+        // story routes do not need.
+        const { replyToStory } = require('../services/storyReplyService');
+        const { text, reaction, localId } = req.body || {};
+        const message = await replyToStory(req.app.get('prisma'), req.app.get('socketio'), {
+            storyId: req.params.id, senderId: req.user.id, text, reaction, localId,
+        });
+        res.status(201).json({ success: true, message });
+    } catch (err) {
+        if (isCannotContact(err)) return refuse(res);
+        answerError(res, err, 'replyToStory', 'Your reply was not sent. Try again.');
+    }
+};
+
+exports.getViewers = async (req, res) => {
+    const storyService = req.app.get('storyService');
+    try {
+        res.json({ success: true, ...await storyService.viewers(req.params.id, req.user.id) });
+    } catch (err) { answerError(res, err, 'getViewers', 'We could not load who has seen this. Try again.'); }
 };

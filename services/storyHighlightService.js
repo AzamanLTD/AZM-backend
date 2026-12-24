@@ -5,6 +5,7 @@
 'use strict';
 
 const { isBlockedBetween } = require('./userBlockService');
+const { countStoryReplies } = require('./chat/storyReplies');
 
 const createHighlight = async (prisma, { userId, title, coverUrl, storyIds }) => {
   if (!title?.trim()) throw new Error('Title is required');
@@ -105,41 +106,29 @@ const removeCloseFriend = async (prisma, { userId, friendId }) => {
 const getStoryAnalytics = async (prisma, { storyId, userId }) => {
   const story = await prisma.story.findUnique({
     where: { id: storyId },
-    select: { id: true, userId: true, businessProfileId: true, createdAt: true, expiresAt: true },
+    select: { id: true, userId: true, businessProfileId: true, createdAt: true, expiresAt: true, businessProfile: { select: { userId: true } } },
   });
   if (!story) throw new Error('Story not found');
 
-  if (story.userId !== userId && !story.businessProfileId) {
+  // The answer names who watched, so it is for the author and, for a
+  // business's story, that business's owner; nobody else.
+  if (story.userId !== userId && story.businessProfile?.userId !== userId) {
     throw new Error('Not authorized to view analytics');
   }
 
-  let analytics = await prisma.storyAnalytics.findUnique({ where: { storyId } });
-  if (!analytics) {
-    const [viewCount, uniqueViewers, reactions, replies] = await Promise.all([
-      prisma.storyView.count({ where: { storyId } }),
-      prisma.storyView.findMany({ where: { storyId }, select: { viewerId: true }, distinct: ['viewerId'] }),
-      prisma.storyReaction.count({ where: { storyId } }),
-      prisma.directMessage.count({ where: { storyRefId: storyId } }),
-    ]);
-
-    analytics = await prisma.storyAnalytics.upsert({
-      where: { storyId },
-      create: {
-        storyId,
-        businessProfileId: story.businessProfileId,
-        viewCount,
-        uniqueViewerCount: uniqueViewers.length,
-        reactionCount: reactions,
-        replyCount: replies,
-      },
-      update: {
-        viewCount,
-        uniqueViewerCount: uniqueViewers.length,
-        reactionCount: reactions,
-        replyCount: replies,
-      },
-    });
-  }
+  // Counted on every read: figures kept from the first look would never move
+  // again. StoryView is one row per person, so views and people are the same.
+  const [viewCount, reactionCount, replyCount] = await Promise.all([
+    prisma.storyView.count({ where: { storyId } }),
+    prisma.storyReaction.count({ where: { storyId } }),
+    countStoryReplies(prisma, story),
+  ]);
+  const counts = { viewCount, uniqueViewerCount: viewCount, reactionCount, replyCount };
+  const analytics = await prisma.storyAnalytics.upsert({
+    where: { storyId },
+    create: { storyId, businessProfileId: story.businessProfileId, ...counts },
+    update: counts,
+  });
 
   const viewers = await prisma.storyView.findMany({
     where: { storyId },
