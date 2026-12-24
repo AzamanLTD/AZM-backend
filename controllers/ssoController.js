@@ -153,6 +153,14 @@ exports.ssoLogin = async (req, res) => {
             user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
         }
 
+        // The admin portal opens admin accounts only. Refused here, before
+        // anything is linked, asked or written, and in the same words whether
+        // the account is someone else's or does not exist. Set by the route
+        // (adminSessionController.sso), never read from the body.
+        if (req.ssoAdminOnly === true && user?.role !== 'ADMIN') {
+            return refuse(res, 403, 'ADMIN_REQUIRED', 'This sign-in does not belong to an Azaman admin.');
+        }
+
         if (user) {
             if (user.isDeleted || (user.banStatus && user.banStatus !== 'ACTIVE')) {
                 return refuse(res, 403, 'ACCOUNT_UNAVAILABLE', 'This account is not available.');

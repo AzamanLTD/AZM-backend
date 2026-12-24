@@ -349,6 +349,7 @@ const AUTH_CREDENTIAL_ROUTES = Object.freeze([
     ['post', '/admin-session/login'],
     ['post', '/password-reset'],
     ['post', '/password-reset/confirm'],
+    ['post', '/admin-session/sso'],
 ]);
 
 /**

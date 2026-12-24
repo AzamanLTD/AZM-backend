@@ -110,6 +110,11 @@ let in someone with the support right who is not an admin. Their `user` is
 their access token works on `/support-desk` only: every other route that needs a
 sign-in answers `403 OUT_OF_SCOPE`.
 
+`POST /auth/admin-session/sso` (`{ idToken, provider, password?, totpToken? }`)
+is `/auth/sso` for the admin portal. It opens accounts that already are admins:
+anyone else, with or without an account, gets `403 ADMIN_REQUIRED`, and nothing
+is made or linked. The refresh token stays in the admin cookie.
+
 ### `GET /auth/settings/rates` (public)
 Returns the live oracle snapshot, including the canonical `USDC/GHS`
 retail rate (`liveRetailRate`), settlement/display currency metadata, source,
