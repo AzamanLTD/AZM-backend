@@ -156,7 +156,8 @@ async function startWorkers(app, {
         disconnectUser: async (userId) => { const io = app.get('socketio'); if (io) io.in(`user_${userId}`).disconnectSockets(true); },
     });
     await register('account-deletion', '17 * * * *', () => accountDeletionWorker.tick());
-    // Texted codes kept in PostgreSQL (no Redis): forget the ones past use.
+    // Texted codes and attempt budgets kept in PostgreSQL (no Redis): forget
+    // the ones past use.
     if (smsService && typeof smsService.cleanUpCodes === 'function') {
         await register('sms-code-cleanup', '23 * * * *', () => smsService.cleanUpCodes());
     }

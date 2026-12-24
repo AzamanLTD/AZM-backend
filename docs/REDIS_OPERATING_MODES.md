@@ -88,14 +88,17 @@ Intended for **multiple backend instances**.
 
 ## What still needs Redis (production)
 
-Money paths never use Redis, but one security path refuses to work in
-production without it, by design (an in-process store would give each
-instance its own budget and a restart would clear lockouts):
+Nothing refuses to work without it any more. An in-process store is still never
+used for a security decision in production: it would give each instance its own
+budget, and a restart would clear lockouts.
 
-- App-unlock PIN and authenticator attempt budgets:
-  `services/appUnlockService.js` `_assertAuthoritativeStore`.
+App-unlock PIN and authenticator attempt budgets are counted in PostgreSQL when
+`REDIS_URL` is unset (`services/attemptLimitStore.js`, table `AttemptLimit`):
+five attempts in fifteen minutes, one SQL statement per attempt, counted before
+the guess is compared. If `REDIS_URL` is set but cannot be used, or the database
+cannot answer, the guess is refused with `APP_UNLOCK_STATE_UNAVAILABLE`.
 
-Texted codes (phone verification, SMS-code app unlock) no longer need it.
+Texted codes (phone verification, SMS-code app unlock) do not need it either.
 Updated 2026-12-24: with `REDIS_URL` unset in production they are kept in
 PostgreSQL (`services/smsCodeStore.js`, tables `SmsCode` and
 `SmsCodeSendLimit`) with the same limits: codes stored only as keyed digests,

@@ -9,6 +9,7 @@ const logger = require('../src/config/logger');
 const crypto = require('crypto');
 const axios  = require('axios');
 const providerActivity = require('../src/observability/providerActivity');
+const { AttemptLimitStore } = require('./attemptLimitStore');
 const { SmsCodeStore } = require('./smsCodeStore');
 
 // ---------------------------------------------------------------------------
@@ -401,7 +402,9 @@ class SMSService {
 
     /** Hourly housekeeping (src/workers/index.js). Redis expires its own keys. */
     async cleanUpCodes() {
-        if (this._codeStore) await this._codeStore.cleanUp();
+        if (!this._codeStore) return;
+        await this._codeStore.cleanUp();
+        await new AttemptLimitStore(this._codeStore.prisma).cleanUp();
     }
 
     async _deleteOtp(phoneNumber, codeHash) {

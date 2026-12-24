@@ -300,7 +300,10 @@ quoted without saying which convention it uses is ambiguous — say which.
    It touches no existing table. If the server starts first it refuses to text
    or check codes until the tables are there, and everything else works. Texting
    a code also needs `SMS_PROVIDER` with its keys, and `OTP_HASH_SECRET`.
-   The latest, `20261224200000_azaman_team_roles`, creates the empty table
+   `20261224230000_attempt_limits` creates `AttemptLimit`, where wrong PIN and
+   authenticator guesses are counted when `REDIS_URL` is not set. It touches no
+   existing table. Until it is there, app unlock by PIN is refused.
+   `20261224200000_azaman_team_roles` creates the empty table
    `AzamanTeamRole`. Put it in place before the new server starts: without it
    nobody shows a badge, and deleting an account fails because the server empties this table
    too. It changes no existing table, and a rollback leaves it alone. It
