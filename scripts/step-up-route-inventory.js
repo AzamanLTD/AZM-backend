@@ -186,6 +186,8 @@ const REGISTRY = {
     'storeRewardsRoutes.js|DELETE|/business/:businessId/rewards/:rewardId': R(CLASS.NON_VALUE, 'archives a reward definition; a voucher is a discount entitlement, never money'),
     'businessRoutes.js|PATCH|/orders/:orderId/delivered': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessRoutes.js|POST|/invoices/:invoiceId/send': R(CLASS.NON_VALUE, NON_VALUE_REASON),
+    'businessRoutes.js|POST|/invoices/:invoiceId/mark-paid': R(CLASS.NON_VALUE, 'records a payment the shop took itself; no balance change'),
+    'businessRoutes.js|POST|/invoices/:invoiceId/undo-paid': R(CLASS.NON_VALUE, 'takes back that record; no balance change'),
     'chatRoutes.js|POST|/send': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'chatUploadRoutesExtended.js|POST|/vendor-docs': R(CLASS.NON_VALUE, 'file upload'),
     'conversationRoutes.js|POST|/:conversationId/messages/:messageId/dispute-escrow': R(CLASS.NON_VALUE, 'flags a dispute; no balance change'),

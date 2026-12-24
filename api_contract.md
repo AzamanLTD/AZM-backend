@@ -762,6 +762,36 @@ show as it is. Nothing is saved.
 
 ---
 
+## Business invoices — `/business/invoices`
+
+A cedi invoice (`currency: "GHS"`) carries its money in the `*Ghs` fields; its
+`*Usdc` fields are zero and are never shown. Azaman takes no payment for one:
+the customer pays the shop directly and the shop records it here.
+
+### `GET /business/invoices/:invoiceId` (auth; the customer, or the shop with `invoices.view` / `invoices.manage`)
+`{ success, invoice, outsidePayment? }`. `invoice.businessProfile.accentColor` is
+the shop's own colour (`"#14513F"`) or null, here and in `GET /users/invoices`.
+`invoice.paymentMethod` is `CASH`, `MOMO` or `BANK` when the shop marked it paid.
+`outsidePayment` is sent to the shop only:
+`{ methods, canMark, canUndo, undoUntil, recorded: { method, by, note, at } | null }`.
+When it is missing the server has no such actions, so do not offer them.
+
+### `POST /business/invoices/:invoiceId/mark-paid` (auth + ban guard, `invoices.manage`)
+Body `{ method: "CASH" | "MOMO" | "BANK", note? }` (note: the shop's own, at most
+300 characters, never sent to the customer). A SENT cedi invoice becomes PAID with
+`customerPaidGhs` = its total. No balance, ledger, fee, reward or volume changes.
+`{ success, invoice }`; a repeat answers the same invoice with `alreadyPaid: true`.
+Refusals: 400 `INVALID_METHOD`, `INVALID_NOTE`; 404 `INVOICE_NOT_FOUND`; 409
+`INVOICE_STATE_CHANGED` (a draft or a cancelled one), `INVOICE_NOT_IN_CEDIS`,
+`INVOICE_BELONGS_TO_TAB` (paid at the till).
+
+### `POST /business/invoices/:invoiceId/undo-paid` (auth + ban guard, `invoices.manage`)
+Body `{ note? }`. Within 24 hours of the mark the invoice is SENT again. A repeat
+answers it with `alreadyOpen: true`. 409 `UNDO_WINDOW_PASSED`, `PAID_IN_AZAMAN`,
+`INVOICE_BELONGS_TO_TAB` or `INVOICE_STATE_CHANGED`.
+
+---
+
 ## Team badges — `teamBadge`
 
 The mark beside the name of someone from the Azaman team. The value is
@@ -1924,6 +1954,9 @@ via `npm run release` and via the boot-time `infra/autoRelease.js` chain
 - `admin_alert`            — `{ type, ... }` (DISPUTE, OVERPAYMENT_DISPUTE, LIQUIDITY_LOW, PROFIT_LIQUIDATION, ...)
 - `group_messages_read`    — to `group_<groupId>` when a member's read mark moves forward: `{ groupId, readerUserId, upToMessageId, readAt }`
 - `group_read_cursor_updated` — sent with it, the same change as `{ groupId, userId, lastMessageId, readAt }`
+- `invoice_received`       — to the customer: there is an invoice to pay. `{ invoiceId, invoiceRef, businessName, currency, billTotalGhs, billTotalUsdc? }`; `billTotalUsdc` is null on a cedi invoice. Also sent after an undo.
+- `invoice_paid`           — to the customer and the shop's owner. When the shop marked it: `{ invoiceId, invoiceRef, status, currency: "GHS", customerPaidGhs, paymentMethod, recordedByShop: true, ... }`. Read the invoice again rather than trusting the event.
+- `invoice_payment_undone` — to both, when the shop takes the mark back.
 - `account_restricted`     — fired when the strike threshold trips a ban
 
 ### Client → server events

@@ -396,9 +396,12 @@ const VOLUME_SOURCES = Object.freeze({
     escrowSettled: { sql: (from, to) => Prisma.sql`
         SELECT "amountUsdc" AS amt FROM "SmartEscrow"
         WHERE "status" IN ('SETTLED', 'RELEASED') AND "settledAt" >= ${from} AND "settledAt" < ${to}` },
+    // Only invoices paid through Azaman (they carry payTxHash). One the shop
+    // marked as paid in cash or by MoMo earned no fee and is not volume.
     invoicesPaid: { sql: (from, to) => Prisma.sql`
         SELECT ("billTotalUsdc" + COALESCE("tipUsdc", 0)) AS amt FROM "BusinessInvoice"
-        WHERE "status" = 'PAID' AND "paidAt" >= ${from} AND "paidAt" < ${to}` },
+        WHERE "status" = 'PAID' AND "payTxHash" IS NOT NULL
+          AND "paidAt" >= ${from} AND "paidAt" < ${to}` },
     noShowPenalties: { sql: (from, to) => Prisma.sql`
         SELECT "penaltyAmountUsdc" AS amt FROM "Reservation"
         WHERE "penaltyChargedAt" >= ${from} AND "penaltyChargedAt" < ${to}

@@ -3540,7 +3540,7 @@ model BusinessInvoice {
   paidAt             DateTime?
   voidedAt           DateTime?
   payTxHash          String?       @unique // idempotency anchor — set at PAID
-  paymentMethod      String?       @db.VarChar(20) // "AZAMAN_BALANCE" | "CASH" | "SPLIT"
+  paymentMethod      String?       @db.VarChar(20) // null, or how the shop says it was paid directly: "CASH" | "MOMO" | "BANK" (then payTxHash is null)
   idempotencyKey     String?       @unique // client-supplied dedup for offline sync
   // Phase 3: Recurring invoice support
   isRecurring        Boolean       @default(false)
