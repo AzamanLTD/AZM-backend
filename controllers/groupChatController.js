@@ -6,6 +6,7 @@ const logger = require('../src/config/logger');
 const { withOwnStars } = require('../services/messageStarService');
 const { listGroupReads, GroupReadsUnavailable } = require('../services/groupReadCursorService');
 const userBlocks = require('../services/userBlockService');
+const { LOCAL_ID_REFUSAL, readLocalId } = require('../services/chat/sendOnce');
 
 const wrap = (fn) => async (req, res) => {
     try { await fn(req, res); }
@@ -88,10 +89,13 @@ exports.listMessages = wrap(async function listMessages(req, res) {
 });
 
 exports.sendMessage = wrap(async function sendMessage(req, res) {
+    const key = readLocalId(req.body.localId);
+    if (!key.ok) return res.status(400).json({ success: false, ...LOCAL_ID_REFUSAL });
     const svc = req.app.get('groupChatService');
     const msg = await svc.sendMessage({
         groupId: req.params.id,
         senderId: req.user.id,
+        localId: key.localId,
         type: req.body.type || req.body.messageType,
         content: req.body.content,
         media: req.body.media,

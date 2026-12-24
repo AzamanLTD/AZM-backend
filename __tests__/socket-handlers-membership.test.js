@@ -78,7 +78,7 @@ function fakePrisma(overrides = {}) {
             findUnique: jest.fn(async () => ({ id: 'conv-7', tradeId: '7', participants: [{ id: BUYER }, { id: VENDOR }] })),
             findFirst: jest.fn(async () => ({ id: 'conv-7', tradeId: '7', participants: [{ id: BUYER }, { id: VENDOR }] })),
         },
-        message: { create: rec('message', 'create'), update: rec('message', 'update'), updateMany: rec('message', 'updateMany'), findUnique: jest.fn(async () => ({ id: 'm1', conversationId: 'conv-7', tradeId: 7, reactions: {} })) },
+        message: { findFirst: async () => null, create: rec('message', 'create'), update: rec('message', 'update'), updateMany: rec('message', 'updateMany'), findUnique: jest.fn(async () => ({ id: 'm1', conversationId: 'conv-7', tradeId: 7, reactions: {} })) },
         groupMember: { findFirst: jest.fn(async ({ where }) => (where.groupId === 'g-mine' && where.userId === BUYER ? { role: 'ADMIN' } : null)) },
         groupMessage: {
             findUnique: jest.fn(async () => ({ id: 'gm1', groupId: 'g-other', senderId: VENDOR, reactions: {}, createdAt: new Date() })),
@@ -330,7 +330,7 @@ describe('send_personal_message', () => {
     test('is not handled: nothing is saved, sent or pushed', async () => {
         const prisma = fakePrisma({
             conversation: { findFirst: jest.fn(async () => ({ id: 'pc', participants: [{ id: BUYER, username: 'b' }, { id: STRANGER, username: 's' }] })), create: jest.fn() },
-            message: { create: jest.fn(async ({ data }) => ({ id: 'pm1', ...data, createdAt: new Date(), sender: { id: STRANGER, username: 's' } })) },
+            message: { findFirst: async () => null, create: jest.fn(async ({ data }) => ({ id: 'pm1', ...data, createdAt: new Date(), sender: { id: STRANGER, username: 's' } })) },
         });
         const w = wire({ id: STRANGER }, { prisma });
         expect(w.handlers.send_personal_message).toBeUndefined();

@@ -322,7 +322,7 @@ function dmPrisma(prefs) {
             }),
             update: async () => ({}),
         },
-        directMessage: { create: async ({ data }) => { created.push(data); return { id: 'dm-1', createdAt: new Date(), sender, ...data }; } },
+        directMessage: { findFirst: async () => null, create: async ({ data }) => { created.push(data); return { id: 'dm-1', createdAt: new Date(), sender, ...data }; } },
         user: { findUnique: async () => ({ fcmToken: 'tok-friend' }) },
         chatPreference: { findMany: lookups },
     });
@@ -413,7 +413,7 @@ describe('mute skips the push and nothing else', () => {
                 findFirst: async () => ({ id: 'gm', role: 'MEMBER' }),
                 findMany: async () => [21, 22, 23, 24].map((id) => ({ userId: id, user: { id, fcmToken: `tok-${id}` } })),
             },
-            groupMessage: { create: async ({ data }) => { created.push(data); return { id: 'm-1', createdAt: new Date(), sender, ...data }; } },
+            groupMessage: { findFirst: async () => null, create: async ({ data }) => { created.push(data); return { id: 'm-1', createdAt: new Date(), sender, ...data }; } },
             groupChat: { update: async () => ({}) },
             chatPreference: { findMany: lookups },
         });

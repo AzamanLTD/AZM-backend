@@ -14,6 +14,7 @@ const { mutedUserIds } = require('../services/chatPreferenceService');
 const { checkOrdinaryMessage } = require('../services/ordinaryChatMessage');
 const { withOwnStars } = require('../services/messageStarService');
 const userBlocks = require('../services/userBlockService');
+const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
 
 // Phase UI-3 helper: render a one-line preview body for FCM pushes when the
 // message is a media artifact (no text content).
@@ -169,7 +170,9 @@ exports.getMessages = async (req, res) => {
 //   mediaWidth?, mediaHeight? (photo/video pixels, kept under metadata.media)
 //   // B-4 (2026-06-28) reply-to + sticker fields
 //   replyToId?, replyToText?, replyToSenderName?
-//   stickerAssetPath?, stickerIsAnimated?
+//   stickerAssetPath?, stickerIsAnimated?,
+//   localId?                      // the client's own id for this message. Sending it again answers
+//                                 // with the first message (services/chat/sendOnce.js).
 // }
 // =============================================================================
 exports.sendMessage = async (req, res) => {
@@ -199,6 +202,9 @@ exports.sendMessage = async (req, res) => {
             stickerAssetPath,
             stickerIsAnimated
         } = req.body;
+
+        const key = readLocalId(req.body.localId);
+        if (!key.ok) return res.status(400).json({ success: false, ...LOCAL_ID_REFUSAL });
 
         const checked = checkOrdinaryMessage({ type: messageType, content, mediaUrl, stickerAssetPath });
         if (!checked.ok) {
@@ -239,6 +245,43 @@ exports.sendMessage = async (req, res) => {
             ? friendship.addresseeId
             : friendship.requesterId;
 
+        const payloadOf = (stored) => ({
+            id: stored.id,
+            localId: stored.localId,
+            friendshipId,
+            sender: stored.sender,
+            senderId: stored.senderId,
+            receiverId: stored.receiverId,
+            content: stored.content,
+            messageType: stored.messageType,
+            metadata: stored.metadata,
+            mediaUrl: stored.mediaUrl,
+            mediaType: stored.mediaType,
+            mediaMimeType: stored.mediaMimeType,
+            mediaSize: stored.mediaSize,
+            mediaDuration: stored.mediaDuration,
+            mediaWaveformPeaks: stored.mediaWaveformPeaks,
+            linkPreview: stored.linkPreview,
+            // B-4 reply-to + sticker
+            replyToId: stored.replyToId,
+            replyToText: stored.replyToText,
+            replyToSenderName: stored.replyToSenderName,
+            stickerAssetPath: stored.stickerAssetPath,
+            stickerIsAnimated: stored.stickerIsAnimated,
+            isRead: stored.isRead === true,
+            createdAt: stored.createdAt
+        });
+        // A repeated send gets the first message and goes no further.
+        const answerRepeat = (stored) =>
+            res.status(201).json({ success: true, message: payloadOf(_visibleMessage(stored)) });
+
+        const once = {
+            scope: { friendshipId, senderId: userId }, localId: key.localId,
+            include: { sender: { select: { id: true, username: true, profilePictureUrl: true } } }
+        };
+        const sent = await findSent(prisma.directMessage, once);
+        if (sent) return answerRepeat(sent);
+
         if (await userBlocks.isBlockedBetween(prisma, userId, receiverId)) return userBlocks.refuse(res);
 
         // For LINK type, opportunistically fetch the OG metadata server-side
@@ -253,10 +296,9 @@ exports.sendMessage = async (req, res) => {
 
         // Create the message
         const mediaDims = readMediaDimensions(mediaWidth, mediaHeight);
-        const message = await prisma.directMessage.create({
+        const { message, repeated } = await createOnce(prisma.directMessage, {
+            ...once,
             data: {
-                friendshipId,
-                senderId: userId,
                 receiverId,
                 content: (content || '').trim(),
                 messageType: finalType,
@@ -274,11 +316,9 @@ exports.sendMessage = async (req, res) => {
                 replyToSenderName: replyToSenderName || null,
                 stickerAssetPath: stickerAssetPath || null,
                 stickerIsAnimated: stickerIsAnimated === true ? true : null
-            },
-            include: {
-                sender: { select: { id: true, username: true, profilePictureUrl: true } }
             }
         });
+        if (repeated) return answerRepeat(message);
 
         // Update friendship's updatedAt to bubble this chat to top
         await prisma.friendship.update({
@@ -287,31 +327,7 @@ exports.sendMessage = async (req, res) => {
         });
 
         // Real-time delivery via Socket.IO
-        const payload = {
-            id: message.id,
-            friendshipId,
-            sender: message.sender,
-            senderId: message.senderId,
-            receiverId: message.receiverId,
-            content: message.content,
-            messageType: message.messageType,
-            metadata: message.metadata,
-            mediaUrl: message.mediaUrl,
-            mediaType: message.mediaType,
-            mediaMimeType: message.mediaMimeType,
-            mediaSize: message.mediaSize,
-            mediaDuration: message.mediaDuration,
-            mediaWaveformPeaks: message.mediaWaveformPeaks,
-            linkPreview: message.linkPreview,
-            // B-4 reply-to + sticker
-            replyToId: message.replyToId,
-            replyToText: message.replyToText,
-            replyToSenderName: message.replyToSenderName,
-            stickerAssetPath: message.stickerAssetPath,
-            stickerIsAnimated: message.stickerIsAnimated,
-            isRead: false,
-            createdAt: message.createdAt
-        };
+        const payload = payloadOf(message);
 
         if (io) {
             // A receiver may be in both rooms. Socket.IO deduplicates their union.

@@ -36,6 +36,7 @@ const businessOrderService = require('../services/businessOrderService');
 const bizNotificationService = require('../services/bizNotificationService');
 const { findOrderRefusal, sendOrderRefusal, OrderAvailabilityError } = require('../services/menuAvailabilityService');
 const userBlocks = require('../services/userBlockService');
+const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
@@ -503,7 +504,9 @@ exports.getTicket = async (req, res) => {
 //   mediaUrl?, mediaType?, mediaMimeType?, mediaSize?,
 //   mediaDuration?, mediaWaveformPeaks?, linkPreview?,
 //   // B-6 reply-to support
-//   replyToId?, replyToText?, replyToSenderName?
+//   replyToId?, replyToText?, replyToSenderName?,
+//   localId?   // the client's own id for this message. Sending it again answers
+//              // with the first message (services/chat/sendOnce.js).
 // }
 // =============================================================================
 exports.sendTicketMessage = async (req, res) => {
@@ -520,9 +523,21 @@ exports.sendTicketMessage = async (req, res) => {
             mediaDuration, mediaWaveformPeaks, linkPreview,
             replyToId, replyToText, replyToSenderName
         } = req.body;
+        const key = readLocalId(req.body.localId);
+        if (!key.ok) return res.status(400).json({ success: false, ...LOCAL_ID_REFUSAL });
 
         const auth = await _verifyTicketParticipant(prisma, id, userId);
         if (!auth.ok) return res.status(auth.code).json({ success: false, message: auth.message });
+
+        // A repeated send gets the first message and goes no further, also when
+        // the ticket was closed after it was stored.
+        const once = {
+            scope: { ticketId: id, senderId: userId }, localId: key.localId,
+            include: { sender: { select: { id: true, username: true, profilePictureUrl: true } } }
+        };
+        const sent = await findSent(prisma.ticketMessage, once);
+        if (sent) return res.status(201).json({ success: true, message: sent });
+
         // A ticket between two friends is their chat. A ticket with a business
         // is about an order, and a block does not close it.
         if (auth.ticket.friendshipId
@@ -554,10 +569,9 @@ exports.sendTicketMessage = async (req, res) => {
             catch (_) { /* swallow — preview is non-fatal */ }
         }
 
-        const message = await prisma.ticketMessage.create({
+        const { message, repeated } = await createOnce(prisma.ticketMessage, {
+            ...once,
             data: {
-                ticketId: id,
-                senderId: userId,
                 type: finalType,
                 content: content ? String(content).trim() : null,
                 metadata: metadata || null,
@@ -572,11 +586,9 @@ exports.sendTicketMessage = async (req, res) => {
                 replyToId: replyToId || null,
                 replyToText: replyToText || null,
                 replyToSenderName: replyToSenderName || null
-            },
-            include: {
-                sender: { select: { id: true, username: true, profilePictureUrl: true } }
             }
         });
+        if (repeated) return res.status(201).json({ success: true, message });
 
         // Bump lastActivityAt so the dashboard re-sorts.
         await prisma.ticket.update({

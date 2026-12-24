@@ -11,6 +11,7 @@
 const logger = require('../src/config/logger');
 const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 const { withOwnStars } = require('../services/messageStarService');
+const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
 
 // ── Helper ───────────────────────────────────────────────────────────────────
 
@@ -71,6 +72,8 @@ exports.sendMessage = async (req, res) => {
         if (!text || typeof text !== 'string' || !text.trim()) {
             return res.status(400).json({ success: false, message: 'Message text is required.' });
         }
+        const key = readLocalId(req.body.localId);
+        if (!key.ok) return res.status(400).json({ success: false, ...LOCAL_ID_REFUSAL });
 
         const trade = await prisma.trade.findUnique({
             where:  { id: tradeIdInt },
@@ -85,16 +88,23 @@ exports.sendMessage = async (req, res) => {
 
         const conversation = await _getOrCreateTradeConversation(prisma, trade);
 
-        const message = await prisma.message.create({
+        // Sending a localId again answers with the first message and tells nobody.
+        const once = {
+            scope: { conversationId: conversation.id, senderId }, localId: key.localId,
+            include: { sender: { select: { id: true, username: true, role: true } } }
+        };
+        const sent = await findSent(prisma.message, once);
+        if (sent) return res.status(201).json({ success: true, message: sent });
+
+        const { message, repeated } = await createOnce(prisma.message, {
+            ...once,
             data: {
-                conversationId: conversation.id,
-                senderId,
                 tradeId:        trade.id,
                 messageType:    'TEXT',
                 content:        text.trim()
-            },
-            include: { sender: { select: { id: true, username: true, role: true } } }
+            }
         });
+        if (repeated) return res.status(201).json({ success: true, message });
 
         io.to(`trade_${trade.id}`).emit('new_message', {
             id:          message.id,

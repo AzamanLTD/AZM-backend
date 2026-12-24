@@ -621,8 +621,29 @@ triple:
 ### `GET /chat/:tradeId` (auth, read-only)
 Trade conversation history.
 
+### Sending a message once
+
+Every way of sending a text message takes an optional `localId`, the sender's
+own name for the message (the friend sockets also read it from `tempId`). Send
+it again with the same `localId` after a lost answer: the server keeps one
+message for each (sender, conversation, `localId`) and answers with the first
+one, with the same id and the same shape. A repeat is not broadcast, pushed or
+counted as unread again. Over sockets only the connection that sent the repeat
+gets the ack and the message; over REST the status is the one the first send
+had.
+
+- `localId` is a string of 1 to 100 plain characters (a UUID fits). Anything
+  else is refused with `INVALID_LOCAL_ID` and nothing is stored. The older
+  `send_friend_message` ignores a `tempId` it cannot use, as it always did.
+- Without a `localId` nothing is compared: every send is a new message.
+- A refused send names the message it refuses: `friend_error`, `group_error`,
+  `chat_error` and `message_error` carry the `localId` that was sent, when
+  there was one.
+- Covered: trade, friend, group, ticket and conversation messages. Money
+  messages keep their own `clientRequestId`.
+
 ### `POST /chat/send` (auth + ban guard)
-Body: `{ tradeId, message }`.
+Body: `{ tradeId, message, localId? }`.
 
 ### `POST /chat/upload` (auth + ban guard, multipart)
 Form: `tradeId`, `screenshot`. Writes an `IMAGE_PROOF` message.
@@ -756,7 +777,8 @@ Cursor pagination, ordered `[createdAt DESC, id DESC]`. Each message:
 transferAmount?, transferStatus?, isRead, createdAt }`.
 
 #### `POST /friends/chat/:friendshipId/messages` (auth + ban guard)
-Body: `{ content, messageType?, mediaUrl?, transferAmount?, transferType? }`.
+Body: `{ content, messageType?, mediaUrl?, transferAmount?, transferType?, localId? }`.
+The answer carries `localId`; see "Sending a message once" under `/chat`.
 `messageType` defaults to `TEXT`. Sends a `new_personal_message` socket event
 to the receiver's `user_<id>` room and bumps `Friendship.updatedAt`. Refuses
 if the friendship is not `ACCEPTED` (`403`).
@@ -1458,6 +1480,7 @@ via `npm run release` and via the boot-time `infra/autoRelease.js` chain
 | 403 | `ACCOUNT_RESTRICTED`    | Ban guard blocked a write |
 | 403 | `ACCOUNT_DELETED`       | User has `isDeleted = true` |
 | 403 | `CANNOT_CONTACT`        | One of the two people blocked the other; never says which |
+| 400 | `INVALID_LOCAL_ID`      | A message's `localId` is not a string of 1 to 100 characters |
 | 403 | (Double-Check failure)  | Withdrawal frozen, `data.status = 'FROZEN_DISPUTE'` |
 | 409 | (deposit conflict)      | Webhook attempted to confirm a non-PENDING deposit |
 | 503 | (oracle / webhook)      | Live rate unavailable / webhook secret unset |

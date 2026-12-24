@@ -8,6 +8,7 @@ const { mutedUserIds } = require('./chatPreferenceService');
 const { checkOrdinaryMessage } = require('./ordinaryChatMessage');
 const { joinGroupRoom } = require('../src/sockets/groupRoom');
 const { markGroupRead } = require('./groupReadCursorService');
+const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 
 class GroupChatSocketService {
   constructor(io, prisma) {
@@ -66,25 +67,65 @@ class GroupChatSocketService {
         const senderId = authedId;
         if (!groupId || !senderId) return;
 
+        const key = readLocalId(localId);
+        if (!key.ok) return socket.emit('message_error', { reason: LOCAL_ID_REFUSAL.code, localId });
+
         const checked = checkOrdinaryMessage({ type: type || messageType, content, mediaUrl, stickerAssetPath });
         if (!checked.ok) return socket.emit('message_error', { reason: checked.code, localId });
 
         const member = await this.prisma.groupMember.findFirst({
           where: { groupId, userId: parseInt(senderId), removedAt: null }
         });
-        if (!member) return socket.emit('group_error', { reason: 'not_member' });
+        if (!member) return socket.emit('group_error', { reason: 'not_member', localId });
+
+        // Read from the stored row, so a repeated send is answered with the
+        // first message in the same shape.
+        const payloadOf = (stored) => ({
+          id: stored.id, localId: stored.localId,
+          groupId, senderId: parseInt(senderId),
+          senderUsername: stored.sender?.username,
+          senderAvatar: stored.sender?.profilePictureUrl,
+          type: stored.type, content: stored.content,
+          createdAt: stored.createdAt, status: 'sent',
+          replyToId: stored.replyToId, replyToText: stored.replyToText,
+          replyToSenderName: stored.replyToSenderName,
+          mediaUrl: stored.mediaUrl, mediaType: stored.mediaType,
+          mediaMimeType: stored.mediaMimeType, mediaSize: stored.mediaSize,
+          mediaDuration: stored.mediaDuration,
+          mediaWaveformPeaks: stored.mediaWaveformPeaks, linkPreview: stored.linkPreview,
+          mediaWidth: stored.metadata?.media?.width ?? null,
+          mediaHeight: stored.metadata?.media?.height ?? null,
+          stickerAssetPath: stored.stickerAssetPath, stickerIsAnimated: stored.stickerIsAnimated,
+          disappearAfterSeconds: stored.disappearAfterSeconds,
+          expiresAt: stored.expiresAt,
+        });
+        const acknowledge = (stored) => socket.emit('message_ack', {
+          localId, id: stored.id, status: 'sent', createdAt: stored.createdAt
+        });
+        // A repeat is answered on the connection that sent it, nowhere else.
+        const answerRepeat = (stored) => {
+          acknowledge(stored);
+          if (!stored.deletedAt) socket.emit('new_group_message', payloadOf(stored));
+        };
+
+        const once = {
+          scope: { groupId, senderId: parseInt(senderId) }, localId: key.localId,
+          include: { sender: { select: { id: true, username: true, profilePictureUrl: true } } }
+        };
+        const sent = await findSent(this.prisma.groupMessage, once);
+        if (sent) return answerRepeat(sent);
 
         const expiresAt = disappearAfterSeconds
           ? new Date(Date.now() + disappearAfterSeconds * 1000)
           : null;
 
         const mediaDims = readMediaDimensions(mediaWidth, mediaHeight);
-        const message = await this.prisma.groupMessage.create({
+        const { message, repeated } = await createOnce(this.prisma.groupMessage, {
+          ...once,
           data: {
-            groupId, senderId: parseInt(senderId),
             type: checked.type,
             content: content || '',
-            localId: localId || crypto.randomUUID(),
+            localId: crypto.randomUUID(), // the client's own takes its place
             status: 'sent',
             replyToId: replyToId || null,
             replyToText: replyToText || null,
@@ -99,33 +140,14 @@ class GroupChatSocketService {
             stickerIsAnimated: stickerIsAnimated === true ? true : null,
             disappearAfterSeconds: disappearAfterSeconds || null,
             expiresAt,
-          },
-          include: { sender: { select: { id: true, username: true, profilePictureUrl: true } } }
+          }
         });
+        if (repeated) return answerRepeat(message);
 
         // Optimistic ACK to sender
-        socket.emit('message_ack', {
-          localId, id: message.id, status: 'sent', createdAt: message.createdAt
-        });
+        acknowledge(message);
 
-        const payload = {
-          id: message.id, localId: message.localId,
-          groupId, senderId: parseInt(senderId),
-          senderUsername: message.sender?.username,
-          senderAvatar: message.sender?.profilePictureUrl,
-          type: message.type, content: message.content,
-          createdAt: message.createdAt, status: 'sent',
-          replyToId, replyToText, replyToSenderName,
-          mediaUrl, mediaType, mediaMimeType, mediaSize,
-          mediaDuration, mediaWaveformPeaks, linkPreview,
-          mediaWidth: mediaDims ? mediaDims.width : null,
-          mediaHeight: mediaDims ? mediaDims.height : null,
-          stickerAssetPath, stickerIsAnimated,
-          disappearAfterSeconds: disappearAfterSeconds || null,
-          expiresAt,
-        };
-
-        this.io.to(`group_${groupId}`).emit('new_group_message', payload);
+        this.io.to(`group_${groupId}`).emit('new_group_message', payloadOf(message));
 
         // Update GroupChat.updatedAt for hub sorting
         await this.prisma.groupChat.update({

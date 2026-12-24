@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const { markGroupRead } = require('./groupReadCursorService');
 const userBlocks = require('./userBlockService');
 const { carriesSticker, checkOrdinaryMessage, STICKER_REFUSAL } = require('./ordinaryChatMessage');
+const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 
 // The message mirror: copies of trade and personal chat messages. Only an
 // admin holding messages.view joins it (src/sockets/connectionHandler.js).
@@ -152,6 +153,8 @@ class ChatSocketService {
                 mediaDuration, mediaWaveformPeaks } = data;
         const senderId = authedId;
         if (!senderId || !tradeId) return;
+        const key = readLocalId(localId);
+        if (!key.ok) return socket.emit('message_error', { reason: LOCAL_ID_REFUSAL.code, localId });
         // Before the content check: a sticker has no text, and its sender
         // must hear that it was not sent.
         if (carriesSticker(data)) {
@@ -168,21 +171,51 @@ class ChatSocketService {
         const trade = await this.prisma.trade.findUnique({
           where: { id: parseInt(cleanId) }, select: { userId: true, vendorId: true }
         });
-        if (!trade) return socket.emit('chat_error', { reason: 'trade_not_found' });
+        if (!trade) return socket.emit('chat_error', { reason: 'trade_not_found', localId });
         if (trade.userId !== senderId && trade.vendorId !== senderId) {
-          return socket.emit('chat_error', { reason: 'not_participant' });
+          return socket.emit('chat_error', { reason: 'not_participant', localId });
         }
         const conversation = await this.getOrCreateTradeConversation(cleanId);
-        if (!conversation) return socket.emit('chat_error', { reason: 'trade_not_found' });
+        if (!conversation) return socket.emit('chat_error', { reason: 'trade_not_found', localId });
+
+        // Read from the stored row, so a repeated send is answered with the
+        // first message in the same shape.
+        const payloadOf = (stored) => ({
+          id: stored.id, localId: stored.localId,
+          conversationId: conversation.id, tradeId: cleanId,
+          sender: stored.sender, senderId: stored.sender?.id,
+          messageType: stored.messageType, content: stored.content,
+          text: stored.content, createdAt: stored.createdAt,
+          mediaUrl: stored.mediaUrl, mediaType: stored.mediaType,
+          mediaMimeType: stored.mediaMimeType, mediaSize: stored.mediaSize,
+          mediaDuration: stored.mediaDuration, mediaWaveformPeaks: stored.mediaWaveformPeaks,
+          status: 'sent', replyToId: stored.replyToId, replyToText: stored.replyToText,
+          replyToSenderName: stored.replyToSenderName,
+          disappearAfterSeconds: stored.disappearAfterSeconds,
+          expiresAt: stored.expiresAt,
+        });
+        const acknowledge = (stored) =>
+          this._ackMessage(socket, localId, stored.id, `trade_${cleanId}`, stored.createdAt);
+        // A repeat is answered on the connection that sent it, nowhere else.
+        const answerRepeat = (stored) => {
+          acknowledge(stored);
+          if (!stored.deletedAt) socket.emit('new_trade_message', payloadOf(stored));
+        };
+
+        const once = {
+          scope: { conversationId: conversation.id, senderId: parseInt(senderId) }, localId: key.localId,
+          include: { sender: { select: { id: true, username: true } } }
+        };
+        const sent = await findSent(this.prisma.message, once);
+        if (sent) return answerRepeat(sent);
 
         const expiresAt = disappearAfterSeconds
           ? new Date(Date.now() + disappearAfterSeconds * 1000)
           : null;
 
-        const message = await this.prisma.message.create({
+        const { message, repeated } = await createOnce(this.prisma.message, {
+          ...once,
           data: {
-            conversationId: conversation.id,
-            senderId: parseInt(senderId),
             messageType: checked.type,
             content: content || '',
             mediaUrl: mediaUrl || null, mediaType: mediaType || null,
@@ -190,36 +223,22 @@ class ChatSocketService {
             mediaSize: Number.isInteger(mediaSize) ? mediaSize : null,
             mediaDuration: Number.isInteger(mediaDuration) ? mediaDuration : null,
             mediaWaveformPeaks: Array.isArray(mediaWaveformPeaks) ? mediaWaveformPeaks : null,
-            localId: localId || crypto.randomUUID(),
+            localId: crypto.randomUUID(), // the client's own takes its place
             status: 'sent',
             replyToId: replyToId || null,
             replyToText: replyToText || null,
             replyToSenderName: replyToSenderName || null,
             disappearAfterSeconds: disappearAfterSeconds || null,
             expiresAt,
-          },
-          include: { sender: { select: { id: true, username: true } } }
+          }
         });
+        if (repeated) return answerRepeat(message);
 
         // ① Optimistic ACK — sender bubble transitions sending→sent
-        this._ackMessage(socket, localId, message.id, `trade_${cleanId}`, message.createdAt);
-
-        const payload = {
-          id: message.id, localId: message.localId,
-          conversationId: conversation.id, tradeId: cleanId,
-          sender: message.sender, senderId: message.sender?.id,
-          messageType: message.messageType, content: message.content,
-          text: message.content, createdAt: message.createdAt,
-          mediaUrl: message.mediaUrl, mediaType: message.mediaType,
-          mediaMimeType: message.mediaMimeType, mediaSize: message.mediaSize,
-          mediaDuration: message.mediaDuration, mediaWaveformPeaks: message.mediaWaveformPeaks,
-          status: 'sent', replyToId, replyToText, replyToSenderName,
-          disappearAfterSeconds: disappearAfterSeconds || null,
-          expiresAt,
-        };
+        acknowledge(message);
 
         // ② Broadcast to room
-        this.emitToRoomAndSpy(`trade_${cleanId}`, 'new_trade_message', payload);
+        this.emitToRoomAndSpy(`trade_${cleanId}`, 'new_trade_message', payloadOf(message));
 
         // ③ Delivery receipt for recipient
         if (trade) {

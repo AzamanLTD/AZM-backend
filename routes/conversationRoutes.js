@@ -32,6 +32,7 @@ const { protectActive } = require('../middleware/banGuardMiddleware');
 const { carriesSticker, STICKER_REFUSAL } = require('../services/ordinaryChatMessage');
 const { ConversationMoneyService } = require('../services/conversationMoneyService');
 const userBlocks = require('../services/userBlockService');
+const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
 const { requireKyc } = require('../middleware/requireKyc');
 const { require2FA } = require('../middleware/require2FA');
 
@@ -80,6 +81,7 @@ async function _verifyParticipant(prisma, conversationId, userId) {
 function _formatMessage(msg, ticket) {
     return {
         id: msg.id,
+        localId: msg.localId || null,
         conversationId: msg.conversationId,
         senderId: msg.sender?.id || msg.senderId,
         senderName: msg.sender?.username || 'Unknown',
@@ -173,10 +175,22 @@ router.post('/:conversationId/messages', protectActive, moneySendGate, async (re
             return res.status(400).json({ success: false, ...STICKER_REFUSAL });
         }
 
+        // Sending a localId again answers with the first message and tells
+        // nobody. Money requests are repeated by clientRequestId instead.
+        const isMessage = Boolean(req.body.e2ee || type === 'TEXT' || type === undefined);
+        const key = readLocalId(req.body.localId);
+        if (isMessage && !key.ok) return res.status(400).json({ success: false, ...LOCAL_ID_REFUSAL });
+        const once = {
+            scope: { conversationId, senderId: userId }, localId: key.localId,
+            include: { sender: { select: { id: true, username: true } } }
+        };
+        const sent = isMessage ? await findSent(prisma.message, once) : null;
+        if (sent) return res.status(201).json({ success: true, data: _formatMessage(sent) });
+
         // A plain or encrypted message does not pass a block. Money is checked
         // by its service, after a repeat of a request that already went through.
         const other = conv.type === 'PERSONAL' && conv.participants.find(p => p.id !== userId);
-        if (other && (req.body.e2ee || type === 'TEXT' || type === undefined)
+        if (other && isMessage
             && await userBlocks.isBlockedBetween(prisma, userId, other.id)) {
             return userBlocks.refuse(res);
         }
@@ -233,17 +247,16 @@ router.post('/:conversationId/messages', protectActive, moneySendGate, async (re
             if (serialized.length > 131072) {
                 return res.status(400).json({ success: false, message: 'E2EE envelope too large.' });
             }
-            const message = await prisma.message.create({
+            const { message, repeated } = await createOnce(prisma.message, {
+                ...once,
                 data: {
-                    conversationId,
-                    senderId: userId,
                     messageType: 'TEXT',
                     content: '',
                     replyToId: replyTo || null,
                     e2eeEnvelope: envelope,
-                },
-                include: { sender: { select: { id: true, username: true } } }
+                }
             });
+            if (repeated) return res.status(201).json({ success: true, data: _formatMessage(message) });
 
             const io = req.app.get('socketio');
             if (io) {
@@ -265,16 +278,15 @@ router.post('/:conversationId/messages', protectActive, moneySendGate, async (re
             if (!text || !text.trim()) {
                 return res.status(400).json({ success: false, message: 'Message text is required.' });
             }
-            const message = await prisma.message.create({
+            const { message, repeated } = await createOnce(prisma.message, {
+                ...once,
                 data: {
-                    conversationId,
-                    senderId: userId,
                     messageType: 'TEXT',
                     content: text.trim(),
                     replyToId: replyTo || null,
-                },
-                include: { sender: { select: { id: true, username: true } } }
+                }
             });
+            if (repeated) return res.status(201).json({ success: true, data: _formatMessage(message) });
 
             const io = req.app.get('socketio');
             if (io) {

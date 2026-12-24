@@ -53,8 +53,8 @@ function fakePrisma() {
     });
     return {
         created,
-        directMessage: { create },
-        groupMessage: { create },
+        directMessage: { create, findFirst: async () => null },
+        groupMessage: { create, findFirst: async () => null },
         friendship: {
             findUnique: async () => ({ requesterId: ME, addresseeId: FRIEND, status: 'ACCEPTED', requester: {}, addressee: {} }),
             update: async () => ({}),
@@ -260,7 +260,7 @@ describe('raw WebSocket bridge message:send', () => {
         const created = [];
         const prisma = {
             conversation: { findUnique: async () => ({ id: 'c1', type: convType, participants: [{ id: ME }, { id: FRIEND }] }) },
-            message: { create: async ({ data }) => { created.push(data); return { id: 'm1', createdAt: new Date(), ...data, sender: SENDER }; } },
+            message: { findFirst: async () => null, create: async ({ data }) => { created.push(data); return { id: 'm1', createdAt: new Date(), ...data, sender: SENDER }; } },
             user: { update: () => Promise.resolve() },
         };
         const io = { ...fakeIo(), sockets: { emit: () => {} } };

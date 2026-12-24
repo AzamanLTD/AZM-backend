@@ -41,6 +41,7 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20261222090000_group_read_cursor', created: ['GroupReadCursor'] },
     { name: '20261222100000_message_stars', created: ['MessageStar'] },
     { name: '20261224100000_block_and_report', created: ['ContentReport'] },
+    { name: '20261224120000_chat_send_once', created: ['DirectMessage', 'sendOnceId'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.
