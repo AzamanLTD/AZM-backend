@@ -28,6 +28,7 @@ const { EmployeeFeedbackService, withoutHiddenGiver } = require('../services/bus
 const { BusinessGroupService } = require("../services/businessOS/businessGroupService");
 const { OWN_EMPLOYEE_OMIT } = require('../services/businessOS/employeeFields');
 const { BUSINESS_HEADER, findCurrentEmployment, requestedBusinessIdOf, listWorkplaces } = require('../services/businessSelection');
+const { takeCedis, PAY_FIELDS, REPEAT_ENTRY_FIELDS } = require('../services/cediEntry');
 const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
 
 // Auth middleware — the existing backend exports { protect, adminOnly }
@@ -469,9 +470,12 @@ router.post('/employees', requirePermission('employees.create'), wrap(async (req
     // the creation delegation ceiling against the actor's EFFECTIVE set
     // (server-derived; never req.body).
     const creationActor = { id: req.user.id, permissions: req.resolvedPermissions || [], adminScoped: Boolean(req.adminBusinessScope && req.adminBusinessScope.businessProfileId === bpId) };
-    const employee = await svc.employeeService.addEmployee({ ...req.body, businessProfileId: bpId }, { actor: creationActor });
+    // Pay typed in cedis (salaryGhs, hourlyRateGhs) becomes the stored pay
+    // fields first, so the payroll right is checked on it like any pay.
+    const { body, entered } = await takeCedis(svc.prisma, req.body, PAY_FIELDS);
+    const employee = await svc.employeeService.addEmployee({ ...body, businessProfileId: bpId }, { actor: creationActor });
     await logBusinessAudit(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'EMPLOYEE_CREATED', targetType: 'Employee', targetId: employee.id, metadata: { name: employee.fullName, email: employee.email, role: employee.role }, ipAddress: req.ip });
-    res.status(201).json({ success: true, employee });
+    res.status(201).json({ success: true, employee, entered });
 }));
 
 // GET /api/business-os/employees/:id
@@ -488,8 +492,9 @@ router.patch('/employees/:id', requirePermission('employees.update'), wrap(async
     const bpId = await getBusinessProfileId(req);
     // The actor decides who may change pay fields (never their own).
     const actor = { id: req.user.id, permissions: req.resolvedPermissions || [] };
-    const employee = await svc.employeeService.updateEmployee(req.params.id, bpId, req.body, { actor });
-    res.json({ success: true, employee });
+    const { body, entered } = await takeCedis(svc.prisma, req.body, PAY_FIELDS);
+    const employee = await svc.employeeService.updateEmployee(req.params.id, bpId, body, { actor });
+    res.json({ success: true, employee, entered });
 }));
 
 // DELETE /api/business-os/employees/:id
@@ -4806,7 +4811,8 @@ router.get('/finance/recurring', requirePermission('finance.view'), wrap(async (
 router.post('/finance/recurring', requirePermission('finance.ledger.manage'), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
-    const { name, category, amount, description, frequency, dayOfMonth, dayOfWeek } = req.body;
+    const { body, entered } = await takeCedis(svc.prisma, req.body, REPEAT_ENTRY_FIELDS);
+    const { name, category, amount, description, frequency, dayOfMonth, dayOfWeek } = body;
     // Compute nextDueAt
     const now = new Date();
     let nextDueAt = new Date(now);
@@ -4818,7 +4824,7 @@ router.post('/finance/recurring', requirePermission('finance.ledger.manage'), wr
         // 2^53 and binary-round the template amount).
         data: { businessProfileId: bpId, name, category, amount: amount != null ? new Prisma.Decimal(String(amount)) : undefined, description, frequency, dayOfMonth, dayOfWeek, nextDueAt },
     });
-    res.json({ data: template });
+    res.json({ data: template, entered });
 }));
 
 router.patch('/finance/recurring/:id', requirePermission('finance.ledger.manage'), wrap(async (req, res) => {
@@ -4828,7 +4834,8 @@ router.patch('/finance/recurring/:id', requirePermission('finance.ledger.manage'
     // merely via a prior authorization read. A foreign or unknown id is
     // indistinguishable from a nonexistent one and fails closed as 404.
     const bpId = req.businessProfileId;
-    const { name, category, amount, description, frequency, dayOfMonth, dayOfWeek, isActive } = req.body;
+    const { body, entered } = await takeCedis(svc.prisma, req.body, REPEAT_ENTRY_FIELDS);
+    const { name, category, amount, description, frequency, dayOfMonth, dayOfWeek, isActive } = body;
     const updated = await svc.prisma.recurringExpenseTemplate.updateMany({
         where: { id: req.params.id, businessProfileId: bpId },
         data: { name, category, amount: amount != null ? new Prisma.Decimal(String(amount)) : undefined, description, frequency, dayOfMonth, dayOfWeek, isActive },
@@ -4837,7 +4844,7 @@ router.patch('/finance/recurring/:id', requirePermission('finance.ledger.manage'
     const template = await svc.prisma.recurringExpenseTemplate.findFirst({
         where: { id: req.params.id, businessProfileId: bpId },
     });
-    res.json({ data: template });
+    res.json({ data: template, entered });
 }));
 
 router.delete('/finance/recurring/:id', requirePermission('finance.ledger.manage'), wrap(async (req, res) => {
