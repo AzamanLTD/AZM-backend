@@ -167,7 +167,7 @@ describe.each(['google', 'apple'])('linking with %s', (provider) => {
         const prisma = prismaStub([account()]);
         const res = await signIn(prisma, { provider });
         expect(res.statusCode).toBe(200);
-        expect(prisma.user.update.mock.calls[0][0].where).toEqual({ id: 7, [column]: null, [otherColumn]: null, email: EMAIL, password: '', isDeleted: false, banStatus: 'ACTIVE', isTwoFactorEnabled: undefined });
+        expect(prisma.user.update.mock.calls[0][0].where).toEqual({ id: 7, AND: [{ [column]: null }, { [otherColumn]: null }], email: EMAIL, password: '', isDeleted: false, banStatus: 'ACTIVE', isTwoFactorEnabled: undefined });
         expect(prisma.user.update.mock.calls[0][0].data[column]).toBe('uid-1');
     });
 

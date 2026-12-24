@@ -16,6 +16,7 @@
 
 const logger = require('../src/config/logger');
 const NotificationService = require('../services/notificationService');
+const { adminRecipientIds } = require('../services/adminRecipients');
 
 class LeaderboardWorker {
     /**
@@ -169,10 +170,12 @@ class LeaderboardWorker {
                 // 4c. Admin discount-approval flag (only for top-3)
                 if (rank <= 3) {
                     try {
-                        await notifSvc.sendNotification({
-                            userId: 1, // admin
-                            ...notifSvc.formatAdminDiscountApprovalRequest(userId, rank, totalVolume)
-                        });
+                        for (const adminId of await adminRecipientIds(this.prisma)) {
+                            await notifSvc.sendNotification({
+                                userId: adminId,
+                                ...notifSvc.formatAdminDiscountApprovalRequest(userId, rank, totalVolume)
+                            });
+                        }
                     } catch (e) {
                         logger.error(`[Leaderboard] Admin flag error for user ${userId}:`, e.message);
                     }

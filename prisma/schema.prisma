@@ -1992,6 +1992,14 @@ model SmsCodeSendLimit {
   sentInWindow Int
 }
 
+// Guesses counted for app unlock when no Redis is configured
+// (services/attemptLimitStore.js).
+model AttemptLimit {
+  key          String   @id
+  attempts     Int
+  windowEndsAt DateTime @db.Timestamptz(3)
+}
+
 model FiatProviderEvent {
   id               String   @id @default(uuid())
   provider         String // MOOLRE | MTN_MOMO | AZM_WEBHOOK | AZM_TREASURY (audited internal)

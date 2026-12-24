@@ -277,7 +277,9 @@ exports.ssoLogin = async (req, res) => {
             // concurrent sign-in cannot be overwritten.
             user = await prisma.user.update({
                 where: linking ? {
-                    id: user.id, [column]: null, [otherColumn]: user[otherColumn] ?? null,
+                    // Under AND: Prisma refuses an empty value for a unique
+                    // column that stands beside the id.
+                    id: user.id, AND: [{ [column]: null }, { [otherColumn]: user[otherColumn] ?? null }],
                     password: user.password, email: user.email,
                     isTwoFactorEnabled: user.isTwoFactorEnabled, isDeleted: false, banStatus: 'ACTIVE',
                 } : { id: user.id, [column]: firebaseUid, isDeleted: false, banStatus: 'ACTIVE',

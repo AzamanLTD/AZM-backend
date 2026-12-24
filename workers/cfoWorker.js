@@ -9,14 +9,21 @@
 //   2. Read the real SystemHotWallet balance from the DB (not an env var)
 //   3. If balance < MATIC_ALERT_THRESHOLD:
 //        - Emit 'admin_alert' socket event to all connected admins
-//        - Write an ADMIN_SYSTEM notification for userId=1
+//        - Write an ADMIN_SYSTEM notification for every admin, once each time
+//          the balance falls below the threshold
 //   4. Generate an AI CFO analysis report via the LLM provider
-//   5. Persist the report as an ADMIN_SYSTEM notification for userId=1
+//   5. Persist the report as an ADMIN_SYSTEM notification for every admin
+//
+// It does nothing while the launch edition is on: Azaman then holds no money,
+// so there is no wallet to guard. It sends no report when the AI provider is
+// not configured or does not answer.
 // =============================================================================
 
 const logger = require('../src/config/logger');
 const { generateText } = require('../utils/llmProvider');
 const NotificationService = require('../services/notificationService');
+const { adminRecipientIds } = require('../services/adminRecipients');
+const { getLaunchEdition } = require('../services/earlyAccess/launchEdition');
 
 const MATIC_ALERT_THRESHOLD = parseFloat(process.env.MATIC_ALERT_THRESHOLD || '50.00');
 const HOT_WALLET_USDC_LOW   = parseFloat(process.env.HOT_WALLET_USDC_LOW   || '500.00');
@@ -30,6 +37,7 @@ class CfoWorker {
         this.prisma   = prisma;
         this.io       = io;
         this.cronJob  = null;
+        this.toldLow  = false;
     }
 
     /** Allow server.js to inject the io instance after construction. */
@@ -56,6 +64,8 @@ class CfoWorker {
 
     async analyzeExpenses() {
         try {
+            if ((await getLaunchEdition(this.prisma)).launchEdition) return null;
+
             const now         = new Date();
             const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
 
@@ -105,13 +115,14 @@ class CfoWorker {
                 }
 
                 // Persist as a high-priority ADMIN_SYSTEM notification
-                const notifSvc = new NotificationService(this.prisma, this.io);
-                await notifSvc.sendAiMaticLowWarning(
-                    1, // admin userId
-                    hotWalletBalance,
-                    MATIC_ALERT_THRESHOLD
-                );
+                if (!this.toldLow) {
+                    const notifSvc = new NotificationService(this.prisma, this.io);
+                    for (const adminId of await adminRecipientIds(this.prisma)) {
+                        await notifSvc.sendAiMaticLowWarning(adminId, hotWalletBalance, MATIC_ALERT_THRESHOLD);
+                    }
+                }
             }
+            this.toldLow = isBalanceCritical;
 
             // ── 4. AI narrative analysis ───────────────────────────────────
             const expenseSummary = Object.entries(expenseByService)
@@ -149,20 +160,25 @@ Keep the response concise (under 200 words).`;
                     ? 'WARNING'
                     : 'INFO';
 
+            // The provider answers with a placeholder when it has no key or fails.
+            const answered = !aiAnalysis.startsWith('[MOCK AI RESPONSE]');
+            const readers = answered ? await adminRecipientIds(this.prisma) : [];
             const notifSvc = new NotificationService(this.prisma, this.io);
-            await notifSvc.sendNotification({
-                userId: 1,
-                title: `AI CFO Report [${severity}]`,
-                body: aiAnalysis.substring(0, 500),
-                category: 'ADMIN_SYSTEM',
-                actionPayload: {
-                    route:           '/admin/war-room',
-                    action:          'VIEW_CFO_REPORT',
-                    totalExpense:    String(totalExpense),
-                    hotWalletBalance: String(hotWalletBalance),
-                    severity
-                }
-            });
+            for (const adminId of readers) {
+                await notifSvc.sendNotification({
+                    userId: adminId,
+                    title: `AI CFO Report [${severity}]`,
+                    body: aiAnalysis.substring(0, 500),
+                    category: 'ADMIN_SYSTEM',
+                    actionPayload: {
+                        route:           '/admin/war-room',
+                        action:          'VIEW_CFO_REPORT',
+                        totalExpense:    String(totalExpense),
+                        hotWalletBalance: String(hotWalletBalance),
+                        severity
+                    }
+                });
+            }
 
             return {
                 totalExpense,
