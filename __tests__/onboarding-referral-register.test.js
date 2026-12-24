@@ -119,6 +119,36 @@ describe('POST /referrals/apply', () => {
         expect(row.referralAppliedAt).toBeInstanceOf(Date);
     });
 
+    describe('a username as the code', () => {
+        const friend = { id: 60, username: 'Esi_Mensah_Accra2026', email: 'esi@x.test', influencerCode: null, phoneHash: 'hash-esi' };
+
+        test('links the two accounts and stores no commission code', async () => {
+            const prisma = makeFakePrisma({ users: [friend, me()] });
+            const res = await apply(prisma, 'esi_mensah_accra2026');
+            expect(res.body).toMatchObject({ applied: true, code: 'Esi_Mensah_Accra2026' });
+            expect(prisma._db.users.find((u) => u.id === 7)).toMatchObject({ referredByCode: null, referredByUserId: 60 });
+        });
+        test('an issued code wins over a username spelled the same', async () => {
+            const prisma = makeFakePrisma({ users: [{ ...friend, username: 'ama10' }, influencer, me()] });
+            await apply(prisma, 'AMA10');
+            expect(prisma._db.users.find((u) => u.id === 7).referredByUserId).toBe(50);
+        });
+        test('is held to the same rules: no self, no shared phone, no closed account, no second code', async () => {
+            const reason = async (users, code, id) => (await apply(makeFakePrisma({ users }), code, id)).body.reason;
+            expect(await reason([me()], 'kofi')).toBe('CODE_NOT_USABLE');
+            expect(await reason([friend, me({ phoneHash: 'hash-esi' })], friend.username)).toBe('CODE_NOT_USABLE');
+            expect(await reason([{ ...friend, isDeleted: true }, me()], friend.username)).toBe('UNKNOWN_CODE');
+            expect(await reason([friend, me({ referredByUserId: 51 })], friend.username)).toBe('ALREADY_HAS_CODE');
+        });
+        test('a name the server made up is not a code', async () => {
+            const username = 'member_0123456789ab';
+            expect((await apply(makeFakePrisma({ users: [{ ...friend, username }, me()] }), username)).body.reason).toBe('UNKNOWN_CODE');
+            expect(referrals.inviteCodeOf({ username, influencerCode: null })).toBeNull();
+            expect(referrals.inviteCodeOf(friend)).toBe(friend.username);
+            expect(referrals.inviteCodeOf(influencer)).toBe('AMA10');
+        });
+    });
+
     test('unknown code: 404, nothing written, no handle revealed', async () => {
         const prisma = makeFakePrisma({ users: [influencer, me()] });
         const res = await apply(prisma, 'ZZZZ99');

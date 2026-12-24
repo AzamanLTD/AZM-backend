@@ -178,8 +178,8 @@ describe('friend routes', () => {
     });
 });
 
-test.each([['Ama12', 'https://azaman.me/invite/Ama12'], [null, ''], ['AZM-123456789', '']])('invites use the signed-in referral code %s', async (influencerCode, link) => {
-    const { app } = setup({ users: [member(), member({ id: ME, influencerCode })] });
+test.each([['Ama12', 'https://azaman.me/invite/Ama12'], [null, 'https://azaman.me/invite/Kojo_7'], ['AZM-123456789', 'https://azaman.me/invite/Kojo_7']])('invites use the issued code %s, else the username', async (influencerCode, link) => {
+    const { app } = setup({ users: [member(), member({ id: ME, influencerCode, username: 'Kojo_7' })] });
     const result = await request(app).get('/api/contacts/invite').expect(200);
     expect(result.body).toEqual({ success: true, link });
 });

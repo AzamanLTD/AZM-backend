@@ -56,6 +56,16 @@ test("a real influencer's code is applied to a new account, in the influencer's 
     expect(res.body.referral).toEqual({ code: 'KOFI10', applied: true });
 });
 
+test("a member's username invites too, and is recorded without a commission code", async () => {
+    const prisma = prismaStub();
+    prisma.user.findFirst = jest.fn(async ({ where }) => (where.username?.equals.toLowerCase() === 'kofi_99'
+        ? { id: 'u-kofi', username: 'Kofi_99', influencerCode: null, isDeleted: false } : null));
+    const res = await signIn({ referredByCode: 'kofi_99' }, prisma);
+    expect(prisma.user.create.mock.calls[0][0].data).toMatchObject({ referredByUserId: 'u-kofi' });
+    expect(prisma.user.create.mock.calls[0][0].data.referredByCode).toBeUndefined();
+    expect(res.body.referral).toEqual({ code: 'Kofi_99', applied: true });
+});
+
 test('a code no influencer holds is not stored, and the answer says so', async () => {
     const prisma = prismaStub();
     const res = await signIn({ referredByCode: 'MADEUP' }, prisma);
