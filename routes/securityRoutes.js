@@ -46,11 +46,14 @@ module.exports = router;
 const sessionController = require('../controllers/sessionController');
 router.get('/sessions', protect, sessionController.listSessions);
 router.post('/sessions/revoke-all', protect, sessionController.revokeAllSessions);
+router.post('/sessions/revoke-others', protect, sessionController.revokeOtherSessions);
 router.post('/sessions/:id/revoke', protect, sessionController.revokeSession);
 
 // ── GDPR Data Export (Enterprise Readiness) ───────────────────────────────
+const { strictLimiter } = require('../middleware/rateLimitMiddleware');
 const dataExportController = require('../controllers/dataExportController');
 router.get('/data-export', protect, dataExportController.exportUserData);
+router.get('/data-export/file', protect, strictLimiter, dataExportController.downloadUserData);
 
 // ── WebAuthn / Passkey Routes (Phase 2: Scalability & Security) ──────────────
 const webauthnController = require('../controllers/webauthnController');

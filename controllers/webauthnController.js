@@ -295,13 +295,14 @@ exports.finishLogin = async (req, res) => {
         // Issue JWT + refresh token (reuse existing auth flow)
         const jwt = require('jsonwebtoken');
         const crypto = require('crypto');
+        const { sessionHandle } = require('../services/sessionHandle');
+        const refreshTokenId = crypto.randomUUID();
         const token = jwt.sign(
-            { id: credRecord.user.id, username: credRecord.user.username, email: credRecord.user.email },
+            { id: credRecord.user.id, username: credRecord.user.username, email: credRecord.user.email, sid: sessionHandle(refreshTokenId) },
             process.env.JWT_SECRET || process.env.SESSION_SECRET,
             { expiresIn: process.env.JWT_EXPIRES_IN || '15m' }
         );
 
-        const refreshTokenId = crypto.randomUUID();
         await prisma.refreshToken.create({
             data: {
                 id: refreshTokenId,

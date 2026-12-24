@@ -26,6 +26,8 @@
 //       tokenVersion: number,        ← Phase K. Compared to user.tokenVersion
 //                                      in protect() to reject stale claims.
 //       typ: 'access',
+//       sid: string,                 ← which device this is (sessionHandle.js):
+//                                      a hash, never the refresh token.
 //     }
 //     expiresIn: 15 minutes (override via JWT_ACCESS_EXPIRY env var)
 //
@@ -46,6 +48,7 @@
 const logger = require('../src/config/logger');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
+const { sessionHandle } = require('./sessionHandle');
 
 const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET) {
@@ -62,9 +65,11 @@ const REFRESH_EXPIRY_DAYS = parseInt(process.env.JWT_REFRESH_EXPIRY_DAYS || '30'
  * Sign a fresh access token for the given user.
  *
  * @param {{id:number,username:string,role:string,tokenVersion:number}} user
+ * @param {string} [refreshTokenId] the refresh token this one is issued with,
+ *   so that a request can be told apart from the person's other devices
  * @returns {string} signed JWT
  */
-function signAccessToken(user) {
+function signAccessToken(user, refreshTokenId) {
     // Phase K review-pass: every callsite should pass an explicit
     // tokenVersion. Defaulting to 0 silently masks programmer error —
     // an updated user fetched without selecting tokenVersion would mint
@@ -86,6 +91,7 @@ function signAccessToken(user) {
             role: user.role,
             tokenVersion: user.tokenVersion,
             typ: 'access',
+            ...(refreshTokenId ? { sid: sessionHandle(refreshTokenId) } : {}),
         },
         JWT_SECRET,
         { expiresIn: ACCESS_EXPIRY }
@@ -98,11 +104,11 @@ function signAccessToken(user) {
  *
  * @param {object} prisma Prisma client (req.app.get('prisma'))
  * @param {number} userId
- * @param {{userAgent?:string, ipAddress?:string}} [meta]
+ * @param {{userAgent?:string, ipAddress?:string, tokenId?:string}} [meta]
  * @returns {Promise<{token:string, expiresAt:Date}>}
  */
 async function issueRefreshToken(prisma, userId, meta = {}) {
-    const id = crypto.randomUUID();
+    const id = meta.tokenId || crypto.randomUUID();
     const expiresAt = new Date(Date.now() + REFRESH_EXPIRY_DAYS * 24 * 60 * 60 * 1000);
     await prisma.refreshToken.create({
         data: {
@@ -122,7 +128,9 @@ async function issueRefreshToken(prisma, userId, meta = {}) {
  * @returns {Promise<{accessToken:string, refreshToken:string, refreshExpiresAt:Date}>}
  */
 async function issueTokenPair(prisma, user, meta = {}) {
-    const accessToken = signAccessToken(user);
+    const tokenId = crypto.randomUUID();
+    meta = { ...meta, tokenId };
+    const accessToken = signAccessToken(user, tokenId);
     const { token: refreshToken, expiresAt: refreshExpiresAt } = await issueRefreshToken(
         prisma,
         user.id,
