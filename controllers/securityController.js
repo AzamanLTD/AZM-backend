@@ -7,6 +7,7 @@ const {
     TOTP_CODES,
 } = require('../src/services/totpStepClaimService');
 const QRCode = require('qrcode');
+const { firstBackupCodes } = require('./backupCodesController');
 const { normalizeE164 } = require('../services/identity/phoneHash');
 const { claimVerifiedPhone } = require('../services/identity/phoneOwnership');
 
@@ -112,6 +113,11 @@ exports.verify2FA = async (req, res) => {
         res.status(200).json({
             success: true,
             message: '2FA verified and enabled successfully',
+            // Only when this turned it on: a repeat must not end the codes the
+            // person already saved.
+            ...(await firstBackupCodes(prisma, {
+                userId, secret: user.twoFactorSecret, wanted: !user.isTwoFactorEnabled && req.body.withBackupCodes === true,
+            })),
         });
     } catch (error) {
         if (error && error.code === TOTP_CODES.UNAVAILABLE) return sendTotpUnavailable(res);

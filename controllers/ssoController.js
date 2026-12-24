@@ -132,6 +132,7 @@ exports.ssoLogin = async (req, res) => {
 
         // ── Find or create user ──────────────────────────────────────────
         let user;
+        let backupCodesLeft;
         const normalizedEmail = email.toLowerCase().trim();
 
         // Check by provider-specific ID first, then by the same Firebase UID
@@ -186,11 +187,24 @@ exports.ssoLogin = async (req, res) => {
                 if (!req.body.totpToken) {
                     return refuse(res, 403, 'SSO_TOTP_REQUIRED', 'Enter your authenticator code.');
                 }
-                const { verifyAndClaimTotp } = require('../src/services/totpStepClaimService');
-                const verdict = await verifyAndClaimTotp({
-                    prisma, userId: user.id, secret: user.twoFactorSecret, token: req.body.totpToken,
-                });
-                if (!verdict.ok) return refuse(res, 403, 'SSO_TOTP_DENIED', 'Use a fresh authenticator code and try again.');
+                // A wrong code counts towards the same lockout as a password
+                // sign-in, or codes could be guessed here without a limit.
+                const { checkLockout, recordFailedAttempt } = require('../middleware/accountLockout');
+                const { checkSignInCode } = require('../services/signIn/signInCode');
+                let verdict;
+                try {
+                    await checkLockout(prisma, user.email);
+                    verdict = await checkSignInCode(req.app, user, req.body.totpToken);
+                } catch (err) {
+                    if (err.isLocked) return refuse(res, 423, 'SSO_LOCKED', err.message);
+                    if (err.code === 'TOTP_CLAIM_STORE_UNAVAILABLE') return refuse(res, 503, err.code, `${err.message} Please try again shortly.`);
+                    throw err;
+                }
+                if (!verdict.ok) {
+                    if (verdict.guess) await recordFailedAttempt(prisma, user.id);
+                    return refuse(res, 403, 'SSO_TOTP_DENIED', 'Use a fresh authenticator code and try again.');
+                }
+                backupCodesLeft = verdict.backupCodesLeft;
             }
         }
 
@@ -250,7 +264,7 @@ exports.ssoLogin = async (req, res) => {
 
             const linking = !user[column];
             if (linking) updateData[column] = firebaseUid;
-            if (!knownIdentity && user.password) {
+            if (user.isTwoFactorEnabled || (!knownIdentity && user.password)) {
                 updateData.failedLoginAttempts = 0;
                 updateData.lockedUntil = null;
             }
@@ -303,6 +317,7 @@ exports.ssoLogin = async (req, res) => {
             accessToken,
             refreshToken,
             refreshExpiresAt: refreshExpiresAt.toISOString(),
+            ...(backupCodesLeft === undefined ? {} : { backupCodesLeft }),
             user: {
                 id: user.id,
                 username: user.username,

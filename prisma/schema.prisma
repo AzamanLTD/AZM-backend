@@ -1992,6 +1992,18 @@ model SmsCodeSendLimit {
   sentInWindow Int
 }
 
+// Backup codes for the authenticator (24 Dec 2026), one row for each account.
+// Written only by services/signIn/backupCodes.js. "digests" keeps the unused
+// codes; a code is used by removing its digest. "secretDigest" says which
+// authenticator the set was made for, so a new authenticator ends it.
+model AuthenticatorBackupCodes {
+  userId       Int      @id
+  salt         String
+  secretDigest String
+  digests      String[]
+  createdAt    DateTime @default(now())
+}
+
 model FiatProviderEvent {
   id               String   @id @default(uuid())
   provider         String // MOOLRE | MTN_MOMO | AZM_WEBHOOK | AZM_TREASURY (audited internal)

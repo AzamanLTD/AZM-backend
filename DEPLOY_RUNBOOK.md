@@ -306,6 +306,10 @@ quoted without saying which convention it uses is ambiguous — say which.
    too. It changes no existing table, and a rollback leaves it alone. It
    replaces `20261224180000_dev_badge`: a database that already ran that one
    keeps the unused table `DevBadge`, and its developers are copied.
+   `20261224190000_authenticator_backup_codes` creates `AuthenticatorBackupCodes`
+   and touches no existing table. If the server starts first, backup codes can be
+   neither made nor used and an account cannot be erased until the table is
+   there; signing in with an authenticator code does not read it.
 7. `infra/install-provider-observation-claim.js` (step 40) — creates
    `ProviderObservationClaim` and backfills it, so it must follow step 12.
 8. `infra/install-app-unlock-totp-claim.js` (step 41).
