@@ -7,6 +7,32 @@ const {
     TOTP_CODES,
 } = require('../src/services/totpStepClaimService');
 const QRCode = require('qrcode');
+const { normalizeE164 } = require('../services/identity/phoneHash');
+const { claimVerifiedPhone } = require('../services/identity/phoneOwnership');
+
+const PHONE_CODES_UNAVAILABLE = 'We cannot text codes right now, so phone numbers cannot be verified. Try again later.';
+const UNAVAILABLE_CODES = new Set([
+    'SMS_PROVIDER_MISCONFIGURED', 'SMS_PROVIDER_UNSUPPORTED', 'OTP_STORE_UNAVAILABLE', 'OTP_HASH_SECRET_MISSING',
+]);
+
+/** Best effort: the number has already moved, and a missed notice must not undo it. */
+async function tellPreviousHolders(app, userIds) {
+    try {
+        const NotificationService = require('../services/notificationService');
+        const notifications = new NotificationService(app.get('prisma'), app.get('socketio'));
+        for (const userId of userIds) {
+            await notifications.sendNotification({
+                userId,
+                title: 'Phone number removed',
+                body: 'Your phone number was verified on another Azaman account, so it is no longer verified on this one.',
+                category: 'SECURITY_ACCOUNT',
+                actionPayload: {}
+            });
+        }
+    } catch (error) {
+        logger.warn({ err: error }, '[verifyPhoneOtp] could not tell the previous account');
+    }
+}
 
 exports.setup2FA = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -375,8 +401,8 @@ exports.verifyPin = async (req, res) => {
 // POST /api/security/phone/send-otp
 // Body: { phoneNumber } — E.164 format (e.g. "+233241234567")
 //
-// Dispatches a 6-digit OTP via smsService. The OTP is stored in-memory on the
-// singleton (keyed by phone number, 5-min TTL, 3 attempts). The user must
+// Dispatches a 6-digit OTP via smsService, which keeps only its digest (Redis,
+// or PostgreSQL without Redis; 5-min TTL, 3 attempts). The user must
 // verify the OTP within the TTL via /phone/verify-otp.
 //
 // If the phoneNumber matches the user's existing phoneNumber, this is a
@@ -389,7 +415,7 @@ exports.sendPhoneOtp = async (req, res) => {
 
     try {
         const userId = req.user.id;
-        const { phoneNumber } = req.body;
+        let { phoneNumber } = req.body;
 
         if (!phoneNumber || typeof phoneNumber !== 'string') {
             return res.status(400).json({
@@ -407,11 +433,25 @@ exports.sendPhoneOtp = async (req, res) => {
             });
         }
 
+        // One spelling per number, so a second spelling is not a second set of
+        // texts and attempts.
+        phoneNumber = normalizeE164(phoneNumber) || phoneNumber;
+
         if (!smsService) {
             logger.error('[sendPhoneOtp] smsService not bound to app context.');
             return res.status(503).json({
                 success: false,
                 message: 'SMS service is unavailable. Try again later.'
+            });
+        }
+
+        const problem = typeof smsService.codeDeliveryProblem === 'function' ? smsService.codeDeliveryProblem() : null;
+        if (problem) {
+            logger.error({ problem }, '[sendPhoneOtp] refusing: this server cannot text codes');
+            return res.status(503).json({
+                success: false,
+                code: UNAVAILABLE_CODES.has(problem) ? problem : 'SMS_PROVIDER_MISCONFIGURED',
+                message: PHONE_CODES_UNAVAILABLE
             });
         }
 
@@ -440,17 +480,12 @@ exports.sendPhoneOtp = async (req, res) => {
         });
     } catch (error) {
         const code = error && error.code;
-        if (
-            code === 'SMS_PROVIDER_MISCONFIGURED'
-            || code === 'SMS_PROVIDER_UNSUPPORTED'
-            || code === 'OTP_STORE_UNAVAILABLE'
-            || code === 'OTP_HASH_SECRET_MISSING'
-        ) {
+        if (UNAVAILABLE_CODES.has(code)) {
             logger.error({ err: error, code }, '[sendPhoneOtp] refusing: verification transport unavailable');
             return res.status(503).json({
                 success: false,
                 code,
-                message: 'Phone verification is temporarily unavailable. Try again later.'
+                message: PHONE_CODES_UNAVAILABLE
             });
         }
         if (code === 'OTP_RESEND_TOO_SOON' || code === 'OTP_SEND_LIMIT_EXCEEDED') {
@@ -478,6 +513,8 @@ exports.sendPhoneOtp = async (req, res) => {
 // On successful verification:
 //   1. Updates user.phoneNumber to the verified number (in case it changed).
 //   2. Sets user.phoneVerified = true.
+//   3. Takes the number off any other account that had verified it, and tells
+//      that account (services/identity/phoneOwnership.js).
 //
 // This gates all transactional SMS sends (withdrawal confirmations, future
 // trade alerts) to only OTP-verified phone numbers.
@@ -488,7 +525,8 @@ exports.verifyPhoneOtp = async (req, res) => {
 
     try {
         const userId = req.user.id;
-        const { phoneNumber, code } = req.body;
+        const { code } = req.body;
+        let { phoneNumber } = req.body;
 
         if (!phoneNumber || typeof phoneNumber !== 'string') {
             return res.status(400).json({
@@ -496,6 +534,7 @@ exports.verifyPhoneOtp = async (req, res) => {
                 message: 'phoneNumber is required.'
             });
         }
+        phoneNumber = normalizeE164(phoneNumber) || phoneNumber;
 
         if (!code || typeof code !== 'string') {
             return res.status(400).json({
@@ -516,6 +555,8 @@ exports.verifyPhoneOtp = async (req, res) => {
         if (!verification.success) {
             return res.status(400).json({
                 success: false,
+                // Why, in a form the app can put into its own words.
+                ...(verification.code ? { code: verification.code } : {}),
                 message: verification.message,
                 ...(verification.attemptsLeft !== undefined ? { attemptsLeft: verification.attemptsLeft } : {})
             });
@@ -524,15 +565,22 @@ exports.verifyPhoneOtp = async (req, res) => {
         // OTP verified — persist the verified phone number + its discovery
         // hash (Phase 6). phoneHash = HMAC-SHA256(E.164, server pepper); raw
         // numbers are never compared against plaintext in Contact_Discovery.
-        const { hashPhone } = require('../services/identity/phoneHash');
-        await prisma.user.update({
-            where: { id: userId },
-            data: {
-                phoneNumber:   phoneNumber,
-                phoneVerified: true,
-                phoneHash:     hashPhone(phoneNumber),
-            }
-        });
+        let movedFrom;
+        try {
+            ({ movedFrom } = await claimVerifiedPhone(prisma, userId, phoneNumber));
+        } catch (error) {
+            // The code is spent, so sending the same one again cannot work.
+            logger.error({ code: error?.code || error?.name, userId }, '[verifyPhoneOtp] code accepted but the number was not saved');
+            return res.status(500).json({
+                success: false,
+                code: 'PHONE_NOT_SAVED',
+                message: 'Your code was right, but we could not save your number. Ask for a new code and try again.'
+            });
+        }
+        if (movedFrom.length > 0) {
+            logger.warn({ userId, movedFrom }, '[verifyPhoneOtp] number moved from another account');
+            setImmediate(() => tellPreviousHolders(req.app, movedFrom));
+        }
 
         // Master Sprint (2026-05-27): Pre-registration Vouch Hook
         // Now that a phone is verified, link any pending VouchRecord rows
@@ -556,6 +604,14 @@ exports.verifyPhoneOtp = async (req, res) => {
             phoneNumber
         });
     } catch (error) {
+        if (error && UNAVAILABLE_CODES.has(error.code)) {
+            logger.error({ err: error, code: error.code }, '[verifyPhoneOtp] refusing: codes cannot be checked');
+            return res.status(503).json({
+                success: false,
+                code: error.code,
+                message: 'We cannot check codes right now. Try again in a moment.'
+            });
+        }
         logger.error({ err: error }, '[verifyPhoneOtp] error');
         return res.status(500).json({ success: false, message: 'Verification failed.' });
     }

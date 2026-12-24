@@ -245,6 +245,24 @@ describe('progress and issuing, from paid orders only', () => {
         expect((await progressSvc.getProgress(w.prisma, { userId: SHARER, businessProfileId: BIZ, now: NOW })).excluded).toBe('SHARED_PHONE');
     });
 
+    test('moving the owner\'s number to a second account does not make that account a stranger', async () => {
+        const w = world();
+        await configured(w);
+        const { hashPhone } = require('../services/identity/phoneHash');
+        const [owner, ana] = [OWNER, ANA].map((id) => w.prisma.tables.user.find((u) => u.id === id));
+        const excluded = async () => (await progressSvc.getProgress(w.prisma, { userId: ANA, businessProfileId: BIZ, now: NOW })).excluded;
+        const shared = '+233900123456';
+        // The number is proved on ANA's account now; the owner's keeps it as typed text.
+        Object.assign(owner, { phoneNumber: shared, phoneHash: null });
+        Object.assign(ana, { phoneNumber: shared, phoneHash: hashPhone(shared) });
+        expect(await excluded()).toBe('SHARED_PHONE');
+        Object.assign(owner, { phoneHash: hashPhone(shared) });
+        Object.assign(ana, { phoneHash: null });
+        expect(await excluded()).toBe('SHARED_PHONE');
+        Object.assign(ana, { phoneNumber: '+233900654321' });
+        expect(await excluded()).not.toBe('SHARED_PHONE');
+    });
+
     test('a paused program, a platform kill switch and an unverified business issue nothing', async () => {
         const w = world();
         await configured(w);

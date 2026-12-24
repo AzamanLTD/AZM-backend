@@ -1,0 +1,166 @@
+/**
+ * POST /api/security/phone/send-otp and /verify-otp: what the person is told,
+ * and what is written, when texts or the store are not there. The SMS service
+ * is the real one; the database is a stand-in. The races are proved on real
+ * PostgreSQL in sms-code-store.pg.test.js.
+ */
+jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
+jest.mock('../utils/firebaseService', () => ({ sendPushNotification: jest.fn(async () => true) }));
+jest.mock('../middleware/authMiddleware.js', () => ({
+    protect: (req, _res, next) => { req.user = { id: 1 }; next(); },
+    adminOnly: (_req, _res, next) => next(),
+}));
+
+const express = require('express');
+const request = require('supertest');
+const logger = require('../src/config/logger');
+const SMSService = require('../services/smsService');
+const { hashPhone } = require('../services/identity/phoneHash');
+const { listProviders } = require('../src/observability/providers');
+
+const PHONE = '+233900123456';
+const ENV = ['NODE_ENV', 'REDIS_URL', 'SMS_PROVIDER', 'OTP_HASH_SECRET', 'ARKESEL_API_KEY', 'ARKESEL_SENDER_ID', 'SMS_FORCE_LIVE'];
+const saved = {};
+const READY = {
+    NODE_ENV: 'production', SMS_PROVIDER: 'arkesel', OTP_HASH_SECRET: 'test-only-otp-digest-secret-32chars',
+    ARKESEL_API_KEY: 'test-only-key-never-sent-anywhere', ARKESEL_SENDER_ID: 'AZAMAN',
+};
+
+beforeEach(() => {
+    ENV.forEach((k) => { saved[k] = process.env[k]; delete process.env[k]; });
+    jest.clearAllMocks();
+});
+afterEach(() => ENV.forEach((k) => { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }));
+
+function setup({ env = {}, users = [{ id: 1 }], failSave = false, database = true } = {}) {
+    Object.assign(process.env, env);
+    const sql = [];
+    const notices = [];
+    const run = (strings) => { sql.push(strings.join('?')); return Promise.resolve(1); };
+    const prisma = {
+        $executeRaw: run,
+        $queryRaw: jest.fn(async (strings) => { sql.push(strings.join('?')); return [{ ended: true, left: 3 }]; }),
+        $queryRawUnsafe: async () => [{ locked: 1 }],
+        $transaction: async (fn) => { if (failSave) throw Object.assign(new Error('gone'), { code: 'P1001' }); return fn(prisma); },
+        user: {
+            findMany: async ({ where }) => users.filter((u) => u.id !== where.id.not
+                && where.OR.some((c) => Object.entries(c).every(([k, v]) => u[k] === v))),
+            updateMany: async ({ where, data }) => users.filter((u) => where.id.in.includes(u.id)).forEach((u) => Object.assign(u, data)),
+            update: async ({ where, data }) => Object.assign(users.find((u) => u.id === where.id), data),
+        },
+        vouchRecord: { findMany: async () => [], updateMany: async () => ({ count: 0 }) },
+        notification: { create: async ({ data }) => { notices.push(data); return { id: 'n', ...data }; } },
+    };
+    const smsService = new SMSService({ prisma: database ? prisma : null });
+    const texts = [];
+    if (env.NODE_ENV === 'production' && env.SMS_PROVIDER) {
+        smsService._sendSMS = async (to, body) => { texts.push({ to, body }); return { success: true, provider: 'arkesel', status: 'sent' }; };
+    }
+    const app = express();
+    app.use(express.json());
+    app.set('prisma', prisma);
+    app.set('smsService', smsService);
+    app.use('/api/security', require('../routes/securityRoutes'));
+    const send = (phoneNumber = PHONE) => request(app).post('/api/security/phone/send-otp').send({ phoneNumber });
+    const verify = (code, phoneNumber = PHONE) => request(app).post('/api/security/phone/verify-otp').send({ phoneNumber, code });
+    return { send, verify, sql, notices, users, texts, smsService, prisma };
+}
+
+describe('a server that cannot text codes says so, every time it is asked', () => {
+    test.each([
+        ['no provider', { NODE_ENV: 'production', OTP_HASH_SECRET: READY.OTP_HASH_SECRET }, 'SMS_PROVIDER_MISCONFIGURED'],
+        ['a provider with no key', { ...READY, ARKESEL_API_KEY: '' }, 'SMS_PROVIDER_MISCONFIGURED'],
+        ['a provider that is not built', { ...READY, SMS_PROVIDER: 'twilio' }, 'SMS_PROVIDER_UNSUPPORTED'],
+        ['no secret for the codes', { ...READY, OTP_HASH_SECRET: '' }, 'OTP_HASH_SECRET_MISSING'],
+        ['a Redis address that cannot be used', { ...READY, REDIS_URL: 'redis://127.0.0.1:1' }, 'OTP_STORE_UNAVAILABLE'],
+    ])('%s', async (_name, env, code) => {
+        const { send, sql, texts } = setup({ env });
+        // The second answer used to be "wait before requesting another code".
+        for (let i = 0; i < 2; i += 1) {
+            const res = await send();
+            expect(res.status).toBe(503);
+            expect(res.body).toEqual({ success: false, code, message: expect.stringContaining('We cannot text codes right now') });
+        }
+        expect(sql).toEqual([]);
+        expect(texts).toEqual([]);
+    });
+
+    test('and without a database there is still no memory store', async () => {
+        const { send, smsService } = setup({ env: READY, database: false });
+        expect((await send()).body.code).toBe('OTP_STORE_UNAVAILABLE');
+        expect(smsService.otpStore.size).toBe(0);
+    });
+});
+
+test('with a provider and no Redis the code is kept in PostgreSQL and texted', async () => {
+    const { send, sql, texts } = setup({ env: READY });
+    const res = await send();
+    expect(res.status).toBe(200);
+    expect(res.body).not.toHaveProperty('testOtp');
+    expect(sql.map((s) => s.match(/INTO "(\w+)"/)[1])).toEqual(['SmsCodeSendLimit', 'SmsCode']);
+    expect(texts).toHaveLength(1);
+    const code = texts[0].body.match(/\d{6}/)[0];
+    const logged = JSON.stringify([logger.info, logger.warn, logger.error].map((l) => l.mock.calls));
+    expect(logged).not.toContain(code);
+    expect(logged).not.toContain(PHONE.slice(1));
+});
+
+test('a database that fails while a code is checked is not called a wrong code', async () => {
+    const { verify, prisma, users } = setup({ env: READY });
+    prisma.$queryRaw.mockRejectedValue(new Error('connection lost'));
+    const res = await verify('123456');
+    expect(res.status).toBe(503);
+    expect(res.body).toMatchObject({ success: false, code: 'OTP_STORE_UNAVAILABLE' });
+    expect(users[0].phoneVerified).toBeUndefined();
+});
+
+test('a right code whose number could not be saved asks for a new code', async () => {
+    const { verify, users } = setup({ env: READY, failSave: true });
+    const res = await verify('123456');
+    expect(res.status).toBe(500);
+    expect(res.body).toMatchObject({ code: 'PHONE_NOT_SAVED', message: expect.stringContaining('Ask for a new code') });
+    expect(users[0].phoneVerified).toBeUndefined();
+});
+
+test('the account that held the number loses it and is told', async () => {
+    const before = { id: 2, phoneNumber: PHONE, phoneVerified: true, phoneHash: hashPhone(PHONE) };
+    const { verify, users, notices } = setup({ env: READY, users: [{ id: 1 }, before] });
+    const res = await verify('123456');
+    expect(res.status).toBe(200);
+    expect(res.body.phoneNumber).toBe(PHONE);
+    expect(users).toEqual([
+        { id: 1, phoneNumber: PHONE, phoneVerified: true, phoneHash: hashPhone(PHONE) },
+        { id: 2, phoneNumber: PHONE, phoneVerified: false, phoneHash: null },
+    ]);
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    expect(notices).toMatchObject([{ userId: 2, category: 'SECURITY_ACCOUNT', title: 'Phone number removed' }]);
+    // The other account is not named, and neither is the number.
+    expect(JSON.stringify(notices)).not.toContain(PHONE.slice(4));
+});
+
+test.each([
+    [[{ ended: false, left: 2 }], { code: 'OTP_WRONG', attemptsLeft: 2 }],
+    [[{ ended: true, left: 0 }], { code: 'OTP_LOCKED' }],
+])('a refused code says why: %j', async (rows, expected) => {
+    const { verify, prisma, users } = setup({ env: READY });
+    prisma.$queryRaw.mockResolvedValue(rows);
+    const res = await verify('123456');
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ success: false, message: expect.any(String), ...expected });
+    expect(users[0].phoneVerified).toBeUndefined();
+});
+
+test('two spellings of one number share one set of texts', async () => {
+    const { send, verify, users } = setup({ env: { NODE_ENV: 'development', SMS_PROVIDER: 'mock' } });
+    const sent = await send('+2330900123456');
+    expect(sent.status).toBe(200);
+    expect((await send(PHONE)).body.code).toBe('OTP_RESEND_TOO_SOON');
+    expect((await verify(sent.body.testOtp, PHONE)).status).toBe(200);
+    expect(users[0].phoneNumber).toBe(PHONE);
+});
+
+test('the System page names the missing secret instead of calling SMS ready', async () => {
+    const { smsService } = setup({ env: { ...READY, OTP_HASH_SECRET: '' } });
+    const { items } = await listProviders({ smsService });
+    expect(items.find((i) => i.key === 'sms')).toMatchObject({ configured: false, reason: expect.stringContaining('OTP_HASH_SECRET') });
+});

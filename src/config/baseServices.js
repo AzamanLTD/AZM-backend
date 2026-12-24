@@ -124,7 +124,7 @@ const tatumService = new TatumService();
 // The email adapter exports a ready-to-use singleton, not its class.
 const emailService = require('../../services/emailService');
 const SMSService = require('../../services/smsService');
-const smsService = new SMSService();
+const smsService = new SMSService({ prisma });
 
 module.exports = {
     pool,

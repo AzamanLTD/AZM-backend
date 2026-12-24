@@ -32,7 +32,8 @@ const SMS_PROBLEMS = {
     SMS_PROVIDER_UNSUPPORTED: 'The chosen SMS service is not one this server can use.',
     ARKESEL_KEY_MISSING: 'Arkesel is chosen for SMS but its key is not set.',
     ARKESEL_SENDER_MISSING: 'Arkesel is chosen for SMS but no sender name is set.',
-    OTP_STORE_UNAVAILABLE: 'An SMS service is set, but phone codes also need Redis and it is not connected.',
+    OTP_HASH_SECRET_MISSING: 'An SMS service is set, but the server secret that protects phone codes (OTP_HASH_SECRET) is not.',
+    OTP_STORE_UNAVAILABLE: 'An SMS service is set, but phone codes have nowhere to be kept: Redis is set and could not be used.',
 };
 
 /** The SMS service already knows whether it can deliver a code; ask it rather than judge again. */

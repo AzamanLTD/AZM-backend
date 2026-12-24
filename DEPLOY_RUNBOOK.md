@@ -286,7 +286,7 @@ quoted without saying which convention it uses is ambiguous — say which.
    no other step applies (13 to 24 Dec 2026 and one from October). Each migration
    is one transaction and is skipped when it is already there. A new migration
    goes in its list, or in another installer; a test refuses one that is in
-   neither. The latest, `20261224120000_chat_send_once`, adds a nullable
+   neither. `20261224120000_chat_send_once` adds a nullable
    `sendOnceId` and a unique index to `Message`, `DirectMessage`,
    `TicketMessage` and `GroupMessage`, so a message sent again after a lost
    answer is stored once. It must be in place before the new server starts: the
@@ -295,6 +295,11 @@ quoted without saying which convention it uses is ambiguous — say which.
    cannot stop it. New messages wait while each index is built, and the step
    gives up after five seconds if a table is busy; run it again then. The older
    server keeps working with the column there, so a rollback leaves it alone.
+   After it, `20261224180000_sms_code_store` creates `SmsCode` and
+   `SmsCodeSendLimit`, where texted codes are kept when `REDIS_URL` is not set.
+   It touches no existing table. If the server starts first it refuses to text
+   or check codes until the tables are there, and everything else works. Texting
+   a code also needs `SMS_PROVIDER` with its keys, and `OTP_HASH_SECRET`.
 7. `infra/install-provider-observation-claim.js` (step 40) — creates
    `ProviderObservationClaim` and backfills it, so it must follow step 12.
 8. `infra/install-app-unlock-totp-claim.js` (step 41).
