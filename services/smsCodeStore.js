@@ -41,6 +41,8 @@ class SmsCodeStore {
 
     /**
      * Take one turn to send: a gap since the last text and a cap per window.
+     * Without a gap the last time is not compared: it is kept to the nearest
+     * millisecond, so it can lie just ahead of a request in the same instant.
      * @returns {Promise<[number, string, number]>} [ok, reason, ms to wait]
      */
     reserveSend(key, { minIntervalMs, windowMs, maxPerWindow }) {
@@ -55,9 +57,11 @@ class SmsCodeStore {
                     "sentInWindow" = CASE WHEN held."windowEndsAt" <= clock_timestamp() THEN 1 ELSE held."sentInWindow" + 1 END,
                     "windowEndsAt" = CASE WHEN held."windowEndsAt" <= clock_timestamp()
                         THEN clock_timestamp() + make_interval(secs => ${window}::double precision) ELSE held."windowEndsAt" END
-                WHERE held."lastSentAt" <= clock_timestamp() - make_interval(secs => ${gap}::double precision)
+                WHERE (${gap}::double precision = 0
+                       OR held."lastSentAt" <= clock_timestamp() - make_interval(secs => ${gap}::double precision))
                   AND (held."windowEndsAt" <= clock_timestamp() OR held."sentInWindow" < ${maxPerWindow}::int)`;
             if (taken === 1) return [1, 'RESERVED', 0];
+            if (gap === 0) return [0, 'LIMIT', 0];
 
             const [held] = await this.prisma.$queryRaw`
                 SELECT CEIL(EXTRACT(EPOCH FROM ("lastSentAt" - clock_timestamp())) * 1000)::int + ${Math.round(minIntervalMs)}::int AS wait
