@@ -54,6 +54,8 @@ function getPrisma(req) {
 // adminBusinessScope validated it (req.adminBusinessScope is set there ONLY
 // for a genuine ADMIN + a real business id).
 const { resolveBusinessContext } = require('../middleware/requirePermission');
+const { isAdminLookingIn } = require('../services/testingBusiness');
+const { testingOwnerId } = require('../services/businessActor');
 const { findOwnedBusiness } = require('../services/ownedBusiness');
 const userBlocks = require('../services/userBlockService');
 const { nextDocumentNumber } = require('../services/businessOS/documentNumberService');
@@ -1748,10 +1750,11 @@ router.post('/transit/fleet/maintenance', requirePermission('transit.maintenance
 require('./repairReceiptRoutes')(router, requirePermission, getBusinessProfileId, getPrisma);
 const repairJournal = require('../services/businessOS/repairJournal');
 const journalRoute = (write) => wrap(async (req, res) => {
-    if (req.adminBusinessScope) return res.status(403).json({ success: false, message: 'Use a workplace account.' });
+    if (isAdminLookingIn(req)) return res.status(403).json({ success: false, message: 'Use a workplace account.' });
     const businessId = await getBusinessProfileId(req);
     const journal = await repairJournal(getPrisma(req), {
         businessId, recordId: req.params.id, user: req.user, command: write ? (req.body || {}) : null,
+        asOwner: (await testingOwnerId(getPrisma(req), req)) !== null,
     });
     res.set('Cache-Control', 'private, no-store');
     res.json({ success: true, journal });
@@ -3158,14 +3161,21 @@ router.patch('/pause', requirePermission('settings.manage'), wrap(async (req, re
 // DELETE goes back to the starting look. Anyone who may manage the business's
 // settings may change it; every device of everyone who works there then sees
 // it (GET /api/business/me carries businessMeta). An Azaman admin looking in
-// is refused: a business's look is its own to choose.
+// is refused: a business's look is its own to choose. (In one of Azaman's own
+// testing businesses the admin works as the owner and may choose it.)
 function refuseAdminLook(req, res) {
-    if (req.businessContext?.isAdminImpersonation) {
+    const lookingIn = isAdminLookingIn(req)
+        || (req.businessContext?.isAdminImpersonation && !req.businessContext.isTestingBusiness);
+    if (lookingIn) {
         res.status(403).json({ success: false, code: 'PORTAL_LOOK_ADMIN_SCOPE', message: "A business's look is its own to choose." });
         return true;
     }
     return false;
 }
+// Asked before the permission check, so the refusal gives this reason.
+router.use('/portal-look', (req, res, next) => {
+    if (!refuseAdminLook(req, res)) next();
+});
 
 router.put('/portal-look', requirePermission('settings.manage'), wrap(async (req, res) => {
     if (refuseAdminLook(req, res)) return;

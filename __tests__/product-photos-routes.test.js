@@ -62,13 +62,13 @@ const product = (over = {}) => ({
     ...over,
 });
 
-function stand({ assignment = null, products = [product(), product({ id: 'p2', name: 'Waakye', catalogSectionId: 's1' })] } = {}) {
+function stand({ assignment = null, isTesting = false, products = [product(), product({ id: 'p2', name: 'Waakye', catalogSectionId: 's1' })] } = {}) {
     events = [];
     const writes = [];
     const rows = new Map(products.map((p) => [p.id, { ...p }]));
     const business = {
         id: BIZ, userId: OWNER, bizId: BIZ_ID, businessName: 'Photo Kitchen', category: 'FOOD_BEVERAGE',
-        kybStatus: 'VERIFIED', isVerified: true, isSuspended: false, businessMeta: {},
+        kybStatus: 'VERIFIED', isVerified: true, isSuspended: false, isTesting, businessMeta: {},
         createdAt: new Date('2026-01-01'),
     };
     const roles = { [ADMIN]: 'ADMIN', [OWNER]: 'USER', [PHOTOGRAPHER]: 'USER', [STOCK_CLERK]: 'USER', [CUSTOMER]: 'USER' };
@@ -248,8 +248,16 @@ describe('POST /api/business/upload/image: rights before the file', () => {
         expect(uploadToCloudinary).not.toHaveBeenCalled();
     });
 
-    test('an admin looking in (full access) may upload for the business, and the change is logged', async () => {
+    test('an admin with full access may not upload for a business that is not a testing one', async () => {
         const { app } = stand({ assignment: null });
+        const res = await upload(app, { as: ADMIN, scope: BIZ });
+        expect(res.status).toBe(403);
+        expect(events).not.toContain('file-read');
+        expect(uploadToCloudinary).not.toHaveBeenCalled();
+    });
+
+    test('an admin (full access) may upload for a testing business, and the change is logged', async () => {
+        const { app } = stand({ assignment: null, isTesting: true });
         const res = await upload(app, { as: ADMIN, scope: BIZ });
         expect(res.status).toBe(200);
         expect(impersonationLogs()).toHaveLength(1);
@@ -294,8 +302,15 @@ describe('PATCH /api/business/products/:id/photos', () => {
         return (scope ? call.set('x-admin-business-id', scope) : call).send(send);
     };
 
-    test('an admin looking in (full access) changes the pictures, and the change is logged', async () => {
+    test('an admin with full access changes nothing in a business that is not a testing one', async () => {
         const { app, writes } = stand({ assignment: 'SUPER_ADMIN' });
+        const res = await patch(app, ADMIN, { scope: BIZ });
+        expect(res.status).toBe(403);
+        expect(writes).toHaveLength(0);
+    });
+
+    test('an admin (full access) changes the pictures of a testing business, and the change is logged', async () => {
+        const { app, writes } = stand({ assignment: 'SUPER_ADMIN', isTesting: true });
         const res = await patch(app, ADMIN, { scope: BIZ });
         expect(res.status).toBe(200);
         expect(writes).toHaveLength(1);

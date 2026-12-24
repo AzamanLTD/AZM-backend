@@ -24,10 +24,11 @@ exports.generateCheckInQR = async (req, res) => {
         // Attach business name for display
         const reservation = await prisma.reservation.findUnique({
             where: { id: req.params.id },
-            include: { businessProfile: { select: { businessName: true, logoUrl: true } } }
+            include: { businessProfile: { select: { businessName: true, isTesting: true, logoUrl: true } } }
         });
         result.businessName = reservation?.businessProfile?.businessName;
         result.businessLogoUrl = reservation?.businessProfile?.logoUrl;
+        Object.assign(result, testingTag(reservation?.businessProfile));
         return res.status(200).json({ success: true, ...result });
     } catch (err) {
         if (err && err.code && String(err.code).startsWith('QR_SIGNING_KEY')) {
@@ -133,6 +134,7 @@ exports.businessCheckIn = async (req, res) => {
 // ── TRANSIT TRIPS + SEAT BOOKING ─────────────────────────────────────────────
 
 const { operatorSelect, tripBranding } = require('../services/transitSearchService');
+const { testingTag } = require('../services/testingBusiness');
 const transitTripInclude = {
     vehicle: { select: { id: true, type: true, make: true, model: true, imageUrl: true, color: true, driverName: true, driverPhotoUrl: true } },
     businessProfile: { select: operatorSelect },
@@ -144,7 +146,7 @@ function publicTransitTrip(trip) {
     const cedi = fares.ghsOrNull(trip.fareGhs);
     const { operator, vehicle } = tripBranding(trip);
     // Older clients read businessProfile. Never serialize the settings used to build the livery.
-    const businessProfile = operator && { id: operator.id, businessName: operator.name, logoUrl: operator.logoUrl };
+    const businessProfile = operator && { id: operator.id, businessName: operator.name, logoUrl: operator.logoUrl, ...testingTag(operator) };
     return {
         ...trip, metadata: undefined, businessProfile, operator,
         vehicle: vehicle && {

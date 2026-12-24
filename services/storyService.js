@@ -174,7 +174,7 @@ class StoryService {
             orderBy: { createdAt: 'desc' },
             include: {
                 user: { select: { id: true, username: true, profilePictureUrl: true } },
-                businessProfile: { select: { id: true, businessName: true, logoUrl: true } },
+                businessProfile: { select: { id: true, businessName: true, isTesting: true, logoUrl: true } },
                 views: { where: { viewerId }, select: { id: true } },
             },
         });

@@ -4,6 +4,8 @@
 // Customers follow businesses to receive ad posts in their story feed.
 // =============================================================================
 
+const { withTestingTruth } = require('../testingBusiness');
+
 class FollowService {
     constructor(prisma, io) {
         this.prisma = prisma;
@@ -63,7 +65,7 @@ class FollowService {
             include: {
                 businessProfile: {
                     select: {
-                        id: true, bizId: true, businessName: true, logoUrl: true, coverPhotoUrl: true,
+                        id: true, bizId: true, businessName: true, isTesting: true, logoUrl: true, coverPhotoUrl: true,
                         category: true, isVerified: true, averageRating: true,
                     },
                 },
@@ -72,7 +74,7 @@ class FollowService {
             take,
             skip,
         });
-        return follows.map(f => ({ ...f.businessProfile, followedAt: f.createdAt }));
+        return follows.map(f => ({ ...withTestingTruth(f.businessProfile), followedAt: f.createdAt }));
     }
 
     async getFollowers(businessProfileId, { limit, offset } = {}) {

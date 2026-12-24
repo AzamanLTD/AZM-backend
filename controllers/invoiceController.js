@@ -22,7 +22,7 @@ async function downloadInvoicePdf(req, res) {
         lineItems: true,
         taxLines: true,
         businessProfile: {
-          select: { id: true, businessName: true, category: true, logoUrl: true },
+          select: { id: true, businessName: true, isTesting: true, category: true, logoUrl: true },
         },
         customer: {
           select: { id: true, displayName: true, email: true, walletAddress: true },

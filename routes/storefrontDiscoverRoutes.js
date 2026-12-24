@@ -53,7 +53,7 @@ router.get('/discover', wrap(async (req, res) => {
           select: {
             id: true,
             bizId: true,
-            businessName: true,
+            businessName: true, isTesting: true,
             category: true,
             logoUrl: true,
             coverPhotoUrl: true,
@@ -68,7 +68,8 @@ router.get('/discover', wrap(async (req, res) => {
         },
         theme: { select: { key: true, name: true, tokenSet: true } },
       },
-      orderBy: { publishedAt: 'desc' },
+      // Testing businesses come after every real one.
+      orderBy: [{ businessProfile: { isTesting: 'asc' } }, { publishedAt: 'desc' }],
       take,
       skip,
     }),

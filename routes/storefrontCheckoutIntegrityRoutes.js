@@ -460,7 +460,7 @@ router.get('/me/orders', protect, protectActive, async (req, res, next) => {
     };
     const rows = await prisma.businessOrder.findMany({
       where,
-      include: { items: true, escrow: true, businessProfile: { select: { id: true, businessName: true, category: true, logoUrl: true } } },
+      include: { items: true, escrow: true, businessProfile: { select: { id: true, businessName: true, isTesting: true, category: true, logoUrl: true } } },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: take + 1,
     });
@@ -478,7 +478,7 @@ router.get('/me/orders/:orderId', protect, protectActive, async (req, res, next)
     const prisma = req.app.get('prisma');
     const order = await prisma.businessOrder.findFirst({
       where: { id: req.params.orderId, customerId: req.user.id, ...excludingTillOrders() },
-      include: { items: true, escrow: true, ticket: true, businessProfile: { select: { id: true, businessName: true, category: true, logoUrl: true } } },
+      include: { items: true, escrow: true, ticket: true, businessProfile: { select: { id: true, businessName: true, isTesting: true, category: true, logoUrl: true } } },
     });
     if (!order) return res.status(404).json({ success: false, message: 'Order not found.' });
     await attachVariantSnapshots(prisma, order);

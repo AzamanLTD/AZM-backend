@@ -20,7 +20,7 @@ const actions = {
     DECLINED: ['QUOTE'], APPROVED: ['COMPLETE'], COMPLETED: [],
 };
 
-function present(record, user) {
+function present(record, user, asOwner) {
     const events = record.repairEvents.map(({ revision, action, actor, at, amountGhs, workshop, note, receipt }) => ({
         revision, hasReceipt: Boolean(receipt),
         receiptVersion: receipt ? receipt.corrections.at(-1)?.version ?? 1 : null,
@@ -30,13 +30,13 @@ function present(record, user) {
     const status = record.status === 'COMPLETED' ? 'COMPLETED'
         : events.length ? states[events.at(-1).action] : 'OPEN';
     return {
-        recordId: record.id, owner: record.businessProfile.userId === user.id,
+        recordId: record.id, owner: asOwner || record.businessProfile.userId === user.id,
         version: record.journalVersion, status, events,
         actualGhs: status === 'COMPLETED' ? record.costGhs?.toFixed(2) ?? null : null,
     };
 }
 
-module.exports = async function repairJournal(db, { businessId, recordId, user, command = null }) {
+module.exports = async function repairJournal(db, { businessId, recordId, user, command = null, asOwner = false }) {
     const where = { id: recordId, businessProfileId: businessId };
     const load = async (tx) => {
         const record = await tx.vehicleMaintenance.findFirst({
@@ -56,7 +56,7 @@ module.exports = async function repairJournal(db, { businessId, recordId, user, 
         if (record.journalVersion !== record.repairEvents.length) {
             reject(409, 'REPAIR_CHANGED', 'Refresh the repair journal.');
         }
-        return present(record, user);
+        return present(record, user, asOwner);
     };
     if (command === null) return load(db);
     return db.$transaction(async (tx) => {

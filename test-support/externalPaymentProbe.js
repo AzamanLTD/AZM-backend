@@ -114,7 +114,7 @@ async function run(db) {
     await as(1, 'get', url + '/proof').expect(404);
     await as(2, 'get', next).expect(404);
     await db.exec(`
-      CREATE TABLE "BusinessProfile"(id text PRIMARY KEY,"userId" int,"businessName" text,"bizId" text);
+      CREATE TABLE "BusinessProfile"(id text PRIMARY KEY,"userId" int,"businessName" text,"bizId" text,"isTesting" boolean NOT NULL DEFAULT false);
       CREATE TABLE "BusinessLocation"(id text PRIMARY KEY,"businessProfileId" text,"isActive" boolean,label text);
       CREATE TABLE "BusinessEmployee"(id text PRIMARY KEY,"userId" int,"businessProfileId" text,status text);
       CREATE TABLE "BusinessOrder"(id text PRIMARY KEY,"businessProfileId" text,"customerId" int,"orderRef" text,

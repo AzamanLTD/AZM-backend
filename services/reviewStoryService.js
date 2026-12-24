@@ -22,7 +22,7 @@ const promoteReviewToStory = async (prisma, { reviewId, userId }) => {
     const review = await prisma.businessReview.findUnique({
         where: { id: reviewId },
         include: {
-            businessProfile: { select: { id: true, businessName: true, logoUrl: true } },
+            businessProfile: { select: { id: true, businessName: true, isTesting: true, logoUrl: true } },
             reviewer: { select: { id: true, username: true } },
         }
     });

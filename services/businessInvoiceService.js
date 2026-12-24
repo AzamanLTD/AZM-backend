@@ -441,7 +441,7 @@ const getInvoice = async (prisma, { invoiceId }) => {
       taxLines: true,
       review: true,
       customer: { select: { id: true, username: true, profilePictureUrl: true } },
-      businessProfile: { select: { id: true, bizId: true, businessName: true, logoUrl: true } },
+      businessProfile: { select: { id: true, bizId: true, businessName: true, isTesting: true, logoUrl: true } },
       location: { select: { id: true, label: true, address: true } },
       table: { select: { id: true, label: true } },
     },
@@ -474,7 +474,7 @@ const listInvoicesForCustomer = async (prisma, { customerId, status, limit, curs
     orderBy: { createdAt: 'desc' },
     include: {
       lineItems: true, taxLines: true,
-      businessProfile: { select: { bizId: true, businessName: true, logoUrl: true } },
+      businessProfile: { select: { bizId: true, businessName: true, isTesting: true, logoUrl: true } },
       location: { select: { label: true, address: true } },
       table: { select: { label: true } },
     },

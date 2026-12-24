@@ -326,7 +326,7 @@ const _loadForNotice = (prisma, bookingId) => prisma.transitBooking.findUnique({
     include: {
         seats: { select: { seatId: true } },
         customer: { select: { displayName: true, username: true } },
-        businessProfile: { select: { id: true, userId: true, businessName: true } },
+        businessProfile: { select: { id: true, userId: true, businessName: true, isTesting: true } },
     },
 });
 const _seatText = (b) => {

@@ -131,7 +131,7 @@ exports.listCustomerTabs = async (prisma, { customerId, set = 'active', limit = 
         },
         include: {
             items: true,
-            businessProfile: { select: { id: true, bizId: true, businessName: true, logoUrl: true } },
+            businessProfile: { select: { id: true, bizId: true, businessName: true, isTesting: true, logoUrl: true } },
             table: { select: { id: true, label: true } },
         },
         orderBy: { openedAt: 'desc' },

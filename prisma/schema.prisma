@@ -3157,6 +3157,12 @@ model BusinessProfile {
   // infra/install-marketplace-discovery-overlay.js.
   isFeatured             Boolean        @default(false)
   featuredUntil          DateTime?
+  // Azaman's own testing business (2026-12-24): a business Azaman runs to try
+  // features. Shown to customers with a "Testing" tag and never as verified or
+  // featured, refused by every route that moves money, and left out of
+  // platform totals. Set and cleared only by an admin holding business.manage
+  // (services/testingBusiness.js), with an audit row.
+  isTesting              Boolean        @default(false)
   // Table QR dine-in (2026-12-07). selfServiceDineIn: the restaurant lets a
   // customer open (or rejoin) a cedi tab by scanning the QR code on a table
   // and order to it from the app (POST /api/dine-in/tables/:token/join).

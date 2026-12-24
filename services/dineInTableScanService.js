@@ -115,7 +115,7 @@ const assertTableJoinable = (table) => {
     if (!business.selfServiceDineIn) {
         throw fail(403, 'SELF_SERVICE_OFF', 'This restaurant does not take orders from the table QR code. Please ask a waiter.');
     }
-    if (business.kybStatus !== 'VERIFIED') {
+    if (!isClearedToTrade(business)) {
         throw fail(403, 'KYB_REQUIRED', 'This restaurant cannot take orders on Azaman yet. Please ask a waiter.');
     }
     if (business.isPausedByOwner) {
@@ -129,6 +129,7 @@ const assertTableJoinable = (table) => {
 
 const ACTIVE_TAB_SELECT = { id: true, customerId: true, status: true };
 const sharedBills = require('./sharedBillService');
+const { isClearedToTrade } = require('./testingBusiness');
 
 // POST /api/dine-in/tables/:token/join. Returns { tabId, created }.
 const joinTable = async (prisma, { token, customerId }) => {
@@ -157,6 +158,7 @@ const joinTable = async (prisma, { token, customerId }) => {
                             isSuspended: true,
                             isPausedByOwner: true,
                             kybStatus: true,
+                            isTesting: true,
                             selfServiceDineIn: true,
                         },
                     },
