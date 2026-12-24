@@ -3,6 +3,7 @@ const express = require('express');
 const router = express.Router();
 const securityController = require('../controllers/securityController');
 const appUnlockController = require('../controllers/appUnlockController');
+const pinResetController = require('../controllers/pinResetController');
 const setPasswordController = require('../controllers/setPasswordController');
 const backupCodesController = require('../controllers/backupCodesController');
 const authMiddleware = require('../middleware/authMiddleware.js');
@@ -32,6 +33,8 @@ router.get('/2fa/backup-codes', protect, backupCodesController.status);
 router.post('/2fa/backup-codes', protect, backupCodesController.create);
 // Rotation requires the current PIN once one exists (validated in service).
 router.post('/pin/set', protect, validate(setPinRotationSchema, 'singleMessage'), appUnlockController.setPinSecure);
+// A forgotten PIN: a fresh Google or Apple sign-in of this account instead.
+router.post('/pin/reset', protect, pinResetController.byProvider);
 router.post('/pin/verify', protect, validate(verifyPinSchema, 'singleMessage'), securityController.verifyPin);
 router.post('/change-password', protect, validate(changePasswordSchema, 'singleMessage'), securityController.changePassword);
 // How this account signs in, and a first password for one that joined with

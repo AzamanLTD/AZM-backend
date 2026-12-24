@@ -166,14 +166,14 @@ describe('PIN unlock', () => {
     expect(refused.ok).toBe(false);
     expect(prisma.user.updateMany).not.toHaveBeenCalled();
 
-    const accepted = await service.setPin(user, { newPin: '8765', currentPin: '4321' });
+    const accepted = await service.setPin(user, { newPin: '8725', currentPin: '4321' });
     expect(accepted.ok).toBe(true);
     expect(prisma.user.updateMany).toHaveBeenCalledTimes(1);
   });
 
   test('setting a first PIN needs no proof', async () => {
     const { service, user, prisma } = build({ pinHash: null });
-    const res = await service.setPin(user, { newPin: '1234' });
+    const res = await service.setPin(user, { newPin: '2749' });
     expect(res.ok).toBe(true);
     expect(prisma.user.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ pinHash: expect.any(String) }) }),

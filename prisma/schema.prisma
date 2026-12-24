@@ -2018,13 +2018,13 @@ model AttemptLimit {
   windowEndsAt DateTime @db.Timestamptz(3)
 }
 
-// A password reset that was asked for (24 Dec 2026). Written only by
-// services/signIn/passwordReset.js. "id" is the digest of the secret in the
+// A reset of a password or PIN that was asked for (24 Dec 2026). Written only by
+// services/signIn/passwordReset.js and pinReset.js. "id" is the digest of the secret in the
 // link, or of the request a texted code belongs to.
 model PasswordReset {
   id           String   @id
   userId       Int
-  channel      String // LINK | TEXT
+  channel      String // LINK | TEXT (password), PIN_LINK (PIN)
   codeDigest   String?
   sentToDigest String
   tokenVersion Int

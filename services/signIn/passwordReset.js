@@ -152,22 +152,59 @@ async function sendProof(app, asked) {
 const paragraph = (text) => `<p style="margin:0 0 16px;font-size:16px;line-height:1.5;color:#15181c">${text}</p>`;
 const page = (inside) => `<div style="max-width:480px;margin:0 auto;padding:24px;font-family:system-ui,sans-serif">${inside}</div>`;
 
-function resetEmail({ link, instead }) {
-    const unasked = 'If you did not ask for this, you can ignore it. Your password has not changed.';
+/** An email that says something and may carry one link to open. */
+function linkEmail({ subject, says, link, button: label, unasked }) {
     const help = `Need help? Write to ${SUPPORT}.`;
-    const asked = 'Someone asked for a new password for your Azaman account.';
-    const says = instead ? [asked, instead]
-        : [`${asked} Open this link to choose one. It works once, for ${LINK_MINUTES} minutes.`];
     const button = link
-        ? `<p style="margin:0 0 24px"><a href="${link}" style="display:inline-block;padding:14px 24px;border-radius:16px;background:#15181c;color:#ffffff;font-size:16px;text-decoration:none">Choose a new password</a></p>` : '';
+        ? `<p style="margin:0 0 24px"><a href="${link}" style="display:inline-block;padding:14px 24px;border-radius:16px;background:#15181c;color:#ffffff;font-size:16px;text-decoration:none">${label}</a></p>` : '';
     return {
-        subject: instead ? 'How to sign in to Azaman' : 'Choose a new Azaman password',
+        subject,
         text: [...says, ...(link ? [link] : []), unasked, help].join('\n\n'),
         html: page(says.map(paragraph).join('') + button + paragraph(unasked) + paragraph(help)),
     };
 }
 
+function resetEmail({ link, instead }) {
+    const asked = 'Someone asked for a new password for your Azaman account.';
+    const says = instead ? [asked, instead]
+        : [`${asked} Open this link to choose one. It works once, for ${LINK_MINUTES} minutes.`];
+    return linkEmail({
+        subject: instead ? 'How to sign in to Azaman' : 'Choose a new Azaman password',
+        says, link, button: 'Choose a new password',
+        unasked: 'If you did not ask for this, you can ignore it. Your password has not changed.',
+    });
+}
+
 const INVALID = Object.freeze({ ok: false, code: 'RESET_INVALID' });
+
+/** Take one of the row's tries, and answer the row, or null when it is over. */
+async function takeTry(prisma, { secret, channel }) {
+    if (!isSecret(secret)) return null;
+    const id = digest(secret);
+    const taken = await prisma.passwordReset.updateMany({
+        where: { id, channel, attempts: { lt: TRIES }, expiresAt: { gt: new Date() } },
+        data: { attempts: { increment: 1 } },
+    });
+    return taken.count === 1 ? prisma.passwordReset.findUnique({ where: { id } }) : null;
+}
+
+/**
+ * The authenticator or backup code of an account that has the authenticator on.
+ * The lockout is not asked: anyone can lock an account by guessing at its
+ * password, and this is the way out of that. The row's five tries bound the
+ * guesses here.
+ * @returns {Promise<{ok: true, second: string|null}|{ok: false, code: string}>}
+ */
+async function checkSecond(app, user, totpToken) {
+    if (!user.isTwoFactorEnabled) return { ok: true, second: null };
+    if (!totpToken) return { ok: false, code: 'RESET_TOTP_REQUIRED' };
+    const verdict = await checkSignInCode(app, user, totpToken);
+    if (!verdict.ok) {
+        if (verdict.guess) await recordFailedAttempt(app.get('prisma'), user.id);
+        return { ok: false, code: 'RESET_TOTP_DENIED' };
+    }
+    return { ok: true, second: verdict.backupCodesLeft === undefined ? 'AUTHENTICATOR' : 'BACKUP_CODE' };
+}
 
 /**
  * Check the proof and, when it is enough, set the password.
@@ -179,14 +216,7 @@ async function finishReset(app, given) {
     const prisma = app.get('prisma');
     const channel = given.token === undefined ? 'TEXT' : 'LINK';
     const secret = channel === 'LINK' ? given.token : given.requestId;
-    if (!isSecret(secret)) return INVALID;
-    const id = digest(secret);
-
-    const taken = await prisma.passwordReset.updateMany({
-        where: { id, channel, attempts: { lt: TRIES }, expiresAt: { gt: new Date() } },
-        data: { attempts: { increment: 1 } },
-    });
-    const reset = taken.count === 1 ? await prisma.passwordReset.findUnique({ where: { id } }) : null;
+    const reset = await takeTry(prisma, { secret, channel });
     if (!reset) return INVALID;
     if (channel === 'TEXT') {
         const typed = typeof given.code === 'string' ? given.code.replace(/\D/g, '') : '';
@@ -200,19 +230,9 @@ async function finishReset(app, given) {
     if (!to || sentToDigest(secret, to) !== reset.sentToDigest || user.tokenVersion !== reset.tokenVersion) return INVALID;
     if (insteadOfProof(user, channel)) return INVALID;
 
-    let second = null;
-    if (user.isTwoFactorEnabled) {
-        if (!given.totpToken) return { ok: false, code: 'RESET_TOTP_REQUIRED' };
-        // The lockout is not asked: anyone can lock an account by guessing at
-        // its password, and this is the way out of that. The row's five tries
-        // bound the guesses here.
-        const verdict = await checkSignInCode(app, user, given.totpToken);
-        if (!verdict.ok) {
-            if (verdict.guess) await recordFailedAttempt(prisma, user.id);
-            return { ok: false, code: 'RESET_TOTP_DENIED' };
-        }
-        second = verdict.backupCodesLeft === undefined ? 'AUTHENTICATOR' : 'BACKUP_CODE';
-    }
+    const checked = await checkSecond(app, user, given.totpToken);
+    if (!checked.ok) return checked;
+    const { second } = checked;
 
     const password = await bcrypt.hash(given.newPassword, 12);
     const done = await prisma.$transaction(async (tx) => {
@@ -282,4 +302,6 @@ async function tellAboutReset(app, user) {
 module.exports = {
     availableChannels, sendProof, finishReset, newSecret,
     PLACES, SUPPORT, LINK_MINUTES, CODE_MINUTES, CODE_LENGTH, TRIES, LIMITS,
+    // For the forgotten PIN (pinReset.js), which works the same way.
+    ACCOUNT, INVALID, MINUTE, digest, isOpen, reserve, sentToDigest, takeTry, checkSecond, linkEmail,
 };

@@ -1452,6 +1452,30 @@ ten in a day; beyond that nothing is sent and the answer stays the same.
 A sign-in or refresh that crosses a reset answers `401 SIGN_IN_AGAIN` or
 `401 REFRESH_INVALID`.
 
+### Forgotten PIN
+Two ways, neither of them a text:
+
+- By email, signed in or not. `POST /auth/pin-reset`: `{ email }`. Always `202`
+  with the same words, whether or not there is an account.
+  `503 RESET_CHANNEL_UNAVAILABLE` when this server cannot send email.
+  `POST /auth/pin-reset/confirm`: `{ token, newPin }` from the link
+  (`<app>/reset-pin#<token>`); `403 RESET_TOTP_REQUIRED`: send the same again with
+  `totpToken`, an authenticator or backup code; `403 RESET_TOTP_DENIED`;
+  `400 RESET_INVALID` for anything wrong, used or too old. A link works once, for
+  15 minutes, and stops working when any new PIN is set.
+- At once, signed in. `POST /security/pin/reset`: `{ provider: 'google'|'apple',
+  idToken, newPin, totpToken? }`, with a Firebase ID token from a sign-in of the
+  last five minutes to the Google or Apple account linked here. `401
+  REAUTH_REQUIRED|REAUTH_FAILED|REAUTH_STALE`, `503 REAUTH_UNAVAILABLE`, `403
+  RESET_TOTP_REQUIRED|RESET_TOTP_DENIED`, `429 TOTP_LOCKED`.
+
+`GET /auth/pin-reset/options` answers `{ email, google, apple, support }`: what
+this server can do now. `GET /security/app-unlock/capabilities` answers the same
+for the account signed in, as `forgotPin: { email, google, apple }`.
+
+A reset ends the lockout of wrong PINs, keeps every session, and the person is
+told.
+
 ### `POST /security/2fa/disable` (auth)
 Body: `{ token }`. Requires a valid current TOTP code to disable —
 prevents a passive attacker with a session cookie from silently
@@ -1459,9 +1483,11 @@ turning 2FA off. Clears `twoFactorSecret` and sets
 `isTwoFactorEnabled = false`.
 
 ### `POST /security/pin/set` (auth)
-Body: `{ pin }`. PIN must match `/^\d{4,6}$/`. Stored as a
-`bcrypt(pin, 10)` hash in `User.pinHash`. Used by the FE biometric-gate
-fallback and quick-confirm flows.
+Body: `{ pin, currentPin? }`. Four digits; `currentPin` is required when there is
+one already. `400 PIN_TOO_EASY` with the reason in `message` for a new PIN that is
+one digit repeated, a run, a pair repeated or a year (19xx, 20xx). PINs set before
+this rule keep working. Stored as a `bcrypt(pin, 10)` hash in `User.pinHash`. The
+person is told by notification.
 
 ### `POST /security/pin/verify` (auth)
 Body: `{ pin }`. Returns `{ verified: boolean }` based on

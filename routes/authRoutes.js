@@ -7,6 +7,7 @@ const refreshController = require('../controllers/refreshController');
 const businessSessionController = require('../controllers/businessSessionController');
 const adminSessionController = require('../controllers/adminSessionController');
 const passwordResetController = require('../controllers/passwordResetController');
+const pinResetController = require('../controllers/pinResetController');
 const { passwordResetLimiter } = require('../middleware/rateLimitMiddleware');
 const authMiddleware = require('../middleware/authMiddleware.js');
 const { validate } = require('../middleware/validate');
@@ -22,6 +23,11 @@ router.post('/sso', ssoController.ssoLogin);
 router.get('/password-reset/options', passwordResetController.options);
 router.post('/password-reset', passwordResetLimiter, passwordResetController.ask);
 router.post('/password-reset/confirm', passwordResetLimiter, passwordResetController.confirm);
+
+// A new PIN for someone who forgot theirs, by a link in their email.
+router.get('/pin-reset/options', pinResetController.options);
+router.post('/pin-reset', passwordResetLimiter, pinResetController.ask);
+router.post('/pin-reset/confirm', passwordResetLimiter, pinResetController.confirm);
 
 // Phase K: refresh-token rotation + logout.
 router.post('/refresh', refreshController.refresh);

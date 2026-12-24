@@ -63,7 +63,7 @@ const CLASSIFICATION = Object.freeze({
     WebAuthnCredential: L(ACTION.ERASE, 'passkeys'),
     TotpStepClaim: L(ACTION.ERASE, 'spent authenticator codes of this person'),
     AuthenticatorBackupCodes: L(ACTION.ERASE, 'digests of this person\'s backup codes'),
-    PasswordReset: L(ACTION.ERASE, 'digests of this person\'s password resets'),
+    PasswordReset: L(ACTION.ERASE, 'digests of this person\'s password and PIN resets'),
     Contact: L(ACTION.ERASE, 'the person\'s address book, and entries other people saved of them'),
     ShopReceivingAccount: L(ACTION.ERASE, 'owner receiving instructions'),
     ShopReceipt: LS(['payload','image'], 'private payment evidence and notes'),

@@ -33,6 +33,7 @@ const {
     TOTP_CODES,
 } = require('../src/services/totpStepClaimService');
 const { AttemptLimitStore } = require('./attemptLimitStore');
+const { whyEasy } = require('./signIn/easyPin');
 const logger = require('../src/config/logger');
 
 /**
@@ -253,6 +254,11 @@ class AppUnlockService {
             if (typeof currentPin !== 'string' || currentPin.length === 0) {
                 return { ok: false, code: 'PIN_CURRENT_REQUIRED', status: 400 };
             }
+        }
+        // New PINs only: one that was allowed before keeps working.
+        const easy = whyEasy(newPin);
+        if (easy) return { ok: false, code: 'PIN_TOO_EASY', status: 400, message: easy };
+        if (user.pinHash) {
             const proof = await this.verifyPin(user, currentPin);
             if (!proof.ok) return proof;
         }
@@ -268,6 +274,19 @@ class AppUnlockService {
             return { ok: false, code: 'PIN_ROTATION_CONFLICT', status: 409 };
         }
         return { ok: true, code: 'PIN_SET', status: 200 };
+    }
+
+    /**
+     * A new PIN for someone who proved who they are without the old one
+     * (services/signIn/pinReset.js). It ends a lockout of the old PIN.
+     */
+    async forgetWrongPins(userId) {
+        await this._clear(`appunlock:pin:attempts:${userId}`);
+    }
+
+    /** One try at an authenticator code, from the same budget as unlocking with it. */
+    async takeTotpTry(userId) {
+        return (await this._bump(`appunlock:totp:attempts:${userId}`, TOTP_WINDOW_MS)) <= TOTP_MAX_ATTEMPTS;
     }
 
     /** Removal requires fresh proof of an already-enrolled factor. */

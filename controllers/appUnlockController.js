@@ -12,6 +12,7 @@
 
 const logger = require('../src/config/logger');
 const { AppUnlockService, SMS_UNLOCK_GONE } = require('../services/appUnlockService');
+const pinReset = require('../services/signIn/pinReset');
 const { wrap } = require('../utils/catchAsync');
 
 function _service(req) {
@@ -38,7 +39,7 @@ exports.getAppUnlockCapabilities = async (req, res) => {
             return res.status(404).json({ success: false, code: 'USER_NOT_FOUND' });
         }
         const data = await service.capabilities(user);
-        return res.status(200).json({ success: true, data });
+        return res.status(200).json({ success: true, data: { ...data, forgotPin: pinReset.waysFor(req.app, user) } });
     } catch (error) {
         logger.error({ err: error }, '[appUnlock] capabilities failed');
         return res.status(503).json({ success: false, code: 'CAPABILITIES_UNAVAILABLE' });
@@ -121,12 +122,13 @@ exports.setPinSecure = wrap(async function setPinSecure(req, res) {
             return res.status(result.status || 400).json({
                 success: false,
                 code: result.code,
-                message: result.code === 'PIN_FORMAT_INVALID'
+                message: result.message || (result.code === 'PIN_FORMAT_INVALID'
                     ? 'PIN must be exactly 4 digits.'
-                    : 'PIN change was refused.',
+                    : 'PIN change was refused.'),
                 ...(result.attemptsLeft !== undefined ? { attemptsLeft: result.attemptsLeft } : {}),
             });
         }
+        pinReset.tellAboutNewPin(req.app, user.id);
         return res.status(200).json({ success: true, message: 'PIN updated.' });
     } catch (err) {
         return res.status(500).json({ success: false, code: 'PIN_SET_FAILED', message: 'Request failed.' });
