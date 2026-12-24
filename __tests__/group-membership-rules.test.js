@@ -71,6 +71,7 @@ function store() {
         },
         groupMessage: { create: async ({ data }) => { messages.push(data); return { id: `x${messages.length}`, ...data }; } },
         susuMember: { findFirst: async () => susuSeat },
+        privacyChoice: { findMany: async () => [] }, // nobody chose anything
     }, { $queryRaw: async () => { locks += 1; return []; } });
 }
 

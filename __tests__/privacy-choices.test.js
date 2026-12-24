@@ -287,6 +287,10 @@ describe('group adds', () => {
         const make = () => {
             const w = world({ [person]: { groupAdds } });
             w.db.groupChat.findUnique = async () => ({ id: 'g', name: 'Class of 08', susuGroupId: null, members: w.db.tables.groupMember });
+            // The store has no row locks, and does not know a key made of two columns.
+            w.db.$queryRaw = async () => [];
+            const { upsert } = w.db.groupMember;
+            w.db.groupMember.upsert = (q) => upsert({ ...q, where: q.where.groupId_userId });
             return w;
         };
         let w = make();
