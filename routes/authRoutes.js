@@ -23,6 +23,7 @@ router.post('/logout', refreshController.logout);
 // Business Portal browser sessions keep the rotated refresh token in an
 // HttpOnly cookie. Browser login never exposes the refresh credential to JS.
 router.post('/business-session/login', validate(loginSchema, 'authList'), businessSessionController.login);
+router.post('/business-session/sso', businessSessionController.sso);
 router.post('/business-session', businessSessionController.bootstrap);
 router.post('/business-session/logout', businessSessionController.logout);
 
