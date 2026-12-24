@@ -313,6 +313,11 @@ quoted without saying which convention it uses is ambiguous — say which.
    and touches no existing table. If the server starts first, backup codes can be
    neither made nor used and an account cannot be erased until the table is
    there; signing in with an authenticator code does not read it.
+   The latest, `20261224210000_support_desk`, creates the empty tables
+   `SupportConversation`, `SupportMessage`, `SupportAgent` and `SupportShift`.
+   Put it in place before the new server starts: without it writing to support,
+   exporting an account's data and deleting an account fail. It changes no
+   existing table, and a rollback leaves it alone.
 7. `infra/install-provider-observation-claim.js` (step 40) — creates
    `ProviderObservationClaim` and backfills it, so it must follow step 12.
 8. `infra/install-app-unlock-totp-claim.js` (step 41).

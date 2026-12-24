@@ -145,4 +145,4 @@ async function removeTeamRole(prisma, { actor, ipAddress, userId, role: wanted }
     });
 }
 
-module.exports = { AzamanTeamError, TEAM_ROLES, findPerson, listTeam, giveTeamRole, removeTeamRole };
+module.exports = { AzamanTeamError, TEAM_ROLES, accountFor, findPerson, listTeam, giveTeamRole, removeTeamRole };

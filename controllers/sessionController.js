@@ -148,7 +148,7 @@ exports.revokeOtherSessions = async (req, res) => {
                 where: { userId, revokedAt: null, id: { not: kept.id } },
                 data: { revokedAt: now },
             });
-            return { signedOut: live.length - 1, accessToken: signAccessToken(user, kept.id) };
+            return { signedOut: live.length - 1, accessToken: signAccessToken(user, { refreshTokenId: kept.id }) };
         });
 
         await closeConnections(req.app, userId, (sid) => sid !== here, logger);

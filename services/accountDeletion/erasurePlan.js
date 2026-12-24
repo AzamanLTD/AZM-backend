@@ -83,6 +83,9 @@ const CLASSIFICATION = Object.freeze({
     PresenceEvent: L(ACTION.ERASE, 'presence check history'),
     ChatPreference: L(ACTION.ERASE, 'chat settings'),
     MessageStar: L(ACTION.ERASE, 'messages the person starred for themselves'),
+    SupportConversation: L(ACTION.ERASE, 'what the person wrote to Azaman support, with every answer and note in it'),
+    SupportAgent: L(ACTION.ERASE, 'the person\'s right to answer support'),
+    SupportShift: L(ACTION.ERASE, 'the person\'s support shifts'),
     UserBlock: L(ACTION.ERASE, 'who the person blocked, and other people\'s blocks of them'),
     PrivacyChoice: L(ACTION.ERASE, 'who may see and reach the person'),
     AzamanTeamRole: L(ACTION.ERASE, 'what the person did on the Azaman team; the audit log keeps who gave the role'),
@@ -207,6 +210,7 @@ const CLASSIFICATION = Object.freeze({
     // ── Shared with other people or businesses: kept ─────────────────────────
     Friendship: L(ACTION.RETAIN_SHARED, SHARED),
     Conversation: L(ACTION.RETAIN_SHARED, SHARED),
+    SupportMessage: L(ACTION.RETAIN_SHARED, 'answers the person gave others as Azaman support; what they wrote themselves goes with their own conversations'),
     BusinessConversation: L(ACTION.RETAIN_SHARED, SHARED),
     Ticket: L(ACTION.RETAIN_SHARED, SHARED),
     CallLog: L(ACTION.RETAIN_SHARED, SHARED),
@@ -311,6 +315,9 @@ const STATEMENTS = Object.freeze([
     del('presenceEvent', 'presenceEvent', byUser('userId')),
     del('chatPreference', 'chatPreference', byUser('userId')),
     del('messageStar', 'messageStar', byUser('userId')),
+    del('supportConversation', 'supportConversation', byUser('userId')), // and its messages, by cascade
+    del('supportShift', 'supportShift', byUser('userId')),
+    del('supportAgent', 'supportAgent', byUser('userId')),
     del('userBlock.made', 'userBlock', byUser('blockerId')),
     del('userBlock.received', 'userBlock', byUser('blockedId')),
     del('privacyChoice', 'privacyChoice', byUser('userId')),

@@ -38,6 +38,8 @@ const mockPrisma = {
   smartEscrow: { findMany: jest.fn() },
   employeeFeedback: { findMany: jest.fn() },
   vendorAchievement: { findMany: jest.fn() },
+  supportConversation: { findMany: jest.fn().mockResolvedValue([]) },
+  supportAgent: { findUnique: jest.fn().mockResolvedValue(null), findMany: jest.fn() },
 };
 
 describe('GDPR Data Export: exportUserData', () => {
