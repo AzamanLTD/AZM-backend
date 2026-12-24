@@ -17,6 +17,7 @@
 const logger = require('../src/config/logger');
 const escrowService = require('../services/escrowService');
 const { readDispute } = require('../services/disputeView');
+const { tellDisputeOpened } = require('../services/disputeNotices');
 const { requireConsumedStepUp, isStepUpRejection, respondStepUpRejected } = require('../middleware/requireActionStepUp');
 const bizNotificationService = require('../services/bizNotificationService');
 const { audit } = require('../utils/audit');
@@ -426,6 +427,10 @@ exports.raiseDispute = async (req, res) => {
             actorId: req.user.id, actorName: req.user.username,
             action: 'ESCROW_DISPUTED', targetType: 'SMARTESCROW', targetId: String(escrow.id),
             metadata: { reason: cleanReason }, ipAddress: req.ip,
+        });
+
+        await tellDisputeOpened({
+            prisma, notifier: req.app.get('notificationService'), escrow, dispute: result.dispute,
         });
 
         return res.status(200).json({ success: true, escrow, dispute: result.dispute });

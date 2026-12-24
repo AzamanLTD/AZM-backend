@@ -2,6 +2,7 @@ const express = require('express');
 const { protect } = require('../middleware/authMiddleware');
 const { hasPermission, getStaffProfile, recordActivity } = require('../services/controlPlaneService');
 const escrowService = require('../services/escrowService');
+const { tellDisputeDecided } = require('../services/disputeNotices');
 
 const router = express.Router();
 router.use(protect);
@@ -144,6 +145,7 @@ router.post('/disputes/:escrowId/resolve', async (req, res) => {
     const result = await escrowService.resolveDispute(p, { escrowId: req.params.escrowId, adminId: req.user.id, ruling, rulingNotes: typeof rulingNotes === 'string' ? rulingNotes.trim() : rulingNotes, payerPct: ruling === 'SPLIT' ? Number(payerPct) : undefined, payeePct: ruling === 'SPLIT' ? Number(payeePct) : undefined });
     const staff = await getStaffProfile(p, req.user.id);
     await recordActivity(p, { staffProfileId: staff?.id ?? null, actorUserId: req.user.id, eventType: 'DISPUTE_RESOLVED', targetType: 'ESCROW_DISPUTE', targetId: req.params.escrowId, metadata: { ruling, payerPct: ruling === 'SPLIT' ? Number(payerPct) : null, payeePct: ruling === 'SPLIT' ? Number(payeePct) : null, hasRulingNotes: Boolean(rulingNotes) } });
+    if (!result.alreadyResolved) await tellDisputeDecided({ prisma: p, notifier: req.app.get('notificationService'), escrow: result.escrow, dispute: result.dispute });
     return res.json({ success: true, ...result });
   } catch (err) {
     req.app.get('logger')?.error?.({ err }, 'control-plane dispute resolution failed');
