@@ -1,6 +1,7 @@
 const logger = require('../src/config/logger');
 const { buildBalanceValuation } = require('../src/services/balanceValuationService');
 const { inviteCodeOf } = require('../services/onboarding/referralService');
+const { PERSON, checkName } = require('../services/names/nameGuard');
 const { parseOnboardingAnswers, answersFromRow } = require('../services/onboarding/onboardingAnswers');
 
 // What the onboarding routes read back from the saved row.
@@ -173,7 +174,13 @@ exports.updateProfile = async (req, res) => {
                     message: 'displayName must be a string of 50 characters or fewer.'
                 });
             }
-            updateData.displayName = displayName.trim() || null;
+            const name = displayName.trim() || null;
+            const refusal = name && await checkName(prisma, {
+                name, kind: PERSON, userId,
+                stored: async () => (await prisma.user.findUnique({ where: { id: userId }, select: { displayName: true } }))?.displayName,
+            });
+            if (refusal) return res.status(400).json({ success: false, ...refusal });
+            updateData.displayName = name;
         }
 
         if (bio !== undefined) {

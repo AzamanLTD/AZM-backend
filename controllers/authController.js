@@ -17,7 +17,7 @@ const {
     verifyAndClaimTotp, sendTotpUnavailable, TotpClaimStoreUnavailableError, TOTP_CODES,
 } = require('../src/services/totpStepClaimService');
 const { automaticHandle, accountName } = require('../services/accountNames');
-const { validateHandle } = require('../services/onboarding/handlePolicy');
+const { refuseNewHandle } = require('../services/onboarding/handlePolicy');
 const handleService = require('../services/onboarding/handleService');
 const { referralForNewAccount } = require('../services/onboarding/referralService');
 
@@ -145,12 +145,14 @@ exports.register = async (req, res) => {
         const normalizedEmail = email.trim().toLowerCase();
         const trimmedUsername = username.trim();
 
-        // Names the platform keeps for itself (admin, support, the verticals...).
-        if (!validateHandle(trimmedUsername).ok) {
+        // Names the platform keeps for itself (admin, support, the verticals...)
+        // and names that read as Azaman staff. The app shows the message.
+        const nameRefusal = automatic ? null : refuseNewHandle(trimmedUsername);
+        if (nameRefusal) {
             return res.status(400).json({
                 success: false,
-                message: "Validation failed",
-                errors: ['That username is not available']
+                ...nameRefusal,
+                ...(nameRefusal.code === 'NAME_RESERVED' ? { errors: ['That username is not available'] } : {}),
             });
         }
 

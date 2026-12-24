@@ -19,6 +19,7 @@
 const logger = require('../../src/config/logger');
 const { Prisma } = require('@prisma/client');
 const { SusuError, ErrorCodes, susuNotFound } = require('./errors');
+const { THING, checkName } = require('../names/nameGuard');
 const SusuRepo = require('../../repositories/susuRepo');
 const SusuMemberRepo = require('../../repositories/susuMemberRepo');
 const LiabilityContractRepo = require('../../repositories/liabilityContractRepo');
@@ -112,6 +113,8 @@ class SusuService {
     if (!name || typeof name !== 'string' || name.length < 3 || name.length > 60) {
       throw new SusuError(ErrorCodes.SUSU_VALIDATION_FAILED, 'name must be 3..60 chars.', 400);
     }
+    const refusal = await checkName(this.prisma, { name, kind: THING, userId: initiatorId });
+    if (refusal) throw new SusuError(refusal.code, refusal.message, 400);
     if (!FREQUENCY_DAYS[frequency]) {
       throw new SusuError(ErrorCodes.SUSU_VALIDATION_FAILED, `frequency must be one of ${Object.keys(FREQUENCY_DAYS).join('/')}.`, 400);
     }

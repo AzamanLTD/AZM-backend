@@ -73,7 +73,14 @@ gaps" table is preserved in PR #34's history.
 
 ### `POST /auth/register`
 Body: `{ username, email, password }`. Returns `201` with the new user's
-public profile.
+public profile. A username that could be mistaken for Azaman is refused as in
+"Names" below; a reserved one with `400 NAME_RESERVED`.
+
+### `GET /handles/check?handle=` and `POST /handles/hold` (public)
+A username refused for the reasons in "Names" below is `INVALID` with the
+`reason` `RESERVED`, as a reserved one always was. The check adds `code` and
+`message` (the words to show). The hold keeps its code `HANDLE_INVALID` and has
+the same words in `message`.
 
 ### `POST /auth/login`
 Body: `{ email, password, totpToken? }`. Returns `{ token, user }`.
@@ -122,6 +129,8 @@ falling back to email), updates `lastLoginAt`, links the provider ID
 if not already linked, and increments the login streak. If not found,
 auto-registers a new user with a generated username
 (`<FirstName>_<4-hex>`) and applies the optional referral code.
+A provider name that could be mistaken for Azaman ("Names" below) is not an
+error: the display name comes from the email's words instead, or is `null`.
 Returns the standard `{ token, user }` envelope plus an `isNewUser`
 boolean. Status `201` for new accounts, `200` for existing.
 
@@ -705,6 +714,37 @@ context, only from conversations they can still read. 503 as above.
 
 ---
 
+## Names that could be mistaken for Azaman
+
+Every route that sets a name other people see refuses one that reads as Azaman
+or its staff: `400 { success: false, code, message }`. `message` is a sentence to
+show as it is. Nothing is saved.
+
+| `code` | The name |
+|---|---|
+| `NAME_USES_AZAMAN` | has "Azaman" in it, however it is spelled |
+| `NAME_LOOKS_OFFICIAL` | claims a staff role: admin, moderator, support, customer care, helpdesk, official, staff, verified, treasury, system and the like |
+| `NAME_HAS_BADGE_SYMBOL` | has a tick, badge, medal, shield or crown |
+| `NAME_HAS_HIDDEN_CHARACTERS` | has invisible, direction-changing or icon-font characters |
+
+- Case, accents, look-alike letters and digits, spaces and punctuation make no
+  difference. Ordinary emoji are fine.
+- For a person (username, display name) a staff word anywhere is refused. For a
+  group, business or other thing it is refused only when the name says nothing
+  else: "Customer Support" is refused, "Youth Support Group" is not. "Verified"
+  is always refused.
+- Admins, people with a team role (`/admin/team`), and the businesses, groups and
+  so on that they own may use these names.
+- A name someone already has stays, and sending it again unchanged is accepted.
+- Covered: `/auth/register`, `/handles/*`, `/auth/sso` (which never refuses),
+  `PUT /users/profile`, `/group-chats` (create and rename), `POST /susu` (the code
+  is in `errorCode`, as on every Susu route), `POST /shared-vaults`,
+  `POST /tickets`, `POST /stories/highlights`, `/business/register`,
+  `PATCH /business/profile` (`businessName`, `rideLiveryName`) and a loyalty
+  programme's name.
+
+---
+
 ## Team badges — `teamBadge`
 
 The mark beside the name of someone from the Azaman team. The value is
@@ -1022,7 +1062,7 @@ Body: `{ displayName?, bio?, phoneNumber?, country?, profilePictureUrl?, fcmToke
 **Whitelist enforced** — only these six fields are mutable. Length caps:
 `displayName ≤ 50`, `bio ≤ 200`, `phoneNumber ≤ 20`, `country ≤ 5`.
 Returns the updated subset. Refuses with `400` if no valid fields are
-provided.
+provided, or for a `displayName` that could be mistaken for Azaman ("Names").
 
 ### Balance & dashboard
 
@@ -1422,6 +1462,21 @@ not know. `teamBadge` is what people see now: `null` while the account is
 suspended or closed. `admins` have their badge from their account's role and are
 members only if they were also given a team role.
 
+### `GET /admin/team/refused-names?kind=&cursor=` (admin, `users.role_change`)
+Names already in use that nobody could take now (see "Names that could be
+mistaken for Azaman"). It only reads; what to do about one is for staff to
+decide. `kind` is `PEOPLE` (the default), `BUSINESSES`, `GROUPS` (Susu groups
+too), `SHARED_SAVINGS`, `DEALS`, `HIGHLIGHTS` or `LOYALTY`. Returns
+`{ success, kind, names, checked, nextCursor }`. Each name is
+`{ id, field, name, code, owner }`: `id` is the person's or thing's own, `field`
+is `username`, `displayName`, `businessName`, `rideLiveryName`, `name` or
+`title`, `code` is why, or `NAME_RESERVED` for a reserved username, and `owner` is
+`{ id, azamanId, username, displayName }`, or `null` when unknown. Names that
+staff own are left out, and so are closed accounts. `checked` is how many rows
+this page read. A page can be empty with more to come: go on with
+`cursor=nextCursor` until `nextCursor` is `null`. `400 INVALID_KIND` or
+`INVALID_CURSOR`.
+
 ### `POST /admin/team/find` (admin, `users.role_change`)
 Body: `{ email }` or `{ azamanId }`, one of them. Returns
 `{ success, person, roles: ["DEV"] }`, the roles already held, and changes
@@ -1468,6 +1523,7 @@ hardware wallet.
 
 Creates the caller's `BusinessProfile` (idempotent: returns the existing
 profile with `alreadyRegistered: true` if one exists — no role flip).
+A `businessName` that could be mistaken for Azaman is refused ("Names" above).
 
 `offeredCategories` — **additional declared offerings** (Workstream D,
 2026-10-21):

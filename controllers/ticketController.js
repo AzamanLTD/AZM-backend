@@ -37,6 +37,7 @@ const bizNotificationService = require('../services/bizNotificationService');
 const { findOrderRefusal, sendOrderRefusal, OrderAvailabilityError } = require('../services/menuAvailabilityService');
 const userBlocks = require('../services/userBlockService');
 const { addTeamBadges } = require('../services/teamBadgeService');
+const { THING, checkName } = require('../services/names/nameGuard');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
 
 // ── helpers ─────────────────────────────────────────────────────────────────
@@ -128,6 +129,8 @@ exports.createTicket = async (req, res) => {
         if (cleanName.length === 0 || cleanName.length > 80) {
             return res.status(400).json({ success: false, message: 'name must be 1–80 chars.' });
         }
+        const refusal = await checkName(prisma, { name: cleanName, kind: THING, userId });
+        if (refusal) return res.status(400).json({ success: false, ...refusal });
         if (!VALID_TYPES.has(type)) {
             return res.status(400).json({ success: false, message: `type must be one of: ${[...VALID_TYPES].join(', ')}` });
         }

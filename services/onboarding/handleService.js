@@ -10,7 +10,7 @@
 // name is theirs only when the account is created (register claims the hold).
 // =============================================================================
 const crypto = require('crypto');
-const { validateHandle, suggestionCandidates } = require('./handlePolicy');
+const { validateHandle, refuseNewHandle, suggestionCandidates } = require('./handlePolicy');
 
 const HOLD_MINUTES = 10;
 const HOLD_MS = HOLD_MINUTES * 60 * 1000;
@@ -36,11 +36,14 @@ async function activeHold(prisma, key, now) {
 /**
  * Is the handle free for this asker? A hold the asker owns (same holdId) does
  * not block them.
- * @returns {Promise<{status: 'AVAILABLE'|'TAKEN'|'INVALID', reason?: string, handle: string}>}
+ * A name that reads as Azaman staff has the reason RESERVED, which apps already
+ * know, and `refusal` with the code and the words for it.
+ * @returns {Promise<{status: 'AVAILABLE'|'TAKEN'|'INVALID', reason?: string, refusal?: object, handle: string}>}
  */
 async function checkHandle(prisma, raw, { holdId = null, now = new Date() } = {}) {
     const v = validateHandle(raw);
-    if (!v.ok) return { status: 'INVALID', reason: v.reason, handle: v.handle };
+    const refusal = refuseNewHandle(raw);
+    if (!v.ok || refusal) return { status: 'INVALID', reason: v.reason || 'RESERVED', refusal, handle: v.handle };
     if (await accountHasHandle(prisma, v.handle)) return { status: 'TAKEN', handle: v.handle };
     const hold = await activeHold(prisma, v.key, now);
     if (hold && hold.id !== holdId) return { status: 'TAKEN', handle: v.handle };
@@ -75,7 +78,8 @@ async function holdHandle(prisma, raw, deviceId, { now = new Date() } = {}) {
         return { held: false, code: 'DEVICE_INVALID' };
     }
     const v = validateHandle(raw);
-    if (!v.ok) return { held: false, code: 'HANDLE_INVALID', reason: v.reason };
+    const refusal = refuseNewHandle(raw);
+    if (!v.ok || refusal) return { held: false, code: 'HANDLE_INVALID', reason: v.reason || 'RESERVED', refusal };
     if (await accountHasHandle(prisma, v.handle)) return { held: false, code: 'HANDLE_TAKEN' };
 
     const mine = await prisma.handleHold.findFirst({

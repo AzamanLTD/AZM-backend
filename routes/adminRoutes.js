@@ -116,6 +116,7 @@ router.post('/users/:id/role', requireEffectivePermission('users.role_change'), 
 // roles. Admins follow their account's role and are not made here.
 const azamanTeamController = require('../controllers/azamanTeamController');
 router.get('/team', requireEffectivePermission('users.role_change'), azamanTeamController.list);
+router.get('/team/refused-names', requireEffectivePermission('users.role_change'), azamanTeamController.refusedNames);
 router.post('/team/find', requireEffectivePermission('users.role_change'), azamanTeamController.find);
 router.post('/team/roles', requireEffectivePermission('users.role_change'), azamanTeamController.give);
 router.delete('/team/:userId/roles/:role', requireEffectivePermission('users.role_change'), azamanTeamController.remove);
