@@ -55,6 +55,7 @@ function getPrisma(req) {
 // for a genuine ADMIN + a real business id).
 const { resolveBusinessContext } = require('../middleware/requirePermission');
 const { findOwnedBusiness } = require('../services/ownedBusiness');
+const userBlocks = require('../services/userBlockService');
 const { nextDocumentNumber } = require('../services/businessOS/documentNumberService');
 const retailCost = require('../services/retailCostService');
 const stockMovements = require('../services/businessOS/stockMovementService');
@@ -4684,6 +4685,19 @@ router.post('/messages/:conversationId/send', refuseStickers, wrap(async (req, r
         },
     });
     if (!bizConv) return res.status(404).json({ success: false, message: 'Conversation not found' });
+
+    // The customer is participantB. A block ends a coach operator's chat with
+    // a passenger here too.
+    if (bizConv.channel === 'CUSTOMER_SUPPORT') {
+        try {
+            await require('../services/businessOS/businessDirectMessageService').assertRiderNotBlocked(prisma, {
+                businessProfileId: bpId, riderId: bizConv.participantBId, staffId: req.user.id,
+            });
+        } catch (err) {
+            if (!userBlocks.isCannotContact(err)) throw err;
+            return userBlocks.refuse(res);
+        }
+    }
 
     const message = await prisma.message.create({
         data: {
