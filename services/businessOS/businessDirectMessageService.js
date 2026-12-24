@@ -29,6 +29,7 @@
 const { resolveBusinessContext, resolvePermissions } = require('../../middleware/requirePermission');
 const { PROFILE_SELECT, resolveExperience } = require('../marketplace/merchantExperience');
 const { onShelfWhere } = require('../shopShelvesService');
+const { assertCanContact, hiddenUserIds, CannotContactError } = require('../userBlockService');
 
 // Customer chats are private. The owner and full-access admins read them;
 // an employee needs this right (every active employee could read every chat).
@@ -57,8 +58,28 @@ const requireId = (value, field) => {
 // Shortened so the start of the question still shows there.
 const PRODUCT_LABEL_MAX = 80;
 
+// A place name is typed by the operator; two of them must leave room for the
+// question in the inbox preview.
+const PLACE_LABEL_MAX = 40;
+const shorten = (text, max) => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
+const CLOSED_TRIP_STATUSES = ['CANCELLED', 'DEPARTED', 'ARRIVED', 'COMPLETED'];
+/** "24 Dec, 14:30": Ghana keeps GMT all year. */
+const departureLabel = (at) => `${at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' })}, ${at.toISOString().slice(11, 16)}`;
+
 // What the customer app receives: no user ids.
 const customerMessage = ({ id, text, senderType, createdAt }) => ({ id, text, senderType, createdAt });
+
+// A block between a passenger and a coach operator (its owner, or the member
+// of staff writing) ends their chat in both directions, also a thread opened
+// before it. Businesses that run no trips are not affected.
+const assertRiderNotBlocked = async (prisma, { businessProfileId, riderId, staffId = null }) => {
+    const hidden = await hiddenUserIds(prisma, riderId);
+    if (hidden.size === 0) return;
+    const trip = await prisma.transitTrip.findFirst({
+        where: { businessProfileId }, select: { businessProfile: { select: { userId: true } } },
+    });
+    if (trip && (hidden.has(trip.businessProfile.userId) || hidden.has(staffId))) throw new CannotContactError();
+};
 
 class BusinessDirectMessageService {
     constructor(prisma, io = null) {
@@ -265,9 +286,11 @@ class BusinessDirectMessageService {
             if (!conv || !this._supportThreadAccess(conv, user, false)) {
                 throw fail(403, 'FORBIDDEN', 'Not authorized to message this business conversation.');
             }
+            await assertRiderNotBlocked(this.prisma, { businessProfileId: bizId, riderId: user.id });
             return this._appendMessage({ conv, senderId: user.id, content, viewerIsStaff: false });
         }
 
+        await assertRiderNotBlocked(this.prisma, { businessProfileId: bizId, riderId: targetUserId, staffId: user.id });
         // Staff path — serialize conversation creation per business.
         const conv = await this._ensureSupportThread(bizId, targetUserId, { openerId: user.id, createdById: user.id });
         return this._appendMessage({ conv, senderId: user.id, content, viewerIsStaff: true, notifyIds: [targetUserId] });
@@ -428,6 +451,45 @@ class BusinessDirectMessageService {
         return { message: customerMessage(message) };
     }
 
+    // POST /trip-question: a passenger asks a coach operator about a trip.
+    // The trip is the reason the caller may open the support thread: one that
+    // is still to leave, or one the caller has a booking on (whatever became
+    // of it, so a bag left on the coach can be asked about).
+    async askAboutTrip({ user, businessId, tripId, text }) {
+        const bizId = requireId(businessId, 'businessId');
+        const id = requireId(tripId, 'tripId');
+        const question = requireId(text, 'Message text');
+        if (question.length > 4000) throw fail(400, 'TOO_LONG', 'Keep messages to 4000 characters.');
+
+        const trip = await this.prisma.transitTrip.findFirst({
+            where: { id, businessProfileId: bizId },
+            select: {
+                origin: true, destination: true, departureAt: true, status: true,
+                businessProfile: { select: { userId: true, isSuspended: true } },
+            },
+        });
+        if (!trip || trip.businessProfile.isSuspended) throw fail(404, 'TRIP_NOT_FOUND', 'Trip not found.');
+        const ownerId = trip.businessProfile.userId;
+        if (ownerId === user.id) throw fail(403, 'OWN_BUSINESS', 'You cannot send a question to your own business.');
+        const open = !CLOSED_TRIP_STATUSES.includes(trip.status) && trip.departureAt > new Date();
+        if (!open && !(await this.prisma.transitBooking.findFirst({
+            where: { tripId: id, businessProfileId: bizId, customerId: user.id }, select: { id: true },
+        }))) {
+            throw fail(409, 'TRIP_CLOSED', 'This trip is no longer open. Ask about another departure.');
+        }
+        await assertCanContact(this.prisma, user.id, ownerId);
+
+        const conv = await this._ensureSupportThread(bizId, user.id, {
+            openerId: ownerId, createdById: user.id, supportOnly: true,
+        });
+        // The portal shows only the text, so the text names the trip.
+        const label = `${shorten(trip.origin, PLACE_LABEL_MAX)} to ${shorten(trip.destination, PLACE_LABEL_MAX)}, ${departureLabel(trip.departureAt)}`;
+        const { message } = await this._appendMessage({
+            conv, senderId: user.id, content: `About ${label}: ${question}`, viewerIsStaff: false,
+        });
+        return { message: customerMessage(message) };
+    }
+
     // The customer inbox only exposes businesses with a message on the
     // explicit support channel. Legacy and internal conversations stay out.
     async customerInbox({ user }) {
@@ -462,6 +524,7 @@ class BusinessDirectMessageService {
             orderBy: { createdAt: 'asc' },
         });
         if (!conv) throw fail(404, 'NO_THREAD', 'No active support conversation.');
+        await assertRiderNotBlocked(this.prisma, { businessProfileId: id, riderId: user.id });
         const { message } = await this._appendMessage({ conv, senderId: user.id, content, viewerIsStaff: false });
         return { message: customerMessage(message) };
     }
@@ -537,4 +600,4 @@ class BusinessDirectMessageService {
     }
 }
 
-module.exports = { BusinessDirectMessageService };
+module.exports = { BusinessDirectMessageService, assertRiderNotBlocked };

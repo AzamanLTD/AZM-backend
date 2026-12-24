@@ -95,6 +95,7 @@ describe('REST sends', () => {
         ['business inbox reply', '../routes/businessDirectMessageRoutes', '/send', { businessId: 'b1', userId: PEER }],
         ['customer reply to a business', '../routes/businessDirectMessageRoutes', '/my-thread', { businessId: 'b1' }],
         ['product question', '../routes/businessDirectMessageRoutes', '/product-question', { businessId: 'b1', productId: 'p1' }],
+        ['trip question', '../routes/businessDirectMessageRoutes', '/trip-question', { businessId: 'b1', tripId: 't1' }],
         ['business conversation', '../routes/businessOSRoutes', '/messages/c1/send', {}],
         ['stay front desk', '../routes/stayRoutes', '/r1/front-desk', {}],
         ['trade conversation', '../routes/conversationRoutes', '/c1/messages', {}, 'TRADE'],

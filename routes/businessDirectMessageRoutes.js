@@ -23,8 +23,8 @@ const wrap = (handler) => async (req, res) => {
     try {
         await handler(req, res);
     } catch (err) {
-        const status = Number.isInteger(err.status) ? err.status : 400;
-        res.status(status).json({ success: false, message: err.message });
+        const ours = Number.isInteger(err.status);
+        res.status(ours ? err.status : 400).json({ success: false, ...(ours && err.code ? { code: err.code } : {}), message: err.message });
     }
 };
 
@@ -92,6 +92,16 @@ router.post('/send', protect, protectActive, refuseStickers, wrap(async (req, re
 router.post('/product-question', protect, protectActive, refuseStickers, wrap(async (req, res) => {
     const { businessId, productId, text } = req.body || {};
     const result = await getService(req).askAboutProduct({ user: req.user, businessId, productId, text });
+    res.json({ success: true, message: result.message });
+}));
+
+// POST /api/direct-messages/trip-question { businessId, tripId, text }
+// The signed-in passenger asks a coach operator about a trip they are looking
+// at or have booked. Answers come back in my-thread, and later messages go
+// through POST my-thread, as with a store.
+router.post('/trip-question', protect, protectActive, refuseStickers, wrap(async (req, res) => {
+    const { businessId, tripId, text } = req.body || {};
+    const result = await getService(req).askAboutTrip({ user: req.user, businessId, tripId, text });
     res.json({ success: true, message: result.message });
 }));
 
