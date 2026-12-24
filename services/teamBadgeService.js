@@ -4,8 +4,8 @@
 //
 //   - ADMIN is worked out from the live account (role ADMIN). It is never
 //     stored here and nobody can give or remove it as a badge.
-//   - DEV is a DevBadge row, given and removed by staff
-//     (services/devBadgeService.js).
+//   - DEV is an AzamanTeamRole row with the role DEV, given and removed by
+//     staff (services/azamanTeamService.js). No other team role shows it.
 //   - Only an active, undeleted account shows either. Someone who is both
 //     shows ADMIN.
 //
@@ -34,7 +34,7 @@ async function teamBadgesFor(prisma, userIds) {
     if (ids.length === 0) return new Map();
     try {
         const holders = await prisma.user.findMany({
-            where: { id: { in: ids }, ...ACTIVE_ACCOUNT, OR: [{ role: 'ADMIN' }, { devBadge: { isNot: null } }] },
+            where: { id: { in: ids }, ...ACTIVE_ACCOUNT, OR: [{ role: 'ADMIN' }, { azamanTeamRoles: { some: { role: 'DEV' } } }] },
             select: { id: true, role: true },
         });
         return new Map(holders.map((u) => [u.id, u.role === 'ADMIN' ? 'ADMIN' : 'DEV']));

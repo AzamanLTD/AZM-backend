@@ -300,10 +300,12 @@ quoted without saying which convention it uses is ambiguous — say which.
    It touches no existing table. If the server starts first it refuses to text
    or check codes until the tables are there, and everything else works. Texting
    a code also needs `SMS_PROVIDER` with its keys, and `OTP_HASH_SECRET`.
-   `20261224180000_dev_badge` creates the empty table `DevBadge`.
-   Put it in place before the new server starts: without it nobody shows a
-   badge, and deleting an account fails because the server empties this table
-   too. It changes no existing table, and a rollback leaves it alone.
+   The latest, `20261224200000_azaman_team_roles`, creates the empty table
+   `AzamanTeamRole`. Put it in place before the new server starts: without it
+   nobody shows a badge, and deleting an account fails because the server empties this table
+   too. It changes no existing table, and a rollback leaves it alone. It
+   replaces `20261224180000_dev_badge`: a database that already ran that one
+   keeps the unused table `DevBadge`, and its developers are copied.
 7. `infra/install-provider-observation-claim.js` (step 40) — creates
    `ProviderObservationClaim` and backfills it, so it must follow step 12.
 8. `infra/install-app-unlock-totp-claim.js` (step 41).

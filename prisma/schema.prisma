@@ -1042,8 +1042,8 @@ model User {
   reportsMade         ContentReport[]         @relation("ContentReportReporter")
   reportsReceived     ContentReport[]         @relation("ContentReportTargetUser")
   reportsReviewed     ContentReport[]         @relation("ContentReportReviewer")
-  devBadge            DevBadge?               @relation("DevBadgeHolder")
-  devBadgesGiven      DevBadge[]              @relation("DevBadgeGiver")
+  azamanTeamRoles      AzamanTeamRole[]       @relation("AzamanTeamRoleHolder")
+  azamanTeamRolesGiven AzamanTeamRole[]       @relation("AzamanTeamRoleGiver")
 
   @@index([phoneHash])
 }
@@ -4813,18 +4813,25 @@ model UserBlock {
   @@index([blockedId])
 }
 
-// ── DEV BADGE (2026-12-24) ──────────────────────────────────────────────────
-// The people who show "Dev" beside their name, who gave it and when. It is
-// decoration and grants nothing: no permission check may read it. The Admin
-// badge is worked out from the live account (services/teamBadgeService.js).
-model DevBadge {
-  userId    Int      @id
+// ── AZAMAN TEAM (2026-12-24) ────────────────────────────────────────────────
+// What each person does on the Azaman team, who said so and when: one row per
+// person and role, so someone can hold several. DEV puts "Dev" beside the name
+// and grants nothing: no permission check may read it. Admins are not stored
+// here; an admin is worked out from the account (services/teamBadgeService.js).
+enum AzamanTeamRoleName {
+  DEV
+}
+
+model AzamanTeamRole {
+  userId    Int
+  role      AzamanTeamRoleName
   givenById Int?
-  givenAt   DateTime @default(now())
+  givenAt   DateTime           @default(now())
 
-  user    User  @relation("DevBadgeHolder", fields: [userId], references: [id], onDelete: Cascade)
-  givenBy User? @relation("DevBadgeGiver", fields: [givenById], references: [id], onDelete: SetNull)
+  user    User  @relation("AzamanTeamRoleHolder", fields: [userId], references: [id], onDelete: Cascade)
+  givenBy User? @relation("AzamanTeamRoleGiver", fields: [givenById], references: [id], onDelete: SetNull)
 
+  @@id([userId, role])
   @@index([givenById])
 }
 

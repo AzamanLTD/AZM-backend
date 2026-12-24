@@ -9,10 +9,10 @@
  *     included, null;
  *   • the live copy of a message carries the same badge as the stored one;
  *   • Azaman ID lookup and contact matching send no role, email or user id;
- *   • staff give and remove the Dev badge by email or Azaman ID; repeats, also
+ *   • staff give and remove the team role DEV by email or Azaman ID; repeats, also
  *     at the same moment, change nothing and are not recorded again; an
  *     unknown, closed or suspended account is refused and nothing is stored;
- *   • giving the badge changes no role.
+ *   • giving it changes no account role.
  */
 const request = require('supertest');
 const express = require('express');
@@ -105,7 +105,7 @@ run('team badges (real PostgreSQL)', () => {
             plain: await seedUser('plain'),
             banned: await seedUser('banned', { role: 'ADMIN', banStatus: 'BANNED_INDEF' }),
         };
-        for (const who of ['dev', 'both', 'banned']) await db.devBadge.create({ data: { userId: people[who].id } });
+        for (const who of ['dev', 'both', 'banned']) await db.azamanTeamRole.create({ data: { userId: people[who].id, role: 'DEV' } });
         const friendships = {};
         for (const [who, user] of Object.entries(people)) {
             friendships[who] = await db.friendship.create({ data: { requesterId: user.id, addresseeId: me.id, status: 'ACCEPTED' } });
@@ -243,47 +243,48 @@ run('team badges (real PostgreSQL)', () => {
     test('staff look a person up, give, list and remove; repeats are not recorded twice', async () => {
         const staff = await seedUser('staff', { role: 'ADMIN' });
         const dev = await seedUser('dev');
-        const badges = (method, path = '', body = undefined) => as(staff, method, `/api/admin/dev-badges${path}`, body);
+        const team = (method, path = '', body = undefined) => as(staff, method, `/api/admin/team${path}`, body);
         const log = async () => (await db.auditLog.findMany({ where: { actorId: staff.id }, orderBy: { createdAt: 'asc' } }))
             .map((r) => [r.action, r.targetId]);
 
-        const found = await badges('post', '/find', { email: ` ${dev.email.toUpperCase()} ` });
-        expect(found.body).toMatchObject({ success: true, hasDevBadge: false, person: { id: dev.id, azamanId: dev.azamanId, username: dev.username } });
-        expect(await db.devBadge.count({ where: { userId: dev.id } })).toBe(0);
+        const found = await team('post', '/find', { email: ` ${dev.email.toUpperCase()} ` });
+        expect(found.body).toMatchObject({ success: true, roles: [], person: { id: dev.id, azamanId: dev.azamanId, username: dev.username } });
+        expect(await db.azamanTeamRole.count({ where: { userId: dev.id } })).toBe(0);
 
-        const atOnce = await Promise.all([1, 2, 3].map(() => badges('post', '', { email: dev.email })));
+        const atOnce = await Promise.all([1, 2, 3].map(() => team('post', '/roles', { email: dev.email, role: 'DEV' })));
         expect(atOnce.map((r) => r.status).sort()).toEqual([200, 200, 201]);
-        const again = await badges('post', '', { azamanId: dev.azamanId.toLowerCase() });
-        expect([again.status, again.body]).toMatchObject([200, { given: false, dev: { teamBadge: 'DEV', user: { id: dev.id }, givenBy: { id: staff.id } } }]);
-        expect(await log()).toEqual([['GIVE_DEV_BADGE', String(dev.id)]]);
+        const again = await team('post', '/roles', { azamanId: dev.azamanId.toLowerCase(), role: 'DEV' });
+        expect([again.status, again.body]).toMatchObject([200, { given: false, member: { teamBadge: 'DEV', user: { id: dev.id }, roles: [{ role: 'DEV', givenBy: { id: staff.id } }] } }]);
+        expect(await log()).toEqual([['GIVE_TEAM_ROLE', String(dev.id)]]);
         expect((await db.user.findUnique({ where: { id: dev.id } })).role).toBe('USER');
 
-        const list = (await badges('get')).body;
-        expect(list.devs.find((d) => d.user.id === dev.id)).toMatchObject({ teamBadge: 'DEV', givenAt: expect.any(String), givenBy: { username: staff.username } });
+        const list = (await team('get')).body;
+        expect(list.members.find((m) => m.user.id === dev.id)).toMatchObject({ teamBadge: 'DEV', roles: [{ role: 'DEV', givenAt: expect.any(String), givenBy: { username: staff.username } }] });
+        expect((await team('post', '/find', { email: dev.email })).body.roles).toEqual(['DEV']);
         expect(list.admins.find((a) => a.user.id === staff.id)).toMatchObject({ teamBadge: 'ADMIN' });
         expect(JSON.stringify(list)).not.toContain('@t.test');
 
         const removals = [];
-        for (let i = 0; i < 2; i += 1) removals.push((await badges('delete', `/${dev.id}`)).body);
+        for (let i = 0; i < 2; i += 1) removals.push((await team('delete', `/${dev.id}/roles/DEV`)).body);
         expect(removals).toEqual([{ success: true, removed: true }, { success: true, removed: false }]);
-        expect(await log()).toEqual([['GIVE_DEV_BADGE', String(dev.id)], ['REMOVE_DEV_BADGE', String(dev.id)]]);
-        expect(await db.devBadge.count({ where: { userId: dev.id } })).toBe(0);
-        expect((await badges('delete', '/abc')).status).toBe(400);
+        expect(await log()).toEqual([['GIVE_TEAM_ROLE', String(dev.id)], ['REMOVE_TEAM_ROLE', String(dev.id)]]);
+        expect(await db.azamanTeamRole.count({ where: { userId: dev.id } })).toBe(0);
+        expect((await team('delete', '/abc/roles/DEV')).status).toBe(400);
     });
 
     test('someone who has not joined, has left or is suspended is refused and nothing is stored', async () => {
         const staff = await seedUser('staff', { role: 'ADMIN' });
         const left = await seedUser('left', { isDeleted: true });
         const banned = await seedUser('banned', { banStatus: 'BANNED_1W' });
-        const before = await db.devBadge.count();
+        const before = await db.azamanTeamRole.count();
         for (const [by, status, code] of [
             [{ email: `${USER}-nobody@t.test` }, 404, 'ACCOUNT_NOT_FOUND'], [{ email: left.email }, 404, 'ACCOUNT_NOT_FOUND'],
             [{ azamanId: 'AZM-000000000' }, 404, 'ACCOUNT_NOT_FOUND'], [{ azamanId: banned.azamanId }, 409, 'ACCOUNT_NOT_ACTIVE'],
         ]) {
-            const res = await as(staff, 'post', '/api/admin/dev-badges', by);
+            const res = await as(staff, 'post', '/api/admin/team/roles', { ...by, role: 'DEV' });
             expect([res.status, res.body.code]).toEqual([status, code]);
         }
-        expect(await db.devBadge.count()).toBe(before);
+        expect(await db.azamanTeamRole.count()).toBe(before);
         expect(await db.auditLog.count({ where: { actorId: staff.id } })).toBe(0);
     });
 });
