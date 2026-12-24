@@ -9,6 +9,7 @@ const logger = require('../src/config/logger');
 const crypto = require('crypto');
 const axios  = require('axios');
 const providerActivity = require('../src/observability/providerActivity');
+const { SmsCodeStore } = require('./smsCodeStore');
 
 // ---------------------------------------------------------------------------
 // ATOMIC OTP PRIMITIVES
@@ -19,13 +20,14 @@ const providerActivity = require('../src/observability/providerActivity');
 // mutation cannot interleave.
 // ---------------------------------------------------------------------------
 
-// Reserves a send slot: min-interval key + hourly counter, both in one step.
+// Reserves a send slot: min-interval key + window counter, both in one step.
+// An interval of 0 means no gap is kept, only the count.
 const OTP_RESERVE_LUA = `
 local interval = tonumber(ARGV[1])
 local window   = tonumber(ARGV[2])
 local cap      = tonumber(ARGV[3])
 local now      = tonumber(ARGV[4])
-local ok = redis.call('SET', KEYS[1], now, 'PX', interval, 'NX')
+local ok = interval == 0 or redis.call('SET', KEYS[1], now, 'PX', interval, 'NX')
 if not ok then
   local last = tonumber(redis.call('GET', KEYS[1]) or '0')
   return {0, 'TOO_SOON', tostring(interval - (now - last))}
@@ -76,7 +78,12 @@ const IMPLEMENTED_SMS_PROVIDERS = new Set(['moolre', 'arkesel']);
 const PLACEHOLDER_SMS_PROVIDERS = new Set(['twilio', 'aws_sns', 'hubtel']);
 
 class SMSService {
-    constructor() {
+    /**
+     * @param {object} [deps]
+     * @param {object} [deps.prisma] primary database client; keeps codes in
+     *   production when no Redis is configured
+     */
+    constructor({ prisma = null } = {}) {
         // No placeholder fallback: a missing key must read as missing, not as
         // a literal that can be sent to a provider.
         this.apiKey = process.env.SMS_API_KEY || null;
@@ -130,9 +137,13 @@ class SMSService {
         const forceLive = process.env.SMS_FORCE_LIVE === 'true';
         this.isTestMode = process.env.NODE_ENV !== 'production' && !forceLive;
 
-        // OTP store: use Redis when REDIS_URL is set (Upstash-compatible via ioredis),
-        // otherwise fall back to in-process Map (single-instance / dev only).
+        // OTP store: Redis when REDIS_URL is set (Upstash-compatible via ioredis);
+        // PostgreSQL in production without REDIS_URL; an in-process Map in
+        // development and tests only. A REDIS_URL that does not work is a fault
+        // to refuse on, not a reason to change store: another instance may be
+        // reaching Redis, and a code must live in one place.
         this._redisClient = null;
+        this._codeStore = null;
         if (process.env.REDIS_URL) {
             try {
                 // Shared OTP connection (src/lib/redisConnection.js): one client
@@ -155,8 +166,11 @@ class SMSService {
                 this._redisClient = null;
             }
         } else {
-            if (this.isProduction) {
-                logger.error('[SMSService] REDIS_URL not set in production — OTP storage will fail closed (no multi-instance-safe store).');
+            if (this.isProduction && prisma) {
+                this._codeStore = new SmsCodeStore(prisma);
+                logger.info('[SMSService] OTP store: PostgreSQL (REDIS_URL not set)');
+            } else if (this.isProduction) {
+                logger.error('[SMSService] No shared store in production (no REDIS_URL, no database) — OTP storage will fail closed.');
             } else {
                 logger.warn('[SMSService] REDIS_URL not set — OTP codes stored in-process memory (development/test only).');
             }
@@ -169,6 +183,16 @@ class SMSService {
         this._sendMinIntervalMs = 30 * 1000;
         this._sendWindowMs = 60 * 60 * 1000;
         this._sendMaxPerWindow = 5;
+        // Every text costs money, and signing up is free. These three keep one
+        // person, or many, from spending it: a cap per account, a cap for the
+        // whole server, and only countries Azaman serves (premium numbers
+        // abroad are how such texts are turned into someone's income).
+        const whole = (value, fallback) => (/^\d+$/.test(String(value ?? '').trim()) ? Number(value) : fallback);
+        this._codeWindowMs = 24 * 60 * 60 * 1000;
+        this._codesPerAccount = whole(process.env.SMS_CODES_PER_ACCOUNT_DAILY, 10);
+        this._codesPerServer = whole(process.env.SMS_CODES_DAILY_CAP, 1000);
+        this._codeCountries = String(process.env.SMS_CODE_COUNTRIES || '233')
+            .split(',').map((c) => c.replace(/\D/g, '')).filter(Boolean);
     }
 
     /**
@@ -256,14 +280,17 @@ class SMSService {
         const otp = this._generateOTP(length);
         const expiresAt = new Date(Date.now() + expiryMinutes * 60 * 1000);
 
+        const codeHash = this._hashCode(phoneNumber, otp);
         const record = {
-            codeHash: this._hashCode(phoneNumber, otp),
+            codeHash,
             expiresAtMs: expiresAt.getTime(),
             maxAttempts: this._otpMaxAttempts || 3,
             attempts: 0,
         };
         const otpKey = `otp:${phoneNumber}`;
-        if (durable) {
+        if (this._codeStore) {
+            await this._codeStore.put(this._storedKey(otpKey), { codeHash, maxAttempts: record.maxAttempts, ttlMs: expiryMinutes * 60 * 1000 });
+        } else if (durable) {
             await this._storeSet(otpKey, JSON.stringify(record), 'EX', expiryMinutes * 60);
         } else {
             this.otpStore.set(phoneNumber, { ...record });
@@ -276,12 +303,12 @@ class SMSService {
             result = await this.sendSMS(phoneNumber, message);
         } catch (err) {
             // A provider refusal must not leave a verifiable code behind.
-            await this._deleteOtp(phoneNumber);
+            await this._deleteOtp(phoneNumber, codeHash);
             throw err;
         }
 
         if (!result || result.success !== true) {
-            await this._deleteOtp(phoneNumber);
+            await this._deleteOtp(phoneNumber, codeHash);
             const err = new Error(result?.message || 'SMS provider did not accept the message');
             err.code = 'SMS_SEND_FAILED';
             throw err;
@@ -300,10 +327,10 @@ class SMSService {
     // ---------------------------------------------------------------------
     /** @returns {boolean} true when a durable (shared) store is in use. */
     _requireDurableOtpStore() {
-        if (this._redisClient) return true;
+        if (this._redisClient || this._codeStore) return true;
         if (this.isProduction) {
             const err = new Error(
-                'Durable OTP store unavailable (REDIS_URL unset or Redis failed to initialise). '
+                'Durable OTP store unavailable (Redis failed to initialise, or neither Redis nor the database was given). '
                 + 'Refusing to store verification codes in process memory in production.'
             );
             err.code = 'OTP_STORE_UNAVAILABLE';
@@ -363,64 +390,111 @@ class SMSService {
         }
     }
 
-    async _deleteOtp(phoneNumber) {
+    /**
+     * The name a row is kept under in PostgreSQL. Redis keys expire by
+     * themselves; a row can outlive its use, and reaches backups, so it must not
+     * say whose number it was.
+     */
+    _storedKey(name) {
+        return crypto.createHmac('sha256', this._otpHashSecret()).update(`key:${name}`).digest('hex');
+    }
+
+    /** Hourly housekeeping (src/workers/index.js). Redis expires its own keys. */
+    async cleanUpCodes() {
+        if (this._codeStore) await this._codeStore.cleanUp();
+    }
+
+    async _deleteOtp(phoneNumber, codeHash) {
         const key = `otp:${phoneNumber}`;
-        if (this._redisClient) await this._storeDelQuietly(key, 'delete-otp');
+        if (this._codeStore) await this._codeStore.discard(this._storedKey(key), codeHash);
+        else if (this._redisClient) await this._storeDelQuietly(key, 'delete-otp');
         else this.otpStore.delete(phoneNumber);
     }
 
     /**
      * Bounded resend: min interval + hourly cap, per phone.
      *
-     * Redis path is ONE atomic script, so N simultaneous requests reserve
-     * exactly one slot. The Map path is synchronous JavaScript, which is also
-     * uninterruptible between its check and its write — the same guarantee from
-     * the same single-threaded ordering, not a weaker one.
+     * Redis path is ONE atomic script and PostgreSQL ONE statement, so N
+     * simultaneous requests reserve exactly one slot. The Map path is
+     * synchronous JavaScript, which is also uninterruptible between its check
+     * and its write — the same guarantee from the same single-threaded
+     * ordering, not a weaker one.
      */
     async _enforceSendThrottle(phoneNumber) {
-        const now = Date.now();
-        const intervalKey = `otp:rl:i:${phoneNumber}`;
-        const windowKey = `otp:rl:w:${phoneNumber}`;
-
-        if (this._redisClient) {
-            const [ok, why, detail] = await this._storeEval(
-                OTP_RESERVE_LUA, 2, intervalKey, windowKey,
-                String(this._sendMinIntervalMs), String(this._sendWindowMs),
-                String(this._sendMaxPerWindow), String(now)
-            );
-            if (Number(ok) !== 1) {
-                if (why === 'LIMIT') {
-                    const err = new Error('Too many verification codes requested for this number. Try again later.');
-                    err.code = 'OTP_SEND_LIMIT_EXCEEDED';
-                    throw err;
-                }
-                const err = new Error('Please wait before requesting another code.');
-                err.code = 'OTP_RESEND_TOO_SOON';
-                err.retryAfterMs = Number(detail) > 0 ? Number(detail) : this._sendMinIntervalMs;
-                throw err;
-            }
-            return;
-        }
-
-        const state = this._sendThrottle.get(phoneNumber) || { last: 0, count: 0, windowStart: 0 };
-        if (now - state.last < this._sendMinIntervalMs) {
-            const err = new Error('Please wait before requesting another code.');
-            err.code = 'OTP_RESEND_TOO_SOON';
-            err.retryAfterMs = this._sendMinIntervalMs - (now - state.last);
-            throw err;
-        }
-        const inWindow = now - state.windowStart < this._sendWindowMs;
-        const count = inWindow ? state.count + 1 : 1;
-        if (count > this._sendMaxPerWindow) {
+        const turn = await this._takeTurn(phoneNumber, {
+            minIntervalMs: this._sendMinIntervalMs,
+            windowMs: this._sendWindowMs,
+            maxPerWindow: this._sendMaxPerWindow,
+        });
+        if (turn.ok) return;
+        if (turn.why === 'LIMIT') {
             const err = new Error('Too many verification codes requested for this number. Try again later.');
             err.code = 'OTP_SEND_LIMIT_EXCEEDED';
             throw err;
         }
-        this._sendThrottle.set(phoneNumber, {
-            last: now,
-            count,
-            windowStart: inWindow ? state.windowStart : now,
-        });
+        const err = new Error('Please wait before requesting another code.');
+        err.code = 'OTP_RESEND_TOO_SOON';
+        err.retryAfterMs = turn.waitMs > 0 ? turn.waitMs : this._sendMinIntervalMs;
+        throw err;
+    }
+
+    /**
+     * May this account have a code texted to this number? Asked before a code
+     * is made for a number nobody has proved yet. The account pays its turn
+     * first, so one that is refused does not use up the number's turns too.
+     * Unlock codes go only to a number already proved and are not counted here.
+     */
+    async allowCodeText({ userId, phoneNumber }) {
+        this._requireDurableOtpStore();
+        if (!this._codeCountries.some((c) => String(phoneNumber).startsWith(`+${c}`))) {
+            const err = new Error('We can only text Ghana numbers for now. Use a number that starts with +233.');
+            if (this._codeCountries.join() !== '233') err.message = 'We cannot text numbers in that country yet.';
+            err.code = 'PHONE_COUNTRY_UNSUPPORTED';
+            throw err;
+        }
+        const daily = { minIntervalMs: 0, windowMs: this._codeWindowMs };
+        const account = await this._takeTurn(`account:${userId}`, { ...daily, maxPerWindow: this._codesPerAccount });
+        if (!account.ok) {
+            const err = new Error('You have asked for too many codes today. Try again tomorrow.');
+            err.code = 'OTP_ACCOUNT_LIMIT_EXCEEDED';
+            throw err;
+        }
+        const server = await this._takeTurn('server', { ...daily, maxPerWindow: this._codesPerServer });
+        if (!server.ok) {
+            logger.error({ cap: this._codesPerServer }, '[SMSService] daily cap on texted codes reached — refusing until the window ends');
+            const err = new Error('The daily cap on texted codes is reached.');
+            err.code = 'SMS_DAILY_CAP_REACHED';
+            throw err;
+        }
+    }
+
+    /**
+     * Take one turn under a name: a gap since the last one and a cap per window,
+     * decided and counted in one step in every store.
+     * @returns {Promise<{ok: boolean, why?: 'LIMIT'|'TOO_SOON', waitMs?: number}>}
+     */
+    async _takeTurn(name, { minIntervalMs, windowMs, maxPerWindow }) {
+        if (maxPerWindow < 1) return { ok: false, why: 'LIMIT' };
+        if (this._redisClient || this._codeStore) {
+            const [ok, why, wait] = this._codeStore
+                ? await this._codeStore.reserveSend(this._storedKey(`otp:rl:${name}`), { minIntervalMs, windowMs, maxPerWindow })
+                : await this._storeEval(
+                    OTP_RESERVE_LUA, 2, `otp:rl:i:${name}`, `otp:rl:w:${name}`,
+                    String(minIntervalMs), String(windowMs), String(maxPerWindow), String(Date.now())
+                );
+            return Number(ok) === 1 ? { ok: true } : { ok: false, why, waitMs: Number(wait) };
+        }
+
+        const now = Date.now();
+        const state = this._sendThrottle.get(name) || { last: 0, count: 0, windowStart: 0 };
+        if (now - state.last < minIntervalMs) {
+            return { ok: false, why: 'TOO_SOON', waitMs: minIntervalMs - (now - state.last) };
+        }
+        const inWindow = now - state.windowStart < windowMs;
+        const count = inWindow ? state.count + 1 : 1;
+        if (count > maxPerWindow) return { ok: false, why: 'LIMIT' };
+        this._sendThrottle.set(name, { last: now, count, windowStart: inWindow ? state.windowStart : now });
+        return { ok: true };
     }
 
     /** Keyed digest of a code. The plaintext never reaches the store. */
@@ -486,13 +560,13 @@ class SMSService {
         const digest = this._hashCode(phoneNumber, code);
         const nowMs = Date.now();
 
-        // ONE atomic step (Redis script, or the equally uninterruptible
-        // synchronous Map path). Two concurrent correct requests can therefore
-        // never both succeed: the second finds the key already consumed.
+        // ONE atomic step (Redis script, PostgreSQL statement, or the equally
+        // uninterruptible synchronous Map path). Two concurrent correct requests
+        // can therefore never both succeed: the second finds it consumed.
         if (durable) {
-            const [ok, why, detail] = await this._storeEval(
-                OTP_VERIFY_LUA, 1, otpKey, digest, String(nowMs)
-            );
+            const [, why, detail] = this._codeStore
+                ? await this._codeStore.check(this._storedKey(otpKey), digest)
+                : await this._storeEval(OTP_VERIFY_LUA, 1, otpKey, digest, String(nowMs));
             return this._verifyOutcome(why, Number(detail));
         }
 
@@ -535,13 +609,13 @@ class SMSService {
             case 'OK':
                 return { success: true, message: 'OTP verified successfully' };
             case 'NOTFOUND':
-                return { success: false, message: 'No OTP found for this phone number' };
+                return { success: false, code: 'OTP_NOT_FOUND', message: 'No OTP found for this phone number' };
             case 'EXPIRED':
-                return { success: false, message: 'OTP has expired' };
+                return { success: false, code: 'OTP_EXPIRED', message: 'OTP has expired' };
             case 'LOCKED':
-                return { success: false, message: 'Maximum verification attempts exceeded' };
+                return { success: false, code: 'OTP_LOCKED', message: 'Maximum verification attempts exceeded' };
             default:
-                return { success: false, message: 'Invalid OTP code', attemptsLeft };
+                return { success: false, code: 'OTP_WRONG', message: 'Invalid OTP code', attemptsLeft };
         }
     }
 
@@ -705,10 +779,24 @@ class SMSService {
             const problem = this.arkeselCredentialProblem();
             if (problem) return { available: false, reason: problem };
         }
-        if (this.isProduction && !this._redisClient) {
+        if (this.isProduction && !this._redisClient && !this._codeStore) {
             return { available: false, reason: 'OTP_STORE_UNAVAILABLE' };
         }
+        try {
+            this._otpHashSecret();
+        } catch (err) {
+            return { available: false, reason: err.code };
+        }
         return { available: true, reason: null };
+    }
+
+    /**
+     * Why a code cannot be texted from this server at all, or null. Asked before
+     * a send, so a person is told at once and does not use up a turn on a text
+     * that was never going to leave. Outside production a mock send is allowed.
+     */
+    codeDeliveryProblem() {
+        return this.isProduction ? this.unlockDeliverability().reason : null;
     }
 
     /**
@@ -731,19 +819,22 @@ class SMSService {
         const challengeId = crypto.randomUUID();
         const key = this._unlockKey(userId, challengeId);
         const expiresAtMs = Date.now() + ttlSeconds * 1000;
+        // Bound to the account AND the challenge: a digest from another
+        // user's challenge, or from phone verification, cannot match.
+        const codeHash = this._hashCode(`${purpose}:${userId}:${challengeId}`, code);
         const record = {
             purpose,
             userId,
             challengeId,
-            // Bound to the account AND the challenge: a digest from another
-            // user's challenge, or from phone verification, cannot match.
-            codeHash: this._hashCode(`${purpose}:${userId}:${challengeId}`, code),
+            codeHash,
             expiresAtMs,
             attempts: 0,
             maxAttempts: this._otpMaxAttempts || 3,
         };
 
-        if (durability) {
+        if (this._codeStore) {
+            await this._codeStore.put(this._storedKey(key), { codeHash, maxAttempts: record.maxAttempts, ttlMs: ttlSeconds * 1000 });
+        } else if (durability) {
             await this._storeSet(key, JSON.stringify(record), 'PX', ttlSeconds * 1000);
         } else {
             this.otpStore.set(key, record);
@@ -754,11 +845,11 @@ class SMSService {
         try {
             result = await this.sendSMS(phoneNumber, body);
         } catch (err) {
-            await this._deleteUnlockChallenge(userId, challengeId);
+            await this._deleteUnlockChallenge(userId, challengeId, codeHash);
             throw err;
         }
         if (!result || result.success !== true) {
-            await this._deleteUnlockChallenge(userId, challengeId);
+            await this._deleteUnlockChallenge(userId, challengeId, codeHash);
             const err = new Error('SMS provider did not accept the unlock message.');
             err.code = 'SMS_SEND_FAILED';
             throw err;
@@ -772,16 +863,17 @@ class SMSService {
         };
     }
 
-    async _deleteUnlockChallenge(userId, challengeId) {
+    async _deleteUnlockChallenge(userId, challengeId, codeHash) {
         const key = this._unlockKey(userId, challengeId);
-        if (this._redisClient) await this._storeDelQuietly(key, 'delete-unlock-challenge');
+        if (this._codeStore) await this._codeStore.discard(this._storedKey(key), codeHash);
+        else if (this._redisClient) await this._storeDelQuietly(key, 'delete-unlock-challenge');
         else this.otpStore.delete(key);
     }
 
     /**
-     * Atomically consume a challenge. Single Lua step in Redis: only one
-     * concurrent correct verification can win, and the attempt budget cannot be
-     * bypassed by concurrency.
+     * Atomically consume a challenge. Single Lua step in Redis, single statement
+     * in PostgreSQL: only one concurrent correct verification can win, and the
+     * attempt budget cannot be bypassed by concurrency.
      * @returns {{outcome: 'OK'|'NOTFOUND'|'EXPIRED'|'LOCKED'|'WRONG', attemptsLeft?: number}}
      */
     async consumeUnlockChallenge({ userId, phoneNumber, purpose, challengeId, code }) {
@@ -793,9 +885,9 @@ class SMSService {
         const digest = this._hashCode(`${purpose}:${userId}:${challengeId}`, String(code));
 
         if (durable) {
-            const [ok, outcome, left] = await this._storeEval(
-                OTP_VERIFY_LUA, 1, key, digest, String(Date.now()),
-            );
+            const [ok, outcome, left] = this._codeStore
+                ? await this._codeStore.check(this._storedKey(key), digest)
+                : await this._storeEval(OTP_VERIFY_LUA, 1, key, digest, String(Date.now()));
             return {
                 outcome,
                 attemptsLeft: Number(ok) === 1 || outcome !== 'WRONG' ? undefined : Number(left),

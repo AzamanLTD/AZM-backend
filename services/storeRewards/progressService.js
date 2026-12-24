@@ -16,6 +16,7 @@
 
 const { StoreRewardsError, getLimits } = require('./limits');
 const engine = require('./engine');
+const { hashPhone } = require('../identity/phoneHash');
 
 /** An order counts once it is paid. DISPUTED, REFUNDED, CANCELLED and unpaid orders never do. */
 const PAID_STATUSES = Object.freeze(['PAID', 'DELIVERED', 'COMPLETED']);
@@ -46,10 +47,16 @@ async function exclusionReason(prisma, { businessProfileId, userId }) {
     });
     if (seat) return 'STAFF';
     const [owner, customer] = await Promise.all([
-        prisma.user.findUnique({ where: { id: business.userId }, select: { phoneHash: true } }),
-        prisma.user.findUnique({ where: { id: userId }, select: { phoneHash: true } }),
+        prisma.user.findUnique({ where: { id: business.userId }, select: { phoneHash: true, phoneNumber: true } }),
+        prisma.user.findUnique({ where: { id: userId }, select: { phoneHash: true, phoneNumber: true } }),
     ]);
-    if (owner && customer && owner.phoneHash && owner.phoneHash === customer.phoneHash) return 'SHARED_PHONE';
+    // A number is verified on one account at a time. The account it moved from
+    // keeps it as typed text, so moving it does not hide that the two share it.
+    if (owner && customer) {
+        const sharedWith = (proved, other) => Boolean(proved.phoneHash)
+            && (proved.phoneHash === other.phoneHash || proved.phoneHash === hashPhone(other.phoneNumber));
+        if (sharedWith(owner, customer) || sharedWith(customer, owner)) return 'SHARED_PHONE';
+    }
     return null;
 }
 

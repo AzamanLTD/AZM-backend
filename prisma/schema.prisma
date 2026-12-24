@@ -1974,6 +1974,24 @@ model TotpStepClaim {
   @@map("AppUnlockTotpClaim")
 }
 
+// Texted codes when no Redis is configured (24 Dec 2026). Written only by
+// services/smsCodeStore.js, one statement per decision. "key" is a keyed digest
+// of what the code is for: no phone number and no code is ever in a row.
+model SmsCode {
+  key         String   @id
+  codeHash    String? // cleared when the code is used or its attempts run out
+  attempts    Int      @default(0)
+  maxAttempts Int
+  expiresAt   DateTime @db.Timestamptz(3)
+}
+
+model SmsCodeSendLimit {
+  key          String   @id
+  lastSentAt   DateTime @db.Timestamptz(3)
+  windowEndsAt DateTime @db.Timestamptz(3)
+  sentInWindow Int
+}
+
 model FiatProviderEvent {
   id               String   @id @default(uuid())
   provider         String // MOOLRE | MTN_MOMO | AZM_WEBHOOK | AZM_TREASURY (audited internal)

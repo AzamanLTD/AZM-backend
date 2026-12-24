@@ -295,6 +295,11 @@ quoted without saying which convention it uses is ambiguous — say which.
    cannot stop it. New messages wait while each index is built, and the step
    gives up after five seconds if a table is busy; run it again then. The older
    server keeps working with the column there, so a rollback leaves it alone.
+   After it, `20261224180000_sms_code_store` creates `SmsCode` and
+   `SmsCodeSendLimit`, where texted codes are kept when `REDIS_URL` is not set.
+   It touches no existing table. If the server starts first it refuses to text
+   or check codes until the tables are there, and everything else works. Texting
+   a code also needs `SMS_PROVIDER` with its keys, and `OTP_HASH_SECRET`.
    The latest, `20261224200000_azaman_team_roles`, creates the empty table
    `AzamanTeamRole`. Put it in place before the new server starts: without it
    nobody shows a badge, and deleting an account fails because the server empties this table
