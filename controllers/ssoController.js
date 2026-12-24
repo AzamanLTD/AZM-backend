@@ -259,7 +259,9 @@ exports.ssoLogin = async (req, res) => {
             // Existing user — link provider if not already linked
             const updateData = { lastLoginAt: new Date() };
             if (!user.displayName && typeof name === 'string' && name.trim()) {
-                updateData.displayName = accountName(name, normalizedEmail);
+                updateData.displayName = accountName(name, normalizedEmail, {
+                    ours: await require('../services/names/nameGuard').isAzamanAccount(prisma, user.id),
+                });
             }
 
             const linking = !user[column];

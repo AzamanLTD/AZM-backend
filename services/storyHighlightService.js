@@ -5,10 +5,12 @@
 'use strict';
 
 const { isBlockedBetween } = require('./userBlockService');
+const { THING, assertName } = require('./names/nameGuard');
 
 const createHighlight = async (prisma, { userId, title, coverUrl, storyIds }) => {
   if (!title?.trim()) throw new Error('Title is required');
   if (title.length > 50) throw new Error('Title must be 50 characters or less');
+  await assertName(prisma, { name: title.trim(), kind: THING, userId });
 
   return prisma.$transaction(async (tx) => {
     const highlight = await tx.storyHighlight.create({

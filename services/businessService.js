@@ -12,6 +12,7 @@ const crypto = require('crypto');
 const { findOwnedBusiness } = require('./ownedBusiness');
 const categoryAvailability = require('./businessCategoryAvailability');
 const { attachCardFacts } = require('./businessCardFactsService');
+const { THING, checkName } = require('./names/nameGuard');
 
 const VALID_CATEGORIES = new Set([
     'FREELANCE_SERVICES', 'RETAIL', 'FOOD_BEVERAGE', 'TECHNOLOGY', 'REAL_ESTATE',
@@ -65,6 +66,14 @@ class ProfileValidationError extends Error {
         this.statusCode = 400;
         if (code) this.code = code;
     }
+}
+
+// A store's name, or the name on its vehicles, must not read as Azaman's own.
+// The name it already has stays usable. `userId` is the owner, so that
+// Azaman's own business may carry the name.
+async function _assertNameAllowed(prisma, { name, userId, stored }) {
+    const refusal = await checkName(prisma, { name, kind: THING, userId, stored });
+    if (refusal) throw new ProfileValidationError(refusal.message, refusal.code);
 }
 
 // A category the code knows but the database cannot store yet (FUEL before its
@@ -169,6 +178,7 @@ const registerBusiness = async (prisma, {
     if (cleanName.length < 2 || cleanName.length > 100) {
         throw new ProfileValidationError('businessName must be 2–100 chars.');
     }
+    await _assertNameAllowed(prisma, { name: cleanName, userId });
     const cat = category && VALID_CATEGORIES.has(category) ? category : 'OTHER';
 
     // 2. Pick a bizId that is free right now. Two registrations can still
@@ -427,6 +437,7 @@ const updateBusinessProfile = async (prisma, { businessProfileId = null, userId,
                 if (clean.length < 2 || clean.length > 100) {
                     throw new ProfileValidationError('businessName must be 2–100 chars.');
                 }
+                await _assertNameAllowed(tx, { name: clean, userId: profile.userId, stored: profile.businessName });
                 data.businessName = clean;
                 continue;
             }
@@ -511,6 +522,7 @@ const updateBusinessProfile = async (prisma, { businessProfileId = null, userId,
                 if (clean.length > MAX_RIDE_LIVERY_NAME) {
                     throw new ProfileValidationError(`rideLiveryName must be at most ${MAX_RIDE_LIVERY_NAME} characters.`);
                 }
+                await _assertNameAllowed(tx, { name: clean, userId: profile.userId, stored: _rideLiveryName(profile) });
                 const rideLivery = { ...(base.rideLivery && typeof base.rideLivery === 'object' ? base.rideLivery : {}) };
                 if (clean.length) rideLivery.name = clean;
                 else delete rideLivery.name;

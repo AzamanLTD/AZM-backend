@@ -17,6 +17,7 @@ const prisma = new PrismaClient();
 const logger = require('../src/config/logger');
 const ledger = require('../services/ledgerService');
 const userBlocks = require('../services/userBlockService');
+const { THING, checkName } = require('../services/names/nameGuard');
 const {
     Decimal,
     parseUserAmount,
@@ -31,6 +32,9 @@ async function create(req, res) {
   if (!name || !targetAmountUsdc) {
     return res.status(400).json({ success: false, message: 'Name and target amount are required.' });
   }
+
+  const refusal = await checkName(prisma, { name, kind: THING, userId: creatorId });
+  if (refusal) return res.status(400).json({ success: false, ...refusal });
 
   // SETTLEMENT SCALE (Blocker B): the vault target is a USDC money amount
   // persisted to a Decimal(20, 8) column. parseUserAmount validates it

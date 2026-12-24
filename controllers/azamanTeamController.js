@@ -5,6 +5,7 @@
 
 const logger = require('../src/config/logger');
 const team = require('../services/azamanTeamService');
+const { RefusedNamesQueryError, listRefusedNames } = require('../services/names/nameGuard');
 
 const wrap = (fn) => async (req, res) => {
     try {
@@ -12,6 +13,9 @@ const wrap = (fn) => async (req, res) => {
     } catch (err) {
         if (err instanceof team.AzamanTeamError) {
             return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        }
+        if (err instanceof RefusedNamesQueryError) {
+            return res.status(400).json({ success: false, code: err.code, message: err.message });
         }
         logger.error({ err }, '[azamanTeam] request failed');
         return res.status(500).json({ success: false, message: 'Something went wrong. Please try again.' });
@@ -22,6 +26,11 @@ const who = (req) => ({ email: req.body?.email, azamanId: req.body?.azamanId });
 
 exports.list = wrap(async (req, res, prisma) => {
     res.json({ success: true, ...await team.listTeam(prisma) });
+});
+
+// Names already in use that nobody could take now. Read only: staff decide.
+exports.refusedNames = wrap(async (req, res, prisma) => {
+    res.json({ success: true, ...await listRefusedNames(prisma, { kind: req.query.kind, cursor: req.query.cursor }) });
 });
 
 exports.find = wrap(async (req, res, prisma) => {

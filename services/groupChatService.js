@@ -22,6 +22,7 @@ const { withOwnStars } = require('./messageStarService');
 const { evictFromGroupRoom } = require('../src/sockets/groupRoom');
 const { CannotContactError, assertCanContact, hiddenUserIds } = require('./userBlockService');
 const { addTeamBadges } = require('./teamBadgeService');
+const { THING, assertName } = require('./names/nameGuard');
 
 class GroupChatService {
     constructor(prisma, io, notificationService) {
@@ -36,6 +37,8 @@ class GroupChatService {
 
     async createGroup({ creatorId, name, description, avatarUrl, initialMemberIds = [], adminIds = [] }) {
         if (!name || !String(name).trim()) throw new Error('Group name required');
+        const groupName = String(name).slice(0, 80);
+        await assertName(this.prisma, { name: groupName, kind: THING, userId: creatorId });
         const memberSet = new Set([creatorId, ...initialMemberIds]);
         const adminSet = new Set([creatorId, ...adminIds]);
         // Being put into a new group is contact. A group the two already share
@@ -47,7 +50,7 @@ class GroupChatService {
 
         const group = await this.prisma.groupChat.create({
             data: {
-                name: String(name).slice(0, 80),
+                name: groupName,
                 description: description ? String(description).slice(0, 280) : null,
                 avatarUrl: avatarUrl || null,
                 createdById: creatorId,
@@ -132,7 +135,13 @@ class GroupChatService {
     async updateGroup(actorId, groupId, patch) {
         await this._assertAdmin(actorId, groupId);
         const data = {};
-        if (patch.name) data.name = String(patch.name).slice(0, 80);
+        if (patch.name) {
+            data.name = String(patch.name).slice(0, 80);
+            await assertName(this.prisma, {
+                name: data.name, kind: THING, userId: actorId,
+                stored: async () => (await this.prisma.groupChat.findUnique({ where: { id: groupId }, select: { name: true } }))?.name,
+            });
+        }
         if (patch.description !== undefined) {
             data.description = patch.description ? String(patch.description).slice(0, 280) : null;
         }
