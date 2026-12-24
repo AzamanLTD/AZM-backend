@@ -37,6 +37,7 @@ const ghsPrice = (businessProductId, amount) => ({
 
 const baseTx = () => ({
     businessOrder: {
+        findUnique: jest.fn().mockResolvedValue(null),
         findFirst: jest.fn().mockResolvedValue(null),
         create: jest.fn().mockResolvedValue({ id: 'order-new' }),
     },
@@ -57,7 +58,7 @@ describe('PosOrderService idempotency intent binding', () => {
     test('rejects reuse of a POS key for a different request intent', async () => {
         const existing = { id: 'order-1', businessProfileId: 'biz-1', currency: 'GHS', amountGhs: decimal('20.50'), amountUsdc: null, cashChange: decimal('4.50') };
         const prisma = {
-            businessOrder: { findFirst: jest.fn().mockResolvedValue(existing) },
+            businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(existing) },
             businessLedgerEntry: { findFirst: jest.fn().mockResolvedValue({ metadata: { posIdempotencyFingerprint: 'stored-fingerprint' } }) },
             businessProduct: { findFirst: jest.fn() },
             $transaction: jest.fn(),
@@ -96,7 +97,7 @@ describe('PosOrderService idempotency intent binding', () => {
             amountGhs: decimal('41.00'), amountUsdc: null, cashReceived: decimal('50'), cashChange: decimal('9'),
         };
         const prisma = {
-            businessOrder: { findFirst: jest.fn().mockResolvedValue(existing) },
+            businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(existing) },
             businessLedgerEntry: {
                 findFirst: jest.fn().mockResolvedValue({
                     metadata: {
@@ -157,7 +158,7 @@ describe('PosOrderService idempotency intent binding', () => {
         // No currency column value: a legacy row, USDC by history.
         const existing = { id: 'order-0', businessProfileId: 'biz-1', amountUsdc: 41, cashChange: 9 };
         const prisma = {
-            businessOrder: { findFirst: jest.fn().mockResolvedValue(existing) },
+            businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(existing) },
             businessLedgerEntry: { findFirst: jest.fn().mockResolvedValue({ metadata: { posIdempotencyFingerprint: fingerprint(intent) } }) },
             businessProduct: { findFirst: jest.fn() },
             $transaction: jest.fn(),
@@ -186,7 +187,7 @@ describe('PosOrderService idempotency intent binding', () => {
         };
         const existing = { id: 'order-azm', businessProfileId: 'biz-1', amountUsdc: 20, cashChange: null };
         const prisma = {
-            businessOrder: { findFirst: jest.fn().mockResolvedValue(existing) },
+            businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(existing) },
             businessLedgerEntry: { findFirst: jest.fn().mockResolvedValue({ metadata: { posIdempotencyFingerprint: fingerprint(intent) } }) },
             $transaction: jest.fn(),
         };
@@ -202,7 +203,7 @@ describe('PosOrderService idempotency intent binding', () => {
             $queryRawUnsafe: jest.fn().mockResolvedValue([{ n: 4 }]),
 
             globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
-            businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+            businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
             businessLedgerEntry: { findFirst: jest.fn().mockResolvedValue(null) },
             $transaction: jest.fn(async (fn) => fn(tx)),
         };
@@ -235,7 +236,7 @@ describe('PosOrderService idempotency intent binding', () => {
             $queryRawUnsafe: jest.fn().mockResolvedValue([{ n: 4 }]),
 
             globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
-            businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+            businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
             businessLedgerEntry: { findFirst: jest.fn().mockResolvedValue({ metadata: { subtotal: '20.00', tax: '0.00' } }) },
             businessOrderItem: { findMany: jest.fn().mockResolvedValue([]) },
             $transaction: jest.fn(async (fn) => fn(tx)),
@@ -264,6 +265,7 @@ describe('PosOrderService idempotency intent binding', () => {
 
             globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
             businessOrder: {
+                findUnique: jest.fn().mockResolvedValue(null),
                 findFirst: jest.fn()
                     .mockResolvedValueOnce(null)        // fast path: nothing yet
                     .mockResolvedValue(committed),      // after the collision: the winner
@@ -290,7 +292,7 @@ describe('PosOrderService idempotency intent binding', () => {
             $queryRawUnsafe: jest.fn().mockResolvedValue([{ n: 4 }]),
 
             globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
-            businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+            businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
             $transaction: jest.fn()
                 .mockRejectedValueOnce(conflict)
                 .mockImplementation(async (fn) => fn(tx)),
@@ -307,7 +309,7 @@ describe('PosOrderService idempotency intent binding', () => {
             $queryRawUnsafe: jest.fn().mockResolvedValue([{ n: 4 }]),
 
             globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
-            businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+            businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
             $transaction: jest.fn().mockRejectedValue(outage),
         };
         await expect(new PosOrderService(broken).createOrder({
@@ -325,7 +327,7 @@ describe('PosOrderService idempotency intent binding', () => {
         };
         const existing = { id: 'order-1', businessProfileId: 'biz-1', amountUsdc: 41, cashChange: 7 };
         const prisma = {
-            businessOrder: { findFirst: jest.fn().mockResolvedValue(existing) },
+            businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(existing) },
             businessLedgerEntry: { findFirst: jest.fn().mockResolvedValue({ metadata: { posIdempotencyFingerprint: fingerprint(intent) } }) },
             $transaction: jest.fn(),
         };

@@ -11,6 +11,7 @@ const logger = require('../src/config/logger');
 const { downloadInvoicePdf } = require('../controllers/invoiceController');
 const { Prisma } = require('@prisma/client'); // r39 exact-decimal aggregation
 const { isTillOrder } = require('../src/lib/tillOrder');
+const { newBillNumber } = require('../services/billNumber');
 const express = require('express');
 const router = express.Router();
 
@@ -3807,9 +3808,7 @@ router.post('/invoices/process-recurring', requirePermission('invoices.manage'),
 
     const created = [];
     for (const template of dueTemplates) {
-        const dateStr = now.toISOString().slice(2, 10).replace(/-/g, '');
-        const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
-        const newRef = `INV-${dateStr}-${rand}`;
+        const newRef = await newBillNumber((ref) => prisma.businessInvoice.findUnique({ where: { invoiceRef: ref } }), { now });
 
         // The copy carries the template's money as it is stored. A tax line
         // is { name, type, value, computedAmount(, computedAmountGhs) }: the
