@@ -95,7 +95,7 @@ const REFUSED = Object.freeze([
 const pass = (req, res, next) => next();
 
 function check(path, businessOf, onlyWhen) {
-    return async (req, res, next) => {
+    return async function testingBusinessCheck(req, res, next) {
         if (onlyWhen && !onlyWhen(req)) return next();
         let business;
         try {
