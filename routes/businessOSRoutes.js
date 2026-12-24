@@ -3162,16 +3162,15 @@ router.patch('/pause', requirePermission('settings.manage'), wrap(async (req, re
 // it (GET /api/business/me carries businessMeta). An Azaman admin looking in
 // is refused: a business's look is its own to choose. (In one of Azaman's own
 // testing businesses the admin works as the owner and may choose it.)
-function refuseAdminLook(req, res) {
-    if (req.businessContext?.isAdminImpersonation && !req.businessContext.isTestingBusiness) {
-        res.status(403).json({ success: false, code: 'PORTAL_LOOK_ADMIN_SCOPE', message: "A business's look is its own to choose." });
-        return true;
+// Asked before the permission check, so the refusal gives this reason.
+function refuseAdminLook(req, res, next) {
+    if (isAdminLookingIn(req)) {
+        return res.status(403).json({ success: false, code: 'PORTAL_LOOK_ADMIN_SCOPE', message: "A business's look is its own to choose." });
     }
-    return false;
+    return next();
 }
 
-router.put('/portal-look', requirePermission('settings.manage'), wrap(async (req, res) => {
-    if (refuseAdminLook(req, res)) return;
+router.put('/portal-look', refuseAdminLook, requirePermission('settings.manage'), wrap(async (req, res) => {
     const { parsePortalLook, savePortalLook, PortalLookError } = require('../services/businessOS/portalLook');
     const prisma = getPrisma(req);
     const bpId = req.businessProfileId;
@@ -3199,8 +3198,7 @@ router.put('/portal-look', requirePermission('settings.manage'), wrap(async (req
     res.json({ success: true, look });
 }));
 
-router.delete('/portal-look', requirePermission('settings.manage'), wrap(async (req, res) => {
-    if (refuseAdminLook(req, res)) return;
+router.delete('/portal-look', refuseAdminLook, requirePermission('settings.manage'), wrap(async (req, res) => {
     const { clearPortalLook, PortalLookError } = require('../services/businessOS/portalLook');
     const prisma = getPrisma(req);
     const bpId = req.businessProfileId;
