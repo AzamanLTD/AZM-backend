@@ -17,6 +17,7 @@ const { Prisma } = require('@prisma/client'); // r39 exact decimals
 const fraudService = require('../services/fraudDetectionService');
 const ledger = require('../services/ledgerService'); // §P.4 authoritative ledger (shadow journalIntegration no longer used on this path)
 const NotificationService = require('../services/notificationService');
+const userBlocks = require('../services/userBlockService');
 
 let notificationService;
 function getNotificationService(req) {
@@ -170,6 +171,8 @@ exports.sendFunds = async (req, res) => {
         const receiverId = friendship.requesterId === senderId
             ? friendship.addresseeId
             : friendship.requesterId;
+
+        if (await userBlocks.isBlockedBetween(prisma, senderId, receiverId)) return userBlocks.refuse(res);
 
         // ACID transaction: check balance, debit sender, credit receiver
         const result = await prisma.$transaction(async (tx) => {
@@ -459,6 +462,9 @@ exports.requestFunds = async (req, res) => {
         const payerId = friendship.requesterId === requesterId
             ? friendship.addresseeId
             : friendship.requesterId;
+
+        // A new request only: one already sent can still be paid or declined.
+        if (await userBlocks.isBlockedBetween(prisma, requesterId, payerId)) return userBlocks.refuse(res);
 
         const requesterUser = await prisma.user.findUnique({
             where: { id: requesterId },
@@ -787,6 +793,7 @@ exports.fulfillTransferRequest = async (req, res) => {
         // Notification to the requester
         await getNotificationService(req).sendNotification({
             userId: receiverId,
+            actorId: payerId,
             title: `✅ ${result.payerUsername} fulfilled your request`,
             body: `${transferAmount.toFixed(2)} USDC has been added to your balance.`,
             category: 'MONEY',
@@ -964,6 +971,7 @@ exports.declineTransferRequest = async (req, res) => {
         // Notify the requester
         await getNotificationService(req).sendNotification({
             userId: receiverId,
+            actorId: userId,
             title: 'Request Declined',
             body: `${declineUser.username} declined your request for ${transfer.amount.toFixed(2)} USDC.`,
             category: 'MONEY',

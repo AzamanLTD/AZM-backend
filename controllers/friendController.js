@@ -11,6 +11,10 @@ const { getReadPrisma } = require('../src/config/readReplica');
 const NotificationService = require('../services/notificationService');
 const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 const chatPreferenceService = require('../services/chatPreferenceService');
+const userBlocks = require('../services/userBlockService');
+
+// A block counts from the moment it is made, so it is read from the primary.
+const primary = (req) => req.app.get('prisma') || getReadPrisma(req.app);
 
 let notificationService;
 function getNotificationService(req) {
@@ -26,7 +30,8 @@ function getNotificationService(req) {
 // 1. SEARCH USERS — by username or user ID
 //
 // GET /api/friends/search?q=<query>
-// Returns matching users (excludes self, deleted accounts, sensitive fields)
+// Returns matching users (excludes self, deleted accounts, sensitive fields,
+// and anyone in a block with the caller, whoever made it)
 // =============================================================================
 exports.searchUsers = async (req, res) => {
     const prisma = getReadPrisma(req.app);
@@ -47,6 +52,7 @@ exports.searchUsers = async (req, res) => {
         // past the column's range would fail the whole search.
         const isNumericQuery = /^\d+$/.test(query) && Number(query) <= 2147483647;
 
+        const hidden = await userBlocks.hiddenUserIds(primary(req), userId);
         let users = [];
 
         if (isNumericQuery) {
@@ -65,7 +71,7 @@ exports.searchUsers = async (req, res) => {
                 }
             });
 
-            if (userById && !userById.isDeleted && userById.id !== userId) {
+            if (userById && !userById.isDeleted && userById.id !== userId && !hidden.has(userById.id)) {
                 users = [userById];
             }
         }
@@ -74,7 +80,7 @@ exports.searchUsers = async (req, res) => {
         const usersByUsername = await prisma.user.findMany({
             where: {
                 AND: [
-                    { id: { not: userId } },
+                    { id: { not: userId, ...(hidden.size > 0 ? { notIn: [...hidden] } : {}) } },
                     { isDeleted: false },
                     {
                         username: {
@@ -208,6 +214,10 @@ exports.sendFriendRequest = async (req, res) => {
 
         if (!targetUser || targetUser.isDeleted) {
             return res.status(404).json({ success: false, message: 'User not found.' });
+        }
+
+        if (await userBlocks.isBlockedBetween(primary(req), requesterId, targetId)) {
+            return userBlocks.refuse(res);
         }
 
         // Check for existing friendship (in either direction)
@@ -346,12 +356,18 @@ exports.getPendingRequests = async (req, res) => {
         const limit = parseInt(req.query.limit, 10) || 20;
         const skip = (page - 1) * limit;
 
+        // A request from someone in a block with the caller waits unseen; it
+        // shows again if the block is lifted.
+        const hidden = await userBlocks.hiddenUserIds(primary(req), userId);
+        const waiting = {
+            addresseeId: userId,
+            status: 'PENDING',
+            ...(hidden.size > 0 ? { requesterId: { notIn: [...hidden] } } : {})
+        };
+
         const [requests, total] = await Promise.all([
             prisma.friendship.findMany({
-                where: {
-                    addresseeId: userId,
-                    status: 'PENDING'
-                },
+                where: waiting,
                 include: {
                     requester: {
                         select: {
@@ -369,9 +385,7 @@ exports.getPendingRequests = async (req, res) => {
                 skip,
                 take: limit
             }),
-            prisma.friendship.count({
-                where: { addresseeId: userId, status: 'PENDING' }
-            })
+            prisma.friendship.count({ where: waiting })
         ]);
 
         // Enrich with isVerified flag
@@ -470,6 +484,10 @@ exports.acceptFriendRequest = async (req, res) => {
 
         if (friendship.status !== 'PENDING') {
             return res.status(409).json({ success: false, message: `Request is already ${friendship.status.toLowerCase()}.` });
+        }
+
+        if (await userBlocks.isBlockedBetween(primary(req), userId, friendship.requesterId)) {
+            return userBlocks.refuse(res);
         }
 
         const updated = await prisma.friendship.update({
@@ -666,10 +684,16 @@ exports.getFriends = async (req, res) => {
                 prisma, userId, 'friendshipId', friendshipIds
             );
 
-            const [latestMessages, unreadCounts, preferences] = await Promise.all([
+            // Only the caller's own blocks: nothing says that a friend blocked them.
+            const blockedPromise = userBlocks.blockedByMe(
+                primary(req), userId, friendships.map(f => (f.requesterId === userId ? f.addresseeId : f.requesterId))
+            );
+
+            const [latestMessages, unreadCounts, preferences, blockedByMe] = await Promise.all([
                 latestMessagesPromise,
                 unreadCountsPromise,
-                preferencesPromise
+                preferencesPromise,
+                blockedPromise
             ]);
 
             const latestByFriendship = new Map(latestMessages.map(m => [m.friendshipId, m]));
@@ -793,6 +817,7 @@ exports.getFriends = async (req, res) => {
                     // The caller's own choices for this chat (2026-12-08).
                     muted: (preferences.get(f.id) || chatPreferenceService.NONE).muted,
                     archived: (preferences.get(f.id) || chatPreferenceService.NONE).archived,
+                    blockedByMe: blockedByMe.has(friend.id),
                     friendSince: f.createdAt
                 };
             });

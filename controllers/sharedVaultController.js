@@ -16,6 +16,7 @@ const { PrismaClient } = require('@prisma/client');
 const prisma = new PrismaClient();
 const logger = require('../src/config/logger');
 const ledger = require('../services/ledgerService');
+const userBlocks = require('../services/userBlockService');
 const {
     Decimal,
     parseUserAmount,
@@ -56,6 +57,10 @@ async function create(req, res) {
         })
       : [];
 
+    // Someone in a block with the creator cannot be found by Azaman ID, so
+    // they are left out exactly as an unknown ID is.
+    const hidden = inviteUsers.length > 0 ? await userBlocks.hiddenUserIds(prisma, creatorId) : new Set();
+
     const vault = await prisma.sharedVault.create({
       data: {
         name,
@@ -66,7 +71,7 @@ async function create(req, res) {
         members: {
           create: [
             { userId: creatorId, role: 'OWNER', contributedUsdc: 0 },
-            ...inviteUsers.map(u => ({
+            ...inviteUsers.filter(u => !hidden.has(u.id)).map(u => ({
               userId: u.id,
               role: 'CONTRIBUTOR',
               contributedUsdc: 0,
@@ -405,6 +410,10 @@ async function invite(req, res) {
     // Check if already a member
     const existing = vault.members.find(m => m.userId === inviteUser.id);
     if (existing) return res.status(400).json({ success: false, message: 'Already a member.' });
+    // The same answer as an unknown ID: neither finds the other by Azaman ID.
+    if (await userBlocks.isBlockedBetween(prisma, userId, inviteUser.id)) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
 
     await prisma.sharedVaultMember.create({
       data: {

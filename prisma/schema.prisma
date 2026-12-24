@@ -1037,6 +1037,11 @@ model User {
   chatPreferences     ChatPreference[]
   groupReadCursors    GroupReadCursor[]
   messageStars        MessageStar[]
+  blocksMade          UserBlock[]             @relation("UserBlockBlocker")
+  blocksReceived      UserBlock[]             @relation("UserBlockBlocked")
+  reportsMade         ContentReport[]         @relation("ContentReportReporter")
+  reportsReceived     ContentReport[]         @relation("ContentReportTargetUser")
+  reportsReviewed     ContentReport[]         @relation("ContentReportReviewer")
 
   @@index([phoneHash])
 }
@@ -4752,6 +4757,91 @@ model MessageStar {
   @@unique([groupMessageId, userId])
   @@unique([tradeMessageId, userId])
   @@index([userId])
+}
+
+// ── BLOCKING (2026-12-24) ───────────────────────────────────────────────────
+// One person blocked another. Either direction stops contact both ways; see
+// services/userBlockService.js. The friendship and its messages are not
+// touched. The CHECK ck_userblock_not_self (nobody blocks themselves) cannot be
+// written in Prisma; it lives in prisma/migrations/20261224100000_block_and_report.
+model UserBlock {
+  id        String   @id @default(uuid())
+  blockerId Int
+  blockedId Int
+  createdAt DateTime @default(now())
+
+  blocker User @relation("UserBlockBlocker", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("UserBlockBlocked", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@unique([blockerId, blockedId])
+  @@index([blockedId])
+}
+
+enum ContentReportTarget {
+  USER
+  DIRECT_MESSAGE
+  GROUP_MESSAGE
+  GROUP
+  STORY
+  BUSINESS_STORY
+  BUSINESS
+  REVIEW
+}
+
+enum ContentReportReason {
+  SPAM
+  SCAM
+  HARASSMENT
+  HATE
+  NUDITY
+  VIOLENCE
+  CHILD_SAFETY
+  IMPERSONATION
+  OTHER
+}
+
+enum ContentReportStatus {
+  OPEN
+  REVIEWING
+  ACTIONED
+  DISMISSED
+}
+
+// ── REPORTS (2026-12-24) ────────────────────────────────────────────────────
+// One person's report of a person, a message, a group, a story, a business or a
+// business review (services/contentReportService.js).
+//   • targetUserId: the person behind the target, when there is one.
+//   • snapshot: what the reporter saw, kept because a story expires and a
+//     message can be deleted before staff look.
+//   • openKey: "<reporterId>:<targetType>:<targetId>" until the report is
+//     finished, then null. Unique, so one person has one unfinished report of
+//     one thing even when two requests arrive together.
+// Erasing an account keeps the report and removes the person from it.
+model ContentReport {
+  id           String              @id @default(uuid())
+  reporterId   Int?
+  targetType   ContentReportTarget
+  targetId     String
+  targetUserId Int?
+  reason       ContentReportReason
+  details      String?             @db.VarChar(500)
+  snapshot     Json?
+  status       ContentReportStatus @default(OPEN)
+  openKey      String?             @unique
+  note         String?             @db.VarChar(1000)
+  reviewedById Int?
+  reviewedAt   DateTime?
+  createdAt    DateTime            @default(now())
+  updatedAt    DateTime            @updatedAt
+
+  reporter   User? @relation("ContentReportReporter", fields: [reporterId], references: [id], onDelete: SetNull)
+  targetUser User? @relation("ContentReportTargetUser", fields: [targetUserId], references: [id], onDelete: SetNull)
+  reviewedBy User? @relation("ContentReportReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([targetType, targetId])
+  @@index([reporterId])
+  @@index([targetUserId])
 }
 
 model VouchRecord {

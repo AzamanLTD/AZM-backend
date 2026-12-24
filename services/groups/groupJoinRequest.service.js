@@ -29,6 +29,7 @@
 // =============================================================================
 
 const logger = require('../../src/config/logger');
+const { assertCanContact } = require('../userBlockService');
 const { GroupError, GroupErrorCodes } = require('./errors');
 
 class GroupJoinRequestService {
@@ -141,6 +142,7 @@ class GroupJoinRequestService {
           400,
         );
       }
+      await assertCanContact(this.prisma, proposerId, targetUserId);
       const existingPending = await this.prisma.groupJoinRequest.findFirst({
         where: { groupId, targetUserId, status: 'PENDING' },
       });
@@ -306,6 +308,7 @@ class GroupJoinRequestService {
         400,
       );
     }
+    await assertCanContact(this.prisma, adminId, tId);
 
     // Quota gate: usage must be below resolveAddQuota(admin.azmBalance).
     const { used, quota } = await this.getAddQuota(groupId, adminId);

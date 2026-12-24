@@ -21,6 +21,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const userBlocks = require('./userBlockService');
 
 class WebRTCSocketService {
   constructor(io, prisma) {
@@ -43,6 +44,12 @@ class WebRTCSocketService {
       try {
         const { calleeId, type } = data;
         if (!calleeId || !type) return;
+
+        // Before the busy check, which would say what the other person is doing.
+        if (await userBlocks.isBlockedBetween(this.prisma, userId, calleeId)) {
+          socket.emit('webrtc_call_error', userBlocks.socketRefusal());
+          return;
+        }
 
         // Check if caller is already in a call
         if (this.userCallMap.has(userId)) {

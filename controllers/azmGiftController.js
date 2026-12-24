@@ -25,6 +25,7 @@ const {
     GiftValidationError,
     ReceiverNotFoundError,
 } = require('../services/azmGiftService');
+const userBlocks = require('../services/userBlockService');
 
 // ── POST /api/azm-gifts/send ─────────────────────────────────────────────────
 async function sendGift(req, res) {
@@ -51,6 +52,7 @@ async function sendGift(req, res) {
         // the committed replay and the live response are byte-identical.
         return res.json(result.body);
     } catch (err) {
+        if (userBlocks.isCannotContact(err)) return userBlocks.refuse(res);
         if (err instanceof GiftValidationError) {
             return res.status(400).json({ success: false, message: err.message });
         }

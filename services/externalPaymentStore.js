@@ -4,6 +4,7 @@ const { randomUUID } = require('node:crypto');
 const cipher = require('./crypto/fieldCipher');
 const domain = require('./externalPaymentRecord');
 const { normalizeAmount } = require('./paymentRequestService');
+const userBlocks = require('./userBlockService');
 
 class RecordError extends Error {
     constructor(status, code, message) {
@@ -160,6 +161,11 @@ async function create(db, user, input) {
         };
         const replay = await existing();
         if (replay) return { record: replay };
+        // Only a new record is refused: one already made can still be settled.
+        if (await userBlocks.isBlockedBetween(tx, user, other)) {
+            const { status, code, message } = userBlocks.REFUSAL;
+            reject(status, code, message);
+        }
         const method = await methodFor(tx, Number(recipient));
         if (!method) reject(409, 'METHOD_REQUIRED', input.kind === 'SEND'
             ? 'Ask the recipient to add receiving details.' : 'Add your receiving details before requesting payment.');

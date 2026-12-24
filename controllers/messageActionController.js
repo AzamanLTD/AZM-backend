@@ -16,6 +16,7 @@
 const logger = require('../src/config/logger');
 const { pushDirectMessage, pushGroupMessage } = require('../services/chatOfflinePush');
 const { STICKER_REFUSAL, knownSticker } = require('../services/ordinaryChatMessage');
+const userBlocks = require('../services/userBlockService');
 const { StarsUnavailable, toggleStar, withOwnStars, listStarred } = require('../services/messageStarService');
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -554,6 +555,7 @@ exports.forwardMessage = async (req, res) => {
             const receiverId = friendship.requesterId === userId
                 ? friendship.addresseeId
                 : friendship.requesterId;
+            if (await userBlocks.isBlockedBetween(prisma, userId, receiverId)) return userBlocks.refuse(res);
 
             forwardedMessage = await prisma.directMessage.create({
                 data: {
@@ -637,6 +639,8 @@ exports.forwardMessage = async (req, res) => {
                 if (!isParticipant) {
                     return res.status(403).json({ success: false, message: 'Not a participant in target conversation' });
                 }
+                const other = conversation.type === 'PERSONAL' && conversation.participants.find((p) => p.id !== userId);
+                if (other && await userBlocks.isBlockedBetween(prisma, userId, other.id)) return userBlocks.refuse(res);
             }
 
             // Trade and business chats take no stickers, and a Message row

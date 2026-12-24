@@ -17,6 +17,7 @@ const { readMediaDimensions, withMediaDimensions } = require('./chat/mediaDimens
 const logger = require('../src/config/logger');
 const { sendPushNotification } = require('../utils/firebaseService');
 const { mutedUserIds } = require('./chatPreferenceService');
+const userBlocks = require('./userBlockService');
 const { ordinaryType, checkOrdinaryMessage } = require('./ordinaryChatMessage');
 const crypto = require('crypto');
 
@@ -76,10 +77,12 @@ class FriendSocketService {
                     ? friendship.addresseeId
                     : friendship.requesterId;
 
-                socket.to(room).emit('friend_online_in_chat', {
-                    userId: parsedUserId,
-                    friendshipId
-                });
+                if (await userBlocks.signalsAllowed(this.prisma, parsedUserId, otherUserId)) {
+                    socket.to(room).emit('friend_online_in_chat', {
+                        userId: parsedUserId,
+                        friendshipId
+                    });
+                }
 
             } catch (err) {
                 logger.error({ err: err }, 'join_friend_chat error');
@@ -89,7 +92,7 @@ class FriendSocketService {
 
 
         // ── 2. LEAVE FRIEND CHAT ROOM ───────────────────────────────────────
-        socket.on('leave_friend_chat', (data) => {
+        socket.on('leave_friend_chat', async (data) => {
             const { friendshipId } = data || {};
             const userId = authedId;
             if (!friendshipId) return;
@@ -101,6 +104,7 @@ class FriendSocketService {
             logger.info(`👥 ${socket.id} left friend chat room ${room}`);
 
             // Notify other party
+            if (!(await userBlocks.chatSignalsAllowed(this.prisma, 'friend', friendshipId))) return;
             socket.to(room).emit('friend_offline_in_chat', {
                 userId: parseInt(userId),
                 friendshipId
@@ -151,6 +155,10 @@ class FriendSocketService {
                     ? friendship.addresseeId
                     : friendship.requesterId;
 
+                if (await userBlocks.isBlockedBetween(this.prisma, parsedSenderId, receiverId)) {
+                    socket.emit('friend_message_error', userBlocks.socketRefusal({ tempId: tempId || null }));
+                    return;
+                }
 
                 // Persist message
                 const expiresAt = disappearAfterSeconds
@@ -284,6 +292,10 @@ class FriendSocketService {
                 const receiverId = friendship.requesterId === parseInt(senderId)
                     ? friendship.addresseeId : friendship.requesterId;
 
+                if (await userBlocks.isBlockedBetween(this.prisma, senderId, receiverId)) {
+                    return socket.emit('message_error', userBlocks.socketRefusal({ localId }));
+                }
+
                 const expiresAt = disappearAfterSeconds
                     ? new Date(Date.now() + disappearAfterSeconds * 1000)
                     : null;
@@ -372,7 +384,7 @@ class FriendSocketService {
         });
 
         // ── 4. TYPING INDICATORS ────────────────────────────────────────────
-        socket.on('typing_friend', (data) => {
+        socket.on('typing_friend', async (data) => {
             const { friendshipId, isTyping } = data || {};
             const userId = authedId;
             if (!friendshipId || !userId) return;
@@ -381,6 +393,7 @@ class FriendSocketService {
             // Typing goes only to a chat the sender joined (joining checks
             // the friendship).
             if (!socket.rooms || !socket.rooms.has(room)) return;
+            if (!(await userBlocks.chatSignalsAllowed(this.prisma, 'friend', friendshipId))) return;
             socket.to(room).emit('friend_typing', {
                 userId: parseInt(userId),
                 friendshipId,
@@ -418,11 +431,13 @@ class FriendSocketService {
                             ? friendship.addresseeId
                             : friendship.requesterId;
 
-                        this.io.to(`user_${otherUserId}`).emit('friend_messages_read', {
-                            friendshipId,
-                            readBy: parsedUserId,
-                            count: updated.count
-                        });
+                        if (await userBlocks.signalsAllowed(this.prisma, parsedUserId, otherUserId)) {
+                            this.io.to(`user_${otherUserId}`).emit('friend_messages_read', {
+                                friendshipId,
+                                readBy: parsedUserId,
+                                count: updated.count
+                            });
+                        }
                     }
                 }
             } catch (err) {

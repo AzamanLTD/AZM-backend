@@ -28,6 +28,7 @@
 const { AzmSpendService, AZM_SPEND_SOURCES } = require('./azmSpendService');
 const { commitOperation } = require('../middleware/idempotency');
 const { AzmRewardService } = require('./azmRewardService');
+const { assertCanContact } = require('./userBlockService');
 
 const GIFT_TYPES = ['GIFT', 'TIP', 'REWARD'];
 const TIP_CONTEXTS = ['TRADE', 'CHAT', 'MARKETPLACE', 'SUSU', 'BUSINESS', 'GENERAL'];
@@ -153,6 +154,8 @@ async function sendGiftTransfer(prisma, io, {
             if (!receiver || receiver.isDeleted) {
                 throw new ReceiverNotFoundError('Receiver not found.');
             }
+            // A gift carries a message. A replay above is an earlier gift, not a new one.
+            await assertCanContact(tx, senderId, receiverIdNum);
 
             // Claim 1 — the gift record FIRST, in the SAME transaction. Its
             // dedupKey unique is the exactly-once row claim: under a same-key

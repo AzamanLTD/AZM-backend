@@ -16,6 +16,7 @@
 
 const logger = require('../src/config/logger');
 const { sendPushNotification } = require('../utils/firebaseService');
+const { pushIsUnwanted } = require('./userBlockService');
 
 const NOTIFICATION_CATEGORIES = Object.freeze([
     'GENERAL', 'SECURITY_ACCOUNT', 'VENDOR_PRIORITY', 'ADMIN_SYSTEM', 'MONEY', 'SOCIAL',
@@ -47,10 +48,13 @@ class NotificationService {
      * Creates a DB record, emits a socket event, and fires FCM if the user
      * has no active socket connection.  All three happen for every call.
      *
-     * @param {{ userId, title, body, category, actionPayload }} params
+     * @param {{ userId, title, body, category, actionPayload, actorId? }} params
      *   actionPayload MUST be a plain object with at minimum { route: string }
+     *   actorId: the person whose own action this is about. When the receiver
+     *   has blocked them the in-app record is written as usual and no push is
+     *   sent (services/userBlockService.js).
      */
-    async sendNotification({ userId, title, body, category, actionPayload }) {
+    async sendNotification({ userId, title, body, category, actionPayload, actorId = null }) {
         const parsedUserId = parseInt(userId, 10);
         if (isNaN(parsedUserId)) throw new Error('Invalid userId');
 
@@ -78,7 +82,9 @@ class NotificationService {
         this._emitSocketEvent(parsedUserId, record);
 
         // ── Offline FCM push ───────────────────────────────────────────────
-        await this._triggerPushNotification(parsedUserId, title, body, actionPayload);
+        if (!(await pushIsUnwanted(this.prisma, parsedUserId, actorId))) {
+            await this._triggerPushNotification(parsedUserId, title, body, actionPayload);
+        }
 
         return record;
     }

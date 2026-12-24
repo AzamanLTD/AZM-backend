@@ -9,6 +9,7 @@
 //   Ticket workspace room: ticket_${ticketId}
 //   User inbox:            user_${userId}  (shared with the rest of the app)
 const logger = require('../src/config/logger');
+const { chatSignalsAllowed } = require('./userBlockService');
 //
 // Handled events:
 //   • join_ticket            — join a ticket workspace room
@@ -66,6 +67,7 @@ class TicketSocketService {
 
                 // Broadcast presence to the friendship room so the parent
                 // chat surface can render the "currently viewing ticket" banner.
+                if (!(await chatSignalsAllowed(this.prisma, 'ticket', ticket.id))) return;
                 this.io.to(`friend_chat_${ticket.friendshipId}`).emit('ticket_presence_update', {
                     ticketId: ticket.id,
                     friendshipId: ticket.friendshipId,
@@ -92,7 +94,7 @@ class TicketSocketService {
                     select: { friendshipId: true }
                 });
 
-                if (ticket) {
+                if (ticket && await chatSignalsAllowed(this.prisma, 'ticket', ticketId)) {
                     this.io.to(`friend_chat_${ticket.friendshipId}`).emit('ticket_presence_update', {
                         ticketId,
                         friendshipId: ticket.friendshipId,
@@ -106,12 +108,13 @@ class TicketSocketService {
         });
 
         // ── 3. TYPING INDICATOR ─────────────────────────────────────────────
-        socket.on('ticket_typing', (data) => {
+        socket.on('ticket_typing', async (data) => {
             const { ticketId, isTyping } = data || {};
             if (!ticketId || !userId) return;
             // Typing goes only to a ticket room the sender joined (joining
             // checks the participant).
             if (!socket.rooms || !socket.rooms.has(`ticket_${ticketId}`)) return;
+            if (!(await chatSignalsAllowed(this.prisma, 'ticket', ticketId))) return;
             socket.to(`ticket_${ticketId}`).emit('ticket_typing_update', {
                 ticketId,
                 userId,

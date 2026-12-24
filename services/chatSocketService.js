@@ -5,6 +5,7 @@
 const logger = require('../src/config/logger');
 const crypto = require('crypto');
 const { markGroupRead } = require('./groupReadCursorService');
+const userBlocks = require('./userBlockService');
 const { carriesSticker, checkOrdinaryMessage, STICKER_REFUSAL } = require('./ordinaryChatMessage');
 
 // The message mirror: copies of trade and personal chat messages. Only an
@@ -66,6 +67,8 @@ class ChatSocketService {
       include: { participants: true }
     });
     if (!conv) {
+      // An existing chat still opens; a new one needs both people willing.
+      await userBlocks.assertCanContact(this.prisma, u1, u2);
       conv = await this.prisma.conversation.create({
         data: {
           type: 'PERSONAL',
@@ -133,7 +136,9 @@ class ChatSocketService {
           conversationId: conversation.id, roomHash,
           participants: conversation.participants.map(p => ({ id: p.id, username: p.username })),
         });
-      } catch (e) { socket.emit('chat_error', { reason: 'server_error' }); }
+      } catch (e) {
+        socket.emit('chat_error', userBlocks.isCannotContact(e) ? userBlocks.socketRefusal() : { reason: 'server_error' });
+      }
     });
 
     // ── SEND TRADE MESSAGE (premium) ────────────────────────────────────
@@ -271,6 +276,7 @@ class ChatSocketService {
           });
           const senderId = friendship.requesterId === readerIdInt
             ? friendship.addresseeId : friendship.requesterId;
+          if (!(await userBlocks.signalsAllowed(this.prisma, readerIdInt, senderId))) return;
           this.io.to(`user_${senderId}`).emit('messages_read', {
             context, contextId, readerUserId: readerIdInt, status: 'read'
           });
@@ -322,6 +328,9 @@ class ChatSocketService {
           // Only the two people in the chat react, and the update goes to
           // the message's own chat room, never one the client names.
           if (!msg || (msg.senderId !== numUserId && msg.receiverId !== numUserId)) return;
+          if (await userBlocks.isBlockedBetween(this.prisma, msg.senderId, msg.receiverId)) {
+            return socket.emit('message_error', userBlocks.socketRefusal({ messageId }));
+          }
           const reactions = msg.reactions || {};
           const list = reactions[emoji] || [];
           // Toggle: add if absent, remove if present
@@ -403,6 +412,9 @@ class ChatSocketService {
           if (age > 15 * 60 * 1000) {
             return socket.emit('edit_error', { reason: 'too_old', messageId });
           }
+          if (await userBlocks.isBlockedBetween(this.prisma, msg.senderId, msg.receiverId)) {
+            return socket.emit('edit_error', userBlocks.socketRefusal({ messageId }));
+          }
           await this.prisma.directMessage.update({
             where: { id: messageId },
             data: { content: newContent.trim(), editedAt: new Date(), editedContent: msg.content }
@@ -473,7 +485,7 @@ class ChatSocketService {
     });
 
     // ── TYPING INDICATORS (debounced) ───────────────────────────────────
-    socket.on('typing', (data) => {
+    socket.on('typing', async (data) => {
       const { context, contextId, isTyping } = data || {};
       const userId = authedId;
       if (!userId || !context || !contextId) return;
@@ -487,6 +499,8 @@ class ChatSocketService {
       // Typing goes only to a chat the sender is in (joining a chat room is
       // checked); anyone could otherwise show "typing" in any chat.
       if (!socket.rooms || !socket.rooms.has(room)) return;
+      if ((context === 'friend' || context === 'ticket')
+        && !(await userBlocks.chatSignalsAllowed(this.prisma, context, contextId))) return;
 
       const key = `${room}:${userId}`;
       // Debounce: clear existing timer, set new 4s auto-stop
@@ -507,12 +521,13 @@ class ChatSocketService {
     });
 
     // Keep backward-compat aliases
-    socket.on('typing_personal', (data) => {
+    socket.on('typing_personal', async (data) => {
       const { otherUserId, isTyping } = data || {};
       const userId = authedId;
       if (!userId || !otherUserId) return;
       const hash = this.generatePersonalRoomHash(userId, otherUserId);
       if (!socket.rooms || !socket.rooms.has(`personal_${hash}`)) return;
+      if (!(await userBlocks.signalsAllowed(this.prisma, userId, otherUserId))) return;
       socket.to(`personal_${hash}`).emit('user_typing_personal', { userId, isTyping });
     });
     socket.on('typing_trade', (data) => {
@@ -534,6 +549,9 @@ class ChatSocketService {
         const { receiverId, amountUsdc, conversationId } = data;
         const senderId = authedId;
         if (!senderId || !receiverId || !amountUsdc) return;
+        if (await userBlocks.isBlockedBetween(this.prisma, senderId, receiverId)) {
+          return socket.emit('chat_error', userBlocks.socketRefusal({ conversationId }));
+        }
         this.io.to(`user_${senderId}`).emit('transfer_pending', { conversationId, amountUsdc });
         this.io.to(`user_${receiverId}`).emit('transfer_incoming',
           { conversationId, amountUsdc, fromUserId: senderId });

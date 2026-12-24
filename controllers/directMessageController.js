@@ -13,6 +13,7 @@ const { sendPushNotification } = require('../utils/firebaseService');
 const { mutedUserIds } = require('../services/chatPreferenceService');
 const { checkOrdinaryMessage } = require('../services/ordinaryChatMessage');
 const { withOwnStars } = require('../services/messageStarService');
+const userBlocks = require('../services/userBlockService');
 
 // Phase UI-3 helper: render a one-line preview body for FCM pushes when the
 // message is a media artifact (no text content).
@@ -238,6 +239,8 @@ exports.sendMessage = async (req, res) => {
             ? friendship.addresseeId
             : friendship.requesterId;
 
+        if (await userBlocks.isBlockedBetween(prisma, userId, receiverId)) return userBlocks.refuse(res);
+
         // For LINK type, opportunistically fetch the OG metadata server-side
         // if the client didn't supply it. Best-effort — failure leaves
         // linkPreview null and the bubble renders as a plain link.
@@ -406,7 +409,7 @@ exports.markAsRead = async (req, res) => {
             ? friendship.addresseeId
             : friendship.requesterId;
 
-        if (io && updated.count > 0) {
+        if (io && updated.count > 0 && await userBlocks.signalsAllowed(prisma, userId, otherUserId)) {
             io.to(`user_${otherUserId}`).emit('friend_messages_read', {
                 friendshipId,
                 readBy: userId,
@@ -557,6 +560,8 @@ exports.editMessage = async (req, res) => {
         // 15 minute limit
         const age = Date.now() - new Date(msg.createdAt).getTime();
         if (age > 15 * 60 * 1000) return res.status(400).json({ error: 'Time limit exceeded' });
+        // An edit puts new words in front of the other person.
+        if (await userBlocks.isBlockedBetween(prisma, userId, msg.receiverId)) return userBlocks.refuse(res);
 
         // Read before the write, so a failed lookup cannot fail a stored edit.
         const [{ isStarred }] = await withOwnStars(prisma, 'direct', userId, [msg]);
@@ -612,6 +617,7 @@ exports.reactToMessage = async (req, res) => {
         // Only the two people in the chat react to its messages (the answer
         // carries the reactions map); anyone else is answered as not found.
         if (!msg || (msg.senderId !== userId && msg.receiverId !== userId)) return res.status(404).json({ error: 'Not found' });
+        if (await userBlocks.isBlockedBetween(prisma, msg.senderId, msg.receiverId)) return userBlocks.refuse(res);
 
         const reactions = msg.reactions || {};
         const list = reactions[emoji] || [];
@@ -762,6 +768,11 @@ exports.startConversation = async (req, res) => {
             select: { id: true, localNicknames: true }
         });
 
+        if (!friendship && await userBlocks.isBlockedBetween(prisma, userId, targetUser.id)) {
+            // As in people search: the person is not there.
+            return res.status(404).json({ success: false, message: 'User not found.' });
+        }
+
         if (!friendship) {
             return res.status(403).json({
                 success: false,
@@ -807,7 +818,7 @@ exports.updateLinkPreview = async (req, res) => {
         // Find the message and verify ownership
         const message = await req.prisma.directMessage.findUnique({
             where: { id: messageId },
-            select: { id: true, senderId: true },
+            select: { id: true, senderId: true, receiverId: true },
         });
 
         if (!message) {
@@ -818,6 +829,7 @@ exports.updateLinkPreview = async (req, res) => {
         if (message.senderId !== req.user.id) {
             return res.status(403).json({ message: 'Not authorized to update this message' });
         }
+        if (await userBlocks.isBlockedBetween(req.prisma, message.senderId, message.receiverId)) return userBlocks.refuse(res);
 
         await req.prisma.directMessage.update({
             where: { id: messageId },

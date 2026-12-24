@@ -27,6 +27,7 @@
 const logger = require('../../src/config/logger');
 const crypto = require('crypto');
 const { hashPhone } = require('./phoneHash');
+const { isBlockedBetween, hiddenUserIds } = require('../userBlockService');
 
 const AZAMAN_ID_RE = /^AZM-\d{9}$/;
 const MAX_DISCOVER_PHONES = 1000; // hard cap per call (Requirement 4.6)
@@ -114,6 +115,11 @@ class IdentityService {
         400,
       );
     }
+    // Someone in a block with the caller, whoever made it, is not found: the
+    // same answer as an id nobody has.
+    if (callerId != null && await isBlockedBetween(this.prisma, callerId, user.id)) {
+      throw new IdentityError('USER_NOT_FOUND', 'No user with that Azaman ID.', 404);
+    }
     return this._project(user);
   }
 
@@ -171,7 +177,7 @@ class IdentityService {
    */
   async findVisibleByHashes(callerId, hashes) {
     if (hashes.length === 0) return [];
-    const users = await this.prisma.user.findMany({
+    const found = await this.prisma.user.findMany({
       where: {
         phoneHash: { in: hashes },
         phoneVerified: true,
@@ -187,9 +193,12 @@ class IdentityService {
         profilePictureUrl: true,
       },
     });
-    if (users.length === 0 || callerId == null) {
-      return users.map((user) => ({ user, friendship: null }));
+    if (found.length === 0 || callerId == null) {
+      return found.map((user) => ({ user, friendship: null }));
     }
+    const hidden = await hiddenUserIds(this.prisma, callerId);
+    const users = found.filter((u) => !hidden.has(u.id));
+    if (users.length === 0) return [];
 
     const ids = users.map((u) => u.id);
     const rows = await this.prisma.friendship.findMany({

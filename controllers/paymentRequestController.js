@@ -44,6 +44,7 @@
 
 const logger = require('../src/config/logger');
 const svc = require('../services/paymentRequestService');
+const userBlocks = require('../services/userBlockService');
 
 const {
     normalizeAmount,
@@ -142,6 +143,7 @@ exports.create = async (req, res) => {
                 return fail(res, 403, 'NOT_FRIENDS',
                     'You can only request money from accepted Azaman contacts.');
             }
+            if (await userBlocks.isBlockedBetween(prisma, requesterId, parsed)) return userBlocks.refuse(res);
             recipientId = parsed;
         } else if (recipientUserId !== undefined && recipientUserId !== null &&
                    String(recipientUserId).trim() !== '') {

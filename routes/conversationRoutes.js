@@ -31,6 +31,7 @@ const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 const { carriesSticker, STICKER_REFUSAL } = require('../services/ordinaryChatMessage');
 const { ConversationMoneyService } = require('../services/conversationMoneyService');
+const userBlocks = require('../services/userBlockService');
 const { requireKyc } = require('../middleware/requireKyc');
 const { require2FA } = require('../middleware/require2FA');
 
@@ -172,6 +173,14 @@ router.post('/:conversationId/messages', protectActive, moneySendGate, async (re
             return res.status(400).json({ success: false, ...STICKER_REFUSAL });
         }
 
+        // A plain or encrypted message does not pass a block. Money is checked
+        // by its service, after a repeat of a request that already went through.
+        const other = conv.type === 'PERSONAL' && conv.participants.find(p => p.id !== userId);
+        if (other && (req.body.e2ee || type === 'TEXT' || type === undefined)
+            && await userBlocks.isBlockedBetween(prisma, userId, other.id)) {
+            return userBlocks.refuse(res);
+        }
+
         // ── E2EE message (r40): the server relays an opaque ciphertext
         // envelope and persists NO plaintext (docs/e2ee-protocol.md §8).
         if (req.body.e2ee) {
@@ -301,6 +310,7 @@ router.post('/:conversationId/messages', protectActive, moneySendGate, async (re
 
         res.status(201).json({ success: true, data: _formatMessage(result.message, result.ticket) });
     } catch (err) {
+        if (userBlocks.isCannotContact(err)) return userBlocks.refuse(res);
         logger.error({ err }, '[conversationRoutes] POST message error');
         const status = Number.isInteger(err.status) ? err.status : 400;
         res.status(status).json({ success: false, message: err.message || 'Server error.' });

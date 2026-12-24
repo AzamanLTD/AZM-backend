@@ -4,6 +4,8 @@
 
 'use strict';
 
+const { isBlockedBetween } = require('./userBlockService');
+
 const createHighlight = async (prisma, { userId, title, coverUrl, storyIds }) => {
   if (!title?.trim()) throw new Error('Title is required');
   if (title.length > 50) throw new Error('Title must be 50 characters or less');
@@ -45,7 +47,8 @@ const getHighlight = async (prisma, { highlightId, requesterId }) => {
     where: { id: highlightId },
     include: { items: { orderBy: { addedAt: 'asc' } } },
   });
-  if (!hl) throw new Error('Highlight not found');
+  // Highlights are kept stories: neither side of a block sees the other's.
+  if (!hl || await isBlockedBetween(prisma, requesterId, hl.userId)) throw new Error('Highlight not found');
   return hl;
 };
 

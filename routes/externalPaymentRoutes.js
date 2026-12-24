@@ -42,7 +42,7 @@ router.use(protectActive, (req, res, next) => {
     next();
 });
 
-async function announce(req, record, userId) {
+async function announce(req, record, userId, actorId) {
     const service = req.app.get('notificationService');
     if (!service || !userId) return;
     const body = {
@@ -52,7 +52,7 @@ async function announce(req, record, userId) {
         DISPUTED: 'The recipient disputed the payment. Check the record for details.',
     }[record.status];
     try {
-        await service.sendNotification({ userId, title: 'Payment records', category: 'MONEY',
+        await service.sendNotification({ userId, actorId, title: 'Payment records', category: 'MONEY',
             body, actionPayload: { route: '/payment-requests' } });
     } catch {
         // A delivery error cannot reverse a committed record or invite a repeat upload.
@@ -114,7 +114,7 @@ function handle(fn) {
             if (res.headersSent) return;
             const { notify, quoteRecipient, shopNotice, ...response } = result;
             res.json({ success: true, ...response });
-            if (notify) await announce(req, response.record, notify);
+            if (notify) await announce(req, response.record, notify, user);
             if (quoteRecipient) await announceQuote(req, quoteRecipient);
             if (shopNotice) await announceShop(req, shopNotice, response.record.status);
         } catch (error) {
