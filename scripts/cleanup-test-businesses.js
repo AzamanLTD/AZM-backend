@@ -148,6 +148,8 @@ async function loginAdmin() {
     const resp = await axios.post(BASE_URL + '/auth/login', {
         email: ADMIN_EMAIL,
         password: ADMIN_PASSWORD,
+        // The current code, when this admin has an authenticator switched on.
+        totpToken: process.env.AZM_ADMIN_CODE || undefined,
     });
 
     if (!resp.data || !resp.data.success) {
