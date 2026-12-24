@@ -129,6 +129,8 @@ function handle(fn) {
     };
 }
 
+router.use('/bills', require('./outsidePaymentRoutes'));
+
 router.get('/method', handle(async (db, user) => ({ method: (await store.methodFor(db, user))?.method ?? null })));
 router.delete('/method', handle(async (db, user) => {
     await store.removeMethod(db, user);
@@ -160,6 +162,7 @@ router.post('/:id/review', handle(async (db, user, req) => ({
 })));
 
 const shop = require('../services/shopReceipts');
+const { followReceipt } = require('../services/outsidePayments/orders');
 const receiving = require('../services/receivingAccount');
 const { tellOwner } = require('../services/receivingAccountNotice');
 const { requireOwnerProof } = require('../middleware/requireOwnerProof');
@@ -233,10 +236,13 @@ router.post('/shop/orders/:id/quote/decision',shopRoute((tx,user,req)=>shop.paym
     z.strictObject({version:z.number().int().positive(),decision:z.enum(['ACCEPTED','DECLINED'])}).parse(req.body))));
 router.post('/shop/orders/:id/accept',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'accept',
     z.strictObject({outlet:text(100),amount:text(16)}).parse(req.body))));
-router.post('/shop/orders/:id/proof',uploadReceipt,shopRoute(async (tx,user,req)=>({
-    ...await shop.payment(tx,user,req.params.id,'proof',proof.extend({revision:text(100)}).parse(req.body),req.file),
-    shopNotice:req.params.id,
-})));
+// Proofs and decisions made here are carried over to the common record
+// (services/outsidePayments), where newer apps and portals read them.
+router.post('/shop/orders/:id/proof',uploadReceipt,shopRoute(async (tx,user,req)=>{
+    const result=await shop.payment(tx,user,req.params.id,'proof',proof.extend({revision:text(100)}).parse(req.body),req.file);
+    await followReceipt(tx,req.params.id,{sha256:req.file.sha256});
+    return {...result,shopNotice:req.params.id};
+}));
 router.get('/shop/orders/:id/proof',handle(async (db,user,req,res)=>{
     const file=await db.$transaction(tx=>shop.payment(tx,user,req.params.id,'image'));
     res.set('Content-Security-Policy',"default-src 'none'; sandbox");
@@ -246,6 +252,7 @@ router.get('/shop/orders/:id/proof',handle(async (db,user,req,res)=>{
 router.post('/shop/orders/:id/review',shopRoute(async (tx,user,req)=>{
     const {checkedExternally,...body}=req.body??{};
     const result=await shop.payment(tx,user,req.params.id,'review',{...decision.parse(body),checkedExternally});
+    await followReceipt(tx,req.params.id);
     return {...result,shopNotice:req.params.id};
 }));
 router.get('/shop/orders/:id/history',shopRoute(async (tx,user,req)=>{

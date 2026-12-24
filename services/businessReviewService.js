@@ -17,6 +17,17 @@ const REVIEWABLE_ORDER_STATUS = 'COMPLETED';
 const REVIEWABLE_INVOICE_STATUS = 'PAID';
 const REVIEWABLE_SOURCES_PER_KIND = 20;
 
+// Praise from inside is not a review: neither the owner nor anyone who works
+// there may review a business, whatever they bought. TERMINATED staff are
+// customers again.
+const worksAt = async (prisma, { businessProfileId, userId }) => {
+  const [owned, job] = await Promise.all([
+    prisma.businessProfile.findFirst({ where: { id: businessProfileId, userId }, select: { id: true } }),
+    prisma.businessEmployee.findFirst({ where: { businessProfileId, userId, status: { not: 'TERMINATED' } }, select: { id: true } }),
+  ]);
+  return Boolean(owned || job);
+};
+
 // ── createReview ───────────────────────────────────────────────────────────
 const createReview = async (prisma, {
   businessProfileId, locationId, reviewerId, rating, comment, sourceType, orderId, invoiceId
@@ -50,6 +61,10 @@ const createReview = async (prisma, {
     if (invoice.customerId !== reviewerId) throw new Error('Only the customer can review this invoice.');
   } else {
     throw new Error('Invalid sourceType. Must be ORDER or INVOICE.');
+  }
+
+  if (await worksAt(prisma, { businessProfileId, userId: reviewerId })) {
+    throw new Error('You cannot review a business you own or work at.');
   }
 
   const transactionResult = await prisma.$transaction(async (tx) => {
@@ -178,6 +193,8 @@ const listReviewableSources = async (prisma, { businessProfileId, customerId }) 
   // Prisma drops an undefined filter, which would list other customers' rows.
   if (typeof businessProfileId !== 'string' || !businessProfileId) throw new Error('businessProfileId is required.');
   if (!Number.isInteger(customerId)) throw new Error('customerId is required.');
+
+  if (await worksAt(prisma, { businessProfileId, userId: customerId })) return [];
 
   const mine = { businessProfileId, customerId, review: { is: null } };
   const newest = { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: REVIEWABLE_SOURCES_PER_KIND };

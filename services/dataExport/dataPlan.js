@@ -19,6 +19,8 @@
 // =============================================================================
 'use strict';
 
+const cipher = require('../crypto/fieldCipher');
+
 const PERSON = Object.freeze({ select: { username: true } });
 const BUSINESS = Object.freeze({ select: { businessName: true } });
 const NAMED = Object.freeze({ select: { name: true } });
@@ -61,6 +63,12 @@ function ownTrade(row, userId) {
     const { userId: buyer, vendorId: vendor } = row;
     if (buyer !== userId) return drop(row, 'buyerPaymentDetails', 'proofUrl', 'senderFiatName');
     return vendor === userId ? { ...row } : drop(row, 'vendorPaymentDetails');
+}
+
+/** A sealed value, or null when it was blanked or cannot be opened. */
+function opened(sealed) {
+    const text = sealed ? cipher.tryDecrypt(sealed) : null;
+    return text ? JSON.parse(text) : null;
 }
 
 const MESSAGE = 'content createdAt editedAt mediaUrl mediaType';
@@ -147,6 +155,20 @@ const SECTIONS = Object.freeze([
         }),
     list('orderQuotes', 'ShopOrderQuote', mine('buyer'), 'original total created expiresAt decision decidedAt', { noId: true, with: { order: only('orderRef') } }),
     list('orderReceipts', 'ShopReceipt', mine('buyer'), 'amount created updated', { id: 'orderId', with: { order: only('orderRef') } }),
+    list('paymentsToBusinesses', 'OutsidePayment', mine('payer'), 'kind amount received status test createdAt confirmedAt', {
+        whenPresent: true,
+        with: {
+            profile: BUSINESS,
+            attempts: { ...only('number proof due details status received reason note createdAt reviewedAt'), orderBy: { number: 'asc' } },
+        },
+        // What the person sent, and what the business answered. Both are sealed.
+        shape: ({ attempts, ...row }) => ({
+            ...row,
+            proofs: attempts.map(({ details, note, status, received, reason, reviewedAt, ...sent }) => ({
+                ...sent, details: opened(details), answer: reviewedAt ? { status, received, reason, note: opened(note), at: reviewedAt } : null,
+            })),
+        }),
+    }),
     list('stayBookings', 'Reservation', mine('customerId'),
         `reservationRef status startDatetime endDatetime partySize currency amountGhs depositGhs penaltyAmountGhs amountUsdc depositUsdc
          cancellationPolicy customerNotes cancelReason createdAt confirmedAt checkedInAt checkedOutAt cancelledAt`,

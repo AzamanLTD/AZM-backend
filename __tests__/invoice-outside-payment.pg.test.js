@@ -1,7 +1,7 @@
 /**
  * A shop marks a cedi invoice as paid to it directly, and takes that back, on
  * real PostgreSQL: once whatever the number of requests, with who did it on
- * record, and with no money row anywhere.
+ * record, one line in the shop's own income book, and no money row anywhere.
  */
 const { PrismaClient } = require('@prisma/client');
 
@@ -82,12 +82,16 @@ run('an invoice paid to the shop directly (real PostgreSQL)', () => {
                 select: { availableBalance: true, escrowLockedBalance: true, azmBalance: true, totalVolumeUsdc: true },
             }),
             db.transactionHistory.count(), db.adminProfitLog.count(), db.azmRewardLog.count(),
-            db.businessLedgerEntry.count(), db.journalEntry.count(), db.ledgerTransaction.count(),
+            db.journalEntry.count(), db.ledgerTransaction.count(),
             db.storeRewardEvent.count(), db.customerTrustScore.count(),
         ]);
         const fees = await db.systemProfitFees.findUnique({ where: { id: 1 } });
         return JSON.stringify({ people, counts, fees: fees?.balance ?? null });
     };
+
+    // The shop's own income book. It is what the shop says it took; no money moves.
+    const book = async (sourceId) => (await db.businessLedgerEntry.findMany({ where: { businessProfileId: shop.profile.id }, orderBy: { createdAt: 'asc' } }))
+        .map((e) => { expect(e).toMatchObject({ type: 'INCOME', currency: 'GHS', amount: null, sourceId }); return e.amountGhs.toFixed(2); });
 
     test('thirty requests at once: one mark, one audit row, one notice, no money row', async () => {
         const invoice = await makeInvoice();
@@ -120,6 +124,7 @@ run('an invoice paid to the shop directly (real PostgreSQL)', () => {
             .toEqual([`user_${shop.customer.id}`, `user_${shop.owner.id}`].sort());
         expect(JSON.stringify(sent)).not.toMatch(/usdc/i);
         expect(await moneyState()).toBe(before);
+        expect(await book(invoice.id)).toEqual(['1261.05']);
     });
 
     test('thirty undos at once put it back once; it can then be marked again', async () => {
@@ -137,7 +142,9 @@ run('an invoice paid to the shop directly (real PostgreSQL)', () => {
         expect(sent.filter((s) => s.event).map((s) => s.event).sort())
             .toEqual(['invoice_payment_undone', 'invoice_payment_undone', 'invoice_received']);
         expect(await moneyState()).toBe(before);
+        expect(await book(invoice.id)).toEqual(['1261.05', '-1261.05']);
         expect((await mark(invoice.id, { method: 'CASH' })).body.invoice.paymentMethod).toBe('CASH');
+        expect(await book(invoice.id)).toEqual(['1261.05', '-1261.05', '1261.05']);
     });
 
     test('after 24 hours, or when paid in Azaman, it cannot be undone', async () => {

@@ -13,6 +13,7 @@ const { REFUND_CAUSE, refundsFeeNow } = require('./feeRefundPolicy');
 const { isPaidStay, noShowCutoff } = require('./paidStayPolicy');
 const { bookingTerms, cancellationShareBps } = require('./stayPenaltyTerms');
 const { randomUUID } = require('crypto');
+const { keepsBooking } = require('./outsidePayments/record');
 const {
     _refundBookingEscrowTx,
     _releaseBookingEscrowTx,
@@ -179,6 +180,12 @@ const expirePendingReservation = async (prisma, { reservationId, reason, cutoff 
         if (reservation.status === target) return reservation;
         if (reservation.status !== 'PENDING') {
             throw fail('RESERVATION_NOT_CANCELLABLE', `Reservation is ${reservation.status}, not pending.`);
+        }
+        // The guest says they paid the hotel. The row is held first, so a proof
+        // sent at the same moment is either seen here or comes too late.
+        await tx.$queryRaw`SELECT "id" FROM "Reservation" WHERE "id" = ${reservationId} FOR UPDATE`;
+        if (await keepsBooking(tx, 'STAY', reservationId)) {
+            throw fail('RESERVATION_NOT_CANCELLABLE', 'A payment for this reservation is being checked.');
         }
         const escrow = reservation.escrow;
         if (escrow && CUSTODY_STATES.has(escrow.status)) {

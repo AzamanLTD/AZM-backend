@@ -147,6 +147,9 @@ async function sweepUnpaidOrders(prisma, { notificationService = null, io = null
                         where: { orderId: order.id }, select: { version: true },
                     });
                     if (receipt && receipt.version >= 2) throw new Skip('payment proof submitted');
+                    // A shop with no branch has no ShopReceipt, only this.
+                    const [proof] = await tx.$queryRaw`SELECT id FROM "OutsidePayment" WHERE kind='ORDER' AND "billId"=${order.id}`;
+                    if (proof) throw new Skip('payment proof submitted');
                 }
                 if (order.escrowId) {
                     const claim = await tx.smartEscrow.updateMany({

@@ -63,6 +63,7 @@ and `businessOrder { id, orderRef, status, customer { id, username } }`.
 | `device_scan` | `{ pairingId, label, kind: 'BARCODE'\|'QR', value, staffUserId, staffName, at }` | that portal user's `user_<id>` | the paired phone scanned something; the scan itself is not stored |
 | `shop_order_new` (also `storefront:order:new`) | `{ orderId, orderRef, itemCount, fulfilment, currency, amount }` (cedi amount only; null for a USDC-kept order) | `biz_<bp>_orders` | a customer placed a store order: the staff buzz, sent once any promotion is applied (the amount is what the customer pays) |
 | `shop_order_updated` | `{ orderId, orderRef, fulfilment, stage, stageAt, status, pickupLocked }` | `biz_<bp>_orders` and the customer's `user_<id>` | staff moved the order a step, handed it over, or five wrong pickup codes locked its handover |
+| `outside_payment_updated` | `{ kind, billId, businessId, state, version }` | the payer's and each reviewer's `user_<id>`, `biz_<bp>_orders` | a payment made outside Azaman moved: proof sent, a reminder, confirmed, or a problem. Read `GET /api/external-payments/bills/:kind/:id` again |
 
 Earlier events (`order_*`, `balance_update`, trade, chat, `biz_notification`,
 `transit_booking_update`, ...) are unchanged.

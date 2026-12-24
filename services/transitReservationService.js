@@ -38,6 +38,7 @@
 
 const settings = require('./orderExpirySettingsService');
 const fares = require('./transitFares');
+const proofs = require('./outsidePayments/record');
 const { audit } = require('../utils/audit');
 const logger = require('../src/config/logger');
 
@@ -162,6 +163,19 @@ const shortenHoldsTx = async (tx, { tripId, departureAt, now = Date.now() }) => 
 const confirmReservation = async (prisma, {
     bookingId, businessProfileId, actorUserId, actorName = null, paid, method = null, ipAddress = null, now = new Date(),
 }) => {
+    const how = _paidHow({ bookingId, businessProfileId, actorUserId, paid, method });
+    return prisma.$transaction(async (tx) => {
+        const out = await confirmReservationTx(tx, { bookingId, businessProfileId, actorUserId, actorName, paid, how, ipAddress, now });
+        // The passenger's own proof, when they sent one, is settled by this.
+        if (out.paymentRecorded) {
+            await proofs.settledByHand(tx, 'SEAT', out.booking.id, { reviewer: actorUserId, method: ['CASH', 'BANK'].includes(how) ? how : 'MOMO' });
+        }
+        return out;
+    });
+};
+
+/** What a call to confirm must say, and how the fare was paid. */
+const _paidHow = ({ bookingId, businessProfileId, actorUserId, paid, method }) => {
     if (!bookingId || !businessProfileId || !actorUserId) {
         throw _err('BAD_REQUEST', 'The booking and who is confirming it are required.', 400);
     }
@@ -171,75 +185,78 @@ const confirmReservation = async (prisma, {
     if (paid && !PAID_METHODS.includes(how)) {
         throw _err('METHOD_REQUIRED', `Say how you were paid: ${PAID_METHODS.join(', ')}.`, 400);
     }
-    return prisma.$transaction(async (tx) => {
-        // The booking row is held, so the release, a cancellation and another
-        // confirmation of it run before or after this, never in between.
-        await tx.$executeRaw`SELECT "id" FROM "TransitBooking" WHERE "id" = ${String(bookingId)} FOR UPDATE`;
-        const booking = await tx.transitBooking.findUnique({
-            where: { id: String(bookingId) },
-            include: { trip: { select: { id: true, status: true } } },
-        });
-        if (!booking || booking.businessProfileId !== businessProfileId || !booking.tripId) {
-            throw _err('NOT_FOUND', 'Reservation not found.', 404);
-        }
-        if (booking.customerId === actorUserId) {
-            throw _err('OWN_RESERVATION', 'You cannot confirm your own reservation. Ask someone else at the operator.', 403);
-        }
-        if (booking.escrowId) throw _err('PAID_IN_APP', 'This booking is paid in Azaman, not directly.');
-        const meta = _meta(booking.metadata);
-        if (meta.paidBy === 'CASH') throw _err('COUNTER_TICKET', 'This ticket was sold for cash at the counter.');
-        if (booking.status === 'CANCELLED') {
-            throw _err('RESERVATION_RELEASED', 'These seats were already released. Sell them again from the counter.');
-        }
-        const boarded = BOARDED_STATUSES.includes(booking.status);
-        if (!['PENDING', 'CONFIRMED'].includes(booking.status) && !(boarded && paid)) {
-            throw _err('NOT_CONFIRMABLE', boarded ? 'This passenger has boarded.'
-                : `This booking is ${booking.status.toLowerCase().replace('_', ' ')}.`);
-        }
-        // A trip that ended takes no new seat; a fare for it can still be recorded.
-        if (booking.trip && (boarded ? booking.trip.status === 'CANCELLED' : CLOSED_TRIP_STATUSES.includes(booking.trip.status))) {
-            throw _err('TRIP_CLOSED', `This trip is ${booking.trip.status.toLowerCase()}.`);
-        }
-        const alreadyPaid = !!directPaymentOf(booking);
-        const confirmed = booking.status === 'PENDING';
-        const paymentRecorded = paid && !alreadyPaid;
-        if (!confirmed && !paymentRecorded) {
-            return { booking, confirmed: false, paymentRecorded: false, paidDirect: alreadyPaid };
-        }
-        // A booking with no cedi fare has no known amount: null, never 0.
-        const amountGhs = booking.currency === 'GHS' ? fares.ghsOrNull(booking.amountGhs) : null;
-        const payment = paymentRecorded ? {
-            method: how, by: actorUserId, at: now.toISOString(), amountGhs: amountGhs == null ? null : amountGhs.toFixed(2),
-        } : null;
-        const claim = await tx.transitBooking.updateMany({
-            where: { id: booking.id, businessProfileId, status: booking.status, escrowId: null },
-            data: {
-                ...(confirmed ? { status: 'CONFIRMED' } : {}),
-                metadata: {
-                    ...meta,
-                    ...(confirmed ? { confirmed: { by: actorUserId, at: now.toISOString() } } : {}),
-                    ...(payment ? { directPayment: payment } : {}),
-                },
-            },
-        });
-        if (claim.count !== 1) throw _err('RESERVATION_CHANGED', 'This reservation just changed. Reload and try again.');
-        await audit(tx, {
-            actorId: actorUserId,
-            actorName,
-            action: confirmed ? 'TRANSIT_RESERVATION_CONFIRMED' : 'TRANSIT_DIRECT_PAYMENT_RECORDED',
-            targetType: 'TRANSIT_BOOKING',
-            targetId: booking.id,
-            metadata: {
-                bookingRef: booking.bookingRef, businessProfileId, tripId: booking.tripId,
-                from: booking.status, to: confirmed ? 'CONFIRMED' : booking.status, directPayment: payment,
-            },
-            ipAddress,
-        }, { throwOnError: true });
-        return {
-            booking: await tx.transitBooking.findUnique({ where: { id: booking.id } }),
-            confirmed, paymentRecorded, paidDirect: paid || alreadyPaid,
-        };
+    return how;
+};
+
+/** The same, inside the caller's transaction. `how` is one of PAID_METHODS, or null when unpaid. */
+const confirmReservationTx = async (tx, { bookingId, businessProfileId, actorUserId, actorName, paid, how, ipAddress, now }) => {
+    // The booking row is held, so the release, a cancellation and another
+    // confirmation of it run before or after this, never in between.
+    await tx.$executeRaw`SELECT "id" FROM "TransitBooking" WHERE "id" = ${String(bookingId)} FOR UPDATE`;
+    const booking = await tx.transitBooking.findUnique({
+        where: { id: String(bookingId) },
+        include: { trip: { select: { id: true, status: true } } },
     });
+    if (!booking || booking.businessProfileId !== businessProfileId || !booking.tripId) {
+        throw _err('NOT_FOUND', 'Reservation not found.', 404);
+    }
+    if (booking.customerId === actorUserId) {
+        throw _err('OWN_RESERVATION', 'You cannot confirm your own reservation. Ask someone else at the operator.', 403);
+    }
+    if (booking.escrowId) throw _err('PAID_IN_APP', 'This booking is paid in Azaman, not directly.');
+    const meta = _meta(booking.metadata);
+    if (meta.paidBy === 'CASH') throw _err('COUNTER_TICKET', 'This ticket was sold for cash at the counter.');
+    if (booking.status === 'CANCELLED') {
+        throw _err('RESERVATION_RELEASED', 'These seats were already released. Sell them again from the counter.');
+    }
+    const boarded = BOARDED_STATUSES.includes(booking.status);
+    if (!['PENDING', 'CONFIRMED'].includes(booking.status) && !(boarded && paid)) {
+        throw _err('NOT_CONFIRMABLE', boarded ? 'This passenger has boarded.'
+            : `This booking is ${booking.status.toLowerCase().replace('_', ' ')}.`);
+    }
+    // A trip that ended takes no new seat; a fare for it can still be recorded.
+    if (booking.trip && (boarded ? booking.trip.status === 'CANCELLED' : CLOSED_TRIP_STATUSES.includes(booking.trip.status))) {
+        throw _err('TRIP_CLOSED', `This trip is ${booking.trip.status.toLowerCase()}.`);
+    }
+    const alreadyPaid = !!directPaymentOf(booking);
+    const confirmed = booking.status === 'PENDING';
+    const paymentRecorded = paid && !alreadyPaid;
+    if (!confirmed && !paymentRecorded) {
+        return { booking, confirmed: false, paymentRecorded: false, paidDirect: alreadyPaid };
+    }
+    // A booking with no cedi fare has no known amount: null, never 0.
+    const amountGhs = booking.currency === 'GHS' ? fares.ghsOrNull(booking.amountGhs) : null;
+    const payment = paymentRecorded ? {
+        method: how, by: actorUserId, at: now.toISOString(), amountGhs: amountGhs == null ? null : amountGhs.toFixed(2),
+    } : null;
+    const claim = await tx.transitBooking.updateMany({
+        where: { id: booking.id, businessProfileId, status: booking.status, escrowId: null },
+        data: {
+            ...(confirmed ? { status: 'CONFIRMED' } : {}),
+            metadata: {
+                ...meta,
+                ...(confirmed ? { confirmed: { by: actorUserId, at: now.toISOString() } } : {}),
+                ...(payment ? { directPayment: payment } : {}),
+            },
+        },
+    });
+    if (claim.count !== 1) throw _err('RESERVATION_CHANGED', 'This reservation just changed. Reload and try again.');
+    await audit(tx, {
+        actorId: actorUserId,
+        actorName,
+        action: confirmed ? 'TRANSIT_RESERVATION_CONFIRMED' : 'TRANSIT_DIRECT_PAYMENT_RECORDED',
+        targetType: 'TRANSIT_BOOKING',
+        targetId: booking.id,
+        metadata: {
+            bookingRef: booking.bookingRef, businessProfileId, tripId: booking.tripId,
+            from: booking.status, to: confirmed ? 'CONFIRMED' : booking.status, directPayment: payment,
+        },
+        ipAddress,
+    }, { throwOnError: true });
+    return {
+        booking: await tx.transitBooking.findUnique({ where: { id: booking.id } }),
+        confirmed, paymentRecorded, paidDirect: paid || alreadyPaid,
+    };
 };
 
 /**
@@ -270,6 +287,8 @@ const releaseReservation = async (prisma, { bookingId, businessProfileId, actorU
             const now = await tx.transitBooking.findUnique({ where: { id: booking.id }, select: { escrowId: true, metadata: true } });
             if (now.escrowId) throw _err('PAID_IN_APP', 'This booking is paid in Azaman, not directly.');
             if (directPaymentOf(now)) throw _err('PAID_DIRECT', 'You recorded a payment for these seats. The owner can cancel the booking.');
+            const proof = await proofs.find(tx, 'SEAT', booking.id);
+            if (proof?.status === proofs.WAITING) throw _err('PAYMENT_BEING_CHECKED', 'The passenger says they have paid. Check that payment first.');
             await audit(tx, {
                 actorId: actorUserId,
                 actorName,
@@ -470,6 +489,6 @@ const warnBeforeRelease = async (prisma, { notify = null, now = Date.now() } = {
 module.exports = {
     LATE_HOLD_MINUTES, MIN_HOLD_MINUTES, MAX_RELEASED_PER_TRIP, WARN_BEFORE_MINUTES, PAID_METHODS, PASSENGER_LINK,
     directPaymentOf, heldUntil, reservationTerms, assertMayReserveTx, shortenHoldsTx,
-    confirmReservation, releaseReservation, listReservations,
+    confirmReservation, confirmReservationTx, releaseReservation, listReservations,
     tellOperatorReserved, tellPassengerConfirmed, tellPassengerDeclined, warnBeforeRelease,
 };
