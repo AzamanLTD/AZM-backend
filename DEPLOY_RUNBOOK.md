@@ -286,7 +286,15 @@ quoted without saying which convention it uses is ambiguous — say which.
    no other step applies (13 to 24 Dec 2026 and one from October). Each migration
    is one transaction and is skipped when it is already there. A new migration
    goes in its list, or in another installer; a test refuses one that is in
-   neither.
+   neither. The latest, `20261224120000_chat_send_once`, adds a nullable
+   `sendOnceId` and a unique index to `Message`, `DirectMessage`,
+   `TicketMessage` and `GroupMessage`, so a message sent again after a lost
+   answer is stored once. It must be in place before the new server starts: the
+   server reads the column. Nothing is backfilled. Messages already stored keep
+   an empty `sendOnceId`, which the index never compares, so old duplicates
+   cannot stop it. New messages wait while each index is built, and the step
+   gives up after five seconds if a table is busy; run it again then. The older
+   server keeps working with the column there, so a rollback leaves it alone.
 7. `infra/install-provider-observation-claim.js` (step 40) — creates
    `ProviderObservationClaim` and backfills it, so it must follow step 12.
 8. `infra/install-app-unlock-totp-claim.js` (step 41).

@@ -19,7 +19,10 @@ const { sendPushNotification } = require('../utils/firebaseService');
 const { mutedUserIds } = require('./chatPreferenceService');
 const userBlocks = require('./userBlockService');
 const { ordinaryType, checkOrdinaryMessage } = require('./ordinaryChatMessage');
+const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 const crypto = require('crypto');
+
+const WITH_SENDER = { sender: { select: { id: true, username: true, profilePictureUrl: true } } };
 
 class FriendSocketService {
     constructor(io, prisma) {
@@ -133,6 +136,10 @@ class FriendSocketService {
                     return;
                 }
 
+                // This older event calls the localId `tempId`. It was never
+                // stored, so one that cannot be used is left out, not refused.
+                const { localId } = readLocalId(tempId);
+
                 const parsedSenderId = parseInt(senderId);
 
                 // Verify friendship
@@ -142,18 +149,33 @@ class FriendSocketService {
                 });
 
                 if (!friendship || friendship.status !== 'ACCEPTED') {
-                    socket.emit('friend_chat_error', { reason: 'invalid_friendship' });
+                    socket.emit('friend_chat_error', { reason: 'invalid_friendship', tempId });
                     return;
                 }
 
                 if (friendship.requesterId !== parsedSenderId && friendship.addresseeId !== parsedSenderId) {
-                    socket.emit('friend_chat_error', { reason: 'not_participant' });
+                    socket.emit('friend_chat_error', { reason: 'not_participant', tempId });
                     return;
                 }
 
                 const receiverId = friendship.requesterId === parsedSenderId
                     ? friendship.addresseeId
                     : friendship.requesterId;
+
+                // Tells the sender the message is stored. A repeated send gets
+                // the first message's answer and goes no further.
+                const acknowledge = (stored) => socket.emit('friend_message_saved', {
+                    id: stored.id,
+                    tempId: tempId || null,
+                    friendshipId,
+                    createdAt: stored.createdAt
+                });
+                const once = { scope: { friendshipId, senderId: parsedSenderId }, localId, include: WITH_SENDER };
+                const sent = await findSent(this.prisma.directMessage, once);
+                if (sent) {
+                    acknowledge(sent);
+                    return;
+                }
 
                 if (await userBlocks.isBlockedBetween(this.prisma, parsedSenderId, receiverId)) {
                     socket.emit('friend_message_error', userBlocks.socketRefusal({ tempId: tempId || null }));
@@ -165,20 +187,20 @@ class FriendSocketService {
                     ? new Date(Date.now() + disappearAfterSeconds * 1000)
                     : null;
 
-                const message = await this.prisma.directMessage.create({
+                const { message, repeated } = await createOnce(this.prisma.directMessage, {
+                    ...once,
                     data: {
-                        friendshipId,
-                        senderId: parsedSenderId,
                         receiverId,
                         content: content.trim(),
                         messageType: finalType,
                         disappearAfterSeconds: disappearAfterSeconds || null,
                         expiresAt,
-                    },
-                    include: {
-                        sender: { select: { id: true, username: true, profilePictureUrl: true } }
                     }
                 });
+                if (repeated) {
+                    acknowledge(message);
+                    return;
+                }
 
                 // Update friendship timestamp
                 await this.prisma.friendship.update({
@@ -197,6 +219,7 @@ class FriendSocketService {
                     metadata: message.metadata,
                     isRead: false,
                     createdAt: message.createdAt,
+                    localId: message.localId,
                     tempId: tempId || null,
                     disappearAfterSeconds: disappearAfterSeconds || null,
                     expiresAt: expiresAt,
@@ -210,12 +233,7 @@ class FriendSocketService {
                 this.io.to(`user_${receiverId}`).emit('friend_message', payload);
 
                 // Sender acknowledgment
-                socket.emit('friend_message_saved', {
-                    id: message.id,
-                    tempId: tempId || null,
-                    friendshipId,
-                    createdAt: message.createdAt
-                });
+                acknowledge(message);
 
 
                 // FCM push if offline
@@ -270,6 +288,11 @@ class FriendSocketService {
                 const senderId = authedId;
                 if (!friendshipId || !senderId) return;
 
+                const key = readLocalId(localId);
+                if (!key.ok) {
+                    return socket.emit('message_error', { reason: LOCAL_ID_REFUSAL.code, localId });
+                }
+
                 // The app names the type `messageType` here; older clients say `type`.
                 const checked = checkOrdinaryMessage({ type: type || messageType, content, mediaUrl, stickerAssetPath });
                 if (!checked.ok) {
@@ -280,17 +303,51 @@ class FriendSocketService {
                     where: { id: friendshipId },
                     include: { requester: true, addressee: true }
                 });
-                if (!friendship) return socket.emit('friend_error', { reason: 'not_found' });
+                if (!friendship) return socket.emit('friend_error', { reason: 'not_found', localId });
                 if (friendship.status !== 'ACCEPTED') {
-                    return socket.emit('friend_error', { reason: 'not_friends' });
+                    return socket.emit('friend_error', { reason: 'not_friends', localId });
                 }
                 // Only the two friends write in their chat.
                 if (friendship.requesterId !== parseInt(senderId) && friendship.addresseeId !== parseInt(senderId)) {
-                    return socket.emit('friend_error', { reason: 'not_participant' });
+                    return socket.emit('friend_error', { reason: 'not_participant', localId });
                 }
 
                 const receiverId = friendship.requesterId === parseInt(senderId)
                     ? friendship.addresseeId : friendship.requesterId;
+
+                // Read from the stored row, so a repeated send is answered with
+                // the first message in the same shape.
+                const payloadOf = (stored) => ({
+                    id: stored.id, localId: stored.localId,
+                    friendshipId, senderId: parseInt(senderId),
+                    senderUsername: stored.sender?.username,
+                    senderAvatar: stored.sender?.profilePictureUrl,
+                    messageType: stored.messageType, content: stored.content,
+                    createdAt: stored.createdAt, status: 'sent',
+                    replyToId: stored.replyToId, replyToText: stored.replyToText,
+                    replyToSenderName: stored.replyToSenderName,
+                    mediaUrl: stored.mediaUrl, mediaType: stored.mediaType,
+                    mediaMimeType: stored.mediaMimeType, mediaSize: stored.mediaSize,
+                    mediaDuration: stored.mediaDuration,
+                    mediaWaveformPeaks: stored.mediaWaveformPeaks, linkPreview: stored.linkPreview,
+                    mediaWidth: stored.metadata?.media?.width ?? null,
+                    mediaHeight: stored.metadata?.media?.height ?? null,
+                    stickerAssetPath: stored.stickerAssetPath, stickerIsAnimated: stored.stickerIsAnimated,
+                });
+                const acknowledge = (stored) => socket.emit('message_ack', {
+                    localId, id: stored.id, status: 'sent', createdAt: stored.createdAt
+                });
+                // A repeat is answered on the connection that sent it, nowhere else.
+                const answerRepeat = (stored) => {
+                    acknowledge(stored);
+                    if (!stored.deletedAt) socket.emit('new_friend_message', payloadOf(stored));
+                };
+
+                const once = {
+                    scope: { friendshipId, senderId: parseInt(senderId) }, localId: key.localId, include: WITH_SENDER
+                };
+                const sent = await findSent(this.prisma.directMessage, once);
+                if (sent) return answerRepeat(sent);
 
                 if (await userBlocks.isBlockedBetween(this.prisma, senderId, receiverId)) {
                     return socket.emit('message_error', userBlocks.socketRefusal({ localId }));
@@ -301,14 +358,13 @@ class FriendSocketService {
                     : null;
 
                 const mediaDims = readMediaDimensions(mediaWidth, mediaHeight);
-                const message = await this.prisma.directMessage.create({
+                const { message, repeated } = await createOnce(this.prisma.directMessage, {
+                    ...once,
                     data: {
-                        friendshipId,
-                        senderId: parseInt(senderId),
                         receiverId,
                         content: content || '',
                         messageType: checked.type,
-                        localId: localId || crypto.randomUUID(),
+                        localId: crypto.randomUUID(), // the client's own takes its place
                         status: 'sent',
                         replyToId: replyToId || null,
                         replyToText: replyToText || null,
@@ -323,28 +379,12 @@ class FriendSocketService {
                         stickerIsAnimated: stickerIsAnimated === true ? true : null,
                         disappearAfterSeconds: disappearAfterSeconds || null,
                         expiresAt,
-                    },
-                    include: { sender: { select: { id: true, username: true, profilePictureUrl: true } } }
+                    }
                 });
+                if (repeated) return answerRepeat(message);
 
-                socket.emit('message_ack', {
-                    localId, id: message.id, status: 'sent', createdAt: message.createdAt
-                });
-
-                const payload = {
-                    id: message.id, localId: message.localId,
-                    friendshipId, senderId: parseInt(senderId),
-                    senderUsername: message.sender?.username,
-                    senderAvatar: message.sender?.profilePictureUrl,
-                    messageType: message.messageType, content: message.content,
-                    createdAt: message.createdAt, status: 'sent',
-                    replyToId, replyToText, replyToSenderName,
-                    mediaUrl, mediaType, mediaMimeType, mediaSize,
-                    mediaDuration, mediaWaveformPeaks, linkPreview,
-                    mediaWidth: mediaDims ? mediaDims.width : null,
-                    mediaHeight: mediaDims ? mediaDims.height : null,
-                    stickerAssetPath, stickerIsAnimated,
-                };
+                acknowledge(message);
+                const payload = payloadOf(message);
 
                 this.io.to(`friend_chat_${friendshipId}`).emit('new_friend_message', payload);
 

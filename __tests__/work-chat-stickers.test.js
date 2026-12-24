@@ -64,9 +64,9 @@ function fakePrisma(convType = 'TRADE') {
     const trade = { id: 7, userId: ME, vendorId: PEER };
     return {
         created,
-        message: { create },
-        directMessage: { create },
-        groupMessage: { create },
+        message: { create, findFirst: async () => null },
+        directMessage: { create, findFirst: async () => null },
+        groupMessage: { create, findFirst: async () => null },
         ticketMessage: { create },
         businessTeamMessage: { create },
         trade: { findUnique: async () => trade },

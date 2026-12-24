@@ -38,6 +38,7 @@ const logger = require('../config/logger');
 const { ordinaryType, carriesSticker, knownSticker, STICKER_REFUSAL } = require('../../services/ordinaryChatMessage');
 const { createSocketAuthMiddleware } = require('./socketAuth');
 const userBlocks = require('../../services/userBlockService');
+const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../../services/chat/sendOnce');
 
 // The HTTP server is shared with Socket.IO, and Node hands every upgrade to
 // both. The stock server answers 400 to a path that is not its own, which broke
@@ -230,9 +231,17 @@ function createWsBridge(server, deps) {
                 switch (type) {
                     // ── message:send → persist + broadcast ──
                     case 'message:send': {
-                        const { conversationId, text, messageType, replyTo, tempId } = payload || {};
+                        const { conversationId, text, messageType, replyTo } = payload || {};
+                        // This client calls the localId `tempId`.
+                        const tempId = payload?.tempId ?? payload?.localId;
                         const sticker = carriesSticker(payload);
                         if (!conversationId || (!text && !sticker)) return;
+
+                        const key = readLocalId(tempId);
+                        if (!key.ok) {
+                            ws.send(JSON.stringify({ type: 'error', payload: { ...LOCAL_ID_REFUSAL, tempId } }));
+                            return;
+                        }
 
                         // Resolve the conversation to find the other participant
                         const conv = await prisma.conversation.findUnique({
@@ -271,6 +280,28 @@ function createWsBridge(server, deps) {
                             return;
                         }
 
+                        // Tells the sender the message is stored. A repeated send
+                        // gets the first message's answer and goes no further.
+                        const acknowledge = (stored) => ws.send(JSON.stringify({
+                            type: 'message:ack',
+                            payload: {
+                                localId: tempId,
+                                id: stored.id,
+                                conversationId,
+                                createdAt: stored.createdAt,
+                                status: 'sent'
+                            }
+                        }));
+                        const once = {
+                            scope: { conversationId, senderId: parseInt(userId) }, localId: key.localId,
+                            include: { sender: { select: { id: true, username: true } } }
+                        };
+                        const sent = await findSent(prisma.message, once);
+                        if (sent) {
+                            acknowledge(sent);
+                            return;
+                        }
+
                         const other = conv.type === 'PERSONAL' && conv.participants.find(p => p.id !== parseInt(userId));
                         if (other && await userBlocks.isBlockedBetween(prisma, userId, other.id)) {
                             ws.send(JSON.stringify({
@@ -280,30 +311,20 @@ function createWsBridge(server, deps) {
                             return;
                         }
 
-                        const message = await prisma.message.create({
+                        const { message, repeated } = await createOnce(prisma.message, {
+                            ...once,
                             data: {
-                                conversationId,
-                                senderId: parseInt(userId),
                                 messageType: storedType,
                                 content: text,
-                                localId: tempId || crypto.randomUUID(),
+                                localId: crypto.randomUUID(), // the client's own takes its place
                                 status: 'sent',
                                 replyToId: replyTo || null,
-                            },
-                            include: { sender: { select: { id: true, username: true } } }
+                            }
                         });
 
                         // ACK the sender
-                        ws.send(JSON.stringify({
-                            type: 'message:ack',
-                            payload: {
-                                localId: tempId,
-                                id: message.id,
-                                conversationId,
-                                createdAt: message.createdAt,
-                                status: 'sent'
-                            }
-                        }));
+                        acknowledge(message);
+                        if (repeated) return;
 
                         // Build the message payload for the other participant(s)
                         const msgPayload = {

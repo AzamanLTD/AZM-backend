@@ -1374,6 +1374,9 @@ model Message {
 
   // Premium chat fields (Telegram-inspired)
   localId           String?
+  // The localId again, only on messages written since a repeated send returns the
+  // first (services/chat/sendOnce.js): older rows may repeat a localId.
+  sendOnceId        String?
   status            String    @default("sent")
   editedAt          DateTime?
   editedContent     String?
@@ -1409,6 +1412,7 @@ model Message {
   // Phase I: powers cursor pagination on GET /api/chat/:tradeId
   // (filter conversationId, order createdAt desc).
   @@index([conversationId, createdAt(sort: Desc)])
+  @@unique([conversationId, senderId, sendOnceId])
   @@index([localId])
   @@index([expiresAt])
 }
@@ -2353,6 +2357,9 @@ model DirectMessage {
 
   // Premium chat fields (Telegram-inspired)
   localId           String?
+  // The localId again, only on messages written since a repeated send returns the
+  // first (services/chat/sendOnce.js): older rows may repeat a localId.
+  sendOnceId        String?
   status            String    @default("sent")
   editedAt          DateTime?
   editedContent     String?
@@ -2393,6 +2400,7 @@ model DirectMessage {
   // Phase I: powers cursor pagination on GET /api/friends/chat/:friendshipId
   // (filter friendshipId, order createdAt desc).
   @@index([friendshipId, createdAt(sort: Desc)])
+  @@unique([friendshipId, senderId, sendOnceId])
   @@index([localId])
   @@index([expiresAt])
 }
@@ -2871,6 +2879,9 @@ model TicketMessage {
 
   // Premium chat fields (Telegram-inspired)
   localId       String?
+  // The localId again, only on messages written since a repeated send returns the
+  // first (services/chat/sendOnce.js): older rows may repeat a localId.
+  sendOnceId    String?
   status        String    @default("sent")
   editedAt      DateTime?
   editedContent String?
@@ -2890,6 +2901,7 @@ model TicketMessage {
   @@index([ticketId])
   @@index([senderId])
   @@index([ticketId, createdAt(sort: Desc)])
+  @@unique([ticketId, senderId, sendOnceId])
   @@index([localId])
 }
 
@@ -4679,6 +4691,9 @@ model GroupMessage {
 
   // Premium chat fields (Telegram-inspired)
   localId       String?
+  // The localId again, only on messages written since a repeated send returns the
+  // first (services/chat/sendOnce.js): older rows may repeat a localId.
+  sendOnceId    String?
   status        String    @default("sent")
   editedAt      DateTime?
   editedContent String?
@@ -4712,6 +4727,7 @@ model GroupMessage {
   @@index([groupId, createdAt(sort: Desc)])
   @@index([senderId])
   @@index([groupId, type])
+  @@unique([groupId, senderId, sendOnceId])
   @@index([localId])
   @@index([expiresAt])
 }

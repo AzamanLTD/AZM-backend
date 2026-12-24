@@ -16,6 +16,7 @@ const logger = require('../src/config/logger');
 const { Prisma } = require('@prisma/client');
 const chatPreferenceService = require('./chatPreferenceService');
 const { checkOrdinaryMessage } = require('./ordinaryChatMessage');
+const { findSent, createOnce } = require('./chat/sendOnce');
 const { pushGroupMessage } = require('./chatOfflinePush');
 const { withOwnStars } = require('./messageStarService');
 const { evictFromGroupRoom } = require('../src/sockets/groupRoom');
@@ -265,7 +266,8 @@ class GroupChatService {
 
     // An ordinary message a member writes. System and Susu cards are written by
     // the server (_systemMessage and the Susu services), never through here.
-    async sendMessage({ groupId, senderId, type, content, media, replyToId, replyToText, replyToSenderName, stickerAssetPath, stickerIsAnimated }) {
+    // Sending a localId again returns the first message and tells nobody.
+    async sendMessage({ groupId, senderId, localId = null, type, content, media, replyToId, replyToText, replyToSenderName, stickerAssetPath, stickerIsAnimated }) {
         // Validate sender is an active member
         const member = await this.prisma.groupMember.findUnique({
             where: { groupId_userId: { groupId, userId: senderId } },
@@ -275,9 +277,14 @@ class GroupChatService {
         const checked = checkOrdinaryMessage({ type, content, mediaUrl: media?.url, stickerAssetPath });
         if (!checked.ok) throw Object.assign(new Error(checked.message), { refusalCode: checked.code });
 
+        const once = {
+            scope: { groupId, senderId }, localId,
+            include: { sender: { select: { id: true, username: true, profilePictureUrl: true } } },
+        };
+        const sent = await findSent(this.prisma.groupMessage, once);
+        if (sent) return sent;
+
         const data = {
-            groupId,
-            senderId,
             type: checked.type,
             content: content ?? null,
         };
@@ -304,12 +311,8 @@ class GroupChatService {
             data.stickerIsAnimated = stickerIsAnimated === true ? true : null;
         }
 
-        const msg = await this.prisma.groupMessage.create({
-            data,
-            include: {
-                sender: { select: { id: true, username: true, profilePictureUrl: true } },
-            },
-        });
+        const { message: msg, repeated } = await createOnce(this.prisma.groupMessage, { ...once, data });
+        if (repeated) return msg;
 
         // Update group updatedAt for ordering
         await this.prisma.groupChat.update({
