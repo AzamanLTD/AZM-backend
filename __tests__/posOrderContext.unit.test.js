@@ -11,7 +11,7 @@ const { PosOrderService } = require('../services/businessOS/posOrderService');
 describe('PosOrderService location/table/product boundaries', () => {
     function tx(overrides = {}) {
         return {
-            businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn() },
+            businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null), create: jest.fn() },
             businessLocation: { findFirst: jest.fn().mockResolvedValue({ id: 'loc-1' }) },
             businessTable: { findFirst: jest.fn().mockResolvedValue({ id: 'table-1' }) },
             businessProduct: {
@@ -41,7 +41,7 @@ describe('PosOrderService location/table/product boundaries', () => {
         $queryRawUnsafe: jest.fn().mockResolvedValue([{ n: 4 }]),
 
         globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
-        businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+        businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
         $transaction: jest.fn(async (fn) => fn(transaction)),
     });
 
@@ -118,7 +118,7 @@ describe('PosOrderService location/table/product boundaries', () => {
         // could put a purchase into anyone's order history, or onto a review.
         for (const customerId of ['42', 999]) {
             const transaction = tx({
-                businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
+                businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
             });
             const prisma = openTill(transaction);
             // eslint-disable-next-line no-await-in-loop
@@ -135,7 +135,7 @@ describe('PosOrderService location/table/product boundaries', () => {
 
     test('a walk-in sale is recorded against no one, not the cashier who rang it up', async () => {
         const walkIn = tx({
-            businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-2' }) },
+            businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-2' }) },
         });
         await new PosOrderService(openTill(walkIn)).createOrder({
             businessProfileId: 'biz-1', actorId: 1, items: [{ productId: 'prod-1', quantity: 1 }],
