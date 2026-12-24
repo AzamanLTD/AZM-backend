@@ -50,6 +50,10 @@
 //      banner flag (2026-12-07, services/marketplace/featuredBusiness).
 //      Additive; every existing business starts not featured. Same DDL as
 //      prisma/migrations/20261207120000_business_profile_featured.
+//   7. Subcategories to browse by (24 Dec 2026): BusinessProduct."subcategory"
+//      and the browse columns of CatalogSectionTaxonomy
+//      (infra/lib/subcategoryDdl.js). A product's subcategory is never filled
+//      in here: the shop chooses it.
 //
 // Idempotent: safe to re-run on every deploy. CI runs this installer after
 // `db push` (probes no-op); the production release chain runs it standalone.
@@ -85,20 +89,10 @@ const logger = require('../src/config/logger');
 
 const prisma = new PrismaClient();
 
-// Canonical taxonomy rows (§4, D-2). `applicableCategories` uses the wire
-// values of BusinessCategory; empty = every category.
-const TAXONOMY_ROWS = [
-  { id: 'MEALS',        label: 'Main dishes',    description: 'Main-course food items',            applicableCategories: ['FOOD_BEVERAGE'], displayOrder: 10 },
-  { id: 'STARTERS',     label: 'Starters',       description: 'Appetizers and small plates',        applicableCategories: ['FOOD_BEVERAGE'], displayOrder: 20 },
-  { id: 'SIDES',        label: 'Sides & extras', description: 'Accompaniments and add-on plates',   applicableCategories: ['FOOD_BEVERAGE'], displayOrder: 30 },
-  { id: 'DRINKS',       label: 'Drinks',         description: 'Beverages',                           applicableCategories: ['FOOD_BEVERAGE'], displayOrder: 40 },
-  { id: 'DESSERTS',     label: 'Desserts',       description: 'Sweets and desserts',                 applicableCategories: ['FOOD_BEVERAGE'], displayOrder: 50 },
-  { id: 'ROOMS',        label: 'Rooms',          description: 'Bookable accommodation',              applicableCategories: ['HOSPITALITY'],   displayOrder: 60 },
-  { id: 'RIDES',        label: 'Rides',           description: 'Transit trips and seats',            applicableCategories: ['LOGISTICS'],     displayOrder: 70 },
-  { id: 'RETAIL_ITEMS', label: 'Retail items',   description: 'Physical retail products',            applicableCategories: ['RETAIL'],       displayOrder: 80 },
-  { id: 'SERVICES',     label: 'Services',        description: 'Bookable services',                   applicableCategories: [],               displayOrder: 90 },
-  { id: 'UNMAPPED',     label: 'Uncategorized',  description: 'Section not yet mapped to a chip — items stay in the general feed', applicableCategories: [], displayOrder: 999 },
-];
+// Canonical taxonomy rows (§4, D-2) and the subcategories people browse by:
+// infra/lib/taxonomyRows.js.
+const { TAXONOMY_ROWS, ensureTaxonomyRows } = require('./lib/taxonomyRows');
+const { SUBCATEGORY_DDL } = require('./lib/subcategoryDdl');
 
 // D-2 deterministic normalized-name mapping. Normalization: lowercase,
 // trim, collapse internal whitespace. Portal owner overrides are written
@@ -167,6 +161,10 @@ const STATEMENTS = [
      ADD COLUMN IF NOT EXISTS "isFeatured" BOOLEAN NOT NULL DEFAULT false;`,
   `ALTER TABLE "BusinessProfile"
      ADD COLUMN IF NOT EXISTS "featuredUntil" TIMESTAMP(3);`,
+
+  // 7. The product's own subcategory, and the browse columns of the taxonomy
+  // table (created above).
+  ...SUBCATEGORY_DDL,
 ];
 
 // Discovery indexes (§3.3) — built CONCURRENTLY (no write-blocking lock), so
@@ -244,19 +242,7 @@ async function installMarketplaceDiscoveryOverlay(prisma) {
   // 3b. Seed/refresh the canonical taxonomy rows — upsert so label/description
   // metadata can evolve in future releases without orphaning consumed ids.
   // The `id` values are wire values consumed by clients and are stable.
-  for (const row of TAXONOMY_ROWS) {
-    await prisma.catalogSectionTaxonomy.upsert({
-      where: { id: row.id },
-      update: {
-        label: row.label,
-        description: row.description,
-        applicableCategories: row.applicableCategories,
-        displayOrder: row.displayOrder,
-        isActive: true,
-      },
-      create: { ...row },
-    });
-  }
+  await ensureTaxonomyRows(prisma);
 
   // 4. D-2 backfill: normalized-name match, only on rows still at the seeded
   // default. Verified-active mapping-table vocabulary only (NAME_TO_TAXONOMY

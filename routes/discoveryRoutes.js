@@ -25,6 +25,7 @@
 const express = require('express');
 const logger = require('../src/config/logger');
 const discoveryService = require('../services/marketplace/discoveryService');
+const { browseSubcategories } = require('../services/marketplace/browseSubcategories');
 
 const router = express.Router();
 
@@ -58,5 +59,32 @@ router.get('/items', async (req, res) => {
         return res.status(500).json({ success: false, message: 'Internal server error' });
     }
 });
+
+// ─── Browsing things across shops ────────────────────────────────────────────
+// Behind the same switch, readable without signing in.
+//
+//   GET /subcategories        ?category=      (services/marketplace/browseSubcategories.js)
+//
+// 422 names the parameter that is wrong (`field`); 404 is an unknown thing.
+
+const whenEnabled = (req, res, next) => (discoveryEnabled()
+    ? next() : res.status(404).json({ success: false, message: 'Not found' }));
+
+const answer = (read) => async (req, res) => {
+    try {
+        const result = await read(req.app.get('prisma'), req);
+        if (!result) return res.status(404).json({ success: false, code: 'ITEM_NOT_FOUND', message: 'This item is no longer here.' });
+        return res.status(200).json({ success: true, ...result });
+    } catch (err) {
+        if (err instanceof discoveryService.DiscoveryParamError) {
+            return res.status(422).json({ success: false, message: err.message, field: err.field });
+        }
+        logger.error({ err }, `[discovery${req.route.path}] error`);
+        return res.status(500).json({ success: false, message: 'Internal server error' });
+    }
+};
+
+router.get('/subcategories', whenEnabled, answer(async (prisma, req) => (
+    { categories: await browseSubcategories(prisma, req.query) })));
 
 module.exports = router;

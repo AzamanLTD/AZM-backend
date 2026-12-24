@@ -22,6 +22,7 @@
 const priceService = require('./businessPriceService');
 const { Prisma } = require('@prisma/client');
 const { cleanImageUrls, cleanProductMedia, storedPictureUrls } = require('./productMedia');
+const { checkSubcategory } = require('./marketplace/productSubcategoryService');
 
 const VALID_CATEGORIES = new Set([
     'FREELANCE_SERVICES', 'RETAIL', 'FOOD_BEVERAGE', 'TECHNOLOGY', 'REAL_ESTATE',
@@ -180,7 +181,7 @@ const UPDATABLE_FIELDS = new Set([
     'name', 'description', 'priceUsdc', 'imageUrls', 'category', 'isActive',
     'catalogSectionId', 'tags', 'calorieCount', 'preparationMins', 'variants',
     'modifierGroups', 'locationId', 'deliveryTerms', 'estimatedDelivery', 'isAvailable',
-    'media',
+    'media', 'subcategory',
 ]);
 
 // arm runs from the shoulder point over the bent elbow to the wrist; shoulder
@@ -416,7 +417,7 @@ const createProduct = async (prisma, {
     businessProfileId, name, description, priceUsdc, priceGhs, priceActor, imageUrls, category,
     catalogSectionId, tags, calorieCount, preparationMins, variants,
     modifierGroups, locationId, deliveryTerms, estimatedDelivery, isAvailable,
-    media,
+    media, subcategory,
 }) => {
     if (!businessProfileId) throw new Error('businessProfileId is required.');
     const hasGhs = priceGhs !== undefined && priceGhs !== null && priceGhs !== '';
@@ -427,7 +428,7 @@ const createProduct = async (prisma, {
 
     const profile = await prisma.businessProfile.findUnique({
         where: { id: businessProfileId },
-        select: { id: true, businessName: true },
+        select: { id: true, businessName: true, category: true },
     });
     if (!profile) throw new Error('Business profile not found.');
 
@@ -441,6 +442,9 @@ const createProduct = async (prisma, {
     );
     _assertNoUsdcDeltasWithoutUsdcPrice(data.priceUsdc, data.variants, data.modifierGroups);
     _assertGhsDeltas(cleanGhs, data.variants, data.modifierGroups);
+    // Its own subcategory for browsing, when the shop chose one
+    // (services/marketplace/productSubcategoryService).
+    const chosen = subcategory ? await checkSubcategory(prisma, data.category || profile.category, subcategory) : null;
     const slug = await _generateSlug(prisma, profile.businessName, data.name);
 
     const resolvedSectionId = await _resolveSection(prisma, businessProfileId, data.catalogSectionId);
@@ -465,6 +469,7 @@ const createProduct = async (prisma, {
         deliveryTerms: data.deliveryTerms ?? null,
         estimatedDelivery: data.estimatedDelivery ?? null,
         isAvailable: data.isAvailable !== false,
+        ...(chosen ? { subcategory: chosen } : {}),
     };
 
     if (!cleanGhs) return prisma.businessProduct.create({ data: createData });
@@ -495,7 +500,7 @@ const updateProduct = async (prisma, { productId, businessProfileId, updates, pr
 
     const product = await prisma.businessProduct.findUnique({
         where: { id: productId },
-        include: { businessProfile: { select: { businessName: true } } },
+        include: { businessProfile: { select: { businessName: true, category: true } } },
     });
     if (!product) throw new Error('Product not found.');
     if (product.businessProfileId !== businessProfileId) throw new Error('You do not own this product.');
@@ -513,6 +518,18 @@ const updateProduct = async (prisma, { productId, businessProfileId, updates, pr
     if ('catalogSectionId' in data) data.catalogSectionId = await _resolveSection(prisma, businessProfileId, data.catalogSectionId);
     if ('locationId' in data) data.locationId = await _resolveLocation(prisma, businessProfileId, data.locationId);
     if ('isActive' in filtered) data.isActive = !!filtered.isActive;
+    const itsCategory = ('category' in data ? data.category : product.category) || product.businessProfile?.category;
+    if (filtered.subcategory !== undefined) {
+        data.subcategory = await checkSubcategory(prisma, itsCategory, filtered.subcategory);
+    } else if (product.subcategory && 'category' in data && data.category !== product.category) {
+        // Moved to another marketplace by a client that does not know
+        // subcategories: one that does not belong there is taken off, and the
+        // thing is unsorted again.
+        await checkSubcategory(prisma, itsCategory, product.subcategory).catch((err) => {
+            if (!/^SUBCATEGORY_/.test(err.code || '')) throw err;
+            data.subcategory = null;
+        });
+    }
 
     if (data.name && data.name !== product.name) {
         data.slug = await _generateSlug(prisma, product.businessProfile.businessName, data.name);

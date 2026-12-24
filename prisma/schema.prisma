@@ -3752,6 +3752,14 @@ model CatalogSectionTaxonomy {
   applicableCategories String[]
   displayOrder         Int      @default(0)
   isActive             Boolean  @default(true)
+  // Browsing across shops (24 Dec 2026). isOffered: shown to people as a
+  // subcategory and offered to shops when they sort a product. The older, wider
+  // chips stay valid for installed apps; asking for one also finds every row
+  // whose parentId names it. icon is a Hugeicons name; pictureUrl is optional.
+  parentId             String?  @db.VarChar(40)
+  icon                 String?  @db.VarChar(60)
+  pictureUrl           String?  @db.VarChar(500)
+  isOffered            Boolean  @default(false)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -3790,6 +3798,11 @@ model BusinessProduct {
 
   // Catalog section additions (2026-06-24)
   catalogSectionId  String? // which CatalogSection this item belongs to
+  // The thing's own subcategory (CatalogSectionTaxonomy.id), chosen by the
+  // shop. NULL = the section's taxonomy counts, and if that is UNMAPPED too the
+  // thing is only in the general feed. Never written without the shop choosing
+  // it (services/marketplace/productSubcategoryService.js).
+  subcategory       String?  @db.VarChar(40)
   isAvailable       Boolean  @default(true) // real-time sold-out toggle
   preparationMins   Int? // estimated prep time in minutes
   tags              String[] // ["SPICY","VEGAN","GLUTEN_FREE","POPULAR","NEW"]
@@ -3840,6 +3853,8 @@ model BusinessProduct {
   // without these the Mix feed table-scans business_products as it grows.
   @@index([category, isActive, isAvailable])
   @@index([catalogSectionId, isActive])
+  // Browsing one subcategory across shops.
+  @@index([subcategory])
 }
 
 // =============================================================================

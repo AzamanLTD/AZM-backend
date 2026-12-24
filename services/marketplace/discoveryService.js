@@ -327,11 +327,16 @@ function buildWhere({ category, q, taxonomies, city, region, key }) {
         });
     }
 
-    // A specific chip NEVER surfaces UNMAPPED sections (§4); the chip filter
-    // implies the section must exist and be active. Repeatable chips OR
-    // together (set membership) — deterministic regardless of request order.
+    // A specific chip NEVER surfaces UNMAPPED sections (§4). A product's own
+    // subcategory decides; without one, its (active) section's. Repeatable chips
+    // OR together (set membership) — deterministic regardless of request order.
     if (taxonomies && taxonomies.length > 0) {
-        AND.push({ catalogSection: { isActive: true, taxonomy: { in: taxonomies } } });
+        AND.push({
+            OR: [
+                { subcategory: { in: taxonomies } },
+                { subcategory: null, catalogSection: { isActive: true, taxonomy: { in: taxonomies } } },
+            ],
+        });
     }
 
     if (city || region) {
@@ -349,17 +354,13 @@ function buildWhere({ category, q, taxonomies, city, region, key }) {
     }
 
     // A section-bearing item requires its section to be active; a sectionless
-    // item has no section constraint (general feed). A taxonomy chip filter
-    // already implies an active section via its own AND clause, so this OR is
-    // only needed without one.
-    if (!taxonomies || taxonomies.length === 0) {
-        AND.push({
-            OR: [
-                { catalogSectionId: null },
-                { catalogSection: { isActive: true } },
-            ],
-        });
-    }
+    // item has no section constraint (general feed).
+    AND.push({
+        OR: [
+            { catalogSectionId: null },
+            { catalogSection: { isActive: true } },
+        ],
+    });
 
     // Branch-scoped items name an ACTIVE branch — an inactive branch's items
     // are excluded (§3.1 location exclusion). An all-branch item
@@ -774,6 +775,8 @@ function buildItemDto(product, priceRow, windowOpenBySection) {
             images,
             tags: product.tags,
         },
+        // The subcategory the shop chose, or null (then its section's counts).
+        subcategory: product.subcategory ?? null,
         pricing,
         variants: variantData?.variants ?? null,
         modifierGroups: variantData?.modifierGroups ?? null,
@@ -896,7 +899,7 @@ async function searchDiscoveryItems(prisma, rawParams, { useCache = true } = {})
                 'UNMAPPED is not a requestable chip — unmapped sections appear only in the general feed');
         }
         const chips = await prisma.catalogSectionTaxonomy.findMany({
-            where: { id: { in: params.taxonomies } },
+            where: { OR: [{ id: { in: params.taxonomies } }, { parentId: { in: params.taxonomies } }] },
             select: { id: true, isActive: true },
         });
         const activeIds = new Set(chips.filter((c) => c.isActive).map((c) => c.id));
@@ -905,6 +908,9 @@ async function searchDiscoveryItems(prisma, rawParams, { useCache = true } = {})
             throw new DiscoveryParamError('taxonomy',
                 `unknown or inactive taxonomy: ${unknown.join(', ')}`);
         }
+        // A wide chip an installed app still asks for (RETAIL_ITEMS) also finds
+        // what shops have since sorted under it (SHOES, BAGS).
+        params.taxonomies = [...activeIds];
     }
 
     // §3.2: first-page cache (TTL 60s, normalized query key). Cursor pages
