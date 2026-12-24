@@ -203,23 +203,6 @@ run('texted codes in PostgreSQL', () => {
         expect(await at(2).verifyOTP(phone, codeFor(phone))).toMatchObject({ success: true });
     });
 
-    test('an unlock code works once, for its own account and challenge only', async () => {
-        const phone = nextPhone();
-        const ask = (userId) => at(0).issueUnlockChallenge({ userId, phoneNumber: phone, purpose: 'APP_UNLOCK' });
-        const { challengeId } = await ask(900001);
-        const code = codeFor(phone);
-        const use = (i, over = {}) => at(i).consumeUnlockChallenge({ userId: 900001, purpose: 'APP_UNLOCK', challengeId, code, ...over });
-
-        expect(await use(1, { userId: 900002 })).toMatchObject({ outcome: 'NOTFOUND' });
-        expect(await at(1).verifyOTP(phone, code)).toMatchObject({ success: false });
-        expect(await use(2, { code: wrongFor(code) })).toEqual({ outcome: 'WRONG', attemptsLeft: 2 });
-        const answers = await together(10, (i) => use(i));
-        expect(answers.filter((a) => a.outcome === 'OK')).toHaveLength(1);
-        expect(await refusal(ask(900001))).toBe('OTP_RESEND_TOO_SOON');
-        // Unlocking and proving a number have separate turns.
-        expect(await refusal(at(1).sendOTP(phone))).toBe('SENT');
-    });
-
     test('no row says whose number it is or what the code was', async () => {
         const phone = nextPhone();
         await at(0).sendOTP(phone);

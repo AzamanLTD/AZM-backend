@@ -4,10 +4,13 @@
 //
 // A member sees the normal interface on app open without an auth prompt. To
 // reveal protected balance/transaction content they tap the Home Plus lock and
-// authenticate with a SERVER-MANAGED method: Azaman PIN, authenticator/TOTP, or
-// SMS OTP. Device Face ID / fingerprint / passcode are performed locally by
+// authenticate with a SERVER-MANAGED method: Azaman PIN or authenticator/TOTP.
+// Device Face ID / fingerprint / passcode are performed locally by
 // `local_auth` and are never represented here — a local biometric success is not
 // a backend challenge and is not a transaction authorization.
+//
+// There is no texted code (owner, 24 Dec 2026): each one costs money and can be
+// asked for by anyone holding the phone. A text only proves a phone number.
 //
 // WHY THIS IS SEPARATE FROM THE EXISTING ENDPOINTS
 //   /security/pin/verify       answers "is this pin correct" (200 + verified bool)
@@ -32,9 +35,16 @@ const {
 const { AttemptLimitStore } = require('./attemptLimitStore');
 const logger = require('../src/config/logger');
 
-const PURPOSES = Object.freeze({
-    PHONE_VERIFICATION: 'PHONE_VERIFICATION',
-    APP_UNLOCK: 'APP_UNLOCK',
+/**
+ * What installed apps that still ask for a texted code are told. They already
+ * have their own words for this code: "Text message unlock is not available
+ * right now."
+ */
+const SMS_UNLOCK_GONE = Object.freeze({
+    ok: false,
+    code: 'SMS_SERVICE_UNAVAILABLE',
+    status: 410,
+    message: 'Azaman no longer texts codes to unlock the app. Use your PIN.',
 });
 
 /** Unlock attempt budgets. Deliberately stricter than a login. */
@@ -78,7 +88,7 @@ class AppUnlockService {
     /**
      * @param {object} deps
      * @param {object} deps.prisma       request-scoped Prisma client
-     * @param {object} deps.smsService   the SMS/OTP service (purpose-aware)
+     * @param {object} deps.smsService   holds the shared store the attempts are counted in
      */
     constructor({ prisma, smsService }) {
         this.prisma = prisma;
@@ -162,8 +172,8 @@ class AppUnlockService {
 
     // ----------------------------------------------------------- capabilities
     /**
-     * Read-only. Never returns a hash, secret, code or raw phone number, and
-     * never claims SMS is usable because SMS_PROVIDER merely has a value.
+     * Read-only. Never returns a hash, secret, code or raw phone number. The
+     * two sms fields stay for installed apps, which read them: always "no".
      */
     async capabilities(user) {
         const pinConfigured = typeof user.pinHash === 'string' && user.pinHash.length > 0;
@@ -172,23 +182,12 @@ class AppUnlockService {
             && user.twoFactorSecret.length > 0;
         const phoneVerified = user.phoneVerified === true;
 
-        let smsUnlockAvailable = false;
-        let smsReason = 'PHONE_UNVERIFIED';
-        if (phoneVerified && this.smsService && typeof this.smsService.unlockDeliverability === 'function') {
-            const d = this.smsService.unlockDeliverability();
-            smsUnlockAvailable = d.available === true;
-            smsReason = d.reason;
-        } else if (phoneVerified) {
-            smsReason = 'SMS_SERVICE_UNAVAILABLE';
-        }
-
         return {
             pinConfigured,
             authenticatorConfigured,
             phoneVerified,
-            smsUnlockAvailable,
-            // Diagnostics for the client, never a secret: why SMS is unavailable.
-            smsUnavailableReason: smsUnlockAvailable ? null : smsReason,
+            smsUnlockAvailable: false,
+            smsUnavailableReason: SMS_UNLOCK_GONE.code,
         };
     }
 
@@ -364,101 +363,6 @@ class AppUnlockService {
         await this._clear(`appunlock:totp:attempts:${user.id}`);
         return { ok: true, code: 'TOTP_OK', status: 200 };
     }
-
-    // -------------------------------------------------------------------- SMS
-    /**
-     * Issue an APP_UNLOCK challenge to the ALREADY VERIFIED phone on the
-     * authenticated account. No destination is accepted from the request.
-     */
-    async sendSmsChallenge(user) {
-        // A store that cannot be reached must refuse the challenge, not throw a
-        // driver error and leave the caller guessing. No code is ever issued
-        // without a durable home for it.
-        try {
-            return await this._sendSmsChallengeInner(user);
-        } catch (err) {
-            const typed = ['OTP_STORE_UNAVAILABLE', 'SMS_PROVIDER_MISCONFIGURED', 'SMS_PROVIDER_UNSUPPORTED',
-                'OTP_RESEND_TOO_SOON', 'OTP_SEND_FAILED'];
-            if (err && typed.includes(err.code)) {
-                if (err.code === 'OTP_RESEND_TOO_SOON') {
-                    return { ok: false, code: 'CHALLENGE_THROTTLED', status: 429, retryAfterMs: err.retryAfterMs };
-                }
-                if (err.code === 'OTP_SEND_FAILED') {
-                    // Provider refused: no challenge survives, and the caller
-                    // learns the send failed rather than a store problem.
-                    return { ok: false, code: 'CHALLENGE_SEND_FAILED', status: 502 };
-                }
-                return { ok: false, code: err.code, status: 503 };
-            }
-            const name = String((err && err.name) || '');
-            const msg = String((err && err.message) || '');
-            const storeish = /MaxRetries|Connection|ECONNREFUSED|ETIMEDOUT|Cluster|ReplyError/i.test(name + ' ' + msg);
-            if (!storeish) {
-                // A provider or logic failure: surface it. The inner call has
-                // already deleted the challenge, so nothing verifiable survives.
-                logger.error({ userId: user && user.id, reason: name }, '[appUnlock] challenge send failed');
-                throw err;
-            }
-            logger.error({ userId: user && user.id, reason: name }, '[appUnlock] challenge store unavailable');
-            return { ok: false, code: 'OTP_STORE_UNAVAILABLE', status: 503 };
-        }
-    }
-
-    async _sendSmsChallengeInner(user) {
-        if (user.phoneVerified !== true || !user.phoneNumber) {
-            return { ok: false, code: 'PHONE_UNVERIFIED', status: 409 };
-        }
-        if (!this.smsService) {
-            return { ok: false, code: 'SMS_SERVICE_UNAVAILABLE', status: 503 };
-        }
-
-        const issued = await this.smsService.issueUnlockChallenge({
-            userId: user.id,
-            phoneNumber: user.phoneNumber,
-            purpose: PURPOSES.APP_UNLOCK,
-        });
-
-        return {
-            ok: true,
-            code: 'CHALLENGE_SENT',
-            status: 200,
-            data: {
-                challengeId: issued.challengeId,
-                maskedPhone: issued.maskedPhone,
-                expiresAt: issued.expiresAt,
-                mocked: issued.mocked === true,
-            },
-        };
-    }
-
-    async verifySmsChallenge(user, { challengeId, code }) {
-        if (typeof challengeId !== 'string' || challengeId.length === 0) {
-            return { ok: false, code: 'CHALLENGE_REQUIRED', status: 400 };
-        }
-        if (typeof code !== 'string' || code.length === 0) {
-            return { ok: false, code: 'CODE_REQUIRED', status: 400 };
-        }
-        if (user.phoneVerified !== true || !user.phoneNumber) {
-            return { ok: false, code: 'PHONE_UNVERIFIED', status: 409 };
-        }
-
-        const verdict = await this.smsService.consumeUnlockChallenge({
-            userId: user.id,
-            phoneNumber: user.phoneNumber,
-            purpose: PURPOSES.APP_UNLOCK,
-            challengeId,
-            code,
-        });
-
-        const map = {
-            OK: { ok: true, code: 'UNLOCK_OK', status: 200 },
-            NOTFOUND: { ok: false, code: 'CHALLENGE_INVALID', status: 404 },
-            EXPIRED: { ok: false, code: 'CHALLENGE_EXPIRED', status: 410 },
-            LOCKED: { ok: false, code: 'CHALLENGE_LOCKED', status: 429 },
-            WRONG: { ok: false, code: 'CODE_INVALID', status: 401, attemptsLeft: verdict.attemptsLeft },
-        };
-        return map[verdict.outcome] || { ok: false, code: 'CHALLENGE_INVALID', status: 404 };
-    }
 }
 
 // Test seam: the in-process counters are process-global by design (dev/test
@@ -466,5 +370,5 @@ class AppUnlockService {
 AppUnlockService._resetMemoryState = () => { _memoryCounters.clear(); };
 
 module.exports = {
-    AppUnlockService, PURPOSES, PIN_MAX_ATTEMPTS, STATE_UNAVAILABLE_CODE,
+    AppUnlockService, PIN_MAX_ATTEMPTS, STATE_UNAVAILABLE_CODE, SMS_UNLOCK_GONE,
 };

@@ -211,7 +211,7 @@ separate operator authorisation.
 | `paymentRequest POST /` | creates a request record; no funds move until the payer pays |
 | `reservation POST /:id/counter-propose` | does not move value |
 | `savedMomo POST /` | saves a payout destination record; no funds move |
-| `security POST /app-unlock/sms/send` | sends an app-unlock OTP challenge; no value moves |
+| `security POST /app-unlock/sms/send` | always refuses: app unlock texts no codes; no value moves |
 | `security POST /phone/send-otp` | sends an OTP challenge; no value moves |
 | `sharedBill POST /requests/:requestId/cancel` | the sender takes back a bill sent to a friend; no value moves |
 | `sharedBill POST /requests/:requestId/decline` | the friend declines a bill sent to them; no value moves |

@@ -212,7 +212,7 @@ const REGISTRY = {
     'p2pRoutes.js|POST|/overpayment': R(CLASS.NON_VALUE, 'dispute marking'),
     'reservationRoutes.js|POST|/:id/counter-propose': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'securityRoutes.js|POST|/phone/send-otp': R(CLASS.NON_VALUE, 'sends an OTP challenge; no value moves'),
-    'securityRoutes.js|POST|/app-unlock/sms/send': R(CLASS.NON_VALUE, 'sends an app-unlock OTP challenge; no value moves'),
+    'securityRoutes.js|POST|/app-unlock/sms/send': R(CLASS.NON_VALUE, 'always refuses: app unlock texts no codes; no value moves'),
     'showcaseRoutes.js|POST|/reorder': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'walletPassRoutes.js|POST|/vault/:vaultId': R(CLASS.NON_VALUE, 'generates a pass; no balance change'),
     'withdrawalRoutes.js|POST|/ghs/quote': R(CLASS.NON_VALUE, 'returns an indicative quote; no value moves'),

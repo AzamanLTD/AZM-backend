@@ -90,19 +90,6 @@ describe('a store outage is a typed refusal, never a silent fallback', () => {
         expect(outageLogged).toBe(true);
     });
 
-    test('the unlock challenge path refuses the same way', async () => {
-        const svc = withUnreachableStore({
-            eval: jest.fn().mockResolvedValue([1, 'OK', 0]),
-            set: jest.fn().mockRejectedValue(transportError()),
-        });
-
-        await expect(svc.issueUnlockChallenge({
-            userId: 'user-outage',
-            phoneNumber: PHONE,
-            purpose: 'APP_UNLOCK',
-        })).rejects.toMatchObject({ code: 'OTP_STORE_UNAVAILABLE' });
-    });
-
     test('an error that is NOT a transport failure propagates unchanged', async () => {
         // Guards against swallowing real bugs behind the outage contract.
         const bug = Object.assign(new Error('unexpected script arity'), { code: 'ERR_SCRIPT_BUG' });

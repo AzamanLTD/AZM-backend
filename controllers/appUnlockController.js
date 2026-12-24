@@ -11,7 +11,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
-const { AppUnlockService } = require('../services/appUnlockService');
+const { AppUnlockService, SMS_UNLOCK_GONE } = require('../services/appUnlockService');
 const { wrap } = require('../utils/catchAsync');
 
 function _service(req) {
@@ -24,6 +24,7 @@ function _fail(res, verdict) {
     return res.status(verdict.status || 400).json({
         success: false,
         code: verdict.code,
+        ...(verdict.message ? { message: verdict.message } : {}),
         ...(verdict.attemptsLeft !== undefined ? { attemptsLeft: verdict.attemptsLeft } : {}),
     });
 }
@@ -78,46 +79,9 @@ exports.verifyAppUnlockTotp = async (req, res) => {
     }
 };
 
-// POST /api/security/app-unlock/sms/send
-exports.sendAppUnlockOtp = async (req, res) => {
-    try {
-        const { prisma, service } = _service(req);
-        const user = await prisma.user.findUnique({ where: { id: req.user.id } });
-        if (!user) {
-            return res.status(404).json({ success: false, code: 'USER_NOT_FOUND' });
-        }
-        const issued = await service.sendSmsChallenge(user);
-        if (!issued.ok) return _fail(res, issued);
-        // The code is never returned here — not even in development. The client
-        // is told which number was masked and when the challenge dies.
-        return res.status(200).json({ success: true, data: issued.data });
-    } catch (error) {
-        const code = error && error.code;
-        const mapped = ['SMS_PROVIDER_MISCONFIGURED', 'SMS_PROVIDER_UNSUPPORTED', 'OTP_STORE_UNAVAILABLE',
-            'OTP_HASH_SECRET_MISSING', 'SMS_SEND_FAILED', 'OTP_RESEND_TOO_SOON'].includes(code)
-            ? code : 'UNLOCK_CHALLENGE_FAILED';
-        logger.error({ code }, '[appUnlock] sms send refused');
-        const status = code === 'OTP_RESEND_TOO_SOON' ? 429 : 503;
-        return res.status(status).json({ success: false, code: mapped });
-    }
-};
-
-// POST /api/security/app-unlock/sms/verify
-exports.verifyAppUnlockOtp = async (req, res) => {
-    try {
-        const { prisma, service } = _service(req);
-        const user = await prisma.user.findUnique({ where: { id: req.user.id } });
-        if (!user) {
-            return res.status(404).json({ success: false, code: 'USER_NOT_FOUND' });
-        }
-        const verdict = await service.verifySmsChallenge(user, req.body || {});
-        if (!verdict.ok) return _fail(res, verdict);
-        return res.status(200).json({ success: true, data: { unlocked: true, method: 'sms' } });
-    } catch (error) {
-        logger.error({ err: error }, '[appUnlock] sms verify failed');
-        return res.status(503).json({ success: false, code: 'UNLOCK_UNAVAILABLE' });
-    }
-};
+// POST /api/security/app-unlock/sms/send and /sms/verify — kept for installed
+// apps that still offer a texted code. Nothing is sent, read or written.
+exports.refuseSmsUnlock = (_req, res) => _fail(res, SMS_UNLOCK_GONE);
 
 // DELETE /api/security/pin — real removal, with fresh proof.
 exports.removePin = async (req, res) => {

@@ -84,8 +84,8 @@ router.delete('/webauthn/credentials/:id', protect, webauthnController.deleteCre
 router.get('/app-unlock/capabilities',   protect, appUnlockController.getAppUnlockCapabilities);
 router.post('/app-unlock/pin/verify',    protect, appUnlockController.verifyAppUnlockPin);
 router.post('/app-unlock/totp/verify',   protect, appUnlockController.verifyAppUnlockTotp);
-router.post('/app-unlock/sms/send',      protect, appUnlockController.sendAppUnlockOtp);
-router.post('/app-unlock/sms/verify',    protect, appUnlockController.verifyAppUnlockOtp);
+router.post('/app-unlock/sms/send',      protect, appUnlockController.refuseSmsUnlock);
+router.post('/app-unlock/sms/verify',    protect, appUnlockController.refuseSmsUnlock);
 
 // PIN removal with fresh proof. The client must not say "removed" until this
 // returns 200 — the handler writes the null hash before responding.

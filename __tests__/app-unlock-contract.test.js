@@ -7,10 +7,8 @@
 //   * a correct PIN must not mint a session;
 //   * parallel wrong PINs must not exceed the attempt budget;
 //   * unlocking must never rewrite TOTP enrolment or phone identity;
-//   * a phone-verification OTP must be useless as an unlock code, and vice versa;
-//   * one member must not consume another member's challenge;
-//   * a provider failure must not leave a verifiable code behind;
-//   * capabilities must never advertise a mocked provider as usable.
+//   * a texted code must neither be sent nor accepted, a phone-verification OTP
+//     included, and capabilities must never offer one.
 // =============================================================================
 
 process.env.NODE_ENV = process.env.NODE_ENV || 'test';
@@ -25,7 +23,6 @@ jest.mock('../src/config/logger', () => ({
 const logger = require('../src/config/logger');
 
 const PHONE = '+233241234567';
-const OTHER_PHONE = '+233209999999';
 
 function makeUser(overrides = {}) {
   return {
@@ -259,169 +256,57 @@ describe('authenticator attempt reservation', () => {
     });
 });
 
-describe('SMS unlock challenge', () => {
-  test('sends only to the persisted verified phone', async () => {
-    const { service, user, smsService } = build();
-    const spy = jest.spyOn(smsService, 'sendSMS').mockResolvedValue({ success: true, mocked: true });
-    const res = await service.sendSmsChallenge(user);
-    expect(res.ok).toBe(true);
-    expect(spy).toHaveBeenCalledWith(PHONE, expect.stringContaining('unlock code'));
-    // The actual code is never returned to the caller. A digit-run heuristic
-    // would trip on the ISO timestamp, so compare against the real value.
-    const sentCode = (String(spy.mock.calls[0][1]).match(/\b(\d{6})\b/) || [])[1];
-    expect(sentCode).toMatch(/^\d{6}$/);
-    expect(JSON.stringify(res)).not.toContain(sentCode);
-    expect(res.data.maskedPhone).not.toBe(PHONE);
+// Installed apps can still ask for a texted code. Azaman no longer sends one
+// (owner, 24 Dec 2026), and says so in the code those apps have words for.
+describe('a texted code cannot unlock the app', () => {
+  const express = require('express');
+  const request = require('supertest');
+  const setup = () => {
+    const { user, prisma, smsService } = build({ pinHash: 'unused' });
+    const texts = jest.spyOn(smsService, 'sendSMS');
+    const app = express();
+    app.use(express.json());
+    app.set('prisma', prisma);
+    app.set('smsService', smsService);
+    app.use((req, _res, next) => { req.user = { id: user.id }; next(); });
+    const controller = require('../controllers/appUnlockController');
+    app.post('/sms/send', controller.refuseSmsUnlock);
+    app.post('/sms/verify', controller.refuseSmsUnlock);
+    return { app, prisma, smsService, texts };
+  };
+  const refusal = {
+    success: false,
+    code: 'SMS_SERVICE_UNAVAILABLE',
+    message: 'Azaman no longer texts codes to unlock the app. Use your PIN.',
+  };
+
+  test('asking for one is refused, and nothing is texted, read or written', async () => {
+    const { app, prisma, smsService, texts } = setup();
+    const res = await request(app).post('/sms/send').send({});
+    expect([res.status, res.body]).toEqual([410, refusal]);
+    expect(texts).not.toHaveBeenCalled();
+    expect(smsService.otpStore.size).toBe(0);
+    expect(prisma.user.findUnique).not.toHaveBeenCalled();
   });
 
-  test('an unverified phone refuses to send', async () => {
-    const { service, user } = build({ phoneVerified: false });
-    await expect(service.sendSmsChallenge(user)).resolves.toMatchObject({ ok: false, code: 'PHONE_UNVERIFIED' });
-  });
-
-  test('a provider failure leaves no verifiable challenge', async () => {
-    const { service, user, smsService } = build();
-    jest.spyOn(smsService, 'sendSMS').mockRejectedValue(new Error('provider down'));
-    await expect(service.sendSmsChallenge(user)).rejects.toThrow(/provider down/);
-    // Nothing survives in the store for this user.
-    const leftovers = [...smsService.otpStore.keys()].filter((k) => String(k).includes('APP_UNLOCK'));
-    expect(leftovers).toEqual([]);
-  });
-
-  test('the correct code unlocks exactly once and cannot be replayed', async () => {
-    const { service, user, smsService } = build();
-    let captured = null;
-    jest.spyOn(smsService, 'sendSMS').mockImplementation(async (phone, body) => {
-      captured = body;
-      return { success: true, mocked: true };
-    });
-    const issued = await service.sendSmsChallenge(user);
-    const code = String(captured).match(/\b(\d{6})\b/)[1];
-
-    await expect(service.verifySmsChallenge(user, { challengeId: issued.data.challengeId, code }))
-      .resolves.toMatchObject({ ok: true, code: 'UNLOCK_OK' });
-    await expect(service.verifySmsChallenge(user, { challengeId: issued.data.challengeId, code }))
-      .resolves.toMatchObject({ ok: false, code: 'CHALLENGE_INVALID' });
-  });
-
-  test('a second member cannot consume the challenge', async () => {
-    const { service, user, smsService } = build();
-    let captured = null;
-    jest.spyOn(smsService, 'sendSMS').mockImplementation(async (phone, body) => {
-      captured = body;
-      return { success: true, mocked: true };
-    });
-    const issued = await service.sendSmsChallenge(user);
-    const code = String(captured).match(/\b(\d{6})\b/)[1];
-    const attacker = makeUser({ id: 2 });
-    await expect(service.verifySmsChallenge(attacker, { challengeId: issued.data.challengeId, code }))
-      .resolves.toMatchObject({ ok: false, code: 'CHALLENGE_INVALID' });
-  });
-
-  test('a phone-verification OTP cannot be used for app unlock', async () => {
-    const { service, user, smsService } = build();
-    let captured = null;
-    jest.spyOn(smsService, 'sendSMS').mockImplementation(async (phone, body) => {
-      captured = body;
-      return { success: true, mocked: true };
-    });
-    // Real phone-verification OTP lives at otp:<phone>.
-    await smsService.sendOTP(PHONE, 6, 5);
-    const phoneOtp = String(captured).match(/\b(\d{6})\b/)[1];
-    await expect(service.verifySmsChallenge(user, { challengeId: phoneOtp, code: phoneOtp }))
-      .resolves.toMatchObject({ ok: false, code: 'CHALLENGE_INVALID' });
-  });
-
-  test('an unlock code cannot change phone identity', async () => {
-    const { service, user, smsService, prisma } = build();
-    let captured = null;
-    jest.spyOn(smsService, 'sendSMS').mockImplementation(async (phone, body) => {
-      captured = body;
-      return { success: true, mocked: true };
-    });
-    const issued = await service.sendSmsChallenge(user);
-    const code = String(captured).match(/\b(\d{6})\b/)[1];
-    await service.verifySmsChallenge(user, { challengeId: issued.data.challengeId, code });
+  test('handing one in is refused, a phone-verification code included', async () => {
+    const { app, prisma, smsService, texts } = setup();
+    texts.mockResolvedValue({ success: true, mocked: true });
+    const { otp } = await smsService.sendOTP(PHONE, 6, 5);
+    expect(otp).toMatch(/^\d{6}$/);
+    const res = await request(app).post('/sms/verify').send({ challengeId: otp, code: otp });
+    expect([res.status, res.body]).toEqual([410, refusal]);
     expect(prisma.user.updateMany).not.toHaveBeenCalled();
+    // The code still does the one thing it was sent for.
+    await expect(smsService.verifyOTP(PHONE, otp)).resolves.toMatchObject({ success: true });
   });
 
-  test('the attempt budget locks the challenge', async () => {
-    const { service, user, smsService } = build();
-    let captured = null;
-    jest.spyOn(smsService, 'sendSMS').mockImplementation(async (phone, body) => {
-      captured = body;
-      return { success: true, mocked: true };
-    });
-    const issued = await service.sendSmsChallenge(user);
-    const code = String(captured).match(/\b(\d{6})\b/)[1];
-    const wrong = code === '000000' ? '111111' : '000000';
-    const outcomes = [];
-    for (let i = 0; i < 3; i += 1) {
-      outcomes.push(await service.verifySmsChallenge(user, { challengeId: issued.data.challengeId, code: wrong }));
-    }
-    expect(outcomes[2].code).toBe('CHALLENGE_LOCKED');
-    // The real code is dead once the budget is spent.
-    await expect(service.verifySmsChallenge(user, { challengeId: issued.data.challengeId, code }))
-      .resolves.toMatchObject({ ok: false, code: 'CHALLENGE_INVALID' });
-  });
-
-  test('an expired challenge is refused', async () => {
-    const { service, user, smsService } = build();
-    let captured = null;
-    jest.spyOn(smsService, 'sendSMS').mockImplementation(async (phone, body) => {
-      captured = body;
-      return { success: true, mocked: true };
-    });
-    const issued = await service.sendSmsChallenge(user);
-    const code = String(captured).match(/\b(\d{6})\b/)[1];
-    const key = `otp:APP_UNLOCK:${user.id}:${issued.data.challengeId}`;
-    const rec = smsService.otpStore.get(key);
-    smsService.otpStore.set(key, { ...rec, expiresAtMs: Date.now() - 1000 });
-    await expect(service.verifySmsChallenge(user, { challengeId: issued.data.challengeId, code }))
-      .resolves.toMatchObject({ ok: false, code: 'CHALLENGE_EXPIRED' });
-  });
-
-  test('concurrent verification of one correct code yields a single success', async () => {
-    const { service, user, smsService } = build();
-    let captured = null;
-    jest.spyOn(smsService, 'sendSMS').mockImplementation(async (phone, body) => {
-      captured = body;
-      return { success: true, mocked: true };
-    });
-    const issued = await service.sendSmsChallenge(user);
-    const code = String(captured).match(/\b(\d{6})\b/)[1];
-    const results = await Promise.all(Array.from({ length: 8 }, () => (
-      service.verifySmsChallenge(user, { challengeId: issued.data.challengeId, code })
-    )));
-    expect(results.filter((r) => r.ok).length).toBe(1);
-  });
-
-  test('concurrent sends are throttled to one reservation', async () => {
-    const { service, user, smsService } = build();
-    jest.spyOn(smsService, 'sendSMS').mockResolvedValue({ success: true, mocked: true });
-    const results = await Promise.allSettled(
-      Array.from({ length: 6 }, () => service.sendSmsChallenge(user)),
-    );
-    const accepted = results.filter((r) => r.status === 'fulfilled' && r.value.ok).length;
-    expect(accepted).toBe(1);
-  });
-
-  test('the OTP never reaches a log line and no full phone is logged', async () => {
-    const { service, user, smsService } = build();
-    let captured = null;
-    jest.spyOn(smsService, 'sendSMS').mockImplementation(async (phone, body) => {
-      captured = body;
-      return { success: true, mocked: true };
-    });
-    const issued = await service.sendSmsChallenge(user);
-    const code = String(captured).match(/\b(\d{6})\b/)[1];
-    await service.verifySmsChallenge(user, { challengeId: issued.data.challengeId, code });
-    const dump = JSON.stringify([
-      ...logger.info.mock.calls, ...logger.warn.mock.calls, ...logger.error.mock.calls,
-    ]);
-    expect(dump).not.toContain(code);
-    expect(dump).not.toContain(PHONE);
-    expect(dump).not.toContain(OTHER_PHONE);
+  test('both routes are mounted on the refusal', () => {
+    const { refuseSmsUnlock } = require('../controllers/appUnlockController');
+    const mounted = require('../routes/securityRoutes').stack
+      .filter((layer) => /^\/app-unlock\/sms\//.test(layer.route?.path || ''))
+      .map(({ route }) => [route.path, route.stack.at(-1).handle === refuseSmsUnlock]);
+    expect(mounted).toEqual([['/app-unlock/sms/send', true], ['/app-unlock/sms/verify', true]]);
   });
 });
 
@@ -453,11 +338,12 @@ describe('capabilities', () => {
     expect(caps.authenticatorConfigured).toBe(false);
   });
 
-  test('a mocked provider is never advertised as usable SMS', async () => {
-    const { service, user } = build();
+  test('a texted code is never offered, even where texts can really be sent', async () => {
+    const { service, user, smsService } = build();
+    jest.spyOn(smsService, 'unlockDeliverability').mockReturnValue({ available: true, reason: null });
     const caps = await service.capabilities(user);
     expect(caps.smsUnlockAvailable).toBe(false);
-    expect(caps.smsUnavailableReason).toBe('MOCK_PROVIDER');
+    expect(caps.smsUnavailableReason).toBe('SMS_SERVICE_UNAVAILABLE');
   });
 
   test('an unverified phone makes SMS unavailable', async () => {
