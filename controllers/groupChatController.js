@@ -10,11 +10,25 @@ const privacy = require('../services/privacyChoices');
 const { LOCAL_ID_REFUSAL, readLocalId } = require('../services/chat/sendOnce');
 const { addTeamBadges } = require('../services/teamBadgeService');
 
+const SERVER_FAULT = 'Something went wrong. Try again.';
+
+// A fault of the server, not something the caller did. Answered as a 500 so an
+// app keeps the message and tries again, and never with the raw error text.
+const isServerFault = (err) => String(err?.name).startsWith('PrismaClient')
+    || err instanceof TypeError || err instanceof RangeError || err instanceof ReferenceError;
+
 const wrap = (fn) => async (req, res) => {
     try { await fn(req, res); }
     catch (err) {
         if (userBlocks.isCannotContact(err)) return userBlocks.refuse(res);
         if (err instanceof privacy.PrivacyError) return privacy.refuse(res, err);
+        if (err?.name === 'GroupError') {
+            return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+        }
+        if (isServerFault(err)) {
+            logger.error({ err }, `[groupChatController] ${fn.name || 'h'}`);
+            return res.status(500).json({ success: false, message: SERVER_FAULT });
+        }
         logger.error(`[groupChatController] ${fn.name || 'h'}:`, err.message);
         res.status(400).json({
             success: false,
@@ -26,12 +40,11 @@ const wrap = (fn) => async (req, res) => {
 
 exports.create = wrap(async function create(req, res) {
     const svc = req.app.get('groupChatService');
-    const { name, description, avatarUrl, initialMemberIds = [], adminIds = [] } = req.body;
+    const { name, description, avatarUrl, initialMemberIds = [], adminIds = [] } = req.body || {};
     const group = await svc.createGroup({
         creatorId: req.user.id,
         name, description, avatarUrl,
-        initialMemberIds: initialMemberIds.map(Number),
-        adminIds: adminIds.map(Number),
+        initialMemberIds, adminIds,
     });
     res.status(201).json({ success: true, group });
 });
@@ -51,13 +64,13 @@ exports.getDetail = wrap(async function getDetail(req, res) {
 
 exports.update = wrap(async function update(req, res) {
     const svc = req.app.get('groupChatService');
-    const group = await svc.updateGroup(req.user.id, req.params.id, req.body);
+    const group = await svc.updateGroup(req.user.id, req.params.id, req.body || {});
     res.json({ success: true, group });
 });
 
 exports.addMember = wrap(async function addMember(req, res) {
     const svc = req.app.get('groupChatService');
-    const { userId, phone, role, vouch } = req.body;
+    const { userId, phone, role, vouch } = req.body || {};
     const member = await svc.addMember(req.user.id, req.params.id, {
         userId: userId ? Number(userId) : null,
         phone: phone || null,
@@ -69,13 +82,19 @@ exports.addMember = wrap(async function addMember(req, res) {
 
 exports.removeMember = wrap(async function removeMember(req, res) {
     const svc = req.app.get('groupChatService');
-    await svc.removeMember(req.user.id, req.params.id, Number(req.params.userId), req.body.reason);
+    await svc.removeMember(req.user.id, req.params.id, Number(req.params.userId), req.body?.reason);
+    res.json({ success: true });
+});
+
+exports.leave = wrap(async function leave(req, res) {
+    const svc = req.app.get('groupChatService');
+    await svc.leaveGroup(req.user.id, req.params.id);
     res.json({ success: true });
 });
 
 exports.setRole = wrap(async function setRole(req, res) {
     const svc = req.app.get('groupChatService');
-    const { role } = req.body;
+    const { role } = req.body || {};
     const member = await svc.setRole(req.user.id, req.params.id, Number(req.params.userId), role);
     res.json({ success: true, member });
 });

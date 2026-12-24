@@ -12,6 +12,8 @@
 // =============================================================================
 
 const { readMediaDimensions, withMediaDimensions } = require('./chat/mediaDimensions');
+const { GroupError, GroupErrorCodes: CODES } = require('./groups/errors');
+const { normalizeE164, hashPhone } = require('./identity/phoneHash');
 const logger = require('../src/config/logger');
 const { Prisma } = require('@prisma/client');
 const chatPreferenceService = require('./chatPreferenceService');
@@ -25,6 +27,41 @@ const { addTeamBadges } = require('./teamBadgeService');
 const { THING, assertName } = require('./names/nameGuard');
 const { assertMayAddToGroup } = require('./privacyChoices');
 
+const MAX_GROUP_MEMBERS = 256;
+const MAX_GROUP_ADMINS = 2; // the brief: "1 or 2 Admins"
+
+// Someone in the group now: not removed, and their account still exists.
+const ACTIVE = Object.freeze({ removedAt: null, user: { isDeleted: false } });
+
+const notMember = () => new GroupError(CODES.NOT_A_MEMBER, 'Not a group member', 403);
+const noSuchMember = () => new GroupError(CODES.MEMBER_NOT_FOUND, 'Member not found', 404);
+const noSuchPerson = () => new GroupError(CODES.MEMBER_NOT_FOUND, 'That person is no longer on Azaman.', 404);
+const groupFull = () => new GroupError(CODES.GROUP_FULL, `A group can have at most ${MAX_GROUP_MEMBERS} people.`, 409);
+const tooManyAdmins = () => new GroupError(CODES.TOO_MANY_ADMINS, `A group can have at most ${MAX_GROUP_ADMINS} admins.`, 409);
+const invalid = (message) => new GroupError(CODES.INVALID_GROUP, message, 400);
+
+function cleanName(raw) {
+    const name = typeof raw === 'string' ? raw.trim().slice(0, 80) : '';
+    if (!name) throw invalid('Group name required');
+    return name;
+}
+
+function cleanPicture(raw) {
+    if (!raw) return null;
+    if (typeof raw !== 'string' || raw.length > 2048 || !/^https:\/\//i.test(raw)) {
+        throw invalid('Choose another picture for the group.');
+    }
+    return raw;
+}
+
+function cleanIds(raw) {
+    const ids = Array.isArray(raw) ? raw.map(Number) : [NaN];
+    if (ids.some((id) => !Number.isInteger(id) || id <= 0 || id > 2147483647)) {
+        throw invalid('Choose the people to add again.');
+    }
+    return ids;
+}
+
 class GroupChatService {
     constructor(prisma, io, notificationService) {
         this.prisma = prisma;
@@ -37,16 +74,25 @@ class GroupChatService {
     // =========================================================================
 
     async createGroup({ creatorId, name, description, avatarUrl, initialMemberIds = [], adminIds = [] }) {
-        if (!name || !String(name).trim()) throw new Error('Group name required');
-        const groupName = String(name).slice(0, 80);
+        const groupName = cleanName(name);
         await assertName(this.prisma, { name: groupName, kind: THING, userId: creatorId });
-        const memberSet = new Set([creatorId, ...initialMemberIds]);
-        const adminSet = new Set([creatorId, ...adminIds]);
+        const picture = cleanPicture(avatarUrl);
+        const memberSet = new Set([creatorId, ...cleanIds(initialMemberIds)]);
+        const adminSet = new Set([creatorId, ...cleanIds(adminIds).filter((id) => memberSet.has(id))]);
+        if (memberSet.size > MAX_GROUP_MEMBERS) throw groupFull();
+        if (adminSet.size > MAX_GROUP_ADMINS) throw tooManyAdmins();
         // Being put into a new group is contact. A group the two already share
         // goes on as before.
         if (memberSet.size > 1) {
             const hidden = await hiddenUserIds(this.prisma, creatorId);
             if ([...memberSet].some((id) => hidden.has(id))) throw new CannotContactError();
+            const others = [...memberSet].filter((id) => id !== creatorId);
+            const found = await this.prisma.user.findMany({
+                where: { id: { in: others }, isDeleted: false }, select: { id: true },
+            });
+            if (found.length < others.length) {
+                throw new GroupError(CODES.MEMBER_NOT_FOUND, 'Someone you chose is no longer on Azaman. Choose the people again.', 404);
+            }
             await assertMayAddToGroup(this.prisma, creatorId, [...memberSet]);
         }
 
@@ -54,7 +100,7 @@ class GroupChatService {
             data: {
                 name: groupName,
                 description: description ? String(description).slice(0, 280) : null,
-                avatarUrl: avatarUrl || null,
+                avatarUrl: picture,
                 createdById: creatorId,
                 members: {
                     create: Array.from(memberSet).map((uid) => ({
@@ -76,16 +122,9 @@ class GroupChatService {
         // Notify all initial members (skip creator)
         for (const uid of memberSet) {
             if (uid === creatorId) continue;
-            this.notificationService
-                .sendNotification({
-                    userId: uid,
-                    title: 'Added to a Group',
-                    body: `You were added to "${group.name}"`,
-                    category: 'GENERAL',
-                    actionPayload: { action: 'OPEN_GROUP', groupId: group.id },
-                })
-                .catch(() => {});
+            this._notifyAdded(uid, group, creatorId);
         }
+        this._tellChanged(group.id, [...memberSet]);
 
         return group;
     }
@@ -95,6 +134,7 @@ class GroupChatService {
             where: { members: { some: { userId, removedAt: null } } },
             include: {
                 members: {
+                    where: ACTIVE,
                     include: { user: { select: { id: true, username: true, profilePictureUrl: true } } },
                 },
                 susuGroup: true,
@@ -118,6 +158,7 @@ class GroupChatService {
             where: { id: groupId },
             include: {
                 members: {
+                    where: ACTIVE,
                     include: { user: { select: { id: true, username: true, profilePictureUrl: true } } },
                 },
                 susuGroup: {
@@ -131,14 +172,20 @@ class GroupChatService {
         if (!group) return null;
         if (!group.members.some((m) => m.userId === userId && !m.removedAt)) return null;
         await addTeamBadges(this.prisma, group.members.map((m) => m.user));
-        return group;
+        // Names for the notes in the chat ("ama left"): people who are no
+        // longer members, and nothing about them but the name.
+        const former = await this.prisma.groupMember.findMany({
+            where: { groupId, removedAt: { not: null }, user: { isDeleted: false } },
+            select: { userId: true, user: { select: { id: true, username: true } } },
+        });
+        return { ...group, formerMembers: former };
     }
 
     async updateGroup(actorId, groupId, patch) {
         await this._assertAdmin(actorId, groupId);
         const data = {};
-        if (patch.name) {
-            data.name = String(patch.name).slice(0, 80);
+        if (patch.name !== undefined && patch.name !== null) {
+            data.name = cleanName(patch.name);
             await assertName(this.prisma, {
                 name: data.name, kind: THING, userId: actorId,
                 stored: async () => (await this.prisma.groupChat.findUnique({ where: { id: groupId }, select: { name: true } }))?.name,
@@ -147,23 +194,33 @@ class GroupChatService {
         if (patch.description !== undefined) {
             data.description = patch.description ? String(patch.description).slice(0, 280) : null;
         }
-        if (patch.avatarUrl !== undefined) data.avatarUrl = patch.avatarUrl || null;
+        if (patch.avatarUrl !== undefined) data.avatarUrl = cleanPicture(patch.avatarUrl);
 
-        return this.prisma.groupChat.update({ where: { id: groupId }, data });
+        const group = await this.prisma.groupChat.update({ where: { id: groupId }, data });
+        if (data.name !== undefined) {
+            await this._systemMessage(groupId, 'Group renamed', { kind: 'GROUP_RENAMED', actorId, name: data.name });
+        }
+        if (data.avatarUrl !== undefined) {
+            await this._systemMessage(groupId, 'Group picture changed', { kind: 'GROUP_PICTURE_CHANGED', actorId });
+        }
+        await this._tellMembersChanged(groupId);
+        return group;
     }
 
     // =========================================================================
     // MEMBERSHIP
     // =========================================================================
 
-    async addMember(actorId, groupId, { userId, phone, role = 'MEMBER', vouchPayload }) {
+    async addMember(actorId, groupId, { userId, phone, role, vouchPayload }) {
         // Validate actor is admin
         await this._assertAdmin(actorId, groupId);
+        const newRole = role || 'MEMBER';
+        this._assertRole(newRole);
         const group = await this.prisma.groupChat.findUnique({
             where: { id: groupId },
             include: { susuGroup: true, members: true },
         });
-        if (!group) throw new Error('Group not found');
+        if (!group) throw new GroupError(CODES.GROUP_NOT_FOUND, 'Group not found', 404);
 
         const isSusu = !!group.susuGroupId;
 
@@ -178,30 +235,34 @@ class GroupChatService {
             }
         }
 
-        // Resolve invitee: prefer userId, otherwise phone-based lookup
-        let inviteeId = userId || null;
-        let inviteePhone = phone || null;
-        if (!inviteeId && phone) {
-            const existing = await this.prisma.user.findFirst({
-                where: { phoneNumber: phone, phoneVerified: true },
-                select: { id: true },
-            });
-            if (existing) inviteeId = existing.id;
+        const inviteeId = await this._findInvitee({ userId, phone });
+        // A Susu keeps the vouch for a number that has no account yet. A plain
+        // group has nobody to add, and must not say that it added someone.
+        if (!inviteeId && !(isSusu && phone)) {
+            if (!phone) throw invalid('Choose someone to add.');
+            throw new GroupError(CODES.MEMBER_NOT_FOUND, 'Nobody on Azaman can be found with that number.', 404);
         }
-        const alreadyIn = group.members?.some((m) => m.userId === inviteeId && !m.removedAt);
-        if (inviteeId && !alreadyIn) {
+        const current = (group.members || []).filter((m) => !m.removedAt);
+        if (inviteeId && current.some((m) => m.userId === inviteeId)) {
+            throw new GroupError(CODES.ALREADY_A_MEMBER, 'They are already in this group.', 409);
+        }
+        if (inviteeId) {
             await assertCanContact(this.prisma, actorId, inviteeId);
             await assertMayAddToGroup(this.prisma, actorId, [inviteeId]);
         }
+        if (inviteeId && current.length >= MAX_GROUP_MEMBERS) throw groupFull();
 
         // If invitee is already on the platform, add as PENDING_VOUCH
         // (or PENDING_CONTRACT for casual groups, since no contract).
         let memberRow = null;
         if (inviteeId) {
-            memberRow = await this.prisma.groupMember.upsert({
-                where: { groupId_userId: { groupId, userId: inviteeId } },
-                update: { removedAt: null, role },
-                create: { groupId, userId: inviteeId, role },
+            memberRow = await this._locked(groupId, async (tx) => {
+                if (newRole === 'ADMIN') await this._assertAdminSeat(tx, groupId);
+                return tx.groupMember.upsert({
+                    where: { groupId_userId: { groupId, userId: inviteeId } },
+                    update: { removedAt: null, removedReason: null, role: newRole, joinedAt: new Date() },
+                    create: { groupId, userId: inviteeId, role: newRole },
+                });
             });
         }
 
@@ -211,7 +272,7 @@ class GroupChatService {
                 data: {
                     groupId,
                     inviteeId,
-                    inviteePhone: inviteeId ? null : inviteePhone,
+                    inviteePhone: inviteeId ? null : phone,
                     voucherId: actorId,
                     isInviter: true,
                     relationship: String(vouchPayload.relationship).slice(0, 80),
@@ -224,59 +285,113 @@ class GroupChatService {
             });
         }
 
-        await this._systemMessage(groupId, 'Member added', {
-            kind: 'MEMBER_ADDED',
-            inviteeId,
-            inviteePhone,
-            isInviter: true,
-        });
+        // The whole group reads this row: it names nobody's phone number.
+        if (inviteeId) {
+            await this._systemMessage(groupId, 'Member added', {
+                kind: 'MEMBER_ADDED', actorId, inviteeId, targetUserId: inviteeId, isInviter: true,
+            });
+            this._notifyAdded(inviteeId, group, actorId);
+            await this._tellMembersChanged(groupId);
+        }
 
         return memberRow;
     }
 
     async removeMember(actorId, groupId, targetUserId, reason) {
+        if (actorId === targetUserId) return this.leaveGroup(actorId, groupId);
         await this._assertAdmin(actorId, groupId);
-        const member = await this.prisma.groupMember.findUnique({
-            where: { groupId_userId: { groupId, userId: targetUserId } },
+        const member = await this._activeMember(groupId, targetUserId);
+        if (!member) throw noSuchMember();
+        const group = await this.prisma.groupChat.findUnique({
+            where: { id: groupId }, select: { createdById: true, susuGroupId: true },
         });
-        if (!member) throw new Error('Member not found');
+        if (group?.createdById === targetUserId && member.role === 'ADMIN') {
+            throw new GroupError(CODES.GROUP_CREATOR, 'The person who made the group cannot be removed.', 409);
+        }
+        await this._assertNoRunningSusu(group, targetUserId,
+            'They are in this group\'s Susu. It has to finish or be cancelled before they can be removed.');
 
         await this.prisma.groupMember.update({
             where: { id: member.id },
-            data: { removedAt: new Date(), removedReason: reason || 'admin removed' },
+            data: { removedAt: new Date(), removedReason: typeof reason === 'string' && reason ? reason.slice(0, 280) : 'admin removed' },
         });
         evictFromGroupRoom(this.io, groupId, targetUserId);
 
-        await this._systemMessage(groupId, 'Member removed', {
-            kind: 'MEMBER_REMOVED',
-            targetUserId,
-            reason,
+        await this._systemMessage(groupId, 'Member removed', { kind: 'MEMBER_REMOVED', actorId, targetUserId });
+        this._tellChanged(groupId, [targetUserId], false);
+        await this._tellMembersChanged(groupId);
+    }
+
+    /**
+     * Leave a group. When the last admin leaves, the person who made the group
+     * takes over if they are still in it, else whoever has been in it longest,
+     * so a group with people in it always has an admin.
+     */
+    async leaveGroup(userId, groupId) {
+        if (!(await this._activeMember(groupId, userId))) throw notMember();
+        const group = await this.prisma.groupChat.findUnique({
+            where: { id: groupId }, select: { name: true, createdById: true, susuGroupId: true },
         });
+        await this._assertNoRunningSusu(group, userId,
+            'You are in this group\'s Susu. It has to finish or be cancelled before you can leave.');
+
+        const heir = await this._locked(groupId, async (tx) => {
+            const { count } = await tx.groupMember.updateMany({
+                where: { groupId, userId, removedAt: null },
+                data: { removedAt: new Date(), removedReason: 'left', role: 'MEMBER' },
+            });
+            if (count === 0) throw notMember();
+            const left = await tx.groupMember.findMany({
+                where: { groupId, ...ACTIVE },
+                orderBy: [{ joinedAt: 'asc' }, { id: 'asc' }],
+                select: { id: true, userId: true, role: true },
+            });
+            if (left.length === 0 || left.some((m) => m.role === 'ADMIN')) return null;
+            const next = left.find((m) => m.userId === group?.createdById) || left[0];
+            await tx.groupMember.update({ where: { id: next.id }, data: { role: 'ADMIN' } });
+            return next.userId;
+        });
+        evictFromGroupRoom(this.io, groupId, userId);
+
+        await this._systemMessage(groupId, 'Member left', { kind: 'MEMBER_LEFT', targetUserId: userId });
+        if (heir) {
+            await this._systemMessage(groupId, 'New group admin', { kind: 'ADMIN_ADDED', targetUserId: heir });
+            this._notify(heir, 'You are now a group admin', `You are now an admin of "${group.name}"`, groupId);
+        }
+        this._tellChanged(groupId, [userId], false);
+        await this._tellMembersChanged(groupId);
     }
 
     async setRole(actorId, groupId, targetUserId, role) {
         await this._assertAdmin(actorId, groupId);
-        if (role !== 'ADMIN' && role !== 'MEMBER') throw new Error('role must be ADMIN or MEMBER');
+        this._assertRole(role);
 
-        // Cap admins at 2 (the brief: "1 or 2 Admins")
-        if (role === 'ADMIN') {
-            const adminCount = await this.prisma.groupMember.count({
-                where: { groupId, role: 'ADMIN', removedAt: null },
+        const { member, changed } = await this._locked(groupId, async (tx) => {
+            const target = await tx.groupMember.findUnique({
+                where: { groupId_userId: { groupId, userId: targetUserId } },
             });
-            if (adminCount >= 2) {
-                const target = await this.prisma.groupMember.findUnique({
-                    where: { groupId_userId: { groupId, userId: targetUserId } },
-                });
-                if (!target || target.role !== 'ADMIN') {
-                    throw new Error('Susu groups support a maximum of 2 admins');
+            if (!target || target.removedAt) throw noSuchMember();
+            if (target.role === role) return { member: target, changed: false };
+            if (role === 'ADMIN') await this._assertAdminSeat(tx, groupId);
+            else {
+                const group = await tx.groupChat.findUnique({ where: { id: groupId }, select: { createdById: true } });
+                if (group?.createdById === targetUserId && actorId !== targetUserId) {
+                    throw new GroupError(CODES.GROUP_CREATOR, 'The person who made the group stays an admin.', 409);
+                }
+                if (await this._adminCount(tx, groupId) <= 1) {
+                    throw new GroupError(CODES.LAST_ADMIN, 'Make someone else an admin first.', 409);
                 }
             }
-        }
-
-        return this.prisma.groupMember.update({
-            where: { groupId_userId: { groupId, userId: targetUserId } },
-            data: { role },
+            return {
+                member: await tx.groupMember.update({
+                    where: { groupId_userId: { groupId, userId: targetUserId } },
+                    data: { role },
+                }),
+                changed: true,
+            };
         });
+        if (changed) await this._tellMembersChanged(groupId);
+        return member;
     }
 
     // =========================================================================
@@ -291,7 +406,7 @@ class GroupChatService {
         const member = await this.prisma.groupMember.findUnique({
             where: { groupId_userId: { groupId, userId: senderId } },
         });
-        if (!member || member.removedAt) throw new Error('Not a group member');
+        if (!member || member.removedAt) throw notMember();
 
         const checked = checkOrdinaryMessage({ type, content, mediaUrl: media?.url, stickerAssetPath });
         if (!checked.ok) throw Object.assign(new Error(checked.message), { refusalCode: checked.code });
@@ -361,7 +476,7 @@ class GroupChatService {
         const member = await this.prisma.groupMember.findUnique({
             where: { groupId_userId: { groupId, userId } },
         });
-        if (!member || member.removedAt) throw new Error('Not a group member');
+        if (!member || member.removedAt) throw notMember();
 
         const take = Math.min(Math.max(limit, 1), 100);
         const messages = await this.prisma.groupMessage.findMany({
@@ -388,8 +503,109 @@ class GroupChatService {
         const member = await this.prisma.groupMember.findUnique({
             where: { groupId_userId: { groupId, userId: actorId } },
         });
-        if (!member || member.removedAt) throw new Error('Not a group member');
-        if (member.role !== 'ADMIN') throw new Error('Admin only');
+        if (!member || member.removedAt) throw notMember();
+        if (member.role !== 'ADMIN') throw new GroupError(CODES.ADMIN_ONLY, 'Admin only', 403);
+    }
+
+    _assertRole(role) {
+        if (role !== 'ADMIN' && role !== 'MEMBER') throw invalid('role must be ADMIN or MEMBER');
+    }
+
+    _adminCount(client, groupId) {
+        return client.groupMember.count({ where: { groupId, role: 'ADMIN', ...ACTIVE } });
+    }
+
+    async _assertAdminSeat(client, groupId) {
+        if (await this._adminCount(client, groupId) >= MAX_GROUP_ADMINS) throw tooManyAdmins();
+    }
+
+    async _activeMember(groupId, userId) {
+        const member = await this.prisma.groupMember.findUnique({
+            where: { groupId_userId: { groupId, userId } },
+        });
+        return member && !member.removedAt ? member : null;
+    }
+
+    // Changes to who runs a group go one at a time: two admins leaving
+    // together must not leave it with none.
+    _locked(groupId, work) {
+        return this.prisma.$transaction(async (tx) => {
+            await tx.$queryRaw`SELECT "id" FROM "GroupChat" WHERE "id" = ${groupId} FOR UPDATE`;
+            return work(tx);
+        });
+    }
+
+    /** The account to add: by id, or by a verified number its owner lets people find. */
+    async _findInvitee({ userId, phone }) {
+        if (userId) {
+            const [id] = cleanIds([userId]);
+            const person = await this.prisma.user.findUnique({ where: { id }, select: { id: true, isDeleted: true } });
+            if (!person || person.isDeleted) throw noSuchPerson();
+            return person.id;
+        }
+        const number = normalizeE164(phone);
+        if (!number) {
+            if (phone) throw invalid('Check the phone number.');
+            return null;
+        }
+        const person = await this.prisma.user.findFirst({
+            where: {
+                phoneVerified: true, discoverable: true, isDeleted: false,
+                OR: [{ phoneNumber: number }, { phoneHash: hashPhone(number) }],
+            },
+            select: { id: true },
+        });
+        return person ? person.id : null;
+    }
+
+    // Someone taking part in a Susu that is being set up or has money in it
+    // stays in its group until it is over.
+    async _assertNoRunningSusu(group, userId, message) {
+        if (!group?.susuGroupId) return;
+        const seat = await this.prisma.susuMember.findFirst({
+            where: {
+                susuGroupId: group.susuGroupId, userId, status: { not: 'REMOVED' },
+                susu: { status: { in: ['CONFIGURING', 'ACTIVE', 'FROZEN_DISPUTE'] } },
+            },
+            select: { id: true },
+        });
+        if (seat) throw new GroupError(CODES.SUSU_RUNNING, message, 409);
+    }
+
+    // Never awaited and never throws: the change is already stored.
+    _notify(userId, title, body, groupId, actorId = null) {
+        if (!this.notificationService) return;
+        Promise.resolve()
+            .then(() => this.notificationService.sendNotification({
+                userId, title, body, category: 'GENERAL', actorId,
+                actionPayload: { action: 'OPEN_GROUP', groupId },
+            }))
+            .catch((err) => logger.error({ err }, '[groupChat] notification failed (non-fatal)'));
+    }
+
+    _notifyAdded(userId, group, actorId) {
+        this._notify(userId, 'Added to a Group', `You were added to "${group.name}"`, group.id, actorId);
+    }
+
+    /**
+     * group_changed { groupId, member }: the name, picture, people or admins of
+     * a group changed, or (member: false) this person is no longer in it. Sent
+     * to people's own rooms, so it reaches them on any screen.
+     */
+    _tellChanged(groupId, userIds, member = true) {
+        if (!this.io || userIds.length === 0) return;
+        this.io.to(userIds.map((id) => `user_${id}`)).emit('group_changed', { groupId, member });
+    }
+
+    async _tellMembersChanged(groupId) {
+        try {
+            const members = await this.prisma.groupMember.findMany({
+                where: { groupId, removedAt: null }, select: { userId: true },
+            });
+            this._tellChanged(groupId, members.map((m) => m.userId));
+        } catch (err) {
+            logger.error({ err, groupId }, '[groupChat] live update failed (non-fatal)');
+        }
     }
 
     async _systemMessage(groupId, content, metadata = {}) {
@@ -407,4 +623,4 @@ class GroupChatService {
     }
 }
 
-module.exports = { GroupChatService };
+module.exports = { GroupChatService, MAX_GROUP_MEMBERS };

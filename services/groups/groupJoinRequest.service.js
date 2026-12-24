@@ -221,9 +221,14 @@ class GroupJoinRequestService {
     await assertMayAddToGroup(this.prisma, request.proposerId, [request.targetUserId]);
 
     const { updated, member } = await this.prisma.$transaction(async (tx) => {
+      const seat = { groupId_userId: { groupId: request.groupId, userId: request.targetUserId } };
+      const before = await tx.groupMember.findUnique({ where: seat, select: { removedAt: true } });
       const member = await tx.groupMember.upsert({
-        where: { groupId_userId: { groupId: request.groupId, userId: request.targetUserId } },
+        where: seat,
         update: {
+          // Someone who was removed comes back as an ordinary member; someone
+          // added in the meantime keeps the role they have.
+          ...(before && !before.removedAt ? {} : { role: 'MEMBER', joinedAt: new Date() }),
           removedAt: null,
           removedReason: null,
           addedById: request.proposerId,
@@ -331,7 +336,10 @@ class GroupJoinRequestService {
 
     const member = await this.prisma.groupMember.upsert({
       where: { groupId_userId: { groupId, userId: tId } },
-      update: { removedAt: null, removedReason: null, addedById: adminId, vouchedById: adminId },
+      update: {
+        removedAt: null, removedReason: null, role: 'MEMBER', joinedAt: new Date(),
+        addedById: adminId, vouchedById: adminId,
+      },
       create: { groupId, userId: tId, role: 'MEMBER', addedById: adminId, vouchedById: adminId },
     });
 
