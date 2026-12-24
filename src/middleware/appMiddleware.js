@@ -17,6 +17,7 @@ const morgan = require('morgan');
 const path = require('path');
 const logger = require('../config/logger');
 const isClientReport = require('../observability/clientReport');
+const { replyErrorGuard } = require('./replyErrorGuard');
 
 /**
  * Configures all Express middleware on the given app instance.
@@ -31,6 +32,12 @@ function configureMiddleware(app, { IS_PRODUCTION }) {
   // Assigns req.id / res.locals.requestId and the X-Request-Id response
   // header. Must precede morgan so the access log carries the id.
   app.use(require('../../middleware/requestId'));
+
+  // ── Internal errors stay out of replies ──────────────────────────────────
+  // Ahead of every route, in every environment, so no handler can send a
+  // database or library error to a client. After requestId, so its log line
+  // carries the id the client received.
+  app.use(replyErrorGuard);
 
   // ── HTTP Access Logging (morgan) ─────────────────────────────────────────
   // "combined" format + request id. Skipped under NODE_ENV=test to keep test

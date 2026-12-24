@@ -2,6 +2,7 @@
 // Public business reads send a named list of fields, never the profile row.
 //
 //   GET /api/business/:bizId             (businessController.getBusinessByBizId)
+//   GET /api/business/search             (businessController.searchBusinesses)
 //   GET /api/marketplace/business/:bizId (hotelMarketplaceController.getBusinessDetail)
 //
 // No trade volume, stake, balance, KYB/KYC detail or owner id on either.
@@ -15,7 +16,7 @@ jest.mock('../services/marketplace/businessStoryStateService', () => ({
     }),
 }));
 
-const { toPublicBusinessProfile, PUBLIC_FIELDS } = require('../services/marketplace/publicBusinessProfile');
+const { toPublicBusinessProfile, toPublicBusinessCard, PUBLIC_FIELDS } = require('../services/marketplace/publicBusinessProfile');
 
 const PRIVATE_FIELDS = [
     'totalVolume', 'stakeBalance', 'kybStatus', 'suspendReason', 'moolrePaymentId', 'accessEpoch',
@@ -114,6 +115,56 @@ describe('GET /api/business/:bizId', () => {
     });
 });
 
+describe('GET /api/business/search', () => {
+    async function search() {
+        const prisma = {
+            businessProfile: { findMany: jest.fn(async () => [{ ...FULL_ROW, someNewPrivateColumn: 'x', user: { id: 77, username: 'kofi', profilePictureUrl: 'https://img/kofi.png' } }]) },
+            businessProduct: { groupBy: jest.fn(async () => [{ businessProfileId: 'bp-1', _min: { priceUsdc: '3.50' } }]) },
+        };
+        const { searchBusinesses } = require('../controllers/businessController');
+        const res = fakeRes();
+        await searchBusinesses(fakeReq(prisma), res);
+        return res;
+    }
+
+    test('sends none of the private fields, no email address and no owner id', async () => {
+        const res = await search();
+        expect(res.statusCode).toBe(200);
+        const [business] = res.body.businesses;
+        for (const key of [...PRIVATE_FIELDS, 'contactEmail', 'someNewPrivateColumn']) expect(business).not.toHaveProperty(key);
+        expect(business.user).toEqual({ username: 'kofi', profilePictureUrl: 'https://img/kofi.png' });
+        const text = JSON.stringify(res.body);
+        for (const secret of ['98765.43210000', '1250.00000000', '203-secret', 'shop@kofi.example', 'internalNote', 'bankRef']) {
+            expect(text).not.toContain(secret);
+        }
+    });
+
+    // What the app's BusinessProfile.fromJson reads from a search result. The
+    // fields it no longer finds (kybStatus, isSuspended, totalVolume, the
+    // owner's id, contactEmail) all have a default there.
+    test('sends what a card shows', async () => {
+        const res = await search();
+        expect(res.body).toMatchObject({ success: true, hasMore: false, nextCursor: null });
+        expect(res.body.businesses[0]).toMatchObject({
+            id: 'bp-1', bizId: 'BIZ-000000001', businessName: 'Kofi Stores', category: 'RETAIL', subcategory: 'GROCERY',
+            description: 'Fresh goods', logoUrl: 'https://img/logo.png', coverPhotoUrl: 'https://img/cover.png',
+            adAccentColor: '#FFAA00', brandAccentColor: '#006254', brandNeutralColor: '#F8F4EE',
+            isVerified: true, phoneNumber: '0240000000', address: 'Osu, Accra', country: 'GH',
+            totalEscrows: 12, completedEscrows: 10, averageRating: '4.50', reviewCount: 8, createdAt: FULL_ROW.createdAt,
+            offeredCategories: ['RETAIL'], priceRange: 2, amenities: ['WIFI'], cuisineTypes: [],
+            featured: true, selfServiceDineIn: true, acceptsReservations: false, minProductPrice: '3.50',
+            businessMeta: { showcaseUrls: ['https://img/1.jpg'], penaltyPolicy: { penaltyPct: 10, gracePeriodMins: 15 } },
+            storyState: { hasActiveStory: false, hasUnseenStory: null, latestStoryAt: null },
+        });
+    });
+
+    test('keeps the live card facts, and says nothing when there are none', () => {
+        expect(toPublicBusinessCard({ id: 'x', cardFacts: { openNow: true } })).toMatchObject({ cardFacts: { openNow: true } });
+        expect(toPublicBusinessCard({ id: 'x' })).not.toHaveProperty('cardFacts');
+        expect(toPublicBusinessCard(null)).toBeNull();
+    });
+});
+
 describe('GET /api/marketplace/business/:bizId', () => {
     async function read() {
         // Prisma returns only the columns a `select` names; the stub does the same.
@@ -157,6 +208,18 @@ describe('GET /api/marketplace/business/:bizId', () => {
             showcaseUrls: ['https://img/1.jpg'],
             penaltyPolicy: { penaltyPct: 10, gracePeriodMins: 15 },
         });
+    });
+});
+
+describe('GET /api/business/me', () => {
+    test('the owner still reads their own row in full', async () => {
+        jest.resetModules();
+        jest.doMock('../services/businessActor', () => ({ resolveBusinessActor: async () => ({ businessProfileId: 'bp-1', isOwner: true, permissions: [] }) }));
+        const prisma = { businessProfile: { findFirst: jest.fn(async () => ({ ...FULL_ROW, user: { ...FULL_ROW.user } })) } };
+        const res = fakeRes();
+        await require('../controllers/businessController').getMyBusiness(fakeReq(prisma, { user: { id: 77 } }), res);
+        for (const key of [...PRIVATE_FIELDS, 'contactEmail']) expect(res.body.business).toHaveProperty(key);
+        jest.dontMock('../services/businessActor');
     });
 });
 

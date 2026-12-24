@@ -1,6 +1,7 @@
 // services/marketplace/publicBusinessProfile.js
 // =============================================================================
-// What anyone may read about a business: GET /api/business/:bizId.
+// What anyone may read about a business: GET /api/business/:bizId, and each
+// result of GET /api/business/search.
 //
 // The profile row carries money (totalVolume, stakeBalance), verification
 // detail (kybStatus, suspendReason, moolrePaymentId) and the owner's account
@@ -72,4 +73,21 @@ function toPublicBusinessProfile(row) {
     return out;
 }
 
-module.exports = { toPublicBusinessProfile, toPublicBusinessMeta, PUBLIC_FIELDS };
+/**
+ * One result of the public search: the public profile with the facts the
+ * search adds for its card. The email address is left out: it is shown on the
+ * store's own page, and a list of every store's address is only of use to
+ * someone collecting them. The phone number stays, because a ride operator's
+ * card has a call button.
+ *
+ * @param {object|null} row  a result of businessService.searchBusinesses
+ */
+function toPublicBusinessCard(row) {
+    if (!row || typeof row !== 'object') return row;
+    const { contactEmail, ...out } = toPublicBusinessProfile(row);
+    if (row.minProductPrice !== undefined) out.minProductPrice = row.minProductPrice;
+    if (row.cardFacts !== undefined) out.cardFacts = row.cardFacts;
+    return out;
+}
+
+module.exports = { toPublicBusinessProfile, toPublicBusinessCard, toPublicBusinessMeta, PUBLIC_FIELDS };
