@@ -13,7 +13,7 @@ const VALID_TYPES = new Set([
     'NEW_ORDER', 'ORDER_FUNDED', 'ORDER_SATISFIED', 'ORDER_DISPUTED',
     'ORDER_SETTLED', 'ORDER_CANCELLED', 'ORDER_REFUNDED', 'KYB_STATUS_CHANGED',
     'DINE_IN_TAB_OPENED', 'DINE_IN_TAB_FINALIZED', 'DINE_IN_TAB_PAID',
-    'DINE_IN_BILL_REQUESTED',
+    'DINE_IN_BILL_REQUESTED', 'TRANSIT_BOOKING_NEW',
 ]);
 
 const DINE_IN_TYPES = new Set([
@@ -165,6 +165,15 @@ const notifyDineInEvent = async (prisma, {
     }
 };
 
+/** Persist and signal a coach reservation for the operator (services/transitReservationService). */
+const notifyTransitReservation = async (prisma, { businessProfileId, ownerUserId, title, body, metadata, io }) => {
+    const notification = await createNotification(prisma, {
+        businessProfileId, type: 'TRANSIT_BOOKING_NEW', title, body, metadata,
+    });
+    if (notification) _emitNotificationSignal(notification, { userId: ownerUserId }, io);
+    return notification;
+};
+
 const _encodeCursor = ({ createdAt, id }) => Buffer.from(JSON.stringify({ createdAt: new Date(createdAt).toISOString(), id }), 'utf8').toString('base64url');
 const _decodeCursor = (cursor) => {
     try {
@@ -217,4 +226,4 @@ const markAllAsRead = async (prisma, businessProfileId) => {
     return { updated: result.count };
 };
 
-module.exports = { createNotification, notifyOrderEvent, notifyDineInEvent, getNotifications, getUnreadCount, markAsRead, markAllAsRead, setSocketIO };
+module.exports = { createNotification, notifyOrderEvent, notifyDineInEvent, notifyTransitReservation, getNotifications, getUnreadCount, markAsRead, markAllAsRead, setSocketIO };

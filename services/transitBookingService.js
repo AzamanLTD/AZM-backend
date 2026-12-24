@@ -9,7 +9,9 @@
 // Key operations:
 //   - bookSeats: atomically reserve seats on a trip inside a $transaction;
 //     with payWith: 'WALLET' the same transaction also creates and funds the
-//     booking escrow from the customer's wallet and confirms the booking
+//     booking escrow from the customer's wallet and confirms the booking;
+//     without it the seats are reserved and paid to the operator directly
+//     (services/transitReservationService: how long, how many, confirming)
 //   - quoteSeats: the fare, the booking fee and the total bookSeats would
 //     charge, plus the payer's available balance
 //   - getTripSeatAvailability: return occupied + available seats
@@ -35,6 +37,7 @@ const { runDoubleCheck } = require('../utils/securityCheck');
 const { Prisma } = require('@prisma/client');
 const fares = require('./transitFares');
 const seatHolds = require('./transitSeatHoldService');
+const reservations = require('./transitReservationService');
 
 // The Azaman fee on a cedi seat: the cedi escrow fee percentage
 // (escrowService.resolveGhsEscrowFeePct), rounded to the pesewa half up, the
@@ -278,7 +281,15 @@ const bookSeats = async (prisma, {
 
     // 6. Create the booking + seats atomically
     const bookingRef = _genRef();
-    const seatHoldExpiresAt = await require('./orderExpirySettingsService').resolveMinutes(prisma, 'ride.seatHoldMinutes', trip.businessProfileId)
+    // Not paying in the app: the seats are reserved for the operator to
+    // confirm. An owner keeps seats on their own coach at the counter.
+    if (!payByWallet && trip.businessProfile.userId === customerId) {
+        throw _bookingError('OWN_TRIP', 'This is your own trip. Hold or sell its seats at the counter.', 409);
+    }
+    const terms = payByWallet ? null : await reservations.reservationTerms(prisma, {
+        businessProfileId: trip.businessProfileId, departureAt: trip.departureAt,
+    });
+    const seatHoldExpiresAt = terms ? terms.expiresAt : await require('./orderExpirySettingsService').resolveMinutes(prisma, 'ride.seatHoldMinutes', trip.businessProfileId)
         .then((m) => new Date(Date.now() + m * 60 * 1000), () => null);
     // The $transaction returns the COMPLETE wire response (built in-tx so the
     // committed claim's responseBody is byte-identical to what the controller
@@ -286,6 +297,9 @@ const bookSeats = async (prisma, {
     let response;
     try {
         response = await prisma.$transaction(async (tx) => {
+            // The cap on unpaid seats, first: under the passenger's lock.
+            if (terms) await reservations.assertMayReserveTx(tx, { customerId, tripId, seats: seatIds.length, ...terms });
+
             // Create the booking
             let b = await tx.transitBooking.create({
                 data: {
@@ -294,8 +308,8 @@ const bookSeats = async (prisma, {
                     customerId,
                     tripId,
                     status: 'PENDING',
-                    // The seat hold: released automatically if unpaid by then
-                    // (workers/transitBookingExpiryWorker, ride.seatHoldMinutes).
+                    // Until when the seats are kept: released automatically if
+                    // still unpaid then (workers/transitBookingExpiryWorker).
                     expiresAt: seatHoldExpiresAt,
                     pickupAddress: trip.origin,
                     dropoffAddress: trip.destination,
@@ -456,7 +470,7 @@ const bookSeats = async (prisma, {
             const priced = cedi ? { currency: 'GHS', totalFareGhs: fareGhs.toFixed(2) } : {};
             const response = payment
                 ? { success: true, booking, seatIds, totalFare, ...priced, payment }
-                : { success: true, booking, seatIds, totalFare, ...priced };
+                : { success: true, booking, seatIds, totalFare, ...priced, paid: false, heldUntil: seatHoldExpiresAt };
             if (financialOperation) {
                 const committed = await tx.financialOperation.updateMany({
                     where: { id: financialOperation.id, status: 'IN_PROGRESS' },
@@ -1275,6 +1289,7 @@ const _rescheduleTripBookingsTx = async (tx, { tripId, departureAt }) => {
             where: { tripId, status: { in: active } },
             data: { scheduledAt: at },
         });
+        await reservations.shortenHoldsTx(tx, { tripId, departureAt: at });
         const paid = await tx.transitBooking.findMany({
             where: { tripId, status: { in: active }, escrowId: { not: null } },
             select: { escrowId: true },

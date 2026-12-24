@@ -2,9 +2,12 @@
 // =============================================================================
 // AZAMAN — TRANSIT BOOKING EXPIRY WORKER (Phase 5.2)
 //
-// Cancels PENDING transit bookings (trip seat bookings) that have not been
-// funded/confirmed within 15 minutes of creation. Frees the seat for other
-// customers. Runs every 5 minutes.
+// Cancels PENDING transit bookings (trip seat bookings) that were not paid or
+// confirmed by the time the passenger was given (TransitBooking.expiresAt:
+// services/transitReservationService), and frees the seats for others. A
+// booking without that time is judged by ride.seatHoldMinutes from its
+// creation. Passengers are reminded once before their seats go. Runs every 5
+// minutes.
 //
 // Pattern follows escrowExpiryWorker: constructor deps + start()/stop() + _tick.
 // =============================================================================
@@ -13,9 +16,9 @@ const logger = require('../src/config/logger');
 
 const FIVE_MIN_MS = 5 * 60 * 1000;
 const settings = require('../services/orderExpirySettingsService');
-// The seat hold is a setting (ride.seatHoldMinutes, default 8, per-business
-// override within bounds). The candidate scan uses the smallest allowed hold;
-// each booking is then judged against its own business's window.
+const reservations = require('../services/transitReservationService');
+// The candidate scan uses the smallest allowed hold; a booking with no
+// expiresAt is then judged against its own business's window.
 const MIN_HOLD_MS = settings.WINDOWS['ride.seatHoldMinutes'].min * 60 * 1000;
 
 class TransitBookingExpiryWorker {
@@ -51,6 +54,8 @@ class TransitBookingExpiryWorker {
         try {
             const now = Date.now();
             const cutoff = new Date(now - MIN_HOLD_MS);
+            await reservations.warnBeforeRelease(this.prisma, { notify: this.notificationService, now })
+                .catch((err) => logger.error({ err }, '[TransitBookingExpiryWorker] reminders failed'));
             const graceMin = await settings.resolveMinutes(this.prisma, 'momo.promptMinutes');
 
             // Find PENDING transit bookings that may be past their seat hold
@@ -58,6 +63,7 @@ class TransitBookingExpiryWorker {
                 where: {
                     status: 'PENDING',
                     createdAt: { lt: cutoff },
+                    OR: [{ expiresAt: null }, { expiresAt: { lte: new Date(now) } }],
                 },
                 include: {
                     seats: true,
@@ -72,12 +78,15 @@ class TransitBookingExpiryWorker {
             const { cancelTransitBooking } = require('../services/transitBookingService');
             for (const booking of staleBookings) {
                 try {
-                    const holdMin = await settings.resolveMinutes(this.prisma, 'ride.seatHoldMinutes', booking.businessProfileId);
-                    // The hold plus the MoMo prompt grace: a payment approved in
-                    // the last seconds is allowed to land first.
-                    const dueAt = new Date(booking.createdAt).getTime() + (holdMin + graceMin) * 60 * 1000;
-                    if (dueAt > now) continue;
-                    const noteText = `Payment not completed within ${holdMin} minutes`;
+                    // The time the passenger was given (else the seat hold from
+                    // creation), plus the MoMo prompt grace: a payment approved
+                    // in the last seconds is allowed to land first.
+                    const holdMin = booking.expiresAt ? null
+                        : await settings.resolveMinutes(this.prisma, 'ride.seatHoldMinutes', booking.businessProfileId);
+                    const heldTo = booking.expiresAt ? new Date(booking.expiresAt).getTime()
+                        : new Date(booking.createdAt).getTime() + holdMin * 60 * 1000;
+                    if (heldTo + graceMin * 60 * 1000 > now) continue;
+                    const noteText = holdMin == null ? 'Payment not completed in time' : `Payment not completed within ${holdMin} minutes`;
                     // r28: route expiry through the canonical cancellation
                     // service — one transaction claims the booking, releases
                     // its seat assignments AND restores trip.availableSeats
@@ -116,22 +125,22 @@ class TransitBookingExpiryWorker {
                             await this.notificationService.sendNotification({
                                 userId: booking.customerId,
                                 title: 'Seat released',
-                                body: `We released your seat on booking ${booking.bookingRef} because it was not paid in time. You have not been charged.`,
+                                body: `We released your seat on booking ${booking.bookingRef} because the operator did not confirm it in time. You were not charged in Azaman. If you already paid the operator, contact them.`,
                                 category: 'GENERAL',
                                 actionPayload: {
                                     type: 'BOOKING_RELEASED', bookingId: booking.id, bookingRef: booking.bookingRef,
-                                    reason: 'UNPAID_TIMEOUT', route: '/my-bookings',
+                                    reason: 'UNPAID_TIMEOUT', ...reservations.PASSENGER_LINK,
                                 },
                             });
                             if (booking.businessProfile?.userId) {
                                 await this.notificationService.sendNotification({
                                     userId: booking.businessProfile.userId,
                                     title: 'Seat released',
-                                    body: `Booking ${booking.bookingRef} was released because the passenger did not pay in time. The seat is free again.`,
+                                    body: `Booking ${booking.bookingRef} was released because no payment was confirmed in time. The seat is free again.`,
                                     category: 'GENERAL',
                                     actionPayload: {
                                         type: 'BOOKING_RELEASED', bookingId: booking.id, bookingRef: booking.bookingRef,
-                                        reason: 'UNPAID_TIMEOUT', route: '/business/bookings',
+                                        reason: 'UNPAID_TIMEOUT', route: '/business/notifications', action: 'VIEW_BUSINESS_ORDER',
                                     },
                                 });
                             }

@@ -25,6 +25,16 @@ const whenPayingWithWallet = (mw) => (req, res, next) =>
     (req.body && req.body.payWith === 'WALLET' ? mw(req, res, next) : next());
 // A paid booking must be reconcilable after a lost response, so wallet pay
 // requires an Idempotency-Key (a plain reservation keeps the legacy opt-out).
+// A reservation without payment moves no money, so it asks for no second
+// factor (people who joined with Google or Apple have no password). A banned
+// or closed account may not reserve. An older app build still sends the
+// password or code it asked for: dropped here, never stored or fingerprinted.
+const whenReserving = (mw) => (req, res, next) =>
+    (req.body && req.body.payWith === 'WALLET' ? next() : mw(req, res, next));
+const dropSecondFactor = (req, res, next) => {
+    if (req.body) { delete req.body.password; delete req.body.totpToken; }
+    next();
+};
 const requireIdempotencyKey = (req, res, next) => {
     // Exactly the header the idempotency middleware claims on: an
     // X-Idempotency-Key alone would pass a looser check and run unclaimed.
@@ -104,7 +114,9 @@ router.get('/transit/trips/:id', protect, ctrl.getTransitTrip);
 // booking escrow, wallet debit, ledger, CONFIRMED) — one second factor for
 // the whole action. A refused payment (insufficient balance, KYC) rolls the
 // seats back too, and the 4xx releases the key for a corrected retry.
-router.post('/transit/trips/:id/book', protect, ...walletPayGates, require2FA(), idempotency({ failurePolicy: 'RELEASE', releaseOn4xx: true, required: false }), ctrl.bookTripSeats);
+// Without payWith the seats are only reserved: the passenger pays the operator
+// directly and the operator confirms (services/transitReservationService).
+router.post('/transit/trips/:id/book', protect, whenReserving(checkBan), whenReserving(dropSecondFactor), ...walletPayGates, whenPayingWithWallet(require2FA()), idempotency({ failurePolicy: 'RELEASE', releaseOn4xx: true, required: false }), ctrl.bookTripSeats);
 // Read-only: what booking these seats with wallet pay would charge.
 router.get('/transit/trips/:id/quote', protect, ctrl.quoteTripSeats);
 router.post('/transit/bookings/:id/checkin', protect, ctrl.transitCheckIn);
