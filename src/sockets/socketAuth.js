@@ -71,6 +71,8 @@ function createSocketAuthMiddleware(JWT_SECRET, prisma) {
         }
 
         socket.user = decoded;
+        // Which device this is, for signing one out (services/sessionHandle.js).
+        if (socket.data) socket.data.sid = decoded.sid ?? null;
         next();
     };
 }

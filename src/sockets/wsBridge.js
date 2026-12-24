@@ -200,6 +200,7 @@ function createWsBridge(server, deps) {
         }
 
         const userId = String(user.id);
+        ws.sid = user.sid ?? null; // which device this is (services/sessionHandle.js)
         addClient(userId, ws);
 
         logger.info({ userId }, '[wsBridge] Client connected');
@@ -509,7 +510,14 @@ function createWsBridge(server, deps) {
 
     logger.info('[wsBridge] Raw WebSocket bridge listening on /ws');
 
-    return { wss, sendToUser, wsClients };
+    // Ends this person's connections whose device `ends(sid)` picks.
+    function closeUser(userId, ends) {
+        for (const ws of [...getClients(userId)]) {
+            if (ends(ws.sid ?? null)) ws.close(4001, 'Signed out');
+        }
+    }
+
+    return { wss, sendToUser, wsClients, closeUser };
 }
 
 module.exports = { createWsBridge };

@@ -327,7 +327,7 @@ exports.changePassword = async (req, res) => {
         // the post-commit tokenVersion. signAccessToken throws if the
         // user object is missing tokenVersion (Phase K invariant).
         const { signAccessToken } = require('../services/authTokenService');
-        const accessToken = signAccessToken(updatedUser);
+        const accessToken = signAccessToken(updatedUser, newRefreshTokenId);
         const refreshToken = newRefreshTokenId;
 
         // Best-effort audit trail entry. Wrapped in try/catch so a logging
