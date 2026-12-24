@@ -42,7 +42,7 @@ const QUEUES = [
         read: (prisma) => oldest(prisma, 'escrowDispute', { status: { not: 'RESOLVED' } }) },
     { key: 'reports', label: 'People and content reported', permission: 'messages.view',
         async read(prisma) {
-            if (!prisma.contentReport) return { count: null, oldestAt: null, reason: 'Reports are not in this version of the server yet.' };
+            if (!prisma.contentReport) return { available: false, count: null, oldestAt: null, reason: 'Reports are not in this version of the server yet.' };
             return oldest(prisma, 'contentReport', { status: { in: ['OPEN', 'REVIEWING'] } });
         } },
     { key: 'identity', label: 'Identity checks', permission: 'users.view',

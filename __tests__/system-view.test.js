@@ -175,7 +175,7 @@ describe('GET /system-health/attention', () => {
 
     test('reports are unknown, not zero, on a server that does not have them', async () => {
         const items = byKey(await get(serve(fakePrisma()), '/attention', 4));
-        expect(items.reports).toMatchObject({ count: null, reason: expect.stringContaining('not in this version') });
+        expect(items.reports).toMatchObject({ available: false, count: null, reason: expect.stringContaining('not in this version') });
     });
 });
 
