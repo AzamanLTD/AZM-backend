@@ -337,6 +337,9 @@ const LEFT_OUT = Object.freeze({
     VehicleRepairReceipt: BUSINESS_RECORD, VehicleRepairReceiptCorrection: BUSINESS_RECORD, VehicleRepairEvent: BUSINESS_RECORD,
     BusinessVerificationDocument: BUSINESS_RECORD,
 
+    OutsidePaymentAttempt: 'listed inside paymentsToBusinesses',
+    OutsidePaymentPicture: 'pictures the person sent; each opens in the app from the bill it belongs to',
+
     DineInTabItem: 'listed inside tableBills', OrderTracking: 'listed inside orders', GroupChat: 'listed inside groups',
     SusuGroup: 'listed inside susu', SharedVault: 'listed inside sharedVaults', SupportMessage: 'listed inside supportConversations',
     Conversation: 'its messages are listed', BusinessConversation: 'its messages are listed',

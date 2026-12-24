@@ -148,7 +148,9 @@ async function sweepUnpaidOrders(prisma, { notificationService = null, io = null
                     });
                     if (receipt && receipt.version >= 2) throw new Skip('payment proof submitted');
                     // A shop with no branch has no ShopReceipt, only this.
-                    const [proof] = await tx.$queryRaw`SELECT id FROM "OutsidePayment" WHERE kind='ORDER' AND "billId"=${order.id}`;
+                    const proof = await tx.outsidePayment?.findUnique({
+                        where: { kind_billId: { kind: 'ORDER', billId: order.id } }, select: { id: true },
+                    });
                     if (proof) throw new Skip('payment proof submitted');
                 }
                 if (order.escrowId) {

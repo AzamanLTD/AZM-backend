@@ -18,6 +18,7 @@ require.cache[guard] = { exports: { protectActive: (req, res, next) => {
 } } };
 const routes = require('../routes/externalPaymentRoutes');
 
+const income = [];
 function client(db) {
     const query = (parts, ...params) => db.query(
         parts.reduce((sql, part, i) => sql + (i ? '$' + i : '') + part, ''), params);
@@ -25,6 +26,8 @@ function client(db) {
         $transaction: fn => db.transaction(tx => fn(client(tx))),
         $queryRaw: async (...args) => (await query(...args)).rows,
         $executeRaw: async (...args) => (await query(...args)).affectedRows,
+        // The shop's income book is written through Prisma; here it is only counted.
+        businessLedgerEntry: { findFirst: async () => null, create: async ({ data }) => { income.push(data); } },
     };
 }
 
@@ -129,6 +132,7 @@ async function run(db) {
     await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261220234000_shop_receipts/migration.sql'),'utf8'));
     await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261221120000_shop_order_quotes/migration.sql'),'utf8'));
     await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261225090000_receiving_account_check/migration.sql'),'utf8'));
+    await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261225100000_outside_payments/migration.sql'),'utf8'));
     const shop=require('../services/shopReceipts');
     const base='/shop/business/biz';
     const order='/shop/orders/one';
@@ -177,6 +181,10 @@ async function run(db) {
     await as(3,'post',order+'/review').send({...confirm,checkedExternally:true}).expect(200);
     assert.deepEqual(notices.slice(beforeReview).map(n=>[n.userId,n.actionPayload.route]),[[1,'/my-orders']]);
     assert.match(notices.at(-1).body,/confirmed/);
+    // Carried over to the record every kind of bill shares, with one income line.
+    const shared=(await db.query('SELECT status,received::text AS received FROM "OutsidePayment" WHERE "billId"=$1',['one'])).rows;
+    assert.deepEqual(shared,[{status:'CONFIRMED',received:'23.40'}]);
+    assert.deepEqual(income.map(e=>[e.sourceType,e.sourceId,String(e.amountGhs)]),[['ORDER_OUTSIDE','one','23.4']]);
     const audit=(await as(2,'get',order+'/history').expect(200)).body.history.at(-1);
     assert.equal(audit.actor,3);
     assert.equal(audit.employee,'staff');
