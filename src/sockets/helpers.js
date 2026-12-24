@@ -5,7 +5,7 @@
 // =============================================================================
 
 const logger = require('../config/logger');
-const { sendPushNotification } = require('../../utils/firebaseService');
+const { pushToUser } = require('../../services/notificationChoices');
 
 /**
  * Sends an FCM push notification to a user only if they have no active
@@ -24,13 +24,7 @@ function createPushIfOffline(io, prisma) {
             const sockets = await io.in(room).allSockets();
             if (sockets && sockets.size > 0) return;
 
-            const user = await prisma.user.findUnique({
-                where: { id: parseInt(userId) },
-                select: { fcmToken: true }
-            });
-            if (!user || !user.fcmToken) return;
-
-            await sendPushNotification(user.fcmToken, title, body, extra);
+            await pushToUser(prisma, userId, { title, body, data: extra });
         } catch (err) {
             logger.error({ err }, 'pushIfOffline error');
         }

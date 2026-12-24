@@ -9,6 +9,7 @@ const userBlocks = require('./userBlockService');
 const { carriesSticker, checkOrdinaryMessage, STICKER_REFUSAL } = require('./ordinaryChatMessage');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 const { teamBadgesFor, addTeamBadges } = require('./teamBadgeService');
+const { pushToUser } = require('./notificationChoices');
 
 // The message mirror: copies of trade and personal chat messages. Only an
 // admin holding messages.view joins it (src/sockets/connectionHandler.js).
@@ -586,12 +587,7 @@ class ChatSocketService {
   // ── INTERNAL FCM HELPER ───────────────────────────────────────────────
   async _sendFcmIfOffline(userId, { title, body, data }) {
     try {
-      const user = await this.prisma.user.findUnique({
-        where: { id: userId }, select: { fcmToken: true }
-      });
-      if (!user?.fcmToken) return;
-      const { sendPushNotification } = require('../utils/firebaseService');
-      await sendPushNotification(user.fcmToken, title, body, data);
+      await pushToUser(this.prisma, userId, { title, body, data });
     } catch (e) { /* non-fatal */ }
   }
 }

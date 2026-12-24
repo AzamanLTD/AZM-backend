@@ -1090,7 +1090,62 @@ in the canonical shortcut list. Sanitises with sensible defaults
 Body: `{ theme?, shortcuts?, preferences? }`. Batch update — only the
 provided keys are touched. `preferences` is freeform JSON (e.g.
 `{ hapticFeedback, soundEffects, animationIntensity, currencyDisplay,
-language, biometricLock, showBalances, compactMode }`).
+language, biometricLock, showBalances, compactMode }`). It is merged into
+what is stored: a key that is not sent keeps its value. Over 20,000
+characters in all is `400 TOO_LARGE`.
+
+Two of its keys, `pushNotifications` and `chatNotifications`, are the older
+Settings page's view of the notification choices below. They are read from and
+saved to the same answer.
+
+#### `GET /users/me/notification-choices` (auth, read-only)
+What the person wants a push for, and their quiet hours.
+
+```json
+{ "success": true, "data": {
+  "pushEnabled": true,
+  "kinds": { "messages": true, "friends": true, "orders": true,
+             "payments": true, "work": true, "news": true },
+  "alwaysOn": ["security"],
+  "quietHours": { "enabled": false, "start": "22:00", "end": "07:00",
+    "timeZone": "Africa/Accra",
+    "allow": { "messages": false, "friends": false, "orders": false,
+               "payments": false, "work": false, "news": false } } } }
+```
+
+- `messages`: chats and group chats. `friends`: friend requests, groups and
+  stories. `orders`: orders, stays, rides and tables. `payments`: payments,
+  receipts, bills, savings, susu and trades. `work`: staff notices, such as a
+  dish waiting for the waiter. `news`: news and offers.
+- A choice holds back the push only. The notice is still stored and still in
+  `GET /notifications`, and an open app still gets its live event.
+- `security` (the account, and decisions about it) is always pushed, even with
+  `pushEnabled` false and inside quiet hours. A phone that has not allowed
+  notifications still shows none.
+- Quiet hours are read in `timeZone` and may pass midnight; `end` is the first
+  minute that is no longer quiet. `allow` names kinds that may still come
+  through. An order that is ready or out for delivery, a trip that is moving or
+  has changed, a held seat and a call to a waiter are never held back by quiet
+  hours, only by their own switch.
+
+#### `PUT /users/me/notification-choices` (auth)
+Body: any part of the object above, for example
+`{ "kinds": { "news": false } }` or
+`{ "quietHours": { "enabled": true, "timeZone": "Europe/London" } }`.
+What is not sent keeps its value. The app sends the phone's IANA time zone
+whenever quiet hours are saved. The answer is the whole object as saved.
+Refused with `400`: `INVALID_VALUE` (an unknown kind, a time that is not
+`HH:MM`, a start equal to the end, an unknown time zone, a value of the wrong
+type), `ALWAYS_ON`
+(`security`), `NOTHING_TO_UPDATE`.
+
+#### `GET` and `PUT /users/me/notification-preferences` (auth)
+The older notification page's view of the same answer: `{ data: { pushEnabled,
+inAppEnabled, emailEnabled, quietHoursEnabled, quietStart, quietEnd,
+categories, bypassQuiet } }`. `chat` is `messages`, `social` is `friends`,
+`money` is `payments`, `vendor` is `orders`, `system` is `news`; `security` and
+`admin` are always true. Kept for apps already installed. New apps use
+`notification-choices`.
 
 ### Milestones & security log
 
