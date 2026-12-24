@@ -97,6 +97,7 @@ const ALLOW_ROUTES = Object.freeze([
     // A bill at a business: finishing what is already owed, for either side.
     'POST /api/external-payments/bills/:kind/:id/proof/details', 'POST /api/external-payments/bills/:kind/:id/proof/picture',
     'POST /api/external-payments/bills/:kind/:id/nudge', 'POST /api/external-payments/bills/:kind/:id/review',
+    'POST /api/external-payments/bills/:kind/:id/refund/sent', 'POST /api/external-payments/bills/:kind/:id/refund/received',
     'POST /api/trades/decline', 'POST /api/trades/extend', 'POST /api/trades/extend/respond', 'POST /api/trades/upload-proof', 'POST /api/trades/dispute', 'POST /api/trades/review',
     'POST /api/p2p/complete', 'POST /api/p2p/underpayment', 'POST /api/p2p/overpayment',
     'POST /api/escrow/satisfy', 'POST /api/escrow/dispute', 'POST /api/escrow/cancel',

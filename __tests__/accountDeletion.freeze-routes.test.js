@@ -97,6 +97,7 @@ describe('the decisions the owner named', () => {
         ['POST', '/api/external-payments/p1/proof', ALLOW], ['POST', '/api/external-payments/p1/review', ALLOW],
         ['POST', '/api/external-payments/shop/orders/o1/proof', ALLOW], ['POST', '/api/external-payments/shop/orders/o1/review', ALLOW],
         ['POST', '/api/external-payments/bills/INVOICE/i1/proof/details', ALLOW], ['POST', '/api/external-payments/bills/INVOICE/i1/review', ALLOW],
+        ['POST', '/api/external-payments/bills/ORDER/o1/refund/sent', ALLOW], ['POST', '/api/external-payments/bills/ORDER/o1/refund/received', ALLOW],
         ['POST', '/api/trades/dispute', ALLOW], ['POST', '/api/p2p/complete', ALLOW], ['POST', '/api/escrow/satisfy', ALLOW],
         ['PATCH', '/api/orders/5/status', ALLOW], ['POST', '/api/wallet/withdraw', ALLOW], ['POST', '/api/payment-requests/5/decline', ALLOW],
     ])('%s %s is %s', (method, p, expected) => {
