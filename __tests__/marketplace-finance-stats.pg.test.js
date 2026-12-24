@@ -74,8 +74,8 @@ run('marketplace finance figures (real PostgreSQL)', () => {
         await order('COMPLETED', { amountUsdc: '7.5' });
         await invoice('PAID', { currency: 'GHS', billTotalGhs: '45.05' });
         await invoice('SENT', { currency: 'GHS', billTotalGhs: '5.00' });
-        await held('FUNDED', { currency: 'GHS', amountGhs: '30.00', amountUsdc: null, feeUsdc: null });
-        await held('REFUNDED', { currency: 'GHS', amountGhs: '4.00', amountUsdc: null, feeUsdc: null });
+        await held('FUNDED', { currency: 'GHS', amountGhs: '30.00', feeGhs: '0.15', amountUsdc: null, feeUsdc: null });
+        await held('REFUNDED', { currency: 'GHS', amountGhs: '4.00', feeGhs: '0.02', amountUsdc: null, feeUsdc: null });
         await held('SETTLED', { amountUsdc: '3.00' });
 
         const { body } = await ask('getStats', shop.owner.id);
