@@ -6,7 +6,7 @@
 //   • A badge asks only about active, undeleted accounts, in one query for any
 //     number of people, and a failed lookup shows no badge instead of failing.
 //   • The badge grants nothing: no permission check reads it.
-//   • Only an admin who may change roles reaches the Dev badge routes.
+//   • Only an admin who may change roles reaches the Azaman team routes.
 //   • A business chat carries no badge.
 // =============================================================================
 
@@ -35,7 +35,7 @@ describe('who has a badge', () => {
         expect(findMany).toHaveBeenCalledWith({
             where: {
                 id: { in: [2, 3, 4, 5] }, isDeleted: false, banStatus: 'ACTIVE',
-                OR: [{ role: 'ADMIN' }, { devBadge: { isNot: null } }],
+                OR: [{ role: 'ADMIN' }, { azamanTeamRoles: { some: { role: 'DEV' } } }],
             },
             select: { id: true, role: true },
         });
@@ -75,12 +75,12 @@ describe('the badge is decoration', () => {
             'controllers/adminRbacController.js', 'controllers/adminRoleAdminController.js',
         ];
         expect(deciders.length).toBeGreaterThan(10);
-        expect(deciders.filter((f) => /teamBadge|devBadge/i.test(read(f)))).toEqual([]);
+        expect(deciders.filter((f) => /teamBadge|azamanTeam/i.test(read(f)))).toEqual([]);
     });
 
     test('only its own service gives it', () => {
         const all = ['controllers', 'services', 'routes', 'src', 'workers', 'repositories'].flatMap(files);
-        expect(all.filter((f) => /devBadge\s*\.\s*(create|upsert|update|delete)/.test(read(f)))).toEqual(['services/devBadgeService.js']);
+        expect(all.filter((f) => /azamanTeamRole\s*\.\s*(create|upsert|update|delete)/.test(read(f)))).toEqual(['services/azamanTeamService.js']);
     });
 });
 
@@ -90,7 +90,8 @@ describe('the staff routes', () => {
         const db = schemaCheckedPrisma({
             user: { findUnique: async () => ({ id: 1, role: 'ADMIN', isDeleted: false, banStatus: 'ACTIVE' }) },
             adminRoleAssignment: { findUnique: async () => (role ? { userId: 1, role } : null) },
-            devBadge: {
+            azamanTeamRole: {
+                findMany: async () => [],
                 create: async () => { writes.push('create'); return {}; },
                 deleteMany: async () => { writes.push('delete'); return { count: 0 }; },
             },
@@ -104,16 +105,16 @@ describe('the staff routes', () => {
 
     test.each(['SUPPORT_ADMIN', 'FINANCE_ADMIN', 'COMPLIANCE_ADMIN', 'READ_ONLY_ADMIN'])('%s may not list, find, give or remove', async (role) => {
         const { app, writes } = staffApp(role);
-        for (const [method, url] of [['get', ''], ['post', '/find'], ['post', ''], ['delete', '/2']]) {
-            const res = await request(app)[method](`/api/admin/dev-badges${url}`).send({ azamanId: 'AZM-000000002' });
+        for (const [method, url] of [['get', ''], ['post', '/find'], ['post', '/roles'], ['delete', '/2/roles/DEV']]) {
+            const res = await request(app)[method](`/api/admin/team${url}`).send({ azamanId: 'AZM-000000002', role: 'DEV' });
             expect([method, url, res.status, res.body.requiredPermissions]).toEqual([method, url, 403, ['users.role_change']]);
         }
         expect(writes).toEqual([]);
     });
 
     test.each(['SUPER_ADMIN', null])('an admin who may change roles (%s) may list', async (role) => {
-        const res = await request(staffApp(role).app).get('/api/admin/dev-badges');
-        expect([res.status, res.body]).toEqual([200, { success: true, devs: [], admins: [] }]);
+        const res = await request(staffApp(role).app).get('/api/admin/team');
+        expect([res.status, res.body]).toEqual([200, { success: true, members: [], admins: [] }]);
     });
 
     test.each([
@@ -122,10 +123,18 @@ describe('the staff routes', () => {
         [{ azamanId: 'AZM-12' }, 'INVALID_AZAMAN_ID'],
     ])('%j is refused with %s', async (body, code) => {
         const { app, writes } = staffApp('SUPER_ADMIN');
-        for (const url of ['/find', '']) {
-            const res = await request(app).post(`/api/admin/dev-badges${url}`).send(body);
+        for (const url of ['/find', '/roles']) {
+            const res = await request(app).post(`/api/admin/team${url}`).send({ ...body, role: 'DEV' });
             expect([res.status, res.body.code]).toEqual([400, code]);
         }
+        expect(writes).toEqual([]);
+    });
+
+    test.each([undefined, 'ADMIN', 'SUPPORT', 'dev', { not: 'DEV' }])('%j is not a role that can be given or removed', async (role) => {
+        const { app, writes } = staffApp('SUPER_ADMIN');
+        const give = await request(app).post('/api/admin/team/roles').send({ azamanId: 'AZM-000000002', role });
+        const remove = await request(app).delete(`/api/admin/team/2/roles/${role}`);
+        expect([give, remove].map((r) => [r.status, r.body.code])).toEqual(Array(2).fill([400, 'INVALID_TEAM_ROLE']));
         expect(writes).toEqual([]);
     });
 });
@@ -167,14 +176,14 @@ describe('a business chat shows the business, not its staff', () => {
 describe('the migration on a PostgreSQL engine (PGlite, in memory)', () => {
     let seen;
     beforeAll(() => {
-        const out = execFileSync(process.execPath, [path.join(__dirname, '../test-support/dev-badge-pglite-run.js')], { encoding: 'utf8', timeout: 60000 });
+        const out = execFileSync(process.execPath, [path.join(__dirname, '../test-support/azaman-team-pglite-run.js')], { encoding: 'utf8', timeout: 60000 });
         seen = JSON.parse(out.split('\n').find((l) => l.startsWith('RESULT ')).slice(7));
     }, 90000);
 
-    test('one badge a person, kept without its giver, gone with its holder; nobody else is touched', () => {
-        expect(seen.columns).toEqual([{ name: 'userId', nullable: 'NO' }, { name: 'givenById', nullable: 'YES' }, { name: 'givenAt', nullable: 'NO' }]);
-        expect(seen.badges).toEqual({ first: 'accepted', again: '23505', nobody: '23503', other: 'accepted' });
-        expect(seen.afterPersonDeleted).toEqual([{ userId: 3, givenById: null }]);
+    test('several roles a person, each once, kept without its giver, gone with its holder; nobody else is touched', () => {
+        expect(seen.columns).toEqual([{ name: 'userId', nullable: 'NO' }, { name: 'role', nullable: 'NO' }, { name: 'givenById', nullable: 'YES' }, { name: 'givenAt', nullable: 'NO' }]);
+        expect(seen.given).toEqual({ first: 'accepted', again: '23505', nobody: '23503', unknownRole: '22P02', other: 'accepted', secondRole: 'accepted' });
+        expect(seen.afterPersonDeleted).toEqual([{ userId: 3, role: 'DEV', givenById: null }, { userId: 3, role: 'LATER', givenById: 1 }]);
         expect(seen.usersKept).toBe(2);
     });
 });

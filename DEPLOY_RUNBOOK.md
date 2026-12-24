@@ -295,9 +295,9 @@ quoted without saying which convention it uses is ambiguous — say which.
    cannot stop it. New messages wait while each index is built, and the step
    gives up after five seconds if a table is busy; run it again then. The older
    server keeps working with the column there, so a rollback leaves it alone.
-   The latest, `20261224180000_dev_badge`, creates the empty table `DevBadge`.
-   Put it in place before the new server starts: without it nobody shows a
-   badge, and deleting an account fails because the server empties this table
+   The latest, `20261224200000_azaman_team_roles`, creates the empty table
+   `AzamanTeamRole`. Put it in place before the new server starts: without it
+   nobody shows a badge, and deleting an account fails because the server empties this table
    too. It changes no existing table, and a rollback leaves it alone.
 7. `infra/install-provider-observation-claim.js` (step 40) — creates
    `ProviderObservationClaim` and backfills it, so it must follow step 12.
