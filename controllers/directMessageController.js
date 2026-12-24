@@ -9,7 +9,7 @@
 
 const { readMediaDimensions, withMediaDimensions } = require('../services/chat/mediaDimensions');
 const logger = require('../src/config/logger');
-const { sendPushNotification } = require('../utils/firebaseService');
+const { pushToUser } = require('../services/notificationChoices');
 const { mutedUserIds } = require('../services/chatPreferenceService');
 const { checkOrdinaryMessage } = require('../services/ordinaryChatMessage');
 const { withOwnStars } = require('../services/messageStarService');
@@ -346,26 +346,16 @@ exports.sendMessage = async (req, res) => {
                 // No push to a receiver who muted this chat (2026-12-08).
                 if (receiverSockets.size === 0
                     && !(await mutedUserIds(prisma, { friendshipId }, [receiverId])).has(receiverId)) {
-                    const receiver = await prisma.user.findUnique({
-                        where: { id: receiverId },
-                        select: { fcmToken: true }
+                    await pushToUser(prisma, receiverId, {
+                        title: `Message from ${message.sender.username}`,
+                        body: isMedia ? _previewBodyForMedia(finalType) : (content || '').substring(0, 100),
+                        data: {
+                            type: 'FRIEND_CHAT',
+                            friendshipId,
+                            senderId: String(userId),
+                            route: `/friends/chat/${friendshipId}`
+                        }
                     });
-                    if (receiver?.fcmToken) {
-                        const previewBody = isMedia
-                            ? _previewBodyForMedia(finalType)
-                            : (content || '').substring(0, 100);
-                        await sendPushNotification(
-                            receiver.fcmToken,
-                            `Message from ${message.sender.username}`,
-                            previewBody,
-                            {
-                                type: 'FRIEND_CHAT',
-                                friendshipId,
-                                senderId: String(userId),
-                                route: `/friends/chat/${friendshipId}`
-                            }
-                        );
-                    }
                 }
             }
         } catch (pushErr) {

@@ -1,7 +1,6 @@
 // controllers/adminController.js
 const logger = require('../src/config/logger');
 const { getReadPrisma } = require('../src/config/readReplica');
-const { sendPushNotification } = require('../utils/firebaseService');
 const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 const { audit } = require('../utils/audit');
 const { Prisma } = require('@prisma/client');

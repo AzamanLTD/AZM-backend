@@ -10,6 +10,7 @@ const { joinGroupRoom } = require('../src/sockets/groupRoom');
 const { markGroupRead } = require('./groupReadCursorService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 const { addTeamBadges } = require('./teamBadgeService');
+const { PUSH_FIELDS, pushTo } = require('./notificationChoices');
 
 class GroupChatSocketService {
   constructor(io, prisma) {
@@ -162,9 +163,8 @@ class GroupChatSocketService {
         // FCM for offline members
         const members = await this.prisma.groupMember.findMany({
           where: { groupId, removedAt: null, userId: { not: parseInt(senderId) } },
-          include: { user: { select: { id: true, fcmToken: true } } }
+          include: { user: { select: { id: true, ...PUSH_FIELDS } } }
         });
-        const { sendPushNotification } = require('../utils/firebaseService');
         const offline = [];
         for (const m of members) {
           const onlineSockets = await this.io.in(`user_${m.userId}`).allSockets();
@@ -174,12 +174,11 @@ class GroupChatSocketService {
         const muted = await mutedUserIds(this.prisma, { groupId }, offline.map((m) => m.userId));
         for (const m of offline) {
           if (!muted.has(m.userId)) {
-            await sendPushNotification(
-              m.user.fcmToken,
-              `Group message`,
-              (content || '📎 Media').substring(0, 100),
-              { type: 'GROUP_CHAT', groupId, route: `/group/${groupId}` }
-            ).catch(() => {});
+            await pushTo(m.user, {
+              title: 'Group message',
+              body: (content || '📎 Media').substring(0, 100),
+              data: { type: 'GROUP_CHAT', groupId, route: `/group/${groupId}` }
+            }).catch(() => {});
           }
         }
       } catch (e) {
