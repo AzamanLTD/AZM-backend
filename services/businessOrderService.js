@@ -1,7 +1,7 @@
 // services/businessOrderService.js
 const { emitWebhookEvent } = require('./webhookEmitter');
 const { sumOrdersByCurrency, averageOrderValue } = require('../src/lib/businessRevenueAggregate');
-const { randomBytes } = require('crypto');
+const { newBillNumber } = require('./billNumber');
 const { Prisma } = require('@prisma/client');
 const { OrderCurrencyError, CODES: CURRENCY_CODES, readOrderAmount } = require('../src/lib/businessOrderCurrency');
 const { excludingTillOrders } = require('../src/lib/tillOrder');
@@ -38,16 +38,9 @@ const _webhookMoney = (order) => {
     }
 };
 
-const _generateOrderRef = async (prisma) => {
-    for (let i = 0; i < 5; i++) {
-        const suffix = randomBytes(2).toString('hex').toUpperCase();
-        const date = new Date().toISOString().slice(2, 10).replace(/-/g, '');
-        const ref = `ORD-${date}-${suffix}`;
-        const clash = await prisma.businessOrder.findUnique({ where: { orderRef: ref } });
-        if (!clash) return ref;
-    }
-    throw new Error('Could not generate a unique order reference. Please retry.');
-};
+const _generateOrderRef = (prisma) => newBillNumber(
+    (ref) => prisma.businessOrder.findUnique({ where: { orderRef: ref } }),
+);
 
 const ORDER_INCLUDE = {
     customer: { select: { id: true, username: true, profilePictureUrl: true, azamanId: true } },

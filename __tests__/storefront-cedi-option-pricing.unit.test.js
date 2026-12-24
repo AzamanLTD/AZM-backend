@@ -164,7 +164,7 @@ describe('POST /:id/checkout in cedis', () => {
       businessOrder: { create },
     };
     const prisma = {
-      businessOrder: { findFirst: async () => null },
+      businessOrder: { findUnique: async () => null, findFirst: async () => null },
       businessProfile: { findUnique: async () => ({ id: 'b1', businessName: 'Shop', userId: 99, isSuspended: false, isPausedByOwner: false, businessMeta: {} }) },
       businessProduct: { findMany: async () => [product] },
       businessPrice: {

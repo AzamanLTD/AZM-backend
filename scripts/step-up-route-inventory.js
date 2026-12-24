@@ -82,6 +82,8 @@ const EXPLICIT_SCOPE = [
     ['susuRoutes.js', 'POST', '/:id/contract/accept'],
     ['savedMomoRoutes.js', 'POST', '/'],
     ['billsRoutes.js', 'POST', '/saved-accounts'],
+    ['businessRoutes.js', 'POST', '/invoices/:invoiceId/mark-paid'],
+    ['businessRoutes.js', 'POST', '/invoices/:invoiceId/undo-paid'],
 ];
 
 const CLASS = Object.freeze({

@@ -53,7 +53,7 @@ function makePrisma({ products = [TEE], createImpl } = {}) {
     },
   };
   const prisma = {
-    businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+    businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
     businessProfile: {
       findUnique: jest.fn().mockResolvedValue({ id: 'business-1', businessName: 'Shop', userId: 99, isSuspended: false, isPausedByOwner: false, businessMeta: {} }),
     },

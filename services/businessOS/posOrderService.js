@@ -7,6 +7,7 @@ const { parseExactDecimal, toFixed8 } = require('../../utils/exactInvoiceMath');
 const priceService = require('../businessPriceService');
 const { readOrderAmount, readOrderLineAmount } = require('../../src/lib/businessOrderCurrency');
 const saleTax = require('./saleTax');
+const { newBillNumber } = require('../billNumber');
 const { TILL_ORDER_REF_PREFIX, tillOrdersOnly } = require('../../src/lib/tillOrder');
 
 // =============================================================================
@@ -451,7 +452,7 @@ class PosOrderService {
 
         const currency = POS_SETTLEMENT_CONTRACT.orderCurrency;
         // The prefix is what marks a till sale everywhere else (src/lib/tillOrder.js).
-        const orderRef = `${TILL_ORDER_REF_PREFIX}${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+        const orderRef = await newBillNumber((ref) => this.prisma.businessOrder.findUnique({ where: { orderRef: ref } }), { prefix: TILL_ORDER_REF_PREFIX });
         for (let attempt = 0; attempt < SERIALIZABLE_RETRY_LIMIT; attempt += 1) {
             try {
                 const result = await this.prisma.$transaction(async (tx) => {

@@ -18,6 +18,7 @@ const ledger = require('./ledgerService');
 // 8dp storage quantization). The legacy float/6dp invoiceMath path is
 // retired from this financial rail.
 const { computeLineItemsExact, computeTaxLinesExact, parseExactDecimal, quantize8 } = require('../utils/exactInvoiceMath');
+const { newBillNumber } = require('./billNumber');
 const { emitWebhookEvent } = require('./webhookEmitter');
 
 // r39/P0 — strict exact-decimal parse for client-supplied payment money.
@@ -33,16 +34,6 @@ const _parseMoneyStrict = (value, label) => {
   } catch (e) {
     throw new Error(`${label} must be a finite non-negative exact decimal (<= 8 decimals, no exponent, no padding).`);
   }
-};
-
-// Generates: INV-YYMMDD-XXXX (e.g. INV-260620-A3F2)
-const _invoiceRef = () => {
-  const d = new Date();
-  const yy = String(d.getFullYear()).slice(2);
-  const mm = String(d.getMonth()+1).padStart(2,"0");
-  const dd = String(d.getDate()).padStart(2,"0");
-  const rand = Math.random().toString(36).slice(2,6).toUpperCase();
-  return `INV-${yy}${mm}${dd}-${rand}`;
 };
 
 const createInvoice = async (prisma, {
@@ -111,13 +102,7 @@ const createInvoice = async (prisma, {
   });
   if (!customer) throw new Error('Customer not found.');
 
-  let invoiceRef = null;
-  for (let i = 0; i < 5; i++) {
-    const candidate = _invoiceRef();
-    const clash = await prisma.businessInvoice.findUnique({ where: { invoiceRef: candidate } });
-    if (!clash) { invoiceRef = candidate; break; }
-  }
-  if (!invoiceRef) throw new Error('Could not generate invoice reference. Retry.');
+  const invoiceRef = await newBillNumber((ref) => prisma.businessInvoice.findUnique({ where: { invoiceRef: ref } }));
 
   const invoice = await prisma.businessInvoice.create({
     data: {

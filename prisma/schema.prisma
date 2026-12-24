@@ -3515,7 +3515,7 @@ model BusinessInvoice {
   locationId         String? // null = invoice not tied to a specific branch
   tableId            String? // null = not a table-based invoice
   customerId         Int // the Azaman user being billed
-  invoiceRef         String        @unique // e.g. "INV-260620-A3F2"
+  invoiceRef         String        @unique // "AZM-20261224-482719365" (services/billNumber.js); before 25 Dec 2026 "INV-260620-A3F2"
   status             InvoiceStatus @default(DRAFT)
   // Native currency. NULL = legacy/untagged USDC (the historical meaning).
   // 'GHS' = the bill is cedis: the *Ghs columns carry the money at exact 2dp
@@ -9718,6 +9718,10 @@ model ShopReceivingAccount {
   revision String @unique
   details String
   approved Boolean @default(false)
+  /// New details waiting for Azaman, while the approved ones stay in use.
+  pendingRevision String?
+  pendingDetails String?
+  pendingAt DateTime? @db.Timestamptz(3)
 }
 model ShopReceiptGrant {
   location BusinessLocation @relation(fields: [outlet], references: [id], onDelete: Cascade, onUpdate: NoAction)
