@@ -119,6 +119,10 @@ function handle(fn) {
             if (shopNotice) await announceShop(req, shopNotice, response.record.status);
         } catch (error) {
             if (error instanceof store.RecordError) return fail(res, error.status, error.code, error.message);
+            if (error?.code === 'DIFFERENT_NAME') {
+                return res.status(409).json({ success: false, code: error.code, message: error.message,
+                    accountName: error.accountName, businessName: error.businessName });
+            }
             if (error instanceof z.ZodError) return fail(res, 400, 'INVALID_INPUT', 'Check the required fields and try again.');
             return fail(res, 503, 'UNAVAILABLE', 'Payment records are unavailable. Refresh before retrying.');
         }
@@ -156,6 +160,11 @@ router.post('/:id/review', handle(async (db, user, req) => ({
 })));
 
 const shop = require('../services/shopReceipts');
+const receiving = require('../services/receivingAccount');
+const { tellOwner } = require('../services/receivingAccountNotice');
+const { requireOwnerProof } = require('../middleware/requireOwnerProof');
+const PROOF_FIELDS = ['password', 'totpToken', 'pin', 'ssoProvider', 'ssoIdToken'];
+const noNotice = () => console.warn('Receiving account notice unavailable');
 const { testingOwnerId } = require('../services/businessActor');
 // The store's side is its owner or a granted employee, by user id. An admin
 // working in one of Azaman's own testing businesses acts as its owner; any
@@ -174,8 +183,47 @@ const shopRoute = fn => handle(async (db, user, req, res) => {
 router.get('/shop/records', shopRoute((tx, user, req) =>
     shop.buyerRecords(tx, user, z.string().min(1).max(128).optional().parse(req.query.cursor))));
 router.get('/shop/business/:id',shopRoute((tx,user,req)=>shop.inbox(tx,user,req.params.id,z.coerce.number().int().min(0).max(100000).parse(req.query.page??0))));
-router.put('/shop/business/:id/method',shopRoute((tx,user,req)=>
-    shop.configure(tx,user,req.params.id,{method:method.parse(req.body)})));
+
+// Where customers pay the business. The name on the account comes from its
+// network and never from the request (services/receivingAccount).
+const checkInput = z.discriminatedUnion('channel', [
+    z.strictObject({ channel: z.literal('MOMO'), network: z.enum(['MTN', 'TELECEL', 'AT']), accountNumber: text(20) }),
+    z.strictObject({ channel: z.literal('BANK'), bankCode: text(16), accountNumber: text(30) }),
+]);
+const saveInput = z.strictObject({ checkToken: text(4000), acceptDifferentName: z.boolean().optional() });
+const proofGiven = (req, res) => new Promise((resolve, refused) => {
+    requireOwnerProof(req, res, (err) => (err ? refused(err) : resolve(true)));
+    res.once('finish', () => resolve(false));
+});
+router.get('/shop/banks', handle((db, user, req) => receiving.banksToChoose(req.app)));
+router.post('/shop/business/:id/method/check', handle((db, user, req) =>
+    receiving.checkAccount(db, req.app, { userId: user, business: req.params.id, input: checkInput.parse(req.body) })));
+const saveChecked = handle(async (db, user, req, res) => {
+    const { checkToken, acceptDifferentName } = saveInput.parse(
+        Object.fromEntries(Object.entries(req.body).filter(([key]) => !PROOF_FIELDS.includes(key))));
+    const at = { userId: user, business: req.params.id };
+    // What the owner must decide comes before the proof, so a code is not spent on a question.
+    const ready = await receiving.readyToSave(db, { ...at, checkToken, acceptDifferentName });
+    if (!await proofGiven(req, res)) return null;
+    const saved = await receiving.saveAccount(db, { ...at, ...ready });
+    setImmediate(() => tellOwner(req.app, { ...at, account: saved.account, waiting: saved.waitingForAzaman }).catch(noNotice));
+    return saved;
+});
+// Older portals send a typed name. It is kept for Azaman to check.
+const saveTyped = shopRoute(async (tx, user, req) => {
+    const given = method.parse(req.body);
+    const saved = await shop.configure(tx, user, req.params.id, { method: given });
+    setImmediate(() => tellOwner(req.app, { userId: user, business: req.params.id, account: given, waiting: true }).catch(noNotice));
+    return saved;
+});
+router.put('/shop/business/:id/method', (req, res) => (req.body?.checkToken === undefined ? saveTyped : saveChecked)(req, res));
+router.delete('/shop/business/:id/method', handle(async (db, user, req, res) => {
+    if (!await proofGiven(req, res)) return null;
+    const at = { userId: user, business: req.params.id };
+    const { removed } = await receiving.removeAccount(db, at);
+    if (removed) setImmediate(() => tellOwner(req.app, at).catch(noNotice));
+    return { removed };
+}));
 router.put('/shop/business/:id/grant',shopRoute((tx,user,req)=>
     shop.configure(tx,user,req.params.id,z.strictObject({outlet:text(100),employee:text(100),grant:z.boolean()}).parse(req.body))));
 router.get('/shop/orders/:id',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'read')));

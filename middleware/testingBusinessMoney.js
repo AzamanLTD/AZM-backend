@@ -78,6 +78,7 @@ const REFUSED = Object.freeze([
     ['post', '/storefront/:id/order', OF_STORE, notADirectCediOrder],
     // Paying a shop outside Azaman: its receiving account and the receipts.
     ['put', '/external-payments/shop/business/:id/method', OF_STORE],
+    ['post', '/external-payments/shop/business/:id/method/check', OF_STORE],
     ['post', '/external-payments/shop/orders/:id/proof', OF_SHOP_ORDER],
     ['post', '/external-payments/shop/orders/:id/review', OF_SHOP_ORDER],
     ['post', '/admin/shop-accounts/:id/:revision/approve', OF_STORE],
@@ -95,7 +96,7 @@ const REFUSED = Object.freeze([
 const pass = (req, res, next) => next();
 
 function check(path, businessOf, onlyWhen) {
-    return async (req, res, next) => {
+    return async function testingBusinessCheck(req, res, next) {
         if (onlyWhen && !onlyWhen(req)) return next();
         let business;
         try {

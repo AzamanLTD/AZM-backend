@@ -3,6 +3,10 @@ const { randomUUID } = require('node:crypto');
 const { seal, read, checked, reject } = require('./externalPaymentStore');
 const { normalizeAmount, parseAmountToPesewas, pesewasToAmountString } = require('./paymentRequestService');
 const domain = require('./externalPaymentRecord');
+const { putAccount } = require('./receivingAccount');
+
+// What was found out about the name is for the owner and Azaman, not for buyers.
+const shown = ({ check, ...method }) => method;
 
 function requireThat(ok, status = 403) {
     if (!ok) reject(status, 'SHOP_PAYMENT_REFUSED', status === 409
@@ -27,12 +31,10 @@ const ownerOf = async (tx, business) => (await shopRow(tx,business)).userId;
 async function configure(tx, actor, business, input) {
     requireThat(await ownerOf(tx,business) === actor);
     if (input.method) {
-        const revision = randomUUID();
-        await tx.$executeRaw`INSERT INTO "ShopReceivingAccount"(business,owner,revision,details)
-            VALUES (${business},${actor}::int,${revision},${seal(input.method)})
-            ON CONFLICT (business) DO UPDATE SET revision=excluded.revision, owner=excluded.owner,
-            details=excluded.details, approved=false`;
-        await log(tx,actor,'OWNER_AUTHORISED',{ business,revision });
+        // The older form: the name was typed, so Azaman always checks it.
+        const revision = await putAccount(tx,{ business,owner:actor,live:false,
+            details:{ ...input.method,check:{ match:'TYPED',name:null,at:new Date().toISOString() } } });
+        await log(tx,actor,'OWNER_AUTHORISED',{ business,revision,reason:'TYPED' });
         return { approved:false, revision };
     }
     const { employee, outlet, grant } = input;
@@ -56,8 +58,16 @@ async function configure(tx, actor, business, input) {
 async function approve(tx,actor,business,revision,approved) {
     const owner = await ownerOf(tx,business);
     requireThat(actor !== owner);
-    const count = await tx.$executeRaw`UPDATE "ShopReceivingAccount" SET approved=${approved}
-        WHERE business=${business} AND owner=${owner}::int AND revision=${revision}`;
+    // New details that wait beside an approved account take its place when they
+    // are approved, and are dropped when they are not: the account in use stays.
+    const count = await tx.$executeRaw`UPDATE "ShopReceivingAccount" SET
+            approved=CASE WHEN "pendingRevision"=${revision} THEN approved OR ${approved}::boolean ELSE ${approved}::boolean END,
+            revision=CASE WHEN "pendingRevision"=${revision} AND ${approved}::boolean THEN "pendingRevision" ELSE revision END,
+            details=CASE WHEN "pendingRevision"=${revision} AND ${approved}::boolean THEN "pendingDetails" ELSE details END,
+            "pendingDetails"=CASE WHEN "pendingRevision"=${revision} THEN NULL ELSE "pendingDetails" END,
+            "pendingAt"=CASE WHEN "pendingRevision"=${revision} THEN NULL ELSE "pendingAt" END,
+            "pendingRevision"=CASE WHEN "pendingRevision"=${revision} THEN NULL ELSE "pendingRevision" END
+        WHERE business=${business} AND owner=${owner}::int AND (revision=${revision} OR "pendingRevision"=${revision})`;
     requireThat(count === 1,409);
     // Bind only orders that have never shown any instructions.
     if (approved) await tx.$executeRaw`UPDATE "ShopReceipt" SET revision=${revision},updated=NOW()
@@ -190,7 +200,7 @@ async function payment(tx, actor, orderId, op, input = {}, file) {
             status:record?.status ?? 'AWAITING_PROOF', received:record?.received,
             dispute:record?.dispute, proof:proof && {sender:proof.sender,reference:proof.reference,
                 paidAt:proof.paidAt,amount:proof.amount},
-            ...(actor===buyer && active && open && !record ? {destination:read(account.details), revision:row.revision} : {})
+            ...(actor===buyer && active && open && !record ? {destination:shown(read(account.details)), revision:row.revision} : {})
         }};
     }
     if (op==='image') {
@@ -285,7 +295,11 @@ async function inbox(tx,actor,business,page=0) {
     const more=orders.length>100;
     if(more) orders.pop();
     if(!mine) return {orders,more,owner:false};
-    const [account]=await tx.$queryRaw`SELECT approved FROM "ShopReceivingAccount" WHERE business=${business} AND owner=${actor}::int`;
+    const [held]=await tx.$queryRaw`SELECT approved,details,"pendingDetails","pendingAt" FROM "ShopReceivingAccount"
+        WHERE business=${business} AND owner=${actor}::int`;
+    const mineTo=details=>{ const { check,...method }=read(details); return { ...method,match:check?.match ?? null }; };
+    const account=held && { approved:held.approved, details:mineTo(held.details),
+        waiting:held.pendingDetails ? { details:mineTo(held.pendingDetails), since:held.pendingAt } : null };
     const outlets=await tx.$queryRaw`SELECT id,label FROM "BusinessLocation" WHERE "businessProfileId"=${business} AND "isActive"`;
     const employees=await tx.$queryRaw`SELECT e.id,u.username FROM "BusinessEmployee" e JOIN "User" u ON u.id=e."userId"
         WHERE e."businessProfileId"=${business} AND e.status='ACTIVE'`;
@@ -295,9 +309,15 @@ async function inbox(tx,actor,business,page=0) {
 }
 
 async function queue(tx,page=0) {
-    const rows=await tx.$queryRaw`SELECT a.business,a.revision,a.details,a.approved,b."businessName",b."bizId"
+    const rows=await tx.$queryRaw`SELECT a.business,a.revision,a.details,a.approved,a."pendingRevision",a."pendingDetails",a."pendingAt",
+        b."businessName",b."bizId"
         FROM "ShopReceivingAccount" a JOIN "BusinessProfile" b ON b.id=a.business AND b."userId"=a.owner
-        ORDER BY a.approved,a.business LIMIT 101 OFFSET ${page*100}::int`;
-    return { more:rows.length>100, accounts:rows.slice(0,100).map(({details,...row})=>({...row,method:read(details)})) };
+        ORDER BY (a.approved AND a."pendingRevision" IS NULL),a.business LIMIT 101 OFFSET ${page*100}::int`;
+    const row=(at,sealed,more)=>{ const { check,...method }=read(sealed); return { ...at,...more,method,check:check ?? null }; };
+    return { more:rows.length>100, accounts:rows.slice(0,100).flatMap(({ details,revision,approved,pendingRevision,pendingDetails,pendingAt,...at })=>[
+        // First what waits, with the account it would take the place of.
+        ...(pendingRevision ? [row(at,pendingDetails,{ revision:pendingRevision,approved:false,since:pendingAt,replaces:shown(read(details)) })] : []),
+        row(at,details,{ revision,approved }),
+    ]) };
 }
 module.exports={buyerRecords,configure,approve,payment,audience,inbox,queue};

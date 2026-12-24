@@ -50,7 +50,7 @@ function baseTx(overrides = {}) {
         businessTaxPreset: { findMany: jest.fn().mockResolvedValue([]) },
         recipeIngredient: { findMany: jest.fn().mockResolvedValue([]) },
         inventoryItem: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
-        businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn() },
+        businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null), create: jest.fn() },
         businessLedgerEntry: { create: jest.fn() },
         businessOrderItem: { createMany: jest.fn() },
         ...overrides,
@@ -80,7 +80,7 @@ describe('PosOrderService — the settlement contract', () => {
         const prisma = {
             // Columns added but the USDC line columns still NOT NULL: 2, not 4.
             $queryRawUnsafe: jest.fn().mockResolvedValue([{ n: 2 }]),
-            businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+            businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
             $transaction: jest.fn(async (fn) => fn(tx)),
         };
         const service = new isolated.PosOrderService(prisma);
@@ -110,7 +110,7 @@ describe('PosOrderService — the settlement contract', () => {
                 prisma: {
                     $queryRawUnsafe: schemaInstalled(),
                     globalSettings: { findUnique },
-                    businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+                    businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
                     $transaction: jest.fn(async (fn) => fn(tx)),
                 },
             };
@@ -154,7 +154,7 @@ describe('PosOrderService — what a cedi cash sale cannot carry', () => {
         $queryRawUnsafe: schemaInstalled(),
 
         globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
-        businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+        businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
         $transaction: jest.fn(async (fn) => fn(tx)),
     });
     const sale = (extra = {}) => ({
@@ -192,7 +192,7 @@ describe('PosOrderService — what a cedi cash sale cannot carry', () => {
 
     test('an empty option field is not a selection', async () => {
         const tx = baseTx({
-            businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
+            businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
         });
         const prisma = openTill(tx);
         const result = await new PosOrderService(prisma).createOrder(sale({
@@ -221,13 +221,13 @@ describe('PosOrderService — a cedi sale, as written', () => {
             },
             businessPrice: { findMany: jest.fn().mockResolvedValue([ghsPrice('prod-1', '0.10'), ghsPrice('prod-2', '12.35')]) },
             businessTaxPreset: { findMany: jest.fn().mockResolvedValue([{ id: 't1', name: 'VAT', type: 'PERCENTAGE', value: 15, currency: null }]) },
-            businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
+            businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
         });
         const prisma = {
             $queryRawUnsafe: schemaInstalled(),
 
             globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
-            businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+            businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
             $transaction: jest.fn(async (fn) => fn(tx)),
         };
 
@@ -302,7 +302,7 @@ describe('PosOrderService — a cedi sale, as written', () => {
     test('cash one pesewa short is refused with the exact shortfall; exact cash gives zero change', async () => {
         const build = () => {
             const tx = baseTx({
-                businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
+                businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
             });
             return {
                 tx,
@@ -310,7 +310,7 @@ describe('PosOrderService — a cedi sale, as written', () => {
                     $queryRawUnsafe: schemaInstalled(),
 
                     globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
-                    businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+                    businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
                     $transaction: jest.fn(async (fn) => fn(tx)),
                 },
             };
@@ -540,12 +540,12 @@ describe('PosOrderService — whose sale it is, and the key that makes it happen
     const openTill = (tx, overrides = {}) => ({
         $queryRawUnsafe: schemaInstalled(),
         globalSettings: { findUnique: jest.fn().mockResolvedValue({ posCashTillEnabled: true }) },
-        businessOrder: { findFirst: jest.fn().mockResolvedValue(null) },
+        businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
         $transaction: jest.fn(async (fn) => fn(tx)),
         ...overrides,
     });
     const sellingTx = () => baseTx({
-        businessOrder: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
+        businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({ id: 'order-1' }) },
         user: { findUnique: jest.fn().mockResolvedValue({ id: 42 }) },
     });
     const sale = (extra = {}) => ({
@@ -614,7 +614,7 @@ describe('PosOrderService — whose sale it is, and the key that makes it happen
         const theirs = { id: 'their-order', businessProfileId: 'biz-2', currency: 'GHS', amountGhs: decimal('5.00'), amountUsdc: null };
         const findFirst = jest.fn(async ({ where }) => (where.businessProfileId === 'biz-2' || where.businessProfileId === undefined ? theirs : null));
         tx.businessOrder.findFirst = findFirst;
-        const prisma = openTill(tx, { businessOrder: { findFirst } });
+        const prisma = openTill(tx, { businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst } });
 
         const result = await new PosOrderService(prisma).createOrder(sale({ idempotencyKey: 'shared-key' }));
 
@@ -632,7 +632,7 @@ describe('PosOrderService — whose sale it is, and the key that makes it happen
         const storefrontOrder = { id: 'shop-order', businessProfileId: 'biz-1', orderRef: 'ORD-1', currency: 'GHS', amountGhs: decimal('99.00'), amountUsdc: null, customerId: 40 };
         const findFirst = jest.fn(async ({ where }) => (where.orderRef?.startsWith === 'POS-' ? null : storefrontOrder));
         tx.businessOrder.findFirst = findFirst;
-        const prisma = openTill(tx, { businessOrder: { findFirst } });
+        const prisma = openTill(tx, { businessOrder: { findUnique: jest.fn().mockResolvedValue(null), findFirst } });
 
         const result = await new PosOrderService(prisma).createOrder(sale({ idempotencyKey: 'same-as-the-shop' }));
 
