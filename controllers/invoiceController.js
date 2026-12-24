@@ -26,7 +26,7 @@ async function downloadInvoicePdf(req, res) {
           select: { id: true, businessName: true, isTesting: true, category: true, logoUrl: true },
         },
         customer: {
-          select: { id: true, displayName: true, email: true, walletAddress: true },
+          select: { id: true, displayName: true, email: true },
         },
         location: {
           select: { label: true, address: true, city: true, phoneNumber: true },
