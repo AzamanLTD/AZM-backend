@@ -57,7 +57,9 @@ const TEST_REVISION = 'test';
 // Not a number anyone could pay to.
 const TEST_DETAILS = Object.freeze({ channel: 'MOMO', provider: 'TEST NETWORK', accountName: 'TEST SHOP, DO NOT PAY', accountNumber: '000 000 0000' });
 
-const BUSINESS = { id: true, userId: true, bizId: true, businessName: true, logoUrl: true, isTesting: true, isSuspended: true };
+const BUSINESS = {
+    id: true, userId: true, bizId: true, businessName: true, logoUrl: true, brandAccentColor: true, adAccentColor: true, isTesting: true, isSuspended: true,
+};
 
 const missing = () => reject(404, 'NOT_FOUND', 'This bill is not available.');
 const stale = () => reject(409, 'STALE_RECORD', 'This changed. Refresh before continuing.');
@@ -165,7 +167,11 @@ const common = ({ bill, business, payment }) => {
         id: bill.id,
         reference: bill.reference,
         title: bill.title,
-        business: { id: business.id, bizId: business.bizId, name: business.businessName, logoUrl: business.logoUrl || null, ...testingTag(business) },
+        business: {
+            id: business.id, bizId: business.bizId, name: business.businessName, logoUrl: business.logoUrl || null,
+            // The shop's own colour, chosen as on an invoice (businessInvoiceService).
+            accentColor: business.brandAccentColor || business.adAccentColor || null, ...testingTag(business),
+        },
         currency: 'GHS',
         amount,
         received: payment ? payment.received : '0.00',

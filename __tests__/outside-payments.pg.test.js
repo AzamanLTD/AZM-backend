@@ -157,8 +157,13 @@ run('paying a business outside Azaman (PostgreSQL)', () => {
             details: { channel: 'MOMO', provider: 'MTN MoMo', accountName: 'MAKOLA TRADING', accountNumber: '0240000001' },
             next: ['SEND_PROOF'], attemptsLeft: 5, attempts: [],
         });
+        expect(first.business).toEqual({ id: biz.id, bizId: biz.bizId, name: 'Makola Trading', logoUrl: null, accentColor: null });
+        await db.businessProfile.update({ where: { id: biz.id }, data: { adAccentColor: '#14513F' } });
+        expect((await see(customer, 'INVOICE', bill)).business.accentColor).toBe('#14513F');
+        await db.businessProfile.update({ where: { id: biz.id }, data: { brandAccentColor: '#7A1F2B' } });
         const sent = await prove('INVOICE', bill, { receiverName: 'MAKOLA T', receiverNumber: '024****001', paidAt: null });
         expect(sent.status).toBe(200);
+        expect(sent.body.payment.business.accentColor).toBe('#7A1F2B');
         expect(sent.body.payment).toMatchObject({ state: 'WAITING', version: 1, details: null, next: [], nudge: { left: 2 } });
         expect(sent.body.payment.attempts[0]).toMatchObject({
             number: 1, proof: 'DETAILS', transactionId: '40012345678', amount: '45.00', receiverName: 'MAKOLA T', receiverNumber: '024****001',
