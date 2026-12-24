@@ -76,7 +76,20 @@ Body: `{ username, email, password }`. Returns `201` with the new user's
 public profile.
 
 ### `POST /auth/login`
-Body: `{ email, password }`. Returns `{ token, user }`.
+Body: `{ email, password, totpToken? }`. Returns `{ token, user }`.
+
+**Accounts with the authenticator switched on** also need `totpToken`. The
+answers are those of Google and Apple sign-in, so a client handles both the
+same way: ask for the code and send the same request again with it.
+
+- `403 SSO_TOTP_REQUIRED`: the password is right and a code is needed.
+- `403 SSO_TOTP_DENIED`: the code is wrong or was already used. Five wrong
+  passwords or codes in a row lock the account for 15 minutes (`423`).
+- `503 TOTP_CLAIM_STORE_UNAVAILABLE`: the code could not be checked just now.
+
+A wrong password answers `401` whether or not a code was sent.
+`POST /auth/business-session/login` and `POST /auth/admin-session/login` take
+the same body and give the same refusals.
 
 ### `GET /auth/settings/rates` (public)
 Returns the live oracle snapshot, including the canonical `USDC/GHS`

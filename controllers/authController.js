@@ -13,6 +13,9 @@ const logger = require('../src/config/logger');
 const bcrypt = require('bcryptjs');
 const { checkLockout, recordFailedAttempt, resetFailedAttempts } = require('../middleware/accountLockout');
 const { issueTokenPair } = require('../services/authTokenService');
+const {
+    verifyAndClaimTotp, sendTotpUnavailable, TotpClaimStoreUnavailableError, TOTP_CODES,
+} = require('../src/services/totpStepClaimService');
 const { automaticHandle, accountName } = require('../services/accountNames');
 const { validateHandle } = require('../services/onboarding/handlePolicy');
 const handleService = require('../services/onboarding/handleService');
@@ -322,6 +325,45 @@ exports.register = async (req, res) => {
 };
 exports.register.openapi = { summary: "Register a new user account", description: "Creates a new user with email/password, optionally auto-links pre-registration vouches.", tags: ["auth", "registration"] };
 
+// Refuses a locked account. Returns true when it has answered.
+async function refusedByLockout(prisma, email, res) {
+    try {
+        await checkLockout(prisma, email);
+        return false;
+    } catch (lockErr) {
+        res.status(lockErr.status || 423).json({ success: false, message: lockErr.message });
+        return true;
+    }
+}
+
+// The second question for an account whose owner switched the authenticator on,
+// asked once the password is right. The codes and words are those of Google
+// and Apple sign-in (ssoController), so a client answers both the same way:
+// send the same request again with `totpToken`. Returns true when it has
+// answered. A wrong code counts towards the account lockout like a wrong
+// password; a code that was right but already used does not.
+async function refusedByAuthenticator(prisma, user, totpToken, res) {
+    if (!user.isTwoFactorEnabled) return false;
+    if (!totpToken) {
+        res.status(403).json({ success: false, code: 'SSO_TOTP_REQUIRED', message: 'Enter your authenticator code.' });
+        return true;
+    }
+    let verdict;
+    try {
+        verdict = await verifyAndClaimTotp({
+            prisma, userId: user.id, secret: user.twoFactorSecret, token: totpToken,
+        });
+    } catch (error) {
+        if (!(error instanceof TotpClaimStoreUnavailableError)) throw error;
+        sendTotpUnavailable(res);
+        return true;
+    }
+    if (verdict.ok) return false;
+    if (verdict.code === TOTP_CODES.INVALID) await recordFailedAttempt(prisma, user.id);
+    res.status(403).json({ success: false, code: 'SSO_TOTP_DENIED', message: 'Use a fresh authenticator code and try again.' });
+    return true;
+}
+
 // =============================================================================
 // LOGIN — Secure Admin Provisioning
 //
@@ -333,12 +375,15 @@ exports.register.openapi = { summary: "Register a new user account", description
 //
 // After first successful admin login, the admin account exists in DB and
 // subsequent logins work through normal bcrypt verification like any user.
+//
+// An account with the authenticator switched on also needs `totpToken` here,
+// on every path that ends in a session, the seeded admin included.
 // =============================================================================
 exports.login = async (req, res) => {
     const prisma = req.app.get('prisma');
 
     try {
-        const { email, password } = req.body;
+        const { email, password, totpToken } = req.body;
 
         const validationErrors = validateLoginInput(email, password);
         if (validationErrors.length > 0) {
@@ -365,6 +410,10 @@ exports.login = async (req, res) => {
             normalizedEmail === adminSeedEmail &&
             password === adminSeedPassword
         ) {
+            // Codes can be guessed, so an account that asks for one is also
+            // held to the lockout here.
+            if (user?.isTwoFactorEnabled && await refusedByLockout(prisma, normalizedEmail, res)) return;
+
             const salt = await bcrypt.genSalt(12);
             const hashedPassword = await bcrypt.hash(password, salt);
 
@@ -384,6 +433,7 @@ exports.login = async (req, res) => {
                 });
                 logger.info('[AUTH] Admin account provisioned:', user.id);
             } else if (user.role !== 'ADMIN') {
+                if (await refusedByAuthenticator(prisma, user, totpToken, res)) return;
                 // Elevate existing account to admin (one-time)
                 user = await prisma.user.update({
                     where: { id: user.id },
@@ -399,6 +449,8 @@ exports.login = async (req, res) => {
                         message: "Invalid email or password"
                     });
                 }
+                if (await refusedByAuthenticator(prisma, user, totpToken, res)) return;
+                if (user.isTwoFactorEnabled) await resetFailedAttempts(prisma, user.id);
             }
 
             const { accessToken, refreshToken, refreshExpiresAt } = await issueTokenPair(
@@ -449,14 +501,7 @@ exports.login = async (req, res) => {
         // stand in for the user: it used to replace `user`, and the login
         // answer then had no role, username or email, the default KYC status
         // and zero balances, and the daily streak always restarted.
-        try {
-            await checkLockout(prisma, normalizedEmail);
-        } catch (lockErr) {
-            return res.status(lockErr.status || 423).json({
-                success: false,
-                message: lockErr.message
-            });
-        }
+        if (await refusedByLockout(prisma, normalizedEmail, res)) return;
 
         if (!user) {
             return res.status(401).json({
@@ -482,7 +527,10 @@ exports.login = async (req, res) => {
             });
         }
 
-        // Successful password match — reset failed attempt counter
+        if (await refusedByAuthenticator(prisma, user, totpToken, res)) return;
+
+        // Signed in: reset the failed attempt counter. Not before the code is
+        // accepted, or the password alone would clear the count of wrong codes.
         await resetFailedAttempts(prisma, user.id);
 
         // ── Track login streak ────────────────────────────────────────────
