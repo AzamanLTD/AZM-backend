@@ -452,7 +452,7 @@ run('paying a business outside Azaman (PostgreSQL)', () => {
     });
 
     test("parts of a table bill: each pays their own, and the last one closes it", async () => {
-        await db.globalSettings.updateMany({ data: { sharedBillsEnabled: true } });
+        await db.globalSettings.upsert({ where: { id: 1 }, update: { sharedBillsEnabled: true }, create: { id: 1, sharedBillsEnabled: true } });
         try {
             const sharedBills = require('../services/sharedBillService');
             const bill = await tab({}, [['Jollof', '30.00', customer.id], ['Banku', '15.50', other.id]]);
