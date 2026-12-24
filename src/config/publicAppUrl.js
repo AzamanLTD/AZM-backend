@@ -7,7 +7,7 @@
 // Host header (Host-header trust = open-redirect / phishing-link minting).
 // The origin comes from configuration only:
 //
-//   PUBLIC_APP_URL   e.g. https://azaman.me   (production web app origin)
+//   PUBLIC_APP_URL   e.g. https://azaman.tech   (production web app origin)
 //
 // Validation (fail honestly, never invent a default):
 //   • must parse as http(s) URL
@@ -23,7 +23,7 @@
 
 const { URL } = require('url');
 
-const VALIDATION_ERROR = 'PUBLIC_APP_URL must be an http(s) origin without path/query/fragment (e.g. https://azaman.me).';
+const VALIDATION_ERROR = 'PUBLIC_APP_URL must be an http(s) origin without path/query/fragment (e.g. https://azaman.tech).';
 
 /**
  * Validate and normalise the configured public app origin.

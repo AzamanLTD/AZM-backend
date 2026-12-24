@@ -1,4 +1,5 @@
 const logger = require('../src/config/logger');
+const { shareLink } = require('../src/config/shareLinks');
 const { IdentityService } = require('../services/identity/identity.service');
 const { inviteCodeOf } = require('../services/onboarding/referralService');
  
@@ -57,7 +58,7 @@ exports.getInviteLink = async (req, res) => {
             where: { id: req.user.id }, select: { influencerCode: true, username: true },
         });
         const code = person ? inviteCodeOf(person) : null;
-        const link = code ? 'https://azaman.me/invite/' + code : '';
+        const link = code ? shareLink('/invite/' + code) : '';
         res.json({ success: true, link });
     } catch (err) {
         res.status(500).json({ success: false, message: 'Failed to build invite link' });

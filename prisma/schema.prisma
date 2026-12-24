@@ -3338,7 +3338,7 @@ model BusinessTable {
   isActive   Boolean @default(true)
   metadata   Json? // floor-plan layout: { positionX, positionY, shape, seats, rotation }
   // Table QR dine-in (2026-12-07): the random token printed in the table's QR
-  // code (https://azaman.me/t/<token>). Never derived from the id; created on
+  // code (https://azaman.tech/t/<token>). Never derived from the id; created on
   // first read of the QR payload and replaced when staff rotate it, which
   // retires the old code at once. Installed by infra/lib/tableScanDdl.js.
   scanToken  String? @unique @db.VarChar(64)

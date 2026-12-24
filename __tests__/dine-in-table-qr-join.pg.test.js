@@ -2,7 +2,7 @@
  * Table QR dine-in on real PostgreSQL, through the real routers.
  *
  * WHAT THIS PROVES
- *   • staff read a table's QR payload (https://azaman.me/t/<token>), issued on
+ *   • staff read a table's QR payload (https://azaman.tech/t/<token>), issued on
  *     first read, and rotating it retires the printed code at once;
  *   • a customer who scans it opens a cedi tab at that table, marked
  *     openedVia 'TABLE_QR', answered in the GET /tabs/:tabId shape; scanning
@@ -143,7 +143,7 @@ run('table QR dine-in (real PostgreSQL)', () => {
         const r = await seedRestaurant();
         const qr = await qrOf(r.owner, r.table.id);
         expect(qr.token).toMatch(/^[A-Za-z0-9_-]{32}$/);
-        expect(qr.url).toBe(`https://azaman.me/t/${qr.token}`);
+        expect(qr.url).toBe(`https://azaman.tech/t/${qr.token}`);
         expect((await qrOf(r.owner, r.table.id)).token).toBe(qr.token);
 
         const customer = await seedUser('c');

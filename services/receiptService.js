@@ -11,10 +11,9 @@
 //   - Counterparty (username masked to first 3 + ***)
 //   - Payment method used
 //   - Status (COMPLETED / PROCESSED)
-//   - QR code linking to the transaction (for verification)
 //   - Footer with platform disclaimer
 //
-// Dependencies: pdfkit, qrcode (both in package.json)
+// Dependencies: pdfkit (in package.json)
 //
 // Usage:
 //   const { generateTradeReceipt, generateWithdrawalReceipt } = require('./receiptService');
@@ -23,20 +22,19 @@
 //   res.send(pdfBuffer);
 // =============================================================================
 
-const logger = require('../src/config/logger');
+const { SHARE_LINK_BASE } = require('../src/config/shareLinks');
 const PDFDocument = require('pdfkit');
-const QRCode = require('qrcode');
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
 const BRAND = {
     name: 'AZAMAN',
-    tagline: 'Peer-to-Peer Crypto Exchange',
+    tagline: 'Eat, shop, stay, ride and fuel up',
     color: '#02C076',       // Accent green
     darkColor: '#0B0E11',   // Background dark
     textColor: '#333333',
     lightGray: '#999999',
-    website: 'https://azaman.me',
+    website: SHARE_LINK_BASE,
 };
 
 const PAGE_MARGIN = 50;
@@ -75,31 +73,6 @@ function formatDate(date) {
 function formatAmount(amount) {
     const num = parseFloat(amount || 0);
     return num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-}
-
-/**
- * Generate a QR code as a data URL (PNG base64).
- */
-async function generateQRDataUrl(text) {
-    try {
-        return await QRCode.toDataURL(text, {
-            width: 100,
-            margin: 1,
-            color: { dark: '#000000', light: '#FFFFFF' },
-        });
-    } catch (err) {
-        logger.error({ err: err }, '[receiptService] QR generation failed');
-        return null;
-    }
-}
-
-/**
- * Convert a data URL to a Buffer for pdfkit.
- */
-function dataUrlToBuffer(dataUrl) {
-    if (!dataUrl) return null;
-    const base64 = dataUrl.replace(/^data:image\/png;base64,/, '');
-    return Buffer.from(base64, 'base64');
 }
 
 // ── PDF Generation Helpers ───────────────────────────────────────────────────
@@ -208,11 +181,6 @@ async function generateTradeReceipt(trade, requestingUser) {
     const role = isBuyer ? 'Buyer' : 'Vendor';
     const tradeRef = `TRD-${String(trade.id).padStart(7, '0')}`;
 
-    // QR Code content: verification URL
-    const qrText = `${BRAND.website}/verify/trade/${trade.id}`;
-    const qrDataUrl = await generateQRDataUrl(qrText);
-    const qrBuffer = dataUrlToBuffer(qrDataUrl);
-
     // Draw header
     let y = drawHeader(doc);
 
@@ -256,19 +224,6 @@ async function generateTradeReceipt(trade, requestingUser) {
         y += 10;
     }
 
-    // QR Code
-    if (qrBuffer) {
-        doc.fontSize(8)
-           .fillColor(BRAND.lightGray)
-           .font('Helvetica')
-           .text('Scan to verify:', PAGE_MARGIN, y);
-        y += 14;
-        doc.image(qrBuffer, PAGE_MARGIN, y, { width: 80, height: 80 });
-        doc.fontSize(7)
-           .fillColor(BRAND.lightGray)
-           .text(qrText, PAGE_MARGIN + 90, y + 30, { width: 200 });
-    }
-
     // Footer
     drawFooter(doc);
 
@@ -298,11 +253,6 @@ async function generateWithdrawalReceipt(withdrawal, requestingUser) {
     doc.on('data', (chunk) => buffers.push(chunk));
 
     const withdrawalRef = `WDR-${String(withdrawal.id).padStart(7, '0')}`;
-
-    // QR Code
-    const qrText = `${BRAND.website}/verify/withdrawal/${withdrawal.id}`;
-    const qrDataUrl = await generateQRDataUrl(qrText);
-    const qrBuffer = dataUrlToBuffer(qrDataUrl);
 
     // Draw header
     let y = drawHeader(doc);
@@ -343,19 +293,6 @@ async function generateWithdrawalReceipt(withdrawal, requestingUser) {
     y = drawRow(doc, y, 'Initiated', formatDate(withdrawal.createdAt));
     y = drawRow(doc, y, 'Last Updated', formatDate(withdrawal.updatedAt));
     y += 10;
-
-    // QR Code
-    if (qrBuffer) {
-        doc.fontSize(8)
-           .fillColor(BRAND.lightGray)
-           .font('Helvetica')
-           .text('Scan to verify:', PAGE_MARGIN, y);
-        y += 14;
-        doc.image(qrBuffer, PAGE_MARGIN, y, { width: 80, height: 80 });
-        doc.fontSize(7)
-           .fillColor(BRAND.lightGray)
-           .text(qrText, PAGE_MARGIN + 90, y + 30, { width: 200 });
-    }
 
     // Footer
     drawFooter(doc);
@@ -425,11 +362,6 @@ async function generateTransferReceipt(transfer, observer) {
 
     const transferRef = `TRF-${String(transfer.id).slice(0, 12).toUpperCase()}`;
 
-    // QR code → verification URL
-    const qrText = `${BRAND.website}/verify/transfer/${transfer.id}`;
-    const qrDataUrl = await generateQRDataUrl(qrText);
-    const qrBuffer = dataUrlToBuffer(qrDataUrl);
-
     // Determine direction from the observer's perspective
     const isSender = transfer.senderId === observer.id;
     const counterparty = isSender ? transfer.receiver : transfer.sender;
@@ -478,19 +410,6 @@ async function generateTransferReceipt(transfer, observer) {
     y = drawRow(doc, y, 'Type', transfer.type || 'SEND');
     y = drawRow(doc, y, 'Last Updated', formatDate(transfer.updatedAt));
     y += 10;
-
-    // QR code
-    if (qrBuffer) {
-        doc.fontSize(8)
-           .fillColor(BRAND.lightGray)
-           .font('Helvetica')
-           .text('Scan to verify:', PAGE_MARGIN, y);
-        y += 14;
-        doc.image(qrBuffer, PAGE_MARGIN, y, { width: 80, height: 80 });
-        doc.fontSize(7)
-           .fillColor(BRAND.lightGray)
-           .text(qrText, PAGE_MARGIN + 90, y + 30, { width: 200 });
-    }
 
     drawFooter(doc);
     doc.end();

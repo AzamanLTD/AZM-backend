@@ -1,5 +1,6 @@
 const logger = require('../src/config/logger');
 const userBlocks = require('./userBlockService');
+const { shareLink } = require('../src/config/shareLinks');
 
 class ProductStoryError extends Error {
     constructor(message) {
@@ -46,7 +47,7 @@ class StoryService {
     // The story stays PERSONAL: businessProfileId is never set, so the feed
     // never mis-attributes it to the shop (no business impersonation — the
     // viewer only gets an "open product" deep link). The product reference
-    // travels as a canonical azaman.me link appended to the caption, which the
+    // travels as a canonical azaman.tech link appended to the caption, which the
     // feed already carries; no Story column and no DDL are added.
     //
     // The product must be publicly shareable, mirroring the public shelf gate
@@ -98,7 +99,7 @@ class StoryService {
         if (!mediaUrl) throw new ProductStoryError('This product has no public photo to share.');
 
         const link =
-            `https://azaman.me/business/${encodeURIComponent(biz.bizId)}` +
+            shareLink(`/business/${encodeURIComponent(biz.bizId)}`) +
             `?product=${encodeURIComponent(product.id)}`;
         const note = typeof caption === 'string' ? caption.trim().slice(0, 500) : '';
         const composedCaption = note ? `${note}\n${link}` : link;
