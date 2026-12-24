@@ -310,7 +310,7 @@ describeDb('testing businesses (real PostgreSQL)', () => {
     test('its orders and bookings are in no platform total', async () => {
         const { OF_REAL_BUSINESS } = require('../services/testingBusiness');
         await prisma.businessOrder.create({
-            data: { orderRef: `ORD-${uniq}`.slice(0, 30), businessProfileId: made.SHOP.body.business.id, customerId: who.customer.id, title: 'Test order', amountUsdc: 0, amountGhs: '20.00', currency: 'GHS', status: 'COMPLETED' },
+            data: { orderRef: `ORD-${uniq}`.slice(0, 30), businessProfileId: made.SHOP.body.business.id, customerId: who.customer.id, title: 'Test order', amountUsdc: null, amountGhs: '20.00', currency: 'GHS', status: 'COMPLETED' },
         });
         const mine = { businessProfileId: made.SHOP.body.business.id };
         expect(await prisma.businessOrder.count({ where: mine })).toBeGreaterThanOrEqual(1);
