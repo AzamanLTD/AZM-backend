@@ -19,6 +19,7 @@ const logger = require('../../src/config/logger');
 const { digest, isSecret, newSecret } = require('./passwordReset');
 const { sessionHandle, currentHandle } = require('../sessionHandle');
 const { supportAccount } = require('../support/access');
+const { findOwnedBusiness } = require('../ownedBusiness');
 
 const MAX_PHONES = 10;
 const MAX_WRONG_PINS = 10;
@@ -33,7 +34,7 @@ async function needsFullSignIn(prisma, user) {
     const userId = user.id;
     const found = await Promise.all([
         prisma.azamanTeamRole.findFirst({ where: { userId }, select: { userId: true } }),
-        prisma.businessProfile.findFirst({ where: { userId }, select: { id: true } }),
+        findOwnedBusiness(prisma, userId, { select: { id: true } }),
         prisma.businessEmployee.findFirst({ where: { userId, status: 'ACTIVE' }, select: { id: true } }),
         supportAccount(prisma, userId),
     ]);
