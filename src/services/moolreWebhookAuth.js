@@ -24,6 +24,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const activity = require('../observability/providerActivity');
 
 const SIGNATURE_TOLERANCE_SECONDS = 300;
 const LEGACY_BODY_SECRET_SUNSET_MS = Date.parse('2027-04-01T00:00:00Z');
@@ -55,7 +56,7 @@ function sign(secret, t, rawBody) {
 /**
  * @returns {{ ok: true, method: string } | { ok: false, status: number, reason: string }}
  */
-function verifyMoolreCallback({
+function judge({
     headers = {}, rawBody, body, secret,
     nowMs = Date.now(), nodeEnv = process.env.NODE_ENV,
 } = {}) {
@@ -97,6 +98,28 @@ function verifyMoolreCallback({
         }
     }
     return { ok: false, status: 401, reason: header ? 'SIGNATURE_INVALID' : 'MISSING_AUTHENTICATION' };
+}
+
+// What an admin reads on the System page when a signed message is refused.
+const REFUSED = {
+    BODY_SECRET_MISMATCH: 'Refused: the secret in the message is not the one on this server.',
+    SIGNATURE_INVALID: 'Refused: the signature does not match. Check that the signing secret on this server is the one Moolre shows.',
+    SIGNATURE_EXPIRED: 'Refused: the message was signed more than five minutes from this server\'s clock.',
+    WEBHOOK_NOT_CONFIGURED: 'Refused: the Moolre signing secret is not set on this server.',
+};
+
+/**
+ * Judge a callback and note the outcome for the System page. A request that
+ * carries neither a signature nor a secret did not come from Moolre, so it is
+ * refused without being counted against the connection.
+ *
+ * @returns {{ ok: true, method: string } | { ok: false, status: number, reason: string }}
+ */
+function verifyMoolreCallback(request = {}) {
+    const verdict = judge(request);
+    if (verdict.ok) activity.succeeded('moolreMessages');
+    else if (REFUSED[verdict.reason]) activity.failed('moolreMessages', REFUSED[verdict.reason]);
+    return verdict;
 }
 
 module.exports = {
