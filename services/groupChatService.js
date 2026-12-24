@@ -18,6 +18,7 @@ const chatPreferenceService = require('./chatPreferenceService');
 const { checkOrdinaryMessage } = require('./ordinaryChatMessage');
 const { findSent, createOnce } = require('./chat/sendOnce');
 const { pushGroupMessage } = require('./chatOfflinePush');
+const { announceGroupActivity } = require('./groupActivityService');
 const { withOwnStars } = require('./messageStarService');
 const { evictFromGroupRoom } = require('../src/sockets/groupRoom');
 const { CannotContactError, assertCanContact, hiddenUserIds } = require('./userBlockService');
@@ -336,7 +337,8 @@ class GroupChatService {
         if (this.io) {
             this.io.to(`group_${groupId}`).except(`user_${senderId}`).emit('new_group_message', msg);
         }
-        // Not awaited: the answer does not wait for the push service.
+        // Not awaited: the answer waits for neither the lists nor the push service.
+        announceGroupActivity({ prisma: this.prisma, io: this.io, groupId, message: msg });
         pushGroupMessage({ prisma: this.prisma, io: this.io, groupId, senderId });
 
         return msg;

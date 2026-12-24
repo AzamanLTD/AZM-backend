@@ -1,15 +1,15 @@
 // services/chatOfflinePush.js
 // =============================================================================
-// Offline alerts for ordinary messages that arrive outside the socket senders:
-// forwarded messages (messageActionController) and group messages sent over
-// REST (groupChatService).
+// Offline alerts for forwarded messages (messageActionController) and group
+// messages (groupChatService over REST, groupChatSocketService over the socket).
 //
 // The rules are the ones the socket senders use: nobody who is online, nobody
 // who muted the conversation, never the sender. A person who turned push off,
 // or turned chat alerts off, in their notification preferences gets none.
 //
-// The alert says only that a message arrived. It never carries the text, the
-// sender or the group's name, because it is shown on a locked screen.
+// The alert of a forward or a REST send says only that a message arrived. It
+// never carries the text, the sender or the group's name, because it is shown
+// on a locked screen.
 //
 // Call these after the message is stored, without waiting for them. They never
 // throw: a failed alert must not turn a stored message into a failed send.
@@ -73,7 +73,12 @@ async function pushDirectMessage({ prisma, io, friendshipId, receiverId }) {
     }
 }
 
-async function pushGroupMessage({ prisma, io, groupId, senderId }) {
+// The socket sender names the group and quotes the message, as the socket
+// sender of a friend chat does. Without a title and body the alert is neutral.
+async function pushGroupMessage({
+    prisma, io, groupId, senderId,
+    title = 'New group message', body = 'You have a new group message.',
+}) {
     try {
         if (!io) return;
         const recipients = await prisma.groupMember.findMany({
@@ -84,8 +89,8 @@ async function pushGroupMessage({ prisma, io, groupId, senderId }) {
             prisma, io,
             conversation: { groupId },
             recipients,
-            title: 'New group message',
-            body: 'You have a new group message.',
+            title,
+            body,
             data: { type: 'GROUP_CHAT', groupId, route: `/group/${groupId}` },
         });
     } catch (err) {

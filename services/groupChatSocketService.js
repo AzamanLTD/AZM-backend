@@ -4,7 +4,8 @@
 const { readMediaDimensions, withMediaDimensions } = require('./chat/mediaDimensions');
 const logger = require('../src/config/logger');
 const crypto = require('crypto');
-const { mutedUserIds } = require('./chatPreferenceService');
+const { pushGroupMessage } = require('./chatOfflinePush');
+const { announceGroupActivity } = require('./groupActivityService');
 const { checkOrdinaryMessage } = require('./ordinaryChatMessage');
 const { joinGroupRoom } = require('../src/sockets/groupRoom');
 const { markGroupRead } = require('./groupReadCursorService');
@@ -154,34 +155,21 @@ class GroupChatSocketService {
         await addTeamBadges(this.prisma, [message.sender]);
         this.io.to(`group_${groupId}`).emit('new_group_message', payloadOf(message));
 
+        await announceGroupActivity({ prisma: this.prisma, io: this.io, groupId, message });
+
         // Update GroupChat.updatedAt for hub sorting
-        await this.prisma.groupChat.update({
+        const group = await this.prisma.groupChat.update({
           where: { id: groupId }, data: { updatedAt: new Date() }
         });
 
-        // FCM for offline members
-        const members = await this.prisma.groupMember.findMany({
-          where: { groupId, removedAt: null, userId: { not: parseInt(senderId) } },
-          include: { user: { select: { id: true, fcmToken: true } } }
+        // Push to members whose app is closed, unless they muted the group or
+        // turned push or chat alerts off.
+        const said = (content || (stickerAssetPath ? 'Sticker' : '\u{1F4CE} Media')).substring(0, 100);
+        await pushGroupMessage({
+          prisma: this.prisma, io: this.io, groupId, senderId: parseInt(senderId),
+          title: group?.name || 'Group message',
+          body: message.sender?.username ? `${message.sender.username}: ${said}` : said,
         });
-        const { sendPushNotification } = require('../utils/firebaseService');
-        const offline = [];
-        for (const m of members) {
-          const onlineSockets = await this.io.in(`user_${m.userId}`).allSockets();
-          if (onlineSockets.size === 0 && m.user.fcmToken) offline.push(m);
-        }
-        // No push to members who muted this group (2026-12-08): one lookup.
-        const muted = await mutedUserIds(this.prisma, { groupId }, offline.map((m) => m.userId));
-        for (const m of offline) {
-          if (!muted.has(m.userId)) {
-            await sendPushNotification(
-              m.user.fcmToken,
-              `Group message`,
-              (content || '📎 Media').substring(0, 100),
-              { type: 'GROUP_CHAT', groupId, route: `/group/${groupId}` }
-            ).catch(() => {});
-          }
-        }
       } catch (e) {
         logger.error("SOCKET ERROR:", e); socket.emit('message_error', { reason: 'server_error', localId: data.localId });
       }
