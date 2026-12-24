@@ -8,6 +8,7 @@
 
 const logger = require('../../src/config/logger');
 const { SusuError } = require('../../services/susu/errors');
+const { isCannotContact } = require('../../services/userBlockService');
 const susuSchemas = require('../../services/validation/susuSchemas');
 
 function ok(res, data, status = 200) {
@@ -21,6 +22,8 @@ function fail(res, err) {
       message: err.message,
       errorCode: err.code,
     };
+    // The refusal between blocked people is `code` on every route.
+    if (isCannotContact(err)) body.code = err.code;
     if (err.fields) body.fields = err.fields;
     return res.status(err.httpStatus || 400).json(body);
   }

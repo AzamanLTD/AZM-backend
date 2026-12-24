@@ -158,6 +158,9 @@ function mountRoutes(app, {
     app.use('/api/e2ee', generalLimiter, require('../../routes/e2eeRoutes'));
     app.use('/api/marketplace-penalty', generalLimiter, require('../../routes/marketplacePenaltyRoutes'));
     app.use('/api/fraud', generalLimiter, require('../../routes/fraudRoutes'));
+    // Blocking a person, and reporting a person or something they posted.
+    app.use('/api/blocks', generalLimiter, require('../../routes/blockRoutes'));
+    app.use('/api/reports', generalLimiter, require('../../routes/contentReportRoutes'));
     app.use('/api/calls', generalLimiter, require('../../routes/callLogRoutes'));
     app.use('/api/messages', generalLimiter, require('../../routes/messageActionRoutes'));
     app.use('/api/webhooks', generalLimiter, require('../../routes/webhookRoutes'));

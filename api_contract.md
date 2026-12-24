@@ -724,7 +724,9 @@ Each row contains: `friendshipId`, `friend` (id, username, profilePictureUrl,
 tradesCompleted, completionRate, kycStatus, isVerified), `latestMessage`
 (content/createdAt/isFromMe — content shows `[TYPE]` for non-text messages),
 `unreadCount`, `friendSince`. Wire envelope: `{ success, friends, count,
-nextCursor, hasMore, limit, page?, total? }`.
+nextCursor, hasMore, limit, page?, total? }`. Each row also carries
+`blockedByMe`: the caller has blocked this friend. It never tells the other
+person that they are blocked.
 
 **Phase I performance note.** Two-query enrichment (was 2N+1 before):
 one `findMany distinct: ['friendshipId']` for latest messages (Postgres
@@ -805,6 +807,59 @@ unique conflict returns `200` with the existing row.
 
 #### `PUT /friends/transfer/:id/decline` (auth)
 Moves a `PENDING` request to `DECLINED`. No ledger movement.
+
+---
+
+## Blocking — `/blocks`
+
+One block, made by either person, stops contact between the two in both
+directions. The refused sender gets
+`403 { success: false, code: "CANNOT_CONTACT", message: "You cannot send this to them." }`
+whoever made the block, so the answer never says who blocked whom. A refused
+socket event carries the same `code` and `message`.
+
+- Refused both ways: direct messages (story replies, stickers, media and
+  forwards are direct messages), changes and reactions to them, friend requests
+  and accepting one, requests for money, sending money, gifts, money tickets,
+  calls, being added to a group, a Susu circle, a stay or a shared bill.
+- Hidden both ways: personal stories, presence, last seen, typing and read
+  receipts, people search, contact matching and Azaman ID lookup (which answer
+  as for someone who does not exist).
+- Not affected: the friendship and its messages, money already asked for, owed
+  or in flight, shared groups, trades, store orders and bookings.
+- Nobody is told. No push goes to the person who blocked for anything the
+  blocked person does directly to them.
+
+#### `GET /blocks` (auth, read-only)
+`{ success, blocks: [{ user: { id, username, displayName, profilePictureUrl }, blockedAt }] }`,
+newest first. Only the caller's own blocks.
+
+#### `POST /blocks` (auth)
+Body: `{ userId }`. Returns `{ success, blocked: true }`; repeating it changes
+nothing. `400` for the caller's own id, `404` for an unknown account.
+
+#### `DELETE /blocks/:userId` (auth)
+Returns `{ success, blocked: false }`, also when there was no block.
+
+---
+
+## Reports — `/reports`
+
+#### `POST /reports` (auth)
+Body: `{ targetType, targetId, reason, details? }`.
+
+- `targetType`: `USER`, `DIRECT_MESSAGE`, `GROUP_MESSAGE`, `GROUP`, `STORY`,
+  `BUSINESS_STORY`, `BUSINESS` (its id or `BIZ-` number), `REVIEW`.
+- `reason`: `SPAM`, `SCAM`, `HARASSMENT`, `HATE`, `NUDITY`, `VIOLENCE`,
+  `CHILD_SAFETY`, `IMPERSONATION`, `OTHER`.
+- `details`: optional, at most 500 characters.
+
+`201 { success, report: { id, status: "OPEN" } }`. Reporting the same thing
+again before staff finish answers `200` with the same report, whose status is
+`REVIEWING` once somebody has picked it up. `404 TARGET_NOT_FOUND` when the
+caller cannot see the target, the same as when it does not exist. `400` with
+`INVALID_TARGET`, `INVALID_REASON`, `INVALID_DETAILS` or `CANNOT_REPORT_SELF`.
+The report keeps a copy of what was reported; the reported person is not told.
 
 ---
 
@@ -1278,6 +1333,22 @@ Platform-wide stats summary.
 ### `POST /admin/kyc/approve` (admin)
 ### `POST /admin/kyc/reject` (admin)
 
+### `GET /admin/reports?status=&cursor=` (admin, `messages.view`)
+Reports of people and content, newest first, 50 a page: `{ success, reports,
+nextCursor }`. `status` is `OPEN`, `REVIEWING`, `ACTIONED` or `DISMISSED`; leave
+it out for all. Each report has `targetType`, `targetId`, `reason`, `details`,
+`snapshot` (what was reported, as it was), `status`, `note`, `reviewedAt`,
+`createdAt`, `updatedAt`, and `reporter`, `targetUser` and `reviewedBy` (null
+when unknown or erased). A report can hold a private message, so each read is
+written to the audit log.
+
+### `PATCH /admin/reports/:id` (admin, `users.ban`)
+Body: `{ status, note? }`, note at most 1000 characters; leave it out to keep
+the one there. The change and its audit row are saved together. `409
+REPORT_CHANGED` when someone else changed it first, or when reopening a report
+whose reporter has a newer unfinished one. It only records the decision:
+restricting the person or removing the content uses the existing actions.
+
 ### `POST /war-room/corporate-purchase` (admin)
 Body: `{ usdcAmount, fiatSentTotal, discountRate, actualMarketRate, screenshotUrl?, purchaseMethod? }`.
 Atomic: writes `CorporatePurchaseLog`, credits `SystemMasterCrypto`.
@@ -1386,6 +1457,7 @@ via `npm run release` and via the boot-time `infra/autoRelease.js` chain
 | 401 | `USER_NOT_FOUND`        | JWT references a deleted user |
 | 403 | `ACCOUNT_RESTRICTED`    | Ban guard blocked a write |
 | 403 | `ACCOUNT_DELETED`       | User has `isDeleted = true` |
+| 403 | `CANNOT_CONTACT`        | One of the two people blocked the other; never says which |
 | 403 | (Double-Check failure)  | Withdrawal frozen, `data.status = 'FROZEN_DISPUTE'` |
 | 409 | (deposit conflict)      | Webhook attempted to confirm a non-PENDING deposit |
 | 503 | (oracle / webhook)      | Live rate unavailable / webhook secret unset |

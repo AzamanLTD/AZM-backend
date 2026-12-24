@@ -14,6 +14,8 @@
 // the existing Flutter deactivation screen keeps working unchanged.
 // =============================================================================
 
+const { isBlockedBetween } = require('../services/userBlockService');
+
 // Trade statuses that represent an unsettled obligation for either party.
 const OPEN_TRADE_STATUSES = ['PENDING', 'PENDING_PAYMENT', 'PAID', 'DISPUTED'];
 
@@ -149,6 +151,10 @@ exports.getUserStatus = async (req, res) => {
             select: { isOnline: true, lastSeenAt: true, username: true },
         });
         if (!user) return res.status(404).json({ success: false, message: 'User not found' });
+        // Neither person in a block sees when the other is or was here.
+        if (await isBlockedBetween(prisma, req.user.id, parseInt(req.params.id, 10))) {
+            return res.json({ success: true, ...user, isOnline: false, lastSeenAt: null });
+        }
         return res.json({ success: true, ...user });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });

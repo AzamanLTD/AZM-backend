@@ -36,6 +36,7 @@
 const { Prisma } = require('@prisma/client');
 const sharedBills = require('./sharedBillService');
 const saleTax = require('./businessOS/saleTax');
+const userBlocks = require('./userBlockService');
 const { confirmedGhsPesewas, customGhsPesewas, ghsLineData } = require('./dineInTabMutationService');
 
 const fail = (httpStatus, code, message, extra = {}) =>
@@ -302,6 +303,7 @@ async function addCompanion(prisma, { reservationId, hostId, companionId }) {
             select: { id: true },
         });
         if (!friendship) throw fail(403, 'NOT_FRIENDS', 'You can add Azaman friends only.');
+        if (await userBlocks.isBlockedBetween(tx, hostId, friendId)) throw fail(403, userBlocks.REFUSAL.code, userBlocks.REFUSAL.message);
         const existing = await tx.dineInTabGuest.findUnique({
             where: { dineInTabId_userId: { dineInTabId: tab.id, userId: friendId } },
         });

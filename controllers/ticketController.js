@@ -35,6 +35,7 @@ const escrowService = require('../services/escrowService');
 const businessOrderService = require('../services/businessOrderService');
 const bizNotificationService = require('../services/bizNotificationService');
 const { findOrderRefusal, sendOrderRefusal, OrderAvailabilityError } = require('../services/menuAvailabilityService');
+const userBlocks = require('../services/userBlockService');
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
@@ -144,6 +145,7 @@ exports.createTicket = async (req, res) => {
         if (friendshipId) {
             const auth = await _verifyFriendshipParticipant(prisma, friendshipId, userId);
             if (!auth.ok) return res.status(auth.code).json({ success: false, message: auth.message });
+            if (await userBlocks.isBlockedBetween(prisma, userId, auth.counterpartyId)) return userBlocks.refuse(res);
             counterpartyId = auth.counterpartyId;
             resolvedFriendshipId = friendshipId;
             friendshipAuth = auth;
@@ -521,6 +523,12 @@ exports.sendTicketMessage = async (req, res) => {
 
         const auth = await _verifyTicketParticipant(prisma, id, userId);
         if (!auth.ok) return res.status(auth.code).json({ success: false, message: auth.message });
+        // A ticket between two friends is their chat. A ticket with a business
+        // is about an order, and a block does not close it.
+        if (auth.ticket.friendshipId
+            && await userBlocks.isBlockedBetween(prisma, auth.ticket.creatorId, auth.ticket.counterpartyId)) {
+            return userBlocks.refuse(res);
+        }
         if (auth.ticket.status !== 'OPEN') {
             return res.status(409).json({
                 success: false,
@@ -633,6 +641,12 @@ exports.changeTicketStatus = async (req, res) => {
             });
         }
 
+        // Finishing a deal is always possible. In a block it sends the other
+        // person no chat card, and reopening one would be new contact.
+        const blocked = Boolean(auth.ticket.friendshipId)
+            && await userBlocks.isBlockedBetween(prisma, auth.ticket.creatorId, auth.ticket.counterpartyId);
+        if (blocked && targetStatus === 'OPEN') return userBlocks.refuse(res);
+
         const data = {
             status: targetStatus,
             updatedAt: new Date(),
@@ -651,7 +665,7 @@ exports.changeTicketStatus = async (req, res) => {
         // Friendship mode only — business-mode tickets have no friendship feed.
         const eventType = targetStatus === 'OPEN' ? 'REOPENED' : targetStatus;
         let eventCard = null;
-        if (ticket.friendshipId) {
+        if (ticket.friendshipId && !blocked) {
             eventCard = await prisma.directMessage.create({
                 data: {
                     friendshipId: ticket.friendshipId,
@@ -708,7 +722,9 @@ exports.pingPresence = async (req, res) => {
         const auth = await _verifyTicketParticipant(prisma, id, userId);
         if (!auth.ok) return res.status(auth.code).json({ success: false, message: auth.message });
 
-        if (io) {
+        const visible = !auth.ticket.friendshipId
+            || await userBlocks.signalsAllowed(prisma, auth.ticket.creatorId, auth.ticket.counterpartyId);
+        if (io && visible) {
             const payload = {
                 ticketId: id,
                 friendshipId: auth.ticket.friendshipId,

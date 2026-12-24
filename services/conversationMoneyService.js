@@ -45,6 +45,7 @@
 const { Prisma } = require('@prisma/client');
 const crypto = require('crypto');
 const ledger = require('../services/ledgerService');
+const { assertCanContact } = require('./userBlockService');
 
 const fail = (status, code, message) => {
     const err = new Error(message);
@@ -215,6 +216,7 @@ class ConversationMoneyService {
             throw fail(403, 'RECIPIENT_NOT_IN_CONVERSATION',
                 'You can only send money to someone in this conversation. Nothing was sent.');
         }
+        await assertCanContact(this.prisma, userId, receiverId);
 
         // r39/P1 — the concurrent same-key loser converges to the committed
         // winner's exact outcome instead of surfacing a transient 409.
@@ -433,6 +435,10 @@ class ConversationMoneyService {
             });
             return { message, ticket: existing, replay: true };
         }
+
+        // New requests and tickets only: one already sent keeps its outcome,
+        // and can still be accepted, declined, funded, released or disputed.
+        await assertCanContact(this.prisma, userId, counterparty.id);
 
         // r39/P1 — same convergence contract as _sendMoney: the concurrent
         // same-key loser returns the committed winner's exact outcome.

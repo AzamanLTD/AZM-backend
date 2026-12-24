@@ -37,6 +37,7 @@ const crypto = require('crypto');
 const logger = require('../config/logger');
 const { ordinaryType, carriesSticker, knownSticker, STICKER_REFUSAL } = require('../../services/ordinaryChatMessage');
 const { createSocketAuthMiddleware } = require('./socketAuth');
+const userBlocks = require('../../services/userBlockService');
 
 // The HTTP server is shared with Socket.IO, and Node hands every upgrade to
 // both. The stock server answers 400 to a path that is not its own, which broke
@@ -136,6 +137,13 @@ function createWsBridge(server, deps) {
         }
     }
 
+    // ── Tell Socket.IO clients that someone came or went ──
+    async function announcePresence(userId, event) {
+        if (!deps.io?.sockets?.emit) return;
+        await userBlocks.emitToAllowed(prisma, deps.io.sockets, userId, event,
+            { userId, lastSeenAt: new Date().toISOString() });
+    }
+
     // ── Generate personal room hash (same algorithm as ChatSocketService) ──
     function generatePersonalRoomHash(u1, u2) {
         return crypto.createHash('sha256')
@@ -203,7 +211,8 @@ function createWsBridge(server, deps) {
         }).catch(() => {});
 
         // Broadcast to Socket.IO that this user is online (so Socket.IO clients see it too)
-        deps.io?.sockets?.emit?.('user_online', { userId, lastSeenAt: new Date().toISOString() });
+        // — everyone but the people in a block with them.
+        const announcedOnline = announcePresence(userId, 'user_online');
 
         // ── Message routing ──
         ws.on('message', async (raw) => {
@@ -259,6 +268,15 @@ function createWsBridge(server, deps) {
                             : ordinaryType(messageType);
                         if (!storedType) {
                             ws.send(JSON.stringify({ type: 'error', payload: { code: 'MESSAGE_TYPE_NOT_ALLOWED', message: 'This type of message cannot be sent.', tempId } }));
+                            return;
+                        }
+
+                        const other = conv.type === 'PERSONAL' && conv.participants.find(p => p.id !== parseInt(userId));
+                        if (other && await userBlocks.isBlockedBetween(prisma, userId, other.id)) {
+                            ws.send(JSON.stringify({
+                                type: 'error',
+                                payload: { code: userBlocks.REFUSAL.code, message: userBlocks.REFUSAL.message, tempId }
+                            }));
                             return;
                         }
 
@@ -346,6 +364,10 @@ function createWsBridge(server, deps) {
                             data: { status: 'read' }
                         });
 
+                        // No receipt passes between two people in a block.
+                        const sender = readConv.type === 'PERSONAL' && readConv.participants.find(p => p.id !== parseInt(userId));
+                        if (sender && !(await userBlocks.signalsAllowed(prisma, userId, sender.id))) return;
+
                         // Notify the original sender(s) that their messages
                         // were read (only messages in this conversation).
                         const messages = await prisma.message.findMany({
@@ -388,7 +410,7 @@ function createWsBridge(server, deps) {
 
                         if (conv.type === 'PERSONAL') {
                             const otherUser = conv.participants.find(p => p.id !== parseInt(userId));
-                            if (otherUser) {
+                            if (otherUser && await userBlocks.signalsAllowed(prisma, userId, otherUser.id)) {
                                 sendToUser(String(otherUser.id), isTyping ? 'typing:start' : 'typing:stop', {
                                     conversationId,
                                     userId,
@@ -444,7 +466,7 @@ function createWsBridge(server, deps) {
                         where: { id: parseInt(userId) },
                         data: { isOnline: false, lastSeenAt: new Date() }
                     }).catch(() => {});
-                    deps.io?.sockets?.emit?.('user_offline', { userId, lastSeenAt: new Date().toISOString() });
+                    announcedOnline.then(() => announcePresence(userId, 'user_offline'));
                 }
             }
             logger.info({ userId }, '[wsBridge] Client disconnected');

@@ -9,6 +9,7 @@ const { Prisma } = require('@prisma/client');
 const { SusuError, ErrorCodes } = require('./errors');
 const SusuInviteRepo = require('../../repositories/susuInviteRepo');
 const SusuMemberRepo = require('../../repositories/susuMemberRepo');
+const userBlocks = require('../userBlockService');
 
 const E164_REGEX = /^\+[1-9]\d{6,14}$/;
 
@@ -20,6 +21,14 @@ class SusuInviteService {
     this.susuVouchService = susuVouchService;
     this.susuMemberService = susuMemberService;
     this.notificationService = notificationService;
+  }
+
+  /** An invite is a message to the person: neither side of a block can send one. */
+  async _assertCanInvite(inviterId, inviteeUserId) {
+    if (await userBlocks.isBlockedBetween(this.prisma, inviterId, inviteeUserId)) {
+      const { status, code, message } = userBlocks.REFUSAL;
+      throw new SusuError(code, message, status);
+    }
   }
 
   // ── Single-invite create dispatcher (Req 6.1, 6.2, 6.5) ─────────────
@@ -46,6 +55,7 @@ class SusuInviteService {
       if (!friendship) {
         throw new SusuError(ErrorCodes.INVITE_INVALID, 'Friendship required for FRIEND-channel invites.', 400);
       }
+      await this._assertCanInvite(inviterId, inviteeUserId);
       const dup = await this.repo.findExistingPending({ susuGroupId, inviteeUserId }, this.prisma);
       if (dup) throw new SusuError(ErrorCodes.INVITE_INVALID, 'A pending invite already exists for this user.', 400);
       return this.repo.create({ susuGroupId, inviterId, inviteeUserId, channel });
@@ -72,6 +82,7 @@ class SusuInviteService {
         select: { id: true },
       });
       const bind = matched?.id || null;
+      if (bind) await this._assertCanInvite(inviterId, bind);
       return this.repo.create({
         susuGroupId,
         inviterId,

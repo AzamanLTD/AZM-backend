@@ -23,6 +23,7 @@ const logger = require('../config/logger');
 const { isTillOrder } = require('../lib/tillOrder');
 const { registerLiveChannelHandlers } = require('./liveChannels');
 const { joinGroupRoom } = require('./groupRoom');
+const { emitToAllowed } = require('../../services/userBlockService');
 
 function setupSocketHandlers(io, deps) {
     const {
@@ -60,7 +61,9 @@ function setupSocketHandlers(io, deps) {
             data: { isOnline: true, lastSeenAt: new Date() },
         }).catch(() => {});
 
-        socket.broadcast.emit('user_online', { userId, lastSeenAt: new Date().toISOString() });
+        // Everyone but the people in a block with this person.
+        const announcedOnline = emitToAllowed(prisma, socket.broadcast, userId, 'user_online',
+            { userId, lastSeenAt: new Date().toISOString() });
 
         socket.on('user_heartbeat', () => {
             prisma.user.update({
@@ -294,7 +297,9 @@ function setupSocketHandlers(io, deps) {
                 where: { id: userId },
                 data: { isOnline: false, lastSeenAt: now },
             }).catch(() => {});
-            socket.broadcast.emit('user_offline', { userId, lastSeenAt: now.toISOString() });
+            // After the online notice, so a short visit does not end as "online".
+            announcedOnline.then(() => emitToAllowed(prisma, socket.broadcast, userId, 'user_offline',
+                { userId, lastSeenAt: now.toISOString() }));
         });
     });
 }

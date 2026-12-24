@@ -392,6 +392,14 @@ run('shared bills and pay for me (real PostgreSQL)', () => {
             expect(notFriend.body.code).toBe('NOT_FRIENDS');
 
             await befriend(kofi, ama);
+            // Friends, but one of them blocked the other: refused without saying which, and nothing is sent.
+            for (const [blockerId, blockedId] of [[ama.id, kofi.id], [kofi.id, ama.id]]) {
+                await db.userBlock.create({ data: { blockerId, blockedId } });
+                const refused = await request(app).post(`/api/shared-bills/dine-in/${tabId}/ask-friend`).send({ friendUserId: kofi.id });
+                expect([refused.status, refused.body.code, refused.body.message]).toEqual([403, 'CANNOT_CONTACT', 'You cannot send this to them.']);
+                await db.userBlock.deleteMany({ where: { blockerId, blockedId } });
+            }
+            expect(await db.directMessage.count({ where: { receiverId: kofi.id } })).toBe(0);
             const asked = await request(app).post(`/api/shared-bills/dine-in/${tabId}/ask-friend`).send({ friendUserId: kofi.id });
             expect(asked.status).toBe(201);
             const card = await db.directMessage.findUnique({ where: { id: asked.body.messageId } });

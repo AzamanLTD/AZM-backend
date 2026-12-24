@@ -283,7 +283,7 @@ quoted without saying which convention it uses is ambiguous — say which.
 5. `infra/install-booking-expiry-overlay.js` (step 36) adds booking expiry fields.
    Both precede the account deletion overlay and the authentication installers.
 6. `infra/install-app-schema-overlay.js` (step 38) — applies the app migrations
-   no other step applies (13 to 22 Dec 2026 and one from October). Each migration
+   no other step applies (13 to 24 Dec 2026 and one from October). Each migration
    is one transaction and is skipped when it is already there. A new migration
    goes in its list, or in another installer; a test refuses one that is in
    neither.

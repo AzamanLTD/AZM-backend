@@ -54,6 +54,7 @@ const saleTax = require('./businessOS/saleTax');
 const { commitOperation } = require('../middleware/idempotency');
 const logger = require('../src/config/logger');
 const { lineKitchenStates } = require('./businessOS/kitchenRoutingService');
+const userBlocks = require('./userBlockService');
 
 const SUBJECT_DINE_IN_TAB = 'DINE_IN_TAB';
 const SPLIT_MODES = Object.freeze(['BY_ITEM', 'EVEN', 'CUSTOM']);
@@ -1412,6 +1413,7 @@ async function askFriend(prisma, { tabId, requesterId, friendUserId, shareId = n
 
         const friendship = await areFriends(tx, requesterId, friendId);
         if (!friendship) throw fail(403, 'NOT_FRIENDS', 'You can only send a bill to a friend on Azaman.');
+        if (await userBlocks.isBlockedBetween(tx, requesterId, friendId)) throw fail(403, userBlocks.REFUSAL.code, userBlocks.REFUSAL.message);
         const business = await tx.businessProfile.findUnique({
             where: { id: bill.businessProfileId },
             select: { id: true, userId: true, businessName: true, logoUrl: true },
@@ -1726,6 +1728,7 @@ async function announcePayment(prisma, io, notify) {
         if (p.shareOwnerId === notify.payerId || !notifier) continue;
         await notifySafely(() => notifier.sendNotification({
             userId: p.shareOwnerId,
+            actorId: notify.payerId,
             title: notify.paidRest ? `${payerName} paid the rest of the bill` : `${payerName} paid your bill`,
             body: `${payerName} paid GH₵ ${p.amount} at ${notify.businessName} for you.`,
             category: 'MONEY',
@@ -1835,6 +1838,7 @@ async function announceResponse(prisma, io, request) {
     if (notifier) {
         await notifySafely(() => notifier.sendNotification({
             userId: request.requester.id,
+            actorId: request.payer.id,
             title: `${request.payer.username || 'Your friend'} declined your bill`,
             body: `They will not pay GH₵ ${request.amountGhs}. You can pay it yourself or ask someone else.`,
             category: 'MONEY',

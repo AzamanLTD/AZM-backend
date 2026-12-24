@@ -19,6 +19,7 @@ const { checkOrdinaryMessage } = require('./ordinaryChatMessage');
 const { pushGroupMessage } = require('./chatOfflinePush');
 const { withOwnStars } = require('./messageStarService');
 const { evictFromGroupRoom } = require('../src/sockets/groupRoom');
+const { CannotContactError, assertCanContact, hiddenUserIds } = require('./userBlockService');
 
 class GroupChatService {
     constructor(prisma, io, notificationService) {
@@ -35,6 +36,12 @@ class GroupChatService {
         if (!name || !String(name).trim()) throw new Error('Group name required');
         const memberSet = new Set([creatorId, ...initialMemberIds]);
         const adminSet = new Set([creatorId, ...adminIds]);
+        // Being put into a new group is contact. A group the two already share
+        // goes on as before.
+        if (memberSet.size > 1) {
+            const hidden = await hiddenUserIds(this.prisma, creatorId);
+            if ([...memberSet].some((id) => hidden.has(id))) throw new CannotContactError();
+        }
 
         const group = await this.prisma.groupChat.create({
             data: {
@@ -164,6 +171,8 @@ class GroupChatService {
             });
             if (existing) inviteeId = existing.id;
         }
+        const alreadyIn = group.members?.some((m) => m.userId === inviteeId && !m.removedAt);
+        if (inviteeId && !alreadyIn) await assertCanContact(this.prisma, actorId, inviteeId);
 
         // If invitee is already on the platform, add as PENDING_VOUCH
         // (or PENDING_CONTRACT for casual groups, since no contract).

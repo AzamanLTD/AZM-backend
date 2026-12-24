@@ -60,6 +60,7 @@ function defaultOf(field) {
     if (v === 'false') return false;
     if (/^-?\d+(\.\d+)?$/.test(v)) return Number(v);
     if (/^"(.*)"$/.test(v)) return v.slice(1, -1);
+    if (/^[A-Z][A-Z_]*$/.test(v)) return v; // an enum value
     if (v === '"[]"' || v === '[]') return [];
     if (/^\[.*\]$/.test(v)) { try { return JSON.parse(v); } catch (_e) { return undefined; } }
     if (v === '"{}"' || v === '{}') return {};
@@ -80,6 +81,8 @@ function matchValue(actual, cond) {
             if (op === 'gte') return actual !== null && actual !== undefined && cmp(actual, v) >= 0;
             if (op === 'lt') return actual !== null && actual !== undefined && cmp(actual, v) < 0;
             if (op === 'lte') return actual !== null && actual !== undefined && cmp(actual, v) <= 0;
+            if (op === 'mode') return true;
+            if (op === 'contains') return typeof actual === 'string' && (cond.mode === 'insensitive' ? actual.toLowerCase().includes(v.toLowerCase()) : actual.includes(v));
             // Prisma's JSON filter: { path: ['key'], equals: value }
             if (op === 'path') return true;
             if (op === 'equals' && Array.isArray(cond.path)) return cond.path.reduce((o, k) => (o === null || o === undefined ? o : o[k]), actual) === v;
@@ -173,14 +176,14 @@ function createStore(seed = {}) {
         // Projection, following to-one relations declared with @relation(fields, references).
         const project = (tbl, row, sel, inc) => {
             if (!row) return null;
-            if (!sel && !inc) return row;
+            if (!sel && !inc) return { ...row }; // a read is a copy, as from a database
             const m = modelOf(tbl);
             const out = sel ? {} : { ...row };
             const pick = { ...(sel || {}), ...(inc || {}) };
             for (const [k, v] of Object.entries(pick)) {
                 const f = m && m.fields[k];
                 if (f && f.relation) {
-                    const rel = /@relation\(fields: \[(\w+)\], references: \[(\w+)\]/.exec(f.attrs);
+                    const rel = /@relation\((?:"\w+", )?fields: \[(\w+)\], references: \[(\w+)\]/.exec(f.attrs);
                     if (!rel) throw new Error(`stub: ${tbl}.${k} relation shape is not supported`);
                     const related = tables[camel(f.type)].find((r) => r[rel[2]] === row[rel[1]]) || null;
                     const nested = v && typeof v === 'object' ? v : null;
