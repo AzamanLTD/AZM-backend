@@ -138,6 +138,10 @@ describeDb('testing businesses (real PostgreSQL)', () => {
         const paid = await as(who.admin, 'post', `/api/storefront/${shop.id}/checkout`, { body: { currency: 'GHS', paymentMode: 'ESCROW', items: [{ productId: product.id, quantity: 1 }] } });
         expect([paid.status, paid.body.code]).toEqual([403, 'TESTING_BUSINESS_NO_MONEY']);
 
+        const mine = await as(who.admin, 'get', '/api/business/my-orders');
+        const listed = mine.body.orders.find((o) => o.businessProfileId === shop.id);
+        expect([listed.isTesting, listed.businessProfile]).toEqual([true, undefined]);
+
         const trip = await prisma.transitTrip.findFirst({ where: { businessProfileId: made.RIDE.body.business.id }, orderBy: { departureAt: 'desc' } });
         const seats = { seatIds: ['1A'], passengerNames: ['Test rider'] };
         const booked = await as(who.admin, 'post', `/api/marketplace/transit/trips/${trip.id}/book`, { body: seats });
