@@ -5,7 +5,7 @@
 // Every notification passes through one pipeline:
 //   1. DB  → prisma.notification.create  (60-second batch dedup for OPEN_TRADE)
 //   2. WS  → io.to(`user_${userId}`).emit('new_notification', …)
-//   3. FCM → sendPushNotification if user is offline
+//   3. FCM → when the user is offline and wants it (services/notificationChoices.js)
 //
 // actionPayload is ALWAYS a Flutter deep-link object:
 //   { route: '/path', action: 'ACTION_NAME', …extra }
@@ -15,7 +15,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
-const { sendPushNotification } = require('../utils/firebaseService');
+const { pushToUser } = require('./notificationChoices');
 const { pushIsUnwanted } = require('./userBlockService');
 
 const NOTIFICATION_CATEGORIES = Object.freeze([
@@ -46,7 +46,8 @@ class NotificationService {
      * sendNotification
      *
      * Creates a DB record, emits a socket event, and fires FCM if the user
-     * has no active socket connection.  All three happen for every call.
+     * has no active socket connection and has not turned that kind off.  The
+     * record and the event happen for every call.
      *
      * @param {{ userId, title, body, category, actionPayload, actorId? }} params
      *   actionPayload MUST be a plain object with at minimum { route: string }
@@ -83,7 +84,7 @@ class NotificationService {
 
         // ── Offline FCM push ───────────────────────────────────────────────
         if (!(await pushIsUnwanted(this.prisma, parsedUserId, actorId))) {
-            await this._triggerPushNotification(parsedUserId, title, body, actionPayload);
+            await this._triggerPushNotification(parsedUserId, title, body, actionPayload, normalizedCategory);
         }
 
         return record;
@@ -96,7 +97,7 @@ class NotificationService {
      */
     async announce(record) {
         this._emitSocketEvent(record.userId, record);
-        await this._triggerPushNotification(record.userId, record.title, record.body, record.actionPayload);
+        await this._triggerPushNotification(record.userId, record.title, record.body, record.actionPayload, record.category);
     }
 
     // =========================================================================
@@ -166,7 +167,7 @@ class NotificationService {
         });
     }
 
-    async _triggerPushNotification(userId, title, body, actionPayload) {
+    async _triggerPushNotification(userId, title, body, actionPayload, category = null) {
         try {
             // Only fire FCM when the user has no live socket connection
             if (this.io && typeof this.io.in === 'function') {
@@ -178,12 +179,6 @@ class NotificationService {
                 }
             }
 
-            const user = await this.prisma.user.findUnique({
-                where:  { id: userId },
-                select: { fcmToken: true }
-            });
-            if (!user || !user.fcmToken) return;
-
             // Convert actionPayload to flat string map for FCM data
             const data = {};
             if (actionPayload) {
@@ -192,7 +187,7 @@ class NotificationService {
                 });
             }
 
-            await sendPushNotification(user.fcmToken, title, body, data);
+            await pushToUser(this.prisma, userId, { title, body, data, category });
         } catch (err) {
             logger.error({ err: err }, '[NotificationService] FCM error');
         }

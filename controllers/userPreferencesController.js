@@ -9,11 +9,15 @@
 //
 // Endpoints:
 const logger = require('../src/config/logger');
+const notificationChoices = require('../services/notificationChoices');
 //   GET  /api/users/preferences            — Get all user preferences
 //   PUT  /api/users/preferences/theme      — Update selected theme
 //   PUT  /api/users/preferences/shortcuts  — Update custom shortcuts
 //   PUT  /api/users/preferences            — Update all preferences at once
 // =============================================================================
+
+// Saves merge, so without a limit the blob could grow for ever.
+const MAX_SETTINGS_CHARS = 20000;
 
 // Valid theme identifiers
 const VALID_THEMES = [
@@ -46,7 +50,8 @@ exports.getPreferences = async (req, res) => {
             select: {
                 selectedTheme: true,
                 customShortcuts: true,
-                settingsPreferences: true
+                settingsPreferences: true,
+                notificationPrefs: true
             }
         });
 
@@ -59,7 +64,7 @@ exports.getPreferences = async (req, res) => {
             data: {
                 theme: user.selectedTheme || 'dark',
                 shortcuts: user.customShortcuts || _defaultShortcuts(),
-                preferences: user.settingsPreferences || _defaultPreferences(),
+                preferences: { ..._defaultPreferences(), ...notificationChoices.settingsOf(user) },
                 availableThemes: VALID_THEMES,
                 availableShortcuts: AVAILABLE_SHORTCUTS
             }
@@ -177,7 +182,8 @@ exports.updateShortcuts = async (req, res) => {
 //    PUT /api/users/preferences
 //    Body: { theme?, shortcuts?, preferences? }
 //
-//    Batch update — only provided fields are updated.
+//    Batch update — only provided fields are updated. `preferences` is merged
+//    into what is stored: a key that is not sent keeps its value.
 // =============================================================================
 exports.updateAll = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -225,26 +231,34 @@ exports.updateAll = async (req, res) => {
 
         // General preferences (freeform JSON)
         if (preferences !== undefined) {
-            if (typeof preferences !== 'object' || Array.isArray(preferences)) {
+            if (!preferences || typeof preferences !== 'object' || Array.isArray(preferences)) {
                 return res.status(400).json({
                     success: false,
                     message: 'preferences must be an object.'
                 });
             }
-            updateData.settingsPreferences = preferences;
         }
 
-        if (Object.keys(updateData).length === 0) {
+        if (preferences === undefined && Object.keys(updateData).length === 0) {
             return res.status(400).json({
                 success: false,
                 message: 'No valid fields provided to update.'
             });
         }
 
-        await prisma.user.update({
-            where: { id: userId },
-            data: updateData
-        });
+        if (preferences === undefined) {
+            await prisma.user.update({ where: { id: userId }, data: updateData });
+        } else {
+            const saved = await notificationChoices.changeLocked(prisma, userId, (row) => {
+                const merged = notificationChoices.mergeSettings(row, preferences);
+                if (JSON.stringify(merged.settingsPreferences).length > MAX_SETTINGS_CHARS) {
+                    throw new notificationChoices.NotificationChoiceError('These preferences are too large to save.', 'TOO_LARGE');
+                }
+                return { ...updateData, ...merged };
+            });
+            if (!saved) return res.status(404).json({ success: false, message: 'User not found.' });
+            updateData.settingsPreferences = saved.settingsPreferences;
+        }
 
         return res.status(200).json({
             success: true,
@@ -253,6 +267,9 @@ exports.updateAll = async (req, res) => {
         });
 
     } catch (error) {
+        if (error instanceof notificationChoices.NotificationChoiceError) {
+            return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+        }
         logger.error({ err: error }, '[userPreferences.updateAll] error');
         return res.status(500).json({ success: false, message: error.message });
     }

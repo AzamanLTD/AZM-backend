@@ -10,7 +10,8 @@
 //   • a live event to the waiter's own room (user_<id>):
 //       waiter_pass_ready     { tabId, tableLabel, orderId, ticketNumber, lines, text }
 //       waiter_confirm_needed { tabId, tableLabel, orderId, ticketNumber, lines, text }
-//   • a push notification to the waiter's phone (FCM), when it has a token.
+//   • a push notification to the waiter's phone (FCM), when it has a token and
+//     they have not turned work notices off. Quiet hours never hold it back.
 //
 // A ticket that stays READY while something else on it changes would be
 // announced again; the buzz goes out once per ticket per state (a small
@@ -22,6 +23,7 @@
 const logger = require('../src/config/logger');
 const live = require('../src/sockets/liveChannels');
 const { staffOnDuty } = require('./floorAttention');
+const { pushToUser } = require('./notificationChoices');
 
 const RECENT_MS = 60 * 1000;
 const MEMORY_MAX = 2000;
@@ -64,10 +66,7 @@ function payloadFor(order, text) {
 
 async function push(db, userId, title, body, data) {
     try {
-        const user = await db.user.findUnique({ where: { id: userId }, select: { fcmToken: true } });
-        if (!user?.fcmToken) return;
-        const { sendPushNotification } = require('../utils/firebaseService');
-        await sendPushNotification(user.fcmToken, title, body, data);
+        await pushToUser(db, userId, { title, body, data });
     } catch (err) {
         logger.warn({ err }, '[waiterBuzz] push failed');
     }

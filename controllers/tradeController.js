@@ -17,7 +17,7 @@ const { requireConsumedStepUp, isStepUpRejection, respondStepUpRejected } = requ
 const { Prisma } = require('@prisma/client');
 const ledger = require('../services/ledgerService');
 const _exact = (n) => (n instanceof Prisma.Decimal ? n.toFixed(8) : Number(n).toFixed(8));
-const { sendPushNotification } = require('../utils/firebaseService');
+const { PUSH_FIELDS, pushTo } = require('../services/notificationChoices');
 const gamification = require('../services/vendorGamificationService');
 const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 const { resolveFeeProfile } = require('../services/feeProfileService');
@@ -1092,8 +1092,8 @@ exports.disputeTrade = async (req, res) => {
             where: { id },
             data:  { status: 'DISPUTED' },
             include: {
-                vendor: { select: { fcmToken: true } },
-                user:   { select: { fcmToken: true } }
+                vendor: { select: PUSH_FIELDS },
+                user:   { select: PUSH_FIELDS }
             }
         });
 
@@ -1126,15 +1126,12 @@ exports.disputeTrade = async (req, res) => {
             }));
         }
 
-        const targetToken = (userId === trade.vendorId) ? trade.user.fcmToken : trade.vendor.fcmToken;
-        if (targetToken) {
-            await sendPushNotification(
-                targetToken,
-                'Trade Disputed',
-                `The other party has reported an issue: "${reason}". Support has been notified.`,
-                { tradeId: id.toString() }
-            );
-        }
+        await pushTo(userId === trade.vendorId ? trade.user : trade.vendor, {
+            title: 'Trade Disputed',
+            body: `The other party has reported an issue: "${reason}". Support has been notified.`,
+            data: { tradeId: id.toString() },
+            category: 'MONEY',
+        });
 
         await audit(prisma, {
             actorId: userId, actorName: req.user.username,

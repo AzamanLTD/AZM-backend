@@ -15,7 +15,7 @@
 
 const { readMediaDimensions, withMediaDimensions } = require('./chat/mediaDimensions');
 const logger = require('../src/config/logger');
-const { sendPushNotification } = require('../utils/firebaseService');
+const { pushTo, pushToUser } = require('./notificationChoices');
 const { mutedUserIds } = require('./chatPreferenceService');
 const userBlocks = require('./userBlockService');
 const { addTeamBadges } = require('./teamBadgeService');
@@ -244,23 +244,16 @@ class FriendSocketService {
                     // No push to a receiver who muted this chat (2026-12-08).
                     if (receiverSockets.size === 0
                         && !(await mutedUserIds(this.prisma, { friendshipId }, [receiverId])).has(receiverId)) {
-                        const receiver = await this.prisma.user.findUnique({
-                            where: { id: receiverId },
-                            select: { fcmToken: true }
+                        await pushToUser(this.prisma, receiverId, {
+                            title: `Message from ${message.sender.username}`,
+                            body: content.substring(0, 100),
+                            data: {
+                                type: 'FRIEND_CHAT',
+                                friendshipId,
+                                senderId: String(parsedSenderId),
+                                route: `/friends/chat/${friendshipId}`
+                            }
                         });
-                        if (receiver?.fcmToken) {
-                            await sendPushNotification(
-                                receiver.fcmToken,
-                                `Message from ${message.sender.username}`,
-                                content.substring(0, 100),
-                                {
-                                    type: 'FRIEND_CHAT',
-                                    friendshipId,
-                                    senderId: String(parsedSenderId),
-                                    route: `/friends/chat/${friendshipId}`
-                                }
-                            );
-                        }
                     }
                 } catch (pushErr) {
                     logger.error({ err: pushErr }, '[FriendSocket] FCM push error');
@@ -415,13 +408,11 @@ class FriendSocketService {
                     // No push to a receiver who muted this chat (2026-12-08).
                     if (receiver?.fcmToken
                         && !(await mutedUserIds(this.prisma, { friendshipId }, [receiverId])).has(receiverId)) {
-                        const { sendPushNotification } = require('../utils/firebaseService');
-                        await sendPushNotification(
-                            receiver.fcmToken,
-                            `New message from ${message.sender?.username}`,
-                            (content || '📎 Media').substring(0, 100),
-                            { type: 'FRIEND_CHAT', friendshipId, route: `/friends/${friendshipId}` }
-                        ).catch(() => {});
+                        await pushTo(receiver, {
+                            title: `New message from ${message.sender?.username}`,
+                            body: (content || '📎 Media').substring(0, 100),
+                            data: { type: 'FRIEND_CHAT', friendshipId, route: `/friends/${friendshipId}` }
+                        }).catch(() => {});
                     }
                 }
             } catch (e) {
