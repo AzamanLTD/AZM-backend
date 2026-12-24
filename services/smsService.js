@@ -99,12 +99,12 @@ class SMSService {
         // ── Moolre SMS (VAS) configuration ────────────────────────────────────
         // Resolved once in the constructor so _sendViaMoolre stays stateless per
         // call. Defaults to sandbox unless MOOLRE_ENV says production. SMS uses
-        // the VAS key (X-API-VASKEY); falls back to the standard API key if a
-        // dedicated VAS key isn't provisioned.
+        // the VAS key (X-API-VASKEY) made for the SMS service alone. There is no
+        // fallback: the account's private key moves money, and Moolre refuses it
+        // here anyway.
         const moolreUseProd = process.env.MOOLRE_ENV === 'production' || process.env.MOOLRE_ENV === 'prod';
         this.moolreBaseUrl  = process.env.MOOLRE_BASE_URL || (moolreUseProd ? 'https://api.moolre.com' : 'https://sandbox.moolre.com');
-        this.moolreApiUser  = process.env.MOOLRE_API_USER || null;
-        this.moolreVasKey   = process.env.MOOLRE_VAS_KEY  || process.env.MOOLRE_API_KEY || null;
+        this.moolreVasKey   = process.env.MOOLRE_VAS_KEY  || null;
         this.moolreSenderId = process.env.MOOLRE_SMS_SENDER_ID || 'AZAMAN';
         // Production must not fall back to the sandbox endpoint, and an adapter
         // with no documented-contract verification is not production-ready.
@@ -118,8 +118,8 @@ class SMSService {
                 this.moolreConfigError = 'MOOLRE_ENV is not set to production';
             } else if (this.moolreUsesSandbox) {
                 this.moolreConfigError = 'Moolre base URL is not the production endpoint';
-            } else if (!this.moolreApiUser || !this.moolreVasKey) {
-                this.moolreConfigError = 'MOOLRE_API_USER / MOOLRE_VAS_KEY missing';
+            } else if (!this.moolreVasKey) {
+                this.moolreConfigError = 'MOOLRE_VAS_KEY missing';
             }
         }
         // isTestMode normally forces MOCK in any non-production env. That is the
@@ -234,7 +234,7 @@ class SMSService {
             case 'arkesel':
                 return await this._sendViaArkesel(phoneNumber, message, sender);
             case 'moolre':
-                return await this._sendViaMoolre(phoneNumber, message, sender);
+                return await this._sendViaMoolre(phoneNumber, message);
             default:
                 throw new Error(`Unsupported SMS provider: ${this.provider}`);
         }
@@ -920,7 +920,7 @@ class SMSService {
         }
     }
 
-    async _sendViaMoolre(phoneNumber, message, sender) {
+    async _sendViaMoolre(phoneNumber, message) {
         if (this.moolreConfigError) {
             const err = new Error('Moolre SMS is not usable in production: ' + this.moolreConfigError + '. Refusing to send.');
             err.code = 'SMS_PROVIDER_MISCONFIGURED';
@@ -931,86 +931,57 @@ class SMSService {
             throw err;
         }
 
-        // Moolre SMS API (Value-Added Services).
+        // POST /open/sms/send, as documented (docs.moolre.com/api/sms/send, read
+        // 24 Dec 2026): only the X-API-VASKEY header, `type` is the integer 1,
+        // and the texts go in a list. The envelope is Moolre's usual one, where
+        // status is an INTEGER (1 = success, 0 = failure).
         //
-        // Auth: STATIC headers (no OAuth). Per Moolre's reference, SMS/USSD use
-        // the VAS key X-API-VASKEY in addition to the account user X-API-USER.
-        // Universal response envelope: { status: 1|0, code, message, data, go }
-        // where status is an INTEGER (1 = success, 0 = failure) — unwrapped here
-        // exactly as moolreDisbursementService._unwrap() does.
-        //
-        // Fire-and-forget contract: this method THROWS on failure rather than
-        // swallowing the error. The production callers (sendSMS via
-        // sendWithdrawalConfirmation) do not await it on the hot path, so a
-        // throw only surfaces where the call is explicitly awaited.
-        //
-        // ─── ⚠️ VERIFY-AGAINST-SANDBOX ───────────────────────────────────────
-        // Endpoint path + body field names below are best-guess values that
-        // follow Moolre's documented VAS/SMS product. They are isolated as
-        // constants so they are trivial to rename once confirmed in sandbox;
-        // the auth, envelope handling, and return shape are provider-correct.
-        const MOOLRE_SMS_ENDPOINT = '/sms/send';        // ⚠️ VERIFY path
-        const SMS_BODY_KEYS = {                          // ⚠️ VERIFY body keys
-            recipient: 'recipient',    // ⚠️ VERIFY: phone number field name
-            message:   'message',      // ⚠️ VERIFY: message content field name
-            sender:    'sender_id',    // ⚠️ VERIFY: sender ID field name
-            type:      'type',         // ⚠️ VERIFY: message type field (may not exist)
-        };
-        const SMS_TYPE_VALUE = 'text'; // ⚠️ VERIFY: or set null to omit the field entirely
-        // ─────────────────────────────────────────────────────────────────────
-
-        // Strip all non-digits before sending — Moolre expects a bare MSISDN.
-        const sanitized = String(phoneNumber).replace(/\D+/g, '');
-
-        // Build the body, sending only fields that have values (omit nulls).
+        // This method THROWS on failure rather than swallowing the error, so a
+        // caller that awaits it never reports a text that did not leave.
+        const ref = crypto.randomUUID();
         const body = {
-            [SMS_BODY_KEYS.recipient]: sanitized,
-            [SMS_BODY_KEYS.message]:   message,
-            [SMS_BODY_KEYS.sender]:    sender || this.moolreSenderId,
+            type: 1,
+            // The approved name on the Moolre account, not whatever a caller asks
+            // for: Moolre refuses any other (ASMS07).
+            senderid: this.moolreSenderId,
+            messages: [{ recipient: String(phoneNumber).replace(/\D+/g, ''), message, ref }],
         };
-        if (SMS_TYPE_VALUE !== null && SMS_TYPE_VALUE !== undefined) {
-            body[SMS_BODY_KEYS.type] = SMS_TYPE_VALUE;
-        }
 
         try {
             const { data: envelope } = await axios.post(
-                `${this.moolreBaseUrl}${MOOLRE_SMS_ENDPOINT}`,
+                `${this.moolreBaseUrl}/open/sms/send`,
                 body,
                 {
                     headers: {
                         'Content-Type': 'application/json',
-                        'X-API-USER':   this.moolreApiUser,
                         'X-API-VASKEY': this.moolreVasKey,
                     },
                     timeout: 10000,
                 }
             );
 
-            // Unwrap Moolre's universal envelope: status is an INTEGER (1 = success).
             if (envelope && Number(envelope.status) === 1) {
-                const data = envelope.data || {};
-                const messageId = data?.id || data?.messageid || data?.transactionid || null;
-                logger.info({ phone: this._maskPhone(phoneNumber), messageId }, '[Moolre] SMS accepted');
+                // Moolre gives no id of its own; our ref is what its status route takes.
+                logger.info({ phone: this._maskPhone(phoneNumber), messageId: ref }, '[Moolre] SMS accepted');
                 return {
                     success:   true,
-                    messageId,
+                    messageId: ref,
                     provider:  'moolre',
-                    cost:      data?.cost || 0,
+                    cost:      0,
                     status:    'sent',
                     timestamp: new Date().toISOString(),
                 };
             }
 
-            // FAILURE PATH (envelope.status === 0 or malformed envelope).
-            throw new Error(`Moolre SMS rejected: ${envelope?.message || envelope?.code || 'unknown error'}`);
+            throw Object.assign(new Error(), { response: { data: envelope } });
         } catch (err) {
-            // Re-throw provider rejections (already prefixed) verbatim so the
-            // caller sees the Moolre reason; wrap network/timeout errors.
-            if (err.message && err.message.startsWith('Moolre SMS rejected:')) {
-                throw err;
-            }
-            const apiMsg = err.response?.data?.message || err.response?.data?.code || err.message;
-            throw new Error(`[SMSService/Moolre] Request failed: ${apiMsg}`);
+            // Moolre's own code says what to fix: ASMS07 is a sender name that is
+            // not approved yet, AIN01 a wrong VAS key.
+            const said = err.response?.data;
+            const why = [said?.code, said?.message].filter(Boolean).join(' ') || err.message || 'no reason given';
+            const failure = new Error(`Moolre did not take the SMS: ${this._scrubBody(why)}`);
+            failure.code = 'SMS_SEND_FAILED';
+            throw failure;
         }
     }
 }
