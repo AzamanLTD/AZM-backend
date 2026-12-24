@@ -27,7 +27,7 @@ const { TransitOpsService } = require('../services/businessOS/transitOpsService'
 const { EmployeeFeedbackService, withoutHiddenGiver } = require('../services/businessOS/employeeFeedbackService');
 const { BusinessGroupService } = require("../services/businessOS/businessGroupService");
 const { OWN_EMPLOYEE_OMIT } = require('../services/businessOS/employeeFields');
-const { BUSINESS_HEADER, findCurrentEmployment, requestedBusinessIdOf, listWorkplaces } = require('../services/businessSelection');
+const { BUSINESS_HEADER, findActiveEmployment, findCurrentEmployment, requestedBusinessIdOf, listWorkplaces } = require('../services/businessSelection');
 const { takeCedis, PAY_FIELDS, REPEAT_ENTRY_FIELDS } = require('../services/cediEntry');
 const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
 
@@ -393,7 +393,7 @@ router.post('/employees/shifts/:shiftId/clock-in', wrap(async (req, res) => {
     if (!shift) throw new Error('Shift not found.');
     if (shift.employee.userId !== req.user.id) throw new Error('This shift does not belong to you.');
     const svc = getServices(req);
-    const updated = await svc.shiftService.clockIn(req.params.shiftId);
+    const updated = await svc.shiftService.clockIn(req.params.shiftId, { oneAtATime: true });
     res.json({ success: true, shift: updated });
 }));
 
@@ -410,6 +410,53 @@ router.post('/employees/shifts/:shiftId/clock-out', wrap(async (req, res) => {
     const svc = getServices(req);
     const updated = await svc.shiftService.clockOut(req.params.shiftId);
     res.json({ success: true, shift: updated });
+}));
+
+// The workplace a clock-in or clock-out names, and the caller's own active job
+// there. The app sends it in the body and in x-azaman-business; the two must
+// agree, and it is never guessed: hours must not land on another employer.
+async function employmentToClock(req) {
+    const named = typeof req.body?.workplace === 'string' ? req.body.workplace.trim() : '';
+    const header = requestedBusinessIdOf(req);
+    const workplace = named || header;
+    if (!workplace || workplace.length > 64 || (named && header && named !== header)) {
+        throw Object.assign(new Error('Choose the workplace you are clocking in at.'), { statusCode: 400, code: 'WORKPLACE_REQUIRED' });
+    }
+    const employee = await findActiveEmployment(getPrisma(req), req.user.id, {
+        requestedBusinessId: workplace,
+        select: { id: true, userId: true, businessProfileId: true },
+    });
+    if (!employee) {
+        throw Object.assign(new Error('Only active staff of this business can clock in here.'), { statusCode: 403, code: 'NOT_STAFF_HERE' });
+    }
+    return employee;
+}
+
+// POST /api/business-os/employees/clock-in — a worker starts without a planned
+// shift (owner's decision, 16 Dec 2026). Body { workplace }, header
+// Idempotency-Key. serverTime is the time that counts for pay.
+router.post('/employees/clock-in', wrap(async (req, res) => {
+    if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
+    const employee = await employmentToClock(req);
+    const { shift, alreadyOpen = false, planned = false } = await getServices(req).shiftService.clockInUnplanned({
+        employee,
+        idempotencyKey: String(req.headers['idempotency-key'] || '').trim() || null,
+        actorName: req.user.username || null,
+        ipAddress: req.ip,
+    });
+    res.json({ success: true, shift, serverTime: shift.clockInTime, alreadyOpen, planned });
+}));
+
+// POST /api/business-os/employees/clock-out — ends the shift the worker has
+// open at that workplace, when the app does not hold its id.
+router.post('/employees/clock-out', wrap(async (req, res) => {
+    if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
+    const employee = await employmentToClock(req);
+    const { shiftService } = getServices(req);
+    const open = await shiftService.openShiftOf(employee);
+    if (!open) throw Object.assign(new Error('You are not clocked in here.'), { statusCode: 404, code: 'NO_OPEN_SHIFT' });
+    const updated = await asEmployee(req, employee, () => shiftService.clockOut(open.id));
+    res.json({ success: true, shift: updated, serverTime: updated.shift.clockOutTime });
 }));
 
 // POST /api/business-os/employees/shifts/:shiftId/request-swap — worker requests shift swap
