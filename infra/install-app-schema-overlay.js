@@ -55,6 +55,7 @@ const APP_MIGRATIONS = Object.freeze([
     // Its last statement makes this column: the tables before it are then there too.
     { name: '20261224235700_item_interest', created: ['PrivacyChoice', 'personalFeed'] },
     { name: '20261224235800_feed_ranking', created: ['BrowseSession'] },
+    { name: '20261225090000_receiving_account_check', created: ['ShopReceivingAccount', 'pendingRevision'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.
