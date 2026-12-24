@@ -44,6 +44,7 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20261224120000_chat_send_once', created: ['DirectMessage', 'sendOnceId'] },
     { name: '20261224190000_authenticator_backup_codes', created: ['AuthenticatorBackupCodes'] },
     { name: '20261224200000_azaman_team_roles', created: ['AzamanTeamRole'] },
+    { name: '20261224210000_password_reset', created: ['PasswordReset'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.

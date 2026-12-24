@@ -6,6 +6,8 @@ const ssoController = require('../controllers/ssoController');
 const refreshController = require('../controllers/refreshController');
 const businessSessionController = require('../controllers/businessSessionController');
 const adminSessionController = require('../controllers/adminSessionController');
+const passwordResetController = require('../controllers/passwordResetController');
+const { passwordResetLimiter } = require('../middleware/rateLimitMiddleware');
 const authMiddleware = require('../middleware/authMiddleware.js');
 const { validate } = require('../middleware/validate');
 const { registerSchema, loginSchema } = require('../services/validation/authSchemas');
@@ -15,6 +17,11 @@ const protect = authMiddleware.protect;
 router.post('/register', validate(registerSchema, 'authList'), authController.register);
 router.post('/login', validate(loginSchema, 'authList'), authController.login);
 router.post('/sso', ssoController.ssoLogin);
+
+// A new password for someone who forgot theirs.
+router.get('/password-reset/options', passwordResetController.options);
+router.post('/password-reset', passwordResetLimiter, passwordResetController.ask);
+router.post('/password-reset/confirm', passwordResetLimiter, passwordResetController.confirm);
 
 // Phase K: refresh-token rotation + logout.
 router.post('/refresh', refreshController.refresh);

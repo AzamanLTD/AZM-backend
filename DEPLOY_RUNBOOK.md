@@ -305,6 +305,9 @@ quoted without saying which convention it uses is ambiguous — say which.
    and touches no existing table. If the server starts first, backup codes can be
    neither made nor used and an account cannot be erased until the table is
    there; signing in with an authenticator code does not read it.
+   `20261224210000_password_reset` creates `PasswordReset` and touches no
+   existing table. If the server starts first, passwords cannot be reset and an
+   account cannot be erased until the table is there.
 7. `infra/install-provider-observation-claim.js` (step 40) — creates
    `ProviderObservationClaim` and backfills it, so it must follow step 12.
 8. `infra/install-app-unlock-totp-claim.js` (step 41).

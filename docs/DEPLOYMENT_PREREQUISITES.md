@@ -20,6 +20,8 @@ ready. It is the same contract `make test-full` exercises locally.
 | `PORT` | no | Defaults to the platform value; the image exposes 10000. |
 | `ENCRYPTION_KEY` | production | 32-byte key (64 hex or 44-char base64). Field-level AES-256-GCM for KYC identifiers and standalone payment-request share tokens. Without it, KYC refuses and LINK requests return 503. |
 | `PUBLIC_APP_URL` | production | Canonical https **origin only** (no path/query/fragment) used to mint share URLs. Never derived from the Host header. |
+| `BUSINESS_PORTAL_URL`, `ADMIN_PORTAL_URL` | no | The https **origin** of each portal, used for the password reset links it asks for. Never derived from the request. Without it that portal offers no reset by email. |
+| `RESEND_API_KEY`, `EMAIL_FROM` | no | Sends email through Resend. `EMAIL_FROM` must be an address on a domain verified there. Without a key no email is sent and no reset by email is offered. |
 | `CORS_ORIGINS` | production | Exact deployed origins; never a wildcard in production. |
 | `REDIS_URL` | no | Connection string for the shared Redis layer. TLS is decided by the shared policy, not by sniffing the scheme. |
 | `SCHEDULER_SINGLE_INSTANCE` | yes on one instance | `true` runs scheduled jobs in-process and keeps BullMQ off Redis even when `REDIS_URL` is set. Required on a single instance; without it and without Redis, nothing is scheduled. See `docs/REDIS_OPERATING_MODES.md`. |
