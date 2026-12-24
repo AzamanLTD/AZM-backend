@@ -19,6 +19,7 @@ const multer = require('multer');
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 const storefrontService = require('../services/storefrontService');
 const { excludingTillOrders } = require('../src/lib/tillOrder');
+const { newBillNumber } = require('../services/billNumber');
 const storefrontPublishSafeService = require('../services/storefrontPublishSafeService');
 const renderService = require('../services/storefrontRenderService');
 // Shared GHS price authority (final acceptance follow-up 2026-10-19): the
@@ -802,8 +803,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   const orderTitle = itemSummary.slice(0, 200);
 
   // Create the order with items in a transaction
-  const { v4: uuidv4 } = require('uuid');
-  const orderRef = `ORD-${Date.now().toString(36).toUpperCase()}-${uuidv4().slice(0, 6).toUpperCase()}`;
+  const orderRef = await newBillNumber((ref) => prisma.businessOrder.findUnique({ where: { orderRef: ref } }));
 
   const result = await prisma.$transaction(async (tx) => {
     // A dish marked sold out since the checks above is refused here, before
@@ -1161,8 +1161,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   const orderTitle = (qty > 1 ? `${line.name} x${qty}` : line.name).slice(0, 200);
 
   // Create the order
-  const { v4: uuidv4 } = require('uuid');
-  const orderRef = `ORD-${Date.now().toString(36).toUpperCase()}-${uuidv4().slice(0, 6).toUpperCase()}`;
+  const orderRef = await newBillNumber((ref) => prisma.businessOrder.findUnique({ where: { orderRef: ref } }));
 
   let order;
   try {

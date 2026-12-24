@@ -128,6 +128,7 @@ async function run(db) {
         FROM unnest(ARRAY['one','two','three','four']) x;`);
     await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261220234000_shop_receipts/migration.sql'),'utf8'));
     await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261221120000_shop_order_quotes/migration.sql'),'utf8'));
+    await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261225090000_receiving_account_check/migration.sql'),'utf8'));
     const shop=require('../services/shopReceipts');
     const base='/shop/business/biz';
     const order='/shop/orders/one';
@@ -232,7 +233,13 @@ async function run(db) {
     assert.equal(agreed.status,'AWAITING_PROOF');
     assert.deepEqual((await db.query('SELECT decision FROM "ShopOrderQuote" ORDER BY version')).rows.map(q=>q.decision),
         ['SUPERSEDED','DECLINED','ACCEPTED']);
-    await as(2,'put',base+'/method').send({...method,accountNumber:'0000000009'}).expect(200);
+    // A new account waits for Azaman. Until it is approved customers still see
+    // the approved one; afterwards what this order showed no longer applies.
+    const replacement=(await as(2,'put',base+'/method').send({...method,accountNumber:'0000000009'}).expect(200)).body;
+    assert.equal(replacement.approved,false);
+    assert.deepEqual((await as(1,'get',fourth).expect(200)).body.record.destination,method);
+    assert.equal((await as(1,'get',fourth)).body.record.destination.check,undefined);
+    await client(db).$transaction(tx=>shop.approve(tx,4,'biz',replacement.revision,true));
     assert.equal(notices.filter(n=>n.actionPayload.action==='VIEW_SHOP_QUOTE').length,3);
     const paused=(await as(1,'get',fourth).expect(200)).body;
     assert.equal(paused.quote.status,'ACCEPTED');

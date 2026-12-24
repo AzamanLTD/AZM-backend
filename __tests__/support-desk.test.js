@@ -86,6 +86,9 @@ describe('a support sign-in in the whole route registry', () => {
         });
         const { protectActive } = require('../middleware/banGuardMiddleware');
         routes = mounted.flatMap(([prefix, router]) => routesIn(prefix, router))
+            // middleware/testingBusinessMoney has the paths it stands before. It refuses
+            // or passes on; the route that answers is in this list as well.
+            .filter((r) => r.guards[r.guards.length - 1].name !== 'testingBusinessCheck')
             .map((r) => ({ ...r, signedIn: r.guards.includes(protect) || r.guards.includes(protectActive) }));
     });
 
