@@ -712,7 +712,7 @@ The mark beside the name of someone from the Azaman team. The value is
 `null` and shows nothing.
 
 - `ADMIN`: an Azaman admin. It follows the account's role and cannot be set.
-- `DEV`: a developer an admin has given the badge to (see `/admin/dev-badges`).
+- `DEV`: someone an admin has given the team role `DEV` (see `/admin/team`).
   Someone who is both shows `ADMIN`.
 - A suspended or closed account shows `null`.
 - It is decoration. It grants nothing, and nothing may read it to decide what a
@@ -1413,28 +1413,32 @@ REPORT_CHANGED` when someone else changed it first, or when reopening a report
 whose reporter has a newer unfinished one. It only records the decision:
 restricting the person or removing the content uses the existing actions.
 
-### `GET /admin/dev-badges` (admin, `users.role_change`)
-`{ success, devs: [{ user, givenBy, givenAt, teamBadge }], admins: [{ user, teamBadge }] }`.
+### `GET /admin/team` (admin, `users.role_change`)
+The Azaman team: `{ success, members: [{ user, teamBadge, roles: [{ role, givenAt, givenBy }] }], admins: [{ user, teamBadge }] }`.
 `user` is `{ id, azamanId, username, displayName, profilePictureUrl }`; `givenBy`
-is `{ id, username, displayName }`, or `null` once that account is gone.
-`teamBadge` is what people see now: `null` for a developer whose account is
-suspended or closed. `admins` have their badge from their role.
+is `{ id, username, displayName }`, or `null` once that account is gone. A
+person can hold several roles. `DEV` is the only one now, so skip a role you do
+not know. `teamBadge` is what people see now: `null` while the account is
+suspended or closed. `admins` have their badge from their account's role and are
+members only if they were also given a team role.
 
-### `POST /admin/dev-badges/find` (admin, `users.role_change`)
+### `POST /admin/team/find` (admin, `users.role_change`)
 Body: `{ email }` or `{ azamanId }`, one of them. Returns
-`{ success, person, hasDevBadge }` and changes nothing. An email typed at sign-up
-is not proof of who someone is, so show this person before giving the badge.
-`404 ACCOUNT_NOT_FOUND` when nobody has joined with it, `400` for a bad body.
+`{ success, person, roles: ["DEV"] }`, the roles already held, and changes
+nothing. An email typed at sign-up is not proof of who someone is, so show this
+person before giving a role. `404 ACCOUNT_NOT_FOUND` when nobody has joined with
+it, `400` for a bad body.
 
-### `POST /admin/dev-badges` (admin, `users.role_change`)
-Same body. Gives the Dev badge: `201` with `{ success, dev, given: true }`, or
-`200` with `given: false` when the person already has it, which changes nothing.
-`404 ACCOUNT_NOT_FOUND` as above; `409 ACCOUNT_NOT_ACTIVE` for a suspended
-account. Recorded in the audit log. It changes no role and no permission.
+### `POST /admin/team/roles` (admin, `users.role_change`)
+Body: `{ email }` or `{ azamanId }`, and `role: "DEV"`. Returns `201` with
+`{ success, member, given: true }`, or `200` with `given: false` when the person
+already holds it, which changes nothing. `400 INVALID_TEAM_ROLE` for any other
+role, `404 ACCOUNT_NOT_FOUND` as above, `409 ACCOUNT_NOT_ACTIVE` for a suspended
+account. Recorded in the audit log. `DEV` changes no permission.
 
-### `DELETE /admin/dev-badges/:userId` (admin, `users.role_change`)
-Returns `{ success, removed }`; `removed` is `false` when there was no badge.
-Recorded in the audit log when a badge was removed.
+### `DELETE /admin/team/:userId/roles/:role` (admin, `users.role_change`)
+Returns `{ success, removed }`; `removed` is `false` when the person did not hold
+the role. Recorded in the audit log when it was removed.
 
 ### `POST /war-room/corporate-purchase` (admin)
 Body: `{ usdcAmount, fiatSentTotal, discountRate, actualMarketRate, screenshotUrl?, purchaseMethod? }`.

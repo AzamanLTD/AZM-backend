@@ -110,15 +110,15 @@ router.get('/users', requireEffectivePermission('users.view'), adminController.g
 router.post('/users/:id/ban', requireEffectivePermission('users.ban', 'users.unban'), validate(banUserSchema), adminController.banUser);
 router.post('/users/:id/role', requireEffectivePermission('users.role_change'), adminController.changeUserRole);
 
-// ─── DEV BADGES ──────────────────────────────────────────────────────────────
-// Who shows "Dev" beside their name. The badge grants nothing, but it speaks
-// for Azaman, so giving one takes the right to change roles. The Admin badge
-// follows the account's role and cannot be given here.
-const devBadgeController = require('../controllers/devBadgeController');
-router.get('/dev-badges', requireEffectivePermission('users.role_change'), devBadgeController.list);
-router.post('/dev-badges/find', requireEffectivePermission('users.role_change'), devBadgeController.find);
-router.post('/dev-badges', requireEffectivePermission('users.role_change'), devBadgeController.give);
-router.delete('/dev-badges/:userId', requireEffectivePermission('users.role_change'), devBadgeController.remove);
+// ─── AZAMAN TEAM ─────────────────────────────────────────────────────────────
+// Who is on the team, and as what. DEV shows "Dev" beside the name. It grants
+// nothing, but it speaks for Azaman, so giving it takes the right to change
+// roles. Admins follow their account's role and are not made here.
+const azamanTeamController = require('../controllers/azamanTeamController');
+router.get('/team', requireEffectivePermission('users.role_change'), azamanTeamController.list);
+router.post('/team/find', requireEffectivePermission('users.role_change'), azamanTeamController.find);
+router.post('/team/roles', requireEffectivePermission('users.role_change'), azamanTeamController.give);
+router.delete('/team/:userId/roles/:role', requireEffectivePermission('users.role_change'), azamanTeamController.remove);
 
 // ─── KYC MANAGEMENT ──────────────────────────────────────────────────────────
 router.get('/kyc/pending', requireEffectivePermission('users.view'), adminController.getPendingKyc);
