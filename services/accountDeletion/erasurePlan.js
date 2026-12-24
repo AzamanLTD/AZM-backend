@@ -67,7 +67,7 @@ const CLASSIFICATION = Object.freeze({
     Contact: L(ACTION.ERASE, 'the person\'s address book, and entries other people saved of them'),
     ShopReceivingAccount: L(ACTION.ERASE, 'owner receiving instructions'),
     ShopReceipt: LS(['payload','image'], 'private payment evidence and notes'),
-    OutsidePayment: L(ACTION.RETAIN_SHARED, SHARED),
+    OutsidePayment: LS(['refundReference'], 'what the business wrote about money it sent back; the figures and dates stay for both sides'),
     OutsidePaymentAttempt: LS(['details','note'], 'what the customer sent as proof, and what the business wrote back'),
     OutsidePaymentPicture: LS(['image'], 'pictures sent as proof of a payment'),
     ShopPaymentActivity: L(ACTION.RETAIN_SHARED, SHARED),
@@ -304,6 +304,7 @@ const STATEMENTS = Object.freeze([
     ...['payer','owner'].flatMap(side => {
         const payments = { model: 'outsidePayment', where: byUser(side), pick: 'id' };
         return [
+            upd('outsidePayment.' + side, 'outsidePayment', byUser(side), () => ({ refundReference: null })),
             updVia('outsidePaymentAttempt.' + side, 'outsidePaymentAttempt', payments, 'paymentId', () => ({ details: null, note: null })),
             updVia('outsidePaymentPicture.' + side, 'outsidePaymentPicture', payments, 'paymentId', () => ({ image: null })),
         ];

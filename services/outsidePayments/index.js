@@ -16,7 +16,14 @@
 //            the rest is owed.
 //   PAID     the shop said the money is in its account. Only then does the bill
 //            turn paid, with one line in the shop's income book.
-//   CLOSED   the bill was cancelled or is over.
+//   CLOSED   the bill was cancelled, is over, or somebody else bought the item
+//            (services/itemHold). Where to pay is not shown any more.
+//   REFUND   the money came after that, and the shop owes it back; REFUNDED once
+//            the customer has it.
+//
+// MONEY THAT COMES TOO LATE. For 30 days the customer of a closed bill can still
+// say "I had already paid", with proof. The shop then hands over the item after
+// all, when it has another, or owes the money back (./refunds).
 //
 // WHAT THIS GUARDS AGAINST. A picture or a message proves nothing, so a proof
 // never pays anything, and the shop is told each time to check its own account.
@@ -34,16 +41,19 @@ const { reject } = require('../externalPaymentStore');
 const { testingTag } = require('../testingBusiness');
 const record = require('./record');
 const KINDS = require('./kinds');
-const { followReceipt, writeReceipt } = require('./orders');
+const { bringBack, followReceipt, writeReceipt } = require('./orders');
+const { tellThoseWhoLost } = require('../itemHold');
 const { reviewerIn, mayReview, tell } = require('./people');
 
-const { WAITING, PROBLEM, CONFIRMED } = record;
+const { WAITING, PROBLEM, CONFIRMED, REFUND } = record;
 const KIND_NAMES = Object.freeze(Object.keys(KINDS));
 const MAX_ATTEMPTS = 5;
 const MINUTE = 60 * 1000;
 // How long to wait before each reminder to the shop.
 const NUDGE_AFTER = Object.freeze([5 * MINUTE, 15 * MINUTE]);
 const ASK_AZAMAN_AFTER = 30 * MINUTE;
+const REFUND_LONG_AFTER = 48 * 60 * MINUTE;
+const LATE_FOR = 30 * 24 * 60 * MINUTE;
 const CLOCK_SKEW = 5 * MINUTE;
 const TX = Object.freeze({ maxWait: 15000, timeout: 20000 });
 const PAGE = 30;
@@ -99,10 +109,27 @@ async function outletOf(tx, bill) {
 }
 
 function stateOf(bill, payment) {
+    if (payment?.status === REFUND) return payment.refundState === 'RECEIVED' ? 'REFUNDED' : 'REFUND';
     if (bill.paid || payment?.status === CONFIRMED) return 'PAID';
     if (payment) return payment.status;
     return bill.open ? 'TO_PAY' : 'CLOSED';
 }
+
+/** Can the customer still say they paid for this closed bill? */
+const mayBeLate = (bill, payment, now) => Boolean(bill.closed && bill.amount && !bill.blocked && now - new Date(bill.closed.at ?? now).getTime() < LATE_FOR
+    && (payment?.attempts.length ?? 0) < MAX_ATTEMPTS && (!payment || payment.status === PROBLEM));
+
+/** Whose the counted items are now: nobody else's, this buyer's until wanted, or kept for a proof. */
+function holdOf(bill, payment, now) {
+    if (!bill.heldUntil || !bill.open || payment?.status === CONFIRMED) return null;
+    if (payment) return { until: null, state: 'KEPT' };
+    return { until: at(bill.heldUntil), state: new Date(bill.heldUntil).getTime() > now ? 'HELD' : 'UNTIL_WANTED' };
+}
+
+const refundOf = (payment) => (payment?.status === REFUND ? {
+    state: payment.refundState, amount: payment.refundAmount, reference: payment.refundReference ? record.read(payment.refundReference) : null,
+    owedAt: at(payment.refundOwedAt), sentAt: at(payment.refundSentAt), receivedAt: at(payment.refundReceivedAt),
+} : null);
 
 /** Why the customer cannot pay this now, or null. */
 function refusal(bill, business, payment) {
@@ -153,8 +180,8 @@ function nudgeOf(payment, now) {
 
 /** From when both sides are pointed to Azaman, and what a message to it can name. */
 function askAzamanOf(bill, payment, now) {
-    if (!payment || payment.status === CONFIRMED || bill.paid) return null;
-    const from = payment.status === PROBLEM ? new Date(payment.updatedAt).getTime()
+    if (!payment || payment.status === CONFIRMED || (bill.paid && payment.status !== REFUND) || payment.refundState === 'RECEIVED') return null;
+    const from = payment.status === REFUND ? new Date(payment.refundOwedAt).getTime() + REFUND_LONG_AFTER : payment.status === PROBLEM ? new Date(payment.updatedAt).getTime()
         : new Date(record.latestOf(payment).createdAt).getTime() + ASK_AZAMAN_AFTER;
     return { from: at(from), now: now >= from, kind: 'PROBLEM', topic: 'PAYMENTS', link: bill.support };
 }
@@ -175,9 +202,11 @@ const common = ({ bill, business, payment }) => {
         currency: 'GHS',
         amount,
         received: payment ? payment.received : '0.00',
-        due: state === 'PAID' ? '0.00' : amount && record.dueOn(amount, payment),
+        due: ['PAID', 'REFUND', 'REFUNDED'].includes(state) ? '0.00' : amount && record.dueOn(amount, payment),
         state,
         billOpen: bill.open,
+        closed: bill.closed ? { reason: bill.closed.reason, at: at(bill.closed.at) } : null,
+        refund: refundOf(payment),
         version: payment ? payment.version : 0,
         test: business.isTesting,
         notice: business.isTesting ? TEST_NOTICE : null,
@@ -188,7 +217,7 @@ const common = ({ bill, business, payment }) => {
 
 async function customerView(tx, { bill, business, payment }, now) {
     const base = common({ bill, business, payment });
-    const toPay = ['TO_PAY', PROBLEM].includes(base.state);
+    const toPay = ['TO_PAY', PROBLEM].includes(base.state) && !bill.closed;
     const why = toPay ? refusal(bill, business, payment) : null;
     const owes = toPay && !why && base.due !== '0.00';
     const account = owes ? await accountOf(tx, business) : null;
@@ -200,10 +229,13 @@ async function customerView(tx, { bill, business, payment }, now) {
         // Shown only while there is something to pay and it can be paid.
         details: account ? { ...account.details, revision: account.revision } : null,
         payAtBusiness: owes && !account,
+        hold: holdOf(bill, payment, now),
         blocked: why ? { code: why.code, message: why.message, instead: why.instead ?? null } : null,
         next: [
             ...(owes && account ? ['SEND_PROOF'] : []),
             ...(why?.code === 'PRICE_OFFERED' ? ['ANSWER_OFFER'] : []),
+            ...(mayBeLate(bill, payment, now) ? ['ALREADY_PAID'] : []),
+            ...(['OWED', 'SENT'].includes(payment?.refundState) ? ['REFUND_RECEIVED'] : []),
             ...(nudge?.canNow ? ['NUDGE'] : []),
             ...(ask?.now ? ['ASK_AZAMAN'] : []),
         ],
@@ -248,7 +280,7 @@ async function usedBefore(tx, { bill, payment }, attempt) {
 async function shopView(tx, { bill, business, payment }, now, { latestOnly = false } = {}) {
     const customer = await tx.user.findUnique({ where: { id: bill.payer }, select: { id: true, username: true, displayName: true, profilePictureUrl: true } });
     const latest = record.latestOf(payment);
-    const undecided = Boolean(payment) && payment.status !== CONFIRMED && !bill.paid;
+    const undecided = Boolean(payment) && [WAITING, PROBLEM].includes(payment.status) && !bill.paid;
     const attempts = [];
     for (const attempt of latestOnly && latest ? [latest] : payment?.attempts ?? []) {
         attempts.push({ ...attemptView(attempt, { forShop: true }), usedBefore: await usedBefore(tx, { bill, payment }, attempt) });
@@ -259,7 +291,13 @@ async function shopView(tx, { bill, business, payment }, now, { latestOnly = fal
         customer,
         // What must have arrived for the latest proof to settle the bill.
         expected: undecided ? record.expectedOf(bill.amount ?? payment.amount, payment) : null,
-        next: undecided ? [...(bill.open && !bill.blocked ? ['CONFIRM'] : []), 'PROBLEM'] : [],
+        // The money came for a closed bill: hand over the item, or send it back.
+        then: undecided && bill.closed ? [...(bill.kind === 'ORDER' ? ['HAND_OVER'] : []), 'REFUND'] : [],
+        next: [
+            ...(undecided && !bill.blocked && (bill.open || bill.closed) ? ['CONFIRM'] : []),
+            ...(undecided ? ['PROBLEM'] : []),
+            ...(['OWED', 'SENT'].includes(payment?.refundState) ? ['REFUND_SENT'] : []),
+        ],
         customerWord: undecided ? 'This is what the customer says. Check your own account before you confirm.' : null,
         attempts,
         askAzaman: askAzamanOf(bill, payment, now),
@@ -293,7 +331,7 @@ const sameProof = (latest, hash, pictures) => (pictures.length
  * again answers with what is there.
  */
 async function sendProof(prisma, who, { kind, id, proof, input, files = [], now = Date.now() }) {
-    const { version, revision, paidToOldDetails = false, ...details } = input;
+    const { version, revision = null, paidToOldDetails = false, late = false, ...details } = input;
     const pictures = files.map((file) => ({ image: record.seal({ mime: file.mimetype, bytes: file.buffer.toString('base64') }), sha256: file.sha256 }));
     if (details.paidAt && new Date(details.paidAt).getTime() > now + CLOCK_SKEW) {
         reject(400, 'TIME_IN_FUTURE', 'The time of the payment is still to come. Check it.');
@@ -308,26 +346,30 @@ async function sendProof(prisma, who, { kind, id, proof, input, files = [], now 
         }
         if (bill.paid || payment?.status === CONFIRMED) reject(409, 'ALREADY_PAID', 'This bill is already paid.');
         if (version !== (payment?.version ?? 0) || payment?.status === WAITING) stale();
-        const why = refusal(bill, business, payment);
+        if (payment?.status === REFUND) reject(409, 'REFUND_OPEN', 'The business already owes this money back.');
+        // Nobody is told to pay for a closed bill, so saying it is late is a choice of its own.
+        const tooLate = late && mayBeLate(bill, payment, now);
+        const why = tooLate ? null : refusal(bill, business, payment);
         if (why) reject(409, why.code, why.message);
         const due = record.dueOn(bill.amount, payment);
         if (due === '0.00') reject(409, 'NOTHING_OWED', 'The business received enough for this bill. It still has to confirm it.');
 
         const account = await accountOf(tx, business);
         const current = account !== null && account.revision === revision;
-        if (!current && !(paidToOldDetails && await wasApproved(tx, business, revision))) {
+        if (!tooLate && !current && !(paidToOldDetails && await wasApproved(tx, business, revision))) {
             reject(409, 'DETAILS_CHANGED', 'The business changed its payment details. Do not pay to the earlier ones. If you already did, say so when you send your proof.');
         }
         const outlet = payment?.outlet ?? await outletOf(tx, bill);
         const saved = await record.addAttempt(tx, {
-            payment, bill, business, outlet, proof, details, due, revision, paidToOldDetails: !current, test: business.isTesting,
+            payment, bill, business, outlet, proof, details, due, revision, paidToOldDetails: !tooLate && !current, test: business.isTesting,
             method: account?.details.channel ?? 'MOMO',
             pictures,
         });
-        if (kind === 'ORDER') await writeReceipt(tx, bill, saved, pictures[0]?.image);
-        await record.log(tx, { actor: who.user, action: 'PROOF_SENT', business: business.id, outlet, bill, amount: details.amount ?? null, reason: proof, revision });
+        // The older pages could only confirm it as if the order were still there.
+        if (kind === 'ORDER' && !tooLate) await writeReceipt(tx, bill, saved, pictures[0]?.image);
+        await record.log(tx, { actor: who.user, action: tooLate ? 'LATE_PROOF_SENT' : 'PROOF_SENT', business: business.id, outlet, bill, amount: details.amount ?? null, reason: proof, revision });
         const next = { ...found, payment: saved };
-        return { payment: await customerView(tx, next, now), told: { what: 'PROOF', ...next } };
+        return { payment: await customerView(tx, next, now), told: { what: tooLate ? 'LATE' : 'PROOF', ...next } };
     }, TX);
 }
 
@@ -343,11 +385,13 @@ function checkProblem({ reason, received, note }, expected) {
 async function review(prisma, who, { kind, id, input, name = null, ip = null, now = Date.now() }) {
     return prisma.$transaction(async (tx) => {
         const found = await open(tx, { kind, id });
-        const { adapter, bill, business, payment } = found;
+        const { adapter, business, payment } = found;
+        let { bill } = found;
         const { payer, reviewer } = await sideOf(tx, who, found);
         if (payer) reject(403, 'OWN_PAYMENT', 'You cannot check your own payment. Ask someone else at the business.');
         if (!payment) reject(409, 'NO_PROOF', 'The customer has not sent proof of a payment yet.');
         if (payment.status === CONFIRMED && input.type === 'CONFIRM') return { payment: await shopView(tx, found, now), already: true };
+        if (payment.status === REFUND) reject(409, 'REFUND_OPEN', 'You already said this money goes back to the customer.');
         if (payment.status === CONFIRMED || bill.paid) reject(409, 'ALREADY_PAID', 'This bill is already paid.');
         if (input.version !== payment.version) stale();
         const entry = { actor: who.user, business: business.id, outlet: payment.outlet, bill, employee: reviewer.employee };
@@ -356,13 +400,31 @@ async function review(prisma, who, { kind, id, input, name = null, ip = null, no
             const { reason, received = null, note = null } = input;
             checkProblem({ reason, received, note }, record.pesewas(record.expectedOf(payment.amount, payment)));
             const saved = await record.decide(tx, payment, { status: PROBLEM, received, reason, note, reviewer: who.user });
-            if (kind === 'ORDER') await writeReceipt(tx, bill, saved);
+            if (kind === 'ORDER' && !bill.closed) await writeReceipt(tx, bill, saved);
             await record.log(tx, { ...entry, action: 'PROBLEM', amount: received, reason });
             const next = { ...found, payment: saved };
             return { payment: await shopView(tx, next, now), told: { what: 'PROBLEM', ...next } };
         }
 
         if (bill.blocked) reject(409, bill.blocked.code, bill.blocked.message);
+        let lost = [];
+        if (bill.closed) {
+            if (input.then === 'REFUND') {
+                const saved = await record.owe(tx, payment, { received: input.received, reviewer: who.user, method: input.method ?? null });
+                await record.log(tx, { ...entry, action: 'REFUND_OWED', amount: saved.refundAmount });
+                const next = { ...found, payment: saved };
+                return { payment: await shopView(tx, next, now), told: { what: 'REFUND_OWED', ...next } };
+            }
+            if (input.then !== 'HAND_OVER' || kind !== 'ORDER') {
+                reject(409, 'BILL_CLOSED', kind === 'ORDER' ? 'This order was closed before the money came. Hand over the item if you have another, or send the money back.'
+                    : 'This was closed before the money came. Send the money back.');
+            }
+            if (input.received !== record.expectedOf(bill.amount, payment)) reject(409, 'AMOUNT_DIFFERS', 'Hand it over only for the full amount. If another amount arrived, choose "less" or "more".');
+            const taken = await bringBack(tx, bill);
+            if (!taken) reject(409, 'NOTHING_LEFT', 'You have none left of this item. Send the money back.');
+            lost = taken;
+            bill = await adapter.load(tx, id, { lock: false });
+        }
         if (!bill.open) reject(409, 'BILL_CLOSED', 'This bill was closed, so it cannot be marked as paid.');
         if (bill.amount !== payment.amount) reject(409, 'BILL_CHANGED', 'The amount of this bill changed after the proof was sent. Tell the customer what is wrong.');
         const expected = record.expectedOf(bill.amount, payment);
@@ -374,8 +436,8 @@ async function review(prisma, who, { kind, id, input, name = null, ip = null, no
         await adapter.confirm(tx, bill, { method, actor: { id: who.user, name, ip }, now: new Date(now), test: business.isTesting });
         if (kind === 'ORDER') await writeReceipt(tx, bill, saved);
         await record.log(tx, { ...entry, action: 'CONFIRMED', amount: bill.amount, reason: method });
-        const next = { ...found, bill: { ...bill, paid: true, open: false }, payment: saved };
-        return { payment: await shopView(tx, next, now), told: { what: 'CONFIRMED', ...next } };
+        const next = { ...found, bill: { ...bill, paid: true, open: false, closed: null }, payment: saved };
+        return { payment: await shopView(tx, next, now), told: { what: 'CONFIRMED', ...next, lost } };
     }, TX);
 }
 
@@ -475,12 +537,14 @@ async function mine(prisma, who, { page = 0, now = Date.now() }) {
 }
 
 /** After the commit: notices, and the live events old and new apps listen to. */
-async function announce(app, { what, adapter, bill, business, payment }) {
+async function announce(app, { what, adapter, bill, business, payment, lost = [] }) {
+    await tellThoseWhoLost(app, lost);
     if (what === 'CONFIRMED') adapter.changed(app, bill, business);
     await tell(app, { what, bill, business, payment, state: stateOf(bill, payment) });
 }
 
 module.exports = {
     KIND_NAMES, DETAIL_FIELDS, MAX_ATTEMPTS, NUDGE_AFTER, ASK_AZAMAN_AFTER, TEST_NOTICE, TEST_DETAILS,
+    REFUND_LONG_AFTER, TX, open, sideOf, customerView, shopView, stale, missing,
     read, sendProof, review, nudge, picture, history, forBusiness, mine, announce,
 };

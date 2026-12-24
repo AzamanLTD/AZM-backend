@@ -18,6 +18,7 @@
 
 const record = require('./record');
 const { addIncome } = require('./income');
+const { TAKEN_OVER, takeOver } = require('../itemHold');
 const { isTillOrder } = require('../../src/lib/tillOrder');
 const { emitBusinessOrder, EVENTS } = require('../../src/sockets/liveChannels');
 
@@ -118,11 +119,30 @@ async function writeReceipt(tx, bill, payment, image) {
         image=CASE WHEN ${waiting}::boolean THEN excluded.image ELSE "ShopReceipt".image END,updated=NOW()`;
 }
 
+/**
+ * The shop has another one after all: the order comes back and takes its counted
+ * items again. Null, and nothing written, when there are not enough. Otherwise
+ * the unpaid orders that made room for it.
+ */
+async function bringBack(tx, bill) {
+    const rows = await tx.$queryRaw`SELECT i."productId" AS id,SUM(i.quantity)::int AS units FROM "BusinessOrderItem" i
+        JOIN "BusinessProduct" p ON p.id=i."productId" WHERE i."orderId"=${bill.id} AND p."stockQty" IS NOT NULL GROUP BY i."productId" ORDER BY i."productId"`;
+    const taken = await takeOver(tx, { businessProfileId: bill.businessId, buyer: bill.payer, needs: new Map(rows.map((row) => [row.id, row.units])) });
+    for (const { id, units } of rows) {
+        const moved = await tx.$executeRaw`UPDATE "BusinessProduct" SET "stockQty"="stockQty"-${units}::int WHERE id=${id} AND "stockQty">=${units}::int`;
+        if (moved !== 1) return null;
+        await tx.$executeRaw`UPDATE "BusinessOrderItem" SET "stockReserved"=true WHERE "orderId"=${bill.id} AND "productId"=${id}`;
+    }
+    const back = await tx.$executeRaw`UPDATE "BusinessOrder" SET status='AWAITING_PAYMENT',"cancelledAt"=NULL,"cancelReason"=NULL,
+        "updatedAt"=clock_timestamp() AT TIME ZONE 'UTC' WHERE id=${bill.id} AND status='CANCELLED'`;
+    return back === 1 ? taken : null;
+}
+
 const readOrder = (tx, id, lock) => (lock
     ? tx.$queryRaw`SELECT id,"businessProfileId" AS business,"customerId" AS buyer,"orderRef",title,"amountGhs"::text AS amount,status::text AS status,
-        currency,"paymentMode","escrowId","productId" FROM "BusinessOrder" WHERE id=${id} FOR UPDATE`
+        currency,"paymentMode","escrowId","productId","cancelReason","cancelledAt","heldUntil" FROM "BusinessOrder" WHERE id=${id} FOR UPDATE`
     : tx.$queryRaw`SELECT id,"businessProfileId" AS business,"customerId" AS buyer,"orderRef",title,"amountGhs"::text AS amount,status::text AS status,
-        currency,"paymentMode","escrowId","productId" FROM "BusinessOrder" WHERE id=${id}`);
+        currency,"paymentMode","escrowId","productId","cancelReason","cancelledAt","heldUntil" FROM "BusinessOrder" WHERE id=${id}`);
 
 async function refusalOf(tx, row, amount) {
     if (row.escrowId || row.paymentMode !== 'DIRECT') return { code: 'PAID_IN_AZAMAN', message: 'This is paid in Azaman, not to the business directly.' };
@@ -144,6 +164,10 @@ const ORDER = {
             kind: 'ORDER', id: row.id, businessId: row.business, outlet: await outletFor(tx, row), payer: row.buyer, reference: row.orderRef, title: row.title,
             amount, paid: ['PAID', 'DELIVERED', 'COMPLETED'].includes(row.status), open: row.status === 'AWAITING_PAYMENT',
             blocked: await refusalOf(tx, row, amount),
+            closed: row.status === 'CANCELLED' ? {
+                reason: { [TAKEN_OVER]: 'TAKEN', UNPAID_TIMEOUT: 'NOT_PAID_IN_TIME' }[row.cancelReason] ?? 'CANCELLED', at: row.cancelledAt,
+            } : null,
+            heldUntil: row.heldUntil,
             // Only the owner and those they named for the branch, as before.
             rights: [], support: { type: 'ORDER', id: row.id }, row,
         };
@@ -155,4 +179,4 @@ const ORDER = {
     },
 };
 
-module.exports = { ORDER, followReceipt, writeReceipt, TEXT_ONLY };
+module.exports = { ORDER, bringBack, followReceipt, writeReceipt, TEXT_ONLY };

@@ -155,15 +155,16 @@ const SECTIONS = Object.freeze([
         }),
     list('orderQuotes', 'ShopOrderQuote', mine('buyer'), 'original total created expiresAt decision decidedAt', { noId: true, with: { order: only('orderRef') } }),
     list('orderReceipts', 'ShopReceipt', mine('buyer'), 'amount created updated', { id: 'orderId', with: { order: only('orderRef') } }),
-    list('paymentsToBusinesses', 'OutsidePayment', mine('payer'), 'kind amount received status test createdAt confirmedAt', {
+    list('paymentsToBusinesses', 'OutsidePayment', mine('payer'), 'kind amount received status test createdAt confirmedAt refundState refundAmount refundReference refundOwedAt refundSentAt refundReceivedAt', {
         whenPresent: true,
         with: {
             profile: BUSINESS,
             attempts: { ...only('number proof due details status received reason note createdAt reviewedAt'), orderBy: { number: 'asc' } },
         },
         // What the person sent, and what the business answered. Both are sealed.
-        shape: ({ attempts, ...row }) => ({
+        shape: ({ attempts, refundReference, ...row }) => ({
             ...row,
+            refundReference: opened(refundReference),
             proofs: attempts.map(({ details, note, status, received, reason, reviewedAt, ...sent }) => ({
                 ...sent, details: opened(details), answer: reviewedAt ? { status, received, reason, note: opened(note), at: reviewedAt } : null,
             })),

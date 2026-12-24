@@ -111,7 +111,9 @@ function priceConfiguredGhsLine(product, selected, quantity, baseGhs) {
 
 // Tracked products the lines ask for more of than is on hand, summed per
 // product (one product can sit on several lines with different options).
-function stockShortfalls(productsById, lines) {
+// `takeable` (productId -> units): in orders others may take over
+// (services/itemHold), so they count as there.
+function stockShortfalls(productsById, lines, takeable = new Map()) {
   const requested = new Map();
   for (const line of lines) {
     requested.set(line.productId, (requested.get(line.productId) || 0) + line.quantity);
@@ -120,7 +122,7 @@ function stockShortfalls(productsById, lines) {
   for (const [productId, quantity] of requested.entries()) {
     const product = productsById.get(productId);
     if (!product || product.stockQty === null || product.stockQty === undefined) continue;
-    if (quantity > product.stockQty) {
+    if (quantity > product.stockQty + (takeable.get(productId) || 0)) {
       shortfalls.push({
         productId,
         name: product.name,

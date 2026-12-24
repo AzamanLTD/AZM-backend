@@ -12,6 +12,8 @@
 //   GET  /:kind/:id/proof/:number/pictures/:position   one of them
 //   POST /:kind/:id/nudge                     remind the shop
 //   POST /:kind/:id/review                    the shop's answer
+//   POST /:kind/:id/refund/sent               the shop sent the money back
+//   POST /:kind/:id/refund/received           the customer has it
 //   GET  /:kind/:id/history                   who did what, for the shop
 
 const router = require('express').Router();
@@ -19,6 +21,7 @@ const { z } = require('zod');
 const logger = require('../src/config/logger');
 const { uploadReceipts } = require('../middleware/receiptImage');
 const payments = require('../services/outsidePayments');
+const refunds = require('../services/outsidePayments/refunds');
 const { RecordError } = require('../services/externalPaymentStore');
 const { normalizeAmount } = require('../services/paymentRequestService');
 const { testingOwnerId } = require('../services/businessActor');
@@ -42,8 +45,13 @@ const pageNumber = z.coerce.number().int().min(0).max(10000).default(0);
 // Strict: a whole message, with the customer's balance in it, cannot be sent by accident.
 const maskedNumber = text(40).pipe(z.string().regex(/^[0-9*xX•+ -]+$/u));
 const fieldNames = z.array(z.enum(['amount', ...payments.DETAIL_FIELDS])).max(payments.DETAIL_FIELDS.length + 1);
+// `late`: "I had already paid", for a bill that is closed. Its details are not
+// shown any more, so no revision goes with it.
+const revisionUnlessLate = (given, ctx) => {
+    if (!given.late && !given.revision) ctx.addIssue({ code: 'custom', path: ['revision'], message: 'revision' });
+};
 const details = z.strictObject({
-    version: z.number().int().min(0), revision: text(100), paidToOldDetails: z.boolean().optional(),
+    version: z.number().int().min(0), revision: text(100).optional(), paidToOldDetails: z.boolean().optional(), late: z.boolean().optional(),
     amount: cedis, transactionId: transactionId.nullish(), reference: text(120).nullish(),
     senderName: text(120).nullish(), senderNumber: maskedNumber.nullish(), senderId: text(40).nullish(),
     receiverName: text(120).nullish(), receiverNumber: maskedNumber.nullish(),
@@ -51,19 +59,22 @@ const details = z.strictObject({
     readBy: z.enum(['PICTURE_TEXT', 'MESSAGE_TEXT', 'TYPED']), typed: fieldNames.optional(),
     // "Send it as it is": the shop is told what is not there.
     incomplete: z.boolean().optional(), missing: fieldNames.optional(),
-}).transform((given) => {
+}).superRefine(revisionUnlessLate).transform((given) => {
     const missing = [...new Set([...(given.missing ?? []), ...(given.transactionId ? [] : ['transactionId'])])].filter((field) => !given[field]);
     return { ...given, typed: [...new Set(given.typed ?? [])].filter((field) => given[field]), missing, incomplete: Boolean(given.incomplete) || missing.length > 0 };
 });
+const yesOrNo = z.enum(['true', 'false']).transform((value) => value === 'true');
 const pictureFields = z.strictObject({
-    version: z.string().regex(/^\d{1,9}$/).transform(Number), revision: text(100),
-    paidToOldDetails: z.enum(['true', 'false']).transform((value) => value === 'true').optional(),
+    version: z.string().regex(/^\d{1,9}$/).transform(Number), revision: text(100).optional(),
+    paidToOldDetails: yesOrNo.optional(), late: yesOrNo.optional(),
     transactionId: transactionId.optional(), amount: cedis.optional(), senderName: text(120).optional(), paidAt: when.optional(),
-});
+}).superRefine(revisionUnlessLate);
 const answer = z.discriminatedUnion('type', [
     z.strictObject({
         version: z.number().int().positive(), type: z.literal('CONFIRM'), received: cedis, checkedExternally: z.literal(true),
         method: z.enum(['MOMO', 'BANK', 'CASH']).optional(),
+        // Only for a bill that was closed before the money came.
+        then: z.enum(['HAND_OVER', 'REFUND']).optional(),
     }),
     z.strictObject({
         version: z.number().int().positive(), type: z.literal('PROBLEM'), reason: z.enum(['NOT_RECEIVED', 'LESS', 'MORE', 'OTHER']),
@@ -109,7 +120,7 @@ const handle = (work) => async (req, res) => {
 router.get('/mine', handle((db, who, req) => payments.mine(db, who, { page: pageNumber.parse(req.query.page) })));
 router.get('/business/:businessId', handle((db, who, req) => payments.forBusiness(db, who, {
     businessId: id.parse(req.params.businessId), page: pageNumber.parse(req.query.page),
-    status: z.enum(['WAITING', 'PROBLEM', 'CONFIRMED']).optional().parse(req.query.status) ?? null,
+    status: z.enum(['WAITING', 'PROBLEM', 'CONFIRMED', 'REFUND']).optional().parse(req.query.status) ?? null,
 })));
 router.get('/:kind/:id', handle((db, who, req) => payments.read(db, who, place.parse(req.params))));
 router.post('/:kind/:id/proof/details', handle((db, who, req) =>
@@ -128,6 +139,12 @@ router.get('/:kind/:id/proof/:number/pictures/:position', handle(async (db, who,
 router.post('/:kind/:id/nudge', handle((db, who, req) => payments.nudge(db, who, place.parse(req.params))));
 router.post('/:kind/:id/review', handle((db, who, req) =>
     payments.review(db, who, { ...place.parse(req.params), input: answer.parse(req.body), name: req.user.username || null, ip: req.ip || null })));
+router.post('/:kind/:id/refund/sent', handle((db, who, req) => refunds.sent(db, who, {
+    ...place.parse(req.params), input: z.strictObject({ version: z.number().int().positive(), reference: text(120).optional() }).parse(req.body),
+})));
+router.post('/:kind/:id/refund/received', handle((db, who, req) => refunds.received(db, who, {
+    ...place.parse(req.params), input: z.strictObject({ version: z.number().int().positive() }).parse(req.body),
+})));
 router.get('/:kind/:id/history', handle((db, who, req) => payments.history(db, who, place.parse(req.params))));
 
 module.exports = router;

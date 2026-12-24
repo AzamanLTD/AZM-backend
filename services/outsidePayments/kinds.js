@@ -16,6 +16,9 @@
 //   paid       it is settled, however that happened
 //   open       it can still be paid
 //   blocked    { code, message, instead? } why it cannot be paid here now
+//   closed     { reason, at } when it was called off unpaid: TAKEN (somebody
+//              else bought the item), NOT_PAID_IN_TIME or CANCELLED. Money can
+//              still turn up for it.
 //   rights     the permissions that let staff record this payment themselves
 //   support    what a message to Azaman can point at (services/support/links)
 // =============================================================================
@@ -33,6 +36,7 @@ const blockedBy = (code, message, more = {}) => ({ code, message, ...more });
 const NOT_CEDIS = blockedBy('NOT_IN_CEDIS', 'This bill is not in cedis, so it cannot be paid here.');
 const IN_AZAMAN = blockedBy('PAID_IN_AZAMAN', 'This is paid in Azaman, not to the business directly.');
 const NO_AMOUNT = blockedBy('AMOUNT_UNKNOWN', 'The amount of this bill is not known. Ask the business.');
+const closedAs = (off, reason, at) => (off ? { reason: reason === 'UNPAID_TIMEOUT' ? 'NOT_PAID_IN_TIME' : 'CANCELLED', at } : null);
 const objectOf = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : {});
 const income = (tx, bill, how, entry) => addIncome(tx, {
     business: bill.businessId, sourceId: bill.id, amount: bill.amount, ...entry,
@@ -58,6 +62,7 @@ const INVOICE = {
         return {
             kind: 'INVOICE', id: row.id, businessId: row.businessProfileId, outlet: row.locationId, payer: row.customerId,
             reference: row.invoiceRef, title: 'Invoice', amount, paid: row.status === 'PAID', open: row.status === 'SENT', blocked,
+            closed: closedAs(row.status === 'VOIDED', null, row.voidedAt),
             rights: ['invoices.manage'], support: null, row,
         };
     },
@@ -110,6 +115,7 @@ const TABLE = {
             kind: 'TABLE', id: tab.id, businessId: tab.businessProfileId, outlet: tab.locationId, payer: tab.customerId,
             reference: tabReference(tab), title: tab.reservationId ? 'Room bill' : (tab.table?.label ? `Table ${tab.table.label}`.replace(/^Table Table/i, 'Table') : 'Table bill'),
             amount, paid: ['PAID', 'CLOSED'].includes(tab.status), open: tab.status === 'FINALIZED', blocked: blocked || (tab.status === 'FINALIZED' && !amount ? NO_AMOUNT : null),
+            closed: closedAs(['CANCELLED', 'VOID', 'VOIDED'].includes(tab.status), null, tab.closedAt),
             rights: tab.reservationId ? ['hotel.folio.settle'] : ['orders.manage'], support: null, row: tab, totals,
         };
     },
@@ -160,6 +166,7 @@ const TABLE_SHARE = {
             reference: tabReference(tab), title: 'Your part of the table bill', amount: positive(share.amountGhs),
             paid: share.status === 'PAID', open: share.status === 'UNPAID' && share.bill.status === 'OPEN' && tab.status === 'FINALIZED',
             blocked: wholeBill ? blockedBy('PAID_BY_HOST', 'Somebody is paying the whole bill.') : null,
+            closed: closedAs(share.status === 'UNPAID' && ['CANCELLED', 'VOID', 'VOIDED'].includes(tab.status), null, tab.closedAt),
             rights: tab.reservationId ? ['hotel.folio.settle'] : ['orders.manage'], support: null, row: share, tab,
         };
     },
@@ -190,6 +197,7 @@ const STAY = {
             reference: row.reservationRef, title: row.businessProfile.category === 'HOSPITALITY' ? 'Room booking' : 'Booking', amount,
             paid: Boolean(direct.at || held), open: ['PENDING', 'CONFIRMED', 'CHECKED_IN'].includes(row.status) && !direct.at,
             blocked: row.escrow && !['EXPIRED', 'REFUNDED'].includes(row.escrow.status) ? IN_AZAMAN : row.currency !== 'GHS' ? NOT_CEDIS : amount ? null : NO_AMOUNT,
+            closed: closedAs(['CANCELLED_CUSTOMER', 'CANCELLED_BUSINESS'].includes(row.status) && !direct.at && !held, row.cancelReason, row.cancelledAt),
             rights: ['reservations.manage'], support: { type: 'STAY', id: row.id }, row,
         };
     },
@@ -234,6 +242,7 @@ const SEAT = {
             title: `${row.seats.length === 1 ? 'Seat' : 'Seats'} ${row.seats.map((s) => s.seatId).join(', ')}`.trim(), amount,
             paid: Boolean(direct || counter || row.escrowId), open: ['PENDING', 'CONFIRMED'].includes(row.status) && !direct && !counter && Boolean(running),
             blocked: row.escrowId ? IN_AZAMAN : row.currency !== 'GHS' ? NOT_CEDIS : amount ? null : NO_AMOUNT,
+            closed: closedAs(row.status === 'CANCELLED' && !direct && !counter, row.cancelReason, row.updatedAt),
             rights: ['transit.counter.sell', 'transit.trips.manage'], support: { type: 'TRIP', id: row.id }, row,
         };
     },

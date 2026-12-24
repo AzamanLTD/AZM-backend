@@ -163,6 +163,7 @@ router.post('/:id/review', handle(async (db, user, req) => ({
 
 const shop = require('../services/shopReceipts');
 const { followReceipt } = require('../services/outsidePayments/orders');
+const { startAgain } = require('../services/itemHold');
 const receiving = require('../services/receivingAccount');
 const { tellOwner } = require('../services/receivingAccountNotice');
 const { requireOwnerProof } = require('../middleware/requireOwnerProof');
@@ -232,10 +233,19 @@ router.put('/shop/business/:id/grant',shopRoute((tx,user,req)=>
 router.get('/shop/orders/:id',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'read')));
 router.post('/shop/orders/:id/quote',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'quote',
     z.strictObject({outlet:text(100),amount:text(16),total:text(16),version:z.number().int().min(0)}).parse(req.body))));
-router.post('/shop/orders/:id/quote/decision',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'decision',
-    z.strictObject({version:z.number().int().positive(),decision:z.enum(['ACCEPTED','DECLINED'])}).parse(req.body))));
-router.post('/shop/orders/:id/accept',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'accept',
-    z.strictObject({outlet:text(100),amount:text(16)}).parse(req.body))));
+// An older app shows where to pay only from here on, so the time in which nobody
+// else can take the item starts here (services/itemHold).
+router.post('/shop/orders/:id/quote/decision',shopRoute(async (tx,user,req)=>{
+    const input=z.strictObject({version:z.number().int().positive(),decision:z.enum(['ACCEPTED','DECLINED'])}).parse(req.body);
+    const result=await shop.payment(tx,user,req.params.id,'decision',input);
+    if(input.decision==='ACCEPTED') await startAgain(tx,req.params.id);
+    return result;
+}));
+router.post('/shop/orders/:id/accept',shopRoute(async (tx,user,req)=>{
+    const result=await shop.payment(tx,user,req.params.id,'accept',z.strictObject({outlet:text(100),amount:text(16)}).parse(req.body));
+    await startAgain(tx,req.params.id);
+    return result;
+}));
 // Proofs and decisions made here are carried over to the common record
 // (services/outsidePayments), where newer apps and portals read them.
 router.post('/shop/orders/:id/proof',uploadReceipt,shopRoute(async (tx,user,req)=>{

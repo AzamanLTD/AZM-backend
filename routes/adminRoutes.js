@@ -530,6 +530,17 @@ router.get('/disputes/resolutions', requireEffectivePermission('disputes.view'),
 
 // ─── SMART ESCROW DISPUTES (2026-06-14) ──────────────────────────────────────
 // protect + adminOnly are already applied globally via router.use at the top.
+// Money businesses owe back to customers who paid outside Azaman, oldest first.
+router.get('/outside-refunds', requireEffectivePermission('disputes.view'), async (req, res) => {
+    try {
+        const page = /^[0-9]{1,5}$/.test(req.query.page) ? Number(req.query.page) : 0;
+        res.set('Cache-Control', 'private, no-store');
+        res.json({ success: true, ...await require('../services/outsidePayments/refunds').openRefunds(req.app.get('prisma'), { page }) });
+    } catch (err) {
+        logger.error({ err }, '[admin/outside-refunds]');
+        res.status(500).json({ success: false, message: 'The refunds could not be loaded. Try again.' });
+    }
+});
 router.get('/escrow-disputes', requireEffectivePermission('disputes.view'), adminController.getEscrowDisputes);
 router.post('/escrow-disputes/:id/assign', requireEffectivePermission('disputes.resolve'), adminController.assignEscrowDispute);
 router.post('/escrow-disputes/:id/resolve', requireEffectivePermission('disputes.resolve'), adminController.resolveEscrowDispute);

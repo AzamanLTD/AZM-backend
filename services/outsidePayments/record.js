@@ -24,6 +24,8 @@ const { parseAmountToPesewas, pesewasToAmountString } = require('../paymentReque
 const WAITING = 'WAITING';
 const PROBLEM = 'PROBLEM';
 const CONFIRMED = 'CONFIRMED';
+/** The money came after the bill was gone, and goes back (./refunds). */
+const REFUND = 'REFUND';
 
 const pesewas = (amount) => (/^0+(\.0+)?$/.test(String(amount)) ? 0n : parseAmountToPesewas(String(amount)));
 const cedis = (value) => (value > 0n ? pesewasToAmountString(value) : '0.00');
@@ -41,9 +43,11 @@ const total = (attempts) => attempts.reduce((sum, attempt) => sum + countsFor(at
 /** The bill's record with its attempts, oldest first, or null. `lock` holds it to the end of the transaction. */
 async function find(db, kind, billId, { lock = false } = {}) {
     const [payment] = lock
-        ? await db.$queryRaw`SELECT id,kind,"billId",business,outlet,owner,payer,amount::text,received::text,status,version,test,"createdAt","updatedAt","confirmedAt"
+        ? await db.$queryRaw`SELECT id,kind,"billId",business,outlet,owner,payer,amount::text,received::text,status,version,test,"createdAt","updatedAt","confirmedAt",
+            "refundState","refundAmount"::text,"refundReference","refundOwedAt","refundSentAt","refundReceivedAt"
             FROM "OutsidePayment" WHERE kind=${kind} AND "billId"=${billId} FOR UPDATE`
-        : await db.$queryRaw`SELECT id,kind,"billId",business,outlet,owner,payer,amount::text,received::text,status,version,test,"createdAt","updatedAt","confirmedAt"
+        : await db.$queryRaw`SELECT id,kind,"billId",business,outlet,owner,payer,amount::text,received::text,status,version,test,"createdAt","updatedAt","confirmedAt",
+            "refundState","refundAmount"::text,"refundReference","refundOwedAt","refundSentAt","refundReceivedAt"
             FROM "OutsidePayment" WHERE kind=${kind} AND "billId"=${billId}`;
     if (!payment) return null;
     const attempts = await db.$queryRaw`SELECT id,number,proof,due::text,details,"transactionHash",revision,method,"paidToOldDetails",status,
@@ -115,10 +119,25 @@ async function decide(tx, payment, { status, received = null, reason = null, not
     return find(tx, payment.kind, payment.billId);
 }
 
+/**
+ * The money arrived for a bill that is gone: everything that came in is owed
+ * back, more than the bill too.
+ */
+async function owe(tx, payment, { received, reviewer, method = null }) {
+    const latest = latestOf(payment);
+    const before = payment.attempts.slice(0, -1)
+        .reduce((sum, a) => sum + (a.received && (a.status === CONFIRMED || ['LESS', 'MORE'].includes(a.reason)) ? pesewas(a.received) : 0n), 0n);
+    await tx.$executeRaw`UPDATE "OutsidePaymentAttempt" SET status=${CONFIRMED},received=${received}::numeric,reason=NULL,note=NULL,
+        "reviewedBy"=${reviewer}::int,"reviewedAt"=clock_timestamp(),method=COALESCE(${method},method) WHERE id=${latest.id}`;
+    await tx.$executeRaw`UPDATE "OutsidePayment" SET status=${REFUND},version=version+1,"updatedAt"=clock_timestamp(),
+        "refundState"='OWED',"refundAmount"=${cedis(before + pesewas(received))}::numeric,"refundOwedAt"=clock_timestamp() WHERE id=${payment.id}`;
+    return find(tx, payment.kind, payment.billId);
+}
+
 /** The bill was settled another way while a proof was open: the shop recorded it by hand. */
 async function settledByHand(tx, kind, billId, { reviewer, method = null }) {
     const payment = await find(tx, kind, billId, { lock: true });
-    if (!payment || payment.status === CONFIRMED) return payment;
+    if (!payment || [CONFIRMED, REFUND].includes(payment.status)) return payment;
     return decide(tx, payment, { status: CONFIRMED, received: expectedOf(payment.amount, payment), reviewer, method });
 }
 
@@ -142,7 +161,7 @@ async function openAgain(tx, kind, billId) {
 const PROBLEM_KEEPS_MS = 30 * 60 * 1000;
 async function keepsBooking(db, kind, billId, now = Date.now()) {
     const payment = await find(db, kind, billId);
-    if (!payment || payment.status === CONFIRMED) return Boolean(payment);
+    if (!payment || [CONFIRMED, REFUND].includes(payment.status)) return payment?.status === CONFIRMED;
     return payment.status === WAITING || pesewas(payment.received) > 0n
         || now - new Date(payment.updatedAt).getTime() < PROBLEM_KEEPS_MS;
 }
@@ -153,6 +172,6 @@ const LOG = (db, { actor, action, business, outlet = null, bill, amount = null, 
     ${revision},${amount}::numeric,${reason})`;
 
 module.exports = {
-    WAITING, PROBLEM, CONFIRMED, pesewas, cedis, find, latestOf, dueOn, expectedOf, plainId, hashOf,
-    addAttempt, decide, settledByHand, openAgain, keepsBooking, log: LOG, seal, read,
+    WAITING, PROBLEM, CONFIRMED, REFUND, pesewas, cedis, find, latestOf, dueOn, expectedOf, plainId, hashOf,
+    addAttempt, decide, owe, settledByHand, openAgain, keepsBooking, log: LOG, seal, read,
 };

@@ -59,10 +59,14 @@ const PAGES = Object.freeze({
 // Amounts, transaction IDs and account details stay out of notices.
 const TO_SHOP = Object.freeze({
     PROOF: 'A customer says they have paid. Check that the money reached your own account, then confirm it.',
+    LATE: 'A customer says they had already paid for something that is no longer kept for them. Check whether the money reached your account.',
+    REFUND_RECEIVED: 'A customer confirmed that they have their money back.',
     NUDGE: 'A customer is still waiting for you to check their payment.',
 });
 const TO_PAYER = Object.freeze({
     CONFIRMED: (name) => `${name} confirmed that your payment arrived.`,
+    REFUND_OWED: (name) => `${name} received your payment too late and will send the money back.`,
+    REFUND_SENT: (name) => `${name} says your money is on its way back. Tell them when it arrives.`,
     PROBLEM: (name) => `${name} could not match your payment. Open it to see why.`,
 });
 

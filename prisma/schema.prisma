@@ -4152,6 +4152,8 @@ model BusinessOrder {
   // Both nullable: legacy rows fall back to createdAt + the window.
   // Installed by infra/lib/orderExpiryDdl.js.
   expiresAt              DateTime?
+  /// Until when nobody else can take the counted items (services/itemHold).
+  heldUntil              DateTime? @db.Timestamptz(3)
   cancelReason           String?   @db.VarChar(40)
 
   updatedAt DateTime @updatedAt
@@ -9759,6 +9761,13 @@ model OutsidePayment {
   createdAt   DateTime  @default(now()) @db.Timestamptz(3)
   updatedAt   DateTime  @default(now()) @db.Timestamptz(3)
   confirmedAt DateTime? @db.Timestamptz(3)
+  /// Money that came after the bill was gone, on its way back (services/outsidePayments/refunds).
+  refundState      String?   @db.VarChar(10)
+  refundAmount     Decimal?  @db.Decimal(20, 2)
+  refundReference  String?
+  refundOwedAt     DateTime? @db.Timestamptz(3)
+  refundSentAt     DateTime? @db.Timestamptz(3)
+  refundReceivedAt DateTime? @db.Timestamptz(3)
 
   profile  BusinessProfile         @relation(fields: [business], references: [id], onDelete: Cascade)
   attempts OutsidePaymentAttempt[]
@@ -9767,6 +9776,7 @@ model OutsidePayment {
   @@unique([kind, billId])
   @@index([business, status, updatedAt])
   @@index([payer, updatedAt])
+  @@index([refundState, refundOwedAt])
 }
 /// One proof the customer sent, and what the business answered. Never overwritten.
 model OutsidePaymentAttempt {
