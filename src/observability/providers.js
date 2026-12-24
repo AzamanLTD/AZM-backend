@@ -26,6 +26,13 @@ function moolre() {
     return live(production ? 'live' : 'sandbox', 'Moolre');
 }
 
+/** The other direction: Moolre telling this server how a payment ended. */
+function moolreMessages() {
+    return has('MOOLRE_WEBHOOK_SECRET')
+        ? live('live', 'Moolre')
+        : missing('The Moolre signing secret is not set, so news of payments is refused.', 'Moolre');
+}
+
 const SMS_PROBLEMS = {
     SMS_PROVIDER_MISCONFIGURED: 'No working SMS service is set, so phone codes cannot be sent.',
     MOCK_PROVIDER: 'SMS is in test mode here: nothing is sent.',
@@ -79,6 +86,7 @@ const UNTRACKED = 'The server does not record when this was last used.';
 const LIST = [
     { key: 'collections', label: 'Money in', setup: moolre, tracked: true },
     { key: 'payouts', label: 'Money out', setup: moolre, tracked: true },
+    { key: 'moolreMessages', label: 'Payment news from Moolre', setup: moolreMessages, tracked: true },
     { key: 'sms', label: 'SMS', setup: sms, tracked: true },
     { key: 'email', label: 'Email', setup: email, tracked: true },
     { key: 'push', label: 'Push notifications', setup: push, tracked: true },

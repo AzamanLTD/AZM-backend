@@ -180,7 +180,7 @@ describe('GET /system-health/attention', () => {
 });
 
 describe('the outside services', () => {
-    const NAMES = ['MOOLRE_API_USER', 'MOOLRE_API_KEY', 'MOOLRE_PROVIDER', 'MOOLRE_ENV', 'RESEND_API_KEY', 'SENDGRID_API_KEY', 'SENTRY_DSN', 'KYC_PROVIDER', 'DOJAH_APP_ID', 'DOJAH_PRIVATE_KEY', 'DOJAH_SECRET_KEY', 'DOJAH_SANDBOX_BASE_URL', 'DOJAH_BASE_URL', 'CLOUDINARY_CLOUD_NAME', 'CLOUDINARY_API_KEY', 'CLOUDINARY_API_SECRET'];
+    const NAMES = ['MOOLRE_WEBHOOK_SECRET', 'MOOLRE_API_USER', 'MOOLRE_API_KEY', 'MOOLRE_PROVIDER', 'MOOLRE_ENV', 'RESEND_API_KEY', 'SENDGRID_API_KEY', 'SENTRY_DSN', 'KYC_PROVIDER', 'DOJAH_APP_ID', 'DOJAH_PRIVATE_KEY', 'DOJAH_SECRET_KEY', 'DOJAH_SANDBOX_BASE_URL', 'DOJAH_BASE_URL', 'CLOUDINARY_CLOUD_NAME', 'CLOUDINARY_API_KEY', 'CLOUDINARY_API_SECRET'];
     const before = Object.fromEntries(NAMES.map((name) => [name, process.env[name]]));
     beforeEach(() => NAMES.forEach((name) => { delete process.env[name]; }));
     afterAll(() => NAMES.forEach((name) => { if (before[name] === undefined) delete process.env[name]; else process.env[name] = before[name]; }));
@@ -188,7 +188,7 @@ describe('the outside services', () => {
 
     test('nothing set up: each says so and none claims to work', async () => {
         const items = await read();
-        for (const key of ['collections', 'payouts', 'email', 'storage', 'identity', 'errors']) {
+        for (const key of ['collections', 'payouts', 'moolreMessages', 'email', 'storage', 'identity', 'errors']) {
             expect(items[key]).toMatchObject({ configured: false, state: 'not_set_up', lastSuccessAt: null, reason: expect.any(String) });
         }
         expect(items.maps).toMatchObject({ configured: null, state: 'unknown' });
@@ -222,6 +222,26 @@ describe('the outside services', () => {
         expect(email.state).toBe('failing');
         expect(email.lastError).toMatch(/^Resend API error 403/);
         expect(email.lastError).not.toMatch(/ama|re_9f8e/);
+    });
+
+    test('news from Moolre: accepted, refused with a plain reason, and strangers not counted', async () => {
+        const { verifyMoolreCallback, sign } = require('../src/services/moolreWebhookAuth');
+        process.env.MOOLRE_WEBHOOK_SECRET = 'wallet-secret-9f8e7d6c5b4a';
+        const rawBody = '{"code":"WHT00"}';
+        const t = Math.floor(Date.now() / 1000);
+        const call = (headers) => verifyMoolreCallback({ headers, rawBody, body: JSON.parse(rawBody), secret: process.env.MOOLRE_WEBHOOK_SECRET, nodeEnv: 'production' });
+
+        expect(call({}).ok).toBe(false);
+        expect((await read()).moolreMessages).toMatchObject({ configured: true, service: 'Moolre', state: 'unused' });
+
+        expect(call({ 'x-moolre-signature': `t=${t},v1=${sign(process.env.MOOLRE_WEBHOOK_SECRET, t, rawBody)}` }).ok).toBe(true);
+        expect((await read()).moolreMessages).toMatchObject({ state: 'working', lastFailureAt: null, lastError: null });
+
+        expect(call({ 'x-moolre-signature': `t=${t},v1=${sign('an older secret', t, rawBody)}` }).ok).toBe(false);
+        const refused = (await read()).moolreMessages;
+        expect(refused).toMatchObject({ lastError: expect.stringContaining('signing secret') });
+        expect(refused.lastFailureAt).not.toBeNull();
+        expect(JSON.stringify(refused)).not.toMatch(/wallet-secret|v1=/);
     });
 
     test('a pretend delivery is not a success', async () => {
