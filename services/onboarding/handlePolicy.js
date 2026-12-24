@@ -6,6 +6,8 @@
 // always enforced, now in one place the availability route shares.
 // =============================================================================
 
+const { refusalFor, PERSON } = require('../names/namePolicy');
+
 const HANDLE_MIN = 3;
 const HANDLE_MAX = 30;
 const HANDLE_RE = /^[a-zA-Z0-9_]+$/;
@@ -43,16 +45,29 @@ function validateHandle(raw) {
     return { ok: true, handle, key };
 }
 
+/**
+ * Why a new account may not take this handle: a reserved name, or one that
+ * reads as Azaman staff. null when it may, and for a handle that is badly
+ * formed, which validateHandle reports. Kept apart from validateHandle, which
+ * also reads the handles of accounts that already exist (invite codes).
+ * @returns {{code: string, message: string} | null}
+ */
+function refuseNewHandle(raw) {
+    const v = validateHandle(raw);
+    if (!v.ok && v.reason === 'RESERVED') return { code: 'NAME_RESERVED', message: 'That username is not available. Choose a different one.' };
+    return refusalFor(v.handle, PERSON);
+}
+
 // Candidate names to offer when a handle is taken, most natural first. The
 // caller keeps only the ones that are free.
 function suggestionCandidates(handle, rand = Math.random) {
     const base = handle.replace(/_+$/g, '').slice(0, HANDLE_MAX - 4);
     const out = [];
-    const push = (c) => { if (validateHandle(c).ok && c.toLowerCase() !== handle.toLowerCase() && !out.includes(c)) out.push(c); };
+    const push = (c) => { if (validateHandle(c).ok && !refuseNewHandle(c) && c.toLowerCase() !== handle.toLowerCase() && !out.includes(c)) out.push(c); };
     push(`${base}_gh`);
     push(`${base}_az`);
     for (let i = 0; i < 6; i += 1) push(`${base}${10 + Math.floor(rand() * 90)}`);
     return out;
 }
 
-module.exports = { HANDLE_MIN, HANDLE_MAX, RESERVED, normalizeHandle, handleKey, validateHandle, suggestionCandidates };
+module.exports = { HANDLE_MIN, HANDLE_MAX, RESERVED, normalizeHandle, handleKey, validateHandle, refuseNewHandle, suggestionCandidates };

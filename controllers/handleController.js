@@ -5,7 +5,8 @@ const handles = require('../services/onboarding/handleService');
 // =============================================================================
 // GET /api/handles/check?handle=kofi   (public, rate limited by address)
 //   200 { success, handle, available, status: AVAILABLE|TAKEN|INVALID,
-//         reason?, suggestions }
+//         reason?, code?, message?, suggestions }   code and message come with
+//         reason RESERVED and say why
 // Answers free or taken and nothing else about anyone: a name an account owns
 // and a name someone is holding both read TAKEN. `handle` echoes the text that
 // was checked so the app can discard an answer for older text.
@@ -22,6 +23,7 @@ exports.checkHandle = async (req, res) => {
             available: result.status === 'AVAILABLE',
             status: result.status,
             ...(result.reason ? { reason: result.reason } : {}),
+            ...(result.refusal || {}),
             suggestions,
         });
     } catch (error) {
@@ -65,7 +67,7 @@ exports.holdHandle = async (req, res) => {
             held: false,
             code: result.code,
             ...(result.reason ? { reason: result.reason } : {}),
-            message: result.code === 'DEVICE_INVALID' ? 'deviceId must be 16 to 64 letters, digits, underscores or hyphens.' : 'That name is not allowed.',
+            message: result.code === 'DEVICE_INVALID' ? 'deviceId must be 16 to 64 letters, digits, underscores or hyphens.' : (result.refusal?.message || 'That name is not allowed.'),
         });
     } catch (error) {
         logger.error({ err: error }, '[handles.hold] error');

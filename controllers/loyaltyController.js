@@ -9,7 +9,7 @@ exports.createProgram = async (req, res) => {
   try {
     const prog = await svc.createProgram(req.app.get('prisma'), { ...req.body, businessProfileId: req.params.businessId });
     res.status(201).json({ success: true, data: prog });
-  } catch (e) { logger.error('createProgram', e); res.status(400).json({ success: false, message: e.message }); }
+  } catch (e) { logger.error('createProgram', e); res.status(400).json({ success: false, ...(e.refusalCode ? { code: e.refusalCode } : {}), message: e.message }); }
 };
 
 exports.listPrograms = async (req, res) => {
@@ -26,7 +26,7 @@ exports.updateProgram = async (req, res) => {
   try {
     const prog = await svc.updateProgram(req.app.get('prisma'), { ...req.body, programId: req.params.programId, businessProfileId: req.params.businessId });
     res.json({ success: true, data: prog });
-  } catch (e) { logger.error('updateProgram', e); res.status(400).json({ success: false, message: e.message }); }
+  } catch (e) { logger.error('updateProgram', e); res.status(400).json({ success: false, ...(e.refusalCode ? { code: e.refusalCode } : {}), message: e.message }); }
 };
 
 exports.deleteProgram = async (req, res) => {

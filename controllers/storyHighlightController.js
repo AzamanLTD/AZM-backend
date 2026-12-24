@@ -13,7 +13,7 @@ exports.createHighlight = async (req, res) => {
       ...req.body,
     });
     res.status(201).json({ success: true, data: hl });
-  } catch (e) { logger.error('createHighlight', e); res.status(400).json({ success: false, message: e.message }); }
+  } catch (e) { logger.error('createHighlight', e); res.status(400).json({ success: false, ...(e.refusalCode ? { code: e.refusalCode } : {}), message: e.message }); }
 };
 
 exports.listHighlights = async (req, res) => {
