@@ -3162,15 +3162,22 @@ router.patch('/pause', requirePermission('settings.manage'), wrap(async (req, re
 // it (GET /api/business/me carries businessMeta). An Azaman admin looking in
 // is refused: a business's look is its own to choose. (In one of Azaman's own
 // testing businesses the admin works as the owner and may choose it.)
-// Asked before the permission check, so the refusal gives this reason.
-function refuseAdminLook(req, res, next) {
-    if (isAdminLookingIn(req)) {
-        return res.status(403).json({ success: false, code: 'PORTAL_LOOK_ADMIN_SCOPE', message: "A business's look is its own to choose." });
+function refuseAdminLook(req, res) {
+    const lookingIn = isAdminLookingIn(req)
+        || (req.businessContext?.isAdminImpersonation && !req.businessContext.isTestingBusiness);
+    if (lookingIn) {
+        res.status(403).json({ success: false, code: 'PORTAL_LOOK_ADMIN_SCOPE', message: "A business's look is its own to choose." });
+        return true;
     }
-    return next();
+    return false;
 }
+// Asked before the permission check, so the refusal gives this reason.
+router.use('/portal-look', (req, res, next) => {
+    if (!refuseAdminLook(req, res)) next();
+});
 
-router.put('/portal-look', refuseAdminLook, requirePermission('settings.manage'), wrap(async (req, res) => {
+router.put('/portal-look', requirePermission('settings.manage'), wrap(async (req, res) => {
+    if (refuseAdminLook(req, res)) return;
     const { parsePortalLook, savePortalLook, PortalLookError } = require('../services/businessOS/portalLook');
     const prisma = getPrisma(req);
     const bpId = req.businessProfileId;
@@ -3198,7 +3205,8 @@ router.put('/portal-look', refuseAdminLook, requirePermission('settings.manage')
     res.json({ success: true, look });
 }));
 
-router.delete('/portal-look', refuseAdminLook, requirePermission('settings.manage'), wrap(async (req, res) => {
+router.delete('/portal-look', requirePermission('settings.manage'), wrap(async (req, res) => {
+    if (refuseAdminLook(req, res)) return;
     const { clearPortalLook, PortalLookError } = require('../services/businessOS/portalLook');
     const prisma = getPrisma(req);
     const bpId = req.businessProfileId;
