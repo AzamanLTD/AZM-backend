@@ -29,6 +29,10 @@
 //     "Paid" is only ever what a named person at the operator recorded
 //     (metadata.directPayment, with an audit row in the same transaction). It
 //     is never an Azaman payment, and nobody confirms their own reservation.
+//     A fare taken after boarding is still recorded, also once the trip ended.
+//
+//   Releasing (releaseReservation): the same staff put unpaid seats back on
+//     sale. A seat with a payment recorded is not released from here.
 // =============================================================================
 'use strict';
 
@@ -44,6 +48,8 @@ const MAX_RELEASED_PER_TRIP = 3;
 const WARN_BEFORE_MINUTES = 30;
 const PAID_METHODS = Object.freeze(['CASH', 'MOMO', 'BANK', 'CARD', 'OTHER']);
 const CLOSED_TRIP_STATUSES = ['CANCELLED', 'ARRIVED', 'COMPLETED'];
+// Boarded: the seat needs no confirming, but the fare may still come in.
+const BOARDED_STATUSES = ['IN_PROGRESS', 'COMPLETED'];
 const PASSENGER_LINK = Object.freeze({ route: '/bookings?tab=trips', action: 'OPEN_TRANSIT_TRIPS' });
 
 const _err = (code, message, httpStatus = 409) =>
@@ -149,7 +155,8 @@ const shortenHoldsTx = async (tx, { tripId, departureAt, now = Date.now() }) => 
  * Keeps a reservation. `paid` says whether the operator has the money; when
  * true the method and the fare on the booking are recorded (the amount is
  * never taken from the caller). A reservation confirmed without payment can be
- * recorded as paid later by calling again. Repeating a call changes nothing.
+ * recorded as paid later by calling again, also after the passenger boarded.
+ * Repeating a call changes nothing.
  * Returns { booking, confirmed, paymentRecorded, paidDirect }.
  */
 const confirmReservation = async (prisma, {
@@ -184,10 +191,13 @@ const confirmReservation = async (prisma, {
         if (booking.status === 'CANCELLED') {
             throw _err('RESERVATION_RELEASED', 'These seats were already released. Sell them again from the counter.');
         }
-        if (!['PENDING', 'CONFIRMED'].includes(booking.status)) {
-            throw _err('NOT_CONFIRMABLE', `This booking is ${booking.status.toLowerCase().replace('_', ' ')}.`);
+        const boarded = BOARDED_STATUSES.includes(booking.status);
+        if (!['PENDING', 'CONFIRMED'].includes(booking.status) && !(boarded && paid)) {
+            throw _err('NOT_CONFIRMABLE', boarded ? 'This passenger has boarded.'
+                : `This booking is ${booking.status.toLowerCase().replace('_', ' ')}.`);
         }
-        if (booking.trip && CLOSED_TRIP_STATUSES.includes(booking.trip.status)) {
+        // A trip that ended takes no new seat; a fare for it can still be recorded.
+        if (booking.trip && (boarded ? booking.trip.status === 'CANCELLED' : CLOSED_TRIP_STATUSES.includes(booking.trip.status))) {
             throw _err('TRIP_CLOSED', `This trip is ${booking.trip.status.toLowerCase()}.`);
         }
         const alreadyPaid = !!directPaymentOf(booking);
@@ -204,7 +214,7 @@ const confirmReservation = async (prisma, {
         const claim = await tx.transitBooking.updateMany({
             where: { id: booking.id, businessProfileId, status: booking.status, escrowId: null },
             data: {
-                status: 'CONFIRMED',
+                ...(confirmed ? { status: 'CONFIRMED' } : {}),
                 metadata: {
                     ...meta,
                     ...(confirmed ? { confirmed: { by: actorUserId, at: now.toISOString() } } : {}),
@@ -221,7 +231,7 @@ const confirmReservation = async (prisma, {
             targetId: booking.id,
             metadata: {
                 bookingRef: booking.bookingRef, businessProfileId, tripId: booking.tripId,
-                from: booking.status, to: 'CONFIRMED', directPayment: payment,
+                from: booking.status, to: confirmed ? 'CONFIRMED' : booking.status, directPayment: payment,
             },
             ipAddress,
         }, { throwOnError: true });
@@ -230,6 +240,48 @@ const confirmReservation = async (prisma, {
             confirmed, paymentRecorded, paidDirect: paid || alreadyPaid,
         };
     });
+};
+
+/**
+ * Puts unpaid seats back on sale: a reservation nobody confirmed, or one kept
+ * and never paid. The cancellation, the seats and the audit row, which names
+ * the person, are one transaction. Repeating a call changes nothing.
+ * Returns { booking, released }.
+ */
+const releaseReservation = async (prisma, { bookingId, businessProfileId, actorUserId, actorName = null, ipAddress = null }) => {
+    if (!bookingId || !businessProfileId || !actorUserId) {
+        throw _err('BAD_REQUEST', 'The booking and who is releasing it are required.', 400);
+    }
+    const booking = await prisma.transitBooking.findUnique({
+        where: { id: String(bookingId) }, include: { businessProfile: { select: { userId: true } } },
+    });
+    if (!booking || booking.businessProfileId !== businessProfileId || !booking.tripId) {
+        throw _err('NOT_FOUND', 'Reservation not found.', 404);
+    }
+    if (_meta(booking.metadata).channel === 'COUNTER') throw _err('COUNTER_TICKET', 'This ticket was sold at the counter.');
+    const { cancelTransitBooking } = require('./transitBookingService');
+    const out = await cancelTransitBooking(prisma, {
+        bookingId: booking.id,
+        cancelledBy: booking.businessProfile.userId,
+        onlyFromStatuses: ['PENDING', 'CONFIRMED'],
+        // Judged after the claim, so a payment made or recorded meanwhile
+        // keeps the seats: throwing undoes the release.
+        beforeCommit: async (tx) => {
+            const now = await tx.transitBooking.findUnique({ where: { id: booking.id }, select: { escrowId: true, metadata: true } });
+            if (now.escrowId) throw _err('PAID_IN_APP', 'This booking is paid in Azaman, not directly.');
+            if (directPaymentOf(now)) throw _err('PAID_DIRECT', 'You recorded a payment for these seats. The owner can cancel the booking.');
+            await audit(tx, {
+                actorId: actorUserId,
+                actorName,
+                action: 'TRANSIT_RESERVATION_RELEASED',
+                targetType: 'TRANSIT_BOOKING',
+                targetId: booking.id,
+                metadata: { bookingRef: booking.bookingRef, businessProfileId, tripId: booking.tripId, from: booking.status, to: 'CANCELLED' },
+                ipAddress,
+            }, { throwOnError: true });
+        },
+    });
+    return { booking: out.booking, released: !out.alreadyCancelled };
 };
 
 /** The operator's unpaid reservations, soonest release first. */
@@ -418,6 +470,6 @@ const warnBeforeRelease = async (prisma, { notify = null, now = Date.now() } = {
 module.exports = {
     LATE_HOLD_MINUTES, MIN_HOLD_MINUTES, MAX_RELEASED_PER_TRIP, WARN_BEFORE_MINUTES, PAID_METHODS, PASSENGER_LINK,
     directPaymentOf, heldUntil, reservationTerms, assertMayReserveTx, shortenHoldsTx,
-    confirmReservation, listReservations,
+    confirmReservation, releaseReservation, listReservations,
     tellOperatorReserved, tellPassengerConfirmed, tellPassengerDeclined, warnBeforeRelease,
 };

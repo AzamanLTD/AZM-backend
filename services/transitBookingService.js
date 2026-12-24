@@ -746,7 +746,9 @@ class TransitCancellationError extends Error {
     }
 }
 
-const cancelTransitBooking = async (prisma, { bookingId, cancelledBy, note, onlyFromStatuses = null, cancelReason = null } = {}) => {
+// `beforeCommit(tx)` runs inside the transaction once the cancellation is won
+// and settled; when it throws, nothing is cancelled.
+const cancelTransitBooking = async (prisma, { bookingId, cancelledBy, note, onlyFromStatuses = null, cancelReason = null, beforeCommit = null } = {}) => {
     if (!bookingId) throw new TransitCancellationError('BAD_REQUEST', 'bookingId is required.', 400);
     // A caller that must only cancel bookings in a narrower state (the 15-min
     // expiry worker: PENDING only) pins it here. Without the pin, a booking
@@ -946,6 +948,8 @@ const cancelTransitBooking = async (prisma, { bookingId, cancelledBy, note, only
                 refund = { outcome: 'NO_FUNDS', escrowStatus: escrow.status };
             }
         }
+
+        if (beforeCommit) await beforeCommit(tx);
 
         return {
             success: true,

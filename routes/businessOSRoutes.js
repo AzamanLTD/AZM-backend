@@ -2511,6 +2511,27 @@ router.post('/transit/reservations/:id/confirm', requirePermission(['transit.cou
     return undefined;
 }));
 
+// POST /api/business-os/transit/reservations/:id/release — unpaid seats go back on sale.
+router.post('/transit/reservations/:id/release', requirePermission(['transit.counter.sell', 'transit.trips.manage']), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const svc = require('../services/transitReservationService');
+    let out;
+    try {
+        out = await svc.releaseReservation(prisma, {
+            bookingId: req.params.id, businessProfileId: await getBusinessProfileId(req), actorUserId: req.user.id,
+            actorName: req.user.username || null, ipAddress: req.ip || null,
+        });
+    } catch (err) { return _counterFail(res, err); }
+    const { id, bookingRef, status, tripId } = out.booking;
+    res.json({ success: true, booking: { id, bookingRef, status, tripId }, released: out.released });
+    if (out.released) {
+        const io = req.app.get('socketio');
+        if (io && out.booking.customerId) io.to(`user_${out.booking.customerId}`).emit('transit_booking_update', { id, bookingRef, status, tripId });
+        await svc.tellPassengerDeclined(prisma, { bookingId: id, notify: req.app.get('notificationService') || null });
+    }
+    return undefined;
+}));
+
 // POST /api/business-os/transit/manifests/board-ticket — the conductor boards
 // a counter ticket by its QR or its booking ref and code. Body { ticket } or
 // { bookingRef, code }, with scannedAt when a phone scanned it offline.

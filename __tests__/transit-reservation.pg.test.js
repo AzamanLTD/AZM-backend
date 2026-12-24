@@ -24,6 +24,10 @@
 //   V8. Wallet pay keeps every gate: second factor and key.
 //   V9. A banned account cannot reserve; an owner cannot reserve on their own
 //       coach.
+//   V10. A fare taken after boarding is recorded, also once the trip ended; it
+//        never moves the passenger back to "confirmed".
+//   V11. Staff with the counter right release unpaid seats, under their own
+//        name; a seat with a recorded payment stays.
 // =============================================================================
 
 const express = require('express');
@@ -335,5 +339,67 @@ run('reserve seats and pay the operator (PostgreSQL)', () => {
         expect(own.status).toBe(409);
         expect(own.body.code).toBe('OWN_TRIP');
         expect(await prisma.transitBooking.count()).toBe(0);
+    });
+
+    test('V10. a fare taken after boarding is recorded', async () => {
+        const { owner, ama, trip } = await seed();
+        const id = (await reserve(ama, trip.id, ['1A'])).body.booking.id;
+        await confirm(owner, id, { paid: false });
+        for (const [status, tripStatus] of [['IN_PROGRESS', 'DEPARTED'], ['COMPLETED', 'COMPLETED']]) {
+            await prisma.transitBooking.update({ where: { id }, data: { status, metadata: { boarding: { method: 'MANUAL' } } } });
+            await prisma.transitTrip.update({ where: { id: trip.id }, data: { status: tripStatus } });
+            const again = await confirm(owner, id, { paid: false });
+            expect(again.status).toBe(409);
+            expect(again.body.code).toBe('NOT_CONFIRMABLE');
+            const paid = await confirm(owner, id, { paid: true, method: 'MOMO' });
+            expect(paid.status).toBe(200);
+            expect(paid.body).toMatchObject({ payment: 'PAID_DIRECT', confirmed: false, paymentRecorded: true, booking: { status } });
+            const b = await bookingOf(id);
+            expect(b.status).toBe(status);
+            expect(b.metadata).toMatchObject({ boarding: { method: 'MANUAL' }, directPayment: { method: 'MOMO', amountGhs: '150.00', by: owner.id } });
+        }
+        await prisma.transitBooking.update({ where: { id }, data: { status: 'NO_SHOW', metadata: {} } });
+        expect((await confirm(owner, id, { paid: true, method: 'CASH' })).status).toBe(409);
+    });
+
+    test('V11. counter staff release unpaid seats, and never paid ones', async () => {
+        const { owner, biz, ama, trip } = await seed();
+        const kofi = await seedUser(prisma, { availableBalance: 0 });
+        const yaw = await seedUser(prisma, { availableBalance: 0 });
+        await prisma.businessEmployee.create({ data: { businessProfileId: biz.id, userId: kofi.id, permissions: ['transit.counter.sell'] } });
+        await prisma.businessEmployee.create({ data: { businessProfileId: biz.id, userId: yaw.id, permissions: ['transit.manifests.view'] } });
+        const release = (user, id) => request(app).post(`/api/business-os/transit/reservations/${id}/release`).set('Authorization', as(user)).send({});
+        const free = async () => (await prisma.transitTrip.findUnique({ where: { id: trip.id } })).availableSeats;
+
+        const first = (await reserve(ama, trip.id, ['1A', '1B'])).body.booking.id;
+        const other = await seedBusiness(prisma, { owner: { availableBalance: 0 } });
+        expect((await release(yaw, first)).status).toBe(403);
+        expect((await release(other.owner, first)).status).toBe(404);
+        expect((await bookingOf(first)).status).toBe('PENDING');
+
+        const gone = await release(kofi, first);
+        expect(gone.status).toBe(200);
+        expect(gone.body).toMatchObject({ released: true, booking: { id: first, status: 'CANCELLED' } });
+        expect(await free()).toBe(8);
+        expect((await noticeFor(ama.id, 'BOOKING_RELEASED')).title).toBe('Seats released');
+        const again = await release(kofi, first);
+        expect(again.body).toMatchObject({ released: false, booking: { status: 'CANCELLED' } });
+        expect(await prisma.auditLog.findMany({ where: { targetId: first } }))
+            .toEqual([expect.objectContaining({ action: 'TRANSIT_RESERVATION_RELEASED', actorId: kofi.id })]);
+        expect(await free()).toBe(8);
+
+        // Kept and never paid: still theirs to release. Paid: not from here.
+        const kept = (await reserve(ama, trip.id, ['2A'])).body.booking.id;
+        await confirm(owner, kept, { paid: false });
+        expect((await release(kofi, kept)).body).toMatchObject({ released: true });
+        const paid = (await reserve(ama, trip.id, ['2B'])).body.booking.id;
+        await confirm(owner, paid, { paid: true, method: 'CASH' });
+        const refused = await release(kofi, paid);
+        expect(refused.status).toBe(409);
+        expect(refused.body.code).toBe('PAID_DIRECT');
+        const b = await bookingOf(paid);
+        expect(b.status).toBe('CONFIRMED');
+        expect(b.seats).toHaveLength(1);
+        expect(await free()).toBe(7);
     });
 });
