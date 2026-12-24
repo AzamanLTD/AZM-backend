@@ -22,6 +22,7 @@ const { findSent, createOnce } = require('./chat/sendOnce');
 const { pushGroupMessage } = require('./chatOfflinePush');
 const { announceGroupActivity } = require('./groupActivityService');
 const { withOwnStars } = require('./messageStarService');
+const { visibleMessage, withCurrentQuotes } = require('./chat/messageView');
 const { evictFromGroupRoom } = require('../src/sockets/groupRoom');
 const { CannotContactError, assertCanContact, hiddenUserIds } = require('./userBlockService');
 const { addTeamBadges } = require('./teamBadgeService');
@@ -491,8 +492,9 @@ class GroupChatService {
             },
         });
         await addTeamBadges(this.prisma, messages.map((m) => m.sender));
+        const own = await withOwnStars(this.prisma, 'group', userId, messages);
         return {
-            messages: await withOwnStars(this.prisma, 'group', userId, messages),
+            messages: await withCurrentQuotes(this.prisma.groupMessage, { groupId }, own.map(visibleMessage)),
             nextCursor: messages.length === take ? messages[messages.length - 1].id : null,
         };
     }
