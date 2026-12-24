@@ -39,6 +39,7 @@ const { ordinaryType, carriesSticker, knownSticker, STICKER_REFUSAL } = require(
 const { createSocketAuthMiddleware } = require('./socketAuth');
 const userBlocks = require('../../services/userBlockService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../../services/chat/sendOnce');
+const { addTeamBadges } = require('../../services/teamBadgeService');
 
 // The HTTP server is shared with Socket.IO, and Node hands every upgrade to
 // both. The stock server answers 400 to a path that is not its own, which broke
@@ -326,6 +327,9 @@ function createWsBridge(server, deps) {
                         acknowledge(message);
                         if (repeated) return;
 
+                        // A business chat shows the business, not its staff.
+                        if (conv.type !== 'BUSINESS') await addTeamBadges(prisma, [message.sender]);
+
                         // Build the message payload for the other participant(s)
                         const msgPayload = {
                             id: message.id,
@@ -333,6 +337,7 @@ function createWsBridge(server, deps) {
                             conversationId,
                             senderId: message.sender?.id || parseInt(userId),
                             senderName: message.sender?.username || 'Unknown',
+                            senderTeamBadge: message.sender?.teamBadge || null,
                             text: message.content,
                             ...(sticker ? { stickerAssetPath: text, stickerIsAnimated: text.endsWith('.json') } : {}),
                             type: message.messageType,

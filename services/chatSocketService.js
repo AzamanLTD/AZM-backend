@@ -8,6 +8,7 @@ const { markGroupRead } = require('./groupReadCursorService');
 const userBlocks = require('./userBlockService');
 const { carriesSticker, checkOrdinaryMessage, STICKER_REFUSAL } = require('./ordinaryChatMessage');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
+const { teamBadgesFor, addTeamBadges } = require('./teamBadgeService');
 
 // The message mirror: copies of trade and personal chat messages. Only an
 // admin holding messages.view joins it (src/sockets/connectionHandler.js).
@@ -133,9 +134,10 @@ class ChatSocketService {
         const { conversation, roomHash } =
           await this.getOrCreatePersonalConversation(userId, otherUserId);
         socket.join(`personal_${roomHash}`);
+        const badges = await teamBadgesFor(this.prisma, conversation.participants.map(p => p.id));
         socket.emit('personal_chat_joined', {
           conversationId: conversation.id, roomHash,
-          participants: conversation.participants.map(p => ({ id: p.id, username: p.username })),
+          participants: conversation.participants.map(p => ({ id: p.id, username: p.username, teamBadge: badges.get(p.id) || null })),
         });
       } catch (e) {
         socket.emit('chat_error', userBlocks.isCannotContact(e) ? userBlocks.socketRefusal() : { reason: 'server_error' });
@@ -197,9 +199,11 @@ class ChatSocketService {
         const acknowledge = (stored) =>
           this._ackMessage(socket, localId, stored.id, `trade_${cleanId}`, stored.createdAt);
         // A repeat is answered on the connection that sent it, nowhere else.
-        const answerRepeat = (stored) => {
+        const answerRepeat = async (stored) => {
           acknowledge(stored);
-          if (!stored.deletedAt) socket.emit('new_trade_message', payloadOf(stored));
+          if (stored.deletedAt) return;
+          await addTeamBadges(this.prisma, [stored.sender]);
+          socket.emit('new_trade_message', payloadOf(stored));
         };
 
         const once = {
@@ -207,7 +211,7 @@ class ChatSocketService {
           include: { sender: { select: { id: true, username: true } } }
         };
         const sent = await findSent(this.prisma.message, once);
-        if (sent) return answerRepeat(sent);
+        if (sent) return await answerRepeat(sent);
 
         const expiresAt = disappearAfterSeconds
           ? new Date(Date.now() + disappearAfterSeconds * 1000)
@@ -232,12 +236,13 @@ class ChatSocketService {
             expiresAt,
           }
         });
-        if (repeated) return answerRepeat(message);
+        if (repeated) return await answerRepeat(message);
 
         // ① Optimistic ACK — sender bubble transitions sending→sent
         acknowledge(message);
 
         // ② Broadcast to room
+        await addTeamBadges(this.prisma, [message.sender]);
         this.emitToRoomAndSpy(`trade_${cleanId}`, 'new_trade_message', payloadOf(message));
 
         // ③ Delivery receipt for recipient

@@ -103,10 +103,10 @@ describe('who can be found', () => {
         const { app } = setup();
         expect(await discover(app, ['0244123456'])).toEqual([{
             azamanId: 'AZM-000000002', displayName: 'Ama', avatar: null,
-            friendshipStatus: null, isFriendRequestSender: false,
+            friendshipStatus: null, isFriendRequestSender: false, teamBadge: null,
         }]);
         expect(await sync(app)).toEqual([
-            { id: 2, azamanId: 'AZM-000000002', username: 'ama', profilePictureUrl: null },
+            { id: 2, azamanId: 'AZM-000000002', username: 'ama', profilePictureUrl: null, teamBadge: null },
         ]);
     });
 

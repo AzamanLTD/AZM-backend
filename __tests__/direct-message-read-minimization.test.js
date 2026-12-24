@@ -122,8 +122,8 @@ describe('reading a direct chat', () => {
         const { editedContent: _a, ...first } = JSON.parse(JSON.stringify(rows[0]));
         const { editedContent: _b, ...second } = JSON.parse(JSON.stringify(rows[1]));
         expect(body.messages).toEqual([
-            { ...first, sender: { id: AMA, username: 'ama', profilePictureUrl: null } },
-            { ...second, sender: { id: AMA, username: 'ama', profilePictureUrl: null } },
+            { ...first, sender: { id: AMA, username: 'ama', profilePictureUrl: null, teamBadge: null } },
+            { ...second, sender: { id: AMA, username: 'ama', profilePictureUrl: null, teamBadge: null } },
         ]);
         expect(reads).toHaveLength(1);
     });

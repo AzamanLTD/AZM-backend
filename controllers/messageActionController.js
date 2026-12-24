@@ -17,6 +17,7 @@ const logger = require('../src/config/logger');
 const { pushDirectMessage, pushGroupMessage } = require('../services/chatOfflinePush');
 const { STICKER_REFUSAL, knownSticker } = require('../services/ordinaryChatMessage');
 const userBlocks = require('../services/userBlockService');
+const { teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
 const { StarsUnavailable, toggleStar, withOwnStars, listStarred } = require('../services/messageStarService');
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -78,6 +79,12 @@ async function authorizeTrade(prisma, messageId, userId) {
     if (!conv) return null;
     if (!conv.participants.some((p) => p.id === userId)) return null;
     return msg;
+}
+
+// Each row names its sender in flat fields; the badge goes beside the name.
+async function withSenderBadges(prisma, rows) {
+    const badges = await teamBadgesFor(prisma, rows.map((r) => r.senderId));
+    return rows.map((r) => ({ ...r, senderTeamBadge: badges.get(r.senderId) || null }));
 }
 
 // ── SEARCH ───────────────────────────────────────────────────────────────
@@ -196,7 +203,7 @@ exports.searchMessages = async (req, res) => {
         results.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 
         // Limit total results
-        return res.json({ success: true, data: results.slice(0, 100) });
+        return res.json({ success: true, data: await withSenderBadges(prisma, results.slice(0, 100)) });
     } catch (err) {
         logger.error({ err }, '[messageActionController] searchMessages failed');
         return res.status(500).json({ success: false, message: 'Search failed' });
@@ -417,7 +424,7 @@ exports.getStarredMessages = async (req, res) => {
         // Sort by date desc
         results.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 
-        return res.json({ success: true, data: results });
+        return res.json({ success: true, data: await withSenderBadges(prisma, results) });
     } catch (err) {
         if (err instanceof StarsUnavailable) {
             return res.status(503).json({ success: false, code: err.code, message: err.message });
@@ -573,6 +580,7 @@ exports.forwardMessage = async (req, res) => {
                 include: FORWARD_SENDER,
             });
 
+            await addTeamBadges(prisma, [forwardedMessage.sender]);
             await announceForward(async () => {
                 // One emit to both rooms: a receiver in both hears it once.
                 if (io) {
@@ -609,6 +617,7 @@ exports.forwardMessage = async (req, res) => {
                 include: FORWARD_SENDER,
             });
 
+            await addTeamBadges(prisma, [forwardedMessage.sender]);
             await announceForward(async () => {
                 if (io) io.to(`group_${toConversationId}`).emit('new_group_message', forwardedMessage);
                 await prisma.groupChat.update({

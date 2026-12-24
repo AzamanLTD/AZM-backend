@@ -1042,6 +1042,8 @@ model User {
   reportsMade         ContentReport[]         @relation("ContentReportReporter")
   reportsReceived     ContentReport[]         @relation("ContentReportTargetUser")
   reportsReviewed     ContentReport[]         @relation("ContentReportReviewer")
+  devBadge            DevBadge?               @relation("DevBadgeHolder")
+  devBadgesGiven      DevBadge[]              @relation("DevBadgeGiver")
 
   @@index([phoneHash])
 }
@@ -4791,6 +4793,21 @@ model UserBlock {
 
   @@unique([blockerId, blockedId])
   @@index([blockedId])
+}
+
+// ── DEV BADGE (2026-12-24) ──────────────────────────────────────────────────
+// The people who show "Dev" beside their name, who gave it and when. It is
+// decoration and grants nothing: no permission check may read it. The Admin
+// badge is worked out from the live account (services/teamBadgeService.js).
+model DevBadge {
+  userId    Int      @id
+  givenById Int?
+  givenAt   DateTime @default(now())
+
+  user    User  @relation("DevBadgeHolder", fields: [userId], references: [id], onDelete: Cascade)
+  givenBy User? @relation("DevBadgeGiver", fields: [givenById], references: [id], onDelete: SetNull)
+
+  @@index([givenById])
 }
 
 enum ContentReportTarget {

@@ -14,6 +14,7 @@ const { mutedUserIds } = require('../services/chatPreferenceService');
 const { checkOrdinaryMessage } = require('../services/ordinaryChatMessage');
 const { withOwnStars } = require('../services/messageStarService');
 const userBlocks = require('../services/userBlockService');
+const { teamBadgeOf, teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
 
 // Phase UI-3 helper: render a one-line preview body for FCM pushes when the
@@ -133,6 +134,7 @@ exports.getMessages = async (req, res) => {
         ]);
 
         // Reverse so messages are in chronological order for the client
+        await addTeamBadges(prisma, [friend, ...messages.map((m) => m.sender)]);
         const own = await withOwnStars(prisma, 'direct', userId, messages.reverse());
         const chronological = await _withCurrentQuotes(
             prisma, friendshipId, own.map(_visibleMessage)
@@ -272,15 +274,17 @@ exports.sendMessage = async (req, res) => {
             createdAt: stored.createdAt
         });
         // A repeated send gets the first message and goes no further.
-        const answerRepeat = (stored) =>
-            res.status(201).json({ success: true, message: payloadOf(_visibleMessage(stored)) });
+        const answerRepeat = async (stored) => {
+            await addTeamBadges(prisma, [stored.sender]);
+            return res.status(201).json({ success: true, message: payloadOf(_visibleMessage(stored)) });
+        };
 
         const once = {
             scope: { friendshipId, senderId: userId }, localId: key.localId,
             include: { sender: { select: { id: true, username: true, profilePictureUrl: true } } }
         };
         const sent = await findSent(prisma.directMessage, once);
-        if (sent) return answerRepeat(sent);
+        if (sent) return await answerRepeat(sent);
 
         if (await userBlocks.isBlockedBetween(prisma, userId, receiverId)) return userBlocks.refuse(res);
 
@@ -318,7 +322,8 @@ exports.sendMessage = async (req, res) => {
                 stickerIsAnimated: stickerIsAnimated === true ? true : null
             }
         });
-        if (repeated) return answerRepeat(message);
+        if (repeated) return await answerRepeat(message);
+        await addTeamBadges(prisma, [message.sender]);
 
         // Update friendship's updatedAt to bubble this chat to top
         await prisma.friendship.update({
@@ -526,6 +531,8 @@ exports.getConversationInfo = async (req, res) => {
             ? friendship.addressee
             : friendship.requester;
 
+        await addTeamBadges(prisma, [friend]);
+
         // Get pending transfer requests in this conversation
         const pendingTransfers = await prisma.peerTransfer.findMany({
             where: {
@@ -687,6 +694,10 @@ exports.getConversations = async (req, res) => {
             return res.status(200).json({ success: true, chats: [] });
         }
 
+        const badges = await teamBadgesFor(
+            prisma, friendships.map(f => (f.requesterId === userId ? f.addresseeId : f.requesterId))
+        );
+
         // For each friendship, get the last message and unread count
         const chatsWithMeta = await Promise.all(
             friendships.map(async (f) => {
@@ -725,6 +736,7 @@ exports.getConversations = async (req, res) => {
                     contactAzamanId: otherUser.username,
                     contactName: nickname || otherUser.username,
                     contactAvatar: otherUser.profilePictureUrl,
+                    teamBadge: badges.get(otherUser.id) || null,
                     lastMessage: lastMsg ? lastMsg.content : null,
                     lastMessageType: lastMsg ? lastMsg.messageType : null,
                     lastMessageTime: lastMsg ? lastMsg.createdAt : null,
@@ -807,7 +819,8 @@ exports.startConversation = async (req, res) => {
             chatId: friendship.id,
             contactId: String(targetUser.id),
             contactName: nickname || targetUser.username,
-            contactAzamanId: targetUser.username
+            contactAzamanId: targetUser.username,
+            teamBadge: await teamBadgeOf(prisma, targetUser.id)
         });
     } catch (error) {
         logger.error({ err: error }, '[startConversation] error');

@@ -18,6 +18,7 @@ const fraudService = require('../services/fraudDetectionService');
 const ledger = require('../services/ledgerService'); // §P.4 authoritative ledger (shadow journalIntegration no longer used on this path)
 const NotificationService = require('../services/notificationService');
 const userBlocks = require('../services/userBlockService');
+const { addTeamBadges } = require('../services/teamBadgeService');
 
 let notificationService;
 function getNotificationService(req) {
@@ -332,6 +333,7 @@ exports.sendFunds = async (req, res) => {
 
         // Real-time chat message
         if (io) {
+            await addTeamBadges(prisma, [result.chatMessage.sender]);
             const msgPayload = {
                 id: result.chatMessage.id,
                 friendshipId,
@@ -517,6 +519,7 @@ exports.requestFunds = async (req, res) => {
 
         // Real-time events
         if (io) {
+            await addTeamBadges(prisma, [chatMessage.sender]);
             const msgPayload = {
                 id: chatMessage.id,
                 friendshipId,
@@ -764,6 +767,7 @@ exports.fulfillTransferRequest = async (req, res) => {
         }
 
         if (io) {
+            await addTeamBadges(prisma, [result.chatMessage.sender]);
             const msgPayload = {
                 id: result.chatMessage.id,
                 friendshipId,
@@ -952,6 +956,7 @@ exports.declineTransferRequest = async (req, res) => {
         });
 
         if (io) {
+            await addTeamBadges(prisma, [chatMessage.sender]);
             const msgPayload = {
                 id: chatMessage.id,
                 friendshipId,

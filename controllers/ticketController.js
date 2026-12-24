@@ -36,6 +36,7 @@ const businessOrderService = require('../services/businessOrderService');
 const bizNotificationService = require('../services/bizNotificationService');
 const { findOrderRefusal, sendOrderRefusal, OrderAvailabilityError } = require('../services/menuAvailabilityService');
 const userBlocks = require('../services/userBlockService');
+const { addTeamBadges } = require('../services/teamBadgeService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
 
 // ── helpers ─────────────────────────────────────────────────────────────────
@@ -73,6 +74,11 @@ async function _verifyTicketParticipant(prisma, ticketId, userId) {
     }
     return { ok: true, ticket };
 }
+
+// A ticket with a business shows the business, not its staff: only a ticket
+// between two friends carries badges.
+const _addSenderBadges = (prisma, ticket, messages) =>
+    ticket.friendshipId ? addTeamBadges(prisma, messages.map((m) => m.sender)) : null;
 
 function _eventCardContent(ticket, eventType) {
     switch (eventType) {
@@ -484,6 +490,7 @@ exports.getTicket = async (req, res) => {
             }
         });
 
+        await _addSenderBadges(prisma, auth.ticket, messages);
         return res.status(200).json({
             success: true,
             ticket: auth.ticket,
@@ -536,6 +543,7 @@ exports.sendTicketMessage = async (req, res) => {
             include: { sender: { select: { id: true, username: true, profilePictureUrl: true } } }
         };
         const sent = await findSent(prisma.ticketMessage, once);
+        if (sent) await _addSenderBadges(prisma, auth.ticket, [sent]);
         if (sent) return res.status(201).json({ success: true, message: sent });
 
         // A ticket between two friends is their chat. A ticket with a business
@@ -588,6 +596,7 @@ exports.sendTicketMessage = async (req, res) => {
                 replyToSenderName: replyToSenderName || null
             }
         });
+        await _addSenderBadges(prisma, auth.ticket, [message]);
         if (repeated) return res.status(201).json({ success: true, message });
 
         // Bump lastActivityAt so the dashboard re-sorts.
