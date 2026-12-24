@@ -7,6 +7,7 @@ const { withOwnStars } = require('../services/messageStarService');
 const { listGroupReads, GroupReadsUnavailable } = require('../services/groupReadCursorService');
 const userBlocks = require('../services/userBlockService');
 const { LOCAL_ID_REFUSAL, readLocalId } = require('../services/chat/sendOnce');
+const { addTeamBadges } = require('../services/teamBadgeService');
 
 const wrap = (fn) => async (req, res) => {
     try { await fn(req, res); }
@@ -257,6 +258,7 @@ exports.getGroupMessagesPaginated = async (req, res) => {
     }
 
     const messages = await prisma.groupMessage.findMany(query);
+    await addTeamBadges(prisma, messages.map((m) => m.sender));
     const nextCursor = messages.length === parseInt(limit) ? messages[messages.length - 1].id : null;
 
     res.json({ success: true, messages: await withOwnStars(prisma, 'group', userId, messages), nextCursor });

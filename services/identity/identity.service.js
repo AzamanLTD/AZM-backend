@@ -18,8 +18,10 @@
 //     beyond returning the matched public profiles.
 //
 // Privacy contract (Requirement 18): the public projection is exactly
-// { azamanId, displayName, avatar } — no User.id, email, balances, raw phone,
-// or KYC fields. Discovery adds only the caller's OWN standing with a match
+// { azamanId, displayName, avatar, teamBadge } — no User.id, email, role,
+// balances, raw phone, or KYC fields. teamBadge is 'ADMIN', 'DEV' or null, the
+// badge everyone sees beside the name (services/teamBadgeService.js); the role
+// behind it is never sent. Discovery adds only the caller's OWN standing with a match
 // (see _standing); the user id and username appear there only for an accepted
 // friend, whom the caller's friend list already names.
 // =============================================================================
@@ -28,6 +30,7 @@ const logger = require('../../src/config/logger');
 const crypto = require('crypto');
 const { hashPhone } = require('./phoneHash');
 const { isBlockedBetween, hiddenUserIds } = require('../userBlockService');
+const { teamBadgeOf, teamBadgesFor } = require('../teamBadgeService');
 
 const AZAMAN_ID_RE = /^AZM-\d{9}$/;
 const MAX_DISCOVER_PHONES = 1000; // hard cap per call (Requirement 4.6)
@@ -83,7 +86,7 @@ class IdentityService {
   /**
    * @param {number} callerId
    * @param {string} azamanId
-   * @returns {Promise<{azamanId, displayName, avatar}>}
+   * @returns {Promise<{azamanId, displayName, avatar, teamBadge}>}
    */
   async lookupByAzamanId(callerId, azamanId) {
     const value = (azamanId || '').trim();
@@ -120,7 +123,7 @@ class IdentityService {
     if (callerId != null && await isBlockedBetween(this.prisma, callerId, user.id)) {
       throw new IdentityError('USER_NOT_FOUND', 'No user with that Azaman ID.', 404);
     }
-    return this._project(user);
+    return this._project(user, await teamBadgeOf(this.prisma, user.id));
   }
 
   // ── Contact discovery ─────────────────────────────────────────────────
@@ -135,7 +138,7 @@ class IdentityService {
    *
    * @param {number} callerId
    * @param {string[]} e164List
-   * @returns {Promise<Array<{azamanId, displayName, avatar,
+   * @returns {Promise<Array<{azamanId, displayName, avatar, teamBadge,
    *   friendshipStatus, isFriendRequestSender, friendshipId?, friend?}>>}
    */
   async discoverByPhones(callerId, e164List) {
@@ -159,11 +162,12 @@ class IdentityService {
       if (h) hashes.add(h);
     }
     const matches = await this.findVisibleByHashes(callerId, Array.from(hashes));
+    const badges = await teamBadgesFor(this.prisma, matches.map(({ user }) => user.id));
     // Only return users who have an azamanId (always true post-backfill).
     return matches
       .filter(({ user }) => user.azamanId)
       .map(({ user, friendship }) => ({
-        ...this._project(user),
+        ...this._project(user, badges.get(user.id)),
         ...this._standing(callerId, user, friendship),
       }));
   }
@@ -252,11 +256,12 @@ class IdentityService {
     };
   }
 
-  _project(user) {
+  _project(user, teamBadge) {
     return {
       azamanId: user.azamanId,
       displayName: user.displayName || user.username,
       avatar: user.profilePictureUrl || null,
+      teamBadge: teamBadge || null,
     };
   }
 }

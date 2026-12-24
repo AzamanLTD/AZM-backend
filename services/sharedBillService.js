@@ -55,6 +55,7 @@ const { commitOperation } = require('../middleware/idempotency');
 const logger = require('../src/config/logger');
 const { lineKitchenStates } = require('./businessOS/kitchenRoutingService');
 const userBlocks = require('./userBlockService');
+const { addTeamBadges } = require('./teamBadgeService');
 
 const SUBJECT_DINE_IN_TAB = 'DINE_IN_TAB';
 const SPLIT_MODES = Object.freeze(['BY_ITEM', 'EVEN', 'CUSTOM']);
@@ -1799,6 +1800,7 @@ async function announceSplitChanged(prisma, io, { changed, people, cancelled }) 
 
 async function announceRequest(prisma, io, outcome) {
     const { message, notify, replaced } = outcome;
+    await addTeamBadges(prisma, [message.sender]);
     const payload = {
         id: message.id,
         friendshipId: message.friendshipId,

@@ -21,6 +21,7 @@ const { pushGroupMessage } = require('./chatOfflinePush');
 const { withOwnStars } = require('./messageStarService');
 const { evictFromGroupRoom } = require('../src/sockets/groupRoom');
 const { CannotContactError, assertCanContact, hiddenUserIds } = require('./userBlockService');
+const { addTeamBadges } = require('./teamBadgeService');
 
 class GroupChatService {
     constructor(prisma, io, notificationService) {
@@ -62,6 +63,8 @@ class GroupChatService {
             },
         });
 
+        await addTeamBadges(this.prisma, group.members.map((m) => m.user));
+
         // System message
         await this._systemMessage(group.id, 'Group created', { kind: 'GROUP_CREATED' });
 
@@ -94,6 +97,7 @@ class GroupChatService {
             },
             orderBy: { updatedAt: 'desc' },
         });
+        await addTeamBadges(this.prisma, groups.flatMap((g) => g.members.map((m) => m.user)));
         // The caller's own mute / archive per group (2026-12-08): one query.
         const preferences = await chatPreferenceService.preferencesFor(
             this.prisma, userId, 'groupId', groups.map((g) => g.id),
@@ -121,6 +125,7 @@ class GroupChatService {
         });
         if (!group) return null;
         if (!group.members.some((m) => m.userId === userId && !m.removedAt)) return null;
+        await addTeamBadges(this.prisma, group.members.map((m) => m.user));
         return group;
     }
 
@@ -282,7 +287,10 @@ class GroupChatService {
             include: { sender: { select: { id: true, username: true, profilePictureUrl: true } } },
         };
         const sent = await findSent(this.prisma.groupMessage, once);
-        if (sent) return sent;
+        if (sent) {
+            await addTeamBadges(this.prisma, [sent.sender]);
+            return sent;
+        }
 
         const data = {
             type: checked.type,
@@ -312,6 +320,7 @@ class GroupChatService {
         }
 
         const { message: msg, repeated } = await createOnce(this.prisma.groupMessage, { ...once, data });
+        await addTeamBadges(this.prisma, [msg.sender]);
         if (repeated) return msg;
 
         // Update group updatedAt for ordering
@@ -350,6 +359,7 @@ class GroupChatService {
                 sender: { select: { id: true, username: true, profilePictureUrl: true } },
             },
         });
+        await addTeamBadges(this.prisma, messages.map((m) => m.sender));
         return {
             messages: await withOwnStars(this.prisma, 'group', userId, messages),
             nextCursor: messages.length === take ? messages[messages.length - 1].id : null,

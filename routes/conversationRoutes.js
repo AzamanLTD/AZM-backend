@@ -33,6 +33,7 @@ const { carriesSticker, STICKER_REFUSAL } = require('../services/ordinaryChatMes
 const { ConversationMoneyService } = require('../services/conversationMoneyService');
 const userBlocks = require('../services/userBlockService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
+const { addTeamBadges } = require('../services/teamBadgeService');
 const { requireKyc } = require('../middleware/requireKyc');
 const { require2FA } = require('../middleware/require2FA');
 
@@ -85,6 +86,7 @@ function _formatMessage(msg, ticket) {
         conversationId: msg.conversationId,
         senderId: msg.sender?.id || msg.senderId,
         senderName: msg.sender?.username || 'Unknown',
+        senderTeamBadge: msg.sender?.teamBadge || null,
         text: msg.content,
         type: msg.messageType,
         status: ticket?.status || msg.status || 'sent',
@@ -107,6 +109,10 @@ function _formatMessage(msg, ticket) {
             : null,
     };
 }
+
+// A business chat shows the business, not its staff, so it carries no badge.
+const _addSenderBadges = (prisma, conv, messages) =>
+    conv.type === 'BUSINESS' ? null : addTeamBadges(prisma, messages.map((m) => m.sender));
 
 const _getService = (req) => new ConversationMoneyService({
     prisma: req.app.get('prisma'),
@@ -140,6 +146,8 @@ router.get('/:conversationId/messages', protect, async (req, res) => {
             }),
             prisma.message.count({ where: { conversationId } })
         ]);
+
+        await _addSenderBadges(prisma, check.conv, messages);
 
         // Enrich financial messages with their durable structured tickets.
         const tickets = await prisma.conversationMoneyTicket.findMany({
@@ -185,6 +193,7 @@ router.post('/:conversationId/messages', protectActive, moneySendGate, async (re
             include: { sender: { select: { id: true, username: true } } }
         };
         const sent = isMessage ? await findSent(prisma.message, once) : null;
+        if (sent) await _addSenderBadges(prisma, conv, [sent]);
         if (sent) return res.status(201).json({ success: true, data: _formatMessage(sent) });
 
         // A plain or encrypted message does not pass a block. Money is checked
@@ -256,6 +265,7 @@ router.post('/:conversationId/messages', protectActive, moneySendGate, async (re
                     e2eeEnvelope: envelope,
                 }
             });
+            await _addSenderBadges(prisma, conv, [message]);
             if (repeated) return res.status(201).json({ success: true, data: _formatMessage(message) });
 
             const io = req.app.get('socketio');
@@ -286,6 +296,7 @@ router.post('/:conversationId/messages', protectActive, moneySendGate, async (re
                     replyToId: replyTo || null,
                 }
             });
+            await _addSenderBadges(prisma, conv, [message]);
             if (repeated) return res.status(201).json({ success: true, data: _formatMessage(message) });
 
             const io = req.app.get('socketio');
@@ -320,6 +331,7 @@ router.post('/:conversationId/messages', protectActive, moneySendGate, async (re
             clientRequestId: req.body.clientRequestId,
         });
 
+        await _addSenderBadges(prisma, conv, [result.message]);
         res.status(201).json({ success: true, data: _formatMessage(result.message, result.ticket) });
     } catch (err) {
         if (userBlocks.isCannotContact(err)) return userBlocks.refuse(res);
@@ -350,6 +362,7 @@ const _action = (fn) => async (req, res) => {
             reason: req.body?.reason,
         });
 
+        await _addSenderBadges(prisma, check.conv, [result.message]);
         res.json({ success: true, data: _formatMessage(result.message, result.ticket) });
     } catch (err) {
         logger.error({ err }, `[conversationRoutes] ${fn.name} error`);

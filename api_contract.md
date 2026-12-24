@@ -705,6 +705,35 @@ context, only from conversations they can still read. 503 as above.
 
 ---
 
+## Team badges — `teamBadge`
+
+The mark beside the name of someone from the Azaman team. The value is
+`"ADMIN"`, `"DEV"` or `null`; an app treats a missing or unknown value as
+`null` and shows nothing.
+
+- `ADMIN`: an Azaman admin. It follows the account's role and cannot be set.
+- `DEV`: a developer an admin has given the badge to (see `/admin/dev-badges`).
+  Someone who is both shows `ADMIN`.
+- A suspended or closed account shows `null`.
+- It is decoration. It grants nothing, and nothing may read it to decide what a
+  person can do. It is not a group's own `ADMIN` member role.
+- If it cannot be read, the answer still comes, with `null`.
+
+Where it is sent:
+
+- `teamBadge` on the person: the friends list, friend requests (and their live
+  events), people search, the chat list, chat start, chat header, chat info and
+  profile, public profile, message senders, groups (members, join requests and
+  message senders), `GET /users/lookup/:azamanId`, `POST /users/discover`,
+  `GET /contacts/recent`, `POST /contacts/sync` and `GET /blocks`.
+- `senderTeamBadge` on a message that names its sender in flat fields
+  (`senderUsername` or `senderName`): the live copies sent by the socket
+  events, message search, starred messages and `/conversations`.
+
+A chat with a business shows the business, so its staff carry no badge.
+
+---
+
 ## Friends — `/friends`  *(social CRUD + 1:1 DM + peer transfer)*
 
 > **Path note:** the 1:1 direct-message routes live under `/api/friends/chat/*`,
@@ -866,7 +895,7 @@ socket event carries the same `code` and `message`.
   blocked person does directly to them.
 
 #### `GET /blocks` (auth, read-only)
-`{ success, blocks: [{ user: { id, username, displayName, profilePictureUrl }, blockedAt }] }`,
+`{ success, blocks: [{ user: { id, username, displayName, profilePictureUrl, teamBadge }, blockedAt }] }`,
 newest first. Only the caller's own blocks.
 
 #### `POST /blocks` (auth)
@@ -1383,6 +1412,29 @@ the one there. The change and its audit row are saved together. `409
 REPORT_CHANGED` when someone else changed it first, or when reopening a report
 whose reporter has a newer unfinished one. It only records the decision:
 restricting the person or removing the content uses the existing actions.
+
+### `GET /admin/dev-badges` (admin, `users.role_change`)
+`{ success, devs: [{ user, givenBy, givenAt, teamBadge }], admins: [{ user, teamBadge }] }`.
+`user` is `{ id, azamanId, username, displayName, profilePictureUrl }`; `givenBy`
+is `{ id, username, displayName }`, or `null` once that account is gone.
+`teamBadge` is what people see now: `null` for a developer whose account is
+suspended or closed. `admins` have their badge from their role.
+
+### `POST /admin/dev-badges/find` (admin, `users.role_change`)
+Body: `{ email }` or `{ azamanId }`, one of them. Returns
+`{ success, person, hasDevBadge }` and changes nothing. An email typed at sign-up
+is not proof of who someone is, so show this person before giving the badge.
+`404 ACCOUNT_NOT_FOUND` when nobody has joined with it, `400` for a bad body.
+
+### `POST /admin/dev-badges` (admin, `users.role_change`)
+Same body. Gives the Dev badge: `201` with `{ success, dev, given: true }`, or
+`200` with `given: false` when the person already has it, which changes nothing.
+`404 ACCOUNT_NOT_FOUND` as above; `409 ACCOUNT_NOT_ACTIVE` for a suspended
+account. Recorded in the audit log. It changes no role and no permission.
+
+### `DELETE /admin/dev-badges/:userId` (admin, `users.role_change`)
+Returns `{ success, removed }`; `removed` is `false` when there was no badge.
+Recorded in the audit log when a badge was removed.
 
 ### `POST /war-room/corporate-purchase` (admin)
 Body: `{ usdcAmount, fiatSentTotal, discountRate, actualMarketRate, screenshotUrl?, purchaseMethod? }`.

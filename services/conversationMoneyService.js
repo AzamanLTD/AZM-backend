@@ -46,6 +46,7 @@ const { Prisma } = require('@prisma/client');
 const crypto = require('crypto');
 const ledger = require('../services/ledgerService');
 const { assertCanContact } = require('./userBlockService');
+const { addTeamBadges } = require('./teamBadgeService');
 
 const fail = (status, code, message) => {
     const err = new Error(message);
@@ -236,6 +237,7 @@ class ConversationMoneyService {
         await this.emitBalanceUpdate(userId);
         await this.emitBalanceUpdate(receiverId);
 
+        await addTeamBadges(this.prisma, [result.message.sender]);
         if (this.io) {
             this.io.to(`personal_${_roomHash(userId, receiverId)}`)
                 .emit('new_personal_message', this._formatMessage(result.message, result.ticket));
@@ -370,6 +372,7 @@ class ConversationMoneyService {
             content: `🤑 Requested ${amt.toFixed(2)} ${asset}${note ? ` — "${note}"` : ''}`,
         });
 
+        await addTeamBadges(this.prisma, [result.message.sender]);
         if (this.io) {
             this.io.to(`personal_${_roomHash(userId, other.id)}`)
                 .emit('new_personal_message', this._formatMessage(result.message, result.ticket));
@@ -643,6 +646,7 @@ class ConversationMoneyService {
         await this.emitBalanceUpdate(userId);
         await this.emitBalanceUpdate(outcome.ticket.requesterId);
 
+        await addTeamBadges(this.prisma, [outcome.message.sender]);
         if (this.io) {
             this.io.to(`personal_${_roomHash(userId, outcome.ticket.requesterId)}`)
                 .emit('new_personal_message', this._formatMessage(outcome.message, outcome.ticket));
@@ -698,6 +702,7 @@ class ConversationMoneyService {
 
         if (outcome.replayTicket) return this._outcomeMessage(outcome.replayTicket.id, 'declined');
 
+        await addTeamBadges(this.prisma, [outcome.message.sender]);
         if (this.io) {
             this.io.to(`personal_${_roomHash(userId, outcome.ticket.requesterId)}`)
                 .emit('new_personal_message', this._formatMessage(outcome.message, outcome.ticket));
@@ -787,6 +792,7 @@ class ConversationMoneyService {
 
         await this.emitBalanceUpdate(userId);
 
+        await addTeamBadges(this.prisma, [outcome.message.sender]);
         if (this.io) {
             this.io.to(`personal_${_roomHash(userId, outcome.ticket.counterpartyId)}`)
                 .emit('new_personal_message', this._formatMessage(outcome.message, outcome.ticket));
@@ -868,6 +874,7 @@ class ConversationMoneyService {
 
         await this.emitBalanceUpdate(outcome.ticket.counterpartyId);
 
+        await addTeamBadges(this.prisma, [outcome.message.sender]);
         if (this.io) {
             this.io.to(`personal_${_roomHash(userId, outcome.ticket.counterpartyId)}`)
                 .emit('new_personal_message', this._formatMessage(outcome.message, outcome.ticket));
@@ -930,6 +937,7 @@ class ConversationMoneyService {
 
         if (outcome.replayTicket) return this._outcomeMessage(outcome.replayTicket.id, 'disputed');
 
+        await addTeamBadges(this.prisma, [outcome.message.sender]);
         if (this.io) {
             const otherId = outcome.ticket.requesterId === userId ? outcome.ticket.counterpartyId : outcome.ticket.requesterId;
             this.io.to(`personal_${_roomHash(userId, otherId)}`)
@@ -955,6 +963,7 @@ class ConversationMoneyService {
             conversationId: msg.conversationId,
             senderId: msg.sender?.id || msg.senderId,
             senderName: msg.sender?.username || 'Unknown',
+            senderTeamBadge: msg.sender?.teamBadge || null,
             text: msg.content,
             type: msg.messageType,
             status: ticket?.status || msg.status || 'sent',

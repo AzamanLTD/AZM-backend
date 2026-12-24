@@ -521,7 +521,7 @@ describe('what a block leaves alone', () => {
         expect(body).toEqual({
             success: true,
             blocks: [[ESI, 'esi', 2], [KOJO, 'kojo', 0]].map(([id, username, i]) => ({
-                user: { id, username, displayName: null, profilePictureUrl: null }, blockedAt: new Date(PAST.getTime() + i).toISOString(),
+                user: { id, username, displayName: null, profilePictureUrl: null, teamBadge: null }, blockedAt: new Date(PAST.getTime() + i).toISOString(),
             })),
         });
     });

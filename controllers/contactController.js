@@ -1,6 +1,7 @@
 const logger = require('../src/config/logger');
 const { shareLink } = require('../src/config/shareLinks');
 const { IdentityService } = require('../services/identity/identity.service');
+const { teamBadgesFor } = require('../services/teamBadgeService');
 const { inviteCodeOf } = require('../services/onboarding/referralService');
  
 // POST /api/contacts/sync
@@ -16,8 +17,10 @@ exports.syncContacts = async (req, res) => {
             return res.status(400).json({ success: false, message: 'hashedPhones array required' });
         }
         const visible = await new IdentityService(prisma).findVisibleByHashes(req.user.id, hashedPhones);
+        const badges = await teamBadgesFor(prisma, visible.map(({ user }) => user.id));
         const matches = visible.map(({ user }) => ({
             id: user.id, azamanId: user.azamanId, username: user.username, profilePictureUrl: user.profilePictureUrl,
+            teamBadge: badges.get(user.id) || null,
         }));
         res.json({ success: true, matches });
     } catch (err) {
@@ -41,9 +44,11 @@ exports.getRecent = async (req, res) => {
                 addressee: { select: { id: true, username: true, profilePictureUrl: true } },
             },
         });
+        const otherOf = f => (f.requesterId === userId ? f.addressee : f.requester);
+        const badges = await teamBadgesFor(prisma, friendships.map(f => otherOf(f).id));
         const recent = friendships.map(f => {
-            const other = f.requesterId === userId ? f.addressee : f.requester;
-            return { friendshipId: f.id, userId: other.id, username: other.username, profilePictureUrl: other.profilePictureUrl, updatedAt: f.updatedAt };
+            const other = otherOf(f);
+            return { friendshipId: f.id, userId: other.id, username: other.username, profilePictureUrl: other.profilePictureUrl, teamBadge: badges.get(other.id) || null, updatedAt: f.updatedAt };
         });
         res.json({ success: true, recent });
     } catch (err) {

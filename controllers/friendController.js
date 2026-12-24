@@ -12,6 +12,7 @@ const NotificationService = require('../services/notificationService');
 const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 const chatPreferenceService = require('../services/chatPreferenceService');
 const userBlocks = require('../services/userBlockService');
+const { teamBadgeOf, teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
 
 // A block counts from the moment it is made, so it is read from the primary.
 const primary = (req) => req.app.get('prisma') || getReadPrisma(req.app);
@@ -147,8 +148,10 @@ exports.searchUsers = async (req, res) => {
             });
         });
 
+        const badges = await teamBadgesFor(prisma, resultIds);
         const enrichedResults = resultUsers.map(u => ({
             ...u,
+            teamBadge: badges.get(u.id) || null,
             friendshipStatus: friendshipMap.get(u.id)?.status || null,
             isFriendRequestSender: friendshipMap.get(u.id)?.isSender || false
         }));
@@ -255,6 +258,8 @@ exports.sendFriendRequest = async (req, res) => {
                     }
                 });
 
+                await addTeamBadges(prisma, [updated.requester]);
+
                 // Send notification
                 await getNotificationService(req).sendNotification({
                     userId: targetId,
@@ -305,6 +310,8 @@ exports.sendFriendRequest = async (req, res) => {
                 addressee: { select: { id: true, username: true, profilePictureUrl: true } }
             }
         });
+
+        await addTeamBadges(prisma, [friendship.requester, friendship.addressee]);
 
         // Send notification to addressee
         await getNotificationService(req).sendNotification({
@@ -388,6 +395,8 @@ exports.getPendingRequests = async (req, res) => {
             prisma.friendship.count({ where: waiting })
         ]);
 
+        await addTeamBadges(prisma, requests.map(r => r.requester));
+
         // Enrich with isVerified flag
         const enriched = requests.map(r => ({
             ...r,
@@ -441,6 +450,7 @@ exports.getSentRequests = async (req, res) => {
             },
             orderBy: { createdAt: 'desc' }
         });
+        await addTeamBadges(prisma, requests.map(r => r.addressee));
 
         return res.status(200).json({
             success: true,
@@ -499,6 +509,8 @@ exports.acceptFriendRequest = async (req, res) => {
             }
         });
 
+        await addTeamBadges(prisma, [updated.requester, updated.addressee]);
+
         // Notify the requester that their request was accepted
         await getNotificationService(req).sendNotification({
             userId: friendship.requesterId,
@@ -517,7 +529,7 @@ exports.acceptFriendRequest = async (req, res) => {
         if (io) {
             io.to(`user_${friendship.requesterId}`).emit('friend_request_accepted', {
                 friendshipId: friendship.id,
-                friend: friendship.addressee
+                friend: updated.addressee
             });
         }
 
@@ -689,11 +701,16 @@ exports.getFriends = async (req, res) => {
                 primary(req), userId, friendships.map(f => (f.requesterId === userId ? f.addresseeId : f.requesterId))
             );
 
-            const [latestMessages, unreadCounts, preferences, blockedByMe] = await Promise.all([
+            const badgesPromise = teamBadgesFor(
+                prisma, friendships.map(f => (f.requesterId === userId ? f.addresseeId : f.requesterId))
+            );
+
+            const [latestMessages, unreadCounts, preferences, blockedByMe, badges] = await Promise.all([
                 latestMessagesPromise,
                 unreadCountsPromise,
                 preferencesPromise,
-                blockedPromise
+                blockedPromise,
+                badgesPromise
             ]);
 
             const latestByFriendship = new Map(latestMessages.map(m => [m.friendshipId, m]));
@@ -789,6 +806,7 @@ exports.getFriends = async (req, res) => {
                         id: friend.id,
                         username: friend.username,
                         profilePictureUrl: friend.profilePictureUrl,
+                        teamBadge: badges.get(friend.id) || null,
                         tradesCompleted: friend.tradesCompleted,
                         completionRate: friend.completionRate,
                         // kycStatus retained for FE consumers that distinguish
@@ -921,6 +939,7 @@ exports.getFriendProfile = async (req, res) => {
                 id: user.id,
                 username: user.username,
                 profilePictureUrl: user.profilePictureUrl,
+                teamBadge: await teamBadgeOf(prisma, user.id),
                 tradesCompleted: user.tradesCompleted,
                 completionRate: user.completionRate,
                 positiveReviews: user.positiveReviews,

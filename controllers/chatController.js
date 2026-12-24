@@ -12,6 +12,7 @@ const logger = require('../src/config/logger');
 const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 const { withOwnStars } = require('../services/messageStarService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
+const { addTeamBadges } = require('../services/teamBadgeService');
 
 // ── Helper ───────────────────────────────────────────────────────────────────
 
@@ -94,6 +95,7 @@ exports.sendMessage = async (req, res) => {
             include: { sender: { select: { id: true, username: true, role: true } } }
         };
         const sent = await findSent(prisma.message, once);
+        if (sent) await addTeamBadges(prisma, [sent.sender]);
         if (sent) return res.status(201).json({ success: true, message: sent });
 
         const { message, repeated } = await createOnce(prisma.message, {
@@ -104,6 +106,7 @@ exports.sendMessage = async (req, res) => {
                 content:        text.trim()
             }
         });
+        await addTeamBadges(prisma, [message.sender]);
         if (repeated) return res.status(201).json({ success: true, message });
 
         io.to(`trade_${trade.id}`).emit('new_message', {
@@ -170,6 +173,7 @@ exports.sendImageMessage = async (req, res) => {
             include: { sender: { select: { id: true, username: true, role: true } } }
         });
 
+        await addTeamBadges(prisma, [message.sender]);
         io.to(`trade_${trade.id}`).emit('new_message', {
             id:          message.id,
             sender:      message.sender,
@@ -254,6 +258,7 @@ exports.getChatHistory = async (req, res) => {
                 orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
                 include: { sender: { select: { id: true, username: true, role: true } } }
             });
+            await addTeamBadges(prisma, messages.map((m) => m.sender));
             return res.status(200).json({ success: true, messages: await withOwnStars(prisma, 'trade', req.user.id, messages) });
         }
 
@@ -266,6 +271,7 @@ exports.getChatHistory = async (req, res) => {
             ...(cursor ? { cursor: { id: String(cursor) }, skip: 1 } : {})
         }), take);
 
+        await addTeamBadges(prisma, messages.map((m) => m.sender));
         const envelope = buildPageEnvelope(messages, take, mode, page, undefined, { more });
 
         return res.status(200).json({
