@@ -1,5 +1,6 @@
 const logger = require('../src/config/logger');
 const { buildBalanceValuation } = require('../src/services/balanceValuationService');
+const { inviteCodeOf } = require('../services/onboarding/referralService');
 const { parseOnboardingAnswers, answersFromRow } = require('../services/onboarding/onboardingAnswers');
 
 // What the onboarding routes read back from the saved row.
@@ -131,6 +132,9 @@ exports.getProfile = async (req, res) => {
             success: true,
             data: {
                 ...user,
+                // What the member shares to invite people; null until they
+                // have picked a username.
+                inviteCode: inviteCodeOf(user),
                 rating,
                 totalReviews,
                 totalBalance: user.availableBalance.plus(user.vendorUnallocatedBalance),

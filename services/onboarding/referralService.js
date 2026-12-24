@@ -7,7 +7,11 @@
 // referralAppliedAt). It pays nothing.
 //
 // RULES
-//  - A code is an influencerCode, matched in any letter case.
+//  - Everyone can invite: a member's code is their username. A code issued by
+//    the company (influencerCode) comes first. Either is matched in any letter
+//    case. Only an issued code is stored in referredByCode, because fee
+//    profiles and commissions read that field; an ordinary invite records who
+//    invited (referredByUserId) and nothing that moves money.
 //  - One code per account, applied once: a second code is refused.
 //  - A code may be added until referralApplyWindowDays (admin-settable, default
 //    7) after sign-up.
@@ -33,21 +37,46 @@
 //    today) and a per-IP daily cap on new accounts using a code.
 // =============================================================================
 
+const { isAutomaticHandle } = require('../accountNames');
+const { validateHandle } = require('./handlePolicy');
+
 const DEFAULT_WINDOW_DAYS = 7;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const CODE_RE = /^[A-Za-z0-9]{4,16}$/;
+const OWNER_SELECT = { id: true, influencerCode: true, username: true, phoneHash: true, phoneNumber: true, isDeleted: true };
 
 const normalizeCode = (raw) => (typeof raw === 'string' ? raw.trim().replace(/\s+/g, '') : '');
 
-async function findCodeOwner(prisma, code) {
-    if (!CODE_RE.test(code)) return null;
-    const owner = await prisma.user.findFirst({
-        where: { influencerCode: { equals: code, mode: 'insensitive' } },
-        select: { id: true, influencerCode: true, username: true, phoneHash: true, phoneNumber: true, isDeleted: true },
-    });
-    if (!owner || !owner.influencerCode || owner.isDeleted) return null;
-    return owner;
+/** The code a member hands out, or null until they have picked a username. */
+function inviteCodeOf({ influencerCode, username }) {
+    if (typeof influencerCode === 'string' && CODE_RE.test(influencerCode)) return influencerCode;
+    return validateHandle(username).ok && !isAutomaticHandle(username) ? username : null;
 }
+
+/** @returns the code's owner with the `code` in its own spelling, or null. */
+async function findCodeOwner(prisma, code) {
+    if (CODE_RE.test(code)) {
+        const owner = await prisma.user.findFirst({
+            where: { influencerCode: { equals: code, mode: 'insensitive' } },
+            select: OWNER_SELECT,
+        });
+        if (owner && owner.influencerCode) return owner.isDeleted ? null : { ...owner, code: owner.influencerCode };
+    }
+    if (!validateHandle(code).ok || isAutomaticHandle(code)) return null;
+    const member = await prisma.user.findFirst({
+        where: { username: { equals: code, mode: 'insensitive' } },
+        select: OWNER_SELECT,
+    });
+    if (!member || !member.username || member.isDeleted) return null;
+    return { ...member, code: member.influencerCode || member.username };
+}
+
+/** What to store on the account that was invited. */
+const linkTo = (owner, now) => ({
+    ...(owner.influencerCode ? { referredByCode: owner.influencerCode } : {}),
+    referredByUserId: owner.id,
+    referralAppliedAt: now,
+});
 
 /**
  * The abuse checks, in one place so a new signal is one more line here.
@@ -94,8 +123,8 @@ async function referralForNewAccount(prisma, rawCode, { phoneNumber = null, now 
         return { data: {}, referral: { code: sent, applied: false, reason: 'CODE_NOT_USABLE' } };
     }
     return {
-        data: { referredByCode: owner.influencerCode, referredByUserId: owner.id, referralAppliedAt: now },
-        referral: { code: owner.influencerCode, applied: true },
+        data: linkTo(owner, now),
+        referral: { code: owner.code, applied: true },
     };
 }
 
@@ -125,10 +154,10 @@ async function applyCodeToAccount(prisma, userId, rawCode, { now = new Date() } 
     // updateMany with the empty-code guard so two quick taps cannot link twice.
     const done = await prisma.user.updateMany({
         where: { id: me.id, referredByCode: null, referredByUserId: null },
-        data: { referredByCode: owner.influencerCode, referredByUserId: owner.id, referralAppliedAt: now },
+        data: linkTo(owner, now),
     });
     if (!done || done.count !== 1) return { ok: false, status: 409, reason: 'ALREADY_HAS_CODE' };
-    return { ok: true, code: owner.influencerCode, referrer: { username: owner.username }, appliedAt: now };
+    return { ok: true, code: owner.code, referrer: { username: owner.username }, appliedAt: now };
 }
 
-module.exports = { DEFAULT_WINDOW_DAYS, CODE_RE, normalizeCode, findCodeOwner, abuseReason, referralForNewAccount, applyCodeToAccount };
+module.exports = { DEFAULT_WINDOW_DAYS, CODE_RE, normalizeCode, inviteCodeOf, findCodeOwner, abuseReason, referralForNewAccount, applyCodeToAccount };

@@ -119,6 +119,7 @@ exports.ssoLogin = async (req, res) => {
         }
         const email = decodedToken.email || '';
         const { automaticHandle, accountName } = require('../services/accountNames');
+        const { referralForNewAccount } = require('../services/onboarding/referralService');
         const name = decodedToken.name || decodedToken.displayName || '';
         const picture = decodedToken.picture || decodedToken.photoURL || null;
 
@@ -194,8 +195,8 @@ exports.ssoLogin = async (req, res) => {
         }
 
         let isNewUser = false;
-        // The referral code counts only when an influencer holds it (any
-        // letter case), and only for a NEW account. The answer says what
+        // The referral code counts only when someone holds it (any letter
+        // case), and only for a NEW account. The answer says what
         // happened, so the app never claims a code it did not apply.
         const sentCode = typeof referredByCode === 'string' ? referredByCode.trim().slice(0, 64) : '';
         let referral = null;
@@ -225,21 +226,10 @@ exports.ssoLogin = async (req, res) => {
                 createData.appleId = firebaseUid;
             }
 
-            // Apply the referral code only when it is a real influencer's.
-            if (sentCode) {
-                const influencer = await prisma.user.findFirst({
-                    where: { influencerCode: { equals: sentCode, mode: 'insensitive' } },
-                    select: { id: true, influencerCode: true },
-                });
-                if (influencer && influencer.influencerCode) {
-                    createData.referredByCode = influencer.influencerCode;
-                    createData.referredByUserId = influencer.id;
-                    createData.referralAppliedAt = new Date();
-                    referral = { code: influencer.influencerCode, applied: true };
-                } else {
-                    referral = { code: sentCode, applied: false, reason: 'UNKNOWN_CODE' };
-                }
-            }
+            // The same rules as the email sign-up.
+            const invited = await referralForNewAccount(prisma, sentCode);
+            Object.assign(createData, invited.data);
+            referral = invited.referral;
 
             user = await prisma.user.create({ data: createData });
         } else {

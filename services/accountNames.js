@@ -6,6 +6,9 @@ function automaticHandle() {
     return 'member_' + randomBytes(6).toString('hex');
 }
 
+// The member has not picked a username yet.
+const isAutomaticHandle = (handle) => /^member_[0-9a-f]{12}$/.test(handle);
+
 function accountName(providerName, email) {
     const name = typeof providerName === 'string' ? providerName.trim().replace(/\s+/g, ' ') : '';
     if (name && !name.includes('@')) return name.slice(0, 50).replace(/[\uD800-\uDBFF]$/, '');
@@ -16,4 +19,4 @@ function accountName(providerName, email) {
     return words.map(word => word[0].toUpperCase() + word.slice(1)).join(' ');
 }
 
-module.exports = { automaticHandle, accountName };
+module.exports = { automaticHandle, isAutomaticHandle, accountName };

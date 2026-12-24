@@ -1,5 +1,6 @@
 const logger = require('../src/config/logger');
 const { IdentityService } = require('../services/identity/identity.service');
+const { inviteCodeOf } = require('../services/onboarding/referralService');
  
 // POST /api/contacts/sync
 // Body: { hashedPhones: string[] } -- client computes SHA-256 BEFORE sending;
@@ -53,11 +54,10 @@ exports.getRecent = async (req, res) => {
 exports.getInviteLink = async (req, res) => {
     try {
         const person = await req.app.get('prisma').user.findUnique({
-            where: { id: req.user.id }, select: { influencerCode: true },
+            where: { id: req.user.id }, select: { influencerCode: true, username: true },
         });
-        const code = person?.influencerCode;
-        const link = typeof code === 'string' && /^[a-zA-Z0-9]{4,16}$/.test(code)
-            ? 'https://azaman.me/invite/' + code : '';
+        const code = person ? inviteCodeOf(person) : null;
+        const link = code ? 'https://azaman.me/invite/' + code : '';
         res.json({ success: true, link });
     } catch (err) {
         res.status(500).json({ success: false, message: 'Failed to build invite link' });
