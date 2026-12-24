@@ -65,7 +65,7 @@ describe('order tracking controller payload validation', () => {
             orderTracking,
         };
         const io = { to: jest.fn().mockReturnThis(), emit: jest.fn() };
-        const notificationService = { sendToUser: jest.fn().mockResolvedValue(undefined) };
+        const notificationService = { sendNotification: jest.fn().mockResolvedValue(undefined) };
         const prisma = {
             $transaction: jest.fn((callback) => callback(tx)),
             businessOrder: { findUnique: jest.fn().mockResolvedValue({ businessProfileId: 'biz-1', customerId: 'customer-1', orderRef: 'ORD-1' }) },
@@ -85,9 +85,12 @@ describe('order tracking controller payload validation', () => {
 
         const updateCall = tx.orderTracking.update.mock.calls[0][0];
         expect(updateCall.data.timeline[0].status).toBe('DELIVERED');
-        expect(notificationService.sendToUser).toHaveBeenCalledWith('customer-1', expect.objectContaining({
-            title: 'Order ORD-1 — DELIVERED',
-            data: { orderId: 'order-1', status: 'DELIVERED' },
+        expect(notificationService.sendNotification).toHaveBeenCalledTimes(1);
+        expect(notificationService.sendNotification).toHaveBeenCalledWith(expect.objectContaining({
+            userId: 'customer-1',
+            title: 'Order ORD-1',
+            body: 'left at reception',
+            actionPayload: expect.objectContaining({ orderId: 'order-1', status: 'DELIVERED' }),
         }));
         expect(io.emit).toHaveBeenCalledWith('order:status', expect.objectContaining({ status: 'DELIVERED' }));
     });

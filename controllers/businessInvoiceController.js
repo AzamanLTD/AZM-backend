@@ -338,7 +338,7 @@ exports.createReview = async (req, res) => {
     const review = await reviewSvc.createReview(prisma, {
       businessProfileId, locationId, reviewerId: req.user.id,
       rating, comment, sourceType, orderId, invoiceId,
-    });
+    }, { notificationService: req.app.get('notificationService') });
     return res.status(201).json({ success: true, review });
   } catch (err) { return _err(res, err); }
 };

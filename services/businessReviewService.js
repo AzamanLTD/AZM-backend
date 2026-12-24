@@ -20,7 +20,7 @@ const REVIEWABLE_SOURCES_PER_KIND = 20;
 // ── createReview ───────────────────────────────────────────────────────────
 const createReview = async (prisma, {
   businessProfileId, locationId, reviewerId, rating, comment, sourceType, orderId, invoiceId
-}) => {
+}, { notificationService = null } = {}) => {
   if (orderId != null && invoiceId != null) {
     throw new Error('Choose one order or one invoice for a review.');
   }
@@ -127,7 +127,7 @@ const createReview = async (prisma, {
           // business NEVER received a review notification. The event type
           // rides inside actionPayload (the model's Json column) and the
           // category uses a real enum value (transit-reminder precedent #270).
-          await prisma.notification.create({
+          const record = await prisma.notification.create({
               data: {
                   userId: business.userId,
                   category: 'STOREFRONT',
@@ -142,6 +142,7 @@ const createReview = async (prisma, {
                   },
               }
           });
+          await notificationService?.announce(record);
       }
   } catch (e) {}
 

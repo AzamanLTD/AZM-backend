@@ -18,6 +18,15 @@ const wrap = (fn) => async (req, res) => {
     }
 };
 
+// What the customer reads when the business adds no note of its own.
+const TRACKING_NOTICES = {
+    PREPARING: 'Your order is being prepared.',
+    READY: 'Your order is ready.',
+    OUT_FOR_DELIVERY: 'Your order is on its way.',
+    DELIVERED: 'Your order was delivered.',
+};
+const trackingNotice = (status) => TRACKING_NOTICES[status.toUpperCase()] || 'There is news about your order.';
+
 const isFiniteNumber = (value) => typeof value === 'number' && Number.isFinite(value);
 const isValidLatitude = (value) => isFiniteNumber(value) && value >= -90 && value <= 90;
 const isValidLongitude = (value) => isFiniteNumber(value) && value >= -180 && value <= 180;
@@ -243,12 +252,20 @@ exports.updateStatus = wrap(async function updateStatus(req, res) {
     // A walk-in sale (customerId NULL) has no customer to notify, and an old
     // till sale's recorded customer is the cashier, not a customer.
     if (notificationService && order.customerId != null && !isTillOrder(order)) {
-        await notificationService.sendToUser(order.customerId, {
-            type: 'ORDER_TRACKING',
-            title: `Order ${order.orderRef} — ${status.trim()}`,
-            body: note || `Your order status has been updated to: ${status.trim()}`,
-            data: { orderId, status: status.trim() },
-        }).catch(() => {});
+        // The update is saved; a notice that fails must not turn it into an error.
+        await notificationService.sendNotification({
+            userId: order.customerId,
+            category: 'STOREFRONT',
+            title: `Order ${order.orderRef}`,
+            body: note || trackingNotice(status.trim()),
+            actionPayload: {
+                action: 'OPEN_ORDER',
+                type: 'ORDER_TRACKING',
+                orderId,
+                orderRef: order.orderRef,
+                status: status.trim(),
+            },
+        }).catch((err) => logger.error({ err, orderId }, '[orderTracking] the customer was not notified'));
     }
 
     const io = req.app.get('io');

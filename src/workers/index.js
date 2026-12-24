@@ -131,7 +131,7 @@ async function startWorkers(app, {
 
     const { sweepTransitReminders } = require('../../workers/transitReminderWorker');
     const { sweepExpiredAds } = require('../../workers/businessAdExpiryWorker');
-    await register('transit-reminders', '*/15 * * * *', () => sweepTransitReminders(prisma));
+    await register('transit-reminders', '*/15 * * * *', () => sweepTransitReminders(prisma, { notificationService }));
     // Ride: an arrived trip settles once its wait is over (a conductor's
     // Arrived pays nobody straight away).
     const { sweepDueTripSettlements } = require('../../workers/transitSettlementWorker');

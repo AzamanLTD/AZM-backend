@@ -89,6 +89,16 @@ class NotificationService {
         return record;
     }
 
+    /**
+     * Tells the member about a notification that is already stored: live when
+     * the app is open, by push when it is not. For callers that must write the
+     * row inside their own transaction and speak only after it commits.
+     */
+    async announce(record) {
+        this._emitSocketEvent(record.userId, record);
+        await this._triggerPushNotification(record.userId, record.title, record.body, record.actionPayload);
+    }
+
     // =========================================================================
     // BATCH DEDUPLICATION  (prevents notification spam for rapid-fire events)
     // =========================================================================
