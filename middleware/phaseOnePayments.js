@@ -5,7 +5,9 @@
 const router = require('express').Router();
 const { externalPaymentsOnly: stop } = require('./externalPaymentsOnly');
 
-router.post([
+// Every POST stopped whatever it carries. services/moneyActions.js reads this
+// list too, so what a page is told and what is refused cannot disagree.
+const STOPPED_POSTS = Object.freeze([
     '/business-os/transit/trips/:id/settle', '/business-os/transit/trips/:id/cancel',
     '/vaults/:id/auto-rule', '/vaults/:id/yield/toggle-auto',
     '/savings/goals/:id/deposit', '/savings/goals/:id/withdraw',
@@ -32,7 +34,8 @@ router.post([
     '/round-up/process', '/azm-gifts/send', '/azm-convert', '/order-book/orders',
     '/trades/initiate', '/trades/accept', '/p2p/ping', '/p2p/ping/accept',
     '/p2p/complete', '/p2p/underpayment', '/p2p/overpayment',
-], stop);
+]);
+router.post([...STOPPED_POSTS], stop);
 // A reservation without wallet funding still holds the seat or room.
 router.post(['/marketplace/business/:id/reservations', '/marketplace/transit/trips/:id/book'],
     (req, res, next) => req.body?.payWith == null ? next() : stop(req, res));
@@ -54,3 +57,4 @@ router.post(['/storefront/:id/checkout', '/storefront/:id/order'], (req, res, ne
 });
 
 module.exports = router;
+module.exports.STOPPED_POSTS = STOPPED_POSTS;
