@@ -35,7 +35,7 @@ class EmailService {
             throw new Error('to and subject are required');
         }
 
-        const sender = from || process.env.EMAIL_FROM || 'Azaman <no-reply@azaman.app>';
+        const sender = from || process.env.EMAIL_FROM || 'Azaman <no-reply@azaman.me>';
 
         try {
             switch (this.provider) {

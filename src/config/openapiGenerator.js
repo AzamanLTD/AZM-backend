@@ -206,7 +206,7 @@ function generateOpenAPISpec(app) {
             title: 'AZAMAN API',
             version: '1.0.0',
             description: 'Auto-generated OpenAPI specification for the AZAMAN platform API.',
-            contact: { name: 'AZAMAN Team', email: 'support@azaman.app' },
+            contact: { name: 'AZAMAN Team', email: 'support@azaman.me' },
         },
         servers: [{ url: '/api', description: 'API base path' }],
         components: {

@@ -204,7 +204,7 @@ exports.emailInvoice = async (req, res) => {
     }
 
     // Build email content
-    const invoiceUrl = `${process.env.FRONTEND_URL || 'https://app.azaman.com'}/bills/${invoice.id}`;
+    const invoiceUrl = `${process.env.FRONTEND_URL || 'https://azaman.me'}/bills/${invoice.id}`;
     const { html, text } = emailSvc.buildInvoiceEmail({
       businessName: profile.businessName,
       customerName: customer?.displayName || customer?.username || 'there',
