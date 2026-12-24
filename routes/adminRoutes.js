@@ -138,6 +138,13 @@ router.get('/settings',              requireEffectivePermission('platform.settin
 router.put('/settings',              requireEffectivePermission('platform.settings'), adminSettingsController.updateSettings);
 router.post('/users/:id/risk-tier',  requireEffectivePermission('users.risk_tier'), adminSettingsController.setUserRiskTier);
 
+// ─── EXPIRY WINDOWS (how long unpaid orders, stays and seats are kept) ───────
+// Platform values, or one business's override (businessProfileId). Bounds and
+// defaults: services/orderExpirySettingsService.js.
+const adminExpiryWindowsController = require('../controllers/adminExpiryWindowsController');
+router.get('/expiry-windows',      requireEffectivePermission('platform.settings'), adminExpiryWindowsController.list);
+router.put('/expiry-windows/:key', requireEffectivePermission('platform.settings'), adminExpiryWindowsController.update);
+
 // ─── MONEY SETTINGS (exact values, revisioned, isolated from /settings) ──────
 // Deliberately NOT part of the legacy /settings surface above: that path coerces
 // with Number(...) and overwrites a singleton with no history. These routes read

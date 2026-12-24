@@ -31,11 +31,15 @@
 //     (services/transitCounterSaleService). Cash taken at the counter is the
 //     operator's and never passes through Azaman: it is reported as
 //     counterCash, never as released or held.
+//   • A seat reserved in the app and paid to the operator directly
+//     (services/transitReservationService) is theirs too: `direct` says what
+//     they recorded as paid to them, and what confirmed passengers still owe.
 // =============================================================================
 
 const { Prisma } = require('@prisma/client');
 const fares = require('./transitFares');
 const { paymentOf } = require('./transitBoardingService');
+const { directPaymentOf } = require('./transitReservationService');
 const logger = require('../src/config/logger');
 
 const _err = (code, message, httpStatus = 400) =>
@@ -157,6 +161,8 @@ const tripReport = async (prisma, { tripId, businessProfileId }) => {
     const released = _total();
     const held = _total();
     const cash = _total();
+    const paidDirect = _total();
+    const toCollect = _total();
     let amountUnknown = 0;
     for (const b of live) {
         const amount = _ghs(b.amountGhs);
@@ -164,6 +170,11 @@ const tripReport = async (prisma, { tripId, businessProfileId }) => {
         _add(sold, amount);
         const counterCash = channelOf(b) === 'COUNTER' && _meta(b.metadata).paidBy === 'CASH';
         if (counterCash) { _add(cash, amount); continue; }
+        if (!b.escrowId) {
+            if (directPaymentOf(b)) _add(paidDirect, amount);
+            else if (b.status !== 'NO_SHOW') _add(toCollect, amount);
+            continue;
+        }
         const payment = paymentOf(b.escrowId ? escrowStatus.get(b.escrowId) : null);
         if (payment === 'PAID_OUT') {
             // A no-show's split paid the operator the penalty only; the rest
@@ -208,6 +219,7 @@ const tripReport = async (prisma, { tripId, businessProfileId }) => {
             // null (unknown), never GH₵0.
             amountUnknown,
         },
+        direct: { currency: 'GHS', paid: _out(paidDirect), toCollect: _out(toCollect) },
     };
 };
 

@@ -36,6 +36,13 @@ const VALID_TRANSITIONS = {
     NO_SHOW:      [],
 };
 
+// Booking metadata only the server writes: boarding and payout, the counter
+// sale, and what the operator recorded about a reservation.
+const SERVER_METADATA = [
+    'boarding', 'payout', 'reassigned', 'channel', 'paidBy', 'soldBy', 'soldAt', 'buyer', 'ticket',
+    'confirmed', 'directPayment', 'releaseWarnedAt',
+];
+
 function _isValidTransition(current, next) {
     const allowed = VALID_TRANSITIONS[current];
     return allowed && allowed.includes(next);
@@ -102,9 +109,9 @@ exports.createBooking = async (req, res) => {
                 amountUsdc: parseFloat(amountUsdc),
                 customerNote: customerNote || null,
                 bookingRef,
-                // A client never writes how a booking was boarded.
+                // A client never writes how a booking was sold, paid or boarded.
                 metadata: metadata && typeof metadata === 'object' && !Array.isArray(metadata)
-                    ? (({ boarding, ...rest }) => rest)(metadata)
+                    ? Object.fromEntries(Object.entries(metadata).filter(([k]) => !SERVER_METADATA.includes(k)))
                     : null
             },
             include: {
@@ -169,6 +176,9 @@ exports.listBookings = async (req, res) => {
         } else {
             slice.forEach((b) => { b.payment = 'UNPAID'; });
         }
+        // Paid to the operator, not in Azaman, because the operator said so.
+        const { directPaymentOf } = require('../services/transitReservationService');
+        slice.forEach((b) => { if (!b.escrowId && directPaymentOf(b)) b.payment = 'PAID_DIRECT'; });
 
         // Where each coach is (My trips): status, the crew's taps and a live
         // delay, from the trip itself (transitTripStatusService.journeyOf).
@@ -266,6 +276,37 @@ exports.updateBookingStatus = async (req, res) => {
             });
         }
 
+        // Keeping a seat reservation: one conditional, audited change, never a
+        // booking released in between, and never recorded as paid from here
+        // (POST /api/business-os/transit/reservations/:id/confirm records that).
+        if (nextStatus === 'CONFIRMED' && booking.tripId && !booking.escrowId) {
+            const reservations = require('../services/transitReservationService');
+            try {
+                const kept = await reservations.confirmReservation(prisma, {
+                    bookingId: booking.id, businessProfileId: booking.businessProfileId,
+                    actorUserId: userId, actorName: req.user.username || null, paid: false, ipAddress: req.ip || null,
+                });
+                const updated = await prisma.transitBooking.findUnique({
+                    where: { id: booking.id },
+                    include: {
+                        vehicle: { select: { id: true, type: true, make: true, model: true, licensePlate: true, driverName: true } },
+                        businessProfile: { select: { id: true, businessName: true } },
+                    },
+                });
+                if (io) io.to(`user_${booking.customerId}`).emit('transit_booking_update', updated);
+                res.status(200).json({ success: true, booking: updated });
+                if (kept.confirmed) {
+                    await reservations.tellPassengerConfirmed(prisma, {
+                        bookingId: booking.id, notify: req.app.get('notificationService') || null, paidDirect: false,
+                    });
+                }
+                return undefined;
+            } catch (err) {
+                if (!err.httpStatus) throw err;
+                return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+            }
+        }
+
         // A paid passenger is a no-show only once the boarding window has
         // closed (penalty split or refund alike): before that they can still
         // board with a valid code.
@@ -315,12 +356,19 @@ exports.updateBookingStatus = async (req, res) => {
                         io.to(`user_${booking.businessProfile.userId}`).emit('transit_booking_update', result.booking);
                     }
                 }
-                return res.status(200).json({
+                res.status(200).json({
                     success: true,
                     booking: result.booking,
                     refund: result.refund,
                     alreadyCancelled: result.alreadyCancelled,
                 });
+                // The operator let an unpaid reservation go: tell the passenger.
+                if (isOwner && !isCustomer && booking.status === 'PENDING' && !result.alreadyCancelled) {
+                    await require('../services/transitReservationService').tellPassengerDeclined(prisma, {
+                        bookingId: booking.id, notify: req.app.get('notificationService') || null,
+                    });
+                }
+                return undefined;
             } catch (err) {
                 if (err.httpStatus) {
                     return res.status(err.httpStatus).json({ success: false, message: err.message });
@@ -435,13 +483,21 @@ exports.updateBookingStatus = async (req, res) => {
         }
 
         const updated = await prisma.transitBooking.update({
-            where: { id },
+            // Only from the status it was judged in: a booking released, cancelled
+            // or paid in between keeps that change.
+            where: { id, status: booking.status },
             data: updateData,
             include: {
                 vehicle: { select: { id: true, type: true, make: true, model: true, licensePlate: true, driverName: true } },
                 businessProfile: { select: { id: true, businessName: true } }
             }
+        }).catch((err) => {
+            if (err && err.code === 'P2025') return null;
+            throw err;
         });
+        if (!updated) {
+            return res.status(409).json({ success: false, code: 'BOOKING_CHANGED', message: 'This booking just changed. Reload and try again.' });
+        }
 
         // Real-time notification to both parties
         if (io) {

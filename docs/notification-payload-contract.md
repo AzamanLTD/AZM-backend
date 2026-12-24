@@ -84,6 +84,8 @@ display grouping only, not a downgrade of the stored value.
 | `OPEN_FRIEND_TRANSFER_REQUEST` { requestId } | friend transfer request id | friends | friend transfer service |
 | `OPEN_TRADE_ACCOUNTS` {} | — (owner trade accounts) | trade accounts | trade account events |
 | `TRANSIT_REMINDER` { bookingId, tripId, routeName } | `TransitBooking.id`, `TransitTrip.id` | transit | `transitReminderWorker` (#270 remediation) |
+| `OPEN_TRANSIT_TRIPS` { type, bookingId, bookingRef, tripId? } | `TransitBooking.id`, `TransitTrip.id` | `/bookings?tab=trips` | `transitReservationService` to the passenger: `TRANSIT_BOOKING_CONFIRMED`, `TRANSIT_RESERVATION_ENDING`, `BOOKING_RELEASED`; `transitBookingExpiryWorker`: `BOOKING_RELEASED` |
+| `VIEW_BUSINESS_ORDER` { type: `TRANSIT_BOOKING_NEW`, bookingId, bookingRef, tripId } | `TransitBooking.id` | `/business/notifications` | `transitReservationService` to the operator: seats reserved and not paid |
 | `COUNTER_PROPOSAL` { reservationId, proposedStartDatetime, proposedEndDatetime } | `Reservation.id` (uuid) | marketplace reservations | `reservationController.counterProposeReservation` (fixed here) |
 | `COUNTER_PROPOSAL_ACCEPTED` { reservationId } | `Reservation.id` | marketplace reservations | `reservationController.acceptCounterProposal` (fixed here) |
 | `REVIEW_RECEIVED` { reviewId, businessProfileId, rating } | `BusinessReview.id`, `BusinessProfile.id` | business profile | `businessReviewService.createReview` (fixed here) |

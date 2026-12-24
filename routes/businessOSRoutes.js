@@ -2419,6 +2419,50 @@ router.post('/transit/counter/sales/:bookingId/ticket/sms', requirePermission('t
     } catch (err) { _counterFail(res, err); }
 }));
 
+// ── Reservations paid to the operator directly (services/transitReservationService)
+// GET /api/business-os/transit/reservations?tripId= — seats reserved in the
+// app and not paid, with what to collect and until when they are kept.
+router.get('/transit/reservations', requirePermission(['transit.counter.sell', 'transit.trips.manage', 'transit.manifests.view']), wrap(async (req, res) => {
+    const reservations = await require('../services/transitReservationService').listReservations(getPrisma(req), {
+        businessProfileId: await getBusinessProfileId(req),
+        tripId: typeof req.query.tripId === 'string' && req.query.tripId ? req.query.tripId : null,
+    });
+    res.json({ success: true, currency: 'GHS', reservations });
+}));
+
+// POST /api/business-os/transit/reservations/:id/confirm — keep the seats.
+// Body { paid: true, method: CASH|MOMO|BANK|CARD|OTHER } when the passenger
+// paid the operator, or { paid: false } to keep them and collect later.
+router.post('/transit/reservations/:id/confirm', requirePermission(['transit.counter.sell', 'transit.trips.manage']), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const bpId = await getBusinessProfileId(req);
+    const svc = require('../services/transitReservationService');
+    const b = req.body || {};
+    let out;
+    try {
+        out = await svc.confirmReservation(prisma, {
+            bookingId: req.params.id, businessProfileId: bpId, actorUserId: req.user.id, actorName: req.user.username || null,
+            paid: b.paid, method: b.method ?? null, ipAddress: req.ip || null,
+        });
+    } catch (err) { return _counterFail(res, err); }
+    const { id, bookingRef, status, tripId } = out.booking;
+    res.json({
+        success: true,
+        booking: { id, bookingRef, status, tripId },
+        payment: out.paidDirect ? 'PAID_DIRECT' : 'UNPAID',
+        confirmed: out.confirmed,
+        paymentRecorded: out.paymentRecorded,
+    });
+    if (out.confirmed || out.paymentRecorded) {
+        const io = req.app.get('socketio');
+        if (io && out.booking.customerId) io.to(`user_${out.booking.customerId}`).emit('transit_booking_update', { id, bookingRef, status, tripId });
+        await svc.tellPassengerConfirmed(prisma, {
+            bookingId: id, notify: req.app.get('notificationService') || null, paidDirect: out.paidDirect, confirmed: out.confirmed,
+        });
+    }
+    return undefined;
+}));
+
 // POST /api/business-os/transit/manifests/board-ticket — the conductor boards
 // a counter ticket by its QR or its booking ref and code. Body { ticket } or
 // { bookingRef, code }, with scannedAt when a phone scanned it offline.

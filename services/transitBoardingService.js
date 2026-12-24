@@ -100,7 +100,9 @@ const _bookingView = (booking, { trip, customer, seats, escrowStatus, policy, no
     const counterCash = meta.channel === 'COUNTER' && meta.paidBy === 'CASH';
     // A counter ticket paid in cash: the operator holds the money, there is
     // no Azaman fare to hold or release.
-    const payment = counterCash ? 'CASH' : paymentOf(escrowStatus);
+    // Paid to the operator directly, as the operator recorded it.
+    const direct = !booking.escrowId && !counterCash && !!require('./transitReservationService').directPaymentOf(booking);
+    const payment = counterCash ? 'CASH' : (direct ? 'PAID_DIRECT' : paymentOf(escrowStatus));
     const buyer = _obj(meta.buyer);
     return {
         id: booking.id,
@@ -116,7 +118,9 @@ const _bookingView = (booking, { trip, customer, seats, escrowStatus, policy, no
         // booking has none, never 0.
         amountGhs: booking.amountGhs != null ? Number(booking.amountGhs).toFixed(2) : null,
         payment,
-        paid: payment === 'HELD' || payment === 'PAID_OUT' || payment === 'REPORTED' || payment === 'CASH',
+        paid: payment === 'HELD' || payment === 'PAID_OUT' || payment === 'REPORTED' || payment === 'CASH' || direct,
+        // An unpaid reservation is released at this time; null otherwise.
+        heldUntil: booking.status === 'PENDING' ? (booking.expiresAt || null) : null,
         channel: meta.channel === 'COUNTER' ? 'COUNTER' : 'APP',
         // A walk-up buyer without the app: their name (and nothing else) for
         // the conductor; they board by the ticket code.

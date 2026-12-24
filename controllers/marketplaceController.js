@@ -294,7 +294,16 @@ exports.bookTripSeats = async (req, res) => {
             // leaves no replayable phantom identity.
             financialOperation: res.locals?.financialOperation || null,
         });
-        return res.status(201).json(result);
+        res.status(201).json(result);
+        // Reserved, not paid: the operator is told (best effort, never throws).
+        if (!result.payment) {
+            await require('../services/transitReservationService').tellOperatorReserved(prisma, {
+                bookingId: result.booking.id,
+                notify: req.app.get('notificationService') || null,
+                io: req.app.get('socketio') || null,
+            });
+        }
+        return undefined;
     } catch (err) {
         // Domain refusals (thrown before or inside the booking transaction,
         // which then rolled back) are 4xx with their code, so the RELEASE
