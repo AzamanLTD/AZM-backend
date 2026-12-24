@@ -13,6 +13,7 @@ const { claimVerifiedPhone } = require('../services/identity/phoneOwnership');
 const PHONE_CODES_UNAVAILABLE = 'We cannot text codes right now, so phone numbers cannot be verified. Try again later.';
 const UNAVAILABLE_CODES = new Set([
     'SMS_PROVIDER_MISCONFIGURED', 'SMS_PROVIDER_UNSUPPORTED', 'OTP_STORE_UNAVAILABLE', 'OTP_HASH_SECRET_MISSING',
+    'SMS_DAILY_CAP_REACHED',
 ]);
 
 /** Best effort: the number has already moved, and a missed notice must not undo it. */
@@ -455,6 +456,7 @@ exports.sendPhoneOtp = async (req, res) => {
             });
         }
 
+        if (typeof smsService.allowCodeText === 'function') await smsService.allowCodeText({ userId, phoneNumber });
         const result = await smsService.sendOTP(phoneNumber, 6, 5);
 
         // A 200 here must mean the provider ACCEPTED the message. The old
@@ -488,7 +490,10 @@ exports.sendPhoneOtp = async (req, res) => {
                 message: PHONE_CODES_UNAVAILABLE
             });
         }
-        if (code === 'OTP_RESEND_TOO_SOON' || code === 'OTP_SEND_LIMIT_EXCEEDED') {
+        if (code === 'PHONE_COUNTRY_UNSUPPORTED') {
+            return res.status(400).json({ success: false, code, message: error.message });
+        }
+        if (['OTP_RESEND_TOO_SOON', 'OTP_SEND_LIMIT_EXCEEDED', 'OTP_ACCOUNT_LIMIT_EXCEEDED'].includes(code)) {
             return res.status(429).json({
                 success: false,
                 code,

@@ -19,7 +19,8 @@ const { hashPhone } = require('../services/identity/phoneHash');
 const { listProviders } = require('../src/observability/providers');
 
 const PHONE = '+233900123456';
-const ENV = ['NODE_ENV', 'REDIS_URL', 'SMS_PROVIDER', 'OTP_HASH_SECRET', 'ARKESEL_API_KEY', 'ARKESEL_SENDER_ID', 'SMS_FORCE_LIVE'];
+const ENV = ['NODE_ENV', 'REDIS_URL', 'SMS_PROVIDER', 'OTP_HASH_SECRET', 'ARKESEL_API_KEY', 'ARKESEL_SENDER_ID', 'SMS_FORCE_LIVE',
+    'SMS_CODES_PER_ACCOUNT_DAILY', 'SMS_CODES_DAILY_CAP', 'SMS_CODE_COUNTRIES'];
 const saved = {};
 const READY = {
     NODE_ENV: 'production', SMS_PROVIDER: 'arkesel', OTP_HASH_SECRET: 'test-only-otp-digest-secret-32chars',
@@ -97,7 +98,10 @@ test('with a provider and no Redis the code is kept in PostgreSQL and texted', a
     const res = await send();
     expect(res.status).toBe(200);
     expect(res.body).not.toHaveProperty('testOtp');
-    expect(sql.map((s) => s.match(/INTO "(\w+)"/)[1])).toEqual(['SmsCodeSendLimit', 'SmsCode']);
+    expect(sql.map((s) => s.match(/INTO "(\w+)"/)[1])).toEqual([
+        'SmsCodeSendLimit', 'SmsCodeSendLimit', 'SmsCodeSendLimit', // the account's turn, the server's, the number's
+        'SmsCode',
+    ]);
     expect(texts).toHaveLength(1);
     const code = texts[0].body.match(/\d{6}/)[0];
     const logged = JSON.stringify([logger.info, logger.warn, logger.error].map((l) => l.mock.calls));
@@ -163,4 +167,50 @@ test('the System page names the missing secret instead of calling SMS ready', as
     const { smsService } = setup({ env: { ...READY, OTP_HASH_SECRET: '' } });
     const { items } = await listProviders({ smsService });
     expect(items.find((i) => i.key === 'sms')).toMatchObject({ configured: false, reason: expect.stringContaining('OTP_HASH_SECRET') });
+});
+
+describe('texts cost money, so asking for them is limited', () => {
+    const DEV = { NODE_ENV: 'test' };
+
+    test('a number abroad is refused before anything is counted or sent', async () => {
+        const { send, sql, texts } = setup({ env: READY });
+        const res = await send('+447911123456');
+        expect(res.status).toBe(400);
+        expect(res.body).toEqual({ success: false, code: 'PHONE_COUNTRY_UNSUPPORTED', message: expect.stringContaining('Ghana numbers') });
+        expect(sql).toEqual([]);
+        expect(texts).toEqual([]);
+    });
+
+    test('another country can be opened', async () => {
+        const { send, texts } = setup({ env: { ...READY, SMS_CODE_COUNTRIES: '233, +234' } });
+        expect((await send('+2348031234567')).status).toBe(200);
+        const refused = await send('+447911123456');
+        expect(refused.body.message).toBe('We cannot text numbers in that country yet.');
+        expect(texts).toHaveLength(1);
+    });
+
+    test('one account cannot walk through many numbers', async () => {
+        const { send } = setup({ env: { ...DEV, SMS_CODES_PER_ACCOUNT_DAILY: '3' } });
+        const answers = [];
+        for (let i = 0; i < 5; i += 1) answers.push(await send(`+23390012345${i}`));
+        expect(answers.map((a) => a.status)).toEqual([200, 200, 200, 429, 429]);
+        expect(answers[4].body).toEqual({ success: false, code: 'OTP_ACCOUNT_LIMIT_EXCEEDED', message: expect.stringContaining('tomorrow') });
+    });
+
+    test('the whole server stops at its cap, says so plainly and logs it for the team', async () => {
+        const { send } = setup({ env: { ...DEV, SMS_CODES_DAILY_CAP: '2' } });
+        await send('+233900123451');
+        await send('+233900123452');
+        const res = await send('+233900123453');
+        expect(res.status).toBe(503);
+        expect(res.body).toEqual({ success: false, code: 'SMS_DAILY_CAP_REACHED', message: expect.stringContaining('We cannot text codes right now') });
+        expect(logger.error).toHaveBeenCalledWith({ cap: 2 }, expect.stringContaining('daily cap'));
+    });
+
+    test('a cap that is not a number keeps the default, and 0 turns codes off', async () => {
+        const typo = setup({ env: { ...DEV, SMS_CODES_PER_ACCOUNT_DAILY: 'ten' } });
+        expect((await typo.send()).status).toBe(200);
+        const off = setup({ env: { ...DEV, SMS_CODES_PER_ACCOUNT_DAILY: '10', SMS_CODES_DAILY_CAP: '0' } });
+        expect((await off.send()).status).toBe(503);
+    });
 });

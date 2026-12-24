@@ -117,6 +117,27 @@ run('texted codes in PostgreSQL', () => {
         expect(await db.$queryRaw`SELECT "sentInWindow" AS n FROM "SmsCodeSendLimit"`).toEqual([{ n: 1 }]);
     });
 
+    test('the caps per account and per server hold however many ask at once', async () => {
+        const ask = (i, userId) => refusal(at(i).allowCodeText({ userId, phoneNumber: nextPhone() }));
+        const mine = await together(30, (i) => ask(i, 1));
+        expect(mine.filter((a) => a === 'SENT')).toHaveLength(10);
+        expect(mine.filter((a) => a === 'OTP_ACCOUNT_LIMIT_EXCEEDED')).toHaveLength(20);
+        expect(await ask(0, 2)).toBe('SENT');
+
+        servers.forEach((s) => { s._codesPerServer = 14; });
+        try {
+            const others = await together(20, (i) => ask(i, 100 + i));
+            expect(others.filter((a) => a === 'SENT')).toHaveLength(3);
+            expect(others.filter((a) => a === 'SMS_DAILY_CAP_REACHED')).toHaveLength(17);
+        } finally {
+            servers.forEach((s) => { s._codesPerServer = 1000; });
+        }
+
+        // A day later the account may ask again.
+        await db.$executeRaw`UPDATE "SmsCodeSendLimit" SET "windowEndsAt" = clock_timestamp() - interval '1 second'`;
+        expect(await ask(0, 1)).toBe('SENT');
+    });
+
     test('a right code sent thirty times at once is accepted once, by any server', async () => {
         const phone = nextPhone();
         await at(0).sendOTP(phone);
