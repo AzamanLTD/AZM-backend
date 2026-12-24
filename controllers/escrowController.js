@@ -16,6 +16,7 @@
 
 const logger = require('../src/config/logger');
 const escrowService = require('../services/escrowService');
+const { readDispute } = require('../services/disputeView');
 const { requireConsumedStepUp, isStepUpRejection, respondStepUpRejected } = require('../middleware/requireActionStepUp');
 const bizNotificationService = require('../services/bizNotificationService');
 const { audit } = require('../utils/audit');
@@ -122,6 +123,23 @@ exports.getEscrowForTicket = async (req, res) => {
     } catch (err) {
         logger.error({ err: err }, '[getEscrowForTicket] error');
         return res.status(500).json({ success: false, message: err.message });
+    }
+};
+
+/** GET /api/escrow/dispute/:disputeId — one dispute, for one of its two sides. */
+exports.getDispute = async (req, res) => {
+    const prisma = req.app.get('prisma');
+    try {
+        const dispute = await readDispute(prisma, {
+            disputeId: req.params.disputeId, userId: req.user.id,
+        });
+        if (!dispute) {
+            return res.status(404).json({ success: false, code: 'DISPUTE_NOT_FOUND', message: 'Dispute not found.' });
+        }
+        return res.status(200).json({ success: true, dispute });
+    } catch (err) {
+        logger.error({ err }, '[getDispute] error');
+        return res.status(500).json({ success: false, message: 'The dispute could not be read. Try again.' });
     }
 };
 
