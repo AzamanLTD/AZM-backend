@@ -1018,6 +1018,7 @@ model User {
   storyReactions      StoryReaction[]         @relation("StoryReactor")
   followingBusinesses BusinessFollower[]      @relation("BusinessFollower")
   savedBusinesses    BusinessBookmark[]       @relation("BusinessBookmark")
+  savedProducts      SavedProduct[]
   recommendationFeedback BusinessRecommendationFeedback[] @relation("BusinessRecommendationFeedback")
   dineInTabs          DineInTab[]             @relation("DineInTabCustomer")
   dineInTabItems      DineInTabItem[]         @relation("DineInTabStaff")
@@ -3794,6 +3795,7 @@ model BusinessProduct {
   dineInTabItems DineInTabItem[]
   prices         BusinessPrice[]
   storyOffers    StoryOffer[]
+  savedBy        SavedProduct[]
 
   @@index([businessProfileId])
   @@index([businessProfileId, isActive])
@@ -5648,6 +5650,20 @@ model BusinessBookmark {
   @@unique([businessProfileId, customerId])
   @@index([customerId])
   @@index([businessProfileId])
+}
+
+// A product a person saved to look at again. Private to them.
+model SavedProduct {
+  userId    Int
+  productId String
+  createdAt DateTime @default(now())
+
+  user    User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product BusinessProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([userId, productId])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([productId])
 }
 
 // Marketplace personalisation (Backend D): per-user recommendation feedback

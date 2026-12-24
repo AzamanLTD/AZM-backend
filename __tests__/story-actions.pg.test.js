@@ -48,6 +48,7 @@ run('stories (real PostgreSQL)', () => {
         app.set('storyService', new StoryService(io, db, null, null));
         app.use('/api/stories', require('../routes/storyRoutes'));
         app.use('/api/stories', require('../routes/storyHighlightRoutes'));
+        app.use('/api/bookmarks', require('../routes/bookmarkRoutes'));
         app.get('/chat/:friendshipId', require('../middleware/authMiddleware').protect, dms.getMessages);
     });
     beforeEach(async () => { await cleanup(); emitted = []; });
@@ -161,6 +162,9 @@ run('stories (real PostgreSQL)', () => {
         expect(await seen()).toEqual([['Mug', '45.50', 'SOLD_OUT'], ['Cap', '50.00', 'READY']]);
         await db.businessProduct.delete({ where: { id: products[0] } });
         expect(await seen()).toEqual([['Cap', '50.00', 'READY']]);
+        // Saved, twice at once, and listed; it goes with the product.
+        expect((await Promise.all([1, 2].map(() => as(kojo).post('/api/bookmarks/products').send({ productId: products[1] })))).map((r) => r.status)).toEqual([200, 200]);
+        expect((await as(kojo).get('/api/bookmarks/products')).body.products.map((p) => [p.item.name, p.item.priceGhs])).toEqual([['Cap', '50.00']]);
         await as(owner).delete(`/api/stories/${posted.body.story.id}`);
         expect(await db.storyOffer.count({ where: { productId: products[1] } })).toBe(0);
     });

@@ -33,7 +33,8 @@ const { onShelfWhere } = require('../shopShelvesService');
 const { inStockWhere } = require('../productStockDisplay');
 const { OPEN_STATUSES } = require('../transitSearchService');
 const { SHARE_LINK_BASE } = require('../../src/config/shareLinks');
-const { keyOf, readItems, businessNow, shown, offerRefs } = require('./storyItems');
+const { SHOP_SELECT, shopView, keyOf, readItems, businessNow, shown, offerRefs } = require('./storyItems');
+const { savedAmong } = require('./savedProductService');
 
 const OUR_HOSTS = new Set([new URL(SHARE_LINK_BASE).hostname, 'www.azaman.tech', 'azaman.me', 'www.azaman.me']);
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -103,7 +104,7 @@ async function storyAction(prisma, { storyId, viewerId, now = new Date() }) {
         select: {
             caption: true, expiresAt: true,
             businessProfile: {
-                select: { ...PROFILE_SELECT, id: true, userId: true, bizId: true, businessName: true, logoUrl: true, isSuspended: true },
+                select: { ...PROFILE_SELECT, ...SHOP_SELECT, userId: true, isSuspended: true },
             },
         },
     });
@@ -118,7 +119,12 @@ async function storyAction(prisma, { storyId, viewerId, now = new Date() }) {
     const refs = (await offerRefs(prisma, [id])).get(id) || await linkedRefs(prisma, id, story.caption, business);
     const found = await readItems(prisma, refs, now);
     const entries = refs.map((ref) => found.get(keyOf(ref))).filter((e) => e && e.businessProfileId === business.id);
-    const items = entries.map((entry) => shown(entry, open));
+    // Whether this person saved each product; null when it could not be read.
+    const saved = await savedAmong(prisma, viewerId, entries.filter((e) => e.item.kind === 'PRODUCT').map((e) => e.item.id));
+    const items = entries.map((entry) => ({
+        ...shown(entry, open),
+        ...(entry.item.kind === 'PRODUCT' ? { saved: saved ? saved.has(entry.item.id) : null } : {}),
+    }));
 
     let state = open.state;
     if (state !== 'PAUSED' && items.length > 0) {
@@ -131,7 +137,7 @@ async function storyAction(prisma, { storyId, viewerId, now = new Date() }) {
         where: { businessProfileId: business.id, customerId: viewerId }, select: { id: true },
     }));
     return {
-        business: { id: business.id, bizId: business.bizId, name: business.businessName, logoUrl: business.logoUrl, vertical },
+        business: shopView(business),
         state, reopensAt: state === 'CLOSED' ? open.reopensAt : null,
         items, item: items[0] || null,
         isOwner, following,

@@ -5,7 +5,7 @@ const { deleteFromCloudinary } = require('./cloudinaryService');
 const { storyMediaType, uploadedStoryFile } = require('./storyMedia');
 const { addTeamBadges } = require('./teamBadgeService');
 const { StoryError, storyIdOf } = require('./storyError');
-const { offersForStories, offerRows } = require('./marketplace/storyItems');
+const { offersForStories, offerFields, offerRows } = require('./marketplace/storyItems');
 
 const MAX_VIEWERS = 200;
 
@@ -181,7 +181,7 @@ class StoryService {
             },
         });
  
-        const offers = await offersForStories(this.prisma, stories);
+        const selling = await offersForStories(this.prisma, stories);
 
         const byAuthor = new Map();
         for (const s of stories) {
@@ -206,8 +206,8 @@ class StoryService {
                 // Said by the server, so an app shows a reply field only where
                 // POST /api/stories/:id/reply exists and would take one.
                 canReply: i.userId !== viewerId && !i.businessProfileId,
-                // What the story sells, as it is now; null when it could not be read.
-                offers: offers ? offers.get(i.id) || [] : null,
+                // What the story sells, as it is now, and who sells it.
+                ...offerFields(selling, i.id),
             })),
         };});
  
