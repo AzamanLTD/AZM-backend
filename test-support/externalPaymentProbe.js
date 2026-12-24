@@ -27,6 +27,7 @@ function client(db) {
         $queryRaw: async (...args) => (await query(...args)).rows,
         $executeRaw: async (...args) => (await query(...args)).affectedRows,
         // The shop's income book is written through Prisma; here it is only counted.
+        orderExpirySetting: { findMany: async () => [] },
         businessLedgerEntry: { findFirst: async () => null, create: async ({ data }) => { income.push(data); } },
     };
 }
@@ -133,6 +134,7 @@ async function run(db) {
     await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261221120000_shop_order_quotes/migration.sql'),'utf8'));
     await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261225090000_receiving_account_check/migration.sql'),'utf8'));
     await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261225100000_outside_payments/migration.sql'),'utf8'));
+    await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261225110000_item_hold_and_refunds/migration.sql'),'utf8'));
     const shop=require('../services/shopReceipts');
     const base='/shop/business/biz';
     const order='/shop/orders/one';
