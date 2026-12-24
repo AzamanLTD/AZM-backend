@@ -42,6 +42,8 @@ function makePrisma({ products = [TEE], createImpl } = {}) {
     // transaction (__tests__/sold-out-after-menu-load.unit.test.js).
     businessProduct: { update: jest.fn().mockResolvedValue({}), findMany: jest.fn().mockResolvedValue(products) },
     $queryRawUnsafe: jest.fn().mockResolvedValue([]),
+    // No unpaid order holds units others may take (services/itemHold).
+    $queryRaw: jest.fn().mockResolvedValue([]),
     $executeRaw: jest.fn().mockResolvedValue(1),
     businessOrder: {
       create: jest.fn(createImpl || (async ({ data }) => ({
@@ -64,6 +66,7 @@ function makePrisma({ products = [TEE], createImpl } = {}) {
     storefrontAnalyticsEvent: { create: jest.fn().mockResolvedValue({}) },
     user: { findUnique: jest.fn().mockResolvedValue({ displayName: 'Ama' }) },
     businessNotification: { create: jest.fn().mockResolvedValue({}) },
+    $queryRaw: jest.fn().mockResolvedValue([]),
     $transaction: jest.fn(async callback => callback(tx)),
   };
   return { prisma, tx };
