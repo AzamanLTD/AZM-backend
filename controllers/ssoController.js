@@ -14,6 +14,7 @@
 
 const logger = require('../src/config/logger');
 const { issueTokenPair } = require('../services/authTokenService');
+const { rememberPhone } = require('../services/signIn/trustedDevices');
 
 // Optional extra audience pin for multi-tenant deployments. Firebase Admin
 // already enforces that `aud` equals the initialised project id; this only
@@ -330,6 +331,7 @@ exports.ssoLogin = async (req, res) => {
             refreshToken,
             refreshExpiresAt: refreshExpiresAt.toISOString(),
             ...(backupCodesLeft === undefined ? {} : { backupCodesLeft }),
+            ...await rememberPhone(req, user, refreshToken),
             user: {
                 id: user.id,
                 username: user.username,

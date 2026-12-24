@@ -7,12 +7,15 @@
 // reference: an unlock challenge belongs to the authenticated member only.
 //
 // These endpoints grant a VERDICT, never a session. Nothing here issues a token,
-// sets a cookie or refreshes a login.
+// sets a cookie or refreshes a login. A right PIN with `rememberDevice` does make
+// the phone a known one, which can sign in with that PIN later
+// (services/signIn/trustedDevices.js).
 // =============================================================================
 
 const logger = require('../src/config/logger');
 const { AppUnlockService, SMS_UNLOCK_GONE } = require('../services/appUnlockService');
 const pinReset = require('../services/signIn/pinReset');
+const { rememberPhone } = require('../services/signIn/trustedDevices');
 const { wrap } = require('../utils/catchAsync');
 
 function _service(req) {
@@ -56,7 +59,9 @@ exports.verifyAppUnlockPin = async (req, res) => {
         }
         const verdict = await service.verifyPin(user, req.body && req.body.pin);
         if (!verdict.ok) return _fail(res, verdict);
-        return res.status(200).json({ success: true, data: { unlocked: true, method: 'pin' } });
+        // A phone that was signed in before PIN sign-in existed becomes a known one here.
+        const known = await rememberPhone(req, user);
+        return res.status(200).json({ success: true, data: { unlocked: true, method: 'pin', ...known } });
     } catch (error) {
         logger.error({ err: error }, '[appUnlock] pin verify failed');
         return res.status(503).json({ success: false, code: 'UNLOCK_UNAVAILABLE' });

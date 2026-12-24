@@ -8,7 +8,8 @@ const businessSessionController = require('../controllers/businessSessionControl
 const adminSessionController = require('../controllers/adminSessionController');
 const passwordResetController = require('../controllers/passwordResetController');
 const pinResetController = require('../controllers/pinResetController');
-const { passwordResetLimiter } = require('../middleware/rateLimitMiddleware');
+const pinSignInController = require('../controllers/pinSignInController');
+const { passwordResetLimiter, pinSignInLimiter } = require('../middleware/rateLimitMiddleware');
 const authMiddleware = require('../middleware/authMiddleware.js');
 const { validate } = require('../middleware/validate');
 const { registerSchema, loginSchema } = require('../services/validation/authSchemas');
@@ -28,6 +29,13 @@ router.post('/password-reset/confirm', passwordResetLimiter, passwordResetContro
 router.get('/pin-reset/options', pinResetController.options);
 router.post('/pin-reset', passwordResetLimiter, pinResetController.ask);
 router.post('/pin-reset/confirm', passwordResetLimiter, pinResetController.confirm);
+
+// Signing in with the PIN: at once on a known phone, with a link in the email
+// on a new one.
+router.post('/pin-signin', pinSignInLimiter, pinSignInController.knownPhone);
+router.post('/pin-signin/forget', pinSignInController.forget);
+router.post('/new-phone', passwordResetLimiter, pinSignInController.askNewPhone);
+router.post('/new-phone/confirm', passwordResetLimiter, pinSignInController.confirmNewPhone);
 
 // Phase K: refresh-token rotation + logout.
 router.post('/refresh', refreshController.refresh);

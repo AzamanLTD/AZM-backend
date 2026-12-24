@@ -351,6 +351,9 @@ const AUTH_CREDENTIAL_ROUTES = Object.freeze([
     ['post', '/password-reset/confirm'],
     ['post', '/pin-reset'],
     ['post', '/pin-reset/confirm'],
+    ['post', '/pin-signin'],
+    ['post', '/new-phone'],
+    ['post', '/new-phone/confirm'],
     ['post', '/admin-session/sso'],
 ]);
 
@@ -369,12 +372,14 @@ const PASSKEY_LOGIN_ROUTES = Object.freeze([
 
 /**
  * /api/auth requests that carry a session, not a password: restoring a
- * portal session (each page load), refreshing the app's token, signing out.
+ * portal session (each page load), refreshing the app's token, signing out,
+ * and taking a known phone off the account (the phone's own secret).
  * The refresh token is the credential; they have their own limiter.
  */
 const AUTH_SESSION_ROUTES = Object.freeze([
     ['post', '/refresh'],
     ['post', '/logout'],
+    ['post', '/pin-signin/forget'],
     ['post', '/business-session'],
     ['post', '/business-session/logout'],
     ['post', '/admin-session'],

@@ -115,11 +115,10 @@ async function sendProof(app, asked) {
 
     const instead = insteadOfProof(user, channel);
     const minutes = channel === 'LINK' ? LINK_MINUTES : CODE_MINUTES;
-    const code = channel === 'TEXT' && !instead
-        ? String(crypto.randomInt(10 ** CODE_LENGTH)).padStart(CODE_LENGTH, '0') : null;
+    const code = channel === 'TEXT' && !instead ? newCode() : null;
     const row = await reserve(prisma, {
         id: digest(secret), userId: user.id, channel,
-        codeDigest: code && digest(`${secret}:${code}`),
+        codeDigest: code && codeDigest(secret, code),
         sentToDigest: sentToDigest(secret, to),
         tokenVersion: user.tokenVersion,
         // A message without a proof is kept only to count towards the limits.
@@ -188,6 +187,17 @@ async function takeTry(prisma, { secret, channel }) {
     return taken.count === 1 ? prisma.passwordReset.findUnique({ where: { id } }) : null;
 }
 
+const newCode = () => String(crypto.randomInt(10 ** CODE_LENGTH)).padStart(CODE_LENGTH, '0');
+const codeDigest = (secret, code) => digest(`${secret}:${code}`);
+
+/** Whether what was typed is the code that belongs to this row. */
+function isCode(row, secret, given) {
+    const typed = typeof given === 'string' ? given.replace(/\D/g, '') : '';
+    const sent = Buffer.from(row.codeDigest || '');
+    const tried = Buffer.from(codeDigest(secret, typed));
+    return sent.length === tried.length && crypto.timingSafeEqual(sent, tried);
+}
+
 /**
  * The authenticator or backup code of an account that has the authenticator on.
  * The lockout is not asked: anyone can lock an account by guessing at its
@@ -218,12 +228,7 @@ async function finishReset(app, given) {
     const secret = channel === 'LINK' ? given.token : given.requestId;
     const reset = await takeTry(prisma, { secret, channel });
     if (!reset) return INVALID;
-    if (channel === 'TEXT') {
-        const typed = typeof given.code === 'string' ? given.code.replace(/\D/g, '') : '';
-        const sent = Buffer.from(reset.codeDigest || '');
-        const tried = Buffer.from(digest(`${secret}:${typed}`));
-        if (sent.length !== tried.length || !crypto.timingSafeEqual(sent, tried)) return INVALID;
-    }
+    if (channel === 'TEXT' && !isCode(reset, secret, given.code)) return INVALID;
 
     const user = await prisma.user.findUnique({ where: { id: reset.userId }, select: ACCOUNT });
     const to = isOpen(user) && destinationOf(user, channel);
@@ -302,6 +307,7 @@ async function tellAboutReset(app, user) {
 module.exports = {
     availableChannels, sendProof, finishReset, newSecret,
     PLACES, SUPPORT, LINK_MINUTES, CODE_MINUTES, CODE_LENGTH, TRIES, LIMITS,
-    // For the forgotten PIN (pinReset.js), which works the same way.
-    ACCOUNT, INVALID, MINUTE, digest, isOpen, reserve, sentToDigest, takeTry, checkSecond, linkEmail,
+    // For the forgotten PIN (pinReset.js) and a new phone (pinSignIn.js), which work the same way.
+    ACCOUNT, INVALID, MINUTE, digest, isSecret, isOpen, reserve, sentToDigest, takeTry, checkSecond, linkEmail,
+    newCode, codeDigest, isCode,
 };

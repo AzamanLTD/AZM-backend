@@ -1476,6 +1476,37 @@ for the account signed in, as `forgotPin: { email, google, apple }`.
 A reset ends the lockout of wrong PINs, keeps every session, and the person is
 told.
 
+### Signing in with the PIN
+**A known phone.** Send `rememberDevice: true` with `/auth/login`, `/auth/register`,
+`/auth/sso` or `/security/app-unlock/pin/verify`, and `device` with the credential
+the phone already holds, if any. The answer has `deviceToken` (in `data` for the
+last one) only when there is a new one to keep: keep it in secure storage, never
+anywhere else. None is given to an account that can reach the admin portal, the
+support desk or a business; those always sign in in full.
+
+- `POST /auth/pin-signin`: `{ device, pin }`. Answers as `/auth/login`. `401
+  DEVICE_NOT_TRUSTED`: throw the credential away and sign in another way. `401
+  PIN_INVALID` with `attemptsLeft`, `429 PIN_LOCKED`, `409 PIN_NOT_CONFIGURED`,
+  `403 FULL_SIGN_IN_REQUIRED`. Wrong PINs share the budget of unlocking the app
+  (five in 15 minutes); ten in a row on one phone end its trust.
+- `POST /auth/pin-signin/forget`: `{ device }`. Always `200`.
+
+A phone stops being known when it is forgotten in the list of devices, when its
+session is signed out from there, alone, with the others or everywhere, and when
+the password changes in any way. An ordinary sign-out keeps it.
+
+**A new phone.** `POST /auth/new-phone`: `{ email, pin }`. Always `202` with
+`{ requestId, codeLength, minutes }` and the same words, whether or not there is
+an account and whether or not the PIN is right; `503 EMAIL_UNAVAILABLE` when this
+server cannot send email. The email has a code, and a link
+(`<app>/approve-phone#<code>`) that carries it. `POST /auth/new-phone/confirm`:
+`{ requestId, code, totpToken? }` answers as `/auth/login`, with a `deviceToken`.
+The code is worth nothing without the `requestId`, which only the phone that asked
+has. `400 APPROVAL_INVALID`, `403 SSO_TOTP_REQUIRED|SSO_TOTP_DENIED`.
+
+`POST /security/devices/:id/forget` (auth): one of `knownDevices` from
+`GET /security/sessions`. `404` when it is not the caller's.
+
 ### `POST /security/2fa/disable` (auth)
 Body: `{ token }`. Requires a valid current TOTP code to disable —
 prevents a passive attacker with a session cookie from silently

@@ -54,6 +54,7 @@ router.get('/sessions', protect, sessionController.listSessions);
 router.post('/sessions/revoke-all', protect, sessionController.revokeAllSessions);
 router.post('/sessions/revoke-others', protect, sessionController.revokeOtherSessions);
 router.post('/sessions/:id/revoke', protect, sessionController.revokeSession);
+router.post('/devices/:id/forget', protect, sessionController.forgetDevice);
 
 // ── GDPR Data Export (Enterprise Readiness) ───────────────────────────────
 const { strictLimiter } = require('../middleware/rateLimitMiddleware');

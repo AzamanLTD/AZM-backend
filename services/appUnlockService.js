@@ -232,6 +232,7 @@ class AppUnlockService {
             logger.warn({ userId: user.id, attemptsLeft: remaining }, '[appUnlock] PIN refused');
             return {
                 ok: false,
+                wrong: true, // compared, unlike a refusal by the lockout
                 code: remaining > 0 ? 'PIN_INVALID' : 'PIN_LOCKED',
                 status: remaining > 0 ? 401 : 429,
                 attemptsLeft: remaining,
@@ -287,6 +288,18 @@ class AppUnlockService {
     /** One try at an authenticator code, from the same budget as unlocking with it. */
     async takeTotpTry(userId) {
         return (await this._bump(`appunlock:totp:attempts:${userId}`, TOTP_WINDOW_MS)) <= TOTP_MAX_ATTEMPTS;
+    }
+
+    /**
+     * One try at the PIN from a phone nobody knows, in a budget of its own:
+     * strangers must not be able to lock the person out of their own phone.
+     */
+    async takeStrangerTry(userId) {
+        return (await this._bump(`newphone:pin:attempts:${userId}`, PIN_WINDOW_MS)) <= PIN_MAX_ATTEMPTS;
+    }
+
+    async forgetStrangerTries(userId) {
+        await this._clear(`newphone:pin:attempts:${userId}`);
     }
 
     /** Removal requires fresh proof of an already-enrolled factor. */
