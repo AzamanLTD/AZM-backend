@@ -120,6 +120,8 @@ async function forgetPassive(prisma, userId) {
         prisma.$executeRaw`UPDATE "ItemInterest" SET "seenCount" = 0, "openedCount" = 0, "askedCount" = 0,
             "lastSeenAt" = NULL, "lastOpenedAt" = NULL, "lastAskedAt" = NULL WHERE "userId" = ${userId}`,
         prisma.$executeRaw`DELETE FROM "ItemSignalBatch" WHERE "userId" = ${userId}`,
+        // And the feeds made from it: the next one they open is everybody's.
+        prisma.$executeRaw`DELETE FROM "BrowseSession" WHERE "userId" = ${userId}`,
     ]);
 }
 

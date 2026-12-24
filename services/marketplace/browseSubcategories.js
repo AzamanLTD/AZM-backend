@@ -26,6 +26,14 @@ const textOf = (value, max, field) => {
     return s || null;
 };
 
+const MAX_LIMIT = 50;
+function limitOf(raw, fallback = 24, max = MAX_LIMIT) {
+    if (raw === undefined || raw === '') return fallback;
+    const n = Number(one(raw));
+    if (!Number.isInteger(n) || n < 1 || n > max) throw new DiscoveryParamError('limit', `limit must be between 1 and ${max}`);
+    return n;
+}
+
 function categoryOf(raw) {
     const category = textOf(raw, 40, 'category');
     if (category && (!VALID_CATEGORIES.has(category) || category === LEFT_OUT)) {
@@ -88,5 +96,5 @@ async function browseSubcategories(prisma, query = {}, { now = new Date() } = {}
 }
 
 module.exports = {
-    browseSubcategories, expandSubcategories, textOf, one, categoryOf, forget: () => { listed = null; },
+    browseSubcategories, expandSubcategories, textOf, one, categoryOf, limitOf, forget: () => { listed = null; },
 };

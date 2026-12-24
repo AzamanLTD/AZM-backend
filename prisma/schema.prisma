@@ -1038,6 +1038,7 @@ model User {
   privacyChoice       PrivacyChoice?
   itemInterests       ItemInterest[]
   itemSignalBatches   ItemSignalBatch[]
+  browseSessions      BrowseSession[]
   groupReadCursors    GroupReadCursor[]
   messageStars        MessageStar[]
   blocksMade          UserBlock[]             @relation("UserBlockBlocker")
@@ -3858,6 +3859,9 @@ model BusinessProduct {
   dineInTabItems DineInTabItem[]
   prices         BusinessPrice[]
   itemInterests  ItemInterest[]
+  figures        ItemFigures?
+  pairs          ItemPair[]           @relation("pairFrom")
+  pairedWith     ItemPair[]           @relation("pairTo")
 
   @@index([businessProfileId])
   @@index([businessProfileId, isActive])
@@ -4957,6 +4961,67 @@ model ItemSignalBatch {
 
   @@id([userId, batchId])
   @@index([createdAt])
+}
+
+// ── WHAT THE SHOP AND EAT FEEDS RANK BY (2026-12-24) ────────────────────────
+// Worked out in the background from orders and ItemInterest
+// (services/marketplace/ranking/itemFigures.js). Says nothing about any person,
+// and can be emptied at any time: the feed then falls back to its general order.
+model ItemFigures {
+  productId         String   @id
+  businessProfileId String
+  category          String // its own, else its shop's
+  subcategory       String? // its own, else its section's
+  locationId        String?
+  seenBy            Int // people, not times
+  openedBy          Int
+  savedBy           Int
+  boughtBy          Int
+  hasPicture        Boolean
+  listedAt          DateTime
+  shopSince         DateTime
+  dice              Float // 0 to 1 from the id: a way to take a random handful by index
+  popularity        Float // 0 to 1
+  updatedAt         DateTime
+
+  product BusinessProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([category, popularity(sort: Desc)])
+  @@index([category, subcategory, popularity(sort: Desc)])
+  @@index([category, listedAt(sort: Desc)])
+  @@index([category, dice])
+  @@index([businessProfileId, popularity(sort: Desc)])
+}
+
+// Bought or saved by the same people, at least two of them.
+model ItemPair {
+  productId String
+  otherId   String
+  score     Float // 0 to 1
+  updatedAt DateTime
+
+  product BusinessProduct @relation("pairFrom", fields: [productId], references: [id], onDelete: Cascade)
+  other   BusinessProduct @relation("pairTo", fields: [otherId], references: [id], onDelete: Cascade)
+
+  @@id([productId, otherId])
+  @@index([otherId])
+}
+
+// The ranked beginning of a feed somebody has open, kept for a day so that
+// scrolling never repeats or skips a thing (ranking/rankedList.js). userId is
+// empty for the lists shared by everybody who is signed out or new.
+model BrowseSession {
+  id        String   @id @db.VarChar(64)
+  userId    Int?
+  view      String   @db.VarChar(32)
+  ranked    Json
+  createdAt DateTime
+  expiresAt DateTime
+
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
 }
 
 // ── AZAMAN TEAM (2026-12-24) ────────────────────────────────────────────────

@@ -306,6 +306,7 @@ const LEFT_OUT = Object.freeze({
     FinancialOperation: LEDGER, CustodyAccount: LEDGER, CustodyExecution: LEDGER, OnchainSweep: LEDGER, ModelBSettlement: LEDGER,
     JournalEntry: LEDGER, LedgerAccount: LEDGER, LedgerTransaction: LEDGER, RestrictedObligation: LEDGER, OrderBookTrade: LEDGER,
     StoreRewardEvent: 'the history behind rewards that are already listed',
+    BrowseSession: 'the order things were shown in, made from itemsYouLookedAt and orders and kept for a day',
     ItemSignalBatch: 'random names of messages from the app; what they said is in itemsYouLookedAt',
 
     FraudAssessment: 'a safety check; showing how a person is scored would help fraud',

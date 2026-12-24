@@ -26,7 +26,11 @@ const express = require('express');
 const logger = require('../src/config/logger');
 const discoveryService = require('../services/marketplace/discoveryService');
 const { browseSubcategories } = require('../services/marketplace/browseSubcategories');
+const feed = require('../services/marketplace/browseFeed');
+const { similarTo } = require('../services/marketplace/similarItems');
+const { stateNow } = require('../services/marketplace/browseCards');
 const signals = require('../services/marketplace/itemSignals');
+const { optionalAuth } = require('../middleware/optionalAuth');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 
 const router = express.Router();
@@ -66,6 +70,12 @@ router.get('/items', async (req, res) => {
 // Behind the same switch, readable without signing in.
 //
 //   GET /subcategories        ?category=      (services/marketplace/browseSubcategories.js)
+//   GET /feed                 ?category=&subcategory=&q=&nearCity=&includeSoldOut=&limit=&cursor=
+//   GET /carousel             ?category=&nearCity=&limit=      (services/marketplace/browseFeed.js)
+//   GET /items/:id/similar    ?limit=         (services/marketplace/similarItems.js)
+//   GET /items/:id/state                      (services/marketplace/browseCards.js)
+//
+// Somebody signed in gets their own feed; everybody else the same good one.
 //
 // 422 names the parameter that is wrong (`field`); 404 is an unknown thing.
 
@@ -89,12 +99,20 @@ const answer = (read) => async (req, res) => {
 router.get('/subcategories', whenEnabled, answer(async (prisma, req) => (
     { categories: await browseSubcategories(prisma, req.query) })));
 
+const viewer = (req) => ({ viewerId: req.user?.id ?? null });
+const open = [whenEnabled, optionalAuth];
+router.get('/feed', ...open, answer((prisma, req) => feed.browseFeed(prisma, req.query, viewer(req))));
+router.get('/carousel', ...open, answer((prisma, req) => feed.carousel(prisma, req.query, viewer(req))));
+router.get('/items/:id/similar', ...open, answer((prisma, req) => similarTo(prisma, req.params.id, req.query, viewer(req))));
+router.get('/items/:id/state', ...open, answer((prisma, req) => stateNow(prisma, req.params.id, viewer(req))));
+
 // ─── What a person did with things ───────────────────────────────────────────
 // Signed in, behind the same switch (services/marketplace/itemSignals.js).
 //
 //   POST   /signals           { batchId, events: [{ itemId, kind: SEEN | OPENED | ASKED }] }
 //   PUT    /items/:id/save    DELETE takes it back
 //   PUT    /items/:id/hide    DELETE takes it back
+//   GET    /saved             ?limit=&cursor=
 
 const person = [whenEnabled, protectActive]; // signs in first, then refuses a banned person's writes
 const act = (run) => async (req, res) => {
@@ -109,6 +127,7 @@ const act = (run) => async (req, res) => {
     }
 };
 
+router.get('/saved', ...person, answer((prisma, req) => feed.savedItems(prisma, req.user.id, req.query)));
 router.post('/signals', ...person, act((prisma, req) => signals.recordBatch(prisma, req.user.id, req.body)));
 for (const [name, mark] of [['save', 'savedAt'], ['hide', 'hiddenAt']]) {
     const set = (on) => act(async (prisma, req) => ({ id: req.params.id, ...await signals.setMark(prisma, req.user.id, req.params.id, mark, on) }));

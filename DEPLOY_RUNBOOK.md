@@ -606,6 +606,21 @@ people browse by (`infra/lib/taxonomyRows.js`). No product is given a subcategor
 shops choose, in the business portal. The columns must exist before code that
 declares them serves traffic.
 
+Since 2026-12-24 the same switch also opens the picture feed of Shop and Eat, the
+carousel, "more like this" and saved things. They read tables of
+`infra/install-app-schema-overlay.js` (`PictureInfo`, `ItemInterest`,
+`ItemSignalBatch`, `ItemFigures`, `ItemPair`, `BrowseSession` and
+`PrivacyChoice."personalFeed"`), and two background jobs fill the figures the feed
+ranks by: `item-figures` (every 15 minutes) and `item-pairs` (daily, 04:11).
+Both do nothing while the switch is off. After switching it on:
+- the feed answers at once, in the general order, and is ranked from the first run
+  of `item-figures` on (log line `[item-figures] refreshed`);
+- the first run writes one row per product on sale, later runs only what changed.
+
+`scripts/fill-picture-sizes.js` reads the size and colour of pictures uploaded
+before that date. It is optional, run by hand, and never part of a release.
+Switching off again is safe: the tables stay, and nothing else reads them.
+
 **On the live Free-plan service the boot-time path IS the provisioning
 path** (see the Free-plan section above — verified 2026-10-15): current
 `main` includes this installer in `infra/autoRelease.js`, and
