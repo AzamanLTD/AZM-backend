@@ -1521,7 +1521,7 @@ router.delete('/restaurant/waitlist/:id', requirePermission('restaurant.tables.m
 }));
 
 // ── Table QR codes (table QR dine-in) ─────────────────────────────────────────
-// The code printed on a table encodes https://azaman.me/t/<token>; a customer
+// The code printed on a table encodes https://azaman.tech/t/<token>; a customer
 // who scans it opens or rejoins their tab there when the business has switched
 // on selfServiceDineIn (POST /api/dine-in/tables/:token/join). The token is
 // random, stored on the table, and issued on the first read here.

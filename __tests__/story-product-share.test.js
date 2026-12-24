@@ -4,7 +4,7 @@
 //
 // Covers StoryService.createFromProduct (services/storyService.js): the public
 // shelf gate, the "no DDL / no impersonation" contract (businessProfileId stays
-// null, the product reference travels as a canonical azaman.me caption link),
+// null, the product reference travels as a canonical azaman.tech caption link),
 // and the composed caption. Pure unit test over a fake prisma — no database.
 // =============================================================================
 
@@ -62,8 +62,8 @@ describe('StoryService.createFromProduct', () => {
         expect(data.businessProfileId).toBeNull();
         // The product's own public photo becomes the story media.
         expect(data.mediaUrl).toBe('https://cdn.azaman.me/p/one.jpg');
-        // The product reference travels as a canonical azaman.me link.
-        expect(data.caption).toBe('https://azaman.me/business/BIZ-123456789?product=prod-1');
+        // The product reference travels as a canonical azaman.tech link.
+        expect(data.caption).toBe('https://azaman.tech/business/BIZ-123456789?product=prod-1');
         // A real 24h-expiry Story row comes back (single story authority).
         expect(story.id).toBe(777);
         expect(data.expiresAt instanceof Date).toBe(true);
@@ -75,7 +75,7 @@ describe('StoryService.createFromProduct', () => {
             authorId: 1, productId: 'prod-1', caption: '  Loving this  ',
         });
         expect(prisma.created[0].caption).toBe(
-            'Loving this\nhttps://azaman.me/business/BIZ-123456789?product=prod-1',
+            'Loving this\nhttps://azaman.tech/business/BIZ-123456789?product=prod-1',
         );
     });
 
@@ -98,7 +98,7 @@ describe('StoryService.createFromProduct', () => {
         });
         // The raw request id is ignored — the authoritative stored id is used.
         await service(prisma).createFromProduct({ authorId: 1, productId: 'anything' });
-        expect(prisma.created[0].caption).toBe('https://azaman.me/business/BIZ%201?product=p%20x');
+        expect(prisma.created[0].caption).toBe('https://azaman.tech/business/BIZ%201?product=p%20x');
     });
 
     const refusals = [
