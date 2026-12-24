@@ -69,6 +69,16 @@ function cediText({ ghs = null, usdc = null } = {}, rate = null) {
     return `≈ ${fmtGhs(held * r)}`;
 }
 
+/**
+ * A bill's total as its customer reads it. A cedi bill is exact cedis; its
+ * USDC columns are zero and never said. An older USDC bill keeps its own words.
+ */
+function billText(invoice) {
+    if (invoice?.currency === 'GHS') return fmtGhs(invoice.billTotalGhs);
+    const n = toAmount(invoice?.billTotalUsdc);
+    return n === null ? null : `${n.toFixed(2)} USDC`;
+}
+
 /** The parts of a record with a currency (an order, invoice or tab) and a field stem. */
 function partsOf(record, { ghs, usdc }) {
     if (!record) return {};
@@ -83,4 +93,4 @@ async function cediTextFor(prisma, parts, now = Date.now()) {
     return cediText(parts, await readRate(prisma, now));
 }
 
-module.exports = { RATE_MAX_AGE_MS, fmtGhs, usableRate, readRate, cediText, partsOf, cediTextFor };
+module.exports = { RATE_MAX_AGE_MS, fmtGhs, usableRate, readRate, cediText, billText, partsOf, cediTextFor };

@@ -433,19 +433,29 @@ const payInvoice = async (prisma, {
   }
 };
 
+// The shop as an invoice names it, with its own colour (null when it has none)
+// as services/transitSearchService.js sends an operator's.
+const SHOP_COLOURS = { brandAccentColor: true, adAccentColor: true };
+const withShopColour = (invoice) => {
+  if (!invoice?.businessProfile) return invoice;
+  const { brandAccentColor, adAccentColor, ...shop } = invoice.businessProfile;
+  return { ...invoice, businessProfile: { ...shop, accentColor: brandAccentColor || adAccentColor || null } };
+};
+
 const getInvoice = async (prisma, { invoiceId }) => {
-  return prisma.businessInvoice.findUnique({
+  const invoice = await prisma.businessInvoice.findUnique({
     where: { id: invoiceId },
     include: {
       lineItems: true,
       taxLines: true,
       review: true,
       customer: { select: { id: true, username: true, profilePictureUrl: true } },
-      businessProfile: { select: { id: true, bizId: true, businessName: true, logoUrl: true } },
+      businessProfile: { select: { id: true, bizId: true, businessName: true, logoUrl: true, ...SHOP_COLOURS } },
       location: { select: { id: true, label: true, address: true } },
       table: { select: { id: true, label: true } },
     },
   });
+  return withShopColour(invoice);
 };
 
 const listInvoicesForBusiness = async (prisma, { businessProfileId, status, limit, cursor }) => {
@@ -474,14 +484,14 @@ const listInvoicesForCustomer = async (prisma, { customerId, status, limit, curs
     orderBy: { createdAt: 'desc' },
     include: {
       lineItems: true, taxLines: true,
-      businessProfile: { select: { bizId: true, businessName: true, logoUrl: true } },
+      businessProfile: { select: { bizId: true, businessName: true, logoUrl: true, ...SHOP_COLOURS } },
       location: { select: { label: true, address: true } },
       table: { select: { label: true } },
     },
     ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
   });
   const hasMore = invoices.length > take;
-  return { invoices: invoices.slice(0, take), hasMore, nextCursor: hasMore ? invoices[take-1].id : null };
+  return { invoices: invoices.slice(0, take).map(withShopColour), hasMore, nextCursor: hasMore ? invoices[take-1].id : null };
 };
 
 const lookupCustomerByAzamanId = async (prisma, { azamanId }) => {
