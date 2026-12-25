@@ -7025,7 +7025,8 @@ model BusinessLedgerEntry {
   // primary identity — JSON path lookups are not a durable constraint.
   reversalOfId String? @unique
 
-  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  businessProfile BusinessProfile      @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+  note            BusinessExpenseNote?
 
   createdAt DateTime @default(now())
 
@@ -7033,6 +7034,23 @@ model BusinessLedgerEntry {
   @@index([businessProfileId, createdAt(sort: Desc)])
   @@index([businessProfileId, type, createdAt(sort: Desc)])
   @@index([sourceType, sourceId])
+}
+
+/// What the books have no place for beside an expense written by hand: who
+/// wrote it, the sealed photograph of the paper, and the id of the try.
+model BusinessExpenseNote {
+  entryId           String    @id
+  businessProfileId String
+  localId           String    @db.VarChar(64)
+  writtenBy         Int?
+  sealedImage       String?
+  photoBy           Int?
+  photoAt           DateTime?
+  createdAt         DateTime  @default(now())
+
+  entry BusinessLedgerEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+
+  @@unique([businessProfileId, localId])
 }
 
 model EmployeeFeedback {

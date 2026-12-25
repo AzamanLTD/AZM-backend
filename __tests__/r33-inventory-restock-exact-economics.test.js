@@ -1,6 +1,6 @@
 // §Wave-1B — inventory restock exact-decimal economics (real PostgreSQL).
 // Binary floats must never be the economic authority: the ledger row
-// (BusinessLedgerEntry.amount, Decimal(20, 8)) must carry the EXACT product
+// (BusinessLedgerEntry.amountGhs, Decimal(20, 8)) must carry the EXACT product
 // of quantity × unit cost for any inputs within the documented precision
 // bounds (≤ 8 decimal places each).
 const { PrismaClient, Prisma: P } = require('@prisma/client');
@@ -42,7 +42,7 @@ describeWithDb('r33 §Wave-1B — inventory restock exact-decimal economics (Pos
     test('1. the classic float-poison product posts exactly: 0.1 × 3 = 0.3 GHS, not 0.30000000000000004', async () => {
         const out = await restock('exact-1', { quantity: '0.1', costPerUnit: '3' });
         const ledger = await ledgerFor(out.operationId);
-        expect(ledger.amount.toString()).toBe('-0.3');
+        expect(ledger.amountGhs.toString()).toBe('-0.3');
         expect(ledger.amountGhs.toString()).toBe('-0.3');
         // Wire compatibility: the response carries a JSON number.
         expect(out.totalCostGhs).toBe(0.3);
@@ -53,7 +53,7 @@ describeWithDb('r33 §Wave-1B — inventory restock exact-decimal economics (Pos
     test('2. multi-place decimals stay exact: 3.7 × 1.35 = 4.995 GHS', async () => {
         const out = await restock('exact-2', { quantity: '3.7', costPerUnit: '1.35' });
         const ledger = await ledgerFor(out.operationId);
-        expect(ledger.amount.toString()).toBe('-4.995');
+        expect(ledger.amountGhs.toString()).toBe('-4.995');
         expect(out.totalCostGhs).toBe(4.995);
     });
 
@@ -61,7 +61,7 @@ describeWithDb('r33 §Wave-1B — inventory restock exact-decimal economics (Pos
         await db.inventoryItem.update({ where: { id: item.id }, data: { costPerUnit: 0.1 } });
         const out = await restock('exact-3', { quantity: '3' });
         const ledger = await ledgerFor(out.operationId);
-        expect(ledger.amount.toString()).toBe('-0.3');
+        expect(ledger.amountGhs.toString()).toBe('-0.3');
         expect(ledger.metadata).toMatchObject({ unitCost: '0.1', totalCostGhs: '0.3' });
     });
 
@@ -104,7 +104,7 @@ describeWithDb('r33 §Wave-1B — inventory restock exact-decimal economics (Pos
     test('6. JSON number inputs keep full wire compatibility and exactness', async () => {
         const out = await restock('exact-6', { quantity: 0.5, costPerUnit: 2.25 });
         const ledger = await ledgerFor(out.operationId);
-        expect(ledger.amount.toString()).toBe('-1.125');
+        expect(ledger.amountGhs.toString()).toBe('-1.125');
         expect(out.totalCostGhs).toBe(1.125);
         const retry = await restock('exact-6', { quantity: 0.5, costPerUnit: 2.25 });
         expect(retry).toEqual(out);
@@ -115,6 +115,6 @@ describeWithDb('r33 §Wave-1B — inventory restock exact-decimal economics (Pos
         const out = await restock('exact-7', { quantity: 5 });
         expect(out).toMatchObject({ totalCostGhs: 20, ledgerWritten: true, item: { currentStock: 15 } });
         const ledger = await ledgerFor(out.operationId);
-        expect(ledger.amount.toString()).toBe('-20');
+        expect(ledger.amountGhs.toString()).toBe('-20');
     });
 });

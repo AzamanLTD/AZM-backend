@@ -949,7 +949,14 @@ router.get('/ledger', requirePermission('finance.view'), wrap(async (req, res) =
 router.post('/ledger', requirePermission('finance.ledger.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const entry = await svc.ledgerService.createEntry({ ...req.body, businessProfileId: bpId });
+    // By hand is by hand: where an entry came from is never the caller's to say.
+    const { type, category, description, amount, amountGhs, currency, entryDate, metadata } = req.body || {};
+    if (entryDate && Number.isNaN(new Date(entryDate).getTime())) return res.status(400).json({ success: false, code: 'INVALID_DATE', message: 'The date must be a real day.' });
+    const entry = await svc.ledgerService.createEntry({
+        type, category, description, amount, amountGhs, currency, entryDate, businessProfileId: bpId,
+        sourceType: 'MANUAL', sourceId: null,
+        metadata: { ...(metadata?.amountGhs != null ? { amountGhs: metadata.amountGhs } : {}), writtenBy: req.user.id },
+    });
     res.status(201).json({ success: true, entry });
 }));
 
@@ -1719,6 +1726,7 @@ router.post('/transit/fleet/maintenance', requirePermission('transit.maintenance
 
 require('./repairReceiptRoutes')(router, requirePermission, getBusinessProfileId, getPrisma);
 require('./businessOSRideRoutes')(router, requirePermission, getBusinessProfileId, getPrisma);
+require('./businessOSSpendingRoutes')(router, requirePermission, getBusinessProfileId, getPrisma);
 const repairJournal = require('../services/businessOS/repairJournal');
 const journalRoute = (write) => wrap(async (req, res) => {
     if (isAdminLookingIn(req)) return res.status(403).json({ success: false, message: 'Use a workplace account.' });

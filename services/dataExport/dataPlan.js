@@ -355,7 +355,7 @@ const LEFT_OUT = Object.freeze({
     ShopReceivingAccountVersion: 'earlier details of ShopReceivingAccount, kept encrypted with the payments made to them',
 
     DevicePairing: BUSINESS_RECORD, ShopReceiptGrant: BUSINESS_RECORD, ShopPaymentActivity: BUSINESS_RECORD, BusinessPayoutRequest: BUSINESS_RECORD,
-    PurchaseOrder: BUSINESS_RECORD, StockCount: BUSINESS_RECORD, DineInTabLineSplit: BUSINESS_RECORD, KitchenOrder: BUSINESS_RECORD,
+    PurchaseOrder: BUSINESS_RECORD, BusinessExpenseNote: BUSINESS_RECORD, StockCount: BUSINESS_RECORD, DineInTabLineSplit: BUSINESS_RECORD, KitchenOrder: BUSINESS_RECORD,
     KitchenControl: BUSINESS_RECORD, PresenceBeacon: BUSINESS_RECORD, BusinessRole: BUSINESS_RECORD, EmployeeRoleAssignment: BUSINESS_RECORD,
     VehiclePaper: BUSINESS_RECORD, CargoParcelEvent: BUSINESS_RECORD,
     VehicleRepairReceipt: BUSINESS_RECORD, VehicleRepairReceiptCorrection: BUSINESS_RECORD, VehicleRepairEvent: BUSINESS_RECORD,

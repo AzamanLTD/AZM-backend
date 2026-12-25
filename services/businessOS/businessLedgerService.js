@@ -303,12 +303,16 @@ class BusinessLedgerService {
             where.createdAt = { gte: new Date(startDate), lte: new Date(endDate) };
         }
 
+        // From an address both arrive as words.
+        const take = Math.min(Math.max(parseInt(limit, 10) || 100, 1), 500);
+        const skip = Math.max(parseInt(offset, 10) || 0, 0);
+
         const [entries, total] = await Promise.all([
-            this.prisma.businessLedgerEntry.findMany({ where, orderBy: { createdAt: 'desc' }, take: limit, skip: offset }),
+            this.prisma.businessLedgerEntry.findMany({ where, orderBy: { createdAt: 'desc' }, take, skip }),
             this.prisma.businessLedgerEntry.count({ where }),
         ]);
 
-        return { entries, total, hasMore: offset + entries.length < total };
+        return { entries, total, hasMore: skip + entries.length < total };
     }
 
     // ── Get P&L Summary ────────────────────────────────────────────────────

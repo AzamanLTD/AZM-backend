@@ -219,6 +219,7 @@ const CLASSIFICATION = Object.freeze({
     // ── Money rows with personal text: kept, the text is blanked ─────────────
     OrderTracking: LS(['deliveryAddress'], 'the delivery address on a tracking record is blanked; the tracking and its times stay'),
     VehiclePaper: L(ACTION.RETAIN_SHARED, 'the end dates and sealed photos of a vehicle\'s papers belong to the business that runs it'),
+    BusinessExpenseNote: L(ACTION.RETAIN_SHARED, 'who wrote an expense and the sealed photo of its paper belong to the books of the business'),
     CargoParcel: L(ACTION.RETAIN_SHARED, 'a parcel and its waybill are the carrier\'s record of the journey, shared by sender and receiver'),
     CargoParcelEvent: LS(['actor'], 'the steps a parcel took stay with the parcel and the actor name is replaced by the opaque reference'),
     VehicleRepairReceipt: L(ACTION.RETAIN_SHARED, 'the sealed workshop receipt belongs to the business service record'),

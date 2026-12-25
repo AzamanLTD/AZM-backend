@@ -10,7 +10,7 @@ every mutation route (POST/PUT/PATCH/DELETE) in `routes/*.js` whose path
 matches a money term, plus an explicit list of value-moving routes whose paths
 carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 
-**Measured population: 166 in-scope routes.**
+**Measured population: 169 in-scope routes.**
 
 | class | count | meaning |
 |---|---|---|
@@ -19,7 +19,7 @@ carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 | CUSTOMER_EXEMPT | 3 | moves value; step-up not required, economic reason recorded |
 | BUSINESS | 15 | KYB-scoped business operator on their own business |
 | OPERATOR | 21 | admin/operator action — separate operator authorisation, never customer step-up |
-| NON_VALUE | 82 | matches a money term, moves no value |
+| NON_VALUE | 85 | matches a money term, moves no value |
 | WEBHOOK | 4 | provider callback; never customer-gated |
 
 `whenStepUpEnforced(...)` is a no-op unless `STEP_UP_ENFORCEMENT=on`.
@@ -146,7 +146,7 @@ separate operator authorisation.
 | `admin POST /withdrawals/:id/reject` | operator/admin action — needs separate operator authorisation, never customer step-up |
 | `admin POST /withdrawals/:id/resolve-review` | operator/admin action — needs separate operator authorisation, never customer step-up |
 
-## 6. Non-value matches (82)
+## 6. Non-value matches (85)
 
 | route | reason |
 |---|---|
@@ -177,6 +177,9 @@ separate operator authorisation.
 | `businessOS POST /retail/suppliers` | does not move value |
 | `businessOS PATCH /retail/suppliers/:id` | does not move value |
 | `businessOS DELETE /retail/suppliers/:id` | does not move value |
+| `businessOSSpending POST /finance/spending` | writes a line in the business's own books about money already spent elsewhere; nothing is paid |
+| `businessOSSpending DELETE /finance/spending/:id` | writes the opposite line for an expense written by hand; nothing is paid back |
+| `businessOSSpending POST /finance/spending/:id/photo` | keeps a private photo beside an expense |
 | `business POST /invoices/:invoiceId/mark-paid` | records a payment the shop took itself; no balance change |
 | `business POST /invoices/:invoiceId/send` | does not move value |
 | `business POST /invoices/:invoiceId/undo-paid` | takes back that record; no balance change |
