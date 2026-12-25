@@ -1,5 +1,6 @@
 const logger = require('../src/config/logger');
 const { testingOwnerId } = require('../services/businessActor');
+const { newBillNumber } = require('../services/billNumber');
 // controllers/transitController.js
 // =============================================================================
 // AZAMAN — TRANSIT BOOKING CONTROLLER (B-11, 2026-06-28)
@@ -91,8 +92,7 @@ exports.createBooking = async (req, res) => {
             }
         }
 
-        const count = await prisma.transitBooking.count();
-        const bookingRef = `TRN-${String(Date.now()).slice(-6)}-${String((count + 1) % 10000).padStart(4, '0')}`;
+        const bookingRef = await newBillNumber((ref) => prisma.transitBooking.findUnique({ where: { bookingRef: ref }, select: { id: true } }));
 
         const booking = await prisma.transitBooking.create({
             data: {

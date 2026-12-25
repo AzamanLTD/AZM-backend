@@ -92,6 +92,7 @@ const prisma = new PrismaClient();
 // Canonical taxonomy rows (§4, D-2) and the subcategories people browse by:
 // infra/lib/taxonomyRows.js.
 const { TAXONOMY_ROWS, ensureTaxonomyRows } = require('./lib/taxonomyRows');
+const { ensureStoreCatalogue } = require('./lib/storeCatalogueRows');
 const { SUBCATEGORY_DDL } = require('./lib/subcategoryDdl');
 
 // D-2 deterministic normalized-name mapping. Normalization: lowercase,
@@ -243,6 +244,9 @@ async function installMarketplaceDiscoveryOverlay(prisma) {
   // metadata can evolve in future releases without orphaning consumed ids.
   // The `id` values are wire values consumed by clients and are stable.
   await ensureTaxonomyRows(prisma);
+
+  // 3c. The free themes, building blocks and layouts a shop's page is made of.
+  await ensureStoreCatalogue(prisma);
 
   // 4. D-2 backfill: normalized-name match, only on rows still at the seeded
   // default. Verified-active mapping-table vocabulary only (NAME_TO_TAXONOMY

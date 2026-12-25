@@ -149,8 +149,11 @@ describe('bookSeats with payWith WALLET', () => {
 
     test('a post-commit notice failure never turns a paid booking into an error', async () => {
         const db = makeDb();
-        // Only the post-commit notice reads the booking with findUnique.
-        db.transitBooking.findUnique = jest.fn(async () => { throw new Error('db blip'); });
+        // The number is looked up before the sale; the notice reads the booking by its id after it.
+        db.transitBooking.findUnique = jest.fn(async ({ where }) => {
+            if (where.bookingRef) return null;
+            throw new Error('db blip');
+        });
         const res = await pay(db, ['1A']);
         expect(res.booking.status).toBe('CONFIRMED');
     });

@@ -14,8 +14,11 @@ const priceService = require('../businessPriceService');
 
 const utc = (ms) => Prisma.sql`(to_timestamp(${ms}::float8 / 1000) AT TIME ZONE 'UTC')`;
 
-// A shop customers can find.
-const openShopSql = Prisma.sql`(NOT b."isSuspended" AND NOT b."isPausedByOwner" AND b."isPubliclyDiscoverable" AND NOT b."isTesting")`;
+// A shop customers can find, Azaman's own testing shops among them. Those come
+// after every real shop, carry their mark, and are in nothing that is counted.
+const listedShopSql = Prisma.sql`(NOT b."isSuspended" AND NOT b."isPausedByOwner" AND b."isPubliclyDiscoverable")`;
+// A real shop: the only kind that is ranked, counted or called popular.
+const openShopSql = Prisma.sql`(${listedShopSql} AND NOT b."isTesting")`;
 
 // Not one this person asked to see less of.
 const wantedShopSql = (viewerId) => (viewerId
@@ -63,5 +66,5 @@ const pricedSql = (now) => Prisma.sql`EXISTS (SELECT 1 FROM "BusinessPrice" pric
     WHERE price."businessProductId" = p."id" AND ${priceService.eligibleCurrentGhsPriceSql('price', now)})`;
 
 module.exports = {
-    utc, openShopSql, wantedShopSql, servedSql, nowMinutes, JOINS, CATEGORY, SUBCATEGORY, withinSql, onShelfSql, pricedSql,
+    utc, listedShopSql, openShopSql, wantedShopSql, servedSql, nowMinutes, JOINS, CATEGORY, SUBCATEGORY, withinSql, onShelfSql, pricedSql,
 };

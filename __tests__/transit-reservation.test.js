@@ -145,7 +145,7 @@ describe('only the server says a booking is paid', () => {
         const create = jest.fn(async ({ data }) => ({ id: 'b1', ...data, businessProfile: { userId: 20 } }));
         const db = {
             ...makeDb(),
-            transitBooking: { create, count: async () => 0 },
+            transitBooking: { create, count: async () => 0, findUnique: async () => null },
             businessProfile: { findUnique: async () => ({ id: 'bp-1', userId: 20, isSuspended: false, category: 'LOGISTICS' }) },
         };
         const res = { status() { return this; }, json() { return this; } };
@@ -158,6 +158,7 @@ describe('only the server says a booking is paid', () => {
             },
         }, res);
         expect(create).toHaveBeenCalledTimes(1);
+        expect(create.mock.calls[0][0].data.bookingRef).toMatch(/^AZM-\d{8}-\d{9}$/);
         expect(create.mock.calls[0][0].data.metadata).toEqual({ note: 'two bags' });
     });
 

@@ -36,6 +36,7 @@
 
 const crypto = require('crypto');
 const logger = require('../src/config/logger');
+const { newBillNumber } = require('./billNumber');
 const { Prisma } = require('@prisma/client');
 const { startOfUtcDay, findNightlyRates, nightlyGhsTotal } = require('./hotelPricingService');
 const {
@@ -266,7 +267,7 @@ const bookPaidStay = async (prisma, {
         p.checkOutDay.getTime() + STAY_ESCROW_GRACE_DAYS * DAY_MS,
     ));
     const reference = crypto.randomUUID();
-    const reservationRef = 'RES-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+    const reservationRef = await newBillNumber((ref) => prisma.reservation.findUnique({ where: { reservationRef: ref }, select: { id: true } }));
 
     let response;
     try {

@@ -54,6 +54,7 @@ const { refuseSecondPayment } = require('./outsidePayments/record');
 const saleTax = require('./businessOS/saleTax');
 const { commitOperation } = require('../middleware/idempotency');
 const logger = require('../src/config/logger');
+const { newBillNumber } = require('./billNumber');
 const { lineKitchenStates } = require('./businessOS/kitchenRoutingService');
 const userBlocks = require('./userBlockService');
 const { addTeamBadges } = require('./teamBadgeService');
@@ -922,7 +923,7 @@ async function setLineSplit(prisma, { tabId, userId, itemId, action }) {
 
 // ── Pay ──────────────────────────────────────────────────────────────────────
 
-const receiptRefFor = () => `SB-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+const receiptRefFor = (tx) => newBillNumber((receiptRef) => tx.sharedBillPayment.findUnique({ where: { receiptRef }, select: { id: true } }));
 
 async function feePct(tx) {
     const settings = await tx.globalSettings.findUnique({ where: { id: 1 }, select: { businessInvoiceFeePct: true } });
@@ -1077,7 +1078,7 @@ async function settleShare(tx, { tab, bill, share, payerId, request = null, busi
             feeGhs: fee,
             businessReceivesGhs: businessReceives,
             payRequestId: request ? request.id : null,
-            receiptRef: receiptRefFor(),
+            receiptRef: await receiptRefFor(tx),
             ledgerKey,
         },
     });
@@ -1168,7 +1169,7 @@ async function settleShareOutside(tx, { tab, billId, shareId, method }) {
     const payment = await tx.sharedBillPayment.create({
         data: {
             billId, shareId, payerId: share.userId, onBehalfOfId: share.userId, amountGhs: amount, feeGhs: new Prisma.Decimal(0),
-            businessReceivesGhs: amount, receiptRef: receiptRefFor(), ledgerKey: `outside:shared-bill:${shareId}`,
+            businessReceivesGhs: amount, receiptRef: await receiptRefFor(tx), ledgerKey: `outside:shared-bill:${shareId}`,
         },
     });
     const { fullyPaid } = await markSharePaid(tx, { tab, bill, share, payerId: share.userId, amount, paymentId: payment.id, method });

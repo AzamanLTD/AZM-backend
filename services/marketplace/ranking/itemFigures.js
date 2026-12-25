@@ -60,7 +60,8 @@ async function refreshFigures(prisma, now = new Date()) {
         figures AS (
             SELECT p."id", p."businessProfileId", ${CATEGORY} AS category, ${SUBCATEGORY} AS subcategory, p."locationId",
                    coalesce(did.seen, 0) AS seen, coalesce(did.opened, 0) AS opened, coalesce(did.saved, 0) AS saved, coalesce(bought.people, 0) AS bought,
-                   jsonb_typeof(p."imageUrls") = 'array' AND jsonb_array_length(p."imageUrls") > 0 AS picture,
+                   -- Nothing at all is saved for a thing listed without pictures: that is "no", not unknown.
+                   coalesce(jsonb_typeof(p."imageUrls") = 'array' AND jsonb_array_length(p."imageUrls") > 0, false) AS picture,
                    p."createdAt" AS listed, b."createdAt" AS since,
                    0.6 * (1 - exp(-(coalesce(did.acts, 0) + coalesce(bought.acts, 0)) / 12.0))
                    + 0.4 * least(1, 4.0 * (coalesce(did.opened, 0) + 2 * coalesce(did.saved, 0) + 3 * coalesce(bought.people, 0)) / (coalesce(did.seen, 0) + 30.0))

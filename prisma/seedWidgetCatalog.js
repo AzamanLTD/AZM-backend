@@ -1,13 +1,9 @@
 'use strict';
 
 const logger = require('../src/config/logger');
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
-
-async function seedWidgets() {
-  logger.info('[Seed] Seeding storefront widget catalog...');
-
-  const widgets = [
+// The platform puts the free ones in place on every release
+// (infra/lib/storeCatalogueRows.js); this script also adds those that need a stake.
+const WIDGETS = [
     // ── FREE widgets ──
     {
       widgetType: 'hero_header',
@@ -352,9 +348,12 @@ async function seedWidgets() {
       minRowSpan: 3, maxRowSpan: 6, minColSpan: 4, maxColSpan: 4,
       isActive: true, displayOrder: 15,
     },
-  ];
+];
 
-  for (const widget of widgets) {
+async function seedWidgets(prisma) {
+  logger.info('[Seed] Seeding storefront widget catalog...');
+
+  for (const widget of WIDGETS) {
     await prisma.businessStorefrontWidgetCatalog.upsert({
       where: { widgetType: widget.widgetType },
       create: widget,
@@ -362,13 +361,15 @@ async function seedWidgets() {
     });
   }
 
-  logger.info(`[Seed] ${widgets.length} storefront widgets seeded`);
+  logger.info(`[Seed] ${WIDGETS.length} storefront widgets seeded`);
 }
 
-module.exports = { seedWidgets };
+module.exports = { seedWidgets, WIDGETS };
 
 if (require.main === module) {
-  seedWidgets()
+  const { PrismaClient } = require('@prisma/client');
+  const prisma = new PrismaClient();
+  seedWidgets(prisma)
     .catch((e) => { logger.error(e); process.exit(1); })
     .finally(() => prisma.$disconnect());
 }

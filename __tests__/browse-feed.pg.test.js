@@ -103,7 +103,7 @@ run('the feed (real PostgreSQL)', () => {
         await thing(good, 'No price', { price: null });
         await thing(good, 'Taken down', { isActive: false });
         await thing(good, 'Hidden when out', { stockQty: 0, outOfStockDisplay: 'HIDE' });
-        for (const closed of [{ isSuspended: true }, { isPausedByOwner: true }, { isPubliclyDiscoverable: false }, { isTesting: true }]) await thing(await shop(closed), 'Closed shop');
+        for (const closed of [{ isSuspended: true }, { isPausedByOwner: true }, { isPubliclyDiscoverable: false }]) await thing(await shop(closed), 'Closed shop');
         const dish = await thing(await shop({ category: 'FOOD_BEVERAGE' }), 'Jollof');
         await thing(await shop({ category: 'HOSPITALITY' }), 'Room');
         if (figures) await refreshFigures(db);
@@ -113,6 +113,40 @@ run('the feed (real PostgreSQL)', () => {
         const all = await feed({ includeSoldOut: 'true' });
         expect(ids(all).sort()).toEqual([shown.id, soldOut.id].sort());
         expect(all.items.find((i) => i.id === soldOut.id).state).toMatchObject({ code: 'SOLD_OUT', canBuy: false });
+    });
+
+    test.each([[true], [false]])("Azaman's testing shops come after every real shop, marked, and in nothing that is counted (figures there: %s)", async (figures) => {
+        const testing = await shop({ isTesting: true, city: 'Accra' });
+        const drawn = await things(testing, 4, { subcategory: 'SHOES' });
+        const real = await things(await shop({ city: 'Kumasi' }), 2, { subcategory: 'BAGS' });
+        if (figures) await refreshFigures(db);
+        for (const query of [{}, { nearCity: 'Accra' }]) {
+            const seen = await scroll(query);
+            expect(seen.map((i) => i.isTesting === true)).toEqual([false, false, true, true, true, true]);
+            expect(new Set(seen.map((i) => i.id)).size).toBe(6);
+            expect(seen.every((i) => !i.isTesting || i.reason === null)).toBe(true);
+        }
+        expect(await db.itemFigures.count({ where: { businessProfileId: testing.id } })).toBe(0);
+        // Like other things of testing shops, never "more like" a real one.
+        expect((await similarTo(db, real[0].id)).items.some((i) => i.isTesting)).toBe(false);
+        expect((await similarTo(db, drawn[0].id)).items).toHaveLength(3);
+        // The one shop with a banner to show, and only while no real shop has one.
+        const banners = async () => { forget(); return (await feedBanners(db, { category: 'RETAIL' })).banners; };
+        expect((await banners()).map((x) => [x.kind, x.items.every((i) => i.isTesting)])).toEqual([['SHOP', true]]);
+        await things(await shop(), 3);
+        await refreshFigures(db);
+        const now = await banners();
+        expect(now.length).toBeGreaterThan(0);
+        expect(now.some((x) => x.items.some((i) => i.isTesting))).toBe(false);
+    }, 60_000);
+
+    test('the carousel holds three things as soon as there are three, whoever sells them', async () => {
+        await things(await shop(), 2);
+        await things(await shop({ isTesting: true }), 4);
+        const { items } = await carousel(db, { category: 'RETAIL' });
+        expect(items).toHaveLength(3);
+        expect(new Set(items.map((i) => i.id)).size).toBe(3);
+        expect(items[0].isTesting).toBeUndefined();
     });
 
     test('a card has everything an app needs to draw it', async () => {
@@ -276,6 +310,14 @@ run('the feed (real PostgreSQL)', () => {
     });
 
     // ─── the figures ─────────────────────────────────────────────────────────
+
+    test('a thing listed without any picture does not stop the figures of everything else', async () => {
+        const biz = await shop();
+        const [pictured, plain, empty] = [await thing(biz), await thing(biz, 'Plain', { imageUrls: undefined }), await thing(biz, 'Empty', { imageUrls: [] })];
+        await refreshFigures(db);
+        const has = async (t) => (await db.itemFigures.findUnique({ where: { productId: t.id } })).hasPicture;
+        expect([await has(pictured), await has(plain), await has(empty)]).toEqual([true, false, false]);
+    });
 
     test('people count once, the shop\'s own people and those who said no do not, and unchanged rows are not written', async () => {
         const biz = await shop();

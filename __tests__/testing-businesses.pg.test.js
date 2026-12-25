@@ -43,11 +43,8 @@ describeDb('testing businesses (real PostgreSQL)', () => {
         // The checks behind "is this category stored yet" and "is one already
         // there" read the whole table: leftovers of another suite would answer.
         await prisma.businessProfile.updateMany({ where: { isTesting: true }, data: { isSuspended: true } });
-        await prisma.businessStorefrontTheme.upsert({
-            where: { key: 'classic_light' },
-            update: {},
-            create: { key: 'classic_light', name: 'Classic light', tokenSet: {}, typography: {} },
-        });
+        // As the release step leaves it: without a theme no page can be published.
+        await require('../infra/lib/storeCatalogueRows').ensureStoreCatalogue(prisma);
 
         const user = (tag, data = {}) => prisma.user.create({ data: { username: `tb_${tag}_${uniq}`, email: `tb_${tag}_${uniq}@test.local`, password: 'x', ...data } });
         who.admin = await user('admin', { role: 'ADMIN' });
@@ -103,6 +100,13 @@ describeDb('testing businesses (real PostgreSQL)', () => {
         expect(row.locations).toHaveLength(1);
         expect(row.storefrontLayouts.some((l) => l.status === 'PUBLISHED')).toBe(true);
         for (const p of row.products) expect(p.name).toMatch(/^Test /);
+        const { PICTURES, PICTURES_AT } = require('../services/testingBusinessStarter');
+        const pictures = [...row.products, ...row.hotelRooms].flatMap((x) => x.imageUrls);
+        if (['EAT', 'SHOP', 'STAY'].includes(vertical)) {
+            expect(pictures).toHaveLength(row.products.length + row.hotelRooms.length);
+            expect(row.coverPhotoUrl).toMatch(/cover-/);
+        }
+        for (const url of pictures) expect(PICTURES).toHaveProperty([url.slice(PICTURES_AT.length).replace('.webp', '')]);
         expect({ EAT: row.products.length, SHOP: row.products.length, FUEL: row.products.length, STAY: row.hotelRooms.length, RIDE: row.transitTrips.length }[vertical]).toBeGreaterThan(0);
     });
 

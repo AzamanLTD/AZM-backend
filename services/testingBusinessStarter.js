@@ -16,8 +16,9 @@
 //
 // The content says plainly that it is a test: every name starts with "Test",
 // the address says it is not a real place, and there are no reviews, ratings,
-// phone numbers, photos of real things or customers. Prices are round cedi
-// figures; no money can be charged (middleware/testingBusinessMoney).
+// phone numbers, photos of real things or customers. The pictures are drawings
+// of our own (AZM-assets blender/m3b), kept on our website. Prices are round
+// cedi figures; no money can be charged (middleware/testingBusinessMoney).
 //
 // A piece of content that cannot be made never undoes the business. It is
 // named in the answer (`starter.missing`), so nothing is reported as made
@@ -28,6 +29,7 @@ const crypto = require('node:crypto');
 const logger = require('../src/config/logger');
 const { audit } = require('../utils/audit');
 const { isCategoryAvailable, unavailableMessage } = require('./businessCategoryAvailability');
+const { rememberPicture } = require('./pictureInfo');
 const { TestingBusinessError } = require('./testingBusiness');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -52,20 +54,60 @@ const ABOUT = 'A testing business run by Azaman to try the app. Nothing here is 
 const ITEM_NOTE = 'A test item. Nothing is prepared, sold or delivered.';
 const ALL_DAY = Object.freeze(Object.fromEntries(['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].map((d) => [d, '00:00-23:59'])));
 
+// name of the file, width, height, average colour (as services/pictureInfo has it)
+const PICTURES_AT = 'https://azaman.tech/images/testing/';
+const PICTURES = Object.freeze({
+    'burger': { width: 900, height: 1000, color: '#EABCA2' },
+    'candle': { width: 900, height: 820, color: '#D5CBE2' },
+    'cover-eat': { width: 1400, height: 900, color: '#D6BA9D' },
+    'cover-shop': { width: 1400, height: 900, color: '#C5B9CC' },
+    'cover-stay': { width: 1400, height: 900, color: '#B4CCD0' },
+    'garden-salad': { width: 900, height: 760, color: '#DAD291' },
+    'grilled-chicken': { width: 900, height: 900, color: '#C1C6AB' },
+    'headphones': { width: 900, height: 860, color: '#B5BEB4' },
+    'ice-cream': { width: 900, height: 1120, color: '#C9CFDB' },
+    'jollof': { width: 900, height: 1160, color: '#ECC391' },
+    'lamp': { width: 900, height: 1200, color: '#C3CFD8' },
+    'light-soup': { width: 900, height: 700, color: '#D0C6CA' },
+    'mug': { width: 900, height: 780, color: '#D6BDB9' },
+    'notebook': { width: 900, height: 1160, color: '#BAA7B3' },
+    'pizza': { width: 900, height: 820, color: '#CFCEB2' },
+    'room-double': { width: 1200, height: 900, color: '#C0BEA6' },
+    'room-single': { width: 1200, height: 900, color: '#B9C4BE' },
+    'room-suite': { width: 1200, height: 900, color: '#ABBCB0' },
+    'sobolo': { width: 900, height: 1200, color: '#DFABAE' },
+    't-shirt': { width: 900, height: 1080, color: '#C2C29A' },
+    'tote-bag': { width: 900, height: 1040, color: '#CED6B8' },
+    'water-bottle': { width: 900, height: 1200, color: '#D0CCA1' },
+});
+const pictureUrl = (name) => `${PICTURES_AT}${name}.webp`;
+
 const MENUS = Object.freeze({
     EAT: [
         { section: 'Test mains', items: [
-            { name: 'Test jollof', priceGhs: '40.00', preparationMins: 15 },
-            { name: 'Test waakye', priceGhs: '35.00', preparationMins: 10,
+            { name: 'Test jollof', priceGhs: '40.00', preparationMins: 15, picture: 'jollof', subcategory: 'RICE_NOODLES' },
+            { name: 'Test grilled chicken', priceGhs: '55.00', preparationMins: 20, picture: 'grilled-chicken', subcategory: 'GRILLS',
                 modifierGroups: [{ name: 'Test extras', maxSelection: 2, options: [{ name: 'Test egg', priceDeltaGhs: '5.00' }, { name: 'Test plantain', priceDeltaGhs: '8.00' }] }] },
+            { name: 'Test light soup', priceGhs: '35.00', preparationMins: 10, picture: 'light-soup', subcategory: 'LOCAL_DISHES' },
+            { name: 'Test burger', priceGhs: '45.00', preparationMins: 12, picture: 'burger', subcategory: 'FAST_FOOD' },
+            { name: 'Test pizza', priceGhs: '80.00', preparationMins: 20, picture: 'pizza', subcategory: 'FAST_FOOD' },
+            { name: 'Test garden salad', priceGhs: '30.00', preparationMins: 5, picture: 'garden-salad', subcategory: 'VEGETARIAN' },
         ] },
-        { section: 'Test drinks', items: [{ name: 'Test sobolo', priceGhs: '10.00', preparationMins: 2 }] },
+        { section: 'Test drinks', items: [{ name: 'Test sobolo', priceGhs: '10.00', preparationMins: 2, picture: 'sobolo', subcategory: 'DRINKS' }] },
+        { section: 'Test desserts', items: [{ name: 'Test ice cream', priceGhs: '15.00', preparationMins: 2, picture: 'ice-cream', subcategory: 'DESSERTS' }] },
     ],
     SHOP: [
         { section: 'Test shelf', items: [
-            { name: 'Test T-shirt', priceGhs: '80.00' },
-            { name: 'Test notebook', priceGhs: '15.00' },
-            { name: 'Test water bottle', priceGhs: '45.00' },
+            { name: 'Test T-shirt', priceGhs: '80.00', picture: 't-shirt', subcategory: 'CLOTHES' },
+            { name: 'Test tote bag', priceGhs: '60.00', picture: 'tote-bag', subcategory: 'BAGS' },
+            { name: 'Test notebook', priceGhs: '15.00', picture: 'notebook', subcategory: 'BOOKS_STATIONERY' },
+            { name: 'Test water bottle', priceGhs: '45.00', picture: 'water-bottle', subcategory: 'KITCHEN' },
+        ] },
+        { section: 'Test home', items: [
+            { name: 'Test mug', priceGhs: '35.00', picture: 'mug', subcategory: 'KITCHEN' },
+            { name: 'Test lamp', priceGhs: '150.00', picture: 'lamp', subcategory: 'HOME_FURNITURE' },
+            { name: 'Test candle', priceGhs: '25.00', picture: 'candle', subcategory: 'HOME_FURNITURE' },
+            { name: 'Test headphones', priceGhs: '220.00', picture: 'headphones', subcategory: 'ELECTRONICS' },
         ] },
     ],
     FUEL: [
@@ -73,10 +115,12 @@ const MENUS = Object.freeze({
     ],
 });
 
+const COVERS = Object.freeze({ EAT: 'cover-eat', SHOP: 'cover-shop', STAY: 'cover-stay' });
+
 const ROOMS = Object.freeze([
-    { roomNumber: 'T101', roomType: 'STANDARD', floor: 1, capacity: 2, bedConfig: '1 QUEEN', basePriceGhs: '300.00' },
-    { roomNumber: 'T102', roomType: 'DELUXE', floor: 1, capacity: 2, bedConfig: '1 KING', basePriceGhs: '450.00' },
-    { roomNumber: 'T201', roomType: 'SUITE', floor: 2, capacity: 4, bedConfig: '2 QUEEN', basePriceGhs: '800.00' },
+    { roomNumber: 'T101', roomType: 'STANDARD', floor: 1, capacity: 2, bedConfig: '1 QUEEN', basePriceGhs: '300.00', picture: 'room-single' },
+    { roomNumber: 'T102', roomType: 'DELUXE', floor: 1, capacity: 2, bedConfig: '1 KING', basePriceGhs: '450.00', picture: 'room-double' },
+    { roomNumber: 'T201', roomType: 'SUITE', floor: 2, capacity: 4, bedConfig: '2 QUEEN', basePriceGhs: '800.00', picture: 'room-suite' },
 ]);
 
 const newBizId = () => `BIZ-${crypto.randomInt(100000000, 1000000000)}`;
@@ -154,7 +198,7 @@ async function houseAccountId(tx) {
     return made.id;
 }
 
-async function createProfile(prisma, { category, businessName, actor, ipAddress }) {
+async function createProfile(prisma, { vertical, category, businessName, actor, ipAddress }) {
     return prisma.$transaction(async (tx) => {
         // Two presses of the button must not make two of a kind.
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`testing-business:${category}`}))`;
@@ -176,6 +220,7 @@ async function createProfile(prisma, { category, businessName, actor, ipAddress 
                 category,
                 isTesting: true,
                 description: ABOUT,
+                ...(COVERS[vertical] ? { coverPhotoUrl: pictureUrl(COVERS[vertical]) } : {}),
                 country: 'GH',
                 selfServiceDineIn: category === 'FOOD_BEVERAGE',
                 acceptsReservations: category === 'FOOD_BEVERAGE' || category === 'HOSPITALITY',
@@ -205,16 +250,20 @@ async function addCatalogue(prisma, business, vertical, priceActor) {
             data: { businessProfileId: business.id, name: section, displayOrder: order++ },
             select: { id: true },
         });
-        for (const item of items) {
-            await createProduct(prisma, { ...item, description: ITEM_NOTE, businessProfileId: business.id, catalogSectionId: row.id, priceActor });
+        for (const { picture, ...item } of items) {
+            const imageUrls = picture ? [pictureUrl(picture)] : [];
+            // Its size first: the feed keeps the right space for it from the start.
+            if (picture) await rememberPicture(prisma, imageUrls[0], PICTURES[picture]);
+            await createProduct(prisma, { ...item, imageUrls, description: ITEM_NOTE, businessProfileId: business.id, catalogSectionId: row.id, priceActor });
         }
     }
 }
 
 async function addRooms(prisma, business, location) {
     await prisma.hotelRoom.createMany({
-        data: ROOMS.map((room) => ({
+        data: ROOMS.map(({ picture, ...room }) => ({
             ...room,
+            imageUrls: [pictureUrl(picture)],
             businessProfileId: business.id,
             locationId: location ? location.id : null,
             basePriceUsdc: 0, // read everywhere as "no USDC price"
@@ -271,7 +320,7 @@ async function createTestingBusiness(prisma, { body, actor, ipAddress = null, no
     if (!(await isCategoryAvailable(prisma, category))) {
         throw new TestingBusinessError(unavailableMessage(category), 409, 'CATEGORY_NOT_AVAILABLE');
     }
-    const business = await createProfile(prisma, { category, businessName, actor, ipAddress });
+    const business = await createProfile(prisma, { vertical, category, businessName, actor, ipAddress });
 
     const made = [];
     const missing = [];
@@ -308,4 +357,4 @@ async function createTestingBusiness(prisma, { body, actor, ipAddress = null, no
     return { business, starter: { made, missing } };
 }
 
-module.exports = { VERTICALS, TRIP_DAYS, HOUSE_ACCOUNT, listVerticals, createTestingBusiness, readRequest, seatLayout };
+module.exports = { VERTICALS, PICTURES, PICTURES_AT, TRIP_DAYS, HOUSE_ACCOUNT, listVerticals, createTestingBusiness, readRequest, seatLayout };

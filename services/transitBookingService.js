@@ -22,7 +22,7 @@
 
 const { isSeatCell, isBlocked, bookableSeats, bookableSeatIds } = require('./transitSeatLayout');
 const { REFUND_CAUSE, refundsFeeNow } = require('./feeRefundPolicy');
-const crypto = require('crypto');
+const { newBillNumber } = require('./billNumber');
 const { randomUUID } = require('crypto');
 const logger = require('../src/config/logger');
 // r28: the canonical escrow refund economic identity (same idempotency key,
@@ -143,7 +143,7 @@ const _priceSeats = (trip, seatIds) => {
     return _round6(perSeatFare.reduce((sum, f) => sum + f, 0));
 };
 
-const _genRef = () => 'TRN-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+const _genRef = (prisma) => newBillNumber((bookingRef) => prisma.transitBooking.findUnique({ where: { bookingRef }, select: { id: true } }));
 
 // =============================================================================
 // 1. BOOK SEATS — atomically reserve seats on a trip.
@@ -280,7 +280,7 @@ const bookSeats = async (prisma, {
     }
 
     // 6. Create the booking + seats atomically
-    const bookingRef = _genRef();
+    const bookingRef = await _genRef(prisma);
     // Not paying in the app: the seats are reserved for the operator to
     // confirm. An owner keeps seats on their own coach at the counter.
     if (!payByWallet && trip.businessProfile.userId === customerId) {
