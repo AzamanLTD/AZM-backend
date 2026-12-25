@@ -34,8 +34,9 @@ describe('POS global/branch product boundary', () => {
         isAvailable: true,
         locationId: null,
       },
-      select: { id: true, name: true, stockQty: true },
+      select: expect.objectContaining({ id: true, name: true, stockQty: true }),
     });
+    expect(tx.businessProduct.findFirst.mock.calls[0][0].select).not.toHaveProperty('priceUsdc');
   });
 
   test('location-scoped POS pricing still permits global and exact-location products', async () => {

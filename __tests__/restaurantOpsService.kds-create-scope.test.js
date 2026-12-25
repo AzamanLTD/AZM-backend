@@ -59,7 +59,6 @@ describe('RestaurantOpsService KDS creation scoping', () => {
     test('allows same-business inputs', async () => {
         const prisma = basePrisma();
         prisma.businessLocation.findFirst.mockResolvedValue({ id: 'location-a' });
-        prisma.businessOrder.findFirst.mockResolvedValue({ id: 'order-a' });
         prisma.kitchenOrder.count.mockResolvedValue(2);
         prisma.businessProduct.findFirst.mockResolvedValue({
             id: 'product-a', name: 'Jollof', businessProfileId: bpA, isActive: true,
@@ -70,8 +69,9 @@ describe('RestaurantOpsService KDS creation scoping', () => {
 
         await expect(svc.createKitchenOrder({
             businessProfileId: bpA,
+            // An order's ticket carries the order's own lines, not the lines
+            // sent with it: eat-kitchen-tickets.pg.test.js.
             locationId: 'location-a',
-            businessOrderId: 'order-a',
             items: [{ productId: 'product-a', quantity: 1 }],
         })).resolves.toEqual({ id: 'ticket-a' });
         expect(prisma.kitchenOrder.create).toHaveBeenCalled();
