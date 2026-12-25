@@ -251,7 +251,8 @@ describe('a positive review follows the business without a counter column', () =
         };
         const prisma = {
             businessInvoice: { findUnique: jest.fn(async () => ({ id: 'i1', businessProfileId: 'bp-1', status: 'PAID', customerId: 5 })) },
-            businessProfile: { findUnique: jest.fn(async () => null) },
+            businessProfile: { findUnique: jest.fn(async () => null), findFirst: jest.fn(async () => null) },
+            businessEmployee: { findFirst: jest.fn(async () => null) },
             $transaction: jest.fn(async (fn) => fn(tx)),
         };
         await createReview(prisma, { businessProfileId: 'bp-1', reviewerId: 5, rating: 5, sourceType: 'INVOICE', invoiceId: 'i1' });

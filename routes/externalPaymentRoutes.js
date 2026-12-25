@@ -3,6 +3,7 @@
 const router = require('express').Router();
 const uploadReceipt = require('../middleware/receiptImage');
 const { z } = require('zod');
+const logger = require('../src/config/logger');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 const store = require('../services/externalPaymentStore');
 const cipher = require('../services/crypto/fieldCipher');
@@ -124,10 +125,14 @@ function handle(fn) {
                     accountName: error.accountName, businessName: error.businessName });
             }
             if (error instanceof z.ZodError) return fail(res, 400, 'INVALID_INPUT', 'Check the required fields and try again.');
+            // Never the message: a refused query can carry account details.
+            logger.error({ code: error?.code || error?.name, path: req.route?.path }, '[externalPayment] request failed');
             return fail(res, 503, 'UNAVAILABLE', 'Payment records are unavailable. Refresh before retrying.');
         }
     };
 }
+
+router.use('/bills', require('./outsidePaymentRoutes'));
 
 router.get('/method', handle(async (db, user) => ({ method: (await store.methodFor(db, user))?.method ?? null })));
 router.delete('/method', handle(async (db, user) => {
@@ -160,6 +165,8 @@ router.post('/:id/review', handle(async (db, user, req) => ({
 })));
 
 const shop = require('../services/shopReceipts');
+const { followReceipt } = require('../services/outsidePayments/orders');
+const { startAgain } = require('../services/itemHold');
 const receiving = require('../services/receivingAccount');
 const { tellOwner } = require('../services/receivingAccountNotice');
 const { requireOwnerProof } = require('../middleware/requireOwnerProof');
@@ -229,14 +236,26 @@ router.put('/shop/business/:id/grant',shopRoute((tx,user,req)=>
 router.get('/shop/orders/:id',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'read')));
 router.post('/shop/orders/:id/quote',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'quote',
     z.strictObject({outlet:text(100),amount:text(16),total:text(16),version:z.number().int().min(0)}).parse(req.body))));
-router.post('/shop/orders/:id/quote/decision',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'decision',
-    z.strictObject({version:z.number().int().positive(),decision:z.enum(['ACCEPTED','DECLINED'])}).parse(req.body))));
-router.post('/shop/orders/:id/accept',shopRoute((tx,user,req)=>shop.payment(tx,user,req.params.id,'accept',
-    z.strictObject({outlet:text(100),amount:text(16)}).parse(req.body))));
-router.post('/shop/orders/:id/proof',uploadReceipt,shopRoute(async (tx,user,req)=>({
-    ...await shop.payment(tx,user,req.params.id,'proof',proof.extend({revision:text(100)}).parse(req.body),req.file),
-    shopNotice:req.params.id,
-})));
+// An older app shows where to pay only from here on, so the time in which nobody
+// else can take the item starts here (services/itemHold).
+router.post('/shop/orders/:id/quote/decision',shopRoute(async (tx,user,req)=>{
+    const input=z.strictObject({version:z.number().int().positive(),decision:z.enum(['ACCEPTED','DECLINED'])}).parse(req.body);
+    const result=await shop.payment(tx,user,req.params.id,'decision',input);
+    if(input.decision==='ACCEPTED') await startAgain(tx,req.params.id);
+    return result;
+}));
+router.post('/shop/orders/:id/accept',shopRoute(async (tx,user,req)=>{
+    const result=await shop.payment(tx,user,req.params.id,'accept',z.strictObject({outlet:text(100),amount:text(16)}).parse(req.body));
+    await startAgain(tx,req.params.id);
+    return result;
+}));
+// Proofs and decisions made here are carried over to the common record
+// (services/outsidePayments), where newer apps and portals read them.
+router.post('/shop/orders/:id/proof',uploadReceipt,shopRoute(async (tx,user,req)=>{
+    const result=await shop.payment(tx,user,req.params.id,'proof',proof.extend({revision:text(100)}).parse(req.body),req.file);
+    await followReceipt(tx,req.params.id,{sha256:req.file.sha256});
+    return {...result,shopNotice:req.params.id};
+}));
 router.get('/shop/orders/:id/proof',handle(async (db,user,req,res)=>{
     const file=await db.$transaction(tx=>shop.payment(tx,user,req.params.id,'image'));
     res.set('Content-Security-Policy',"default-src 'none'; sandbox");
@@ -246,6 +265,7 @@ router.get('/shop/orders/:id/proof',handle(async (db,user,req,res)=>{
 router.post('/shop/orders/:id/review',shopRoute(async (tx,user,req)=>{
     const {checkedExternally,...body}=req.body??{};
     const result=await shop.payment(tx,user,req.params.id,'review',{...decision.parse(body),checkedExternally});
+    await followReceipt(tx,req.params.id);
     return {...result,shopNotice:req.params.id};
 }));
 router.get('/shop/orders/:id/history',shopRoute(async (tx,user,req)=>{

@@ -378,6 +378,19 @@ function eligibleCurrentGhsPriceWhere() {
     };
 }
 
+// The same predicate as SQL, for browsing's one-statement queries
+// (services/marketplace/browseSql.js). `alias` is the BusinessPrice
+// alias in the caller's own SQL text, never input. Change the two together:
+// __tests__/product-subcategories.pg.test.js compares their answers row by row.
+function eligibleCurrentGhsPriceSql(alias = 'price', now = new Date()) {
+    if (!/^[a-z_]+$/.test(alias)) throw new Error('alias must be a plain name');
+    const c = (name) => Prisma.raw(`"${alias}"."${name}"`);
+    return Prisma.sql`(${c('currency')} = 'GHS' AND ${c('scope')} = 'DEFAULT' AND ${c('locationId')} IS NULL
+        AND ${c('status')} = 'ACTIVE' AND ${c('effectiveTo')} IS NULL
+        AND ${c('effectiveFrom')} <= (to_timestamp(${now.getTime()}::float8 / 1000) AT TIME ZONE 'UTC')
+        AND ${c('confirmedByType')} IN ('BUSINESS', 'ADMIN') AND ${c('confirmedAt')} IS NOT NULL)`;
+}
+
 // Row-level selection shared by the single-product resolver and the batch
 // resolver so the two can never disagree. v1 contract: NO scheduled future
 // pricing — a confirmed current row with effectiveFrom in the future can
@@ -484,7 +497,50 @@ async function resolveEffectiveGhsPrices(client, businessProductIds) {
     return resolved;
 }
 
+// ─── the price before a reduction ────────────────────────────────────────────
+
+const REDUCTION_DAYS = 30;
+const DAY = 24 * 60 * 60 * 1000;
+const MIN_DAYS_ON_SALE = 7;
+
+/**
+ * The price a product really had before its present one, for "was GH₵ 60":
+ * Map productId → "60.00". A product is left out unless all of this holds:
+ *   - the present price began within the last 30 days (an old reduction is just
+ *     the price);
+ *   - the product had a confirmed cedi price for at least 7 of the 30 days
+ *     before that;
+ *   - the LOWEST price in those 30 days is above the present one. Raising a
+ *     price for an hour to cut it again therefore shows nothing.
+ * `current` is what resolveEffectiveGhsPrices answered.
+ */
+async function resolveEarlierGhsPrices(client, current, now = new Date()) {
+    const recent = [...current].filter(([, row]) => now.getTime() - row.effectiveFrom.getTime() < REDUCTION_DAYS * DAY);
+    if (recent.length === 0) return new Map();
+    const past = await client.businessPrice.findMany({
+        where: {
+            businessProductId: { in: recent.map(([id]) => id) },
+            currency: 'GHS', scope: 'DEFAULT', locationId: null, status: 'ARCHIVED',
+            confirmedByType: { in: ['BUSINESS', 'ADMIN'] }, confirmedAt: { not: null },
+            effectiveTo: { gt: new Date(now.getTime() - 2 * REDUCTION_DAYS * DAY) },
+        },
+        select: { businessProductId: true, amountExact: true, effectiveFrom: true, effectiveTo: true },
+    });
+    const earlier = new Map();
+    for (const [id, row] of recent) {
+        const until = row.effectiveFrom.getTime();
+        const from = until - REDUCTION_DAYS * DAY;
+        const stood = past.filter((p) => p.businessProductId === id && p.effectiveTo.getTime() > from && p.effectiveFrom.getTime() < until);
+        const onSale = stood.reduce((sum, p) => sum + Math.min(p.effectiveTo.getTime(), until) - Math.max(p.effectiveFrom.getTime(), from), 0);
+        if (onSale < MIN_DAYS_ON_SALE * DAY) continue;
+        const lowest = stood.map((p) => toPesewas(p.amountExact)).reduce((a, b) => (b < a ? b : a));
+        if (lowest > toPesewas(row.amountExact)) earlier.set(id, pesewasToGhsString(lowest));
+    }
+    return earlier;
+}
+
 module.exports = {
+    resolveEarlierGhsPrices,
     BusinessPriceError,
     parseGhsDecimal,
     parseBaseGhsAmount,
@@ -496,6 +552,7 @@ module.exports = {
     resolveEffectiveGhsPrice,
     resolveEffectiveGhsPrices,
     eligibleCurrentGhsPriceWhere,
+    eligibleCurrentGhsPriceSql,
     // closed domains exported for tests and future admin surfaces
     SCOPE_VALUES,
     CONFIRMED_BY_VALUES,

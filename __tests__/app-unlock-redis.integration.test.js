@@ -30,7 +30,7 @@ describe('app unlock against real Redis', () => {
     // purpose: the suite may run against a SHARED hosted database, so it must
     // never sweep a whole namespace that other keys (or a real deployment's
     // attempt counters) also live in.
-    const TEST_USER_IDS = [901, 902, 904, 905, 906, 907, 9911];
+    const TEST_USER_IDS = [901, 902, 9911];
 
     /**
      * Remove only the keys this suite can create, for the ids it uses.
@@ -42,7 +42,6 @@ describe('app unlock against real Redis', () => {
             for (const pattern of [
                 `appunlock:pin:attempts:${id}`,
                 `appunlock:totp:attempts:${id}`,
-                `otp:APP_UNLOCK:${id}:*`,
                 `otp:rl:i:${id}*`,
                 `otp:rl:w:${id}*`,
             ]) {
@@ -85,23 +84,6 @@ describe('app unlock against real Redis', () => {
         twoFactorSecret: null,
         ...over,
     });
-
-    /**
-     * Deterministic delivery capture. The service generates the code itself and
-     * hands it to smsService.sendSMS; capturing that call means these tests
-     * never depend on a provider echoing the code and never return early,
-     * which would let a security assertion pass without testing anything.
-     */
-    function captureDelivery() {
-        const sent = [];
-        const original = smsService.sendSMS.bind(smsService);
-        jest.spyOn(smsService, 'sendSMS').mockImplementation(async (to, message) => {
-            const match = String(message).match(/\b(\d{6})\b/);
-            sent.push({ to, code: match ? match[1] : null });
-            return { success: true, mocked: true, provider: 'test' };
-        });
-        return { sent, restore: () => { smsService.sendSMS.mockRestore(); void original; } };
-    }
 
     test('two independent service instances share the PIN attempt budget', async () => {
         const hash = await bcrypt.hash('4321', 10);
@@ -186,55 +168,4 @@ describe('app unlock against real Redis', () => {
             await prisma.$disconnect();
         }
     });
-
-    test('an unlock challenge is stored as a digest, not a plaintext code', async () => {
-        const svc = new AppUnlockService({ smsService, prisma: { user: {} } });
-        const u = user({ id: 904 });
-        const issued = await svc.sendSmsChallenge(u);
-        expect(issued.ok).toBe(true);
-
-        const raw = await redis.get(`otp:APP_UNLOCK:904:${issued.data.challengeId}`);
-        expect(raw).toBeTruthy();
-        expect(raw).toContain('codeHash');
-        expect(raw).not.toMatch(/"code"\s*:/);
-        expect(raw).not.toContain(u.phoneNumber);
-    });
-
-    test('only one of several concurrent consumptions succeeds', async () => {
-        const svc = new AppUnlockService({ smsService, prisma: { user: {} } });
-        const u = user({ id: 905 });
-        const capture = captureDelivery();
-        const issued = await svc.sendSmsChallenge(u);
-        const code = capture.sent[0] && capture.sent[0].code;
-        capture.restore();
-
-        // The capture must yield a code; a null here is a real failure, not a
-        // reason to skip the assertion.
-        expect(code).toMatch(/^\d{6}$/);
-
-        const results = await Promise.all(Array.from({ length: 6 }, () => (
-            svc.verifySmsChallenge(u, { challengeId: issued.data.challengeId, code })
-        )));
-        expect(results.filter((r) => r.ok)).toHaveLength(1);
-    });
-
-    test('another member cannot consume the challenge', async () => {
-        const svc = new AppUnlockService({ smsService, prisma: { user: {} } });
-        const owner = user({ id: 906 });
-        const capture = captureDelivery();
-        const issued = await svc.sendSmsChallenge(owner);
-        const code = capture.sent[0] && capture.sent[0].code;
-        capture.restore();
-
-        expect(code).toMatch(/^\d{6}$/);
-
-        const other = user({ id: 907 });
-        const attempt = await svc.verifySmsChallenge(other, {
-            challengeId: issued.data.challengeId,
-            code,
-        });
-        expect(attempt.ok).toBe(false);
-        expect(attempt.code).toBe('CHALLENGE_INVALID');
-    });
-
 });

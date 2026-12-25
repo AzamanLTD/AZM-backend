@@ -12,38 +12,15 @@
 const logger = require('../src/config/logger');
 const bcrypt = require('bcryptjs');
 const { checkLockout, recordFailedAttempt, resetFailedAttempts } = require('../middleware/accountLockout');
-const { issueTokenPair, SessionsEndedError } = require('../services/authTokenService');
+const { issueTokenPair } = require('../services/authTokenService');
+const { openSession } = require('../services/signIn/openSession');
+const { rememberPhone } = require('../services/signIn/trustedDevices');
 const { sendTotpUnavailable, TotpClaimStoreUnavailableError } = require('../src/services/totpStepClaimService');
 const { checkSignInCode } = require('../services/signIn/signInCode');
 const { automaticHandle, accountName } = require('../services/accountNames');
 const { refuseNewHandle } = require('../services/onboarding/handlePolicy');
 const handleService = require('../services/onboarding/handleService');
 const { referralForNewAccount } = require('../services/onboarding/referralService');
-
-// Who signed in, as the login answer tells the client (the app stores role,
-// id and balances from it; the admin portal's session login refuses anyone
-// whose answer does not say ADMIN; the business portal reads role and id).
-// Read with this select only: the signing fields (id, username, role,
-// tokenVersion) and the account's own display fields. Never the password
-// hash, the 2FA secret or the PIN hash.
-const LOGIN_ANSWER_SELECT = Object.freeze({
-    id: true,
-    username: true,
-    email: true,
-    role: true,
-    tokenVersion: true,
-    displayName: true,
-    profilePictureUrl: true,
-    kycStatus: true,
-    availableBalance: true,
-    azmBalance: true,
-    vendorLevel: true,
-    loyaltyTier: true,
-    onboardingCompleted: true,
-    selectedTheme: true,
-    tradesCompleted: true,
-    preferredCurrency: true,
-});
 
 // Calendar-day difference (UTC midnight-to-midnight), NOT a rolling 24h
 // window. See the BUGFIX note at the login-streak call site for why this
@@ -290,6 +267,7 @@ exports.register = async (req, res) => {
             refreshToken,
             refreshExpiresAt: refreshExpiresAt.toISOString(),
             ...(referral ? { referral } : {}),
+            ...await rememberPhone(req, newUser, refreshToken),
             user: {
                 id: newUser.id,
                 username: newUser.username,
@@ -540,69 +518,8 @@ exports.login = async (req, res) => {
         // accepted, or the password alone would clear the count of wrong codes.
         await resetFailedAttempts(prisma, user.id);
 
-        // ── Track login streak ────────────────────────────────────────────
-        // Calendar-day streak logic (BUGFIX 2026-07-06: compares CALENDAR
-        // dates, not a rolling 24h window — see login-streak-daycalc.test.js)
-        // now lives in services/loginStreakService.js, SHARED with
-        // refreshController.refresh(). That second wiring is the fix for the
-        // "daily logins aren't recording" report: refresh-token rotation
-        // silently keeps most users logged in without ever hitting this
-        // /login endpoint again, so the streak was frozen at day 1 for any
-        // normal "just reopen the app" flow until that call site also
-        // recorded the day. See loginStreakService.js header for full detail.
-        const { recordDailyLogin } = require('../services/loginStreakService');
-        const azmRewardService = req.app.get('azmRewardService');
-        const loginStreak = await recordDailyLogin(prisma, user, azmRewardService);
-
-        // Re-fetch with the freshly bumped tokenVersion (it can stay stable here
-        // — login does not bump it — but the read-back also picks up any pending
-        // bump that an admin action made between our findUnique and now).
-        // The answer is read with an explicit select (LOGIN_ANSWER_SELECT):
-        // the signed-in account's own fields, never its password hash, 2FA
-        // secret or PIN hash.
-        const refreshedUser = await prisma.user.findUnique({
-            where: { id: user.id },
-            select: { ...LOGIN_ANSWER_SELECT },
-        });
-        const signedIn = refreshedUser || user;
-        // The password was right for the account as it was read. If every session
-        // was ended since then, it may be the old password.
-        if (Number.isInteger(user.tokenVersion) && Number.isInteger(signedIn.tokenVersion) &&
-            signedIn.tokenVersion !== user.tokenVersion) throw new SessionsEndedError();
-
-        const { accessToken, refreshToken, refreshExpiresAt } = await issueTokenPair(
-            prisma,
-            signedIn,
-            { userAgent: req.headers['user-agent'], ipAddress: req.ip }
-        );
-
-        res.status(200).json({
-            success: true,
-            message: "Login successful",
-            token: accessToken,
-            accessToken,
-            refreshToken,
-            refreshExpiresAt: refreshExpiresAt.toISOString(),
-            ...second,
-            user: {
-                id: signedIn.id,
-                username: signedIn.username,
-                email: signedIn.email,
-                role: signedIn.role,
-                displayName: signedIn.displayName || null,
-                profilePictureUrl: signedIn.profilePictureUrl || null,
-                kycStatus: signedIn.kycStatus || 'UNVERIFIED',
-                availableBalance: signedIn.availableBalance || 0.0,
-                azmBalance: signedIn.azmBalance || 0.0,
-                vendorLevel: signedIn.vendorLevel || 'BRONZE',
-                loyaltyTier: signedIn.loyaltyTier || 'STANDARD',
-                onboardingCompleted: signedIn.onboardingCompleted || false,
-                selectedTheme: signedIn.selectedTheme || 'dark',
-                loginStreak: loginStreak,
-                tradesCompleted: signedIn.tradesCompleted || 0,
-                preferredCurrency: signedIn.preferredCurrency || 'usdc',
-            }
-        });
+        const opened = await openSession(req, user);
+        return res.status(200).json({ ...opened.answer, ...second, ...await rememberPhone(req, user, opened.refreshToken) });
 
     } catch (error) {
         if (error.code === 'SIGN_IN_AGAIN') {

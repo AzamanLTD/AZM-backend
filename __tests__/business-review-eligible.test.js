@@ -51,7 +51,9 @@ const invoice = (id, over = {}) => ({
     id, businessProfileId: 'biz-A', customerId: ME, status: 'PAID', invoiceRef: `INV-${id}`, review: null, createdAt: day(1), ...over,
 });
 
-const buildPrisma = ({ orders = [], invoices = [], user = {} } = {}) => ({
+const buildPrisma = ({ orders = [], invoices = [], user = {}, owner = false, job = null } = {}) => ({
+    businessProfile: { findFirst: jest.fn(async () => (owner ? { id: 'biz-A' } : null)) },
+    businessEmployee: { findFirst: jest.fn(async ({ where }) => (job && job !== where.status.not ? { id: 'job' } : null)) },
     user: { findUnique: jest.fn(async ({ where }) => ({ id: where.id, tokenVersion: 0, banStatus: 'ACTIVE', isDeleted: false, ...user })) },
     businessOrder: table(orders),
     businessInvoice: table(invoices),
@@ -131,6 +133,16 @@ test.each([
     expect(res.status).toBe(400);
     expect(res.body.success).toBe(false);
     noReads(prisma);
+});
+
+test('the owner and the staff of a business are offered nothing to review there', async () => {
+    for (const inside of [{ owner: true }, { job: 'ACTIVE' }, { job: 'SUSPENDED' }]) {
+        const res = await get(buildPrisma({ orders: ORDERS, invoices: INVOICES, ...inside }));
+        expect(res.body).toEqual({ success: true, sources: [] });
+    }
+    // Somebody who left is a customer again.
+    const left = await get(buildPrisma({ orders: ORDERS, invoices: INVOICES, job: 'TERMINATED' }));
+    expect(left.body.sources).toHaveLength(2);
 });
 
 test('no sign-in, or a banned account, reads nothing', async () => {

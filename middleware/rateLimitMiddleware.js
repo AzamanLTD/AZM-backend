@@ -359,6 +359,20 @@ const passwordResetOpts = _opts({
     message: 'Too many tries. Please wait a few minutes.',
 });
 const passwordResetLimiter = _countOnce('passwordReset', _failSafe('Password reset', _tier('passwordReset', rateLimit(passwordResetOpts)), passwordResetOpts));
+// Signing in with a PIN on a known phone: 30 refused tries for each address in
+// 15 minutes. The account and the phone have tighter budgets of their own,
+// kept in the database (services/signIn/pinSignIn.js).
+const pinSignInOpts = {
+    ..._opts({
+        windowMs: 15 * 60_000,
+        max: 30,
+        prefix: 'rl:pin-signin:',
+        keyGenerator: _addressKey,
+        message: 'Too many tries. Please wait a few minutes.',
+    }),
+    skipSuccessfulRequests: true,
+};
+const pinSignInLimiter = _countOnce('pinSignIn', _failSafe('PIN sign-in', _tier('pinSignIn', rateLimit(pinSignInOpts)), pinSignInOpts));
 // A referral code: 5 FAILED tries per person in 10 minutes (a try that is
 // accepted is not counted), so a code cannot be guessed.
 const referralAttemptLimiter = _countOnce('referralAttempt', _failOpen(_tier('referralAttempt', rateLimit({
@@ -494,6 +508,7 @@ module.exports = {
     earlyAccessLimiter,
     accountDeletionLimiter,
     passwordResetLimiter,
+    pinSignInLimiter,
     referralAttemptLimiter,
     webhookLimiter,
     strictLimiter,

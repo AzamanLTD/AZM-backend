@@ -54,4 +54,30 @@ const storyMediaFrom = (file) => {
     return { ...file, mimetype, originalname: `story${EXTENSIONS[mimetype]}` };
 };
 
-module.exports = { storyMediaFrom };
+const VIDEO_FILE = /\.(mp4|m4v|mov|webm|mkv|3gp)$/i;
+
+const parsed = (address) => {
+    try { return new URL(address); } catch { return null; }
+};
+
+/** 'VIDEO' or 'IMAGE', from the stored address: a story has no column for it. */
+const storyMediaType = (mediaUrl) => {
+    const path = parsed(mediaUrl)?.pathname || '';
+    return VIDEO_FILE.test(path) || path.includes('/video/upload/') ? 'VIDEO' : 'IMAGE';
+};
+
+/**
+ * The stored file behind a story's address, as { publicId, resourceType }, or
+ * null when the file is not a story upload of ours. A story may also show a
+ * product photo, a review photo or a logo; those belong to something else and
+ * must never be deleted with the story.
+ */
+const uploadedStoryFile = (mediaUrl, cloudName = process.env.CLOUDINARY_CLOUD_NAME) => {
+    const url = parsed(mediaUrl);
+    if (!url || !cloudName || url.hostname !== 'res.cloudinary.com') return null;
+    const match = /^\/([^/]+)\/(image|video)\/upload\/(?:v\d+\/)?(azaman\/stories\/[A-Za-z0-9_-]+)\.[a-z0-9]+$/i.exec(url.pathname);
+    if (!match || match[1] !== cloudName) return null;
+    return { publicId: match[3], resourceType: match[2].toLowerCase() };
+};
+
+module.exports = { storyMediaFrom, storyMediaType, uploadedStoryFile };

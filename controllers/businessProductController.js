@@ -14,6 +14,7 @@
 
 const logger = require('../src/config/logger');
 const businessProductService = require('../services/businessProductService');
+const { suggestForSaved } = require('../services/marketplace/productSubcategoryService');
 
 // The business the caller acts for (services/businessActor). Products are
 // the menu (restaurants) or the stock list (shops): reading needs a menu or
@@ -89,7 +90,7 @@ exports.createProduct = async (req, res) => {
         const {
             name, description, priceUsdc, priceGhs, imageUrls, category, catalogSectionId,
             tags, calorieCount, preparationMins, variants, modifierGroups,
-            locationId, deliveryTerms, estimatedDelivery, isAvailable, media,
+            locationId, deliveryTerms, estimatedDelivery, isAvailable, media, subcategory,
         } = req.body;
 
         // The merchant's price is in cedis (priceGhs). priceUsdc is still
@@ -122,10 +123,14 @@ exports.createProduct = async (req, res) => {
             estimatedDelivery,
             isAvailable,
             media,
+            subcategory,
         });
         await _auditPrice(prisma, req, profile, product, null);
+        // Saved without a subcategory: what it could be, for the shop to
+        // confirm. Only a suggestion, so failing to make one changes nothing.
+        const subcategorySuggestion = await suggestForSaved(prisma, profile.id, product).catch(() => null);
 
-        return res.status(201).json({ success: true, product });
+        return res.status(201).json({ success: true, product, subcategorySuggestion });
     } catch (err) {
         return _fail(res, err);
     }

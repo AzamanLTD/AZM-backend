@@ -63,10 +63,14 @@ const CLASSIFICATION = Object.freeze({
     WebAuthnCredential: L(ACTION.ERASE, 'passkeys'),
     TotpStepClaim: L(ACTION.ERASE, 'spent authenticator codes of this person'),
     AuthenticatorBackupCodes: L(ACTION.ERASE, 'digests of this person\'s backup codes'),
-    PasswordReset: L(ACTION.ERASE, 'digests of this person\'s password resets'),
+    TrustedDevice: L(ACTION.ERASE, 'phones that may sign in with the PIN'),
+    PasswordReset: L(ACTION.ERASE, 'digests of this person\'s password and PIN resets'),
     Contact: L(ACTION.ERASE, 'the person\'s address book, and entries other people saved of them'),
     ShopReceivingAccount: L(ACTION.ERASE, 'owner receiving instructions'),
     ShopReceipt: LS(['payload','image'], 'private payment evidence and notes'),
+    OutsidePayment: LS(['refundReference'], 'what the business wrote about money it sent back; the figures and dates stay for both sides'),
+    OutsidePaymentAttempt: LS(['details','note'], 'what the customer sent as proof, and what the business wrote back'),
+    OutsidePaymentPicture: LS(['image'], 'pictures sent as proof of a payment'),
     ShopPaymentActivity: L(ACTION.RETAIN_SHARED, SHARED),
     ShopOrderQuote: L(ACTION.RETAIN_SHARED, SHARED),
     ShopReceiptGrant: L(ACTION.ERASE, 'delegated review access'),
@@ -89,6 +93,9 @@ const CLASSIFICATION = Object.freeze({
     SupportShift: L(ACTION.ERASE, 'the person\'s support shifts'),
     UserBlock: L(ACTION.ERASE, 'who the person blocked, and other people\'s blocks of them'),
     PrivacyChoice: L(ACTION.ERASE, 'who may see and reach the person'),
+    ItemInterest: L(ACTION.ERASE, 'what the person looked at, saved and hid in Shop and Eat'),
+    BrowseSession: L(ACTION.ERASE, 'the feeds the person had open'),
+    ItemSignalBatch: L(ACTION.ERASE, 'which batches of the above were already counted'),
     AzamanTeamRole: L(ACTION.ERASE, 'what the person did on the Azaman team; the audit log keeps who gave the role'),
     GroupReadCursor: L(ACTION.ERASE, 'how far the person has read each group chat'),
     ChangelogView: L(ACTION.ERASE, 'what the person has read'),
@@ -106,6 +113,7 @@ const CLASSIFICATION = Object.freeze({
     StoryCloseFriend: L(ACTION.ERASE, 'close-friends lists, both directions'),
     BusinessFollower: L(ACTION.ERASE, 'businesses the person follows'),
     BusinessBookmark: L(ACTION.ERASE, 'saved businesses'),
+    SavedProduct: L(ACTION.ERASE, 'saved products'),
     BusinessRecommendationFeedback: L(ACTION.ERASE, 'recommendation feedback'),
 
     // ── Shared rows: the person's words, files and identity details are blanked ──
@@ -292,12 +300,21 @@ const STATEMENTS = Object.freeze([
     del('totpStepClaim', 'totpStepClaim', byUser('userId')),
     del('authenticatorBackupCodes', 'authenticatorBackupCodes', byUser('userId')),
     del('passwordReset', 'passwordReset', byUser('userId')),
+    del('trustedDevice', 'trustedDevice', byUser('userId')),
     del('contact.owner', 'contact', byUser('userId')),
     del('contact.saved', 'contact', byUser('savedUserId')),
     del('shopReceivingAccount', 'shopReceivingAccount', byUser('owner')),
     del('shopReceiptGrant.owner', 'shopReceiptGrant', byUser('owner')),
     del('shopReceiptGrant.holder', 'shopReceiptGrant', byUser('holder')),
     ...['buyer','owner'].map(side => upd('shopReceipt.' + side, 'shopReceipt', byUser(side), () => ({ payload: null, image: null }))),
+    ...['payer','owner'].flatMap(side => {
+        const payments = { model: 'outsidePayment', where: byUser(side), pick: 'id' };
+        return [
+            upd('outsidePayment.' + side, 'outsidePayment', byUser(side), () => ({ refundReference: null })),
+            updVia('outsidePaymentAttempt.' + side, 'outsidePaymentAttempt', payments, 'paymentId', () => ({ details: null, note: null })),
+            updVia('outsidePaymentPicture.' + side, 'outsidePaymentPicture', payments, 'paymentId', () => ({ image: null })),
+        ];
+    }),
     del('rideSearchHistory', 'rideSearchHistory', byUser('ownerId')),
     del('externalReceivingMethod', 'externalReceivingMethod', byUser('ownerId')),
     ...['requesterId', 'addresseeId'].flatMap(side => {
@@ -323,6 +340,9 @@ const STATEMENTS = Object.freeze([
     del('userBlock.made', 'userBlock', byUser('blockerId')),
     del('userBlock.received', 'userBlock', byUser('blockedId')),
     del('privacyChoice', 'privacyChoice', byUser('userId')),
+    del('itemInterest', 'itemInterest', byUser('userId')),
+    del('itemSignalBatch', 'itemSignalBatch', byUser('userId')),
+    del('browseSession', 'browseSession', byUser('userId')),
     del('azamanTeamRole', 'azamanTeamRole', byUser('userId')),
     del('groupReadCursor', 'groupReadCursor', byUser('userId')),
     del('changelogView', 'changelogView', byUser('userId')),
@@ -342,6 +362,7 @@ const STATEMENTS = Object.freeze([
     del('storyCloseFriend.member', 'storyCloseFriend', byUser('friendId')),
     del('businessFollower', 'businessFollower', byUser('customerId')),
     del('businessBookmark', 'businessBookmark', byUser('customerId')),
+    del('savedProduct', 'savedProduct', byUser('userId')),
     del('businessRecommendationFeedback', 'businessRecommendationFeedback', byUser('userId')),
 
     // ── blanked ──

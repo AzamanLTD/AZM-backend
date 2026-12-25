@@ -50,7 +50,18 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20261224210000_testing_businesses', created: ['BusinessProfile', 'isTesting'] },
     { name: '20261224230000_attempt_limits', created: ['AttemptLimit'] },
     { name: '20261224230000_privacy_choices', created: ['PrivacyChoice'] },
+    { name: '20261224233000_trusted_devices', created: ['TrustedDevice'] },
+    { name: '20261224235500_product_subcategory', created: ['CatalogSectionTaxonomy', 'isOffered'] },
+    { name: '20261224235600_picture_info', created: ['PictureInfo'] },
+    // Its last statement makes this column: the tables before it are then there too.
+    { name: '20261224235700_item_interest', created: ['PrivacyChoice', 'personalFeed'] },
+    { name: '20261224235800_feed_ranking', created: ['BrowseSession'] },
+    { name: '20261225000000_story_offers', created: ['StoryOffer'] },
+    { name: '20261225010000_saved_products', created: ['SavedProduct'] },
     { name: '20261225090000_receiving_account_check', created: ['ShopReceivingAccount', 'pendingRevision'] },
+    { name: '20261225100000_outside_payments', created: ['OutsidePayment'] },
+    { name: '20261225110000_item_hold_and_refunds', created: ['BusinessOrder', 'heldUntil'] },
+    { name: '20261225120000_payment_history', created: ['ShopPaymentActivity', 'chain'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.

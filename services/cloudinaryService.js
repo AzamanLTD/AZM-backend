@@ -167,12 +167,14 @@ async function uploadToCloudinary(file, folder = 'others', options = {}) {
 }
 
 /**
- * Delete a file from Cloudinary by public ID.
+ * Delete a file from Cloudinary by public ID. A video needs its own
+ * resource type ('image' when none is given); copies kept by the delivery
+ * network are cleared too.
  */
-async function deleteFromCloudinary(publicId) {
+async function deleteFromCloudinary(publicId, resourceType = 'image') {
     if (!IS_CONFIGURED || !publicId) return;
     try {
-        await cloudinary.uploader.destroy(publicId);
+        await cloudinary.uploader.destroy(publicId, { resource_type: resourceType, invalidate: true });
     } catch (e) {
         logger.error({ err: e }, '[Cloudinary] Delete error');
     }

@@ -98,7 +98,7 @@ five attempts in fifteen minutes, one SQL statement per attempt, counted before
 the guess is compared. If `REDIS_URL` is set but cannot be used, or the database
 cannot answer, the guess is refused with `APP_UNLOCK_STATE_UNAVAILABLE`.
 
-Texted codes (phone verification, SMS-code app unlock) do not need it either.
+Texted codes (phone verification) do not need it either.
 Updated 2026-12-24: with `REDIS_URL` unset in production they are kept in
 PostgreSQL (`services/smsCodeStore.js`, tables `SmsCode` and
 `SmsCodeSendLimit`) with the same limits: codes stored only as keyed digests,
@@ -109,6 +109,13 @@ stays the store, and if it is set but cannot be used the server refuses with
 `OTP_STORE_UNAVAILABLE` rather than changing store. If the database cannot
 answer, the refusal is the same. Sending also needs a text provider and
 `OTP_HASH_SECRET` (16 characters or more), which has no production default.
+
+The daily ceilings on texted codes are counted in PostgreSQL in both modes, so
+an emptied Redis does not lift them: 10 for one account, 8 to one number, 60
+from one address and 1000 from the whole platform in 24 hours
+(`SMS_CODES_PER_ACCOUNT_DAILY`, `SMS_CODES_PER_NUMBER_DAILY`,
+`SMS_CODES_PER_ADDRESS_DAILY`, `SMS_CODES_DAILY_CAP`). Reaching one writes a log
+line: a warning naming the ceiling, or an error for the platform's.
 
 ## Worker notes (Redis OFF)
 

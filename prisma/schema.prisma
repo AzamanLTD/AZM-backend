@@ -1018,6 +1018,7 @@ model User {
   storyReactions      StoryReaction[]         @relation("StoryReactor")
   followingBusinesses BusinessFollower[]      @relation("BusinessFollower")
   savedBusinesses    BusinessBookmark[]       @relation("BusinessBookmark")
+  savedProducts      SavedProduct[]
   recommendationFeedback BusinessRecommendationFeedback[] @relation("BusinessRecommendationFeedback")
   dineInTabs          DineInTab[]             @relation("DineInTabCustomer")
   dineInTabItems      DineInTabItem[]         @relation("DineInTabStaff")
@@ -1036,6 +1037,9 @@ model User {
   presenceEvents      PresenceEvent[]
   chatPreferences     ChatPreference[]
   privacyChoice       PrivacyChoice?
+  itemInterests       ItemInterest[]
+  itemSignalBatches   ItemSignalBatch[]
+  browseSessions      BrowseSession[]
   groupReadCursors    GroupReadCursor[]
   messageStars        MessageStar[]
   blocksMade          UserBlock[]             @relation("UserBlockBlocker")
@@ -2018,13 +2022,13 @@ model AttemptLimit {
   windowEndsAt DateTime @db.Timestamptz(3)
 }
 
-// A password reset that was asked for (24 Dec 2026). Written only by
-// services/signIn/passwordReset.js. "id" is the digest of the secret in the
+// A reset of a password or PIN that was asked for (24 Dec 2026). Written only by
+// services/signIn/passwordReset.js, pinReset.js and pinSignIn.js. "id" is the digest of the secret in the
 // link, or of the request a texted code belongs to.
 model PasswordReset {
   id           String   @id
   userId       Int
-  channel      String // LINK | TEXT
+  channel      String // LINK | TEXT (password), PIN_LINK (PIN), NEW_PHONE
   codeDigest   String?
   sentToDigest String
   tokenVersion Int
@@ -2033,6 +2037,25 @@ model PasswordReset {
   expiresAt    DateTime
 
   @@index([userId, createdAt])
+}
+
+// A phone that may sign in to one account with its PIN (24 Dec 2026). Written
+// only by services/signIn/trustedDevices.js. The secret is on the phone; only
+// its digest is here. "passwordDigest" ties it to the password it was made
+// under, and "session" is the handle of the session it was last used for.
+model TrustedDevice {
+  id             String   @id @default(uuid())
+  userId         Int
+  secretDigest   String   @unique
+  passwordDigest String
+  session        String?
+  wrongPins      Int      @default(0)
+  userAgent      String?
+  ipAddress      String?
+  createdAt      DateTime @default(now())
+  lastUsedAt     DateTime @default(now())
+
+  @@index([userId, session])
 }
 
 model FiatProviderEvent {
@@ -3109,6 +3132,7 @@ model BusinessSubcategory {
 
 model BusinessProfile {
   shopReceivingAccount ShopReceivingAccount?
+  outsidePayments      OutsidePayment[]
   id                String             @id @default(uuid())
   userId            Int
   bizId             String             @unique // BIZ-XXXXXXXXX (9 digits after prefix)
@@ -3752,9 +3776,29 @@ model CatalogSectionTaxonomy {
   applicableCategories String[]
   displayOrder         Int      @default(0)
   isActive             Boolean  @default(true)
+  // Browsing across shops (24 Dec 2026). isOffered: shown to people as a
+  // subcategory and offered to shops when they sort a product. The older, wider
+  // chips stay valid for installed apps; asking for one also finds every row
+  // whose parentId names it. icon is a Hugeicons name; pictureUrl is optional.
+  parentId             String?  @db.VarChar(40)
+  icon                 String?  @db.VarChar(60)
+  pictureUrl           String?  @db.VarChar(500)
+  isOffered            Boolean  @default(false)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+}
+
+// What is known about a stored picture, so an app can lay it out before it has
+// loaded: size as a person sees it (turned upright) and its main colour. Taken
+// when the picture is uploaded (services/pictureInfo.js). No row, or a NULL,
+// means unknown. Holds nothing about who uploaded it.
+model PictureInfo {
+  url       String   @id @db.VarChar(2048)
+  width     Int?
+  height    Int?
+  color     String?  @db.VarChar(7) // "#A1B2C3"
+  checkedAt DateTime @default(now())
 }
 
 // =============================================================================
@@ -3790,6 +3834,11 @@ model BusinessProduct {
 
   // Catalog section additions (2026-06-24)
   catalogSectionId  String? // which CatalogSection this item belongs to
+  // The thing's own subcategory (CatalogSectionTaxonomy.id), chosen by the
+  // shop. NULL = the section's taxonomy counts, and if that is UNMAPPED too the
+  // thing is only in the general feed. Never written without the shop choosing
+  // it (services/marketplace/productSubcategoryService.js).
+  subcategory       String?  @db.VarChar(40)
   isAvailable       Boolean  @default(true) // real-time sold-out toggle
   preparationMins   Int? // estimated prep time in minutes
   tags              String[] // ["SPICY","VEGAN","GLUTEN_FREE","POPULAR","NEW"]
@@ -3830,6 +3879,12 @@ model BusinessProduct {
   updatedAt      DateTime        @updatedAt
   dineInTabItems DineInTabItem[]
   prices         BusinessPrice[]
+  itemInterests  ItemInterest[]
+  figures        ItemFigures?
+  pairs          ItemPair[]           @relation("pairFrom")
+  pairedWith     ItemPair[]           @relation("pairTo")
+  storyOffers    StoryOffer[]
+  savedBy        SavedProduct[]
 
   @@index([businessProfileId])
   @@index([businessProfileId, isActive])
@@ -3840,6 +3895,8 @@ model BusinessProduct {
   // without these the Mix feed table-scans business_products as it grows.
   @@index([category, isActive, isAvailable])
   @@index([catalogSectionId, isActive])
+  // Browsing one subcategory across shops.
+  @@index([subcategory])
 }
 
 // =============================================================================
@@ -4151,6 +4208,8 @@ model BusinessOrder {
   // Both nullable: legacy rows fall back to createdAt + the window.
   // Installed by infra/lib/orderExpiryDdl.js.
   expiresAt              DateTime?
+  /// Until when nobody else can take the counted items (services/itemHold).
+  heldUntil              DateTime? @db.Timestamptz(3)
   cancelReason           String?   @db.VarChar(40)
 
   updatedAt DateTime @updatedAt
@@ -4881,8 +4940,113 @@ model PrivacyChoice {
   groupAdds      PrivacyAudience @default(EVERYONE)
   stories        PrivacyAudience @default(FRIENDS)
   updatedAt      DateTime        @updatedAt
+  // "Picks for you": may what they look at and buy shape what they are shown?
+  personalFeed   Boolean         @default(true)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ── WHAT A PERSON DID WITH A THING FOR SALE (2026-12-24) ────────────────────
+// One row per person and thing, counted up; never a log of moments. The counts
+// and times are passive (services/marketplace/itemSignals.js) and are not kept
+// for someone who switched PrivacyChoice.personalFeed off. savedAt and hiddenAt
+// are the person's own acts. What they bought is read from their orders.
+model ItemInterest {
+  userId            Int
+  productId         String
+  businessProfileId String
+  seenCount         Int       @default(0)
+  openedCount       Int       @default(0)
+  askedCount        Int       @default(0)
+  lastSeenAt        DateTime?
+  lastOpenedAt      DateTime?
+  lastAskedAt       DateTime?
+  savedAt           DateTime?
+  hiddenAt          DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  user    User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product BusinessProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([userId, productId])
+  @@index([userId, updatedAt(sort: Desc)])
+  @@index([updatedAt])
+  @@index([productId])
+}
+
+// A batch of the above that was already counted, so one sent again is not
+// counted twice. Kept for a few days.
+model ItemSignalBatch {
+  userId    Int
+  batchId   String   @db.VarChar(64)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, batchId])
+  @@index([createdAt])
+}
+
+// ── WHAT THE SHOP AND EAT FEEDS RANK BY (2026-12-24) ────────────────────────
+// Worked out in the background from orders and ItemInterest
+// (services/marketplace/ranking/itemFigures.js). Says nothing about any person,
+// and can be emptied at any time: the feed then falls back to its general order.
+model ItemFigures {
+  productId         String   @id
+  businessProfileId String
+  category          String // its own, else its shop's
+  subcategory       String? // its own, else its section's
+  locationId        String?
+  seenBy            Int // people, not times
+  openedBy          Int
+  savedBy           Int
+  boughtBy          Int
+  hasPicture        Boolean
+  listedAt          DateTime
+  shopSince         DateTime
+  dice              Float // 0 to 1 from the id: a way to take a random handful by index
+  popularity        Float // 0 to 1
+  updatedAt         DateTime
+
+  product BusinessProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([category, popularity(sort: Desc)])
+  @@index([category, subcategory, popularity(sort: Desc)])
+  @@index([category, listedAt(sort: Desc)])
+  @@index([category, dice])
+  @@index([businessProfileId, popularity(sort: Desc)])
+}
+
+// Bought or saved by the same people, at least two of them.
+model ItemPair {
+  productId String
+  otherId   String
+  score     Float // 0 to 1
+  updatedAt DateTime
+
+  product BusinessProduct @relation("pairFrom", fields: [productId], references: [id], onDelete: Cascade)
+  other   BusinessProduct @relation("pairTo", fields: [otherId], references: [id], onDelete: Cascade)
+
+  @@id([productId, otherId])
+  @@index([otherId])
+}
+
+// The ranked beginning of a feed somebody has open, kept for a day so that
+// scrolling never repeats or skips a thing (ranking/rankedList.js). userId is
+// empty for the lists shared by everybody who is signed out or new.
+model BrowseSession {
+  id        String   @id @db.VarChar(64)
+  userId    Int?
+  view      String   @db.VarChar(32)
+  ranked    Json
+  createdAt DateTime
+  expiresAt DateTime
+
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
 }
 
 // ── AZAMAN TEAM (2026-12-24) ────────────────────────────────────────────────
@@ -5641,6 +5805,34 @@ model Story {
   adPost         BusinessAdPost?
   highlightItems StoryHighlightItem[]
   analytics      StoryAnalytics?
+  offers         StoryOffer[]
+}
+
+// What a shop sells from a story: one to five of its products, rooms or trips.
+// Only the ids are kept; the name, picture, price and stock are read when the
+// story is (services/marketplace/storyItems.js). Exactly one of the three ids
+// is set (ck_storyoffer_one_item, in the migration: Prisma cannot declare it).
+model StoryOffer {
+  id        String   @id @default(uuid())
+  storyId   Int
+  position  Int
+  productId String?
+  roomId    String?
+  tripId    String?
+  createdAt DateTime @default(now())
+
+  story   Story            @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  product BusinessProduct? @relation(fields: [productId], references: [id], onDelete: Cascade)
+  room    HotelRoom?       @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  trip    TransitTrip?     @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@unique([storyId, position])
+  @@unique([storyId, productId])
+  @@unique([storyId, roomId])
+  @@unique([storyId, tripId])
+  @@index([productId])
+  @@index([roomId])
+  @@index([tripId])
 }
 
 model StoryView {
@@ -5694,6 +5886,7 @@ model TransitTrip {
   seatHoldTallies   TransitSeatHoldTally[]
   cargoParcels      CargoParcel[]
   driverAssignments DriverAssignment[]
+  storyOffers       StoryOffer[]
 
   @@index([businessProfileId, departureAt])
   @@index([vehicleId, departureAt])
@@ -5810,6 +6003,20 @@ model BusinessBookmark {
   @@unique([businessProfileId, customerId])
   @@index([customerId])
   @@index([businessProfileId])
+}
+
+// A product a person saved to look at again. Private to them.
+model SavedProduct {
+  userId    Int
+  productId String
+  createdAt DateTime @default(now())
+
+  user    User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product BusinessProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([userId, productId])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([productId])
 }
 
 // Marketplace personalisation (Backend D): per-user recommendation feedback
@@ -6666,6 +6873,7 @@ model HotelRoom {
   location          BusinessLocation?       @relation(fields: [locationId], references: [id])
   housekeepingTasks HotelHousekeepingTask[]
   roomBlocks        HotelRoomBlock[]
+  storyOffers       StoryOffer[]
 
   createdAt DateTime @default(now())
 
@@ -9734,7 +9942,99 @@ model ShopPaymentActivity {
   amount Decimal? @db.Decimal(20,2)
   reason String?
   created DateTime @default(now()) @db.Timestamptz(3)
+  /// Any kind of bill (services/outsidePayments/kinds); orderId stays for orders.
+  billKind String? @db.VarChar(16)
+  billId String?
+  /// Set by the database: the bill's chain, the place in it, and the fingerprints
+  /// (services/outsidePayments/history). Never written by a client.
+  chain String?
+  place Int?
+  prevHash String? @db.VarChar(64)
+  hash String? @db.VarChar(64)
   @@index([orderId])
+  @@index([billKind, billId])
+  @@unique([chain, place])
+}
+/// A bill paid to a business outside Azaman: what is owed, what the business
+/// says it received, and where it stands (services/outsidePayments).
+model OutsidePayment {
+  id          String    @id @default(uuid())
+  kind        String    @db.VarChar(16)
+  billId      String
+  business    String
+  outlet      String?
+  owner       Int
+  payer       Int
+  amount      Decimal   @db.Decimal(20, 2)
+  received    Decimal   @default(0) @db.Decimal(20, 2)
+  status      String    @db.VarChar(16)
+  version     Int       @default(1)
+  test        Boolean   @default(false)
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime  @default(now()) @db.Timestamptz(3)
+  confirmedAt DateTime? @db.Timestamptz(3)
+  /// Money that came after the bill was gone, on its way back (services/outsidePayments/refunds).
+  refundState      String?   @db.VarChar(10)
+  refundAmount     Decimal?  @db.Decimal(20, 2)
+  refundReference  String?
+  refundOwedAt     DateTime? @db.Timestamptz(3)
+  refundSentAt     DateTime? @db.Timestamptz(3)
+  refundReceivedAt DateTime? @db.Timestamptz(3)
+
+  profile  BusinessProfile         @relation(fields: [business], references: [id], onDelete: Cascade)
+  attempts OutsidePaymentAttempt[]
+  pictures OutsidePaymentPicture[]
+
+  @@unique([kind, billId])
+  @@index([business, status, updatedAt])
+  @@index([payer, updatedAt])
+  @@index([refundState, refundOwedAt])
+}
+/// One proof the customer sent, and what the business answered. Never overwritten.
+model OutsidePaymentAttempt {
+  id               String    @id @default(uuid())
+  paymentId        String
+  business         String
+  number           Int
+  proof            String    @db.VarChar(8)
+  due              Decimal   @db.Decimal(20, 2)
+  details          String?
+  transactionHash  String?   @db.VarChar(64)
+  revision         String?
+  method           String    @db.VarChar(8)
+  paidToOldDetails Boolean   @default(false)
+  status           String    @default("WAITING") @db.VarChar(16)
+  received         Decimal?  @db.Decimal(20, 2)
+  reason           String?   @db.VarChar(16)
+  note             String?
+  reviewedBy       Int?
+  reviewedAt       DateTime? @db.Timestamptz(3)
+  nudges           Int       @default(0)
+  nudgedAt         DateTime? @db.Timestamptz(3)
+  createdAt        DateTime  @default(now()) @db.Timestamptz(3)
+
+  payment  OutsidePayment          @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  pictures OutsidePaymentPicture[]
+
+  @@unique([paymentId, number])
+  @@index([business, transactionHash])
+}
+/// The pictures of one proof, in order. sha256 is of the file as it arrived.
+model OutsidePaymentPicture {
+  id        String  @id @default(uuid())
+  paymentId String
+  attemptId String
+  business  String
+  number    Int
+  image     String?
+  sha256    String? @db.VarChar(64)
+
+  payment OutsidePayment        @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  attempt OutsidePaymentAttempt @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+
+  @@unique([attemptId, number])
+  @@index([paymentId])
+  @@index([sha256])
 }
 
 model ShopOrderQuote {

@@ -593,6 +593,15 @@ async function moveStage(prisma, { businessProfileId, orderId, stage }) {
     return staffView(updated);
 }
 
+/** Did the shop confirm this exact amount of this customer (services/outsidePayments)? */
+async function confirmedOutside(prisma, order) {
+    const payment = await prisma.outsidePayment?.findUnique({
+        where: { kind_billId: { kind: 'ORDER', billId: order.id } }, select: { status: true, payer: true, amount: true, test: true },
+    });
+    return Boolean(payment && payment.status === 'CONFIRMED' && !payment.test && payment.payer === order.customerId
+        && new Prisma.Decimal(payment.amount).toFixed(2) === moneyOf(order).amount);
+}
+
 /**
  * Hand the order over. `code` is the six digits or the scanned QR; for a
  * pay-at-the-store order `collected` must be true (staff took the money).
@@ -617,6 +626,8 @@ async function handOver(prisma, { businessProfileId, orderId, code, collected, a
         // A testing business is never paid, so there is no payment to confirm.
         if (order.isTestingStore) {
             logger.info({ orderId: order.id }, '[shopFulfilment] test order handed over without a payment');
+        } else if (requireExternalReceipt && order.currency === 'GHS' && await confirmedOutside(prisma, order)) {
+            logger.info({ orderId: order.id }, '[shopFulfilment] handed over on a payment the shop confirmed');
         } else if (requireExternalReceipt && order.currency === 'GHS') {
             const receipt = await prisma.shopReceipt.findUnique({
                 where: { orderId: order.id },

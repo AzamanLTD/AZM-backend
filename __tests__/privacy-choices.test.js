@@ -95,9 +95,19 @@ describe('the saved answer', () => {
     test('someone who never chose has the defaults, and reading stores nothing', async () => {
         const w = world();
         const { body } = await http(w)('get').expect(200);
-        expect(body.data).toEqual({ lastSeen: 'FRIENDS', readMarks: true, friendRequests: 'EVERYONE', groupAdds: 'EVERYONE', stories: 'FRIENDS' });
+        expect(body.data).toEqual({ lastSeen: 'FRIENDS', readMarks: true, friendRequests: 'EVERYONE', groupAdds: 'EVERYONE', stories: 'FRIENDS', personalFeed: true });
         expect(body.options).toEqual(privacy.OPTIONS);
         expect(w.db.tables.privacyChoice).toHaveLength(0);
+    });
+
+    test('a database one release behind, without the newest column, still gives the choices people made', async () => {
+        const w = world({ [AMA]: { lastSeen: 'NOBODY', readMarks: false } });
+        const { findMany } = w.db.privacyChoice;
+        w.db.privacyChoice.findMany = async (args) => {
+            if (args.select.personalFeed) throw Object.assign(new Error('no column'), { code: 'P2022' });
+            return findMany(args);
+        };
+        expect(await privacy.choicesOf(w.db, AMA)).toEqual({ ...privacy.DEFAULTS, lastSeen: 'NOBODY', readMarks: false });
     });
 
     test('a save changes only what is sent', async () => {

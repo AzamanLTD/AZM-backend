@@ -53,12 +53,12 @@ describe('POST /api/security/pin/set (real route)', () => {
     test('first-time enrolment succeeds', async () => {
         const user = { id: 1, pinHash: null, isTwoFactorEnabled: false };
         const { app, prisma } = buildApp(user);
-        const res = await request(app).post('/pin/set').send({ pin: '4321' });
+        const res = await request(app).post('/pin/set').send({ pin: '4829' });
 
         expect(res.status).toBe(200);
         expect(res.body.success).toBe(true);
         expect(prisma.user.updateMany).toHaveBeenCalledTimes(1);
-        expect(await bcrypt.compare('4321', prisma.user.updateMany.mock.calls[0][0].data.pinHash)).toBe(true);
+        expect(await bcrypt.compare('4829', prisma.user.updateMany.mock.calls[0][0].data.pinHash)).toBe(true);
     });
 
     test('rotating without the current PIN is refused, not a 500', async () => {
@@ -75,18 +75,18 @@ describe('POST /api/security/pin/set (real route)', () => {
     test('rotating with the correct current PIN succeeds', async () => {
         const user = { id: 1, pinHash: await bcrypt.hash('1234', 10) };
         const { app, prisma } = buildApp(user);
-        const res = await request(app).post('/pin/set').send({ pin: '5678', currentPin: '1234' });
+        const res = await request(app).post('/pin/set').send({ pin: '5829', currentPin: '1234' });
 
         expect(res.status).toBe(200);
         expect(prisma.user.updateMany).toHaveBeenCalledTimes(1);
-        expect(await bcrypt.compare('5678', prisma.user.updateMany.mock.calls[0][0].data.pinHash)).toBe(true);
+        expect(await bcrypt.compare('5829', prisma.user.updateMany.mock.calls[0][0].data.pinHash)).toBe(true);
     });
 
     test('a wrong current PIN is refused and the stored hash is unchanged', async () => {
         const original = await bcrypt.hash('1234', 10);
         const user = { id: 1, pinHash: original };
         const { app, prisma } = buildApp(user);
-        const res = await request(app).post('/pin/set').send({ pin: '5678', currentPin: '0000' });
+        const res = await request(app).post('/pin/set').send({ pin: '5829', currentPin: '0000' });
 
         expect(res.body.success).toBe(false);
         expect(res.status).toBeGreaterThanOrEqual(400);
@@ -107,7 +107,7 @@ describe('POST /api/security/pin/set (real route)', () => {
     test('an over-long currentPin is refused by the schema', async () => {
         const user = { id: 1, pinHash: await bcrypt.hash('1234', 10) };
         const { app, prisma } = buildApp(user);
-        const res = await request(app).post('/pin/set').send({ pin: '5678', currentPin: '123456789' });
+        const res = await request(app).post('/pin/set').send({ pin: '5829', currentPin: '123456789' });
 
         expect(res.status).toBe(400);
         expect(prisma.user.updateMany).not.toHaveBeenCalled();
@@ -139,8 +139,8 @@ describe('concurrent rotation and PIN length', () => {
         const { app } = buildApp(userRow);
 
         const [a, b] = await Promise.all([
-            request(app).post('/pin/set').send({ pin: '1111', currentPin: '1234' }),
-            request(app).post('/pin/set').send({ pin: '2222', currentPin: '1234' }),
+            request(app).post('/pin/set').send({ pin: '3719', currentPin: '1234' }),
+            request(app).post('/pin/set').send({ pin: '4826', currentPin: '1234' }),
         ]);
 
         const statuses = [a.status, b.status].sort();

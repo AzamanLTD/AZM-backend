@@ -150,7 +150,11 @@ async function restockByProduct(prisma, products, now = new Date()) {
 // Best-effort wrapper for public reads: a failed purchase-order read answers
 // null, and publicStockFields then sends restockExpected null (unknown), not
 // false.
+//
+// It first counts the units others may take over (services/itemHold) as in
+// stock on these rows, so an item somebody left unpaid is offered again.
 async function restockFor(prisma, products, logger) {
+    await require('./itemHold').countTakeable(prisma, products, PUBLIC_LOW_STOCK_MAX);
     try {
         return await restockByProduct(prisma, products);
     } catch (err) {

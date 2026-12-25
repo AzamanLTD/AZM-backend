@@ -7,10 +7,16 @@
 //   - the invoice goes SENT -> PAID, its cedi total copied to customerPaidGhs,
 //     and how it was paid to paymentMethod. The USDC columns stay at zero, as
 //     a cash close leaves them on a cedi tab (dineInCashCloseService);
-//   - one AuditLog row, in the same transaction, says who recorded it.
-// No balance, ledger, business book, fee, reward or history row is written, and
+//   - one AuditLog row, in the same transaction, says who recorded it;
+//   - one line goes into the shop's own income book (outsidePayments/income),
+//     which undo takes back with its opposite.
+// No balance, platform ledger, fee, reward or history row is written, and
 // payTxHash stays null: that is what tells money Azaman moved from money it
 // did not (a wallet payment always sets it).
+//
+// The customer may have sent proof of the payment (services/outsidePayments).
+// Confirming that proof goes through recordPaid here too, and marking by hand
+// settles a proof that is still open. Undo lets it wait again.
 //
 // One request wins, however many arrive together: the change is a conditional
 // update on status SENT, and every other request is answered with the invoice
@@ -28,6 +34,8 @@
 
 const { Prisma } = require('@prisma/client');
 const { audit } = require('../utils/audit');
+const { addIncome, takeBackIncome } = require('./outsidePayments/income');
+const proofs = require('./outsidePayments/record');
 
 const OUTSIDE_METHODS = Object.freeze(['CASH', 'MOMO', 'BANK']);
 const UNDO_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -80,6 +88,34 @@ const refuseTab = (invoice) => {
   }
 };
 
+const incomeOf = (invoice) => ({ business: invoice.businessProfileId, sourceType: 'INVOICE_OUTSIDE', sourceId: invoice.id });
+
+/**
+ * SENT -> PAID in the caller's transaction, with its audit row and income line.
+ * False, and nothing written, when somebody else changed the invoice first.
+ */
+const recordPaid = async (tx, { invoice, paymentMethod, note = null, actor, now = new Date(), test = false }) => {
+  const total = new Prisma.Decimal(invoice.billTotalGhs);
+  const claim = await tx.businessInvoice.updateMany({
+    where: { id: invoice.id, businessProfileId: invoice.businessProfileId, status: 'SENT', currency: 'GHS', payTxHash: null, dineInTab: { is: null } },
+    data: { status: 'PAID', paidAt: now, paymentMethod, customerPaidGhs: total },
+  });
+  if (claim.count !== 1) return false;
+  await audit(tx, {
+    actorId: actor?.id, actorName: actor?.name, ipAddress: actor?.ip,
+    action: MARKED, targetType: AUDIT_TARGET, targetId: invoice.id,
+    metadata: {
+      businessProfileId: invoice.businessProfileId, invoiceRef: invoice.invoiceRef, customerId: invoice.customerId,
+      method: paymentMethod, amountGhs: total.toFixed(2), note,
+    },
+  }, { throwOnError: true });
+  await addIncome(tx, {
+    ...incomeOf(invoice), category: 'INVOICE', amount: total.toFixed(2), description: `Invoice ${invoice.invoiceRef} paid by ${paymentMethod}`,
+    metadata: { reference: invoice.invoiceRef, paymentMethod, recordedBy: actor?.id ?? null, ...(test ? { test: true } : {}) },
+  });
+  return true;
+};
+
 /** `actor`: { id, name, ip }. Answers { invoice, changed }. */
 const markPaid = async (prisma, { invoiceId, businessProfileId, method, note, actor }) => {
   const paymentMethod = typeof method === 'string' ? method.trim().toUpperCase() : '';
@@ -107,26 +143,15 @@ const markPaid = async (prisma, { invoiceId, businessProfileId, method, note, ac
   if (settled) return settled;
 
   return prisma.$transaction(async (tx) => {
-    const total = new Prisma.Decimal(before.billTotalGhs);
-    const claim = await tx.businessInvoice.updateMany({
-      where: { id: before.id, businessProfileId, status: 'SENT', currency: 'GHS', payTxHash: null, dineInTab: { is: null } },
-      data: { status: 'PAID', paidAt: new Date(), paymentMethod, customerPaidGhs: total },
-    });
+    const recorded = await recordPaid(tx, { invoice: before, paymentMethod, note: shopNote, actor });
     const invoice = await load(tx, { invoiceId, businessProfileId });
-    if (claim.count !== 1) {
+    if (!recorded) {
       // Another request got there first: answer what it recorded, or why not.
       const answer = settle(invoice);
       if (answer) return answer;
       throw refuse(409, 'INVOICE_STATE_CHANGED', 'This invoice just changed. Open it again.');
     }
-    await audit(tx, {
-      actorId: actor?.id, actorName: actor?.name, ipAddress: actor?.ip,
-      action: MARKED, targetType: AUDIT_TARGET, targetId: invoice.id,
-      metadata: {
-        businessProfileId, invoiceRef: invoice.invoiceRef, customerId: invoice.customerId,
-        method: paymentMethod, amountGhs: total.toFixed(2), note: shopNote,
-      },
-    }, { throwOnError: true });
+    await proofs.settledByHand(tx, 'INVOICE', invoice.id, { reviewer: actor?.id ?? null, method: paymentMethod });
     return { invoice: withoutTab(invoice), changed: true };
   }, TX);
 };
@@ -177,6 +202,8 @@ const undoMarkPaid = async (prisma, { invoiceId, businessProfileId, note, actor,
         markedPaidAt: before.paidAt.toISOString(), note: shopNote,
       },
     }, { throwOnError: true });
+    await takeBackIncome(tx, { ...incomeOf(invoice), reason: 'The shop marked the invoice as not paid.' });
+    await proofs.openAgain(tx, 'INVOICE', invoice.id);
     return { invoice: withoutTab(invoice), changed: true };
   }, TX);
 };
@@ -210,4 +237,4 @@ const describeForShop = async (prisma, invoice, { mayManage = false, now = new D
   };
 };
 
-module.exports = { OUTSIDE_METHODS, UNDO_WINDOW_MS, NOTE_MAX, markPaid, undoMarkPaid, isPaidOutside, describeForShop };
+module.exports = { OUTSIDE_METHODS, UNDO_WINDOW_MS, NOTE_MAX, recordPaid, markPaid, undoMarkPaid, isPaidOutside, describeForShop };

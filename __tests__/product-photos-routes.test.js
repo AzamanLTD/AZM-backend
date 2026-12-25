@@ -224,6 +224,19 @@ describe('POST /api/business/upload/image: rights before the file', () => {
         expect(res.body.url).toBe('https://res.cloudinary.com/demo/business/products/a.jpg');
     });
 
+    test('a product picture is answered with its size and colour, unknown when the file says nothing', async () => {
+        const { app } = stand();
+        const picture = await require('sharp')({ create: { width: 40, height: 50, channels: 3, background: '#336699' } }).png().toBuffer();
+        const known = await upload(app, { as: OWNER, folder: 'products', file: picture, name: 'a.png', type: 'image/png' });
+        expect(known.body).toMatchObject({ success: true, width: 40, height: 50, color: '#336699' });
+        // A few bytes that are no picture: the upload still works, and nothing is made up.
+        const unknown = await upload(app, { as: OWNER, folder: 'products' });
+        expect(unknown.status).toBe(200);
+        expect(unknown.body).toMatchObject({ width: null, height: null, color: null });
+        const logo = await upload(app, { as: CUSTOMER, folder: 'logos', file: picture, name: 'a.png', type: 'image/png' });
+        expect('width' in logo.body).toBe(false);
+    });
+
     test('a GIF is accepted, for product pictures, logos and KYB papers', async () => {
         const { app } = stand();
         const cases = [

@@ -349,6 +349,11 @@ const AUTH_CREDENTIAL_ROUTES = Object.freeze([
     ['post', '/admin-session/login'],
     ['post', '/password-reset'],
     ['post', '/password-reset/confirm'],
+    ['post', '/pin-reset'],
+    ['post', '/pin-reset/confirm'],
+    ['post', '/pin-signin'],
+    ['post', '/new-phone'],
+    ['post', '/new-phone/confirm'],
     ['post', '/admin-session/sso'],
 ]);
 
@@ -367,12 +372,14 @@ const PASSKEY_LOGIN_ROUTES = Object.freeze([
 
 /**
  * /api/auth requests that carry a session, not a password: restoring a
- * portal session (each page load), refreshing the app's token, signing out.
+ * portal session (each page load), refreshing the app's token, signing out,
+ * and taking a known phone off the account (the phone's own secret).
  * The refresh token is the credential; they have their own limiter.
  */
 const AUTH_SESSION_ROUTES = Object.freeze([
     ['post', '/refresh'],
     ['post', '/logout'],
+    ['post', '/pin-signin/forget'],
     ['post', '/business-session'],
     ['post', '/business-session/logout'],
     ['post', '/admin-session'],
@@ -427,6 +434,7 @@ function mountBusinessOS(app, { businessMoneyLimiter, generalLimiter }) {
     app.use('/api/business-os', require('../../routes/businessOSStayFolioRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSHotelStaffRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSProductPriceRoutes'));
+    app.use('/api/business-os', require('../../routes/businessOSSubcategoryRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSTeamChatRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSRoutes'));
 }
@@ -454,8 +462,22 @@ function mountBusinessImageUpload(app, { generalLimiter }) {
         }
         try {
             const folder = req.query.folder === 'logos' ? 'business/logos' : req.query.folder === 'kyb' ? 'business/kyb' : 'business/products';
-            const { url } = await require('../../services/cloudinaryService').uploadToCloudinary(req.file, folder);
-            res.status(200).json({ success: true, url, mimeType: req.file.mimetype, size: req.file.size, filename: req.file.originalname });
+            const { uploadToCloudinary } = require('../../services/cloudinaryService');
+            const { measurePicture, rememberPicture } = require('../../services/pictureInfo');
+            // A product picture's size and main colour are kept beside its
+            // address (services/pictureInfo.js), so an app can lay it out
+            // before it has loaded. Not knowing them never fails the upload.
+            const isProduct = folder === 'business/products';
+            const [stored, measured] = await Promise.all([
+                uploadToCloudinary(req.file, folder), isProduct ? measurePicture(req.file.buffer) : null,
+            ]);
+            // What the bytes cannot tell us (HEIC), the picture store may know.
+            const info = measured || { width: stored.width ?? null, height: stored.height ?? null, color: null };
+            if (isProduct) await rememberPicture(req.app.get('prisma'), stored.url, info);
+            res.status(200).json({
+                success: true, url: stored.url, mimeType: req.file.mimetype, size: req.file.size, filename: req.file.originalname,
+                ...(isProduct ? info : {}),
+            });
         } catch (err) {
             logger.error({ err }, 'Business image upload error');
             res.status(500).json({ success: false, message: 'Upload failed' });

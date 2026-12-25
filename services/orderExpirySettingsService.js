@@ -22,6 +22,9 @@ const WINDOWS = Object.freeze({
     'eat.merchantAcceptMinutes':    Object.freeze({ default: 8,     min: 2,    max: 30 }),
     'shop.payNowMinutes':           Object.freeze({ default: 45,    min: 15,   max: 240 }),
     'shop.payAtPickupHoldMinutes':  Object.freeze({ default: 1440,  min: 60,   max: 4320 }),
+    // How long nobody else can take an item somebody started to pay for
+    // (services/itemHold). One rule everywhere, so no business override.
+    'shop.itemHoldMinutes':         Object.freeze({ default: 5,     min: 3,    max: 30, platformOnly: true }),
     'stay.unpaidHoldMinutes':       Object.freeze({ default: 20,    min: 10,   max: 120 }),
     'stay.merchantAcceptMinutes':   Object.freeze({ default: 120,   min: 15,   max: 1440 }),
     'ride.seatHoldMinutes':         Object.freeze({ default: 8,     min: 3,    max: 30 }),

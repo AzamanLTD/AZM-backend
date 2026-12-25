@@ -4,7 +4,7 @@
  */
 const previousUrl = process.env.REDIS_URL;
 
-test('a broken Redis URL refuses the challenge instead of using memory', async () => {
+test('a broken Redis URL refuses the PIN instead of counting in memory', async () => {
     process.env.REDIS_URL = 'redis://127.0.0.1:6390'; // nothing listening
     process.env.NODE_ENV = 'production';
     jest.resetModules();
@@ -14,11 +14,9 @@ test('a broken Redis URL refuses the challenge instead of using memory', async (
         smsService: new SMSService(),
         prisma: { user: {} },
     });
-    const result = await svc.sendSmsChallenge({
-        id: 908, phoneNumber: '+233241234567', phoneVerified: true,
-    });
-    expect(result.ok).toBe(false);
-    expect(result.code).toBe('OTP_STORE_UNAVAILABLE');
+    const pinHash = await require('bcryptjs').hash('4826', 4);
+    const result = await svc.verifyPin({ id: 908, pinHash }, '4826');
+    expect(result).toEqual({ ok: false, code: 'APP_UNLOCK_STATE_UNAVAILABLE', status: 503 });
     process.env.REDIS_URL = previousUrl;
     process.env.NODE_ENV = 'test';
 }, 20000);

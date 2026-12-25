@@ -2,6 +2,13 @@ const logger = require('../src/config/logger');
 const userBlocks = require('./userBlockService');
 const privacy = require('./privacyChoices');
 const { shareLink } = require('../src/config/shareLinks');
+const { deleteFromCloudinary } = require('./cloudinaryService');
+const { storyMediaType, uploadedStoryFile } = require('./storyMedia');
+const { addTeamBadges } = require('./teamBadgeService');
+const { StoryError, storyIdOf } = require('./storyError');
+const { offersForStories, offerFields, offerRows } = require('./marketplace/storyItems');
+
+const MAX_VIEWERS = 200;
 
 class ProductStoryError extends Error {
     constructor(message) {
@@ -18,7 +25,7 @@ class StoryService {
         this.uploadStorage = uploadStorage;
     }
  
-    async create({ authorId, mediaUrl, mediaType, thumbnailUrl, caption, linkedBizId, durationSeconds }) {
+    async create({ authorId, mediaUrl, mediaType, thumbnailUrl, caption, linkedBizId, durationSeconds, offers }) {
         const story = await this.prisma.story.create({
             data: {
                 userId: authorId, mediaUrl, 
@@ -26,6 +33,7 @@ class StoryService {
                 caption: caption || null,
                 businessProfileId: linkedBizId || null,
                 expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+                ...(offers ? { offers: { create: offerRows(offers) } } : {}),
             },
             include: { user: { select: { id: true, username: true, profilePictureUrl: true } } },
         });
@@ -179,6 +187,8 @@ class StoryService {
             },
         });
  
+        const selling = await offersForStories(this.prisma, stories);
+
         const byAuthor = new Map();
         for (const s of stories) {
             if (!byAuthor.has(s.userId)) byAuthor.set(s.userId, []);
@@ -196,9 +206,14 @@ class StoryService {
                 isBoosted: items.some(i => i.boostAzmSpent > 0),
             latestAt: items[0].createdAt,
             stories: items.map(i => ({
-                id: i.id, mediaUrl: i.mediaUrl, caption: i.caption,
+                id: i.id, mediaUrl: i.mediaUrl, mediaType: storyMediaType(i.mediaUrl), caption: i.caption,
                 linkedBizId: i.businessProfileId,
                 boosted: i.boostAzmSpent > 0, seen: i.views.length > 0, createdAt: i.createdAt,
+                // Said by the server, so an app shows a reply field only where
+                // POST /api/stories/:id/reply exists and would take one.
+                canReply: i.userId !== viewerId && !i.businessProfileId,
+                // What the story sells, as it is now, and who sells it.
+                ...offerFields(selling, i.id),
             })),
         };});
  
@@ -243,19 +258,112 @@ class StoryService {
         });
     }
  
-    async remove(storyId, userId) {
-        const id = Number(storyId);
-        if (!Number.isSafeInteger(id) || id < 1 || !Number.isInteger(userId)) throw new Error('Not authorized');
-        // Check the exact linked business at deletion time. A manager's
-        // personal posts never become property of their employer.
-        try {
-            return await this.prisma.story.delete({
-                where: { id, OR: [{ userId }, { businessProfile: { is: { userId } } }] },
-            });
-        } catch (err) {
-            if (err.code === 'P2025') throw new Error('Not authorized');
-            throw err;
+    // Its author's story, or a story of a business they own. The business is
+    // the one the story names now: a manager's personal posts never become
+    // property of their employer. Null when the story is no longer there.
+    async _ownStory(id, userId) {
+        const story = await this.prisma.story.findUnique({
+            where: { id },
+            select: {
+                id: true, userId: true, mediaUrl: true, businessProfileId: true,
+                businessProfile: { select: { userId: true } },
+            },
+        });
+        if (!story) return null;
+        if (!Number.isInteger(userId) || (story.userId !== userId && story.businessProfile?.userId !== userId)) {
+            throw new StoryError(403, 'NOT_YOUR_STORY', 'You can only do this with your own story.');
         }
+        return story;
+    }
+
+    /**
+     * Deletes a story for everyone: its views, reactions and figures go with it
+     * (the database cascades them), and so do the copies kept in highlights,
+     * which otherwise outlive a story that expired by itself. Deleting one that
+     * is already gone answers { alreadyGone: true }: a lost answer or a second
+     * tap is not an error.
+     */
+    async remove(storyId, userId) {
+        const id = storyIdOf(storyId);
+        const story = await this._ownStory(id, userId);
+        if (!story) return { alreadyGone: true };
+
+        const removed = await this.prisma.$transaction(async (tx) => {
+            await tx.storyHighlightItem.deleteMany({ where: { storyId: id } });
+            return tx.story.deleteMany({ where: { id } });
+        });
+        // The story is gone whatever happens below.
+        await this._announceRemoval(story);
+        void this._deleteStoryFile(story); // the answer does not wait for storage
+        return { alreadyGone: removed.count === 0 };
+    }
+
+    // Everyone who could be looking at it drops it from their feed.
+    async _announceRemoval(story) {
+        if (!this.io) return;
+        try {
+            const followers = story.businessProfileId
+                ? await this.prisma.businessFollower.findMany({
+                    where: { businessProfileId: story.businessProfileId }, select: { customerId: true },
+                })
+                : [];
+            const people = new Set([story.userId, ...await this._getFriendIds(story.userId), ...followers.map((f) => f.customerId)]);
+            for (const id of people) {
+                this.io.to(`user_${id}`).emit('story_deleted', { storyId: story.id, authorId: story.userId });
+            }
+        } catch (err) {
+            logger.error({ err }, '[storyService] story_deleted was not announced');
+        }
+    }
+
+    // The uploaded file goes too, unless something else still shows it or a
+    // report about the story keeps it as evidence.
+    async _deleteStoryFile(story) {
+        const file = uploadedStoryFile(story.mediaUrl);
+        if (!file) return;
+        try {
+            const mediaUrl = story.mediaUrl;
+            const [otherStory, highlight, report] = await Promise.all([
+                this.prisma.story.findFirst({ where: { mediaUrl }, select: { id: true } }),
+                this.prisma.storyHighlightItem.findFirst({ where: { mediaUrl }, select: { id: true } }),
+                this.prisma.contentReport.findFirst({
+                    where: { targetType: { in: ['STORY', 'BUSINESS_STORY'] }, targetId: String(story.id) }, select: { id: true },
+                }),
+            ]);
+            if (otherStory || highlight || report) return;
+            await deleteFromCloudinary(file.publicId, file.resourceType);
+        } catch (err) {
+            logger.error({ err }, '[storyService] the file of a deleted story was kept');
+        }
+    }
+
+    /**
+     * Who has seen a story, newest first, for its owner only. The owner's own
+     * look does not count, and neither side of a block is shown the other.
+     */
+    async viewers(storyId, userId) {
+        const id = storyIdOf(storyId);
+        const story = await this._ownStory(id, userId);
+        if (!story) throw new StoryError(404, 'STORY_GONE', 'This story is no longer available.');
+
+        const hidden = await userBlocks.hiddenUserIds(this.prisma, userId);
+        const where = { storyId: id, viewerId: { notIn: [...new Set([story.userId, userId, ...hidden])] } };
+        const [total, views, reactions] = await Promise.all([
+            this.prisma.storyView.count({ where }),
+            this.prisma.storyView.findMany({
+                where,
+                orderBy: { viewedAt: 'desc' },
+                take: MAX_VIEWERS,
+                select: { viewerId: true, viewedAt: true, viewer: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
+            }),
+            this.prisma.storyReaction.findMany({ where: { storyId: id }, select: { userId: true, emoji: true } }),
+        ]);
+        await addTeamBadges(this.prisma, views.map((v) => v.viewer));
+        const reactionOf = new Map(reactions.map((r) => [r.userId, r.emoji]));
+        return {
+            total,
+            viewers: views.map((v) => ({ ...v.viewer, viewedAt: v.viewedAt, reaction: reactionOf.get(v.viewerId) || null })),
+        };
     }
  
     // Cron target -- run every 15 min: DELETE FROM "Story" WHERE "expiresAt" < now()

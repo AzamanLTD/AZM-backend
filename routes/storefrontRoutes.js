@@ -48,6 +48,15 @@ const {
   recordLineSelections,
 } = require('../services/storefrontCheckoutLines');
 const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
+const itemHold = require('../services/itemHold');
+
+// productId -> units asked for, of the products whose stock is counted.
+const countedNeeds = (products, lines) => {
+  const counted = new Set(products.filter((p) => p.stockQty !== null && p.stockQty !== undefined).map((p) => p.id));
+  const needs = new Map();
+  for (const { productId, quantity } of lines) if (counted.has(productId)) needs.set(productId, (needs.get(productId) || 0) + quantity);
+  return needs;
+};
 const shopFulfilment = require('../services/shopFulfilmentService');
 // The menu check repeated inside the order's own transaction, on locked rows.
 const { findOrderRefusalLocked, sendOrderRefusal, OrderAvailabilityError } = require('../services/menuAvailabilityService');
@@ -779,7 +788,10 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
 
   // Tracked stock (stockQty not NULL) must cover every product's total across
   // the cart. The reservation trigger re-checks under a row lock at insert.
-  const shortfalls = stockShortfalls(productMap, pricedLines);
+  // Units in unpaid orders past their five minutes are there for the taking.
+  const needs = countedNeeds(products, pricedLines);
+  const takeable = await itemHold.takeableUnits(prisma, [...needs.keys()], { buyer: userId });
+  const shortfalls = stockShortfalls(productMap, pricedLines, takeable);
   if (shortfalls.length > 0) return insufficientStockResponse(res, shortfalls);
 
   const orderItemsData = pricedLines.map(line => ({
@@ -805,7 +817,14 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   // Create the order with items in a transaction
   const orderRef = await newBillNumber((ref) => prisma.businessOrder.findUnique({ where: { orderRef: ref } }));
 
-  const result = await prisma.$transaction(async (tx) => {
+  // Paid outside Azaman: the counted items are this buyer's for a few minutes,
+  // and then until somebody else wants them (services/itemHold).
+  const heldUntil = cedi && mode !== 'ESCROW' ? await itemHold.holdUntil(prisma, products) : null;
+  let taken = [];
+
+  const result = await itemHold.withRetry(() => prisma.$transaction(async (tx) => {
+    // Before anything is locked for this order.
+    taken = await itemHold.takeOver(tx, { businessProfileId, buyer: userId, needs });
     // A dish marked sold out since the checks above is refused here, before
     // the ticket, escrow or order is written.
     const refusal = await findOrderRefusalLocked(tx, { businessProfileId, productIds, lock: 'UPDATE' });
@@ -881,6 +900,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         // pay-at-the-store only when this says DIRECT (shopFulfilmentService).
         paymentMode: mode === 'ESCROW' ? 'ESCROW' : 'DIRECT',
         expiresAt: orderExpiresAt,
+        ...(heldUntil ? { heldUntil } : {}),
         idempotencyKey: idempotencyKey || null,
         idempotencyRequestHash: idempotencyKey ? checkoutRequestHash : null,
         escrowId,
@@ -910,7 +930,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     }
 
     return order;
-  }).catch(async (err) => {
+  })).catch(async (err) => {
     // The reservation trigger refused a line: someone else took the stock
     // between the pre-check and the insert. Everything rolled back.
     const stockRefusal = insufficientStockFromError(err);
@@ -967,6 +987,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
       message: 'This checkout idempotency key was already used for different cart contents.',
     });
   }
+  setImmediate(() => itemHold.tellThoseWhoLost(req.app, taken).catch(() => {}));
 
   // Track order event
   try {
@@ -987,7 +1008,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   try {
     const customer = await prisma.user.findUnique({
       where: { id: userId },
-      select: { displayName: true, walletAddress: true },
+      select: { displayName: true },
     });
     await prisma.businessNotification.create({
       data: {
@@ -1086,7 +1107,9 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   if (line.error) {
     return res.status(400).json({ success: false, code: line.code, message: line.error });
   }
-  const shortfalls = stockShortfalls(new Map([[product.id, product]]), [{ productId: product.id, quantity: qty }]);
+  const needs = countedNeeds([product], [{ productId: product.id, quantity: qty }]);
+  const takeable = await itemHold.takeableUnits(prisma, [...needs.keys()], { buyer: userId });
+  const shortfalls = stockShortfalls(new Map([[product.id, product]]), [{ productId: product.id, quantity: qty }], takeable);
   if (shortfalls.length > 0) return insufficientStockResponse(res, shortfalls);
 
   // ── Currency is explicit, server-priced and durable ───────────────────────
@@ -1163,9 +1186,13 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   // Create the order
   const orderRef = await newBillNumber((ref) => prisma.businessOrder.findUnique({ where: { orderRef: ref } }));
 
+  const heldUntil = requestedCurrency === 'GHS' ? await itemHold.holdUntil(prisma, [product]) : null;
+  let taken = [];
+
   let order;
   try {
-    order = await prisma.$transaction(async (tx) => {
+    order = await itemHold.withRetry(() => prisma.$transaction(async (tx) => {
+      taken = await itemHold.takeOver(tx, { businessProfileId, buyer: userId, needs });
       // As at the cart checkout: the dish may have sold out since the checks above.
       const refusal = await findOrderRefusalLocked(tx, { businessProfileId, productIds: [productId], lock: 'UPDATE' });
       if (refusal) throw refusal;
@@ -1185,6 +1212,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
           ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
           paymentMode: 'DIRECT',
           expiresAt: orderExpiresAt,
+          ...(heldUntil ? { heldUntil } : {}),
           idempotencyKey: idempotencyKey || null,
           idempotencyRequestHash: idempotencyKey ? requestHash : null,
           // The line: what was bought, with its options, in the order's own
@@ -1197,7 +1225,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
       });
       await recordLineSelections(tx, created, [{ productId, name: line.name, selection: line.selection }]);
       return created;
-    });
+    }));
   } catch (err) {
     // The reservation trigger refused: the last units went to someone else
     // after the pre-check. Nothing was written.
@@ -1228,6 +1256,8 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
     throw err;
   }
 
+  setImmediate(() => itemHold.tellThoseWhoLost(req.app, taken).catch(() => {}));
+
   // The amount a human reads must state its own currency: cedis are never
   // printed with a USDC label, and vice versa.
   const moneyText = order.currency === 'GHS'
@@ -1256,7 +1286,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   try {
     const customer = await prisma.user.findUnique({
       where: { id: userId },
-      select: { displayName: true, walletAddress: true },
+      select: { displayName: true },
     });
     await prisma.businessNotification.create({
       data: {

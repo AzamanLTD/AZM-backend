@@ -265,7 +265,7 @@ describeOrSkip('E2E Smoke Tests — Core Flows', () => {
             const res = await request(app)
                 .post('/api/security/pin/set')
                 .set(authHeader(customerToken))
-                .send({ pin: '1234' });
+                .send({ pin: '2749' });
             expect([200, 201, 400]).toContain(res.statusCode);
             // 400 OK if PIN already set or validation differs
         });

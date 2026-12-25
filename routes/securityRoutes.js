@@ -3,6 +3,7 @@ const express = require('express');
 const router = express.Router();
 const securityController = require('../controllers/securityController');
 const appUnlockController = require('../controllers/appUnlockController');
+const pinResetController = require('../controllers/pinResetController');
 const setPasswordController = require('../controllers/setPasswordController');
 const backupCodesController = require('../controllers/backupCodesController');
 const authMiddleware = require('../middleware/authMiddleware.js');
@@ -32,6 +33,8 @@ router.get('/2fa/backup-codes', protect, backupCodesController.status);
 router.post('/2fa/backup-codes', protect, backupCodesController.create);
 // Rotation requires the current PIN once one exists (validated in service).
 router.post('/pin/set', protect, validate(setPinRotationSchema, 'singleMessage'), appUnlockController.setPinSecure);
+// A forgotten PIN: a fresh Google or Apple sign-in of this account instead.
+router.post('/pin/reset', protect, pinResetController.byProvider);
 router.post('/pin/verify', protect, validate(verifyPinSchema, 'singleMessage'), securityController.verifyPin);
 router.post('/change-password', protect, validate(changePasswordSchema, 'singleMessage'), securityController.changePassword);
 // How this account signs in, and a first password for one that joined with
@@ -51,6 +54,7 @@ router.get('/sessions', protect, sessionController.listSessions);
 router.post('/sessions/revoke-all', protect, sessionController.revokeAllSessions);
 router.post('/sessions/revoke-others', protect, sessionController.revokeOtherSessions);
 router.post('/sessions/:id/revoke', protect, sessionController.revokeSession);
+router.post('/devices/:id/forget', protect, sessionController.forgetDevice);
 
 // ── GDPR Data Export (Enterprise Readiness) ───────────────────────────────
 const { strictLimiter } = require('../middleware/rateLimitMiddleware');
@@ -84,8 +88,8 @@ router.delete('/webauthn/credentials/:id', protect, webauthnController.deleteCre
 router.get('/app-unlock/capabilities',   protect, appUnlockController.getAppUnlockCapabilities);
 router.post('/app-unlock/pin/verify',    protect, appUnlockController.verifyAppUnlockPin);
 router.post('/app-unlock/totp/verify',   protect, appUnlockController.verifyAppUnlockTotp);
-router.post('/app-unlock/sms/send',      protect, appUnlockController.sendAppUnlockOtp);
-router.post('/app-unlock/sms/verify',    protect, appUnlockController.verifyAppUnlockOtp);
+router.post('/app-unlock/sms/send',      protect, appUnlockController.refuseSmsUnlock);
+router.post('/app-unlock/sms/verify',    protect, appUnlockController.refuseSmsUnlock);
 
 // PIN removal with fresh proof. The client must not say "removed" until this
 // returns 200 — the handler writes the null hash before responding.

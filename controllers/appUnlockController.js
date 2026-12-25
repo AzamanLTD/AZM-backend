@@ -7,11 +7,15 @@
 // reference: an unlock challenge belongs to the authenticated member only.
 //
 // These endpoints grant a VERDICT, never a session. Nothing here issues a token,
-// sets a cookie or refreshes a login.
+// sets a cookie or refreshes a login. A right PIN with `rememberDevice` does make
+// the phone a known one, which can sign in with that PIN later
+// (services/signIn/trustedDevices.js).
 // =============================================================================
 
 const logger = require('../src/config/logger');
-const { AppUnlockService } = require('../services/appUnlockService');
+const { AppUnlockService, SMS_UNLOCK_GONE } = require('../services/appUnlockService');
+const pinReset = require('../services/signIn/pinReset');
+const { rememberPhone } = require('../services/signIn/trustedDevices');
 const { wrap } = require('../utils/catchAsync');
 
 function _service(req) {
@@ -24,6 +28,7 @@ function _fail(res, verdict) {
     return res.status(verdict.status || 400).json({
         success: false,
         code: verdict.code,
+        ...(verdict.message ? { message: verdict.message } : {}),
         ...(verdict.attemptsLeft !== undefined ? { attemptsLeft: verdict.attemptsLeft } : {}),
     });
 }
@@ -37,7 +42,7 @@ exports.getAppUnlockCapabilities = async (req, res) => {
             return res.status(404).json({ success: false, code: 'USER_NOT_FOUND' });
         }
         const data = await service.capabilities(user);
-        return res.status(200).json({ success: true, data });
+        return res.status(200).json({ success: true, data: { ...data, forgotPin: pinReset.waysFor(req.app, user) } });
     } catch (error) {
         logger.error({ err: error }, '[appUnlock] capabilities failed');
         return res.status(503).json({ success: false, code: 'CAPABILITIES_UNAVAILABLE' });
@@ -54,7 +59,9 @@ exports.verifyAppUnlockPin = async (req, res) => {
         }
         const verdict = await service.verifyPin(user, req.body && req.body.pin);
         if (!verdict.ok) return _fail(res, verdict);
-        return res.status(200).json({ success: true, data: { unlocked: true, method: 'pin' } });
+        // A phone that was signed in before PIN sign-in existed becomes a known one here.
+        const known = await rememberPhone(req, user);
+        return res.status(200).json({ success: true, data: { unlocked: true, method: 'pin', ...known } });
     } catch (error) {
         logger.error({ err: error }, '[appUnlock] pin verify failed');
         return res.status(503).json({ success: false, code: 'UNLOCK_UNAVAILABLE' });
@@ -78,46 +85,9 @@ exports.verifyAppUnlockTotp = async (req, res) => {
     }
 };
 
-// POST /api/security/app-unlock/sms/send
-exports.sendAppUnlockOtp = async (req, res) => {
-    try {
-        const { prisma, service } = _service(req);
-        const user = await prisma.user.findUnique({ where: { id: req.user.id } });
-        if (!user) {
-            return res.status(404).json({ success: false, code: 'USER_NOT_FOUND' });
-        }
-        const issued = await service.sendSmsChallenge(user);
-        if (!issued.ok) return _fail(res, issued);
-        // The code is never returned here — not even in development. The client
-        // is told which number was masked and when the challenge dies.
-        return res.status(200).json({ success: true, data: issued.data });
-    } catch (error) {
-        const code = error && error.code;
-        const mapped = ['SMS_PROVIDER_MISCONFIGURED', 'SMS_PROVIDER_UNSUPPORTED', 'OTP_STORE_UNAVAILABLE',
-            'OTP_HASH_SECRET_MISSING', 'SMS_SEND_FAILED', 'OTP_RESEND_TOO_SOON'].includes(code)
-            ? code : 'UNLOCK_CHALLENGE_FAILED';
-        logger.error({ code }, '[appUnlock] sms send refused');
-        const status = code === 'OTP_RESEND_TOO_SOON' ? 429 : 503;
-        return res.status(status).json({ success: false, code: mapped });
-    }
-};
-
-// POST /api/security/app-unlock/sms/verify
-exports.verifyAppUnlockOtp = async (req, res) => {
-    try {
-        const { prisma, service } = _service(req);
-        const user = await prisma.user.findUnique({ where: { id: req.user.id } });
-        if (!user) {
-            return res.status(404).json({ success: false, code: 'USER_NOT_FOUND' });
-        }
-        const verdict = await service.verifySmsChallenge(user, req.body || {});
-        if (!verdict.ok) return _fail(res, verdict);
-        return res.status(200).json({ success: true, data: { unlocked: true, method: 'sms' } });
-    } catch (error) {
-        logger.error({ err: error }, '[appUnlock] sms verify failed');
-        return res.status(503).json({ success: false, code: 'UNLOCK_UNAVAILABLE' });
-    }
-};
+// POST /api/security/app-unlock/sms/send and /sms/verify — kept for installed
+// apps that still offer a texted code. Nothing is sent, read or written.
+exports.refuseSmsUnlock = (_req, res) => _fail(res, SMS_UNLOCK_GONE);
 
 // DELETE /api/security/pin — real removal, with fresh proof.
 exports.removePin = async (req, res) => {
@@ -157,12 +127,13 @@ exports.setPinSecure = wrap(async function setPinSecure(req, res) {
             return res.status(result.status || 400).json({
                 success: false,
                 code: result.code,
-                message: result.code === 'PIN_FORMAT_INVALID'
+                message: result.message || (result.code === 'PIN_FORMAT_INVALID'
                     ? 'PIN must be exactly 4 digits.'
-                    : 'PIN change was refused.',
+                    : 'PIN change was refused.'),
                 ...(result.attemptsLeft !== undefined ? { attemptsLeft: result.attemptsLeft } : {}),
             });
         }
+        pinReset.tellAboutNewPin(req.app, user.id);
         return res.status(200).json({ success: true, message: 'PIN updated.' });
     } catch (err) {
         return res.status(500).json({ success: false, code: 'PIN_SET_FAILED', message: 'Request failed.' });

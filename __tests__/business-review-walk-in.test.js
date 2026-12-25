@@ -24,6 +24,8 @@ function prismaWith(order) {
     };
     const prisma = {
         businessOrder: { findUnique: jest.fn(async () => order) },
+        businessProfile: { findFirst: jest.fn(async () => null) },
+        businessEmployee: { findFirst: jest.fn(async () => null) },
         $transaction: jest.fn(async (fn) => fn(tx)),
     };
     return { prisma, writes };

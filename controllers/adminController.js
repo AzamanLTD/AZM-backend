@@ -3220,6 +3220,7 @@ exports.resolveManualReview = async (req, res) => {
 // =============================================================================
 
 const escrowService = require('../services/escrowService');
+const { tellDisputeDecided } = require('../services/disputeNotices');
 
 /** Inject a SYSTEM TicketMessage into a ticket and fan it out (best-effort). */
 async function _injectEscrowSystemMessage(prisma, io, ticket, content, metadata = {}) {
@@ -3433,6 +3434,12 @@ exports.resolveEscrowDispute = async (req, res) => {
             metadata: { disputeId: id, ruling, rulingNotes: rulingNotes || null, payerPct: payerPct ?? null, payeePct: payeePct ?? null },
             ipAddress: req.ip,
         });
+
+        if (!result.alreadyResolved) {
+            await tellDisputeDecided({
+                prisma, notifier: req.app.get('notificationService'), escrow: result.escrow, dispute: result.dispute,
+            });
+        }
 
         return res.status(200).json({ success: true, escrow: result.escrow, dispute: result.dispute });
     } catch (error) {

@@ -9,8 +9,6 @@
 
 const { readMediaDimensions, withMediaDimensions } = require('../services/chat/mediaDimensions');
 const logger = require('../src/config/logger');
-const { pushToUser } = require('../services/notificationChoices');
-const { mutedUserIds } = require('../services/chatPreferenceService');
 const { checkOrdinaryMessage } = require('../services/ordinaryChatMessage');
 const { withOwnStars } = require('../services/messageStarService');
 const { visibleMessage, withCurrentQuotes } = require('../services/chat/messageView');
@@ -18,6 +16,8 @@ const userBlocks = require('../services/userBlockService');
 const privacy = require('../services/privacyChoices');
 const { teamBadgeOf, teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
+const { WITH_SENDER, friendMessagePayload, deliverFriendMessage } = require('../services/chat/friendMessageDelivery');
+const { withStoryPictures } = require('../services/chat/storyReplies');
 
 // Phase UI-3 helper: render a one-line preview body for FCM pushes when the
 // message is a media artifact (no text content).
@@ -97,9 +97,10 @@ exports.getMessages = async (req, res) => {
         const own = await privacy.withReadMarks(
             prisma, userId, friendId, await withOwnStars(prisma, 'direct', userId, messages.reverse())
         );
-        const chronological = await withCurrentQuotes(
+        const quoted = await withCurrentQuotes(
             prisma.directMessage, { friendshipId }, own.map(visibleMessage)
         );
+        const chronological = await withStoryPictures(prisma, userId, quoted);
 
         return res.status(200).json({
             success: true,
@@ -208,42 +209,16 @@ exports.sendMessage = async (req, res) => {
             ? friendship.addresseeId
             : friendship.requesterId;
 
-        const payloadOf = (stored) => ({
-            id: stored.id,
-            localId: stored.localId,
-            friendshipId,
-            sender: stored.sender,
-            senderId: stored.senderId,
-            receiverId: stored.receiverId,
-            content: stored.content,
-            messageType: stored.messageType,
-            metadata: stored.metadata,
-            mediaUrl: stored.mediaUrl,
-            mediaType: stored.mediaType,
-            mediaMimeType: stored.mediaMimeType,
-            mediaSize: stored.mediaSize,
-            mediaDuration: stored.mediaDuration,
-            mediaWaveformPeaks: stored.mediaWaveformPeaks,
-            linkPreview: stored.linkPreview,
-            // B-4 reply-to + sticker
-            replyToId: stored.replyToId,
-            replyToText: stored.replyToText,
-            replyToSenderName: stored.replyToSenderName,
-            stickerAssetPath: stored.stickerAssetPath,
-            stickerIsAnimated: stored.stickerIsAnimated,
-            isRead: stored.isRead === true,
-            createdAt: stored.createdAt
-        });
         // A repeated send gets the first message and goes no further.
         const answerRepeat = async (stored) => {
             await addTeamBadges(prisma, [stored.sender]);
             const [message] = await privacy.withReadMarks(prisma, userId, receiverId, [stored]);
-            return res.status(201).json({ success: true, message: payloadOf(visibleMessage(message)) });
+            return res.status(201).json({ success: true, message: friendMessagePayload(visibleMessage(message)) });
         };
 
         const once = {
             scope: { friendshipId, senderId: userId }, localId: key.localId,
-            include: { sender: { select: { id: true, username: true, profilePictureUrl: true } } }
+            include: WITH_SENDER
         };
         const sent = await findSent(prisma.directMessage, once);
         if (sent) return await answerRepeat(sent);
@@ -287,42 +262,10 @@ exports.sendMessage = async (req, res) => {
         if (repeated) return await answerRepeat(message);
         await addTeamBadges(prisma, [message.sender]);
 
-        // Update friendship's updatedAt to bubble this chat to top
-        await prisma.friendship.update({
-            where: { id: friendshipId },
-            data: { updatedAt: new Date() }
+        const payload = await deliverFriendMessage({
+            prisma, io, message,
+            preview: isMedia ? _previewBodyForMedia(finalType) : (content || '').substring(0, 100)
         });
-
-        // Real-time delivery via Socket.IO
-        const payload = payloadOf(message);
-
-        if (io) {
-            // A receiver may be in both rooms. Socket.IO deduplicates their union.
-            io.to([`user_${receiverId}`, `friend_chat_${friendshipId}`]).emit('friend_message', payload);
-        }
-
-        // FCM push if receiver is offline
-        try {
-            if (io) {
-                const receiverSockets = await io.in(`user_${receiverId}`).allSockets();
-                // No push to a receiver who muted this chat (2026-12-08).
-                if (receiverSockets.size === 0
-                    && !(await mutedUserIds(prisma, { friendshipId }, [receiverId])).has(receiverId)) {
-                    await pushToUser(prisma, receiverId, {
-                        title: `Message from ${message.sender.username}`,
-                        body: isMedia ? _previewBodyForMedia(finalType) : (content || '').substring(0, 100),
-                        data: {
-                            type: 'FRIEND_CHAT',
-                            friendshipId,
-                            senderId: String(userId),
-                            route: `/friends/chat/${friendshipId}`
-                        }
-                    });
-                }
-            }
-        } catch (pushErr) {
-            logger.error({ err: pushErr }, '[sendMessage] FCM push error (non-fatal)');
-        }
 
         return res.status(201).json({
             success: true,

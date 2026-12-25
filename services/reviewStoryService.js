@@ -10,6 +10,8 @@
 // the story. If no photos, uses the business logo or a default marketplace image.
 // =============================================================================
 
+const { withOffers } = require('./marketplace/storyItems');
+
 const STORY_DURATION_HOURS = 24;
 
 // =============================================================================
@@ -83,7 +85,7 @@ const getBusinessStories = async (prisma, { businessProfileId }) => {
         }
     });
 
-    return stories;
+    return withOffers(prisma, stories);
 };
 
 module.exports = { promoteReviewToStory, getBusinessStories, STORY_DURATION_HOURS };
