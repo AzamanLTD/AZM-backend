@@ -347,7 +347,8 @@ run('the feed (real PostgreSQL)', () => {
     }, 60_000);
 
     test('banners: several shops together for one true reason, nothing shown twice, none without enough', async () => {
-        const banners = async (viewer) => (await feedBanners(db, { category: 'RETAIL' }, { viewerId: viewer?.id ?? null })).banners;
+        const banners = async (viewer) => (await feedBanners(db, { category: 'RETAIL' }, { viewerId: viewer?.id ?? null })).banners
+            .filter((x) => x.kind !== 'SHOP');
         const [a, b, c] = [await shop(), await shop(), await shop()];
         const dear = { price: '500.00' };
         const most = [await thing(a, 'Most a', dear), await thing(b, 'Most b', dear), await thing(c, 'Most c', dear)];
@@ -376,6 +377,31 @@ run('the feed (real PostgreSQL)', () => {
         expect((await banners(people[0])).map((x) => x.kind)).not.toContain('BOUGHT_MOST');
         await expect(feedBanners(db, { category: 'HOSPITALITY' })).rejects.toMatchObject({ field: 'category' });
         expect(await feedBanners(db, { category: 'FOOD_BEVERAGE' })).toEqual({ banners: [] });
+    }, 60_000);
+
+    test('banners of one shop: three things or more, no shop twice, in turn with the others, and none sold out', async () => {
+        const all = async () => (await feedBanners(db, { category: 'RETAIL' })).banners;
+        const [a, b, c, d, small] = await Promise.all(Array.from({ length: 5 }, () => shop()));
+        for (const biz of [a, b, c, d]) await things(biz, 4, { price: '500.00' });
+        const out = await things(small, 3, { price: '500.00' });
+        await refreshFigures(db);
+        let shown = await all();
+        expect(shown.map((x) => x.kind)).toEqual(['SHOP', 'SHOP', 'SHOP']);
+        for (const x of shown) {
+            expect(new Set(x.items.map((i) => i.businessId)).size).toBe(1);
+            expect(x.items.length).toBeGreaterThanOrEqual(3);
+        }
+        expect(new Set(shown.map((x) => x.items[0].businessId)).size).toBe(3);
+
+        await db.businessProduct.update({ where: { id: out[0].id }, data: { stockQty: 0 } }); // two left: too few
+        await db.businessProfile.updateMany({ where: { id: { in: [b.id, c.id, d.id] } }, data: { isPausedByOwner: true } });
+        const people = await Promise.all([person(), person(), person()]);
+        const liked = [...await things(await shop(), 1, { price: '500.00' }), ...await things(await shop(), 2, { price: '500.00' })];
+        for (const who of people) for (const item of liked) await buy(who, item);
+        await refreshFigures(db);
+        forget();
+        shown = await all();
+        expect(shown.map((x) => [x.kind, x.kind === 'SHOP' ? x.items[0].businessId : null])).toEqual([['BOUGHT_MOST', null], ['SHOP', a.id]]);
     }, 60_000);
 
     test('more like this: the same kind, other shops first, near in price, never itself', async () => {

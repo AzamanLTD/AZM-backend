@@ -1,16 +1,20 @@
 // services/marketplace/browseBanners.js
 // =============================================================================
-// The banners between the pictures of the feed: a few things of several shops
-// that belong together for one plain reason, so that one row says what would
-// otherwise take many.
+// The banners between the pictures of the feed, of two sorts that take turns.
+//
+// SEVERAL SHOPS: a few things that belong together for one plain reason, so
+// that one row says what would otherwise take many.
 //
 //   BOUGHT_MOST   what the most different people bought in the last 30 days
 //   LOW_PRICE     good things at or under one price (`upTo`)
 //   NEW           put up in the last 7 days
 //
+// ONE SHOP (kind SHOP): some of what it sells, best liked first. Every shop
+// with enough to show has the same chance; whose turn it is changes every hour.
+//
 // A banner is only made when it is true and worth its room: at least three
-// things that can be ordered now, from at least two shops. A new marketplace
-// has none, and the feed simply goes on without.
+// things that can be ordered now, and for the first sort from at least two
+// shops. A new marketplace has none, and the feed simply goes on without.
 //
 // "Bought most" needs three different people for every thing in it. Fewer would
 // be a guess, and could tell a shop's few customers about each other. The shop's
@@ -27,7 +31,8 @@ const { cardsFor } = require('./browseCards');
 const { utc } = require('./browseSql');
 const { boughtSql, notOff } = require('./ranking/itemFigures');
 
-const DAY = 24 * 60 * 60 * 1000;
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
 const BOUGHT_DAYS = 30;
 const BOUGHT_BY = 3;
 const NEW_DAYS = 7;
@@ -37,6 +42,7 @@ const LEAST = 3;                    // things in one banner
 const MOST = 8;                     // an app shows five, without what already turns at its top
 const LEAST_SHOPS = 2;
 const PER_SHOP = 2;
+const SHOP_BANNERS = 3;
 
 // The same for everybody and slow to change, so it is counted once in a while.
 const KEEP_MS = 10 * 60 * 1000;
@@ -70,6 +76,17 @@ const newest = (prisma, category, now) => prisma.$queryRaw`
      WHERE f."category" = ${category} AND f."hasPicture" AND f."listedAt" > ${utc(now.getTime() - NEW_DAYS * DAY)}
      ORDER BY f."popularity" DESC, 1 LIMIT ${CANDIDATES}`;
 
+/** The best liked things of some shops, shop by shop in this hour's order. */
+const ofShops = (prisma, category, now) => prisma.$queryRaw`
+    SELECT x."productId" AS id, x."businessProfileId" AS "shopId" FROM (
+        SELECT f."productId", f."businessProfileId", f."popularity",
+               row_number() OVER (PARTITION BY f."businessProfileId" ORDER BY f."popularity" DESC, f."productId") AS place,
+               count(*) OVER (PARTITION BY f."businessProfileId") AS things,
+               hashtextextended(f."businessProfileId", ${Math.floor(now.getTime() / HOUR)}::bigint) AS turn
+          FROM "ItemFigures" f WHERE f."category" = ${category} AND f."hasPicture") x
+     WHERE x.things >= ${LEAST} AND x.place <= ${MOST}
+     ORDER BY x.turn, x."businessProfileId", x.place LIMIT ${SHOP_BANNERS * 4 * MOST}`;
+
 /** One of every shop first, then a second of each: the more shops the better. */
 function shareOut(rows, used) {
     const rounds = Array.from({ length: PER_SHOP }, () => []);
@@ -85,13 +102,14 @@ function shareOut(rows, used) {
 
 /** @param category RETAIL or FOOD_BEVERAGE, already checked by the caller */
 async function bannersFor(prisma, category, { viewerId = null, now = new Date() } = {}) {
-    const [bought, low, fresh] = await Promise.all([
+    const [bought, low, fresh, own] = await Promise.all([
         boughtMost(prisma, category, now), lowPrice(prisma, category, now), newest(prisma, category, now),
+        ofShops(prisma, category, now),
     ]);
-    const ids = [...new Set([...bought, ...low, ...fresh].map((r) => r.id))];
+    const ids = [...new Set([...bought, ...low, ...fresh, ...own].map((r) => r.id))];
     const ok = await order.showable(prisma, ids, { viewerId, now });
     const used = new Set();
-    const banners = [];
+    const joined = [];
     for (const [kind, rows, more] of [
         ['BOUGHT_MOST', bought, {}],
         ['LOW_PRICE', low, { upTo: { amount: LOW_PRICE[category], currency: 'GHS' } }],
@@ -103,7 +121,20 @@ async function bannersFor(prisma, category, { viewerId = null, now = new Date() 
         const cards = (await cardsFor(prisma, picked, { viewerId, now })).filter((c) => c.state.canBuy && c.pictures.length > 0).slice(0, MOST);
         if (cards.length < LEAST || new Set(cards.map((c) => c.businessId)).size < LEAST_SHOPS) continue;
         for (const c of cards) used.add(c.id);
-        banners.push({ kind, ...more, items: cards });
+        joined.push({ kind, ...more, items: cards });
+    }
+    const shops = new Map();
+    for (const c of await cardsFor(prisma, own.filter((r) => ok.has(r.id) && !used.has(r.id)), { viewerId, now })) {
+        if (!c.state.canBuy || c.pictures.length === 0) continue;
+        if (!shops.has(c.businessId)) shops.set(c.businessId, []);
+        shops.get(c.businessId).push(c);
+    }
+    const single = [...shops.values()].filter((items) => items.length >= LEAST).slice(0, SHOP_BANNERS)
+        .map((items) => ({ kind: 'SHOP', items }));
+    // One of each sort in turn.
+    const banners = [];
+    for (let i = 0; i < Math.max(joined.length, single.length); i += 1) {
+        banners.push(...[joined[i], single[i]].filter(Boolean));
     }
     return { banners };
 }
