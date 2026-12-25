@@ -16,11 +16,13 @@ const { SCHEMA } = require('../test-support/storeRewardsPrismaStub');
 const ROOT = path.join(__dirname, '..');
 const MIGRATION = fs.readFileSync(path.join(ROOT, 'prisma', 'migrations', '20261215100000_early_access_waitlist', 'migration.sql'), 'utf8');
 const norm = (s) => s.replace(/\s+/g, ' ').trim();
+/** Made after these tables, each by its own migration, which the app schema installer runs later in a release. */
+const ADDED_LATER = { LaunchEditionSetting: ['moneyPhase'] };
 const scalarColumns = (model) => Object.entries(SCHEMA[model].fields).filter(([, f]) => !f.relation).map(([n]) => n);
 
 describe('schema, migration and installer agree', () => {
     test('the installer expects exactly the columns the Prisma models have, in order', () => {
-        for (const table of EARLY_ACCESS_TABLES) expect(EXPECTED_COLUMNS[table]).toEqual(scalarColumns(table));
+        for (const table of EARLY_ACCESS_TABLES) expect([...EXPECTED_COLUMNS[table], ...(ADDED_LATER[table] || [])]).toEqual(scalarColumns(table));
         expect(Object.keys(EXPECTED_COLUMNS).sort()).toEqual([...EARLY_ACCESS_TABLES].sort());
     });
 
@@ -93,6 +95,11 @@ describe('the migration on a real PostgreSQL engine (PGlite)', () => {
         expect(seen.settingRow.launchEdition).toBe(DEFAULTS.launchEdition);
         expect(seen.settingRow.lockedFeatures).toEqual(DEFAULTS.lockedFeatures);
         expect(seen.settingRow.updatedById).toBeNull();
+        expect(seen.settingRow.moneyPhase).toBe(DEFAULTS.moneyPhase);
+    });
+
+    test('the money phase is 1, 2 or 3 in the database too', () => {
+        expect(seen.moneyPhases).toEqual({ 0: 'refused', 1: 'accepted', 2: 'accepted', 3: 'accepted', 4: 'refused' });
     });
 
     test('one sign-up per user and feature, and per contact and feature; a signed-in row and an anonymous row never collide', () => {
