@@ -126,7 +126,7 @@ run('r31 reservation capacity authority (real PostgreSQL)', () => {
     const reservation = await svc.createWalkIn(c.biz.id, {
       customerId: c.customer.id, roomId: r.id, nights: 2, depositUsdc: '0.125', phone: 'test',
     });
-    expect(reservation.reservationRef).toMatch(/^RES-/);
+    expect(reservation.reservationRef).toMatch(/^AZM-\d{8}-\d{9}$/);
     expect(reservation.customerNotes).toContain('Phone: test');
     expect(reservation.amountUsdc.toString()).toBe('20');
     expect(reservation.depositUsdc.toString()).toBe('0.125');
