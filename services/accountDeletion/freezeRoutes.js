@@ -128,7 +128,7 @@ const ALLOW_ROUTES = Object.freeze([
     // staff and operator actions on a business's own books (its customers' orders still arrive; these settle them)
     'POST /api/business-os/payroll/disburse', 'POST /api/business-os/finance/payout', 'POST /api/business-os/invoices/:id/disable-recurring', 'PATCH /api/business-os/retail/purchase-orders/:id',
     'POST /api/business-os/transit/counter/holds', 'POST /api/business-os/transit/counter/sales/:bookingId/ticket/sms',
-    'POST /api/business/invoices', 'POST /api/business/invoices/:invoiceId/send', 'POST /api/business/invoices/:invoiceId/email', 'POST /api/business/invoices/:invoiceId/void', 'POST /api/business/invoices/:invoiceId/mark-paid', 'POST /api/business/invoices/:invoiceId/undo-paid',
+    'POST /api/business/invoices', 'POST /api/business/invoices/:invoiceId/send', 'POST /api/business/invoices/:invoiceId/email', 'POST /api/business/invoices/:invoiceId/remind', 'POST /api/business/invoices/:invoiceId/void', 'POST /api/business/invoices/:invoiceId/mark-paid', 'POST /api/business/invoices/:invoiceId/undo-paid',
     'POST /api/dine-in/floor/tabs', 'POST /api/dine-in/tabs/:tabId/request-bill', 'PATCH /api/reservations/:reservationId/checkout',
     // not money: a referral code, a vendor application, a storefront template, a wallet pass
     'DELETE /api/store-rewards/me/grants/:grantId/apply', 'POST /api/stays/:reservationId/requests', 'POST /api/referrals/apply', 'POST /api/vendor/apply', 'POST /api/storefront/me/apply-template', 'POST /api/wallet-pass/vault/:vaultId',

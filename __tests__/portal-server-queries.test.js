@@ -131,23 +131,29 @@ describe('recurring invoices', () => {
     test('POST /invoices/process-recurring copies tax lines and a cedi template\'s cedi figures', async () => {
         const template = {
             id: 'tpl', businessProfileId: BIZ, locationId: null, customerId: 9, recurringInterval: 'MONTHLY', businessNote: null,
+            recurringNextDate: new Date('2026-12-01T09:00:00.000Z'), createdAt: new Date('2026-11-01T09:00:00.000Z'), dueDate: null,
             currency: 'GHS', subtotalGhs: new Prisma.Decimal('100.00'), taxTotalGhs: new Prisma.Decimal('15.00'), billTotalGhs: new Prisma.Decimal('115.00'),
             subtotalUsdc: new Prisma.Decimal(0), taxTotalUsdc: new Prisma.Decimal(0), billTotalUsdc: new Prisma.Decimal(0),
             lineItems: [{ description: 'Room', quantity: 1, unitPrice: 0, lineTotal: 0, unitPriceGhs: new Prisma.Decimal('100.00'), lineTotalGhs: new Prisma.Decimal('100.00') }],
             taxLines: [{ name: 'VAT', type: 'PERCENTAGE', value: new Prisma.Decimal('15'), computedAmount: 0, computedAmountGhs: new Prisma.Decimal('15.00') }],
         };
         const created = [];
+        const claims = [];
         const prisma = schemaCheckedPrisma({
             ...owner,
             businessInvoice: {
                 findMany: async () => [template],
                 create: async ({ data }) => { created.push(data); return { id: 'new' }; },
-                update: async () => ({}),
+                updateMany: async (args) => { claims.push(args); return { count: 1 }; },
             },
         });
         const out = await call('post', '/invoices/process-recurring', prisma);
         expect(out.status).toBe(200);
         expect(out.json.generated).toBe(1);
+        // The date is moved on once, and only from the date that was read.
+        expect(claims).toHaveLength(1);
+        expect(claims[0].where.recurringNextDate).toBe(template.recurringNextDate);
+        expect(claims[0].data.recurringNextDate.getTime()).toBeGreaterThan(Date.now());
         expect(created[0]).toEqual(expect.objectContaining({ currency: 'GHS', billTotalGhs: template.billTotalGhs, status: 'DRAFT' }));
         expect(created[0].taxLines.create).toEqual([{ name: 'VAT', type: 'PERCENTAGE', value: template.taxLines[0].value, computedAmountGhs: template.taxLines[0].computedAmountGhs, computedAmount: 0 }]);
         expect(created[0].lineItems.create[0].lineTotalGhs).toBe(template.lineItems[0].lineTotalGhs);

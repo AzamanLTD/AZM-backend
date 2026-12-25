@@ -32,6 +32,7 @@ const { hashPhone } = require('./phoneHash');
 const { isBlockedBetween, hiddenUserIds } = require('../userBlockService');
 const { takeAllowance } = require('../dailyAllowance');
 const { teamBadgeOf, teamBadgesFor } = require('../teamBadgeService');
+const { isKept, idOf } = require('./specialNumbers');
 
 const AZAMAN_ID_RE = /^AZM-\d{9}$/;
 const MAX_DISCOVER_PHONES = 1000; // hard cap per call (Requirement 4.6)
@@ -56,8 +57,10 @@ class IdentityService {
   // lookup here and by the DB unique index as the ultimate guard.
   _randomAzamanId() {
     // 9 digits: 0..999999999, zero-padded. crypto.randomInt is unbiased.
-    const n = crypto.randomInt(0, 1_000_000_000);
-    return `AZM-${String(n).padStart(9, '0')}`;
+    // Drawn again when it is one that is only given by hand.
+    let n;
+    do { n = crypto.randomInt(0, 1_000_000_000); } while (isKept(n));
+    return idOf(n);
   }
 
   /**

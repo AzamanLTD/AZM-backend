@@ -3585,6 +3585,7 @@ model BusinessInvoice {
   customerPaidUsdc   Decimal?      @db.Decimal(20, 8) // snapshotted at PAID — billTotal + tip + fee if covered
   customerNote       String?       @db.VarChar(500) // optional note from customer at payment
   businessNote       String?       @db.VarChar(500) // note from business at creation
+  dueDate            DateTime?     @db.Date // the day to pay by; null when the shop gave none
   sentAt             DateTime?
   paidAt             DateTime?
   voidedAt           DateTime?

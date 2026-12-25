@@ -11,7 +11,6 @@ const logger = require('../src/config/logger');
 const { downloadInvoicePdf } = require('../controllers/invoiceController');
 const { Prisma } = require('@prisma/client'); // r39 exact-decimal aggregation
 const { isTillOrder } = require('../src/lib/tillOrder');
-const { newBillNumber } = require('../services/billNumber');
 const express = require('express');
 const router = express.Router();
 
@@ -68,7 +67,10 @@ const { nextDocumentNumber } = require('../services/businessOS/documentNumberSer
 const retailCost = require('../services/retailCostService');
 const stockMovements = require('../services/businessOS/stockMovementService');
 const stockCounts = require('../services/businessOS/stockCountService');
-const { receivePurchaseOrder } = require('../services/businessOS/purchaseReceiveService');
+const invoiceDesk = require('../services/businessOS/invoiceDesk');
+const { receivePurchaseOrder, listPurchaseOrders } = require('../services/businessOS/purchaseReceiveService');
+const suppliers = require('../services/businessOS/supplierService');
+const { withPapers } = require('../services/businessOS/spendingService');
 const sizeStock = require('../services/sizeStock');
 const stockReservations = require('../services/businessOS/stockReservationService');
 const { lowStockAtOf } = require('../services/productStockDisplay');
@@ -136,6 +138,12 @@ const EWA_TYPED_CONFLICT_CODES = new Set([
     'EWA_INTENT_RECONCILIATION_REQUIRED',
 ]);
 
+function databaseRefusal(err) {
+    if (err.code === 'P2025') return [404, 'It is not here any more.'];
+    if (err.code === 'P2002') return [409, 'There is one like it already.'];
+    return [400, 'This could not be done. Check what was sent and try again.'];
+}
+
 function wrap(handler) {
     return async (req, res) => {
         try {
@@ -147,6 +155,12 @@ function wrap(handler) {
             }
             if (EWA_TYPED_CONFLICT_CODES.has(err.code)) {
                 return res.status(409).json({ success: false, code: err.code, message: err.message });
+            }
+            // What the database says about a query is for the log, not for the
+            // person: it names tables, columns and files.
+            if (/^PrismaClient/.test(err.name || '')) {
+                const [status, message] = databaseRefusal(err);
+                return res.status(status).json({ success: false, message });
             }
             // Handlers may attach a specific statusCode (e.g. kiosk 404/409);
             // the default remains a conservative 400.
@@ -943,7 +957,7 @@ router.get('/ledger', requirePermission('finance.view'), wrap(async (req, res) =
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const result = await svc.ledgerService.getEntries(bpId, req.query);
-    res.json({ success: true, result });
+    res.json({ success: true, result: { ...result, entries: await withPapers(svc.prisma, bpId, result.entries) } });
 }));
 
 router.post('/ledger', requirePermission('finance.ledger.manage'), wrap(async (req, res) => {
@@ -3427,12 +3441,13 @@ router.post('/orders/:id/refund', requirePermission('orders.refund'), wrap(async
 // ── Invoice Stats ────────────────────────────────────────────────────────────
 
 // GET /api/business-os/invoices/stats — invoice dashboard stats
-router.get('/invoices/stats', requirePermission('invoices.view'), wrap(async (req, res) => {
+router.get('/invoices/stats', requirePermission(['invoices.view', 'invoices.manage']), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     // No business: say so, never zeros that read as "no invoices".
     if (!bpId) return res.status(404).json({ success: false, message: 'No business found for this account.' });
-    const [draft, sent, paid, voided, totalRevenue, totalRevenueGhs] = await Promise.all([
+    const [toPay, draft, sent, paid, voided, totalRevenue, totalRevenueGhs] = await Promise.all([
+        invoiceDesk.waiting(prisma, { businessProfileId: bpId }),
         prisma.businessInvoice.count({ where: { businessProfileId: bpId, status: 'DRAFT' } }),
         prisma.businessInvoice.count({ where: { businessProfileId: bpId, status: 'SENT' } }),
         prisma.businessInvoice.count({ where: { businessProfileId: bpId, status: 'PAID' } }),
@@ -3456,6 +3471,8 @@ router.get('/invoices/stats', requirePermission('invoices.view'), wrap(async (re
         success: true,
         stats: {
             draft, sent, paid, voided,
+            // Still to be paid, in cedis: { count, ghs, late, lateGhs }.
+            waiting: toPay,
             totalRevenueUsdc: totalRevenue._sum.billTotalUsdc?.toString() || '0',
             totalRevenueGhs: totalRevenueGhs._sum.billTotalGhs != null ? new Prisma.Decimal(totalRevenueGhs._sum.billTotalGhs).toFixed(2) : '0.00',
         },
@@ -3473,9 +3490,7 @@ router.get('/invoices/recurring', requirePermission('invoices.view'), wrap(async
 
     const invoices = await prisma.businessInvoice.findMany({
         where: { businessProfileId: bpId, isRecurring: true },
-        // User has no full_name column (the select made this answer 400);
-        // the recurring panel shows the customer's name, else their email.
-        include: { lineItems: true, customer: { select: { id: true, email: true, username: true } } },
+        include: { lineItems: true, customer: { select: { id: true, username: true, displayName: true } } },
         orderBy: { recurringNextDate: 'asc' },
     });
     res.json({ success: true, invoices });
@@ -3492,15 +3507,7 @@ router.post('/invoices/:id/enable-recurring', requirePermission('invoices.manage
         return res.status(400).json({ success: false, message: 'Invalid interval.' });
     }
 
-    const now = new Date();
-    let nextDate = new Date(now);
-    switch (interval) {
-        case 'DAILY':     nextDate.setDate(now.getDate() + 1); break;
-        case 'WEEKLY':    nextDate.setDate(now.getDate() + 7); break;
-        case 'MONTHLY':   nextDate.setMonth(now.getMonth() + 1); break;
-        case 'QUARTERLY': nextDate.setMonth(now.getMonth() + 3); break;
-        case 'YEARLY':    nextDate.setFullYear(now.getFullYear() + 1); break;
-    }
+    const nextDate = invoiceDesk.nextTime(interval, new Date());
 
     const invoice = await prisma.businessInvoice.update({
         where: { id, businessProfileId: bpId },
@@ -3530,86 +3537,9 @@ router.get('/invoices/:id/pdf', requirePermission('invoices.view'), downloadInvo
 router.post('/invoices/process-recurring', requirePermission('invoices.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    const now = new Date();
-
-    const dueTemplates = await prisma.businessInvoice.findMany({
-        where: {
-            businessProfileId: bpId,
-            isRecurring: true,
-            recurringNextDate: { lte: now },
-            status: { in: ['PAID', 'SENT'] },
-        },
-        include: { lineItems: true, taxLines: true },
-    });
-
-    const created = [];
-    for (const template of dueTemplates) {
-        const newRef = await newBillNumber((ref) => prisma.businessInvoice.findUnique({ where: { invoiceRef: ref } }), { now });
-
-        // The copy carries the template's money as it is stored. A tax line
-        // is { name, type, value, computedAmount(, computedAmountGhs) }: the
-        // copy wrote `label` and `amount`, which BusinessInvoiceTaxLine does
-        // not have, so a template with taxes could not be processed. A cedi
-        // template (currency 'GHS') keeps its money in the *Ghs columns with
-        // the *Usdc columns at zero; the copy took only the USDC figures and
-        // came out as a zero-value invoice in no currency.
-        const newInvoice = await prisma.businessInvoice.create({
-            data: {
-                businessProfileId: template.businessProfileId,
-                locationId: template.locationId,
-                tableId: null,
-                customerId: template.customerId,
-                invoiceRef: newRef,
-                status: 'DRAFT',
-                currency: template.currency,
-                subtotalGhs: template.subtotalGhs,
-                taxTotalGhs: template.taxTotalGhs,
-                billTotalGhs: template.billTotalGhs,
-                subtotalUsdc: template.subtotalUsdc,
-                taxTotalUsdc: template.taxTotalUsdc,
-                billTotalUsdc: template.billTotalUsdc,
-                businessNote: template.businessNote,
-                recurringParentId: template.id,
-                lineItems: {
-                    create: template.lineItems.map(li => ({
-                        description: li.description,
-                        quantity: li.quantity,
-                        unitPriceGhs: li.unitPriceGhs,
-                        lineTotalGhs: li.lineTotalGhs,
-                        unitPrice: li.unitPrice,
-                        lineTotal: li.lineTotal,
-                    })),
-                },
-                taxLines: {
-                    create: template.taxLines.map(tl => ({
-                        name: tl.name,
-                        type: tl.type,
-                        value: tl.value,
-                        computedAmountGhs: tl.computedAmountGhs,
-                        computedAmount: tl.computedAmount,
-                    })),
-                },
-            },
-        });
-
-        let nextDate = new Date(now);
-        switch (template.recurringInterval) {
-            case 'DAILY':     nextDate.setDate(now.getDate() + 1); break;
-            case 'WEEKLY':    nextDate.setDate(now.getDate() + 7); break;
-            case 'MONTHLY':   nextDate.setMonth(now.getMonth() + 1); break;
-            case 'QUARTERLY': nextDate.setMonth(now.getMonth() + 3); break;
-            case 'YEARLY':    nextDate.setFullYear(now.getFullYear() + 1); break;
-        }
-
-        await prisma.businessInvoice.update({
-            where: { id: template.id },
-            data: { recurringNextDate: nextDate },
-        });
-
-        created.push({ id: newInvoice.id, ref: newRef });
-    }
-
-    res.json({ success: true, generated: created.length, invoices: created });
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business found for this account.' });
+    const made = await invoiceDesk.makeRepeats(prisma, { businessProfileId: bpId });
+    res.json({ success: true, generated: made.length, invoices: made.map((i) => ({ id: i.id, ref: i.invoiceRef })) });
 }));
 
 // ── Booking Dashboard ────────────────────────────────────────────────────────
@@ -5515,12 +5445,10 @@ router.post('/retail/suppliers', requirePermission('retail.manage'), wrap(async 
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
 
-    const { name, contactName, email, phone, address, notes } = req.body;
-    if (!name) return res.status(400).json({ success: false, message: 'Supplier name is required.' });
+    const data = suppliers.details(req.body);
+    if (!data.name) return res.status(400).json({ success: false, message: 'Supplier name is required.' });
 
-    const supplier = await prisma.supplier.create({
-        data: { businessProfileId: bpId, name, contactName, email, phone, address, notes },
-    });
+    const supplier = await prisma.supplier.create({ data: { businessProfileId: bpId, ...data } });
     res.json({ success: true, supplier });
 }));
 
@@ -5530,21 +5458,14 @@ router.patch('/retail/suppliers/:id', requirePermission('retail.manage'), wrap(a
     const bpId = await getBusinessProfileId(req);
     const { id } = req.params;
 
-    // Only a supplier's own details are editable. The body used to be written
-    // as it came, so it could move the supplier to another business
-    // (businessProfileId) or attach products and purchase orders through
-    // nested writes.
-    const EDITABLE = ['name', 'contactName', 'email', 'phone', 'address', 'notes', 'isActive'];
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const data = Object.fromEntries(EDITABLE.filter((k) => body[k] !== undefined).map((k) => [k, body[k]]));
-    if (data.name !== undefined && !String(data.name).trim()) {
-        return res.status(400).json({ success: false, message: 'Supplier name is required.' });
-    }
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
 
-    const supplier = await prisma.supplier.update({
-        where: { id, businessProfileId: bpId },
-        data,
-    });
+    // Only a supplier's own details are editable, never whose supplier it is.
+    const data = suppliers.details(req.body);
+    if (data.name === null) return res.status(400).json({ success: false, message: 'Supplier name is required.' });
+    if (typeof req.body?.isActive === 'boolean') data.isActive = req.body.isActive;
+
+    const supplier = await prisma.supplier.update({ where: { id, businessProfileId: bpId }, data });
     res.json({ success: true, supplier });
 }));
 
@@ -5554,7 +5475,9 @@ router.delete('/retail/suppliers/:id', requirePermission('retail.manage'), wrap(
     const bpId = await getBusinessProfileId(req);
     const { id } = req.params;
 
-    await prisma.supplier.delete({ where: { id, businessProfileId: bpId } });
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+
+    await suppliers.remove(prisma, { businessProfileId: bpId, id });
     res.json({ success: true });
 }));
 
@@ -5566,13 +5489,7 @@ router.get('/retail/purchase-orders', requirePermission('retail.view'), wrap(asy
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
 
-    const orders = await prisma.purchaseOrder.findMany({
-        where: { businessProfileId: bpId },
-        include: { supplier: true, items: true },
-        orderBy: { createdAt: 'desc' },
-        take: 100,
-    });
-    res.json({ success: true, purchaseOrders: orders });
+    res.json({ success: true, purchaseOrders: await listPurchaseOrders(prisma, bpId) });
 }));
 
 // POST /api/business-os/retail/purchase-orders
@@ -5668,6 +5585,9 @@ router.post('/retail/purchase-orders', requirePermission('retail.manage'), wrap(
 //     double-apply stock;
 //   • the PO is resolved by { id, businessProfileId } — a foreign id is a
 //     plain 404, never a Prisma error.
+// Receiving may say what came: `came` { <line id>: n } when less than ordered
+// arrived, `sizes` { <line id>: { S: 3 } } for a product counted by size.
+// services/businessOS/purchaseReceiveService.js.
 router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
@@ -5708,7 +5628,7 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage'), 
 
     const po = await prisma.$transaction(async (tx) => {
         if (status === 'RECEIVED') {
-            await receivePurchaseOrder(tx, { businessProfileId: bpId, id, data: updateData, sizes: req.body.sizes, actor: req.user, ipAddress: req.ip });
+            await receivePurchaseOrder(tx, { businessProfileId: bpId, id, data: updateData, sizes: req.body.sizes, came: req.body.came, actor: req.user, ipAddress: req.ip });
         } else {
             // Conditional on the status checked above: a cancellation or a note
             // that arrives late can never reopen or overwrite a received order,

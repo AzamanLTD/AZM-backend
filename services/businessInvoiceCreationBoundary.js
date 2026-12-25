@@ -108,6 +108,9 @@ function assertReplayBelongsToIntent(invoice, args) {
   const storedItems = (invoice.lineItems || []).map((item, i) => canonicalStoredItem(item, i));
   if (JSON.stringify(storedItems) !== JSON.stringify(cleanItems)) mismatches.push('lineItems');
 
+  const day = (value) => (value ? new Date(value).toISOString().slice(0, 10) : null);
+  if (day(invoice.dueDate) !== day(args.dueDate)) mismatches.push('dueDate');
+
   const requestedNote = args.businessNote ? String(args.businessNote).slice(0, 500) : null;
   if ((invoice.businessNote || null) !== requestedNote) mismatches.push('businessNote');
 

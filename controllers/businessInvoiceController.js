@@ -15,6 +15,7 @@ const invoiceCreationBoundary = require('../services/businessInvoiceCreationBoun
 const reviewSvc  = require('../services/businessReviewService');
 const emailSvc   = require('../services/emailService');
 const outsidePayment = require('../services/invoiceOutsidePaymentService');
+const desk = require('../services/businessOS/invoiceDesk');
 
 // The business the caller acts for (services/businessActor): the owner, or
 // staff with invoices.view (read), invoices.manage (create, send, email,
@@ -37,9 +38,16 @@ const _ownedProfile = async (prisma, user, anyOf = INVOICE_WORK) => {
   }
   return p;
 };
-const _err = (res, err) => res.status(err.status || 400).json({
-  success: false, message: err.message, ...(err.status && err.code ? { code: err.code } : {}),
-});
+const _err = (res, err) => {
+  // What the database says about itself is for the log, not for a person.
+  if (!err.status && (/^P\d{4}$/.test(err.code || '') || /^Prisma/.test(err.name || ''))) {
+    logger.error({ err }, '[invoice]');
+    return res.status(500).json({ success: false, message: 'This did not work. Try again.' });
+  }
+  return res.status(err.status || 400).json({
+    success: false, message: err.message, ...(err.status && err.code ? { code: err.code } : {}),
+  });
+};
 
 // POST /api/business/invoices — create a DRAFT invoice
 exports.createInvoice = async (req, res) => {
@@ -69,16 +77,26 @@ exports.createInvoice = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Idempotency-Key header does not match body idempotencyKey.' });
     }
     const idempotencyKey = hasHeaderIdempotencyKey ? normalizedHeader : normalizedBody;
-    if (!customerId) return res.status(400).json({ success: false, message: "customerId required." });
+    if (!Number.isSafeInteger(Number(customerId)) || Number(customerId) <= 0) return res.status(400).json({ success: false, message: "customerId required." });
+    const dueDate = desk.readDueDate(req.body.dueDate);
     const result = await invoiceCreationBoundary.createInvoice(prisma, {
-      businessProfileId: profile.id, customerId, locationId, tableId,
-      lineItems, taxLines, businessNote, idempotencyKey, currency,
+      businessProfileId: profile.id, customerId: Number(customerId), locationId, tableId,
+      lineItems, taxLines, businessNote, idempotencyKey, currency, dueDate,
     });
     return res.status(result.replayed ? 200 : 201).json({
       success: true,
       invoice: result.invoice,
       ...(result.replayed ? { replayed: true } : {}),
     });
+  } catch (err) { return _err(res, err); }
+};
+
+// GET /api/business/invoices/people?q= — who this shop has dealt with, to bill without a number
+exports.listPeople = async (req, res) => {
+  const prisma = req.app.get("prisma");
+  try {
+    const profile = await _ownedProfile(prisma, req, INVOICE_WORK);
+    return res.json({ success: true, people: await desk.people(prisma, { businessProfileId: profile.id, word: req.query.q }) });
   } catch (err) { return _err(res, err); }
 };
 
@@ -103,6 +121,7 @@ exports.listInvoices = async (req, res) => {
       status: req.query.status,
       limit: req.query.limit,
       cursor: req.query.cursor,
+      word: req.query.q,
     });
     return res.json({ success: true, ...result });
   } catch (err) { return _err(res, err); }
@@ -145,10 +164,10 @@ exports.getInvoice = async (req, res) => {
       }
       // What the shop may record about a payment made to it directly. Never
       // sent to the customer: the note is the shop's own.
-      const paidOutside = await outsidePayment.describeForShop(prisma, invoice, {
-        mayManage: hasPermission(actor.permissions, INVOICE_WORK),
-      });
-      return res.json({ success: true, invoice, outsidePayment: paidOutside });
+      const mayManage = hasPermission(actor.permissions, INVOICE_WORK);
+      const paidOutside = await outsidePayment.describeForShop(prisma, invoice, { mayManage });
+      const reminder = await desk.reminderOf(prisma, invoice, { mayManage });
+      return res.json({ success: true, invoice, outsidePayment: paidOutside, reminder });
     }
     return res.json({ success: true, invoice });
   } catch (err) { return _err(res, err); }
@@ -165,6 +184,7 @@ exports.sendInvoice = async (req, res) => {
     });
     const isCedi = invoice.currency === 'GHS';
     const total = billText(invoice);
+    if (invoiceSvc.wasAlreadySent(invoice)) return res.json({ success: true, invoice });
     // Fire-and-forget notifications AFTER transaction commits
     setImmediate(() => {
       try {
@@ -193,6 +213,27 @@ exports.sendInvoice = async (req, res) => {
 };
 
 
+
+// POST /api/business/invoices/:invoiceId/remind — ask the customer once more, once a day at most
+exports.remindInvoice = async (req, res) => {
+  const prisma = req.app.get("prisma");
+  try {
+    const profile = await _ownedProfile(prisma, req, INVOICE_WORK);
+    const invoice = await desk.remind(prisma, {
+      invoiceId: req.params.invoiceId, businessProfileId: profile.id, actor: _actorOf(req),
+    });
+    const total = billText(invoice);
+    const { tellPerson } = require('../services/tellBusiness');
+    setImmediate(() => tellPerson(req.app, {
+      userId: invoice.customerId,
+      title: 'An invoice is waiting',
+      body: `${profile.businessName} is waiting for ${total ? `${total} on ` : ''}invoice ${invoice.invoiceRef}.`,
+      category: 'GENERAL',
+      payload: { action: 'OPEN_INVOICE', invoiceId: invoice.id, route: `/bills/${invoice.id}` },
+    }));
+    return res.json({ success: true, invoiceId: invoice.id, reminder: { can: false, lastAt: new Date().toISOString(), toCheck: false } });
+  } catch (err) { return _err(res, err); }
+};
 
 // POST /api/business/invoices/:invoiceId/email — email invoice to customer
 exports.emailInvoice = async (req, res) => {

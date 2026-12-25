@@ -200,7 +200,7 @@ const SECTIONS = Object.freeze([
     list('tablesYouJoined', 'DineInTabGuest', mine('userId'), 'status joinedAt endedAt', { with: { dineInTab: { select: { businessProfile: BUSINESS } } } }),
     list('invoices', 'BusinessInvoice', mine('customerId'),
         `invoiceRef status currency subtotalGhs taxTotalGhs tipGhs billTotalGhs customerPaidGhs billTotalUsdc customerPaidUsdc
-         customerNote paymentMethod sentAt paidAt voidedAt createdAt`,
+         customerNote paymentMethod dueDate sentAt paidAt voidedAt createdAt`,
         { with: { businessProfile: BUSINESS } }),
     list('sharedBillsYouOwn', 'SharedBill', mine('ownerId'), 'subjectType currency subtotalGhs taxTotalGhs totalGhs paidGhs splitMode status createdAt paidAt'),
     list('sharedBillShares', 'SharedBillShare', mine('userId'), 'amountGhs status paidAt createdAt'),

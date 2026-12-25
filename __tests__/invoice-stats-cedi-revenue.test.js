@@ -30,22 +30,28 @@ test('paid cedi invoices are totalled in cedis, beside the USDC total', async ()
         ...business,
         businessInvoice: {
             count: async ({ where }) => ({ DRAFT: 1, SENT: 2, PAID: 3, VOIDED: 0 }[where.status]),
-            aggregate: async ({ where }) => (where.currency === 'GHS'
-                ? { _sum: { billTotalGhs: new Prisma.Decimal('1150.5') } }
-                : { _sum: { billTotalUsdc: new Prisma.Decimal('42.25') } }),
+            aggregate: async ({ where }) => {
+                if (where.status === 'SENT') return where.dueDate
+                    ? { _count: { _all: 1 }, _sum: { billTotalGhs: new Prisma.Decimal('30') } }
+                    : { _count: { _all: 2 }, _sum: { billTotalGhs: new Prisma.Decimal('70.5') } };
+                return where.currency === 'GHS'
+                    ? { _sum: { billTotalGhs: new Prisma.Decimal('1150.5') } }
+                    : { _sum: { billTotalUsdc: new Prisma.Decimal('42.25') } };
+            },
         },
     });
     const out = await call(prisma);
     expect(out.status).toBe(200);
-    expect(out.json.stats).toEqual({ draft: 1, sent: 2, paid: 3, voided: 0, totalRevenueUsdc: '42.25', totalRevenueGhs: '1150.50' });
-    const ghs = prisma.calls.find((c) => c.method === 'aggregate' && c.args.where.currency === 'GHS');
+    expect(out.json.stats).toEqual({ draft: 1, sent: 2, paid: 3, voided: 0, waiting: { count: 2, ghs: '70.50', late: 1, lateGhs: '30.00' }, totalRevenueUsdc: '42.25', totalRevenueGhs: '1150.50' });
+    const ghs = prisma.calls.find((c) => c.method === 'aggregate' && c.args.where.currency === 'GHS' && c.args.where.status === 'PAID');
     expect(ghs.args).toEqual({ where: { businessProfileId: 'biz', status: 'PAID', currency: 'GHS' }, _sum: { billTotalGhs: true } });
 });
 
 test('no paid cedi invoice is 0.00', async () => {
-    const prisma = schemaCheckedPrisma({ ...business, businessInvoice: { count: async () => 0, aggregate: async () => ({ _sum: { billTotalUsdc: null, billTotalGhs: null } }) } });
+    const prisma = schemaCheckedPrisma({ ...business, businessInvoice: { count: async () => 0, aggregate: async () => ({ _count: { _all: 0 }, _sum: { billTotalUsdc: null, billTotalGhs: null } }) } });
     const out = await call(prisma);
     expect(out.json.stats.totalRevenueGhs).toBe('0.00');
+    expect(out.json.stats.waiting).toEqual({ count: 0, ghs: '0.00', late: 0, lateGhs: '0.00' });
 });
 
 test('no business is a 404, not zeros', async () => {

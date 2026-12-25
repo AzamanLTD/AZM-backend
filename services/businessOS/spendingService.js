@@ -149,6 +149,20 @@ async function dress(prisma, rows) {
     }));
 }
 
+/** Rows of the books as the web lists them, with who wrote each one and whether its paper is kept. */
+async function withPapers(prisma, businessProfileId, entries) {
+    const notes = entries.length ? await prisma.businessExpenseNote.findMany({
+        where: { businessProfileId, entryId: { in: entries.map((e) => e.id) } }, select: { entryId: true, writtenBy: true, photoAt: true },
+    }) : [];
+    if (notes.length === 0) return entries.map((e) => ({ ...e, hasPhoto: false, by: null }));
+    const people = await prisma.user.findMany({
+        where: { id: { in: [...new Set(notes.map((n) => n.writtenBy).filter(Boolean))] } }, select: { id: true, username: true, displayName: true },
+    });
+    const names = new Map(people.map((p) => [p.id, nameOf(p)]));
+    const of = new Map(notes.map((n) => [n.entryId, n]));
+    return entries.map((e) => ({ ...e, hasPhoto: Boolean(of.get(e.id)?.photoAt), by: names.get(of.get(e.id)?.writtenBy) ?? null }));
+}
+
 /** What went out in a month, newest first; `after` is the last id of the page before. */
 async function listSpending(prisma, { businessProfileId, month, after, limit, now = new Date() }) {
     const { start, end } = monthOf(month, now);
@@ -266,4 +280,4 @@ async function openPhoto(prisma, { businessProfileId, id }) {
     return { id: String(id), mime, image };
 }
 
-module.exports = { KINDS, getMonth, listSpending, writeDown, takeBack, savePhoto, openPhoto };
+module.exports = { KINDS, getMonth, listSpending, withPapers, writeDown, takeBack, savePhoto, openPhoto };

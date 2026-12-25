@@ -150,7 +150,7 @@ const SOURCES = [
             items: {
                 ...(lineWhere ? { where: lineWhere } : {}),
                 take: MAX_LINES, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-                select: { id: true, productId: true, productName: true, quantity: true, unitsPerPack: true },
+                select: { id: true, productId: true, productName: true, quantity: true, receivedQty: true, unitsPerPack: true },
             },
         } }),
         shape: shapeReceipt,
@@ -320,10 +320,14 @@ function shapeReturn(order, at) {
 function shapeReceipt(po, at, facts) {
     const record = facts.records.get(po.id);
     const recorded = new Map((record?.metadata?.lines || []).map((l) => [l.itemId, l]));
+    // What was ordered and did not come is not a movement.
+    const absent = new Set(record?.metadata?.didNotCome || []);
     return movement({
         id: `receipt:${po.id}`, kind: 'RECEIPT', at, ref: po.poNumber, supplier: po.supplier?.name || null,
-        by: record?.actorName || null, lineCount: po._count.items,
-        lines: po.items.map((item) => {
+        by: record?.actorName || null, lineCount: po._count.items - po.items.filter((item) => absent.has(item.id)).length,
+        lines: po.items.filter((item) => !absent.has(item.id)).map((item) => {
+            // An order received before 26 Dec 2026 does not say how much came: then all of it did.
+            const quantity = item.receivedQty || item.quantity;
             const known = recorded.get(item.id);
             const product = facts.products.get(item.productId);
             let effect = 'UNKNOWN';
@@ -331,7 +335,7 @@ function shapeReceipt(po, at, facts) {
             else if (known) effect = known.before === null ? 'NOT_TRACKED' : 'APPLIED';
             return line({
                 productId: product ? item.productId : null, name: item.productName, photoUrl: photoOf(product),
-                change: unitsOf(item), packs: item.unitsPerPack ? { count: item.quantity, size: item.unitsPerPack } : null,
+                change: unitsOf({ ...item, quantity }), packs: item.unitsPerPack ? { count: quantity, size: item.unitsPerPack } : null,
                 before: known?.before ?? null, after: known?.after ?? null, effect,
             });
         }),
@@ -386,4 +390,4 @@ function assertCurrentCount(items, locked) {
     ), { statusCode: 409, code: 'STOCK_COUNT_CHANGED' });
 }
 
-module.exports = { assertCurrentCount, listStockMovements, lockProducts, recordStockChange, MOVEMENT_TYPES };
+module.exports = { assertCurrentCount, listStockMovements, lockProducts, photoOf, recordStockChange, MOVEMENT_TYPES };

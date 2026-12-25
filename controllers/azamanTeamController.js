@@ -5,6 +5,7 @@
 
 const logger = require('../src/config/logger');
 const team = require('../services/azamanTeamService');
+const special = require('../services/identity/specialNumbers');
 const { RefusedNamesQueryError, listRefusedNames } = require('../services/names/nameGuard');
 
 const wrap = (fn) => async (req, res) => {
@@ -42,6 +43,18 @@ exports.give = wrap(async (req, res, prisma) => {
         actor: req.user, ipAddress: req.ip, role: req.body?.role, ...who(req),
     });
     res.status(given ? 201 : 200).json({ success: true, member, given });
+});
+
+// Numbers that are given by hand (services/identity/specialNumbers).
+exports.listNumbers = wrap(async (req, res, prisma) => {
+    res.json({ success: true, ...await special.listSpecial(prisma) });
+});
+
+exports.giveNumber = wrap(async (req, res, prisma) => {
+    const { person, given } = await special.giveSpecial(prisma, {
+        actor: req.user, ipAddress: req.ip, number: req.body?.number, ...who(req),
+    });
+    res.status(given ? 201 : 200).json({ success: true, person, given });
 });
 
 exports.remove = wrap(async (req, res, prisma) => {
