@@ -11,6 +11,7 @@ const { PGlite } = require('@electric-sql/pglite');
 const { EARLY_ACCESS_DDL } = require('../infra/lib/earlyAccessDdl');
 
 const MIGRATION = path.join(__dirname, '..', 'prisma', 'migrations', '20261215100000_early_access_waitlist', 'migration.sql');
+const PHASE_MIGRATION = path.join(__dirname, '..', 'prisma', 'migrations', '20261225130000_money_phase', 'migration.sql');
 
 (async () => {
     const db = new PGlite();
@@ -20,6 +21,9 @@ const MIGRATION = path.join(__dirname, '..', 'prisma', 'migrations', '2026121510
     // 1. The migration file, as the owner would apply it. 2. Again: a no-op. 3. The installer's statements on top.
     await db.exec(fs.readFileSync(MIGRATION, 'utf8'));
     await db.exec(fs.readFileSync(MIGRATION, 'utf8'));
+    for (const s of EARLY_ACCESS_DDL) await db.exec(s);
+    // 4. What was added to these tables since, as the app schema installer does later in a release.
+    await db.exec(fs.readFileSync(PHASE_MIGRATION, 'utf8'));
     for (const s of EARLY_ACCESS_DDL) await db.exec(s);
 
     out.columns = (await db.query(`SELECT table_name AS t, column_name AS c, data_type AS d, is_nullable AS n
@@ -31,6 +35,8 @@ const MIGRATION = path.join(__dirname, '..', 'prisma', 'migrations', '2026121510
     // The row a bare insert makes carries the column defaults.
     await db.query(`INSERT INTO "LaunchEditionSetting" ("id", "updatedAt") VALUES (1, now())`);
     out.settingRow = (await db.query(`SELECT * FROM "LaunchEditionSetting" WHERE id = 1`)).rows[0];
+    out.moneyPhases = {};
+    for (const n of [0, 1, 2, 3, 4]) out.moneyPhases[n] = await db.query('UPDATE "LaunchEditionSetting" SET "moneyPhase" = $1 WHERE id = 1', [n]).then(() => 'accepted', () => 'refused');
 
     const add = (id, feature, userId, contactKey) => db.query(
         `INSERT INTO "EarlyAccessSignup" ("id","feature","userId","contactKey") VALUES ($1,$2,$3,$4)`, [id, feature, userId, contactKey]);

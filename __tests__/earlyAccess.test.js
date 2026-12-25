@@ -167,7 +167,7 @@ describe('GET /api/config/launch-edition (public)', () => {
         const { a } = build();
         const res = await request(a).get('/api/config/launch-edition');
         expect(res.status).toBe(200);
-        expect(res.body).toEqual({ success: true, launchEdition: true, lockedFeatures: FEATURES });
+        expect(res.body).toEqual({ success: true, launchEdition: true, lockedFeatures: FEATURES, moneyPhase: 1 });
         expect(res.headers['cache-control']).toBe('no-store');
     });
 
@@ -176,9 +176,9 @@ describe('GET /api/config/launch-edition (public)', () => {
         const admin = asUser(a, ADMIN, 'ADMIN');
         const saved = await admin.put('/api/early-access/admin/launch-edition', { lockedFeatures: ['susu', 'wallet-tools', 'susu'] });
         expect(saved.status).toBe(200);
-        expect((await request(a).get('/api/config/launch-edition')).body).toEqual({ success: true, launchEdition: true, lockedFeatures: ['susu', 'wallet_tools'] });
+        expect((await request(a).get('/api/config/launch-edition')).body).toEqual({ success: true, launchEdition: true, lockedFeatures: ['susu', 'wallet_tools'], moneyPhase: 1 });
         await admin.put('/api/early-access/admin/launch-edition', { launchEdition: false });
-        expect((await request(a).get('/api/config/launch-edition')).body).toEqual({ success: true, launchEdition: false, lockedFeatures: [] });
+        expect((await request(a).get('/api/config/launch-edition')).body).toEqual({ success: true, launchEdition: false, lockedFeatures: [], moneyPhase: 1 });
         // the saved list is kept while the edition is off, and shown to the admin
         const view = await admin.get('/api/early-access/admin/launch-edition');
         expect(view.body.setting).toMatchObject({ launchEdition: false, lockedFeatures: [], storedLockedFeatures: ['susu', 'wallet_tools'], configured: true });
@@ -191,7 +191,7 @@ describe('GET /api/config/launch-edition (public)', () => {
         const { a, prisma } = build();
         prisma.launchEditionSetting.findUnique = async () => { throw Object.assign(new Error('The table does not exist'), { code: 'P2021' }); };
         const res = await request(a).get('/api/config/launch-edition');
-        expect(res.body).toEqual({ success: true, launchEdition: true, lockedFeatures: FEATURES });
+        expect(res.body).toEqual({ success: true, launchEdition: true, lockedFeatures: FEATURES, moneyPhase: 1 });
     });
 
     test('any other database fault is a 500, never a guess', async () => {
@@ -228,7 +228,7 @@ describe('admin side', () => {
         await admin.put('/api/early-access/admin/launch-edition', { launchEdition: false });
         expect(prisma.tables.auditLog).toHaveLength(2);
         expect(prisma.tables.auditLog[1]).toMatchObject({ actorId: ADMIN, action: 'LAUNCH_EDITION_UPDATE', targetType: 'SYSTEM' });
-        expect(prisma.tables.auditLog[1].metadata).toEqual({ changed: { launchEdition: false }, previous: { launchEdition: true, lockedFeatures: ['save'] } });
+        expect(prisma.tables.auditLog[1].metadata).toEqual({ changed: { launchEdition: false }, previous: { launchEdition: true, lockedFeatures: ['save'], moneyPhase: 1 } });
         expect(prisma.tables.launchEditionSetting[0].updatedById).toBe(ADMIN);
     });
 
