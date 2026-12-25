@@ -234,7 +234,11 @@ run('people and roles (real PostgreSQL)', () => {
             const esi = await w.staff(biz, 'MANAGER');
             const ama = await w.staff(biz, 'WAITER', { totalShifts: 7, hireDate: new Date('2026-01-05'), pinCode: 'hash' });
             const boss = await w.staff(biz, 'MANAGER');
+            const kofi = await w.staff(biz, 'WAITER');
+            const [mine, taken] = [await w.shift(biz, ama, 24, 32), await w.shift(biz, ama, 48, 56)];
             await w.call(owner, 'delete', `/employees/${ama.row.id}`);
+            const swapFor = (shift) => w.db.shiftSwap.findFirst({ where: { requestingShiftId: shift.id } });
+            await w.call(kofi, 'post', `/shifts/swaps/${(await swapFor(taken)).id}/claim`, {});
             await w.call(owner, 'delete', `/employees/${boss.row.id}`);
 
             const added = await w.call(owner, 'post', '/employees', { azmId: ama.user.username, role: 'WAITER' });
@@ -250,6 +254,9 @@ run('people and roles (real PostgreSQL)', () => {
             const back = await w.call(esi, 'post', `/employees/${ama.row.id}/return`, { role: 'CASHIER' });
             expect(back.body.employee).toMatchObject({ status: 'ACTIVE', role: 'CASHIER', terminationDate: null, totalShifts: 7, hireDate: '2026-01-05T00:00:00.000Z' });
             expect((await rowOf(ama)).pinCode).toBeNull();
+            // The shift nobody took is theirs again; the one a colleague offered to take still waits.
+            expect(back.body.shiftsBack).toBe(1);
+            expect([(await swapFor(mine)).status, (await swapFor(taken)).status]).toEqual(['CANCELLED', 'PENDING']);
             expect((await w.call(esi, 'post', `/employees/${ama.row.id}/return`, { role: 'CASHIER' })).body.code).toBe('STILL_HERE');
             const [record] = await w.recordsOf(biz, 'EMPLOYEE_RETURNED');
             expect(record.metadata).toMatchObject({ name: ama.user.username, before: { status: 'TERMINATED' }, after: { status: 'ACTIVE', role: 'CASHIER' } });

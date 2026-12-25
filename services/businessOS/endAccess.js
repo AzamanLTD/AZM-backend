@@ -107,6 +107,18 @@ async function endAccess(tx, { employee, businessProfileId, act, lost = [], byUs
     return done;
 }
 
+/** Somebody came back: their planned shifts nobody has offered to take are theirs again. */
+async function takeBackPlannedShifts(tx, { employee, businessProfileId, now = new Date() }) {
+    const waiting = await tx.shiftSwap.updateMany({
+        where: {
+            businessProfileId, requestingEmployeeId: employee.id, status: 'PENDING', claimingEmployeeId: null, reason: OPEN_REASON,
+            requestingShift: { employeeId: employee.id, status: 'SCHEDULED', startTime: { gt: now } },
+        },
+        data: { status: 'CANCELLED', respondedAt: now },
+    });
+    return waiting.count;
+}
+
 /** The live side, once the change is saved. Never throws. */
 async function afterCommit(app, { userId, businessProfileId, endedPairings = [] }) {
     pairings.tellEnded(app.get('socketio') || app.get('io'), endedPairings);
@@ -133,4 +145,4 @@ const lostRights = (before, after) => {
     return normalizePermissions(before || []).filter((p) => !kept.has(p));
 };
 
-module.exports = { endAccess, afterCommit, effectOf, lostRights };
+module.exports = { endAccess, takeBackPlannedShifts, afterCommit, effectOf, lostRights };

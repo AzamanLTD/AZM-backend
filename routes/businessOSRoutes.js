@@ -551,7 +551,7 @@ router.get('/employees/:id/effect', requirePermission('employees.terminate'), wr
 
 // POST /api/business-os/employees/:id/return — bring back somebody who left. Body { role, permissions?, reason? }
 router.post('/employees/:id/return', requirePermission('employees.create'), wrap(async (req, res) => {
-    res.json({ success: true, employee: await people.bringBack(req.app, people.actOf(req), req.params.id, req.body || {}) });
+    res.json({ success: true, ...(await people.bringBack(req.app, people.actOf(req), req.params.id, req.body || {})) });
 }));
 
 // PATCH /api/business-os/employees/:id

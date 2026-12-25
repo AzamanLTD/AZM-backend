@@ -21,7 +21,7 @@ const kioskPinGuard = require('../../utils/kioskPinGuard');
 const { normalizePermissions } = require('../../config/permissionTemplates');
 const { EmployeeService, assertMayManage, refuse } = require('./employeeService');
 const { EMPLOYEE_PAY_FIELDS, NAME_SELECT, nameOf, holdsPayRight } = require('./employeeFields');
-const { endAccess, afterCommit, effectOf, lostRights } = require('./endAccess');
+const { endAccess, takeBackPlannedShifts, afterCommit, effectOf, lostRights } = require('./endAccess');
 const notices = require('./workNotices');
 
 const REASON_MAX = 200;
@@ -233,16 +233,17 @@ async function bringBack(app, act, employeeId, { role, permissions, reason } = {
     const why = reasonOf(reason);
     const out = await withPerson(app.get('prisma'), act, employeeId, async (tx, person, record) => {
         const employee = await new EmployeeService(tx).returnEmployee(person.id, act.businessProfileId, { role, permissions }, { actor: act.actor });
+        const shiftsBack = await takeBackPlannedShifts(tx, { employee: person, businessProfileId: act.businessProfileId });
         await record('EMPLOYEE_RETURNED', {
-            role: employee.role, reason: why,
+            role: employee.role, reason: why, shiftsBack,
             before: { status: person.status, role: person.role, permissions: normalizePermissions(person.permissions), leftOn: person.terminationDate },
             after: { status: employee.status, role: employee.role, permissions: employee.permissions },
         });
-        return { person, employee };
+        return { person, employee, shiftsBack };
     });
     await settle(app, act, out.person);
     await notices.personNotice(app, { kind: 'RETURNED', employee: out.employee, businessProfileId: act.businessProfileId, by: act.actor.id });
-    return withVersion(out.employee);
+    return { employee: withVersion(out.employee), shiftsBack: out.shiftsBack };
 }
 
 /** What pausing or removing would do now. */
