@@ -3416,6 +3416,7 @@ model BusinessLocation {
   hotelRooms      HotelRoom[]
   kitchenOrders   KitchenOrder[]
   products        BusinessProduct[] // products available at this specific location
+  orders BusinessOrder[] @relation("OrderBranch")
   tables          BusinessTable[]
   invoices        BusinessInvoice[]
   reviews         BusinessReview[]
@@ -4215,6 +4216,14 @@ model BusinessOrder {
   /// Until when nobody else can take the counted items (services/itemHold).
   heldUntil              DateTime? @db.Timestamptz(3)
   cancelReason           String?   @db.VarChar(40)
+  // What the person who cancelled wrote, and who they were: cancelReason is then
+  // BY_SHOP, BY_CUSTOMER or TILL_UNDONE (services/shopOrderCancelService,
+  // services/businessOS/posUndoService).
+  cancelNote             String?   @db.VarChar(300)
+  cancelledById          Int?
+  // The branch the customer collects from, or that sends the order. Asked for
+  // when the shop has several; NULL for one branch and for older orders.
+  locationId             String?
 
   updatedAt DateTime @updatedAt
 
@@ -4224,6 +4233,9 @@ model BusinessOrder {
   // orders would then read as walk-in sales that belong to no one.
   customer        User?               @relation("OrderCustomer", fields: [customerId], references: [id], onDelete: Restrict)
   product         BusinessProduct?    @relation(fields: [productId], references: [id])
+  location        BusinessLocation?   @relation("OrderBranch", fields: [locationId], references: [id], onDelete: SetNull)
+  steps           ShopOrderStep[]
+  problems        ShopOrderProblem[]
   escrow          SmartEscrow?        @relation(fields: [escrowId], references: [id])
   ticket          Ticket?             @relation(fields: [ticketId], references: [id])
   review          BusinessReview? // Discovery Sprint: one optional review per order
@@ -4296,6 +4308,58 @@ model BusinessOrderItem {
 
   @@index([orderId])
   @@index([productId])
+}
+
+/// Who moved an order to which step and when, also a step that was taken back.
+/// Only ever added to (services/shopFulfilmentService). Orders worked on before
+/// this have no rows, and only their newest step has a time.
+model ShopOrderStep {
+  id        String   @id @default(uuid())
+  orderId   String
+  /// ACCEPTED, PACKED, READY, OUT_FOR_DELIVERY, HANDED_OVER, TAKEN_BACK or CANCELLED.
+  step      String   @db.VarChar(24)
+  /// With TAKEN_BACK: the step the order went back to (NULL = only placed).
+  backTo    String?  @db.VarChar(24)
+  /// The member of the business, or the customer who cancelled.
+  byId      Int?
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  order BusinessOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+}
+
+/// "Something is wrong with this order": what the customer says and asks for, and
+/// the shop's answer (services/shopOrderProblemService). One open at a time.
+model ShopOrderProblem {
+  id                String    @id @default(uuid())
+  orderId           String
+  businessProfileId String
+  customerId        Int
+  /// DAMAGED, WRONG_ITEM, MISSING_ITEM, NOT_AS_DESCRIBED, NOT_RECEIVED or OTHER.
+  what              String    @db.VarChar(24)
+  /// EXCHANGE or MONEY_BACK.
+  wants             String    @db.VarChar(16)
+  note              String?   @db.VarChar(500)
+  /// [{ itemId, quantity }]: the order's own lines it is about.
+  lines             Json
+  /// OPEN, EXCHANGE, MONEY_BACK, REFUSED or WITHDRAWN.
+  status            String    @default("OPEN") @db.VarChar(16)
+  answerNote        String?   @db.VarChar(500)
+  /// What the shop agreed to give back; the sending is in OutsidePayment.
+  amountGhs         Decimal?  @db.Decimal(20, 2)
+  answeredById      Int?
+  answeredAt        DateTime? @db.Timestamptz(3)
+  /// Put on the shelf again, and handed out instead: { back, given }. Once.
+  goods             Json?
+  goodsById         Int?
+  goodsAt           DateTime? @db.Timestamptz(3)
+  createdAt         DateTime  @default(now()) @db.Timestamptz(3)
+
+  order BusinessOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+  @@index([businessProfileId, status, createdAt])
 }
 
 // =============================================================================

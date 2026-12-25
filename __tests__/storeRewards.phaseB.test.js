@@ -226,7 +226,10 @@ describe('the real order paths call the hook', () => {
         const block = src.slice(at, src.indexOf("router.post('/orders/:id/refund'"));
         expect(block).toMatch(/orderHooks/);
         expect(block).toMatch(/afterOrderPaid/);
-        expect(block).toMatch(/afterOrderReversed/);
+        // Cancelling moved to a service of its own, one order at a time, and takes the voucher back there.
+        expect(block).toMatch(/shopOrderCancelService/);
+        const cancelling = fs.readFileSync(path.join(__dirname, '..', 'services', 'shopOrderCancelService.js'), 'utf8');
+        expect(cancelling).toMatch(/orderHooks'\)\.afterOrderReversed/);
     });
 });
 

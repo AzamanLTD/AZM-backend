@@ -147,13 +147,14 @@ const SECTIONS = Object.freeze([
     // ── Orders and bookings ──────────────────────────────────────────────────
     list('orders', 'BusinessOrder', mine('customerId'),
         `orderRef status title description currency amountGhs amountUsdc discountAmount promotionCode paymentMethod paymentMode
-         fulfilment shopStage customerNotes deliveryNotes deliveryAddress cancelReason createdAt deliveredAt completedAt cancelledAt`, {
+         fulfilment shopStage customerNotes deliveryNotes deliveryAddress cancelReason cancelNote createdAt deliveredAt completedAt cancelledAt`, {
             with: {
                 businessProfile: BUSINESS,
                 items: only('name quantity unitPriceGhs lineTotalGhs unitPrice lineTotal notes'),
                 orderTracking: only('deliveryAddress estimatedArrival actualArrival'),
             },
         }),
+    list('orderProblems', 'ShopOrderProblem', mine('customerId'), 'what wants note status answerNote amountGhs createdAt answeredAt', { with: { order: only('orderRef') } }),
     list('orderQuotes', 'ShopOrderQuote', mine('buyer'), 'original total created expiresAt decision decidedAt', { noId: true, with: { order: only('orderRef') } }),
     list('orderReceipts', 'ShopReceipt', mine('buyer'), 'amount created updated', { id: 'orderId', with: { order: only('orderRef') } }),
     list('paymentsToBusinesses', 'OutsidePayment', mine('payer'), 'kind amount received status test createdAt confirmedAt refundState refundAmount refundReference refundOwedAt refundSentAt refundReceivedAt', {

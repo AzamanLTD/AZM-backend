@@ -3564,6 +3564,16 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
         return res.status(400).json({ success: false, message: 'Invalid status.' });
     }
 
+    // Cancelling is one order at a time inside: it can owe money back, puts the
+    // stock back, and the customer is told (services/shopOrderCancelService).
+    // Older portals send no reason.
+    if (status === 'CANCELLED') {
+        const { answerBulkCancel } = require('../services/shopOrderCancelService');
+        return answerBulkCancel(req.app, res, {
+            businessProfileId: bpId, orderIds, reason: req.body.reason, actor: { id: req.user.id, username: req.user.username }, ip: req.ip,
+        });
+    }
+
     // §r41 — BULK STATUS CLAIMS (final-audit: status bypass). The old
     // updateMany wrote ANY target status onto ANY current status: a REFUNDED
     // (escrow money returned) or DISPUTED order could be resurrected to
@@ -3577,7 +3587,6 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
         PAID: ['AWAITING_PAYMENT'],
         DELIVERED: ['PAID'],
         COMPLETED: ['PAID', 'DELIVERED'],
-        CANCELLED: ['AWAITING_PAYMENT', 'PAID', 'DELIVERED'],
     };
     const allowedFrom = BULK_ALLOWED_FROM[status];
     const bulkWhere = {
@@ -3596,7 +3605,6 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
     const updateData = { status };
     if (status === 'DELIVERED') updateData.deliveredAt = new Date();
     if (status === 'COMPLETED') updateData.completedAt = new Date();
-    if (status === 'CANCELLED') updateData.cancelledAt = new Date();
 
     const [eligible, result] = await prisma.$transaction([
         prisma.businessOrder.count({ where: { id: { in: orderIds }, businessProfileId: bpId } }),
@@ -3606,24 +3614,21 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
     if (result.count === 0 && eligible > 0) {
         return res.status(409).json({
             success: false,
-            message: 'No order is in a state that allows this transition (escrow-owned, terminal or mismatched statuses are never bulk-overwritten).' +
-                (status === 'CANCELLED' ? ' Escrow-backed orders must be cancelled via the refund path.' : ''),
+            message: 'No order is in a state that allows this transition (escrow-owned, terminal or mismatched statuses are never bulk-overwritten).',
             skipped,
         });
     }
 
-    // Store rewards: a paid order may earn a voucher, a cancelled one takes back
-    // what only it earned. Run for the orders now in the requested status (one
+    // Store rewards: a paid order may earn a voucher (a cancelled one takes back
+    // what only it earned, in the cancelling). Run for the orders now in the
+    // requested status (one
     // already there was handled before, and the keys make a repeat do nothing).
     // Fail-soft: a rewards problem never changes this response.
-    if (result.count > 0 && ['PAID', 'DELIVERED', 'COMPLETED', 'CANCELLED'].includes(status)) {
+    if (result.count > 0) {
         try {
             const hooks = require('../services/storeRewards/orderHooks');
             const moved = await prisma.businessOrder.findMany({ where: { id: { in: orderIds }, businessProfileId: bpId, status, escrowId: null }, select: { id: true }, take: 500 });
-            for (const m of moved) {
-                if (status === 'CANCELLED') await hooks.afterOrderReversed(prisma, m.id);
-                else await hooks.afterOrderPaid(prisma, m.id);
-            }
+            for (const m of moved) await hooks.afterOrderPaid(prisma, m.id);
         } catch (err) {
             logger.warn({ err: err && err.message }, '[storeRewards] bulk-status hook failed');
         }

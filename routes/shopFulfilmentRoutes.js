@@ -5,6 +5,8 @@
 // Staff, mounted at /api/business-os (the caller's own business only):
 //   GET  /shop/orders?view=open|done            orders.view | orders.manage
 //   POST /shop/orders/:orderId/stage {stage}    orders.manage
+//   POST /shop/orders/:orderId/cancel {reason}  orders.manage
+//   POST /shop/orders/cancel {orderIds, reason} orders.manage
 //   POST /shop/orders/:orderId/handover {code, collected}
 //                                               orders.manage
 //   POST /shop/orders/handover {code, collected}
@@ -22,6 +24,7 @@
 //   DELETE /addresses/:id                       the customer's own
 //   GET    /shop-orders, GET /shop-orders/:orderId
 //        steps, fulfilment and (while open) the pickup code and QR
+//   POST   /shop-orders/:orderId/cancel {reason?}   nobody accepted it, nothing paid
 //   POST   /shop-orders/:orderId/pickup-code   a new code; unlocks a handover
 //        locked after five wrong codes
 // =============================================================================
@@ -33,6 +36,7 @@ const { protectActive } = require('../middleware/banGuardMiddleware');
 const { requirePermission } = require('../middleware/requirePermission');
 const service = require('../services/shopFulfilmentService');
 const notices = require('../services/shopOrderNotices');
+const cancelling = require('../services/shopOrderCancelService');
 
 const prismaOf = (req) => req.app.get('prisma');
 const handle = (fn) => async (req, res) => {
@@ -62,6 +66,23 @@ staff.post('/shop/orders/handover', requirePermission(['orders.manage']), handle
         actorId: req.user.id,
     });
     res.json({ success: true, order });
+}));
+
+const actorOf = (req) => ({ id: req.user.id, username: req.user.username });
+
+staff.post('/shop/orders/cancel', requirePermission(['orders.manage']), handle(async (req, res) => {
+    const results = await cancelling.cancelByShop(req.app, {
+        businessProfileId: req.businessProfileId, orderIds: req.body?.orderIds, reason: req.body?.reason, actor: actorOf(req), ip: req.ip,
+    });
+    res.json({ success: true, results: results.map(({ status, ...result }) => result) });
+}));
+
+staff.post('/shop/orders/:orderId/cancel', requirePermission(['orders.manage']), handle(async (req, res) => {
+    const [{ status, cancelled, code, message, orderId, orderRef, ...rest }] = await cancelling.cancelByShop(req.app, {
+        businessProfileId: req.businessProfileId, orderIds: [req.params.orderId], reason: req.body?.reason, actor: actorOf(req), ip: req.ip,
+    });
+    if (!cancelled) return res.status(status || 500).json({ success: false, code, message });
+    return res.json({ success: true, ...rest, order: await service.staffOrder(prismaOf(req), { businessProfileId: req.businessProfileId, orderId }) });
 }));
 
 staff.post('/shop/orders/:orderId/stage', requirePermission(['orders.manage']), handle(async (req, res) => {
@@ -122,6 +143,11 @@ customer.get('/shop-orders', handle(async (req, res) => {
 }));
 customer.get('/shop-orders/:orderId', handle(async (req, res) => {
     res.json({ success: true, order: await service.customerOrder(prismaOf(req), { userId: req.user.id, orderId: req.params.orderId }) });
+}));
+// Before anybody at the shop accepted it and before any money was sent.
+customer.post('/shop-orders/:orderId/cancel', handle(async (req, res) => {
+    const { already } = await cancelling.cancelByCustomer(req.app, { userId: req.user.id, orderId: req.params.orderId, reason: req.body?.reason });
+    res.json({ success: true, already, order: await service.customerOrder(prismaOf(req), { userId: req.user.id, orderId: req.params.orderId }) });
 }));
 // A new pickup code: the old one stops working, and a handover locked after
 // five wrong codes opens again.

@@ -487,6 +487,9 @@ async function loadOwnOrder(prisma, businessProfileId, orderId) {
     return order;
 }
 
+/** One order as staff see it, whatever became of it. */
+const staffOrder = async (prisma, { businessProfileId, orderId }) => staffView(await loadOwnOrder(prisma, businessProfileId, orderId));
+
 function assertWorkable(order) {
     if (order.isSuspendedStore) fail(409, 'STORE_SUSPENDED', 'This store is suspended.');
     if (order.shopStage === 'HANDED_OVER') fail(409, 'ALREADY_HANDED_OVER', 'This order was already handed over.');
@@ -736,6 +739,7 @@ module.exports = {
     updateAddress,
     deleteAddress,
     listStaffOrders,
+    staffOrder,
     moveStage,
     handOver,
     customerOrder,

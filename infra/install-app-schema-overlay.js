@@ -66,6 +66,7 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20261225130000_payments_to_check', created: ['OutsidePaymentRefund'] },
     { name: '20261225130000_story_daily_limit', created: ['StorySellingDay'] },
     { name: '20261226090000_business_from_phone', created: ['BusinessEmployee', 'hourlyRateGhs'] },
+    { name: '20261226100000_shop_order_care', created: ['ShopOrderProblem'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.
