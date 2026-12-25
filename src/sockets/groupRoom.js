@@ -52,4 +52,16 @@ function evictFromGroupRoom(io, groupId, userId) {
     }
 }
 
-module.exports = { joinGroupRoom, evictFromGroupRoom };
+/** Two people are no longer friends: neither stays in the live room of their chat. Never throws. */
+function closeFriendRoom(io, friendshipId) {
+    if (!io) return;
+    const room = `friend_chat_${friendshipId}`;
+    try {
+        io.local.in(room).socketsLeave(room);
+        io.in(room).socketsLeave(room);
+    } catch (err) {
+        logger.error({ err, friendshipId }, '[groupRoom] an ended friendship could not be taken out of its live room');
+    }
+}
+
+module.exports = { joinGroupRoom, evictFromGroupRoom, closeFriendRoom };

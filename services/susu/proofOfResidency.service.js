@@ -4,7 +4,7 @@
 //
 // Owns:
 //   - File-validation (JPEG/PNG/PDF, 10 KB < size ≤ 10 MB)
-//   - Cloudinary upload with 30s timeout
+//   - Keeping the paper privately (services/privatePapers.js), with 30s timeout
 //   - Status transitions (NOT_SUBMITTED / PENDING_REVIEW / VERIFIED / REJECTED / EXPIRED)
 //   - Re-upload guards
 //   - Admin review (approve / reject with 1..500-char reason)
@@ -17,7 +17,7 @@ const logger = require('../../src/config/logger');
 const { SusuError, ErrorCodes } = require('./errors');
 const ProofOfResidencyRepo = require('../../repositories/proofOfResidencyRepo');
 const SusuMemberService = require('./susuMember.service');
-const { uploadToCloudinary } = require('../cloudinaryService');
+const { PaperError, keepPaper } = require('../privatePapers');
 
 const MIN_BYTES = 10 * 1024;          // strictly greater than 10 KB
 const MAX_BYTES = 10 * 1024 * 1024;   // less than or equal to 10 MB
@@ -77,29 +77,25 @@ class ProofOfResidencyService {
     }
 
     // Cloudinary with 30s timeout (Req 3.5).
-    const uploadPromise = uploadToCloudinary(multerFile, 'proof-of-residency');
-    const timeout = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('Cloudinary timeout')), CLOUDINARY_TIMEOUT_MS),
-    );
-    let result;
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('the store did not answer in time')), CLOUDINARY_TIMEOUT_MS);
+    });
+    let name;
     try {
-      result = await Promise.race([uploadPromise, timeout]);
+      name = await Promise.race([keepPaper(multerFile, userId), timeout]);
     } catch (err) {
+      if (err instanceof PaperError) throw err;
       throw new SusuError(
         ErrorCodes.RESIDENCY_UPLOAD_FAILED,
         `Upload failed: ${err.message}`,
         502,
       );
-    }
-    if (!result || !result.url) {
-      throw new SusuError(
-        ErrorCodes.RESIDENCY_UPLOAD_FAILED,
-        'Cloudinary did not return a secure URL.',
-        502,
-      );
+    } finally {
+      clearTimeout(timer);
     }
 
-    return this.repo.recordSubmission(userId, { url: result.url });
+    return this.repo.recordSubmission(userId, { url: name });
   }
 
   async listReviewQueue(opts = {}) {

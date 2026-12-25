@@ -207,8 +207,8 @@ const pendingFromKofi = () => ({ id: 'f-kofi', requesterId: KOFI, addresseeId: M
 const inChat = { params: { friendshipId: 'f-kojo' } };
 const SEND_PATHS = [
     ['text message', rest(dms.sendMessage, { ...inChat, body: { content: 'hi' } })],
-    ['picture', rest(dms.sendMessage, { ...inChat, body: { messageType: 'IMAGE', mediaUrl: 'https://media.example/a.jpg' } })],
-    ['voice note', rest(dms.sendMessage, { ...inChat, body: { messageType: 'AUDIO', mediaUrl: 'https://media.example/a.m4a' } })],
+    ['picture', rest(dms.sendMessage, { ...inChat, body: { messageType: 'IMAGE', mediaUrl: 'http://localhost:3000/uploads/chat/images/a.jpg' } })],
+    ['voice note', rest(dms.sendMessage, { ...inChat, body: { messageType: 'AUDIO', mediaUrl: 'http://localhost:3000/uploads/chat/audio/a.m4a' } })],
     ['sticker', rest(dms.sendMessage, { ...inChat, body: { messageType: 'STICKER', stickerAssetPath: 'assets/stickers/wave.json' } })],
     ['message edit', rest(dms.editMessage, { params: { id: 'mine' }, body: { newContent: 'new words' } })],
     ['message reaction', rest(dms.reactToMessage, { params: { id: 'theirs' }, body: { emoji: '🔥' } })],

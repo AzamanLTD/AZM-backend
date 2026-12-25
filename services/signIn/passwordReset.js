@@ -29,6 +29,7 @@ const { hashPhone } = require('../identity/phoneHash');
 const { checkSignInCode } = require('./signInCode');
 const { recordFailedAttempt } = require('../../middleware/accountLockout');
 const emailService = require('../emailService');
+const { NO_PHONE } = require('../pushTokens');
 
 const SUPPORT = 'support@azaman.me';
 const MINUTE = 60_000;
@@ -251,7 +252,7 @@ async function finishReset(app, given) {
                 phoneNumber: user.phoneNumber, phoneVerified: user.phoneVerified, role: user.role,
                 isTwoFactorEnabled: user.isTwoFactorEnabled, isDeleted: false, banStatus: user.banStatus,
             },
-            data: { password, tokenVersion: { increment: 1 }, failedLoginAttempts: 0, lockedUntil: null },
+            data: { password, tokenVersion: { increment: 1 }, failedLoginAttempts: 0, lockedUntil: null, ...NO_PHONE },
         });
         if (written.count !== 1) return false;
         await tx.passwordReset.deleteMany({ where: { userId: user.id } });

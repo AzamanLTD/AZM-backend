@@ -464,6 +464,29 @@ const linkPreviewOpts = _opts({
 });
 const linkPreviewLimiter = _countOnce('linkPreview', _failSafe('Link preview', _tier('linkPreview', rateLimit(linkPreviewOpts)), linkPreviewOpts));
 
+// ── PEOPLE BY PHONE NUMBER: 3 requests per minute per person ─────────────────
+// How many numbers a day is services/dailyAllowance.js.
+const discoverOpts = _opts({
+    windowMs: 60_000,
+    max: 3,
+    prefix: 'rl:discover:',
+    keyGenerator: _personKey,
+    message: 'You have just looked for people. Please wait a minute.',
+});
+const discoverLimiter = _countOnce('discover', _failSafe('People by phone', _tier('discover', rateLimit(discoverOpts)), discoverOpts));
+
+// ── IDENTITY AND BUSINESS PAPERS: 200 requests per minute ────────────────────
+// Per person, or per address when a browser shows a paper as a picture and
+// sends no sign-in. A page of 100 applications shows 200 papers at once.
+const paperOpts = _opts({
+    windowMs: 60_000,
+    max: 200,
+    prefix: 'rl:papers:',
+    keyGenerator: _personKey,
+    message: 'Too many papers opened. Please wait a minute.',
+});
+const paperLimiter = _countOnce('papers', _failSafe('Papers', _tier('papers', rateLimit(paperOpts)), paperOpts));
+
 // ── RIDE SEAT HOLDS: 20 per 10 minutes per person ─────────────────────────────
 // A seat hold keeps seats from everyone else for a few minutes, so holding
 // is bounded per person (a passenger picking seats needs a handful). FAIL-SAFE
@@ -558,6 +581,8 @@ module.exports = {
     strictLimiter,
     e2eeBundleLimiter,
     linkPreviewLimiter,
+    discoverLimiter,
+    paperLimiter,
     seatHoldLimiter,
     counterHoldAgentLimiter,
     counterHoldPassengerLimiter,

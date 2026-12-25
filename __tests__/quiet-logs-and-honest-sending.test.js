@@ -80,4 +80,28 @@ describe('a page from another address', () => {
         expect(listed.headers['access-control-allow-origin']).toBe('https://portal.example');
         expect((await https(request(app).get('/api/x'))).status).toBe(200);
     });
+    // A browser asks first (OPTIONS) before it sends a request with a session.
+    const ask = (app, origin) => https(request(app).options('/api/x')).set('Origin', origin)
+        .set('Access-Control-Request-Method', 'POST').set('Access-Control-Request-Headers', 'authorization,content-type');
+    test('a browser that asks first from another address gets a plain refusal, and no error is logged', async () => {
+        const { app, reached } = server();
+        const error = jest.spyOn(require('../src/config/logger'), 'error');
+        lines.length = 0;
+        const res = await ask(app, 'https://other.example');
+        expect(res.status).toBe(403);
+        expect(res.body).toEqual({ success: false, code: 'ORIGIN_NOT_ALLOWED', message: expect.any(String) });
+        expect(res.headers['access-control-allow-origin']).toBeUndefined();
+        expect(error).not.toHaveBeenCalled();
+        expect(lines).toHaveLength(1);
+        expect(reached).not.toHaveBeenCalled();
+    });
+    test('a browser that asks first from our own page is let through, session and all', async () => {
+        const { app } = server();
+        const res = await ask(app, 'https://portal.example');
+        expect(res.status).toBe(204);
+        expect(res.headers['access-control-allow-origin']).toBe('https://portal.example');
+        expect(res.headers['access-control-allow-credentials']).toBe('true');
+        expect(res.headers['access-control-allow-methods']).toContain('POST');
+        expect(res.headers['access-control-allow-headers']).toBe('authorization,content-type');
+    });
 });

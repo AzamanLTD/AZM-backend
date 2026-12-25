@@ -17,6 +17,7 @@ const morgan = require('morgan');
 const path = require('path');
 const logger = require('../config/logger');
 const isClientReport = require('../observability/clientReport');
+const plainAddress = require('../observability/plainAddress');
 const { replyErrorGuard } = require('./replyErrorGuard');
 
 /**
@@ -43,8 +44,9 @@ function configureMiddleware(app, { IS_PRODUCTION }) {
   // "combined" format + request id. Skipped under NODE_ENV=test to keep test
   // output clean.
   morgan.token('req-id', (req) => req.id || '-');
+  morgan.token('address', (req) => plainAddress(req.originalUrl || req.url));
   if (process.env.NODE_ENV !== 'test') {
-    app.use(morgan(':remote-addr :method :url :status :response-time ms - :req-id', { skip: isClientReport }));
+    app.use(morgan(':remote-addr :method :address :status :response-time ms - :req-id', { skip: isClientReport }));
   }
 
   // ── HIGH-1: Security Headers ─────────────────────────────────────────────
@@ -119,7 +121,7 @@ function configureMiddleware(app, { IS_PRODUCTION }) {
   // ── Request Logging (non-production or LOG_REQUESTS=true) ────────────────
   if (!IS_PRODUCTION || process.env.LOG_REQUESTS === 'true') {
     app.use((req, res, next) => {
-      if (!isClientReport(req)) logger.debug({ method: req.method, url: req.url }, 'Request');
+      if (!isClientReport(req)) logger.debug({ method: req.method, url: plainAddress(req.url) }, 'Request');
       next();
     });
   }

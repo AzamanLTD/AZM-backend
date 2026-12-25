@@ -11,6 +11,7 @@ const { joinGroupRoom } = require('../src/sockets/groupRoom');
 const { markGroupRead } = require('./groupReadCursorService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 const { addTeamBadges } = require('./teamBadgeService');
+const { previewFor } = require('./messagePreview');
 
 class GroupChatSocketService {
   constructor(io, prisma) {
@@ -139,7 +140,7 @@ class GroupChatSocketService {
             mediaMimeType: mediaMimeType || null, mediaSize: mediaSize || null,
             mediaDuration: mediaDuration || null,
             mediaWaveformPeaks: mediaWaveformPeaks || null,
-            linkPreview: linkPreview ? linkPreview : null,
+            linkPreview: await previewFor(this.prisma, { type: checked.type, content, mediaUrl, linkPreview }),
             ...(mediaDims ? { metadata: withMediaDimensions(null, mediaDims) } : {}),
             stickerAssetPath: stickerAssetPath || null,
             stickerIsAnimated: stickerIsAnimated === true ? true : null,

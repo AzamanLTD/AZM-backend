@@ -28,6 +28,8 @@ const { CannotContactError, assertCanContact, hiddenUserIds } = require('./userB
 const { addTeamBadges } = require('./teamBadgeService');
 const { THING, assertName } = require('./names/nameGuard');
 const { assertMayAddToGroup } = require('./privacyChoices');
+const { isOurMedia, REFUSED: OUTSIDE } = require('./ourMedia');
+const { previewFor } = require('./messagePreview');
 
 const MAX_GROUP_MEMBERS = 256;
 const MAX_GROUP_ADMINS = 2; // the brief: "1 or 2 Admins"
@@ -48,11 +50,14 @@ function cleanName(raw) {
     return name;
 }
 
-function cleanPicture(raw) {
+// `stored` is the picture the group has now: sent back unchanged, it stays.
+function cleanPicture(raw, stored = null) {
     if (!raw) return null;
+    if (raw === stored) return raw;
     if (typeof raw !== 'string' || raw.length > 2048 || !/^https:\/\//i.test(raw)) {
         throw invalid('Choose another picture for the group.');
     }
+    if (!isOurMedia(raw)) throw invalid(OUTSIDE.message);
     return raw;
 }
 
@@ -196,7 +201,10 @@ class GroupChatService {
         if (patch.description !== undefined) {
             data.description = patch.description ? String(patch.description).slice(0, 280) : null;
         }
-        if (patch.avatarUrl !== undefined) data.avatarUrl = cleanPicture(patch.avatarUrl);
+        if (patch.avatarUrl !== undefined) {
+            const now = patch.avatarUrl && await this.prisma.groupChat.findUnique({ where: { id: groupId }, select: { avatarUrl: true } });
+            data.avatarUrl = cleanPicture(patch.avatarUrl, now?.avatarUrl);
+        }
 
         const group = await this.prisma.groupChat.update({ where: { id: groupId }, data });
         if (data.name !== undefined) {
@@ -434,7 +442,9 @@ class GroupChatService {
             data.mediaSize = media.size;
             data.mediaDuration = media.duration;
             data.mediaWaveformPeaks = media.waveformPeaks;
-            data.linkPreview = media.linkPreview;
+            data.linkPreview = await previewFor(this.prisma, {
+                type: checked.type, content, mediaUrl: media.url, linkPreview: media.linkPreview,
+            }) ?? undefined;
             const dims = readMediaDimensions(media.width, media.height);
             if (dims) data.metadata = withMediaDimensions(null, dims);
         }

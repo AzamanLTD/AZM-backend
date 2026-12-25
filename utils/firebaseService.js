@@ -124,6 +124,9 @@ function initializeFirebase() {
 // Boot behavior preserved: initialize once at module load, fail-safe.
 initializeFirebase();
 
+// What the push service answers for an address no phone uses any more.
+const GONE = new Set(['messaging/registration-token-not-registered', 'messaging/invalid-registration-token']);
+
 /**
  * Send a Push Notification to a specific device
  * @param {string} fcmToken - The user's device token from Flutter
@@ -159,11 +162,15 @@ const sendPushNotification = async (fcmToken, title, body, data = {}) => {
         return response;
     } catch (error) {
         // A token the phone no longer uses is an answer about that phone, not a push outage.
-        if (error?.code === 'messaging/registration-token-not-registered') providerActivity.succeeded('push');
-        else providerActivity.failed('push', error);
+        if (GONE.has(error?.code)) {
+            providerActivity.succeeded('push');
+            // The app was removed from that phone, or its address was replaced.
+            await require('../services/pushTokens').dropDeadToken(require('../prisma/client'), fcmToken);
+            logger.info({ code: error.code }, '[push] an address that is gone was removed');
+            return;
+        }
+        providerActivity.failed('push', error);
         logger.error({ err: error }, '❌ Error sending notification');
-        // Tip: If error is 'registration-token-not-registered', the user uninstalled the app.
-        // You could add logic here to delete the bad token from your DB.
     }
 };
 

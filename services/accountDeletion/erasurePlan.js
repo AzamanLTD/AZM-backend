@@ -444,7 +444,7 @@ function userStatement(ref, now) {
         tokenVersion: { increment: 1 },
         googleId: null, appleId: null, influencerCode: null,
         twoFactorSecret: null, isTwoFactorEnabled: false, pinHash: null,
-        failedLoginAttempts: 0, lockedUntil: null, fcmToken: null,
+        failedLoginAttempts: 0, lockedUntil: null, fcmToken: null, fcmSession: null,
         profilePictureUrl: null, displayName: null, bio: null,
         phoneNumber: null, phoneVerified: false, phoneHash: null, country: null,
         legalName: null, idType: null, idNumber: null, idImageFront: null, idImageBack: null,

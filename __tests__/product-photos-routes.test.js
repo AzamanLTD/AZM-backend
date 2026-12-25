@@ -22,13 +22,15 @@ jest.mock('../services/cloudinaryService', () => ({
     uploadToCloudinary: jest.fn(async (file, folder) => ({ url: `https://res.cloudinary.com/demo/${folder}/${file.originalname}` })),
     deleteFromCloudinary: jest.fn(),
     IS_CONFIGURED: true,
+    canKeepPrivately: () => true,
+    storePrivately: jest.fn(async (_bytes, { resourceType }) => ({ resourceType, format: 'gif' })),
 }));
 
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const request = require('supertest');
 const logger = require('../src/config/logger');
-const { uploadToCloudinary } = require('../services/cloudinaryService');
+const { uploadToCloudinary, storePrivately } = require('../services/cloudinaryService');
 const registry = require('../src/routes/index');
 const chatUploads = require('../routes/chatUploadRoutesExtended');
 
@@ -242,13 +244,21 @@ describe('POST /api/business/upload/image: rights before the file', () => {
         const cases = [
             { as: OWNER, folder: 'products', expected: 'business/products' },
             { as: CUSTOMER, folder: 'logos', expected: 'business/logos' },
-            { as: CUSTOMER, folder: 'kyb', expected: 'business/kyb' },
         ];
         for (const { as, folder, expected } of cases) {
             const res = await upload(app, { as, folder, file: GIF, name: 'logo.gif', type: 'image/gif' });
             expect([folder, res.status, res.body.mimeType]).toEqual([folder, 200, 'image/gif']);
             expect(uploadToCloudinary).toHaveBeenLastCalledWith(expect.objectContaining({ mimetype: 'image/gif' }), expected);
         }
+        // A paper no longer goes to the public pictures: it is read, cleaned and
+        // kept privately, and the answer is its name, not an address.
+        uploadToCloudinary.mockClear();
+        const real = await require('sharp')({ create: { width: 4, height: 4, channels: 3, background: '#336699' } }).gif().toBuffer();
+        const paper = await upload(app, { as: CUSTOMER, folder: 'kyb', file: real, name: 'paper.gif', type: 'image/gif' });
+        expect([paper.status, paper.body.mimeType]).toEqual([200, 'image/gif']);
+        expect(paper.body.url).toMatch(new RegExp(`^paper:image:gif:azaman/private/${CUSTOMER}/`));
+        expect(storePrivately).toHaveBeenCalledTimes(1);
+        expect(uploadToCloudinary).not.toHaveBeenCalled();
     });
 
     test('an SVG is refused with 415 and never sent to Cloudinary, whatever the folder', async () => {

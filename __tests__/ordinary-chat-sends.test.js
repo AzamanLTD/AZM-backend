@@ -153,8 +153,10 @@ describe.each(RICH_PATHS)('%s keeps what people attach', (_name, send) => {
     });
 
     test('a shared marketplace link keeps its address and preview', async () => {
-        const link = 'https://azaman.example/shop/p/1';
-        const linkPreview = { url: link, title: 'Kente bag', price: '120.00' };
+        const link = 'https://azaman.tech/business/BIZ-1?product=p1';
+        // The app's own card is kept for our own pages, with only the fields a
+        // card has; for any other link the server makes it (link-cards.test.js).
+        const linkPreview = { url: link, title: 'Kente bag', description: 'GHS 120.00', image: null, favicon: null, siteName: 'Azaman', status: 'OK' };
         const r = await send({ type: 'LINK', content: link, mediaUrl: link, mediaType: 'LINK', linkPreview });
         expect(r.created[0].messageType || r.created[0].type).toBe('LINK');
         expect(r.created[0]).toEqual(expect.objectContaining({ content: link, mediaUrl: link, linkPreview }));

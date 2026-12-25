@@ -30,6 +30,7 @@ const logger = require('../../src/config/logger');
 const crypto = require('crypto');
 const { hashPhone } = require('./phoneHash');
 const { isBlockedBetween, hiddenUserIds } = require('../userBlockService');
+const { takeAllowance } = require('../dailyAllowance');
 const { teamBadgeOf, teamBadgesFor } = require('../teamBadgeService');
 
 const AZAMAN_ID_RE = /^AZM-\d{9}$/;
@@ -181,6 +182,14 @@ class IdentityService {
    */
   async findVisibleByHashes(callerId, hashes) {
     if (hashes.length === 0) return [];
+    if (hashes.length > MAX_DISCOVER_PHONES) {
+      throw new IdentityError('DISCOVERY_TOO_MANY', `At most ${MAX_DISCOVER_PHONES} numbers per request.`, 400);
+    }
+    // Counted for the account, not the network address: one address in Ghana
+    // is many people, and one person can have many addresses.
+    if (callerId != null && !(await takeAllowance('phoneNumbers', callerId, hashes.length))) {
+      throw new IdentityError('DISCOVERY_DAY_LIMIT', 'You have looked up many numbers today. Try again tomorrow.', 429);
+    }
     const found = await this.prisma.user.findMany({
       where: {
         phoneHash: { in: hashes },

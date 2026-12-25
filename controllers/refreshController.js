@@ -27,6 +27,7 @@ const {
     rotateRefreshToken,
     revokeRefreshToken,
 } = require('../services/authTokenService');
+const { signedOut } = require('../services/pushTokens');
 const { recordDailyLogin } = require('../services/loginStreakService');
 
 exports.refresh = async (req, res) => {
@@ -105,6 +106,8 @@ exports.logout = async (req, res) => {
     try {
         if (refreshToken && typeof refreshToken === 'string') {
             await revokeRefreshToken(prisma, refreshToken);
+            // This phone gets no more of this person's notices.
+            await signedOut(prisma, refreshToken);
         }
         return res.status(200).json({ success: true, message: 'Logged out.' });
     } catch (e) {
