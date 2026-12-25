@@ -120,7 +120,7 @@ const SECTIONS = Object.freeze([
         with: { sender: PERSON, recipient: PERSON, businessProfile: BUSINESS },
     }),
     list('supportConversations', 'SupportConversation', mine('userId'), 'number kind topic status createdAt', {
-        whenPresent: true, with: { messages: only('from text imageUrl createdAt') },
+        whenPresent: true, with: { messages: { ...only('from text imageUrl createdAt'), where: { from: { not: 'NOTE' } } } }, // staff notes stay out
     }),
     list('groups', 'GroupMember', mine('userId'), 'role joinedAt removedAt', { with: { group: only('name description createdAt') } }),
     list('groupJoinRequests', 'GroupJoinRequest', either('proposerId', 'targetUserId'), 'status decidedAt createdAt', {

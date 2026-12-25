@@ -12,12 +12,13 @@ const logger = require('../src/config/logger');
 async function downloadInvoicePdf(req, res) {
   const { id } = req.params;
   const prisma = req.app.get('prisma');
-  const userId = req.user.id;
 
   try {
-    // Load invoice with all relations — ensure the caller owns the business
+    // Only an invoice of the business this caller acts for (requirePermission
+    // set it): the owner, or staff who may read invoices.
+    if (!req.businessProfileId) return res.status(404).json({ success: false, message: 'Invoice not found' });
     const invoice = await prisma.businessInvoice.findFirst({
-      where: { id, businessProfile: { userId } },
+      where: { id, businessProfileId: req.businessProfileId },
       include: {
         lineItems: true,
         taxLines: true,
@@ -25,10 +26,10 @@ async function downloadInvoicePdf(req, res) {
           select: { id: true, businessName: true, isTesting: true, category: true, logoUrl: true },
         },
         customer: {
-          select: { id: true, displayName: true, email: true, walletAddress: true },
+          select: { id: true, displayName: true, email: true },
         },
         location: {
-          select: { name: true, address: true, city: true, phone: true },
+          select: { label: true, address: true, city: true, phoneNumber: true },
         },
       },
     });
@@ -52,7 +53,7 @@ async function downloadInvoicePdf(req, res) {
     doc.fontSize(10).font('Helvetica').fillColor('#6b7280');
     if (invoice.location?.address) doc.text(invoice.location.address, 50, 82);
     if (invoice.location?.city) doc.text(invoice.location.city, 50, 96);
-    if (invoice.location?.phone) doc.text(invoice.location.phone, 50, 110);
+    if (invoice.location?.phoneNumber) doc.text(invoice.location.phoneNumber, 50, 110);
 
     // INVOICE label (right)
     doc.fontSize(28).font('Helvetica-Bold').fillColor(accentColor).text('INVOICE', 400, 50, { align: 'right', width: 150 });
@@ -91,7 +92,12 @@ async function downloadInvoicePdf(req, res) {
     let y = tableTop + 28;
     doc.font('Helvetica').fillColor('#111827');
 
-    const fmtUsdc = (val) => parseFloat(val.toString()).toFixed(2);
+    // A cedi invoice keeps its money in the *Ghs columns, with the USDC ones at
+    // zero. The PDF's built-in font has no cedi sign, so the code is written.
+    const isCedi = invoice.currency === 'GHS';
+    const fmt = (val) => (val === null || val === undefined ? '—'
+      : Number(val).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+    const pick = (record, usdcField, ghsField) => record[isCedi ? ghsField : usdcField];
 
     for (const item of invoice.lineItems) {
       // Row separator
@@ -99,8 +105,8 @@ async function downloadInvoicePdf(req, res) {
 
       doc.fontSize(10).text(item.description, 60, y, { width: 270 });
       doc.text(item.quantity.toString(), 340, y, { width: 50, align: 'right' });
-      doc.text(fmtUsdc(item.unitPrice), 400, y, { width: 70, align: 'right' });
-      doc.text(fmtUsdc(item.lineTotal), 480, y, { width: 60, align: 'right' });
+      doc.text(fmt(pick(item, 'unitPrice', 'unitPriceGhs')), 400, y, { width: 70, align: 'right' });
+      doc.text(fmt(pick(item, 'lineTotal', 'lineTotalGhs')), 480, y, { width: 60, align: 'right' });
       y += 22;
     }
 
@@ -109,25 +115,25 @@ async function downloadInvoicePdf(req, res) {
 
     // ── TOTALS ──────────────────────────────────────────────────────────────
     y += 16;
-    const subtotal = parseFloat(invoice.subtotalUsdc.toString());
-    const taxTotal = parseFloat(invoice.taxTotalUsdc.toString());
-    const grandTotal = parseFloat(invoice.billTotalUsdc.toString());
+    const subtotal = pick(invoice, 'subtotalUsdc', 'subtotalGhs');
+    const taxTotal = pick(invoice, 'taxTotalUsdc', 'taxTotalGhs');
+    const grandTotal = pick(invoice, 'billTotalUsdc', 'billTotalGhs');
 
     doc.fontSize(10).font('Helvetica').fillColor('#6b7280');
     doc.text('Subtotal', 400, y, { width: 60, align: 'right' });
-    doc.fillColor('#111827').text(fmtUsdc(subtotal), 480, y, { width: 60, align: 'right' });
+    doc.fillColor('#111827').text(fmt(subtotal), 480, y, { width: 60, align: 'right' });
 
     // Tax lines
     y += 18;
     if (invoice.taxLines.length > 0) {
       for (const tax of invoice.taxLines) {
         doc.fillColor('#6b7280').text(tax.name, 400, y, { width: 60, align: 'right' });
-        doc.fillColor('#111827').text(fmtUsdc(tax.computedAmount), 480, y, { width: 60, align: 'right' });
+        doc.fillColor('#111827').text(fmt(pick(tax, 'computedAmount', 'computedAmountGhs')), 480, y, { width: 60, align: 'right' });
         y += 16;
       }
-    } else if (taxTotal > 0) {
+    } else if (Number(taxTotal) > 0) {
       doc.fillColor('#6b7280').text('Tax', 400, y, { width: 60, align: 'right' });
-      doc.fillColor('#111827').text(fmtUsdc(taxTotal), 480, y, { width: 60, align: 'right' });
+      doc.fillColor('#111827').text(fmt(taxTotal), 480, y, { width: 60, align: 'right' });
       y += 16;
     }
 
@@ -136,8 +142,8 @@ async function downloadInvoicePdf(req, res) {
     doc.lineWidth(1.5);
     y += 8;
     doc.fontSize(13).font('Helvetica-Bold').fillColor(accentColor);
-    doc.text('TOTAL', 400, y, { width: 60, align: 'right' });
-    doc.fillColor('#111827').text(`${fmtUsdc(grandTotal)} USDC`, 480, y, { width: 70, align: 'right' });
+    doc.text('TOTAL', 330, y, { width: 60, align: 'right' });
+    doc.fillColor('#111827').text(isCedi ? `GHS ${fmt(grandTotal)}` : `${fmt(grandTotal)} USDC`, 400, y, { width: 150, align: 'right' });
 
     // ── STATUS BADGE ────────────────────────────────────────────────────────
     y += 30;
@@ -145,7 +151,7 @@ async function downloadInvoicePdf(req, res) {
       DRAFT: '#6b7280',
       SENT: '#3b82f6',
       PAID: '#22c55e',
-      VOID: '#ef4444',
+      VOIDED: '#ef4444',
     };
     const statusColor = statusColors[invoice.status] || '#6b7280';
     doc.roundedRect(50, y, 120, 22, 4).fill(statusColor);

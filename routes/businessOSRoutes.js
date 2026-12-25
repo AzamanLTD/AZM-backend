@@ -11,6 +11,7 @@ const logger = require('../src/config/logger');
 const { downloadInvoicePdf } = require('../controllers/invoiceController');
 const { Prisma } = require('@prisma/client'); // r39 exact-decimal aggregation
 const { isTillOrder } = require('../src/lib/tillOrder');
+const { newBillNumber } = require('../services/billNumber');
 const express = require('express');
 const router = express.Router();
 
@@ -66,6 +67,7 @@ const stockReservations = require('../services/businessOS/stockReservationServic
 const hotelStaff = require('../services/hotelStaffService');
 const { audit } = require('../utils/audit');
 const { withOwnStars } = require('../services/messageStarService');
+const { withReadMarks } = require('../services/privacyChoices');
 async function getBusinessProfileId(req) {
     if (!req.user?.id) throw new Error('Authentication required.');
     const prisma = getPrisma(req);
@@ -3806,9 +3808,7 @@ router.post('/invoices/process-recurring', requirePermission('invoices.manage'),
 
     const created = [];
     for (const template of dueTemplates) {
-        const dateStr = now.toISOString().slice(2, 10).replace(/-/g, '');
-        const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
-        const newRef = `INV-${dateStr}-${rand}`;
+        const newRef = await newBillNumber((ref) => prisma.businessInvoice.findUnique({ where: { invoiceRef: ref } }), { now });
 
         // The copy carries the template's money as it is stored. A tax line
         // is { name, type, value, computedAmount(, computedAmountGhs) }: the
@@ -4789,7 +4789,9 @@ router.get('/messages/:conversationId', wrap(async (req, res) => {
         take: 100,
     });
 
-    res.json({ success: true, messages: await withOwnStars(prisma, 'trade', req.user.id, messages) });
+    const other = bizConv.participantAId === req.user.id ? bizConv.participantBId : bizConv.participantAId;
+    const own = await withOwnStars(prisma, 'trade', req.user.id, messages);
+    res.json({ success: true, messages: await withReadMarks(prisma, req.user.id, other, own) });
 }));
 
 // POST /api/business-os/messages/:conversationId/send — send a message

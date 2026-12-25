@@ -18,6 +18,7 @@ const ledger = require('./ledgerService');
 // 8dp storage quantization). The legacy float/6dp invoiceMath path is
 // retired from this financial rail.
 const { computeLineItemsExact, computeTaxLinesExact, parseExactDecimal, quantize8 } = require('../utils/exactInvoiceMath');
+const { newBillNumber } = require('./billNumber');
 const { emitWebhookEvent } = require('./webhookEmitter');
 
 // r39/P0 — strict exact-decimal parse for client-supplied payment money.
@@ -33,16 +34,6 @@ const _parseMoneyStrict = (value, label) => {
   } catch (e) {
     throw new Error(`${label} must be a finite non-negative exact decimal (<= 8 decimals, no exponent, no padding).`);
   }
-};
-
-// Generates: INV-YYMMDD-XXXX (e.g. INV-260620-A3F2)
-const _invoiceRef = () => {
-  const d = new Date();
-  const yy = String(d.getFullYear()).slice(2);
-  const mm = String(d.getMonth()+1).padStart(2,"0");
-  const dd = String(d.getDate()).padStart(2,"0");
-  const rand = Math.random().toString(36).slice(2,6).toUpperCase();
-  return `INV-${yy}${mm}${dd}-${rand}`;
 };
 
 const createInvoice = async (prisma, {
@@ -111,13 +102,7 @@ const createInvoice = async (prisma, {
   });
   if (!customer) throw new Error('Customer not found.');
 
-  let invoiceRef = null;
-  for (let i = 0; i < 5; i++) {
-    const candidate = _invoiceRef();
-    const clash = await prisma.businessInvoice.findUnique({ where: { invoiceRef: candidate } });
-    if (!clash) { invoiceRef = candidate; break; }
-  }
-  if (!invoiceRef) throw new Error('Could not generate invoice reference. Retry.');
+  const invoiceRef = await newBillNumber((ref) => prisma.businessInvoice.findUnique({ where: { invoiceRef: ref } }));
 
   const invoice = await prisma.businessInvoice.create({
     data: {
@@ -433,19 +418,29 @@ const payInvoice = async (prisma, {
   }
 };
 
+// The shop as an invoice names it, with its own colour (null when it has none)
+// as services/transitSearchService.js sends an operator's.
+const SHOP_COLOURS = { brandAccentColor: true, adAccentColor: true };
+const withShopColour = (invoice) => {
+  if (!invoice?.businessProfile) return invoice;
+  const { brandAccentColor, adAccentColor, ...shop } = invoice.businessProfile;
+  return { ...invoice, businessProfile: { ...shop, accentColor: brandAccentColor || adAccentColor || null } };
+};
+
 const getInvoice = async (prisma, { invoiceId }) => {
-  return prisma.businessInvoice.findUnique({
+  const invoice = await prisma.businessInvoice.findUnique({
     where: { id: invoiceId },
     include: {
       lineItems: true,
       taxLines: true,
       review: true,
       customer: { select: { id: true, username: true, profilePictureUrl: true } },
-      businessProfile: { select: { id: true, bizId: true, businessName: true, isTesting: true, logoUrl: true } },
+      businessProfile: { select: { id: true, bizId: true, businessName: true, isTesting: true, logoUrl: true, ...SHOP_COLOURS } },
       location: { select: { id: true, label: true, address: true } },
       table: { select: { id: true, label: true } },
     },
   });
+  return withShopColour(invoice);
 };
 
 const listInvoicesForBusiness = async (prisma, { businessProfileId, status, limit, cursor }) => {
@@ -474,14 +469,14 @@ const listInvoicesForCustomer = async (prisma, { customerId, status, limit, curs
     orderBy: { createdAt: 'desc' },
     include: {
       lineItems: true, taxLines: true,
-      businessProfile: { select: { bizId: true, businessName: true, isTesting: true, logoUrl: true } },
+      businessProfile: { select: { bizId: true, businessName: true, isTesting: true, logoUrl: true, ...SHOP_COLOURS } },
       location: { select: { label: true, address: true } },
       table: { select: { label: true } },
     },
     ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
   });
   const hasMore = invoices.length > take;
-  return { invoices: invoices.slice(0, take), hasMore, nextCursor: hasMore ? invoices[take-1].id : null };
+  return { invoices: invoices.slice(0, take).map(withShopColour), hasMore, nextCursor: hasMore ? invoices[take-1].id : null };
 };
 
 const lookupCustomerByAzamanId = async (prisma, { azamanId }) => {

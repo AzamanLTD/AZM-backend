@@ -32,6 +32,7 @@ const { protectActive } = require('../middleware/banGuardMiddleware');
 const { carriesSticker, STICKER_REFUSAL } = require('../services/ordinaryChatMessage');
 const { ConversationMoneyService } = require('../services/conversationMoneyService');
 const userBlocks = require('../services/userBlockService');
+const { withReadMarks } = require('../services/privacyChoices');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
 const { addTeamBadges } = require('../services/teamBadgeService');
 const { requireKyc } = require('../middleware/requireKyc');
@@ -154,10 +155,12 @@ router.get('/:conversationId/messages', protect, async (req, res) => {
             where: { messageId: { in: messages.map(m => m.id) } },
         });
         const ticketByMessage = new Map(tickets.map(t => [t.messageId, t]));
+        const others = check.conv.participants.filter(p => p.id !== userId);
+        const visible = others.length === 1 ? await withReadMarks(prisma, userId, others[0].id, messages) : messages;
 
         res.json({
             success: true,
-            data: messages.map(m => _formatMessage(m, ticketByMessage.get(m.id))),
+            data: visible.map(m => _formatMessage(m, ticketByMessage.get(m.id))),
             pagination: { page, limit, total, pages: Math.ceil(total / limit) }
         });
     } catch (err) {

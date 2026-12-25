@@ -157,6 +157,9 @@ router.get('/invoices/:invoiceId',         protect,                invoiceCtrl.g
 router.post('/invoices/:invoiceId/send',   protect, protectActive, invoiceCtrl.sendInvoice);
 router.post('/invoices/:invoiceId/email',  protect, protectActive, invoiceCtrl.emailInvoice);
 router.post('/invoices/:invoiceId/void',   protect, protectActive, invoiceCtrl.voidInvoice);
+// The shop records a payment made to it directly (cash, MoMo, bank); no money moves.
+router.post('/invoices/:invoiceId/mark-paid', protect, protectActive, invoiceCtrl.markInvoicePaid);
+router.post('/invoices/:invoiceId/undo-paid', protect, protectActive, invoiceCtrl.undoInvoicePaid);
 router.post('/invoices/:invoiceId/pay',    protect, protectActive, requireKyc('pay'), invoiceCtrl.payInvoice);
 
 // ── REVIEW ROUTES ─────────────────────────────────────────────────────────────

@@ -16,6 +16,7 @@
 const logger = require('../src/config/logger');
 const { ownTrade } = require('../services/dataExport/dataPlan');
 const { readAccount, writeDataFile } = require('../services/dataExport/dataFile');
+const { supportDataOf } = require('../services/support/dataExport');
 
 // A payer's phone number may be somebody else's, and the raw notes of a payment
 // can name them.
@@ -99,6 +100,7 @@ exports.exportUserData = async (req, res) => {
             escrowLocks,
             feedback,
             badges,
+            support,
         ] = await Promise.all([
             // Active + revoked sessions
             prisma.refreshToken.findMany({
@@ -177,6 +179,9 @@ exports.exportUserData = async (req, res) => {
                 select: { id: true, name: true, description: true, tier: true, xpAwarded: true, unlockedAt: true },
             }),
 
+            // What they wrote to Azaman and the answers
+            supportDataOf(prisma, userId, limit),
+
             // Account-level snapshot (no separate dailyLogin table; streak is on User)
             // Return null if the model doesn't exist — avoids 500 on fresh DBs.
             null,
@@ -197,6 +202,7 @@ exports.exportUserData = async (req, res) => {
             escrowLocks,
             feedbackGiven: feedback,
             badges,
+            support,
             loginStreak: user.loginStreak,
             lastLoginAt: user.lastLoginAt,
             summary: {

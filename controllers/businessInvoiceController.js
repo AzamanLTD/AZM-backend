@@ -9,11 +9,12 @@
 // =============================================================================
 'use strict';
 const logger = require('../src/config/logger');
-const { cediTextFor } = require('../services/merchantCediText');
+const { cediTextFor, billText } = require('../services/merchantCediText');
 const invoiceSvc = require('../services/businessInvoiceService');
 const invoiceCreationBoundary = require('../services/businessInvoiceCreationBoundary');
 const reviewSvc  = require('../services/businessReviewService');
 const emailSvc   = require('../services/emailService');
+const outsidePayment = require('../services/invoiceOutsidePaymentService');
 
 // The business the caller acts for (services/businessActor): the owner, or
 // staff with invoices.view (read), invoices.manage (create, send, email,
@@ -135,11 +136,17 @@ exports.getInvoice = async (req, res) => {
     // Authorize: the customer, or the business (owner or staff with an
     // invoice right).
     if (invoice.customerId !== req.user.id) {
-      const { resolveBusinessActor } = require('../services/businessActor');
+      const { resolveBusinessActor, hasPermission } = require('../services/businessActor');
       const actor = await resolveBusinessActor(prisma, req, { anyOf: INVOICE_READ });
       if (!actor || actor.businessProfileId !== invoice.businessProfileId) {
         return res.status(403).json({ success: false, message: 'Not authorized.' });
       }
+      // What the shop may record about a payment made to it directly. Never
+      // sent to the customer: the note is the shop's own.
+      const paidOutside = await outsidePayment.describeForShop(prisma, invoice, {
+        mayManage: hasPermission(actor.permissions, INVOICE_WORK),
+      });
+      return res.json({ success: true, invoice, outsidePayment: paidOutside });
     }
     return res.json({ success: true, invoice });
   } catch (err) { return _err(res, err); }
@@ -154,6 +161,8 @@ exports.sendInvoice = async (req, res) => {
     const invoice = await invoiceSvc.sendInvoice(prisma, {
       invoiceId: req.params.invoiceId, businessProfileId: profile.id,
     });
+    const isCedi = invoice.currency === 'GHS';
+    const total = billText(invoice);
     // Fire-and-forget notifications AFTER transaction commits
     setImmediate(() => {
       try {
@@ -162,7 +171,7 @@ exports.sendInvoice = async (req, res) => {
           notificationService.sendNotification({
             userId: invoice.customerId,
             title: '🧾 New Bill',
-            body: `${profile.businessName} sent you a bill for ${Number(invoice.billTotalUsdc).toFixed(2)} USDC`,
+            body: total ? `${profile.businessName} sent you a bill for ${total}` : `${profile.businessName} sent you a bill`,
             category: 'GENERAL',
             actionPayload: { action: 'OPEN_INVOICE', invoiceId: invoice.id, route: `/bills/${invoice.id}` },
           });
@@ -171,7 +180,9 @@ exports.sendInvoice = async (req, res) => {
           invoiceId: invoice.id,
           invoiceRef: invoice.invoiceRef,
           businessName: profile.businessName,
-          billTotalUsdc: Number(invoice.billTotalUsdc),
+          currency: isCedi ? 'GHS' : 'USDC',
+          billTotalGhs: isCedi && invoice.billTotalGhs != null ? Number(invoice.billTotalGhs).toFixed(2) : null,
+          billTotalUsdc: isCedi ? null : Number(invoice.billTotalUsdc),
         });
       } catch (e) { logger.error({ err: e }, '[invoice/send] notification error'); }
     });
@@ -209,7 +220,8 @@ exports.emailInvoice = async (req, res) => {
       businessName: profile.businessName,
       customerName: customer?.displayName || customer?.username || 'there',
       invoiceRef: invoice.invoiceRef,
-      billTotal: invoice.billTotalUsdc,
+      currency: invoice.currency,
+      billTotal: invoice.currency === 'GHS' ? invoice.billTotalGhs : invoice.billTotalUsdc,
       lineItems: invoice.lineItems,
       dueDate: invoice.dueDate,
       invoiceUrl,
@@ -249,6 +261,83 @@ exports.voidInvoice = async (req, res) => {
     });
     return res.json({ success: true, invoice });
   } catch (err) { return _err(res, err); }
+};
+
+const _refuse = (res, err) => {
+  if (!err.status) {
+    logger.error({ err }, '[invoice/outside-payment]');
+    return res.status(500).json({ success: false, message: 'This could not be saved. Try again.' });
+  }
+  return res.status(err.status).json({ success: false, ...(err.code ? { code: err.code } : {}), message: err.message });
+};
+const _actorOf = (req) => ({ id: req.user.id, name: req.user.username || null, ip: req.ip });
+const METHOD_WORDS = Object.freeze({ CASH: 'in cash', MOMO: 'by MoMo', BANK: 'by bank transfer' });
+
+// The customer is told, and every open page of theirs and the shop's reloads.
+// `invoice_paid` and `invoice_received` are the two events released apps listen
+// to: the second means "there is an invoice to pay", which is true again after
+// an undo. No amount is ever sent as USDC.
+const _announceOutsidePayment = (req, { profile, invoice, undone }) => setImmediate(() => {
+  try {
+    const total = billText(invoice);
+    const how = METHOD_WORDS[invoice.paymentMethod];
+    const notificationService = req.app.get('notificationService');
+    if (notificationService) {
+      Promise.resolve(notificationService.sendNotification({
+        userId: invoice.customerId,
+        title: undone ? 'Invoice open again' : 'Invoice paid',
+        body: undone
+          ? `${profile.businessName} marked your invoice ${invoice.invoiceRef} as not paid. ${total} is still to pay.`
+          : `${profile.businessName} marked your invoice ${invoice.invoiceRef} as paid: ${total} ${how}.`,
+        category: 'GENERAL',
+        actionPayload: { action: 'OPEN_INVOICE', invoiceId: invoice.id, route: `/bills/${invoice.id}` },
+      })).catch((err) => logger.error({ err }, '[invoice/outside-payment] notification error'));
+    }
+    const io = req.app.get('socketio');
+    if (!io) return;
+    const facts = {
+      invoiceId: invoice.id, invoiceRef: invoice.invoiceRef, businessName: profile.businessName,
+      status: invoice.status, currency: 'GHS', billTotalGhs: Number(invoice.billTotalGhs).toFixed(2),
+      recordedByShop: true,
+    };
+    const rooms = [...new Set([invoice.customerId, profile.userId])].map((id) => `user_${id}`);
+    if (undone) {
+      for (const room of rooms) io.to(room).emit('invoice_payment_undone', facts);
+      io.to(`user_${invoice.customerId}`).emit('invoice_received', facts);
+      return;
+    }
+    const paid = { ...facts, customerPaidGhs: facts.billTotalGhs, paymentMethod: invoice.paymentMethod, paidAt: invoice.paidAt };
+    for (const room of rooms) io.to(room).emit('invoice_paid', paid);
+  } catch (err) { logger.error({ err }, '[invoice/outside-payment] notification error'); }
+});
+
+// POST /api/business/invoices/:invoiceId/mark-paid  { method: CASH|MOMO|BANK, note? }
+// The shop records that the customer paid it directly. Azaman moves no money.
+exports.markInvoicePaid = async (req, res) => {
+  const prisma = req.app.get("prisma");
+  try {
+    const profile = await _ownedProfile(prisma, req, INVOICE_WORK);
+    const { invoice, changed } = await outsidePayment.markPaid(prisma, {
+      invoiceId: req.params.invoiceId, businessProfileId: profile.id,
+      method: req.body?.method, note: req.body?.note, actor: _actorOf(req),
+    });
+    if (changed) _announceOutsidePayment(req, { profile, invoice, undone: false });
+    return res.json({ success: true, invoice, ...(changed ? {} : { alreadyPaid: true }) });
+  } catch (err) { return _refuse(res, err); }
+};
+
+// POST /api/business/invoices/:invoiceId/undo-paid  { note? }
+exports.undoInvoicePaid = async (req, res) => {
+  const prisma = req.app.get("prisma");
+  try {
+    const profile = await _ownedProfile(prisma, req, INVOICE_WORK);
+    const { invoice, changed } = await outsidePayment.undoMarkPaid(prisma, {
+      invoiceId: req.params.invoiceId, businessProfileId: profile.id,
+      note: req.body?.note, actor: _actorOf(req),
+    });
+    if (changed) _announceOutsidePayment(req, { profile, invoice, undone: true });
+    return res.json({ success: true, invoice, ...(changed ? {} : { alreadyOpen: true }) });
+  } catch (err) { return _refuse(res, err); }
 };
 
 // POST /api/business/invoices/:invoiceId/pay  (CUSTOMER pays — auth = customer)

@@ -43,7 +43,7 @@ test('a first set that could not be saved is said, and an older client is not gi
     expect(prisma.authenticatorBackupCodes.upsert).toHaveBeenCalledTimes(1);
 });
 
-test('only sign-in accepts a backup code: every other check asks the authenticator itself', () => {
+test('only sign-in and a password reset accept a backup code: every other check asks the authenticator itself', () => {
     const uses = [];
     for (const dir of ['controllers', 'middleware', 'routes', 'services']) {
         for (const file of fs.readdirSync(path.join(__dirname, '..', dir), { recursive: true })) {
@@ -52,5 +52,5 @@ test('only sign-in accepts a backup code: every other check asks the authenticat
             if (/checkSignInCode\(|useBackupCode\(/.test(source)) uses.push(`${dir}/${String(file).replace(/\\/g, '/')}`);
         }
     }
-    expect(uses.sort()).toEqual(['controllers/authController.js', 'controllers/ssoController.js', 'services/signIn/backupCodes.js', 'services/signIn/signInCode.js']);
+    expect(uses.sort()).toEqual(['controllers/authController.js', 'controllers/ssoController.js', 'services/signIn/backupCodes.js', 'services/signIn/passwordReset.js', 'services/signIn/signInCode.js']);
 });

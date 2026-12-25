@@ -254,6 +254,8 @@ describe('the summary installed apps read', () => {
         const prisma = {
             user: { findUnique: async () => ({ id: 1 }) },
             ...Object.fromEntries(['refreshToken', 'contact', 'savingsDeposit', 'withdrawal', 'savingsGoal', 'savedMomoAccount', 'smartEscrow', 'employeeFeedback', 'vendorAchievement'].map((m) => [m, empty])),
+            supportConversation: empty,
+            supportAgent: { findUnique: async () => null },
             transactionHistory: { findMany: async () => [{ id: 't', amountGhs: 5, payerMsisdn: '0000000002', initiatedByUserId: 2, metadata: { name: 'Kofi Private' } }] },
             trade: { findMany: async () => [{ id: 9, userId: 1, vendorId: 2, vendorPaymentDetails: { number: '0000000002' }, buyerPaymentDetails: { number: 'mine' } }] },
         };

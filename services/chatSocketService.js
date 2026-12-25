@@ -6,6 +6,7 @@ const logger = require('../src/config/logger');
 const crypto = require('crypto');
 const { markGroupRead } = require('./groupReadCursorService');
 const userBlocks = require('./userBlockService');
+const privacy = require('./privacyChoices');
 const { carriesSticker, checkOrdinaryMessage, STICKER_REFUSAL } = require('./ordinaryChatMessage');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 const { teamBadgesFor, addTeamBadges } = require('./teamBadgeService');
@@ -302,6 +303,7 @@ class ChatSocketService {
           const senderId = friendship.requesterId === readerIdInt
             ? friendship.addresseeId : friendship.requesterId;
           if (!(await userBlocks.signalsAllowed(this.prisma, readerIdInt, senderId))) return;
+          if (!(await privacy.readMarksShown(this.prisma, readerIdInt, senderId))) return;
           this.io.to(`user_${senderId}`).emit('messages_read', {
             context, contextId, readerUserId: readerIdInt, status: 'read'
           });
@@ -324,7 +326,7 @@ class ChatSocketService {
           });
           if (conv) {
             const sender = conv.participants.find(p => p.id !== readerIdInt);
-            if (sender) {
+            if (sender && await privacy.readMarksShown(this.prisma, readerIdInt, sender.id)) {
               this.io.to(`user_${sender.id}`).emit('messages_read', {
                 context, contextId, readerUserId: readerIdInt, status: 'read'
               });

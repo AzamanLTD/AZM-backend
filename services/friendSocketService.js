@@ -18,6 +18,7 @@ const logger = require('../src/config/logger');
 const { pushTo, pushToUser } = require('./notificationChoices');
 const { mutedUserIds } = require('./chatPreferenceService');
 const userBlocks = require('./userBlockService');
+const privacy = require('./privacyChoices');
 const { addTeamBadges } = require('./teamBadgeService');
 const { ordinaryType, checkOrdinaryMessage } = require('./ordinaryChatMessage');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
@@ -468,7 +469,8 @@ class FriendSocketService {
                             ? friendship.addresseeId
                             : friendship.requesterId;
 
-                        if (await userBlocks.signalsAllowed(this.prisma, parsedUserId, otherUserId)) {
+                        if (await userBlocks.signalsAllowed(this.prisma, parsedUserId, otherUserId)
+                            && await privacy.readMarksShown(this.prisma, parsedUserId, otherUserId)) {
                             this.io.to(`user_${otherUserId}`).emit('friend_messages_read', {
                                 friendshipId,
                                 readBy: parsedUserId,

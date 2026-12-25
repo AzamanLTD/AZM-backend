@@ -1,5 +1,6 @@
 const logger = require('../src/config/logger');
-const { rotateRefreshToken, revokeRefreshToken } = require('../services/authTokenService');
+const { rotateRefreshToken, revokeRefreshToken, signAccessToken } = require('../services/authTokenService');
+const { SUPPORT_SCOPE, supportAccount } = require('../services/support/access');
 
 const COOKIE_NAME = 'azm_admin_refresh';
 const production = () => process.env.NODE_ENV === 'production';
@@ -27,11 +28,28 @@ function clearAdminSessionCookie(res) {
   res.clearCookie(COOKIE_NAME, cookieBase());
 }
 
+const isAdmin = (user) => String(user?.role || '').toUpperCase() === 'ADMIN';
+
+/** What a support person's session may carry, or null when they have no right. */
+async function supportSession(prisma, user) {
+  const account = await supportAccount(prisma, user?.id);
+  if (!account) return null;
+  const { id, username, displayName, role } = account;
+  return {
+    accessToken: signAccessToken(account, { scope: SUPPORT_SCOPE }),
+    user: { id, username, displayName, role, access: 'support' },
+  };
+}
+
 // Browser login bridge for the Admin Portal. The refresh credential is never
 // returned to JavaScript and is stored only in an HttpOnly cookie. Unlike the
-// generic login endpoint, this bridge is deliberately ADMIN-only.
-exports.login = async (req, res) => {
-  const authController = require('./authController');
+// generic login endpoint, this bridge is for admins and support people only.
+//
+// The password and two-step checks are the login's own, for both. A support
+// person who is not an admin gets an access token that works at the support desk
+// and nowhere else, and an answer without their balances: the desk needs none
+// of it.
+const bridge = (signIn, failure) => async (req, res) => {
   let statusCode = 200;
   let payload = null;
   let sent = false;
@@ -43,40 +61,60 @@ exports.login = async (req, res) => {
   };
 
   try {
-    await authController.login(req, internalRes);
+    await signIn(req, internalRes);
   } catch (err) {
     logger.error({ err }, '[admin-session] login bridge error');
     return res.status(500).json({ success: false, message: 'Unable to sign in.' });
   }
 
   if (!sent || statusCode < 200 || statusCode >= 300 || !payload?.success) {
-    return res.status(statusCode || 401).json(payload || { success: false, message: 'Invalid email or password' });
+    return res.status(statusCode || 401).json(payload || { success: false, message: failure });
   }
 
   if (!payload.refreshToken || !payload.accessToken) {
     return res.status(502).json({ success: false, message: 'Authentication service returned an incomplete session.' });
   }
 
-  if (String(payload.user?.role || '').toUpperCase() !== 'ADMIN') {
+  let support = null;
+  if (!isAdmin(payload.user)) {
+    const prisma = req.app?.get?.('prisma');
     try {
-      await revokeRefreshToken(req.app?.get?.('prisma'), payload.refreshToken);
+      support = await supportSession(prisma, payload.user);
     } catch (err) {
-      logger.error({ err }, '[admin-session] failed to revoke non-admin login token');
+      logger.error({ err }, '[admin-session] could not check the support right');
     }
-    return res.status(403).json({ success: false, message: 'Admin credentials required.' });
+    if (!support) {
+      try {
+        await revokeRefreshToken(prisma, payload.refreshToken);
+      } catch (err) {
+        logger.error({ err }, '[admin-session] failed to revoke non-admin login token');
+      }
+      return res.status(403).json({ success: false, message: 'Admin credentials required.' });
+    }
   }
 
   setAdminSessionCookie(res, payload.refreshToken, new Date(payload.refreshExpiresAt));
   return res.status(statusCode).json({
     success: true,
     message: payload.message || 'Login successful',
-    accessToken: payload.accessToken,
-    user: payload.user,
+    accessToken: support ? support.accessToken : payload.accessToken,
+    user: support ? support.user : payload.user,
     refreshExpiresAt: payload.refreshExpiresAt,
     // Set when a backup code opened this session.
     ...(payload.backupCodesLeft === undefined ? {} : { backupCodesLeft: payload.backupCodesLeft }),
   });
 };
+
+exports.login = bridge((req, res) => require('./authController').login(req, res), 'Invalid email or password');
+
+// Google and Apple, for accounts that already are admins. The same checks as
+// the app's sign-in (ssoController): linking to an account with a password asks
+// for that password, and the authenticator is still asked. It never makes an
+// account, and never links or changes one that is not an admin's.
+exports.sso = bridge((req, res) => {
+  req.ssoAdminOnly = true;
+  return require('./ssoController').ssoLogin(req, res);
+}, 'That sign-in could not be confirmed.');
 
 exports.bootstrap = async (req, res) => {
   const prisma = req.app.get('prisma');
@@ -89,7 +127,8 @@ exports.bootstrap = async (req, res) => {
       clearAdminSessionCookie(res);
       return res.status(401).json({ success: false, message: 'Admin session is invalid or expired.', code: 'REFRESH_INVALID' });
     }
-    if (String(result.user?.role || '').toUpperCase() !== 'ADMIN') {
+    const support = isAdmin(result.user) ? null : await supportSession(prisma, result.user);
+    if (!isAdmin(result.user) && !support) {
       await revokeRefreshToken(prisma, result.refreshToken);
       clearAdminSessionCookie(res);
       return res.status(403).json({ success: false, message: 'Admin credentials required.', code: 'ADMIN_REQUIRED' });
@@ -97,9 +136,9 @@ exports.bootstrap = async (req, res) => {
     setAdminSessionCookie(res, result.refreshToken, result.refreshExpiresAt);
     return res.json({
       success: true,
-      accessToken: result.accessToken,
+      accessToken: support ? support.accessToken : result.accessToken,
       refreshExpiresAt: result.refreshExpiresAt.toISOString(),
-      user: { id: result.user.id, username: result.user.username, role: result.user.role },
+      user: support ? support.user : { id: result.user.id, username: result.user.username, role: result.user.role },
     });
   } catch (err) {
     logger.error({ err }, '[admin-session] bootstrap error');

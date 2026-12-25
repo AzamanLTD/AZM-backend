@@ -15,6 +15,7 @@ const { checkOrdinaryMessage } = require('../services/ordinaryChatMessage');
 const { withOwnStars } = require('../services/messageStarService');
 const { visibleMessage, withCurrentQuotes } = require('../services/chat/messageView');
 const userBlocks = require('../services/userBlockService');
+const privacy = require('../services/privacyChoices');
 const { teamBadgeOf, teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
 
@@ -93,7 +94,9 @@ exports.getMessages = async (req, res) => {
 
         // Reverse so messages are in chronological order for the client
         await addTeamBadges(prisma, [friend, ...messages.map((m) => m.sender)]);
-        const own = await withOwnStars(prisma, 'direct', userId, messages.reverse());
+        const own = await privacy.withReadMarks(
+            prisma, userId, friendId, await withOwnStars(prisma, 'direct', userId, messages.reverse())
+        );
         const chronological = await withCurrentQuotes(
             prisma.directMessage, { friendshipId }, own.map(visibleMessage)
         );
@@ -234,7 +237,8 @@ exports.sendMessage = async (req, res) => {
         // A repeated send gets the first message and goes no further.
         const answerRepeat = async (stored) => {
             await addTeamBadges(prisma, [stored.sender]);
-            return res.status(201).json({ success: true, message: payloadOf(visibleMessage(stored)) });
+            const [message] = await privacy.withReadMarks(prisma, userId, receiverId, [stored]);
+            return res.status(201).json({ success: true, message: payloadOf(visibleMessage(message)) });
         };
 
         const once = {
@@ -378,7 +382,8 @@ exports.markAsRead = async (req, res) => {
             ? friendship.addresseeId
             : friendship.requesterId;
 
-        if (io && updated.count > 0 && await userBlocks.signalsAllowed(prisma, userId, otherUserId)) {
+        if (io && updated.count > 0 && await userBlocks.signalsAllowed(prisma, userId, otherUserId)
+            && await privacy.readMarksShown(prisma, userId, otherUserId)) {
             io.to(`user_${otherUserId}`).emit('friend_messages_read', {
                 friendshipId,
                 readBy: userId,
@@ -547,7 +552,8 @@ exports.editMessage = async (req, res) => {
         } catch (error) {
             logger.warn({ err: error }, 'Could not announce message edit');
         }
-        res.json({ success: true, message: visibleMessage({ ...updated, isStarred }) });
+        const [message] = await privacy.withReadMarks(prisma, userId, msg.receiverId, [{ ...updated, isStarred }]);
+        res.json({ success: true, message: visibleMessage(message) });
     } catch (error) { res.status(500).json({ error: 'Server error' }); }
 };
 
@@ -569,7 +575,8 @@ exports.deleteMessage = async (req, res) => {
             where: { id },
             data: { deletedAt: new Date() }
         });
-        res.json({ success: true, message: visibleMessage({ ...updated, isStarred }) });
+        const [message] = await privacy.withReadMarks(prisma, userId, msg.receiverId, [{ ...updated, isStarred }]);
+        res.json({ success: true, message: visibleMessage(message) });
     } catch (error) { res.status(500).json({ error: 'Server error' }); }
 };
 

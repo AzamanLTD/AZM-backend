@@ -5,8 +5,8 @@
 // Every writer of a till sale, past and present, gives it an orderRef that
 // starts with 'POS-': services/businessOS/posOrderService.js, the retired
 // inline /pos/cash-sale route and the retired /sync-outbox (which recorded
-// cash sales against customer 1). Every other order is 'ORD-...'
-// (businessOrderService, the storefront). BusinessOrder has no other field
+// cash sales against customer 1). Every other order is 'AZM-...', and
+// 'ORD-...' before that (services/billNumber.js). BusinessOrder has no other field
 // that says where a sale was rung up.
 //
 // It matters because the till recorded every sale against the CASHIER until

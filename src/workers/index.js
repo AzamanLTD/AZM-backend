@@ -156,7 +156,8 @@ async function startWorkers(app, {
         disconnectUser: async (userId) => { const io = app.get('socketio'); if (io) io.in(`user_${userId}`).disconnectSockets(true); },
     });
     await register('account-deletion', '17 * * * *', () => accountDeletionWorker.tick());
-    // Texted codes kept in PostgreSQL (no Redis): forget the ones past use.
+    // Texted codes and attempt budgets kept in PostgreSQL (no Redis): forget
+    // the ones past use.
     if (smsService && typeof smsService.cleanUpCodes === 'function') {
         await register('sms-code-cleanup', '23 * * * *', () => smsService.cleanUpCodes());
     }
@@ -179,6 +180,14 @@ async function startWorkers(app, {
     await register('stay-expiry', String(60 * 1000), async () => {
         const r = await sweepPendingStays(prisma, { notificationService });
         if (r.released || r.errors) logger.info({ r }, 'StayExpiry: sweep complete');
+    });
+
+    // Support shifts start and end by the clock: what waits is given to whoever
+    // is on, and what someone left unanswered goes back (services/support/routing).
+    const { handOut } = require('../../services/support/routing');
+    await register('support-desk', String(60 * 1000), async () => {
+        const given = await handOut(prisma, { notificationService });
+        if (given.size) logger.info({ people: given.size }, 'SupportDesk: conversations given out');
     });
 
     const webhookDispatcher = require('../../services/webhookDispatcher');

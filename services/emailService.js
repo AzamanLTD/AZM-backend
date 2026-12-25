@@ -14,6 +14,12 @@
 
 const logger = require('../src/config/logger');
 const providerActivity = require('../src/observability/providerActivity');
+const { fmtGhs } = require('./merchantCediText');
+
+// What a shop or customer typed is text in an email, never markup.
+const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+}[c]));
 
 class EmailService {
     constructor() {
@@ -111,14 +117,28 @@ class EmailService {
     }
 
     /**
-     * Build an invoice email template.
+     * Build an invoice email template. A cedi invoice (currency 'GHS') is
+     * written in cedis from its own cedi columns, and says it is paid to the
+     * shop directly, since Azaman takes no payment for it.
      */
-    buildInvoiceEmail({ businessName, customerName, invoiceRef, billTotal, lineItems, dueDate, invoiceUrl }) {
+    buildInvoiceEmail({ businessName, customerName, invoiceRef, currency = null, billTotal, lineItems, dueDate, invoiceUrl }) {
+        const isCedi = currency === 'GHS';
+        const money = (value) => {
+            if (value === null || value === undefined || value === '' || !Number.isFinite(Number(value))) return '—';
+            return isCedi ? fmtGhs(value) : `${Number(value).toFixed(2)} USDC`;
+        };
+        const lineTotal = (item) => (isCedi ? item.lineTotalGhs : (item.lineTotal ?? item.amount ?? item.price));
+        const total = money(billTotal);
+        const shop = escapeHtml(businessName);
+        const ref = escapeHtml(invoiceRef);
+        const due = dueDate ? ` Due by ${new Date(dueDate).toLocaleDateString('en-GB')}.` : '';
+        const howToPay = `Pay ${businessName} directly, in cash or by MoMo, and write ${invoiceRef} as the reference. Azaman does not take this payment.`;
+
         const itemRows = (lineItems || []).map(item => `
           <tr>
-            <td style="padding:8px 12px;border-bottom:1px solid #eee;">${item.description || item.name || ''}</td>
-            <td style="padding:8px 12px;text-align:center;border-bottom:1px solid #eee;">${item.quantity || 1}</td>
-            <td style="padding:8px 12px;text-align:right;border-bottom:1px solid #eee;">$${Number(item.amount || item.price || 0).toFixed(2)}</td>
+            <td style="padding:8px 12px;border-bottom:1px solid #eee;">${escapeHtml(item.description || item.name || '')}</td>
+            <td style="padding:8px 12px;text-align:center;border-bottom:1px solid #eee;">${escapeHtml(item.quantity || 1)}</td>
+            <td style="padding:8px 12px;text-align:right;border-bottom:1px solid #eee;">${money(lineTotal(item))}</td>
           </tr>
         `).join('');
 
@@ -129,14 +149,14 @@ class EmailService {
           <div style="max-width:560px;margin:0 auto;padding:24px;">
             <div style="background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.08);">
               <div style="background:#0a0a0f;padding:24px 32px;">
-                <h1 style="color:#fff;font-size:20px;margin:0;">🧾 Invoice from ${businessName}</h1>
-                <p style="color:#7b7b9a;font-size:13px;margin:4px 0 0;">Invoice #${invoiceRef}</p>
+                <h1 style="color:#fff;font-size:20px;margin:0;">Invoice from ${shop}</h1>
+                <p style="color:#7b7b9a;font-size:13px;margin:4px 0 0;">Invoice ${ref}</p>
               </div>
               <div style="padding:32px;">
-                <p style="color:#1a1a2e;font-size:16px;margin:0 0 16px;">Hi ${customerName || 'there'},</p>
+                <p style="color:#1a1a2e;font-size:16px;margin:0 0 16px;">Hi ${escapeHtml(customerName || 'there')},</p>
                 <p style="color:#4a4a6a;font-size:14px;margin:0 0 24px;">
-                  ${businessName} has sent you a bill for <strong style="color:#10b981;">$${Number(billTotal).toFixed(2)} USDC</strong>.
-                  ${dueDate ? ` Due by ${new Date(dueDate).toLocaleDateString()}.` : ''}
+                  ${shop} has sent you a bill for <strong style="color:#10b981;">${total}</strong>.
+                  ${due}
                 </p>
                 <table style="width:100%;border-collapse:collapse;margin:16px 0;">
                   <thead>
@@ -150,12 +170,13 @@ class EmailService {
                   <tfoot>
                     <tr>
                       <td colspan="2" style="padding:12px;text-align:right;font-weight:600;color:#1a1a2e;">Total</td>
-                      <td style="padding:12px;text-align:right;font-size:18px;font-weight:700;color:#10b981;">$${Number(billTotal).toFixed(2)}</td>
+                      <td style="padding:12px;text-align:right;font-size:18px;font-weight:700;color:#10b981;">${total}</td>
                     </tr>
                   </tfoot>
                 </table>
+                ${isCedi ? `<p style="color:#4a4a6a;font-size:14px;margin:0 0 8px;">${escapeHtml(howToPay)}</p>` : ''}
                 <a href="${invoiceUrl}" style="display:inline-block;background:#10b981;color:#fff;text-decoration:none;padding:12px 28px;border-radius:10px;font-size:14px;font-weight:600;margin:8px 0 24px;">
-                  Pay Invoice
+                  ${isCedi ? 'View invoice' : 'Pay Invoice'}
                 </a>
                 <p style="color:#7b7b9a;font-size:12px;margin:24px 0 0;">
                   Powered by Azaman · This invoice was sent via the Azaman platform.
@@ -166,7 +187,7 @@ class EmailService {
         </body>
         </html>`;
 
-        const text = `Invoice from ${businessName} (#${invoiceRef})\n\nHi ${customerName || 'there'},\n\n${businessName} has sent you a bill for $${Number(billTotal).toFixed(2)} USDC.\n${dueDate ? `Due by ${new Date(dueDate).toLocaleDateString()}.\n` : ''}Pay here: ${invoiceUrl}\n\nPowered by Azaman`;
+        const text = `Invoice from ${businessName} (${invoiceRef})\n\nHi ${customerName || 'there'},\n\n${businessName} has sent you a bill for ${total}.${due}\n${isCedi ? `${howToPay}\nView it here` : 'Pay here'}: ${invoiceUrl}\n\nPowered by Azaman`;
 
         return { html, text };
     }

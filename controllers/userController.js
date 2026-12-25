@@ -15,6 +15,7 @@
 // =============================================================================
 
 const { isBlockedBetween } = require('../services/userBlockService');
+const privacy = require('../services/privacyChoices');
 
 // Trade statuses that represent an unsettled obligation for either party.
 const OPEN_TRADE_STATUSES = ['PENDING', 'PENDING_PAYMENT', 'PAID', 'DISPUTED'];
@@ -151,8 +152,10 @@ exports.getUserStatus = async (req, res) => {
             select: { isOnline: true, lastSeenAt: true, username: true },
         });
         if (!user) return res.status(404).json({ success: false, message: 'User not found' });
-        // Neither person in a block sees when the other is or was here.
-        if (await isBlockedBetween(prisma, req.user.id, parseInt(req.params.id, 10))) {
+        // Neither person in a block sees when the other is or was here, and nor
+        // does anyone the person does not show it to. The answer is the same.
+        const otherId = parseInt(req.params.id, 10);
+        if (await isBlockedBetween(prisma, req.user.id, otherId) || !(await privacy.maySeeLastSeen(prisma, req.user.id, otherId))) {
             return res.json({ success: true, ...user, isOnline: false, lastSeenAt: null });
         }
         return res.json({ success: true, ...user });
