@@ -131,6 +131,8 @@ const cleanProductMedia = (media, { stored } = {}) => {
 // may change the business. Logos and KYB papers are uploaded while a business
 // is being registered, before any profile exists, so they stay open to any
 // signed-in user.
+// Pictures that are not of products: the right for each, and what they are called.
+const OTHER_PICTURES = { vehicles: ['transit.fleet.manage', 'vehicle'], rooms: ['hotel.rooms.manage', 'room'] };
 const requireProductPhotoUploader = async (req, res, next) => {
     try {
         const folder = req.query && req.query.folder;
@@ -138,14 +140,14 @@ const requireProductPhotoUploader = async (req, res, next) => {
         const { actorProfile } = require('./businessActor');
         // The request, not req.user: an admin looking in is then answered
         // (and their change logged) as on every other product route.
-        // A vehicle's picture is the work of whoever manages the vehicles.
-        const vehicles = folder === 'vehicles';
-        const profile = await actorProfile(req.app.get('prisma'), req, vehicles ? ['transit.fleet.manage'] : PRODUCT_PHOTO_WORK, { id: true });
+        // A vehicle's or a room's picture is the work of whoever manages those.
+        const [right, what] = (Object.hasOwn(OTHER_PICTURES, String(folder)) && OTHER_PICTURES[folder]) || [];
+        const profile = await actorProfile(req.app.get('prisma'), req, right ? [right] : PRODUCT_PHOTO_WORK, { id: true });
         if (!profile) {
             return res.status(403).json({
                 success: false,
-                message: vehicles
-                    ? 'You are not allowed to add vehicle pictures for this business.'
+                message: what
+                    ? `You are not allowed to add ${what} pictures for this business.`
                     : 'You are not allowed to upload product photos for a business.',
             });
         }

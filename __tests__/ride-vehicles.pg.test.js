@@ -261,7 +261,7 @@ run('vehicles (PostgreSQL)', () => {
         expect(now.repairs).toEqual([expect.objectContaining({ description: 'Oil', journal: 'OPEN', atWorkshop: false })]);
     });
 
-    test('whoever runs the vehicles may upload a vehicle picture, and nobody else\'s kind', async () => {
+    test('whoever runs the vehicles, or the rooms, may upload their pictures, and nobody else\'s kind', async () => {
         const { requireProductPhotoUploader } = require('../services/productMedia');
         const may = async (user, folder) => {
             let answer = 200;
@@ -272,5 +272,7 @@ run('vehicles (PostgreSQL)', () => {
         const fleet = await w.staff(biz, ['transit.fleet.manage']);
         const seller = await w.staff(biz, ['retail.manage']);
         expect([await may(fleet, 'vehicles'), await may(fleet, undefined), await may(seller, 'vehicles'), await may(owner, 'vehicles')]).toEqual([200, 403, 403, 200]);
+        const rooms = await w.staff(biz, ['hotel.rooms.manage']);
+        expect([await may(rooms, 'rooms'), await may(rooms, 'vehicles'), await may(fleet, 'rooms'), await may(rooms, 'constructor')]).toEqual([200, 403, 403, 403]);
     });
 });

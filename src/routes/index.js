@@ -461,7 +461,7 @@ function mountBusinessImageUpload(app, { generalLimiter }) {
         }
         try {
             const folder = req.query.folder === 'logos' ? 'business/logos' : req.query.folder === 'kyb' ? 'business/kyb'
-                : req.query.folder === 'vehicles' ? 'business/vehicles' : 'business/products';
+                : req.query.folder === 'vehicles' ? 'business/vehicles' : req.query.folder === 'rooms' ? 'business/rooms' : 'business/products';
             const { uploadToCloudinary } = require('../../services/cloudinaryService');
             const { measurePicture, rememberPicture } = require('../../services/pictureInfo');
             // A product picture's size and main colour are kept beside its
