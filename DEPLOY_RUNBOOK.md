@@ -602,6 +602,29 @@ at the database (nothing is written). Rollback: an older version reads a NULL
 `priceUsdc` as 0 on product lists and fails its USDC checkout for that item, so
 once cedi-only products exist, roll forward rather than back.
 
+Since 2026-12-24 it also adds `BusinessProduct."subcategory"` (nullable, with an
+index), the browse columns of `CatalogSectionTaxonomy` (`parentId`, `icon`,
+`pictureUrl`, `isOffered`; `infra/lib/subcategoryDdl.js`, same DDL as
+`prisma/migrations/20261224235500_product_subcategory`) and the subcategories
+people browse by (`infra/lib/taxonomyRows.js`). No product is given a subcategory:
+shops choose, in the business portal. The columns must exist before code that
+declares them serves traffic.
+
+Since 2026-12-24 the same switch also opens the picture feed of Shop and Eat, the
+carousel, "more like this" and saved things. They read tables of
+`infra/install-app-schema-overlay.js` (`PictureInfo`, `ItemInterest`,
+`ItemSignalBatch`, `ItemFigures`, `ItemPair`, `BrowseSession` and
+`PrivacyChoice."personalFeed"`), and two background jobs fill the figures the feed
+ranks by: `item-figures` (every 15 minutes) and `item-pairs` (daily, 04:11).
+Both do nothing while the switch is off. After switching it on:
+- the feed answers at once, in the general order, and is ranked from the first run
+  of `item-figures` on (log line `[item-figures] refreshed`);
+- the first run writes one row per product on sale, later runs only what changed.
+
+`scripts/fill-picture-sizes.js` reads the size and colour of pictures uploaded
+before that date. It is optional, run by hand, and never part of a release.
+Switching off again is safe: the tables stay, and nothing else reads them.
+
 **On the live Free-plan service the boot-time path IS the provisioning
 path** (see the Free-plan section above — verified 2026-10-15): current
 `main` includes this installer in `infra/autoRelease.js`, and
@@ -617,7 +640,7 @@ schema. The activation gates remain:
    verify the schema read-only: `pg_index` rows for
    `business_product_discovery`, `business_product_section_active`,
    `business_profile_eligible` all `indisvalid = true`, and the ten
-   `CatalogSectionTaxonomy` seed rows. **Do not guess which Neon branch
+   `CatalogSectionTaxonomy` seed rows (39 since 2026-12-24). **Do not guess which Neon branch
    is authoritative** — re-verify the live `DATABASE_URL` target first
    (see the Free-plan section) and do not dispatch any provisioning
    workflow from a non-default branch.

@@ -26,6 +26,7 @@
 const { Prisma } = require('@prisma/client');
 const priceService = require('../businessPriceService');
 const { publicStockFields, isSoldOut } = require('../productStockDisplay');
+const { describePictures, pictureUrls, picturesOf } = require('../pictureInfo');
 const logger = require('../../src/config/logger');
 const categoryAvailability = require('../businessCategoryAvailability');
 
@@ -327,11 +328,16 @@ function buildWhere({ category, q, taxonomies, city, region, key }) {
         });
     }
 
-    // A specific chip NEVER surfaces UNMAPPED sections (§4); the chip filter
-    // implies the section must exist and be active. Repeatable chips OR
-    // together (set membership) — deterministic regardless of request order.
+    // A specific chip NEVER surfaces UNMAPPED sections (§4). A product's own
+    // subcategory decides; without one, its (active) section's. Repeatable chips
+    // OR together (set membership) — deterministic regardless of request order.
     if (taxonomies && taxonomies.length > 0) {
-        AND.push({ catalogSection: { isActive: true, taxonomy: { in: taxonomies } } });
+        AND.push({
+            OR: [
+                { subcategory: { in: taxonomies } },
+                { subcategory: null, catalogSection: { isActive: true, taxonomy: { in: taxonomies } } },
+            ],
+        });
     }
 
     if (city || region) {
@@ -349,17 +355,13 @@ function buildWhere({ category, q, taxonomies, city, region, key }) {
     }
 
     // A section-bearing item requires its section to be active; a sectionless
-    // item has no section constraint (general feed). A taxonomy chip filter
-    // already implies an active section via its own AND clause, so this OR is
-    // only needed without one.
-    if (!taxonomies || taxonomies.length === 0) {
-        AND.push({
-            OR: [
-                { catalogSectionId: null },
-                { catalogSection: { isActive: true } },
-            ],
-        });
-    }
+    // item has no section constraint (general feed).
+    AND.push({
+        OR: [
+            { catalogSectionId: null },
+            { catalogSection: { isActive: true } },
+        ],
+    });
 
     // Branch-scoped items name an ACTIVE branch — an inactive branch's items
     // are excluded (§3.1 location exclusion). An all-branch item
@@ -733,7 +735,7 @@ function serializeVariantGhs(rawVariants, rawModifierGroups, baseGhs) {
     return { variants: hasVariants ? variantsOut : null, modifierGroups: hasModifiers ? modifiersOut : null };
 }
 
-function buildItemDto(product, priceRow, windowOpenBySection) {
+function buildItemDto(product, priceRow, windowOpenBySection, knownPictures = new Map()) {
     // READ-TIME GHS delta authority (see serializeVariantGhs block): a corrupt
     // variant/modifier configuration throws here and the caller EXCLUDES the
     // item (fail closed per identity) — it never reaches the DTO partially
@@ -774,6 +776,11 @@ function buildItemDto(product, priceRow, windowOpenBySection) {
             images,
             tags: product.tags,
         },
+        // The same pictures with their sizes and colours where those are known
+        // (services/pictureInfo.js).
+        pictures: picturesOf(product.imageUrls, knownPictures),
+        // The subcategory the shop chose, or null (then its section's counts).
+        subcategory: product.subcategory ?? null,
         pricing,
         variants: variantData?.variants ?? null,
         modifierGroups: variantData?.modifierGroups ?? null,
@@ -896,7 +903,7 @@ async function searchDiscoveryItems(prisma, rawParams, { useCache = true } = {})
                 'UNMAPPED is not a requestable chip — unmapped sections appear only in the general feed');
         }
         const chips = await prisma.catalogSectionTaxonomy.findMany({
-            where: { id: { in: params.taxonomies } },
+            where: { OR: [{ id: { in: params.taxonomies } }, { parentId: { in: params.taxonomies } }] },
             select: { id: true, isActive: true },
         });
         const activeIds = new Set(chips.filter((c) => c.isActive).map((c) => c.id));
@@ -905,6 +912,9 @@ async function searchDiscoveryItems(prisma, rawParams, { useCache = true } = {})
             throw new DiscoveryParamError('taxonomy',
                 `unknown or inactive taxonomy: ${unknown.join(', ')}`);
         }
+        // A wide chip an installed app still asks for (RETAIL_ITEMS) also finds
+        // what shops have since sorted under it (SHOES, BAGS).
+        params.taxonomies = [...activeIds];
     }
 
     // §3.2: first-page cache (TTL 60s, normalized query key). Cursor pages
@@ -996,6 +1006,7 @@ async function runQuery(prisma, params) {
     // to priceUsdc, an estimate, or a conversion.
     const priceMap = await priceService.resolveEffectiveGhsPrices(
         prisma, emitted.map((r) => r.id));
+    const knownPictures = await describePictures(prisma, emitted.flatMap((row) => pictureUrls(row.imageUrls)));
     const items = [];
     for (const row of emitted) {
         const priceRow = priceMap.get(row.id);
@@ -1004,7 +1015,7 @@ async function runQuery(prisma, params) {
             continue;
         }
         try {
-            items.push(buildItemDto(row, priceRow, windowOpenBySection));
+            items.push(buildItemDto(row, priceRow, windowOpenBySection, knownPictures));
         } catch (err) {
             if (err instanceof priceService.BusinessPriceError) {
                 logger.warn(`[DiscoveryFeed] product ${row.id} excluded — corrupt variant/modifier GHS configuration (${err.code ?? err.message})`);

@@ -1036,6 +1036,9 @@ model User {
   presenceEvents      PresenceEvent[]
   chatPreferences     ChatPreference[]
   privacyChoice       PrivacyChoice?
+  itemInterests       ItemInterest[]
+  itemSignalBatches   ItemSignalBatch[]
+  browseSessions      BrowseSession[]
   groupReadCursors    GroupReadCursor[]
   messageStars        MessageStar[]
   blocksMade          UserBlock[]             @relation("UserBlockBlocker")
@@ -3771,9 +3774,29 @@ model CatalogSectionTaxonomy {
   applicableCategories String[]
   displayOrder         Int      @default(0)
   isActive             Boolean  @default(true)
+  // Browsing across shops (24 Dec 2026). isOffered: shown to people as a
+  // subcategory and offered to shops when they sort a product. The older, wider
+  // chips stay valid for installed apps; asking for one also finds every row
+  // whose parentId names it. icon is a Hugeicons name; pictureUrl is optional.
+  parentId             String?  @db.VarChar(40)
+  icon                 String?  @db.VarChar(60)
+  pictureUrl           String?  @db.VarChar(500)
+  isOffered            Boolean  @default(false)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+}
+
+// What is known about a stored picture, so an app can lay it out before it has
+// loaded: size as a person sees it (turned upright) and its main colour. Taken
+// when the picture is uploaded (services/pictureInfo.js). No row, or a NULL,
+// means unknown. Holds nothing about who uploaded it.
+model PictureInfo {
+  url       String   @id @db.VarChar(2048)
+  width     Int?
+  height    Int?
+  color     String?  @db.VarChar(7) // "#A1B2C3"
+  checkedAt DateTime @default(now())
 }
 
 // =============================================================================
@@ -3809,6 +3832,11 @@ model BusinessProduct {
 
   // Catalog section additions (2026-06-24)
   catalogSectionId  String? // which CatalogSection this item belongs to
+  // The thing's own subcategory (CatalogSectionTaxonomy.id), chosen by the
+  // shop. NULL = the section's taxonomy counts, and if that is UNMAPPED too the
+  // thing is only in the general feed. Never written without the shop choosing
+  // it (services/marketplace/productSubcategoryService.js).
+  subcategory       String?  @db.VarChar(40)
   isAvailable       Boolean  @default(true) // real-time sold-out toggle
   preparationMins   Int? // estimated prep time in minutes
   tags              String[] // ["SPICY","VEGAN","GLUTEN_FREE","POPULAR","NEW"]
@@ -3849,6 +3877,10 @@ model BusinessProduct {
   updatedAt      DateTime        @updatedAt
   dineInTabItems DineInTabItem[]
   prices         BusinessPrice[]
+  itemInterests  ItemInterest[]
+  figures        ItemFigures?
+  pairs          ItemPair[]           @relation("pairFrom")
+  pairedWith     ItemPair[]           @relation("pairTo")
 
   @@index([businessProfileId])
   @@index([businessProfileId, isActive])
@@ -3859,6 +3891,8 @@ model BusinessProduct {
   // without these the Mix feed table-scans business_products as it grows.
   @@index([category, isActive, isAvailable])
   @@index([catalogSectionId, isActive])
+  // Browsing one subcategory across shops.
+  @@index([subcategory])
 }
 
 // =============================================================================
@@ -4900,8 +4934,113 @@ model PrivacyChoice {
   groupAdds      PrivacyAudience @default(EVERYONE)
   stories        PrivacyAudience @default(FRIENDS)
   updatedAt      DateTime        @updatedAt
+  // "Picks for you": may what they look at and buy shape what they are shown?
+  personalFeed   Boolean         @default(true)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ── WHAT A PERSON DID WITH A THING FOR SALE (2026-12-24) ────────────────────
+// One row per person and thing, counted up; never a log of moments. The counts
+// and times are passive (services/marketplace/itemSignals.js) and are not kept
+// for someone who switched PrivacyChoice.personalFeed off. savedAt and hiddenAt
+// are the person's own acts. What they bought is read from their orders.
+model ItemInterest {
+  userId            Int
+  productId         String
+  businessProfileId String
+  seenCount         Int       @default(0)
+  openedCount       Int       @default(0)
+  askedCount        Int       @default(0)
+  lastSeenAt        DateTime?
+  lastOpenedAt      DateTime?
+  lastAskedAt       DateTime?
+  savedAt           DateTime?
+  hiddenAt          DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  user    User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product BusinessProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([userId, productId])
+  @@index([userId, updatedAt(sort: Desc)])
+  @@index([updatedAt])
+  @@index([productId])
+}
+
+// A batch of the above that was already counted, so one sent again is not
+// counted twice. Kept for a few days.
+model ItemSignalBatch {
+  userId    Int
+  batchId   String   @db.VarChar(64)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, batchId])
+  @@index([createdAt])
+}
+
+// ── WHAT THE SHOP AND EAT FEEDS RANK BY (2026-12-24) ────────────────────────
+// Worked out in the background from orders and ItemInterest
+// (services/marketplace/ranking/itemFigures.js). Says nothing about any person,
+// and can be emptied at any time: the feed then falls back to its general order.
+model ItemFigures {
+  productId         String   @id
+  businessProfileId String
+  category          String // its own, else its shop's
+  subcategory       String? // its own, else its section's
+  locationId        String?
+  seenBy            Int // people, not times
+  openedBy          Int
+  savedBy           Int
+  boughtBy          Int
+  hasPicture        Boolean
+  listedAt          DateTime
+  shopSince         DateTime
+  dice              Float // 0 to 1 from the id: a way to take a random handful by index
+  popularity        Float // 0 to 1
+  updatedAt         DateTime
+
+  product BusinessProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([category, popularity(sort: Desc)])
+  @@index([category, subcategory, popularity(sort: Desc)])
+  @@index([category, listedAt(sort: Desc)])
+  @@index([category, dice])
+  @@index([businessProfileId, popularity(sort: Desc)])
+}
+
+// Bought or saved by the same people, at least two of them.
+model ItemPair {
+  productId String
+  otherId   String
+  score     Float // 0 to 1
+  updatedAt DateTime
+
+  product BusinessProduct @relation("pairFrom", fields: [productId], references: [id], onDelete: Cascade)
+  other   BusinessProduct @relation("pairTo", fields: [otherId], references: [id], onDelete: Cascade)
+
+  @@id([productId, otherId])
+  @@index([otherId])
+}
+
+// The ranked beginning of a feed somebody has open, kept for a day so that
+// scrolling never repeats or skips a thing (ranking/rankedList.js). userId is
+// empty for the lists shared by everybody who is signed out or new.
+model BrowseSession {
+  id        String   @id @db.VarChar(64)
+  userId    Int?
+  view      String   @db.VarChar(32)
+  ranked    Json
+  createdAt DateTime
+  expiresAt DateTime
+
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
 }
 
 // ── AZAMAN TEAM (2026-12-24) ────────────────────────────────────────────────

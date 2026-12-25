@@ -8,12 +8,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const MIGRATION = path.join(__dirname, '../prisma/migrations/20261224230000_privacy_choices/migration.sql');
+// The choice added later, with the tables it is about.
+const ADDED = path.join(__dirname, '../prisma/migrations/20261224235700_item_interest/migration.sql');
 
 (async () => {
     const { PGlite } = await import('@electric-sql/pglite');
     const db = new PGlite();
     await db.exec('CREATE TABLE "User" ("id" INTEGER PRIMARY KEY); INSERT INTO "User" VALUES (1), (2);');
+    await db.exec('CREATE TABLE "BusinessProduct" ("id" TEXT PRIMARY KEY)');
     await db.exec(fs.readFileSync(MIGRATION, 'utf8'));
+    await db.exec(fs.readFileSync(ADDED, 'utf8'));
     const rows = async (sql) => (await db.query(sql)).rows;
 
     const columns = await rows(`SELECT column_name AS name, is_nullable AS nullable FROM information_schema.columns

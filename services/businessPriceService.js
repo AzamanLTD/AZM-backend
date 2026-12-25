@@ -378,6 +378,19 @@ function eligibleCurrentGhsPriceWhere() {
     };
 }
 
+// The same predicate as SQL, for browsing's one-statement queries
+// (services/marketplace/browseSql.js). `alias` is the BusinessPrice
+// alias in the caller's own SQL text, never input. Change the two together:
+// __tests__/product-subcategories.pg.test.js compares their answers row by row.
+function eligibleCurrentGhsPriceSql(alias = 'price', now = new Date()) {
+    if (!/^[a-z_]+$/.test(alias)) throw new Error('alias must be a plain name');
+    const c = (name) => Prisma.raw(`"${alias}"."${name}"`);
+    return Prisma.sql`(${c('currency')} = 'GHS' AND ${c('scope')} = 'DEFAULT' AND ${c('locationId')} IS NULL
+        AND ${c('status')} = 'ACTIVE' AND ${c('effectiveTo')} IS NULL
+        AND ${c('effectiveFrom')} <= (to_timestamp(${now.getTime()}::float8 / 1000) AT TIME ZONE 'UTC')
+        AND ${c('confirmedByType')} IN ('BUSINESS', 'ADMIN') AND ${c('confirmedAt')} IS NOT NULL)`;
+}
+
 // Row-level selection shared by the single-product resolver and the batch
 // resolver so the two can never disagree. v1 contract: NO scheduled future
 // pricing — a confirmed current row with effectiveFrom in the future can
@@ -496,6 +509,7 @@ module.exports = {
     resolveEffectiveGhsPrice,
     resolveEffectiveGhsPrices,
     eligibleCurrentGhsPriceWhere,
+    eligibleCurrentGhsPriceSql,
     // closed domains exported for tests and future admin surfaces
     SCOPE_VALUES,
     CONFIRMED_BY_VALUES,

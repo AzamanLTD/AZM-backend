@@ -8,6 +8,9 @@
 //   friendRequests  who may ask to be their friend
 //   groupAdds       who may put them in a group chat
 //   stories         who sees their personal stories and highlights
+//   personalFeed    "Picks for you": may what they look at, save and buy shape
+//                   the things Shop and Eat show them? Off also forgets what was
+//                   counted (services/marketplace/itemSignals.js)
 //
 // Someone with no row has DEFAULTS. They are how Azaman worked before there was
 // a choice, except lastSeen, which any signed-in person used to see.
@@ -25,7 +28,7 @@ const logger = require('../src/config/logger');
 const userBlocks = require('./userBlockService');
 
 const DEFAULTS = Object.freeze({
-    lastSeen: 'FRIENDS', readMarks: true, friendRequests: 'EVERYONE', groupAdds: 'EVERYONE', stories: 'FRIENDS',
+    lastSeen: 'FRIENDS', readMarks: true, friendRequests: 'EVERYONE', groupAdds: 'EVERYONE', stories: 'FRIENDS', personalFeed: true,
 });
 const OPTIONS = Object.freeze({
     lastSeen: ['EVERYONE', 'FRIENDS', 'NOBODY'],
@@ -33,10 +36,14 @@ const OPTIONS = Object.freeze({
     friendRequests: ['EVERYONE', 'FRIENDS_OF_FRIENDS', 'NOBODY'],
     groupAdds: ['EVERYONE', 'FRIENDS', 'NOBODY'],
     stories: ['FRIENDS', 'CLOSE_FRIENDS', 'NOBODY'],
+    personalFeed: [true, false],
 });
 const FIELDS = Object.freeze(Object.keys(DEFAULTS));
 const SELECT = Object.freeze({ userId: true, ...Object.fromEntries(FIELDS.map((f) => [f, true])) });
-const pick = (row) => Object.fromEntries(FIELDS.map((f) => [f, row[f]]));
+// Without the columns added since the table: a database one release behind must
+// still give everybody the choices they made.
+const { personalFeed: _added, ...FIRST_SELECT } = SELECT;
+const pick = (row) => Object.fromEntries(FIELDS.map((f) => [f, row[f] ?? DEFAULTS[f]]));
 
 class PrivacyError extends Error {
     constructor(status, code, message, extra = {}) {
@@ -61,7 +68,8 @@ async function choicesFor(prisma, userIds) {
     let rows = [];
     if (ids.length > 0 && prisma.privacyChoice) {
         try {
-            rows = await prisma.privacyChoice.findMany({ where: { userId: { in: ids } }, select: SELECT });
+            const read = (select) => prisma.privacyChoice.findMany({ where: { userId: { in: ids } }, select });
+            rows = await read(SELECT).catch((err) => (err?.code === 'P2022' ? read(FIRST_SELECT) : Promise.reject(err)));
         } catch (err) {
             if (!noStorage(err)) throw err;
         }
@@ -89,7 +97,13 @@ async function saveChoices(prisma, userId, body) {
     });
     try {
         // P2002: another phone made the row at the same moment; now it is there.
-        return pick(await save().catch((err) => (err?.code === 'P2002' ? save() : Promise.reject(err))));
+        const saved = pick(await save().catch((err) => (err?.code === 'P2002' ? save() : Promise.reject(err))));
+        // Nothing more is counted from here on; a failure now is made good by the daily tidying.
+        if (change.personalFeed === false) {
+            await require('./marketplace/itemSignals').forgetPassive(prisma, userId)
+                .catch((err) => logger.error({ err }, '[privacy] what was counted for the feed is still to be forgotten'));
+        }
+        return saved;
     } catch (err) {
         if (!noStorage(err)) throw err;
         throw new PrivacyError(503, 'PRIVACY_UNAVAILABLE', 'Privacy choices cannot be saved right now.');
