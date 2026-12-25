@@ -73,7 +73,8 @@ run('the feed (real PostgreSQL)', () => {
     const did = (user, items, kind) => signals.recordBatch(db, user.id, { batchId: next(), events: items.map((i) => ({ itemId: i.id, kind })) });
     const buy = (user, item, days = 1) => db.businessOrder.create({
         data: {
-            businessProfileId: item.businessProfileId, customerId: user.id, status: 'DELIVERED', orderRef: next(), title: MARK, createdAt: new Date(Date.now() - days * DAY),
+            businessProfileId: item.businessProfileId, customerId: user.id, status: 'DELIVERED', orderRef: next(), title: MARK, currency: 'GHS', amountGhs: '10.00',
+            createdAt: new Date(Date.now() - days * DAY),
             items: { create: [{ productId: item.id, name: item.name }] },
         },
     });
