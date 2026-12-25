@@ -311,6 +311,19 @@ const ROLE_TEMPLATES = {
     ],
     system: true,
   },
+  TICKET_AGENT: {
+    label: 'Ticket agent',
+    description: 'Sells coach tickets at the station, answers reservations and takes parcels.',
+    permissions: [
+      'shifts.view',
+      'transit.trips.view',
+      'transit.manifests.view',
+      'transit.counter.sell',
+      'transit.cargo.view', 'transit.cargo.manage',
+      'notifications.view',
+    ],
+    system: true,
+  },
   ACCOUNTANT: {
     label: 'Accountant',
     description: 'Finance and payroll management. No operational access.',

@@ -460,7 +460,8 @@ function mountBusinessImageUpload(app, { generalLimiter }) {
             return res.status(415).json({ success: false, message: 'Upload a JPEG, PNG, WebP, GIF or HEIC picture.' });
         }
         try {
-            const folder = req.query.folder === 'logos' ? 'business/logos' : req.query.folder === 'kyb' ? 'business/kyb' : 'business/products';
+            const folder = req.query.folder === 'logos' ? 'business/logos' : req.query.folder === 'kyb' ? 'business/kyb'
+                : req.query.folder === 'vehicles' ? 'business/vehicles' : 'business/products';
             const { uploadToCloudinary } = require('../../services/cloudinaryService');
             const { measurePicture, rememberPicture } = require('../../services/pictureInfo');
             // A product picture's size and main colour are kept beside its

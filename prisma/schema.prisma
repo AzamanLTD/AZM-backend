@@ -4486,6 +4486,8 @@ model TransitVehicle {
   licensePlate      String? @db.VarChar(20)
   capacity          Int     @default(4) // passenger or cargo capacity
   imageUrl          String?
+  /// All its pictures, the main one first. "imageUrl" is always the first.
+  imageUrls         Json?
   isActive          Boolean @default(true)
   driverName        String? @db.VarChar(100)
   driverPhone       String? @db.VarChar(20)
@@ -4505,10 +4507,35 @@ model TransitVehicle {
   driverAssignments DriverAssignment[]
   maintenances      VehicleMaintenance[]
   routeTemplates    TransitRouteTemplate[]
+  papers            VehiclePaper[]
 
   @@index([businessProfileId])
   @@index([businessProfileId, isActive])
   @@index([type])
+}
+
+/// Insurance, roadworthy and the like. The photo is sealed and is only ever
+/// answered to a person of the business who manages the vehicles.
+model VehiclePaper {
+  id                String    @id @default(uuid())
+  businessProfileId String
+  vehicleId         String
+  kind              String    @db.VarChar(20) // INSURANCE, ROADWORTHY, PERMIT, DRIVER_LICENCE, OTHER
+  label             String?   @db.VarChar(80)
+  endsOn            DateTime  @db.Date
+  sealedImage       String?
+  photoBy           Int?
+  photoAt           DateTime?
+  /// The last reminder sent for this end date: 30, 7 or 1 days before.
+  lastReminder      Int?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  vehicle TransitVehicle @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+
+  @@index([vehicleId])
+  @@index([businessProfileId])
+  @@index([endsOn])
 }
 
 model TransitBooking {
@@ -7178,7 +7205,8 @@ model DriverAssignment {
   businessProfileId String
   tripId            String?
   vehicleId         String?
-  employeeId        String
+  /// NULL when the owner drives: the owner has no staff record.
+  employeeId        String?
   userId            Int // denormalized
 
   // Assignment details
@@ -7199,7 +7227,7 @@ model DriverAssignment {
   businessProfile BusinessProfile  @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   trip            TransitTrip?     @relation(fields: [tripId], references: [id])
   vehicle         TransitVehicle?  @relation(fields: [vehicleId], references: [id])
-  employee        BusinessEmployee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  employee        BusinessEmployee? @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   createdAt DateTime @default(now())
@@ -7269,6 +7297,9 @@ model VehicleMaintenance {
   // Scheduling
   scheduledDate DateTime
   completedDate DateTime?
+  /// When the vehicle went to the workshop for this repair, and came back.
+  workshopAt     DateTime?
+  workshopBackAt DateTime?
 
   // Details
   description     String   @db.VarChar(500)
@@ -7335,14 +7366,42 @@ model CargoParcel {
   loadedAt           DateTime?
   deliveredAt        DateTime?
   proofOfDeliveryUrl String?
+  /// Short number on the parcel. NULL on a parcel entered before numbers.
+  waybillNumber      String?     @unique @db.VarChar(12)
+  /// The code the receiver says at handover, sealed. NULL: none was given.
+  handoverSealed     String?
+  handoverTries      Int         @default(0)
+  /// Their accounts, where a proved phone number matched. Never shown to the operator.
+  senderUserId       Int?
+  receiverUserId     Int?
   createdAt          DateTime    @default(now())
   updatedAt          DateTime    @updatedAt
 
   transitTrip     TransitTrip     @relation(fields: [transitTripId], references: [id], onDelete: Cascade)
   businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id])
+  events          CargoParcelEvent[]
 
   @@index([transitTripId])
   @@index([businessProfileId])
+  @@index([senderUserId])
+  @@index([receiverUserId])
+}
+
+/// One row for every step a parcel took, never changed.
+model CargoParcelEvent {
+  id       String      @id @default(uuid())
+  parcelId String
+  step     String      @db.VarChar(20)
+  status   CargoStatus
+  tripId   String?
+  note     String?     @db.VarChar(300)
+  actorId  Int?
+  actor    String?     @db.VarChar(120)
+  at       DateTime    @default(now())
+
+  parcel CargoParcel @relation(fields: [parcelId], references: [id], onDelete: Cascade)
+
+  @@index([parcelId, at])
 }
 
 // ── Transit: Route Templates (Module 05) ──────────────────────────────────────

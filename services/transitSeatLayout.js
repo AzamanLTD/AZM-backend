@@ -129,6 +129,8 @@ const saveVehicleSeatMap = async (prisma, { vehicleId, layout, rows, cols, tierF
         // Each open trip's counter: the new layout's bookable seats less the
         // seats its live bookings hold.
         const bookable = bookableSeatIds(clean.layout).size;
+        // The map decides how many seats the vehicle has.
+        await tx.transitVehicle.update({ where: { id: vehicleId }, data: { capacity: bookable } });
         const trips = await tx.transitTrip.findMany({
             where: { vehicleId, status: { notIn: CLOSED_TRIP_STATUSES } },
             select: { id: true },

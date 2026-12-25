@@ -208,7 +208,9 @@ const applyTripStatus = async (prisma, {
         if (data.departureAt) {
             await _rescheduleTripBookingsTx(tx, { tripId, departureAt: data.departureAt });
         }
-        return { trip: updated, replayed: false, event: tap.event, notice };
+        // Loaded parcels are on the way once the coach has left.
+        const parcels = await require('./businessOS/cargoService').alongWithTrip(tx, { trip: updated, event: tap.event, at, actorUserId });
+        return { trip: updated, replayed: false, event: tap.event, notice, parcels };
     });
 };
 
@@ -221,7 +223,7 @@ const noticeText = (trip, notice) => {
         case 'BOARDING':
             return { title: 'Boarding now', body: `${route}: boarding has started at ${trip.origin}. Have your boarding pass ready.` };
         case 'DEPARTED':
-            return { title: 'Your coach has left', body: `${route} left at ${_clock(trip.metadata && trip.metadata.departedAt) || 'now'} (GMT). Family can follow the trip from your booking.` };
+            return { title: 'Your coach has left', body: `${route} left at ${_clock(trip.metadata && trip.metadata.departedAt) || 'now'} (GMT).` };
         case 'ARRIVED':
             return { title: 'Arrived', body: `${route} has arrived at ${trip.destination}. Thank you for travelling.` };
         case 'DELAYED': {
@@ -242,6 +244,9 @@ const noticeText = (trip, notice) => {
 const tellPassengers = async (prisma, result, { notify } = {}) => {
     if (!result || !result.notice) return { told: 0, failed: 0, bySms: 0, notReached: 0 };
     const { title, body } = noticeText(result.trip, result.notice);
+    if (result.parcels && result.parcels.length) {
+        await require('./businessOS/cargoService').tellParcels(notify, result.parcels, result.notice.event === 'DEPARTED' ? 'IN_TRANSIT' : 'ARRIVED');
+    }
     const { notifyTripPassengers } = require('./transitPassengerNotice');
     return notifyTripPassengers(prisma, {
         tripId: result.trip.id,

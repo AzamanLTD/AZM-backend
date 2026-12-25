@@ -129,6 +129,7 @@ function makeDb({ passengerBalance = 100, operatorId = 20, fee = null, departInD
         financialOperation: table([{ id: 'op-1', status: 'IN_PROGRESS' }]),
         businessProfile: table([{ id: 'bp-1', userId: operatorId, businessName: 'Kofi Express' }]),
         reservation: table([]),
+        driverAssignment: table([]),
         // The vehicle's seat map, read from the trip's (so a test that edits
         // trip.vehicle.seatMap is seen by the booking's in-transaction check).
         transitSeatMap: {
@@ -138,6 +139,7 @@ function makeDb({ passengerBalance = 100, operatorId = 20, fee = null, departInD
             }),
         },
         $executeRaw: jest.fn(async () => 1),
+        $queryRawUnsafe: jest.fn(async () => []),
     };
     db.$transaction = jest.fn(async (cb) => cb(db));
     return db;

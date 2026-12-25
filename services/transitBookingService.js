@@ -764,6 +764,7 @@ const cancelTransitBooking = async (prisma, { bookingId, cancelledBy, note, only
         include: {
             seats: true,
             businessProfile: { select: { userId: true } },
+            trip: { select: { status: true } },
         },
     });
     if (!booking) {
@@ -775,6 +776,12 @@ const cancelTransitBooking = async (prisma, { bookingId, cancelledBy, note, only
     const isCustomer = booking.customerId === cancelledBy;
     if (!isOwner && !isCustomer) {
         throw new TransitCancellationError('FORBIDDEN', 'Not authorized to cancel this booking.', 403);
+    }
+    // A passenger gives up seats until the coach leaves. After that an empty
+    // seat is a missed trip, not a cancelled one.
+    const givesUp = isCustomer && !isOwner;
+    if (givesUp && booking.status !== 'CANCELLED' && booking.trip && ['DEPARTED', 'ARRIVED', 'COMPLETED'].includes(booking.trip.status)) {
+        throw new TransitCancellationError('TRIP_LEFT', 'This coach has already left. Ask the operator.', 409);
     }
 
     return prisma.$transaction(async (tx) => {
@@ -887,7 +894,8 @@ const cancelTransitBooking = async (prisma, { bookingId, cancelledBy, note, only
             }
             throw new TransitCancellationError(
                 'NOT_CANCELLABLE',
-                `Cannot cancel a booking with status ${current?.status}.`,
+                { IN_PROGRESS: 'You are already on board, so this booking can no longer be cancelled.', COMPLETED: 'This journey is over.', NO_SHOW: 'This journey was missed.' }[current?.status]
+                    || 'This booking can no longer be cancelled.',
                 409
             );
         }
@@ -963,6 +971,9 @@ const cancelTransitBooking = async (prisma, { bookingId, cancelledBy, note, only
             alreadyCancelled: false,
             bookingId,
             refund,
+            // For the operator's notice: given up by the passenger, and which.
+            givenUp: givesUp,
+            seatIds: booking.seats.map((s) => s.seatId),
             booking: await tx.transitBooking.findUnique({
                 where: { id: bookingId },
                 include: {
