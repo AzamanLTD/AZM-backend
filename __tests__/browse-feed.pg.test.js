@@ -75,7 +75,7 @@ run('the feed (real PostgreSQL)', () => {
         data: {
             businessProfileId: item.businessProfileId, customerId: user.id, status: 'DELIVERED', orderRef: next(), title: MARK, currency: 'GHS', amountGhs: '10.00',
             createdAt: new Date(Date.now() - days * DAY),
-            items: { create: [{ productId: item.id, name: item.name }] },
+            items: { create: [{ productId: item.id, name: item.name, unitPriceGhs: '10.00', lineTotalGhs: '10.00' }] },
         },
     });
     const feed = (query = {}, viewer = null) => browseFeed(db, { category: 'RETAIL', ...query }, { viewerId: viewer?.id ?? null });
