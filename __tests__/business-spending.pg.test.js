@@ -237,6 +237,22 @@ run('what a business spent (real PostgreSQL)', () => {
         });
     });
 
+    test('the books on the web say who wrote an expense and whether its paper is kept', async () => {
+        const { owner, biz } = await w.business();
+        const { expense } = (await write(owner)).body;
+        await w.db.businessLedgerEntry.create({ data: { businessProfileId: biz.id, type: 'EXPENSE', category: 'Rent', description: 'Rent', currency: 'GHS', amountGhs: '-5', sourceType: 'RECURRING' } });
+        const rows = async () => (await w.call(owner, 'get', '/ledger')).body.result.entries;
+        const by = (all, id) => all.find((e) => e.id === id);
+        const before = await rows();
+        expect(before).toHaveLength(2);
+        expect(by(before, expense.id)).toMatchObject({ hasPhoto: false, by: expect.any(String) });
+        expect(before.find((e) => e.id !== expense.id)).toMatchObject({ hasPhoto: false, by: null });
+        await w.db.businessExpenseNote.update({ where: { entryId: expense.id }, data: { sealedImage: 'sealed', photoAt: new Date() } });
+        const after = by(await rows(), expense.id);
+        expect(after.hasPhoto).toBe(true);
+        expect(JSON.stringify(after)).not.toContain('sealed');
+    });
+
     test('an entry by hand in the books is by hand, whatever the caller says', async () => {
         const { owner, biz } = await w.business();
         const send = (more) => w.call(owner, 'post', '/ledger', { type: 'EXPENSE', category: 'Rent', description: 'Rent', currency: 'GHS', amountGhs: '5', ...more });

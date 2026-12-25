@@ -68,7 +68,9 @@ const { nextDocumentNumber } = require('../services/businessOS/documentNumberSer
 const retailCost = require('../services/retailCostService');
 const stockMovements = require('../services/businessOS/stockMovementService');
 const stockCounts = require('../services/businessOS/stockCountService');
-const { receivePurchaseOrder } = require('../services/businessOS/purchaseReceiveService');
+const { receivePurchaseOrder, listPurchaseOrders } = require('../services/businessOS/purchaseReceiveService');
+const suppliers = require('../services/businessOS/supplierService');
+const { withPapers } = require('../services/businessOS/spendingService');
 const sizeStock = require('../services/sizeStock');
 const stockReservations = require('../services/businessOS/stockReservationService');
 const { lowStockAtOf } = require('../services/productStockDisplay');
@@ -136,6 +138,12 @@ const EWA_TYPED_CONFLICT_CODES = new Set([
     'EWA_INTENT_RECONCILIATION_REQUIRED',
 ]);
 
+function databaseRefusal(err) {
+    if (err.code === 'P2025') return [404, 'It is not here any more.'];
+    if (err.code === 'P2002') return [409, 'There is one like it already.'];
+    return [400, 'This could not be done. Check what was sent and try again.'];
+}
+
 function wrap(handler) {
     return async (req, res) => {
         try {
@@ -147,6 +155,12 @@ function wrap(handler) {
             }
             if (EWA_TYPED_CONFLICT_CODES.has(err.code)) {
                 return res.status(409).json({ success: false, code: err.code, message: err.message });
+            }
+            // What the database says about a query is for the log, not for the
+            // person: it names tables, columns and files.
+            if (/^PrismaClient/.test(err.name || '')) {
+                const [status, message] = databaseRefusal(err);
+                return res.status(status).json({ success: false, message });
             }
             // Handlers may attach a specific statusCode (e.g. kiosk 404/409);
             // the default remains a conservative 400.
@@ -943,7 +957,7 @@ router.get('/ledger', requirePermission('finance.view'), wrap(async (req, res) =
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const result = await svc.ledgerService.getEntries(bpId, req.query);
-    res.json({ success: true, result });
+    res.json({ success: true, result: { ...result, entries: await withPapers(svc.prisma, bpId, result.entries) } });
 }));
 
 router.post('/ledger', requirePermission('finance.ledger.manage'), wrap(async (req, res) => {
@@ -5515,12 +5529,10 @@ router.post('/retail/suppliers', requirePermission('retail.manage'), wrap(async 
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
 
-    const { name, contactName, email, phone, address, notes } = req.body;
-    if (!name) return res.status(400).json({ success: false, message: 'Supplier name is required.' });
+    const data = suppliers.details(req.body);
+    if (!data.name) return res.status(400).json({ success: false, message: 'Supplier name is required.' });
 
-    const supplier = await prisma.supplier.create({
-        data: { businessProfileId: bpId, name, contactName, email, phone, address, notes },
-    });
+    const supplier = await prisma.supplier.create({ data: { businessProfileId: bpId, ...data } });
     res.json({ success: true, supplier });
 }));
 
@@ -5530,21 +5542,14 @@ router.patch('/retail/suppliers/:id', requirePermission('retail.manage'), wrap(a
     const bpId = await getBusinessProfileId(req);
     const { id } = req.params;
 
-    // Only a supplier's own details are editable. The body used to be written
-    // as it came, so it could move the supplier to another business
-    // (businessProfileId) or attach products and purchase orders through
-    // nested writes.
-    const EDITABLE = ['name', 'contactName', 'email', 'phone', 'address', 'notes', 'isActive'];
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const data = Object.fromEntries(EDITABLE.filter((k) => body[k] !== undefined).map((k) => [k, body[k]]));
-    if (data.name !== undefined && !String(data.name).trim()) {
-        return res.status(400).json({ success: false, message: 'Supplier name is required.' });
-    }
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
 
-    const supplier = await prisma.supplier.update({
-        where: { id, businessProfileId: bpId },
-        data,
-    });
+    // Only a supplier's own details are editable, never whose supplier it is.
+    const data = suppliers.details(req.body);
+    if (data.name === null) return res.status(400).json({ success: false, message: 'Supplier name is required.' });
+    if (typeof req.body?.isActive === 'boolean') data.isActive = req.body.isActive;
+
+    const supplier = await prisma.supplier.update({ where: { id, businessProfileId: bpId }, data });
     res.json({ success: true, supplier });
 }));
 
@@ -5554,7 +5559,9 @@ router.delete('/retail/suppliers/:id', requirePermission('retail.manage'), wrap(
     const bpId = await getBusinessProfileId(req);
     const { id } = req.params;
 
-    await prisma.supplier.delete({ where: { id, businessProfileId: bpId } });
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+
+    await suppliers.remove(prisma, { businessProfileId: bpId, id });
     res.json({ success: true });
 }));
 
@@ -5566,13 +5573,7 @@ router.get('/retail/purchase-orders', requirePermission('retail.view'), wrap(asy
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
 
-    const orders = await prisma.purchaseOrder.findMany({
-        where: { businessProfileId: bpId },
-        include: { supplier: true, items: true },
-        orderBy: { createdAt: 'desc' },
-        take: 100,
-    });
-    res.json({ success: true, purchaseOrders: orders });
+    res.json({ success: true, purchaseOrders: await listPurchaseOrders(prisma, bpId) });
 }));
 
 // POST /api/business-os/retail/purchase-orders
@@ -5668,6 +5669,9 @@ router.post('/retail/purchase-orders', requirePermission('retail.manage'), wrap(
 //     double-apply stock;
 //   • the PO is resolved by { id, businessProfileId } — a foreign id is a
 //     plain 404, never a Prisma error.
+// Receiving may say what came: `came` { <line id>: n } when less than ordered
+// arrived, `sizes` { <line id>: { S: 3 } } for a product counted by size.
+// services/businessOS/purchaseReceiveService.js.
 router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
@@ -5708,7 +5712,7 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage'), 
 
     const po = await prisma.$transaction(async (tx) => {
         if (status === 'RECEIVED') {
-            await receivePurchaseOrder(tx, { businessProfileId: bpId, id, data: updateData, sizes: req.body.sizes, actor: req.user, ipAddress: req.ip });
+            await receivePurchaseOrder(tx, { businessProfileId: bpId, id, data: updateData, sizes: req.body.sizes, came: req.body.came, actor: req.user, ipAddress: req.ip });
         } else {
             // Conditional on the status checked above: a cancellation or a note
             // that arrives late can never reopen or overwrite a received order,
