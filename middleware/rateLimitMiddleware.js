@@ -40,7 +40,15 @@ const Redis = require('ioredis');
 // One ioredis client, lazily connected, shared by every limiter. If REDIS_URL
 // is unset we return undefined so each limiter falls back to the memory store.
 let _redisClient = null;
-let _redisErroring = false;
+// When the store failed, its requests are not sent to it for a while; after
+// STORE_REST_MS one request tries it again. It used to stay marked as failing
+// until the connection was made anew, and a store that only refused commands (a
+// used-up monthly quota) never reconnects, so the limits stayed off until the
+// server was restarted.
+const STORE_REST_MS = 30_000;
+let _redisFailedAt = 0;
+const _storeFailed = () => { _redisFailedAt = Date.now(); };
+const _storeResting = () => _redisFailedAt > 0 && Date.now() - _redisFailedAt < STORE_REST_MS;
 const _getStore = () => {
     if (!process.env.REDIS_URL) return undefined;
     if (!_redisClient) {
@@ -54,11 +62,11 @@ const _getStore = () => {
             ...(isTLS ? { tls: {} } : {}),
         });
         _redisClient.on('error', (e) => {
-            _redisErroring = true;
+            _storeFailed();
             logger.error({ err: e }, '[RateLimit] Redis error');
         });
         _redisClient.on('ready', () => {
-            _redisErroring = false;
+            _redisFailedAt = 0;
         });
         logger.info('[RateLimit] Using Redis store — multi-instance safe' + (isTLS ? ' (TLS/Upstash)' : ''));
     }
@@ -75,20 +83,20 @@ if (!_storeFactory) {
     logger.warn('[RateLimit] REDIS_URL not set — using in-memory store. OK for dev, NOT for multi-instance production.');
 }
 
-// ── Fail-open wrapper (non-financial tiers) ──────────────────────────────────
+// ── Fail-open wrapper (reading, sessions, callbacks) ──────────────────────────────────
 // Wraps an express-rate-limit middleware so that if the underlying store
 // throws (Redis down, Upstash quota exhausted, etc.), we log and let the
 // request through instead of returning a 500. Rate limiting is a protection
 // layer, not a critical path — failing open keeps the API alive.
 const _failOpen = (limiter) => (req, res, next) => {
     // Fast path: if we already know Redis is erroring, skip the limiter entirely.
-    if (_storeFactory && _redisErroring) {
+    if (_storeFactory && _storeResting()) {
         logger.warn('[RateLimit] Redis unavailable — failing open (rate limiting temporarily disabled)');
         return next();
     }
     limiter(req, res, (err) => {
         if (err) {
-            _redisErroring = true;
+            _storeFailed();
             logger.warn({ err: err.message }, '[RateLimit] Store error — failing open');
             return next();
         }
@@ -96,7 +104,7 @@ const _failOpen = (limiter) => (req, res, next) => {
     });
 };
 
-// ── Fail-SAFE wrapper (money tiers and the E2EE bundle tier) ────────────────
+// ── Fail-SAFE wrapper (money, sign-in, and everything that can be guessed) ──
 // r15 follow-up: the financial tier previously shared the fail-open posture,
 // which DISABLED financial rate limiting entirely for as long as Redis was
 // unavailable (quota exhaustion lasted days in practice) — trade/withdraw/
@@ -130,14 +138,14 @@ const _failSafe = (label, limiter, opts) => {
             });
         };
         // Fast path: Redis already known erroring → memory limiter directly.
-        // (No _storeFactory guard: _redisErroring only becomes true through a
+        // (No _storeFactory guard: it is only marked as failing through a
         // real store error or the test hook, and when no Redis is configured
         // at all the limiter is already memory-based — the fallback is
         // equivalent.)
-        if (_redisErroring) return fallback();
+        if (_storeResting()) return fallback();
         limiter(req, res, (err) => {
             if (err) {
-                _redisErroring = true;
+                _storeFailed();
                 logger.warn({ err: err.message }, `[RateLimit] Store error — ${label} tier degrading to memory limiter`);
                 return fallback();
             }
@@ -213,13 +221,15 @@ const _personKey = (req, res) => {
 
 // ── AUTH: 5 requests per minute per IP (brute-force protection) ───────────────
 // Password attempts only (login, the portals' session logins, register, SSO):
-// see src/routes/index.js mountAuth.
-const authLimiter = _countOnce('auth', _failOpen(_tier('auth', rateLimit(_opts({
+// see src/routes/index.js mountAuth. FAIL-SAFE: an unavailable store must not
+// leave passwords open to unlimited guessing.
+const authOpts = _opts({
     windowMs: 60_000,
     max: 5,
     prefix: 'rl:auth:',
     message: 'Too many login attempts. Please wait 60 seconds before trying again.',
-})))));
+});
+const authLimiter = _countOnce('auth', _failSafe('Sign-in', _tier('auth', rateLimit(authOpts)), authOpts));
 
 // ── SESSION: 60 requests per minute per IP (restore, refresh, sign out) ──────
 // Restoring a portal session (each page load), refreshing the app's token and
@@ -310,41 +320,45 @@ const generalLimiter = _countOnce('general', (req, res, next) => generalAddressC
 // counted by network address. The check is called as a person types (after a
 // pause), so it gets room; the hold is one call per name chosen. Both stop
 // someone walking the whole name space to learn which handles exist.
-const handleCheckLimiter = _countOnce('handleCheck', _failOpen(_tier('handleCheck', rateLimit(_opts({
+const handleCheckOpts = _opts({
     windowMs: 60_000,
     max: 30,
     prefix: 'rl:handle-check:',
     keyGenerator: _addressKey,
     message: 'One moment, then try again.',
-})))));
-const handleHoldLimiter = _countOnce('handleHold', _failOpen(_tier('handleHold', rateLimit(_opts({
+});
+const handleCheckLimiter = _countOnce('handleCheck', _failSafe('Name check', _tier('handleCheck', rateLimit(handleCheckOpts)), handleCheckOpts));
+const handleHoldOpts = _opts({
     windowMs: 60_000,
     max: 10,
     prefix: 'rl:handle-hold:',
     keyGenerator: _addressKey,
     message: 'One moment, then try again.',
-})))));
+});
+const handleHoldLimiter = _countOnce('handleHold', _failSafe('Name hold', _tier('handleHold', rateLimit(handleHoldOpts)), handleHoldOpts));
 // ── EARLY ACCESS: asking to be told when a locked feature opens (15 Dec 2026) ──
 // Called signed in or not, so it is counted by person when a valid token is
 // sent and by network address otherwise. 10 a minute is room for a person
 // choosing several features and not for filling the list with made-up contacts.
-const earlyAccessLimiter = _countOnce('earlyAccess', _failOpen(_tier('earlyAccess', rateLimit(_opts({
+const earlyAccessOpts = _opts({
     windowMs: 60_000,
     max: 10,
     prefix: 'rl:early-access:',
     keyGenerator: _personKey,
     message: 'One moment, then try again.',
-})))));
+});
+const earlyAccessLimiter = _countOnce('earlyAccess', _failSafe('Early access', _tier('earlyAccess', rateLimit(earlyAccessOpts)), earlyAccessOpts));
 // ── ACCOUNT DELETION: the one action that cannot be taken back (15 Dec 2026) ──
 // Every try counts, the password and code checks included, so the password
 // behind it cannot be guessed: 8 tries per person in 15 minutes.
-const accountDeletionLimiter = _countOnce('accountDeletion', _failOpen(_tier('accountDeletion', rateLimit(_opts({
+const accountDeletionOpts = _opts({
     windowMs: 15 * 60_000,
     max: 8,
     prefix: 'rl:account-deletion:',
     keyGenerator: _personKey,
     message: 'Too many tries. Please wait a few minutes.',
-})))));
+});
+const accountDeletionLimiter = _countOnce('accountDeletion', _failSafe('Account deletion', _tier('accountDeletion', rateLimit(accountDeletionOpts)), accountDeletionOpts));
 // ── THE CURRENT PASSWORD: 8 REFUSED tries per person in 15 minutes ────────────
 // Someone holding an open phone could otherwise guess it through the pages that
 // ask for it (checking it, changing it). They share this one budget. A right
@@ -390,7 +404,7 @@ const pinSignInOpts = {
 const pinSignInLimiter = _countOnce('pinSignIn', _failSafe('PIN sign-in', _tier('pinSignIn', rateLimit(pinSignInOpts)), pinSignInOpts));
 // A referral code: 5 FAILED tries per person in 10 minutes (a try that is
 // accepted is not counted), so a code cannot be guessed.
-const referralAttemptLimiter = _countOnce('referralAttempt', _failOpen(_tier('referralAttempt', rateLimit({
+const referralAttemptOpts = {
     ..._opts({
         windowMs: 10 * 60_000,
         max: 5,
@@ -399,7 +413,8 @@ const referralAttemptLimiter = _countOnce('referralAttempt', _failOpen(_tier('re
         message: 'Too many tries. Please wait a few minutes and try again.',
     }),
     skipSuccessfulRequests: true,
-}))));
+};
+const referralAttemptLimiter = _countOnce('referralAttempt', _failSafe('Referral code', _tier('referralAttempt', rateLimit(referralAttemptOpts)), referralAttemptOpts));
 
 // ── E2EE BUNDLE CLAIM: 10 claims per 15 min per (claimant, target) pair ──────
 // r40.3 (audit P1 — OPK exhaustion): every successful GET /api/e2ee/keys/:userId
@@ -488,16 +503,17 @@ const webhookLimiter = _countOnce('webhook', _failOpen(_tier('webhook', rateLimi
 })))));
 
 // ── STRICT: 3 requests per minute (account deletion, security changes) ────────
-const strictLimiter = _countOnce('strict', _failOpen(_tier('strict', rateLimit(_opts({
+const strictOpts = _opts({
     windowMs: 60_000,
     max: 3,
     prefix: 'rl:strict:',
     message: 'This action is rate-limited for security. Please wait.',
-})))));
+});
+const strictLimiter = _countOnce('strict', _failSafe('Strict', _tier('strict', rateLimit(strictOpts)), strictOpts));
 
 // Test hook: force the Redis-erroring state to prove the financial tier's
 // degraded (memory-limiter) behavior without needing a real failing Redis.
-const __setRedisErroringForTest = (v) => { _redisErroring = v === true; };
+const __setRedisErroringForTest = (v) => { _redisFailedAt = v === true ? Date.now() : 0; };
 
 // Test hook: how many requests a tier has counted against a key in the
 // current window (0 when none).

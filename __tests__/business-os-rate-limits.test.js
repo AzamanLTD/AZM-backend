@@ -156,7 +156,7 @@ describe('routes that move money', () => {
             }
             return out;
         };
-        const businessOS = served(['businessOSFinanceRoutes', 'businessOSInventoryRoutes', 'businessOSPosRoutes', 'businessOSKioskRoutes', 'businessOSStayFolioRoutes', 'businessOSRoutes']
+        const businessOS = served(['businessOSFinanceRoutes', 'businessOSInventoryRoutes', 'businessOSPosRoutes', 'businessOSStayFolioRoutes', 'businessOSRoutes']
             .map((name) => require(`../routes/${name}`))
             .concat(require('../routes/shopFulfilmentRoutes').staffRouter));
         for (const [m, p] of registry.BUSINESS_OS_MONEY_ROUTES) expect([m, p, businessOS.has(`${m} ${p}`)]).toEqual([m, p, true]);

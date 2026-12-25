@@ -802,13 +802,13 @@ router.post('/time-off', timeOffFor, wrap(async (req, res) => {
 
 router.post('/time-off/:id/approve', requirePermission('shifts.approve_timeoff'), wrap(async (req, res) => {
     const svc = getServices(req);
-    const request = await svc.timeOffService.approveTimeOff(req.params.id, req.user.id, req.body.managerNote);
+    const request = await svc.timeOffService.approveTimeOff(req.params.id, req.user.id, req.body.managerNote, await getBusinessProfileId(req));
     res.json({ success: true, request });
 }));
 
 router.post('/time-off/:id/reject', requirePermission('shifts.approve_timeoff'), wrap(async (req, res) => {
     const svc = getServices(req);
-    const request = await svc.timeOffService.rejectTimeOff(req.params.id, req.user.id, req.body.managerNote);
+    const request = await svc.timeOffService.rejectTimeOff(req.params.id, req.user.id, req.body.managerNote, await getBusinessProfileId(req));
     res.json({ success: true, request });
 }));
 
@@ -2061,6 +2061,10 @@ router.get('/transit/routes', requirePermission('transit.trips.view'), wrap(asyn
         include: { vehicle: true },
         orderBy: { createdAt: 'desc' },
     });
+    // A vehicle of another business, saved before this was checked, is not shown.
+    for (const t of templates) {
+        if (t.vehicle && t.vehicle.businessProfileId !== bpId) { t.vehicle = null; t.vehicleId = null; }
+    }
     res.json({ success: true, templates });
 }));
 
@@ -2076,6 +2080,14 @@ router.post('/transit/routes', requirePermission('transit.trips.manage'), wrap(a
         } catch (e) {
             return res.status(400).json({ success: false, code: e.code, message: e.message });
         }
+    }
+    // The vehicle must be this business's own: the answer carries its plate and
+    // driver, and the route's trips would run on it.
+    if (req.body.vehicleId) {
+        const own = await prisma.transitVehicle.findFirst({
+            where: { id: String(req.body.vehicleId), businessProfileId: bpId }, select: { id: true },
+        });
+        if (!own) return res.status(404).json({ success: false, code: 'VEHICLE_NOT_FOUND', message: 'That vehicle is not in your fleet.' });
     }
     const tpl = await prisma.transitRouteTemplate.create({
         data: {
@@ -2134,7 +2146,12 @@ router.post('/transit/routes/generate-trips', requirePermission('transit.trips.m
     const departureTimes = (Array.isArray(tpl.defaultDepartureTimes) && tpl.defaultDepartureTimes.length)
         ? tpl.defaultDepartureTimes : ['07:00'];
     // Seats from the coach's seat map (real seats only), as for a single trip.
-    const vehicle = await prisma.transitVehicle.findUnique({ where: { id: tpl.vehicleId }, include: { seatMap: true } });
+    // Only this business's own vehicle: a route saved before that was checked
+    // may still name somebody else's.
+    const vehicle = await prisma.transitVehicle.findFirst({ where: { id: tpl.vehicleId, businessProfileId: bpId }, include: { seatMap: true } });
+    if (!vehicle) {
+        return res.status(409).json({ success: false, code: 'TEMPLATE_NO_VEHICLE', message: 'Pick a vehicle for this route first, then make its trips.' });
+    }
     const seatsPerTrip = vehicle && vehicle.seatMap
         ? require('../services/transitSeatLayout').bookableSeats(vehicle.seatMap.layout).length
         : (vehicle ? vehicle.capacity : 0);
@@ -3126,9 +3143,11 @@ router.delete('/locations/:locationId/hours-exceptions/:exceptionId', requirePer
         where: { id: req.params.locationId, businessProfileId: bpId },
     });
     if (!loc) return res.status(404).json({ success: false, message: 'Location not found.' });
-    await prisma.businessLocationHoursException.delete({
-        where: { id: req.params.exceptionId },
+    // Its own branch only: the entry's id alone could be another business's.
+    const removed = await prisma.businessLocationHoursException.deleteMany({
+        where: { id: req.params.exceptionId, locationId: loc.id },
     });
+    if (removed.count !== 1) return res.status(404).json({ success: false, message: 'Exception not found.' });
     res.json({ success: true, message: 'Exception deleted.' });
 }));
 
@@ -5753,21 +5772,7 @@ router.get('/export', requirePermission(['settings.manage', 'finance.export']), 
         }),
     ]);
 
-    // Helper: convert array to CSV
-    function toCSV(rows) {
-        if (!rows.length) return '';
-        const keys = Object.keys(rows[0]);
-        const header = keys.join(',');
-        const lines = rows.map(row =>
-            keys.map(k => {
-                const val = row[k];
-                if (val === null || val === undefined) return '';
-                const s = typeof val === 'object' ? JSON.stringify(val) : String(val);
-                return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s;
-            }).join(',')
-        );
-        return [header, ...lines].join('\n');
-    }
+    const { toCSV } = require('../utils/csv');
 
     const manifest = JSON.stringify({
         businessId: bpId,
@@ -6416,6 +6421,12 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
 
     const isLowStock = product.stockQty !== null && product.stockQty <= (product.lowStockThreshold || 5);
     const reservedOf = await stockReservations.reservedLookup(prisma, { businessProfileId: bpId, productId: product.id });
+    // What the shop paid, and to whom, is for people who look after the stock.
+    // The till looks a product up with orders.view alone.
+    const rights = req.resolvedPermissions || [];
+    if (!['*', 'retail.view', 'retail.manage'].some((right) => rights.includes(right))) {
+        for (const field of ['costPrice', 'costPriceGhs', 'supplierId']) delete product[field];
+    }
     res.json({ ...product, reservedQty: reservedOf(product), priceGhs, isLowStock });
 }));
 

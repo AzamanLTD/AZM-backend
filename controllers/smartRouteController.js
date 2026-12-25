@@ -14,7 +14,7 @@ const wrap = (fn) => async (req, res) => {
 
 exports.create = wrap(async function create(req, res) {
     const svc = req.app.get('smartRouteService');
-    const route = await svc.create({ userId: req.user.id, ...req.body });
+    const route = await svc.create({ ...req.body, userId: req.user.id });
     res.status(201).json({ success: true, route });
 });
 

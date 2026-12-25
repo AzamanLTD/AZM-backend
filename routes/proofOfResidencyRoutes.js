@@ -11,6 +11,7 @@ const express = require('express');
 const multer = require('multer');
 const ctrl = require('../controllers/susu/proofOfResidencyController');
 const { protect, adminOnly } = require('../middleware/authMiddleware');
+const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 
 const upload = multer({
@@ -23,7 +24,7 @@ userRouter.post('/', protectActive, upload.single('file'), ctrl.uploadOwnPoR);
 userRouter.get('/me', protect, ctrl.getOwnStatus);
 
 const adminRouter = express.Router();
-adminRouter.get('/queue', protect, adminOnly, ctrl.getReviewQueue);
-adminRouter.post('/:userId/review', protect, adminOnly, ctrl.reviewSubmission);
+adminRouter.get('/queue', protect, adminOnly, requireEffectivePermission('users.kyc_approve', 'users.kyc_reject'), ctrl.getReviewQueue);
+adminRouter.post('/:userId/review', protect, adminOnly, requireEffectivePermission('users.kyc_approve'), ctrl.reviewSubmission);
 
 module.exports = { userRouter, adminRouter };

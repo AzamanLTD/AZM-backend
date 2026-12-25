@@ -3,7 +3,8 @@
 // Webhook Dispatcher — reliable event delivery with retry + backoff
 // =============================================================================
 const logger = require('../../src/config/logger');
-const axios = require('axios');
+const { safeWebPost } = require('../safeWebFetch');
+const { deliveryNote } = require('./deliveryNote');
 const crypto = require('crypto');
 const { PrismaClient } = require('@prisma/client');
 const prisma = global.prisma || new PrismaClient();
@@ -78,15 +79,20 @@ class WebhookDispatcher {
         const signature = crypto.createHmac('sha256', webhook.secret).update(payloadStr).digest('hex');
 
         try {
-            const response = await axios.post(webhook.url, payloadStr, {
+            // The address was typed by a person: only a public https address
+            // is asked, no redirect is followed, and what it answers is not kept.
+            const response = await safeWebPost(webhook.url, payloadStr, {
                 headers: {
                     'Content-Type': 'application/json',
                     'X-AZM-Signature': signature,
                     'X-AZM-Event': delivery.event,
                     'X-AZM-Delivery': deliveryId,
                 },
-                timeout: 10000,
+                timeoutMs: 10000,
             });
+            if (response.status < 200 || response.status >= 300) {
+                throw Object.assign(new Error(`answered ${response.status}`), { answered: response.status });
+            }
 
             // Success — mark delivered
             await prisma.webhookDelivery.update({
@@ -94,7 +100,7 @@ class WebhookDispatcher {
                 data: {
                     status: 'DELIVERED',
                     statusCode: response.status,
-                    responseBody: response.data ? JSON.stringify(response.data).substring(0, 2000) : null,
+                    responseBody: null,
                     deliveredAt: new Date(),
                     nextRetryAt: null,
                 },
@@ -109,8 +115,8 @@ class WebhookDispatcher {
                 data: {
                     status: attemptNum >= delivery.maxAttempts ? 'FAILED' : 'RETRYING',
                     attemptCount: attemptNum,
-                    statusCode: err.response?.status || null,
-                    responseBody: err.message.substring(0, 2000),
+                    statusCode: err.answered || null,
+                    responseBody: deliveryNote(err),
                     nextRetryAt: attemptNum < delivery.maxAttempts ? nextRetry : null,
                 },
             });

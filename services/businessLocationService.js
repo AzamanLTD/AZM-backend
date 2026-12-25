@@ -40,6 +40,8 @@ const createLocation = async (prisma, { businessProfileId, label, address, city,
     galleryUrls, isPrimary }) => {
 
   const { latitude: lat, longitude: lng } = parseCoordinates(latitude, longitude);
+  if (isBlank(label)) throw new Error('Give this branch a name.');
+  if (isBlank(address)) throw new Error('Give the address of this branch.');
 
   const count = await prisma.businessLocation.count({ where: { businessProfileId } });
   if (count >= MAX_LOCATIONS_PER_BUSINESS) throw new Error(`Max ${MAX_LOCATIONS_PER_BUSINESS} locations per business.`);
@@ -167,6 +169,8 @@ const updateLocation = async (prisma, { businessProfileId, locationId, updates }
         : null;
       continue;
     }
+    if (key === 'label' && isBlank(value)) throw new Error('Give this branch a name.');
+    if (key === 'address' && isBlank(value)) throw new Error('Give the address of this branch.');
     data[key] = value;
   }
   if (Object.keys(data).length === 0) throw new Error("No valid fields to update.");

@@ -39,7 +39,7 @@ exports.createLocation = async (req, res) => {
   const prisma = req.app.get("prisma");
   try {
     const profile = await _ownedProfile(prisma, req, ['locations.manage']);
-    const location = await locationSvc.createLocation(prisma, { businessProfileId: profile.id, ...req.body });
+    const location = await locationSvc.createLocation(prisma, { ...req.body, businessProfileId: profile.id });
     return res.status(201).json({ success: true, location });
   } catch (err) { return _err(res, err); }
 };

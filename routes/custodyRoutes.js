@@ -8,6 +8,7 @@
 
 const express = require('express');
 const { protect, adminOnly } = require('../middleware/authMiddleware');
+const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
 const custody = require('../services/tatumCustodyExecutionService');
 
 const router = express.Router();
@@ -18,7 +19,7 @@ router.use(adminOnly);
 // GET /api/admin/custody/preflight — capability/config diagnostics.
 // Optionally pass ?walletAddressId=... to include the signer/address
 // correspondence check for that registry row.
-router.get('/preflight', async (req, res) => {
+router.get('/preflight', requireEffectivePermission('reconciliation.view'), async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         let walletAddress = null;

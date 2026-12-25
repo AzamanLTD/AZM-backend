@@ -13,6 +13,7 @@ const router = express.Router();
 const kycController = require('../controllers/kycController');
 const authMiddleware = require('../middleware/authMiddleware');
 const adminMiddleware = require('../middleware/adminMiddleware');
+const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
 
 const protect = authMiddleware.protect;
 const isAdmin = adminMiddleware.isAdmin;
@@ -33,6 +34,6 @@ router.post('/webhook/dojah', kycController.handleDojahWebhook);
 // ── ADMIN ENDPOINTS ─────────────────────────────────────────────────────────
 
 // Admin manual approve/reject override (works regardless of provider)
-router.post('/admin/override', protect, isAdmin, kycController.adminKycOverride);
+router.post('/admin/override', protect, isAdmin, requireEffectivePermission('users.kyc_approve'), kycController.adminKycOverride);
 
 module.exports = router;

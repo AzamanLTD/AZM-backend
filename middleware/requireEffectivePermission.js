@@ -65,7 +65,7 @@ function requireEffectivePermission(...permissions) {
         );
     }
 
-    return async (req, res, next) => {
+    const gate = async (req, res, next) => {
         if (!req.user || !req.user.id) {
             return res.status(401).json({
                 success: false,
@@ -117,6 +117,9 @@ function requireEffectivePermission(...permissions) {
         req.effectiveAdminRole = effectiveRole;
         return next();
     };
+    // Read by __tests__/every-admin-route-names-its-right.test.js.
+    gate.adminRight = required;
+    return gate;
 }
 
 // Any verified admin role, whatever its permissions: the role is resolved

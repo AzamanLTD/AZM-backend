@@ -2,12 +2,15 @@ const express = require('express');
 const router = express.Router();
 const authMiddleware = require('../middleware/authMiddleware');
 const { isAdmin } = require('../middleware/adminMiddleware');
+const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
 const rbac = require('../controllers/adminRbacController');
 const roleAdmin = require('../controllers/adminRoleAdminController');
 
 const protect = authMiddleware.protect;
 
-// All routes require admin auth
+// All routes require admin auth. The token only says "administrator", whatever
+// the person's own admin role is, so each route that reads something names its
+// right below, and the acts read the role again themselves.
 router.use(protect, isAdmin);
 
 // Roles
@@ -24,14 +27,14 @@ router.post('/admins/:id/deprovision', roleAdmin.deprovisionAdmin);
 
 // Multi-step approvals
 router.post('/approvals',                rbac.createApprovalRequest);
-router.get('/approvals',                rbac.listApprovals);
+router.get('/approvals',                requireEffectivePermission('audit.view'), rbac.listApprovals);
 router.post('/approvals/:id/approve',   rbac.approveRequest);
 router.post('/approvals/:id/reject',    rbac.rejectRequest);
 
 // Audit log export
-router.get('/audit/export', rbac.exportAuditLog);
+router.get('/audit/export', requireEffectivePermission('audit.export'), rbac.exportAuditLog);
 
 // Susu health dashboard
-router.get('/susu/health', rbac.getSusuHealthDashboard);
+router.get('/susu/health', requireEffectivePermission('susu.health'), rbac.getSusuHealthDashboard);
 
 module.exports = router;

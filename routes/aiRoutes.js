@@ -4,6 +4,7 @@ const router = express.Router();
 const aiController = require('../controllers/aiController');
 const queueController = require('../controllers/queueController');
 const { protect, adminOnly } = require('../middleware/authMiddleware');
+const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 const { require2FA } = require('../middleware/require2FA');
 const { idempotency } = require('../middleware/idempotency');
@@ -11,9 +12,9 @@ const { requireKyc } = require('../middleware/requireKyc');
 const { requireActionStepUp, whenStepUpEnforced, exclusiveSecondFactor } = require('../middleware/requireActionStepUp');
 const { TRADE_INITIATE_STEP_UP } = require('../middleware/tradeInitiateStepUpSpec');
 
-router.get('/capabilities', protect, adminOnly, aiController.getAiCapabilities);
+router.get('/capabilities', protect, adminOnly, requireEffectivePermission('reports.view'), aiController.getAiCapabilities);
 
-router.post('/cfo/analyze', protect, adminOnly, aiController.triggerCfoAnalysis);
+router.post('/cfo/analyze', protect, adminOnly, requireEffectivePermission('fees.manage'), aiController.triggerCfoAnalysis);
 
 // ── Queue-initiated trades share the canonical trade-initiation authority ──
 // (2026-10-20 route-level review): this handler falls through to
@@ -42,7 +43,7 @@ router.post('/queue/initiate', protectActive, requireKyc('trade'), exclusiveSeco
 router.get('/queue/status', protect, queueController.getQueueStatus);
 router.put('/queue/:queueId/leave', protect, queueController.leaveQueue);
 
-router.post('/queue/process/:adId', protect, adminOnly, async (req, res) => {
+router.post('/queue/process/:adId', protect, adminOnly, requireEffectivePermission('platform.settings'), async (req, res) => {
     try {
         const { adId } = req.params;
         const prisma = req.app.get('prisma');
@@ -60,7 +61,7 @@ module.exports = router;
 // ── Phase 3: Admin AI Ops endpoints ───────────────────────────────────────────
 
 // GET /api/ai/cfo-insights — generates AI CFO insights summary
-router.get('/cfo-insights', protect, adminOnly, async (req, res) => {
+router.get('/cfo-insights', protect, adminOnly, requireEffectivePermission('reports.view', 'reconciliation.view'), async (req, res) => {
     try {
         const prisma = req.app.get('prisma');
 
@@ -109,7 +110,7 @@ router.get('/cfo-insights', protect, adminOnly, async (req, res) => {
 });
 
 // GET /api/ai/discount-candidates — identifies users eligible for loyalty discounts
-router.get('/discount-candidates', protect, adminOnly, async (req, res) => {
+router.get('/discount-candidates', protect, adminOnly, requireEffectivePermission('users.view'), async (req, res) => {
     try {
         const prisma = req.app.get('prisma');
 

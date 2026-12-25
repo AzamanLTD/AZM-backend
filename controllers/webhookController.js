@@ -14,6 +14,20 @@
 
 const crypto = require('crypto');
 const logger = require('../src/config/logger');
+const { safeWebPost, checkPostUrl } = require('../services/safeWebFetch');
+const { deliveryNote } = require('../services/webhookDispatcher/deliveryNote');
+
+// Whether events may be sent to this address. A name that points inside our own
+// network is refused again when an event is sent, after the name is looked up.
+const _refusedAddress = (url) => {
+    if (typeof url !== 'string' || !url.startsWith('https://')) return 'Webhook URL must be HTTPS';
+    try {
+        checkPostUrl(url);
+        return null;
+    } catch (_) {
+        return 'This address cannot be used. Use a public https address.';
+    }
+};
 
 // ── List endpoints ─────────────────────────────────────────────────────────
 
@@ -56,9 +70,8 @@ exports.createEndpoint = async (req, res) => {
             return res.status(400).json({ success: false, message: 'URL and events array required' });
         }
 
-        if (!url.startsWith('https://')) {
-            return res.status(400).json({ success: false, message: 'Webhook URL must be HTTPS' });
-        }
+        const refused = _refusedAddress(url);
+        if (refused) return res.status(400).json({ success: false, message: refused });
 
         const profile = await _ownedProfile(prisma, req.user.id);
         if (!profile) {
@@ -106,9 +119,8 @@ exports.updateEndpoint = async (req, res) => {
 
         const data = {};
         if (url !== undefined) {
-            if (!url.startsWith('https://')) {
-                return res.status(400).json({ success: false, message: 'Webhook URL must be HTTPS' });
-            }
+            const refused = _refusedAddress(url);
+            if (refused) return res.status(400).json({ success: false, message: refused });
             data.url = url;
         }
         if (events !== undefined) data.events = events;
@@ -297,8 +309,6 @@ exports.listEvents = async (req, res) => {
 // ── Internal: deliver webhook via HTTP ──────────────────────────────────────
 
 async function _deliverWebhook(prisma, webhook, delivery, payload) {
-    const axios = require('axios');
-
     const body = JSON.stringify(payload);
     const signature = crypto
         .createHmac('sha256', webhook.secret)
@@ -310,38 +320,25 @@ async function _deliverWebhook(prisma, webhook, delivery, payload) {
     let status = 'PENDING';
 
     try {
-        const response = await axios.post(webhook.url, body, {
+        const response = await safeWebPost(webhook.url, body, {
             headers: {
                 'Content-Type': 'application/json',
                 'X-AZAMAN-Signature': `sha256=${signature}`,
                 'X-AZAMAN-Event': payload.event || delivery.event,
                 'X-AZAMAN-Delivery': delivery.id,
             },
-            timeout: 10000,
-            maxRedirects: 0,
+            timeoutMs: 10000,
         });
 
         statusCode = response.status;
-        responseBody = typeof response.data === 'string'
-            ? response.data.substring(0, 2000)
-            : JSON.stringify(response.data).substring(0, 2000);
-
         if (response.status >= 200 && response.status < 300) {
             status = 'DELIVERED';
         } else {
+            responseBody = deliveryNote({ answered: response.status });
             status = 'RETRYING';
         }
     } catch (err) {
-        if (err.response) {
-            statusCode = err.response.status;
-            responseBody = err.response.data
-                ? (typeof err.response.data === 'string'
-                    ? err.response.data.substring(0, 2000)
-                    : JSON.stringify(err.response.data).substring(0, 2000))
-                : err.message;
-        } else {
-            responseBody = (err.message || '').substring(0, 2000);
-        }
+        responseBody = deliveryNote(err);
         status = 'RETRYING';
     }
 

@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const authMiddleware = require('../middleware/authMiddleware');
+const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
 const legacyController = require('../controllers/proofOfReservesController');
 const integrityService = require('../services/proofOfReservesIntegrityService');
 const logger = require('../src/config/logger');
@@ -17,7 +18,7 @@ router.get('/', async (req, res) => {
   }
 });
 router.get('/history', legacyController.getReserveHistory);
-router.post('/refresh', protect, adminOnly, async (req, res) => {
+router.post('/refresh', protect, adminOnly, requireEffectivePermission('platform.settings'), async (req, res) => {
   try {
     const { snapshot } = await integrityService.createSnapshot();
     return res.status(201).json({ success: true, snapshotId: snapshot.id, timestamp: snapshot.createdAt.toISOString(), merkleRoot: snapshot.merkleRoot, isFullyBacked: snapshot.isFullyBacked, totalLiabilities: snapshot.totalLiabilities.toString(), totalReserves: snapshot.totalReserves.toString() });

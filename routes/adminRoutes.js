@@ -870,7 +870,7 @@ router.get('/2fa/status', async (req, res) => {
 module.exports = router;
 
 // ── Payment Provider Health (Phase 2: Failover) ─────────────────────────────
-router.get('/payment-providers/health', async (req, res) => {
+router.get('/payment-providers/health', requireEffectivePermission('reports.view'), async (req, res) => {
     try {
         const failoverService = req.app.get('paymentFailoverService');
         if (!failoverService) {

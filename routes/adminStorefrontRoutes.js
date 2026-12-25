@@ -10,6 +10,7 @@
 const logger = require('../src/config/logger');
 const router = require('express').Router();
 const { protect, adminOnly } = require('../middleware/authMiddleware');
+const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
 
 function wrap(handler) {
   return async (req, res) => {
@@ -22,16 +23,10 @@ function wrap(handler) {
   };
 }
 
-// Check if adminOnly exists, otherwise use a simple admin check
-const adminGuard = adminOnly || ((req, res, next) => {
-  if (req.user?.role === 'ADMIN' || req.user?.isAdmin) return next();
-  return res.status(403).json({ success: false, message: 'Admin access required.' });
-});
-
-router.use(protect, adminGuard);
+router.use(protect, adminOnly);
 
 // PATCH /api/admin/storefront/:businessProfileId/disable — disable a storefront
-router.patch('/:businessProfileId/disable', wrap(async (req, res) => {
+router.patch('/:businessProfileId/disable', requireEffectivePermission('business.manage'), wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
   const { businessProfileId } = req.params;
   await prisma.businessProfile.update({
@@ -45,7 +40,7 @@ router.patch('/:businessProfileId/disable', wrap(async (req, res) => {
 }));
 
 // PATCH /api/admin/storefront/:businessProfileId/enable — enable a storefront
-router.patch('/:businessProfileId/enable', wrap(async (req, res) => {
+router.patch('/:businessProfileId/enable', requireEffectivePermission('business.manage'), wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
   const { businessProfileId } = req.params;
   await prisma.businessProfile.update({
@@ -59,7 +54,7 @@ router.patch('/:businessProfileId/enable', wrap(async (req, res) => {
 }));
 
 // GET /api/admin/storefront — list all storefronts with analytics summary
-router.get('/', wrap(async (req, res) => {
+router.get('/', requireEffectivePermission('reports.view'), wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
   const page = parseInt(req.query.page) || 1;
   const limit = Math.min(parseInt(req.query.limit) || 20, 100);
@@ -97,7 +92,7 @@ router.get('/', wrap(async (req, res) => {
 
 
 // POST /api/admin/storefront/:businessProfileId/revert/:versionId — force-revert a storefront layout
-router.post('/:businessProfileId/revert/:versionId', wrap(async (req, res) => {
+router.post('/:businessProfileId/revert/:versionId', requireEffectivePermission('business.manage'), wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
   const { businessProfileId, versionId } = req.params;
   const storefrontService = require('../services/storefrontService');
@@ -109,7 +104,7 @@ router.post('/:businessProfileId/revert/:versionId', wrap(async (req, res) => {
 }));
 
 // GET /api/admin/storefront/:businessProfileId/media — review uploaded media for a storefront
-router.get('/:businessProfileId/media', wrap(async (req, res) => {
+router.get('/:businessProfileId/media', requireEffectivePermission('reports.view'), wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
   const { businessProfileId } = req.params;
 

@@ -62,12 +62,19 @@ class TimeOffService {
         return { isAdmin: false, isOwner: false, employee };
     }
 
-    async approveTimeOff(requestId, approverId, managerNote) {
+    /**
+     * `businessProfileId` is the business the right to decide was checked at.
+     * A request of any other business is answered as if it did not exist, so a
+     * right held at one workplace never decides anything at another.
+     */
+    async approveTimeOff(requestId, approverId, managerNote, businessProfileId) {
         const request = await this.prisma.timeOffRequest.findUnique({
             where: { id: requestId },
             select: { id: true, businessProfileId: true, status: true, employeeId: true },
         });
-        if (!request) throw new Error('Time-off request not found.');
+        if (!request || (businessProfileId && request.businessProfileId !== businessProfileId)) {
+            throw new Error('Time-off request not found.');
+        }
         if (request.status !== 'PENDING') throw new Error('Request is no longer pending.');
 
         const scope = await this._resolveApprovalScope(approverId, request);
@@ -91,12 +98,14 @@ class TimeOffService {
         return this.prisma.timeOffRequest.findUnique({ where: { id: requestId } });
     }
 
-    async rejectTimeOff(requestId, approverId, managerNote) {
+    async rejectTimeOff(requestId, approverId, managerNote, businessProfileId) {
         const request = await this.prisma.timeOffRequest.findUnique({
             where: { id: requestId },
             select: { id: true, businessProfileId: true, status: true, employeeId: true },
         });
-        if (!request) throw new Error('Time-off request not found.');
+        if (!request || (businessProfileId && request.businessProfileId !== businessProfileId)) {
+            throw new Error('Time-off request not found.');
+        }
         if (request.status !== 'PENDING') throw new Error('Request is no longer pending.');
 
         const scope = await this._resolveApprovalScope(approverId, request);

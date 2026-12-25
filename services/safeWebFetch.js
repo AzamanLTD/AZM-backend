@@ -130,9 +130,9 @@ const _pinnedLookup = (addresses) => (_host, options, callback) => {
 };
 
 // ── One request ──────────────────────────────────────────────────────────────
-const _send = (url, addresses, { headers, signal, transport }) => new Promise((resolve, reject) => {
+const _send = (url, addresses, { method = 'GET', headers, payload, signal, transport }) => new Promise((resolve, reject) => {
     const request = (transport || (url.protocol === 'https:' ? https : http)).request(url, {
-        method: 'GET',
+        method,
         // A connection of its own: a pooled one could have been opened to an
         // address that was not vetted for this request.
         agent: false,
@@ -143,7 +143,7 @@ const _send = (url, addresses, { headers, signal, transport }) => new Promise((r
     // Stays attached after the response arrives, so a late socket error can
     // never be an unhandled one.
     request.on('error', reject);
-    request.end();
+    request.end(payload);
 });
 
 const _DECODERS = {
@@ -252,4 +252,38 @@ async function safeWebFetch(rawUrl, {
     }
 }
 
-module.exports = { safeWebFetch, checkUrl, isPublicAddress, RefusedUrlError, MAX_REDIRECTS };
+// The checks for an address a message is sent to: https only, besides the rest.
+function checkPostUrl(raw) {
+    const url = checkUrl(raw);
+    if (url.protocol !== 'https:') throw new RefusedUrlError('scheme not allowed');
+    return url;
+}
+
+/**
+ * POST a message to a user-supplied https URL.
+ *
+ * Resolves with { status } only. The answer's body is never read, so nothing
+ * the other side says can be shown to the person who chose the address.
+ * A redirect is an answer like any other and is not followed.
+ *
+ * Rejects as safeWebFetch does.
+ */
+async function safeWebPost(rawUrl, payload, { headers = {}, timeoutMs, resolve = _systemResolve, transport }) {
+    const signal = AbortSignal.timeout(timeoutMs);
+    try {
+        const url = checkPostUrl(rawUrl);
+        const addresses = await _untilAborted(_vettedAddresses(url, resolve), signal);
+        const body = Buffer.from(payload);
+        const response = await _send(url, addresses, {
+            method: 'POST', headers: { ...headers, 'Content-Length': body.length }, payload: body, signal, transport,
+        });
+        response.on('error', () => {});
+        response.destroy();
+        return { status: response.statusCode };
+    } catch (err) {
+        if (signal.aborted) throw signal.reason;
+        throw err;
+    }
+}
+
+module.exports = { safeWebFetch, safeWebPost, checkUrl, checkPostUrl, isPublicAddress, RefusedUrlError, MAX_REDIRECTS };

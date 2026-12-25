@@ -8,12 +8,22 @@ const router = express.Router();
 const journalService = require('../services/journalService');
 const porIntegrity = require('../services/proofOfReservesIntegrityService');
 const authMiddleware = require('../middleware/authMiddleware');
+const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
 const logger = require('../src/config/logger');
 
 const protect = authMiddleware.protect;
 const adminOnly = authMiddleware.adminOnly;
+const readsAnyone = requireEffectivePermission('reconciliation.view');
 
-router.get('/trial-balance', protect, adminOnly, async (req, res) => {
+// A person reads their own entries. Anyone else's take the right to read the
+// books, checked against the admin's real role.
+const mayReadOthers = (req) => new Promise((resolve) => {
+  const refuse = { status: () => refuse, json: () => { resolve(false); return refuse; } };
+  if (req.user.role !== 'ADMIN') return resolve(false);
+  return readsAnyone(req, refuse, () => resolve(true));
+});
+
+router.get('/trial-balance', protect, adminOnly, requireEffectivePermission('reconciliation.view'), async (req, res) => {
   try {
     const { fromDate, toDate, account } = req.query;
     const result = await journalService.trialBalance({ fromDate: fromDate || undefined, toDate: toDate || undefined, account: account || undefined });
@@ -24,7 +34,7 @@ router.get('/trial-balance', protect, adminOnly, async (req, res) => {
   }
 });
 
-router.get('/account/:account', protect, adminOnly, async (req, res) => {
+router.get('/account/:account', protect, adminOnly, requireEffectivePermission('reconciliation.view'), async (req, res) => {
   try {
     const account = decodeURIComponent(req.params.account);
     return res.json({ success: true, data: await journalService.getAccountBalance(account) });
@@ -37,7 +47,7 @@ router.get('/account/:account', protect, adminOnly, async (req, res) => {
 router.get('/transaction/:transactionId', protect, async (req, res) => {
   try {
     const entries = await journalService.getTransactionEntries(req.params.transactionId);
-    if (req.user.role !== 'ADMIN' && !entries.some(e => e.userId === req.user.id)) return res.status(403).json({ success: false, message: 'Access denied.' });
+    if (!entries.some(e => e.userId === req.user.id) && !(await mayReadOthers(req))) return res.status(403).json({ success: false, message: 'Access denied.' });
     return res.json({ success: true, data: entries });
   } catch (err) {
     logger.error({ err: err.message }, '[journal] Transaction entries failed');
@@ -48,7 +58,7 @@ router.get('/transaction/:transactionId', protect, async (req, res) => {
 router.get('/user/:userId', protect, async (req, res) => {
   try {
     const userId = parseInt(req.params.userId, 10);
-    if (req.user.role !== 'ADMIN' && userId !== req.user.id) return res.status(403).json({ success: false, message: 'Access denied.' });
+    if (userId !== req.user.id && !(await mayReadOthers(req))) return res.status(403).json({ success: false, message: 'Access denied.' });
     const { limit = 50, offset = 0, entryType } = req.query;
     return res.json({ success: true, data: await journalService.getUserEntries(userId, { limit: parseInt(limit, 10), offset: parseInt(offset, 10), entryType: entryType || undefined }) });
   } catch (err) {
@@ -57,7 +67,7 @@ router.get('/user/:userId', protect, async (req, res) => {
   }
 });
 
-router.get('/verify/:transactionId', protect, adminOnly, async (req, res) => {
+router.get('/verify/:transactionId', protect, adminOnly, requireEffectivePermission('reconciliation.view'), async (req, res) => {
   try {
     return res.json({ success: true, data: await journalService.verifyTransaction(req.params.transactionId) });
   } catch (err) {
@@ -68,7 +78,7 @@ router.get('/verify/:transactionId', protect, adminOnly, async (req, res) => {
 
 // Admin integrity surface: combines double-entry trial balance with the latest
 // immutable proof-of-reserves snapshot and its per-user commitment coverage.
-router.get('/integrity', protect, adminOnly, async (req, res) => {
+router.get('/integrity', protect, adminOnly, requireEffectivePermission('reconciliation.view'), async (req, res) => {
   try {
     const report = await porIntegrity.getIntegrityReport();
     return res.status(report.status === 'EXCEPTION' ? 409 : 200).json({ success: report.status !== 'EXCEPTION', data: report });
@@ -78,7 +88,7 @@ router.get('/integrity', protect, adminOnly, async (req, res) => {
   }
 });
 
-router.get('/stats', protect, adminOnly, async (req, res) => {
+router.get('/stats', protect, adminOnly, requireEffectivePermission('reconciliation.view'), async (req, res) => {
   try {
     const { PrismaClient } = require('@prisma/client');
     const prisma = new PrismaClient();
