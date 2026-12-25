@@ -28,6 +28,7 @@ const { priceConfiguredGhsLine } = require('../services/storefrontCheckoutLines'
 const priceService = require('../services/businessPriceService');
 const ghsStoreEscrow = require('../services/ghsStoreEscrowService');
 const shopFulfilment = require('../services/shopFulfilmentService');
+const orderNotices = require('../services/shopOrderNotices');
 
 // A cedi cart paid under ESCROW gets its cedi escrow once the order's final
 // (discounted) amount is known. Returns { order } or { refusal }; a refusal
@@ -337,8 +338,14 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
             originalStatus(paid.refusal.status);
             return originalJson({ success: false, code: paid.refusal.code, message: paid.refusal.message });
           }
-          // The staff buzz, now the amount is final (after the promotion).
-          shopFulfilment.announceNewOrder(payload.data.order);
+          // The staff hear of it now the amount is final (after the promotion).
+          // A request that lost the race to its own twin gets that twin's order,
+          // which was already announced.
+          if (!payload.data.idempotent) {
+            const placed = payload.data.order;
+            shopFulfilment.announceNewOrder(placed);
+            setImmediate(() => orderNotices.newOrder(req.app, placed));
+          }
         }
       } catch (err) {
         return persistenceFailure(res, originalStatus, originalJson, req.app.get('logger'), err);

@@ -9,7 +9,6 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
-const { cediTextFor } = require('../services/merchantCediText');
 const { Prisma } = require('@prisma/client');
 const router = require('express').Router();
 const { protect } = require('../middleware/authMiddleware');
@@ -58,6 +57,7 @@ const countedNeeds = (products, lines) => {
   return needs;
 };
 const shopFulfilment = require('../services/shopFulfilmentService');
+const orderNotices = require('../services/shopOrderNotices');
 // The menu check repeated inside the order's own transaction, on locked rows.
 const { findOrderRefusalLocked, sendOrderRefusal, OrderAvailabilityError } = require('../services/menuAvailabilityService');
 const { testingTag } = require('../services/testingBusiness');
@@ -1004,34 +1004,9 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     });
   } catch (_) { /* analytics is best-effort */ }
 
-  // Create a BusinessNotification so the owner sees the new storefront order
-  try {
-    const customer = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { displayName: true },
-    });
-    await prisma.businessNotification.create({
-      data: {
-        businessProfileId,
-        type: 'NEW_ORDER',
-        title: `New Storefront Order — ${orderRef}`,
-        // In cedis only (services/merchantCediText.js): this order is kept in
-        // USDC, so its cedi value at the current rate, or no amount.
-        body: await (async () => {
-          const amountText = await cediTextFor(prisma, cedi ? { ghs: totalAmount } : { usdc: totalAmount });
-          return `${customer?.displayName || 'A customer'} ordered ${itemSummary}${amountText ? ` (${amountText})` : ''}. Status: Awaiting Payment.`;
-        })(),
-        metadata: {
-          orderId: result.id, orderRef, itemCount: items.length, source: 'cart_checkout',
-          ...(cedi ? { currency: 'GHS', amount: totalAmount.toFixed(2) } : { amount: totalAmountNumber }),
-        },
-      },
-    });
-  } catch (_) { /* notification is best-effort */ }
-
-  // The staff buzz (shopFulfilment.announceNewOrder) is sent by the checkout
-  // boundary (routes/storefrontCheckoutIntegrityRoutes.js) once any
-  // promotion has been applied, so its amount is what the customer pays.
+  // The shop's staff hear of it (the live signal and a notice on their phones)
+  // from the checkout boundary (routes/storefrontCheckoutIntegrityRoutes.js)
+  // once any promotion has been applied, so the amount is what the customer pays.
 
   res.status(201).json({ success: true, data: { order: result } });
 }));
@@ -1258,12 +1233,6 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
 
   setImmediate(() => itemHold.tellThoseWhoLost(req.app, taken).catch(() => {}));
 
-  // The amount a human reads must state its own currency: cedis are never
-  // printed with a USDC label, and vice versa.
-  const moneyText = order.currency === 'GHS'
-    ? `${new Prisma.Decimal(String(order.amountGhs)).toFixed(2)} GHS`
-    : `${new Prisma.Decimal(String(order.amountUsdc)).toFixed(2)} USDC`;
-
   // Track order event
   try {
     await prisma.storefrontAnalyticsEvent.create({
@@ -1282,33 +1251,9 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
     });
   } catch (_) { /* analytics is best-effort */ }
 
-  // Create a BusinessNotification so the owner sees the new storefront order
-  try {
-    const customer = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { displayName: true },
-    });
-    await prisma.businessNotification.create({
-      data: {
-        businessProfileId,
-        type: 'NEW_ORDER',
-        title: `New Storefront Order — ${orderRef}`,
-        body: `${customer?.displayName || 'A customer'} ordered ${orderTitle} (${moneyText}). Status: Awaiting Payment.`,
-        metadata: {
-          orderId: order.id,
-          orderRef,
-          currency: order.currency || null,
-          amount: String(order.currency === 'GHS' ? order.amountGhs : order.amountUsdc),
-          productId,
-          quantity: qty,
-          source: 'storefront',
-        },
-      },
-    });
-  } catch (_) { /* notification is best-effort */ }
-
   // No promotion applies to a single-item order: its amount is final here.
   shopFulfilment.announceNewOrder(order);
+  setImmediate(() => orderNotices.newOrder(req.app, order));
 
   res.status(201).json({ success: true, data: { order } });
 }));

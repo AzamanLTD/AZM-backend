@@ -479,7 +479,7 @@ async function loadOwnOrder(prisma, businessProfileId, orderId) {
     if (typeof orderId !== 'string' || !orderId || orderId.length > 64) fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
     const order = await prisma.businessOrder.findFirst({
         where: { id: orderId, businessProfileId, ...shopOrders() },
-        select: { ...ORDER_SELECT, businessProfile: { select: { isSuspended: true, isTesting: true } } },
+        select: { ...ORDER_SELECT, businessProfile: { select: { isSuspended: true, isTesting: true, businessName: true } } },
     });
     if (!order) fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
     order.isSuspendedStore = Boolean(order.businessProfile?.isSuspended);
@@ -568,7 +568,8 @@ function announceNewOrder(order) {
     }
 }
 
-async function moveStage(prisma, { businessProfileId, orderId, stage }) {
+/** `onMoved(order)` is for the caller to tell the customer; called only by the request that moved it. */
+async function moveStage(prisma, { businessProfileId, orderId, stage, onMoved = null }) {
     const target = String(stage || '').trim().toUpperCase();
     if (!STAGES.includes(target) || target === 'HANDED_OVER') {
         fail(400, 'INVALID_STAGE', 'Choose accepted, packed, ready or out for delivery.');
@@ -590,6 +591,7 @@ async function moveStage(prisma, { businessProfileId, orderId, stage }) {
     if (claimed.count === 0) fail(409, 'ORDER_CHANGED', 'This order just changed. Refresh and try again.');
     const updated = { ...order, shopStage: target, shopStageAt: now };
     notify(updated, EVENTS.SHOP_ORDER_UPDATED);
+    if (onMoved) onMoved(updated);
     return staffView(updated);
 }
 

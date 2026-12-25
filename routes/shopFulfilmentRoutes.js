@@ -32,6 +32,7 @@ const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 const { requirePermission } = require('../middleware/requirePermission');
 const service = require('../services/shopFulfilmentService');
+const notices = require('../services/shopOrderNotices');
 
 const prismaOf = (req) => req.app.get('prisma');
 const handle = (fn) => async (req, res) => {
@@ -68,6 +69,7 @@ staff.post('/shop/orders/:orderId/stage', requirePermission(['orders.manage']), 
         businessProfileId: req.businessProfileId,
         orderId: req.params.orderId,
         stage: req.body?.stage,
+        onMoved: (moved) => setImmediate(() => notices.stageReached(req.app, moved, moved.businessProfile?.businessName)),
     });
     res.json({ success: true, order });
 }));
