@@ -990,6 +990,7 @@ exports.markAsPaid = async (req, res) => {
 
         return res.status(200).json({ success: true, trade: result.updatedTrade });
     } catch (error) {
+        if (require('../services/uploadCleaner').answerRefused(res, error)) return undefined;
         logger.error({ err: error }, 'markAsPaid error');
         const status = error.message.includes('not found') ? 404
             : error.message.includes('Only') || error.message.includes('Cannot') ? 403

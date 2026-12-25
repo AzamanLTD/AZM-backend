@@ -13,6 +13,8 @@ const logger = require('../src/config/logger');
 const bcrypt = require('bcryptjs');
 const { checkLockout, recordFailedAttempt, resetFailedAttempts } = require('../middleware/accountLockout');
 const { issueTokenPair } = require('../services/authTokenService');
+const { currentHandle } = require('../services/sessionHandle');
+const { savePushToken, TOKEN_MAX } = require('../services/pushTokens');
 const { openSession } = require('../services/signIn/openSession');
 const { rememberPhone } = require('../services/signIn/trustedDevices');
 const { sendTotpUnavailable, TotpClaimStoreUnavailableError } = require('../src/services/totpStepClaimService');
@@ -593,14 +595,15 @@ exports.saveFcmToken = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const { fcmToken } = req.body;
-        if (!fcmToken || typeof fcmToken !== 'string') {
+        if (!fcmToken || typeof fcmToken !== 'string' || fcmToken.length > TOKEN_MAX) {
             return res.status(400).json({ success: false, message: "fcmToken is required." });
         }
 
-        await prisma.user.update({
-            where: { id: req.user.id },
-            data: { fcmToken: fcmToken }
-        });
+        const saved = await savePushToken(prisma, { userId: req.user.id, token: fcmToken, session: currentHandle(req) });
+        // The app answers 401 by refreshing its session and sending this again.
+        if (!saved) {
+            return res.status(401).json({ success: false, code: 'SESSION_ENDED', message: 'This session has ended. Sign in again.' });
+        }
 
         return res.status(200).json({ success: true, message: "FCM token saved." });
     } catch (error) {

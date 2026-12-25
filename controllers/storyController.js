@@ -4,6 +4,7 @@ const { resolveBusinessActor } = require('../services/businessActor');
 const { BUSINESS_HEADER } = require('../services/businessSelection');
 const { storyMediaFrom } = require('../services/storyMedia');
 const { StoryError } = require('../services/storyError');
+const { answerRefused } = require('../services/uploadCleaner');
 const { MAX_ITEMS, parseOffers, checkOffers, withOffers } = require('../services/marketplace/storyItems');
 const { sellingToday, requireRoom } = require('../services/storyDailyLimit');
 const { isCannotContact, refuse } = require('../services/userBlockService');
@@ -115,6 +116,7 @@ exports.createStory = async (req, res) => {
             if (uploaded) void storyService.discardUpload(uploaded);
             return answerError(res, err);
         }
+        if (answerRefused(res, err)) return undefined;
         logger.error({ err: err }, '[createStory]');
         res.status(500).json({ success: false, message: 'Could not confirm story publication.' });
     }

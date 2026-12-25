@@ -13,6 +13,9 @@ const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('.
 const chatPreferenceService = require('../services/chatPreferenceService');
 const userBlocks = require('../services/userBlockService');
 const privacy = require('../services/privacyChoices');
+const { takeAllowance } = require('../services/dailyAllowance');
+const { isKnownTo } = require('../services/identity/knownPerson');
+const { closeFriendRoom } = require('../src/sockets/groupRoom');
 const { teamBadgeOf, teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
 
 // A block counts from the moment it is made, so it is read from the primary.
@@ -29,7 +32,7 @@ function getNotificationService(req) {
 }
 
 // =============================================================================
-// 1. SEARCH USERS — by username or user ID
+// 1. SEARCH USERS — by username or Azaman ID
 //
 // GET /api/friends/search?q=<query>
 // Returns matching users (excludes self, deleted accounts, sensitive fields,
@@ -50,17 +53,16 @@ exports.searchUsers = async (req, res) => {
         }
 
         const query = q.trim();
-        // A longer number (a typed phone number) is not a user id, and one
-        // past the column's range would fail the whole search.
-        const isNumericQuery = /^\d+$/.test(query) && Number(query) <= 2147483647;
+        // An Azaman ID, with or without its AZM-. The number an account has in
+        // the database is not something to search by.
+        const azamanId = /^(?:AZM-)?(\d{9})$/i.exec(query)?.[1];
 
         const hidden = await userBlocks.hiddenUserIds(primary(req), userId);
         let users = [];
 
-        if (isNumericQuery) {
-            // Search by user ID (Azaman UID)
+        if (azamanId) {
             const userById = await prisma.user.findUnique({
-                where: { id: parseInt(query) },
+                where: { azamanId: `AZM-${azamanId}` },
                 select: {
                     id: true,
                     username: true,
@@ -893,6 +895,7 @@ exports.removeFriend = async (req, res) => {
         }
 
         await prisma.friendship.delete({ where: { id } });
+        closeFriendRoom(req.app.get('socketio'), id);
 
         return res.status(200).json({
             success: true,
@@ -936,8 +939,15 @@ exports.getFriendProfile = async (req, res) => {
             }
         });
 
-        if (!user || user.isDeleted) {
+        // Someone in a block with the caller reads as nobody, whoever made it.
+        if (!user || user.isDeleted || await userBlocks.isBlockedBetween(primary(req), req.user.id, targetId)) {
             return res.status(404).json({ success: false, message: 'User not found.' });
+        }
+
+        // A stranger shows what people search shows, and only so many a day.
+        const known = targetId === req.user.id || await isKnownTo(primary(req), req.user.id, targetId);
+        if (!known && !(await takeAllowance('strangerProfiles', req.user.id))) {
+            return res.status(429).json({ success: false, code: 'TOO_MANY_PROFILES', message: 'You have opened many profiles today. Try again tomorrow.' });
         }
 
         return res.status(200).json({
@@ -950,10 +960,10 @@ exports.getFriendProfile = async (req, res) => {
                 tradesCompleted: user.tradesCompleted,
                 completionRate: user.completionRate,
                 positiveReviews: user.positiveReviews,
-                negativeReviews: user.negativeReviews,
+                negativeReviews: known ? user.negativeReviews : null,
                 isVerified: user.kycStatus === 'VERIFIED',
-                loyaltyTier: user.loyaltyTier,
-                memberSince: user.createdAt
+                loyaltyTier: known ? user.loyaltyTier : null,
+                memberSince: known ? user.createdAt : null
             }
         });
 

@@ -1,7 +1,11 @@
 const logger = require('../src/config/logger');
 const { buildBalanceValuation } = require('../src/services/balanceValuationService');
 const { inviteCodeOf } = require('../services/onboarding/referralService');
+const { currentHandle } = require('../services/sessionHandle');
+const { NO_PHONE, TOKEN_MAX, savePushToken } = require('../services/pushTokens');
 const { PERSON, checkName } = require('../services/names/nameGuard');
+const { isOurMedia, REFUSED: OUTSIDE } = require('../services/ourMedia');
+const { answerRefused } = require('../services/uploadCleaner');
 const { parseOnboardingAnswers, answersFromRow } = require('../services/onboarding/onboardingAnswers');
 
 // What the onboarding routes read back from the saved row.
@@ -220,18 +224,31 @@ exports.updateProfile = async (req, res) => {
         }
 
         if (profilePictureUrl !== undefined) {
+            // Everyone who sees this profile loads the picture. Sent back
+            // unchanged, the one they have stays (it may be from Google).
+            if (profilePictureUrl && !isOurMedia(profilePictureUrl)) {
+                const stored = await prisma.user.findUnique({ where: { id: userId }, select: { profilePictureUrl: true } });
+                if (stored?.profilePictureUrl !== profilePictureUrl) return res.status(400).json({ success: false, ...OUTSIDE });
+            }
             updateData.profilePictureUrl = profilePictureUrl || null;
         }
 
         if (fcmToken !== undefined) {
-            updateData.fcmToken = fcmToken || null;
+            if (fcmToken !== null && (typeof fcmToken !== 'string' || fcmToken.length > TOKEN_MAX)) {
+                return res.status(400).json({ success: false, message: 'fcmToken must be a string.' });
+            }
+            if (!fcmToken) Object.assign(updateData, NO_PHONE);
         }
 
-        if (Object.keys(updateData).length === 0) {
+        if (Object.keys(updateData).length === 0 && !fcmToken) {
             return res.status(400).json({
                 success: false,
                 message: 'No valid fields provided to update.'
             });
+        }
+
+        if (fcmToken && !(await savePushToken(prisma, { userId, token: fcmToken, session: currentHandle(req) }))) {
+            return res.status(401).json({ success: false, code: 'SESSION_ENDED', message: 'This session has ended. Sign in again.' });
         }
 
         const updated = await prisma.user.update({
@@ -704,6 +721,7 @@ exports.uploadAvatar = async (req, res) => {
             data: updated,
         });
     } catch (error) {
+        if (answerRefused(res, error)) return undefined;
         logger.error({ err: error }, '[profile.uploadAvatar] error');
         return res.status(500).json({ success: false, message: error.message });
     }

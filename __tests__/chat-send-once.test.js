@@ -271,7 +271,7 @@ describe('what the sender hears on a socket', () => {
         const w = world();
         const [[, , send]] = only(name);
         const full = {
-            replyToId: 'q1', replyToText: 'Lunch?', replyToSenderName: 'kojo', mediaUrl: 'https://cdn.example/a.jpg', mediaType: 'image',
+            replyToId: 'q1', replyToText: 'Lunch?', replyToSenderName: 'kojo', mediaUrl: 'http://localhost:3000/uploads/chat/images/a.jpg', mediaType: 'image',
             mediaMimeType: 'image/jpeg', mediaSize: 10, mediaWidth: 40, mediaHeight: 30, messageType: 'IMAGE',
         };
         const broadcast = [];

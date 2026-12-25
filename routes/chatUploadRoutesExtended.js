@@ -11,16 +11,15 @@
  *   POST /api/chat/link-preview    — Fetch OpenGraph metadata for a URL
  *   POST /api/chat/business-upload — closed (410); business pictures go to
  *                                    /api/business/upload/image
- *   POST /api/vendor/upload-docs   — Vendor KYC documents → Cloudinary
+ *   POST /api/chat/vendor-docs     — papers of a vendor application, kept privately
  */
 const express = require('express');
 const multer = require('multer');
-const path = require('path');
-const fs = require('fs');
 const logger = require('../src/config/logger');
 const { protect } = require('../middleware/authMiddleware');
 const { linkPreviewLimiter } = require('../middleware/rateLimitMiddleware');
 const { uploadToCloudinary } = require('../services/cloudinaryService');
+const { UploadRefused, answerRefused } = require('../services/uploadCleaner');
 const LinkPreviewService = require('../services/linkPreviewService');
 
 const router = express.Router();
@@ -92,6 +91,7 @@ router.post('/upload/image', protect, chatImageUpload.single('file'), async (req
             width: width ?? null, height: height ?? null
         });
     } catch (err) {
+        if (answerRefused(res, err)) return undefined;
         logger.error({ err, mediaType: 'image' }, 'Chat media upload error');
         res.status(500).json({ success: false, message: 'Upload failed' });
     }
@@ -116,6 +116,7 @@ router.post('/upload/audio', protect, chatAudioUpload.single('file'), async (req
             waveformPeaks
         });
     } catch (err) {
+        if (answerRefused(res, err)) return undefined;
         logger.error({ err, mediaType: 'audio' }, 'Chat media upload error');
         res.status(500).json({ success: false, message: 'Upload failed' });
     }
@@ -133,6 +134,7 @@ router.post('/upload/video', protect, chatVideoUpload.single('file'), async (req
             width: width ?? null, height: height ?? null
         });
     } catch (err) {
+        if (answerRefused(res, err)) return undefined;
         logger.error({ err, mediaType: 'video' }, 'Chat media upload error');
         res.status(500).json({ success: false, message: 'Upload failed' });
     }
@@ -198,6 +200,7 @@ router.post('/upload-media', protect, chatMediaUpload.any(), async (req, res) =>
         const mediaUrl = await _uploadChatMediaUrl(file, 'image');
         res.status(200).json({ mediaUrl, path: mediaUrl, url: mediaUrl });
     } catch (err) {
+        if (err instanceof UploadRefused) return res.status(err.status).json({ error: err.message });
         logger.error({ err }, 'Chat media upload error');
         res.status(500).json({ error: 'Upload failed' });
     }
@@ -215,51 +218,14 @@ router.post('/business-upload', (req, res) => res.status(410).json({
     message: 'This upload address is closed. Upload business pictures to /api/business/upload/image.',
 }));
 
-// ── POST /api/vendor/upload-docs ─────────────────────────────────────────────
-const vendorDocsDir = 'uploads/vendor/';
-if (!fs.existsSync(vendorDocsDir)) fs.mkdirSync(vendorDocsDir, { recursive: true });
-
-const vendorDocsStorage = multer.diskStorage({
-    destination: (req, file, cb) => cb(null, vendorDocsDir),
-    filename: (req, file, cb) => {
-        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-        cb(null, 'vendor-' + uniqueSuffix + path.extname(file.originalname));
-    }
-});
-const vendorDocsUpload = multer({
-    storage: vendorDocsStorage,
-    limits: { fileSize: 5 * 1024 * 1024 },
-    fileFilter: imageFileFilter
-});
-
-router.post('/vendor-docs', protect, vendorDocsUpload.fields([
-    { name: 'idFront', maxCount: 1 },
-    { name: 'idBack', maxCount: 1 },
-    { name: 'selfie', maxCount: 1 },
-    { name: 'addressProof', maxCount: 1 },
-]), async (req, res) => {
-    try {
-        if (!req.files || Object.keys(req.files).length === 0) {
-            return res.status(400).json({ success: false, message: 'No files uploaded' });
-        }
-        const urls = {};
-        for (const [field, files] of Object.entries(req.files)) {
-            if (files && files.length > 0) {
-                const { url } = await uploadToCloudinary(files[0], 'vendor-docs');
-                urls[field] = url;
-            }
-        }
-        logger.info({ userId: req.user.id, keys: Object.keys(urls) }, 'Vendor: documents uploaded');
-        return res.status(200).json({ success: true, urls });
-    } catch (err) {
-        logger.error({ err }, 'Vendor docs upload error');
-        return res.status(500).json({ success: false, message: 'Upload failed' });
-    }
-});
+// ── POST /api/chat/vendor-docs ───────────────────────────────────────────────
+// The papers of a vendor application, kept privately like those sent to
+// POST /api/vendor/upload-docs (middleware/paperUpload.js).
+const { readPapers, savePapers } = require('../middleware/paperUpload');
+router.post('/vendor-docs', protect, readPapers, savePapers);
 
 module.exports = router;
 
 
 // Export multer configs and key middleware for use in server.js
 module.exports.imageUpload = chatImageUpload;
-module.exports.vendorDocsUpload = vendorDocsUpload;

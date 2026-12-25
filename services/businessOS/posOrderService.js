@@ -34,10 +34,11 @@ const { chosenSize, changeSize } = require('../sizeStock');
 //     the dine-in cash close (services/businessOS/saleTax.js). A flat preset in
 //     another currency is returned in `taxLines` as not applied, with the
 //     reason; one with no currency applies in cedis, marked currencyAssumed.
-//   • A walk-in sale belongs to no one: customerId is NULL, so it appears in no
+//   • A till sale belongs to no one: customerId is NULL, so it appears in no
 //     customer's history and unlocks no review. A sale that names a customer is
-//     refused: there is no way yet for the customer to agree to a purchase
-//     being put on their account, and a cashier must not be able to do it.
+//     refused: a cashier must not be able to put a purchase on somebody's
+//     account. The customer may have the basket and the receipt on their phone,
+//     by their own yes (services/till): the sale then names that basket.
 //   • Every new sale carries an idempotency key, looked up within the business
 //     only. The database holds it to exactly once per business for walk-in
 //     sales (a partial unique index, installed by the currency overlay).
@@ -395,7 +396,47 @@ function buildIdempotencyFingerprint({ businessProfileId, actorId, normalizedIte
     return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }
 
+/** The lines a till sent: a product, a quantity, and what was chosen for it. */
+function readTillItems(items) {
+    if (items.some((item) => !item || typeof item !== 'object')) throw posValidation('Each item requires a valid productId and integer quantity from 1 to 50.');
+    const read = items.map((item) => {
+        const selection = chosenOf(item);
+        const note = lineNoteOf(item);
+        return {
+            productId: item.productId, quantity: Number(item.qty ?? item.quantity ?? 1),
+            ...(selection ? { selection } : {}), ...(note ? { note } : {}),
+        };
+    });
+    for (const item of read) {
+        if (!item.productId || !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 50) throw posValidation('Each item requires a valid productId and integer quantity from 1 to 50.');
+    }
+    return read;
+}
+
+/** A choice named without its group is refused, never dropped. */
+function refuseLooseOptions(items) {
+    const loose = items.filter(namesLooseOptions);
+    if (loose.length > 0) {
+        throw new PosOptionPriceUnavailableError([...new Set(loose.map((item) => String(item.productId)))],
+            'Say which group each choice belongs to, for example Size: Large.');
+    }
+}
+
+const lineForResponse = (line) => ({
+    productId: line.productId,
+    name: line.name,
+    ...selectionOf(line),
+    ...(line.note ? { note: line.note } : {}),
+    quantity: line.quantity,
+    unitPrice: line.unitPriceGhs.toFixed(GHS_DP),
+    lineTotal: line.lineTotalGhs.toFixed(GHS_DP),
+});
+
+const QUOTE_LINES_MAX = 200;
+
 const ticketAnswer = ({ id, ticketNumber, status }) => ({ id, ticketNumber, status });
+/** The receipt's link for its QR, and whether it is on a customer's phone already. */
+const receiptAnswer = ({ token, customerId }) => ({ url: require('../till/receipts').linkOf(token), kept: customerId !== null });
 
 class PosOrderService {
     constructor(prisma) { this.prisma = prisma; }
@@ -413,11 +454,30 @@ class PosOrderService {
             : { available: false, currency: null, methods: [] };
     }
 
+    /**
+     * What these items come to if they were sold now, by the sale's own pricing and
+     * tax. Nothing is written, no stock is held, and what is left is not looked at.
+     */
+    async quote({ businessProfileId, items, locationId = null }) {
+        if (!Array.isArray(items) || items.length > QUOTE_LINES_MAX) throw posValidation(`Items are required, at most ${QUOTE_LINES_MAX} lines.`);
+        const lines = readTillItems(items);
+        refuseLooseOptions(items);
+        const branchId = locationId || await this._onlyBranch(this.prisma, businessProfileId);
+        const { subtotal, items: priced } = await this._priceItems(this.prisma, businessProfileId, lines, branchId);
+        const tax = await this._computeTax(this.prisma, businessProfileId, subtotal);
+        const taxTotal = toPesewaExact(tax.taxTotal);
+        return {
+            lines: priced.map(lineForResponse),
+            subtotalGhs: subtotal.toFixed(GHS_DP), taxGhs: taxTotal.toFixed(GHS_DP), totalGhs: subtotal.plus(taxTotal).toFixed(GHS_DP),
+            taxLines: saleTax.taxLinesForResponse(tax.lines, POS_SETTLEMENT_CONTRACT.orderCurrency).filter((line) => line.applied).map(({ name, amount }) => ({ name, amount })),
+        };
+    }
+
     async createOrder(args) {
         const {
             businessProfileId, actorId, items, paymentMethod = 'CASH', cashGiven,
             azmAmount, idempotencyKey, source, locationId, tableId, customerId,
-            tipAmount,
+            tipAmount, liveBasketId = null,
         } = args;
         if (!businessProfileId) throw posValidation('Business context required.');
         if (!actorId) throw posValidation('Authentication required.');
@@ -425,18 +485,7 @@ class PosOrderService {
 
         const pm = String(paymentMethod || 'CASH').toUpperCase();
         if (!['CASH', 'AZM', 'SPLIT'].includes(pm)) throw posValidation(`Invalid payment method: ${pm}`);
-        if (items.some((item) => !item || typeof item !== 'object')) throw posValidation('Each item requires a valid productId and integer quantity from 1 to 50.');
-        const normalizedItems = items.map((item) => {
-            const selection = chosenOf(item);
-            const note = lineNoteOf(item);
-            return {
-                productId: item.productId, quantity: Number(item.qty ?? item.quantity ?? 1),
-                ...(selection ? { selection } : {}), ...(note ? { note } : {}),
-            };
-        });
-        for (const item of normalizedItems) {
-            if (!item.productId || !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 50) throw posValidation('Each item requires a valid productId and integer quantity from 1 to 50.');
-        }
+        const normalizedItems = readTillItems(items);
         // r39/P0 — EXACT MONEY: cash/AZM/tip enter as Prisma.Decimal through
         // the strict parser and NEVER round-trip through JS float arithmetic.
         const cash = parsePosMoney(cashGiven || 0, 'cashGiven');
@@ -487,11 +536,7 @@ class PosOrderService {
         // (4) WHAT A NEW CEDI CASH SALE CANNOT CARRY. Each is refused outright
         // rather than dropped from the sale without the cashier knowing.
         if (!tip.isZero()) throw new PosTipUnsupportedError();
-        const loose = items.filter(namesLooseOptions);
-        if (loose.length > 0) {
-            throw new PosOptionPriceUnavailableError([...new Set(loose.map((item) => String(item.productId)))],
-                'Say which group each choice belongs to, for example Size: Large.');
-        }
+        refuseLooseOptions(items);
         // Sub-pesewa cash does not exist in a drawer. Postgres would round it to
         // the column scale silently, so it is refused here, where it is still exact.
         if (cash.decimalPlaces() > GHS_DP) throw posValidation('cashGiven must be a cedi amount with at most 2 decimal places.');
@@ -596,7 +641,11 @@ class PosOrderService {
                             ...(idempotencyFingerprint ? { posIdempotencyFingerprint: idempotencyFingerprint } : {}),
                         },
                     } });
-                    return { order, ticket, duplicate: false, lines: computed.items, taxLines: taxResult.lines, computedSubtotal: computed.subtotal, computedTax, computedGrand, change: cashChange };
+                    // The receipt is the customer's who is on the basket at this moment.
+                    // One the customer was let go of, or an unknown one, sells as to anybody.
+                    const keeper = liveBasketId ? await require('../till/liveBasket').settle(tx, { basketId: liveBasketId, businessProfileId, cashierId: actorId, orderId: order.id }) : null;
+                    const receipt = tx.tillReceipt ? await require('../till/receipts').writeReceipt(tx, { orderId: order.id, keeper }) : null;
+                    return { order, ticket, receipt, duplicate: false, lines: computed.items, taxLines: taxResult.lines, computedSubtotal: computed.subtotal, computedTax, computedGrand, change: cashChange };
                 }, { isolationLevel: 'Serializable' });
                 logger.info({ businessProfileId, actorId, orderId: result.order.id, duplicate: result.duplicate }, '[POS] order settled atomically');
                 if (result.duplicate) return this._replayResult(result.order);
@@ -616,15 +665,8 @@ class PosOrderService {
                     // applied says why, so no tax is left out silently.
                     taxLines: saleTax.taxLinesForResponse(result.taxLines, currency),
                     ...(result.ticket ? { kitchenTicket: ticketAnswer(result.ticket) } : {}),
-                    lines: result.lines.map((line) => ({
-                        productId: line.productId,
-                        name: line.name,
-                        ...selectionOf(line),
-                        ...(line.note ? { note: line.note } : {}),
-                        quantity: line.quantity,
-                        unitPrice: line.unitPriceGhs.toFixed(GHS_DP),
-                        lineTotal: line.lineTotalGhs.toFixed(GHS_DP),
-                    })),
+                    ...(result.receipt ? { receipt: receiptAnswer(result.receipt) } : {}),
+                    lines: result.lines.map(lineForResponse),
                 };
             } catch (error) {
                 if (error?.code === 'P2002' && idempotencyKey) {
@@ -678,6 +720,8 @@ class PosOrderService {
         }
         const ticket = client.kitchenOrder?.findUnique
             ? await client.kitchenOrder.findUnique({ where: { businessOrderId: order.id }, select: { id: true, ticketNumber: true, status: true } }) : null;
+        const receipt = client.tillReceipt?.findUnique
+            ? await client.tillReceipt.findUnique({ where: { orderId: order.id }, select: { token: true, customerId: true } }) : null;
         return {
             order,
             duplicate: true,
@@ -690,6 +734,7 @@ class PosOrderService {
             // As recorded with the sale; null for a sale that recorded none.
             taxLines: saleTax.taxLinesFromLedger(recorded, money.currency),
             ...(ticket ? { kitchenTicket: ticketAnswer(ticket) } : {}),
+            ...(receipt ? { receipt: receiptAnswer(receipt) } : {}),
             lines,
         };
     }

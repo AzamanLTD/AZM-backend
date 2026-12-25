@@ -411,7 +411,7 @@ exports.getBusinessStories = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const reviewSvc = require('../services/reviewStoryService');
-        const stories = await reviewSvc.getBusinessStories(prisma, { businessProfileId: req.params.id });
+        const stories = await reviewSvc.getBusinessStories(prisma, { businessProfileId: req.params.id, viewerId: req.user.id });
         return res.status(200).json({ success: true, stories });
     } catch (err) {
         return res.status(400).json({ success: false, message: err.message });

@@ -71,7 +71,7 @@ const promoteReviewToStory = async (prisma, { reviewId, userId }) => {
 // =============================================================================
 // getBusinessStories — get stories associated with a business (for the viral loop).
 // =============================================================================
-const getBusinessStories = async (prisma, { businessProfileId }) => {
+const getBusinessStories = async (prisma, { businessProfileId, viewerId = null }) => {
     if (!businessProfileId) throw new Error('businessProfileId is required.');
 
     const stories = await prisma.story.findMany({
@@ -80,12 +80,15 @@ const getBusinessStories = async (prisma, { businessProfileId }) => {
             expiresAt: { gt: new Date() }
         },
         orderBy: { createdAt: 'desc' },
-        include: {
-            user: { select: { id: true, username: true, profilePictureUrl: true } },
-        }
+        include: { businessProfile: { select: { businessName: true, logoUrl: true } } },
     });
 
-    return withOffers(prisma, stories);
+    // The business posted it. Which worker did is told only to that worker, who
+    // may delete it; the keys stay for the apps that read a name and a picture.
+    return withOffers(prisma, stories.map(({ businessProfile, ...story }) => ({
+        ...story, userId: story.userId === viewerId ? story.userId : null,
+        user: { id: null, username: businessProfile?.businessName ?? null, profilePictureUrl: businessProfile?.logoUrl ?? null },
+    })));
 };
 
 module.exports = { promoteReviewToStory, getBusinessStories, STORY_DURATION_HOURS };

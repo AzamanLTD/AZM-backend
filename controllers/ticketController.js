@@ -38,6 +38,8 @@ const { findOrderRefusal, sendOrderRefusal, OrderAvailabilityError } = require('
 const userBlocks = require('../services/userBlockService');
 const { addTeamBadges } = require('../services/teamBadgeService');
 const { THING, checkName } = require('../services/names/nameGuard');
+const { mayCarry, REFUSED } = require('../services/ourMedia');
+const { previewFor } = require('../services/messagePreview');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
 
 // ── helpers ─────────────────────────────────────────────────────────────────
@@ -571,11 +573,10 @@ exports.sendTicketMessage = async (req, res) => {
             return res.status(400).json({ success: false, message: 'mediaUrl required for media messages.' });
         }
 
-        let resolvedLinkPreview = linkPreview || null;
-        if (finalType === 'LINK' && !resolvedLinkPreview && content && linkPreviewService) {
-            try { resolvedLinkPreview = await linkPreviewService.fetch(content.trim()); }
-            catch (_) { /* swallow — preview is non-fatal */ }
-        }
+        // The readers' phones load this address by themselves.
+        if (!mayCarry({ type: finalType, content, mediaUrl })) return res.status(400).json({ success: false, ...REFUSED });
+
+        const resolvedLinkPreview = await previewFor(prisma, { type: finalType, content, mediaUrl, linkPreview }, linkPreviewService);
 
         const { message, repeated } = await createOnce(prisma.ticketMessage, {
             ...once,

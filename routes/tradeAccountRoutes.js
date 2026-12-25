@@ -79,7 +79,14 @@ router.post('/upload-screenshot', protect, upload.single('screenshot'), async (r
 
     // Upload to Cloudinary for persistent storage
     const { uploadToCloudinary } = require('../services/cloudinaryService');
-    const { url } = await uploadToCloudinary(req.file, 'trade-accounts');
+    const { answerRefused } = require('../services/uploadCleaner');
+    let url;
+    try {
+        ({ url } = await uploadToCloudinary(req.file, 'trade-accounts'));
+    } catch (err) {
+        if (answerRefused(res, err)) return undefined;
+        throw err;
+    }
 
     res.status(201).json({
         success: true,

@@ -326,7 +326,10 @@ const listOrdersForBusiness = async (prisma, { businessProfileId, status, limit,
         prisma.businessOrder.findMany({ where: pageWhere, take: take + 1, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], include: ORDER_INCLUDE })
     ]);
     const hasMore = rows.length > take;
-    const orders = hasMore ? rows.slice(0, take) : rows;
+    const page = hasMore ? rows.slice(0, take) : rows;
+    // A till sale has no customer of its own; whoever had it on their phone is named.
+    const atTill = await require('./till/receipts').customersOf(prisma, page);
+    const orders = page.map((order) => (atTill.get(order.id) ? { ...order, tillCustomer: atTill.get(order.id) } : order));
     return { orders, hasMore, nextCursor: hasMore ? orders[orders.length - 1].id : null, total };
 };
 

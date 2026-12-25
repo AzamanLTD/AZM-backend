@@ -38,7 +38,8 @@ exports.getSusuDetail = wrap(async (req, res) => {
 exports.getMemberDetail = wrap(async (req, res) => {
   const svc = req.app.get('adminSusuMonitorService');
   const detail = await svc.getMemberDetail(req.params.userId);
-  ok(res, detail);
+  const { dressPerson } = require('../../services/privatePapers');
+  ok(res, { ...detail, user: dressPerson(req, detail.user) });
 });
 
 exports.resolveSusu = wrap(async (req, res) => {

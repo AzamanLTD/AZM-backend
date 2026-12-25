@@ -27,9 +27,13 @@ const path = require('path');
 const crypto = require('crypto');
 const { PrismaClient } = require('@prisma/client');
 
+// This runs early in the release, before the steps that add new columns. A read
+// or a create without `select` asks for every column the new schema knows, so a
+// release that adds one to these tables would stop here.
 async function ensureTreasuryWallet(prisma) {
   const existing = await prisma.user.findUnique({
     where: { username: 'azaman-treasury' },
+    select: { id: true },
   });
   if (existing) {
     logger.info(`✓ treasury wallet already exists (id=${existing.id})`);
@@ -50,6 +54,7 @@ async function ensureTreasuryWallet(prisma) {
       proofOfResidencyVerifiedAt: new Date(),
       trustRating: 100,
     },
+    select: { id: true },
   });
   logger.info(`✓ treasury wallet created (id=${created.id})`);
   return created;
@@ -63,6 +68,7 @@ async function ensureLiabilityContractV1(prisma, publisherUserId) {
 
   const existing = await prisma.liabilityContractVersion.findUnique({
     where: { version },
+    select: { id: true, contractHash: true },
   });
   if (existing) {
     if (existing.contractHash !== contractHash) {
@@ -82,6 +88,7 @@ async function ensureLiabilityContractV1(prisma, publisherUserId) {
       body,
       publishedBy: publisherUserId,
     },
+    select: { id: true, contractHash: true },
   });
   logger.info(`✓ liability contract ${version} seeded (hash=${contractHash.slice(0, 12)}...)`);
   return created;

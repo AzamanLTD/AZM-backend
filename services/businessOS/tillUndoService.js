@@ -27,6 +27,7 @@ const { sizesOf, chosenSize } = require('../sizeStock');
 const { lockProducts } = require('./stockMovementService');
 const { PosOrderError } = require('./posOrderService');
 const tickets = require('./orderTicketService');
+const logger = require('../../src/config/logger');
 
 const TILL_UNDONE = 'TILL_UNDONE';
 const MAX_REASON = 300;
@@ -57,7 +58,7 @@ async function putBack(tx, { order, sale, actor, ip }) {
 }
 
 /** Returns { already, order: { id, orderRef, status, undone: { at, reason } }, giveBackGhs, putBack, countByHand }. */
-async function undoTillSale(prisma, { businessProfileId, orderId, reason: raw, actor, ip = null }) {
+async function undoTillSale(prisma, { businessProfileId, orderId, reason: raw, actor, ip = null, app = null }) {
     const reason = typeof raw === 'string' ? raw.trim() : '';
     if (!reason) fail(400, 'REASON_REQUIRED', 'Say why this sale is undone.');
     if (reason.length > MAX_REASON) fail(400, 'REASON_TOO_LONG', `Keep the reason to ${MAX_REASON} letters.`);
@@ -88,6 +89,9 @@ async function undoTillSale(prisma, { businessProfileId, orderId, reason: raw, a
         return { already: false, ticketId: await tickets.cancelForOrder(tx, order.id), ...answer({ at: now, reason }, stock) };
     }, { maxWait: 15000, timeout: 20000 }));
     if (ticketId) await require('./kitchenRoutingService').announce(prisma, [ticketId]);
+    if (app && !done.already) {
+        await require('../till/receipts').announceTakenBack(app, orderId).catch((err) => logger.warn({ err, orderId }, '[tillUndo] the customer was not told'));
+    }
     return done;
 }
 

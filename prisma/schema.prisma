@@ -726,8 +726,9 @@ model User {
   refreshTokens RefreshToken[]
 
   // --- IDENTITY & ROLE ---
-  role     Role    @default(USER)
-  fcmToken String?
+  role       Role    @default(USER)
+  fcmToken   String?
+  fcmSession String? @db.VarChar(32) // the signed-in session that push address belongs to
 
   // --- KYC & LEGAL IDENTITY ---
   kycStatus    KycStatus @default(UNVERIFIED)
@@ -1058,6 +1059,7 @@ model User {
   supportAgentsGiven  SupportAgent[]          @relation("SupportAgentGiver")
 
   @@index([phoneHash])
+  @@index([fcmToken])
 }
 
 // =============================================================================
@@ -4267,6 +4269,7 @@ model BusinessOrder {
   location        BusinessLocation?   @relation("OrderBranch", fields: [locationId], references: [id], onDelete: SetNull)
   steps           ShopOrderStep[]
   problems        ShopOrderProblem[]
+  tillReceipt     TillReceipt?
   escrow          SmartEscrow?        @relation(fields: [escrowId], references: [id])
   ticket          Ticket?             @relation(fields: [ticketId], references: [id])
   review          BusinessReview? // Discovery Sprint: one optional review per order
@@ -4380,6 +4383,63 @@ model ShopOrderStep {
 
 /// "Something is wrong with this order": what the customer says and asks for, and
 /// the shop's answer (services/shopOrderProblemService). One open at a time.
+/// The short-lived code a person shows at a till: showing it is their yes to
+/// having the basket on their phone (services/till/shoppingCode.js). One each;
+/// only keyed digests are stored.
+model ShoppingCode {
+  userId    Int       @id
+  codeHash  String    @unique @db.Char(64)
+  tokenHash String    @unique @db.Char(64)
+  expiresAt DateTime  @db.Timestamptz(3)
+  usedAt    DateTime? @db.Timestamptz(3)
+  basketId  String?
+  createdAt DateTime  @default(now()) @db.Timestamptz(3)
+}
+
+/// A basket while a till rings it up, with a customer beside it
+/// (services/till/liveBasket.js). It is not a sale: the sale is a BusinessOrder.
+model TillBasket {
+  id                String   @id @default(uuid())
+  businessProfileId String
+  locationId        String?
+  cashierId         Int
+  /// Who showed the code, or who was asked. NULL: asked by a number nobody has.
+  customerId        Int?
+  /// CODE (they showed it) or ASKED (their phone was asked, and they said yes).
+  connectedBy       String   @db.VarChar(8)
+  /// ASKING, LIVE, DONE (became a sale) or CLOSED.
+  status            String   @db.VarChar(8)
+  /// CUSTOMER ("Not mine") or SHOP. Time closes a basket without writing here.
+  closedBy          String?  @db.VarChar(8)
+  /// Goes up with every change, so an older message is recognised and dropped.
+  revision          Int      @default(0)
+  /// As the server priced it: { lines, takenOff, subtotalGhs, taxLines, taxGhs, totalGhs }.
+  basket            Json?
+  orderId           String?  @unique
+  expiresAt         DateTime @db.Timestamptz(3)
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime @updatedAt @db.Timestamptz(3)
+
+  @@index([customerId, status])
+  @@index([expiresAt])
+}
+
+/// The receipt of a till sale (services/till/receipts.js): the token in its link,
+/// and the person who keeps it. The sale itself stays with no customer.
+model TillReceipt {
+  orderId    String    @id
+  token      String    @unique @db.VarChar(40)
+  customerId Int?
+  /// CODE or ASKED (at the till) or SCANNED (from the receipt's own QR).
+  keptBy     String?   @db.VarChar(8)
+  keptAt     DateTime? @db.Timestamptz(3)
+  createdAt  DateTime  @default(now()) @db.Timestamptz(3)
+
+  order BusinessOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([customerId, keptAt(sort: Desc)])
+}
+
 model ShopOrderProblem {
   id                String    @id @default(uuid())
   orderId           String

@@ -9,6 +9,8 @@ const {
 const QRCode = require('qrcode');
 const { firstBackupCodes } = require('./backupCodesController');
 const { hashPhone, normalizeE164 } = require('../services/identity/phoneHash');
+const { currentHandle } = require('../services/sessionHandle');
+const pushTokens = require('../services/pushTokens');
 const { claimVerifiedPhone } = require('../services/identity/phoneOwnership');
 
 const PHONE_CODES_UNAVAILABLE = 'We cannot text codes right now, so phone numbers cannot be verified. Try again later.';
@@ -334,6 +336,9 @@ exports.changePassword = async (req, res) => {
         const { signAccessToken } = require('../services/authTokenService');
         const accessToken = signAccessToken(updatedUser, { refreshTokenId: newRefreshTokenId });
         const refreshToken = newRefreshTokenId;
+        // This phone goes on with its new session; any other gets no more notices.
+        await pushTokens.moveSession(prisma, userId, currentHandle(req), newRefreshTokenId);
+        await pushTokens.dropEndedPhone(prisma, userId);
 
         // Best-effort audit trail entry. Wrapped in try/catch so a logging
         // failure never blocks the password change itself.

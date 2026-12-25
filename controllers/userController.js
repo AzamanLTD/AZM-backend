@@ -15,6 +15,7 @@
 // =============================================================================
 
 const { isBlockedBetween } = require('../services/userBlockService');
+const { NO_PHONE } = require('../services/pushTokens');
 const privacy = require('../services/privacyChoices');
 
 // Trade statuses that represent an unsettled obligation for either party.
@@ -116,6 +117,7 @@ exports.deleteAccount = async (req, res) => {
                     googleId: null,
                     appleId: null,
                     profilePictureUrl: null,
+                    ...NO_PHONE,
                     tokenVersion: { increment: 1 },
                 },
             }),

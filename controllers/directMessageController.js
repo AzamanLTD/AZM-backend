@@ -18,6 +18,7 @@ const { teamBadgeOf, teamBadgesFor, addTeamBadges } = require('../services/teamB
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
 const { WITH_SENDER, friendMessagePayload, deliverFriendMessage } = require('../services/chat/friendMessageDelivery');
 const { withStoryPictures } = require('../services/chat/storyReplies');
+const { previewFor } = require('../services/messagePreview');
 
 // Phase UI-3 helper: render a one-line preview body for FCM pushes when the
 // message is a media artifact (no text content).
@@ -225,15 +226,9 @@ exports.sendMessage = async (req, res) => {
 
         if (await userBlocks.isBlockedBetween(prisma, userId, receiverId)) return userBlocks.refuse(res);
 
-        // For LINK type, opportunistically fetch the OG metadata server-side
-        // if the client didn't supply it. Best-effort — failure leaves
-        // linkPreview null and the bubble renders as a plain link.
-        let resolvedLinkPreview = linkPreview || null;
-        if (finalType === 'LINK' && !resolvedLinkPreview && content && linkPreviewService) {
-            try {
-                resolvedLinkPreview = await linkPreviewService.fetch(content.trim());
-            } catch (_) { /* swallow — preview is non-fatal */ }
-        }
+        // The card under a link is made here, not by the sender's phone. None is
+        // stored when the page cannot be read, and the bubble shows a plain link.
+        const resolvedLinkPreview = await previewFor(prisma, { type: finalType, content, mediaUrl, linkPreview }, linkPreviewService);
 
         // Create the message
         const mediaDims = readMediaDimensions(mediaWidth, mediaHeight);
@@ -745,7 +740,7 @@ exports.updateLinkPreview = async (req, res) => {
         // Find the message and verify ownership
         const message = await req.prisma.directMessage.findUnique({
             where: { id: messageId },
-            select: { id: true, senderId: true, receiverId: true },
+            select: { id: true, senderId: true, receiverId: true, messageType: true, content: true, mediaUrl: true },
         });
 
         if (!message) {
@@ -758,12 +753,13 @@ exports.updateLinkPreview = async (req, res) => {
         }
         if (await userBlocks.isBlockedBetween(req.prisma, message.senderId, message.receiverId)) return userBlocks.refuse(res);
 
-        await req.prisma.directMessage.update({
-            where: { id: messageId },
-            data: { linkPreview },
-        });
+        // What the phone sent only says that a card is wanted.
+        const made = await previewFor(req.prisma, {
+            type: message.messageType, content: message.content, mediaUrl: message.mediaUrl, linkPreview,
+        }, req.app.get('linkPreviewService'));
+        if (made) await req.prisma.directMessage.update({ where: { id: messageId }, data: { linkPreview: made } });
 
-        return res.json({ message: 'Link preview updated', linkPreview });
+        return res.json({ message: 'Link preview updated', linkPreview: made });
     } catch (err) {
         logger.error('updateLinkPreview error:', err.message);
         return res.status(500).json({ message: 'Failed to update link preview' });

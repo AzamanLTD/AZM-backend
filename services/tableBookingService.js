@@ -311,6 +311,8 @@ async function book(prisma, { businessProfileId, bizId, startsAt, partySize, not
                 endsAt: end,
                 note: typeof note === 'string' && note.trim() ? note.trim().slice(0, 300) : null,
                 createdById: fromGuest ? by.customerId : by?.staffId ?? null,
+                // Staff who write a booking down have said yes to it.
+                ...(fromGuest ? {} : { confirmedAt: now, confirmedById: by?.staffId ?? null }),
             },
         });
         return { row, label: table.label };
@@ -393,6 +395,22 @@ async function listForDay(prisma, { businessProfileId, date, locationId = null }
     const users = ids.length ? await prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, username: true } }) : [];
     const byUser = new Map(users.map((u) => [u.id, u]));
     return rows.map((r) => bookingView(r, { tableLabel: labels.get(r.tableId) || null, customer: byUser.get(r.customerId) || null }));
+}
+
+/** The days still to come that hold bookings nobody has said yes to: [{ date, count }], soonest first. */
+async function daysToConfirm(prisma, { businessProfileId, locationId = null, now = new Date() }) {
+    const rows = await prisma.tableBooking.findMany({
+        where: { businessProfileId, status: 'BOOKED', confirmedAt: null, endsAt: { gt: now }, ...atBranch(locationId) },
+        select: { startsAt: true },
+        orderBy: { startsAt: 'asc' },
+        take: 500,
+    });
+    const days = new Map();
+    for (const { startsAt } of rows) {
+        const date = startsAt.toISOString().slice(0, 10);
+        days.set(date, (days.get(date) || 0) + 1);
+    }
+    return [...days].map(([date, count]) => ({ date, count }));
 }
 
 const notOpen = (row) => fail('BOOKING_NOT_OPEN', `This booking is already ${row.status.toLowerCase().replace('_', '-')}.`, 409, { status: row.status });
@@ -661,6 +679,7 @@ module.exports = {
     book,
     listMine,
     listForDay,
+    daysToConfirm,
     confirmByStaff,
     tellBooked,
     tellCancelledByGuest,

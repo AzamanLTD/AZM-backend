@@ -131,8 +131,18 @@ const cleanProductMedia = (media, { stored } = {}) => {
 // may change the business. Logos and KYB papers are uploaded while a business
 // is being registered, before any profile exists, so they stay open to any
 // signed-in user.
-// Pictures that are not of products: the right for each, and what they are called.
-const OTHER_PICTURES = { vehicles: ['transit.fleet.manage', 'vehicle'], rooms: ['hotel.rooms.manage', 'room'] };
+// Pictures that are not of products: the rights for each (any one is enough),
+// and what they are called. The rights are those of the page that saves them.
+const OTHER_PICTURES = {
+    vehicles: [['transit.fleet.manage'], 'vehicle'],
+    rooms: [['hotel.rooms.manage'], 'room'],
+    branches: [['locations.manage'], 'branch'],
+    adverts: [['marketing.publish'], 'advert'],
+    showcase: [['marketing.publish', 'showcase.manage', 'storefront.manage'], 'showcase'],
+};
+const PICTURE_FOLDERS = new Set(['logos', 'kyb', ...Object.keys(OTHER_PICTURES)]);
+// Where a picture is kept: its own folder when it has one, else with the products.
+const pictureFolder = (name) => `business/${PICTURE_FOLDERS.has(name) ? name : 'products'}`;
 const requireProductPhotoUploader = async (req, res, next) => {
     try {
         const folder = req.query && req.query.folder;
@@ -141,8 +151,8 @@ const requireProductPhotoUploader = async (req, res, next) => {
         // The request, not req.user: an admin looking in is then answered
         // (and their change logged) as on every other product route.
         // A vehicle's or a room's picture is the work of whoever manages those.
-        const [right, what] = (Object.hasOwn(OTHER_PICTURES, String(folder)) && OTHER_PICTURES[folder]) || [];
-        const profile = await actorProfile(req.app.get('prisma'), req, right ? [right] : PRODUCT_PHOTO_WORK, { id: true });
+        const [rights, what] = (Object.hasOwn(OTHER_PICTURES, String(folder)) && OTHER_PICTURES[folder]) || [];
+        const profile = await actorProfile(req.app.get('prisma'), req, rights || PRODUCT_PHOTO_WORK, { id: true });
         if (!profile) {
             return res.status(403).json({
                 success: false,
@@ -217,6 +227,7 @@ module.exports = {
     cleanImageUrls,
     cleanProductMedia,
     requireProductPhotoUploader,
+    pictureFolder,
     isPhotoOnlyActor,
     photoWorkView,
     PUBLIC_HIDDEN_FIELDS,

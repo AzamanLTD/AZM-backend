@@ -7,6 +7,7 @@ const {
     isAllowedPhotoMime,
     cleanImageUrls,
     cleanProductMedia,
+    pictureFolder,
     requireProductPhotoUploader,
 } = require('../services/productMedia');
 const productService = require('../services/businessProductService');
@@ -505,6 +506,34 @@ describe('uploading: who is let in before the file is read', () => {
             const { passed } = await call({ folder, prisma: fakePrisma() });
             expect(passed).toBe(true);
         }
+    });
+
+    test('a branch, an advert and the showcase each ask for the right of the page that saves them', async () => {
+        const asStaff = (folder, permissions) => call({
+            folder,
+            prisma: fakePrisma({ businesses: [BIZ], employees: [staff(permissions)] }),
+            user: { id: 'staff-1', role: 'USER' },
+        });
+        const kinds = {
+            branches: ['locations.manage'],
+            adverts: ['marketing.publish'],
+            showcase: ['marketing.publish', 'showcase.manage', 'storefront.manage'],
+        };
+        for (const [folder, rights] of Object.entries(kinds)) {
+            for (const right of rights) expect((await asStaff(folder, [right])).passed).toBe(true);
+            const refused = await asStaff(folder, ['products.photos.manage']);
+            expect(refused.passed).toBe(false);
+            expect(refused.r.statusCode).toBe(403);
+            expect(refused.r.body.message).toMatch(/not allowed to add .* pictures/);
+            expect(pictureFolder(folder)).toBe(`business/${folder}`);
+        }
+    });
+
+    test('a folder nobody knows is kept with the products', () => {
+        for (const name of [undefined, 'anything', '../kyb', 'constructor', ['kyb']]) {
+            expect(pictureFolder(name)).toBe('business/products');
+        }
+        expect(pictureFolder('kyb')).toBe('business/kyb');
     });
 
     test('a failure while checking refuses the upload rather than letting it through', async () => {

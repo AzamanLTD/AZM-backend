@@ -9,6 +9,8 @@ const { requirePermission } = require('../middleware/requirePermission');
 const { PosOrderService, applyPosErrorResponse } = require('../services/businessOS/posOrderService');
 const { undoTillSale } = require('../services/businessOS/tillUndoService');
 const { listForWork } = require('../services/productListService');
+const { announceSale } = require('../services/till/liveBasket');
+const logger = require('../src/config/logger');
 const { findOwnedBusiness } = require('../services/ownedBusiness');
 
 function getPrisma(req) { return req.app.get('prisma'); }
@@ -66,6 +68,8 @@ router.get('/pos/settlement', requirePermission('orders.manage'), wrap(async (re
 // carry an idempotencyKey, and must not name a customerId: the sale belongs to
 // no one (order.customerId is null). Each item: { productId, quantity, variants? },
 // `variants` naming the size and add-ons as the basket does. `locationId`: the branch.
+// `liveBasketId`: the basket the customer is watching (routes/tillLiveRoutes.js); the
+// receipt then goes to their phone. `receipt`: { url, kept }, for the Receipt QR.
 router.post('/pos/order', requirePermission('orders.manage'), wrap(async (req, res) => {
     const businessProfileId = await getBusinessProfileId(req);
     const result = await new PosOrderService(getPrisma(req)).createOrder({
@@ -83,7 +87,13 @@ router.post('/pos/order', requirePermission('orders.manage'), wrap(async (req, r
         // Passed through so a tip is REFUSED (POS_TIP_UNSUPPORTED), never
         // dropped from the sale without the cashier knowing.
         tipAmount: req.body.tipAmount,
+        liveBasketId: req.body.liveBasketId,
     });
+    // The customer's page turns into the receipt. The sale stands whatever comes of it.
+    if (req.body.liveBasketId && !result.duplicate) {
+        await announceSale(req.app, { basketId: req.body.liveBasketId, orderId: result.order.id })
+            .catch((err) => logger.warn({ err, orderId: result.order.id }, '[POS] the customer was not shown the sale'));
+    }
     res.status(result.duplicate ? 200 : 201).json({ success: true, ...result });
 }));
 
@@ -104,7 +114,7 @@ router.get('/pos/products', requirePermission('orders.manage'), wrap(async (req,
 // once, by somebody who may give refunds (services/businessOS/tillUndoService).
 router.post('/pos/orders/:orderId/undo', requirePermission('orders.refund'), wrap(async (req, res) => {
     const businessProfileId = await getBusinessProfileId(req);
-    res.json({ success: true, ...await undoTillSale(getPrisma(req), { businessProfileId, orderId: req.params.orderId, reason: req.body?.reason, actor: req.user, ip: req.ip }) });
+    res.json({ success: true, ...await undoTillSale(getPrisma(req), { businessProfileId, orderId: req.params.orderId, reason: req.body?.reason, actor: req.user, ip: req.ip, app: req.app }) });
 }));
 
 module.exports = router;

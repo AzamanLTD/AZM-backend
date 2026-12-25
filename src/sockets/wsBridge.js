@@ -7,14 +7,15 @@
 // client instead of Socket.IO.
 //
 // The bridge:
-// 1. Authenticates via JWT in the query string (?token=...), with the same
-//    live account checks as Socket.IO (src/sockets/socketAuth.js)
+// 1. Authenticates by the JWT in the client's first message, with the same
+//    live account checks as Socket.IO (src/sockets/socketAuth.js). A client
+//    built earlier may still send it in the query string (?token=...).
 // 2. Translates the Android client's kebab-case event format to the existing
 //    Socket.IO service calls (same prisma models, same persistence)
 // 3. Emits events back in the Android client's expected format
 //
 // Event mapping (Android → Backend):
-//   authenticate         → (auth already done via query param)
+//   authenticate         → the first message, { token }
 //   message:send        → persisted here, in a conversation the sender is in
 //   message:read        → mark_messages_read
 //   typing:start        → typing_personal { isTyping: true }
@@ -42,6 +43,41 @@ const privacy = require('../../services/privacyChoices');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../../services/chat/sendOnce');
 const { addTeamBadges } = require('../../services/teamBadgeService');
 
+// How long a client that sent no token in its address has to send one.
+const SIGN_IN_MS = 10_000;
+// Messages one person may send over all their connections in one window. Past
+// `max` they are dropped, past `close` the connection ends.
+const MESSAGE_LIMIT = Object.freeze({ windowMs: 10_000, max: 60, close: 300 });
+
+/** The token a client sent: in its address, or in its first message. */
+async function tokenOf(ws, req) {
+    const inAddress = new URL(req.url, 'http://localhost').searchParams.get('token');
+    if (inAddress) return inAddress;
+    return new Promise((resolve) => {
+        const done = (token) => {
+            clearTimeout(timer);
+            ws.off('message', onMessage);
+            ws.off('close', onClose);
+            ws.pause();
+            resolve(token);
+        };
+        const onClose = () => done(null);
+        const onMessage = (raw) => {
+            let first = null;
+            try { first = JSON.parse(raw.toString()); } catch { /* not a sign-in */ }
+            const token = first?.type === 'authenticate' ? first.payload?.token : null;
+            // What came in the same breath is read once the client is let in.
+            ws.early = [];
+            ws.on('message', ws.keepEarly = (data) => { if (ws.early.length < MESSAGE_LIMIT.max) ws.early.push(data); });
+            done(typeof token === 'string' && token ? token : null);
+        };
+        const timer = setTimeout(() => done(null), SIGN_IN_MS);
+        ws.on('message', onMessage);
+        ws.on('close', onClose);
+        ws.resume();
+    });
+}
+
 // The HTTP server is shared with Socket.IO, and Node hands every upgrade to
 // both. The stock server answers 400 to a path that is not its own, which broke
 // Socket.IO's WebSocket transport. This one leaves other paths alone, and emits
@@ -68,6 +104,11 @@ class BridgeServer extends WebSocket.Server {
                 onAdmitted(ws, req);
                 ws.off('error', onError);
             }
+            if (ws.keepEarly) {
+                ws.off('message', ws.keepEarly);
+                if (admitted) for (const data of ws.early) ws.emit('message', data, false);
+                ws.early = null;
+            }
             ws.resume();
         });
     }
@@ -78,15 +119,16 @@ function createWsBridge(server, deps) {
 
     const authenticate = createSocketAuthMiddleware(JWT_SECRET, prisma);
 
-    // Runs the Socket.IO sign-in checks on the query token: signature, expiry,
+    // Runs the Socket.IO sign-in checks on the client's token: signature, expiry,
     // deleted or banned account, and token version. Closes a refused client.
     async function admit(ws, req) {
-        const token = new URL(req.url, 'http://localhost').searchParams.get('token');
+        const token = await tokenOf(ws, req);
         let refusal;
         try {
             refusal = await new Promise((resolve, reject) => {
                 authenticate({ handshake: { auth: { token }, headers: {} } }, resolve).catch(reject);
             });
+            ws.token = token;
         } catch (err) {
             logger.error({ err }, '[wsBridge] Sign-in check failed');
             refusal = new Error('Authentication unavailable. Try again.');
@@ -94,7 +136,7 @@ function createWsBridge(server, deps) {
         if (!refusal) return true;
 
         if (!token) {
-            ws.send(JSON.stringify({ type: 'error', payload: { message: 'No token provided' } }));
+            if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'error', payload: { message: 'No token provided' } }));
             ws.close(4001, 'Authentication required');
         } else if (refusal.message.startsWith('Authentication unavailable')) {
             // The token may be fine: 1013 means "try again later", not "sign in again".
@@ -109,6 +151,24 @@ function createWsBridge(server, deps) {
 
     // Track all connected raw-WS clients: userId → Set<WebSocket>
     const wsClients = new Map();
+
+    // userId → what they sent in the present window
+    const sent = new Map();
+
+    /** Counts one message: 'ok', 'drop' (said once), 'quiet' or 'close'. */
+    function countMessage(userId) {
+        const now = Date.now();
+        let entry = sent.get(userId);
+        if (!entry || now - entry.since >= MESSAGE_LIMIT.windowMs) {
+            // Windows that are over are forgotten here, so the map stays small.
+            if (sent.size > 1000) for (const [id, e] of sent) if (now - e.since >= MESSAGE_LIMIT.windowMs) sent.delete(id);
+            sent.set(userId, entry = { since: now, count: 0 });
+        }
+        entry.count += 1;
+        if (entry.count <= MESSAGE_LIMIT.max) return 'ok';
+        if (entry.count > MESSAGE_LIMIT.close) return 'close';
+        return entry.count === MESSAGE_LIMIT.max + 1 ? 'drop' : 'quiet';
+    }
 
     function getClients(userId) {
         return wsClients.get(String(userId)) || new Set();
@@ -176,10 +236,10 @@ function createWsBridge(server, deps) {
     }
 
     wss.on('connection', (ws, req) => {
-        // ── Identify the user from the query param ──
+        // ── Identify the user from the token they signed in with ──
         // The live account checks already ran in admit().
-        const url = new URL(req.url, 'http://localhost');
-        const token = url.searchParams.get('token');
+        const token = ws.token ?? new URL(req.url, 'http://localhost').searchParams.get('token');
+        ws.token = null;
 
         if (!token) {
             ws.send(JSON.stringify({ type: 'error', payload: { message: 'No token provided' } }));
@@ -220,6 +280,11 @@ function createWsBridge(server, deps) {
 
         // ── Message routing ──
         ws.on('message', async (raw) => {
+            const turn = countMessage(userId);
+            if (turn === 'close') return ws.close(1008, 'Too many messages');
+            if (turn === 'drop') ws.send(JSON.stringify({ type: 'error', payload: { code: 'TOO_FAST', message: 'Too many messages. Wait a moment.' } }));
+            if (turn !== 'ok') return;
+
             let event;
             try {
                 event = JSON.parse(raw.toString());
@@ -228,7 +293,7 @@ function createWsBridge(server, deps) {
                 return;
             }
 
-            const { type, payload } = event;
+            const { type, payload } = event || {};
 
             try {
                 switch (type) {
@@ -520,4 +585,4 @@ function createWsBridge(server, deps) {
     return { wss, sendToUser, wsClients, closeUser };
 }
 
-module.exports = { createWsBridge };
+module.exports = { createWsBridge, MESSAGE_LIMIT };

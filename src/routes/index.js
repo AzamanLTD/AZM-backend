@@ -7,6 +7,7 @@ function mountRoutes(app, {
     financialLimiter,
     businessMoneyLimiter,
     generalLimiter,
+    tillLiveLimiter,
     webhookLimiter,
 }) {
     const logger = require('../../src/config/logger');
@@ -30,6 +31,8 @@ function mountRoutes(app, {
         require('../../middleware/banGuardMiddleware').protectActive);
 
     app.use('/api/public', generalLimiter, require('../../routes/publicRoutes'));
+    // A till sale's receipt, for whoever holds its link.
+    app.use('/api/public', generalLimiter, require('../../routes/tillLiveRoutes').publicRouter);
     const { adminBusinessScope } = require('../../middleware/adminBusinessScope');
     app.use(adminBusinessScope);
     // Compatibility replacement for /admin/stats with complete volume fields.
@@ -81,6 +84,8 @@ function mountRoutes(app, {
     app.use('/api/account-deletions', generalLimiter, require('../../routes/accountDeletionRoutes').adminRouter);
     // A customer's saved delivery addresses and their shop orders' steps.
     app.use('/api/me', generalLimiter, require('../../routes/shopFulfilmentRoutes').customerRouter);
+    // The basket a till is ringing up for them, and their receipts.
+    app.use('/api/me', generalLimiter, require('../../routes/tillLiveRoutes').customerRouter);
     app.use('/api/stories', generalLimiter, require('../../routes/storyRoutes'));
     app.use('/api/stories', generalLimiter, require('../../routes/storyHighlightRoutes'));
     app.use('/api/loyalty', generalLimiter, require('../../routes/loyaltyRoutes'));
@@ -209,7 +214,7 @@ function mountRoutes(app, {
     app.use('/api/admin/control-plane', generalLimiter, require('../../routes/adminReconciliationRoutes'));
 
     app.use('/api/marketplace', generalLimiter, require('../../routes/marketplaceRoutes'));
-    mountBusinessOS(app, { businessMoneyLimiter, generalLimiter });
+    mountBusinessOS(app, { businessMoneyLimiter, generalLimiter, tillLiveLimiter });
     // routes/developerRoutes.js (/api/developer: API keys and webhooks) is not
     // mounted. It checked only that the caller was signed in, never whose
     // business a key or webhook belonged to: any user could read every
@@ -235,25 +240,9 @@ function mountRoutes(app, {
     app.use('/api/admin/storefront', generalLimiter, require('../../routes/adminStorefrontRoutes'));
     app.use('/api/changelog', generalLimiter, require('../../routes/changelogRoutes'));
 
-    const chatUploadExtended = require('../../routes/chatUploadRoutesExtended');
-    app.use('/api/chat', chatUploadExtended);
+    app.use('/api/chat', require('../../routes/chatUploadRoutesExtended'));
     mountBusinessImageUpload(app, { generalLimiter });
-
-    const { protect: protectVendorUpload } = require('../../middleware/authMiddleware');
-    const vendorDocsUpload = chatUploadExtended.vendorDocsUpload;
-    app.post('/api/vendor/upload-docs', protectVendorUpload, vendorDocsUpload.fields([{ name: 'idFront', maxCount: 1 }, { name: 'idBack', maxCount: 1 }, { name: 'selfie', maxCount: 1 }, { name: 'addressProof', maxCount: 1 }]), async (req, res) => {
-        try {
-            if (!req.files || Object.keys(req.files).length === 0) return res.status(400).json({ success: false, message: 'No files uploaded' });
-            const { uploadToCloudinary } = require('../../services/cloudinaryService');
-            const urls = {};
-            for (const [field, files] of Object.entries(req.files)) if (files && files.length > 0) urls[field] = (await uploadToCloudinary(files[0], 'vendor-docs')).url;
-            logger.info({ userId: req.user.id, keys: Object.keys(urls) }, 'Vendor: documents uploaded');
-            return res.status(200).json({ success: true, urls });
-        } catch (err) {
-            logger.error({ err }, 'Vendor docs upload error');
-            res.status(500).json({ success: false, message: 'Upload failed' });
-        }
-    });
+    app.use('/api/papers', require('../../middleware/rateLimitMiddleware').paperLimiter, require('../../routes/paperRoutes'));
 }
 
 /**
@@ -421,13 +410,17 @@ function mountAuth(app, { authLimiter, sessionLimiter, generalLimiter }) {
  * overlay convergence flips businessOSReady. Never serve a request against
  * an unverified schema; the rest of the platform keeps serving.
  */
-function mountBusinessOS(app, { businessMoneyLimiter, generalLimiter }) {
+function mountBusinessOS(app, { businessMoneyLimiter, generalLimiter, tillLiveLimiter }) {
     if (typeof businessMoneyLimiter !== 'function') throw new Error('mountBusinessOS needs the business money limiter');
+    if (typeof tillLiveLimiter !== 'function') throw new Error('mountBusinessOS needs the limiter of the live till');
     const { businessOSReadiness } = require('../../src/boot/businessOS');
+    // Every item rung up is one request, so this has a limit of its own.
+    app.use('/api/business-os/pos/live', tillLiveLimiter, businessOSReadiness, require('../../routes/tillLiveRoutes').tillRouter);
     app.use('/api/business-os', generalLimiter, businessOSReadiness, limitRoutes(businessMoneyLimiter, BUSINESS_OS_MONEY_ROUTES));
     app.use('/api/business-os', require('../../routes/businessOSFinanceRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSInventoryRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSPosRoutes'));
+    app.use('/api/business-os', require('../../routes/tillLiveRoutes').salesRouter);
     app.use('/api/business-os', require('../../routes/shopFulfilmentRoutes').staffRouter);
     app.use('/api/business-os', require('../../routes/businessOSPresenceRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSStayFolioRoutes'));
@@ -448,20 +441,28 @@ function mountBusinessOS(app, { businessMoneyLimiter, generalLimiter }) {
  * because they are uploaded while a business is still being registered.
  * Pictures only: JPEG, PNG, WebP, GIF or HEIC; anything else (SVG included)
  * is refused with 415.
+ *
+ * A paper (?folder=kyb) is kept privately: its `url` is a name to send with
+ * POST /api/business/kyb/submit, and opens nothing by itself.
  */
 function mountBusinessImageUpload(app, { generalLimiter }) {
     const logger = require('../../src/config/logger');
     const { protect } = require('../../middleware/authMiddleware');
     const { imageUpload } = require('../../routes/chatUploadRoutesExtended');
-    const { requireProductPhotoUploader, isAllowedPhotoMime } = require('../../services/productMedia');
+    const { requireProductPhotoUploader, isAllowedPhotoMime, pictureFolder } = require('../../services/productMedia');
+    const papers = require('../../services/privatePapers');
+    const { answerRefused } = require('../../services/uploadCleaner');
     app.post('/api/business/upload/image', generalLimiter, protect, requireProductPhotoUploader, imageUpload.single('file'), async (req, res) => {
         if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
         if (!isAllowedPhotoMime(req.file.mimetype)) {
             return res.status(415).json({ success: false, message: 'Upload a JPEG, PNG, WebP, GIF or HEIC picture.' });
         }
         try {
-            const folder = req.query.folder === 'logos' ? 'business/logos' : req.query.folder === 'kyb' ? 'business/kyb'
-                : req.query.folder === 'vehicles' ? 'business/vehicles' : req.query.folder === 'rooms' ? 'business/rooms' : 'business/products';
+            const folder = pictureFolder(req.query.folder);
+            if (folder === 'business/kyb') {
+                const url = await papers.keepPaper(req.file, req.user.id);
+                return res.status(200).json({ success: true, url, mimeType: req.file.mimetype, size: req.file.size, filename: req.file.originalname });
+            }
             const { uploadToCloudinary } = require('../../services/cloudinaryService');
             const { measurePicture, rememberPicture } = require('../../services/pictureInfo');
             // A product picture's size and main colour are kept beside its
@@ -474,13 +475,14 @@ function mountBusinessImageUpload(app, { generalLimiter }) {
             // What the bytes cannot tell us (HEIC), the picture store may know.
             const info = measured || { width: stored.width ?? null, height: stored.height ?? null, color: null };
             if (isProduct) await rememberPicture(req.app.get('prisma'), stored.url, info);
-            res.status(200).json({
+            return res.status(200).json({
                 success: true, url: stored.url, mimeType: req.file.mimetype, size: req.file.size, filename: req.file.originalname,
                 ...(isProduct ? info : {}),
             });
         } catch (err) {
+            if (papers.answerPaperError(res, err) || answerRefused(res, err)) return undefined;
             logger.error({ err }, 'Business image upload error');
-            res.status(500).json({ success: false, message: 'Upload failed' });
+            return res.status(500).json({ success: false, message: 'Upload failed' });
         }
     });
 }

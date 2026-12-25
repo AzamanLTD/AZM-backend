@@ -5,9 +5,11 @@
 
 const logger = require('../../src/config/logger');
 const { SusuError } = require('../../services/susu/errors');
+const { answerPaperError, dressPerson } = require('../../services/privatePapers');
 
 function ok(res, data, status = 200) { return res.status(status).json({ success: true, data }); }
 function fail(res, err) {
+  if (answerPaperError(res, err)) return undefined;
   if (err instanceof SusuError) {
     const body = { success: false, message: err.message, errorCode: err.code };
     if (err.fields) body.fields = err.fields;
@@ -41,7 +43,7 @@ exports.getReviewQueue = wrap(async (req, res) => {
     take: parseInt(req.query.take || '50', 10),
     cursor: req.query.cursor || undefined,
   });
-  ok(res, { queue });
+  ok(res, { queue: queue.map((row) => dressPerson(req, row)) });
 });
 
 exports.reviewSubmission = wrap(async (req, res) => {

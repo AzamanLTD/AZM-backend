@@ -156,6 +156,10 @@ const SECTIONS = Object.freeze([
             },
         }),
     list('orderProblems', 'ShopOrderProblem', mine('customerId'), 'what wants note status answerNote amountGhs createdAt answeredAt', { with: { order: only('orderRef') } }),
+    list('tillReceipts', 'TillReceipt', mine('customerId'), 'keptBy keptAt', {
+        id: 'orderId',
+        with: { order: { select: { ...pick('orderRef status currency amountGhs completedAt cancelledAt'), businessProfile: BUSINESS, items: only('name quantity unitPriceGhs lineTotalGhs notes') } } },
+    }),
     list('orderQuotes', 'ShopOrderQuote', mine('buyer'), 'original total created expiresAt decision decidedAt', { noId: true, with: { order: only('orderRef') } }),
     list('orderReceipts', 'ShopReceipt', mine('buyer'), 'amount created updated', { id: 'orderId', with: { order: only('orderRef') } }),
     list('paymentsToBusinesses', 'OutsidePayment', mine('payer'), 'kind amount received status test createdAt confirmedAt refundState refundAmount refundReference refundOwedAt refundSentAt refundReceivedAt', {
@@ -338,6 +342,8 @@ const LEFT_OUT = Object.freeze({
     FinancialOperation: LEDGER, CustodyAccount: LEDGER, CustodyExecution: LEDGER, OnchainSweep: LEDGER, ModelBSettlement: LEDGER,
     JournalEntry: LEDGER, LedgerAccount: LEDGER, LedgerTransaction: LEDGER, RestrictedObligation: LEDGER, OrderBookTrade: LEDGER,
     StoreRewardEvent: 'the history behind rewards that are already listed',
+    ShoppingCode: SECRET,
+    TillBasket: 'a basket while it was being rung up, kept for a day; what was bought is in tillReceipts',
     BrowseSession: 'the order things were shown in, made from itemsYouLookedAt and orders and kept for a day',
     ItemSignalBatch: 'random names of messages from the app; what they said is in itemsYouLookedAt',
 

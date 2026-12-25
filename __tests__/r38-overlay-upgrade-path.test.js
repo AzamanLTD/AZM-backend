@@ -142,6 +142,12 @@ run('r38/P0 — overlay upgrade path + fail-closed installer', () => {
         // starting point is every overlay applied — a database carrying just the
         // business-os table would legitimately GAIN the later currency columns on
         // the restore run and the diff would measure the feature, not the failure.
+        // The claim installer refuses (exit 2) when a claim on file disagrees with the
+        // deposits: right on a real database, but here such rows are what another suite
+        // of the same part left behind. This case is about DDL, so it starts without them.
+        await db.$executeRawUnsafe(`DO $$ BEGIN
+            IF to_regclass('"ProviderObservationClaim"') IS NOT NULL THEN DELETE FROM "ProviderObservationClaim"; END IF;
+        END $$`);
         expect(runAllOverlays().status).toBe(0);
 
         const beforeColumns = await columnsOf('BusinessLedgerEntry');
