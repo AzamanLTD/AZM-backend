@@ -5,17 +5,15 @@
  * businesses confirmed, on real PostgreSQL through the real routes. The totals
  * are compared with the rows they come from.
  */
-const fs = require('fs');
-const path = require('path');
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const request = require('supertest');
 const { PrismaClient } = require('@prisma/client');
 const { seedUser, seedBusiness } = require('./helpers/factories');
+const { installPaymentHistory, removePaymentHistory } = require('./helpers/paymentHistoryDatabase');
 
 const url = process.env.TEST_DATABASE_URL;
 const run = url ? describe : describe.skip;
-const MIGRATION = path.join(__dirname, '..', 'prisma', 'migrations', '20261225120000_payment_history', 'migration.sql');
 const today = () => new Date().toISOString().slice(0, 10);
 
 run('payment history and totals (PostgreSQL)', () => {
@@ -25,10 +23,7 @@ run('payment history and totals (PostgreSQL)', () => {
     beforeAll(async () => {
         process.env.ENCRYPTION_KEY = key || 'ab'.repeat(32);
         db = new PrismaClient();
-        // A database made by `prisma db push` has the columns but not the functions.
-        const statements = fs.readFileSync(MIGRATION, 'utf8').replace(/\r\n/g, '\n').match(/CREATE OR REPLACE (?:FUNCTION[\s\S]*?\$\$;|TRIGGER[\s\S]*?;)/g);
-        expect(statements).toHaveLength(5);
-        for (const statement of statements) await db.$executeRawUnsafe(statement);
+        await installPaymentHistory(db);
         app = express();
         app.use(express.json());
         app.set('prisma', db);
@@ -38,7 +33,7 @@ run('payment history and totals (PostgreSQL)', () => {
         customer = await seedUser(db, { availableBalance: 0 });
     }, 120000);
     afterAll(async () => {
-        for (const name of ['azm_payment_entry_chain', 'azm_payment_entry_keep']) await db.$executeRawUnsafe(`DROP TRIGGER IF EXISTS ${name} ON "ShopPaymentActivity"`);
+        await removePaymentHistory(db);
         // Nothing is left for suites that read every shop.
         await db.$executeRawUnsafe('TRUNCATE TABLE "User", "BusinessProfile" RESTART IDENTITY CASCADE');
         await db.$disconnect();

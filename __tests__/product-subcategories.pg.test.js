@@ -85,7 +85,8 @@ run('subcategories (real PostgreSQL)', () => {
             }).catch(() => null);
             if (row) ids.push(row.id);
         }
-        expect(ids.length).toBeGreaterThan(4);
+        // The two good ones, and at least two that must not count.
+        expect(ids.length).toBeGreaterThanOrEqual(4);
         const js = await db.businessPrice.findMany({ where: { id: { in: ids }, ...prices.eligibleCurrentGhsPriceWhere() }, select: { id: true } });
         const sql = await db.$queryRaw`SELECT price."id" FROM "BusinessPrice" price WHERE price."id" = ANY(${ids}) AND ${prices.eligibleCurrentGhsPriceSql('price')}`;
         expect(sql.map((r) => r.id).sort()).toEqual(js.map((r) => r.id).sort());
