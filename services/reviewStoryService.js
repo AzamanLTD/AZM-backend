@@ -28,7 +28,7 @@ const promoteReviewToStory = async (prisma, { reviewId, userId }) => {
             reviewer: { select: { id: true, username: true } },
         }
     });
-    if (!review) throw new Error('Review not found.');
+    if (!review || review.hiddenAt) throw new Error('Review not found.');
     if (review.reviewerId !== userId) throw new Error('Only the reviewer can share their review as a story.');
 
     // Build caption from review
@@ -77,7 +77,8 @@ const getBusinessStories = async (prisma, { businessProfileId, viewerId = null }
     const stories = await prisma.story.findMany({
         where: {
             businessProfileId,
-            expiresAt: { gt: new Date() }
+            expiresAt: { gt: new Date() },
+            hiddenAt: null,
         },
         orderBy: { createdAt: 'desc' },
         include: { businessProfile: { select: { businessName: true, logoUrl: true } } },

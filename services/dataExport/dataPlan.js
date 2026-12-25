@@ -109,6 +109,7 @@ const SECTIONS = Object.freeze([
     list('contacts', 'Contact', mine('userId'), 'nickname createdAt', { with: { savedUser: PERSON } }),
     list('blocked', 'UserBlock', mine('blockerId'), 'createdAt', { with: { blocked: PERSON } }),
     list('reportsYouMade', 'ContentReport', mine('reporterId'), 'targetType reason details status createdAt'),
+    list('hiddenByAzaman', 'ContentHide', mine('targetUserId'), 'targetType reason hiddenAt putBackAt'),
     list('closeFriends', 'StoryCloseFriend', mine('userId'), 'addedAt', { with: { friend: PERSON } }),
 
     // ── Messages ─────────────────────────────────────────────────────────────

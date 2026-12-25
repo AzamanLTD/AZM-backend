@@ -104,7 +104,11 @@ router.post('/disputes/force-cancel', requireEffectivePermission('disputes.resol
 // Deciding one is judging a person's conduct, which users.ban already covers.
 const contentReportController = require('../controllers/contentReportController');
 router.get('/reports', requireEffectivePermission('messages.view'), contentReportController.list);
+router.get('/reports/:id', requireEffectivePermission('messages.view'), contentReportController.open);
 router.patch('/reports/:id', requireEffectivePermission('users.ban'), contentReportController.review);
+// Hide the thing that was reported (and warn or ban), or put it back.
+router.post('/reports/:id/act', requireEffectivePermission('users.ban'), contentReportController.act);
+router.post('/hidden/:hideId/put-back', requireEffectivePermission('users.ban'), contentReportController.putBack);
 
 // ─── USER MANAGEMENT ─────────────────────────────────────────────────────────
 router.get('/users', requireEffectivePermission('users.view'), adminController.getUsers);

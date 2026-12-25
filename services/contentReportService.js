@@ -1,6 +1,6 @@
 // services/contentReportService.js
 // =============================================================================
-// Reports of people, messages, groups, stories, businesses and reviews
+// Reports of people, messages, groups, stories, businesses, products and reviews
 // (2026-12-24).
 //
 //   - A person can report only what they can see. Anything else, including a
@@ -43,7 +43,7 @@ const hidden = () => new ContentReportError(404, 'TARGET_NOT_FOUND', 'This is no
 
 const PERSON = { id: true, username: true, displayName: true, profilePictureUrl: true };
 
-const gone = (row) => Boolean(row.deletedAt) || (row.expiresAt && row.expiresAt <= new Date());
+const gone = (row) => Boolean(row.deletedAt || row.hiddenAt) || (row.expiresAt && row.expiresAt <= new Date());
 
 /** Only the values that are set, so the kept copy holds no empty fields. */
 const kept = (fields) => Object.fromEntries(Object.entries(fields)
@@ -131,13 +131,29 @@ const TARGETS = {
 
     REVIEW: async (prisma, me, id) => {
         const review = await prisma.businessReview.findUnique({ where: { id } });
-        if (!review) return null;
+        if (!review || review.hiddenAt) return null;
         const business = await openBusiness(prisma, { id: review.businessProfileId });
         if (!business) return null;
         return {
             targetUserId: review.reviewerId,
             snapshot: kept({
                 text: review.comment, rating: review.rating, photoUrls: review.photoUrls, writtenAt: review.createdAt,
+                businessProfileId: business.id, businessName: business.businessName,
+            }),
+        };
+    },
+
+    PRODUCT: async (prisma, me, id) => {
+        const product = await prisma.businessProduct.findUnique({
+            where: { id }, select: { name: true, description: true, imageUrls: true, businessProfileId: true, isActive: true },
+        });
+        if (!product || !product.isActive) return null;
+        const business = await openBusiness(prisma, { id: product.businessProfileId });
+        if (!business) return null;
+        return {
+            targetUserId: business.userId,
+            snapshot: kept({
+                name: product.name, text: product.description, photoUrls: product.imageUrls,
                 businessProfileId: business.id, businessName: business.businessName,
             }),
         };
@@ -279,4 +295,11 @@ async function reviewReport(prisma, { reportId, actor, ipAddress, status, note }
     }
 }
 
-module.exports = { ContentReportError, TARGET_TYPES: Object.keys(TARGETS), REASONS, STATUSES, createReport, listReports, reviewReport };
+/** One report, with what staff see in the list. */
+async function readReport(prisma, id) {
+    const report = await prisma.contentReport.findUnique({ where: { id }, select: FOR_STAFF });
+    if (!report) throw new ContentReportError(404, 'REPORT_NOT_FOUND', 'Report not found.');
+    return report;
+}
+
+module.exports = { ContentReportError, readReport, TARGET_TYPES: Object.keys(TARGETS), REASONS, STATUSES, createReport, listReports, reviewReport };

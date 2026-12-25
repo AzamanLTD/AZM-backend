@@ -86,19 +86,7 @@ const createReview = async (prisma, {
       }
       throw err;
     }
-    // Recompute averageRating atomically in the same transaction
-    const agg = await tx.businessReview.aggregate({
-      where: { businessProfileId },
-      _avg: { rating: true },
-      _count: true,
-    });
-    await tx.businessProfile.update({
-      where: { id: businessProfileId },
-      data: { 
-        averageRating: agg._avg.rating || 0,
-        reviewCount: agg._count,
-      },
-    });
+    await refreshRating(tx, businessProfileId);
     // MARKETPLACE v2: After a positive review, auto-follow the business
     // (if the customer hasn't already) — this seeds the story feed.
     if (r >= 4) {
@@ -164,11 +152,25 @@ const createReview = async (prisma, {
   return transactionResult;
 };
 
+// The shop's rating and count, from the reviews people can see. Runs in the
+// transaction of the change that made it stale.
+async function refreshRating(tx, businessProfileId) {
+  const agg = await tx.businessReview.aggregate({
+    where: { businessProfileId, hiddenAt: null },
+    _avg: { rating: true },
+    _count: true,
+  });
+  await tx.businessProfile.update({
+    where: { id: businessProfileId },
+    data: { averageRating: agg._avg.rating || 0, reviewCount: agg._count },
+  });
+}
+
 // ── listReviews ────────────────────────────────────────────────────────────
 const listReviews = async (prisma, { businessProfileId, limit, cursor }) => {
   const take = Math.min(parseInt(limit, 10) || 20, 50);
   const reviews = await prisma.businessReview.findMany({
-    where: { businessProfileId },
+    where: { businessProfileId, hiddenAt: null },
     take: take + 1,
     orderBy: { createdAt: 'desc' },
     include: {
@@ -216,4 +218,4 @@ const listReviewableSources = async (prisma, { businessProfileId, customerId }) 
   ];
 };
 
-module.exports = { createReview, listReviews, listReviewableSources };
+module.exports = { createReview, refreshRating, listReviews, listReviewableSources };

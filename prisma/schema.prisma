@@ -1050,6 +1050,9 @@ model User {
   reportsMade         ContentReport[]         @relation("ContentReportReporter")
   reportsReceived     ContentReport[]         @relation("ContentReportTargetUser")
   reportsReviewed     ContentReport[]         @relation("ContentReportReviewer")
+  contentHidden       ContentHide[] @relation("ContentHideTargetUser")
+  contentIHid         ContentHide[] @relation("ContentHideHiddenBy")
+  contentIPutBack     ContentHide[] @relation("ContentHidePutBackBy")
   azamanTeamRoles      AzamanTeamRole[]       @relation("AzamanTeamRoleHolder")
   azamanTeamRolesGiven AzamanTeamRole[]       @relation("AzamanTeamRoleGiver")
   supportConversations SupportConversation[]  @relation("SupportPerson")
@@ -3666,6 +3669,8 @@ model BusinessReview {
 
   createdAt          DateTime        @default(now())
   photoUrls          Json?
+  // Azaman hid it after a report: not shown and not counted in the rating.
+  hiddenAt           DateTime?
   reservationId      String?         @unique
   transitBookingId   String?         @unique
   reservation        Reservation?    @relation(fields: [reservationId], references: [id])
@@ -3851,6 +3856,8 @@ model BusinessProduct {
   media             Json?
   category          BusinessCategory? // null inherits from profile
   isActive          Boolean           @default(true)
+  // Azaman hid it after a report. isActive is then false and stays so (CHECK).
+  hiddenAt          DateTime?
   slug              String            @unique
   totalOrders       Int               @default(0)
   totalRevenue      Decimal           @default(0.0) @db.Decimal(20, 8)
@@ -5292,6 +5299,7 @@ enum ContentReportTarget {
   BUSINESS_STORY
   BUSINESS
   REVIEW
+  PRODUCT
 }
 
 enum ContentReportReason {
@@ -5344,10 +5352,40 @@ model ContentReport {
   targetUser User? @relation("ContentReportTargetUser", fields: [targetUserId], references: [id], onDelete: SetNull)
   reviewedBy User? @relation("ContentReportReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
 
+  hides ContentHide[]
+
   @@index([status, createdAt(sort: Desc), id(sort: Desc)])
   @@index([targetType, targetId])
   @@index([reporterId])
   @@index([targetUserId])
+}
+
+// A reported thing Azaman hid, and when it was put back. Never deleted, so a
+// mistake can be undone (services/contentHideService.js).
+//   • openKey: "<targetType>:<targetId>" while it is hidden, then null. Unique.
+//   • before: what was changed to hide it, kept so it can be put back.
+model ContentHide {
+  id            String              @id @default(uuid())
+  targetType    ContentReportTarget
+  targetId      String
+  targetUserId  Int?
+  reportId      String?
+  openKey       String?             @unique
+  before        Json?
+  reason        String              @db.VarChar(500)
+  hiddenById    Int?
+  hiddenAt      DateTime
+  putBackById   Int?
+  putBackAt     DateTime?
+  putBackReason String?             @db.VarChar(500)
+
+  targetUser User?          @relation("ContentHideTargetUser", fields: [targetUserId], references: [id], onDelete: SetNull)
+  report     ContentReport? @relation(fields: [reportId], references: [id], onDelete: SetNull)
+  hiddenBy   User?          @relation("ContentHideHiddenBy", fields: [hiddenById], references: [id], onDelete: SetNull)
+  putBackBy  User?          @relation("ContentHidePutBackBy", fields: [putBackById], references: [id], onDelete: SetNull)
+
+  @@index([targetUserId, hiddenAt(sort: Desc)])
+  @@index([reportId])
 }
 
 // ── SUPPORT DESK (2026-12-24) ───────────────────────────────────────────────
@@ -6011,6 +6049,8 @@ model Story {
   expiresAt     DateTime
   boostAzmSpent Decimal  @default(0.0) @db.Decimal(20, 8)
   createdAt     DateTime @default(now())
+  // Azaman hid it after a report (services/contentHideService.js): nobody sees it.
+  hiddenAt      DateTime?
 
   views          StoryView[]
   reactions      StoryReaction[]

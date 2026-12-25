@@ -51,7 +51,7 @@ async function withStoryPictures(prisma, viewerId, messages, now = new Date()) {
     try {
         const [stories, hidden] = await Promise.all([
             prisma.story.findMany({
-                where: { id: { in: ids }, expiresAt: { gt: now } },
+                where: { id: { in: ids }, expiresAt: { gt: now }, hiddenAt: null },
                 select: { id: true, userId: true, mediaUrl: true, expiresAt: true },
             }),
             userBlocks.hiddenUserIds(prisma, viewerId),

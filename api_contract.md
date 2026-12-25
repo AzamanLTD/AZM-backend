@@ -1080,7 +1080,7 @@ What each one does:
 Body: `{ targetType, targetId, reason, details? }`.
 
 - `targetType`: `USER`, `DIRECT_MESSAGE`, `GROUP_MESSAGE`, `GROUP`, `STORY`,
-  `BUSINESS_STORY`, `BUSINESS` (its id or `BIZ-` number), `REVIEW`.
+  `BUSINESS_STORY`, `BUSINESS` (its id or `BIZ-` number), `REVIEW`, `PRODUCT`.
 - `reason`: `SPAM`, `SCAM`, `HARASSMENT`, `HATE`, `NUDITY`, `VIOLENCE`,
   `CHILD_SAFETY`, `IMPERSONATION`, `OTHER`.
 - `details`: optional, at most 500 characters.
@@ -1894,8 +1894,32 @@ written to the audit log.
 Body: `{ status, note? }`, note at most 1000 characters; leave it out to keep
 the one there. The change and its audit row are saved together. `409
 REPORT_CHANGED` when someone else changed it first, or when reopening a report
-whose reporter has a newer unfinished one. It only records the decision:
-restricting the person or removing the content uses the existing actions.
+whose reporter has a newer unfinished one. It only records the decision; use
+`/act` below to hide the thing. Each report in the list also has `hidden`: `null`,
+or `{ id, reason, hiddenAt, hiddenBy }` while the thing is hidden.
+
+### `GET /admin/reports/:id` (admin, `messages.view`)
+`{ success, report, history: { sameThing, aboutPerson, actedOn, hides } }`: how
+often this thing and this person were reported, how many of those led to
+something, and the last ten hidings. Opening one is written to the audit log.
+
+### `POST /admin/reports/:id/act` (admin, `users.ban`; a business also `business.manage`)
+Body: `{ action, reason, ban? }`. `action` is `HIDE`, `HIDE_AND_WARN` or
+`HIDE_AND_BAN` (then `ban`: `BAN_24H`, `BAN_1W` or `BAN_INDEF`). `reason` is
+required, at most 500 characters, and **the person reads it**. Hides the thing
+everywhere, finishes every unfinished report of it, and tells the person how to
+answer. Nothing is deleted. `{ success, hideId, finished, banStatus?, banUntil? }`.
+A product cannot be put back on sale by its shop (`409 HIDDEN_BY_AZAMAN`), a
+hidden review does not count in the rating, a hidden business is suspended, and a
+person or a group loses its picture and words. `409`: `CONTENT_GONE`,
+`ALREADY_HIDDEN`, `NOTHING_TO_HIDE`, `NOBODY_TO_BAN`, `CANNOT_BAN_ADMIN`,
+`REPORT_CHANGED`.
+
+### `POST /admin/hidden/:hideId/put-back` (admin, `users.ban`; a business also `business.manage`)
+Body: `{ reason }`. Undoes the hiding and tells the person. `{ success, hideId,
+back }`. `409 CONTENT_GONE` when there is nothing left to put back (the story's
+day is over, the writer deleted the message), `409 ALREADY_BACK`. A ban given
+with it stays.
 
 ### `GET /admin/team` (admin, `users.role_change`)
 The Azaman team: `{ success, members: [{ user, teamBadge, roles: [{ role, givenAt, givenBy }] }], admins: [{ user, teamBadge }] }`.

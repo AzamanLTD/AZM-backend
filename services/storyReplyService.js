@@ -47,9 +47,9 @@ function readReply({ text, reaction }) {
 async function openStory(prisma, id, senderId) {
     const story = await prisma.story.findUnique({
         where: { id },
-        select: { id: true, userId: true, businessProfileId: true, mediaUrl: true, expiresAt: true },
+        select: { id: true, userId: true, businessProfileId: true, mediaUrl: true, expiresAt: true, hiddenAt: true },
     });
-    if (!story || new Date(story.expiresAt) <= new Date()) {
+    if (!story || story.hiddenAt || new Date(story.expiresAt) <= new Date()) {
         throw new StoryError(410, 'STORY_GONE', 'This story is no longer available.');
     }
     if (story.businessProfileId) throw new StoryError(409, 'BUSINESS_STORY', 'This story does not take replies.');

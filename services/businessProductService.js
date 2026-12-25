@@ -515,6 +515,13 @@ const createProduct = async (prisma, {
 
 // updates.priceGhs sets the merchant's cedi price in the same transaction as
 // the other changes (priceActor confirms it). It can be changed, not removed.
+/** A product Azaman hid stays off the shelf until Azaman puts it back (services/contentHideService.js). */
+const assertMayShow = (product, data) => {
+    if (product?.hiddenAt && data.isActive === true) {
+        throw Object.assign(new Error('Azaman hid this product. Write to us in Help to have it looked at again.'), { status: 409, statusCode: 409, code: 'HIDDEN_BY_AZAMAN' });
+    }
+};
+
 const updateProduct = async (prisma, { productId, businessProfileId, updates, priceActor }) => {
     if (!productId) throw new Error('productId is required.');
     const ghsSent = Boolean(updates) && Object.prototype.hasOwnProperty.call(updates, 'priceGhs');
@@ -544,6 +551,7 @@ const updateProduct = async (prisma, { productId, businessProfileId, updates, pr
     if ('catalogSectionId' in data) data.catalogSectionId = await _resolveSection(prisma, businessProfileId, data.catalogSectionId);
     if ('locationId' in data) data.locationId = await _resolveLocation(prisma, businessProfileId, data.locationId);
     if ('isActive' in filtered) data.isActive = !!filtered.isActive;
+    assertMayShow(product, data);
     await _settleSubcategory(prisma, { data, wanted: filtered.subcategory, product, businessCategory: product.businessProfile?.category });
 
     if (data.name && data.name !== product.name) {
@@ -798,6 +806,6 @@ module.exports = {
     createProduct, updateProduct, updateProductPhotos, listProducts, getProduct, deleteProduct,
     setProductGhsPrice, setProductGhsPricesBulk, BULK_GHS_MAX,
     // The checks of one product write, for services/productSaveService.
-    validateFields: _validateFields, cleanBaseGhs: _cleanBaseGhs, assertGhsDeltas: _assertGhsDeltas, assertNoUsdcDeltas: _assertNoUsdcDeltasWithoutUsdcPrice,
+    assertMayShow, validateFields: _validateFields, cleanBaseGhs: _cleanBaseGhs, assertGhsDeltas: _assertGhsDeltas, assertNoUsdcDeltas: _assertNoUsdcDeltasWithoutUsdcPrice,
     settleSubcategory: _settleSubcategory, generateSlug: _generateSlug, setPriceRow: _setPriceRow, attachGhsPrices: _attachGhsPrices, refuseSkuTaken,
 };

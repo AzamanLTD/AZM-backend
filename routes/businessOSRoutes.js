@@ -3701,7 +3701,7 @@ router.get('/dashboard/at-risk', requirePermission('analytics.view'), wrap(async
     // 6. Unread negative reviews (rating <= 2, no response)
     try {
         const negativeReviews = await prisma.businessReview.findMany({
-            where: { businessProfileId: bpId, rating: { lte: 2 }, businessResponse: null },
+            where: { businessProfileId: bpId, hiddenAt: null, rating: { lte: 2 }, businessResponse: null },
             select: { id: true, rating: true, comment: true, createdAt: true },
             take: 5,
         });
@@ -4687,7 +4687,7 @@ const REVIEW_SOURCES = { order: 'ORDER', invoice: 'INVOICE', reservation: 'RESER
 router.get('/marketing/reviews', requirePermission(['marketing.view', 'reviews.view', 'reviews.respond']), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = req.businessProfileId;
-    const where = { businessProfileId: bpId };
+    const where = { businessProfileId: bpId, hiddenAt: null };
     if (req.query.rating !== undefined && req.query.rating !== 'all') {
         const rating = Number(req.query.rating);
         if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
@@ -4764,7 +4764,17 @@ router.post('/marketing/reviews/:id/flag', requirePermission(['marketing.publish
         select: { id: true },
     });
     if (!ownReview) return res.status(404).json({ success: false, message: 'Review not found.' });
-    // Write an audit log entry for admin review
+    // It joins the reports Azaman staff answer, where the review can be hidden.
+    const reports = require('../services/contentReportService');
+    try {
+        await reports.createReport(svc.prisma, req.user.id, {
+            targetType: 'REVIEW', targetId: req.params.id, reason: 'OTHER',
+            details: typeof reason === 'string' ? reason.slice(0, 500) : null,
+        });
+    } catch (err) {
+        if (!(err instanceof reports.ContentReportError)) throw err;
+        return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+    }
     const { audit } = require('../utils/audit');
     await audit(svc.prisma, {
         actorId: req.user?.id || null,
@@ -4916,7 +4926,7 @@ router.get('/analytics/customer', requirePermission('analytics.view'), wrap(asyn
             where: { ...where, status: { in: PAID_STATUSES } },
             select: { customerId: true, orderRef: true, amountUsdc: true, amountGhs: true, currency: true, createdAt: true, status: true },
         }),
-        svc.prisma.businessReview.findMany({ where: { businessProfileId: bpId }, select: { rating: true, createdAt: true } }),
+        svc.prisma.businessReview.findMany({ where: { businessProfileId: bpId, hiddenAt: null }, select: { rating: true, createdAt: true } }),
     ]);
 
     // Customers are people: a till sale is nobody's, so it is an order and
