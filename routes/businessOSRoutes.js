@@ -4485,6 +4485,18 @@ router.get('/finance/dashboard', requirePermission('finance.view'), wrap(async (
     res.json({ data: stats });
 }));
 
+// ── Ledger: what came in on one day, or in seven ─────────────────────────────
+// GET /api/business-os/finance/takings?date=YYYY-MM-DD&days=1|7 (businessOS/takingsService)
+router.get('/finance/takings', requirePermission('finance.view'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const { createdAt } = await prisma.businessProfile.findUnique({ where: { id: req.businessProfileId }, select: { createdAt: true } });
+    const takings = await require('../services/businessOS/takingsService').getTakings(prisma, {
+        businessProfileId: req.businessProfileId, joinedAt: createdAt, date: req.query.date, days: req.query.days,
+    });
+    res.set('Cache-Control', 'private, no-store');
+    res.json({ success: true, takings });
+}));
+
 // ── Ledger: P&L with prior-period comparison ─────────────────────────────────
 router.get('/finance/pl', requirePermission('finance.view'), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
