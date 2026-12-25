@@ -5,8 +5,9 @@
 const router = require('express').Router();
 const { externalPaymentsOnly: stop } = require('./externalPaymentsOnly');
 
-// Every POST stopped whatever it carries. services/moneyActions.js reads this
-// list too, so what a page is told and what is refused cannot disagree.
+// Every POST stopped until Azaman may hold money (services/moneyPhase.js),
+// whatever it carries. services/moneyActions.js reads this list too, so what a
+// page is told and what is refused cannot disagree.
 const STOPPED_POSTS = Object.freeze([
     '/business-os/transit/trips/:id/settle', '/business-os/transit/trips/:id/cancel',
     '/vaults/:id/auto-rule', '/vaults/:id/yield/toggle-auto',
