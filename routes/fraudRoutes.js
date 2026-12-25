@@ -12,18 +12,19 @@ const express = require('express');
 const router = express.Router();
 const fraudService = require('../services/fraudDetectionService');
 const authMiddleware = require('../middleware/authMiddleware');
+const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
 const logger = require('../src/config/logger');
 
 const { protect, adminOnly } = authMiddleware;
 
 // ── List all rules ─────────────────────────────────────────────────────────────
-router.get('/rules', protect, adminOnly, async (req, res) => {
+router.get('/rules', protect, adminOnly, requireEffectivePermission('reports.view'), async (req, res) => {
   const rules = fraudService.getRules();
   return res.json({ success: true, data: rules });
 });
 
 // ── List assessments (paginated) ───────────────────────────────────────────────
-router.get('/assessments', protect, adminOnly, async (req, res) => {
+router.get('/assessments', protect, adminOnly, requireEffectivePermission('reports.view'), async (req, res) => {
   try {
     const limit = Math.min(parseInt(req.query.limit) || 50, 100);
     const skip = parseInt(req.query.skip) || 0;
@@ -43,7 +44,7 @@ router.get('/assessments', protect, adminOnly, async (req, res) => {
 });
 
 // ── Manually evaluate a transaction (for testing) ─────────────────────────────
-router.post('/evaluate', protect, adminOnly, async (req, res) => {
+router.post('/evaluate', protect, adminOnly, requireEffectivePermission('platform.settings'), async (req, res) => {
   try {
     const { userId, type, amount, accountAgeHours } = req.body;
 

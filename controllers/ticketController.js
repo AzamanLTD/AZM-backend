@@ -408,8 +408,9 @@ exports.listTickets = async (req, res) => {
             where = { friendshipId };
         } else if (businessProfileId) {
             // ── MODE 2 — business tickets ─────────────────────────────────────
-            // Caller must be the business owner OR a participant on one of its
-            // tickets (creatorId or counterpartyId).
+            // The owner sees all of the business's tickets. Anyone else sees
+            // only the tickets they are part of: having one ticket with a
+            // business never opens the other customers' tickets.
             const bizProfile = await prisma.businessProfile.findUnique({
                 where: { id: businessProfileId },
                 select: { id: true, userId: true }
@@ -417,19 +418,15 @@ exports.listTickets = async (req, res) => {
             if (!bizProfile) {
                 return res.status(404).json({ success: false, message: 'Business not found.' });
             }
+            where = { businessProfileId };
             if (bizProfile.userId !== userId) {
-                const participantTicket = await prisma.ticket.findFirst({
-                    where: {
-                        businessProfileId,
-                        OR: [{ creatorId: userId }, { counterpartyId: userId }]
-                    },
-                    select: { id: true }
-                });
+                const own = { businessProfileId, OR: [{ creatorId: userId }, { counterpartyId: userId }] };
+                const participantTicket = await prisma.ticket.findFirst({ where: own, select: { id: true } });
                 if (!participantTicket) {
                     return res.status(403).json({ success: false, message: 'Not authorized to view this business\'s tickets.' });
                 }
+                where = own;
             }
-            where = { businessProfileId };
         } else {
             // ── MODE 3 — "My Deals": all tickets the caller participates in ───
             where = { OR: [{ creatorId: userId }, { counterpartyId: userId }] };

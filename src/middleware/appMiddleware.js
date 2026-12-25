@@ -62,16 +62,18 @@ function configureMiddleware(app, { IS_PRODUCTION }) {
   });
 
   // ── HIGH-2: CORS locked to configured origins ────────────────────────────
-  const corsOrigins = process.env.CORS_ORIGINS
-    ? process.env.CORS_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean)
-    : ['*']; // Dev fallback — override in production!
+  const listed = (process.env.CORS_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
+  // The live updates (Socket.IO) use this same list, so "*" is taken out of it
+  // in production rather than only being ignored below.
+  const corsOrigins = IS_PRODUCTION ? listed.filter((o) => o !== '*') : (listed.length > 0 ? listed : ['*']);
 
   // In production, explicitly reject any browser origin not on the allow-list.
-  // In development (or when CORS_ORIGINS is the '*' wildcard), CORS stays open.
+  // In development CORS stays open. In production "*" and an empty list open it
+  // to nobody: a forgotten setting must not open the server to every website.
   // Requests without an Origin header (curl, mobile apps, server-to-server) are
   // always permitted since the browser same-origin policy does not apply to
   // them.
-  const mayAsk = (origin) => !origin || !IS_PRODUCTION || corsOrigins.includes('*') || corsOrigins.includes(origin);
+  const mayAsk = (origin) => !origin || !IS_PRODUCTION || corsOrigins.includes(origin);
 
   // A page from another address is refused here, in one line, and is not an
   // error of the server: nothing after this runs for it.
@@ -90,7 +92,8 @@ function configureMiddleware(app, { IS_PRODUCTION }) {
 
   // Surface the CORS posture at boot so misconfigured deploys are obvious.
   if (IS_PRODUCTION) {
-    logger.info({ origins: corsOrigins }, 'CORS locked');
+    if (corsOrigins.length > 0) logger.info({ origins: corsOrigins }, 'CORS locked');
+    else logger.error('CORS_ORIGINS names no website: no portal can use this server until it does');
   } else {
     logger.info('CORS open (development mode)');
   }

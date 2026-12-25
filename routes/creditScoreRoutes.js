@@ -7,6 +7,7 @@ const express = require('express');
 const router = express.Router();
 const authMiddleware = require('../middleware/authMiddleware');
 const { isAdmin } = require('../middleware/adminMiddleware');
+const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
 const creditScoreController = require('../controllers/creditScoreController');
 
 const protect = authMiddleware.protect;
@@ -18,6 +19,6 @@ router.post('/refresh', protect, creditScoreController.refreshCreditScore);
 router.get('/factors',  protect, creditScoreController.getCreditFactors);
 
 // Admin endpoint
-router.get('/user/:userId', protect, isAdmin, creditScoreController.getUserCreditScore);
+router.get('/user/:userId', protect, isAdmin, requireEffectivePermission('users.view'), creditScoreController.getUserCreditScore);
 
 module.exports = router;

@@ -20,6 +20,7 @@ const logger = require('../src/config/logger');
 const express = require('express');
 const router = express.Router();
 const { protect, adminOnly } = require('../middleware/authMiddleware');
+const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
 
 function slugify(str) {
   return str.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 100);
@@ -118,7 +119,7 @@ router.get('/destination/:slug', async (req, res) => {
 });
 
 // ── PATCH /qr/destination (default, admin) ───────────────────────────────────
-router.patch('/destination', protect, adminOnly, async (req, res) => {
+router.patch('/destination', protect, adminOnly, requireEffectivePermission('platform.settings'), async (req, res) => {
   try {
     const prisma = req.app.get('prisma');
     const { url, label } = req.body;
@@ -138,7 +139,7 @@ router.patch('/destination', protect, adminOnly, async (req, res) => {
 });
 
 // ── GET /qr/campaigns (admin) — list all campaigns ─────────────────────────
-router.get('/campaigns', protect, adminOnly, async (req, res) => {
+router.get('/campaigns', protect, adminOnly, requireEffectivePermission('reports.view'), async (req, res) => {
   try {
     const prisma = req.app.get('prisma');
     const campaigns = await prisma.qrCampaign.findMany({
@@ -152,7 +153,7 @@ router.get('/campaigns', protect, adminOnly, async (req, res) => {
 });
 
 // ── POST /qr/campaigns (admin) — create campaign ────────────────────────────
-router.post('/campaigns', protect, adminOnly, async (req, res) => {
+router.post('/campaigns', protect, adminOnly, requireEffectivePermission('platform.settings'), async (req, res) => {
   try {
     const prisma = req.app.get('prisma');
     const { name, destinationUrl, label } = req.body;
@@ -178,7 +179,7 @@ router.post('/campaigns', protect, adminOnly, async (req, res) => {
 });
 
 // ── PATCH /qr/campaigns/:id (admin) — update campaign ───────────────────────
-router.patch('/campaigns/:id', protect, adminOnly, async (req, res) => {
+router.patch('/campaigns/:id', protect, adminOnly, requireEffectivePermission('platform.settings'), async (req, res) => {
   try {
     const prisma = req.app.get('prisma');
     const { name, destinationUrl, label, isActive } = req.body;
@@ -202,7 +203,7 @@ router.patch('/campaigns/:id', protect, adminOnly, async (req, res) => {
 });
 
 // ── DELETE /qr/campaigns/:id (admin) — delete campaign ──────────────────────
-router.delete('/campaigns/:id', protect, adminOnly, async (req, res) => {
+router.delete('/campaigns/:id', protect, adminOnly, requireEffectivePermission('platform.settings'), async (req, res) => {
   try {
     const prisma = req.app.get('prisma');
     const existing = await prisma.qrCampaign.findUnique({ where: { id: req.params.id } });
@@ -215,7 +216,7 @@ router.delete('/campaigns/:id', protect, adminOnly, async (req, res) => {
 });
 
 // ── GET /qr/campaigns/:id/analytics (admin) — per-campaign analytics ────────
-router.get('/campaigns/:id/analytics', protect, adminOnly, async (req, res) => {
+router.get('/campaigns/:id/analytics', protect, adminOnly, requireEffectivePermission('reports.view'), async (req, res) => {
   try {
     const prisma = req.app.get('prisma');
     const days = parseInt(req.query.days, 10) || 30;
@@ -261,7 +262,7 @@ router.get('/campaigns/:id/analytics', protect, adminOnly, async (req, res) => {
 });
 
 // ── GET /qr/analytics (admin, existing) — global scan analytics ─────────────
-router.get('/analytics', protect, adminOnly, async (req, res) => {
+router.get('/analytics', protect, adminOnly, requireEffectivePermission('reports.view'), async (req, res) => {
   try {
     const prisma = req.app.get('prisma');
     const days = parseInt(req.query.days, 10) || 30;

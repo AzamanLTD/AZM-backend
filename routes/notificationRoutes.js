@@ -2,6 +2,7 @@ const logger = require('../src/config/logger');
 const express = require('express');
 const router = express.Router();
 const authMiddleware = require('../middleware/authMiddleware.js');
+const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
 const notificationController = require('../controllers/notificationController');
 
 const protect = authMiddleware.protect;
@@ -25,9 +26,9 @@ router.patch('/read-all', protect, notifLimiter, notificationController.markAllA
 // Backend E: owner-scoped soft dismissal (idempotent; record preserved).
 router.delete('/:id', protect, notifLimiter, notificationController.dismissNotification);
 
-router.post('/trigger/trade-started', protect, adminOnly, notificationController.sendTradeStarted);
-router.post('/trigger/dispute-updated', protect, adminOnly, notificationController.sendDisputeUpdated);
-router.post('/trigger/deposit-success', protect, adminOnly, notificationController.sendDepositSuccess);
-router.post('/trigger/ai-matic-warning', protect, adminOnly, notificationController.sendAiMaticLowWarning);
+router.post('/trigger/trade-started', protect, adminOnly, requireEffectivePermission('platform.settings'), notificationController.sendTradeStarted);
+router.post('/trigger/dispute-updated', protect, adminOnly, requireEffectivePermission('platform.settings'), notificationController.sendDisputeUpdated);
+router.post('/trigger/deposit-success', protect, adminOnly, requireEffectivePermission('platform.settings'), notificationController.sendDepositSuccess);
+router.post('/trigger/ai-matic-warning', protect, adminOnly, requireEffectivePermission('platform.settings'), notificationController.sendAiMaticLowWarning);
 
 module.exports = router;

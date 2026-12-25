@@ -5772,21 +5772,7 @@ router.get('/export', requirePermission(['settings.manage', 'finance.export']), 
         }),
     ]);
 
-    // Helper: convert array to CSV
-    function toCSV(rows) {
-        if (!rows.length) return '';
-        const keys = Object.keys(rows[0]);
-        const header = keys.join(',');
-        const lines = rows.map(row =>
-            keys.map(k => {
-                const val = row[k];
-                if (val === null || val === undefined) return '';
-                const s = typeof val === 'object' ? JSON.stringify(val) : String(val);
-                return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s;
-            }).join(',')
-        );
-        return [header, ...lines].join('\n');
-    }
+    const { toCSV } = require('../utils/csv');
 
     const manifest = JSON.stringify({
         businessId: bpId,

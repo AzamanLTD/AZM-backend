@@ -83,7 +83,7 @@ router.get('/applications', protect, isAdmin, requireEffectivePermission('users.
 
 // Admin: Approve or reject an application
 // POST /api/vendor/applications/:id/review
-router.post('/applications/:id/review', protect, isAdmin, vendorApplicationController.reviewApplication);
+router.post('/applications/:id/review', protect, isAdmin, requireEffectivePermission('users.kyc_approve'), vendorApplicationController.reviewApplication);
 
 // ── VENDOR STATS & GAMIFICATION ──────────────────────────────────────────────
 
