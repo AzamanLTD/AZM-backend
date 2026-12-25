@@ -125,7 +125,7 @@ async function publicRooms(prisma, business, rooms, query) {
     return rooms.map((room) => {
         const priced = hasPrice(room);
         return toPublicRoom(business, room, roomAvailability.whyNotBookable(room, {
-            checkInDay, guests, blocked: taken.blocked.has(room.id), booked: taken.booked.has(room.id), priced,
+            checkInDay, guests, blocked: taken.blocked.has(room.id), booked: taken.booked.has(room.id), priced, dayGuests: taken.dayGuests,
         }), { dayStay });
     });
 }
@@ -357,7 +357,7 @@ exports.getStayQuote = async (req, res) => {
             // and a guest not yet checked out for tonight do.
             const reason = roomAvailability.whyNotBookable(room, {
                 checkInDay, guests, blocked: taken.blocked.has(room.id), booked: taken.booked.has(room.id),
-                priced: totalGhs != null || total.gt(0),
+                priced: totalGhs != null || total.gt(0), dayGuests: taken.dayGuests,
             });
             const feeGhs = totalGhs && !dayStay ? stayFeeGhs(settings, totalGhs) : null;
             quoted.push({
@@ -551,9 +551,10 @@ exports.createHotelReservation = async (req, res) => {
     if (block) {
         return res.status(409).json({ success: false, code: 'BLOCKED', message: block.reason ? `Room unavailable: ${block.reason}` : `Room is unavailable ${dayStay ? 'that day' : 'for those dates'}.` });
     }
-    // A guest still in the room keeps it for tonight. Overlapping bookings
+    // A guest still in the room keeps it for tonight (a day guest only for their hours). Overlapping bookings
     // are refused by reservationController (and the capacity trigger).
-    if (roomAvailability.isHeldTonight(room, checkInDay)) {
+    if (roomAvailability.isHeldTonight(room, checkInDay)
+        && roomAvailability.isHeldTonight(room, checkInDay, Date.now(), await roomAvailability.dayGuestsIn(prisma, { businessProfileId: business.id, roomIds: [room.id] }))) {
         return res.status(409).json({ success: false, code: 'OCCUPIED', message: `A guest is still in room ${room.roomNumber}${dayStay ? '' : ' tonight'}.` });
     }
 

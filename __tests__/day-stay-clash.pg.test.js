@@ -15,6 +15,8 @@
  *       touching at check-in time, both win.
  *   T4. A night becoming a day (or the reverse) on the row is checked again.
  *   T5. Closures count for a day stay, and a day stay stops a closure.
+ *   T5b. A day guest in the room holds it for their own hours only; a night
+ *       guest who is still there holds it for tonight.
  *   T6. Installing again: a day beside a night stands even when the hotel has
  *       changed its times since; a day inside somebody's stay is reported.
  */
@@ -131,6 +133,27 @@ run('one room, a day and a night (real PostgreSQL)', () => {
         const visit = await h.booking(guest, room, 10, 11, forDay(10));
         expect(await taken(w.db.reservation.update({ where: { id: visit.id }, data: { dayStay: false } }))).toBe(true);
         expect((await w.db.reservation.findUnique({ where: { id: visit.id } })).dayStay).toBe(true);
+    });
+
+    test('T5b: tonight can be booked while a day guest is in the room, not while a night guest is', async () => {
+        // The latest hours there are: the database reads the real time of day.
+        const h = await hotel({ businessMeta: { checkInTime: '23:59', checkOutTime: '09:00' } });
+        const guest = await w.person('ama');
+        for (const [number, stay, held] of [
+            ['101', { dayStay: true, startDatetime: at(0, '00:01'), endDatetime: at(0, '23:59') }, false],
+            // Their hours are over and they have not left.
+            ['102', { dayStay: true, startDatetime: at(0, '00:00'), endDatetime: new Date(new Date(day(0)).getTime() + 1) }, true],
+            ['103', { startDatetime: new Date(day(-1)), endDatetime: new Date(day(0)) }, true],
+        ]) {
+            const room = await h.room(number);
+            const inside = await h.booking(guest, room, 0, 1, { status: 'CHECKED_IN', checkedInAt: new Date(), ...stay });
+            await w.db.hotelRoom.update({ where: { id: room.id }, data: { status: 'OCCUPIED', currentReservationId: inside.id } });
+            const night = h.booking(guest, room, 0, 1).then(() => false, (err) => {
+                expect(String(err.message)).toMatch(/occupied|room_unavailable|Unique constraint/i);
+                return true;
+            });
+            expect([number, await night]).toEqual([number, held]);
+        }
     });
 
     test('T5: a closed day is closed for a day stay, and a day stay stops a closure', async () => {

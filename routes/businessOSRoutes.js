@@ -997,7 +997,8 @@ router.get('/ledger/dashboard', requirePermission('finance.view'), wrap(async (r
 // HOTEL OPS
 // ═══════════════════════════════════════════════════════════════════════════
 
-router.get('/hotel/rooms', requirePermission(['hotel.rooms.view', 'hotel.front_desk.manage']), wrap(async (req, res) => {
+// Whoever sets the prices needs to see the rooms they are for.
+router.get('/hotel/rooms', requirePermission(['hotel.rooms.view', 'hotel.front_desk.manage', 'hotel.rates.manage']), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const rooms = await svc.hotelOpsService.getRooms(bpId, req.query);
@@ -1103,9 +1104,9 @@ router.put('/hotel/rates', requirePermission('hotel.rates.manage'), wrap(async (
     res.json({ success: true, data });
 }));
 
-// PUT /hotel/day-price — what one room, one type or every room costs for one day.
-router.put('/hotel/day-price', requirePermission('hotel.rates.manage'), wrap(async (req, res) => {
-    const data = await hotelRates.setDayPrice(getPrisma(req), await getBusinessProfileId(req), req.body || {});
+// The usual price of a night, a weekend night or a day, for one room, one type or every room.
+router.put('/hotel/room-price', requirePermission('hotel.rates.manage'), wrap(async (req, res) => {
+    const data = await hotelRates.setRoomPrice(getPrisma(req), await getBusinessProfileId(req), req.body || {});
     res.json({ success: true, data });
 }));
 

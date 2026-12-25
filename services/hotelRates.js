@@ -7,15 +7,18 @@
 //                    calendar shows is what a guest is asked for.
 //   setNightPrices   one price for a run of nights or a set of nights, for one
 //                    room, one type or every room; all of them or none.
-//   setDayPrice      one day price (services/hotelDayStay.js) for one room,
-//                    one type or every room.
+//   setRoomPrice     the usual price of a night, of a weekend night, or of a
+//                    day (services/hotelDayStay.js), for one room, one type or
+//                    every room.
 //   settings         the hotel's own choices: whether it has a weekend price
 //                    and which nights that is for, whether it sells rooms for
 //                    the day and from when until when, and its check-in and
 //                    check-out times (BusinessProfile.businessMeta).
 //
 // A price for a date beats the weekend price. A price for one room beats its
-// type's, and that beats one for every room. Bookings already made keep the
+// type's, and that beats one for every room. Setting a price for a wider choice
+// replaces the narrower ones of those nights: "every room, 500" means every room.
+// Bookings already made keep the
 // price they were made at.
 // =============================================================================
 'use strict';
@@ -72,6 +75,8 @@ async function rateCalendar(prisma, businessProfileId, { from = null, days = 14,
                 ...(figures.length === 1 ? {} : { rooms: priced }),
                 price: one.nights[i].priceUsdc,
                 hasOverride: Boolean(override),
+                // Whose own price it is: one room's, the type's, or every room's.
+                overrideFor: override ? scopeOf(override) : byType[type].some(({ nights }) => nights[i].override) ? 'ROOM' : null,
                 overrideNote: override?.note || null,
                 overrideId: override?.id || null,
             };
@@ -81,6 +86,8 @@ async function rateCalendar(prisma, businessProfileId, { from = null, days = 14,
     });
     return { roomTypes, weekendNights: pricing.weekendNights, calendar };
 }
+
+const scopeOf = (override) => (override.roomId ? 'ROOM' : override.roomType ? 'TYPE' : 'ALL');
 
 function readNights({ from, to, nights }, now) {
     const day = (v) => {
@@ -126,7 +133,9 @@ async function readScope(prisma, businessProfileId, body) {
 /**
  * PUT /hotel/rates { from, to } | { nights: [] }, with { roomId } | { roomType }
  * | { allRooms: true }, and { priceGhs, note } or { clear: true }. The last
- * night is counted in. Returns the nights as they now stand.
+ * night is counted in. For a type or for all, the prices single rooms (or
+ * types) had for those nights go too, and { clear: true } gives every one of
+ * them its usual price back. Returns the nights as they now stand.
  */
 async function setNightPrices(prisma, businessProfileId, body, now = new Date()) {
     if (!businessProfileId) throw new Error('Business profile context is required.');
@@ -138,35 +147,53 @@ async function setNightPrices(prisma, businessProfileId, body, now = new Date())
     const note = body.note == null ? null : String(body.note).replace(/\s+/g, ' ').trim().slice(0, 255) || null;
 
     await prisma.$transaction(async (tx) => {
+        const ofType = scope.roomType
+            ? (await tx.hotelRoom.findMany({ where: { businessProfileId, roomType: scope.roomType }, select: { id: true } })).map((r) => r.id) : [];
         await tx.hotelRateOverride.deleteMany({
-            // A room's own price is found by the room, whatever type it had then.
-            where: { businessProfileId, date: { in: nights }, ...(scope.roomId ? { roomId: scope.roomId } : scope) },
+            where: {
+                businessProfileId, date: { in: nights },
+                // A room's own price is found by the room, whatever type it had then.
+                ...(scope.roomId ? { roomId: scope.roomId } : {}),
+                ...(scope.roomType ? { OR: [{ roomId: null, roomType: scope.roomType }, { roomId: { in: ofType } }] } : {}),
+            },
         });
         if (!clear) await tx.hotelRateOverride.createMany({ data: nights.map((date) => ({ businessProfileId, ...scope, date, priceGhs, note })) });
     });
     return { nights: nights.map(dayText), count: nights.length, priceGhs, cleared: clear, roomId: scope.roomId, roomType: scope.roomType };
 }
 
+// The usual prices of a room. A night always has one, so it is changed, never taken away.
+const ROOM_PRICES = Object.freeze({
+    NIGHT: { words: 'a night', data: (priceGhs) => ({ basePriceGhs: priceGhs }), clears: false },
+    // Without a weekend price a weekend night costs what other nights do, also in the older USDC column.
+    WEEKEND: { words: 'a weekend night', data: (priceGhs) => ({ weekendPriceGhs: priceGhs, ...(priceGhs === null ? { weekendPriceUsdc: null } : {}) }), clears: true },
+    DAY: { words: 'the day', data: (priceGhs) => ({ dayPriceGhs: priceGhs }), clears: true },
+});
+
 /**
- * PUT /hotel/day-price { roomId } | { roomType } | { allRooms: true }, and
- * { priceGhs } or { clear: true }: what those rooms cost for one day. Rooms the
- * hotel no longer lets are left out. It can be set before day stays are on.
+ * PUT /hotel/room-price { kind: NIGHT | WEEKEND | DAY }, with { roomId } |
+ * { roomType } | { allRooms: true }, and { priceGhs } or { clear: true }: what
+ * those rooms cost. Rooms the hotel no longer lets are left out. A weekend or a
+ * day price can be set before the hotel switches it on.
  */
-async function setDayPrice(prisma, businessProfileId, body) {
+async function setRoomPrice(prisma, businessProfileId, body) {
     if (!businessProfileId) throw new Error('Business profile context is required.');
+    const kind = Object.hasOwn(ROOM_PRICES, body.kind) ? ROOM_PRICES[body.kind] : null;
+    if (!kind) throw fail(400, 'INVALID_KIND', 'Say which price: NIGHT, WEEKEND or DAY.');
     const scope = await readScope(prisma, businessProfileId, body);
     const clear = body.clear === true;
+    if (clear && !kind.clears) throw fail(400, 'PRICE_REQUIRED', 'A room always has a price for a night. Change it instead.');
     const priceGhs = clear ? null : parseGhsRate(body.priceGhs, 'priceGhs');
-    if (!clear && !priceGhs) throw fail(400, 'PRICE_REQUIRED', 'Set the price for the day in cedis.');
+    if (!clear && !priceGhs) throw fail(400, 'PRICE_REQUIRED', `Set the price for ${kind.words} in cedis.`);
     const { count } = await prisma.hotelRoom.updateMany({
         where: {
             businessProfileId, retiredAt: null,
             ...(scope.roomId ? { id: scope.roomId } : {}),
             ...(scope.roomType ? { roomType: scope.roomType } : {}),
         },
-        data: { dayPriceGhs: priceGhs },
+        data: kind.data(priceGhs),
     });
-    return { count, priceGhs, cleared: clear, ...scope };
+    return { kind: body.kind, count, priceGhs, cleared: clear, ...scope };
 }
 
 // ═══ The hotel's own choices ════════════════════════════════════════════════
@@ -253,4 +280,4 @@ async function setSettings(prisma, businessProfileId, { weekendNights, checkInTi
     });
 }
 
-module.exports = { rateCalendar, setNightPrices, setDayPrice, getSettings, setSettings };
+module.exports = { rateCalendar, setNightPrices, setRoomPrice, getSettings, setSettings };

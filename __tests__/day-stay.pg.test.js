@@ -136,7 +136,7 @@ run('rooms for the day and the weekend switch (real PostgreSQL)', () => {
         w.as(await h.staff('RECEPTIONIST', ['hotel.front_desk.manage']));
         expect((await os('get', '/hotel/settings')).status).toBe(200);
         expect((await os('put', '/hotel/settings', { dayStayOn: false })).status).toBe(403);
-        expect((await os('put', '/hotel/day-price', { allRooms: true, priceGhs: '1' })).status).toBe(403);
+        expect((await os('put', '/hotel/room-price', { kind: 'DAY', allRooms: true, priceGhs: '1' })).status).toBe(403);
     });
 
     test('S4: the day price of a room, a type and every room', async () => {
@@ -153,8 +153,8 @@ run('rooms for the day and the weekend switch (real PostgreSQL)', () => {
         expect((await os('patch', `/hotel/rooms/${id}`, { dayPriceGhs: null })).status).toBe(200);
         expect(await prices()).toEqual([null, '200.00', '200.00']);
 
-        const set = async (body) => (await os('put', '/hotel/day-price', body)).body;
-        expect((await set({ roomType: 'DELUXE', priceGhs: '210' })).data).toEqual({ count: 2, priceGhs: '210.00', cleared: false, roomId: null, roomType: 'DELUXE' });
+        const set = async (body) => (await os('put', '/hotel/room-price', { kind: 'DAY', ...body })).body;
+        expect((await set({ roomType: 'DELUXE', priceGhs: '210' })).data).toEqual({ kind: 'DAY', count: 2, priceGhs: '210.00', cleared: false, roomId: null, roomType: 'DELUXE' });
         expect((await set({ roomId: id, priceGhs: '90.5' })).data).toMatchObject({ count: 1, priceGhs: '90.50', roomId: id });
         expect(await prices()).toEqual(['90.50', '210.00', '210.00']);
         expect((await set({ allRooms: true, priceGhs: '150' })).data.count).toBe(3);
@@ -164,8 +164,56 @@ run('rooms for the day and the weekend switch (real PostgreSQL)', () => {
             [{ priceGhs: '1' }, 'ROOMS_REQUIRED'], [{ allRooms: true, roomType: 'DELUXE', priceGhs: '1' }, 'ROOMS_REQUIRED'],
             [{ allRooms: true }, 'PRICE_REQUIRED'], [{ roomId: other.id, priceGhs: '1' }, 'ROOM_NOT_FOUND'], [{ roomType: 'NONE', priceGhs: '1' }, 'ROOM_TYPE_NOT_FOUND'],
         ]) expect([body, (await set(body)).code]).toEqual([body, code]);
-        for (const bad of ['0', '-5', 'free', '1.234']) expect([bad, (await os('put', '/hotel/day-price', { allRooms: true, priceGhs: bad })).status]).toEqual([bad, 400]);
+        for (const bad of ['0', '-5', 'free', '1.234']) expect([bad, (await os('put', '/hotel/room-price', { kind: 'DAY', allRooms: true, priceGhs: bad })).status]).toEqual([bad, 400]);
         expect((await roomRow(other.id)).dayPriceGhs.toFixed(2)).toBe('99.00');
+    });
+
+    test('S5: the price of a night and of a weekend night, for one, a type and all', async () => {
+        const h = await dayHotel();
+        const [one, two, suite] = [await h.room('101'), await h.room('102', { weekendPriceUsdc: 9 }), await h.room('201', { roomType: 'SUITE' })];
+        const gone = await h.room('301', { retiredAt: new Date() });
+        w.as(await h.staff('STAFF', ['hotel.rates.manage']));
+        // Whoever sets prices sees the rooms they are for, and changes nothing else of them.
+        expect((await os('get', '/hotel/rooms')).body.rooms).toHaveLength(3);
+        expect((await os('patch', `/hotel/rooms/${one.id}`, { floor: 2 })).status).toBe(403);
+        const set = async (body) => (await os('put', '/hotel/room-price', body)).body;
+        const prices = async (field) => Promise.all([one, two, suite, gone].map(async ({ id }) => (await roomRow(id))[field]?.toFixed(2) ?? null));
+        expect((await set({ kind: 'NIGHT', allRooms: true, priceGhs: '350' })).data).toMatchObject({ kind: 'NIGHT', count: 3, priceGhs: '350.00' });
+        await set({ kind: 'NIGHT', roomType: 'SUITE', priceGhs: '700' });
+        await set({ kind: 'NIGHT', roomId: one.id, priceGhs: '340.50' });
+        expect(await prices('basePriceGhs')).toEqual(['340.50', '350.00', '700.00', '300.00']);
+        expect(await set({ kind: 'NIGHT', allRooms: true, clear: true })).toMatchObject({ code: 'PRICE_REQUIRED', message: 'A room always has a price for a night. Change it instead.' });
+        await set({ kind: 'WEEKEND', roomType: 'STANDARD', priceGhs: '400' });
+        expect(await prices('weekendPriceGhs')).toEqual(['400.00', '400.00', null, null]);
+        await set({ kind: 'WEEKEND', roomId: two.id, clear: true });
+        expect(await prices('weekendPriceGhs')).toEqual(['400.00', null, null, null]);
+        expect((await roomRow(two.id)).weekendPriceUsdc).toBeNull();
+        for (const kind of [undefined, 'HOUR', 'constructor']) expect((await set({ kind, allRooms: true, priceGhs: '1' })).code).toBe('INVALID_KIND');
+    });
+
+    test('S6: the night after a day guest is sold while they are still in the room', async () => {
+        const h = await dayHotel();
+        const room = await h.room('101', { dayPriceGhs: '120.00' });
+        const visitor = await w.person('ama');
+        const visit = await h.booking(visitor, room, 0, 1, { dayStay: true, startDatetime: new Date(`${today}T09:00:00Z`), endDatetime: new Date(`${today}T17:00:00Z`), status: 'CHECKED_IN', checkedInAt: new Date(`${today}T09:00:00Z`) });
+        await w.db.hotelRoom.update({ where: { id: room.id }, data: { status: 'OCCUPIED', currentReservationId: visit.id } });
+        const tonight = `checkIn=${day(0)}&checkOut=${day(1)}`;
+        const said = async () => {
+            w.as(h.owner);
+            const listed = (await os('get', `/hotel/rooms?from=${day(0)}&to=${day(1)}`)).body.rooms[0];
+            return [(await quote(h, tonight)).body.rooms[0].reason, (await page(h, `?${tonight}`)).hotelRooms[0].notBookableReason, listed.notBookableReason];
+        };
+        clock('12:00');
+        expect(await said()).toEqual([null, null, null]);
+        // Past their last hour and still there: the room is theirs until they leave.
+        clock('17:30');
+        expect(await said()).toEqual(['OCCUPIED', 'OCCUPIED', 'OCCUPIED']);
+        w.as(await w.person('kofi'));
+        expect((await ask(h, { roomId: room.id, checkInDate: day(0), checkOutDate: day(1) })).body.code).toBe('OCCUPIED');
+        // A night guest who has not left holds it as before.
+        await w.db.reservation.update({ where: { id: visit.id }, data: { dayStay: false, startDatetime: new Date(day(-1)), endDatetime: new Date(day(0)) } });
+        clock('12:00');
+        expect(await said()).toEqual(['OCCUPIED', 'OCCUPIED', 'OCCUPIED']);
     });
 
     test('G1: the page and the quote for a day', async () => {

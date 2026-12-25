@@ -162,7 +162,7 @@ async function listRooms(prisma, businessProfileId, query = {}, now = new Date()
     });
     const [taken, pricing] = stay
         ? await Promise.all([
-            takenOver(prisma, { businessProfileId, roomIds: rooms.map((r) => r.id), start: stay.start, end: stay.end, dayStay: stay.dayStay }),
+            takenOver(prisma, { businessProfileId, roomIds: rooms.map((r) => r.id), start: stay.start, end: stay.end, dayStay: stay.dayStay, now }),
             stay.dayStay ? null : loadPricing(prisma, businessProfileId, stay.start, stay.end),
         ])
         : [null, null];
@@ -171,7 +171,7 @@ async function listRooms(prisma, businessProfileId, query = {}, now = new Date()
         const reason = whyNotBookable(room, stay
             ? {
                 checkInDay: stay.start, guests: stay.guests, blocked: taken.blocked.has(room.id), booked: taken.booked.has(room.id),
-                priced: !stay.dayStay || total !== null, now,
+                priced: !stay.dayStay || total !== null, now, dayGuests: taken.dayGuests,
             }
             : { now });
         return {

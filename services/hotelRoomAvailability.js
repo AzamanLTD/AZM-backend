@@ -13,10 +13,12 @@
 //   - a closure (HotelRoomBlock) over any of the nights;
 //   - another active reservation (PENDING, CONFIRMED, CHECKED_IN) it clashes
 //     with (staysClash);
-//   - a guest still in the room (HotelRoom.currentReservationId) whose stay
-//     has run past its check-out day: the room is theirs until they check
-//     out, so it is not sold for tonight. Their own reservation covers the
-//     nights they booked; this covers the guest who has not left.
+//   - a guest still in the room (HotelRoom.currentReservationId): the room is
+//     theirs until they check out, so it is not sold for tonight. Their own
+//     reservation covers the nights they booked; this covers the guest who has
+//     not left. A guest who is there for the day holds it only for their own
+//     hours, so the night after them can be sold while they are still in it;
+//     once those hours have passed and they have not left, it is held.
 // One rule, whyNotBookable, answers for the public page, the quote, the
 // pay-later booking, the paid booking, other dates offered to a guest, the
 // staff's room list and a move before arrival; the capacity trigger follows
@@ -41,10 +43,21 @@ const isOutOfService = (room) => OUT_OF_SERVICE_STATUSES.includes(room.status);
 
 /**
  * True when a guest is in the room now and the stay asked for starts today:
- * the room is not free until they check out.
+ * the room is not free until they check out. `dayGuests` (dayGuestsIn): stays
+ * whose own hours say when the room is free, so they do not hold it.
  */
-const isHeldTonight = (room, checkInDay, now = Date.now()) => Boolean(room.currentReservationId)
+const isHeldTonight = (room, checkInDay, now = Date.now(), dayGuests = new Set()) => Boolean(room.currentReservationId)
+    && !dayGuests.has(room.currentReservationId)
     && startOfUtcDay(checkInDay).getTime() <= startOfUtcDay(now).getTime();
+
+/** The ids of the guests in these rooms for the day, whose last hour has not passed. */
+async function dayGuestsIn(db, { businessProfileId, roomIds, now = Date.now() }) {
+    const rows = await db.reservation.findMany({
+        where: { businessProfileId, serviceItemId: { in: roomIds }, status: 'CHECKED_IN', dayStay: true, endDatetime: { gt: new Date(now) } },
+        select: { id: true },
+    });
+    return new Set(rows.map((r) => r.id));
+}
 
 /** Closures are whole days, kept without a time: those that touch any day of [start, end), a day stay's one day too. */
 const closedOver = (start, end) => ({
@@ -138,38 +151,42 @@ const reasonText = (reason, { dayStay = false } = {}) => (reason ? (dayStay ? DA
  * says whether the room can be booked at all. `blocked` and `booked` are
  * about the nights asked for; `priced` false means a night has no price.
  */
-function whyNotBookable(room, { checkInDay = null, guests = null, blocked = false, booked = false, priced = true, now = Date.now() } = {}) {
+function whyNotBookable(room, { checkInDay = null, guests = null, blocked = false, booked = false, priced = true, now = Date.now(), dayGuests } = {}) {
     if (isOutOfService(room)) return 'ROOM_UNAVAILABLE';
     if (guests != null && guests > room.capacity) return 'TOO_SMALL';
     if (blocked) return 'BLOCKED';
     if (booked) return 'BOOKED';
-    if (checkInDay && isHeldTonight(room, checkInDay, now)) return 'OCCUPIED';
+    if (checkInDay && isHeldTonight(room, checkInDay, now, dayGuests)) return 'OCCUPIED';
     if (!priced) return 'NO_PRICE';
     return null;
 }
 
-/** What closes or takes these rooms for a stay over [start, end): { blocked, booked } as maps by room id. */
-async function takenOver(db, { businessProfileId, roomIds, start, end, dayStay = false, except = null }) {
-    if (!roomIds.length) return { blocked: new Map(), booked: new Map() };
-    const [blocks, stays] = await Promise.all([
+/** What closes or takes these rooms for a stay over [start, end): { blocked, booked } as maps by room id, and `dayGuests` (dayGuestsIn). */
+async function takenOver(db, { businessProfileId, roomIds, start, end, dayStay = false, except = null, now = Date.now() }) {
+    if (!roomIds.length) return { blocked: new Map(), booked: new Map(), dayGuests: new Set() };
+    const today = startOfUtcDay(start).getTime() <= startOfUtcDay(now).getTime();
+    const [blocks, stays, dayGuests] = await Promise.all([
         db.hotelRoomBlock.findMany({
             where: { roomId: { in: roomIds }, ...closedOver(start, end) },
             select: { roomId: true, reason: true },
         }),
         clashingStays(db, { businessProfileId, roomIds, start, end, dayStay, except }),
+        // Who is in a room now only matters for a stay that begins today.
+        today ? dayGuestsIn(db, { businessProfileId, roomIds, now }) : new Set(),
     ]);
     return {
         blocked: new Map(blocks.map((b) => [b.roomId, b])),
         booked: new Map(stays.map((s) => [s.serviceItemId, s])),
+        dayGuests,
     };
 }
 
 /** The rule for one room and one stay, read from `db`. */
 async function whyNotFree(db, { room, businessProfileId, start, end, dayStay = false, guests = null, except = null, now = Date.now() }) {
-    const { blocked, booked } = await takenOver(db, { businessProfileId, roomIds: [room.id], start, end, dayStay, except });
+    const { blocked, booked, dayGuests } = await takenOver(db, { businessProfileId, roomIds: [room.id], start, end, dayStay, except, now });
     // The booking being moved may be the one in the room.
     const seen = except && room.currentReservationId === except ? { ...room, currentReservationId: null } : room;
-    return whyNotBookable(seen, { checkInDay: start, guests, blocked: blocked.has(room.id), booked: booked.has(room.id), now });
+    return whyNotBookable(seen, { checkInDay: start, guests, blocked: blocked.has(room.id), booked: booked.has(room.id), now, dayGuests });
 }
 
 module.exports = {
@@ -185,6 +202,7 @@ module.exports = {
     OUT_OF_SERVICE_STATUSES,
     isOutOfService,
     isHeldTonight,
+    dayGuestsIn,
     findBlock,
     findOverlappingStay,
 };

@@ -87,12 +87,16 @@ BEGIN
     -- A room is booked for its dates, not for today's status: occupied or
     -- being cleaned today, it is free for other dates. Out of service
     -- (MAINTENANCE) refuses every date; a guest still in the room (not yet
-    -- checked out) keeps it for stays starting today (UTC day) or earlier.
+    -- checked out) keeps it for stays starting today (UTC day) or earlier. A
+    -- day guest keeps it for their own hours only, which the clash above
+    -- decided, until the last of them has passed.
     IF room_status = 'MAINTENANCE' THEN
       RAISE EXCEPTION 'Hotel room is unavailable' USING ERRCODE = '23505', CONSTRAINT = 'reservation_room_unavailable';
     END IF;
     IF room_holder IS NOT NULL AND room_holder IS DISTINCT FROM NEW."id"
-       AND NEW."startDatetime" < date_trunc('day', now() AT TIME ZONE 'UTC') + interval '1 day' THEN
+       AND NEW."startDatetime" < date_trunc('day', now() AT TIME ZONE 'UTC') + interval '1 day'
+       AND NOT EXISTS (SELECT 1 FROM "Reservation" g WHERE g."id" = room_holder AND g."dayStay"
+                       AND g."status" = 'CHECKED_IN' AND g."endDatetime" > now() AT TIME ZONE 'UTC') THEN
       RAISE EXCEPTION 'Hotel room is occupied' USING ERRCODE = '23505', CONSTRAINT = 'reservation_room_unavailable';
     END IF;
     IF EXISTS (SELECT 1 FROM "HotelRoomBlock" b WHERE b."roomId" = NEW."serviceItemId"

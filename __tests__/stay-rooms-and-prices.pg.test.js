@@ -203,6 +203,33 @@ run('rooms and prices from the phone (real PostgreSQL)', () => {
         expect(await rows()).toEqual([]);
     });
 
+    test('D1b: a wider choice replaces the narrower ones, and says whose price it is', async () => {
+        const h = await w.hotel();
+        const [one] = [await h.room('101'), await h.room('102'), await h.room('201', { roomType: 'SUITE' })];
+        w.as(h.owner);
+        const put = (body) => call('put', '/hotel/rates', { from: day(10), to: day(11), ...body });
+        const cells = async (n = 10) => (await call('get', `/hotel/rate-calendar?from=${day(n)}&days=1`)).body.data.calendar[0].cells;
+        const says = ({ priceGhs, samePrice, overrideFor }) => [priceGhs, samePrice, overrideFor];
+        expect(says((await cells()).STANDARD)).toEqual(['300.00', true, null]);
+        await put({ roomId: one.id, priceGhs: '250' });
+        await put({ roomType: 'SUITE', priceGhs: '900' });
+        expect(says((await cells()).STANDARD)).toEqual(['250.00', false, 'ROOM']);
+        expect(says((await cells()).SUITE)).toEqual(['900.00', true, 'TYPE']);
+        // The type: its rooms follow, the other type stays.
+        await put({ roomType: 'STANDARD', priceGhs: '400' });
+        expect(says((await cells()).STANDARD)).toEqual(['400.00', true, 'TYPE']);
+        expect(says((await cells()).SUITE)).toEqual(['900.00', true, 'TYPE']);
+        // Every room means every room, on those nights only.
+        await put({ roomId: one.id, from: day(12), to: day(12), priceGhs: '111' });
+        await put({ allRooms: true, priceGhs: '500' });
+        expect(Object.values(await cells()).map(says)).toEqual([['500.00', true, 'ALL'], ['500.00', true, 'ALL']]);
+        expect(says((await cells(12)).STANDARD)).toEqual(['111.00', false, 'ROOM']);
+        // Back to the usual price for all of them.
+        await put({ roomId: one.id, priceGhs: '250' });
+        await put({ allRooms: true, clear: true });
+        expect(Object.values(await cells()).map(says)).toEqual([['300.00', true, null], ['300.00', true, null]]);
+    });
+
     test('D2: calendar, quote and booking say the same to the pesewa', async () => {
         const h = await w.hotel();
         const a = await h.room('101', { basePriceGhs: '333.33', weekendPriceGhs: '444.44' });
