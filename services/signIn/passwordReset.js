@@ -104,7 +104,7 @@ async function reserve(prisma, row) {
 /**
  * Look the account up and send what it should get. Runs after the answer has
  * gone, so its outcome is only in the log, and never with the address.
- * @param {{channel: 'LINK'|'TEXT', place: string, email?: string, phoneNumber?: string, secret: string}} asked
+ * @param {{channel: 'LINK'|'TEXT', place: string, email?: string, phoneNumber?: string, secret: string, ipAddress?: string}} asked
  */
 async function sendProof(app, asked) {
     const { channel, place, secret } = asked;
@@ -137,7 +137,7 @@ async function sendProof(app, asked) {
         } else {
             const sms = app.get('smsService');
             // Texts cost money: held to the server's caps on texted codes, where it has them.
-            await sms.allowCodeText?.({ userId: user.id, phoneNumber: to });
+            await sms.allowCodeText?.({ userId: user.id, phoneNumber: to, ipAddress: asked.ipAddress });
             await sms.sendSMS(to, instead ? `Azaman: ${instead}`
                 : `Azaman: ${code} is your code to set a new password. It works for ${CODE_MINUTES} minutes. Never share it, not even with us. If you did not ask for it, do nothing.`);
         }

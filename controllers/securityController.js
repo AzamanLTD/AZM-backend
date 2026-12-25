@@ -8,13 +8,17 @@ const {
 } = require('../src/services/totpStepClaimService');
 const QRCode = require('qrcode');
 const { firstBackupCodes } = require('./backupCodesController');
-const { normalizeE164 } = require('../services/identity/phoneHash');
+const { hashPhone, normalizeE164 } = require('../services/identity/phoneHash');
 const { claimVerifiedPhone } = require('../services/identity/phoneOwnership');
 
 const PHONE_CODES_UNAVAILABLE = 'We cannot text codes right now, so phone numbers cannot be verified. Try again later.';
 const UNAVAILABLE_CODES = new Set([
     'SMS_PROVIDER_MISCONFIGURED', 'SMS_PROVIDER_UNSUPPORTED', 'OTP_STORE_UNAVAILABLE', 'OTP_HASH_SECRET_MISSING',
     'SMS_DAILY_CAP_REACHED',
+]);
+const TOO_MANY_CODES = new Set([
+    'OTP_RESEND_TOO_SOON', 'OTP_SEND_LIMIT_EXCEEDED',
+    'OTP_ACCOUNT_LIMIT_EXCEEDED', 'OTP_NUMBER_LIMIT_EXCEEDED', 'OTP_ADDRESS_LIMIT_EXCEEDED',
 ]);
 
 /** Best effort: the number has already moved, and a missed notice must not undo it. */
@@ -471,7 +475,19 @@ exports.sendPhoneOtp = async (req, res) => {
             });
         }
 
-        if (typeof smsService.allowCodeText === 'function') await smsService.allowCodeText({ userId, phoneNumber });
+        // A text proves a number once. phoneHash is written by that proof only.
+        const mine = await prisma.user.findUnique({
+            where: { id: userId }, select: { phoneNumber: true, phoneVerified: true, phoneHash: true },
+        });
+        if (mine?.phoneVerified && mine.phoneNumber === phoneNumber && mine.phoneHash === hashPhone(phoneNumber)) {
+            return res.status(409).json({
+                success: false,
+                code: 'PHONE_ALREADY_VERIFIED',
+                message: 'This number is already confirmed on your account.'
+            });
+        }
+
+        if (typeof smsService.allowCodeText === 'function') await smsService.allowCodeText({ userId, phoneNumber, ipAddress: req.ip });
         const result = await smsService.sendOTP(phoneNumber, 6, 5);
 
         // A 200 here must mean the provider ACCEPTED the message. The old
@@ -508,7 +524,7 @@ exports.sendPhoneOtp = async (req, res) => {
         if (code === 'PHONE_COUNTRY_UNSUPPORTED') {
             return res.status(400).json({ success: false, code, message: error.message });
         }
-        if (['OTP_RESEND_TOO_SOON', 'OTP_SEND_LIMIT_EXCEEDED', 'OTP_ACCOUNT_LIMIT_EXCEEDED'].includes(code)) {
+        if (TOO_MANY_CODES.has(code)) {
             return res.status(429).json({
                 success: false,
                 code,

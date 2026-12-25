@@ -117,6 +117,20 @@ run('texted codes in PostgreSQL', () => {
         expect(await db.$queryRaw`SELECT "sentInWindow" AS n FROM "SmsCodeSendLimit"`).toEqual([{ n: 1 }]);
     });
 
+    test('the caps per number and per address hold however many ask at once', async () => {
+        const phone = nextPhone();
+        const same = await together(20, (i) => refusal(at(i).allowCodeText({ userId: 200 + i, phoneNumber: phone, ipAddress: `203.0.113.${i}` })));
+        expect(same.filter((a) => a === 'SENT')).toHaveLength(8);
+        expect(same.filter((a) => a === 'OTP_NUMBER_LIMIT_EXCEEDED')).toHaveLength(12);
+
+        const near = await together(70, (i) => refusal(at(i).allowCodeText({ userId: 300 + i, phoneNumber: nextPhone(), ipAddress: '203.0.113.77' })));
+        expect(near.filter((a) => a === 'SENT')).toHaveLength(60);
+        expect(near.filter((a) => a === 'OTP_ADDRESS_LIMIT_EXCEEDED')).toHaveLength(10);
+        const rows = JSON.stringify(await db.$queryRaw`SELECT "key" FROM "SmsCodeSendLimit"`);
+        expect(rows).not.toContain('203.0.113');
+        expect(rows).not.toContain(phone.slice(4));
+    });
+
     test('the caps per account and per server hold however many ask at once', async () => {
         const ask = (i, userId) => refusal(at(i).allowCodeText({ userId, phoneNumber: nextPhone() }));
         const mine = await together(30, (i) => ask(i, 1));

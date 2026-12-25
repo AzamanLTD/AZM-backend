@@ -59,7 +59,7 @@ exports.ask = (req, res) => {
             message: `If an account has that number and it is verified, we have sent it a text. The code in it works for ${reset.CODE_MINUTES} minutes.`,
         });
     setImmediate(() => {
-        reset.sendProof(req.app, { channel: channel === 'email' ? 'LINK' : 'TEXT', place, email: address, phoneNumber: number, secret })
+        reset.sendProof(req.app, { channel: channel === 'email' ? 'LINK' : 'TEXT', place, email: address, phoneNumber: number, secret, ipAddress: req.ip })
             .catch((err) => logger.error({ code: err.code || err.name, channel }, '[password-reset] could not be sent'));
     });
     return undefined;
