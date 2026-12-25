@@ -17,11 +17,11 @@
 
 const crypto = require('crypto');
 const { PosOrderService, PosOrderError } = require('../businessOS/posOrderService');
-const { tillOrdersOnly } = require('../../src/lib/tillOrder');
+const { tillOrdersOnly, isTillOrder } = require('../../src/lib/tillOrder');
 const { shareLink } = require('../../src/config/shareLinks');
 const { emitUser, EVENTS } = require('../../src/sockets/liveChannels');
 const { tellPerson } = require('../tellBusiness');
-const { SHOP, shopShown } = require('./liveBasket');
+const { SHOP, PERSON, shopShown, shownToShop } = require('./liveBasket');
 
 const PAGE = 20;
 const fail = (status, code, message) => { throw new PosOrderError(message, code, status); };
@@ -71,6 +71,22 @@ async function linkForSale(prisma, { businessProfileId, orderId }) {
     await prisma.tillReceipt.createMany({ data: [{ orderId: order.id, token: newToken() }], skipDuplicates: true });
     const { token, customerId } = await prisma.tillReceipt.findUnique({ where: { orderId: order.id } });
     return { url: linkOf(token), kept: customerId !== null };
+}
+
+/**
+ * For the shop's own list of orders: who was on the basket of a till sale, by their
+ * own yes at the till. Somebody who scanned the receipt later is not named.
+ * @returns {Promise<Map<string, { name, pictureUrl }>>} by order id
+ */
+async function customersOf(prisma, orders) {
+    const ids = orders.filter(isTillOrder).map((order) => order.id);
+    if (!ids.length || typeof prisma.tillReceipt?.findMany !== 'function') return new Map();
+    const held = await prisma.tillReceipt.findMany({
+        where: { orderId: { in: ids }, customerId: { not: null }, keptBy: { in: ['CODE', 'ASKED'] } }, select: { orderId: true, customerId: true },
+    });
+    const people = held.length ? await prisma.user.findMany({ where: { id: { in: held.map((one) => one.customerId) } }, select: PERSON }) : [];
+    const byId = new Map(people.map((person) => [person.id, shownToShop(person)]));
+    return new Map(held.map((one) => [one.orderId, byId.get(one.customerId) || null]));
 }
 
 /** By its link, by anybody. */
@@ -147,4 +163,4 @@ async function announceTakenBack(app, orderId) {
     });
 }
 
-module.exports = { writeReceipt, linkForSale, linkOf, readByLink, keep, mine, listMine, putAway, announceTakenBack };
+module.exports = { writeReceipt, linkForSale, linkOf, customersOf, readByLink, keep, mine, listMine, putAway, announceTakenBack };

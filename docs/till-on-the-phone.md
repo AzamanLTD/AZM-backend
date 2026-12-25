@@ -32,6 +32,8 @@ Azaman number (`AZM-#########`, also as `azaman://id/...`).
 | `POST /api/business-os/pos/order { ..., liveBasketId }` | as before, with `receipt: { url, kept }` |
 | `GET /api/business-os/pos/orders/:orderId/receipt` | `{ receipt: { url, kept } }` |
 
+`GET /api/business/orders` gives such a sale `tillCustomer: { name, pictureUrl }`.
+
 `basket`: `{ id, status, closedBy, revision, connectedBy, locationId, customer: { name, pictureUrl } | null, lines, takenOff, subtotalGhs, taxLines, taxGhs, totalGhs, orderId, expiresAt }`.
 `status` is `ASKING`, `LIVE`, `DONE` or `CLOSED`; `closedBy` is `CUSTOMER`, `SHOP` or `TIME`.
 

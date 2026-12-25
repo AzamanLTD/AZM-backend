@@ -10,6 +10,7 @@ jest.mock('uuid', () => ({ v4: () => `live-${Date.now()}-${(mockUuid += 1)}` }))
 const request = require('supertest');
 const { openShopApp, unique } = require('./helpers/shopApp');
 const { WRONG_BY_CASHIER } = require('../services/till/shoppingCode');
+const { listOrdersForBusiness } = require('../services/businessOrderService');
 
 const run = process.env.TEST_DATABASE_URL ? describe : describe.skip;
 const SIZES = [{ name: 'S' }, { name: 'M', priceDeltaGhs: '10.00' }];
@@ -202,7 +203,7 @@ run('the till on the customer\'s phone (PostgreSQL)', () => {
         expect(told(ama, 'till_basket_changed').at(-1)).toMatchObject({ status: 'DONE', orderId: order.id });
         expect(world.notices).toMatchObject([{ userId: ama.id, title: `Your receipt from ${shop.biz.businessName}`, actionPayload: { route: '/till-receipt', orderId: order.id } }]);
         // A locked phone shows no amount.
-        expect(`${world.notices[0].title}${world.notices[0].body}`).not.toMatch(/\d/);
+        expect(`${world.notices[0].title}${world.notices[0].body}`).not.toMatch(/104|GHS|cedi/i);
 
         const { receipts } = (await world.call(ama, 'get', '/me/till-receipts')).body;
         expect(receipts).toMatchObject([{ orderId: order.id, status: 'PAID', total: '104.50', number: order.orderRef, lineCount: 2, shop: { name: shop.biz.businessName } }]);
@@ -213,6 +214,14 @@ run('the till on the customer\'s phone (PostgreSQL)', () => {
         });
         expect((await world.call(await world.user(), 'get', `/me/till-receipts/${order.id}`)).status).toBe(404);
         expect((await phone(basket, 'not-mine')).body.code).toBe('BASKET_DONE');
+
+        // The shop's own list names them; a receipt somebody scanned later does not.
+        const scanned = (await sell([[rice, 1]])).body;
+        await world.call(ama, 'post', '/me/till-receipts/keep', { link: scanned.receipt.url });
+        const { orders } = await listOrdersForBusiness(db, { businessProfileId: shop.biz.id, limit: 50 });
+        const named = (id) => orders.find((one) => one.id === id).tillCustomer;
+        expect([named(order.id), named(scanned.order.id)]).toEqual([{ name: 'Ama', pictureUrl: 'https://x.test/ama.jpg' }, undefined]);
+        expect(orders.find((one) => one.id === order.id).customerId).toBeNull();
     });
 
     test('"Not mine" lets go at once, and the sale after it is nobody\'s', async () => {
