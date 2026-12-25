@@ -58,7 +58,6 @@ const restrictedObligations = require('../services/restrictedObligationService')
 // Idempotent: duplicate txHash → 200 OK with no mutation.
 // =============================================================================
 exports.tatumCryptoWebhook = async (req, res) => {
-    logger.info("TATUM PAYLOAD:", JSON.stringify(req.body, null, 2));
     const prisma            = req.app.get('prisma');
     const io                = req.app.get('socketio');
     const emitBalanceUpdate = req.app.get('emitBalanceUpdate');

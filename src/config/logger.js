@@ -11,11 +11,14 @@
  *   logger.warn({ poolName, balance, threshold }, 'Fiat pool low');
  *   logger.debug({ reqId, method, path }, 'Incoming request');
  *
- * Sensitive fields are auto-redacted: password, token, secret, otp, pin.
+ * Sensitive fields are auto-redacted (HIDDEN below): passwords, PINs, codes,
+ * tokens, phone numbers and email addresses. A phone number or email address
+ * the caller has already masked stays readable.
  */
 
 const pino = require('pino');
 const { getRequestId } = require('../../middleware/requestId');
+const plainAddress = require('../observability/plainAddress');
 
 // An error from an HTTP client carries the whole exchange: request headers
 // (provider keys), bodies (customer details) and live sockets. Written out it
@@ -49,6 +52,16 @@ function serializeError(err) {
     return out;
 }
 
+// Never written out, at the top of a log entry, one level down, or in a request.
+const HIDDEN = [
+    'password', 'token', 'secret', 'otp', 'pin',
+    'refreshToken', 'accessToken', 'idToken', 'fcmToken',
+    'phone', 'phoneNumber', 'email',
+];
+const MASKED_BY_CALLER = new Set(['phone', 'phoneNumber', 'email']);
+const alreadyMasked = (value, path) => MASKED_BY_CALLER.has(path[path.length - 1])
+    && typeof value === 'string' && /[*•…]/.test(value);
+
 const isProduction = process.env.NODE_ENV === 'production';
 const isTest = process.env.NODE_ENV === 'test';
 
@@ -56,24 +69,11 @@ const logger = pino({
     level: process.env.LOG_LEVEL || (isTest ? 'silent' : (isProduction ? 'info' : 'debug')),
     redact: {
         paths: [
-            'password',
-            'token',
-            'secret',
-            'otp',
-            'pin',
-            '*.password',
-            '*.token',
-            '*.secret',
-            '*.otp',
-            '*.pin',
+            ...HIDDEN.flatMap((name) => [name, `*.${name}`, `req.body.${name}`]),
             'req.headers.authorization',
             'req.headers.cookie',
-            'req.body.password',
-            'req.body.token',
-            'req.body.otp',
-            'req.body.pin',
         ],
-        censor: '[REDACTED]',
+        censor: (value, path) => (alreadyMasked(value, path) ? value : '[REDACTED]'),
     },
     transport: (!isProduction && !isTest)
         ? { target: 'pino-pretty', options: { colorize: true, translateTime: 'SYS:HH:MM:ss', ignore: 'pid,hostname' } }
@@ -87,7 +87,7 @@ const logger = pino({
         error: serializeError,
         req: (req) => ({
             method: req.method,
-            url: req.url,
+            url: plainAddress(req.url),
             remoteAddress: req.remoteAddress,
         }),
         res: (res) => ({
