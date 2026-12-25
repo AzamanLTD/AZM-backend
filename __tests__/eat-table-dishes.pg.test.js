@@ -99,6 +99,27 @@ run('dishes at a table (real PostgreSQL)', () => {
         });
     });
 
+    test('the table says what the guest is asked for, tax included, and what the cash close then takes', async () => {
+        const r = await eat.restaurant();
+        const waiter = await eat.staff(r.profile, 'WAITER');
+        const tabId = await seated(r, await eat.user('g'));
+        const read = async () => (await eat.get(waiter, `/dine-in/floor/tabs/${tabId}`)).body.table.bill;
+        expect(await read()).toEqual({ taxGhs: '0.00', dueGhs: '0.00' });
+        await waiterAdds(waiter, tabId, { productId: r.jollof.id, quantity: 1, selection: LARGE_EGG });
+        expect(await read()).toEqual({ taxGhs: '0.00', dueGhs: '55.50' });
+        await db.businessTaxPreset.create({ data: { businessProfileId: r.profile.id, name: 'VAT', type: 'PERCENTAGE', value: '15', isDefault: true } });
+        expect(await read()).toEqual({ taxGhs: '8.33', dueGhs: '63.83' });
+        const paid = await eat.post(waiter, '/business-os/pos/cash-close-tab', { tabId, cashReceived: '70.00', currency: 'GHS' });
+        expect(paid.body).toMatchObject({ success: true, grandTotal: 63.83, change: 6.17 });
+    });
+
+    test('the floor names every branch, whichever one was asked for', async () => {
+        const r = await eat.restaurant();
+        const { floor } = (await eat.get(r.owner, `/dine-in/floor?locationId=${r.t1.locationId}`)).body;
+        const all = await db.businessLocation.findMany({ where: { businessProfileId: r.profile.id, isActive: true }, orderBy: { label: 'asc' } });
+        expect(floor.branches).toEqual(all.map((b) => ({ id: b.id, label: b.label })));
+    });
+
     describe('taking a wrong dish off', () => {
         async function twoDishes(r) {
             const waiter = await eat.staff(r.profile, 'WAITER');

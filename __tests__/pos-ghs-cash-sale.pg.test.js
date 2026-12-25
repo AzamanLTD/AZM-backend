@@ -375,17 +375,23 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
         expect(tipAlias.status).toBe(422);
         expect(tipAlias.body.code).toBe('POS_TIP_UNSUPPORTED');
 
+        // A size the product does not have. A line names its size and is priced
+        // like the basket's (till-sizes-undo.pg.test.js); this one has none.
+        const unknown = await posOrder({
+            items: [{ productId: waakye.id, quantity: 1, variants: { Size: 'Large' } }], cashGiven: '20.00', idempotencyKey: `till-${seq}-unknown`,
+        });
+        expect(unknown.status).toBe(400);
+        expect(unknown.body.code).toBe('INVALID_PRODUCT_OPTIONS');
+        expect(unknown.body.productId).toBe(waakye.id);
+
         // A size nobody priced in cedis (one with a cedi price is sold:
         // eat-kitchen-tickets.pg.test.js).
         await db.businessProduct.update({ where: { id: waakye.id }, data: { variants: [{ name: 'Size', options: [{ name: 'Large', priceDelta: 2 }] }] } });
         const optioned = await posOrder({
             items: [{ productId: waakye.id, quantity: 1, variants: { Size: 'Large' } }], cashGiven: '20.00', idempotencyKey: `till-${seq}-option`,
         });
-        // A line names its size now and is priced like the basket's
-        // (till-sizes-undo.pg.test.js); this product has none.
-        expect(optioned.status).toBe(400);
-        expect(optioned.body.code).toBe('INVALID_PRODUCT_OPTIONS');
-        expect(optioned.body.productId).toBe(waakye.id);
+        expect(optioned.status).toBe(422);
+        expect(optioned.body.code).toBe('GHS_OPTION_PRICE_UNAVAILABLE');
 
         expect(await snapshot(profile)).toEqual(before);
     });

@@ -21,9 +21,11 @@
 // =============================================================================
 'use strict';
 
+const { Prisma } = require('@prisma/client');
 const kitchenRouting = require('./businessOS/kitchenRoutingService');
 const { RestaurantOpsService } = require('./businessOS/restaurantOpsService');
 const billRequests = require('./dineInBillRequestService');
+const saleTax = require('./businessOS/saleTax');
 const live = require('../src/sockets/liveChannels');
 const logger = require('../src/config/logger');
 
@@ -196,7 +198,11 @@ async function readFloor(prisma, { businessProfileId, userId, permissions, locat
         needsCleaning: Boolean(t.needsCleaningAt),
     }));
 
-    const out = { me: { userId }, canAssign: canAssign(permissions), tables, freeTables };
+    // Every branch by name, whichever one was asked for, so a phone can choose.
+    const branches = await prisma.businessLocation.findMany({
+        where: { businessProfileId, isActive: true }, select: { id: true, label: true }, orderBy: { label: 'asc' },
+    });
+    const out = { me: { userId }, canAssign: canAssign(permissions), tables, freeTables, branches };
     if (out.canAssign) out.waiters = await listWaiters(prisma, businessProfileId);
     return out;
 }
@@ -226,12 +232,31 @@ async function mayWait(prisma, businessProfileId, userId) {
     return canServe(await resolvePermissions(prisma, userId, businessProfileId));
 }
 
+// What the guest is asked for: the dishes and the restaurant's own tax, by the
+// rule the cash close uses, or the invoice's figures once the bill was sent.
+// null while a dish has no cedi price.
+async function dueOf(prisma, tab) {
+    if (tab.invoice?.currency === 'GHS' && tab.invoice.billTotalGhs != null) {
+        const due = toPesewas(tab.invoice.billTotalGhs);
+        const dishes = toPesewas(tab.invoice.subtotalGhs);
+        return { taxGhs: dishes == null ? null : pesewasToGhs(due - dishes), dueGhs: pesewasToGhs(due) };
+    }
+    const dishes = runningTotalGhs(tab);
+    if (dishes == null) return null;
+    const { taxTotal } = await saleTax.computeDefaultSaleTax(prisma, tab.businessProfileId, new Prisma.Decimal(dishes), 'GHS');
+    const tax = toPesewas(taxTotal);
+    return { taxGhs: pesewasToGhs(tax), dueGhs: pesewasToGhs(toPesewas(dishes) + tax) };
+}
+
 async function readTable(prisma, businessProfileId, tabId, userId) {
-    const tab = await prisma.dineInTab.findFirst({ where: { id: tabId, businessProfileId }, select: TAB_SELECT });
+    const tab = await prisma.dineInTab.findFirst({
+        where: { id: tabId, businessProfileId },
+        select: { ...TAB_SELECT, invoice: { select: { currency: true, subtotalGhs: true, billTotalGhs: true } } },
+    });
     if (!tab) throw fail('TAB_NOT_FOUND', 'Table not found.', 404);
     const [marked] = await billRequests.withBillRequests(prisma, [tab]);
-    const names = await usernames(prisma, [marked.waiterUserId]);
-    return tableView(marked, { userId, names });
+    const [names, bill] = await Promise.all([usernames(prisma, [marked.waiterUserId]), dueOf(prisma, tab)]);
+    return { ...tableView(marked, { userId, names }), bill };
 }
 
 function announceFloor(table) {
