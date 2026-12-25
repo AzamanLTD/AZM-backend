@@ -15,6 +15,7 @@ const nativeGhsWithdrawalService = require('../src/services/nativeGhsWithdrawalS
 const { resolvePayoutOwner } = require('../services/payoutProviderOwnership');
 const { recordReconciliationException } = require('../services/reconciliationExceptionService');
 const { withdrawalNoticeFigure } = require('../utils/withdrawalNoticeAmount');
+const { dropEndedPhone } = require('../services/pushTokens');
 const { aboutEscrows } = require('../services/disputeView');
 
 /**
@@ -627,6 +628,8 @@ exports.approveKyc = async (req, res) => {
             metadata: { previousStatus: 'PENDING', newStatus: 'VERIFIED', newRole: 'VENDOR' },
             ipAddress: req.ip,
         });
+        // Their sessions ended above. After the notice, so that it still arrives.
+        await dropEndedPhone(prisma, targetId);
     } catch (error) {
         logger.error("Approve KYC Error:", error);
         res.status(500).json({ success: false, message: error.message });
@@ -1291,6 +1294,8 @@ exports.changeUserRole = async (req, res) => {
                 reason: 'role_changed',
                 newRole: role,
             });
+            // Their sessions ended above. After the notice, so that it still arrives.
+            await dropEndedPhone(prisma, userId);
         }
 
         return res.status(200).json({

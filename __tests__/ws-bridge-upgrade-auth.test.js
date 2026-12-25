@@ -16,7 +16,7 @@ const jwt = require('jsonwebtoken');
 const WebSocket = require('ws');
 const { Server } = require('socket.io');
 const { createSocketAuthMiddleware } = require('../src/sockets/socketAuth');
-const { createWsBridge } = require('../src/sockets/wsBridge');
+const { createWsBridge, MESSAGE_LIMIT } = require('../src/sockets/wsBridge');
 
 const SECRET = 'ws_bridge_test_secret_32_characters__';
 const ACTIVE = 1;
@@ -161,6 +161,56 @@ describe('/ws sign-in', () => {
         const ws = bridgeClient(sign(ACTIVE));
         expect(await ws.closed).toEqual({ code: 1013, reason: 'Authentication unavailable' });
         expectNoAccess();
+    });
+});
+
+describe('/ws sign-in by the first message', () => {
+    const opened = (ws) => new Promise((resolve) => ws.on('open', resolve));
+    const say = (ws, type, payload) => ws.send(JSON.stringify({ type, payload }));
+
+    test('the token stays out of the address, and what was sent with it is handled', async () => {
+        const ws = bridgeClient();
+        await opened(ws);
+        say(ws, 'authenticate', { token: sign(ACTIVE) });
+        say(ws, 'message:send', { conversationId: 'c1', text: 'hi', tempId: 't1' });
+        await online(ws);
+        await frame(ws, (f) => f.includes('Conversation not found'));
+        expect(bridge.wsClients.get(String(ACTIVE)).size).toBe(1);
+    });
+
+    test.each([
+        ['a banned account', 'authenticate', () => ({ token: sign(BANNED) })],
+        ['a first message that is not a sign-in', 'message:send', () => ({ conversationId: 'c1', text: 'hi' })],
+        ['a sign-in without a token', 'authenticate', () => ({})],
+    ])('%s is refused', async (_name, type, payload) => {
+        const ws = bridgeClient();
+        await opened(ws);
+        say(ws, type, payload());
+        expect((await ws.closed).code).toBe(4001);
+        expect(prisma.conversation.findUnique).not.toHaveBeenCalled();
+        expectNoAccess();
+    });
+});
+
+describe('/ws message limit', () => {
+    test('past the limit messages are dropped with one word about it, and a flood ends the connection', async () => {
+        const ws = bridgeClient(sign(ACTIVE));
+        await online(ws);
+        const read = JSON.stringify({ type: 'typing:start', payload: { conversationId: 'c1' } });
+        for (let i = 0; i <= MESSAGE_LIMIT.close; i += 1) ws.send(read);
+        expect(await ws.closed).toEqual({ code: 1008, reason: 'Too many messages' });
+        expect(prisma.conversation.findUnique).toHaveBeenCalledTimes(MESSAGE_LIMIT.max);
+        expect(ws.frames.filter((f) => f.includes('TOO_FAST'))).toHaveLength(1);
+    });
+
+    test('a second connection does not give the same person a second allowance', async () => {
+        const [one, two] = [bridgeClient(sign(ACTIVE)), bridgeClient(sign(ACTIVE))];
+        await Promise.all([online(one), online(two)]);
+        const read = JSON.stringify({ type: 'typing:start', payload: { conversationId: 'c1' } });
+        for (let i = 0; i < MESSAGE_LIMIT.max; i += 1) one.send(read);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        two.send(read);
+        await frame(two, (f) => f.includes('TOO_FAST'));
     });
 });
 

@@ -29,6 +29,8 @@ const bcrypt = require('bcryptjs');
 const logger = require('../src/config/logger');
 const { verifyProviderSignIn } = require('../services/providerReauth');
 const { signAccessToken, REFRESH_EXPIRY_DAYS } = require('../services/authTokenService');
+const { currentHandle } = require('../services/sessionHandle');
+const pushTokens = require('../services/pushTokens');
 const { isBusinessPortalClient, setBusinessSessionCookie } = require('./businessSessionController');
 
 const refuse = (res, status, code, message) => res.status(status).json({ success: false, code, message });
@@ -114,6 +116,9 @@ exports.setPassword = async (req, res) => {
             return tx.user.findUnique({ where: { id: userId }, select: { id: true, username: true, role: true, tokenVersion: true } });
         });
         if (!updated) return refuse(res, 409, 'ACCOUNT_CHANGED', 'This account changed while you were here. Reload and check before trying again.');
+        // This phone goes on with its new session; any other gets no more notices.
+        await pushTokens.moveSession(prisma, userId, currentHandle(req), refreshToken);
+        await pushTokens.dropEndedPhone(prisma, userId);
 
         try {
             const NotificationService = require('../services/notificationService');

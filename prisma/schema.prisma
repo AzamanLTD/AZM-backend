@@ -726,8 +726,9 @@ model User {
   refreshTokens RefreshToken[]
 
   // --- IDENTITY & ROLE ---
-  role     Role    @default(USER)
-  fcmToken String?
+  role       Role    @default(USER)
+  fcmToken   String?
+  fcmSession String? @db.VarChar(32) // the signed-in session that push address belongs to
 
   // --- KYC & LEGAL IDENTITY ---
   kycStatus    KycStatus @default(UNVERIFIED)
@@ -1058,6 +1059,7 @@ model User {
   supportAgentsGiven  SupportAgent[]          @relation("SupportAgentGiver")
 
   @@index([phoneHash])
+  @@index([fcmToken])
 }
 
 // =============================================================================

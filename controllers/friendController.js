@@ -13,6 +13,7 @@ const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('.
 const chatPreferenceService = require('../services/chatPreferenceService');
 const userBlocks = require('../services/userBlockService');
 const privacy = require('../services/privacyChoices');
+const { closeFriendRoom } = require('../src/sockets/groupRoom');
 const { teamBadgeOf, teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
 
 // A block counts from the moment it is made, so it is read from the primary.
@@ -893,6 +894,7 @@ exports.removeFriend = async (req, res) => {
         }
 
         await prisma.friendship.delete({ where: { id } });
+        closeFriendRoom(req.app.get('socketio'), id);
 
         return res.status(200).json({
             success: true,

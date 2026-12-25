@@ -1,6 +1,8 @@
 const logger = require('../src/config/logger');
 const { buildBalanceValuation } = require('../src/services/balanceValuationService');
 const { inviteCodeOf } = require('../services/onboarding/referralService');
+const { currentHandle } = require('../services/sessionHandle');
+const { NO_PHONE, TOKEN_MAX, savePushToken } = require('../services/pushTokens');
 const { PERSON, checkName } = require('../services/names/nameGuard');
 const { parseOnboardingAnswers, answersFromRow } = require('../services/onboarding/onboardingAnswers');
 
@@ -224,14 +226,21 @@ exports.updateProfile = async (req, res) => {
         }
 
         if (fcmToken !== undefined) {
-            updateData.fcmToken = fcmToken || null;
+            if (fcmToken !== null && (typeof fcmToken !== 'string' || fcmToken.length > TOKEN_MAX)) {
+                return res.status(400).json({ success: false, message: 'fcmToken must be a string.' });
+            }
+            if (!fcmToken) Object.assign(updateData, NO_PHONE);
         }
 
-        if (Object.keys(updateData).length === 0) {
+        if (Object.keys(updateData).length === 0 && !fcmToken) {
             return res.status(400).json({
                 success: false,
                 message: 'No valid fields provided to update.'
             });
+        }
+
+        if (fcmToken && !(await savePushToken(prisma, { userId, token: fcmToken, session: currentHandle(req) }))) {
+            return res.status(401).json({ success: false, code: 'SESSION_ENDED', message: 'This session has ended. Sign in again.' });
         }
 
         const updated = await prisma.user.update({

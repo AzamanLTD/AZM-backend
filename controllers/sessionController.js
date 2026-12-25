@@ -17,6 +17,7 @@ const logger = require('../src/config/logger');
 const { revokeAllForUser, signAccessToken } = require('../services/authTokenService');
 // Sessions are listed and revoked by a hash, never by the refresh token's id.
 const { sessionHandle, currentHandle, closeConnections } = require('../services/sessionHandle');
+const { dropEndedPhone } = require('../services/pushTokens');
 const { knownPhones, forgetPhone } = require('../services/signIn/trustedDevices');
 
 /**
@@ -166,6 +167,7 @@ exports.revokeOtherSessions = async (req, res) => {
             return { signedOut: live.length - 1, accessToken: signAccessToken(user, { refreshTokenId: kept.id }) };
         });
 
+        await dropEndedPhone(prisma, userId);
         await closeConnections(req.app, userId, (sid) => sid !== here, logger);
         logger.info({ userId, signedOut: result.signedOut }, '[sessions] revoked other sessions');
         return res.json({
@@ -238,6 +240,7 @@ exports.revokeSession = async (req, res) => {
                 data: { revokedAt: now },
             });
         });
+        await dropEndedPhone(prisma, userId);
         await closeConnections(req.app, userId, (sid) => sid === handle, logger);
         if (revoked.count === 0) {
             return res.json({

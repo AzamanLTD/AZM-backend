@@ -85,7 +85,7 @@ describe('a support sign-in in the whole route registry', () => {
             return use(...args);
         };
         require('../src/routes/index').mountRoutes(app, {
-            authLimiter: pass, sessionLimiter: pass, financialLimiter: pass, businessMoneyLimiter: pass, generalLimiter: pass, webhookLimiter: pass,
+            authLimiter: pass, sessionLimiter: pass, financialLimiter: pass, businessMoneyLimiter: pass, generalLimiter: pass, webhookLimiter: pass, tillLiveLimiter: pass,
         });
         const { protectActive } = require('../middleware/banGuardMiddleware');
         routes = mounted.flatMap(([prefix, router]) => routesIn(prefix, router))

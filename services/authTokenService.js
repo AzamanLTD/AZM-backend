@@ -49,6 +49,7 @@ const logger = require('../src/config/logger');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const { sessionHandle } = require('./sessionHandle');
+const pushTokens = require('./pushTokens');
 
 const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET) {
@@ -237,6 +238,7 @@ async function rotateRefreshToken(prisma, inboundRefreshToken, meta = {}) {
         // The refresh token is what a session is named by, so a known phone
         // follows its session to the new name.
         await require('./signIn/trustedDevices').followSession(prisma, row.user.id, row.id, pair.refreshToken);
+        await pushTokens.moveSession(prisma, row.user.id, sessionHandle(row.id), pair.refreshToken);
         return { ...pair, user: row.user };
     } catch (err) {
         if (err instanceof SessionsEndedError) return null;
@@ -284,7 +286,7 @@ async function revokeAllForUser(prisma, userId) {
     const [user, revoked] = await prisma.$transaction([
         prisma.user.update({
             where: { id: userId },
-            data: { tokenVersion: { increment: 1 } },
+            data: { tokenVersion: { increment: 1 }, ...pushTokens.NO_PHONE },
             select: { tokenVersion: true },
         }),
         prisma.refreshToken.updateMany({

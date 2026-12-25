@@ -9,6 +9,7 @@
 //   POST /api/vendor/applications/:id/review — Admin: approve/reject
 // =============================================================================
 const logger = require('../src/config/logger');
+const { dropEndedPhone } = require('../services/pushTokens');
 
 /**
  * POST /api/vendor/apply
@@ -351,6 +352,8 @@ exports.reviewApplication = async (req, res) => {
     } catch (notifErr) {
       logger.error({ err: notifErr }, '⚠️ [Vendor] Failed to send in-app notification');
     }
+    // Approving ended their sessions. After the notice, so that it still arrives.
+    if (decision === 'APPROVED') await dropEndedPhone(prisma, application.userId);
 
     // Send email notification to user about application result
     try {
