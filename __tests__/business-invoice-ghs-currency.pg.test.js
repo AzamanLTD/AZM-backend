@@ -131,7 +131,7 @@ run('native-GHS invoices and tab finalisation (real PostgreSQL)', () => {
 
         expect(status).toBe(201);
         expect(body.invoice.currency).toBe('GHS');
-        expect(body.invoice.billTotalGhs).toBe('130');
+        expect(body.invoice.billTotalGhs).toBe(130);
         const [row] = await db.$queryRawUnsafe(
             `SELECT "currency", "businessProfileId", "billTotalGhs"::text AS total, "billTotalUsdc"::text AS usdc
              FROM "BusinessInvoice" WHERE id = $1`, body.invoice.id);

@@ -27,3 +27,7 @@ if (!process.env.MOOLRE_ACCOUNT_NUMBER) {
 }
 
 process.env.NODE_ENV = 'test';
+
+// Amounts are written out as the live server writes them. Without this a raw
+// query with an amount passed here and failed there.
+require('./src/config/decimalNumbers');

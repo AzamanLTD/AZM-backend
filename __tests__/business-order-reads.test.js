@@ -116,7 +116,7 @@ describe("the order's escrow, in its own currency", () => {
             amountUsdc: null, feeUsdc: null,
         });
         expect(body.order.escrow).toEqual(expect.objectContaining({
-            currency: 'GHS', amountGhs: '130', feeGhs: '3.25', amountUsdc: null, feeUsdc: null,
+            currency: 'GHS', amountGhs: 130, feeGhs: 3.25, amountUsdc: null, feeUsdc: null,
         }));
     });
 
