@@ -438,33 +438,25 @@ const markNoShow = (prisma, { id, businessProfileId }) => settle(prisma, {
 });
 
 /**
- * The party is here: open a cedi tab at the booked table (or `tableId`),
- * with the party size, and link it. The booking moves to SEATED only if the
- * tab opened; a table with an open bill refuses (TABLE_NOT_CLEARED).
+ * Open a cedi tab for a party that came: under the guest's own account when
+ * they have one, so the bill is on their phone; else under their name. Refused
+ * with a code when the table is not free.
  */
-async function arrive(prisma, { id, businessProfileId, tableId = null, io }) {
-    const row = await prisma.tableBooking.findFirst({ where: { id, businessProfileId } });
-    if (!row) throw fail('BOOKING_NOT_FOUND', 'Booking not found.', 404);
-    if (row.status !== 'BOOKED') throw fail('BOOKING_NOT_OPEN', `This booking is already ${row.status.toLowerCase().replace('_', '-')}.`, 409, { status: row.status });
-    const target = tableId || row.tableId;
-    const table = target
-        ? await prisma.businessTable.findFirst({ where: { id: target, location: { businessProfileId } }, select: { id: true, label: true, locationId: true } })
+async function openTableFor(prisma, { businessProfileId, customerId, guestLabel, partySize, tableId, locationId, io }) {
+    const table = tableId
+        ? await prisma.businessTable.findFirst({ where: { id: tableId, location: { businessProfileId } }, select: { id: true, label: true, locationId: true } })
         : null;
-    if (target && !table) throw fail('TABLE_NOT_FOUND', 'Table not found.', 404);
-    let azamanId = null;
-    if (row.customerId != null) {
-        const u = await prisma.user.findUnique({ where: { id: row.customerId }, select: { azamanId: true } });
-        azamanId = u?.azamanId || null;
-    }
-    const dineInTabService = require('./dineInTabService');
+    if (tableId && !table) throw fail('TABLE_NOT_FOUND', 'Table not found.', 404);
+    const guest = customerId == null ? null : await prisma.user.findUnique({ where: { id: customerId }, select: { azamanId: true } });
+    const azamanId = guest?.azamanId || null;
     let opened;
     try {
-        opened = await dineInTabService.openTab(prisma, {
+        opened = await require('./dineInTabService').openTab(prisma, {
             businessProfileId,
             customerAzamanId: azamanId || undefined,
             walkIn: azamanId ? undefined : true,
-            guestLabel: azamanId ? undefined : (row.guestName || `Booking ${row.bookingRef}`),
-            locationId: table?.locationId || row.locationId || undefined,
+            guestLabel: azamanId ? undefined : guestLabel,
+            locationId: table?.locationId || locationId || undefined,
             tableId: table?.id,
             currency: 'GHS',
             io,
@@ -474,7 +466,28 @@ async function arrive(prisma, { id, businessProfileId, tableId = null, io }) {
     }
     const tabId = opened?.id || opened?.tab?.id;
     if (!tabId) throw fail('TAB_NOT_OPENED', 'The table could not be opened.', 400);
-    await prisma.dineInTab.updateMany({ where: { id: tabId, businessProfileId }, data: { partySize: row.partySize } });
+    await prisma.dineInTab.updateMany({ where: { id: tabId, businessProfileId }, data: { partySize } });
+    return { tabId, table };
+}
+
+/**
+ * The party is here: open a cedi tab at the booked table (or `tableId`),
+ * with the party size, and link it. The booking moves to SEATED only if the
+ * tab opened; a table with an open bill refuses (TABLE_NOT_CLEARED).
+ */
+async function arrive(prisma, { id, businessProfileId, tableId = null, io }) {
+    const row = await prisma.tableBooking.findFirst({ where: { id, businessProfileId } });
+    if (!row) throw fail('BOOKING_NOT_FOUND', 'Booking not found.', 404);
+    if (row.status !== 'BOOKED') throw fail('BOOKING_NOT_OPEN', `This booking is already ${row.status.toLowerCase().replace('_', '-')}.`, 409, { status: row.status });
+    const { tabId, table } = await openTableFor(prisma, {
+        businessProfileId,
+        customerId: row.customerId,
+        guestLabel: row.guestName || `Booking ${row.bookingRef}`,
+        partySize: row.partySize,
+        tableId: tableId || row.tableId,
+        locationId: row.locationId,
+        io,
+    });
     const { count } = await prisma.tableBooking.updateMany({
         where: { id, status: 'BOOKED' },
         data: { status: 'SEATED', seatedAt: new Date(), dineInTabId: tabId, ...(table ? { tableId: table.id, locationId: table.locationId } : {}) },
@@ -555,6 +568,23 @@ async function moveWaitlist(prisma, { businessProfileId, id, status, tableId, no
     // Nobody is called to a table after they left or sat down.
     if (calling && !IN_QUEUE.includes(entry.status)) throw fail('WAITLIST_NOT_OPEN', 'This party is no longer waiting.', 409);
     return { entry, call: calling && count === 1 };
+}
+
+/**
+ * A waiting party sits down: their table is opened, then they leave the queue.
+ * Two people pressing at once open one table: the second finds it taken.
+ */
+async function seatWaiting(prisma, { businessProfileId, id, tableId, io }) {
+    if (!tableId) throw fail('TABLE_NEEDED', 'Choose a table.', 400);
+    const own = { id: String(id), businessProfileId };
+    const entry = await prisma.restaurantWaitlistEntry.findFirst({ where: own });
+    if (!entry) throw fail('WAITLIST_NOT_FOUND', 'Entry not found', 404);
+    if (!IN_QUEUE.includes(entry.status)) throw fail('WAITLIST_NOT_OPEN', 'This party is no longer waiting.', 409);
+    const { tabId, table } = await openTableFor(prisma, {
+        businessProfileId, customerId: entry.customerId, guestLabel: entry.partyName, partySize: entry.partySize, tableId: String(tableId), io,
+    });
+    await prisma.restaurantWaitlistEntry.updateMany({ where: own, data: { status: 'SEATED', seatedAt: new Date(), tableId: table.id } });
+    return { tabId };
 }
 
 /** "Your table is ready." False when the party has no Azaman account: staff call them. */
@@ -641,6 +671,7 @@ module.exports = {
     arrive,
     listWaitlist,
     moveWaitlist,
+    seatWaiting,
     tellTableReady,
     joinWaitlist,
     myWaitlist,

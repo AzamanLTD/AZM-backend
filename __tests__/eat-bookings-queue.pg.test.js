@@ -131,6 +131,29 @@ run('bookings and the queue (real PostgreSQL)', () => {
             expect((await move(r, added.body.data.id, { status: 'NOTIFIED' })).body).toEqual({ success: true, guestTold: false });
         });
 
+        test('a waiting party sits down: their table opens on their own phone, and they leave the queue', async () => {
+            const r = await open();
+            const guest = await eat.user('g');
+            const { id } = await join(r, guest);
+            const seat = (person, tableId, entry = id) => eat.post(person, `/business-os/restaurant/waitlist/${entry}/seat`, { tableId });
+            const chef = await eat.staff(r.profile, 'CHEF');
+            const other = await eat.restaurant();
+            expect((await seat(chef, r.t9.id)).status).toBe(403);
+            expect((await seat(other.owner, r.t9.id)).status).toBe(404);
+            expect(await seat(r.owner)).toMatchObject({ status: 400, body: { code: 'TABLE_NEEDED' } });
+
+            const sat = await seat(r.owner, r.t9.id);
+            expect(sat.status).toBe(200);
+            expect(await db.dineInTab.findUnique({ where: { id: sat.body.tabId } })).toMatchObject({ customerId: guest.id, tableId: r.t9.id, partySize: 3, currency: 'GHS' });
+            expect(await queue(r)).toEqual([]);
+            expect(await seat(r.owner, r.t9.id)).toMatchObject({ status: 409, body: { code: 'WAITLIST_NOT_OPEN' } });
+
+            // The table is taken now: the next party stays in the queue.
+            const kofi = (await eat.post(r.owner, '/business-os/restaurant/waitlist', { partyName: 'Kofi', partySize: 2 })).body.data;
+            expect((await seat(r.owner, r.t9.id, kofi.id)).status).toBeGreaterThanOrEqual(400);
+            expect(await queue(r)).toEqual([kofi.id]);
+        });
+
         test('each branch has its own queue', async () => {
             const r = await open();
             const other = await eat.restaurant();

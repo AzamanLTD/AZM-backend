@@ -489,7 +489,7 @@ describe('the owner switches', () => {
     test('GET /api/marketplace/business/:bizId selects and publishes both switches on data.business', () => {
         const src = fs.readFileSync(path.join(__dirname, '../controllers/hotelMarketplaceController.js'), 'utf-8');
         expect(src).toMatch(/selfServiceDineIn: true,\s+acceptsReservations: true,/);
-        expect(src).toContain('...withPublicDineInSwitches(withPublicFeatured(business)),');
+        expect(src).toContain('...withPublicDineInSwitches(withPublicFeatured(shown)),');
         const { withPublicDineInSwitches } = require('../services/marketplace/dineInSwitches');
         expect(withPublicDineInSwitches({ a: 1, selfServiceDineIn: 'true' })).toEqual({ a: 1, selfServiceDineIn: false, acceptsReservations: false });
     });

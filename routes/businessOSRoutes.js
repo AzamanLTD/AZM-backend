@@ -1523,6 +1523,21 @@ router.patch('/restaurant/waitlist/:id', requirePermission('restaurant.tables.ma
     }
 }));
 
+// POST /api/business-os/restaurant/waitlist/:id/seat { tableId } — open the
+// table for a waiting party and take them off the list. Answers { tabId }.
+router.post('/restaurant/waitlist/:id/seat', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
+    const businessProfileId = await getBusinessProfileId(req);
+    try {
+        const { tabId } = await require('../services/tableBookingService').seatWaiting(getPrisma(req), {
+            businessProfileId, id: req.params.id, tableId: req.body?.tableId, io: req.app.get('socketio') || req.app.get('io'),
+        });
+        res.json({ success: true, tabId });
+    } catch (err) {
+        if (!err.statusCode) throw err;
+        res.status(err.statusCode).json({ success: false, code: err.code, message: err.message });
+    }
+}));
+
 // DELETE /api/business-os/restaurant/waitlist/:id — remove from waitlist
 router.delete('/restaurant/waitlist/:id', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
