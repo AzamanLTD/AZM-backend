@@ -12,6 +12,9 @@ const crypto = require('crypto');
 const { newBillNumber } = require('../services/billNumber');
 const { Prisma } = require('@prisma/client');
 const reservationLifecycle = require('../services/reservationLifecycleService');
+const notices = require('../services/reservationNotices');
+const offers = require('../services/reservationOffers');
+const view = require('../services/reservationView');
 
 function genRef(prisma) {
     return newBillNumber((reservationRef) => prisma.reservation.findUnique({ where: { reservationRef }, select: { id: true } }));
@@ -59,6 +62,11 @@ exports.createReservation = async (req, res) => {
             return res.status(400).json({ success: false, message: 'endDatetime must be after startDatetime.' });
 
         const biz = await _getBiz(prisma, bizId);
+        // A hotel's price and room come from the hotel (its booking route sets
+        // them here), never from the request body.
+        if (view.isHotel(biz) && !(res.locals && res.locals.hotelStayPriced === true)) {
+            return res.status(409).json({ success: false, code: 'CHOOSE_A_ROOM', message: 'Choose a room on the hotel\'s page to book a stay.' });
+        }
 
         // Canonical payload identity is durable across request timeouts and restarts.
         // Legacy clients without a key deduplicate identical requests. To intentionally
@@ -148,6 +156,11 @@ exports.createReservation = async (req, res) => {
             partySize: reservation.partySize,
             amountUsdc: reservation.amountUsdc,
         });
+        // Whoever can answer hears at once, with the time they have.
+        const hotel = view.isHotel(biz);
+        await notices.newRequest(req.app, reservation.id, {
+            answerBy: hotel ? reservation.expiresAt : require('../services/reservationWaiting').answerDeadline(reservation, { hotel: false }),
+        });
 
         return res.status(201).json({ success: true, reservation });
     } catch (err) {
@@ -170,6 +183,16 @@ exports.createReservation = async (req, res) => {
     }
 };
 
+/**
+ * What the guest's own answers add: other dates waiting for their yes or no
+ * (null when none), and a hotel's check-in and check-out times ("14:00", or
+ * null when the hotel never said). The business's settings stay out of it.
+ */
+const forGuest = (r) => {
+    const { businessMeta, ...business } = r.businessProfile || {};
+    return { ...r, businessProfile: business, otherDates: view.otherDatesOf(r), ...view.hotelTimes({ businessMeta }) };
+};
+
 // ── GET /api/reservations/me — customer's own reservations ──────────────────
 exports.listMyReservations = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -187,7 +210,7 @@ exports.listMyReservations = async (req, res) => {
             orderBy: { startDatetime: 'desc' },
             include: {
                 businessProfile: {
-                    select: { bizId: true, businessName: true, isTesting: true, logoUrl: true, category: true },
+                    select: { bizId: true, businessName: true, isTesting: true, logoUrl: true, category: true, businessMeta: true },
                 },
                 // A stay paid in the app: where its money is (held until
                 // check-in, paid to the hotel, refunded) and what was paid.
@@ -209,11 +232,11 @@ exports.listMyReservations = async (req, res) => {
         const roomById = new Map(rooms.map((room) => [room.id, room]));
         // Cedi amounts go out as exact 2dp strings ("900.00"), the form the
         // app reads; null stays null (never 0).
-        const ghs2 = (v) => (v == null ? null : new Prisma.Decimal(String(v)).toFixed(2));
+        const { ghs2 } = view;
         const withRooms = page.map((r) => {
             const room = r.serviceItemId ? roomById.get(r.serviceItemId) : null;
             return {
-                ...r,
+                ...forGuest(r),
                 amountGhs: ghs2(r.amountGhs),
                 depositGhs: ghs2(r.depositGhs),
                 penaltyAmountGhs: ghs2(r.penaltyAmountGhs),
@@ -296,7 +319,7 @@ exports.listBusinessReservations = async (req, res) => {
         const hasMore = rows.length > take;
         return res.status(200).json({
             success: true,
-            reservations: hasMore ? rows.slice(0, take) : rows,
+            reservations: (hasMore ? rows.slice(0, take) : rows).map((r) => ({ ...view.withGuest(r), otherDates: view.otherDatesOf(r) })),
             hasMore,
             nextCursor: hasMore ? rows[take - 1].id : null,
         });
@@ -328,6 +351,7 @@ exports.confirmReservation = async (req, res) => {
             status: 'CONFIRMED',
             confirmedAt: updated.confirmedAt,
         });
+        await notices.confirmed(req.app, updated.id);
 
         return res.status(200).json({ success: true, reservation: updated });
     } catch (err) {
@@ -336,6 +360,13 @@ exports.confirmReservation = async (req, res) => {
         logger.error({ err }, '[reservation.confirm] atomic lifecycle failure');
         return res.status(500).json({ success: false, message: err.message });
     }
+};
+
+/** Did the guest send the business a proof of payment that nobody answered yet? */
+const _proofWaits = async (prisma, reservationId) => {
+    if (!prisma.outsidePayment) return false;
+    const direct = await prisma.outsidePayment.findUnique({ where: { kind_billId: { kind: 'STAY', billId: reservationId } }, select: { status: true } });
+    return direct?.status === 'WAITING';
 };
 
 // ── PATCH /api/reservations/:reservationId/decline ───────────────────────────
@@ -350,6 +381,8 @@ exports.declineReservation = async (req, res) => {
         const profile = { id: actor.businessProfileId };
         const reason = req.body && typeof req.body.reason === 'string' ? req.body.reason : null;
         let owed = null;
+        // A request turned down is not a stay cancelled: say which.
+        const before = await prisma.reservation.findFirst({ where: { id: req.params.reservationId, businessProfileId: profile.id }, select: { status: true, escrowId: true } });
         const reservation = await reservationLifecycle.businessCancelReservation(prisma, {
             reservationId: req.params.reservationId,
             businessProfileId: profile.id,
@@ -358,9 +391,16 @@ exports.declineReservation = async (req, res) => {
             onOwed: (told) => { owed = told; },
         });
         if (owed) await require('../services/outsidePayments').announce(req.app, owed).catch((err) => logger.warn({ err }, '[reservation.decline] refund notice failed'));
+        if (['CANCELLED_CUSTOMER', 'CANCELLED_BUSINESS'].includes(before?.status)) {
+            return res.status(200).json({ success: true, reservation }); // answered before: the guest heard then
+        }
+        if (before?.status === 'PENDING' && !before.escrowId && !owed && !(await _proofWaits(prisma, reservation.id))) {
+            await notices.declined(req.app, reservation.id, { reason });
+            return res.status(200).json({ success: true, reservation });
+        }
         try {
             const notifier = req.app.get('notificationService');
-            if (notifier && typeof notifier.sendNotification === 'function') {
+            if (reservation.customerId != null && notifier && typeof notifier.sendNotification === 'function') {
                 const escrow = reservation.escrowId
                     ? await prisma.smartEscrow.findUnique({ where: { id: reservation.escrowId }, select: { status: true, amountUsdc: true, feeUsdc: true, refundTxHash: true, currency: true, amountGhs: true, feeGhs: true } })
                     : null;
@@ -657,7 +697,7 @@ exports.getReservation = async (req, res) => {
         const r = await prisma.reservation.findUnique({
             where:   { id: reservationId },
             include: {
-                businessProfile: { select: { bizId: true, businessName: true, isTesting: true, logoUrl: true } },
+                businessProfile: { select: { bizId: true, businessName: true, isTesting: true, logoUrl: true, category: true, businessMeta: true } },
                 customer:        { select: { id: true, username: true } },
             },
         });
@@ -668,7 +708,7 @@ exports.getReservation = async (req, res) => {
         const isOwner = profile?.id === r.businessProfileId;
         if (r.customerId !== userId && !isOwner)
             return res.status(403).json({ success: false, message: 'Forbidden.' });
-        return res.status(200).json({ success: true, reservation: r });
+        return res.status(200).json({ success: true, reservation: isOwner ? view.withGuest(forGuest(r)) : forGuest(r) });
     } catch (err) {
         return res.status(500).json({ success: false, message: err.message });
     }
@@ -736,159 +776,128 @@ const notifyBestEffort = async (prisma, payload, flowTag) => {
     }
 };
 
-// ── counterProposeReservation ───────────────────────────────────────────
-// Business proposes an alternative time for a reservation.
+// ── Other dates (services/reservationOffers) ─────────────────────────────
+// POST /api/reservations/:reservationId/counter-propose  the business offers
+// POST /api/reservations/:reservationId/accept-counter   the guest: yes
+// POST /api/reservations/:reservationId/decline-counter  the guest: no
+const _db = (req) => req.prisma || req.app.get('prisma');
+const _setting = (req, key) => (req.app && typeof req.app.get === 'function' ? req.app.get(key) : null);
+const _offerFail = (res, err, tag) => {
+    if (err && err.httpStatus && err.httpStatus < 500) return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+    logger.error({ err }, tag);
+    return res.status(500).json({ success: false, message: 'Something went wrong. Try again.' });
+};
+
+/** The guest hears that other dates were offered: a push when their app is closed, a notice either way. */
+const tellOtherDates = async (req, prisma, reservation) => {
+    const business = await prisma.businessProfile.findUnique({
+        where: { id: reservation.businessProfileId }, select: { businessName: true, category: true },
+    });
+    const hotel = view.isHotel(business);
+    const dates = view.otherDatesOf(reservation);
+    const when = view.whenWords({ start: dates.startDatetime, end: dates.endDatetime, hotel });
+    const payload = {
+        action: 'COUNTER_PROPOSAL',
+        type: 'COUNTER_PROPOSAL',
+        ...(hotel ? { route: `/stays/${reservation.id}` } : {}),
+        reservationId: reservation.id,
+        proposedStartDatetime: dates.startDatetime,
+        proposedEndDatetime: dates.endDatetime,
+    };
+    const notice = {
+        userId: reservation.customerId,
+        category: 'STOREFRONT',
+        title: hotel ? `${business.businessName} offers other dates` : `${business.businessName} proposed an alternative time`,
+        body: `${when}${dates.priceGhs ? `, GH₵ ${dates.priceGhs}` : ''}. Say yes or no.${dates.message ? ` "${dates.message.slice(0, 160)}"` : ''}`,
+        actionPayload: payload,
+    };
+    const notifier = _setting(req, 'notificationService');
+    if (notifier && typeof notifier.sendNotification === 'function') {
+        try { await notifier.sendNotification(notice); } catch (err) { logger.warn({ err: err && err.message }, 'COUNTER_PROPOSAL notice failed'); }
+    } else {
+        await notifyBestEffort(prisma, notice, 'COUNTER_PROPOSAL');
+    }
+    // Real-time push (non-fatal: a socket transport error must not turn a
+    // committed counter-proposal into a 500 either)
+    const io = _setting(req, 'socketio') || _setting(req, 'io');
+    if (io) {
+        try {
+            io.to(`user_${reservation.customerId}`).emit('counter_proposal', {
+                reservationId: reservation.id,
+                businessName: business.businessName,
+                proposedStartDatetime: dates.startDatetime,
+                proposedEndDatetime: dates.endDatetime,
+                message: dates.message,
+            });
+        } catch (sockErr) {
+            logger.warn({ err: sockErr && sockErr.message }, 'counter_proposal socket emit non-fatal');
+        }
+    }
+};
+exports.tellOtherDates = tellOtherDates;
+
 exports.counterProposeReservation = async (req, res) => {
     try {
-        const { reservationId } = req.params;
-        const { proposedStartDatetime, proposedEndDatetime, message } = req.body;
-
+        const prisma = _db(req);
+        const { proposedStartDatetime, proposedEndDatetime, message } = req.body || {};
         if (!proposedStartDatetime) {
             return res.status(400).json({ success: false, message: 'proposedStartDatetime is required.' });
         }
-
-        const reservation = await req.prisma.reservation.findUnique({
-            where: { id: reservationId },
-            include: { businessProfile: { select: { userId: true, businessName: true } } }
-        });
-        if (!reservation) return res.status(404).json({ success: false, message: 'Reservation not found.' });
         // The owner, or staff with reservations.manage / hotel.front_desk.manage.
-        const actor = await _reservationActor(req.prisma || req.app.get('prisma'), req, RESERVATION_WORK);
-        if (!actor || actor.businessProfileId !== reservation.businessProfileId) {
-            return res.status(403).json({ success: false, message: 'Not authorized.' });
-        }
-        if (reservation.status !== 'PENDING') {
-            return res.status(400).json({ success: false, message: `Cannot counter-propose on a ${reservation.status} reservation.` });
-        }
-
-        // Update the reservation with the proposed alternative. A booking
-        // paid in Azaman keeps its dates (PAID_DATES_FIXED), checked under
-        // the reservation's row lock.
-        const { assertDatesMovableTx } = require('../services/stayPaymentService');
-        const updated = await req.prisma.$transaction(async (tx) => {
-            await assertDatesMovableTx(tx, reservation.id);
-            return tx.reservation.update({
-                where: { id: reservation.id },
-                data: {
-                    // Keep status as PENDING but store the counter-proposal
-                    // The customer will see the proposed alternative and can accept or decline
-                    proposedStartDatetime: new Date(proposedStartDatetime),
-                    proposedEndDatetime: proposedEndDatetime ? new Date(proposedEndDatetime) : null,
-                    counterProposeMessage: message || null,
-                    counterProposedAt: new Date(),
-                }
-            });
+        const actor = await _reservationActor(prisma, req, RESERVATION_WORK);
+        if (!actor) return _notPermitted(res);
+        const reservation = await offers.offer(prisma, {
+            reservationId: req.params.reservationId,
+            businessProfileId: actor.businessProfileId,
+            start: proposedStartDatetime,
+            end: proposedEndDatetime,
+            message,
+            actorId: req.user.id,
         });
-
-        // Notify the customer. The Notification model has no `type`/`metadata`
-        // columns and `MARKETPLACE` is not a NotificationCategory value — the
-        // previous create payload could never validate against the real schema
-        // (PrismaClientValidationError AFTER the reservation update had already
-        // committed, so the customer saw a 500 on a request that actually
-        // succeeded and the business side got nothing). The event type rides
-        // inside actionPayload (the model's Json column) and the category is the
-        // real enum value for marketplace bookings, STOREFRONT (transit-reminder
-        // remediation #270 precedent).
-        await notifyBestEffort(req.prisma, {
-            userId: reservation.customerId,
-            category: 'STOREFRONT',
-            title: `${reservation.businessProfile.businessName} proposed an alternative time`,
-            body: message || `The business has proposed ${new Date(proposedStartDatetime).toLocaleString()}. Tap to review.`,
-            actionPayload: {
-                action: 'COUNTER_PROPOSAL',
-                type: 'COUNTER_PROPOSAL',
-                reservationId: reservationId,
-                proposedStartDatetime: proposedStartDatetime,
-                proposedEndDatetime: proposedEndDatetime || null,
-            },
-        }, 'COUNTER_PROPOSAL');
-
-        // Real-time push (non-fatal: a socket transport error must not turn a
-        // committed counter-proposal into a 500 either)
-        if (req.app.get('io')) {
-            try {
-                req.app.get('io').to(`user_${reservation.customerId}`).emit('counter_proposal', {
-                    reservationId,
-                    businessName: reservation.businessProfile.businessName,
-                    proposedStartDatetime,
-                    proposedEndDatetime,
-                    message,
-                });
-            } catch (sockErr) {
-                logger.warn({ err: sockErr && sockErr.message }, 'counter_proposal socket emit non-fatal');
-            }
-        }
-
-        res.json({ success: true, reservation: updated });
+        await tellOtherDates(req, prisma, reservation);
+        return res.json({ success: true, reservation, otherDates: view.otherDatesOf(reservation) });
     } catch (err) {
-        if (err && err.code === 'PAID_DATES_FIXED') return res.status(409).json({ success: false, code: err.code, message: err.message });
-        logger.error({ err: err }, '[counterProposeReservation]');
-        res.status(500).json({ success: false, message: err.message });
+        return _offerFail(res, err, '[counterProposeReservation]');
     }
 };
 
-// ── acceptCounterProposal ────────────────────────────────────────────────
-// Customer accepts the business's proposed alternative time.
 exports.acceptCounterProposal = async (req, res) => {
     try {
-        const { reservationId } = req.params;
-
-        const reservation = await req.prisma.reservation.findUnique({
-            where: { id: reservationId }
-        });
-        if (!reservation) return res.status(404).json({ success: false, message: 'Reservation not found.' });
-        if (reservation.customerId !== req.user.id) {
-            return res.status(403).json({ success: false, message: 'Not authorized.' });
+        const prisma = _db(req);
+        const { reservation, wasPending } = await offers.accept(prisma, { reservationId: req.params.reservationId, customerId: req.user.id });
+        if (_setting(req, 'notificationService')) {
+            await notices.otherDatesAnswered(req.app, reservation.id, { accepted: true });
+        } else {
+            const owner = await prisma.businessProfile.findUnique({ where: { id: reservation.businessProfileId }, select: { userId: true } });
+            if (owner) {
+                await notifyBestEffort(prisma, {
+                    userId: owner.userId,
+                    category: 'STOREFRONT',
+                    title: 'Counter-proposal accepted',
+                    body: 'The customer accepted your proposed alternative time.',
+                    actionPayload: { action: 'COUNTER_PROPOSAL_ACCEPTED', type: 'COUNTER_PROPOSAL_ACCEPTED', reservationId: reservation.id },
+                }, 'COUNTER_PROPOSAL_ACCEPTED');
+            }
         }
-        if (!reservation.proposedStartDatetime) {
-            return res.status(400).json({ success: false, message: 'No counter-proposal to accept.' });
-        }
-
-        // Apply the proposed times. A booking paid in Azaman keeps its dates
-        // (PAID_DATES_FIXED), checked under the reservation's row lock.
-        const { assertDatesMovableTx } = require('../services/stayPaymentService');
-        const updated = await req.prisma.$transaction(async (tx) => {
-            await assertDatesMovableTx(tx, reservation.id);
-            return tx.reservation.update({
-                where: { id: reservation.id },
-                data: {
-                    startDatetime: reservation.proposedStartDatetime,
-                    endDatetime: reservation.proposedEndDatetime || reservation.endDatetime,
-                    proposedStartDatetime: null,
-                    proposedEndDatetime: null,
-                    counterProposeMessage: null,
-                }
+        if (wasPending) {
+            emitWebhookEvent(reservation.businessProfileId, 'reservation.confirmed', {
+                reservationId: reservation.id, reservationRef: reservation.reservationRef, customerId: reservation.customerId,
+                status: 'CONFIRMED', confirmedAt: reservation.confirmedAt,
             });
-        });
-
-        // Notify the business (same schema-valid shape as the counter-propose
-        // notification above — the old payload used nonexistent `type`/`metadata`
-        // columns and the invalid `MARKETPLACE` category, so the notification
-        // could never persist and the handler 500'd after the update committed).
-        const counterBizOwner = await req.prisma.businessProfile.findUnique({
-            where: { id: reservation.businessProfileId },
-            select: { userId: true }
-        });
-        if (counterBizOwner) {
-            await notifyBestEffort(req.prisma, {
-                userId: counterBizOwner.userId,
-                category: 'STOREFRONT',
-                title: 'Counter-proposal accepted',
-                body: 'The customer accepted your proposed alternative time.',
-                actionPayload: {
-                    action: 'COUNTER_PROPOSAL_ACCEPTED',
-                    type: 'COUNTER_PROPOSAL_ACCEPTED',
-                    reservationId: reservationId,
-                },
-            }, 'COUNTER_PROPOSAL_ACCEPTED');
         }
-
-        res.json({ success: true, reservation: updated });
+        return res.json({ success: true, reservation });
     } catch (err) {
-        if (err && err.code === 'PAID_DATES_FIXED') return res.status(409).json({ success: false, code: err.code, message: err.message });
-        logger.error({ err: err }, '[acceptCounterProposal]');
-        if (err.code === 'P2002' && err.meta?.target === null)
-            return res.status(409).json({ success: false, message: 'The proposed time is no longer available.' });
-        res.status(500).json({ success: false, message: err.message });
+        return _offerFail(res, err, '[acceptCounterProposal]');
+    }
+};
+
+exports.declineCounterProposal = async (req, res) => {
+    try {
+        const prisma = _db(req);
+        const { reservation, offered } = await offers.decline(prisma, { reservationId: req.params.reservationId, customerId: req.user.id });
+        await notices.otherDatesAnswered(req.app, reservation.id, { accepted: false, offered });
+        return res.json({ success: true, reservation });
+    } catch (err) {
+        return _offerFail(res, err, '[declineCounterProposal]');
     }
 };

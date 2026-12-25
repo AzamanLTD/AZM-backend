@@ -199,6 +199,22 @@ async function startWorkers(app, {
         if (r.released || r.errors) logger.info({ r }, 'StayExpiry: sweep complete');
     });
 
+    // A request about to be closed unanswered: whoever it waits for hears once,
+    // half an hour before (services/reservationWaiting). Every kind of business.
+    const { sweepAnswerReminders } = require('../../services/reservationWaiting');
+    await register('reservation-reminder', String(60 * 1000), async () => {
+        const r = await sweepAnswerReminders(prisma, { notificationService, io });
+        if (r.reminded || r.errors) logger.info({ r }, 'ReservationReminder: sweep complete');
+    });
+
+    // Rooms that wait for a clean nobody was asked for, or that a guest who is
+    // gone still holds, are put right (services/hotelRoomRepair).
+    const { sweepStuckRooms } = require('../../services/hotelRoomRepair');
+    await register('hotel-room-repair', String(5 * 60 * 1000), async () => {
+        const r = await sweepStuckRooms(prisma);
+        if (r.repaired || r.errors) logger.info({ r }, 'HotelRoomRepair: sweep complete');
+    });
+
     // Support shifts start and end by the clock: what waits is given to whoever
     // is on, and what someone left unanswered goes back (services/support/routing).
     const { handOut } = require('../../services/support/routing');

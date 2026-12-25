@@ -24,9 +24,12 @@
 // their companions (Azaman friends) to it; a companion can order on it, see
 // it and pay their part, as a guest at a table can.
 //
-// A stay that was not paid in the app (paid at the hotel) carries its nights
-// on the bill as its first line, in cedis, when the stay is priced in cedis.
-// A stay paid in the app does not: its nights are paid already.
+// A stay that is not paid yet carries its nights on the bill as its first
+// line, in cedis, when the stay is priced in cedis, less a deposit the desk
+// took. A stay paid already does not: in the app, or to the hotel directly
+// and confirmed there (metadata.directPayment). Paid to the hotel after the
+// bill was opened, the nights come off it again (takeNightsOff). While a proof
+// of that payment waits for an answer, the bill is not brought or settled.
 //
 // Money is cedis only, to the pesewa. Behind GlobalSettings.stayFolioEnabled
 // (off): no room bill is opened, nothing is posted, nothing is held.
@@ -87,6 +90,15 @@ async function loadStay(client, reservationId) {
     return { reservation, room };
 }
 
+const _obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+
+/** What is left to pay of the nights: the price less the deposit. Null when the stay has no cedi price. */
+function nightsOwed(reservation) {
+    if (reservation.currency !== 'GHS' || reservation.amountGhs == null) return null;
+    const owed = D(reservation.amountGhs).minus(D(reservation.depositGhs));
+    return owed.gt(0) ? owed : new Prisma.Decimal(0);
+}
+
 const roomLabel = (room) => (room?.roomNumber ? `Room ${room.roomNumber}` : 'Your room');
 
 /**
@@ -122,10 +134,12 @@ async function ensureRoomBill(tx, { reservation, room, actorId = null }) {
         return tx.dineInTab.findUnique({ where: { reservationId: reservation.id } });
     }
 
-    const paidInApp = reservation.escrow && PAID_IN_APP.includes(reservation.escrow.status);
-    const amount = reservation.currency === 'GHS' && reservation.amountGhs != null ? D(reservation.amountGhs) : null;
-    if (!paidInApp && amount && amount.gt(0)) {
+    const paid = (reservation.escrow && PAID_IN_APP.includes(reservation.escrow.status))
+        || Boolean(_obj(_obj(reservation.metadata).directPayment).at);
+    const owed = nightsOwed(reservation);
+    if (!paid && owed && owed.gt(0)) {
         const nights = nightsOf(reservation);
+        const deposit = D(reservation.depositGhs);
         let author = actorId;
         if (author == null) {
             const business = await tx.businessProfile.findUnique({
@@ -134,12 +148,12 @@ async function ensureRoomBill(tx, { reservation, room, actorId = null }) {
             });
             author = business?.userId ?? reservation.customerId;
         }
-        const pesewas = BigInt(amount.times(100).toFixed(0));
+        const pesewas = BigInt(owed.times(100).toFixed(0));
         await tx.dineInTabItem.create({
             data: {
                 dineInTabId: tab.id,
                 productId: null,
-                name: `${roomLabel(room)} · ${nights} ${nights === 1 ? 'night' : 'nights'}`.slice(0, 200),
+                name: `${roomLabel(room)} · ${nights} ${nights === 1 ? 'night' : 'nights'}${deposit.gt(0) ? `, less the GH₵ ${money(deposit)} deposit` : ''}`.slice(0, 200),
                 quantity: 1,
                 ...ghsLineData(pesewas, 1),
                 addedBy: author,
@@ -171,6 +185,43 @@ async function ensureRoomBill(tx, { reservation, room, actorId = null }) {
         });
     }
     return tab;
+}
+
+/** The first line ensureRoomBill writes: "Room 12 · 2 nights". Not "2 more nights". */
+const NIGHTS_LINE = / · \d+ nights?(,|$)/;
+
+/** The stay's bill when its nights are on it: { tab, item }, or null. */
+async function nightsOnBill(client, reservationId) {
+    // Older unit adapters have no such table.
+    if (typeof client?.dineInTab?.findUnique !== 'function') return null;
+    const tab = await client.dineInTab.findUnique({ where: { reservationId }, select: { id: true, status: true, customerId: true } });
+    if (!tab || tab.status === 'CANCELLED') return null;
+    const lines = await client.dineInTabItem.findMany({ where: { dineInTabId: tab.id, productId: null }, orderBy: { addedAt: 'asc' }, select: { id: true, name: true } });
+    const item = lines.find((line) => NIGHTS_LINE.test(line.name));
+    return item ? { tab, item } : null;
+}
+
+/**
+ * Inside the transaction that records that the stay was paid to the hotel: the
+ * nights come off a bill that is still being run up. False when the bill has
+ * been brought or settled with them on it: then they are paid there.
+ */
+async function takeNightsOff(tx, reservationId) {
+    const on = await nightsOnBill(tx, reservationId);
+    if (!on) return true;
+    await sharedBills.lockTabRow(tx, on.tab.id);
+    const still = await tx.dineInTab.findUnique({ where: { id: on.tab.id }, select: { status: true } });
+    if (still.status !== 'OPEN') return false;
+    await tx.dineInTabItem.delete({ where: { id: on.item.id } });
+    return true;
+}
+
+/** Bringing or settling a bill with the nights on it waits for a proof that they were paid directly. */
+async function assertNightsNotBeingChecked(client, reservationId) {
+    if (typeof client?.outsidePayment?.findUnique !== 'function' || !(await nightsOnBill(client, reservationId))) return;
+    if (await require('./outsidePayments/record').keepsBooking(client, 'STAY', reservationId)) {
+        throw fail(409, 'PAYMENT_BEING_CHECKED', 'The guest sent proof that they paid for the nights. Answer that first, then bring the bill.');
+    }
 }
 
 /** Subtotal, tax (the business's default presets, as at the till) and total. */
@@ -448,6 +499,7 @@ async function finalizeRoomBill(prisma, { reservationId, businessProfileId, acto
     await assertEnabled(prisma);
     const { tab } = await staffRoomBill(prisma, { reservationId, businessProfileId });
     if (tab.status !== 'OPEN') throw fail(409, 'BILL_CLOSED', 'This room bill has already been brought or settled.');
+    await assertNightsNotBeingChecked(prisma, reservationId);
     const result = await require('./dineInTabService').finalizeTab(prisma, {
         tabId: tab.id,
         businessProfileId,
@@ -467,6 +519,7 @@ async function finalizeRoomBill(prisma, { reservationId, businessProfileId, acto
 async function settleRoomBillCash(prisma, { reservationId, businessProfileId, actorId, cashReceived, tipAmount, idempotencyKey }) {
     await assertEnabled(prisma);
     const { tab } = await staffRoomBill(prisma, { reservationId, businessProfileId });
+    if (tab.status === 'OPEN') await assertNightsNotBeingChecked(prisma, reservationId);
     const { DineInCashCloseService } = require('./businessOS/dineInCashCloseService');
     const result = await new DineInCashCloseService(prisma).closeTab({
         businessProfileId,
@@ -532,6 +585,9 @@ module.exports = {
     assertEnabled,
     loadStay,
     ensureRoomBill,
+    nightsOwed,
+    nightsOnBill,
+    takeNightsOff,
     getGuestBill,
     addCompanion,
     getStaffBill,

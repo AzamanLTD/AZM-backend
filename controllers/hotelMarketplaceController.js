@@ -13,7 +13,7 @@ const logger = require('../src/config/logger');
 const { Prisma } = require('@prisma/client');
 const reservationController = require('./reservationController');
 // One pricing for the quote, the reservation and the paid stay.
-const { startOfUtcDay, findNightlyRates, nightlyGhsTotal } = require('../services/hotelPricingService');
+const { startOfUtcDay, findNightlyRates, loadPricing, priceNights, nightlyGhsTotal, weekendNightsOf } = require('../services/hotelPricingService');
 const { bookingEscrowFee } = require('../services/bookingEscrowService');
 const priceService = require('../services/businessPriceService');
 const { publicProductView } = require('../services/productMedia');
@@ -36,7 +36,10 @@ const ghsOrNull = (value) => {
     return d.gt(0) ? d.toFixed(2) : null;
 };
 
-function toPublicRoom(room) {
+const MAX_QUOTE_NIGHTS = 60;
+
+/** `reason`: why it cannot be booked (hotelRoomAvailability.whyNotBookable), or null. */
+function toPublicRoom(room, reason) {
     return {
         id: room.id,
         businessProfileId: room.businessProfileId,
@@ -57,7 +60,41 @@ function toPublicRoom(room) {
         weekendPriceGhs: ghsOrNull(room.weekendPriceGhs),
         amenities: room.amenities || [],
         imageUrls: room.imageUrls || [],
+        // Whether this room can be booked: for the dates asked for, or at all
+        // when none are. The app reads this, never `status`, which is only
+        // what the room is doing today (hotelRoomAvailability, the one rule).
+        bookable: reason === null,
+        notBookableReason: reason,
+        notBookableText: reason ? roomAvailability.REASON_WORDS[reason] : null,
     };
+}
+
+/** The dates of ?checkIn&checkOut on the business page, or null: it shows the rooms either way. */
+function pageDates(query = {}) {
+    const checkInDay = startOfUtcDay(query.checkIn);
+    const checkOutDay = startOfUtcDay(query.checkOut);
+    if (!checkInDay || !checkOutDay || checkOutDay <= checkInDay || checkInDay < startOfUtcDay(Date.now())) return null;
+    return (checkOutDay - checkInDay) / 86400000 > MAX_QUOTE_NIGHTS ? null : { checkInDay, checkOutDay };
+}
+
+/** Every room of the hotel's page with the one field that says it can be booked. */
+async function publicRooms(prisma, business, rooms, query) {
+    const dates = pageDates(query);
+    const guests = parseInt(query?.guests, 10) || null;
+    if (!dates) {
+        const hasPrice = (room) => ghsOrNull(room.basePriceGhs) !== null || usdcOrNull(room.basePriceUsdc) !== null;
+        return rooms.map((room) => toPublicRoom(room, roomAvailability.whyNotBookable(room, { guests, priced: hasPrice(room) })));
+    }
+    const { checkInDay, checkOutDay } = dates;
+    const taken = await roomAvailability.takenOver(prisma, { businessProfileId: business.id, roomIds: rooms.map((r) => r.id), start: checkInDay, end: checkOutDay });
+    const pricing = await loadPricing(prisma, business.id, checkInDay, checkOutDay);
+    return rooms.map((room) => {
+        const nightly = priceNights(pricing, room, checkInDay, checkOutDay);
+        const priced = nightlyGhsTotal(nightly) !== null || nightly.some((n) => new Prisma.Decimal(n.priceUsdc).gt(0));
+        return toPublicRoom(room, roomAvailability.whyNotBookable(room, {
+            checkInDay, guests, blocked: taken.blocked.has(room.id), booked: taken.booked.has(room.id), priced,
+        }));
+    });
 }
 
 
@@ -107,6 +144,7 @@ async function businessDetail(req, res) {
             averageRating: true,
             reviewCount: true,
             businessMeta: true,
+            weekendNights: true,
             isFeatured: true,
             featuredUntil: true,
             selfServiceDineIn: true,
@@ -177,12 +215,14 @@ async function businessDetail(req, res) {
                 // not published (services/marketplace/featuredBusiness).
                 ...withPublicDineInSwitches(withPublicFeatured(business)),
                 businessMeta: toPublicBusinessMeta(business.businessMeta),
+                // The nights a hotel's weekend price is for (0 Sunday to 6 Saturday).
+                weekendNights: isHotel ? weekendNightsOf(business) : undefined,
                 averageRating: Number(business.averageRating),
                 products,
                 locations: business.locations,
             },
             products,
-            hotelRooms: isHotel ? business.hotelRooms.map(toPublicRoom) : [],
+            hotelRooms: isHotel ? await publicRooms(prisma, business, business.hotelRooms, req.query) : [],
         },
     });
 }
@@ -199,8 +239,6 @@ async function businessDetail(req, res) {
 // Mirrors createHotelReservation's checks and reservationController's
 // double-booking rule (active reservation on the same room overlapping).
 // =============================================================================
-const MAX_QUOTE_NIGHTS = 60;
-const { ACTIVE_RESERVATION_STATUSES } = roomAvailability;
 
 exports.getStayQuote = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -243,7 +281,7 @@ exports.getStayQuote = async (req, res) => {
         }
 
         const allRooms = await prisma.hotelRoom.findMany({
-            where: { businessProfileId: business.id },
+            where: { businessProfileId: business.id, retiredAt: null },
             orderBy: [{ floor: 'asc' }, { roomNumber: 'asc' }],
         });
         const rooms = roomTypeFilter === null
@@ -253,24 +291,8 @@ exports.getStayQuote = async (req, res) => {
             return res.status(400).json({ success: false, code: 'ROOM_TYPE_UNKNOWN', message: 'This hotel has no rooms of that type.' });
         }
         const ids = rooms.map((r) => r.id);
-        const [blocks, booked] = ids.length === 0 ? [[], []] : await Promise.all([
-            prisma.hotelRoomBlock.findMany({
-                where: { roomId: { in: ids }, startDate: { lt: checkOutDay }, endDate: { gt: checkInDay } },
-                select: { roomId: true },
-            }),
-            prisma.reservation.findMany({
-                where: {
-                    businessProfileId: business.id,
-                    serviceItemId: { in: ids },
-                    status: { in: ACTIVE_RESERVATION_STATUSES },
-                    startDatetime: { lt: checkOutDay },
-                    endDatetime: { gt: checkInDay },
-                },
-                select: { serviceItemId: true },
-            }),
-        ]);
-        const blocked = new Set(blocks.map((b) => b.roomId));
-        const taken = new Set(booked.map((b) => b.serviceItemId));
+        const taken = await roomAvailability.takenOver(prisma, { businessProfileId: business.id, roomIds: ids, start: checkInDay, end: checkOutDay });
+        const pricing = await loadPricing(prisma, business.id, checkInDay, checkOutDay);
         // The Azaman fee on a stay paid in the app, from the same function
         // the payment charges with.
         const settings = await prisma.globalSettings.findUnique({ where: { id: 1 } });
@@ -279,7 +301,7 @@ exports.getStayQuote = async (req, res) => {
 
         const quoted = [];
         for (const room of rooms) {
-            const nightly = await findNightlyRates(prisma, room, checkInDay, checkOutDay);
+            const nightly = priceNights(pricing, room, checkInDay, checkOutDay);
             const total = nightly.reduce((sum, n) => sum.add(n.priceUsdc), new Prisma.Decimal(0));
             // Cedis first: every night priced in cedis makes a cedi stay.
             const totalGhs = nightlyGhsTotal(nightly);
@@ -287,13 +309,10 @@ exports.getStayQuote = async (req, res) => {
             // Today's status (occupied, being cleaned) does not decide other
             // dates: only out of service, the dates' closures and bookings,
             // and a guest not yet checked out for tonight do.
-            const reason = roomAvailability.isOutOfService(room) ? 'ROOM_UNAVAILABLE'
-                : guests > room.capacity ? 'TOO_SMALL'
-                    : blocked.has(room.id) ? 'BLOCKED'
-                        : taken.has(room.id) ? 'BOOKED'
-                            : roomAvailability.isHeldTonight(room, checkInDay) ? 'OCCUPIED'
-                                : (totalGhs == null && total.lte(0)) ? 'NO_PRICE'
-                                    : null;
+            const reason = roomAvailability.whyNotBookable(room, {
+                checkInDay, guests, blocked: taken.blocked.has(room.id), booked: taken.booked.has(room.id),
+                priced: totalGhs != null || total.gt(0),
+            });
             const feeGhs = totalGhs ? stayFeeGhs(settings, totalGhs) : null;
             quoted.push({
                 roomId: room.id,
@@ -380,22 +399,8 @@ exports.createHotelReservation = async (req, res) => {
                 clientRequestKey: req.get('idempotency-key'),
                 financialOperation: res.locals?.financialOperation || null,
             });
-            // The hotel hears of the new stay (best effort, post-commit).
-            if (!result.replayed) {
-                try {
-                    const notifier = req.app.get('notificationService');
-                    const owner = await prisma.businessProfile.findUnique({ where: { bizId }, select: { userId: true } });
-                    if (notifier && owner && typeof notifier.sendNotification === 'function') {
-                        await notifier.sendNotification({
-                            userId: owner.userId,
-                            title: 'New paid stay',
-                            body: `${result.reservation.reservationRef}: paid in Azaman and held until the guest checks in with their QR.`,
-                            category: 'MONEY',
-                            actionPayload: { route: '/marketplace/business/checkin', reservationId: result.reservation.id },
-                        });
-                    }
-                } catch (_) { /* the stay stands either way */ }
-            }
+            // The owner and the front desk hear of the new stay (best effort, post-commit).
+            if (!result.replayed) await require('../services/reservationNotices').newPaidStay(req.app, result.reservation.id);
             return res.status(result.replayed ? 200 : 201).json(result);
         } catch (err) {
             const code = err && typeof err.code === 'string' ? err.code : null;
@@ -437,6 +442,13 @@ exports.createHotelReservation = async (req, res) => {
     const checkOutDay = startOfUtcDay(checkOutDate);
     if (!checkInDay || !checkOutDay || checkOutDay <= checkInDay) {
         return res.status(400).json({ success: false, message: 'Check-out must be after check-in.' });
+    }
+    // The same limits the quote and the paid stay have.
+    if (checkInDay < startOfUtcDay(Date.now())) {
+        return res.status(400).json({ success: false, code: 'DATES_PAST', message: 'Check-in cannot be in the past.' });
+    }
+    if ((checkOutDay - checkInDay) / 86400000 > MAX_QUOTE_NIGHTS) {
+        return res.status(400).json({ success: false, code: 'STAY_TOO_LONG', message: `A stay can be at most ${MAX_QUOTE_NIGHTS} nights.` });
     }
 
     const business = await prisma.businessProfile.findUnique({
@@ -501,8 +513,10 @@ exports.createHotelReservation = async (req, res) => {
         depositUsdc: '0',
         customerNotes: customerNotes || undefined,
     };
-    // Set here, by the server's own pricing, never from the request body.
+    // Set here, by the server's own pricing, never from the request body: a
+    // hotel takes a request only with the room and price settled here.
     res.locals = res.locals || {};
+    res.locals.hotelStayPriced = true;
     if (totalGhs) res.locals.stayCediAmount = totalGhs.toFixed(2);
 
     return reservationController.createReservation(req, res);

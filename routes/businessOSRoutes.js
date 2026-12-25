@@ -70,6 +70,10 @@ const stockMovements = require('../services/businessOS/stockMovementService');
 const stockCounts = require('../services/businessOS/stockCountService');
 const stockReservations = require('../services/businessOS/stockReservationService');
 const hotelStaff = require('../services/hotelStaffService');
+const hotelRates = require('../services/hotelRates');
+const reservationOffers = require('../services/reservationOffers');
+const reservationNotices = require('../services/reservationNotices');
+const { waitingFor } = require('../services/reservationWaiting');
 const { audit } = require('../utils/audit');
 const { withOwnStars } = require('../services/messageStarService');
 const { withReadMarks } = require('../services/privacyChoices');
@@ -989,7 +993,7 @@ router.get('/ledger/dashboard', requirePermission('finance.view'), wrap(async (r
 // HOTEL OPS
 // ═══════════════════════════════════════════════════════════════════════════
 
-router.get('/hotel/rooms', requirePermission('hotel.rooms.view'), wrap(async (req, res) => {
+router.get('/hotel/rooms', requirePermission(['hotel.rooms.view', 'hotel.front_desk.manage']), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const rooms = await svc.hotelOpsService.getRooms(bpId, req.query);
@@ -1010,11 +1014,22 @@ router.patch('/hotel/rooms/:id/status', requirePermission('hotel.rooms.manage'),
     res.json({ success: true, room });
 }));
 
-router.get('/hotel/room-rack', requirePermission('hotel.rooms.view'), wrap(async (req, res) => {
+// A room the hotel no longer lets, and bringing it back (services/hotelRooms.js).
+router.post('/hotel/rooms/:id/retire', requirePermission('hotel.rooms.manage'), wrap(async (req, res) => {
+    const room = await getServices(req).hotelOpsService.retireRoom(req.params.id, await getBusinessProfileId(req));
+    res.json({ success: true, room });
+}));
+
+router.post('/hotel/rooms/:id/bring-back', requirePermission('hotel.rooms.manage'), wrap(async (req, res) => {
+    const room = await getServices(req).hotelOpsService.bringBackRoom(req.params.id, await getBusinessProfileId(req));
+    res.json({ success: true, room });
+}));
+
+// ?date&days: with days over 1, a week view (each room's stays and closed days).
+router.get('/hotel/room-rack', requirePermission(['hotel.rooms.view', 'hotel.front_desk.manage']), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const date = req.query.date || new Date().toISOString().split('T')[0];
-    const rack = await svc.hotelOpsService.getRoomRack(bpId, date);
+    const rack = await svc.hotelOpsService.getRoomRack(bpId, req.query.date, req.query.days);
     res.json({ success: true, rack });
 }));
 
@@ -1044,7 +1059,7 @@ router.post('/hotel/housekeeping/:id/complete', requirePermission('hotel.houseke
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const task = await hotelStaff.completeTask(svc.prisma, {
-        taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, notes: req.body?.notes, photoProofUrl: req.body?.photoProofUrl,
+        taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, notes: req.body?.notes, photoProofUrl: req.body?.photoProofUrl, app: req.app,
     });
     res.json({ success: true, task });
 }));
@@ -1073,9 +1088,24 @@ router.get('/hotel/front-desk', requirePermission(['hotel.front_desk.manage', 'h
 router.get('/hotel/rate-calendar', requirePermission('hotel.rates.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const days = parseInt(req.query.days) || 14;
-    const data = await svc.hotelOpsService.getRateCalendar(bpId, days);
+    const { days, from, roomId } = req.query;
+    const data = await svc.hotelOpsService.getRateCalendar(bpId, { days, from, roomId });
     res.json({ data });
+}));
+
+// One price for a run of nights or a set of them, all or none (services/hotelRates.js).
+router.put('/hotel/rates', requirePermission('hotel.rates.manage'), wrap(async (req, res) => {
+    const data = await hotelRates.setNightPrices(getPrisma(req), await getBusinessProfileId(req), req.body || {});
+    res.json({ success: true, data });
+}));
+
+// Which nights are the hotel's weekend, and its check-in and check-out times.
+router.get('/hotel/settings', requirePermission(['hotel.rates.manage', 'settings.manage', 'hotel.front_desk.manage']), wrap(async (req, res) => {
+    res.json({ success: true, settings: await hotelRates.getSettings(getPrisma(req), await getBusinessProfileId(req)) });
+}));
+
+router.put('/hotel/settings', requirePermission(['hotel.rates.manage', 'settings.manage']), wrap(async (req, res) => {
+    res.json({ success: true, settings: await hotelRates.setSettings(getPrisma(req), await getBusinessProfileId(req), req.body || {}) });
 }));
 
 router.post('/hotel/rate-calendar', requirePermission('hotel.rates.manage'), wrap(async (req, res) => {
@@ -1127,7 +1157,7 @@ router.post('/hotel/rooms/bulk', requirePermission('hotel.rooms.manage'), wrap(a
 router.post('/hotel/front-desk/walk-in', requirePermission('hotel.front_desk.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const reservation = await svc.hotelOpsService.createWalkIn(bpId, req.body);
+    const reservation = await svc.hotelOpsService.createWalkIn(bpId, req.body || {}, { actorId: req.user.id });
     res.json({ data: reservation });
 }));
 
@@ -3410,97 +3440,35 @@ router.patch('/overbooking', requirePermission('settings.manage'), wrap(async (r
     res.json({ success: true, allowOverbooking: bp.allowOverbooking });
 }));
 
-// ── Reservation Reschedule/Negotiation ──────────────────────────────────────
+// ── Requests that wait, and other dates (services/reservationWaiting, reservationOffers) ──
 
-// POST /api/business-os/reservations/:id/propose-reschedule — owner proposes new time
-router.post('/reservations/:id/propose-reschedule', requirePermission('reservations.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { proposedStartDatetime, proposedEndDatetime, message } = req.body;
-    if (!proposedStartDatetime) {
-        return res.status(400).json({ success: false, message: 'proposedStartDatetime is required.' });
-    }
-    const reservation = await prisma.reservation.findFirst({
-        where: { id: req.params.id, businessProfileId: bpId },
-    });
-    if (!reservation) return res.status(404).json({ success: false, message: 'Reservation not found.' });
-    if (reservation.status !== 'PENDING' && reservation.status !== 'CONFIRMED') {
-        return res.status(400).json({ success: false, message: 'Can only reschedule PENDING or CONFIRMED reservations.' });
-    }
-    // A booking paid in Azaman keeps its dates: its price, its escrow's expiry
-    // and its no-show timing were fixed for them. Checked under the row lock.
-    const { assertDatesMovableTx } = require('../services/stayPaymentService');
-    let updated;
-    try {
-        updated = await prisma.$transaction(async (tx) => {
-            await assertDatesMovableTx(tx, reservation.id);
-            return tx.reservation.update({
-                where: { id: reservation.id },
-                data: {
-                    proposedStartDatetime: new Date(proposedStartDatetime),
-                    proposedEndDatetime: proposedEndDatetime ? new Date(proposedEndDatetime) : null,
-                    counterProposeMessage: message || null,
-                    counterProposedAt: new Date(),
-                },
-            });
-        });
-    } catch (err) {
-        if (err && err.code === 'PAID_DATES_FIXED') return res.status(409).json({ success: false, code: err.code, message: err.message });
-        throw err;
-    }
-    res.json({ success: true, reservation: updated });
+// GET /api/business-os/reservations/waiting — every request still waiting for
+// an answer, for any date, soonest deadline first.
+router.get('/reservations/waiting', requirePermission(['reservations.view', 'reservations.manage', 'hotel.front_desk.manage']), wrap(async (req, res) => {
+    res.json({ success: true, ...await waitingFor(getPrisma(req), { businessProfileId: await getBusinessProfileId(req) }) });
 }));
 
-// POST /api/business-os/reservations/:id/respond-reschedule — owner responds to customer's reschedule request
-router.post('/reservations/:id/respond-reschedule', requirePermission('reservations.manage'), wrap(async (req, res) => {
+// POST /api/business-os/reservations/:id/propose-reschedule — the business offers other dates
+router.post('/reservations/:id/propose-reschedule', requirePermission(reservationNotices.ANSWER_RIGHTS), wrap(async (req, res) => {
     const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { accept } = req.body;
-    const reservation = await prisma.reservation.findFirst({
-        where: { id: req.params.id, businessProfileId: bpId },
+    const { proposedStartDatetime, proposedEndDatetime, message } = req.body || {};
+    const reservation = await reservationOffers.offer(prisma, {
+        reservationId: req.params.id, businessProfileId: await getBusinessProfileId(req), actorId: req.user.id,
+        start: proposedStartDatetime, end: proposedEndDatetime, message,
     });
-    if (!reservation) return res.status(404).json({ success: false, message: 'Reservation not found.' });
-    if (!reservation.proposedStartDatetime) {
-        return res.status(400).json({ success: false, message: 'No pending reschedule proposal.' });
-    }
-    if (accept) {
-        // Apply the proposed times. A booking paid in Azaman keeps its dates
-        // (PAID_DATES_FIXED), checked under the reservation's row lock.
-        const { assertDatesMovableTx } = require('../services/stayPaymentService');
-        let updated;
-        try {
-            updated = await prisma.$transaction(async (tx) => {
-                await assertDatesMovableTx(tx, reservation.id);
-                return tx.reservation.update({
-                    where: { id: reservation.id },
-                    data: {
-                        startDatetime: reservation.proposedStartDatetime,
-                        endDatetime: reservation.proposedEndDatetime || reservation.endDatetime,
-                        proposedStartDatetime: null,
-                        proposedEndDatetime: null,
-                        counterProposeMessage: null,
-                        counterProposedAt: null,
-                    },
-                });
-            });
-        } catch (err) {
-            if (err && err.code === 'PAID_DATES_FIXED') return res.status(409).json({ success: false, code: err.code, message: err.message });
-            throw err;
-        }
-        res.json({ success: true, reservation: updated, action: 'accepted' });
-    } else {
-        // Reject the proposal
-        const updated = await prisma.reservation.update({
-            where: { id: req.params.id },
-            data: {
-                proposedStartDatetime: null,
-                proposedEndDatetime: null,
-                counterProposeMessage: null,
-                counterProposedAt: null,
-            },
-        });
-        res.json({ success: true, reservation: updated, action: 'rejected' });
-    }
+    await require('../controllers/reservationController').tellOtherDates(req, prisma, reservation);
+    res.json({ success: true, reservation });
+}));
+
+// POST /api/business-os/reservations/:id/respond-reschedule { accept: false } —
+// the business takes its offer back. Saying yes is the guest's.
+router.post('/reservations/:id/respond-reschedule', requirePermission(reservationNotices.ANSWER_RIGHTS), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const where = { reservationId: req.params.id, businessProfileId: await getBusinessProfileId(req) };
+    if (req.body?.accept) await reservationOffers.refuseOwnAnswer(prisma, where);
+    const reservation = await reservationOffers.takeBack(prisma, where);
+    await reservationNotices.offerTakenBack(req.app, reservation.id);
+    res.json({ success: true, reservation, action: 'rejected' });
 }));
 
 // ── Slot Preview ─────────────────────────────────────────────────────────────

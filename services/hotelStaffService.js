@@ -144,9 +144,9 @@ async function takeTask(prisma, { taskId, userId, businessProfileId, now = new D
  * finished my task. Only a task of mine that is under way; the note is added
  * to what the task already says, never in its place.
  */
-async function finishTask(prisma, { taskId, userId, businessProfileId, note, photoUrl, now = new Date() }) {
+async function finishTask(prisma, { taskId, userId, businessProfileId, note, photoUrl, app = null, now = new Date() }) {
     const me = await myEmployee(prisma, { userId, businessProfileId });
-    const id = await finishMine(prisma, me, { taskId, businessProfileId, note, photoUrl, now });
+    const id = await finishMine(prisma, me, { taskId, businessProfileId, note, photoUrl, app, now });
     const fresh = await prisma.hotelHousekeepingTask.findFirst({ where: { id, businessProfileId }, include: { room: { select: ROOM_SELECT } } });
     return taskView(fresh, me);
 }
@@ -161,7 +161,7 @@ async function finishTask(prisma, { taskId, userId, businessProfileId, note, pho
  * as being cleaned. That writes nothing to the task; it only repeats the room
  * step, so anyone on the team with the housekeeping right may do it.
  */
-async function completeTask(prisma, { taskId, userId, businessProfileId, notes, photoProofUrl, now = new Date() }) {
+async function completeTask(prisma, { taskId, userId, businessProfileId, notes, photoProofUrl, app = null, now = new Date() }) {
     const me = await myEmployee(prisma, { userId, businessProfileId });
     const where = { id: String(taskId), businessProfileId };
     const nothingToAdd = !String(notes ?? '').trim() && (photoProofUrl == null || photoProofUrl === '');
@@ -171,12 +171,12 @@ async function completeTask(prisma, { taskId, userId, businessProfileId, notes, 
         await new HotelOpsService(prisma)._freeAfterTask(task, businessProfileId, task.completedAt);
         return task;
     }
-    await finishMine(prisma, me, { taskId, businessProfileId, note: notes, photoUrl: photoProofUrl, now });
+    await finishMine(prisma, me, { taskId, businessProfileId, note: notes, photoUrl: photoProofUrl, app, now });
     return prisma.hotelHousekeepingTask.findFirst({ where });
 }
 
 /** The one way a person finishes their own task, for /done and /complete. Returns its id. */
-async function finishMine(prisma, me, { taskId, businessProfileId, note, photoUrl, now }) {
+async function finishMine(prisma, me, { taskId, businessProfileId, note, photoUrl, app, now }) {
     const words = note == null ? '' : String(note).replace(/\s+/g, ' ').trim();
     if (words.length > MAX_NOTE) throw fail(400, 'NOTE_TOO_LONG', `Keep it under ${MAX_NOTE} characters.`);
     const photo = readPhoto(photoUrl);
@@ -193,7 +193,13 @@ async function finishMine(prisma, me, { taskId, businessProfileId, note, photoUr
     if (done.count === 0) throw fail(409, 'NOT_YOUR_TASK', 'Only a task you have started can be finished here.');
     const { HotelOpsService } = require('./businessOS/hotelOpsService');
     // Only a clean, and only the room's last open one, puts it back on sale.
-    await new HotelOpsService(prisma)._freeAfterTask(task, businessProfileId, now);
+    await new HotelOpsService(prisma)._freeAfterTask(task, businessProfileId, now, { justDone: true });
+    // The guest who asked hears it is done, once: not again when an inspector
+    // sent it back and it was done over.
+    const asked = require('./stayRequestService').guestAskedFor(task);
+    if (app && asked && task.inspectionPassed == null) {
+        await require('./reservationNotices').guestRequestDone(app, task.reservationId, { label: asked });
+    }
     return task.id;
 }
 
