@@ -81,8 +81,11 @@ const assertWithinCeiling = (granted, actor, contextLabel) => {
 // resetting their kiosk PIN act on a person, and the actor's own right was
 // the only check: a manager could suspend another manager, or reset a
 // superior's PIN and clock in as them. Now, unless the actor is the owner or
-// a full-access admin: never yourself, and only someone whose every right
-// the actor also holds (the same ceiling as granting rights).
+// a full-access admin: never yourself, only someone whose every right the
+// actor also holds (the same ceiling as granting rights), and never somebody
+// who manages people themselves: two managers with equal rights could
+// otherwise pause, strip or remove each other.
+const MANAGES_PEOPLE = ['employees.permissions', 'employees.terminate'];
 const assertMayManage = (target, actor, contextLabel) => {
     const actorPerms = Array.isArray(actor && actor.permissions) ? actor.permissions : [];
     if (actorPerms.includes('*')) return;
@@ -97,6 +100,14 @@ const assertMayManage = (target, actor, contextLabel) => {
         throw Object.assign(new Error(`${contextLabel}: this person holds rights you don't (${above.join(', ')}). Ask the owner.`),
             { statusCode: 403, code: 'ABOVE_YOUR_AUTHORITY' });
     }
+    if (normalizePermissions(targetPerms).some((p) => MANAGES_PEOPLE.includes(p))) {
+        throw Object.assign(new Error('Only the owner can change this person.'), { statusCode: 403, code: 'OWNER_ONLY' });
+    }
+};
+
+const refuse = (statusCode, code, message) => Object.assign(new Error(message), { statusCode, code });
+const refuseIfLeft = (row) => {
+    if (row.status === 'TERMINATED') throw refuse(409, 'PERSON_LEFT', 'This person no longer works here. Bring them back first.');
 };
 
 // r26/P0-A — the actor context is REQUIRED for any authority-bearing
@@ -211,6 +222,9 @@ class EmployeeService {
         const existing = await this.prisma.businessEmployee.findUnique({
             where: { businessProfileId_userId: { businessProfileId, userId } },
         });
+        if (existing?.status === 'TERMINATED') {
+            throw refuse(409, 'WORKED_HERE_BEFORE', 'This person worked here before. Bring them back instead.');
+        }
         if (existing) {
             throw new Error('User is already an employee of this business.');
         }
@@ -401,6 +415,8 @@ class EmployeeService {
     }
 
     // ── Remove / Terminate Employee ────────────────────────────────────────
+    // Why they left is kept in the record of who did what, not written over
+    // the notes managers keep about the person. A kiosk PIN ends with the job.
     async terminateEmployee(employeeId, businessProfileId, reason, { actor = null } = {}) {
         if (!businessProfileId) throw new Error('Business context required.');
         const existing = await this.prisma.businessEmployee.findFirst({
@@ -415,7 +431,7 @@ class EmployeeService {
             data: {
                 status: 'TERMINATED',
                 terminationDate: new Date(),
-                notes: reason ? `Terminated: ${reason}` : undefined,
+                pinCode: null,
             },
             omit: answerOmit(actor),
         });
@@ -442,6 +458,39 @@ class EmployeeService {
                 terminationDate: null,
             },
             omit: answerOmit(actor),
+        });
+    }
+
+    // ── Bring back somebody who left ───────────────────────────────────────
+    // With a role again (and rights, when they differ from the role's own),
+    // under the same ceiling as adding somebody. Their pay, hours and first
+    // day are kept; their old kiosk PIN is not.
+    async returnEmployee(employeeId, businessProfileId, { role, permissions } = {}, { actor } = {}) {
+        if (!businessProfileId) throw new Error('Business context required.');
+        if (!role || typeof role !== 'string') throw refuse(400, 'ROLE_REQUIRED', 'Choose what they will do.');
+        assertAssignableRole(role);
+        requireActor(actor, 'Bringing this person back');
+        if (permissions !== undefined && permissions !== null && !Array.isArray(permissions)) throw new Error('Permissions must be an array.');
+        const granted = normalizePermissions(permissions || ROLE_PERMISSIONS[role] || ROLE_PERMISSIONS.STAFF);
+        if (granted.includes('*')) throw new Error("Wildcard ('*') is reserved for business owners and admins — it cannot be granted to an employee. Refusing.");
+        const unknown = granted.filter((p) => !ALL_PERMISSION_KEYS.includes(p));
+        if (unknown.length > 0) throw new Error(`Unknown permission key(s): ${unknown.join(', ')}. Grants must use the canonical catalog.`);
+        assertWithinCeiling(granted, actor, 'Bringing this person back');
+
+        const existing = await this.prisma.businessEmployee.findFirst({
+            where: { id: employeeId, businessProfileId },
+            select: { id: true, userId: true, permissions: true, status: true },
+        });
+        if (!existing) throw new Error('Employee not found.');
+        if (existing.status !== 'TERMINATED') throw refuse(409, 'STILL_HERE', 'This person is already on your team.');
+        // Whom they may bring back: somebody they could have managed.
+        assertMayManage(existing, actor, 'Bringing this person back');
+
+        return this.prisma.businessEmployee.update({
+            where: { id: existing.id },
+            data: { status: 'ACTIVE', terminationDate: null, role, permissions: granted, pinCode: null },
+            omit: employeeOmit(actor.permissions),
+            include: { user: { select: { id: true, username: true, email: true } } },
         });
     }
 
@@ -486,9 +535,10 @@ class EmployeeService {
 
         const existing = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
-            select: { id: true, userId: true, permissions: true },
+            select: { id: true, userId: true, permissions: true, status: true },
         });
         if (!existing) throw new Error('Employee not found.');
+        refuseIfLeft(existing);
         // Whose role: only someone the actor may manage (never themselves,
         // never someone holding a right the actor lacks), as for editing,
         // suspending or terminating. Without it a manager could reseed a
@@ -529,9 +579,10 @@ class EmployeeService {
 
         const existing = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
-            select: { id: true, userId: true, permissions: true },
+            select: { id: true, userId: true, permissions: true, status: true },
         });
         if (!existing) throw new Error('Employee not found.');
+        refuseIfLeft(existing);
         // The target's CURRENT grants (authoritative stored set, normalized).
         const currentSet = new Set(normalizePermissions(existing.permissions || []));
 
@@ -608,9 +659,10 @@ class EmployeeService {
         }
         const existing = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
-            select: { id: true, userId: true, permissions: true },
+            select: { id: true, userId: true, permissions: true, status: true },
         });
         if (!existing) throw new Error('Employee not found.');
+        refuseIfLeft(existing);
         if (actor) assertMayManage(existing, actor, status === 'SUSPENDED' ? 'Suspending this employee' : 'Reactivating this employee');
         return this.prisma.businessEmployee.update({
             where: { id: existing.id },
@@ -664,7 +716,7 @@ class EmployeeService {
 
         const avgRating = feedbacks.length > 0
             ? feedbacks.reduce((sum, f) => sum + f.rating, 0) / feedbacks.length
-            : 5.0;
+            : null; // nobody has rated them yet
 
         const totalEarned = payroll.reduce((sum, p) => sum + parseFloat(p.netAmount), 0);
 
@@ -678,7 +730,7 @@ class EmployeeService {
 
         return {
             totalShifts: shifts,
-            avgRating: Math.round(avgRating * 100) / 100,
+            avgRating: avgRating === null ? null : Math.round(avgRating * 100) / 100,
             feedbackCount: feedbacks.length,
             totalEarned,
             recentPayroll: payroll,
@@ -789,6 +841,7 @@ class EmployeeService {
                 businessProfileId: employee.businessProfileId,
                 startTime: { gte: now },
                 status: 'SCHEDULED',
+                employee: { status: { not: 'TERMINATED' } },
             },
             orderBy: { startTime: 'asc' },
             include: {
@@ -874,4 +927,4 @@ class EmployeeService {
     }
 }
 
-module.exports = { EmployeeService, ROLE_PERMISSIONS, assertMayManage };
+module.exports = { EmployeeService, ROLE_PERMISSIONS, assertMayManage, refuse };

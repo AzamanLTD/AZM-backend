@@ -18,7 +18,11 @@ function getPrisma(req) { return req.app.get('prisma'); }
 function wrap(handler) {
     return async (req, res) => {
         try { await handler(req, res); }
-        catch (err) { res.status(err.statusCode || 400).json({ success: false, message: err.message }); }
+        catch (err) {
+            res.status(err.statusCode || 400).json({
+                success: false, ...(err.statusCode && typeof err.code === 'string' ? { code: err.code } : {}), message: err.message,
+            });
+        }
     };
 }
 
@@ -74,25 +78,28 @@ router.post('/kiosk/pin-auth', kioskPinLimiter, wrap(async (req, res) => {
         select: { id: true, pinCode: true, userId: true, role: true, title: true, department: true },
     });
 
-    for (const employee of employees) {
-        if (await bcrypt.compare(String(pinCode), employee.pinCode)) {
-            const token = signCapability({ employeeId: employee.id, userId: employee.userId, businessProfileId, locationId });
-            return res.json({
-                success: true,
-                token,
-                expiresInSeconds: 300,
-                employee: { id: employee.id, userId: employee.userId, role: employee.role, title: employee.title, department: employee.department },
-                scope: KIOSK_SCOPE,
-                businessProfileId,
-                locationId: locationId || null,
-            });
-        }
+    // Every PIN is compared: two people may still share one from before a PIN
+    // in use was refused, and hours must not land on whoever is found first.
+    const answers = await Promise.all(employees.map((employee) => bcrypt.compare(String(pinCode), employee.pinCode)));
+    const [employee, second] = employees.filter((_, i) => answers[i]);
+    if (!employee) return res.status(401).json({ success: false, message: 'Invalid PIN' });
+    if (second) {
+        return res.status(409).json({ success: false, code: 'PIN_SHARED', message: 'Ask a manager for a new PIN. This one cannot be used any more.' });
     }
 
-    return res.status(401).json({ success: false, message: 'Invalid PIN' });
+    const token = signCapability({ employeeId: employee.id, userId: employee.userId, businessProfileId, locationId });
+    return res.json({
+        success: true,
+        token,
+        expiresInSeconds: 300,
+        employee: { id: employee.id, userId: employee.userId, role: employee.role, title: employee.title, department: employee.department },
+        scope: KIOSK_SCOPE,
+        businessProfileId,
+        locationId: locationId || null,
+    });
 }));
 
-async function handleClock(req, res, method) {
+async function handleClock(req, res, method, options) {
     const capability = verifyCapability(req.headers['x-kiosk-token']);
     const employeeId = req.body.employeeId ? String(req.body.employeeId) : capability.employeeId;
     if (employeeId !== String(capability.employeeId)) return res.status(403).json({ success: false, message: 'Kiosk employee mismatch.' });
@@ -112,11 +119,11 @@ async function handleClock(req, res, method) {
         userId: capability.userId,
         isAdmin: false,
         isBusinessOwner: false,
-    }, () => new ShiftService(prisma)[method](req.body.shiftId));
+    }, () => new ShiftService(prisma)[method](req.body.shiftId, options));
     res.json({ success: true, ...result });
 }
 
-router.post('/kiosk/clock-in', wrap((req, res) => handleClock(req, res, 'clockIn')));
+router.post('/kiosk/clock-in', wrap((req, res) => handleClock(req, res, 'clockIn', { oneAtATime: true })));
 router.post('/kiosk/clock-out', wrap((req, res) => handleClock(req, res, 'clockOut')));
 
 module.exports = router;

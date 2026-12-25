@@ -4,7 +4,14 @@
 // Time-Off Request Service — sick, vacation, personal, emergency, unpaid.
 // =============================================================================
 
+const { TimeOffType } = require('@prisma/client');
 const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT } = require('./employeeFields');
+
+const refuse = (statusCode, code, message) => Object.assign(new Error(message), { statusCode, code });
+const startOfDay = (at) => { const d = new Date(at); d.setUTCHours(0, 0, 0, 0); return d; };
+// Time off is whole days: the last day is off until midnight (Ghana is UTC).
+const endOfDay = (at) => { const d = new Date(at); d.setUTCHours(23, 59, 59, 999); return d; };
+const REASON_MAX = 500; // TimeOffRequest.reason VarChar(500)
 
 class TimeOffService {
     constructor(prisma) {
@@ -20,17 +27,60 @@ class TimeOffService {
             throw new Error('Employee does not belong to this business.');
         }
 
+        const [from, to] = [startDate, endDate].map((value) => (value === undefined || value === null || value === '' ? new Date(NaN) : new Date(value)));
+        if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) throw refuse(400, 'INVALID_DATES', 'Choose the first and the last day.');
+        if (to < from) throw refuse(400, 'INVALID_DATES', 'The last day must not be before the first day.');
+        if (!Object.values(TimeOffType).includes(type)) throw refuse(400, 'INVALID_TYPE', 'Choose what kind of time off it is.');
+        if (reason !== undefined && reason !== null && (typeof reason !== 'string' || reason.length > REASON_MAX)) {
+            throw refuse(400, 'INVALID_REASON', `Keep the reason under ${REASON_MAX} characters.`);
+        }
+        const same = await this.prisma.timeOffRequest.findFirst({
+            where: {
+                businessProfileId, employeeId, status: { in: ['PENDING', 'APPROVED'] },
+                startDate: { lte: endOfDay(to) }, endDate: { gte: startOfDay(from) },
+            },
+            select: { status: true },
+        });
+        if (same) {
+            throw refuse(409, 'TIME_OFF_OVERLAP', same.status === 'APPROVED'
+                ? 'Some of these days are already off.' : 'Some of these days are already asked for.');
+        }
+
         return this.prisma.timeOffRequest.create({
             data: {
                 businessProfileId,
                 employeeId,
                 userId: employee.userId,
                 type,
-                startDate: new Date(startDate),
-                endDate: new Date(endDate),
+                startDate: from,
+                endDate: to,
                 reason,
             },
         });
+    }
+
+    /** How many shifts are planned for somebody in the days of this request. */
+    async shiftsDuring({ businessProfileId, employeeId, startDate, endDate }) {
+        return this.prisma.shift.count({
+            where: { businessProfileId, employeeId, status: 'SCHEDULED', startTime: { lte: endOfDay(endDate) }, endTime: { gt: startOfDay(startDate) } },
+        });
+    }
+
+    /** The person takes back their own request: a waiting one, or approved days that have not begun. */
+    async withdrawTimeOff(requestId, { userId, businessProfileId = null, now = new Date() }) {
+        const mine = { id: String(requestId), userId, ...(businessProfileId ? { businessProfileId } : {}) };
+        const request = await this.prisma.timeOffRequest.findFirst({ where: mine });
+        if (!request) throw refuse(404, 'TIME_OFF_NOT_FOUND', 'Time-off request not found.');
+        if (request.status === 'CANCELLED') return request;
+        const done = await this.prisma.timeOffRequest.updateMany({
+            where: { ...mine, OR: [{ status: 'PENDING' }, { status: 'APPROVED', startDate: { gt: now } }] },
+            data: { status: 'CANCELLED' },
+        });
+        const after = await this.prisma.timeOffRequest.findFirst({ where: mine });
+        if (done.count !== 1 && after?.status !== 'CANCELLED') {
+            throw refuse(409, 'TIME_OFF_CLOSED', after?.status === 'APPROVED' ? 'These days have already begun.' : 'This request has already been answered.');
+        }
+        return after;
     }
 
     async _resolveApprovalScope(approverId, request) {

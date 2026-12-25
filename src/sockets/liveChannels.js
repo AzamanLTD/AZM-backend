@@ -71,6 +71,8 @@ const EVENTS = Object.freeze({
     // A table booking or the app waitlist changed (2026-12-08): to the
     // kitchen rooms, where the counter and waiters listen.
     TABLE_BOOKING_UPDATED: 'table_booking_updated',
+    // What a member of staff may do here changed, or their job ended.
+    WORK_ACCESS_CHANGED: 'work_access_changed',
 });
 
 // restaurant.floor.serve: a waiter's phone follows the kitchen, its tabs and
@@ -80,6 +82,8 @@ const TAB_RIGHTS = ['restaurant.dinein.manage', 'restaurant.kitchen.view', 'rest
 const TABLE_RIGHTS = ['restaurant.dinein.manage', 'restaurant.tables.manage', 'restaurant.floor.serve'];
 const TRIP_RIGHTS = ['transit.trips.view', 'transit.trips.manage'];
 const ORDER_RIGHTS = ['orders.view', 'orders.manage'];
+const BOARD_RIGHTS = ['restaurant.kitchen.view', 'restaurant.dinein.manage'];
+const MENU_RIGHTS = ['restaurant.menu.view'];
 
 const safeEmit = (target, event, payload) => {
     try {
@@ -308,7 +312,7 @@ function registerBoardHandlers(socket, prisma, userId) {
         try {
             const staff = await staffContext(prisma, userId, id);
             if (staff?.businessProfileId !== id || !holdsAny(staff.permissions,
-                ['restaurant.kitchen.view', 'restaurant.dinein.manage'])) return reply(deny('FORBIDDEN'));
+                BOARD_RIGHTS)) return reply(deny('FORBIDDEN'));
             if (require('../../config/accessFlags').outletScopingEnabled()) {
                 const scope = await require('../../services/access/outletScope').resolveOutletScope(prisma, {
                     userId, businessProfileId: id, isOwner: staff.isOwner,
@@ -398,7 +402,7 @@ function registerMenuHandlers(socket, { prisma, userId }) {
         try {
             const staff = await staffContext(prisma, userId, id);
             if (current !== request || socket.connected === false) return reply(deny('SUPERSEDED'));
-            if (staff?.businessProfileId !== id || !holdsAny(staff.permissions, ['restaurant.menu.view'])) {
+            if (staff?.businessProfileId !== id || !holdsAny(staff.permissions, MENU_RIGHTS)) {
                 return reply(deny('FORBIDDEN'));
             }
             socket.join(ROOMS.menu(id));
@@ -411,6 +415,72 @@ function registerMenuHandlers(socket, { prisma, userId }) {
     socket.on('leave_business_menu', (data) => {
         if (current && data?.businessProfileId === current.id) clear();
     });
+}
+
+// ── After a person's access changed ──────────────────────────────────────────
+// Rights are checked on joining, so a phone that was already in a room went on
+// receiving after its person was paused, removed or lost a right.
+
+/** May this person stay in `room` with the rights they now hold at this business? */
+async function mayStayIn(prisma, room, { userId, businessProfileId, permissions }) {
+    const biz = businessProfileId;
+    if (room === ROOMS.businessOrders(biz)) return holdsAny(permissions, ORDER_RIGHTS);
+    if (room === ROOMS.businessKitchen(biz) || room.startsWith(`biz_${biz}_loc_`)) return holdsAny(permissions, KITCHEN_RIGHTS);
+    if (room === boardRoom(biz)) return holdsAny(permissions, BOARD_RIGHTS);
+    if (room === ROOMS.menu(biz)) return holdsAny(permissions, MENU_RIGHTS);
+    if (room.startsWith(ROOMS.tab(''))) {
+        const tab = await prisma.dineInTab.findUnique({
+            where: { id: room.slice(ROOMS.tab('').length) },
+            select: { id: true, businessProfileId: true, customerId: true },
+        });
+        if (!tab || tab.businessProfileId !== biz || holdsAny(permissions, TAB_RIGHTS) || tab.customerId === userId) return true;
+        const { isActiveGuest } = require('../../services/sharedBillService');
+        return Boolean(await isActiveGuest(prisma, tab.id, userId));
+    }
+    if (room.startsWith(ROOMS.table(''))) {
+        const table = await prisma.businessTable.findUnique({
+            where: { id: room.slice(ROOMS.table('').length) },
+            select: { location: { select: { businessProfileId: true } } },
+        });
+        return table?.location?.businessProfileId !== biz || holdsAny(permissions, TABLE_RIGHTS);
+    }
+    if (room.startsWith(ROOMS.trip(''))) {
+        const tripId = room.slice(ROOMS.trip('').length);
+        const trip = await prisma.transitTrip.findUnique({ where: { id: tripId }, select: { businessProfileId: true } });
+        if (trip?.businessProfileId !== biz || holdsAny(permissions, TRIP_RIGHTS)) return true;
+        return Boolean(await prisma.transitBooking.findFirst({ where: { tripId, customerId: userId }, select: { id: true } }));
+    }
+    return true; // their own room, another business, a chat
+}
+
+/**
+ * Takes a person's open phones out of the rooms of one business they may no
+ * longer be in, and tells those phones to read their work again. Call after
+ * the commit. If it cannot be checked the connections are closed: the phone
+ * connects again and every join is checked.
+ */
+async function leaveLostRooms(prisma, { userId, businessProfileId }) {
+    if (!io) return 0;
+    let left = 0;
+    try {
+        const sockets = await io.in(ROOMS.user(userId)).fetchSockets();
+        if (sockets.length) {
+            const { resolvePermissions } = require('../../middleware/requirePermission');
+            const permissions = await resolvePermissions(prisma, userId, businessProfileId);
+            const known = new Map();
+            for (const socket of sockets) {
+                for (const room of [...socket.rooms]) {
+                    if (!known.has(room)) known.set(room, await mayStayIn(prisma, room, { userId, businessProfileId, permissions }));
+                    if (!known.get(room)) { socket.leave(room); left += 1; }
+                }
+            }
+        }
+    } catch (err) {
+        logger.warn({ err, userId }, '[liveChannels] could not check rooms after a change of access; closing connections');
+        try { io.in(ROOMS.user(userId)).disconnectSockets(true); } catch (e) { logger.error({ err: e }, '[liveChannels] could not close connections'); }
+    }
+    emitUser(userId, EVENTS.WORK_ACCESS_CHANGED, { businessProfileId });
+    return left;
 }
 
 function registerLiveChannelHandlers(socket, { prisma, userId }) {
@@ -459,5 +529,6 @@ module.exports = {
     emitBusinessOrder,
     emitToRooms,
     registerLiveChannelHandlers,
+    leaveLostRooms,
     _internal: { authorizeKitchen, authorizeTab, authorizeTable, authorizeTrip, authorizeBusinessOrders, kitchenRooms },
 };

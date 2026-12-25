@@ -24,6 +24,10 @@ const EMPLOYEE_PEER_SELECT = {
     user: { select: { id: true, username: true } },
 };
 
+// The name shown for a person, in records and notices.
+const NAME_SELECT = { username: true, displayName: true };
+const nameOf = (user) => user?.displayName?.trim() || user?.username || 'Somebody';
+
 // Pay columns: sent only to holders of a payroll right (the export's rule).
 const EMPLOYEE_PAY_FIELDS = [
     'payrollType', 'salaryAmount', 'hourlyRate', 'paymentPreference', 'accruedWages', 'withdrawnEarly', 'ewaEligible',
@@ -53,6 +57,8 @@ const employeeOmit = (permissions) => ({
 const answerOmit = (actor) => (actor ? employeeOmit(actor.permissions) : OWN_EMPLOYEE_OMIT);
 
 module.exports = {
+    NAME_SELECT,
+    nameOf,
     EMPLOYEE_PEER_SELECT,
     EMPLOYEE_PAY_FIELDS,
     OWN_EMPLOYEE_OMIT,
