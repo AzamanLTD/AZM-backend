@@ -18,7 +18,7 @@ const notificationChoices = require('../services/notificationChoices');
 const privacyController = require('../controllers/privacyController');
 const authMiddleware = require('../middleware/authMiddleware.js');
 const avatarUpload = require('../middleware/avatarUploadMiddleware.js');
-const { strictLimiter } = require('../middleware/rateLimitMiddleware');
+const { discoverLimiter } = require('../middleware/rateLimitMiddleware');
 
 const protect = authMiddleware.protect;
 
@@ -27,7 +27,7 @@ const protect = authMiddleware.protect;
 // toggle discoverability. All require auth; discovery is strictly limited
 // because it accepts a batch of phone-number hashes.
 router.get('/lookup/:azamanId', protect, identityController.lookup);
-router.post('/discover', protect, strictLimiter, identityController.discover);
+router.post('/discover', protect, discoverLimiter, identityController.discover);
 router.put('/discoverable', protect, identityController.setDiscoverable);
 
 // ─── PROFILE ─────────────────────────────────────────────────────────────────

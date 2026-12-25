@@ -1,6 +1,6 @@
 const logger = require('../src/config/logger');
 const { shareLink } = require('../src/config/shareLinks');
-const { IdentityService } = require('../services/identity/identity.service');
+const { IdentityService, IdentityError } = require('../services/identity/identity.service');
 const { teamBadgesFor } = require('../services/teamBadgeService');
 const { inviteCodeOf } = require('../services/onboarding/referralService');
  
@@ -16,7 +16,7 @@ exports.syncContacts = async (req, res) => {
         if (!Array.isArray(hashedPhones) || hashedPhones.length === 0) {
             return res.status(400).json({ success: false, message: 'hashedPhones array required' });
         }
-        const visible = await new IdentityService(prisma).findVisibleByHashes(req.user.id, hashedPhones);
+        const visible = await new IdentityService(prisma).findVisibleByHashes(req.user.id, [...new Set(hashedPhones.map(String))]);
         const badges = await teamBadgesFor(prisma, visible.map(({ user }) => user.id));
         const matches = visible.map(({ user }) => ({
             id: user.id, azamanId: user.azamanId, username: user.username, profilePictureUrl: user.profilePictureUrl,
@@ -24,6 +24,7 @@ exports.syncContacts = async (req, res) => {
         }));
         res.json({ success: true, matches });
     } catch (err) {
+        if (err instanceof IdentityError) return res.status(err.httpStatus).json({ success: false, message: err.message, errorCode: err.code });
         logger.error({ err: err }, '[syncContacts]');
         res.status(500).json({ success: false, message: 'Sync failed' });
     }

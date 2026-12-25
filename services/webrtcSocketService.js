@@ -22,6 +22,7 @@
 
 const logger = require('../src/config/logger');
 const userBlocks = require('./userBlockService');
+const { areFriends } = require('./identity/knownPerson');
 
 class WebRTCSocketService {
   constructor(io, prisma) {
@@ -42,11 +43,18 @@ class WebRTCSocketService {
     // ── 1. CALL INITIATE — caller starts a call ──────────────────────────
     socket.on('webrtc_call_initiate', async (data) => {
       try {
-        const { calleeId, type } = data;
-        if (!calleeId || !type) return;
+        const { type } = data || {};
+        const calleeId = Number(data?.calleeId);
+        if (!Number.isInteger(calleeId) || calleeId <= 0 || calleeId === userId || typeof type !== 'string') return;
 
         // Before the busy check, which would say what the other person is doing.
         if (await userBlocks.isBlockedBetween(this.prisma, userId, calleeId)) {
+          socket.emit('webrtc_call_error', userBlocks.socketRefusal());
+          return;
+        }
+        // Only friends ring each other. The same words as a block, so that
+        // neither says which it was.
+        if (!(await areFriends(this.prisma, userId, calleeId))) {
           socket.emit('webrtc_call_error', userBlocks.socketRefusal());
           return;
         }

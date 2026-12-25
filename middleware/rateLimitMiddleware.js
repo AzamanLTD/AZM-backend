@@ -464,6 +464,17 @@ const linkPreviewOpts = _opts({
 });
 const linkPreviewLimiter = _countOnce('linkPreview', _failSafe('Link preview', _tier('linkPreview', rateLimit(linkPreviewOpts)), linkPreviewOpts));
 
+// ── PEOPLE BY PHONE NUMBER: 3 requests per minute per person ─────────────────
+// How many numbers a day is services/dailyAllowance.js.
+const discoverOpts = _opts({
+    windowMs: 60_000,
+    max: 3,
+    prefix: 'rl:discover:',
+    keyGenerator: _personKey,
+    message: 'You have just looked for people. Please wait a minute.',
+});
+const discoverLimiter = _countOnce('discover', _failSafe('People by phone', _tier('discover', rateLimit(discoverOpts)), discoverOpts));
+
 // ── RIDE SEAT HOLDS: 20 per 10 minutes per person ─────────────────────────────
 // A seat hold keeps seats from everyone else for a few minutes, so holding
 // is bounded per person (a passenger picking seats needs a handful). FAIL-SAFE
@@ -558,6 +569,7 @@ module.exports = {
     strictLimiter,
     e2eeBundleLimiter,
     linkPreviewLimiter,
+    discoverLimiter,
     seatHoldLimiter,
     counterHoldAgentLimiter,
     counterHoldPassengerLimiter,
