@@ -8,8 +8,9 @@
 // =============================================================================
 'use strict';
 
+const { Prisma } = require('@prisma/client');
 const logger = require('../src/config/logger');
-const { openStateAt } = require('./openStateService');
+const { openStateAt, cleanWeek } = require('./openStateService');
 const { isPresenceEnabled } = require('./presence/presenceFlag');
 const { isTesting, withTestingTruth } = require('./testingBusiness');
 
@@ -68,8 +69,8 @@ const createLocation = async (prisma, { businessProfileId, label, address, city,
       latitude: lat,
       longitude: lng,
       phoneNumber: phoneNumber ? String(phoneNumber).slice(0, 20) : null,
-      operatingHours: operatingHours || null,
-      galleryUrls: cleanGallery.length ? cleanGallery : null,
+      operatingHours: cleanWeek(operatingHours) ?? undefined,
+      galleryUrls: cleanGallery.length ? cleanGallery : undefined,
       isPrimary: !!isPrimary,
     }});
   });
@@ -169,6 +170,7 @@ const updateLocation = async (prisma, { businessProfileId, locationId, updates }
         : null;
       continue;
     }
+    if (key === 'operatingHours') { data.operatingHours = cleanWeek(value) ?? Prisma.DbNull; continue; }
     if (key === 'label' && isBlank(value)) throw new Error('Give this branch a name.');
     if (key === 'address' && isBlank(value)) throw new Error('Give the address of this branch.');
     data[key] = value;
@@ -205,6 +207,12 @@ const createTable = async (prisma, { businessProfileId, locationId, label }) => 
   if (!loc) throw new Error('Location not found or not owned by this business.');
   const cleanLabel = String(label || "").trim().slice(0, 50);
   if (!cleanLabel) throw new Error("Table label is required.");
+  // A table that was taken away keeps its row (old orders point at it), so the
+  // same name brings that one back, with the code already printed for it.
+  const back = await prisma.businessTable.updateMany({ where: { locationId, label: cleanLabel, isActive: false }, data: { isActive: true } });
+  if (back.count === 1) {
+    return prisma.businessTable.findUnique({ where: { locationId_label: { locationId, label: cleanLabel } }, omit: TABLE_TOKEN_OMIT });
+  }
   // @@unique([locationId, label]) enforces no duplicates at DB level.
   // Catch P2002 in the controller and return a clear 409 message.
   return prisma.businessTable.create({ data: { locationId, label: cleanLabel }, omit: TABLE_TOKEN_OMIT });

@@ -3,12 +3,35 @@
 // What a map pin needs from GET /api/business/search/nearby: the picture,
 // whether the branch is open now, and whether it has Azaman Presence.
 
-const { openStateAt } = require('../services/openStateService');
+const { openStateAt, cleanWeek, cleanSpecialDay } = require('../services/openStateService');
 const { searchNearby } = require('../services/businessLocationService');
 
 const hours = { mon: '8:00-22:00', tue: '20:00-02:00', wed: '08:00-17:00' };
 // 21 Dec 2026 is a Monday. Accra is UTC+0.
 const at = (day, time) => new Date(`2026-12-${day}T${time}:00.000Z`);
+
+describe('hours a branch may keep', () => {
+  test('a week keeps the seven days and nothing else, written one way', () => {
+    expect(cleanWeek({ mon: '8:00-22:00', tue: 'Closed', wed: '00:00-24:00', thu: null, holiday: 'yes' }))
+      .toEqual({ mon: '08:00-22:00', tue: 'closed', wed: '00:00-24:00' });
+    expect(cleanWeek(null)).toBeNull();
+    expect(cleanWeek({})).toBeNull();
+  });
+
+  test.each([['late'], ['08:00'], ['09:00-09:00'], ['24:00-08:00'], ['08:00-24:30'], [8]])('refuses %s', (mon) => {
+    expect(() => cleanWeek({ mon })).toThrow(expect.objectContaining({ status: 400, code: 'HOURS_NOT_CLEAR' }));
+  });
+
+  test('a special day is closed, or has both times', () => {
+    expect(cleanSpecialDay({ date: '2027-03-06', isClosed: true, openTime: '08:00' }))
+      .toEqual({ date: new Date('2027-03-06T00:00:00.000Z'), isClosed: true, openTime: null, closeTime: null });
+    expect(cleanSpecialDay({ date: '2027-03-06', openTime: '9:00', closeTime: '13:00' }))
+      .toMatchObject({ isClosed: false, openTime: '09:00', closeTime: '13:00' });
+    for (const wrong of [{}, { date: 'soon', isClosed: true }, { date: '2027-02-30', isClosed: true }, { date: '2027-03-06' }, { date: '2027-03-06', openTime: '09:00' }]) {
+      expect(() => cleanSpecialDay(wrong)).toThrow(expect.objectContaining({ code: 'HOURS_NOT_CLEAR' }));
+    }
+  });
+});
 
 describe('openStateAt', () => {
   test.each([
@@ -21,6 +44,16 @@ describe('openStateAt', () => {
     ['a day with no hours', '24', '12:00', 'unknown'],
   ])('%s', (_, day, time, state) => {
     expect(openStateAt({ operatingHours: hours }, at(day, time))).toBe(state);
+  });
+
+  test('a day written as closed is closed, and the late hours of the day before still count', () => {
+    const operatingHours = { sun: '20:00-02:00', mon: 'closed' };
+    expect(openStateAt({ operatingHours }, at('21', '01:00'))).toBe('open');
+    expect(openStateAt({ operatingHours }, at('21', '12:00'))).toBe('closed');
+  });
+
+  test('a whole day is 00:00-24:00', () => {
+    expect(openStateAt({ operatingHours: { mon: '00:00-24:00' } }, at('21', '23:59'))).toBe('open');
   });
 
   test('hours that are missing or unreadable are unknown', () => {

@@ -2846,19 +2846,19 @@ router.post('/locations/:locationId/hours-exceptions', requirePermission('locati
         where: { id: req.params.locationId, businessProfileId: bpId },
     });
     if (!loc) return res.status(404).json({ success: false, message: 'Location not found.' });
-    const { date, isClosed, openTime, closeTime, note } = req.body;
-    if (!date) return res.status(400).json({ success: false, message: 'date is required.' });
+    let day;
+    try {
+        day = require('../services/openStateService').cleanSpecialDay(req.body || {});
+    } catch (err) {
+        if (err.code !== 'HOURS_NOT_CLEAR') throw err;
+        return res.status(400).json({ success: false, code: err.code, message: err.message });
+    }
+    const { date, ...hours } = day;
+    const note = typeof req.body.note === 'string' && req.body.note.trim() ? req.body.note.trim().slice(0, 200) : null;
     const exception = await prisma.businessLocationHoursException.upsert({
-        where: { locationId_date: { locationId: req.params.locationId, date: new Date(date) } },
-        update: { isClosed: !!isClosed, openTime, closeTime, note },
-        create: {
-            locationId: req.params.locationId,
-            date: new Date(date),
-            isClosed: !!isClosed,
-            openTime,
-            closeTime,
-            note,
-        },
+        where: { locationId_date: { locationId: loc.id, date } },
+        update: { ...hours, note },
+        create: { locationId: loc.id, date, ...hours, note },
     });
     res.json({ success: true, exception });
 }));

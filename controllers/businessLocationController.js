@@ -31,7 +31,7 @@ const _ownedProfile = async (prisma, user, anyOf = ['locations.manage']) => {
 
 const _err = (res, err) => {
   const status = err.status || (err.message?.includes("not found") ? 404 : 400);
-  return res.status(status).json({ success: false, message: err.message });
+  return res.status(status).json({ success: false, ...(typeof err.code === 'string' && err.status ? { code: err.code } : {}), message: err.message });
 };
 
 // POST /api/business/locations
