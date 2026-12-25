@@ -8,8 +8,9 @@ function numeric(value) {
 }
 
 // Known dine-in tab lifecycle states: OPEN -> FINALIZED -> CLOSED (paid in
-// Azaman) or PAID (in cash or directly to the business). CANCELLED is terminal. Included with zero defaults so the admin projection always
-// exposes the full lifecycle shape, not only states that currently exist.
+// Azaman) or PAID (in cash or directly to the business). CANCELLED is terminal.
+// Included with zero defaults so the admin projection always exposes the full
+// lifecycle shape, not only states that currently exist.
 const KNOWN_STATUSES = ['OPEN', 'FINALIZED', 'CLOSED', 'PAID', 'CANCELLED'];
 const PAID_STATUSES = { in: ['CLOSED', 'PAID'] };
 

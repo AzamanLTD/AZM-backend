@@ -173,9 +173,11 @@ describe('PosOrderService — what a cedi cash sale cannot carry', () => {
     });
 
     test.each([
-        ['variants', { variants: { Size: 'Large' } }],
+        // A choice named by its group is priced (eat-kitchen-tickets.pg.test.js);
+        // these say no group, so nobody can price them.
+        ['variants without a group', { variants: ['Large'] }],
         ['a variant', { variant: 'Large' }],
-        ['a selection', { selection: { Size: 'Large' } }],
+        ['a selection without a group', { selection: 'Large' }],
         ['modifiers', { modifiers: ['Extra Sauce'] }],
         ['options', { options: [{ name: 'Extra Sauce' }] }],
     ])('a line that selects %s is refused and names the product', async (_label, option) => {
@@ -351,8 +353,9 @@ describe('PosOrderService settlement internals', () => {
         expect(priced.items[0].lineTotalGhs.toFixed(2)).toBe('60.00');
         expect(tx.businessProduct.findFirst).toHaveBeenCalledWith({
             where: { id: 'prod-1', businessProfileId: 'biz-1', isActive: true, isAvailable: true, locationId: null },
-            select: { id: true, name: true, stockQty: true },
+            select: expect.objectContaining({ id: true, name: true, stockQty: true, variants: true, modifierGroups: true }),
         });
+        expect(tx.businessProduct.findFirst.mock.calls[0][0].select).not.toHaveProperty('priceUsdc');
         // The cedi price is asked of the resolver's eligibility rule, once, for
         // the whole cart.
         expect(tx.businessPrice.findMany).toHaveBeenCalledTimes(1);

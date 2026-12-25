@@ -417,11 +417,16 @@ describe('USDC charging paths refuse a product with no USDC price', () => {
         expect(created[0]).toMatchObject({ unitPriceGhs: '25.00', lineTotalGhs: '50.00' });
     });
 
-    test('a cedi tab still refuses an option that carries a cedi price of its own', async () => {
-        const product = { ...cediOnly, variants: [{ name: 'Large', priceDelta: 0, priceDeltaGhs: '5.00' }, { name: 'Small', priceDelta: 0 }] };
+    test('a cedi tab sells an option at its own cedi price, and refuses one that has none', async () => {
+        const product = { ...cediOnly, variants: [{ name: 'Large', priceDelta: 0, priceDeltaGhs: '5.00' }, { name: 'Small', priceDelta: 0 }, { name: 'Tray', priceDelta: 3 }] };
         const { prisma } = tabPrisma(tab('GHS'), product, confirmed);
-        await expect(dineIn.addCustomerItem(prisma, { tabId: 't1', customerId: 77, productId: 'p1', quantity: 1, selection: { Size: 'Large' } }))
+        await expect(dineIn.addCustomerItem(prisma, { tabId: 't1', customerId: 77, productId: 'p1', quantity: 1, selection: { Size: 'Tray' } }))
             .rejects.toMatchObject({ code: 'GHS_OPTION_PRICE_UNAVAILABLE' });
+        // It used to be refused at a table while a pickup of the same dish sold it.
+        const { prisma: p1, created: sold } = tabPrisma(tab('GHS'), product, confirmed);
+        await dineIn.addCustomerItem(p1, { tabId: 't1', customerId: 77, productId: 'p1', quantity: 1, selection: { Size: 'Large' } });
+        expect(sold).toHaveLength(1);
+        expect(String(sold[0].unitPriceGhs)).toMatch(/^30(\.00)?$/);
         const { prisma: p2, created } = tabPrisma(tab('GHS'), product, confirmed);
         await dineIn.addCustomerItem(p2, { tabId: 't1', customerId: 77, productId: 'p1', quantity: 1, selection: { Size: 'Small' } });
         expect(created).toHaveLength(1);

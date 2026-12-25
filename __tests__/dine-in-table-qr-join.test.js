@@ -49,6 +49,7 @@ function fakePrisma({
         if (where.customerId !== undefined && t.customerId !== where.customerId) return false;
         if (typeof where.status === 'string' && t.status !== where.status) return false;
         if (where.status && where.status.not && t.status === where.status.not) return false;
+        if (where.status && where.status.notIn && where.status.notIn.includes(t.status)) return false;
         if (where.status && where.status.in && !where.status.in.includes(t.status)) return false;
         return true;
     };
