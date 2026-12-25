@@ -423,7 +423,7 @@ describe('staff: the table QR code', () => {
 
     test('table lists leave the token out', () => {
         const src = fs.readFileSync(path.join(__dirname, '../services/businessLocationService.js'), 'utf-8');
-        expect((src.match(/omit: TABLE_TOKEN_OMIT/g) || []).length).toBe(4);
+        expect((src.match(/omit: TABLE_TOKEN_OMIT/g) || []).length).toBe(5);
     });
 });
 
