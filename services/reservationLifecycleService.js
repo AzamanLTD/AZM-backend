@@ -234,7 +234,9 @@ const _isUnanswered = (r, asOf) => r.status === 'PENDING'
     && ((r.startDatetime && new Date(r.startDatetime) <= asOf)
         || (r.createdAt && new Date(r.createdAt).getTime() <= asOf.getTime() - REQUEST_ANSWER_WINDOW_MS));
 
-const businessCancelReservation = async (prisma, { reservationId, businessProfileId, reason = null, unansweredAsOf = null }) =>
+// onOwed hears what the hotel has to give back of money paid to it directly
+// (services/outsidePayments/refunds), to announce after the commit.
+const businessCancelReservation = async (prisma, { reservationId, businessProfileId, reason = null, unansweredAsOf = null, actorUserId = null, onOwed = null }) =>
     runConvergent(prisma, reservationId, 'CANCELLED_BUSINESS', async (tx) => {
         const reservation = await loadAggregate(tx, reservationId);
         if (!reservation || reservation.businessProfileId !== businessProfileId) {
@@ -265,7 +267,7 @@ const businessCancelReservation = async (prisma, { reservationId, businessProfil
         } else if (escrow && !['REFUNDED', 'EXPIRED'].includes(escrow.status)) {
             throw fail('ESCROW_ECONOMIC_CONFLICT', `Escrow is already ${escrow.status}.`);
         }
-        return claimReservation(tx, {
+        const cancelled = await claimReservation(tx, {
             reservationId,
             from: unansweredAsOf ? ['PENDING'] : ['PENDING', 'CONFIRMED'],
             where: unansweredAsOf ? _unansweredWhere(unansweredAsOf) : {},
@@ -275,6 +277,9 @@ const businessCancelReservation = async (prisma, { reservationId, businessProfil
                 ...(reason ? { businessNotes: String(reason).slice(0, 500) } : {}),
             },
         });
+        const owed = await require('./outsidePayments/refunds').oweForCancelled(tx, { kind: 'STAY', id: reservationId, actor: actorUserId ?? 0 });
+        if (owed && onOwed) onOwed(owed);
+        return cancelled;
     });
 
 // method: 'QR' (the guest's own QR, qrCheckInService) or 'MANUAL' (staff by

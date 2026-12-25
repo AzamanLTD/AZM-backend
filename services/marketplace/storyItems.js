@@ -15,7 +15,9 @@
 // Beside the state: `pictures` (up to eight, in the shop's order), `stockLeft`
 // (the exact count only when five or fewer are left, as on the shelf) and
 // `wasGhs` (a price it really had before a recent reduction, by the rule in
-// businessPriceService.resolveEarlierGhsPrices; null otherwise).
+// businessPriceService.resolveEarlierGhsPrices; null otherwise), and `about`: one
+// short line on what it is, from the shop's own description, or null. A trip has
+// `departureAt` instead.
 //
 // An item somebody else is paying for is not known here yet. When holds exist,
 // readers.PRODUCT is the one place to answer it: state 'HELD' with `heldUntil`.
@@ -41,12 +43,22 @@ const { openStateAt } = require('../openStateService');
 
 const MAX_ITEMS = 5;
 const MAX_PICTURES = 8;
+const ABOUT_LENGTH = 90;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const COLUMN = Object.freeze({ PRODUCT: 'productId', ROOM: 'roomId', TRIP: 'tripId' });
 
 const keyOf = ({ kind, id }) => `${kind}:${id}`;
 const pictures = (urls) => (Array.isArray(urls) ? urls.filter((u) => typeof u === 'string' && u.startsWith('https://')) : []);
+
+/** The first line of a description, cut at a word when it is long. */
+const oneLine = (text) => {
+    const line = String(text || '').split(/[\r\n]+/).map((part) => part.replace(/\s+/g, ' ').trim()).find(Boolean);
+    if (!line || line.length <= ABOUT_LENGTH) return line || null;
+    const cut = line.slice(0, ABOUT_LENGTH - 1).replace(/[\uD800-\uDBFF]$/, '');
+    const space = cut.lastIndexOf(' ');
+    return `${(space > ABOUT_LENGTH / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
+};
 const cedis = (value) => {
     const amount = value === null || value === undefined ? null : ghsOrNull(value);
     return amount && amount.gt(0) ? amount.toFixed(2) : null;
@@ -68,7 +80,7 @@ const readers = {
     async PRODUCT(prisma, ids, now) {
         const rows = await prisma.businessProduct.findMany({
             where: { id: { in: ids }, isActive: true, AND: [shelfVisibleWhere()] },
-            select: { id: true, businessProfileId: true, name: true, imageUrls: true, isAvailable: true, stockQty: true },
+            select: { id: true, businessProfileId: true, name: true, imageUrls: true, isAvailable: true, stockQty: true, description: true },
         });
         const prices = await priceService.resolveEffectiveGhsPrices(prisma, rows.map((r) => r.id));
         const earlier = await earlierPrices(prisma, prices, now);
@@ -82,7 +94,7 @@ const readers = {
                 state: isSoldOut(row) ? 'SOLD_OUT' : priceGhs === null ? 'NO_PRICE' : 'READY',
                 pictures: pictures(row.imageUrls),
                 item: {
-                    kind: 'PRODUCT', id: row.id, name: row.name, priceGhs, wasGhs: earlier.get(row.id) || null,
+                    kind: 'PRODUCT', id: row.id, name: row.name, about: oneLine(row.description), priceGhs, wasGhs: earlier.get(row.id) || null,
                     stockLeft: stockState(row) === 'LOW' ? Number(row.stockQty) : null,
                 },
             };
@@ -92,14 +104,17 @@ const readers = {
     async ROOM(prisma, ids) {
         const rows = await prisma.hotelRoom.findMany({
             where: { id: { in: ids }, status: { not: 'MAINTENANCE' } },
-            select: { id: true, businessProfileId: true, roomType: true, imageUrls: true, basePriceGhs: true },
+            select: { id: true, businessProfileId: true, roomType: true, imageUrls: true, basePriceGhs: true, capacity: true },
         });
         return rows.map((row) => ({
             businessProfileId: row.businessProfileId,
             canAsk: false,
             state: 'READY',
             pictures: pictures(row.imageUrls),
-            item: { kind: 'ROOM', id: row.id, name: row.roomType, priceGhs: cedis(row.basePriceGhs) },
+            item: {
+                kind: 'ROOM', id: row.id, name: row.roomType, priceGhs: cedis(row.basePriceGhs),
+                about: row.capacity > 0 ? `For ${row.capacity} ${row.capacity === 1 ? 'guest' : 'guests'}` : null,
+            },
         }));
     },
     async TRIP(prisma, ids, now) {

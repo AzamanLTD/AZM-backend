@@ -58,7 +58,7 @@ beforeEach(() => {
             product('bare', { imageUrls: [] }), product('theirs', { businessProfileId: 'rival' }),
         ],
         businessPrice: [price('mug', '45.50'), price('cap', '30'), price('bare', '5'), price('theirs', '9')],
-        hotelRoom: [{ id: 'deluxe', businessProfileId: 'shop', roomType: 'DELUXE', status: 'AVAILABLE', imageUrls: [], basePriceGhs: '600' }],
+        hotelRoom: [{ id: 'deluxe', businessProfileId: 'shop', roomType: 'DELUXE', status: 'AVAILABLE', imageUrls: [], basePriceGhs: '600', capacity: 2 }],
         transitTrip: [{ id: 'trip', businessProfileId: 'shop', status: 'SCHEDULED', origin: 'Accra', destination: 'Kumasi', departureAt: FAR, availableSeats: 3, fareGhs: '120', metadata: null }],
     });
     // Relations the store cannot follow, and a nested create.
@@ -128,6 +128,7 @@ describe('posting', () => {
         expect(res.body.story.offers.map((o) => [o.kind, o.name, o.priceGhs, o.state])).toEqual([
             ['ROOM', 'DELUXE', '600.00', 'READY'], ['TRIP', 'Accra to Kumasi', '120.00', 'READY'], ['PRODUCT', 'Item mug', '45.50', 'READY'],
         ]);
+        expect(res.body.story.offers.map((o) => o.about)).toEqual(['For 2 guests', undefined, null]);
     });
 
     test.each([

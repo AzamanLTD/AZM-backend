@@ -24,6 +24,7 @@
 
 const escrowService = require('./escrowService');
 const businessOrderService = require('./businessOrderService');
+const { refuseSecondPayment } = require('./outsidePayments/record');
 
 const _error = (code, message) => Object.assign(new Error(message), { code });
 
@@ -102,6 +103,8 @@ async function createGhsEscrowForOrder(prisma, { orderId, customerId }) {
             if (now && now.escrowId) throw _error('ORDER_ALREADY_HAS_ESCROW', 'This order already has a payment.');
             throw _error('ORDER_PRICE_CHANGED', 'The order total changed while its payment was being prepared. Try again.');
         }
+        // The order's row is held by the update above.
+        await refuseSecondPayment(tx, 'ORDER', order.id);
         return { orderId: order.id, escrow, ticketId: ticket.id };
     });
 }

@@ -263,7 +263,9 @@ async function finishReset(app, given) {
             },
         });
         return true;
-    });
+    // Hashing in other requests can hold this process up. Waiting for a turn is
+    // not a failure, so it is not answered as one.
+    }, { maxWait: 15_000, timeout: 20_000 });
     if (!done) return INVALID;
     logger.warn({ userId: user.id, proof: channel, second }, '[password-reset] password reset, every session ended');
     try {

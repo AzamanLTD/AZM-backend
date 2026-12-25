@@ -77,6 +77,19 @@ describe('what the product is shown with', () => {
         expect((await item()).stockLeft).toBe(left);
     });
 
+    test.each([
+        ['nothing written', null, null],
+        ['only spaces', ' \n ', null],
+        ['a short line', 'Thrown and glazed by hand', 'Thrown and glazed by hand'],
+        ['the first line of several', '\nThrown   by hand\r\nHolds 300 ml', 'Thrown by hand'],
+        ['a long line, cut at a word', 'word '.repeat(40), `${'word '.repeat(17).trim()}…`],
+        ['a picture sign across the cut, dropped whole', `${'x'.repeat(88)}😀 and more`, `${'x'.repeat(88)}…`],
+        ['a long line without a space', 'x'.repeat(200), `${'x'.repeat(89)}…`],
+    ])('one short line about it: %s', async (_what, description, about) => {
+        db.tables.businessProduct[0].description = description;
+        expect((await item()).about).toBe(about);
+    });
+
     test('a story that sells nothing names no shop', async () => {
         db.tables.storyOffer.length = 0;
         expect(await story()).toMatchObject({ offers: [], shop: null });

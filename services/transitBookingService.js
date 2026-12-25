@@ -748,7 +748,7 @@ class TransitCancellationError extends Error {
 
 // `beforeCommit(tx)` runs inside the transaction once the cancellation is won
 // and settled; when it throws, nothing is cancelled.
-const cancelTransitBooking = async (prisma, { bookingId, cancelledBy, note, onlyFromStatuses = null, cancelReason = null, beforeCommit = null } = {}) => {
+const cancelTransitBooking = async (prisma, { bookingId, cancelledBy, note, onlyFromStatuses = null, cancelReason = null, beforeCommit = null, onOwed = null } = {}) => {
     if (!bookingId) throw new TransitCancellationError('BAD_REQUEST', 'bookingId is required.', 400);
     // A caller that must only cancel bookings in a narrower state (the 15-min
     // expiry worker: PENDING only) pins it here. Without the pin, a booking
@@ -950,6 +950,13 @@ const cancelTransitBooking = async (prisma, { bookingId, cancelledBy, note, only
         }
 
         if (beforeCommit) await beforeCommit(tx);
+
+        // The operator called off seats that were paid to it directly: it owes
+        // that money back. onOwed hears it, to announce after the commit.
+        if (isOwner && !isCustomer && !escrowId) {
+            const owed = await require('./outsidePayments/refunds').oweForCancelled(tx, { kind: 'SEAT', id: bookingId, actor: cancelledBy });
+            if (owed && onOwed) onOwed(owed);
+        }
 
         return {
             success: true,

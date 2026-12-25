@@ -272,7 +272,7 @@ run('holding an item (PostgreSQL)', () => {
         expect((await call(owner, 'post', `${at(order)}/refund/received`).send({ version: 3 })).status).toBe(404);
         expect((await step(owner, 'sent', { reference: 'MP 77' })).body.payment.refund).toMatchObject({ state: 'SENT', reference: 'MP 77' });
         expect((await db.outsidePayment.findFirst({ where: { billId: order.id } })).refundReference).toMatch(/^enc:v1:/);
-        expect(await see(ama, order)).toMatchObject({ state: 'REFUND', refund: { reference: 'MP 77' }, next: ['REFUND_RECEIVED'] });
+        expect(await see(ama, order)).toMatchObject({ state: 'REFUND', refund: { reference: 'MP 77' }, next: ['REFUND_RECEIVED', 'REFUND_MISSING'] });
         const now = await see(ama, order);
         const both = await Promise.all([1, 2].map(() => call(ama, 'post', `${at(order)}/refund/received`).send({ version: now.version })));
         expect(both.map((r) => r.status)).toEqual([200, 200]);

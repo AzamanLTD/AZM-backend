@@ -21,6 +21,11 @@ const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
 
+/** Enough of an address to recognise it in a log: "e…@gmail.com". */
+const maskEmail = (to) => String(to ?? '').replace(/^(.)[^@]*(@.*)$/, '$1…$2').slice(0, 80);
+// A provider's refusal can repeat the address back.
+const withoutAddresses = (text) => String(text).replace(/[^\s"'<>,:;()]+@[^\s"'<>,:;()]+/g, maskEmail);
+
 class EmailService {
     constructor() {
         this.provider = this._detectProvider();
@@ -54,7 +59,7 @@ class EmailService {
                     return this._sendMock({ to, subject, html, text, from: sender, replyTo });
             }
         } catch (err) {
-            logger.error({ err, to, subject }, '[emailService] send failed');
+            logger.error({ err, to: maskEmail(to) }, '[emailService] send failed');
             // Re-throw so caller can handle, but most callers will catch
             throw err;
         }
@@ -78,10 +83,10 @@ class EmailService {
         });
         if (!res.ok) {
             const errBody = await res.text();
-            throw new Error(`Resend API error ${res.status}: ${errBody}`);
+            throw new Error(`Resend API error ${res.status}: ${withoutAddresses(errBody)}`);
         }
         const data = await res.json();
-        logger.info({ to, subject, messageId: data.id }, '[emailService] sent via Resend');
+        logger.info({ to: maskEmail(to), messageId: data.id }, '[emailService] sent via Resend');
         return { success: true, provider: 'resend', messageId: data.id };
     }
 
@@ -105,14 +110,20 @@ class EmailService {
         });
         if (!res.ok) {
             const errBody = await res.text();
-            throw new Error(`SendGrid API error ${res.status}: ${errBody}`);
+            throw new Error(`SendGrid API error ${res.status}: ${withoutAddresses(errBody)}`);
         }
-        logger.info({ to, subject }, '[emailService] sent via SendGrid');
+        logger.info({ to: maskEmail(to) }, '[emailService] sent via SendGrid');
         return { success: true, provider: 'sendgrid' };
     }
 
     _sendMock({ to, subject, html, text, from }) {
-        logger.info({ to, subject, from, preview: (text || html || '').slice(0, 200) }, '[emailService] MOCK email (no provider configured)');
+        // On the live server nothing leaves without a provider, and the words of
+        // an email (a link that opens an account) never go into a log.
+        if (process.env.NODE_ENV === 'production') {
+            logger.warn({ to: maskEmail(to) }, '[emailService] not sent: no email provider is set up');
+            return { success: false, provider: 'mock' };
+        }
+        logger.info({ to: maskEmail(to), subject, from, preview: (text || html || '').slice(0, 200) }, '[emailService] MOCK email (no provider configured)');
         return { success: true, provider: 'mock' };
     }
 

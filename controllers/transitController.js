@@ -352,12 +352,15 @@ exports.updateBookingStatus = async (req, res) => {
         // freed no seats and restored no capacity while reporting success).
         if (nextStatus === 'CANCELLED') {
             const { cancelTransitBooking } = require('../services/transitBookingService');
+            let owed = null;
             try {
                 const result = await cancelTransitBooking(prisma, {
                     bookingId: booking.id,
                     cancelledBy: userId,
                     note: driverNote,
+                    onOwed: (told) => { owed = told; },
                 });
+                if (owed) await require('../services/outsidePayments').announce(req.app, owed).catch((err) => logger.warn({ err }, '[transit] refund notice failed'));
                 if (io) {
                     io.to(`user_${booking.customerId}`).emit('transit_booking_update', result.booking);
                     if (booking.businessProfile.userId !== booking.customerId) {

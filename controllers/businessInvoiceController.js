@@ -37,7 +37,9 @@ const _ownedProfile = async (prisma, user, anyOf = INVOICE_WORK) => {
   }
   return p;
 };
-const _err = (res, err) => res.status(err.status || 400).json({ success: false, message: err.message });
+const _err = (res, err) => res.status(err.status || 400).json({
+  success: false, message: err.message, ...(err.status && err.code ? { code: err.code } : {}),
+});
 
 // POST /api/business/invoices — create a DRAFT invoice
 exports.createInvoice = async (req, res) => {
@@ -213,6 +215,9 @@ exports.emailInvoice = async (req, res) => {
     if (!recipientEmail) {
       return res.status(400).json({ success: false, message: 'No email address available for this customer.' });
     }
+    if (emailSvc.provider === 'mock' && process.env.NODE_ENV === 'production') {
+      return res.status(503).json({ success: false, code: 'EMAIL_NOT_OPEN', message: 'Email is not open yet. The customer sees this bill in Azaman, or you can share its link.' });
+    }
 
     // Build email content
     const invoiceUrl = `${process.env.FRONTEND_URL || 'https://azaman.me'}/bills/${invoice.id}`;
@@ -237,7 +242,7 @@ exports.emailInvoice = async (req, res) => {
           text,
           replyTo: profile.contactEmail,
         });
-        logger.info({ invoiceId: invoice.id, to: recipientEmail }, '[invoice/email] sent');
+        logger.info({ invoiceId: invoice.id }, '[invoice/email] sent');
       } catch (e) {
         logger.error({ err: e, invoiceId: invoice.id }, '[invoice/email] failed');
       }

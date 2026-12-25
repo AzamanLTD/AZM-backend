@@ -271,7 +271,7 @@ const BUSINESS_OS_MONEY_ROUTES = Object.freeze([
     ['post', '/employees/my-ewa-request'], // earned wage access, asked by the worker
     ['post', '/orders/:id/refund'],        // refund through the order's escrow
     ['post', '/finance/payout'],           // payout request
-    ['post', '/transit/trips/:id/cancel'], // refunds every paid booking on the trip
+    ['post', '/transit/trips/:id/cancel'], // gives held money back; notes what the operator owes of direct payments
     // Shop handover: completes the order (an escrow order's store side), and
     // the limiter also caps guesses at a customer's six-digit pickup code.
     ['post', '/shop/orders/handover'],

@@ -345,6 +345,21 @@ const accountDeletionLimiter = _countOnce('accountDeletion', _failOpen(_tier('ac
     keyGenerator: _personKey,
     message: 'Too many tries. Please wait a few minutes.',
 })))));
+// ── THE CURRENT PASSWORD: 8 REFUSED tries per person in 15 minutes ────────────
+// Someone holding an open phone could otherwise guess it through the pages that
+// ask for it (checking it, changing it). They share this one budget. A right
+// answer costs nothing, and it still counts when the shared store is down.
+const currentPasswordOpts = {
+    ..._opts({
+        windowMs: 15 * 60_000,
+        max: 8,
+        prefix: 'rl:current-password:',
+        keyGenerator: _personKey,
+        message: 'Too many tries. Please wait a few minutes.',
+    }),
+    skipSuccessfulRequests: true,
+};
+const currentPasswordLimiter = _countOnce('currentPassword', _failSafe('Current password', _tier('currentPassword', rateLimit(currentPasswordOpts)), currentPasswordOpts));
 // ── PASSWORD RESET: 20 requests in 15 minutes per address (24 Dec 2026) ───────
 // Asking for a link or code and handing it in, together. A whole reset takes
 // three or four, and many phones can share one address. It comes on top of the
@@ -507,6 +522,7 @@ module.exports = {
     handleHoldLimiter,
     earlyAccessLimiter,
     accountDeletionLimiter,
+    currentPasswordLimiter,
     passwordResetLimiter,
     pinSignInLimiter,
     referralAttemptLimiter,

@@ -71,15 +71,19 @@ function configureMiddleware(app, { IS_PRODUCTION }) {
   // Requests without an Origin header (curl, mobile apps, server-to-server) are
   // always permitted since the browser same-origin policy does not apply to
   // them.
-  const corsOriginValidator = (origin, callback) => {
-    if (!origin) return callback(null, true);
-    if (!IS_PRODUCTION || corsOrigins.includes('*')) return callback(null, true);
-    if (corsOrigins.includes(origin)) return callback(null, true);
-    return callback(new Error(`CORS: origin ${origin} is not allowed`));
-  };
+  const mayAsk = (origin) => !origin || !IS_PRODUCTION || corsOrigins.includes('*') || corsOrigins.includes(origin);
+
+  // A page from another address is refused here, in one line, and is not an
+  // error of the server: nothing after this runs for it.
+  app.use((req, res, next) => {
+    const { origin } = req.headers;
+    if (mayAsk(origin)) return next();
+    logger.warn({ origin: String(origin).slice(0, 200), method: req.method }, 'CORS: origin refused');
+    return res.status(403).json({ success: false, code: 'ORIGIN_NOT_ALLOWED', message: 'This address may not use the Azaman server.' });
+  });
 
   app.use(cors({
-    origin: corsOriginValidator,
+    origin: (origin, done) => done(null, mayAsk(origin)),
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     credentials: true,
   }));

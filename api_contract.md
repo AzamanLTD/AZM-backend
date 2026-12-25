@@ -792,6 +792,36 @@ answers it with `alreadyOpen: true`. 409 `UNDO_WINDOW_PASSED`, `PAID_IN_AZAMAN`,
 
 ---
 
+## Selling from a story — `/stories`
+
+A business may post only so many stories that sell something (`offers`: products,
+rooms or trips) in one day. Ordinary stories never count. The number is the
+setting `story.productsPerDay`, changed at `PUT /admin/expiry-windows/:key`
+(`platform.settings`, audited): 5 until somebody changes it, 1 to 50, for
+everybody or for one business. The day is the day in Accra. A deleted story
+still counts for its day.
+
+### `GET /stories/selling?businessProfileId=` (auth, read-only)
+`{ success, maxItems }`: the most items one story takes. With
+`businessProfileId` (the owner, or staff with `marketing.publish`; 403
+otherwise) also `today`: `{ limit, used, left, opensAt }`, where `opensAt` is the
+next midnight in Accra. `today` is null when it could not be read, and missing on
+a server that has no limit: say nothing about a count then.
+
+### `POST /stories` with `offers`
+201 `{ success, story, today }`. When nothing is left: 409
+`{ success: false, code: "STORY_LIMIT_REACHED", message, today }`; nothing is
+posted. The server decides: a client shows `today` and never refuses by itself
+from an old one.
+
+### What each item says of itself: `about`
+Every item in a story's `offers` that can be shown carries `about`, one line of
+90 characters at most, for the words under the picture: the first line of a
+product's description, or for how many guests a room is. Null when the shop wrote
+nothing. A trip has no `about`; it has `departureAt`.
+
+---
+
 ## Team badges — `teamBadge`
 
 The mark beside the name of someone from the Azaman team. The value is

@@ -12,7 +12,10 @@
 //                Invoices marked as paid before those lines existed count too, so
 //                these figures and the admin's "invoices paid today" agree.
 //   unconfirmed  proofs that wait for a shop. Said beside it, never added to it.
-//   refundsOwed  money that came too late and goes back. Never was confirmed.
+//   givenBack    money businesses sent back out of what they had confirmed, by the
+//                day they sent it. Said beside `confirmed`, never taken off it.
+//                What the customer says did not arrive does not count.
+//   refundsOwed  money that has to go back and is not with the customer yet.
 //
 // Testing businesses and test payments are left out. Days are Ghana's, which are
 // UTC days. Cedis only, as exact strings.
@@ -89,7 +92,11 @@ async function confirmedTotals(prisma, { from, to, now = Date.now() } = {}) {
                 GROUP BY b.id ORDER BY SUM(p.amount) DESC,b.id LIMIT ${MOST_BUSINESSES}::int`;
         const [waiting] = await tx.$queryRaw`SELECT COUNT(*)::int AS payments,COALESCE(SUM(p.amount-p.received),0)::numeric(20,2)::text AS "amountGhs" FROM "OutsidePayment" p
                 JOIN "BusinessProfile" b ON b.id=p.business AND NOT b."isTesting" WHERE p.status='WAITING' AND NOT p.test`;
-        const [owed] = await tx.$queryRaw`SELECT COUNT(*)::int AS payments,COALESCE(SUM(p."refundAmount"),0)::numeric(20,2)::text AS "amountGhs" FROM "OutsidePayment" p
+        const [back] = await tx.$queryRaw`SELECT COUNT(DISTINCT p.id)::int AS payments,COALESCE(SUM(r.amount),0)::numeric(20,2)::text AS "amountGhs" FROM "OutsidePaymentRefund" r
+                JOIN "OutsidePayment" p ON p.id=r."paymentId" AND p.status='CONFIRMED' AND NOT p.test JOIN "BusinessProfile" b ON b.id=p.business AND NOT b."isTesting"
+                WHERE r.state<>'MISSING' AND r."sentAt">=${period.first} AND r."sentAt"<${period.end}`;
+        const [owed] = await tx.$queryRaw`SELECT COUNT(*)::int AS payments,COALESCE(SUM(p."refundAmount"
+                -COALESCE((SELECT SUM(r.amount) FROM "OutsidePaymentRefund" r WHERE r."paymentId"=p.id AND r.state='RECEIVED'),0)),0)::numeric(20,2)::text AS "amountGhs" FROM "OutsidePayment" p
                 JOIN "BusinessProfile" b ON b.id=p.business AND NOT b."isTesting" WHERE p."refundState" IN ('OWED','SENT') AND NOT p.test`;
         const sorted = (rows) => rows.sort((a, b) => Number(b.amountGhs) - Number(a.amountGhs) || a.name.localeCompare(b.name));
         const { backPayments, backGhs, ...confirmed } = total;
@@ -101,6 +108,7 @@ async function confirmedTotals(prisma, { from, to, now = Date.now() } = {}) {
             byKind: sorted(kinds).map(({ name, ...row }) => ({ kind: name, ...row })),
             byMethod: sorted(methods).map(({ name, ...row }) => ({ method: name, ...row })),
             byBusiness: businesses,
+            givenBack: back,
             // As they stand now, whatever the days asked for.
             unconfirmed: waiting, refundsOwed: owed,
             generatedAt: new Date(now).toISOString(),

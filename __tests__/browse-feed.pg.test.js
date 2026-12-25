@@ -17,7 +17,7 @@ const { PrismaClient } = require('@prisma/client');
 const prices = require('../services/businessPriceService');
 const privacy = require('../services/privacyChoices');
 const signals = require('../services/marketplace/itemSignals');
-const { browseFeed, carousel, savedItems, forget } = require('../services/marketplace/browseFeed');
+const { browseFeed, carousel, feedBanners, savedItems, forget } = require('../services/marketplace/browseFeed');
 const { similarTo } = require('../services/marketplace/similarItems');
 const { stateNow } = require('../services/marketplace/browseCards');
 const lists = require('../services/marketplace/ranking/rankedList');
@@ -51,7 +51,7 @@ run('the feed (real PostgreSQL)', () => {
     async function shop({ category = 'RETAIL', city = null, days = 200, ...data } = {}) {
         const owner = await person();
         const profile = await db.businessProfile.create({
-            data: { userId: owner.id, businessName: `${MARK} ${next()}`, bizId: `BIZ-F${next()}`.slice(0, 20), category, createdAt: new Date(Date.now() - days * DAY), ...data },
+            data: { userId: owner.id, businessName: `${MARK} ${next()}`, bizId: `BIZ-F${String(next()).slice(-15)}`, category, createdAt: new Date(Date.now() - days * DAY), ...data },
         });
         if (city) await db.businessLocation.create({ data: { businessProfileId: profile.id, label: 'Main', address: 'x', city, isPrimary: true } });
         return profile;
@@ -331,6 +331,78 @@ run('the feed (real PostgreSQL)', () => {
         expect(items.every((i) => i.state.canBuy && i.pictures.length > 0)).toBe(true);
         await expect(carousel(db, { category: 'HOSPITALITY' })).rejects.toMatchObject({ field: 'category' });
         expect((await carousel(db, { category: 'FOOD_BEVERAGE' })).items).toEqual([]);
+    }, 60_000);
+
+    test('the carousel begins with what the most people bought, and says so', async () => {
+        const people = await Promise.all([person(), person(), person(), person()]);
+        const [well, best, few, old] = await Promise.all([1, 2, 3, 4].map(async (i) => thing(await shop(), `Shop ${i}`)));
+        await things(await shop({ isFeatured: true }), 1);
+        for (const who of people.slice(0, 3)) await buy(who, well);
+        for (const who of people) await buy(who, best);
+        for (let i = 0; i < 4; i += 1) await buy(people[0], few); // one person, four times
+        for (const who of people) await buy(who, old, 45);
+        await refreshFigures(db);
+        const { items } = await carousel(db, { category: 'RETAIL' });
+        expect(items.slice(0, 2).map((i) => [i.id, i.reason])).toEqual([[best.id, 'BOUGHT_MOST'], [well.id, 'BOUGHT_MOST']]);
+        expect(items.slice(2).some((i) => i.reason === 'BOUGHT_MOST')).toBe(false);
+    }, 60_000);
+
+    test('banners: several shops together for one true reason, nothing shown twice, none without enough', async () => {
+        const banners = async (viewer) => (await feedBanners(db, { category: 'RETAIL' }, { viewerId: viewer?.id ?? null })).banners
+            .filter((x) => x.kind !== 'SHOP');
+        const [a, b, c] = [await shop(), await shop(), await shop()];
+        const dear = { price: '500.00' };
+        const most = [await thing(a, 'Most a', dear), await thing(b, 'Most b', dear), await thing(c, 'Most c', dear)];
+        const alone = await things(a, 5, { days: 1, ...dear }); // new, but all of one shop
+        const people = await Promise.all([person(), person(), person()]);
+        for (const who of people) for (const item of most) await buy(who, item);
+        await refreshFigures(db);
+        const [first, ...none] = await banners();
+        expect([first.kind, first.items.map((i) => i.id).sort(), none]).toEqual(['BOUGHT_MOST', most.map((i) => i.id).sort(), []]);
+        expect(alone.some((x) => first.items.some((i) => i.id === x.id))).toBe(false);
+
+        const cheap = [...await things(a, 4, { price: '100.00' }), await thing(b, 'Cheap', { price: '60.00' }), await thing(c, 'Sold out', { price: '60.00', stockQty: 0 })];
+        await thing(b, 'New', { days: 2, ...dear });
+        await refreshFigures(db);
+        forget();
+        const all = await banners();
+        expect(all.map((x) => x.kind)).toEqual(['BOUGHT_MOST', 'LOW_PRICE', 'NEW']);
+        const low = all[1];
+        expect(low.upTo).toEqual({ amount: '100.00', currency: 'GHS' });
+        expect(low.items).toHaveLength(3); // two of one shop at most, and nothing sold out
+        expect(low.items.every((i) => cheap.some((x) => x.id === i.id))).toBe(true);
+        const shown = all.flatMap((x) => x.items.map((i) => i.id));
+        expect(new Set(shown).size).toBe(shown.length);
+
+        await signals.setMark(db, people[0].id, most[0].id, 'hiddenAt', true);
+        expect((await banners(people[0])).map((x) => x.kind)).not.toContain('BOUGHT_MOST');
+        await expect(feedBanners(db, { category: 'HOSPITALITY' })).rejects.toMatchObject({ field: 'category' });
+        expect(await feedBanners(db, { category: 'FOOD_BEVERAGE' })).toEqual({ banners: [] });
+    }, 60_000);
+
+    test('banners of one shop: three things or more, no shop twice, in turn with the others, and none sold out', async () => {
+        const all = async () => (await feedBanners(db, { category: 'RETAIL' })).banners;
+        const [a, b, c, d, small] = await Promise.all(Array.from({ length: 5 }, () => shop()));
+        for (const biz of [a, b, c, d]) await things(biz, 4, { price: '500.00' });
+        const out = await things(small, 3, { price: '500.00' });
+        await refreshFigures(db);
+        let shown = await all();
+        expect(shown.map((x) => x.kind)).toEqual(['SHOP', 'SHOP', 'SHOP']);
+        for (const x of shown) {
+            expect(new Set(x.items.map((i) => i.businessId)).size).toBe(1);
+            expect(x.items.length).toBeGreaterThanOrEqual(3);
+        }
+        expect(new Set(shown.map((x) => x.items[0].businessId)).size).toBe(3);
+
+        await db.businessProduct.update({ where: { id: out[0].id }, data: { stockQty: 0 } }); // two left: too few
+        await db.businessProfile.updateMany({ where: { id: { in: [b.id, c.id, d.id] } }, data: { isPausedByOwner: true } });
+        const people = await Promise.all([person(), person(), person()]);
+        const liked = [...await things(await shop(), 1, { price: '500.00' }), ...await things(await shop(), 2, { price: '500.00' })];
+        for (const who of people) for (const item of liked) await buy(who, item);
+        await refreshFigures(db);
+        forget();
+        shown = await all();
+        expect(shown.map((x) => [x.kind, x.kind === 'SHOP' ? x.items[0].businessId : null])).toEqual([['BOUGHT_MOST', null], ['SHOP', a.id]]);
     }, 60_000);
 
     test('more like this: the same kind, other shops first, near in price, never itself', async () => {

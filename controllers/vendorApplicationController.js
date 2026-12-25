@@ -393,7 +393,7 @@ exports.reviewApplication = async (req, res) => {
           : `Hi ${userName}, your vendor application has been rejected.${reason ? ' Reason: ' + reason : ''} You may submit a new application after addressing the issues.`;
 
         await emailService.sendEmail(application.user.email, subject, htmlContent, textContent);
-        logger.info(`📧 [Vendor] Notification email sent to ${application.user.email} (${action})`);
+        logger.info({ applicationId: application.id, action }, '[Vendor] decision email handed over');
       }
     } catch (emailErr) {
       // Don't fail the review if email fails — log and continue

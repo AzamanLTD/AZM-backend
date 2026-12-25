@@ -72,6 +72,7 @@ router.get('/items', async (req, res) => {
 //   GET /subcategories        ?category=      (services/marketplace/browseSubcategories.js)
 //   GET /feed                 ?category=&subcategory=&q=&nearCity=&includeSoldOut=&limit=&cursor=
 //   GET /carousel             ?category=&nearCity=&limit=      (services/marketplace/browseFeed.js)
+//   GET /banners              ?category=      (services/marketplace/browseBanners.js)
 //   GET /items/:id/similar    ?limit=         (services/marketplace/similarItems.js)
 //   GET /items/:id/state                      (services/marketplace/browseCards.js)
 //
@@ -103,6 +104,7 @@ const viewer = (req) => ({ viewerId: req.user?.id ?? null });
 const open = [whenEnabled, optionalAuth];
 router.get('/feed', ...open, answer((prisma, req) => feed.browseFeed(prisma, req.query, viewer(req))));
 router.get('/carousel', ...open, answer((prisma, req) => feed.carousel(prisma, req.query, viewer(req))));
+router.get('/banners', ...open, answer((prisma, req) => feed.feedBanners(prisma, req.query, viewer(req))));
 router.get('/items/:id/similar', ...open, answer((prisma, req) => similarTo(prisma, req.params.id, req.query, viewer(req))));
 router.get('/items/:id/state', ...open, answer((prisma, req) => stateNow(prisma, req.params.id, viewer(req))));
 

@@ -20,6 +20,8 @@
 //   closed     { reason, at } when it was called off unpaid: TAKEN (somebody
 //              else bought the item), NOT_PAID_IN_TIME or CANCELLED. Money can
 //              still turn up for it.
+//   direct     { method, at } when the business wrote down itself that it has the
+//              money, else null. Such a payment can be given back without a proof.
 //   rights     the permissions that let staff record this payment themselves
 //   support    what a message to Azaman can point at (services/support/links)
 // =============================================================================
@@ -43,6 +45,8 @@ const income = (tx, bill, how, entry) => addIncome(tx, {
     business: bill.businessId, sourceId: bill.id, amount: bill.amount, ...entry,
     metadata: { reference: bill.reference, paymentMethod: how.method, recordedBy: how.actor.id, ...(how.test ? { test: true } : {}), ...entry.metadata },
 });
+/** An escrow that was never funded holds nothing. */
+const holdsMoney = (escrow) => Boolean(escrow) && !['DRAFT', 'EXPIRED', 'REFUNDED'].includes(escrow.status);
 const changedElsewhere = () => Object.assign(new Error('This bill just changed. Open it again.'), { status: 409, code: 'BILL_CHANGED' });
 const emitTo = (app, userIds, event, payload) => {
     const io = app.get('socketio');
@@ -65,6 +69,7 @@ const INVOICE = {
             reference: row.invoiceRef, title: 'Invoice', amount, paid: row.status === 'PAID', open: row.status === 'SENT', blocked,
             closed: closedAs(row.status === 'VOIDED', null, row.voidedAt),
             issuedAt: row.sentAt,
+            direct: invoices.isPaidOutside(row) && !row.dineInTab ? { method: row.paymentMethod, at: row.paidAt } : null,
             rights: ['invoices.manage'], support: null, row,
         };
     },
@@ -193,8 +198,7 @@ const STAY = {
         const row = await tx.reservation.findUnique({ where: { id }, include: { escrow: { select: { status: true } }, businessProfile: { select: { category: true } } } });
         if (!row) return null;
         const direct = objectOf(objectOf(row.metadata).directPayment);
-        // An escrow that was never funded holds nothing.
-        const held = row.escrow && !['DRAFT', 'EXPIRED', 'REFUNDED'].includes(row.escrow.status);
+        const held = holdsMoney(row.escrow);
         const amount = row.currency === 'GHS' ? positive(row.amountGhs) : null;
         return {
             kind: 'STAY', id: row.id, businessId: row.businessProfileId, outlet: row.locationId, payer: row.customerId,
@@ -203,6 +207,7 @@ const STAY = {
             blocked: row.escrow && !['EXPIRED', 'REFUNDED'].includes(row.escrow.status) ? IN_AZAMAN : row.currency !== 'GHS' ? NOT_CEDIS : amount ? null : NO_AMOUNT,
             closed: closedAs(['CANCELLED_CUSTOMER', 'CANCELLED_BUSINESS'].includes(row.status) && !direct.at && !held, row.cancelReason, row.cancelledAt),
             issuedAt: row.createdAt,
+            direct: direct.at ? { method: direct.method ?? null, at: direct.at } : null,
             rights: ['reservations.manage'], support: { type: 'STAY', id: row.id }, row,
         };
     },
@@ -236,19 +241,21 @@ const STAY = {
 const SEAT = {
     async load(tx, id, { lock }) {
         if (lock) await tx.$queryRaw`SELECT id FROM "TransitBooking" WHERE id=${id} FOR UPDATE`;
-        const row = await tx.transitBooking.findUnique({ where: { id }, include: { trip: { select: { status: true } }, seats: { select: { seatId: true } } } });
+        const row = await tx.transitBooking.findUnique({ where: { id }, include: { trip: { select: { status: true } }, seats: { select: { seatId: true } }, escrow: { select: { status: true } } } });
         if (!row || !row.tripId || row.customerId == null) return null;
         const direct = transit.directPaymentOf(row);
         const counter = objectOf(row.metadata).paidBy === 'CASH';
+        const held = holdsMoney(row.escrow);
         const amount = row.currency === 'GHS' ? positive(row.amountGhs) : null;
         const running = row.trip && !['CANCELLED', 'ARRIVED', 'COMPLETED'].includes(row.trip.status);
         return {
             kind: 'SEAT', id: row.id, businessId: row.businessProfileId, outlet: null, payer: row.customerId, reference: row.bookingRef,
             title: `${row.seats.length === 1 ? 'Seat' : 'Seats'} ${row.seats.map((s) => s.seatId).join(', ')}`.trim(), amount,
-            paid: Boolean(direct || counter || row.escrowId), open: ['PENDING', 'CONFIRMED'].includes(row.status) && !direct && !counter && Boolean(running),
+            paid: Boolean(direct || counter || held), open: ['PENDING', 'CONFIRMED'].includes(row.status) && !direct && !counter && Boolean(running),
             blocked: row.escrowId ? IN_AZAMAN : row.currency !== 'GHS' ? NOT_CEDIS : amount ? null : NO_AMOUNT,
-            closed: closedAs(row.status === 'CANCELLED' && !direct && !counter, row.cancelReason, row.updatedAt),
+            closed: closedAs(row.status === 'CANCELLED' && !direct && !counter && !held, row.cancelReason, row.updatedAt),
             issuedAt: row.createdAt,
+            direct: direct ? { method: direct.method, at: direct.at } : counter ? { method: 'CASH', at: row.createdAt } : null,
             rights: ['transit.counter.sell', 'transit.trips.manage'], support: { type: 'TRIP', id: row.id }, row,
         };
     },

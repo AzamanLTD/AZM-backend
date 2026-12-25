@@ -406,6 +406,7 @@ enum BizNotifType {
   DINE_IN_TAB_FINALIZED
   DINE_IN_TAB_PAID
   DINE_IN_BILL_REQUESTED // a customer at an open tab asked for the bill
+  PAYMENT_TO_CHECK // a customer paid outside Azaman and waits for the business's answer
   PENALTY_CHARGED
   PENALTY_REFUNDED
   TRUST_LEVEL_CHANGED
@@ -3132,6 +3133,7 @@ model BusinessSubcategory {
 
 model BusinessProfile {
   shopReceivingAccount ShopReceivingAccount?
+  shopReceivingAccountVersions ShopReceivingAccountVersion[]
   outsidePayments      OutsidePayment[]
   id                String             @id @default(uuid())
   userId            Int
@@ -3261,6 +3263,7 @@ model BusinessProfile {
   updatedAt DateTime @updatedAt
 
   stories                    Story[]
+  storySellingDays           StorySellingDay[]
   storyAnalytics             StoryAnalytics[]
   loyaltyPrograms            LoyaltyProgram[]
   transitTrips               TransitTrip[]
@@ -5833,6 +5836,19 @@ model StoryOffer {
   @@index([productId])
   @@index([roomId])
   @@index([tripId])
+}
+
+// How many stories that sell something a business has posted on one day in Accra
+// (services/storyDailyLimit.js). Kept apart from the stories: a deleted or
+// expired one still counts for its day.
+model StorySellingDay {
+  businessProfileId String
+  day               DateTime @db.Date
+  posted            Int      @default(0)
+
+  business BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+
+  @@id([businessProfileId, day])
 }
 
 model StoryView {
@@ -9906,6 +9922,19 @@ model ShopReceivingAccount {
   pendingDetails String?
   pendingAt DateTime? @db.Timestamptz(3)
 }
+
+/// Every version of the details a business ever used, so a payment always says
+/// where the customer was told to pay (services/outsidePayments/accounts).
+/// Sealed. Written once, never changed.
+model ShopReceivingAccountVersion {
+  profile BusinessProfile @relation(fields: [business], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  revision String @id
+  business String
+  owner Int
+  details String
+  keptAt DateTime @default(now()) @db.Timestamptz(3)
+  @@index([business])
+}
 model ShopReceiptGrant {
   location BusinessLocation @relation(fields: [outlet], references: [id], onDelete: Cascade, onUpdate: NoAction)
   employment BusinessEmployee @relation(fields: [employee], references: [id], onDelete: Cascade, onUpdate: NoAction)
@@ -9975,7 +10004,8 @@ model OutsidePayment {
   createdAt   DateTime  @default(now()) @db.Timestamptz(3)
   updatedAt   DateTime  @default(now()) @db.Timestamptz(3)
   confirmedAt DateTime? @db.Timestamptz(3)
-  /// Money that came after the bill was gone, on its way back (services/outsidePayments/refunds).
+  /// Money on its way back (services/outsidePayments/refunds): what goes back in
+  /// all, and how far it is. Each sending is an OutsidePaymentRefund.
   refundState      String?   @db.VarChar(10)
   refundAmount     Decimal?  @db.Decimal(20, 2)
   refundReference  String?
@@ -9986,6 +10016,7 @@ model OutsidePayment {
   profile  BusinessProfile         @relation(fields: [business], references: [id], onDelete: Cascade)
   attempts OutsidePaymentAttempt[]
   pictures OutsidePaymentPicture[]
+  refunds  OutsidePaymentRefund[]
 
   @@unique([kind, billId])
   @@index([business, status, updatedAt])
@@ -10037,6 +10068,29 @@ model OutsidePaymentPicture {
   @@unique([attemptId, number])
   @@index([paymentId])
   @@index([sha256])
+}
+
+/// Each time a business says it sent money back to the customer.
+model OutsidePaymentRefund {
+  id         String    @id @default(uuid())
+  paymentId  String
+  business   String
+  number     Int
+  amount     Decimal   @db.Decimal(20, 2)
+  /// MOMO, BANK or CASH; null when nobody said.
+  method     String?   @db.VarChar(8)
+  sentOn     DateTime? @db.Date
+  reference  String?
+  /// SENT, RECEIVED or MISSING, as the customer answered.
+  state      String    @default("SENT") @db.VarChar(10)
+  sentBy     Int?
+  sentAt     DateTime  @default(now()) @db.Timestamptz(3)
+  answeredAt DateTime? @db.Timestamptz(3)
+
+  payment OutsidePayment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+
+  @@unique([paymentId, number])
+  @@index([business, sentAt])
 }
 
 model ShopOrderQuote {

@@ -61,7 +61,8 @@ describe('a route that waits for a phase', () => {
     });
 
     test('what a page is told follows the same phase', () => {
-        for (const phase of [1, 2]) expect(Object.values(moneyActions(undefined, phase))).toEqual(Object.keys(MONEY_ACTIONS).map(() => false));
+        // Cancelling a trip takes money from nobody: it is open from phase 1 on.
+        for (const phase of [1, 2]) expect(Object.entries(moneyActions(undefined, phase)).filter(([, open]) => open).map(([name]) => name)).toEqual(['tripCancel']);
         expect(Object.values(moneyActions(undefined, 3))).toEqual(Object.keys(MONEY_ACTIONS).map(() => true));
     });
 });
