@@ -69,6 +69,7 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20261226100000_shop_order_care', created: ['ShopOrderProblem'] },
     { name: '20261226101000_shop_products', created: ['ProductSave'] },
     { name: '20261226102000_size_stock', created: ['BusinessProduct', 'sizeStock'] },
+    { name: '20261226103000_offers_in_cedis', created: ['BusinessOrder', 'offersApplied'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.

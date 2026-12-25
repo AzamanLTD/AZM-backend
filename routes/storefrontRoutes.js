@@ -48,6 +48,9 @@ const {
 } = require('../services/storefrontCheckoutLines');
 const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
 const itemHold = require('../services/itemHold');
+const promotions = require('../services/promotionService');
+const { withOffers } = require('../services/productOffers');
+const basket = require('../services/basketService');
 
 const shopFulfilment = require('../services/shopFulfilmentService');
 const { branchForOrder } = require('../services/shopOrderBranch');
@@ -300,6 +303,8 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
         : null;
     })(),
   }));
+  // offer: was, now, until when (services/productOffers).
+  await withOffers(prisma, rows, businessProfileId);
   res.json({
     success: true,
     data: {
@@ -338,6 +343,22 @@ router.get('/:businessProfileId/shelves/:sectionId', wrap(async (req, res) => {
   });
   if (out.status !== 200) return res.status(out.status).json({ success: false, code: out.code, message: out.message });
   return res.json(out.body);
+}));
+
+// POST /api/storefront/:businessProfileId/basket { items, promotionCode? } —
+// what the basket costs before it is ordered: prices, offers, a code, and what
+// is wrong with a line (services/basketService). Writes nothing.
+router.post('/:businessProfileId/basket', protect, protectActive, wrap(async (req, res) => {
+  try {
+    const { items, promotionCode } = req.body || {};
+    const answer = await basket.priceBasket(req.app.get('prisma'), {
+      businessProfileId: req.params.businessProfileId, customerId: req.user.id, items, promotionCode,
+    });
+    return res.json({ success: true, basket: answer });
+  } catch (err) {
+    if (!(err instanceof basket.BasketError)) throw err;
+    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+  }
 }));
 
 router.get('/:businessProfileId/render', wrap(async (req, res) => {
@@ -1160,6 +1181,15 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
     lineMoney = { unitPrice: line.unitPrice, lineTotal: line.lineTotal };
   }
 
+  // The total the customer saw, when the app says it (services/basketService).
+  let agreedTotal;
+  try {
+    agreedTotal = basket.agreedTotalOf(req.body.expectedTotalGhs);
+  } catch (err) {
+    if (!(err instanceof basket.BasketError)) throw err;
+    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+  }
+
   const orderTitle = (qty > 1 ? `${line.name} x${qty}` : line.name).slice(0, 200);
 
   // Create the order
@@ -1182,6 +1212,13 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
       // As at the cart checkout: the dish may have sold out since the checks above.
       const refusal = await findOrderRefusalLocked(tx, { businessProfileId, productIds: [productId], lock: 'UPDATE' });
       if (refusal) throw refusal;
+      // The price the product shows: its own offer, if one runs.
+      const offered = moneyFields.currency === 'GHS'
+        ? await promotions.priceOffersForNewOrder(tx, { businessProfileId, items: [{ productId, unitPrice: lineMoney.unitPriceGhs, quantity: qty }] })
+        : null;
+      const total = offered ? offered.fields.amountGhs : moneyFields.amountGhs;
+      if (agreedTotal && total && !agreedTotal.eq(total)) throw Object.assign(new Error('TOTAL_CHANGED'), { totalNow: total });
+      if (offered) await promotions.countUses(tx, offered.chosen);
       const created = await tx.businessOrder.create({
         data: {
           businessProfileId,
@@ -1192,6 +1229,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
           title: orderTitle,
           description: `Storefront order for ${orderTitle}`.slice(0, 500),
           ...moneyFields,
+          ...(offered ? offered.fields : {}),
           customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null,
           deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
           fulfilment: fulfilmentFields.fulfilment,
@@ -1213,6 +1251,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
       return created;
     }));
   } catch (err) {
+    if (err.totalNow) return res.status(409).json(basket.totalChanged(err.totalNow));
     // The reservation trigger refused: the last units went to someone else
     // after the pre-check. Nothing was written.
     const stockRefusal = insufficientStockFromError(err);
@@ -1262,7 +1301,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
     });
   } catch (_) { /* analytics is best-effort */ }
 
-  // No promotion applies to a single-item order: its amount is final here.
+  // Its price offer is already in the amount: it is final here.
   shopFulfilment.announceNewOrder(order);
   setImmediate(() => orderNotices.newOrder(req.app, order));
 

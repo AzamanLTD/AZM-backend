@@ -3667,11 +3667,13 @@ model BusinessPromotion {
   code                 String?  @db.VarChar(50) // null = automatic (no code needed)
   name                 String   @db.VarChar(120)
   discountType         String   @db.VarChar(20) // PERCENT | FLAT | BUY_X_GET_Y
-  discountValue        Decimal  @db.Decimal(10, 4) // percent or flat USDC amount
+  discountValue        Decimal  @db.Decimal(10, 4) // percent or flat USDC amount; 0 when amountOffGhs says it
+  amountOffGhs         Decimal? @db.Decimal(12, 2) // FLAT in cedis
   buyQuantity          Int? // for BUY_X_GET_Y: X
   getQuantity          Int? // for BUY_X_GET_Y: Y
   scope                String   @db.VarChar(30) // ORDER | PRODUCT | FIRST_TIME | MIN_SPEND
   minSpendUsdc         Decimal? @db.Decimal(20, 8)
+  minSpendGhs          Decimal? @db.Decimal(12, 2) // the lowest order, in cedis
   applicableProductIds String[] // empty = all products
   startDate            DateTime
   endDate              DateTime
@@ -4185,13 +4187,16 @@ model BusinessOrder {
   inventoryDeductedAt    DateTime?
   // The promotion applied at storefront checkout (services/promotionService),
   // if any: its id, the code the customer used (null for an automatic one),
-  // and the discount taken off, in the order's own currency (only USDC
-  // orders are discounted today). amountUsdc is already net of the discount.
+  // and the discount taken off, in the order's own currency. The order's
+  // amount is already net of the discount. When several price offers took
+  // something off, promotionId is the one that took the most and offersApplied
+  // names each: [{ promotionId, name, discountGhs }].
   // Plain columns, not a relation: a promotion is soft-deleted, never removed.
   // Installed in production by infra/install-business-os-overlay.js.
   promotionId            String?
   promotionCode          String?   @db.VarChar(50)
   discountAmount         Decimal?  @db.Decimal(20, 8)
+  offersApplied          Json?
   // Shop fulfilment (services/shopFulfilmentService). fulfilment is PICKUP or
   // DELIVERY, chosen at checkout (NULL for older and non-shop orders).
   // shopStage is the step the customer sees: ACCEPTED, PACKED, READY (pickup)

@@ -19,6 +19,7 @@
 // filter values the section actually has.
 // =============================================================================
 
+const { withOffers } = require('./productOffers');
 const priceService = require('./businessPriceService');
 const { shelfVisibleWhere, publicStockFields, restockFor } = require('./productStockDisplay');
 const { testingTag } = require('./testingBusiness');
@@ -103,12 +104,12 @@ function shelfProduct(product, ghsById, restock) {
     };
 }
 
-async function publicProducts(prisma, rows, logger) {
+async function publicProducts(prisma, businessProfileId, rows, logger) {
     const [ghsById, restock] = await Promise.all([
         priceService.resolveEffectiveGhsPrices(prisma, rows.map((p) => p.id)),
         restockFor(prisma, rows, logger),
     ]);
-    return rows.map((p) => shelfProduct(p, ghsById, restock));
+    return withOffers(prisma, rows.map((p) => shelfProduct(p, ghsById, restock)), businessProfileId);
 }
 
 // In stock first, then best sellers, then newest: a shelf leads with what
@@ -150,7 +151,7 @@ async function shelves(prisma, { businessProfileId, perShelf, logger }) {
         orderBy: [{ totalOrders: 'desc' }, { name: 'asc' }],
         take: WALL_MAX,
     });
-    const products = await publicProducts(prisma, rows, logger);
+    const products = await publicProducts(prisma, businessProfileId, rows, logger);
     const orders = new Map(rows.map((r) => [r.id, r.totalOrders || 0]));
     for (const p of products) Object.defineProperty(p, '_orders', { value: orders.get(p.id), enumerable: false });
 
@@ -195,6 +196,8 @@ async function shelves(prisma, { businessProfileId, perShelf, logger }) {
 const GHS_RE = /^\d{1,9}(\.\d{1,2})?$/;
 // Pesewas as a plain number (a shop price is far below 2^53 pesewas).
 const pesewasOf = (ghs) => (ghs === null || ghs === undefined ? null : Number(priceService.toPesewas(ghs)));
+// What one piece costs now, with its offer: what a customer filters and sorts by.
+const costOf = (product) => pesewasOf(product.offer?.nowGhs ?? product.priceGhs);
 
 function wallFilters(query = {}) {
     const list = (v) => (Array.isArray(v) ? v : String(v ?? '').split(','))
@@ -231,7 +234,7 @@ function matches(product, f) {
     if (f.sizes.length && !product.sizes.some((s) => f.sizes.includes(s.toLowerCase()))) return false;
     if (f.minPesewas !== null || f.maxPesewas !== null) {
         // A price filter is in cedis: a product with no cedi price is left out.
-        const p = pesewasOf(product.priceGhs);
+        const p = costOf(product);
         if (p === null) return false;
         if (f.minPesewas !== null && p < f.minPesewas) return false;
         if (f.maxPesewas !== null && p > f.maxPesewas) return false;
@@ -243,8 +246,8 @@ function matches(product, f) {
 const SORTS = {
     popular: shelfOrder,
     newest: (a, b) => (b._created || 0) - (a._created || 0),
-    price_asc: (a, b) => (pesewasOf(a.priceGhs) ?? Infinity) - (pesewasOf(b.priceGhs) ?? Infinity),
-    price_desc: (a, b) => (pesewasOf(b.priceGhs) ?? -Infinity) - (pesewasOf(a.priceGhs) ?? -Infinity),
+    price_asc: (a, b) => (costOf(a) ?? Infinity) - (costOf(b) ?? Infinity),
+    price_desc: (a, b) => (costOf(b) ?? -Infinity) - (costOf(a) ?? -Infinity),
 };
 
 // What the filters can offer: the values the section really has.
@@ -256,7 +259,7 @@ function facetsOf(products) {
     for (const p of products) {
         p.colours.forEach((c) => colours.add(c));
         p.sizes.forEach((s) => sizes.add(s));
-        const pes = pesewasOf(p.priceGhs);
+        const pes = costOf(p);
         if (pes !== null) {
             min = min === null ? pes : Math.min(min, pes);
             max = max === null ? pes : Math.max(max, pes);
@@ -301,7 +304,7 @@ async function sectionWall(prisma, { businessProfileId, sectionId, query, logger
     const rows = await prisma.businessProduct.findMany({
         where, select: PRODUCT_SELECT, orderBy: [{ totalOrders: 'desc' }, { name: 'asc' }], take: WALL_MAX,
     });
-    const all = await publicProducts(prisma, rows, logger);
+    const all = await publicProducts(prisma, businessProfileId, rows, logger);
     const byId = new Map(rows.map((r) => [r.id, r]));
     for (const p of all) {
         Object.defineProperty(p, '_orders', { value: byId.get(p.id).totalOrders || 0, enumerable: false });

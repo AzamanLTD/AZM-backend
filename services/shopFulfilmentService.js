@@ -173,6 +173,7 @@ const ORDER_SELECT = Object.freeze({
     escrowId: true,
     currency: true,
     amountGhs: true,
+    discountAmount: true,
     customerId: true,
     businessProfileId: true,
     fulfilment: true,
@@ -229,6 +230,8 @@ function staffView(order) {
         customer: order.customer ? { id: order.customer.id, displayName: order.customer.displayName || null } : null,
         items: (order.items || []).map(work.lineOf),
         ...moneyOf(order),
+        // What offers or a code took off; `amount` is already without it.
+        discountGhs: order.currency === 'GHS' && order.discountAmount != null ? cediText(order.discountAmount) : null,
         createdAt: order.createdAt,
         // What the customer said is wrong, newest first (services/shopOrderProblemService).
         problems: (order.problems || []).map((problem) => problemView(problem, order.items)),

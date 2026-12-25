@@ -5078,7 +5078,7 @@ router.get('/marketing/promotions', requirePermission(['marketing.view', 'market
         where: { businessProfileId: bpId },
         orderBy: { createdAt: 'desc' },
     });
-    res.json({ data: promos });
+    res.json({ data: promos.map(require('../services/promotionService').ownerPromotionView) });
 }));
 
 router.post('/marketing/promotions', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
@@ -5098,7 +5098,7 @@ router.post('/marketing/promotions', requirePermission(['marketing.publish', 'ma
     const promo = await svc.prisma.businessPromotion.create({
         data: { ...data, businessProfileId: bpId },
     });
-    res.json({ data: promo });
+    res.json({ data: promotionService.ownerPromotionView(promo) });
 }));
 
 router.patch('/marketing/promotions/:id', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
@@ -5135,7 +5135,7 @@ router.patch('/marketing/promotions/:id', requirePermission(['marketing.publish'
     const promo = await svc.prisma.businessPromotion.findFirst({
         where: { id: req.params.id, businessProfileId: bpId },
     });
-    res.json({ data: promo });
+    res.json({ data: promotionService.ownerPromotionView(promo) });
 }));
 
 router.delete('/marketing/promotions/:id', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
