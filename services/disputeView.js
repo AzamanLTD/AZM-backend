@@ -19,16 +19,22 @@ const RULINGS = { FULL_RELEASE: 'PAID_OUT', FULL_REFUND: 'REFUNDED', SPLIT: 'SPL
 
 const business = { select: { id: true, businessName: true } };
 
+// What the held money was for: at most one of these is set on an escrow.
+const ABOUT_SELECT = {
+    ticketId: true,
+    businessOrder: { select: { id: true, orderRef: true, businessProfile: business } },
+    reservation: { select: { id: true, reservationRef: true, businessProfile: business } },
+    transitBooking: { select: { id: true, bookingRef: true, businessProfile: business } },
+    dineInTab: { select: { id: true, businessProfile: business } },
+};
+
 const DISPUTE_SELECT = {
     id: true, raisedById: true, reason: true, status: true, ruling: true,
     payerPct: true, payeePct: true, resolvedAt: true, createdAt: true,
     escrow: {
         select: {
-            payerId: true, payeeId: true, currency: true, amountGhs: true, ticketId: true,
-            businessOrder: { select: { id: true, orderRef: true, businessProfile: business } },
-            reservation: { select: { id: true, reservationRef: true, businessProfile: business } },
-            transitBooking: { select: { id: true, bookingRef: true, businessProfile: business } },
-            dineInTab: { select: { id: true, businessProfile: business } },
+            payerId: true, payeeId: true, currency: true, amountGhs: true,
+            ...ABOUT_SELECT,
         },
     },
 };
@@ -77,4 +83,17 @@ async function readDispute(prisma, { disputeId, userId }) {
     };
 }
 
-module.exports = { readDispute, DISPUTE_SELECT };
+/**
+ * What each of a page of disputes is about, for the people of Azaman who rule
+ * on them: { [escrowId]: { kind, id, reference, businessName } }.
+ */
+async function aboutEscrows(prisma, escrowIds) {
+    if (!escrowIds.length) return {};
+    const rows = await prisma.smartEscrow.findMany({
+        where: { id: { in: escrowIds } },
+        select: { id: true, ...ABOUT_SELECT },
+    });
+    return Object.fromEntries(rows.map((row) => [row.id, _about(row)]));
+}
+
+module.exports = { readDispute, aboutEscrows, DISPUTE_SELECT };

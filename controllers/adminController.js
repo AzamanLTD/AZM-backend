@@ -15,6 +15,7 @@ const nativeGhsWithdrawalService = require('../src/services/nativeGhsWithdrawalS
 const { resolvePayoutOwner } = require('../services/payoutProviderOwnership');
 const { recordReconciliationException } = require('../services/reconciliationExceptionService');
 const { withdrawalNoticeFigure } = require('../utils/withdrawalNoticeAmount');
+const { aboutEscrows } = require('../services/disputeView');
 
 /**
  * Helper: retrieve the singleton NotificationService from app context.
@@ -3288,10 +3289,12 @@ exports.getEscrowDisputes = async (req, res) => {
             }),
             prisma.escrowDispute.count({ where })
         ]);
+        // The number both sides know, so the person ruling can find the bill.
+        const about = await aboutEscrows(prisma, disputes.map((d) => d.escrowId));
 
         return res.status(200).json({
             success: true,
-            disputes,
+            disputes: disputes.map((d) => ({ ...d, about: about[d.escrowId] || null })),
             pagination: { page, limit, total, totalPages: Math.ceil(total / limit) }
         });
     } catch (error) {
