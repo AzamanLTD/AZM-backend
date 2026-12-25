@@ -1,0 +1,400 @@
+// services/businessOS/cargoService.js
+// =============================================================================
+// A parcel on a coach, from the counter to the hand of the receiver.
+//
+//   PENDING → LOADED → IN_TRANSIT → DELIVERED      (at the station, on the
+//   coach, on the way, handed over)
+//   RETURNED and LOST at any step before that, always with a reason; a lost
+//   parcel that turns up is returned or handed over.
+//
+// Steps go in that order and each writes one row that is never changed
+// (CargoParcelEvent). A step sent twice, as an offline phone does, is
+// recorded once. When the crew tap "left", every loaded parcel is on the way;
+// when they tap "arrived", that is a row too.
+//
+// The receiver says a code of six digits at handover. It is sealed; the desk
+// sees it once, when it is made. Sender and receiver are matched to an account
+// by a phone number that person has proved is theirs. The business is never
+// told whether there is one, and they never see each other's number.
+// =============================================================================
+'use strict';
+
+const { randomInt } = require('node:crypto');
+const { Prisma } = require('@prisma/client');
+const { hashPhone } = require('../identity/phoneHash');
+const { seal, read } = require('../externalPaymentStore');
+const { parseCediAmount, isSent } = require('../cediAmount');
+const { tellPerson } = require('../tellBusiness');
+const { TRIP_OVER, refusal, saidTime } = require('./rideTrips');
+
+const NEXT = Object.freeze({
+    PENDING: ['LOADED', 'RETURNED', 'LOST'],
+    LOADED: ['IN_TRANSIT', 'PENDING', 'RETURNED', 'LOST'],
+    IN_TRANSIT: ['DELIVERED', 'RETURNED', 'LOST'],
+    LOST: ['RETURNED', 'DELIVERED'],
+    DELIVERED: [],
+    RETURNED: [],
+});
+const CLOSED = ['DELIVERED', 'RETURNED'];
+const hasLeft = (trip) => trip.status === 'DEPARTED' || TRIP_OVER.includes(trip.status);
+const SAID = { PENDING: 'at the station', LOADED: 'on the coach', IN_TRANSIT: 'on the way', DELIVERED: 'handed over', RETURNED: 'returned', LOST: 'marked as lost' };
+const MAX_TRIES = 5;
+const MAX_MOVE = 200;
+// No 0, O, 1, I or L: the number is read aloud and typed by hand.
+const LETTERS = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+const newWaybill = () => `W-${Array.from({ length: 6 }, () => LETTERS[randomInt(LETTERS.length)]).join('')}`;
+const newCode = () => String(randomInt(1000000)).padStart(6, '0');
+
+const TRIP = { select: { id: true, origin: true, destination: true, departureAt: true, arrivalAt: true, routeName: true, status: true } };
+const cedis = (value) => (value === null || value === undefined ? null : new Prisma.Decimal(value).toFixed(2));
+const reads = (parcel) => (parcel.handoverSealed ? read(parcel.handoverSealed).code : null);
+
+/** A parcel as the business sees it. Never the code, nor whose account it matched. */
+const parcelView = (row) => {
+    const { handoverSealed, handoverTries, senderUserId, receiverUserId, events, transitTrip, ...parcel } = row;
+    void senderUserId; void receiverUserId; void events;
+    const tripStatus = transitTrip ? transitTrip.status : null;
+    return {
+        ...parcel,
+        priceGhs: cedis(row.priceGhs),
+        nextSteps: NEXT[row.status],
+        hasCode: Boolean(handoverSealed),
+        codeBlocked: Boolean(handoverSealed) && handoverTries >= MAX_TRIES,
+        // Its trip was cancelled, or left without it: move it to another one.
+        needsTrip: ['PENDING', 'LOADED'].includes(row.status)
+            && (tripStatus === 'CANCELLED' || (row.status === 'PENDING' && ['DEPARTED', 'ARRIVED', 'COMPLETED'].includes(tripStatus))),
+        ...(transitTrip ? { transitTrip } : {}),
+    };
+};
+
+const eventView = (e) => ({ step: e.step, status: e.status, tripId: e.tripId, note: e.note, by: e.actor, at: e.at });
+const by = (actor) => ({ actorId: actor ? actor.id : null, actor: actor && actor.username ? String(actor.username).slice(0, 120) : null });
+const note = (db, parcel, { step, status = parcel.status, tripId = parcel.transitTripId, text = null, actor = null, at = new Date() }) => db.cargoParcelEvent.create({
+    data: { parcelId: parcel.id, step, status, tripId, note: text, at, ...by(actor) },
+});
+
+const missing = () => refusal(404, 'PARCEL_NOT_FOUND', 'Parcel not found');
+async function held(tx, { businessProfileId, parcelId }) {
+    await tx.$queryRawUnsafe('SELECT "id" FROM "CargoParcel" WHERE "id" = $1 AND "businessProfileId" = $2 FOR UPDATE', String(parcelId), businessProfileId);
+    const parcel = await tx.cargoParcel.findFirst({ where: { id: String(parcelId), businessProfileId } });
+    if (!parcel) throw missing();
+    return parcel;
+}
+
+async function accountOf(db, phone) {
+    const phoneHash = phone ? hashPhone(phone) : null;
+    if (!phoneHash) return null;
+    const people = await db.user.findMany({ where: { phoneHash, phoneVerified: true, isDeleted: false }, select: { id: true }, take: 2 });
+    // Two accounts on one number: nobody can say whose parcel it is.
+    return people.length === 1 ? people[0].id : null;
+}
+
+const text = (value, what, limit, required) => {
+    const clean = typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '';
+    if (required && !clean) throw refusal(400, 'PARCEL_FIELD_REQUIRED', `Type ${what}.`);
+    if (clean.length > limit) throw refusal(400, 'PARCEL_FIELD_INVALID', `${what[0].toUpperCase()}${what.slice(1)} is too long.`);
+    return clean || null;
+};
+const cediPrice = (value) => {
+    try { return parseCediAmount(value, 'The parcel price', { allowZero: true }); } catch (err) { throw refusal(400, err.code, err.message); }
+};
+
+/** Takes a parcel in. Returns { parcel, handoverCode }: the code is shown this once. */
+async function addParcel(prisma, { businessProfileId, body, actor }) {
+    // Cedi first: priceUsdc is the figure of older pages, stored only when it
+    // is sent and never converted.
+    const priceGhs = isSent(body.priceGhs) ? cediPrice(body.priceGhs) : null;
+    const priceUsdc = isSent(body.priceUsdc) ? parseFloat(body.priceUsdc) : null;
+    if (priceUsdc !== null && !Number.isFinite(priceUsdc)) throw refusal(400, 'PRICE_INVALID', 'priceUsdc must be a number');
+    if (priceGhs === null && priceUsdc === null) throw refusal(400, 'CEDI_AMOUNT_INVALID', 'The parcel price is required, in cedis.');
+    const trip = await prisma.transitTrip.findFirst({ where: { id: String(body.transitTripId || ''), businessProfileId }, select: { id: true, status: true } });
+    if (!trip) throw refusal(404, 'TRIP_NOT_FOUND', 'Trip not found');
+    if (hasLeft(trip)) throw refusal(409, 'TRIP_CLOSED', 'This trip has left or was cancelled. Choose another one.');
+    const weightKg = Number(body.weightKg);
+    if (!Number.isFinite(weightKg) || weightKg <= 0 || weightKg > 5000) throw refusal(400, 'WEIGHT_INVALID', 'Type the weight in kilos.');
+    const senderPhone = text(body.senderPhone, 'the sender\'s phone', 30, false);
+    const receiverPhone = text(body.receiverPhone, 'the receiver\'s phone', 30, true);
+    const code = newCode();
+    const data = {
+        transitTripId: trip.id, businessProfileId,
+        senderName: text(body.senderName, 'the sender\'s name', 120, true), senderPhone,
+        receiverName: text(body.receiverName, 'the receiver\'s name', 120, true), receiverPhone,
+        receiverAddress: text(body.receiverAddress, 'the address', 300, false),
+        description: text(body.description, 'what it is', 300, true),
+        notes: text(body.notes, 'the note', 1000, false),
+        weightKg, priceUsdc, priceGhs,
+        fragile: body.fragile === true || body.fragile === 'true',
+        handoverSealed: seal({ code }),
+        senderUserId: await accountOf(prisma, senderPhone),
+        receiverUserId: await accountOf(prisma, receiverPhone),
+    };
+    for (let tries = 0; ; tries += 1) {
+        try {
+            const parcel = await prisma.$transaction(async (tx) => {
+                const row = await tx.cargoParcel.create({ data: { ...data, waybillNumber: newWaybill() }, include: { transitTrip: TRIP } });
+                await note(tx, row, { step: 'CREATED', actor });
+                return row;
+            });
+            return { parcel, handoverCode: code };
+        } catch (err) {
+            // The number was already used: draw another.
+            if (err.code !== 'P2002' || tries >= 4) throw err;
+        }
+    }
+}
+
+const reasonOf = (value) => {
+    const reason = typeof value === 'string' ? value.trim() : '';
+    if (reason.length < 3 || reason.length > 300) throw refusal(400, 'REASON_REQUIRED', 'Say what happened, in at most 300 letters.');
+    return reason;
+};
+
+async function step(tx, parcel, { status, actor, name = status, text: said = null, at = new Date(), extra = {} }) {
+    const row = await tx.cargoParcel.update({
+        where: { id: parcel.id },
+        data: {
+            status, ...extra,
+            ...(status === 'LOADED' ? { loadedAt: at } : {}),
+            ...(status === 'PENDING' ? { loadedAt: null } : {}),
+            ...(status === 'DELIVERED' ? { deliveredAt: at } : {}),
+        },
+        include: { transitTrip: TRIP },
+    });
+    await note(tx, row, { step: name, text: said, actor, at });
+    return row;
+}
+const outOfOrder = (parcel) => refusal(409, 'PARCEL_STEP', `This parcel is ${SAID[parcel.status]}. That step does not come next.`, { parcelStatus: parcel.status, nextSteps: NEXT[parcel.status] });
+
+/**
+ * One step. The same step again changes nothing (`changed` false). Handing
+ * over this way is without the code, and the history says so.
+ */
+async function setStatus(prisma, { businessProfileId, parcelId, status, reason, actor }) {
+    if (!Object.hasOwn(NEXT, String(status))) throw refusal(400, 'STATUS_INVALID', 'Invalid status');
+    return prisma.$transaction(async (tx) => {
+        const parcel = await held(tx, { businessProfileId, parcelId });
+        if (parcel.status === status) return { parcel, changed: false };
+        if (!NEXT[parcel.status].includes(status)) throw outOfOrder(parcel);
+        const said = ['RETURNED', 'LOST'].includes(status) ? reasonOf(reason)
+            : status === 'DELIVERED' ? 'Handed over without the code' : null;
+        const row = await step(tx, parcel, { status, actor, name: status === 'PENDING' ? 'UNLOADED' : status, text: said });
+        return { parcel: row, changed: true };
+    });
+}
+
+/** The receiver says the code. Wrong codes are counted; five block it until a new one is made. */
+async function handOver(prisma, { businessProfileId, parcelId, code, actor }) {
+    const typed = String(code ?? '').replace(/\D/g, '');
+    const out = await prisma.$transaction(async (tx) => {
+        const parcel = await held(tx, { businessProfileId, parcelId });
+        if (parcel.status === 'DELIVERED') return { parcel, changed: false };
+        if (!NEXT[parcel.status].includes('DELIVERED')) throw outOfOrder(parcel);
+        const right = reads(parcel);
+        if (!right) throw refusal(409, 'NO_CODE', 'This parcel has no code. Make one, or hand it over without.');
+        if (parcel.handoverTries >= MAX_TRIES) throw refusal(409, 'CODE_BLOCKED', 'Too many wrong codes. Make a new code for the receiver.');
+        if (typed !== right) {
+            // Counted, so this commits; the refusal is thrown outside.
+            await tx.cargoParcel.update({ where: { id: parcel.id }, data: { handoverTries: { increment: 1 } } });
+            return { wrong: true, triesLeft: MAX_TRIES - parcel.handoverTries - 1 };
+        }
+        return { parcel: await step(tx, parcel, { status: 'DELIVERED', actor, text: 'The receiver gave the code' }), changed: true };
+    });
+    if (out.wrong) throw refusal(409, 'CODE_WRONG', 'That code is not right.', { triesLeft: out.triesLeft });
+    return out;
+}
+
+/** A new code (the receiver lost it, or it was blocked). An older parcel also gets its number. */
+async function renewCode(prisma, { businessProfileId, parcelId, actor }) {
+    const code = newCode();
+    const parcel = await prisma.$transaction(async (tx) => {
+        const row = await held(tx, { businessProfileId, parcelId });
+        if (CLOSED.includes(row.status)) throw outOfOrder(row);
+        const saved = await tx.cargoParcel.update({
+            where: { id: row.id }, include: { transitTrip: TRIP },
+            data: { handoverSealed: seal({ code }), handoverTries: 0, ...(row.waybillNumber ? {} : { waybillNumber: newWaybill() }) },
+        });
+        await note(tx, saved, { step: 'NEW_CODE', actor });
+        return saved;
+    });
+    return { parcel, handoverCode: code };
+}
+
+/** A photo of the handover, as older pages send it: on the way becomes handed over. */
+async function attachProof(prisma, { businessProfileId, parcelId, url, actor }) {
+    if (typeof url !== 'string' || url.length > 2048 || !/^https?:\/\/\S+$/i.test(url)) throw refusal(400, 'PROOF_INVALID', 'Add the photo of the handover.');
+    return prisma.$transaction(async (tx) => {
+        const parcel = await held(tx, { businessProfileId, parcelId });
+        if (parcel.status === 'IN_TRANSIT') {
+            return { parcel: await step(tx, parcel, { status: 'DELIVERED', actor, text: 'Handed over with a photo', extra: { proofOfDeliveryUrl: url } }), changed: true };
+        }
+        return { parcel: await tx.cargoParcel.update({ where: { id: parcel.id }, data: { proofOfDeliveryUrl: url }, include: { transitTrip: TRIP } }), changed: false };
+    });
+}
+
+/** Parcels to another trip that has not left. All of them or none. They wait to be loaded there. */
+async function moveParcels(prisma, { businessProfileId, parcelIds, tripId, actor }) {
+    const ids = Array.isArray(parcelIds) ? [...new Set(parcelIds.map(String))] : [];
+    if (!ids.length || ids.length > MAX_MOVE) throw refusal(400, 'PARCELS_REQUIRED', `Choose 1 to ${MAX_MOVE} parcels.`);
+    return prisma.$transaction(async (tx) => {
+        const own = { id: String(tripId || ''), businessProfileId };
+        await tx.$queryRawUnsafe('SELECT "id" FROM "TransitTrip" WHERE "id" = $1 AND "businessProfileId" = $2 FOR UPDATE', own.id, businessProfileId);
+        const trip = await tx.transitTrip.findFirst({ where: own, ...TRIP });
+        if (!trip) throw refusal(404, 'TRIP_NOT_FOUND', 'Trip not found');
+        if (hasLeft(trip)) throw refusal(409, 'TRIP_CLOSED', 'This trip has left or was cancelled. Choose another one.');
+        const moved = [];
+        for (const id of ids.sort()) {
+            const parcel = await held(tx, { businessProfileId, parcelId: id });
+            if (parcel.transitTripId === trip.id) continue;
+            if (!['PENDING', 'LOADED', 'IN_TRANSIT'].includes(parcel.status)) throw outOfOrder(parcel);
+            moved.push(await step(tx, parcel, {
+                status: 'PENDING', name: 'MOVED', actor, text: `To ${trip.origin} to ${trip.destination}, ${saidTime(trip.departureAt)}`, extra: { transitTripId: trip.id },
+            }));
+        }
+        return { trip, parcels: moved };
+    }, { timeout: 30000 });
+}
+
+// ── Along with the trip ──────────────────────────────────────────────────────
+
+/** Parcels still on a trip that was cancelled, for somebody to move. */
+const waitingOn = async (db, { businessProfileId, tripId }) => (await db.cargoParcel.findMany({
+    where: { businessProfileId, transitTripId: tripId, status: { in: ['PENDING', 'LOADED', 'IN_TRANSIT'] } }, orderBy: { createdAt: 'asc' },
+})).map((p) => ({ id: p.id, waybillNumber: p.waybillNumber, description: p.description, receiverName: p.receiverName, weightKg: p.weightKg, status: p.status }));
+
+/** The breakdown swap took these parcels along (services/transitTripReassign). */
+const noteSwap = (tx, { parcels, tripId, actor = null }) => (parcels.length ? tx.cargoParcelEvent.createMany({
+    data: parcels.map((p) => ({ parcelId: p.id, step: 'MOVED', status: p.status, tripId, note: 'The coach was changed', ...by(actor) })),
+}) : null);
+
+/**
+ * Inside the crew's tap (services/transitTripStatusService): the coach left,
+ * so what is loaded is on the way; or it arrived. Returns the parcels whose
+ * people hear of it, after the commit, with tellParcels.
+ */
+async function alongWithTrip(tx, { trip, event, at, actorUserId }) {
+    if (!['DEPARTED', 'ARRIVED'].includes(event)) return [];
+    const left = event === 'DEPARTED';
+    const parcels = await tx.cargoParcel.findMany({ where: { transitTripId: trip.id, status: left ? 'LOADED' : 'IN_TRANSIT' } });
+    if (!parcels.length) return [];
+    if (left) await tx.cargoParcel.updateMany({ where: { id: { in: parcels.map((p) => p.id) }, status: 'LOADED' }, data: { status: 'IN_TRANSIT' } });
+    await tx.cargoParcelEvent.createMany({
+        data: parcels.map((p) => ({ parcelId: p.id, step: left ? 'IN_TRANSIT' : 'ARRIVED', status: 'IN_TRANSIT', tripId: trip.id, at, ...by({ id: actorUserId }) })),
+    });
+    return parcels.map((p) => ({ ...p, status: 'IN_TRANSIT', transitTrip: trip }));
+}
+
+// ── Sender and receiver ──────────────────────────────────────────────────────
+
+const NOTICE = {
+    CREATED: (p) => ({
+        title: { SENDER: 'Your parcel is with the operator', RECEIVER: 'A parcel is coming to you' },
+        body: `${p.description}, ${p.transitTrip.origin} to ${p.transitTrip.destination}, ${saidTime(p.transitTrip.departureAt)}.`,
+    }),
+    IN_TRANSIT: (p) => ({ title: 'The parcel is on the way', body: `${p.description} left ${p.transitTrip.origin} for ${p.transitTrip.destination}.` }),
+    ARRIVED: (p) => ({
+        title: { SENDER: 'The parcel has arrived', RECEIVER: 'Your parcel has arrived' },
+        body: { SENDER: `${p.description} is at ${p.transitTrip.destination}.`, RECEIVER: `${p.description} is at ${p.transitTrip.destination}. Say your code to collect it.` },
+    }),
+    DELIVERED: (p) => ({ title: 'The parcel was handed over', body: `${p.description} was collected in ${p.transitTrip.destination}.` }),
+    RETURNED: (p) => ({ title: 'The parcel was returned', body: `${p.description} goes back to the sender.` }),
+    LOST: (p) => ({ title: 'The operator is looking for the parcel', body: `${p.description} could not be found. Ask the operator.` }),
+    MOVED: (p) => ({ title: 'The parcel goes with another coach', body: `${p.description}, now ${saidTime(p.transitTrip.departureAt)}.` }),
+    NEW_CODE: (p) => ({ title: 'New code for your parcel', body: `Open ${p.description} to see the code.`, only: 'RECEIVER' }),
+};
+
+/** After the commit, to whoever of the two has an account. Never throws. `notify` is the app's notification service. */
+async function tellParcels(notify, parcels, kind) {
+    if (!notify) return 0;
+    const app = { get: (key) => (key === 'notificationService' ? notify : undefined) };
+    let told = 0;
+    for (const parcel of parcels) {
+        const words = NOTICE[kind](parcel);
+        const people = [['RECEIVER', parcel.receiverUserId], ['SENDER', parcel.senderUserId]].filter(([who, id]) => id && (!words.only || words.only === who));
+        const seen = new Set();
+        for (const [who, userId] of people) {
+            if (seen.has(userId)) continue;
+            seen.add(userId);
+            const say = (x) => (typeof x === 'string' ? x : x[who]);
+            const sent = await tellPerson(app, {
+                userId, title: say(words.title), body: say(words.body),
+                payload: { route: '/marketplace/transit/my-trips', action: 'OPEN_PARCEL', type: 'PARCEL_UPDATE', parcelId: parcel.id, waybillNumber: parcel.waybillNumber },
+            });
+            if (sent) told += 1;
+        }
+    }
+    return told;
+}
+
+const SHOWN = {
+    CREATED: () => 'Given to the operator', LOADED: () => 'On the coach', UNLOADED: () => 'Back at the station', IN_TRANSIT: () => 'On the way',
+    ARRIVED: () => 'Arrived', DELIVERED: () => 'Handed over', RETURNED: () => 'Returned to the sender', LOST: () => 'The operator is looking for it',
+    MOVED: () => 'Moved to another coach',
+};
+
+/** A parcel as its sender or receiver sees it: no phone number, no price, no staff names or notes. */
+const ownView = (row, userId) => {
+    const receiver = row.receiverUserId === userId;
+    return {
+        id: row.id,
+        waybillNumber: row.waybillNumber,
+        you: receiver ? 'RECEIVER' : 'SENDER',
+        status: row.status,
+        description: row.description,
+        senderName: row.senderName,
+        receiverName: row.receiverName,
+        operator: { id: row.businessProfile.id, name: row.businessProfile.businessName, logoUrl: row.businessProfile.logoUrl || null },
+        trip: row.transitTrip,
+        // To say at handover; the sender may pass it on.
+        handoverCode: CLOSED.includes(row.status) ? null : reads(row),
+        steps: row.events.filter((e) => SHOWN[e.step]).map((e) => ({ step: e.step, text: SHOWN[e.step](), at: e.at })),
+        createdAt: row.createdAt,
+    };
+};
+const OWN = { transitTrip: TRIP, events: { orderBy: { at: 'asc' } }, businessProfile: { select: { id: true, businessName: true, logoUrl: true } } };
+const mine = (userId) => ({ OR: [{ receiverUserId: userId }, { senderUserId: userId }] });
+
+const myParcels = async (db, { userId }) => (await db.cargoParcel.findMany({
+    where: mine(userId), include: OWN, orderBy: { createdAt: 'desc' }, take: 50,
+})).map((row) => ownView(row, userId));
+
+async function myParcel(db, { userId, parcelId }) {
+    const row = await db.cargoParcel.findFirst({ where: { id: String(parcelId), ...mine(userId) }, include: OWN });
+    if (!row) throw missing();
+    return ownView(row, userId);
+}
+
+// ── Reading, for the business ────────────────────────────────────────────────
+
+async function listParcels(db, { businessProfileId, tripId, status, waybill }) {
+    const number = typeof waybill === 'string' ? waybill.trim().toUpperCase() : '';
+    const rows = await db.cargoParcel.findMany({
+        where: {
+            businessProfileId,
+            ...(tripId ? { transitTripId: String(tripId) } : {}),
+            ...(Object.hasOwn(NEXT, String(status)) ? { status } : {}),
+            ...(number ? { waybillNumber: number.startsWith('W-') ? number : `W-${number}` } : {}),
+        },
+        include: { transitTrip: TRIP }, orderBy: { createdAt: 'desc' },
+    });
+    return rows.map(parcelView);
+}
+
+async function openParcel(db, { businessProfileId, parcelId }) {
+    const row = await db.cargoParcel.findFirst({
+        where: { id: String(parcelId), businessProfileId }, include: { transitTrip: TRIP, events: { orderBy: { at: 'asc' } } },
+    });
+    if (!row) throw missing();
+    return { parcel: parcelView(row), history: row.events.map(eventView) };
+}
+
+async function setPrice(db, { businessProfileId, parcelId, priceGhs }) {
+    if (!isSent(priceGhs)) throw refusal(400, 'CEDI_AMOUNT_INVALID', 'priceGhs is required.');
+    const { count } = await db.cargoParcel.updateMany({ where: { id: String(parcelId), businessProfileId }, data: { priceGhs: cediPrice(priceGhs) } });
+    if (!count) throw missing();
+    return (await openParcel(db, { businessProfileId, parcelId })).parcel;
+}
+
+module.exports = {
+    NEXT, parcelView, addParcel, setStatus, handOver, renewCode, attachProof, moveParcels, waitingOn, noteSwap, alongWithTrip, tellParcels,
+    myParcels, myParcel, listParcels, openParcel, setPrice,
+};

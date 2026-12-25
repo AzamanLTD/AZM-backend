@@ -48,6 +48,9 @@ const {
     _refundBookingEscrowTx,
     REFUND_CLAIMABLE,
 } = require('./bookingEscrowService');
+const { crewOf, tellCrew } = require('./businessOS/crewService');
+const { LIVE_CREW } = require('./businessOS/rideTrips');
+const { waitingOn } = require('./businessOS/cargoService');
 const logger = require('../src/config/logger');
 
 // NOTE: 'CHECKED_IN' is NOT a TransitBookingStatus enum value — the old route
@@ -99,7 +102,11 @@ const _resolveBookings = async (prisma, bookings, { actorUserId, told }) => {
                 //    it out of the active set.
                 const claim = await tx.transitBooking.updateMany({
                     where: { id: booking.id, status: { in: ACTIVE_BOOKING_STATUSES } },
-                    data: { status: 'CANCELLED' },
+                    data: {
+                        status: 'CANCELLED',
+                        // So the cash still to give back can be listed again later.
+                        ...(entry.counterCash ? { metadata: { ...booking.metadata, cancelledWithTrip: true } } : {}),
+                    },
                 });
 
                 // 2. Resolve the escrow, if any, through the canonical refund.
@@ -186,6 +193,52 @@ const _tellPassengers = async (app, { trip, outcomes, told }) => {
 };
 
 /**
+ * People who bought at the counter have no account: they hear by SMS when that
+ * switch is on and the business's SMS is connected (as for a delay). Whoever is
+ * not reached is counted, so the operator can call.
+ */
+const _tellCounterBuyers = async (prisma, { trip, bookings, outcomes }) => {
+    const { queueSms, SMS_NOTICE_EVENT } = require('./transitCounterSaleService');
+    const { saidTime } = require('./businessOS/rideTrips');
+    const said = { bySms: 0, notReached: 0 };
+    const gone = new Map(outcomes.filter((o) => o.customerId == null && o.outcome === 'CANCELLED_NO_ESCROW').map((o) => [o.bookingId, o]));
+    for (const booking of bookings.filter((b) => gone.has(b.id))) {
+        const buyer = booking.metadata && booking.metadata.buyer;
+        const sms = await queueSms(prisma, {
+            businessProfileId: trip.businessProfileId,
+            phone: buyer && typeof buyer === 'object' ? buyer.phone : null,
+            message: `Trip cancelled: ${trip.origin} to ${trip.destination}, ${saidTime(trip.departureAt)}, will not run.`
+                + `${gone.get(booking.id).counterCash ? ' Bring your ticket to the counter to get your money back.' : ''} Ref ${booking.bookingRef}.`,
+            eventType: SMS_NOTICE_EVENT,
+        });
+        said[sms.status === 'QUEUED' ? 'bySms' : 'notReached'] += 1;
+    }
+    return said;
+};
+
+/** Cash tickets this trip's cancellation ended: the counter gives that money back. */
+const _counterCash = async (prisma, tripId) => {
+    const rows = await prisma.transitBooking.findMany({
+        where: { tripId, status: 'CANCELLED', customerId: null, metadata: { path: ['cancelledWithTrip'], equals: true } },
+        select: { id: true, bookingRef: true, currency: true, amountGhs: true, metadata: true },
+        orderBy: { createdAt: 'asc' },
+    });
+    const known = rows.filter((b) => b.currency === 'GHS' && b.amountGhs != null);
+    return {
+        tickets: rows.length,
+        // Unknown when a ticket has no cedi price: null, never a smaller sum.
+        amountGhs: known.length === rows.length ? known.reduce((sum, b) => sum.plus(b.amountGhs), new Prisma.Decimal(0)).toFixed(2) : null,
+        list: rows.map((b) => {
+            const buyer = b.metadata && b.metadata.buyer && typeof b.metadata.buyer === 'object' ? b.metadata.buyer : {};
+            return {
+                bookingId: b.id, bookingRef: b.bookingRef, name: buyer.name || null, phone: buyer.phone || null,
+                amountGhs: b.currency === 'GHS' && b.amountGhs != null ? b.amountGhs.toFixed(2) : null,
+            };
+        }),
+    };
+};
+
+/**
  * cancelTripWithRefunds — cancel a business transit trip and resolve every
  * funded customer escrow through the canonical refund authority.
  *
@@ -232,6 +285,8 @@ const cancelTripWithRefunds = async (prisma, { tripId, businessProfileId, actorU
     const outcomes = await _resolveBookings(prisma, trip.bookings, { actorUserId, told });
 
     let summary = _summary(outcomes);
+    let crew = [];
+    const bookings = [...trip.bookings];
 
     // 3. Flip the trip to CANCELLED only when every eligible booking resolved.
     //    CAS-guarded: a racing cancellation that already flipped the trip is
@@ -242,6 +297,12 @@ const cancelTripWithRefunds = async (prisma, { tripId, businessProfileId, actorU
             where: { id: tripId, status: { not: 'CANCELLED' } },
             data: { status: 'CANCELLED' },
         });
+        // Its crew is free again. Whoever is claimed here is told once.
+        crew = await crewOf(prisma, { businessProfileId, tripId });
+        if (crew.length) {
+            const freed = await prisma.driverAssignment.updateMany({ where: { id: { in: crew.map((row) => row.id) }, status: { in: LIVE_CREW } }, data: { status: 'CANCELLED' } });
+            if (!freed.count) crew = [];
+        }
 
         // 4. A booking that committed between the load above and the flip
         //    (a wallet payment racing this cancellation) is not in the
@@ -260,12 +321,18 @@ const cancelTripWithRefunds = async (prisma, { tripId, businessProfileId, actorU
             include: { escrow: true },
         });
         if (late.length > 0) {
+            bookings.push(...late);
             outcomes.push(...await _resolveBookings(prisma, late, { actorUserId, told }));
             summary = _summary(outcomes);
         }
     }
 
-    if (app) await _tellPassengers(app, { trip, outcomes, told });
+    let counterBuyersTold = null;
+    if (app) {
+        await _tellPassengers(app, { trip, outcomes, told });
+        counterBuyersTold = await _tellCounterBuyers(prisma, { trip, bookings, outcomes });
+        await tellCrew(app, { rows: crew, kind: 'CANCELLED', except: actorUserId });
+    }
 
     const tripAfter = await prisma.transitTrip.findUnique({ where: { id: tripId }, select: { status: true } });
 
@@ -279,6 +346,13 @@ const cancelTripWithRefunds = async (prisma, { tripId, businessProfileId, actorU
         tripStatus: tripAfter?.status,
         summary,
         bookings: outcomes,
+        // Cash to give back at the counter: { tickets, amountGhs, list }. The
+        // same answer when the trip is cancelled again.
+        counterCash: await _counterCash(prisma, tripId),
+        // Counter buyers told now: { bySms, notReached }.
+        counterBuyersTold,
+        // Parcels still on this trip, to be moved to another one.
+        parcels: await waitingOn(prisma, { businessProfileId, tripId }),
     };
 };
 

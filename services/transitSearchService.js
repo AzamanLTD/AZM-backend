@@ -67,6 +67,12 @@ const _where = ({ from, to, gte, lt, businessProfileId = null }) => ({
         { status: { in: OPEN_STATUSES } },
         { departureAt: { gte, lt } },
         { businessProfile: { isSuspended: false } },
+        // A vehicle off the road sells no new trip. One that already has
+        // passengers stays listed: the operator kept it, or is moving it.
+        { OR: [
+            { vehicle: { is: { isActive: true } } },
+            { seats: { some: { booking: { status: { in: ['PENDING', 'CONFIRMED', 'IN_PROGRESS'] } } } } },
+        ] },
         ...(from ? [{ origin: { contains: from, mode: 'insensitive' } }] : []),
         ...(to ? [{ destination: { contains: to, mode: 'insensitive' } }] : []),
     ],

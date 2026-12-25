@@ -377,10 +377,13 @@ exports.cancelTransitBooking = async (req, res) => {
             onOwed: (told) => { owed = told; },
         });
         if (owed) await require('../services/outsidePayments').announce(req.app, owed).catch((err) => logger.warn({ err }, '[transit] refund notice failed'));
-        return res.status(200).json(result);
+        const paidDirectly = result.givenUp ? await require('../services/transitReservationService').tellOperatorGivenUp(req.app, result) : null;
+        // Azaman holds none of what was paid directly: the two settle it.
+        return res.status(200).json({ ...result, paidDirectly });
     } catch (err) {
-        const code = err.message.includes('Not authorized') ? 403 : 400;
-        return res.status(code).json({ success: false, message: err.message });
+        if (err.httpStatus) return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+        logger.error({ err: err.message, bookingId: req.params.id }, '[transit] cancelling a booking failed');
+        return res.status(500).json({ success: false, message: 'Your seat was not given up. Try again.' });
     }
 };
 
@@ -494,6 +497,20 @@ exports.setPenaltyPolicy = async (req, res) => {
     }
 };
 
+// GET /api/marketplace/transit/parcels and /:id — parcels the signed-in person
+// sent or is to receive (services/businessOS/cargoService).
+const parcelAnswer = (read) => async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+        return res.json({ success: true, ...await read(req.app.get('prisma'), req) });
+    } catch (err) {
+        if (err.statusCode && err.code) return res.status(err.statusCode).json({ success: false, code: err.code, message: err.message });
+        return res.status(500).json({ success: false, message: 'Could not open your parcels. Try again.' });
+    }
+};
+exports.myParcels = parcelAnswer(async (db, req) => ({ parcels: await require('../services/businessOS/cargoService').myParcels(db, { userId: req.user.id }) }));
+exports.myParcel = parcelAnswer(async (db, req) => ({ parcel: await require('../services/businessOS/cargoService').myParcel(db, { userId: req.user.id, parcelId: req.params.id }) }));
+
 // ── TRANSIT TRIP MANAGEMENT (business portal) ────────────────────────────────
 
 // POST /api/marketplace/business/trips — create a scheduled trip
@@ -528,27 +545,30 @@ exports.createTransitTrip = async (req, res) => {
             return res.status(400).json({ success: false, code: 'DEPARTURE_IN_PAST', message: 'A trip cannot leave in the past.' });
         }
 
-        const vehicle = await prisma.transitVehicle.findUnique({ where: { id: vehicleId } });
-        if (!vehicle || vehicle.businessProfileId !== profile.id)
-            return res.status(403).json({ success: false, message: 'Vehicle not found for this business.' });
-
-        // Seat count from the seat map: real seats only, never walkways or
-        // empty cells (transitSeatLayout).
-        const seatMap = await prisma.transitSeatMap.findUnique({ where: { vehicleId } });
-        const availableSeats = seatMap ? require('../services/transitSeatLayout').bookableSeats(seatMap.layout).length : vehicle.capacity;
-
-        const trip = await prisma.transitTrip.create({
-            data: {
+        const arrival = arrivalAt ? new Date(arrivalAt) : null;
+        if (arrival && Number.isNaN(arrival.getTime())) {
+            return res.status(400).json({ success: false, code: 'ARRIVAL_INVALID', message: 'arrivalAt is not a valid date.' });
+        }
+        // Seats from the seat map, and no vehicle that is off the road or
+        // already on another trip then (services/businessOS/rideTripService).
+        let trip;
+        try {
+            trip = await require('../services/businessOS/rideTripService').createTrip(prisma, {
                 businessProfileId: profile.id, vehicleId,
-                routeName, origin, destination,
-                departureAt: departure,
-                arrivalAt: arrivalAt ? new Date(arrivalAt) : null,
-                fareUsdc: fareUsdc ? parseFloat(fareUsdc) : 0,
-                fareGhs: cediFare,
-                availableSeats,
-                ...(cediTiers && Object.keys(cediTiers).length ? { metadata: { tierFaresGhs: cediTiers } } : {}),
-            }
-        });
+                data: {
+                    routeName, origin, destination,
+                    departureAt: departure,
+                    arrivalAt: arrival,
+                    fareUsdc: fareUsdc ? parseFloat(fareUsdc) : 0,
+                    fareGhs: cediFare,
+                    ...(cediTiers && Object.keys(cediTiers).length ? { metadata: { tierFaresGhs: cediTiers } } : {}),
+                },
+            });
+        } catch (e) {
+            if (e.code === 'VEHICLE_NOT_FOUND') return res.status(403).json({ success: false, message: 'Vehicle not found for this business.' });
+            if (e.code && e.httpStatus) return res.status(e.httpStatus).json({ success: false, code: e.code, message: e.message, ...(e.detail || {}) });
+            throw e;
+        }
         return res.status(201).json({ success: true, trip });
     } catch (err) {
         return res.status(500).json({ success: false, message: err.message });
@@ -693,14 +713,12 @@ exports.updateTransitTrip = async (req, res) => {
         if (fareUsdc !== undefined) data.fareUsdc = parseFloat(fareUsdc);
         // Cedi fares: a fare change applies to seats booked from now on; a
         // booked seat keeps the price it was charged.
+        let tierFares;
         if (fareGhs !== undefined || tierFaresGhs !== undefined) {
             const fares = require('../services/transitFares');
             try {
                 if (fareGhs !== undefined) data.fareGhs = fares.parseFareGhs(fareGhs);
-                if (tierFaresGhs !== undefined) {
-                    const meta = trip.metadata && typeof trip.metadata === 'object' && !Array.isArray(trip.metadata) ? trip.metadata : {};
-                    data.metadata = { ...meta, tierFaresGhs: fares.parseTierFaresGhs(tierFaresGhs) || {} };
-                }
+                if (tierFaresGhs !== undefined) tierFares = fares.parseTierFaresGhs(tierFaresGhs) || {};
             } catch (e) {
                 return res.status(400).json({ success: false, code: e.code, message: e.message });
             }
@@ -733,44 +751,31 @@ exports.updateTransitTrip = async (req, res) => {
             }
         }
 
-        // A changed departure moves boarding windows, no-show sweeps and
-        // payout holds. It may not be set in the past, and once a passenger
-        // is on board (or carried) it may only move later: pulling it
-        // earlier would shorten what protects those passengers.
-        if (data.departureAt && data.departureAt.getTime() !== new Date(trip.departureAt).getTime()) {
-            if (Number.isNaN(data.departureAt.getTime())) {
-                return res.status(400).json({ success: false, code: 'DEPARTURE_INVALID', message: 'departureAt is not a valid date.' });
-            }
-            if (data.departureAt.getTime() < Date.now() - DEPARTURE_EDIT_SKEW_MS) {
-                return res.status(400).json({ success: false, code: 'DEPARTURE_IN_PAST', message: 'A departure cannot be moved into the past.' });
-            }
-            if (data.departureAt.getTime() < new Date(trip.departureAt).getTime()) {
-                const underway = await prisma.transitBooking.count({
-                    where: { tripId: id, status: { in: ['IN_PROGRESS', 'COMPLETED'] } },
-                });
-                if (underway > 0) {
-                    return res.status(409).json({
-                        success: false,
-                        code: 'TRIP_UNDERWAY',
-                        message: 'Passengers are already on board. The departure can only move later.',
-                    });
-                }
+        for (const [key, code] of [['departureAt', 'DEPARTURE_INVALID'], ['arrivalAt', 'ARRIVAL_INVALID']]) {
+            if (data[key] && Number.isNaN(data[key].getTime())) {
+                return res.status(400).json({ success: false, code, message: `${key} is not a valid date.` });
             }
         }
 
-        // The trip write and its bookings' reschedule commit together: a
-        // departure in the body always re-syncs the bookings and paid escrows
-        // (idempotent), so a failed attempt is simply retried.
-        const { _rescheduleTripBookingsTx } = require('../services/transitBookingService');
-        let updated = Object.keys(data).length > 0
-            ? await prisma.$transaction(async (tx) => {
-                const t = await tx.transitTrip.update({ where: { id }, data });
-                if (data.departureAt) {
-                    await _rescheduleTripBookingsTx(tx, { tripId: id, departureAt: data.departureAt });
-                }
-                return t;
-            })
-            : trip;
+        // A changed departure moves boarding windows, no-show sweeps and
+        // payout holds. The trip, its bookings and its crew change together
+        // (services/businessOS/rideTripService.changeTrip).
+        const rideTrips = require('../services/businessOS/rideTripService');
+        let updated = trip;
+        let moved = null;
+        if (Object.keys(data).length > 0 || tierFares !== undefined) {
+            try {
+                ({ trip: updated, moved } = await rideTrips.changeTrip(prisma, { businessProfileId: profile.id, tripId: id, data, tierFaresGhs: tierFares }));
+            } catch (e) {
+                if (e.code && e.httpStatus) return res.status(e.httpStatus).json({ success: false, code: e.code, message: e.message, ...(e.detail || {}) });
+                throw e;
+            }
+        }
+        // Every passenger and the crew hear the old and the new time, once. A
+        // delay or a cancellation in the same request says it in its own notice.
+        if (moved && !cancelling && !(statusTap && statusTap.status === 'DELAYED')) {
+            moved = await rideTrips.tellMoved(req.app, { trip: updated, moved, actorUserId: userId });
+        }
         if (statusTap) {
             const { applyTripStatus, tellPassengers } = require('../services/transitTripStatusService');
             let applied;
@@ -804,7 +809,7 @@ exports.updateTransitTrip = async (req, res) => {
             return res.status(200).json({ success: true, trip: updated, summary: result.summary });
         }
         emitTripUpdated(updated);
-        return res.status(200).json({ success: true, trip: updated });
+        return res.status(200).json({ success: true, trip: updated, moved });
     } catch (err) {
         return res.status(500).json({ success: false, message: err.message });
     }
@@ -831,6 +836,11 @@ exports.deleteTransitTrip = async (req, res) => {
             return res.status(403).json({ success: false, message: 'This trip does not belong to your business.' });
         if (trip._count.seats > 0) {
             return res.status(400).json({ success: false, message: 'This trip has existing bookings — cancel it instead of deleting.' });
+        }
+
+        // Deleting the trip would delete its parcels with it.
+        if (await prisma.cargoParcel.count({ where: { transitTripId: id } }) > 0) {
+            return res.status(409).json({ success: false, code: 'TRIP_HAS_PARCELS', message: 'There are parcels on this trip. Move them to another trip, or cancel this one instead.' });
         }
 
         await prisma.transitTrip.delete({ where: { id } });

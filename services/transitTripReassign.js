@@ -30,7 +30,9 @@
 //      flat fare, like an untagged STANDARD seat).
 //   4. Each moved booking's vehicleId becomes the target vehicle; departures
 //      and paid escrows follow the replacement (transitBookingService
-//      _rescheduleTripBookingsTx). Cargo still waiting moves too.
+//      _rescheduleTripBookingsTx). Cargo still waiting moves too, and so does
+//      the crew; the journey takes as long as it did (arrival time). The
+//      target must be on the road and free at that time.
 //   5. Seat counters: the replacement starts at the target map's bookable
 //      seats less the seats moved onto it (as transitSeatLayout counts every
 //      open trip); the cancelled source gets back every seat that left it.
@@ -40,6 +42,8 @@
 
 const { bookableSeats } = require('./transitSeatLayout');
 const { _rescheduleTripBookingsTx } = require('./transitBookingService');
+const { LIVE_CREW, takeVehicle } = require('./businessOS/rideTrips');
+const { noteSwap } = require('./businessOS/cargoService');
 
 const MOVABLE_BOOKING_STATUSES = ['IN_PROGRESS', 'CONFIRMED', 'PENDING'];
 // A trip that has left (DEPARTED, ARRIVED) or ended cannot be reassigned: its
@@ -151,6 +155,13 @@ const reassignTripTx = async (tx, { businessProfileId, sourceTripId, targetVehic
     const targetMap = await tx.transitSeatMap.findUnique({ where: { vehicleId: targetVehicle.id } });
     const targetLayout = _layoutOf(targetMap);
 
+    const newDepartureAt = departureAt ? new Date(departureAt) : sourceTrip.departureAt;
+    // The journey takes as long as it did.
+    const newArrivalAt = sourceTrip.arrivalAt
+        ? new Date(new Date(sourceTrip.arrivalAt).getTime() + (newDepartureAt - new Date(sourceTrip.departureAt))) : null;
+    // On the road, and free at that time (the trip it takes over is closed above).
+    await takeVehicle(tx, { businessProfileId, vehicleId: targetVehicle.id, departureAt: newDepartureAt, arrivalAt: newArrivalAt });
+
     // 2. The live bookings, read after the lock.
     const bookings = await tx.transitBooking.findMany({
         where: { tripId: sourceTripId, status: { in: MOVABLE_BOOKING_STATUSES } },
@@ -175,7 +186,8 @@ const reassignTripTx = async (tx, { businessProfileId, sourceTripId, targetVehic
             origin: sourceTrip.origin, destination: sourceTrip.destination,
             // The replacement leaves when the passengers expect to leave: the
             // source trip's departure unless the operator sets a new one.
-            departureAt: departureAt ? new Date(departureAt) : sourceTrip.departureAt,
+            departureAt: newDepartureAt,
+            arrivalAt: newArrivalAt,
             fareUsdc: sourceTrip.fareUsdc,
             fareGhs: sourceTrip.fareGhs ?? null,
             availableSeats: Math.max(0, bookable - moves.length),
@@ -233,13 +245,24 @@ const reassignTripTx = async (tx, { businessProfileId, sourceTripId, targetVehic
         });
     }
 
+    const parcels = await tx.cargoParcel.findMany({
+        where: { transitTripId: sourceTripId, status: { in: MOVABLE_CARGO_STATUSES } }, select: { id: true, status: true },
+    });
     const movedCargo = await tx.cargoParcel.updateMany({
         where: { transitTripId: sourceTripId, status: { in: MOVABLE_CARGO_STATUSES } },
         data: { transitTripId: newTrip.id },
     });
+    await noteSwap(tx, { parcels, tripId: newTrip.id });
+
+    // The crew goes along: the same people, on the trip and vehicle that run.
+    const crew = await tx.driverAssignment.updateMany({
+        where: { tripId: sourceTripId, businessProfileId, status: { in: LIVE_CREW } },
+        data: { tripId: newTrip.id, vehicleId: targetVehicle.id, assignmentDate: newDepartureAt },
+    });
 
     return {
         newTrip,
+        crewCount: crew.count,
         passengerCount,
         cargoCount: movedCargo.count,
         seatChanges: moves.filter((m) => m.from !== m.to).map(({ bookingId, from, to, tier }) => ({ bookingId, from, to, tier })),

@@ -56,6 +56,8 @@ function world({ targetLayout, sourceStatus = 'SCHEDULED' } = {}) {
         ],
         cargoParcel: [{ id: 'cg-1', transitTripId: 'trip-1', status: 'PENDING' }],
         smartEscrow: [],
+        driverAssignment: [],
+        cargoParcelEvent: [],
     };
 }
 
@@ -108,10 +110,12 @@ function client(db, calls) {
             }
             return apply(r, data);
         },
+        createMany: async ({ data }) => { data.forEach((d) => db[name].push({ ...d })); return { count: data.length }; },
         updateMany: async ({ where, data }) => { const rows = db[name].filter((x) => matches(x, where)); rows.forEach((r) => apply(r, data)); return { count: rows.length }; },
     });
     const c = {};
     for (const name of Object.keys(db)) c[name] = t(name);
+    c.$queryRawUnsafe = async () => { calls.push(['lock']); return []; };
     c.$executeRaw = async () => { calls.push(['lock']); return 0; };
     return c;
 }

@@ -27,6 +27,19 @@ const _cedi = (fn) => {
     }
 };
 
+const CREW_ROLES = ['DRIVER', 'CONDUCTOR', 'ASSISTANT'];
+const ASSIGNMENT_STATUSES = ['ASSIGNED', 'CHECKED_IN', 'ON_DUTY', 'COMPLETED', 'CANCELLED'];
+const ASSIGNMENT_INCLUDE = {
+    employee: { select: EMPLOYEE_PEER_SELECT },
+    user: { select: { id: true, username: true } },
+    trip: true,
+    vehicle: true,
+};
+// An owner who drives has no staff record. Pages read employee.user.username,
+// so the owner is shown in the same place, with no id.
+const _shownAssignment = ({ user, ...row }) => (row.employeeId || !user ? row : {
+    ...row, employee: { id: null, role: 'OWNER', title: 'Owner', department: null, status: 'ACTIVE', userId: row.userId, user },
+});
 const ENDED_TRIP_STATUSES = ['CANCELLED', 'ARRIVED', 'COMPLETED'];
 // A trip nobody has tapped as departed stays on the driver's work list this
 // long after its departure; older untapped trips are not upcoming work.
@@ -47,7 +60,12 @@ class TransitOpsService {
     // cancellation, an arrival or a new departure time. Everything is read
     // after the locks, so a suspension or a closed trip that committed while
     // this waited is seen. Always trip first, so two calls cannot deadlock.
-    async assignDriver({ businessProfileId, employeeId, tripId, vehicleId, assignmentDate, role = 'DRIVER', notes }) {
+    //
+    // `asOwner` puts the owner themselves on the trip: they have no staff
+    // record, so the row has no employeeId and the business row is held.
+    async assignDriver({ businessProfileId, employeeId, asOwner = false, tripId, vehicleId, assignmentDate, role = 'DRIVER' }) {
+        if (!CREW_ROLES.includes(role)) throw _status(new Error('Choose driver or conductor.'), 400, 'ROLE_INVALID');
+        const byOwner = asOwner === true;
         return this.prisma.$transaction(async (tx) => {
             if (tripId) {
                 await tx.$queryRawUnsafe(
@@ -55,23 +73,34 @@ class TransitOpsService {
                     String(tripId), businessProfileId,
                 );
             }
-            await tx.$queryRawUnsafe(
-                'SELECT "id" FROM "BusinessEmployee" WHERE "id" = $1 AND "businessProfileId" = $2 FOR UPDATE',
-                String(employeeId), businessProfileId,
-            );
+            let person; // whose assignments these are
+            let userId;
+            if (byOwner) {
+                await tx.$queryRawUnsafe('SELECT "id" FROM "BusinessProfile" WHERE "id" = $1 FOR NO KEY UPDATE', businessProfileId);
+                const business = await tx.businessProfile.findUnique({ where: { id: businessProfileId }, select: { userId: true } });
+                if (!business) throw _status(new Error('Business not found.'), 404, 'NOT_FOUND');
+                userId = business.userId;
+                person = { employeeId: null, userId };
+            } else {
+                await tx.$queryRawUnsafe(
+                    'SELECT "id" FROM "BusinessEmployee" WHERE "id" = $1 AND "businessProfileId" = $2 FOR UPDATE',
+                    String(employeeId), businessProfileId,
+                );
 
-            const employee = await tx.businessEmployee.findUnique({
-                where: { id: employeeId },
-            });
-            if (!employee) throw new Error('Employee not found.');
-            if (employee.businessProfileId !== businessProfileId) {
-                throw new Error('Employee does not belong to this business.');
-            }
-            if (employee.status !== 'ACTIVE') {
-                throw _status(new Error('Only active employees can be assigned to trips.'), 409, 'EMPLOYEE_NOT_ACTIVE');
-            }
-            if (employee.role !== 'DRIVER' && employee.role !== 'MANAGER') {
-                throw new Error('Only drivers or managers can be assigned to trips.');
+                const employee = await tx.businessEmployee.findUnique({
+                    where: { id: String(employeeId) },
+                });
+                // Another business's employee answers like one that does not exist.
+                if (!employee || employee.businessProfileId !== businessProfileId) throw new Error('Employee not found.');
+                if (employee.status !== 'ACTIVE') {
+                    throw _status(new Error('Only active employees can be assigned to trips.'), 409, 'EMPLOYEE_NOT_ACTIVE');
+                }
+                // Anybody active may be the conductor; the wheel is for drivers.
+                if (role === 'DRIVER' && employee.role !== 'DRIVER' && employee.role !== 'MANAGER') {
+                    throw new Error('Only drivers or managers can be assigned to trips.');
+                }
+                userId = employee.userId;
+                person = { employeeId: String(employeeId) };
             }
 
             const closedTripStatuses = ['CANCELLED', 'ARRIVED', 'COMPLETED'];
@@ -101,7 +130,7 @@ class TransitOpsService {
             // without an arrival time.
             if (trip) {
                 const already = await tx.driverAssignment.findFirst({
-                    where: { businessProfileId, employeeId, tripId, status: { in: liveStatuses } },
+                    where: { businessProfileId, ...person, tripId, status: { in: liveStatuses } },
                     select: { id: true },
                 });
                 if (already) {
@@ -115,7 +144,7 @@ class TransitOpsService {
                 const conflict = await tx.driverAssignment.findFirst({
                     where: {
                         businessProfileId,
-                        employeeId,
+                        ...person,
                         status: { in: liveStatuses },
                         trip: { is: {
                             status: { notIn: closedTripStatuses },
@@ -128,22 +157,21 @@ class TransitOpsService {
                 if (conflict) throw _status(new Error('Driver has a conflicting trip at this time.'), 409, 'DRIVER_TRIP_CONFLICT');
             }
 
-            return tx.driverAssignment.create({
+            const day = assignmentDate ? new Date(assignmentDate) : new Date(trip ? trip.departureAt : NaN);
+            if (Number.isNaN(day.getTime())) throw _status(new Error('Choose the day.'), 400, 'DATE_INVALID');
+            return _shownAssignment(await tx.driverAssignment.create({
                 data: {
                     businessProfileId,
-                    employeeId,
-                    userId: employee.userId,
+                    employeeId: person.employeeId,
+                    userId,
                     tripId,
-                    vehicleId,
-                    assignmentDate: new Date(assignmentDate),
+                    // The vehicle making the trip, when none was named.
+                    vehicleId: vehicleId || (trip ? trip.vehicleId : null),
+                    assignmentDate: day,
                     role,
                 },
-                include: {
-                    employee: { select: EMPLOYEE_PEER_SELECT },
-                    trip: true,
-                    vehicle: true,
-                },
-            });
+                include: ASSIGNMENT_INCLUDE,
+            }));
         });
     }
 
@@ -155,15 +183,11 @@ class TransitOpsService {
         if (employeeId) where.employeeId = employeeId;
         if (vehicleId) where.vehicleId = vehicleId;
 
-        return this.prisma.driverAssignment.findMany({
+        return (await this.prisma.driverAssignment.findMany({
             where,
-            include: {
-                employee: { select: EMPLOYEE_PEER_SELECT },
-                trip: true,
-                vehicle: true,
-            },
+            include: ASSIGNMENT_INCLUDE,
             orderBy: { assignmentDate: 'asc' },
-        });
+        })).map(_shownAssignment);
     }
 
     async updateAssignmentStatus(assignmentId, status, businessProfileId) {
@@ -173,8 +197,11 @@ class TransitOpsService {
         });
         if (!assignment) throw new Error('Assignment not found.');
 
+        if (!ASSIGNMENT_STATUSES.includes(status)) throw _status(new Error('Choose a valid step.'), 400, 'STATUS_INVALID');
+
         const updates = { status };
         if (status === 'CHECKED_IN') updates.checkedInAt = new Date();
+        if (status === 'ON_DUTY') updates.startedAt = new Date();
         if (status === 'COMPLETED') updates.completedAt = new Date();
 
         return this.prisma.driverAssignment.update({
@@ -193,6 +220,11 @@ class TransitOpsService {
             where: { userId, status: 'ACTIVE', ...(businessProfileId ? { businessProfileId } : {}) },
             select: { id: true, businessProfileId: true },
         });
+        // An owner who drives: their own assignments have no staff record.
+        const owned = await this.prisma.businessProfile.findMany({
+            where: { userId, ...(businessProfileId ? { id: businessProfileId } : {}) }, select: { id: true },
+        });
+        jobs.push(...owned.map((business) => ({ id: null, businessProfileId: business.id })));
         if (!jobs.length) {
             if (businessProfileId) {
                 throw _status(new Error('You are not an active employee at this business.'), 403, 'NOT_ACTIVE_EMPLOYEE');
@@ -286,6 +318,9 @@ class TransitOpsService {
             select: { id: true },
         });
         if (!vehicle) throw new Error('Vehicle not found for this business.');
+        // No day given: the repair is for now.
+        const day = scheduledDate ? new Date(scheduledDate) : new Date();
+        if (Number.isNaN(day.getTime())) throw _status(new Error('Choose the day.'), 400, 'DATE_INVALID');
 
         // The cost in cedis (authoritative), stored as typed; never converted.
         const { parseCediAmount, isSent } = require('../cediAmount');
@@ -298,7 +333,7 @@ class TransitOpsService {
                 businessProfileId,
                 vehicleId,
                 type,
-                scheduledDate: new Date(scheduledDate),
+                scheduledDate: day,
                 description: finalDescription,
                 cost: parseFloat(cost) || 0,
                 costGhs: cediCost,

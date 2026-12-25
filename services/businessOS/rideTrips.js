@@ -56,15 +56,19 @@ const TRIP_SELECT = {
     },
 };
 
-/** Seats taken on each trip: { sold, reserved } (reserved: asked for, not kept or paid yet). */
+/** Seats taken on each trip: { sold, reserved, people } (reserved: asked for, not kept or paid yet). */
 async function seatsTaken(db, tripIds) {
-    const out = new Map(tripIds.map((id) => [id, { sold: 0, reserved: 0 }]));
+    const out = new Map(tripIds.map((id) => [id, { sold: 0, reserved: 0, people: new Set() }]));
     if (!tripIds.length) return out;
     const rows = await db.transitBookingSeat.findMany({
         where: { tripId: { in: tripIds }, booking: { status: { in: ['PENDING', 'CONFIRMED', 'IN_PROGRESS'] } } },
-        select: { tripId: true, booking: { select: { status: true } } },
+        select: { tripId: true, bookingId: true, booking: { select: { status: true } } },
     });
-    for (const row of rows) out.get(row.tripId)[row.booking.status === 'PENDING' ? 'reserved' : 'sold'] += 1;
+    for (const row of rows) {
+        const trip = out.get(row.tripId);
+        trip[row.booking.status === 'PENDING' ? 'reserved' : 'sold'] += 1;
+        trip.people.add(row.bookingId);
+    }
     return out;
 }
 
@@ -94,6 +98,8 @@ const tripCard = (trip, seats) => {
         seatsSold: seats.sold,
         seatsReserved: seats.reserved,
         seatsLeft: trip.availableSeats,
+        // How many passengers (bookings) hear of it when the trip changes.
+        peopleToTell: seats.people.size,
         vehicle: trip.vehicle ? {
             id: trip.vehicle.id, type: trip.vehicle.type, make: trip.vehicle.make, model: trip.vehicle.model,
             licensePlate: trip.vehicle.licensePlate, isActive: trip.vehicle.isActive,
@@ -137,11 +143,12 @@ async function tripAtThatTime(db, { vehicleId, departureAt, arrivalAt = null, ex
 }
 
 /**
- * Hold the vehicle row and check that it can take a trip at that time. Two
+ * Hold the vehicle row and check that it is on the road and, when a time is
+ * given, that it has no other trip then. Two
  * trips for one vehicle are made one after the other, and a vehicle taken off
  * the road at the same moment is seen. Returns the vehicle.
  */
-async function takeVehicle(tx, { businessProfileId, vehicleId, departureAt, arrivalAt = null, exceptTripIds = [] }) {
+async function takeVehicle(tx, { businessProfileId, vehicleId, departureAt = null, arrivalAt = null, exceptTripIds = [] }) {
     await tx.$queryRawUnsafe(
         'SELECT "id" FROM "TransitVehicle" WHERE "id" = $1 AND "businessProfileId" = $2 FOR NO KEY UPDATE', String(vehicleId), businessProfileId,
     );
@@ -152,7 +159,7 @@ async function takeVehicle(tx, { businessProfileId, vehicleId, departureAt, arri
     if (!vehicle.isActive) {
         throw refusal(409, 'VEHICLE_OFF_ROAD', `${vehicleName(vehicle)} is off the road. Put it back on the road or choose another vehicle.`);
     }
-    const other = await tripAtThatTime(tx, { vehicleId: vehicle.id, departureAt, arrivalAt, exceptTripIds });
+    const other = departureAt && await tripAtThatTime(tx, { vehicleId: vehicle.id, departureAt, arrivalAt, exceptTripIds });
     if (other) {
         throw refusal(409, 'VEHICLE_BUSY', `${vehicleName(vehicle)} is already on ${other.routeName}, ${saidTime(other.departureAt)}. Choose another time or vehicle.`, { trip: other });
     }
@@ -160,5 +167,5 @@ async function takeVehicle(tx, { businessProfileId, vehicleId, departureAt, arri
 }
 
 module.exports = {
-    LIVE_CREW, NOT_LEFT, TRIP_OVER, refusal, vehicleName, saidTime, seatsTaken, tripCards, comingTrips, tripAtThatTime, takeVehicle,
+    LIVE_CREW, NOT_LEFT, TRIP_OVER, UNKNOWN_LENGTH_MS, refusal, vehicleName, saidTime, seatsTaken, tripCards, comingTrips, tripAtThatTime, takeVehicle,
 };

@@ -81,7 +81,7 @@ function rideWorld() {
         metadata: { channel: 'COUNTER', paidBy: 'CASH', buyer: { name, phone } }, ...over,
     });
 
-    const auth = (user) => `Bearer ${jwt.sign({ id: user.id, role: user.role, tokenVersion: user.tokenVersion || 0 }, process.env.JWT_SECRET)}`;
+    const auth = (user) => `Bearer ${jwt.sign({ id: user.id, username: user.username, role: user.role, tokenVersion: user.tokenVersion || 0 }, process.env.JWT_SECRET)}`;
     const send = (method, user, path, body) => {
         const call = request(w.app)[method](path).set('Authorization', auth(user));
         return body === undefined ? call : call.send(body);

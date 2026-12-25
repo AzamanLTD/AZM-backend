@@ -1688,13 +1688,6 @@ router.get('/transit/drivers', requirePermission('transit.drivers.manage'), wrap
     res.json({ success: true, roster });
 }));
 
-router.post('/transit/drivers/assign', requirePermission('transit.drivers.manage'), wrap(async (req, res) => {
-    const svc = getServices(req);
-    const bpId = await getBusinessProfileId(req);
-    const assignment = await svc.transitOpsService.assignDriver({ ...req.body, businessProfileId: bpId });
-    res.status(201).json({ success: true, assignment });
-}));
-
 router.patch('/transit/drivers/:id/status', requirePermission('transit.drivers.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
@@ -1852,110 +1845,6 @@ router.get('/feedback/by/:employeeId', requirePermission('feedback.view'), wrap(
 
 // ── TRANSIT: CARGO MANAGEMENT ─────────────────────────────────────────────────
 
-// GET /api/business-os/transit/cargo — list cargo for a trip
-router.get('/transit/cargo', requirePermission('transit.cargo.view'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { tripId, status } = req.query;
-    const where = { businessProfileId: bpId };
-    if (tripId) where.transitTripId = tripId;
-    if (status) where.status = status;
-    const parcels = await prisma.cargoParcel.findMany({
-        where,
-        include: {
-            transitTrip: { select: { origin: true, destination: true, departureAt: true, routeName: true } },
-        },
-        orderBy: { createdAt: 'desc' },
-    });
-    res.json({ success: true, parcels });
-}));
-
-// POST /api/business-os/transit/cargo — create cargo parcel
-router.post('/transit/cargo', requirePermission('transit.cargo.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const {
-        transitTripId, senderName, senderPhone, receiverName, receiverPhone,
-        receiverAddress, description, weightKg, priceUsdc, priceGhs, fragile, notes,
-    } = req.body;
-    // Cedi first: a parcel's price is entered in cedis (priceGhs). priceUsdc is
-    // the legacy figure and is only stored when sent; nothing is converted.
-    const { parseCediAmount, isSent } = require('../services/cediAmount');
-    let parcelPriceGhs = null;
-    if (isSent(priceGhs)) {
-        try {
-            parcelPriceGhs = parseCediAmount(priceGhs, 'The parcel price', { allowZero: true });
-        } catch (e) {
-            return res.status(400).json({ success: false, code: e.code, message: e.message });
-        }
-    }
-    const legacyUsdc = isSent(priceUsdc) ? parseFloat(priceUsdc) : null;
-    if (legacyUsdc !== null && !Number.isFinite(legacyUsdc)) {
-        return res.status(400).json({ success: false, message: 'priceUsdc must be a number' });
-    }
-    if (parcelPriceGhs === null && legacyUsdc === null) {
-        return res.status(400).json({ success: false, code: 'CEDI_AMOUNT_INVALID', message: 'The parcel price is required, in cedis.' });
-    }
-    const trip = await prisma.transitTrip.findFirst({
-        where: { id: transitTripId, businessProfileId: bpId },
-    });
-    if (!trip) return res.status(404).json({ success: false, message: 'Trip not found' });
-    const parcel = await prisma.cargoParcel.create({
-        data: {
-            transitTripId, businessProfileId: bpId,
-            senderName, senderPhone, receiverName, receiverPhone,
-            receiverAddress, description,
-            weightKg: parseFloat(weightKg), priceUsdc: legacyUsdc, priceGhs: parcelPriceGhs,
-            fragile: fragile === true || fragile === 'true', notes,
-        },
-    });
-    res.json({ success: true, parcel });
-}));
-
-// PATCH /api/business-os/transit/cargo/:id — set the parcel's price in cedis
-// (also clears the dash on a parcel entered before cedi prices).
-router.patch('/transit/cargo/:id', requirePermission('transit.cargo.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { parseCediAmount, isSent } = require('../services/cediAmount');
-    if (!isSent(req.body.priceGhs)) {
-        return res.status(400).json({ success: false, code: 'CEDI_AMOUNT_INVALID', message: 'priceGhs is required.' });
-    }
-    let priceGhs;
-    try {
-        priceGhs = parseCediAmount(req.body.priceGhs, 'The parcel price', { allowZero: true });
-    } catch (e) {
-        return res.status(400).json({ success: false, code: e.code, message: e.message });
-    }
-    const result = await prisma.cargoParcel.updateMany({
-        where: { id: req.params.id, businessProfileId: bpId },
-        data: { priceGhs },
-    });
-    if (!result.count) return res.status(404).json({ success: false, message: 'Parcel not found' });
-    const parcel = await prisma.cargoParcel.findFirst({ where: { id: req.params.id, businessProfileId: bpId } });
-    res.json({ success: true, parcel });
-}));
-
-// PATCH /api/business-os/transit/cargo/:id/status — update cargo status
-router.patch('/transit/cargo/:id/status', requirePermission('transit.cargo.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { status } = req.body;
-    const validStatuses = ['PENDING', 'LOADED', 'IN_TRANSIT', 'DELIVERED', 'RETURNED', 'LOST'];
-    if (!validStatuses.includes(status)) {
-        return res.status(400).json({ success: false, message: 'Invalid status' });
-    }
-    const updateData = { status };
-    if (status === 'LOADED') updateData.loadedAt = new Date();
-    if (status === 'DELIVERED') updateData.deliveredAt = new Date();
-    const result = await prisma.cargoParcel.updateMany({
-        where: { id: req.params.id, businessProfileId: bpId },
-        data: updateData,
-    });
-    if (!result.count) return res.status(404).json({ success: false, message: 'Parcel not found' });
-    res.json({ success: true });
-}));
-
 // DELETE /api/business-os/transit/cargo/:id — remove cargo parcel
 router.delete('/transit/cargo/:id', requirePermission('transit.cargo.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
@@ -2021,6 +1910,7 @@ router.post('/transit/irops/reassign', requirePermission('transit.trips.manage')
             tripId: result.newTrip.id,
             title: 'Your coach has changed',
             action: 'TRANSIT_TRIP_REASSIGNED',
+            notify: req.app.get('notificationService') || null,
             extra: { fromTripId: sourceTripId, newTripId: result.newTrip.id, departureAt: result.newTrip.departureAt, ...(reason ? { reason: String(reason).slice(0, 200) } : {}) },
             bodyFor: (b) => require('../services/transitPassengerNotice').reassignedBody(b, {
                 trip: result.newTrip, plate, when, moved: seatMoves.get(b.id),
@@ -2029,6 +1919,9 @@ router.post('/transit/irops/reassign', requirePermission('transit.trips.manage')
     } catch (err) {
         logger.warn({ err: err.message, newTripId: result.newTrip.id }, '[irops/reassign] passenger notice failed');
     }
+    const crewTold = await require('../services/businessOS/crewService').tellCrewOf(req.app, {
+        businessProfileId: bpId, tripId: result.newTrip.id, kind: 'VEHICLE', except: req.user.id,
+    });
     res.json({
         success: true,
         passengersTold: told ? told.told : null,
@@ -2037,6 +1930,7 @@ router.post('/transit/irops/reassign', requirePermission('transit.trips.manage')
         passengersNotReached: told ? (told.notReached || 0) : null,
         message: `Reassigned ${result.passengerCount} passengers and ${result.cargoCount} cargo items to replacement vehicle`,
         newTripId: result.newTrip.id,
+        crewCount: result.crewCount, crewTold,
         passengerCount: result.passengerCount, cargoCount: result.cargoCount,
         // Passengers who now sit somewhere else, so the operator can tell them.
         seatChanges: result.seatChanges,
@@ -2062,46 +1956,6 @@ router.get('/transit/routes', requirePermission('transit.trips.view'), wrap(asyn
     res.json({ success: true, templates });
 }));
 
-// POST /api/business-os/transit/routes — create route template
-router.post('/transit/routes', requirePermission('transit.trips.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    // Cedi first: a route's fare is entered in cedis (typicalFareGhs).
-    let typicalFareGhs = null;
-    if (req.body.typicalFareGhs != null && req.body.typicalFareGhs !== '') {
-        try {
-            typicalFareGhs = require('../services/transitFares').parseFareGhs(req.body.typicalFareGhs, 'The route fare');
-        } catch (e) {
-            return res.status(400).json({ success: false, code: e.code, message: e.message });
-        }
-    }
-    // The vehicle must be this business's own: the answer carries its plate and
-    // driver, and the route's trips would run on it.
-    if (req.body.vehicleId) {
-        const own = await prisma.transitVehicle.findFirst({
-            where: { id: String(req.body.vehicleId), businessProfileId: bpId }, select: { id: true },
-        });
-        if (!own) return res.status(404).json({ success: false, code: 'VEHICLE_NOT_FOUND', message: 'That vehicle is not in your fleet.' });
-    }
-    const tpl = await prisma.transitRouteTemplate.create({
-        data: {
-            businessProfileId: bpId,
-            name: req.body.name,
-            origin: req.body.origin,
-            destination: req.body.destination,
-            typicalFareUsdc: req.body.typicalFareUsdc || 0,
-            typicalFareGhs,
-            typicalDurationMins: req.body.typicalDurationMins || null,
-            vehicleId: req.body.vehicleId || null,
-            defaultDepartureTimes: req.body.defaultDepartureTimes || null,
-            notes: req.body.notes || null,
-            isActive: true,
-        },
-        include: { vehicle: true },
-    });
-    res.status(201).json({ success: true, template: tpl });
-}));
-
 // DELETE /api/business-os/transit/routes/:id — delete route template
 router.delete('/transit/routes/:id', requirePermission('transit.trips.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
@@ -2112,72 +1966,6 @@ router.delete('/transit/routes/:id', requirePermission('transit.trips.manage'), 
     if (!tpl) return res.status(404).json({ success: false, message: 'Route template not found' });
     await prisma.transitRouteTemplate.delete({ where: { id: req.params.id } });
     res.json({ success: true });
-}));
-
-// POST /api/business-os/transit/routes/generate-trips — generate trips from template
-router.post('/transit/routes/generate-trips', requirePermission('transit.trips.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { templateId, startDate, daysAhead } = req.body;
-    if (!templateId || !startDate) {
-        return res.status(400).json({ success: false, message: 'templateId and startDate are required' });
-    }
-    const tpl = await prisma.transitRouteTemplate.findFirst({
-        where: { id: templateId, businessProfileId: bpId },
-    });
-    if (!tpl) return res.status(404).json({ success: false, message: 'Route template not found' });
-    // A trip needs a coach: a template without one cannot make trips.
-    if (!tpl.vehicleId) {
-        return res.status(409).json({ success: false, code: 'TEMPLATE_NO_VEHICLE', message: 'Pick a vehicle for this route first, then make its trips.' });
-    }
-    if (tpl.typicalFareGhs == null && !(Number(tpl.typicalFareUsdc) > 0)) {
-        return res.status(409).json({ success: false, code: 'TEMPLATE_NO_FARE', message: 'Set this route fare in cedis first, then make its trips.' });
-    }
-    // Days are Ghana days (UTC all year): times are HH:MM in Accra.
-    const start = /^\d{4}-\d{2}-\d{2}$/.test(String(startDate)) ? new Date(`${startDate}T00:00:00.000Z`) : new Date(startDate);
-    if (Number.isNaN(start.getTime())) return res.status(400).json({ success: false, code: 'DATE_INVALID', message: 'startDate is not a valid day.' });
-    const days = Math.min(Math.max(parseInt(daysAhead, 10) || 30, 1), 90);
-    const departureTimes = (Array.isArray(tpl.defaultDepartureTimes) && tpl.defaultDepartureTimes.length)
-        ? tpl.defaultDepartureTimes : ['07:00'];
-    // Seats from the coach's seat map (real seats only), as for a single trip.
-    // Only this business's own vehicle: a route saved before that was checked
-    // may still name somebody else's.
-    const vehicle = await prisma.transitVehicle.findFirst({ where: { id: tpl.vehicleId, businessProfileId: bpId }, include: { seatMap: true } });
-    if (!vehicle) {
-        return res.status(409).json({ success: false, code: 'TEMPLATE_NO_VEHICLE', message: 'Pick a vehicle for this route first, then make its trips.' });
-    }
-    const seatsPerTrip = vehicle && vehicle.seatMap
-        ? require('../services/transitSeatLayout').bookableSeats(vehicle.seatMap.layout).length
-        : (vehicle ? vehicle.capacity : 0);
-    const created = [];
-    let skipped = 0;
-    const now = Date.now();
-    for (let d = 0; d < days; d++) {
-        for (const timeStr of departureTimes) {
-            const m = /^(\d{1,2}):(\d{2})$/.exec(String(timeStr));
-            if (!m) { skipped++; continue; }
-            const departureAt = new Date(start.getTime() + d * 86400000 + (Number(m[1]) * 60 + Number(m[2])) * 60000);
-            // A departure that has passed, or one the coach already makes, is skipped.
-            if (departureAt.getTime() <= now) { skipped++; continue; }
-            const exists = await prisma.transitTrip.findFirst({
-                where: { vehicleId: tpl.vehicleId, departureAt, status: { not: 'CANCELLED' } }, select: { id: true },
-            });
-            if (exists) { skipped++; continue; }
-            const arrivalAt = tpl.typicalDurationMins
-                ? new Date(departureAt.getTime() + tpl.typicalDurationMins * 60000) : null;
-            const trip = await prisma.transitTrip.create({
-                data: {
-                    businessProfileId: bpId, vehicleId: tpl.vehicleId,
-                    routeName: tpl.name, origin: tpl.origin, destination: tpl.destination,
-                    departureAt, arrivalAt, fareUsdc: tpl.typicalFareUsdc, fareGhs: tpl.typicalFareGhs,
-                    availableSeats: seatsPerTrip,
-                    status: 'SCHEDULED',
-                },
-            });
-            created.push(trip);
-        }
-    }
-    res.status(201).json({ success: true, count: created.length, skipped, trips: created });
 }));
 
 // POST /api/business-os/transit/trips/:id/status — the crew's taps
@@ -2491,6 +2279,8 @@ router.get('/transit/reservations', requirePermission(['transit.counter.sell', '
     const reservations = await require('../services/transitReservationService').listReservations(getPrisma(req), {
         businessProfileId: await getBusinessProfileId(req),
         tripId: typeof req.query.tripId === 'string' && req.query.tripId ? req.query.tripId : null,
+        // ?unpaid=true: also the seats kept to be paid later, with the time left.
+        kept: req.query.unpaid === 'true', viewerId: req.user.id,
     });
     res.json({ success: true, currency: 'GHS', reservations });
 }));
@@ -2590,7 +2380,9 @@ router.post('/transit/trips/:id/cancel', requirePermission('transit.trips.manage
     res.json({
         success: true,
         message: `Trip ${result.cancelled ? 'cancelled' : 'already cancelled'}.${result.summary.refunded ? ` ${result.summary.refunded} booking(s) refunded.` : ''}`
-            + `${result.summary.toGiveBack.payments ? ` You have to give back GH₵ ${result.summary.toGiveBack.amountGhs} that was paid to you directly.` : ''}`,
+            + `${result.summary.toGiveBack.payments ? ` You have to give back GH₵ ${result.summary.toGiveBack.amountGhs} that was paid to you directly.` : ''}`
+            + `${result.counterCash.tickets ? ` Give back cash for ${result.counterCash.tickets} ticket${result.counterCash.tickets === 1 ? '' : 's'}${result.counterCash.amountGhs ? `, GH₵ ${result.counterCash.amountGhs}` : ''}.` : ''}`
+            + `${result.parcels.length ? ` ${result.parcels.length} parcel${result.parcels.length === 1 ? '' : 's'} still on it: move ${result.parcels.length === 1 ? 'it' : 'them'} to another trip.` : ''}`,
         ...result,
     });
 }));
@@ -2601,30 +2393,13 @@ router.get('/transit/maintenance/overdue', requirePermission('transit.maintenanc
     const bpId = await getBusinessProfileId(req);
     const vehicles = await prisma.transitVehicle.findMany({
         where: { businessProfileId: bpId, isActive: true },
-        include: { maintenances: { where: { status: 'SCHEDULED' }, orderBy: { scheduledDate: 'asc' } } },
+        include: { maintenances: { where: { status: 'SCHEDULED', workshopBackAt: null }, orderBy: { scheduledDate: 'asc' } } },
     });
     const now = new Date();
     const overdue = vehicles.filter(v => v.maintenances.some(m => new Date(m.scheduledDate) < now))
         .map(v => ({ id: v.id, make: v.make, model: v.model, licensePlate: v.licensePlate,
             overdueSince: v.maintenances.find(m => new Date(m.scheduledDate) < now)?.scheduledDate }));
     res.json({ success: true, overdue });
-}));
-
-// PATCH /api/business-os/transit/cargo/:id/proof — attach proof of delivery
-router.patch('/transit/cargo/:id/proof', requirePermission('transit.cargo.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const cargo = await prisma.cargoParcel.findFirst({ where: { id: req.params.id, businessProfileId: bpId } });
-    if (!cargo) return res.status(404).json({ success: false, message: 'Cargo parcel not found' });
-    const updated = await prisma.cargoParcel.update({
-        where: { id: req.params.id },
-        data: {
-            proofOfDeliveryUrl: req.body.proofOfDeliveryUrl,
-            status: cargo.status === 'IN_TRANSIT' ? 'DELIVERED' : cargo.status,
-            deliveredAt: cargo.status === 'IN_TRANSIT' ? new Date() : cargo.deliveredAt,
-        },
-    });
-    res.json({ success: true, cargo: updated });
 }));
 
 
@@ -5886,23 +5661,6 @@ router.post('/finance/payout', requirePermission(['settings.manage', 'finance.pa
         status: request.status,
     });
 }));
-
-// GET /api/business-os/transit/trips — list business transit trips
-router.get('/transit/trips', requirePermission('transit.trips.view'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req); // r36: async helper — getBizProfileId never existed
-    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
-
-    const trips = await prisma.transitTrip.findMany({
-        where: { businessProfileId: bpId },
-        orderBy: { departureAt: 'desc' },
-        take: 100,
-    });
-
-    res.json(trips);
-}));
-
-
 
 // =============================================================================
 // PHASE 3 RETAIL: Suppliers, Purchase Orders, Stock Counts, Barcode/SKU
