@@ -269,7 +269,8 @@ class InventoryRestockService {
                         // Exact negation of the exact product — the ledger row
                         // (Decimal(20, 8)) is the economic authority, never a
                         // binary-float product.
-                        amount: totalCostGhs.negated(), amountGhs: totalCostGhs.negated(),
+                        // It is cedis: written as cedis, never in the USDC column.
+                        currency: 'GHS', amount: null, amountGhs: totalCostGhs.negated(),
                         sourceType: 'INVENTORY_RESTOCK', sourceId: operation.id,
                         metadata: {
                             inventoryItemId: item.id, operationId: operation.id,

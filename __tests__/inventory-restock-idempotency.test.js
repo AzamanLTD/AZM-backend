@@ -30,7 +30,8 @@ describeWithDb('inventory restock durable economic identity (PostgreSQL)', () =>
         expect((await stock()).currentStock).toBe(15);
         const rows = await ledgers();
         expect(rows).toHaveLength(1);
-        expect(rows[0].amount.toString()).toBe('-20');
+        expect(rows[0].amountGhs.toString()).toBe('-20');
+        expect(rows[0]).toMatchObject({ currency: 'GHS', amount: null });
         expect(rows[0].sourceId).toBe(first.operationId);
         expect((await operations())).toHaveLength(1);
     });

@@ -177,15 +177,18 @@ run('what a business spent (real PostgreSQL)', () => {
             await row(biz, '12-06T10:00', 'EXPENSE', '-20.50', 'Transport and fuel');
             await row(biz, '12-07T10:00', 'EXPENSE', '-29.50', 'Transport and fuel');
             await row(biz, '12-08T10:00', 'INCOME', null, 'OLD', { currency: 'USDC', amount: '5' });
+            // A restock and goods written down by hand are one line.
+            await row(biz, '12-09T10:00', 'EXPENSE', '-40.00', 'SUPPLIES', { sourceType: 'INVENTORY_RESTOCK' });
+            await row(biz, '12-09T11:00', 'SUPPLIES', '-10.00', 'Goods and supplies');
             await row(biz, '11-10T10:00', 'INCOME', '400.00');
             await row(biz, '11-25T14:19', 'RENT', '-300.00', 'Rent');
             await row(biz, '11-25T14:21', 'INCOME', '999.00');
             await row(other, '12-03T10:00', 'INCOME', '7000.00');
             expect(await month(biz)).toEqual({
                 month: '2026-12', inProgress: true, asOf: NOW.toISOString(), currency: 'GHS',
-                inGhs: '900.00', outGhs: '350.00', leftGhs: '550.00',
+                inGhs: '900.00', outGhs: '400.00', leftGhs: '500.00',
                 before: { month: '2026-11', until: '2026-11-25T14:20:00.000Z', inGhs: '400.00', outGhs: '300.00', leftGhs: '100.00' },
-                spentOn: [{ name: 'Rent', amountGhs: '300.00' }, { name: 'Transport and fuel', amountGhs: '50.00' }],
+                spentOn: [{ name: 'Rent', amountGhs: '300.00' }, { name: 'Goods and supplies', amountGhs: '50.00' }, { name: 'Transport and fuel', amountGhs: '50.00' }],
                 notInCedis: 1,
             });
             // A month that is over stands beside the whole month before it.

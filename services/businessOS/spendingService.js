@@ -45,8 +45,11 @@ const notThere = () => fail(404, 'EXPENSE_NOT_FOUND', 'This expense is not there
 const zero = () => new Prisma.Decimal(0);
 const nameOf = (person) => person?.displayName?.trim() || person?.username || null;
 
-/** A category as words: the program writes some as codes (CUSTOMER_REFUND). */
-const words = (category) => (/^[A-Z][A-Z_]+$/.test(category)
+// What the program calls the same thing in its own words.
+const SAME = Object.freeze({ SUPPLIES: 'Goods and supplies', 'Salary Payment': 'Wages', CUSTOMER_REFUND: 'Given back to customers' });
+
+/** A category as words: the program writes some as codes. */
+const words = (category) => SAME[category] || (/^[A-Z][A-Z_]+$/.test(category)
     ? category.charAt(0) + category.slice(1).toLowerCase().replace(/_/g, ' ')
     : category);
 

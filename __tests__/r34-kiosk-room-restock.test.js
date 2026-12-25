@@ -437,7 +437,7 @@ run('r34 — restock posting unit + durability lifecycle (real PostgreSQL)', () 
         const out = await svc.restock({ businessProfileId: biz.id, itemId: item.id, quantity: '1.12345678', costPerUnit: '0.00000002', idempotencyKey: key() });
         const ledger = await db.businessLedgerEntry.findFirst({ where: { businessProfileId: biz.id, sourceType: 'INVENTORY_RESTOCK' } });
         // The posted amount is the exact product rounded to 8dp: 2e-8.
-        expect(Number(ledger.amount)).toBe(-2e-8); // exact product rounded to 8dp
+        expect(Number(ledger.amountGhs)).toBe(-2e-8); // exact product rounded to 8dp
         // The exact product and the posted amount are BOTH durable evidence.
         expect(Number(ledger.metadata.totalCostGhs)).toBeCloseTo(2.24691356e-8, 24);
         expect(Number(ledger.metadata.postedAmountGhs)).toBeCloseTo(2e-8, 24);
@@ -448,7 +448,7 @@ run('r34 — restock posting unit + durability lifecycle (real PostgreSQL)', () 
         const item = await mkItem();
         const out = await svc.restock({ businessProfileId: biz.id, itemId: item.id, quantity: '3', costPerUnit: '0', idempotencyKey: key() });
         const ledger = await db.businessLedgerEntry.findFirst({ where: { businessProfileId: biz.id, sourceType: 'INVENTORY_RESTOCK' } });
-        expect(ledger.amount.toString()).toBe('0');
+        expect(ledger.amountGhs.toString()).toBe('0');
         expect(ledger.metadata.totalCostGhs).toBe('0');
         expect((await db.inventoryItem.findUnique({ where: { id: item.id } })).currentStock).toBe(13);
     });
