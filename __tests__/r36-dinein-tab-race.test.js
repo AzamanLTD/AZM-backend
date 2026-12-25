@@ -8,9 +8,11 @@
 // update. r36 makes ONE authoritative transaction per change:
 //   • every status change is serialized by a row lock on BusinessTable;
 //   • the active-tab lookup happens INSIDE the transaction;
-//   • the partial unique index (one non-CLOSED tab per table) is the
+//   • the partial unique index (one unfinished tab per table) is the
 //     database backstop — the losing creator converges on the winner's tab;
-//   • 'OPEN' closes any active tab exactly once, idempotently.
+//   • 'OPEN' ends an empty tab exactly once, idempotently.
+// A table's state is never written over its bill (services/tableState.js): the
+// tab stays OPEN while guests sit there, so it keeps taking dishes and money.
 // =============================================================================
 const request = require('supertest');
 const express = require('express');
@@ -41,7 +43,7 @@ run('r36/P1 — dine-in table status race', () => {
     const setStatus = (tableId, status) => request(app)
         .patch(`/api/business-os/restaurant/tables/${tableId}/status`).send({ status });
     const activeTabs = (tableId) => db.dineInTab.count({
-        where: { tableId, status: { not: 'CLOSED' } },
+        where: { tableId, status: { notIn: ['CLOSED', 'PAID', 'CANCELLED'] } },
     });
 
     beforeAll(() => {
@@ -81,19 +83,19 @@ run('r36/P1 — dine-in table status race', () => {
         expect(res.body.status).toBe('SEATED');
         expect(await activeTabs(tableA.id)).toBe(1);
         const tab = await db.dineInTab.findFirst({ where: { tableId: tableA.id } });
-        expect(tab.status).toBe('SEATED');
+        expect(tab.status).toBe('OPEN');
         expect(tab.customerId).toBeNull();
         expect(tab.guestLabel).toBe('T1');
     });
 
-    test('subsequent statuses UPDATE the existing tab, never a second one', async () => {
+    test('subsequent statuses keep the existing tab as it is, never a second one', async () => {
         await setStatus(tableA.id, 'SEATED');
         await setStatus(tableA.id, 'ORDERED');
         await setStatus(tableA.id, 'EATING');
         expect(await activeTabs(tableA.id)).toBe(1);
         const tabs = await db.dineInTab.findMany({ where: { tableId: tableA.id } });
         expect(tabs.length).toBe(1);
-        expect(tabs[0].status).toBe('EATING');
+        expect(tabs[0].status).toBe('OPEN');
     });
 
     test('CONCURRENT PATCHes converge: exactly one tab is created, all succeed', async () => {
@@ -104,10 +106,10 @@ run('r36/P1 — dine-in table status race', () => {
         for (const r of results) expect(r.status).toBe(200);
         const tabs = await db.dineInTab.findMany({ where: { tableId: tableA.id } });
         expect(tabs.length).toBe(1);
-        expect(tabs[0].status).toBe('SEATED');
+        expect(tabs[0].status).toBe('OPEN');
     });
 
-    test('going back to OPEN closes the tab exactly once; repeat is a no-op', async () => {
+    test('going back to OPEN ends the empty tab exactly once; repeat is a no-op', async () => {
         await setStatus(tableA.id, 'SEATED');
         expect(await activeTabs(tableA.id)).toBe(1);
 
@@ -117,10 +119,11 @@ run('r36/P1 — dine-in table status race', () => {
         // Repeat OPEN: idempotent.
         expect((await setStatus(tableA.id, 'OPEN')).status).toBe(200);
         expect(await activeTabs(tableA.id)).toBe(0);
-        const closed = await db.dineInTab.findMany({ where: { tableId: tableA.id, status: 'CLOSED' } });
-        expect(closed.length).toBe(1);
+        // Nothing was on it: called off, not a paid bill.
+        const ended = await db.dineInTab.findMany({ where: { tableId: tableA.id, status: 'CANCELLED' } });
+        expect(ended.length).toBe(1);
 
-        // After closing, a new status opens a NEW tab.
+        // After that, a new status opens a NEW tab.
         await setStatus(tableA.id, 'SEATED');
         expect(await activeTabs(tableA.id)).toBe(1);
         expect((await db.dineInTab.findMany({ where: { tableId: tableA.id } })).length).toBe(2);
@@ -129,18 +132,18 @@ run('r36/P1 — dine-in table status race', () => {
     test('close racing with an update: no impossible terminal state, at most one active tab', async () => {
         await setStatus(tableA.id, 'SEATED');
         const results = await Promise.all([
-            setStatus(tableA.id, 'OPEN'),   // closes the tab
-            setStatus(tableA.id, 'EATING'), // updates it
+            setStatus(tableA.id, 'OPEN'),   // ends the empty tab
+            setStatus(tableA.id, 'EATING'), // guests sit there
         ]);
         // Both succeed; the row lock serializes them. The final state is
         // whatever won LAST in commit order — but it is always consistent:
-        // either one active tab with the last-written status, or none.
+        // either one open tab, or none.
         for (const r of results) expect(r.status).toBe(200);
         const active = await activeTabs(tableA.id);
         expect(active).toBeLessThanOrEqual(1);
         if (active === 1) {
-            const tab = await db.dineInTab.findFirst({ where: { tableId: tableA.id, status: { not: 'CLOSED' } } });
-            expect(['SEATED', 'EATING']).toContain(tab.status);
+            const tab = await db.dineInTab.findFirst({ where: { tableId: tableA.id, status: { notIn: ['CLOSED', 'PAID', 'CANCELLED'] } } });
+            expect(tab.status).toBe('OPEN');
         }
     });
 

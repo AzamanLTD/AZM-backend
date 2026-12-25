@@ -21,6 +21,8 @@ const { findOrderRefusal, sendOrderRefusal } = require('../services/menuAvailabi
 // Promotions: chosen (code or automatic) before the order is written, applied
 // atomically once its line prices are final (services/promotionService).
 const promotionService = require('../services/promotionService');
+// The total the customer saw in the basket is what they are charged.
+const basket = require('../services/basketService');
 // Holiday closures the owner recorded refuse an online order while every
 // branch is closed (services/storeClosureService).
 const { findClosureRefusal, sendClosureRefusal } = require('../services/storeClosureService');
@@ -28,6 +30,7 @@ const { priceConfiguredGhsLine } = require('../services/storefrontCheckoutLines'
 const priceService = require('../services/businessPriceService');
 const ghsStoreEscrow = require('../services/ghsStoreEscrowService');
 const shopFulfilment = require('../services/shopFulfilmentService');
+const orderNotices = require('../services/shopOrderNotices');
 
 // A cedi cart paid under ESCROW gets its cedi escrow once the order's final
 // (discounted) amount is known. Returns { order } or { refusal }; a refusal
@@ -243,6 +246,17 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
       preparedItems.push({ productId: product.id, quantity, unitPrice: line.unitPrice });
     }
 
+    // expectedTotalGhs: a price or an offer that changed since the basket was
+    // shown is said, not charged. Judged only when every line has a cedi price;
+    // the handler names those that have none.
+    let agreedTotal = null;
+    try {
+      if (cedi) agreedTotal = basket.agreedTotalOf(body.expectedTotalGhs);
+    } catch (err) {
+      if (!(err instanceof basket.BasketError)) throw err;
+      return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+    }
+
     const promotionCodeSent = body.promotionCode != null && String(body.promotionCode).trim() !== '';
     let promotionChoice = null;
     try {
@@ -253,6 +267,12 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
     } catch (err) {
       if (!(err instanceof promotionService.PromotionError)) throw err;
       return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+    }
+    if (agreedTotal && preparedItems.length === body.items.length) {
+      const total = promotionChoice
+        ? promotionChoice.total
+        : preparedItems.reduce((sum, item) => sum.plus(item.unitPrice.times(item.quantity)), new Prisma.Decimal(0));
+      if (!agreedTotal.eq(total)) return res.status(409).json(basket.totalChanged(total));
     }
 
     req.body = { ...body, ...(idempotencyKey ? { idempotencyKey } : {}) };
@@ -330,6 +350,15 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
             return originalJson({ success: false, code: promoted.refusal.code, message: promoted.refusal.message });
           }
           if (promoted.order) payload.data.order = promoted.order;
+          // An offer that ended between the check above and now: the unpaid
+          // order is withdrawn and the customer sees the new total first. An
+          // order this request only found again was agreed when it was made.
+          const written = payload.data.order;
+          if (agreedTotal && !payload.data.idempotent && written.currency === 'GHS' && !agreedTotal.eq(new Prisma.Decimal(String(written.amountGhs)))) {
+            await promotionService.withdrawUnpaidOrder(prisma, written, { withPromotion: written.promotionId ?? null });
+            originalStatus(409);
+            return originalJson(basket.totalChanged(written.amountGhs));
+          }
           const paid = await attachCediEscrow(prisma, payload.data.order, {
             customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
           });
@@ -337,8 +366,14 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
             originalStatus(paid.refusal.status);
             return originalJson({ success: false, code: paid.refusal.code, message: paid.refusal.message });
           }
-          // The staff buzz, now the amount is final (after the promotion).
-          shopFulfilment.announceNewOrder(payload.data.order);
+          // The staff hear of it now the amount is final (after the promotion).
+          // A request that lost the race to its own twin gets that twin's order,
+          // which was already announced.
+          if (!payload.data.idempotent) {
+            const placed = payload.data.order;
+            shopFulfilment.announceNewOrder(placed);
+            setImmediate(() => orderNotices.newOrder(req.app, placed));
+          }
         }
       } catch (err) {
         return persistenceFailure(res, originalStatus, originalJson, req.app.get('logger'), err);

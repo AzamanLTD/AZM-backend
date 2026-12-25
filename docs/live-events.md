@@ -60,6 +60,7 @@ and `businessOrder { id, orderRef, status, customer { id, username } }`.
 | `trip_updated` | `{ tripId, status, departureAt, arrivalAt }` | `transit_trip_<id>` | the operator changed the trip |
 | `device_paired` | `{ pairing }` | the `user_<id>` of the portal user who showed the code | a staff phone claimed the pairing code |
 | `device_ended` | `{ pairing }` | that portal user's `user_<id>`, and the phone user's `user_<id>` | the portal or the phone ended the pairing |
+| `work_access_changed` | `{ businessProfileId }` | the `user_<id>` of that member of staff | they were paused, resumed, removed, brought back, or their role or rights changed; read `GET /employees/me` and `/employees/my-workplaces` again. Their phones have already left the rooms they may no longer be in |
 | `device_scan` | `{ pairingId, label, kind: 'BARCODE'\|'QR', value, staffUserId, staffName, at }` | that portal user's `user_<id>` | the paired phone scanned something; the scan itself is not stored |
 | `shop_order_new` (also `storefront:order:new`) | `{ orderId, orderRef, itemCount, fulfilment, currency, amount }` (cedi amount only; null for a USDC-kept order) | `biz_<bp>_orders` | a customer placed a store order: the staff buzz, sent once any promotion is applied (the amount is what the customer pays) |
 | `shop_order_updated` | `{ orderId, orderRef, fulfilment, stage, stageAt, status, pickupLocked }` | `biz_<bp>_orders` and the customer's `user_<id>` | staff moved the order a step, handed it over, or five wrong pickup codes locked its handover |

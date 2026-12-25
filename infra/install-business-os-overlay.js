@@ -265,12 +265,14 @@ STATEMENTS.push('DROP INDEX IF EXISTS "BusinessOrder_idempotencyKey_key";');
 STATEMENTS.push('CREATE UNIQUE INDEX IF NOT EXISTS "BusinessOrder_businessProfileId_customerId_idempotencyKey_key" ON "BusinessOrder"("businessProfileId","customerId","idempotencyKey");');
 
 // DineInTab payment method + idempotency
-// r36/P1: ONE ACTIVE TAB PER TABLE (durable invariant). A non-CLOSED tab
-// pins the table; concurrent status writers converge instead of creating a
+// r36/P1: ONE ACTIVE TAB PER TABLE (durable invariant). A tab that is not over
+// (services/tableState.js: CLOSED, PAID and CANCELLED are over) pins the table;
+// an older database gets this rule from migration
+// 20261226100000_eat_tables_and_dishes. Concurrent status writers converge instead of creating a
 // second active tab. If legacy duplicate active tabs exist in production, this
 // creation is reported as an error line (deploy continues; the invariant is
 // then enforced at the transaction boundary instead).
-STATEMENTS.push('CREATE UNIQUE INDEX IF NOT EXISTS "DineInTab_active_tab_per_table_key" ON "DineInTab"("tableId") WHERE "status" <> $q$CLOSED$q$ AND "tableId" IS NOT NULL;');
+STATEMENTS.push('CREATE UNIQUE INDEX IF NOT EXISTS "DineInTab_active_tab_per_table_key" ON "DineInTab"("tableId") WHERE "status" NOT IN ($q$CLOSED$q$, $q$PAID$q$, $q$CANCELLED$q$) AND "tableId" IS NOT NULL;');
 STATEMENTS.push('ALTER TABLE "DineInTab" ADD COLUMN IF NOT EXISTS "paymentMethod" VARCHAR(20);');
 STATEMENTS.push('ALTER TABLE "DineInTab" ADD COLUMN IF NOT EXISTS "idempotencyKey" TEXT;');
 STATEMENTS.push('ALTER TABLE "DineInTab" ADD COLUMN IF NOT EXISTS "cashReceived" DECIMAL(20,8);');
@@ -446,7 +448,8 @@ STATEMENTS.push('ALTER TABLE "BusinessProduct" ADD COLUMN IF NOT EXISTS "costPri
 STATEMENTS.push('ALTER TABLE "BusinessProduct" ADD COLUMN IF NOT EXISTS "stockQty" INTEGER DEFAULT 0;');
 STATEMENTS.push('ALTER TABLE "BusinessProduct" ADD COLUMN IF NOT EXISTS "lowStockThreshold" INTEGER DEFAULT 5;');
 STATEMENTS.push('ALTER TABLE "BusinessProduct" ADD COLUMN IF NOT EXISTS "supplierId" VARCHAR(36);');
-STATEMENTS.push('CREATE UNIQUE INDEX IF NOT EXISTS "BusinessProduct_sku_key" ON "BusinessProduct"("sku");');
+// A SKU is unique inside one business: migration 20261226101000_shop_products. The
+// index over all businesses that used to be made here must not come back.
 
 // ── Phase 3 Retail: Supplier ─────────────────────────────────────────────────
 STATEMENTS.push(`CREATE TABLE IF NOT EXISTS "Supplier" (

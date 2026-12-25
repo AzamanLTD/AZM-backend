@@ -32,7 +32,7 @@ const exactMoneyEq = (left, right) => toDecimal(left).toDecimalPlaces(MONEY_SCAL
 const exactHoursEq = (left, right) => toDecimal(left).toDecimalPlaces(HOURS_SCALE).toFixed(HOURS_SCALE)
     === toDecimal(right).toDecimalPlaces(HOURS_SCALE).toFixed(HOURS_SCALE);
 
-const isSerializableConflict = (error) => error?.code === 'P2034';
+const { isTransactionConflict: isSerializableConflict } = require('../../utils/transactionConflict');
 
 const waitForSerializableRetry = (attempt) => new Promise((resolve) => {
     setTimeout(resolve, SERIALIZABLE_BACKOFF_MS * (2 ** attempt));
@@ -43,6 +43,15 @@ const waitForSerializableRetry = (attempt) => new Promise((resolve) => {
 const { calculatePayroll, toDecimal } = require('../../utils/payrollMath');
 // The employee beside a payroll record answer: never the PIN hash or contacts.
 const { EMPLOYEE_PEER_SELECT } = require('./employeeFields');
+const { isCediPay, payrollInCedis, payrollTotals, periodRange } = require('./cediPay');
+
+// On the team now. Somebody paused or gone is in a month they worked in.
+const ON_THE_TEAM = ['ACTIVE', 'ON_LEAVE'];
+const monthOf = (period) => {
+    const range = periodRange(period);
+    if (!range) throw Object.assign(settlementError('INVALID_PERIOD', 'Choose a month, like 2026-12.'), { statusCode: 400 });
+    return range;
+};
 
 class PayrollService {
     constructor(prisma) { this.prisma = prisma; }
@@ -125,18 +134,16 @@ class PayrollService {
 
     // ── Process Payroll for a Single Employee ──────────────────────────────
     async processEmployeePayroll({ businessProfileId, employeeId, period }) {
+        const { from: periodStart, to: periodEnd } = monthOf(period);
         const employee = await this.prisma.businessEmployee.findUnique({ where: { id: employeeId } });
         if (!employee) throw new Error('Employee not found.');
         if (employee.businessProfileId !== businessProfileId) throw new Error('Employee does not belong to this business.');
-        if (employee.status !== 'ACTIVE' && employee.status !== 'ON_LEAVE') throw new Error('Employee is not active.');
 
         const existing = await this.prisma.payrollRecord.findUnique({ where: { employeeId_period: { employeeId, period } } });
         if (existing && existing.status === 'PROCESSED') throw new Error(`Payroll for period ${period} already processed.`);
 
-        const [year, month] = period.split('-').map(Number);
-        const periodStart = new Date(year, month - 1, 1);
-        const periodEnd = new Date(year, month, 0, 23, 59, 59);
         const shifts = await this.prisma.shift.findMany({ where: { employeeId, shiftDate: { gte: periodStart, lte: periodEnd }, status: 'CLOCKED_OUT' } });
+        if (!ON_THE_TEAM.includes(employee.status) && shifts.length === 0) throw new Error('Employee is not active.');
 
         // r39/P1 — exact-money computation via the shared Decimal-native
         // util (single implementation with _calculatePayrollBreakdown).
@@ -150,7 +157,12 @@ class PayrollService {
         // Breakdown carries the informational hour quantities as plain
         // numbers (2dp-exact display values) and the EWA deduction as its
         // exact 8dp string — never a float mirror of money authority.
+        // Pay agreed in cedis is worked out in cedis, beside the older columns.
+        const inCedis = payrollInCedis(employee, shifts)
+            || { baseAmountGhs: null, overtimeAmountGhs: null, grossAmountGhs: null, netAmountGhs: null };
         const breakdown = {
+            // A salary is the whole month's: whoever pays it sees that they left.
+            ...(employee.status === 'TERMINATED' && employee.terminationDate ? { leftOn: new Date(employee.terminationDate).toISOString() } : {}),
             shifts: shiftCount,
             regularHours: Number(regularHours.toFixed(2)),
             overtimeHours: Number(overtimeHours.toFixed(2)),
@@ -163,10 +175,13 @@ class PayrollService {
                 businessProfileId, employeeId, userId: employee.userId, period, payrollType: employee.payrollType,
                 grossAmount, netAmount, baseAmount, overtimeAmount, ewaDeduction, taxAmount, deductionAmount,
                 totalHours, overtimeHours,
+                ...inCedis,
                 status: 'PENDING',
                 breakdown,
             },
             update: {
+                payrollType: employee.payrollType,
+                ...inCedis,
                 grossAmount, netAmount, baseAmount, overtimeAmount, ewaDeduction, taxAmount, deductionAmount,
                 totalHours, overtimeHours,
                 breakdown,
@@ -175,7 +190,13 @@ class PayrollService {
     }
 
     async processAllPayroll(businessProfileId, period) {
-        const employees = await this.prisma.businessEmployee.findMany({ where: { businessProfileId, status: { in: ['ACTIVE', 'ON_LEAVE'] } } });
+        const { from, to } = monthOf(period);
+        const employees = await this.prisma.businessEmployee.findMany({
+            where: {
+                businessProfileId,
+                OR: [{ status: { in: ON_THE_TEAM } }, { shifts: { some: { status: 'CLOCKED_OUT', shiftDate: { gte: from, lte: to } } } }],
+            },
+        });
         const results = [];
         for (const employee of employees) {
             try {
@@ -203,6 +224,12 @@ class PayrollService {
                     if (payroll.status === 'PROCESSED') throw new Error('Payroll already disbursed.');
                     if (payroll.employee.businessProfileId !== scopedBusinessProfileId || payroll.employee.businessProfileId !== payroll.businessProfileId) {
                         throw new Error('Payroll employee does not belong to this business.');
+                    }
+
+                    // What follows moves USDC. Wages agreed in cedis are never
+                    // paid that way.
+                    if (payroll.grossAmountGhs != null || isCediPay(payroll.employee)) {
+                        throw settlementError('PAYROLL_CEDI_PAY', 'Wages agreed in cedis cannot be paid from here yet. Nothing was paid.');
                     }
 
                     const current = await this._getCurrentPayrollSnapshot(tx, payroll);
@@ -417,6 +444,8 @@ class PayrollService {
             pending: records.filter(r => r.status === 'PENDING').length,
             processed: records.filter(r => r.status === 'PROCESSED').length,
             failed: records.filter(r => r.status === 'FAILED').length,
+            // The totals above are the older USDC columns; these are cedis.
+            pay: await payrollTotals(this.prisma, records),
         };
     }
 }

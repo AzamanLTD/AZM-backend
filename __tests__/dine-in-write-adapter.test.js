@@ -54,7 +54,7 @@ describe('dine-in tab service adapter', () => {
       quantity: 2,
       addedBy: 42,
       io,
-      notes: 'No pepper',
+      note: 'No pepper', // what the bill line keeps and the kitchen reads
     });
   });
 

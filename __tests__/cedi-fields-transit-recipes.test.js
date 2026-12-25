@@ -15,6 +15,7 @@
 // =============================================================================
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-only-secret-for-cedi-fields';
+process.env.ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || 'ab'.repeat(32); // a parcel's code is sealed
 jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
 
 const express = require('express');
@@ -70,9 +71,12 @@ describe('parcel price in cedis', () => {
                     { id: 'p-old', priceGhs: null, priceUsdc: '3.00' },
                 ]),
                 updateMany: jest.fn(async () => ({ count: 1 })),
-                findFirst: jest.fn(async () => ({ id: 'p-1', priceGhs: '12.00' })),
+                findFirst: jest.fn(async () => ({ id: 'p-1', status: 'PENDING', priceGhs: '12.00', events: [] })),
             },
+            cargoParcelEvent: { create: jest.fn(async ({ data }) => data) },
         });
+        prisma.user.findMany = jest.fn(async () => []);
+        prisma.$transaction = jest.fn(async (work) => work(prisma));
         return { prisma, created };
     };
     const body = { transitTripId: 'trip-1', senderName: 'A', receiverName: 'B', receiverPhone: '024', description: 'Box', weightKg: '3' };

@@ -32,6 +32,9 @@
 
 const { Prisma } = require('@prisma/client');
 const { getBusinessRequestContext } = require('../../src/lib/businessRequestContext');
+const { isCediPay, earningsOf, earnedThisMonth } = require('./cediPay');
+
+const NOT_FOR_CEDI_PAY = 'Taking pay early is not open for pay agreed in cedis yet.';
 const ledger = require('../ledgerService');
 
 const SERIALIZABLE_RETRY_LIMIT = 3;
@@ -51,7 +54,7 @@ const settlementError = (code, message) => {
     return err;
 };
 
-const isSerializableConflict = (error) => error?.code === 'P2034';
+const { isTransactionConflict: isSerializableConflict } = require('../../utils/transactionConflict');
 
 // ── Issue #330: server-owned withdrawal-intent lifecycle ────────────────────
 const EWA_INTENT_STATUS = { PENDING: 'PENDING', COMMITTED: 'COMMITTED', REFUSED: 'REFUSED' };
@@ -121,6 +124,13 @@ class EwaService {
         if (!employee) throw new Error('Employee not found.');
         if (employee.status !== 'ACTIVE') {
             return { eligible: false, reason: 'Employee is not active.' };
+        }
+        if (isCediPay(employee)) {
+            const { accruedWages, withdrawnEarly } = await earningsOf(this.prisma, employee);
+            return {
+                eligible: false, reason: NOT_FOR_CEDI_PAY, currency: 'GHS',
+                accruedWages, alreadyWithdrawn: withdrawnEarly, maxWithdrawable: 0, remainingWithdrawable: 0, limitPercent: 30,
+            };
         }
 
         // exact cap math (presentation numbers in the response)
@@ -403,6 +413,8 @@ class EwaService {
                     }
                     if (!employee.ewaEligible) throw ewaRefusal('EWA is not available for this employee.');
                     if (employee.status !== 'ACTIVE') throw ewaRefusal('Only active employees can request EWA.');
+                    // The sums below are USDC: never drawn against pay agreed in cedis.
+                    if (isCediPay(employee)) throw ewaRefusal(NOT_FOR_CEDI_PAY, 'EWA_CEDI_PAY');
 
                     // §7 exact cap math on the Decimal columns
                     const accrued = new Prisma.Decimal(employee.accruedWages);
@@ -822,9 +834,12 @@ class EwaService {
                 id: true,
                 accruedWages: true,
                 withdrawnEarly: true,
+                payrollType: true, salaryAmountGhs: true, hourlyRateGhs: true,
                 user: { select: { username: true } },
             },
         });
+        // Earned this month in cedis, where the pay is agreed in cedis.
+        const inCedis = await earnedThisMonth(this.prisma, employees);
 
         let totalAccrued = new Prisma.Decimal(0);
         let totalWithdrawn = new Prisma.Decimal(0);
@@ -846,7 +861,8 @@ class EwaService {
                     username: e.user.username,
                     accrued: Number(accrued),
                     withdrawn: Number(withdrawn),
-                    available: Number(Prisma.Decimal.max(ZERO, accrued.mul(EWA_CAP_RATE).minus(withdrawn))),
+                    available: inCedis.has(e.id) ? 0 : Number(Prisma.Decimal.max(ZERO, accrued.mul(EWA_CAP_RATE).minus(withdrawn))),
+                    accruedGhs: inCedis.has(e.id) ? inCedis.get(e.id).toFixed(2) : null,
                 };
             }),
         };

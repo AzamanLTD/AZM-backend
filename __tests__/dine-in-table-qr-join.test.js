@@ -49,6 +49,7 @@ function fakePrisma({
         if (where.customerId !== undefined && t.customerId !== where.customerId) return false;
         if (typeof where.status === 'string' && t.status !== where.status) return false;
         if (where.status && where.status.not && t.status === where.status.not) return false;
+        if (where.status && where.status.notIn && where.status.notIn.includes(t.status)) return false;
         if (where.status && where.status.in && !where.status.in.includes(t.status)) return false;
         return true;
     };
@@ -422,7 +423,7 @@ describe('staff: the table QR code', () => {
 
     test('table lists leave the token out', () => {
         const src = fs.readFileSync(path.join(__dirname, '../services/businessLocationService.js'), 'utf-8');
-        expect((src.match(/omit: TABLE_TOKEN_OMIT/g) || []).length).toBe(4);
+        expect((src.match(/omit: TABLE_TOKEN_OMIT/g) || []).length).toBe(5);
     });
 });
 
@@ -488,7 +489,7 @@ describe('the owner switches', () => {
     test('GET /api/marketplace/business/:bizId selects and publishes both switches on data.business', () => {
         const src = fs.readFileSync(path.join(__dirname, '../controllers/hotelMarketplaceController.js'), 'utf-8');
         expect(src).toMatch(/selfServiceDineIn: true,\s+acceptsReservations: true,/);
-        expect(src).toContain('...withPublicDineInSwitches(withPublicFeatured(business)),');
+        expect(src).toContain('...withPublicDineInSwitches(withPublicFeatured(shown)),');
         const { withPublicDineInSwitches } = require('../services/marketplace/dineInSwitches');
         expect(withPublicDineInSwitches({ a: 1, selfServiceDineIn: 'true' })).toEqual({ a: 1, selfServiceDineIn: false, acceptsReservations: false });
     });

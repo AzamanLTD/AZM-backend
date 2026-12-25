@@ -25,7 +25,8 @@
 const SHOP_CATEGORIES = ['RETAIL', 'TECHNOLOGY'];
 const DEAD_TRIP_STATUSES = ['CANCELLED', 'COMPLETED', 'DEPARTED'];
 const ROOM_SCAN_CAP = 5000;
-const ACTIVE_RESERVATION_STATUSES = ['PENDING', 'CONFIRMED', 'CHECKED_IN'];
+const { ACTIVE_RESERVATION_STATUSES, staysClash } = require('./hotelRoomAvailability');
+const { hotelTimes } = require('./reservationView');
 
 function utcDay(now) {
     return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
@@ -70,7 +71,7 @@ async function stayFacts(prisma, ids, out, now) {
     const today = utcDay(now);
     const tomorrow = new Date(today.getTime() + 24 * 60 * 60 * 1000);
     const rooms = await prisma.hotelRoom.findMany({
-        where: { businessProfileId: { in: ids } },
+        where: { businessProfileId: { in: ids }, retiredAt: null },
         select: {
             id: true,
             businessProfileId: true,
@@ -85,17 +86,25 @@ async function stayFacts(prisma, ids, out, now) {
         take: ROOM_SCAN_CAP,
     });
     if (rooms.length === 0) return; // no rooms configured: unknown, not 0
-    const bookedRows = await prisma.reservation.findMany({
+    // A day either side of the night: a room let for the day is free that same
+    // night when the day guest leaves before the hotel's check-in time.
+    const near = await prisma.reservation.findMany({
         where: {
             businessProfileId: { in: ids },
             serviceItemId: { in: rooms.map((r) => r.id) },
             status: { in: ACTIVE_RESERVATION_STATUSES },
-            startDatetime: { lt: tomorrow },
+            startDatetime: { lt: new Date(tomorrow.getTime() + 24 * 60 * 60 * 1000) },
             endDatetime: { gt: today },
         },
-        select: { serviceItemId: true },
+        select: { serviceItemId: true, businessProfileId: true, startDatetime: true, endDatetime: true, dayStay: true },
     });
-    const booked = new Set(bookedRows.map((r) => r.serviceItemId));
+    const withDays = [...new Set(near.filter((r) => r.dayStay).map((r) => r.businessProfileId))];
+    const hotels = withDays.length
+        ? await prisma.businessProfile.findMany({ where: { id: { in: withDays } }, select: { id: true, businessMeta: true } })
+        : [];
+    const times = new Map(hotels.map((h) => [h.id, hotelTimes(h)]));
+    const tonight = { startDatetime: today, endDatetime: tomorrow, dayStay: false };
+    const booked = new Set(near.filter((r) => staysClash(tonight, r, times.get(r.businessProfileId))).map((r) => r.serviceItemId));
     const free = new Map();
     for (const room of rooms) {
         const sellable = room.status !== 'MAINTENANCE'

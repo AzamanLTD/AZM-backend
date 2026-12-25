@@ -51,7 +51,7 @@ describe('adminDineInController.getDineInOverview', () => {
 
     const overview = payload.overview;
     // Full lifecycle shape, including zero-defaulted CANCELLED.
-    expect(overview.tabsByStatus).toEqual({ OPEN: 3, FINALIZED: 1, CLOSED: 5, CANCELLED: 0 });
+    expect(overview.tabsByStatus).toEqual({ OPEN: 3, FINALIZED: 1, CLOSED: 5, PAID: 0, CANCELLED: 0 });
     expect(overview.openTabs).toBe(3);
     expect(overview.finalizedTabs).toBe(1);
     expect(overview.closedToday).toBe(2);
@@ -62,14 +62,15 @@ describe('adminDineInController.getDineInOverview', () => {
     // Recent tabs expose the business/invoice join needed for admin visibility.
     expect(overview.recentTabs).toEqual([recentTab]);
 
-    // Volumes are computed from canonical CLOSED state only, and leave out
+    // Volumes are computed from paid bills only (CLOSED in Azaman, PAID in
+    // cash or directly), and leave out
     // Azaman's own testing businesses.
     expect(prisma.dineInTab.aggregate).toHaveBeenCalledWith({
-      where: { status: 'CLOSED', closedAt: { gte: expect.any(Date) }, businessProfile: { isTesting: false } },
+      where: { status: { in: ['CLOSED', 'PAID'] }, closedAt: { gte: expect.any(Date) }, businessProfile: { isTesting: false } },
       _sum: { grandTotalUsdc: true, tipUsdc: true },
     });
     expect(prisma.dineInTab.count).toHaveBeenCalledWith({
-      where: { status: 'CLOSED', closedAt: { gte: expect.any(Date) }, businessProfile: { isTesting: false } },
+      where: { status: { in: ['CLOSED', 'PAID'] }, closedAt: { gte: expect.any(Date) }, businessProfile: { isTesting: false } },
     });
     expect(prisma.dineInTab.findMany).toHaveBeenCalledWith(expect.objectContaining({
       orderBy: { openedAt: 'desc' },
@@ -97,7 +98,7 @@ describe('adminDineInController.getDineInOverview', () => {
 
     expect(res.status).toHaveBeenCalledWith(200);
     const overview = res.json.mock.calls[0][0].overview;
-    expect(overview.tabsByStatus).toEqual({ OPEN: 0, FINALIZED: 0, CLOSED: 0, CANCELLED: 0 });
+    expect(overview.tabsByStatus).toEqual({ OPEN: 0, FINALIZED: 0, CLOSED: 0, PAID: 0, CANCELLED: 0 });
     expect(overview.openTabs).toBe(0);
     expect(overview.finalizedTabs).toBe(0);
     expect(overview.closedToday).toBe(0);

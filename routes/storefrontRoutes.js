@@ -9,7 +9,6 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
-const { cediTextFor } = require('../services/merchantCediText');
 const { Prisma } = require('@prisma/client');
 const router = require('express').Router();
 const { protect } = require('../middleware/authMiddleware');
@@ -45,19 +44,17 @@ const {
   stockShortfalls,
   insufficientStockFromError,
   insufficientStockResponse,
-  recordLineSelections,
+  selectionOf,
 } = require('../services/storefrontCheckoutLines');
 const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
 const itemHold = require('../services/itemHold');
+const promotions = require('../services/promotionService');
+const { withOffers } = require('../services/productOffers');
+const basket = require('../services/basketService');
 
-// productId -> units asked for, of the products whose stock is counted.
-const countedNeeds = (products, lines) => {
-  const counted = new Set(products.filter((p) => p.stockQty !== null && p.stockQty !== undefined).map((p) => p.id));
-  const needs = new Map();
-  for (const { productId, quantity } of lines) if (counted.has(productId)) needs.set(productId, (needs.get(productId) || 0) + quantity);
-  return needs;
-};
 const shopFulfilment = require('../services/shopFulfilmentService');
+const { branchForOrder } = require('../services/shopOrderBranch');
+const orderNotices = require('../services/shopOrderNotices');
 // The menu check repeated inside the order's own transaction, on locked rows.
 const { findOrderRefusalLocked, sendOrderRefusal, OrderAvailabilityError } = require('../services/menuAvailabilityService');
 const { testingTag } = require('../services/testingBusiness');
@@ -233,6 +230,7 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
       modifierGroups: true,
       slug: true,
       stockQty: true,
+      sizeStock: true,
       isAvailable: true,
     },
     orderBy: [{ catalogSectionId: 'asc' }, { name: 'asc' }],
@@ -293,6 +291,8 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
 
   const rows = products.map(p => ({
     ...p,
+    // Said as stockBySize, without the exact figures.
+    sizeStock: undefined,
     // null for a product priced only in cedis, never 0.
     priceUsdc: p.priceUsdc === null || p.priceUsdc === undefined ? null : Number(p.priceUsdc),
     imageUrls: p.imageUrls || [],
@@ -303,6 +303,8 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
         : null;
     })(),
   }));
+  // offer: was, now, until when (services/productOffers).
+  await withOffers(prisma, rows, businessProfileId);
   res.json({
     success: true,
     data: {
@@ -341,6 +343,22 @@ router.get('/:businessProfileId/shelves/:sectionId', wrap(async (req, res) => {
   });
   if (out.status !== 200) return res.status(out.status).json({ success: false, code: out.code, message: out.message });
   return res.json(out.body);
+}));
+
+// POST /api/storefront/:businessProfileId/basket { items, promotionCode? } —
+// what the basket costs before it is ordered: prices, offers, a code, and what
+// is wrong with a line (services/basketService). Writes nothing.
+router.post('/:businessProfileId/basket', protect, protectActive, wrap(async (req, res) => {
+  try {
+    const { items, promotionCode } = req.body || {};
+    const answer = await basket.priceBasket(req.app.get('prisma'), {
+      businessProfileId: req.params.businessProfileId, customerId: req.user.id, items, promotionCode,
+    });
+    return res.json({ success: true, basket: answer });
+  } catch (err) {
+    if (!(err instanceof basket.BasketError)) throw err;
+    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+  }
 }));
 
 router.get('/:businessProfileId/render', wrap(async (req, res) => {
@@ -704,7 +722,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   let fulfilmentFields;
   try {
     fulfilmentFields = await shopFulfilment.fulfilmentForCheckout(prisma, {
-      userId, business, fulfilment: req.body.fulfilment, addressId: req.body.addressId,
+      userId, business, fulfilment: req.body.fulfilment, addressId: req.body.addressId, deliveryNotes, items,
     });
   } catch (err) {
     if (!(err instanceof shopFulfilment.ShopFulfilmentError)) throw err;
@@ -726,7 +744,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
 
   const products = await prisma.businessProduct.findMany({
     where: { id: { in: productIds }, businessProfileId, isActive: true, isAvailable: true },
-    select: { id: true, name: true, priceUsdc: true, variants: true, modifierGroups: true, stockQty: true },
+    select: { id: true, name: true, priceUsdc: true, variants: true, modifierGroups: true, stockQty: true, sizeStock: true, locationId: true },
   });
 
   const productMap = new Map(products.map(p => [p.id, p]));
@@ -789,8 +807,8 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   // Tracked stock (stockQty not NULL) must cover every product's total across
   // the cart. The reservation trigger re-checks under a row lock at insert.
   // Units in unpaid orders past their five minutes are there for the taking.
-  const needs = countedNeeds(products, pricedLines);
-  const takeable = await itemHold.takeableUnits(prisma, [...needs.keys()], { buyer: userId });
+  const needs = itemHold.needsOf(products, pricedLines);
+  const takeable = await itemHold.takeableFor(prisma, needs, { buyer: userId });
   const shortfalls = stockShortfalls(productMap, pricedLines, takeable);
   if (shortfalls.length > 0) return insufficientStockResponse(res, shortfalls);
 
@@ -801,6 +819,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     quantity: line.quantity,
     notes: line.notes,
     lineTotal: line.lineTotal,
+    ...selectionOf(line),
     ...(cedi ? { unitPriceGhs: line.unitPriceGhs, lineTotalGhs: line.lineTotalGhs } : {}),
   }));
   // Display-only copies (analytics, notification metadata, socket): the order
@@ -820,6 +839,13 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   // Paid outside Azaman: the counted items are this buyer's for a few minutes,
   // and then until somebody else wants them (services/itemHold).
   const heldUntil = cedi && mode !== 'ESCROW' ? await itemHold.holdUntil(prisma, products) : null;
+  let locationId;
+  try {
+    locationId = await branchForOrder(prisma, { businessProfileId, products, locationId: req.body.locationId });
+  } catch (err) {
+    if (!(err instanceof shopFulfilment.ShopFulfilmentError)) throw err;
+    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+  }
   let taken = [];
 
   const result = await itemHold.withRetry(() => prisma.$transaction(async (tx) => {
@@ -896,9 +922,11 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
         fulfilment: fulfilmentFields.fulfilment,
         ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
+        ...(fulfilmentFields.deliveryNotes !== undefined ? { deliveryNotes: fulfilmentFields.deliveryNotes } : {}),
         // How checkout said it is paid. Staff treat an unpaid order as
         // pay-at-the-store only when this says DIRECT (shopFulfilmentService).
         paymentMode: mode === 'ESCROW' ? 'ESCROW' : 'DIRECT',
+        ...(locationId ? { locationId } : {}),
         expiresAt: orderExpiresAt,
         ...(heldUntil ? { heldUntil } : {}),
         idempotencyKey: idempotencyKey || null,
@@ -911,9 +939,6 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
       },
       include: { items: true, escrow: true },
     });
-
-    // The chosen size/colour/add-ons, on each line, in the same transaction.
-    await recordLineSelections(tx, order, pricedLines);
 
     // Update product order counts. totalRevenue is the product's USDC
     // revenue (its historical meaning); a cedi line does not add to it. A
@@ -1004,34 +1029,9 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     });
   } catch (_) { /* analytics is best-effort */ }
 
-  // Create a BusinessNotification so the owner sees the new storefront order
-  try {
-    const customer = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { displayName: true },
-    });
-    await prisma.businessNotification.create({
-      data: {
-        businessProfileId,
-        type: 'NEW_ORDER',
-        title: `New Storefront Order — ${orderRef}`,
-        // In cedis only (services/merchantCediText.js): this order is kept in
-        // USDC, so its cedi value at the current rate, or no amount.
-        body: await (async () => {
-          const amountText = await cediTextFor(prisma, cedi ? { ghs: totalAmount } : { usdc: totalAmount });
-          return `${customer?.displayName || 'A customer'} ordered ${itemSummary}${amountText ? ` (${amountText})` : ''}. Status: Awaiting Payment.`;
-        })(),
-        metadata: {
-          orderId: result.id, orderRef, itemCount: items.length, source: 'cart_checkout',
-          ...(cedi ? { currency: 'GHS', amount: totalAmount.toFixed(2) } : { amount: totalAmountNumber }),
-        },
-      },
-    });
-  } catch (_) { /* notification is best-effort */ }
-
-  // The staff buzz (shopFulfilment.announceNewOrder) is sent by the checkout
-  // boundary (routes/storefrontCheckoutIntegrityRoutes.js) once any
-  // promotion has been applied, so its amount is what the customer pays.
+  // The shop's staff hear of it (the live signal and a notice on their phones)
+  // from the checkout boundary (routes/storefrontCheckoutIntegrityRoutes.js)
+  // once any promotion has been applied, so the amount is what the customer pays.
 
   res.status(201).json({ success: true, data: { order: result } });
 }));
@@ -1076,7 +1076,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   let fulfilmentFields;
   try {
     fulfilmentFields = await shopFulfilment.fulfilmentForCheckout(prisma, {
-      userId, business, fulfilment: req.body.fulfilment, addressId: req.body.addressId,
+      userId, business, fulfilment: req.body.fulfilment, addressId: req.body.addressId, deliveryNotes,
     });
   } catch (err) {
     if (!(err instanceof shopFulfilment.ShopFulfilmentError)) throw err;
@@ -1093,7 +1093,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   // Get product and validate
   const product = await prisma.businessProduct.findFirst({
     where: { id: productId, businessProfileId, isActive: true, isAvailable: true },
-    select: { id: true, name: true, priceUsdc: true, isActive: true, isAvailable: true, variants: true, modifierGroups: true, stockQty: true },
+    select: { id: true, name: true, priceUsdc: true, isActive: true, isAvailable: true, variants: true, modifierGroups: true, stockQty: true, sizeStock: true, locationId: true },
   });
   if (!product) {
     return res.status(404).json({ success: false, message: 'Product not available.' });
@@ -1107,9 +1107,10 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   if (line.error) {
     return res.status(400).json({ success: false, code: line.code, message: line.error });
   }
-  const needs = countedNeeds([product], [{ productId: product.id, quantity: qty }]);
-  const takeable = await itemHold.takeableUnits(prisma, [...needs.keys()], { buyer: userId });
-  const shortfalls = stockShortfalls(new Map([[product.id, product]]), [{ productId: product.id, quantity: qty }], takeable);
+  const wanted = [{ productId: product.id, quantity: qty, selection: line.selection }];
+  const needs = itemHold.needsOf([product], wanted);
+  const takeable = await itemHold.takeableFor(prisma, needs, { buyer: userId });
+  const shortfalls = stockShortfalls(new Map([[product.id, product]]), wanted, takeable);
   if (shortfalls.length > 0) return insufficientStockResponse(res, shortfalls);
 
   // ── Currency is explicit, server-priced and durable ───────────────────────
@@ -1181,12 +1182,28 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
     lineMoney = { unitPrice: line.unitPrice, lineTotal: line.lineTotal };
   }
 
+  // The total the customer saw, when the app says it (services/basketService).
+  let agreedTotal;
+  try {
+    agreedTotal = basket.agreedTotalOf(req.body.expectedTotalGhs);
+  } catch (err) {
+    if (!(err instanceof basket.BasketError)) throw err;
+    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+  }
+
   const orderTitle = (qty > 1 ? `${line.name} x${qty}` : line.name).slice(0, 200);
 
   // Create the order
   const orderRef = await newBillNumber((ref) => prisma.businessOrder.findUnique({ where: { orderRef: ref } }));
 
   const heldUntil = requestedCurrency === 'GHS' ? await itemHold.holdUntil(prisma, [product]) : null;
+  let locationId;
+  try {
+    locationId = await branchForOrder(prisma, { businessProfileId, products: [product], locationId: req.body.locationId });
+  } catch (err) {
+    if (!(err instanceof shopFulfilment.ShopFulfilmentError)) throw err;
+    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+  }
   let taken = [];
 
   let order;
@@ -1196,6 +1213,13 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
       // As at the cart checkout: the dish may have sold out since the checks above.
       const refusal = await findOrderRefusalLocked(tx, { businessProfileId, productIds: [productId], lock: 'UPDATE' });
       if (refusal) throw refusal;
+      // The price the product shows: its own offer, if one runs.
+      const offered = moneyFields.currency === 'GHS'
+        ? await promotions.priceOffersForNewOrder(tx, { businessProfileId, items: [{ productId, unitPrice: lineMoney.unitPriceGhs, quantity: qty }] })
+        : null;
+      const total = offered ? offered.fields.amountGhs : moneyFields.amountGhs;
+      if (agreedTotal && total && !agreedTotal.eq(total)) throw Object.assign(new Error('TOTAL_CHANGED'), { totalNow: total });
+      if (offered) await promotions.countUses(tx, offered.chosen);
       const created = await tx.businessOrder.create({
         data: {
           businessProfileId,
@@ -1206,11 +1230,14 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
           title: orderTitle,
           description: `Storefront order for ${orderTitle}`.slice(0, 500),
           ...moneyFields,
+          ...(offered ? offered.fields : {}),
           customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null,
           deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
           fulfilment: fulfilmentFields.fulfilment,
           ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
+          ...(fulfilmentFields.deliveryNotes !== undefined ? { deliveryNotes: fulfilmentFields.deliveryNotes } : {}),
           paymentMode: 'DIRECT',
+          ...(locationId ? { locationId } : {}),
           expiresAt: orderExpiresAt,
           ...(heldUntil ? { heldUntil } : {}),
           idempotencyKey: idempotencyKey || null,
@@ -1218,15 +1245,15 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
           // The line: what was bought, with its options, in the order's own
           // currency. Inserting it holds tracked stock (reservation trigger).
           items: {
-            create: [{ productId, name: line.name, quantity: qty, ...lineMoney }],
+            create: [{ productId, name: line.name, quantity: qty, ...lineMoney, ...selectionOf(line) }],
           },
         },
         include: { items: true },
       });
-      await recordLineSelections(tx, created, [{ productId, name: line.name, selection: line.selection }]);
       return created;
     }));
   } catch (err) {
+    if (err.totalNow) return res.status(409).json(basket.totalChanged(err.totalNow));
     // The reservation trigger refused: the last units went to someone else
     // after the pre-check. Nothing was written.
     const stockRefusal = insufficientStockFromError(err);
@@ -1258,12 +1285,6 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
 
   setImmediate(() => itemHold.tellThoseWhoLost(req.app, taken).catch(() => {}));
 
-  // The amount a human reads must state its own currency: cedis are never
-  // printed with a USDC label, and vice versa.
-  const moneyText = order.currency === 'GHS'
-    ? `${new Prisma.Decimal(String(order.amountGhs)).toFixed(2)} GHS`
-    : `${new Prisma.Decimal(String(order.amountUsdc)).toFixed(2)} USDC`;
-
   // Track order event
   try {
     await prisma.storefrontAnalyticsEvent.create({
@@ -1282,33 +1303,9 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
     });
   } catch (_) { /* analytics is best-effort */ }
 
-  // Create a BusinessNotification so the owner sees the new storefront order
-  try {
-    const customer = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { displayName: true },
-    });
-    await prisma.businessNotification.create({
-      data: {
-        businessProfileId,
-        type: 'NEW_ORDER',
-        title: `New Storefront Order — ${orderRef}`,
-        body: `${customer?.displayName || 'A customer'} ordered ${orderTitle} (${moneyText}). Status: Awaiting Payment.`,
-        metadata: {
-          orderId: order.id,
-          orderRef,
-          currency: order.currency || null,
-          amount: String(order.currency === 'GHS' ? order.amountGhs : order.amountUsdc),
-          productId,
-          quantity: qty,
-          source: 'storefront',
-        },
-      },
-    });
-  } catch (_) { /* notification is best-effort */ }
-
-  // No promotion applies to a single-item order: its amount is final here.
+  // Its price offer is already in the amount: it is final here.
   shopFulfilment.announceNewOrder(order);
+  setImmediate(() => orderNotices.newOrder(req.app, order));
 
   res.status(201).json({ success: true, data: { order } });
 }));

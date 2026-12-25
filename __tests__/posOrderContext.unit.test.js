@@ -86,9 +86,11 @@ describe('PosOrderService location/table/product boundaries', () => {
                 isAvailable: true,
                 OR: [{ locationId: null }, { locationId: 'loc-1' }],
             },
-            // The USDC price is not selected: the till prices in cedis only.
-            select: { id: true, name: true, stockQty: true },
+            // The size and options of a line are priced and counted, so they are read too.
+            select: expect.objectContaining({ id: true, name: true, stockQty: true, variants: true, modifierGroups: true, sizeStock: true }),
         });
+        // The USDC price is not selected: the till prices in cedis only.
+        expect(transaction.businessProduct.findFirst.mock.calls[0][0].select).not.toHaveProperty('priceUsdc');
     });
 
     test('a product outside the business or the branch refuses the sale before any price is read', async () => {

@@ -147,13 +147,15 @@ const SECTIONS = Object.freeze([
     // ── Orders and bookings ──────────────────────────────────────────────────
     list('orders', 'BusinessOrder', mine('customerId'),
         `orderRef status title description currency amountGhs amountUsdc discountAmount promotionCode paymentMethod paymentMode
-         fulfilment shopStage customerNotes deliveryNotes deliveryAddress cancelReason createdAt deliveredAt completedAt cancelledAt`, {
+         fulfilment shopStage customerNotes deliveryNotes deliveryAddress cancelReason cancelNote createdAt deliveredAt completedAt cancelledAt`, {
             with: {
                 businessProfile: BUSINESS,
                 items: only('name quantity unitPriceGhs lineTotalGhs unitPrice lineTotal notes'),
                 orderTracking: only('deliveryAddress estimatedArrival actualArrival'),
+                steps: { ...only('step backTo createdAt'), orderBy: { createdAt: 'asc' } },
             },
         }),
+    list('orderProblems', 'ShopOrderProblem', mine('customerId'), 'what wants note status answerNote amountGhs createdAt answeredAt', { with: { order: only('orderRef') } }),
     list('orderQuotes', 'ShopOrderQuote', mine('buyer'), 'original total created expiresAt decision decidedAt', { noId: true, with: { order: only('orderRef') } }),
     list('orderReceipts', 'ShopReceipt', mine('buyer'), 'amount created updated', { id: 'orderId', with: { order: only('orderRef') } }),
     list('paymentsToBusinesses', 'OutsidePayment', mine('payer'), 'kind amount received status test createdAt confirmedAt refundState refundAmount refundReference refundOwedAt refundSentAt refundReceivedAt', {
@@ -174,7 +176,7 @@ const SECTIONS = Object.freeze([
         }),
     }),
     list('stayBookings', 'Reservation', mine('customerId'),
-        `reservationRef status startDatetime endDatetime partySize currency amountGhs depositGhs penaltyAmountGhs amountUsdc depositUsdc
+        `reservationRef status startDatetime endDatetime dayStay partySize currency amountGhs depositGhs penaltyAmountGhs amountUsdc depositUsdc
          cancellationPolicy customerNotes cancelReason createdAt confirmedAt checkedInAt checkedOutAt cancelledAt`,
         { with: { businessProfile: BUSINESS } }),
     list('rideBookings', 'TransitBooking', mine('customerId'),
@@ -232,17 +234,18 @@ const SECTIONS = Object.freeze([
     list('businessGroupsYouOwn', 'BusinessGroup', mine('ownerUserId'), 'name createdAt'),
     list('businessAccess', 'BusinessCollaborator', mine('userId'), 'status createdAt approvedAt expiresAt revokedAt'),
     list('jobs', 'BusinessEmployee', mine('userId'),
-        `title department role status payrollType salaryAmount hourlyRate paymentPreference totalShifts totalHours lateCount noShowCount
+        `title department role status payrollType salaryAmountGhs hourlyRateGhs salaryAmount hourlyRate paymentPreference totalShifts totalHours lateCount noShowCount
          hireDate terminationDate createdAt`, { with: { businessProfile: BUSINESS } }),
     list('shifts', 'Shift', mine('userId'), 'shiftDate startTime endTime breakMinutes status clockInTime clockOutTime actualMinutes isLate lateMinutes shiftLabel', { with: { businessProfile: BUSINESS } }),
     list('shiftSwapsYouAskedFor', 'ShiftSwap', mine('requestingUserId'), 'status reason requestedAt respondedAt'),
     list('timeOff', 'TimeOffRequest', mine('userId'), 'type status startDate endDate reason managerNote isEmergency createdAt'),
     list('pay', 'PayrollRecord', mine('userId'),
-        `period payrollType grossAmount netAmount baseAmount overtimeAmount bonusAmount tipsAmount deductionAmount ewaDeduction taxAmount
+        `period payrollType grossAmountGhs netAmountGhs baseAmountGhs overtimeAmountGhs grossAmount netAmount baseAmount overtimeAmount bonusAmount tipsAmount deductionAmount ewaDeduction taxAmount
          totalHours overtimeHours status paidAt createdAt`, { with: { businessProfile: BUSINESS } }),
     list('workFeedbackYouGave', 'EmployeeFeedback', mine('givenByUserId'), 'rating tags comment isAnonymous createdAt'),
     list('roomTasks', 'HotelHousekeepingTask', mine('userId'), 'taskType status assignedAt startedAt completedAt'),
     list('driving', 'DriverAssignment', mine('userId'), 'assignmentDate role shiftLabel status routeName departureTime checkedInAt startedAt completedAt'),
+    list('parcels', 'CargoParcel', either('senderUserId', 'receiverUserId'), 'waybillNumber description status loadedAt deliveredAt createdAt', { with: { businessProfile: BUSINESS } }),
 
     // ── Money ────────────────────────────────────────────────────────────────
     list('transactions', 'TransactionHistory', mine('userId'), 'type status amountGhs amountUsdc feeUsdc settlementCurrency txHash providerRef createdAt'),
@@ -348,6 +351,7 @@ const LEFT_OUT = Object.freeze({
     DevicePairing: BUSINESS_RECORD, ShopReceiptGrant: BUSINESS_RECORD, ShopPaymentActivity: BUSINESS_RECORD, BusinessPayoutRequest: BUSINESS_RECORD,
     PurchaseOrder: BUSINESS_RECORD, StockCount: BUSINESS_RECORD, DineInTabLineSplit: BUSINESS_RECORD, KitchenOrder: BUSINESS_RECORD,
     KitchenControl: BUSINESS_RECORD, PresenceBeacon: BUSINESS_RECORD, BusinessRole: BUSINESS_RECORD, EmployeeRoleAssignment: BUSINESS_RECORD,
+    VehiclePaper: BUSINESS_RECORD, CargoParcelEvent: BUSINESS_RECORD,
     VehicleRepairReceipt: BUSINESS_RECORD, VehicleRepairReceiptCorrection: BUSINESS_RECORD, VehicleRepairEvent: BUSINESS_RECORD,
     BusinessVerificationDocument: BUSINESS_RECORD,
 
@@ -355,7 +359,7 @@ const LEFT_OUT = Object.freeze({
     OutsidePaymentRefund: 'listed inside paymentsToBusinesses',
     OutsidePaymentPicture: 'pictures the person sent; each opens in the app from the bill it belongs to',
 
-    DineInTabItem: 'listed inside tableBills', OrderTracking: 'listed inside orders', GroupChat: 'listed inside groups',
+    DineInTabItem: 'listed inside tableBills', OrderTracking: 'listed inside orders', ShopOrderStep: 'listed inside orders', GroupChat: 'listed inside groups',
     SusuGroup: 'listed inside susu', SharedVault: 'listed inside sharedVaults', SupportMessage: 'listed inside supportConversations',
     Conversation: 'its messages are listed', BusinessConversation: 'its messages are listed',
 

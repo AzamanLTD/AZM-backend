@@ -19,6 +19,7 @@ const prismaWith = (booked = [], { employeeStatus = 'ACTIVE' } = {}) => {
             update: jest.fn(async ({ where, data }) => ({ ...trip, id: where.id, ...data })),
         },
         transitBookingSeat: { findMany: jest.fn(async () => booked), count: jest.fn(async () => booked.length) },
+        transitVehicle: { update: jest.fn(async ({ data }) => ({ id: 'v1', ...data })) },
         transitSeatMap: { upsert: jest.fn(async ({ create }) => create) },
         businessProfile: { findUnique: jest.fn(async () => ({ userId: 1 })) },
         businessEmployee: { findUnique: jest.fn(async () => (employeeStatus ? { status: employeeStatus } : null)) },
@@ -70,6 +71,8 @@ describe('seat map save', () => {
         expect(prisma.$transaction).toHaveBeenCalledTimes(1);
         expect(prisma.$executeRaw).toHaveBeenCalled(); // the trip rows are held
         const updates = prisma.transitTrip.update.mock.calls.map((c) => c[0]);
+        // The map says how many seats the vehicle sells.
+        expect(prisma.transitVehicle.update).toHaveBeenCalledWith({ where: { id: 'v1' }, data: { capacity: 1 } });
         // 1A bookable (1B blocked), 1 seat held: 0 left on each open trip.
         expect(updates.filter((u) => 'availableSeats' in u.data)).toEqual([
             { where: { id: 't1' }, data: { availableSeats: 0 } },

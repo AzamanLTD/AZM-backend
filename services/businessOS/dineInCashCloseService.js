@@ -36,10 +36,13 @@ const { Prisma } = require('@prisma/client');
 // per line), matching the Decimal(20,8) storage contract.
 const ledger = require('../ledgerService');
 const saleTax = require('./saleTax');
+const sharedBills = require('../sharedBillService');
+const { refuseSecondPayment } = require('../outsidePayments/record');
+const { tableLeft } = require('../tableState');
 
 const SERIALIZABLE_RETRY_LIMIT = 3;
 const SERIALIZABLE_BACKOFF_MS = 10;
-const isSerializableConflict = (error) => error?.code === 'P2034';
+const { isTransactionConflict: isSerializableConflict } = require('../../utils/transactionConflict');
 const waitForRetry = (attempt) => new Promise((resolve) => setTimeout(resolve, SERIALIZABLE_BACKOFF_MS * (2 ** attempt)));
 
 const fail = (code, message = code) => {
@@ -96,6 +99,9 @@ const fingerprintOf = ({ businessProfileId, actorId, tabId, tip, cash, currency 
         ...(currency ? { currency } : {}),
     })).digest('hex');
 
+// Being served, or already brought to the guest.
+const CASH_STATUSES = Object.freeze(['OPEN', 'FINALIZED']);
+
 class DineInCashCloseService {
     constructor(prisma) { this.prisma = prisma; }
 
@@ -132,15 +138,19 @@ class DineInCashCloseService {
     // 0.00000001 — never rounded to 0 through 6dp JS math.
     _replayResult(tab) {
         const dec = (v) => (v == null ? new Prisma.Decimal(0) : new Prisma.Decimal(v));
-        const subtotalDec = dec(tab.subtotalUsdc);
-        const taxTotalDec = dec(tab.taxTotalUsdc);
-        const tipDec = dec(tab.tipUsdc);
-        const grandTotalDec = dec(tab.grandTotalUsdc);
+        // A cedi close is in the cedi columns; reading the others answered a
+        // total of 0 and the whole of the cash as change.
+        const ghs = tab.currency === 'GHS';
+        const subtotalDec = dec(ghs ? tab.subtotalGhs : tab.subtotalUsdc);
+        const taxTotalDec = dec(ghs ? tab.taxTotalGhs : tab.taxTotalUsdc);
+        const tipDec = dec(ghs ? tab.tipGhs : tab.tipUsdc);
+        const grandTotalDec = dec(ghs ? tab.grandTotalGhs : tab.grandTotalUsdc);
         const cashDec = tab.cashReceived == null ? null : dec(tab.cashReceived);
         const changeDec = cashDec == null ? new Prisma.Decimal(0) : cashDec.minus(grandTotalDec);
         return {
             tab,
             duplicate: true,
+            ...(ghs ? { currency: 'GHS' } : {}),
             subtotal: Number(subtotalDec.toFixed(8)),
             taxTotal: Number(taxTotalDec.toFixed(8)),
             tip: Number(tipDec.toFixed(8)),
@@ -149,10 +159,20 @@ class DineInCashCloseService {
         };
     }
 
+    // Money for this bill that came, or is said to have come, another way.
+    async _assertNothingElsePaid(tx, tab) {
+        if (tab.escrowId || tab.invoice?.status === 'PAID') throw fail('TAB_ALREADY_CLOSED', 'This bill is already being paid in Azaman.');
+        await sharedBills.assertNoSharedPayments(tx, tab.id);
+        if (tx.sharedBill && await sharedBills.paidByShares(tx, tab.id)) {
+            throw Object.assign(new Error('Somebody at the table sent proof of paying their part. Check it first.'), { status: 409, code: 'PAID_BY_SHARES' });
+        }
+        await refuseSecondPayment(tx, 'TABLE', tab.id);
+    }
+
     // `currency` makes the money's currency explicit at the boundary. 'GHS' takes
     // the native cedi path (exact 2dp carriers, no USDC amount anywhere); omitted
     // keeps the legacy untagged-USDC behaviour for callers that have not opted in.
-    async closeTab({ businessProfileId, actorId, tabId, cashReceived, tipAmount, idempotencyKey, currency = null }) {
+    async closeTab({ businessProfileId, actorId, tabId, cashReceived, tipAmount, idempotencyKey, currency = null, io = null }) {
         if (!businessProfileId) throw fail('INVALID_INPUT', 'Business context required.');
         if (!actorId) throw fail('INVALID_INPUT', 'Authentication required.');
         if (!tabId || typeof tabId !== 'string') throw fail('INVALID_INPUT', 'Tab ID required.');
@@ -181,13 +201,25 @@ class DineInCashCloseService {
                     const txCommitted = await this._findIdempotentClose(businessProfileId, key, fingerprint, tx);
                     if (txCommitted) return this._replayResult(txCommitted);
 
-                    const tab = await tx.dineInTab.findUnique({ where: { id: tabId }, include: { items: true } });
+                    // The lock a share payment and a proof take too, so cash
+                    // and any of those cannot both pay this bill.
+                    if (typeof tx.$queryRawUnsafe === 'function') await sharedBills.lockTabRow(tx, tabId);
+                    const tab = await tx.dineInTab.findUnique({ where: { id: tabId }, include: { items: true, invoice: true } });
                     if (!tab || tab.businessProfileId !== businessProfileId) {
                         throw fail('TAB_NOT_FOUND', 'Open tab not found.');
                     }
-                    if (tab.status !== 'OPEN') {
-                        throw fail('TAB_ALREADY_CLOSED', `Tab is ${tab.status}, not OPEN.`);
+                    if (!CASH_STATUSES.includes(tab.status)) {
+                        throw fail('TAB_ALREADY_CLOSED', ['PAID', 'CLOSED'].includes(tab.status) ? 'This bill is already paid.' : 'This bill is not open.');
                     }
+                    // A room bill sent to the guest's phone stays with the phone
+                    // (services/stayFolioService).
+                    if (tab.status === 'FINALIZED' && tab.reservationId) {
+                        throw fail('TAB_ALREADY_CLOSED', 'This room bill was sent to the guest to pay in the app.');
+                    }
+                    // A bill that was already brought can still be paid in
+                    // notes, unless some of it was paid or is being paid
+                    // another way.
+                    if (tab.status === 'FINALIZED') await this._assertNothingElsePaid(tx, tab);
                     if (tab.items.length === 0) throw fail('INVALID_INPUT', 'Cannot close an empty tab.');
 
                     // Totals from durable items only — never client input.
@@ -235,7 +267,13 @@ class DineInCashCloseService {
                     // authority directly; no JS Number round-trip (the old
                     // path computed 6dp float tax and re-parsed it).
                     const saleCurrency = isGhsTab ? 'GHS' : 'USDC';
-                    const taxResult = await saleTax.computeDefaultSaleTax(tx, businessProfileId, subtotalDec, saleCurrency);
+                    // A bill the guest holds as an invoice is paid at the
+                    // invoice's own figures, whatever the tax is set to since.
+                    const billed = isGhsTab && tab.invoice?.status === 'SENT' && tab.invoice.currency === 'GHS' && tab.invoice.billTotalGhs != null
+                        ? tab.invoice : null;
+                    const taxResult = billed
+                        ? { taxTotal: new Prisma.Decimal(billed.billTotalGhs).minus(billed.subtotalGhs ?? subtotalDec), lines: [] }
+                        : await saleTax.computeDefaultSaleTax(tx, businessProfileId, subtotalDec, saleCurrency);
                     // A cedi tab settles to the pesewa: every derived figure is
                     // quantized to 2dp BEFORE it is stored (each cedi tax line is
                     // already), so the tab, the ledger entry and the receipt can
@@ -252,9 +290,9 @@ class DineInCashCloseService {
                     }
                     const changeDec = cash == null ? new Prisma.Decimal(0) : cash.minus(grandTotalDec);
 
-                    // CAS: exactly one OPEN -> PAID transition can win.
+                    // CAS: exactly one transition to PAID can win.
                     const claimed = await tx.dineInTab.updateMany({
-                        where: { id: tabId, businessProfileId, status: 'OPEN' },
+                        where: { id: tabId, businessProfileId, status: tab.status },
                         data: isGhs ? {
                             // Native GHS: the cedi figures live in the cedi
                             // columns at 2dp and the USDC columns stay at their
@@ -289,6 +327,13 @@ class DineInCashCloseService {
                         const current = await tx.dineInTab.findUnique({ where: { id: tabId } });
                         if (key && current?.idempotencyKey === key) return this._replayResult(current);
                         throw fail('TAB_ALREADY_CLOSED', 'Tab was closed by another request.');
+                    }
+                    await tableLeft(tx, tab.tableId);
+                    if (tab.invoice?.status === 'SENT') {
+                        await tx.businessInvoice.updateMany({
+                            where: { id: tab.invoice.id, status: 'SENT', payTxHash: null },
+                            data: { status: 'PAID', paidAt: new Date(), paymentMethod: 'CASH', ...(isGhs ? { customerPaidGhs: grandTotalDec } : {}) },
+                        });
                     }
 
                     // The financial record commits WITH the closure or not at all.
@@ -335,6 +380,10 @@ class DineInCashCloseService {
                         taxLines: saleTax.taxLinesForResponse(taxResult.lines, saleCurrency),
                     };
                 }, { isolationLevel: 'Serializable' });
+                // The guest's page is waiting to hear that it is paid.
+                if (!result.duplicate && io && result.tab?.customerId != null) {
+                    io.to(`user_${result.tab.customerId}`).emit('dine_in_tab_paid', { tabId, invoiceId: result.tab.invoiceId || null, customerPays: null, recordedByShop: true });
+                }
                 return result;
             } catch (error) {
                 // Same-key concurrent duplicate: the winner's unique

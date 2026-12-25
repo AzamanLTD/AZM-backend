@@ -131,6 +131,8 @@ const cleanProductMedia = (media, { stored } = {}) => {
 // may change the business. Logos and KYB papers are uploaded while a business
 // is being registered, before any profile exists, so they stay open to any
 // signed-in user.
+// Pictures that are not of products: the right for each, and what they are called.
+const OTHER_PICTURES = { vehicles: ['transit.fleet.manage', 'vehicle'], rooms: ['hotel.rooms.manage', 'room'] };
 const requireProductPhotoUploader = async (req, res, next) => {
     try {
         const folder = req.query && req.query.folder;
@@ -138,11 +140,15 @@ const requireProductPhotoUploader = async (req, res, next) => {
         const { actorProfile } = require('./businessActor');
         // The request, not req.user: an admin looking in is then answered
         // (and their change logged) as on every other product route.
-        const profile = await actorProfile(req.app.get('prisma'), req, PRODUCT_PHOTO_WORK, { id: true });
+        // A vehicle's or a room's picture is the work of whoever manages those.
+        const [right, what] = (Object.hasOwn(OTHER_PICTURES, String(folder)) && OTHER_PICTURES[folder]) || [];
+        const profile = await actorProfile(req.app.get('prisma'), req, right ? [right] : PRODUCT_PHOTO_WORK, { id: true });
         if (!profile) {
             return res.status(403).json({
                 success: false,
-                message: 'You are not allowed to upload product photos for a business.',
+                message: what
+                    ? `You are not allowed to add ${what} pictures for this business.`
+                    : 'You are not allowed to upload product photos for a business.',
             });
         }
         return next();
@@ -182,10 +188,10 @@ const photoWorkView = (product) => (product ? {
 // What the public product reads (GET /products/:id, /:bizId/products,
 // /:bizId/menu, /api/marketplace/business/:bizId) never send: what the
 // business pays for the product, who supplies it, what it has sold and when
-// it reorders. These routes are open to anyone; the owner, staff with a
+// it reorders (sizes are said as stockBySize, services/productStockDisplay). These routes are open to anyone; the owner, staff with a
 // product right and admins read the whole row from GET /api/business/products.
 // stockQty (availability), sku and barcode stay.
-const PUBLIC_HIDDEN_FIELDS = ['costPrice', 'costPriceGhs', 'supplierId', 'totalRevenue', 'lowStockThreshold'];
+const PUBLIC_HIDDEN_FIELDS = ['costPrice', 'costPriceGhs', 'supplierId', 'totalRevenue', 'lowStockThreshold', 'sizeStock'];
 
 // A product as the public sees it: none of PUBLIC_HIDDEN_FIELDS, and no
 // media.studio (the edit record, for the business's own Photo Studio); the

@@ -159,7 +159,7 @@ const ROLE_TEMPLATES = {
   },
   GENERAL_MANAGER: {
     label: 'General Manager',
-    description: 'Full operational access across all locations, except business deletion and billing changes.',
+    description: 'Runs the whole business day to day, except deleting it and changing its billing.',
     permissions: [
       'locations.manage', 'audit.view', 'devices.manage',
       'employees.view', 'employees.create', 'employees.update', 'employees.terminate',
@@ -198,7 +198,7 @@ const ROLE_TEMPLATES = {
   },
   BRANCH_MANAGER: {
     label: 'Branch Manager',
-    description: 'Operational management scoped to their assigned location.',
+    description: 'Leads the daily work: shifts, orders, bookings and customers. Sees the whole business, not one branch.',
     permissions: [
       'devices.manage',
       'employees.view', 'employees.create', 'employees.update',
@@ -307,6 +307,19 @@ const ROLE_TEMPLATES = {
       'transit.trips.view',
       'transit.manifests.view', 'transit.manifests.manage',
       'transit.cargo.view',
+      'notifications.view',
+    ],
+    system: true,
+  },
+  TICKET_AGENT: {
+    label: 'Ticket agent',
+    description: 'Sells coach tickets at the station, answers reservations and takes parcels.',
+    permissions: [
+      'shifts.view',
+      'transit.trips.view',
+      'transit.manifests.view',
+      'transit.counter.sell',
+      'transit.cargo.view', 'transit.cargo.manage',
       'notifications.view',
     ],
     system: true,

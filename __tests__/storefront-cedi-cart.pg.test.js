@@ -147,7 +147,10 @@ run('Shop cedi cart, stock and closures (PostgreSQL)', () => {
         expect(order.escrow.amountUsdc).toBeNull();
         expect((await prisma.businessProduct.findUnique({ where: { id: phone.id } })).stockQty).toBe(2);
         // The shop hears of it. It never did: the read of the customer asked for a column that is gone.
-        const heard = await prisma.businessNotification.findMany({ where: { businessProfileId: biz.id, type: 'NEW_ORDER' } });
+        // It is told after the answer went out, so give it a moment.
+        const hear = () => prisma.businessNotification.findMany({ where: { businessProfileId: biz.id, type: 'NEW_ORDER' } });
+        let heard = await hear();
+        for (let i = 0; i < 100 && !heard.length; i += 1) { await new Promise((r) => { setTimeout(r, 30); }); heard = await hear(); }
         expect(heard).toHaveLength(1);
         expect(heard[0].title).toContain(order.orderRef);
         expect(heard[0].metadata).toMatchObject({ orderId: order.id, currency: 'GHS', amount: '2001.00' });

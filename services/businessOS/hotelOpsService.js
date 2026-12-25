@@ -5,10 +5,13 @@
 // and front desk (arrivals, departures, in-house guests).
 // =============================================================================
 
-const { Prisma } = require('@prisma/client');
 const { EMPLOYEE_PEER_SELECT } = require('./employeeFields');
-const { newBillNumber } = require('../billNumber');
 const roomAvailability = require('../hotelRoomAvailability');
+const hotelRooms = require('../hotelRooms');
+const hotelRates = require('../hotelRates');
+const { startOfUtcDay, addUtcDays, findNightlyRates, nightlyGhsTotal } = require('../hotelPricingService');
+const { dayPriceOf } = require('../hotelDayStay');
+const { withGuest, otherDatesOf, nightsBetween, stayKind, guestTimes, timeWords, ghs2 } = require('../reservationView');
 
 // The housekeeping tasks that clean a room (and the inspection of a clean):
 // only these put a CLEANING room back on sale (_freeAfterTask).
@@ -17,6 +20,17 @@ const roomAvailability = require('../hotelRoomAvailability');
 // (GUEST_TOWELS, GUEST_AMENITY) is not.
 const ROOM_CLEAN_TASKS = Object.freeze(['CHECKOUT_CLEAN', 'DAILY_REFRESH', 'DEEP_CLEAN', 'GUEST_HOUSEKEEPING', 'INSPECTION']);
 const isRoomClean = (taskType) => typeof taskType === 'string' && (ROOM_CLEAN_TASKS.includes(taskType) || /_CLEAN$/.test(taskType));
+
+// What a guest asked for and leaves with: theirs is over when they check out.
+// A repair they asked for (MAINTENANCE) still has to be done.
+const GUEST_ERRANDS = Object.freeze(['GUEST_TOWELS', 'GUEST_HOUSEKEEPING', 'GUEST_AMENITY']);
+// An open clean that readies the room for the next guest: not an inspection,
+// and not something the guest who was in it asked for.
+const isTurnover = (taskType) => isRoomClean(taskType) && taskType !== 'INSPECTION' && !GUEST_ERRANDS.includes(taskType);
+const CHECKOUT_CHECKLIST = Object.freeze([
+    'Strip & remake beds', 'Clean bathroom & restock amenities', 'Vacuum/sweep floor', 'Dust surfaces & furniture',
+    'Empty trash & replace liners', 'Check mini-bar & restock', 'Replace towels',
+]);
 
 const MAX_INSPECTION_NOTE = 500; // HotelHousekeepingTask.inspectionNote
 const refusal = (statusCode, code, message) => Object.assign(new Error(message), { statusCode, code });
@@ -28,45 +42,15 @@ class HotelOpsService {
 
     // ═══ ROOM MANAGEMENT ═══════════════════════════════════════════════════
 
-    // Cedis first (2026-12-08): basePriceGhs / weekendPriceGhs are the
-    // hotel's nightly rates. The older USDC rate (basePrice) is optional; a
-    // room with neither is stored with basePriceUsdc 0, which every reader
-    // treats as "no USDC price" (unknown), never as free.
-    async createRoom({ businessProfileId, locationId, roomNumber, floor, roomType, basePrice, basePriceGhs, weekendPriceGhs, capacity, amenities = [], description }) {
-        const { parseGhsRate } = require('../hotelPricingService');
-        const ghs = parseGhsRate(basePriceGhs, 'basePriceGhs');
-        const weekendGhs = parseGhsRate(weekendPriceGhs, 'weekendPriceGhs');
-        const usdc = Number.parseFloat(basePrice);
-        return this.prisma.hotelRoom.create({
-            data: {
-                businessProfileId,
-                locationId,
-                roomNumber,
-                floor,
-                roomType,
-                basePriceUsdc: Number.isFinite(usdc) && usdc > 0 ? usdc : 0,
-                ...(ghs ? { basePriceGhs: ghs } : {}),
-                ...(weekendGhs ? { weekendPriceGhs: weekendGhs } : {}),
-                capacity,
-                amenities,
-                description,
-                status: 'AVAILABLE',
-            },
-        });
-    }
-
-    async getRooms(businessProfileId, { status, roomType, floor, locationId } = {}) {
-        const where = { businessProfileId };
-        if (status) where.status = status;
-        if (roomType) where.roomType = roomType;
-        if (floor !== undefined) where.floor = floor;
-        if (locationId) where.locationId = locationId;
-
-        return this.prisma.hotelRoom.findMany({
-            where,
-            orderBy: [{ floor: 'asc' }, { roomNumber: 'asc' }],
-        });
-    }
+    // The rooms themselves: services/hotelRooms.js.
+    createRoom(body) { return hotelRooms.createRoom(this.prisma, body); }
+    getRooms(businessProfileId, query) { return hotelRooms.listRooms(this.prisma, businessProfileId, query); }
+    updateRoom(roomId, body, businessProfileId) { return hotelRooms.updateRoom(this.prisma, roomId, body, businessProfileId); }
+    bulkCreateRooms(businessProfileId, body) { return hotelRooms.bulkCreateRooms(this.prisma, businessProfileId, body); }
+    retireRoom(roomId, businessProfileId) { return hotelRooms.retireRoom(this.prisma, roomId, businessProfileId); }
+    bringBackRoom(roomId, businessProfileId) { return hotelRooms.bringBackRoom(this.prisma, roomId, businessProfileId); }
+    blockRoom(roomId, body, businessProfileId) { return hotelRooms.blockRoom(this.prisma, roomId, body, businessProfileId); }
+    deleteRoomBlock(blockId, businessProfileId) { return hotelRooms.deleteRoomBlock(this.prisma, blockId, businessProfileId); }
 
     // r34/F — ROOM-STATUS AUTHORITY. The status mutation is a competing
     // authority against moveRoom / createWalkIn / housekeeping, so it must
@@ -92,9 +76,10 @@ class HotelOpsService {
         for (let attempt = 0; attempt < 3; attempt += 1) {
             const room = await this.prisma.hotelRoom.findFirst({
                 where: { id: roomId, businessProfileId },
-                select: { id: true, status: true, currentReservationId: true },
+                select: { id: true, status: true, currentReservationId: true, retiredAt: true },
             });
             if (!room) throw new Error('Room not found.');
+            if (room.retiredAt) throw refusal(409, 'ROOM_RETIRED', 'This room was taken out of your list. Bring it back first.');
 
             // Occupancy integrity: while a reservation holds the room, the
             // status authority may not claim it is AVAILABLE; when no
@@ -124,26 +109,29 @@ class HotelOpsService {
         throw new Error('Room state changed concurrently; retry the status update.');
     }
 
-    async getRoomRack(businessProfileId, date) {
-        // Room rack = all rooms with their reservation status for a given date
+    /**
+     * GET /hotel/room-rack?date&days — every room and who is in it on `date`,
+     * and, for a week view, all its stays over `days` days from then, with the
+     * days it is closed (blocks) beside them.
+     */
+    async getRoomRack(businessProfileId, date, days = 1) {
+        const targetDate = startOfUtcDay(date || new Date());
+        if (!targetDate) throw refusal(400, 'DATES_INVALID', 'Send the day as a date.');
+        const count = Math.min(Math.max(Number.parseInt(days, 10) || 1, 1), 62);
+        const nextDay = addUtcDays(targetDate, 1);
         const rooms = await this.prisma.hotelRoom.findMany({
-            where: { businessProfileId },
+            where: { businessProfileId, retiredAt: null },
+            include: { roomBlocks: hotelRooms.blocksFrom(targetDate) },
             orderBy: [{ floor: 'asc' }, { roomNumber: 'asc' }],
         });
 
-        const targetDate = new Date(date);
-        const nextDay = new Date(targetDate);
-        nextDay.setDate(nextDay.getDate() + 1);
-
-        // Stays that cover this date: they start before the next day begins
-        // and end after this one begins. The window used `lte: nextDay`, so a
-        // stay arriving at midnight tomorrow (stays are whole days) was
-        // counted as occupying the room today.
+        // Stays that cover these days: they start before the last one is over
+        // and end after the first one begins.
         const reservations = await this.prisma.reservation.findMany({
             where: {
                 businessProfileId,
                 status: { in: ['CONFIRMED', 'CHECKED_IN', 'PENDING'] },
-                startDatetime: { lt: nextDay },
+                startDatetime: { lt: addUtcDays(targetDate, count) },
                 endDatetime: { gt: targetDate },
             },
             include: { customer: { select: { username: true } } },
@@ -152,19 +140,28 @@ class HotelOpsService {
         // A room is occupied on the date when a checked-in or confirmed stay
         // covers it; a pending request is shown but does not occupy it. When
         // several stays touch the date (one leaving, one arriving), the
-        // checked-in one is shown first, then a confirmed one.
+        // checked-in one is shown first, then a confirmed one, and of two
+        // alike the one for the day before the one for the night.
         const RANK = { CHECKED_IN: 0, CONFIRMED: 1, PENDING: 2 };
         const OCCUPYING = new Set(['CHECKED_IN', 'CONFIRMED']);
-        return rooms.map(room => {
-            const reservation = reservations
-                .filter(r => r.serviceItemId === room.id)
-                .sort((a, b) => RANK[a.status] - RANK[b.status])[0];
+        return rooms.map((row) => {
+            const room = hotelRooms.withBlocks(row);
+            const stays = reservations.filter((r) => r.serviceItemId === room.id).map((r) => ({ ...withGuest(r), ...stayKind(r) }));
+            const reservation = stays
+                .filter((r) => count === 1 || (r.startDatetime < nextDay && r.endDatetime > targetDate))
+                .sort((a, b) => RANK[a.status] - RANK[b.status] || Number(b.dayStay) - Number(a.dayStay))[0];
+            const today = targetDate.toISOString().slice(0, 10);
             return {
                 ...room,
                 reservation: reservation || null,
                 isOccupied: !!reservation && OCCUPYING.has(reservation.status),
-                // Reservation has no customerName; the guest is the customer.
-                guestName: reservation?.customer?.username || null,
+                guestName: reservation?.guest.name || null,
+                isClosed: room.blocks.some((b) => b.firstDay <= today && b.lastDay >= today),
+                // One day too: a room can have a day guest and a night guest.
+                stays: stays.sort((a, b) => a.startDatetime - b.startDatetime).map((r) => ({
+                    id: r.id, reservationRef: r.reservationRef, status: r.status, guestName: r.guest.name,
+                    startDatetime: r.startDatetime, endDatetime: r.endDatetime, kind: r.kind, from: r.from, until: r.until,
+                })),
             };
         });
     }
@@ -187,59 +184,42 @@ class HotelOpsService {
         });
         if (!room) throw new Error('Reservation room not found for this business.');
 
-        // The room's state while a clean is open: CLEANING, the state
-        // completing the task returns to AVAILABLE from. Only when the room
-        // is genuinely free (r34/F: no holding reservation; a blind update
-        // could clobber a room a guest was checked or moved into meanwhile)
-        // and not out of service: a MAINTENANCE room stays MAINTENANCE, so
-        // finishing the clean does not put it back on sale.
-        const markCleaning = () => this.prisma.hotelRoom.updateMany({
-            where: { id: room.id, businessProfileId, currentReservationId: null, status: { not: 'MAINTENANCE' } },
-            data: { status: 'CLEANING' },
-        });
+        return this.sendToClean({ businessProfileId, roomId: room.id, reservationId });
+    }
 
-        // A clean already open for this room is this checkout's clean. The
-        // room is moved to CLEANING for it too: it used to stay as check-out
-        // left it (DIRTY), and finishing a task frees only a CLEANING room,
-        // so the room stayed DIRTY for good.
-        const existing = await this.prisma.hotelHousekeepingTask.findFirst({
-            where: {
-                roomId: reservation.serviceItemId,
-                businessProfileId,
-                status: { in: ['PENDING', 'IN_PROGRESS'] },
-            },
-        });
-        if (existing) {
-            await markCleaning();
-            return existing;
+    /**
+     * A guest left the room (checkout, or a move to another one): it ends in a
+     * clean whose finishing puts it back on sale, always. What that guest had
+     * asked for and nobody brought yet is closed with them. A clean already
+     * open for the room is this one; towels or a repair are not a clean. The
+     * room goes to CLEANING only when nobody holds it (r34/F) and it is in
+     * service: a MAINTENANCE room stays out of service.
+     * Call inside the transaction that releases the room. Returns the clean.
+     */
+    async sendToClean({ businessProfileId, roomId, reservationId = null, now = new Date() }) {
+        if (reservationId) {
+            await this.prisma.hotelHousekeepingTask.updateMany({
+                where: { businessProfileId, reservationId, taskType: { in: GUEST_ERRANDS }, status: { in: ['PENDING', 'IN_PROGRESS'] } },
+                data: { status: 'COMPLETED', completedAt: now },
+            });
         }
-
-        // Generate task items based on room type
-        const defaultItems = [
-            { task: 'Strip & remake beds', done: false },
-            { task: 'Clean bathroom & restock amenities', done: false },
-            { task: 'Vacuum/sweep floor', done: false },
-            { task: 'Dust surfaces & furniture', done: false },
-            { task: 'Empty trash & replace liners', done: false },
-            { task: 'Check mini-bar & restock', done: false },
-            { task: 'Replace towels', done: false },
-        ];
-
-        const task = await this.prisma.hotelHousekeepingTask.create({
+        const open = await this.prisma.hotelHousekeepingTask.findMany({
+            where: { roomId, businessProfileId, status: { in: ['PENDING', 'IN_PROGRESS'] } },
+        });
+        const task = open.find((t) => isTurnover(t.taskType)) || await this.prisma.hotelHousekeepingTask.create({
             data: {
                 businessProfileId,
-                roomId: reservation.serviceItemId,
+                roomId,
                 reservationId,
                 taskType: 'CHECKOUT_CLEAN',
                 priority: 5,
-                checklistItems: defaultItems,
+                checklistItems: CHECKOUT_CHECKLIST.map((item) => ({ task: item, done: false })),
             },
         });
-
-        // The task is created either way; only the room projection stays
-        // truthful (see markCleaning).
-        await markCleaning();
-
+        await this.prisma.hotelRoom.updateMany({
+            where: { id: roomId, businessProfileId, currentReservationId: null, status: { not: 'MAINTENANCE' } },
+            data: { status: 'CLEANING' },
+        });
         return task;
     }
 
@@ -311,13 +291,16 @@ class HotelOpsService {
         }
         // Ticking the last item completes the task: the room moves on as
         // when /complete is used. It used to stay CLEANING, off sale.
-        if (completesNow) await this._freeAfterTask(task, businessProfileId, at);
+        if (completesNow) await this._freeAfterTask(task, businessProfileId, at, { justDone: true });
         return updated;
     }
 
     // The one step every way of finishing a clean shares (/complete, the last
     // checklist item, a passed inspection): the room goes from CLEANING back
-    // to AVAILABLE. r34/F — a CONDITIONAL transition: if the room was
+    // to AVAILABLE, and from DIRTY too when the clean was finished just now
+    // (justDone): a room somebody marked dirty is clean when its clean is done.
+    // An old clean, inspected or repeated later, says nothing about a room that
+    // became dirty since. r34/F — a CONDITIONAL transition: if the room was
     // re-occupied (walk-in/move) or re-blocked while housekeeping ran, the
     // task completes but the room is NOT forced AVAILABLE — a bare update
     // used to be able to mark a currently-occupied room as available,
@@ -331,19 +314,19 @@ class HotelOpsService {
     // something brought to the room leaves the room as it is. And only the
     // last open clean of the room does: with another clean still waiting or
     // under way, the room stays CLEANING.
-    async _freeAfterTask(task, businessProfileId, completedAt = null) {
+    async _freeAfterTask(task, businessProfileId, completedAt = null, { justDone = false } = {}) {
         if (!task || !isRoomClean(task.taskType)) return { count: 0 };
         const open = await this.prisma.hotelHousekeepingTask.findMany({
             where: { businessProfileId, roomId: task.roomId, id: { not: task.id }, status: { in: ['PENDING', 'IN_PROGRESS'] } },
             select: { id: true, taskType: true },
         });
         if (open.some((t) => isRoomClean(t.taskType))) return { count: 0 };
-        return this._freeCleanedRoom(task.roomId, businessProfileId, completedAt);
+        return this._freeCleanedRoom(task.roomId, businessProfileId, completedAt, justDone ? { in: ['CLEANING', 'DIRTY'] } : 'CLEANING');
     }
 
-    async _freeCleanedRoom(roomId, businessProfileId, completedAt = null) {
+    async _freeCleanedRoom(roomId, businessProfileId, completedAt = null, from = 'CLEANING') {
         return this.prisma.hotelRoom.updateMany({
-            where: { id: roomId, businessProfileId, status: 'CLEANING', currentReservationId: null },
+            where: { id: roomId, businessProfileId, status: from, currentReservationId: null },
             data: { status: 'AVAILABLE', ...(completedAt ? { updatedAt: completedAt } : {}) },
         });
     }
@@ -371,7 +354,7 @@ class HotelOpsService {
             },
         });
 
-        await this._freeAfterTask(task, businessProfileId, at);
+        await this._freeAfterTask(task, businessProfileId, at, { justDone: true });
 
         return updated;
     }
@@ -504,11 +487,12 @@ class HotelOpsService {
     // ═══ FRONT DESK ═════════════════════════════════════════════════════════
 
     async getFrontDeskOverview(businessProfileId, date) {
-        const targetDate = new Date(date);
-        const nextDay = new Date(targetDate);
-        nextDay.setDate(nextDay.getDate() + 1);
+        const targetDate = startOfUtcDay(date || new Date());
+        if (!targetDate) throw refusal(400, 'DATES_INVALID', 'Send the day as a date.');
+        const nextDay = addUtcDays(targetDate, 1);
+        const include = { customer: { select: { username: true, email: true, phoneNumber: true } } };
 
-        const [arrivals, departures, inHouse, available] = await Promise.all([
+        const [arrivals, late, departures, inHouse, available] = await Promise.all([
             // Arrivals: reservations starting today (status CONFIRMED or PENDING)
             this.prisma.reservation.findMany({
                 where: {
@@ -516,9 +500,19 @@ class HotelOpsService {
                     status: { in: ['CONFIRMED', 'PENDING'] },
                     startDatetime: { gte: targetDate, lt: nextDay },
                 },
-                include: {
-                    customer: { select: { username: true, email: true } },
+                include,
+                orderBy: { startDatetime: 'asc' },
+            }),
+            // Expected on an earlier day and not here yet, with nights left:
+            // the booking is theirs until its last day.
+            this.prisma.reservation.findMany({
+                where: {
+                    businessProfileId,
+                    status: 'CONFIRMED',
+                    startDatetime: { lt: targetDate },
+                    endDatetime: { gt: targetDate },
                 },
+                include,
                 orderBy: { startDatetime: 'asc' },
             }),
             // Departures: reservations ending today (status CHECKED_IN)
@@ -528,9 +522,7 @@ class HotelOpsService {
                     status: 'CHECKED_IN',
                     endDatetime: { gte: targetDate, lt: nextDay },
                 },
-                include: {
-                    customer: { select: { username: true, email: true } },
-                },
+                include,
                 orderBy: { endDatetime: 'asc' },
             }),
             // In-house: currently checked-in guests
@@ -539,9 +531,7 @@ class HotelOpsService {
                     businessProfileId,
                     status: 'CHECKED_IN',
                 },
-                include: {
-                    customer: { select: { username: true, email: true } },
-                },
+                include,
                 orderBy: { startDatetime: 'asc' },
             }),
             // Available rooms
@@ -551,7 +541,7 @@ class HotelOpsService {
         ]);
 
         // Enrich from the authoritative HotelRoom inventory, not legacy BusinessProduct rows.
-        const allReservations = [...arrivals, ...departures, ...inHouse];
+        const allReservations = [...arrivals, ...late, ...departures, ...inHouse];
         const roomIds = [...new Set(allReservations.map(r => r.serviceItemId).filter(Boolean))];
         const rooms = roomIds.length > 0
             ? await this.prisma.hotelRoom.findMany({
@@ -560,85 +550,44 @@ class HotelOpsService {
             })
             : [];
         const roomMap = Object.fromEntries(rooms.map(r => [r.id, r]));
+        const business = inHouse.length
+            ? await this.prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { businessMeta: true } })
+            : null;
+        const now = new Date();
         const enrich = (list) => list.map(r => ({
-            ...r,
+            ...withGuest(r),
+            ...stayKind(r),
+            nights: nightsBetween(r.startDatetime, r.endDatetime),
+            // Still here after they should have left: a day guest the same day.
+            lateDeparture: r.status === 'CHECKED_IN' && now > lastMoment(r, business),
+            otherDates: otherDatesOf(r),
             room: r.serviceItemId ? (roomMap[r.serviceItemId] || null) : null,
         }));
 
         return {
             date: targetDate,
             arrivals: arrivals.length,
+            expectedEarlier: late.length,
             departures: departures.length,
             inHouse: inHouse.length,
             availableRooms: available,
             arrivalList: enrich(arrivals),
+            expectedEarlierList: enrich(late),
             departureList: enrich(departures),
             inHouseList: enrich(inHouse),
         };
     }
 }
 
-module.exports = { HotelOpsService, ROOM_CLEAN_TASKS, isRoomClean };
+module.exports = { HotelOpsService, ROOM_CLEAN_TASKS, isRoomClean, isTurnover };
 
 
-// ═══ RATE OVERRIDES (injected at module level) ═════════════════════════════
+// ═══ PRICES BY NIGHT (services/hotelRates.js) ═══════════════════════════════
 
-// Temporarily patching the class — will be clean in next refactor
-
-HotelOpsService.prototype.getRateCalendar = async function(businessProfileId, days = 14) {
-    const today = new Date(); today.setHours(0,0,0,0);
-    const end = new Date(today); end.setDate(end.getDate() + days);
-
-    const [rooms, overrides] = await Promise.all([
-        this.prisma.hotelRoom.findMany({
-            where: { businessProfileId },
-            select: { roomType: true, basePriceUsdc: true, weekendPriceUsdc: true, basePriceGhs: true, weekendPriceGhs: true },
-            distinct: ['roomType'],
-        }),
-        this.prisma.hotelRateOverride.findMany({
-            where: { businessProfileId, date: { gte: today, lt: end } },
-        }),
-    ]);
-
-    const dates = [];
-    for (let d = new Date(today); d < end; d.setDate(d.getDate() + 1)) {
-        dates.push(new Date(d).toISOString().split('T')[0]);
-    }
-
-    const roomTypes = [...new Set(rooms.map(r => r.roomType).filter(Boolean))];
-    const baseMap = Object.fromEntries(rooms.map(r => [r.roomType, { base: r.basePriceUsdc, weekend: r.weekendPriceUsdc, baseGhs: r.basePriceGhs, weekendGhs: r.weekendPriceGhs }]));
-    const ghsText = (v) => (v == null ? null : new Prisma.Decimal(String(v)).toFixed(2));
-
-    const calendar = dates.map(date => {
-        const dow = new Date(date).getDay();
-        const isWeekend = dow === 0 || dow === 6;
-        const cells = {};
-        roomTypes.forEach(rt => {
-            const override = overrides.find(o => o.date.toISOString().split('T')[0] === date && (o.roomType === rt || o.roomType === null));
-            const base = baseMap[rt];
-            // The night's cedi price by the booking rule (hotelPricingService):
-            // an override's own cedi price, else the weekend or base cedi
-            // rate; null when there is none (never a converted USDC price).
-            const priceGhs = override
-                ? ghsText(override.priceGhs)
-                : ghsText(isWeekend && base?.weekendGhs != null ? base.weekendGhs : base?.baseGhs);
-            cells[rt] = {
-                priceGhs,
-                price: override ? override.priceUsdc : (isWeekend && base?.weekend ? base.weekend : base?.base),
-                hasOverride: !!override,
-                overrideNote: override?.note || null,
-                overrideId: override?.id || null,
-            };
-        });
-        return { date, isWeekend, cells };
-    });
-
-    return { roomTypes, calendar };
+HotelOpsService.prototype.getRateCalendar = function(businessProfileId, options = 14) {
+    return hotelRates.rateCalendar(this.prisma, businessProfileId, typeof options === 'object' ? options : { days: options });
 };
 
-// A night's price: priceGhs (cedis, the hotel's own) and/or the older
-// priceUsdc. At least one is needed; a cedi-only override leaves priceUsdc
-// NULL (2026-12-08).
 HotelOpsService.prototype.upsertRateOverride = async function(businessProfileId, { roomType, date, priceUsdc, priceGhs, note }) {
     const { parseGhsRate } = require('../hotelPricingService');
     const ghs = parseGhsRate(priceGhs, 'priceGhs');
@@ -670,102 +619,9 @@ HotelOpsService.prototype.deleteRateOverride = async function(overrideId, busine
     return this.prisma.hotelRateOverride.delete({ where: { id: overrideId } });
 };
 
-HotelOpsService.prototype.blockRoom = async function(roomId, { startDate, endDate, reason }, businessProfileId) {
-    if (!businessProfileId) throw new Error('Business profile context is required.');
-    const room = await this.prisma.hotelRoom.findFirst({ where: { id: roomId, businessProfileId }, select: { id: true } });
-    if (!room) throw new Error('Room not found.');
-    return this.prisma.hotelRoomBlock.create({
-        data: { roomId, startDate: new Date(startDate), endDate: new Date(endDate), reason },
-    });
-};
-
-HotelOpsService.prototype.deleteRoomBlock = async function(blockId, businessProfileId) {
-    if (!businessProfileId) throw new Error('Business profile context is required.');
-    const block = await this.prisma.hotelRoomBlock.findFirst({ where: { id: blockId, room: { businessProfileId } }, select: { id: true } });
-    if (!block) throw new Error('Room block not found.');
-    return this.prisma.hotelRoomBlock.delete({ where: { id: blockId } });
-};
-
-HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { customerId, phone, roomId, nights, depositUsdc, depositGhs, notes }) {
-    // A deposit the desk took in cedis (positive, at most 2 decimals); validated before anything is read.
-    const depositCedis = require('../hotelPricingService').parseGhsRate(depositGhs, 'depositGhs') || null;
-    if (!businessProfileId) throw new Error('Business profile context is required.');
-    if (!customerId) throw new Error('A registered Azaman customer is required for a walk-in booking.');
-    const [room, customer] = await Promise.all([
-        this.prisma.hotelRoom.findFirst({ where: { id: roomId, businessProfileId } }),
-        this.prisma.user.findUnique({ where: { id: customerId }, select: { id: true } }),
-    ]);
-    if (!room) throw new Error('Room not found');
-    if (!customer) throw new Error('Customer not found.');
-    // The guest moves in now, so the room must be ready now: not occupied,
-    // not being cleaned, not out of service.
-    if (room.status !== 'AVAILABLE') throw new Error('Room is not available: it is not ready for a guest now.');
-    // r34/F — the availability check above is only a friendly pre-read. The
-    // authoritative claim is the CONDITIONAL updateMany inside the
-    // transaction below ({ status: 'AVAILABLE' }): a concurrent walk-in or
-    // room move cannot double-book the room, because the loser's claim
-    // matches zero rows and rolls the whole booking back.
-
-    const startDatetime = new Date();
-    const endDatetime = new Date(startDatetime);
-    endDatetime.setDate(endDatetime.getDate() + (parseInt(nights) || 1));
-
-    // The nights asked for must be free, like any booking
-    // (hotelRoomAvailability): a closure or another guest's booking inside
-    // them is refused with a clear reason. The capacity trigger stays the
-    // authority under a race; this is the friendly answer.
-    const block = await roomAvailability.findBlock(this.prisma, roomId, startDatetime, endDatetime);
-    if (block) throw new Error(`Room is closed for part of those nights${block.reason ? ` (${block.reason})` : ''}.`);
-    const booked = await roomAvailability.findOverlappingStay(this.prisma, { businessProfileId, roomId, start: startDatetime, end: endDatetime });
-    if (booked) throw new Error('Room is booked by another guest for part of those nights.');
-
-    // Cedis first: nights with the hotel's cedi rates make a cedi stay.
-    const { findNightlyRates, nightlyGhsTotal, startOfUtcDay } = require('../hotelPricingService');
-    const nightCount = Math.max(1, parseInt(nights, 10) || 1);
-    const firstNight = startOfUtcDay(startDatetime);
-    const lastNight = new Date(firstNight); lastNight.setUTCDate(lastNight.getUTCDate() + nightCount);
-    const cediTotal = nightlyGhsTotal(await findNightlyRates(this.prisma, room, firstNight, lastNight));
-
-    return this.prisma.$transaction(async (tx) => {
-        const reservation = await tx.reservation.create({
-            data: {
-                reservationRef: await newBillNumber((ref) => tx.reservation.findUnique({ where: { reservationRef: ref }, select: { id: true } })),
-                ...(cediTotal ? { currency: 'GHS', amountGhs: cediTotal } : {}),
-                businessProfileId,
-                serviceItemId: roomId,
-                customerId,
-                customerNotes: `Phone: ${phone || 'N/A'}. ${notes || ''}`.trim(),
-                status: 'CHECKED_IN',
-                // The guest is at the desk: they arrive now. A walk-in used to
-                // be checked in with no arrival time recorded, so anything
-                // reading when a guest arrived had to guess it from when the
-                // booking was made.
-                checkedInAt: startDatetime,
-                startDatetime,
-                endDatetime,
-                depositUsdc: depositUsdc ? new Prisma.Decimal(depositUsdc) : new Prisma.Decimal(0),
-                ...(depositCedis ? { depositGhs: depositCedis } : {}),
-                amountUsdc: cediTotal ? new Prisma.Decimal(0) : new Prisma.Decimal(room.basePriceUsdc).mul(nightCount),
-                metadata: { channel: 'FRONT_DESK', phone },
-            },
-        });
-
-        // r34/F — the claim (not the pre-read) is the availability
-        // authority: exactly one racer can turn AVAILABLE→OCCUPIED; the
-        // loser rolls back its reservation with the claim.
-        const claim = await tx.hotelRoom.updateMany({
-            where: { id: roomId, businessProfileId, status: 'AVAILABLE' },
-            data: {
-                status: 'OCCUPIED',
-                currentReservationId: reservation.id,
-                checkedInAt: new Date(),
-                checkoutDueAt: endDatetime,
-            },
-        });
-        if (claim.count === 0) throw new Error('Room is not available');
-
-        return reservation;
-    });
+/** A guest at the desk without a booking: services/hotelWalkIn.js. */
+HotelOpsService.prototype.createWalkIn = function(businessProfileId, body, options) {
+    return require('../hotelWalkIn').createWalkIn(this.prisma, businessProfileId, body, options);
 };
 
 const MOVE_ROOM_RETRY_LIMIT = 3;
@@ -785,6 +641,61 @@ function checkoutDueOf(reservation) {
     return due;
 }
 
+/**
+ * From when a guest still in the house is late to leave: past the end of a day
+ * stay, or past check-out time (or the late checkout they took) on the last
+ * day. A hotel that gave no check-out time has until that day is over.
+ */
+function lastMoment(reservation, business) {
+    if (reservation.dayStay) return new Date(reservation.endDatetime);
+    const due = new Date(checkoutDueOf(reservation));
+    if (due > startOfUtcDay(due)) return due;
+    const { checkOutTime } = guestTimes(reservation, business);
+    return checkOutTime ? new Date(`${due.toISOString().slice(0, 10)}T${checkOutTime}:00.000Z`) : addUtcDays(due, 1);
+}
+
+/**
+ * Another room for a guest who has not arrived: only the booking changes. What
+ * the rooms are doing today says nothing about the nights booked, so the new
+ * room is checked for those nights and neither room is touched. The price the
+ * guest agreed to stays.
+ */
+async function changeBookedRoom(tx, { reservation, targetRoom, businessProfileId, reason }) {
+    const why = await roomAvailability.whyNotFree(tx, {
+        room: targetRoom, businessProfileId, start: reservation.startDatetime, end: reservation.endDatetime,
+        dayStay: reservation.dayStay, guests: reservation.partySize, except: reservation.id,
+    });
+    if (why) throw refusal(409, why, roomAvailability.reasonText(why, reservation));
+    const moved = await tx.reservation.updateMany({
+        where: { id: reservation.id, businessProfileId, serviceItemId: reservation.serviceItemId, status: reservation.status },
+        data: {
+            serviceItemId: targetRoom.id,
+            // A booking tied to a branch follows its room there.
+            ...(reservation.locationId ? { locationId: targetRoom.locationId } : {}),
+            metadata: { ...(reservation.metadata || {}), movedFrom: reservation.serviceItemId, moveReason: reason },
+        },
+    });
+    if (moved.count === 0) throw refusal(409, 'BOOKING_CHANGED', 'The booking changed just now. Look again, then retry the move.');
+}
+
+/**
+ * What the guest agreed to and what the new room costs for the same nights, so
+ * the desk can say so. Nothing changes the price by itself. Cedi stays only.
+ */
+async function moveFigures(prisma, reservation) {
+    if (reservation?.currency !== 'GHS' || reservation.amountGhs == null) return null;
+    const room = await prisma.hotelRoom.findFirst({ where: { id: reservation.serviceItemId, businessProfileId: reservation.businessProfileId } });
+    const total = reservation.dayStay ? dayPriceOf(room)
+        : nightlyGhsTotal(room && await findNightlyRates(prisma, room, startOfUtcDay(reservation.startDatetime), startOfUtcDay(reservation.endDatetime)));
+    return { agreedGhs: ghs2(reservation.amountGhs), newRoomGhs: total ? total.toFixed(2) : null };
+}
+
+/**
+ * POST /hotel/front-desk/:reservationId/move-room { newRoomId, reason }.
+ * A guest in the hotel moves now: the new room must be ready, and the old one
+ * goes to its clean in the same step. A guest who has not arrived gets another
+ * room for their dates (changeBookedRoom). { ok, reservation, price }.
+ */
 HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, reason }, businessProfileId) {
     // r33/Wave1.2 — room-move concurrency authority.
     //
@@ -830,7 +741,7 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
         where: { id: reservationId, businessProfileId },
         select: { id: true },
     });
-    if (!reservationExists) throw new Error('Reservation not found');
+    if (!reservationExists) throw refusal(404, 'RESERVATION_NOT_FOUND', 'Reservation not found');
 
     // The origin room observed on the FIRST attempt is pinned across
     // serialization retries. A retry may only proceed while the reservation
@@ -842,7 +753,7 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
 
     for (let attempt = 0; attempt < MOVE_ROOM_RETRY_LIMIT; attempt += 1) {
         try {
-            return await this.prisma.$transaction(async (tx) => {
+            const done = await this.prisma.$transaction(async (tx) => {
                 // 1. Authoritative reservation read — inside the transaction.
                 const reservation = await tx.reservation.findFirst({
                     where: { id: reservationId, businessProfileId },
@@ -850,12 +761,12 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                 if (!reservation) throw new Error('Reservation not found');
                 const originRoomId = pinnedOriginRoomId ?? reservation.serviceItemId;
                 if (originRoomId === newRoomId) {
-                    throw new Error('Reservation is already assigned to this room.');
+                    throw refusal(409, 'SAME_ROOM', 'Reservation is already assigned to this room.');
                 }
                 if (pinnedOriginRoomId !== undefined && reservation.serviceItemId !== pinnedOriginRoomId) {
                     // A concurrent mover relocated the reservation between
                     // attempts; this request's origin assumption is stale.
-                    throw new Error('Reservation was moved concurrently; retry the move.');
+                    throw refusal(409, 'BOOKING_CHANGED', 'Reservation was moved concurrently; retry the move.');
                 }
                 pinnedOriginRoomId = originRoomId;
 
@@ -865,10 +776,19 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                 // only produces an accurate error message.
                 const targetRoom = await tx.hotelRoom.findFirst({
                     where: { id: newRoomId, businessProfileId },
-                    select: { status: true, roomNumber: true },
                 });
-                if (!targetRoom) throw new Error('New room not found');
-                if (targetRoom.status !== 'AVAILABLE') throw new Error('New room is not available');
+                if (!targetRoom) throw refusal(404, 'ROOM_NOT_FOUND', 'New room not found');
+                if (['PENDING', 'CONFIRMED'].includes(reservation.status)) {
+                    await changeBookedRoom(tx, { reservation, targetRoom, businessProfileId, reason });
+                    return tx.reservation.findUnique({ where: { id: reservationId } });
+                }
+                if (reservation.status && reservation.status !== 'CHECKED_IN') {
+                    throw refusal(409, 'STAY_OVER', 'This stay is over, so its room cannot change.');
+                }
+                if (targetRoom.status !== 'AVAILABLE') throw refusal(409, 'ROOM_NOT_READY', 'New room is not available: it is not ready for a guest now.');
+                const forTheDay = reservation.dayStay ? null
+                    : await roomAvailability.dayStayToCome(tx, { businessProfileId, roomId: newRoomId, except: reservationId, now: new Date() });
+                if (forTheDay) throw refusal(409, 'BOOKED', `That room is let for the day until ${timeWords(forTheDay.endDatetime)}.`);
 
                 // 2. CAS the reservation move FIRST: it must still own
                 //    originRoomId. This statement is what the r31 capacity
@@ -883,7 +803,7 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                     },
                 });
                 if (moved.count === 0) {
-                    throw new Error('Reservation was moved concurrently; retry the move.');
+                    throw refusal(409, 'BOOKING_CHANGED', 'Reservation was moved concurrently; retry the move.');
                 }
 
                 // 3. Race-safe target-room claim: this business's room, and
@@ -898,16 +818,22 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                         checkoutDueAt: checkoutDueOf(reservation),
                     },
                 });
-                if (claim.count === 0) throw new Error('New room is not available');
+                if (claim.count === 0) throw refusal(409, 'ROOM_NOT_READY', 'New room is not available');
 
-                // 4. Old-room cleanup — only if this reservation actually
-                //    holds it (authoritative currentReservationId).
-                if (originRoomId) {
-                    await tx.hotelRoom.updateMany({
-                        where: { id: originRoomId, businessProfileId, currentReservationId: reservationId },
-                        data: { status: 'DIRTY', currentReservationId: null },
-                    });
-                }
+                // 4. The old room, only if this reservation actually holds it
+                //    (authoritative currentReservationId): released, and to its
+                //    clean, as at checkout. Out of service, it stays so. What
+                //    the guest asked for and still waits for follows them; a
+                //    repair stays with the room.
+                await tx.hotelHousekeepingTask.updateMany({
+                    where: { businessProfileId, reservationId, taskType: { in: ['GUEST_TOWELS', 'GUEST_AMENITY'] }, status: { in: ['PENDING', 'IN_PROGRESS'] } },
+                    data: { roomId: newRoomId },
+                });
+                const left = originRoomId ? await tx.hotelRoom.updateMany({
+                    where: { id: originRoomId, businessProfileId, currentReservationId: reservationId },
+                    data: { currentReservationId: null, checkedInAt: null, checkoutDueAt: null },
+                }) : { count: 0 };
+                if (left.count === 1) await new HotelOpsService(tx).sendToClean({ businessProfileId, roomId: originRoomId });
 
                 // 5. The room bill follows the guest: it is labelled with the
                 //    new room, so room service goes to the right door.
@@ -918,12 +844,13 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                     });
                 }
 
-                const updatedReservation = await tx.reservation.findUnique({
-                    where: { id: reservationId },
-                });
-                return { ok: true, reservation: updatedReservation };
+                return tx.reservation.findUnique({ where: { id: reservationId } });
             });
+            return { ok: true, reservation: done, price: await moveFigures(this.prisma, done) };
         } catch (error) {
+            if (require('../reservationOffers').isCapacityRefusal(error)) {
+                throw refusal(409, 'BOOKED', 'That room is booked or closed on some of those nights.');
+            }
             if (!isPgConflict(error) || attempt === MOVE_ROOM_RETRY_LIMIT - 1) {
                 throw error;
             }
@@ -932,89 +859,3 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
     }
     throw new Error('Room move failed after retries.');
 };
-
-HotelOpsService.prototype.bulkCreateRooms = async function(businessProfileId, { startNumber, endNumber, roomType, floor, basePrice, weekendPrice, basePriceGhs, weekendPriceGhs, capacity, locationId }) {
-    if (!businessProfileId) throw new Error('Business profile context is required.');
-    const { parseGhsRate } = require('../hotelPricingService');
-    const ghs = parseGhsRate(basePriceGhs, 'basePriceGhs');
-    const weekendGhs = parseGhsRate(weekendPriceGhs, 'weekendPriceGhs');
-    const start = Number.parseInt(startNumber, 10);
-    const end = Number.parseInt(endNumber, 10);
-    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start) {
-        throw new Error('A valid room number range is required.');
-    }
-    if (end - start + 1 > 500) {
-        throw new Error('Bulk room creation is limited to 500 rooms at a time.');
-    }
-    if (locationId) {
-        const location = await this.prisma.businessLocation.findFirst({
-            where: { id: locationId, businessProfileId },
-            select: { id: true },
-        });
-        if (!location) throw new Error('Location not found for this business.');
-    }
-    const rooms = [];
-    for (let n = start; n <= end; n++) {
-        rooms.push({
-            businessProfileId,
-            locationId: locationId || null,
-            roomNumber: String(n),
-            roomType: roomType || 'STANDARD',
-            floor: floor ? parseInt(floor) : null,
-            basePriceUsdc: parseFloat(basePrice) || 0,
-            weekendPriceUsdc: weekendPrice ? parseFloat(weekendPrice) : null,
-            basePriceGhs: ghs || null,
-            weekendPriceGhs: weekendGhs || null,
-            capacity: parseInt(capacity) || 2,
-            status: 'AVAILABLE',
-        });
-    }
-    return this.prisma.hotelRoom.createMany({ data: rooms, skipDuplicates: true });
-};
-
-HotelOpsService.prototype.updateRoom = async function(roomId, data, businessProfileId) {
-    // r32 audit item B + r33/Wave1.1 — tenant-scoped room metadata authority.
-    // Lifecycle state (status) is deliberately NOT patchable here: room state
-    // transitions belong exclusively to the dedicated updateRoomStatus
-    // authority.
-    //
-    // r33/Wave1.1: the AUTHORITY is the mutation itself. The update is
-    // tenant-constrained via updateMany on { id, businessProfileId } — a
-    // concurrent business-context swap between the pre-check read and the
-    // write, or any caller-supplied business id, cannot make this statement
-    // touch another business's room. The pre-check read remains only to
-    // produce an accurate "not found" error.
-    if (!businessProfileId) throw new Error('Business profile context is required.');
-    if (data.status !== undefined) {
-        throw new Error('Room status cannot be set through generic room updates; use the room status authority.');
-    }
-    const room = await this.prisma.hotelRoom.findFirst({
-        where: { id: roomId, businessProfileId },
-        select: { id: true },
-    });
-    if (!room) throw new Error('Room not found.');
-
-    const allowed = ['roomNumber', 'roomType', 'floor', 'capacity', 'bedConfig', 'basePriceUsdc', 'weekendPriceUsdc', 'amenities', 'notes'];
-    const update = {};
-    allowed.forEach(k => { if (data[k] !== undefined) update[k] = data[k]; });
-    if (data.basePrice) update.basePriceUsdc = parseFloat(data.basePrice);
-    if (data.weekendPrice) update.weekendPriceUsdc = parseFloat(data.weekendPrice);
-    // Cedi rates: undefined leaves them, null or '' clears them.
-    const { parseGhsRate } = require('../hotelPricingService');
-    const ghs = parseGhsRate(data.basePriceGhs, 'basePriceGhs');
-    const weekendGhs = parseGhsRate(data.weekendPriceGhs, 'weekendPriceGhs');
-    if (ghs !== undefined) update.basePriceGhs = ghs;
-    if (weekendGhs !== undefined) update.weekendPriceGhs = weekendGhs;
-
-    // Tenant-constrained mutation: exactly this business's room or nothing.
-    const result = await this.prisma.hotelRoom.updateMany({
-        where: { id: roomId, businessProfileId },
-        data: update,
-    });
-    if (result.count === 0) throw new Error('Room not found.');
-
-    return this.prisma.hotelRoom.findFirst({
-        where: { id: roomId, businessProfileId },
-    });
-};
-

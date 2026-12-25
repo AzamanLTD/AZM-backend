@@ -3,12 +3,53 @@
 // What a map pin needs from GET /api/business/search/nearby: the picture,
 // whether the branch is open now, and whether it has Azaman Presence.
 
-const { openStateAt } = require('../services/openStateService');
-const { searchNearby } = require('../services/businessLocationService');
+const { openStateAt, cleanWeek, cleanSpecialDay } = require('../services/openStateService');
+const { searchNearby, listMyLocations } = require('../services/businessLocationService');
 
 const hours = { mon: '8:00-22:00', tue: '20:00-02:00', wed: '08:00-17:00' };
 // 21 Dec 2026 is a Monday. Accra is UTC+0.
 const at = (day, time) => new Date(`2026-12-${day}T${time}:00.000Z`);
+
+describe('hours a branch may keep', () => {
+  test('a week keeps the seven days and nothing else, written one way', () => {
+    expect(cleanWeek({ mon: '8:00-22:00', tue: 'Closed', wed: '00:00-24:00', thu: null, holiday: 'yes' }))
+      .toEqual({ mon: '08:00-22:00', tue: 'closed', wed: '00:00-24:00' });
+    expect(cleanWeek(null)).toBeNull();
+    expect(cleanWeek({})).toBeNull();
+  });
+
+  test.each([['late'], ['08:00'], ['09:00-09:00'], ['24:00-08:00'], ['08:00-24:30'], [8]])('refuses %s', (mon) => {
+    expect(() => cleanWeek({ mon })).toThrow(expect.objectContaining({ status: 400, code: 'HOURS_NOT_CLEAR' }));
+  });
+
+  test('a special day is closed, or has both times', () => {
+    expect(cleanSpecialDay({ date: '2027-03-06', isClosed: true, openTime: '08:00' }))
+      .toEqual({ date: new Date('2027-03-06T00:00:00.000Z'), isClosed: true, openTime: null, closeTime: null });
+    expect(cleanSpecialDay({ date: '2027-03-06', openTime: '9:00', closeTime: '13:00' }))
+      .toMatchObject({ isClosed: false, openTime: '09:00', closeTime: '13:00' });
+    for (const wrong of [{}, { date: 'soon', isClosed: true }, { date: '2027-02-30', isClosed: true }, { date: '2027-03-06' }, { date: '2027-03-06', openTime: '09:00' }]) {
+      expect(() => cleanSpecialDay(wrong)).toThrow(expect.objectContaining({ code: 'HOURS_NOT_CLEAR' }));
+    }
+  });
+});
+
+describe('the branches as their business sees them', () => {
+  test('each says whether it is open now, and its special days from today on', async () => {
+    const day = (id, date, more) => ({ id, date: new Date(`${date}T00:00:00.000Z`), isClosed: false, openTime: null, closeTime: null, note: null, ...more });
+    const prisma = { businessLocation: { findMany: jest.fn(async () => [{
+      id: 'l1', operatingHours: hours, tables: [],
+      hoursExceptions: [day('e0', '2026-12-20', { isClosed: true }), day('e1', '2026-12-21', { isClosed: true, note: 'Stocktaking' }), day('e2', '2026-12-25', { openTime: '09:00', closeTime: '13:00' })],
+    }]) } };
+    const [branch] = await listMyLocations(prisma, { businessProfileId: 'b1', now: at('21', '12:00') });
+    expect(branch.openState).toBe('closed');
+    expect(branch.specialDays).toEqual([
+      { id: 'e1', note: 'Stocktaking', date: '2026-12-21', isClosed: true, openTime: null, closeTime: null },
+      { id: 'e2', note: null, date: '2026-12-25', isClosed: false, openTime: '09:00', closeTime: '13:00' },
+    ]);
+    expect(branch).not.toHaveProperty('hoursExceptions');
+    expect(prisma.businessLocation.findMany.mock.calls[0][0].include.tables.omit).toEqual({ scanToken: true });
+  });
+});
 
 describe('openStateAt', () => {
   test.each([
@@ -21,6 +62,16 @@ describe('openStateAt', () => {
     ['a day with no hours', '24', '12:00', 'unknown'],
   ])('%s', (_, day, time, state) => {
     expect(openStateAt({ operatingHours: hours }, at(day, time))).toBe(state);
+  });
+
+  test('a day written as closed is closed, and the late hours of the day before still count', () => {
+    const operatingHours = { sun: '20:00-02:00', mon: 'closed' };
+    expect(openStateAt({ operatingHours }, at('21', '01:00'))).toBe('open');
+    expect(openStateAt({ operatingHours }, at('21', '12:00'))).toBe('closed');
+  });
+
+  test('a whole day is 00:00-24:00', () => {
+    expect(openStateAt({ operatingHours: { mon: '00:00-24:00' } }, at('21', '23:59'))).toBe('open');
   });
 
   test('hours that are missing or unreadable are unknown', () => {

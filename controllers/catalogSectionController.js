@@ -7,6 +7,7 @@ const logger = require('../src/config/logger');
 const priceService = require('../services/businessPriceService');
 const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
 const { normalizeWindowValue } = require('../services/menuAvailabilityService');
+const sectionBranch = require('../services/catalogSectionBranch');
 
 // ── Owner: create section ─────────────────────────────────────────────────────
 /**
@@ -50,6 +51,7 @@ exports.createSection = async (req, res) => {
         const windowError = fromCheck.error || toCheck.error;
         if (windowError) return res.status(400).json({ success: false, code: 'INVALID_SERVING_TIME', message: windowError });
 
+        const branchId = await sectionBranch.ownBranch(prisma, profile.id, locationId);
         const section = await prisma.catalogSection.create({
             data: {
                 businessProfileId: profile.id,
@@ -59,12 +61,13 @@ exports.createSection = async (req, res) => {
                 availableFrom:     fromCheck.value ?? null,
                 availableTo:       toCheck.value ?? null,
                 imageUrl:          imageUrl      || null,
-                locationId:        locationId    || null,
+                locationId:        branchId,
             },
         });
         return res.status(201).json({ success: true, section });
     } catch (err) {
         if (err.status === 403) return res.status(403).json({ success: false, code: err.code, message: err.message });
+        if (err.httpStatus) return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
         logger.error({ err: err }, '[createSection]');
         return res.status(500).json({ success: false, message: err.message });
     }
@@ -119,9 +122,15 @@ exports.updateSection = async (req, res) => {
             data[field] = checked.value;
         }
 
-        const section = await prisma.catalogSection.update({ where: { id: sectionId }, data });
+        // Its branch: an own one's id, or null for every branch.
+        const section = req.body.locationId === undefined
+            ? await prisma.catalogSection.update({ where: { id: sectionId }, data })
+            : await sectionBranch.moveSection(prisma, {
+                section: existing, data, locationId: await sectionBranch.ownBranch(prisma, profile.id, req.body.locationId),
+            });
         return res.status(200).json({ success: true, section });
     } catch (err) {
+        if (err.httpStatus) return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
         logger.error({ err: err }, '[updateSection]');
         return res.status(500).json({ success: false, message: err.message });
     }

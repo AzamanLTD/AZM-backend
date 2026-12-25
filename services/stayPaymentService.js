@@ -288,7 +288,8 @@ const bookPaidStay = async (prisma, {
                 businessProfileId: p.business.id, roomId: p.room.id, start: p.checkInDay, end: p.checkOutDay,
             });
             if (taken) throw _err('BOOKED', 'This room was just booked for those dates. Nothing was charged.', 409);
-            if (roomAvailability.isHeldTonight(room, p.checkInDay, now)) {
+            if (roomAvailability.isHeldTonight(room, p.checkInDay, now)
+                && roomAvailability.isHeldTonight(room, p.checkInDay, now, await roomAvailability.dayGuestsIn(tx, { businessProfileId: p.business.id, roomIds: [p.room.id], now }))) {
                 throw _err('OCCUPIED', 'A guest is still in this room tonight. Nothing was charged.', 409);
             }
 

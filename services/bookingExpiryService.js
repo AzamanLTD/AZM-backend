@@ -31,15 +31,24 @@ const COPY = Object.freeze({
     }),
 });
 
+/** The hotel answered with other dates and the guest did not: neither side is told the hotel was silent. */
+const OFFER_UNANSWERED = Object.freeze({
+    guest: (ref) => ({ title: 'Booking released', body: `We released your booking ${ref} because the other dates were not answered in time. You can ask again.` }),
+    hotel: (ref) => `Booking ${ref} was released: the guest did not answer the other dates in time.`,
+});
+
 async function notifyStay(notificationService, reservation, ownerId, reason) {
     if (!notificationService) return;
+    const unansweredOffer = reason === 'NOT_ACCEPTED_TIMEOUT' && Boolean(reservation.proposedStartDatetime);
     const payload = {
         type: 'BOOKING_RELEASED', bookingId: reservation.id, bookingRef: reservation.reservationRef,
         reason, route: '/my-bookings',
     };
     try {
         await notificationService.sendNotification({
-            userId: reservation.customerId, ...COPY[reason](reservation.reservationRef), category: 'GENERAL', actionPayload: payload,
+            userId: reservation.customerId,
+            ...(unansweredOffer ? OFFER_UNANSWERED.guest : COPY[reason])(reservation.reservationRef),
+            category: 'GENERAL', actionPayload: payload,
         });
     } catch (err) {
         logger.warn({ err, reservationId: reservation.id }, '[bookingExpiry] customer notification failed');
@@ -48,7 +57,8 @@ async function notifyStay(notificationService, reservation, ownerId, reason) {
         try {
             await notificationService.sendNotification({
                 userId: ownerId, title: 'Booking released',
-                body: `Booking ${reservation.reservationRef} was released automatically (${reason === 'UNPAID_TIMEOUT' ? 'not paid in time' : 'not accepted in time'}).`,
+                body: unansweredOffer ? OFFER_UNANSWERED.hotel(reservation.reservationRef)
+                    : `Booking ${reservation.reservationRef} was released automatically (${reason === 'UNPAID_TIMEOUT' ? 'not paid in time' : 'not accepted in time'}).`,
                 category: 'GENERAL', actionPayload: { ...payload, route: '/business/reservations' },
             });
         } catch (err) {
@@ -57,11 +67,20 @@ async function notifyStay(notificationService, reservation, ownerId, reason) {
     }
 }
 
+/**
+ * When a stay request asked at `since` runs out of time: the hotel's window
+ * after that, and for a day stay never later than its last hour.
+ */
+function answerWindowEnds({ since, minutes, dayStay = false, endDatetime = null }) {
+    const window = new Date(since).getTime() + minutes * 60 * 1000;
+    return new Date(dayStay && endDatetime ? Math.min(window, new Date(endDatetime).getTime()) : window);
+}
+
 /** Deadline for a new stay request, for stamping expiresAt at creation. */
-async function stayAcceptDeadline(prisma, { businessProfileId, createdAt = new Date() }) {
+async function stayAcceptDeadline(prisma, { businessProfileId, createdAt = new Date(), dayStay = false, endDatetime = null }) {
     try {
-        const m = await settings.resolveMinutes(prisma, 'stay.merchantAcceptMinutes', businessProfileId);
-        return new Date(createdAt.getTime() + m * 60 * 1000);
+        const minutes = await settings.resolveMinutes(prisma, 'stay.merchantAcceptMinutes', businessProfileId);
+        return answerWindowEnds({ since: createdAt, minutes, dayStay, endDatetime });
     } catch (err) {
         logger.warn({ err }, '[bookingExpiry] could not compute a stay deadline');
         return null;
@@ -74,13 +93,14 @@ async function sweepPendingStays(prisma, { notificationService = null, now = new
     const rows = await prisma.reservation.findMany({
         where: {
             status: 'PENDING',
-            createdAt: { lt: new Date(now.getTime() - earliest) },
+            OR: [{ createdAt: { lt: new Date(now.getTime() - earliest) } }, { dayStay: true, endDatetime: { lte: now } }],
             businessProfile: { category: 'HOSPITALITY' },
         },
         orderBy: { createdAt: 'asc' },
         take: BATCH,
         select: {
-            id: true, reservationRef: true, customerId: true, createdAt: true, expiresAt: true, businessProfileId: true,
+            id: true, reservationRef: true, customerId: true, createdAt: true, expiresAt: true, businessProfileId: true, proposedStartDatetime: true,
+            dayStay: true, endDatetime: true,
             escrow: { select: { id: true, status: true } },
             businessProfile: { select: { id: true, userId: true } },
         },
@@ -95,11 +115,13 @@ async function sweepPendingStays(prisma, { notificationService = null, now = new
             const minutes = await settings.resolveMinutes(prisma, key, r.businessProfileId) + (unpaid ? graceMin : 0);
             // The window is counted from creation; a stamped expiresAt can only
             // hold a request longer (a business-specific deadline), never shorten it.
-            const cutoff = new Date(now.getTime() - minutes * 60 * 1000);
+            const over = answerWindowEnds({ since: r.createdAt, minutes, dayStay: r.dayStay, endDatetime: r.endDatetime }) <= now;
             const stamped = !unpaid && r.expiresAt ? r.expiresAt.getTime() > now.getTime() : false;
-            if (r.createdAt.getTime() > cutoff.getTime() || stamped) { result.skipped += 1; continue; }
+            if (!over || stamped) { result.skipped += 1; continue; }
+            // A request whose day is over is closed however new it is.
+            const cutoff = r.dayStay && r.endDatetime <= now ? now : new Date(now.getTime() - minutes * 60 * 1000);
 
-            await lifecycle.expirePendingReservation(prisma, { reservationId: r.id, reason, cutoff });
+            await lifecycle.expirePendingReservation(prisma, { reservationId: r.id, reason, cutoff, asOf: now });
             result.released += 1;
             logger.info({ reservationId: r.id, reason }, '[bookingExpiry] stay released');
             await notifyStay(notificationService, r, r.businessProfile?.userId, reason);
@@ -114,4 +136,4 @@ async function sweepPendingStays(prisma, { notificationService = null, now = new
     return result;
 }
 
-module.exports = { sweepPendingStays, stayAcceptDeadline, COPY };
+module.exports = { sweepPendingStays, stayAcceptDeadline, answerWindowEnds, COPY };

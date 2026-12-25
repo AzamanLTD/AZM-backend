@@ -8,6 +8,7 @@ const {
     addItem: addItemAtomically,
     addCustomerItem: addCustomerItemAtomically,
     removeItem: removeItemAtomically,
+    takeOffBill,
 } = require('./dineInTabMutationService');
 
 const service = (prisma, opts = {}) => new DineInService(prisma, opts.io);
@@ -83,7 +84,8 @@ exports.addItem = async (prisma, opts) => addItemAtomically(prisma, {
     price: opts.price ?? opts.unitPriceUsdc,
     priceGhs: opts.priceGhs,
     quantity: normalizeQuantity(opts.quantity),
-    notes: opts.notes,
+    selection: opts.selection,
+    note: opts.note ?? opts.notes,
     addedBy: opts.addedBy ?? opts.userId,
     io: opts.io,
 });
@@ -93,6 +95,7 @@ exports.addCustomerItem = async (prisma, opts) => addCustomerItemAtomically(pris
     customerId: opts.customerId ?? opts.userId,
     productId: opts.productId,
     selection: opts.selection,
+    note: opts.note,
     quantity: normalizeQuantity(opts.quantity),
     io: opts.io,
 });
@@ -112,7 +115,7 @@ exports.getCustomerTabs = async (prisma, opts) => service(prisma, opts).getCusto
 // by default, or the recent closed ones. Newest first, bounded.
 const CUSTOMER_TAB_SETS = Object.freeze({
     active: ['OPEN', 'FINALIZED'],
-    closed: ['CLOSED', 'CANCELLED'],
+    closed: ['CLOSED', 'PAID', 'CANCELLED'],
 });
 exports.listCustomerTabs = async (prisma, { customerId, set = 'active', limit = 30 }) => {
     // Never "no filter" or "customerId IS NULL": a walk-in tab is in nobody's
@@ -208,6 +211,8 @@ exports.reportDefault = exports.cancelTab;
 // Kept as an internal adapter export for callers that historically invoked item
 // removal through the service module; the HTTP business route currently does
 // not expose it, but any future mutation must use the same row-lock boundary.
+exports.takeOffBill = takeOffBill;
+
 exports.removeItem = async (prisma, opts) => removeItemAtomically(prisma, {
     tabId: opts.tabId,
     itemId: opts.itemId,

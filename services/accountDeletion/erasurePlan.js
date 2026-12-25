@@ -75,6 +75,8 @@ const CLASSIFICATION = Object.freeze({
     OutsidePaymentRefund: LS(['reference'], 'what the business wrote about one sending of money back; the figures and dates stay for both sides'),
     ShopPaymentActivity: L(ACTION.RETAIN_SHARED, SHARED),
     ShopOrderQuote: L(ACTION.RETAIN_SHARED, SHARED),
+    ShopOrderStep: L(ACTION.RETAIN_SHARED, SHARED),
+    ShopOrderProblem: LS(['note', 'answerNote'], 'what the person and the shop wrote is blanked; what was asked, answered and agreed stays with the order'),
     ShopReceiptGrant: L(ACTION.ERASE, 'delegated review access'),
     RideSearchHistory: L(ACTION.ERASE, 'recent Ride searches'),
     ExternalReceivingMethod: L(ACTION.ERASE, 'private bank or mobile money details'),
@@ -146,7 +148,7 @@ const CLASSIFICATION = Object.freeze({
     PaymentRequest: L(ACTION.RETAIN_FINANCIAL, FIN),
     SmartEscrow: L(ACTION.RETAIN_FINANCIAL, FIN),
     EscrowDispute: L(ACTION.RETAIN_FINANCIAL, FIN),
-    BusinessOrder: LS(['deliveryAddress', 'customerNotes', 'deliveryNotes'], 'the delivery address and notes are blanked; the order, its amounts, status and times stay'),
+    BusinessOrder: LS(['deliveryAddress', 'customerNotes', 'deliveryNotes', 'cancelNote'], 'the delivery address and notes are blanked; the order, its amounts, status and times stay'),
     BusinessInvoice: L(ACTION.RETAIN_FINANCIAL, FIN),
     Reservation: LS(['customerNotes'], 'the guest note is blanked; the booking, its amounts, status and times stay'),
     TransitBooking: LS(['pickupAddress', 'dropoffAddress', 'customerNote'], 'pickup and drop-off text and the note are blanked; the booking, its amounts, status and times stay'),
@@ -213,6 +215,9 @@ const CLASSIFICATION = Object.freeze({
 
     // ── Money rows with personal text: kept, the text is blanked ─────────────
     OrderTracking: LS(['deliveryAddress'], 'the delivery address on a tracking record is blanked; the tracking and its times stay'),
+    VehiclePaper: L(ACTION.RETAIN_SHARED, 'the end dates and sealed photos of a vehicle\'s papers belong to the business that runs it'),
+    CargoParcel: L(ACTION.RETAIN_SHARED, 'a parcel and its waybill are the carrier\'s record of the journey, shared by sender and receiver'),
+    CargoParcelEvent: LS(['actor'], 'the steps a parcel took stay with the parcel and the actor name is replaced by the opaque reference'),
     VehicleRepairReceipt: L(ACTION.RETAIN_SHARED, 'the sealed workshop receipt belongs to the business service record'),
     VehicleRepairReceiptCorrection: LS(['actor'], 'the receipt correction and its reason stay with the service record and the actor name is replaced by the opaque reference'),
     VehicleRepairEvent: LS(['actor'], 'the service history stays with the fleet and the actor name is replaced by the opaque reference'),
@@ -394,7 +399,8 @@ const STATEMENTS = Object.freeze([
     // ── retained money rows: only the personal text is blanked ──
     upd('trade.asBuyer', 'trade', byUser('userId'), () => ({ buyerPaymentDetails: JSON_NULL, proofUrl: null, senderFiatName: null })),
     upd('trade.asVendor', 'trade', byUser('vendorId'), () => ({ vendorPaymentDetails: JSON_NULL })),
-    upd('businessOrder', 'businessOrder', byUser('customerId'), () => ({ deliveryAddress: JSON_NULL, customerNotes: null, deliveryNotes: null })),
+    upd('businessOrder', 'businessOrder', byUser('customerId'), () => ({ deliveryAddress: JSON_NULL, customerNotes: null, deliveryNotes: null, cancelNote: null })),
+    upd('shopOrderProblem', 'shopOrderProblem', byUser('customerId'), () => ({ note: null, answerNote: null })),
     updVia('orderTracking', 'orderTracking', { model: 'businessOrder', where: byUser('customerId'), pick: 'id' }, 'orderId', () => ({ deliveryAddress: null })),
     upd('transitBooking', 'transitBooking', byUser('customerId'), () => ({ pickupAddress: '', dropoffAddress: '', customerNote: null })),
     upd('reservation', 'reservation', byUser('customerId'), () => ({ customerNotes: null })),
@@ -402,6 +408,7 @@ const STATEMENTS = Object.freeze([
     upd('peerTransfer.received', 'peerTransfer', byUser('receiverId'), () => ({ reference: null })),
     // The audit trail stays; who acted is replaced by the opaque reference.
     upd('vehicleRepairEvent', 'vehicleRepairEvent', byUser('actorId'), (now, ctx) => ({ actor: ctx.ref })),
+    upd('cargoParcelEvent', 'cargoParcelEvent', byUser('actorId'), (now, ctx) => ({ actor: ctx.ref })),
     upd('vehicleRepairReceiptCorrection', 'vehicleRepairReceiptCorrection', byUser('correctedBy'), (now, ctx) => ({ actor: ctx.ref })),
     upd('auditLog', 'auditLog', byUser('actorId'), (now, ctx) => ({ actorName: ctx.ref, ipAddress: null })),
 ]);

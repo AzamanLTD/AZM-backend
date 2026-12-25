@@ -373,6 +373,7 @@ exports.updateBookingStatus = async (req, res) => {
                     refund: result.refund,
                     alreadyCancelled: result.alreadyCancelled,
                 });
+                if (result.givenUp) await require('../services/transitReservationService').tellOperatorGivenUp(req.app, result);
                 // The operator let an unpaid reservation go: tell the passenger.
                 if (isOwner && !isCustomer && booking.status === 'PENDING' && !result.alreadyCancelled) {
                     await require('../services/transitReservationService').tellPassengerDeclined(prisma, {

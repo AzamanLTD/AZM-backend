@@ -63,7 +63,7 @@ describe('vehicle seat map save', () => {
     const save = (prisma, body) => new TransitOpsService(prisma).saveSeatMap('veh-a', body, 'business-a');
     const withVehicle = (booked = []) => {
         const db = {
-            transitVehicle: { findFirst: jest.fn(async () => ({ id: 'veh-a' })) },
+            transitVehicle: { findFirst: jest.fn(async () => ({ id: 'veh-a' })), update: jest.fn(async () => ({})) },
             transitBookingSeat: { findMany: jest.fn(async () => booked), count: jest.fn(async () => booked.length) },
             transitSeatMap: { upsert: jest.fn(async ({ create }) => create) },
             transitTrip: { findMany: jest.fn(async () => [{ id: 'trip-a' }]), update: jest.fn(async () => ({})) },
@@ -97,6 +97,8 @@ describe('vehicle seat map save', () => {
         const prisma = withVehicle([{ seatId: '1A' }]);
         const out = await save(prisma, { layout: [{ seatId: '1A' }, { seatId: '1B', status: 'BLOCKED' }], rows: 1, cols: 2 });
         expect(out).toEqual(expect.objectContaining({ vehicleId: 'veh-a', rows: 1, cols: 2 }));
+        // The seat map decides how many seats the vehicle has.
+        expect(prisma.transitVehicle.update).toHaveBeenCalledWith(expect.objectContaining({ data: { capacity: 1 } }));
         // The open trip's counter follows the new grid: 1 bookable, 1 held.
         expect(prisma.transitTrip.update).toHaveBeenCalledWith({ where: { id: 'trip-a' }, data: { availableSeats: 0 } });
     });

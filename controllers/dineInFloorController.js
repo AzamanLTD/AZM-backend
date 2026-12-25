@@ -77,7 +77,8 @@ exports.getTable = handle('getTable', async (req, res, prisma) => {
 // walk-in tab) and makes the caller its waiter.
 exports.openTable = handle('openTable', async (req, res, prisma) => {
     const body = req.body || {};
-    const partySize = body.partySize == null ? null : body.partySize;
+    // The phone calls it guestCount.
+    const partySize = body.partySize ?? body.guestCount ?? null;
     if (partySize != null && (!Number.isInteger(partySize) || partySize < 1 || partySize > floor.MAX_PARTY)) {
         return res.status(422).json({ success: false, code: 'INVALID_PARTY_SIZE', message: `A party is 1 to ${floor.MAX_PARTY} people.` });
     }
@@ -121,7 +122,7 @@ exports.setParty = handle('setParty', async (req, res, prisma) => {
     const table = await floor.setPartySize(prisma, {
         businessProfileId: req.businessProfileId,
         tabId: req.params.tabId,
-        partySize: (req.body || {}).partySize,
+        partySize: (req.body || {}).partySize ?? (req.body || {}).guestCount,
         userId: req.user.id,
     });
     res.json({ success: true, table });
@@ -176,6 +177,8 @@ exports.addItem = handle('addItem', async (req, res, prisma) => {
             tabId: req.params.tabId,
             userId: req.user.id,
             productId: body.productId,
+            selection: body.selection ?? body.variants,
+            note: body.note ?? body.notes,
             quantity: body.quantity,
             io: ioOf(req),
         });
@@ -189,6 +192,34 @@ exports.addItem = handle('addItem', async (req, res, prisma) => {
     const table = await floor.readTable(prisma, req.businessProfileId, req.params.tabId, req.user.id);
     res.status(201).json({ success: true, table });
 });
+
+// Take a wrong dish off the bill: { reason }. Once the kitchen has started on
+// it, only someone who runs the floor (restaurant.floor.assign) can.
+exports.takeOff = handle('takeOff', async (req, res, prisma) => {
+    const removed = await dineInTabService.takeOffBill(prisma, {
+        businessProfileId: req.businessProfileId,
+        tabId: req.params.tabId,
+        itemId: req.params.lineId,
+        reason: req.body?.reason,
+        mayTakeCooked: floor.canAssign(req.resolvedPermissions),
+        actor: { id: req.user.id, name: req.user.username, ip: req.ip },
+    });
+    const table = await floor.readTable(prisma, req.businessProfileId, req.params.tabId, req.user.id);
+    res.json({ success: true, removed, table });
+});
+
+// Hold a dish back for a later course, and fire it when the table is ready.
+// { cancel: true } on hold fires it too.
+const course = (where, on) => handle(where, async (req, res, prisma) => {
+    const move = on && req.body?.cancel !== true ? 'holdCourse' : 'fireCourse';
+    await require('../services/businessOS/kitchenRoutingService')[move](prisma, req.businessProfileId, {
+        tabId: req.params.tabId, lineId: req.params.lineId, actorId: req.user.id,
+    });
+    const table = await floor.readTable(prisma, req.businessProfileId, req.params.tabId, req.user.id);
+    res.json({ success: true, table });
+});
+exports.holdCourse = course('holdCourse', true);
+exports.fireCourse = course('fireCourse', false);
 
 exports.confirm = handle('confirm', async (req, res, prisma) => {
     const out = await floor.confirmToKitchen(prisma, {

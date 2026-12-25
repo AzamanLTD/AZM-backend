@@ -34,8 +34,9 @@ router.patch('/:reservationId/decline', protect,       ctrl.declineReservation);
 router.patch('/:reservationId/checkout',protect,       ctrl.checkOutReservation);
 router.patch('/:reservationId/no-show', protect,    ctrl.markNoShowReservation);
 
-module.exports = router;
+// Other dates: the business offers, the guest says yes or no.
+router.post('/:reservationId/counter-propose', protect, ctrl.counterProposeReservation);
+router.post('/:reservationId/accept-counter',  protect, ctrl.acceptCounterProposal);
+router.post('/:reservationId/decline-counter', protect, ctrl.declineCounterProposal);
 
-// ── Counter-Propose (NEW) ────────────────────────────────────────────────────
-router.post('/:id/counter-propose', protect, ctrl.counterProposeReservation);
-router.post('/:id/accept-counter', protect, ctrl.acceptCounterProposal);
+module.exports = router;

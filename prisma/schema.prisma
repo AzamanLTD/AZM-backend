@@ -3153,6 +3153,16 @@ model BusinessProfile {
   amenities         String[] // ["WIFI","PARKING","AC","POOL"] — profile-level amenities
   cuisineTypes      String[] // Food & Bev only: ["GHANAIAN","CHINESE","CONTINENTAL"]
   businessMeta      Json? // category-specific extended fields
+  // The nights a hotel charges its weekend price (0 Sunday to 6 Saturday).
+  // Empty: a hotel from before it could choose; Saturday and Sunday nights.
+  weekendNights     Int[]   @default([5, 6])
+  // Does the hotel charge a weekend price? false: its weekend prices are kept
+  // on the rooms and count nowhere. null: it never said; they count, as before.
+  weekendPriceOn    Boolean?
+  // Rooms for the day, the guest gone the same day ("HH:MM", Ghana time).
+  dayStayOn         Boolean @default(false)
+  dayStayFrom       String? @db.VarChar(5)
+  dayStayUntil      String? @db.VarChar(5)
   businessName      String             @db.VarChar(100)
   category          BusinessCategory   @default(OTHER)
   description       String?            @db.VarChar(500)
@@ -3241,6 +3251,7 @@ model BusinessProfile {
   user                  User                           @relation(fields: [userId], references: [id], onDelete: Cascade)
   tickets               Ticket[]
   products              BusinessProduct[]
+  productSaves          ProductSave[]
   orders                BusinessOrder[]
   verificationDocuments BusinessVerificationDocument[]
   notifications         BusinessNotification[]
@@ -3416,6 +3427,7 @@ model BusinessLocation {
   hotelRooms      HotelRoom[]
   kitchenOrders   KitchenOrder[]
   products        BusinessProduct[] // products available at this specific location
+  orders BusinessOrder[] @relation("OrderBranch")
   tables          BusinessTable[]
   invoices        BusinessInvoice[]
   reviews         BusinessReview[]
@@ -3451,6 +3463,9 @@ model BusinessTable {
   // first read of the QR payload and replaced when staff rotate it, which
   // retires the old code at once. Installed by infra/lib/tableScanDdl.js.
   scanToken  String? @unique @db.VarChar(64)
+  // Since when the table waits to be cleaned; NULL when it does not. A mark on
+  // the table: the bill that was paid there is over (services/tableState.js).
+  needsCleaningAt DateTime?
 
   location BusinessLocation  @relation(fields: [locationId], references: [id], onDelete: Cascade)
   invoices BusinessInvoice[]
@@ -3529,6 +3544,10 @@ model TableBooking {
   cancelledAt       DateTime?
   /// GUEST | STAFF
   cancelledBy       String?   @db.VarChar(16)
+  /// When the restaurant told the guest it expects them, and who did. A booking
+  /// holds its table from the start, confirmed or not.
+  confirmedAt       DateTime?
+  confirmedById     Int?
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
 
@@ -3665,11 +3684,13 @@ model BusinessPromotion {
   code                 String?  @db.VarChar(50) // null = automatic (no code needed)
   name                 String   @db.VarChar(120)
   discountType         String   @db.VarChar(20) // PERCENT | FLAT | BUY_X_GET_Y
-  discountValue        Decimal  @db.Decimal(10, 4) // percent or flat USDC amount
+  discountValue        Decimal  @db.Decimal(10, 4) // percent or flat USDC amount; 0 when amountOffGhs says it
+  amountOffGhs         Decimal? @db.Decimal(12, 2) // FLAT in cedis
   buyQuantity          Int? // for BUY_X_GET_Y: X
   getQuantity          Int? // for BUY_X_GET_Y: Y
   scope                String   @db.VarChar(30) // ORDER | PRODUCT | FIRST_TIME | MIN_SPEND
   minSpendUsdc         Decimal? @db.Decimal(20, 8)
+  minSpendGhs          Decimal? @db.Decimal(12, 2) // the lowest order, in cedis
   applicableProductIds String[] // empty = all products
   startDate            DateTime
   endDate              DateTime
@@ -3844,10 +3865,13 @@ model BusinessProduct {
   // it (services/marketplace/productSubcategoryService.js).
   subcategory       String?  @db.VarChar(40)
   isAvailable       Boolean  @default(true) // real-time sold-out toggle
+  // Sold out for today: when it comes back by itself (services/soldOutService.js).
+  // NULL with isAvailable false = sold out until somebody puts it back.
+  soldOutUntil      DateTime?
   preparationMins   Int? // estimated prep time in minutes
   tags              String[] // ["SPICY","VEGAN","GLUTEN_FREE","POPULAR","NEW"]
   // Phase 3 Retail: barcode/SKU + stock tracking
-  sku               String?  @unique @db.VarChar(50) // Stock Keeping Unit
+  sku               String?  @db.VarChar(50) // Stock Keeping Unit, unique inside the business
   barcode           String?  @db.VarChar(100) // Barcode (EAN/UPC/QR)
   costPrice         Decimal? @db.Decimal(20, 8) // Cost for margin calculation
   // What one unit costs the business, in cedis (exact pesewas, 2dp). The
@@ -3864,6 +3888,10 @@ model BusinessProduct {
   // the public shelf until restocked). CHECK-constrained by the installer.
   // services/productStockDisplay.js.
   outOfStockDisplay String   @default("SHOW_SOLD_OUT") @db.VarChar(16)
+  // { group: "Size", left: { S: 3, M: 0 } }: stock for each choice of one option
+  // group; stockQty is then their sum (CHECK). NULL = not counted by size.
+  // services/sizeStock.js, infra/lib/sizeStockDdl.js.
+  sizeStock         Json?
   lowStockThreshold Int?     @default(5) // Low-stock alert threshold
   supplierId        String? // Linked Supplier for POs
   calorieCount      Int?
@@ -3890,6 +3918,7 @@ model BusinessProduct {
   storyOffers    StoryOffer[]
   savedBy        SavedProduct[]
 
+  @@unique([businessProfileId, sku])
   @@index([businessProfileId])
   @@index([businessProfileId, isActive])
   @@index([slug])
@@ -4178,13 +4207,16 @@ model BusinessOrder {
   inventoryDeductedAt    DateTime?
   // The promotion applied at storefront checkout (services/promotionService),
   // if any: its id, the code the customer used (null for an automatic one),
-  // and the discount taken off, in the order's own currency (only USDC
-  // orders are discounted today). amountUsdc is already net of the discount.
+  // and the discount taken off, in the order's own currency. The order's
+  // amount is already net of the discount. When several price offers took
+  // something off, promotionId is the one that took the most and offersApplied
+  // names each: [{ promotionId, name, discountGhs }].
   // Plain columns, not a relation: a promotion is soft-deleted, never removed.
   // Installed in production by infra/install-business-os-overlay.js.
   promotionId            String?
   promotionCode          String?   @db.VarChar(50)
   discountAmount         Decimal?  @db.Decimal(20, 8)
+  offersApplied          Json?
   // Shop fulfilment (services/shopFulfilmentService). fulfilment is PICKUP or
   // DELIVERY, chosen at checkout (NULL for older and non-shop orders).
   // shopStage is the step the customer sees: ACCEPTED, PACKED, READY (pickup)
@@ -4215,6 +4247,14 @@ model BusinessOrder {
   /// Until when nobody else can take the counted items (services/itemHold).
   heldUntil              DateTime? @db.Timestamptz(3)
   cancelReason           String?   @db.VarChar(40)
+  // What the person who cancelled wrote, and who they were: cancelReason is then
+  // BY_SHOP, BY_CUSTOMER or TILL_UNDONE (services/shopOrderCancelService,
+  // services/businessOS/posUndoService).
+  cancelNote             String?   @db.VarChar(300)
+  cancelledById          Int?
+  // The branch the customer collects from, or that sends the order. Asked for
+  // when the shop has several; NULL for one branch and for older orders.
+  locationId             String?
 
   updatedAt DateTime @updatedAt
 
@@ -4224,6 +4264,9 @@ model BusinessOrder {
   // orders would then read as walk-in sales that belong to no one.
   customer        User?               @relation("OrderCustomer", fields: [customerId], references: [id], onDelete: Restrict)
   product         BusinessProduct?    @relation(fields: [productId], references: [id])
+  location        BusinessLocation?   @relation("OrderBranch", fields: [locationId], references: [id], onDelete: SetNull)
+  steps           ShopOrderStep[]
+  problems        ShopOrderProblem[]
   escrow          SmartEscrow?        @relation(fields: [escrowId], references: [id])
   ticket          Ticket?             @relation(fields: [ticketId], references: [id])
   review          BusinessReview? // Discovery Sprint: one optional review per order
@@ -4287,6 +4330,9 @@ model BusinessOrderItem {
   unitPriceGhs Decimal? @db.Decimal(20, 2)
   /// Exact native GHS, 2dp pesewas: unitPriceGhs x quantity.
   lineTotalGhs Decimal? @db.Decimal(20, 2)
+  /// What was chosen: { "Size": "M", "Extras": ["Laces"] }. The stock triggers read
+  /// the size from it (infra/lib/sizeStockDdl.js).
+  variants     Json?
 
   order   BusinessOrder   @relation(fields: [orderId], references: [id], onDelete: Cascade)
   product BusinessProduct @relation(fields: [productId], references: [id])
@@ -4296,6 +4342,73 @@ model BusinessOrderItem {
 
   @@index([orderId])
   @@index([productId])
+}
+
+/// Who moved an order to which step and when, also a step that was taken back.
+/// Only ever added to (services/shopFulfilmentService). Orders worked on before
+/// this have no rows, and only their newest step has a time.
+/// The key of a product save, so the same save sent twice is one save
+/// (services/productSaveService.js).
+model ProductSave {
+  businessProfileId String
+  key               String   @db.VarChar(80)
+  /// Of everything that was sent with it.
+  hash              String   @db.Char(64)
+  productId         String
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+
+  @@id([businessProfileId, key])
+}
+
+model ShopOrderStep {
+  id        String   @id @default(uuid())
+  orderId   String
+  /// ACCEPTED, PACKED, READY, OUT_FOR_DELIVERY, HANDED_OVER, TAKEN_BACK or CANCELLED.
+  step      String   @db.VarChar(24)
+  /// With TAKEN_BACK: the step the order went back to (NULL = only placed).
+  backTo    String?  @db.VarChar(24)
+  /// The member of the business, or the customer who cancelled.
+  byId      Int?
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  order BusinessOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+}
+
+/// "Something is wrong with this order": what the customer says and asks for, and
+/// the shop's answer (services/shopOrderProblemService). One open at a time.
+model ShopOrderProblem {
+  id                String    @id @default(uuid())
+  orderId           String
+  businessProfileId String
+  customerId        Int
+  /// DAMAGED, WRONG_ITEM, MISSING_ITEM, NOT_AS_DESCRIBED, NOT_RECEIVED or OTHER.
+  what              String    @db.VarChar(24)
+  /// EXCHANGE or MONEY_BACK.
+  wants             String    @db.VarChar(16)
+  note              String?   @db.VarChar(500)
+  /// [{ itemId, quantity }]: the order's own lines it is about.
+  lines             Json
+  /// OPEN, EXCHANGE, MONEY_BACK, REFUSED or WITHDRAWN.
+  status            String    @default("OPEN") @db.VarChar(16)
+  answerNote        String?   @db.VarChar(500)
+  /// What the shop agreed to give back; the sending is in OutsidePayment.
+  amountGhs         Decimal?  @db.Decimal(20, 2)
+  answeredById      Int?
+  answeredAt        DateTime? @db.Timestamptz(3)
+  /// Put on the shelf again, and handed out instead: { back, given }. Once.
+  goods             Json?
+  goodsById         Int?
+  goodsAt           DateTime? @db.Timestamptz(3)
+  createdAt         DateTime  @default(now()) @db.Timestamptz(3)
+
+  order BusinessOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+  @@index([businessProfileId, status, createdAt])
 }
 
 // =============================================================================
@@ -4386,11 +4499,18 @@ model Reservation {
   requestFingerprint String?           @db.VarChar(64)
   businessProfileId  String
   locationId         String?
-  customerId         Int
+  // NULL: a walk-in guest without an Azaman account, by guestName (and
+  // guestPhone when given). One of the two is always there.
+  customerId         Int?
+  guestName          String?           @db.VarChar(100)
+  guestPhone         String?           @db.VarChar(20)
   serviceItemId      String? // BusinessProduct.id (room type, service slot)
   status             ReservationStatus @default(PENDING)
   startDatetime      DateTime
   endDatetime        DateTime
+  // A room for the day: the hours of one day. A night stay runs midnight to
+  // midnight. services/hotelRoomAvailability.staysClash compares the two.
+  dayStay            Boolean           @default(false)
   partySize          Int?              @default(1)
   amountUsdc         Decimal           @db.Decimal(20, 8)
   depositUsdc        Decimal           @default(0) @db.Decimal(20, 8)
@@ -4412,7 +4532,7 @@ model Reservation {
   metadata           Json?
 
   businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id])
-  customer        User            @relation("CustomerReservations", fields: [customerId], references: [id])
+  customer        User?           @relation("CustomerReservations", fields: [customerId], references: [id], onDelete: Restrict)
   escrow          SmartEscrow?    @relation(fields: [escrowId], references: [id])
   // The room bill of this stay, once it is checked in (stayFolioEnabled).
   roomBill        DineInTab?
@@ -4469,6 +4589,8 @@ model TransitVehicle {
   licensePlate      String? @db.VarChar(20)
   capacity          Int     @default(4) // passenger or cargo capacity
   imageUrl          String?
+  /// All its pictures, the main one first. "imageUrl" is always the first.
+  imageUrls         Json?
   isActive          Boolean @default(true)
   driverName        String? @db.VarChar(100)
   driverPhone       String? @db.VarChar(20)
@@ -4488,10 +4610,35 @@ model TransitVehicle {
   driverAssignments DriverAssignment[]
   maintenances      VehicleMaintenance[]
   routeTemplates    TransitRouteTemplate[]
+  papers            VehiclePaper[]
 
   @@index([businessProfileId])
   @@index([businessProfileId, isActive])
   @@index([type])
+}
+
+/// Insurance, roadworthy and the like. The photo is sealed and is only ever
+/// answered to a person of the business who manages the vehicles.
+model VehiclePaper {
+  id                String    @id @default(uuid())
+  businessProfileId String
+  vehicleId         String
+  kind              String    @db.VarChar(20) // INSURANCE, ROADWORTHY, PERMIT, DRIVER_LICENCE, OTHER
+  label             String?   @db.VarChar(80)
+  endsOn            DateTime  @db.Date
+  sealedImage       String?
+  photoBy           Int?
+  photoAt           DateTime?
+  /// The last reminder sent for this end date: 30, 7 or 1 days before.
+  lastReminder      Int?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  vehicle TransitVehicle @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+
+  @@index([vehicleId])
+  @@index([businessProfileId])
+  @@index([endsOn])
 }
 
 model TransitBooking {
@@ -6162,6 +6309,11 @@ model DineInTabItem {
   unitPriceUsdc Decimal  @db.Decimal(20, 8)
   quantity      Int      @default(1)
   lineTotalUsdc Decimal  @db.Decimal(20, 8)
+  // What was chosen ("Size: Large", one entry per choice) and what the guest
+  // asked for. The kitchen ticket carries the same words. A line written
+  // before 26 Dec 2026 has its choices in the name only.
+  options       String[] @default([])
+  note          String?  @db.VarChar(300)
   addedAt       DateTime @default(now())
   addedBy       Int
 
@@ -6745,6 +6897,13 @@ model PayrollRecord {
   bonusAmount    Decimal @default(0.0) @db.Decimal(20, 8)
   tipsAmount     Decimal @default(0.0) @db.Decimal(20, 8)
 
+  // The same earnings in cedis, exact, when the pay was agreed in cedis. NULL:
+  // an older row. netAmountGhs is also NULL when part was taken early in USDC.
+  baseAmountGhs     Decimal? @db.Decimal(20, 2)
+  overtimeAmountGhs Decimal? @db.Decimal(20, 2)
+  grossAmountGhs    Decimal? @db.Decimal(20, 2)
+  netAmountGhs      Decimal? @db.Decimal(20, 2)
+
   // Deductions
   deductionAmount Decimal @default(0.0) @db.Decimal(20, 8)
   ewaDeduction    Decimal @default(0.0) @db.Decimal(20, 8) // EWA withdrawals to deduct
@@ -6874,6 +7033,8 @@ model HotelRoom {
   // infra/lib/stayCediDdl.js.
   basePriceGhs     Decimal? @db.Decimal(20, 2)
   weekendPriceGhs  Decimal? @db.Decimal(20, 2)
+  // The price of the room for one day (cedis only). NULL: not sold by the day.
+  dayPriceGhs      Decimal? @db.Decimal(20, 2)
 
   // Amenities
   amenities String[] // ["AC", "WIFI", "TV", "MINIBAR", "BALCONY", "OCEAN_VIEW"]
@@ -6889,6 +7050,10 @@ model HotelRoom {
   // Maintenance
   lastInspectedAt DateTime?
   notes           String?   @db.VarChar(500)
+
+  // Set: the hotel no longer lets this room. Its status is MAINTENANCE too,
+  // so everything that refuses a room out of service refuses it.
+  retiredAt DateTime?
 
   businessProfile   BusinessProfile         @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location          BusinessLocation?       @relation(fields: [locationId], references: [id])
@@ -7063,6 +7228,9 @@ model KitchenOrder {
   confirmedById Int?
   releasedAt    DateTime?
   releasedById  Int?
+  // A waiter holds this dish back for a later course: HELD until they fire it.
+  // Letting the kitchen's own queue go leaves it where it is.
+  courseHeldAt  DateTime?
 
   businessProfile BusinessProfile    @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location        BusinessLocation?  @relation(fields: [locationId], references: [id])
@@ -7142,7 +7310,8 @@ model DriverAssignment {
   businessProfileId String
   tripId            String?
   vehicleId         String?
-  employeeId        String
+  /// NULL when the owner drives: the owner has no staff record.
+  employeeId        String?
   userId            Int // denormalized
 
   // Assignment details
@@ -7163,7 +7332,7 @@ model DriverAssignment {
   businessProfile BusinessProfile  @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   trip            TransitTrip?     @relation(fields: [tripId], references: [id])
   vehicle         TransitVehicle?  @relation(fields: [vehicleId], references: [id])
-  employee        BusinessEmployee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  employee        BusinessEmployee? @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   user            User             @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   createdAt DateTime @default(now())
@@ -7233,6 +7402,9 @@ model VehicleMaintenance {
   // Scheduling
   scheduledDate DateTime
   completedDate DateTime?
+  /// When the vehicle went to the workshop for this repair, and came back.
+  workshopAt     DateTime?
+  workshopBackAt DateTime?
 
   // Details
   description     String   @db.VarChar(500)
@@ -7299,14 +7471,42 @@ model CargoParcel {
   loadedAt           DateTime?
   deliveredAt        DateTime?
   proofOfDeliveryUrl String?
+  /// Short number on the parcel. NULL on a parcel entered before numbers.
+  waybillNumber      String?     @unique @db.VarChar(12)
+  /// The code the receiver says at handover, sealed. NULL: none was given.
+  handoverSealed     String?
+  handoverTries      Int         @default(0)
+  /// Their accounts, where a proved phone number matched. Never shown to the operator.
+  senderUserId       Int?
+  receiverUserId     Int?
   createdAt          DateTime    @default(now())
   updatedAt          DateTime    @updatedAt
 
   transitTrip     TransitTrip     @relation(fields: [transitTripId], references: [id], onDelete: Cascade)
   businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id])
+  events          CargoParcelEvent[]
 
   @@index([transitTripId])
   @@index([businessProfileId])
+  @@index([senderUserId])
+  @@index([receiverUserId])
+}
+
+/// One row for every step a parcel took, never changed.
+model CargoParcelEvent {
+  id       String      @id @default(uuid())
+  parcelId String
+  step     String      @db.VarChar(20)
+  status   CargoStatus
+  tripId   String?
+  note     String?     @db.VarChar(300)
+  actorId  Int?
+  actor    String?     @db.VarChar(120)
+  at       DateTime    @default(now())
+
+  parcel CargoParcel @relation(fields: [parcelId], references: [id], onDelete: Cascade)
+
+  @@index([parcelId, at])
 }
 
 // ── Transit: Route Templates (Module 05) ──────────────────────────────────────

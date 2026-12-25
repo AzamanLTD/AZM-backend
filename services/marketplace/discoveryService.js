@@ -26,6 +26,7 @@
 const { Prisma } = require('@prisma/client');
 const priceService = require('../businessPriceService');
 const { publicStockFields, isSoldOut, PUBLIC_LOW_STOCK_MAX } = require('../productStockDisplay');
+const { offersFor } = require('../productOffers');
 const { describePictures, pictureUrls, picturesOf } = require('../pictureInfo');
 const { countTakeable } = require('../itemHold');
 const logger = require('../../src/config/logger');
@@ -1030,6 +1031,9 @@ async function runQuery(prisma, params) {
     }
 
     await applyPublishedPhotos(prisma, emitted, items);
+    // offer: was, now, until when, or null (services/productOffers).
+    const offers = await offersFor(prisma, items.map((item) => ({ id: item.id, businessProfileId: item.businessId, priceGhs: item.pricing.amount })));
+    for (const item of items) item.offer = offers.get(item.id) ?? null;
 
     return {
         items,

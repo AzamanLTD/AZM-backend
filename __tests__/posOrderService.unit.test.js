@@ -173,9 +173,11 @@ describe('PosOrderService — what a cedi cash sale cannot carry', () => {
     });
 
     test.each([
-        ['variants', { variants: { Size: 'Large' } }],
+        // A choice named by its group is priced (eat-kitchen-tickets.pg.test.js);
+        // these say no group, so nobody can price them.
+        ['variants without a group', { variants: ['Large'] }],
         ['a variant', { variant: 'Large' }],
-        ['a selection', { selection: { Size: 'Large' } }],
+        ['a selection without a group', { selection: 'Large' }],
         ['modifiers', { modifiers: ['Extra Sauce'] }],
         ['options', { options: [{ name: 'Extra Sauce' }] }],
     ])('a line that selects %s is refused and names the product', async (_label, option) => {
@@ -188,6 +190,15 @@ describe('PosOrderService — what a cedi cash sale cannot carry', () => {
                 details: { currency: 'GHS', productIds: ['prod-1'] },
             });
         expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    // `variants` is how a line names its size now, as in the basket. One the product
+    // does not have is still refused, before anything is written.
+    test('a size the product does not have is refused', async () => {
+        const tx = baseTx();
+        await expect(new PosOrderService(openTill(tx)).createOrder(sale({ items: [{ productId: 'prod-1', quantity: 1, variants: { Size: 'Large' } }] })))
+            .rejects.toMatchObject({ code: 'INVALID_PRODUCT_OPTIONS', statusCode: 400, details: { productId: 'prod-1' } });
+        expect(tx.businessOrder.create).not.toHaveBeenCalled();
     });
 
     test('an empty option field is not a selection', async () => {
@@ -351,8 +362,10 @@ describe('PosOrderService settlement internals', () => {
         expect(priced.items[0].lineTotalGhs.toFixed(2)).toBe('60.00');
         expect(tx.businessProduct.findFirst).toHaveBeenCalledWith({
             where: { id: 'prod-1', businessProfileId: 'biz-1', isActive: true, isAvailable: true, locationId: null },
-            select: { id: true, name: true, stockQty: true },
+            // The size and options of a line are priced and counted, so they are read too.
+            select: expect.objectContaining({ id: true, name: true, stockQty: true, variants: true, modifierGroups: true, sizeStock: true }),
         });
+        expect(tx.businessProduct.findFirst.mock.calls[0][0].select).not.toHaveProperty('priceUsdc');
         // The cedi price is asked of the resolver's eligibility rule, once, for
         // the whole cart.
         expect(tx.businessPrice.findMany).toHaveBeenCalledTimes(1);

@@ -139,10 +139,14 @@ async function startWorkers(app, {
     const { sweepTransitReminders } = require('../../workers/transitReminderWorker');
     const { sweepExpiredAds } = require('../../workers/businessAdExpiryWorker');
     await register('transit-reminders', '*/15 * * * *', () => sweepTransitReminders(prisma, { notificationService }));
+    // A vehicle's papers: 30, 7 and 1 day before the end, once each. In the day only.
+    await register('vehicle-papers', '10 7-19 * * *', () => require('../../services/businessOS/vehiclePapers').remindPapers(app));
     // Ride: an arrived trip settles once its wait is over (a conductor's
     // Arrived pays nobody straight away).
     const { sweepDueTripSettlements } = require('../../workers/transitSettlementWorker');
     await register('transit-settlements', '*/5 * * * *', () => sweepDueTripSettlements(prisma));
+    // Dishes that were sold out for a day that is over go back on the menu.
+    await register('sold-out-for-today', '*/5 * * * *', () => require('../../services/soldOutService').putBackDue(prisma));
     await register('expired-ads', '*/30 * * * *', () => sweepExpiredAds(prisma));
 
     const TransitBookingExpiryWorker = require('../../workers/transitBookingExpiryWorker');
@@ -197,6 +201,22 @@ async function startWorkers(app, {
     await register('stay-expiry', String(60 * 1000), async () => {
         const r = await sweepPendingStays(prisma, { notificationService });
         if (r.released || r.errors) logger.info({ r }, 'StayExpiry: sweep complete');
+    });
+
+    // A request about to be closed unanswered: whoever it waits for hears once,
+    // half an hour before (services/reservationWaiting). Every kind of business.
+    const { sweepAnswerReminders } = require('../../services/reservationWaiting');
+    await register('reservation-reminder', String(60 * 1000), async () => {
+        const r = await sweepAnswerReminders(prisma, { notificationService, io });
+        if (r.reminded || r.errors) logger.info({ r }, 'ReservationReminder: sweep complete');
+    });
+
+    // Rooms that wait for a clean nobody was asked for, or that a guest who is
+    // gone still holds, are put right (services/hotelRoomRepair).
+    const { sweepStuckRooms } = require('../../services/hotelRoomRepair');
+    await register('hotel-room-repair', String(5 * 60 * 1000), async () => {
+        const r = await sweepStuckRooms(prisma);
+        if (r.repaired || r.errors) logger.info({ r }, 'HotelRoomRepair: sweep complete');
     });
 
     // Support shifts start and end by the clock: what waits is given to whoever

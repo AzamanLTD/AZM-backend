@@ -28,7 +28,11 @@ const { TransitOpsService } = require('../services/businessOS/transitOpsService'
 const { EmployeeFeedbackService, withoutHiddenGiver } = require('../services/businessOS/employeeFeedbackService');
 const { BusinessGroupService } = require("../services/businessOS/businessGroupService");
 const { OWN_EMPLOYEE_OMIT } = require('../services/businessOS/employeeFields');
-const { BUSINESS_HEADER, findActiveEmployment, findCurrentEmployment, requestedBusinessIdOf, listWorkplaces } = require('../services/businessSelection');
+const { BUSINESS_HEADER, findActiveEmployment, findCurrentEmployment, requestedBusinessIdOf, listWorkplaces, listPastWorkplaces } = require('../services/businessSelection');
+const people = require('../services/businessOS/people');
+const workRequests = require('../services/businessOS/workRequests');
+const workNotices = require('../services/businessOS/workNotices');
+const cediPay = require('../services/businessOS/cediPay');
 const { takeCedis, PAY_FIELDS, REPEAT_ENTRY_FIELDS } = require('../services/cediEntry');
 const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
 
@@ -64,8 +68,16 @@ const { nextDocumentNumber } = require('../services/businessOS/documentNumberSer
 const retailCost = require('../services/retailCostService');
 const stockMovements = require('../services/businessOS/stockMovementService');
 const stockCounts = require('../services/businessOS/stockCountService');
+const { receivePurchaseOrder } = require('../services/businessOS/purchaseReceiveService');
+const sizeStock = require('../services/sizeStock');
 const stockReservations = require('../services/businessOS/stockReservationService');
+const { lowStockAtOf } = require('../services/productStockDisplay');
+const { refuseSkuTaken } = require('../services/businessProductService');
 const hotelStaff = require('../services/hotelStaffService');
+const hotelRates = require('../services/hotelRates');
+const reservationOffers = require('../services/reservationOffers');
+const reservationNotices = require('../services/reservationNotices');
+const { waitingFor } = require('../services/reservationWaiting');
 const { audit } = require('../utils/audit');
 const { withOwnStars } = require('../services/messageStarService');
 const { withReadMarks } = require('../services/privacyChoices');
@@ -161,8 +173,9 @@ router.use(protect, protectActive);
 router.get('/employees/my-workplaces', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const workplaces = await listWorkplaces(getPrisma(req), req.user.id);
+    const past = await listPastWorkplaces(getPrisma(req), req.user.id);
     res.set('Cache-Control', 'private, no-store');
-    res.json({ success: true, workplaces });
+    res.json({ success: true, workplaces, past });
 }));
 
 // GET /api/business-os/employees/me — get current user's employee record
@@ -236,18 +249,14 @@ router.get('/employees/my-team', wrap(async (req, res) => {
     res.json({ success: true, teamOnDuty, upcomingTeam });
 }));
 
-// GET /api/business-os/employees/my-payroll — get current user's payroll records
+// GET /api/business-os/employees/my-payroll — the caller's own payslips: at the
+// workplace the request names, also one they left; else at the job they have
+// now; else all of them. Cedis: services/businessOS/cediPay (payslip).
 router.get('/employees/my-payroll', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await findCurrentEmployment(prisma, req, {
-    });
-    if (!employee) return res.json({ success: true, records: [] });
-    const svc = getServices(req);
-    const records = await svc.payrollService.getPayrollRecords(employee.businessProfileId, {
-        employeeId: employee.id,
-        period: req.query.period,
-    });
+    const businessProfileId = requestedBusinessIdOf(req) || (await findCurrentEmployment(prisma, req))?.businessProfileId || null;
+    const records = await cediPay.payslipsOf(prisma, { userId: req.user.id, businessProfileId, period: req.query.period });
     res.json({ success: true, records });
 }));
 
@@ -261,16 +270,7 @@ router.get('/employees/my-earnings', wrap(async (req, res) => {
     const svc = getServices(req);
     const ewaHistory = await svc.ewaService.getEwaHistory(employee.id, employee.businessProfileId);
     const ewaEligible = await svc.ewaService.checkEligibility(employee.id, employee.businessProfileId);
-    const accrued = parseFloat(employee.accruedWages);
-    const withdrawn = parseFloat(employee.withdrawnEarly);
-    res.json({
-        success: true,
-        ewaHistory,
-        ewaEligible,
-        ewaAvailable: Math.max(0, accrued * 0.30 - withdrawn),
-        accruedWages: accrued,
-        withdrawnEarly: withdrawn,
-    });
+    res.json({ success: true, ewaHistory, ewaEligible, ...(await cediPay.earningsOf(prisma, employee)) });
 }));
 
 // POST /api/business-os/employees/my-ewa-request — request EWA withdrawal
@@ -488,8 +488,8 @@ router.post('/employees/time-off', wrap(async (req, res) => {
     const employee = await findCurrentEmployment(prisma, req, {
     });
     if (!employee) throw new Error('You are not an active employee.');
-    const svc = getServices(req);
-    const request = await svc.timeOffService.requestTimeOff({
+    const request = await workRequests.askTimeOff(req.app, {
+        by: req.user.id,
         businessProfileId: employee.businessProfileId,
         employeeId: employee.id,
         type: req.body.type,
@@ -498,6 +498,25 @@ router.post('/employees/time-off', wrap(async (req, res) => {
         reason: req.body.reason,
     });
     res.status(201).json({ success: true, request });
+}));
+
+// DELETE /api/business-os/employees/time-off/:requestId — take back your own request
+router.delete('/employees/time-off/:requestId', wrap(async (req, res) => {
+    const request = await getServices(req).timeOffService.withdrawTimeOff(req.params.requestId, {
+        userId: req.user.id, businessProfileId: requestedBusinessIdOf(req),
+    });
+    res.json({ success: true, request });
+}));
+
+// DELETE /api/business-os/employees/shift-swaps/:swapId — take back your own request for cover
+router.delete('/employees/shift-swaps/:swapId', wrap(async (req, res) => {
+    const employee = await findCurrentEmployment(getPrisma(req), req);
+    if (!employee) throw new Error('You are not an active employee.');
+    const { swap, changed } = await asEmployee(req, employee, () => (
+        getServices(req).shiftService.withdrawShiftSwap(req.params.swapId, { employeeId: employee.id })
+    ));
+    if (changed) await workNotices.swapWithdrawn(req.app, { swap, by: req.user.id });
+    res.json({ success: true, swap });
 }));
 
 
@@ -511,23 +530,17 @@ router.get('/employees', requirePermission('employees.view'), wrap(async (req, r
     const bpId = await getBusinessProfileId(req);
     const { role, status, search } = req.query;
     const employees = await svc.employeeService.listEmployees(bpId, { role, status }, { viewerPermissions: req.resolvedPermissions });
-    res.json({ success: true, employees });
+    res.json({ success: true, employees: employees.map(people.withVersion) });
 }));
 
 // POST /api/business-os/employees
 router.post('/employees', requirePermission('employees.create'), wrap(async (req, res) => {
-    const svc = getServices(req);
-    const bpId = await getBusinessProfileId(req);
-    const { logBusinessAudit } = require('../utils/businessAudit');
-    // r26/P0-A — pass the authenticated actor context: the service enforces
-    // the creation delegation ceiling against the actor's EFFECTIVE set
-    // (server-derived; never req.body).
-    const creationActor = { id: req.user.id, permissions: req.resolvedPermissions || [], adminScoped: Boolean(req.adminBusinessScope && req.adminBusinessScope.businessProfileId === bpId) };
+    // r26/P0-A — the actor (people.actOf) is server-derived, never req.body:
+    // the service enforces the creation ceiling against their EFFECTIVE set.
     // Pay typed in cedis (salaryGhs, hourlyRateGhs) becomes the stored pay
     // fields first, so the payroll right is checked on it like any pay.
-    const { body, entered } = await takeCedis(svc.prisma, req.body, PAY_FIELDS);
-    const employee = await svc.employeeService.addEmployee({ ...body, businessProfileId: bpId }, { actor: creationActor });
-    await logBusinessAudit(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'EMPLOYEE_CREATED', targetType: 'Employee', targetId: employee.id, metadata: { name: employee.fullName, email: employee.email, role: employee.role }, ipAddress: req.ip });
+    const { body, entered } = await takeCedis(getPrisma(req), req.body, PAY_FIELDS);
+    const employee = await people.add(req.app, people.actOf(req), body);
     res.status(201).json({ success: true, employee, entered });
 }));
 
@@ -536,30 +549,32 @@ router.get('/employees/:id', requirePermission('employees.view'), wrap(async (re
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const employee = await svc.employeeService.getEmployee(req.params.id, bpId, { viewerPermissions: req.resolvedPermissions });
-    res.json({ success: true, employee });
+    res.json({ success: true, employee: people.withVersion(employee) });
+}));
+
+// GET /api/business-os/employees/:id/effect?act=pause|remove — what it would do, asked before it is done
+router.get('/employees/:id/effect', requirePermission('employees.terminate'), wrap(async (req, res) => {
+    res.json({ success: true, effect: await people.effect(getPrisma(req), people.actOf(req), req.params.id, req.query.act) });
+}));
+
+// POST /api/business-os/employees/:id/return — bring back somebody who left. Body { role, permissions?, reason? }
+router.post('/employees/:id/return', requirePermission('employees.create'), wrap(async (req, res) => {
+    res.json({ success: true, ...(await people.bringBack(req.app, people.actOf(req), req.params.id, req.body || {})) });
 }));
 
 // PATCH /api/business-os/employees/:id
 router.patch('/employees/:id', requirePermission('employees.update'), wrap(async (req, res) => {
-    const svc = getServices(req);
-    const bpId = await getBusinessProfileId(req);
     // The actor decides who may change pay fields (never their own).
-    const actor = { id: req.user.id, permissions: req.resolvedPermissions || [] };
-    const { body, entered } = await takeCedis(svc.prisma, req.body, PAY_FIELDS);
-    const employee = await svc.employeeService.updateEmployee(req.params.id, bpId, body, { actor });
+    const { body, entered } = await takeCedis(getPrisma(req), req.body, PAY_FIELDS);
+    const employee = await people.edit(req.app, people.actOf(req), req.params.id, body);
     res.json({ success: true, employee, entered });
 }));
 
-// DELETE /api/business-os/employees/:id
+// DELETE /api/business-os/employees/:id — body { reason? }; answers how many
+// shifts became open and what else ended with the job (services/businessOS/endAccess).
 router.delete('/employees/:id', requirePermission('employees.terminate'), wrap(async (req, res) => {
-    const svc = getServices(req);
-    const bpId = await getBusinessProfileId(req);
-    const { logBusinessAudit } = require('../utils/businessAudit');
-    // The actor acts only on people within their own rights (never themselves).
-    const actor = { id: req.user.id, permissions: req.resolvedPermissions || [] };
-    await svc.employeeService.removeEmployee(req.params.id, bpId, undefined, { actor });
-    await logBusinessAudit(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'EMPLOYEE_TERMINATED', targetType: 'Employee', targetId: req.params.id, metadata: {}, ipAddress: req.ip });
-    res.status(200).json({ success: true });
+    const done = await people.remove(req.app, people.actOf(req), req.params.id, { reason: req.body?.reason });
+    res.status(200).json({ success: true, ...done });
 }));
 
 // PATCH /api/business-os/employees/:id/status — r26/P0-3
@@ -568,14 +583,10 @@ router.delete('/employees/:id', requirePermission('employees.terminate'), wrap(a
 // no longer be smuggled through the generic employees.update PATCH (the
 // service refuses status there), and TERMINATED itself remains on the
 // dedicated DELETE route.
+// Body { status, reason? }.
 router.patch('/employees/:id/status', requirePermission('employees.terminate'), wrap(async (req, res) => {
-    const svc = getServices(req);
-    const bpId = await getBusinessProfileId(req);
-    const actor = { id: req.user.id, permissions: req.resolvedPermissions || [] };
-    const employee = await svc.employeeService.updateStatus(req.params.id, bpId, req.body.status, { actor });
-    const { logBusinessAudit } = require('../utils/businessAudit');
-    await logBusinessAudit(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'EMPLOYEE_STATUS_CHANGED', targetType: 'Employee', targetId: req.params.id, metadata: { status: req.body.status }, ipAddress: req.ip });
-    res.status(200).json({ success: true, employee });
+    const done = await people.changeStatus(req.app, people.actOf(req), req.params.id, { status: req.body?.status, reason: req.body?.reason });
+    res.status(200).json({ success: true, ...done });
 }));
 
 // PATCH /api/business-os/employees/:id/role — r26/P0-B (follow-up review)
@@ -585,28 +596,20 @@ router.patch('/employees/:id/status', requirePermission('employees.terminate'), 
 // delegation ceiling on the resulting template. The generic employees.update
 // PATCH refuses `role` outright — a role change can no longer ride an
 // ordinary profile update.
+// Body { role, rightsVersion? }: with the version the page read, a save over
+// somebody else's newer one is refused (RIGHTS_CHANGED).
 router.patch('/employees/:id/role', requirePermission('employees.permissions'), wrap(async (req, res) => {
-    const svc = getServices(req);
-    const bpId = await getBusinessProfileId(req);
-    const { logBusinessAudit } = require('../utils/businessAudit');
-    const roleActor = { id: req.user.id, permissions: req.resolvedPermissions || [] };
-    const employee = await svc.employeeService.updateRole(req.params.id, bpId, req.body.role, { actor: roleActor });
-    await logBusinessAudit(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'EMPLOYEE_ROLE_CHANGED', targetType: 'Employee', targetId: employee.id, metadata: { role: employee.role }, ipAddress: req.ip });
+    const employee = await people.changeRole(req.app, people.actOf(req), req.params.id, req.body || {});
     res.json({ success: true, employee });
 }));
 
-// POST /api/business-os/employees/:id/permissions
+// POST /api/business-os/employees/:id/permissions — body { permissions, rightsVersion? }
 router.post('/employees/:id/permissions', requirePermission('employees.permissions'), wrap(async (req, res) => {
-    const svc = getServices(req);
-    const bpId = await getBusinessProfileId(req);
-    const { logBusinessAudit } = require('../utils/businessAudit');
     // r26/P0-4: the DELEGATION CEILING needs the authenticated actor's
     // effective permissions. requirePermission resolved them for THIS
     // business (owners/admins hold ['*']); the actor context is derived from
     // the server-side resolution — never from the request body.
-    const actor = { id: req.user.id, permissions: req.resolvedPermissions || [] };
-    const employee = await svc.employeeService.updatePermissions(req.params.id, bpId, req.body.permissions, { actor });
-    await logBusinessAudit(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'PERMISSION_CHANGED', targetType: 'Employee', targetId: req.params.id, metadata: { permissions: req.body.permissions }, ipAddress: req.ip });
+    const employee = await people.changePermissions(req.app, people.actOf(req), req.params.id, req.body || {});
     res.json({ success: true, employee });
 }));
 
@@ -627,6 +630,7 @@ router.post('/shifts', requirePermission('shifts.create'), wrap(async (req, res)
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const shift = await svc.shiftService.createShift({ ...req.body, businessProfileId: bpId });
+    await workNotices.shiftsGiven(req.app, { shifts: [shift], by: req.user.id });
     res.status(201).json({ success: true, shift });
 }));
 
@@ -635,41 +639,48 @@ router.post('/shifts/rotation', requirePermission(['shifts.create', 'shifts.publ
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const shifts = await svc.shiftService.createShiftRotation({ ...req.body, businessProfileId: bpId });
+    await workNotices.shiftsGiven(req.app, { shifts, by: req.user.id });
     res.status(201).json({ success: true, shifts });
 }));
 
-// PATCH /api/business-os/shifts/:id
+// PATCH /api/business-os/shifts/:id — employeeId in the body gives it to somebody else
 router.patch('/shifts/:id', requirePermission('shifts.update'), wrap(async (req, res) => {
     const svc = getServices(req);
-    const shift = await svc.shiftService.updateShift(req.params.id, req.body);
+    const { shift, before, closedSwaps } = await svc.shiftService.updateShift(req.params.id, req.body, { detail: true });
+    await workNotices.shiftChanged(req.app, { was: before, shift, closedSwaps, by: req.user.id });
     res.json({ success: true, shift });
 }));
 
 // DELETE /api/business-os/shifts/:id
 router.delete('/shifts/:id', requirePermission('shifts.delete'), wrap(async (req, res) => {
     const svc = getServices(req);
-    await svc.shiftService.deleteShift(req.params.id);
+    const shift = await svc.shiftService.deleteShift(req.params.id, { detail: true });
+    await workNotices.shiftRemoved(req.app, { shift, by: req.user.id });
     res.status(200).json({ success: true });
 }));
 
 // POST /api/business-os/shifts/:id/clock-in
 router.post('/shifts/:id/clock-in', requirePermission('shifts.update'), wrap(async (req, res) => {
     const svc = getServices(req);
-    const result = await svc.shiftService.clockIn(req.params.id);
+    const result = await svc.shiftService.clockIn(req.params.id, { oneAtATime: true });
     res.json({ success: true, result });
 }));
 
-// POST /api/business-os/shifts/:id/clock-out
+// Who corrects a colleague's shift, for the record (never one's own shift).
+const correction = (req) => ({ forOthers: true, reason: req.body?.reason, actorName: req.user.username || null, ipAddress: req.ip });
+
+// POST /api/business-os/shifts/:id/clock-out — body { at?, reason? }: `at` is
+// the time they really left, and then the reason is needed.
 router.post('/shifts/:id/clock-out', requirePermission('shifts.update'), wrap(async (req, res) => {
     const svc = getServices(req);
-    const result = await svc.shiftService.clockOut(req.params.id);
+    const result = await svc.shiftService.clockOut(req.params.id, { ...correction(req), at: req.body?.at });
     res.json({ success: true, result });
 }));
 
-// POST /api/business-os/shifts/:id/no-show
+// POST /api/business-os/shifts/:id/no-show — body { reason? }
 router.post('/shifts/:id/no-show', requirePermission('shifts.update'), wrap(async (req, res) => {
     const svc = getServices(req);
-    const result = await svc.shiftService.markNoShow(req.params.id);
+    const result = await svc.shiftService.markNoShow(req.params.id, correction(req));
     res.json({ success: true, result });
 }));
 
@@ -723,18 +734,17 @@ router.post('/shifts/swaps/:id/claim', wrap(async (req, res) => {
         expectedStartTime: req.body?.expectedStartTime,
         expectedEndTime: req.body?.expectedEndTime,
     }));
+    await workNotices.swapOffered(req.app, { swap, by: req.user.id });
     res.json({ success: true, swap });
 }));
 
 router.post('/shifts/swaps/:id/approve', requirePermission('shifts.approve_swap'), wrap(async (req, res) => {
-    const svc = getServices(req);
-    const swap = await svc.shiftService.approveShiftSwap(req.params.id, req.body.managerNote);
+    const swap = await workRequests.answerSwap(req.app, people.actOf(req), req.params.id, { approve: true, managerNote: req.body?.managerNote });
     res.json({ success: true, swap });
 }));
 
 router.post('/shifts/swaps/:id/reject', requirePermission('shifts.approve_swap'), wrap(async (req, res) => {
-    const svc = getServices(req);
-    const swap = await svc.shiftService.rejectShiftSwap(req.params.id, req.body.managerNote);
+    const swap = await workRequests.answerSwap(req.app, people.actOf(req), req.params.id, { approve: false, managerNote: req.body?.managerNote });
     res.json({ success: true, swap });
 }));
 
@@ -794,21 +804,19 @@ const timeOffFor = async (req, res, next) => {
 };
 
 router.post('/time-off', timeOffFor, wrap(async (req, res) => {
-    const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const request = await svc.timeOffService.requestTimeOff({ ...req.body, employeeId: req.timeOffEmployeeId, businessProfileId: bpId });
+    const request = await workRequests.askTimeOff(req.app, { ...req.body, by: req.user.id, employeeId: req.timeOffEmployeeId, businessProfileId: bpId });
     res.status(201).json({ success: true, request });
 }));
 
 router.post('/time-off/:id/approve', requirePermission('shifts.approve_timeoff'), wrap(async (req, res) => {
-    const svc = getServices(req);
-    const request = await svc.timeOffService.approveTimeOff(req.params.id, req.user.id, req.body.managerNote, await getBusinessProfileId(req));
-    res.json({ success: true, request });
+    // plannedShifts: how many shifts they still have in those days.
+    const answer = await workRequests.answerTimeOff(req.app, people.actOf(req), req.params.id, { approve: true, managerNote: req.body?.managerNote });
+    res.json({ success: true, ...answer });
 }));
 
 router.post('/time-off/:id/reject', requirePermission('shifts.approve_timeoff'), wrap(async (req, res) => {
-    const svc = getServices(req);
-    const request = await svc.timeOffService.rejectTimeOff(req.params.id, req.user.id, req.body.managerNote, await getBusinessProfileId(req));
+    const { request } = await workRequests.answerTimeOff(req.app, people.actOf(req), req.params.id, { approve: false, managerNote: req.body?.managerNote });
     res.json({ success: true, request });
 }));
 
@@ -826,7 +834,7 @@ router.get('/payroll', requirePermission('payroll.view'), wrap(async (req, res) 
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const records = await svc.payrollService.getPayrollRecords(bpId, req.query);
-    res.json({ success: true, records });
+    res.json({ success: true, records: await cediPay.payrollRows(svc.prisma, records) });
 }));
 
 router.post('/payroll/process', requirePermission('payroll.process'), wrap(async (req, res) => {
@@ -835,10 +843,11 @@ router.post('/payroll/process', requirePermission('payroll.process'), wrap(async
     const { period, employeeId } = req.body;
     if (employeeId) {
         const result = await svc.payrollService.processEmployeePayroll({ businessProfileId: bpId, employeeId, period });
-        res.json({ success: true, result });
+        res.json({ success: true, result: (await cediPay.payrollRows(svc.prisma, [result]))[0] });
     } else {
         const results = await svc.payrollService.processAllPayroll(bpId, period);
-        res.json({ success: true, results });
+        const rows = new Map((await cediPay.payrollRows(svc.prisma, results.flatMap((r) => r.payroll || []))).map((row) => [row.id, row]));
+        res.json({ success: true, results: results.map((r) => (r.payroll ? { ...r, payroll: rows.get(r.payroll.id) } : r)) });
     }
     const { logBusinessAudit } = require('../utils/businessAudit');
     await logBusinessAudit(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'PAYROLL_PROCESSED', targetType: 'Payroll', targetId: null, metadata: { period }, ipAddress: req.ip });
@@ -988,7 +997,8 @@ router.get('/ledger/dashboard', requirePermission('finance.view'), wrap(async (r
 // HOTEL OPS
 // ═══════════════════════════════════════════════════════════════════════════
 
-router.get('/hotel/rooms', requirePermission('hotel.rooms.view'), wrap(async (req, res) => {
+// Whoever sets the prices needs to see the rooms they are for.
+router.get('/hotel/rooms', requirePermission(['hotel.rooms.view', 'hotel.front_desk.manage', 'hotel.rates.manage']), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const rooms = await svc.hotelOpsService.getRooms(bpId, req.query);
@@ -1009,11 +1019,22 @@ router.patch('/hotel/rooms/:id/status', requirePermission('hotel.rooms.manage'),
     res.json({ success: true, room });
 }));
 
-router.get('/hotel/room-rack', requirePermission('hotel.rooms.view'), wrap(async (req, res) => {
+// A room the hotel no longer lets, and bringing it back (services/hotelRooms.js).
+router.post('/hotel/rooms/:id/retire', requirePermission('hotel.rooms.manage'), wrap(async (req, res) => {
+    const room = await getServices(req).hotelOpsService.retireRoom(req.params.id, await getBusinessProfileId(req));
+    res.json({ success: true, room });
+}));
+
+router.post('/hotel/rooms/:id/bring-back', requirePermission('hotel.rooms.manage'), wrap(async (req, res) => {
+    const room = await getServices(req).hotelOpsService.bringBackRoom(req.params.id, await getBusinessProfileId(req));
+    res.json({ success: true, room });
+}));
+
+// ?date&days: with days over 1, a week view (each room's stays and closed days).
+router.get('/hotel/room-rack', requirePermission(['hotel.rooms.view', 'hotel.front_desk.manage']), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const date = req.query.date || new Date().toISOString().split('T')[0];
-    const rack = await svc.hotelOpsService.getRoomRack(bpId, date);
+    const rack = await svc.hotelOpsService.getRoomRack(bpId, req.query.date, req.query.days);
     res.json({ success: true, rack });
 }));
 
@@ -1043,7 +1064,7 @@ router.post('/hotel/housekeeping/:id/complete', requirePermission('hotel.houseke
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const task = await hotelStaff.completeTask(svc.prisma, {
-        taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, notes: req.body?.notes, photoProofUrl: req.body?.photoProofUrl,
+        taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, notes: req.body?.notes, photoProofUrl: req.body?.photoProofUrl, app: req.app,
     });
     res.json({ success: true, task });
 }));
@@ -1072,9 +1093,31 @@ router.get('/hotel/front-desk', requirePermission(['hotel.front_desk.manage', 'h
 router.get('/hotel/rate-calendar', requirePermission('hotel.rates.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const days = parseInt(req.query.days) || 14;
-    const data = await svc.hotelOpsService.getRateCalendar(bpId, days);
+    const { days, from, roomId } = req.query;
+    const data = await svc.hotelOpsService.getRateCalendar(bpId, { days, from, roomId });
     res.json({ data });
+}));
+
+// One price for a run of nights or a set of them, all or none (services/hotelRates.js).
+router.put('/hotel/rates', requirePermission('hotel.rates.manage'), wrap(async (req, res) => {
+    const data = await hotelRates.setNightPrices(getPrisma(req), await getBusinessProfileId(req), req.body || {});
+    res.json({ success: true, data });
+}));
+
+// The usual price of a night, a weekend night or a day, for one room, one type or every room.
+router.put('/hotel/room-price', requirePermission('hotel.rates.manage'), wrap(async (req, res) => {
+    const data = await hotelRates.setRoomPrice(getPrisma(req), await getBusinessProfileId(req), req.body || {});
+    res.json({ success: true, data });
+}));
+
+// The hotel's own choices: whether it has a weekend price and for which nights,
+// whether it sells rooms for the day, and its check-in and check-out times.
+router.get('/hotel/settings', requirePermission(['hotel.rates.manage', 'settings.manage', 'hotel.front_desk.manage']), wrap(async (req, res) => {
+    res.json({ success: true, settings: await hotelRates.getSettings(getPrisma(req), await getBusinessProfileId(req)) });
+}));
+
+router.put('/hotel/settings', requirePermission(['hotel.rates.manage', 'settings.manage']), wrap(async (req, res) => {
+    res.json({ success: true, settings: await hotelRates.setSettings(getPrisma(req), await getBusinessProfileId(req), req.body || {}) });
 }));
 
 router.post('/hotel/rate-calendar', requirePermission('hotel.rates.manage'), wrap(async (req, res) => {
@@ -1126,8 +1169,8 @@ router.post('/hotel/rooms/bulk', requirePermission('hotel.rooms.manage'), wrap(a
 router.post('/hotel/front-desk/walk-in', requirePermission('hotel.front_desk.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const reservation = await svc.hotelOpsService.createWalkIn(bpId, req.body);
-    res.json({ data: reservation });
+    const reservation = await svc.hotelOpsService.createWalkIn(bpId, req.body || {}, { actorId: req.user.id });
+    res.json({ data: { ...reservation, ...require('../services/reservationView').stayKind(reservation) } });
 }));
 
 // ── Hotel: Room Move ──────────────────────────────────────────────────────────
@@ -1272,8 +1315,13 @@ const kitchenRouting = require('../services/businessOS/kitchenRoutingService');
 
 router.get('/restaurant/kitchen/settings', requirePermission(['restaurant.kitchen.view', 'restaurant.dinein.manage', 'settings.manage']), wrap(async (req, res) => {
     const bpId = await getBusinessProfileId(req);
-    const settings = await kitchenRouting.getSettings(getPrisma(req), bpId, { locationId: req.query.locationId });
-    res.json({ success: true, settings });
+    const prisma = getPrisma(req);
+    const settings = await kitchenRouting.getSettings(prisma, bpId, { locationId: req.query.locationId });
+    // The branches by name, so a cook's phone can keep to its own kitchen.
+    const branches = await prisma.businessLocation.findMany({
+        where: { businessProfileId: bpId, isActive: true }, select: { id: true, label: true }, orderBy: { label: 'asc' },
+    });
+    res.json({ success: true, settings, branches });
 }));
 
 router.put('/restaurant/kitchen/settings', requirePermission('settings.manage'), wrap(async (req, res) => {
@@ -1384,104 +1432,35 @@ router.get('/restaurant/tables', requirePermission('restaurant.tables.manage'), 
     res.json({ success: true, tables });
 }));
 
-// PATCH /api/business-os/restaurant/tables/:id/status — update table status
-// Updates the active DineInTab status on the BusinessTable, or creates one if needed.
+// PATCH /api/business-os/restaurant/tables/:id/status { status } — see
+// services/tableState.js. A bill with something to pay is never ended here
+// (409 BILL_NOT_PAID, with tabId and amountGhs).
 router.patch('/restaurant/tables/:id/status', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { status } = req.body;
-    const validStatuses = ['OPEN', 'SEATED', 'ORDERED', 'EATING', 'BILLING', 'CLEANING'];
-    if (!validStatuses.includes(status)) {
-        return res.status(400).json({ success: false, message: 'Invalid status. Must be one of: ' + validStatuses.join(', ') });
-    }
-
-    // Verify table belongs to this business
-    const table = await prisma.businessTable.findUnique({
-        where: { id: req.params.id },
-        include: { location: { select: { businessProfileId: true } } },
-    });
-    if (!table || table.location.businessProfileId !== bpId) {
-        return res.status(404).json({ success: false, message: 'Table not found' });
-    }
-
-    // r36/P1 — ONE AUTHORITATIVE TRANSACTION. The legacy read-modify-write
-    // (find active tab → update/create) had no transaction and no convergence
-    // rule: two concurrent PATCHes both saw "no active tab" and created two
-    // tabs on one table, and a racing close could interleave with an update.
-    // Now every status change is serialized per table by a row lock on
-    // BusinessTable, the active-tab lookup happens INSIDE the transaction,
-    // and the partial unique index (one non-CLOSED tab per table) is the
-    // database backstop: the losing creator converges on the winner's tab.
-    const finalStatus = await prisma.$transaction(async (tx) => {
-        await tx.$queryRawUnsafe('SELECT "id" FROM "BusinessTable" WHERE "id" = $1 FOR UPDATE', table.id);
-
-        const activeTab = await tx.dineInTab.findFirst({
-            where: { tableId: table.id, status: { not: 'CLOSED' } },
-            orderBy: { openedAt: 'desc' },
+    const businessProfileId = await getBusinessProfileId(req);
+    try {
+        const table = await require('../services/tableState').setTableStatus(getPrisma(req), {
+            businessProfileId, tableId: req.params.id, status: req.body?.status,
+            actor: { id: req.user?.id, name: req.user?.username, ip: req.ip },
         });
-
-        if (status === 'OPEN') {
-            // Going back to OPEN: close any active tab exactly once (idempotent
-            // for a racing duplicate — the second close finds no active tab).
-            if (activeTab) {
-                const closed = await tx.dineInTab.updateMany({
-                    where: { id: activeTab.id, status: { not: 'CLOSED' } },
-                    data: { status: 'CLOSED', closedAt: new Date() },
-                });
-                if (closed.count !== 1) throw new Error('Tab close lost the race — retry.');
-            }
-            return 'OPEN';
-        }
-        if (activeTab) {
-            await tx.dineInTab.update({ where: { id: activeTab.id }, data: { status } });
-            return status;
-        }
-        // No active tab — create one with this status. It belongs to no
-        // customer account (it used to borrow a shared "guest-walkin" user,
-        // which only worked if that account existed and gave that account every
-        // walk-in's tab), is labelled with the table, and is in cedis like every
-        // walk-in tab. NOTE: this route stores the TABLE's state (SEATED,
-        // ORDERED, ...) in the tab's status, and only an OPEN tab takes lines
-        // or a cash close; a tab created here cannot be served until that is
-        // separated. Open a serviceable walk-in tab with POST /api/dine-in/tabs.
-        try {
-            await tx.dineInTab.create({
-                data: {
-                    businessProfileId: bpId,
-                    locationId: table.locationId,
-                    tableId: table.id,
-                    customerId: null,
-                    guestLabel: (String(table.label || '').trim() || 'Walk-in').slice(0, 100),
-                    currency: 'GHS',
-                    status,
-                },
-            });
-        } catch (e) {
-            if (e?.code !== 'P2002') throw e;
-            // Lost the create race to a concurrent writer that just opened a
-            // tab: converge on THEIR tab instead of forcing a second one.
-            const winner = await tx.dineInTab.findFirst({
-                where: { tableId: table.id, status: { not: 'CLOSED' } },
-                orderBy: { openedAt: 'desc' },
-            });
-            if (!winner) throw e;
-            await tx.dineInTab.update({ where: { id: winner.id }, data: { status } });
-        }
-        return status;
-    });
-
-    res.json({ success: true, tableId: table.id, status: finalStatus });
+        res.json({ success: true, ...table });
+    } catch (err) {
+        if (!err.httpStatus) throw err;
+        res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message, ...(err.tabId ? { tabId: err.tabId, amountGhs: err.amountGhs } : {}) });
+    }
 }));
 
 // Menu Engineering (86'd items)
-router.get('/restaurant/86ed-items', requirePermission('restaurant.menu.view'), wrap(async (req, res) => {
+router.get('/restaurant/86ed-items', requirePermission(['restaurant.menu.view', 'retail.view', 'retail.manage']), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const items = await svc.restaurantOpsService.get86edItems(bpId);
     res.json({ success: true, items });
 }));
 
-router.post('/restaurant/toggle-86', requirePermission('restaurant.menu.manage'), wrap(async (req, res) => {
+// { productId, is86ed, until? }: until 'TODAY' brings it back by itself the
+// next day; without it, it stays out until somebody puts it back. Shops use the
+// same switch.
+router.post('/restaurant/toggle-86', requirePermission(['restaurant.menu.manage', 'retail.manage']), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const product = await svc.restaurantOpsService.toggleItem86({ ...req.body, businessProfileId: bpId });
@@ -1494,10 +1473,9 @@ router.post('/restaurant/toggle-86', requirePermission('restaurant.menu.manage')
 router.get('/restaurant/waitlist', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    const entries = await prisma.restaurantWaitlistEntry.findMany({
-        where: { businessProfileId: bpId, status: req.query.status || 'WAITING' },
-        orderBy: { createdAt: 'asc' },
-        include: { table: { select: { label: true, id: true } } },
+    // Everyone still to be seated, called or not; ?status= for one kind.
+    const entries = await require('../services/tableBookingService').listWaitlist(prisma, {
+        businessProfileId: bpId, status: req.query.status, locationId: req.query.locationId ? String(req.query.locationId) : null,
     });
     res.json({ success: true, data: entries });
 }));
@@ -1532,32 +1510,32 @@ router.post('/restaurant/waitlist', requirePermission('restaurant.tables.manage'
 router.patch('/restaurant/waitlist/:id', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    const { status, tableId } = req.body;
-    const WAITLIST_STATUSES = ['WAITING', 'NOTIFIED', 'SEATED', 'LEFT', 'CANCELLED'];
-    if (status && !WAITLIST_STATUSES.includes(status)) {
-        return res.status(400).json({ success: false, message: 'Invalid waitlist status' });
+    const waitlist = require('../services/tableBookingService');
+    try {
+        // NOTIFIED tells the guest that their table is ready. `guestTold` is
+        // false when the party has no Azaman account: staff call them.
+        const { entry, call } = await waitlist.moveWaitlist(prisma, { businessProfileId: bpId, id: req.params.id, status: req.body?.status, tableId: req.body?.tableId });
+        const guestTold = call ? await waitlist.tellTableReady(req.app, entry) : null;
+        res.json({ success: true, ...(guestTold === null ? {} : { guestTold }) });
+    } catch (err) {
+        if (!err.statusCode) throw err;
+        res.status(err.statusCode).json({ success: false, code: err.code, message: err.message });
     }
-    // Seating may only reference a table of the SAME business.
-    if (tableId) {
-        const table = await prisma.businessTable.findFirst({
-            where: { id: tableId, location: { businessProfileId: bpId } },
-            select: { id: true },
-        });
-        if (!table) return res.status(404).json({ success: false, message: 'Table not found' });
-    }
-    const updateData = {};
-    if (status) updateData.status = status;
-    if (tableId) updateData.tableId = tableId;
-    if (status === 'SEATED') updateData.seatedAt = new Date();
-    if (status === 'NOTIFIED') updateData.notifiedAt = new Date();
+}));
 
-    // Tenant-scoped mutation: the entry resolves by { id, businessProfileId }.
-    const entry = await prisma.restaurantWaitlistEntry.updateMany({
-        where: { id: req.params.id, businessProfileId: bpId },
-        data: updateData,
-    });
-    if (!entry.count) return res.status(404).json({ success: false, message: 'Entry not found' });
-    res.json({ success: true });
+// POST /api/business-os/restaurant/waitlist/:id/seat { tableId } — open the
+// table for a waiting party and take them off the list. Answers { tabId }.
+router.post('/restaurant/waitlist/:id/seat', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
+    const businessProfileId = await getBusinessProfileId(req);
+    try {
+        const { tabId } = await require('../services/tableBookingService').seatWaiting(getPrisma(req), {
+            businessProfileId, id: req.params.id, tableId: req.body?.tableId, io: req.app.get('socketio') || req.app.get('io'),
+        });
+        res.json({ success: true, tabId });
+    } catch (err) {
+        if (!err.statusCode) throw err;
+        res.status(err.statusCode).json({ success: false, code: err.code, message: err.message });
+    }
 }));
 
 // DELETE /api/business-os/restaurant/waitlist/:id — remove from waitlist
@@ -1688,13 +1666,6 @@ router.get('/transit/drivers', requirePermission('transit.drivers.manage'), wrap
     res.json({ success: true, roster });
 }));
 
-router.post('/transit/drivers/assign', requirePermission('transit.drivers.manage'), wrap(async (req, res) => {
-    const svc = getServices(req);
-    const bpId = await getBusinessProfileId(req);
-    const assignment = await svc.transitOpsService.assignDriver({ ...req.body, businessProfileId: bpId });
-    res.status(201).json({ success: true, assignment });
-}));
-
 router.patch('/transit/drivers/:id/status', requirePermission('transit.drivers.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
@@ -1728,13 +1699,6 @@ router.put('/transit/vehicles/:id/seat-map', requirePermission('transit.fleet.ma
     res.json({ success: true, seatMap });
 }));
 
-router.post('/transit/fleet', requirePermission('transit.fleet.manage'), wrap(async (req, res) => {
-    const svc = getServices(req);
-    const bpId = await getBusinessProfileId(req);
-    const vehicle = await svc.transitOpsService.createVehicle({ ...req.body, businessProfileId: bpId });
-    res.status(201).json({ success: true, vehicle });
-}));
-
 router.get('/transit/fleet/maintenance', requirePermission('transit.maintenance.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
@@ -1750,6 +1714,7 @@ router.post('/transit/fleet/maintenance', requirePermission('transit.maintenance
 }));
 
 require('./repairReceiptRoutes')(router, requirePermission, getBusinessProfileId, getPrisma);
+require('./businessOSRideRoutes')(router, requirePermission, getBusinessProfileId, getPrisma);
 const repairJournal = require('../services/businessOS/repairJournal');
 const journalRoute = (write) => wrap(async (req, res) => {
     if (isAdminLookingIn(req)) return res.status(403).json({ success: false, message: 'Use a workplace account.' });
@@ -1858,110 +1823,6 @@ router.get('/feedback/by/:employeeId', requirePermission('feedback.view'), wrap(
 
 // ── TRANSIT: CARGO MANAGEMENT ─────────────────────────────────────────────────
 
-// GET /api/business-os/transit/cargo — list cargo for a trip
-router.get('/transit/cargo', requirePermission('transit.cargo.view'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { tripId, status } = req.query;
-    const where = { businessProfileId: bpId };
-    if (tripId) where.transitTripId = tripId;
-    if (status) where.status = status;
-    const parcels = await prisma.cargoParcel.findMany({
-        where,
-        include: {
-            transitTrip: { select: { origin: true, destination: true, departureAt: true, routeName: true } },
-        },
-        orderBy: { createdAt: 'desc' },
-    });
-    res.json({ success: true, parcels });
-}));
-
-// POST /api/business-os/transit/cargo — create cargo parcel
-router.post('/transit/cargo', requirePermission('transit.cargo.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const {
-        transitTripId, senderName, senderPhone, receiverName, receiverPhone,
-        receiverAddress, description, weightKg, priceUsdc, priceGhs, fragile, notes,
-    } = req.body;
-    // Cedi first: a parcel's price is entered in cedis (priceGhs). priceUsdc is
-    // the legacy figure and is only stored when sent; nothing is converted.
-    const { parseCediAmount, isSent } = require('../services/cediAmount');
-    let parcelPriceGhs = null;
-    if (isSent(priceGhs)) {
-        try {
-            parcelPriceGhs = parseCediAmount(priceGhs, 'The parcel price', { allowZero: true });
-        } catch (e) {
-            return res.status(400).json({ success: false, code: e.code, message: e.message });
-        }
-    }
-    const legacyUsdc = isSent(priceUsdc) ? parseFloat(priceUsdc) : null;
-    if (legacyUsdc !== null && !Number.isFinite(legacyUsdc)) {
-        return res.status(400).json({ success: false, message: 'priceUsdc must be a number' });
-    }
-    if (parcelPriceGhs === null && legacyUsdc === null) {
-        return res.status(400).json({ success: false, code: 'CEDI_AMOUNT_INVALID', message: 'The parcel price is required, in cedis.' });
-    }
-    const trip = await prisma.transitTrip.findFirst({
-        where: { id: transitTripId, businessProfileId: bpId },
-    });
-    if (!trip) return res.status(404).json({ success: false, message: 'Trip not found' });
-    const parcel = await prisma.cargoParcel.create({
-        data: {
-            transitTripId, businessProfileId: bpId,
-            senderName, senderPhone, receiverName, receiverPhone,
-            receiverAddress, description,
-            weightKg: parseFloat(weightKg), priceUsdc: legacyUsdc, priceGhs: parcelPriceGhs,
-            fragile: fragile === true || fragile === 'true', notes,
-        },
-    });
-    res.json({ success: true, parcel });
-}));
-
-// PATCH /api/business-os/transit/cargo/:id — set the parcel's price in cedis
-// (also clears the dash on a parcel entered before cedi prices).
-router.patch('/transit/cargo/:id', requirePermission('transit.cargo.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { parseCediAmount, isSent } = require('../services/cediAmount');
-    if (!isSent(req.body.priceGhs)) {
-        return res.status(400).json({ success: false, code: 'CEDI_AMOUNT_INVALID', message: 'priceGhs is required.' });
-    }
-    let priceGhs;
-    try {
-        priceGhs = parseCediAmount(req.body.priceGhs, 'The parcel price', { allowZero: true });
-    } catch (e) {
-        return res.status(400).json({ success: false, code: e.code, message: e.message });
-    }
-    const result = await prisma.cargoParcel.updateMany({
-        where: { id: req.params.id, businessProfileId: bpId },
-        data: { priceGhs },
-    });
-    if (!result.count) return res.status(404).json({ success: false, message: 'Parcel not found' });
-    const parcel = await prisma.cargoParcel.findFirst({ where: { id: req.params.id, businessProfileId: bpId } });
-    res.json({ success: true, parcel });
-}));
-
-// PATCH /api/business-os/transit/cargo/:id/status — update cargo status
-router.patch('/transit/cargo/:id/status', requirePermission('transit.cargo.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { status } = req.body;
-    const validStatuses = ['PENDING', 'LOADED', 'IN_TRANSIT', 'DELIVERED', 'RETURNED', 'LOST'];
-    if (!validStatuses.includes(status)) {
-        return res.status(400).json({ success: false, message: 'Invalid status' });
-    }
-    const updateData = { status };
-    if (status === 'LOADED') updateData.loadedAt = new Date();
-    if (status === 'DELIVERED') updateData.deliveredAt = new Date();
-    const result = await prisma.cargoParcel.updateMany({
-        where: { id: req.params.id, businessProfileId: bpId },
-        data: updateData,
-    });
-    if (!result.count) return res.status(404).json({ success: false, message: 'Parcel not found' });
-    res.json({ success: true });
-}));
-
 // DELETE /api/business-os/transit/cargo/:id — remove cargo parcel
 router.delete('/transit/cargo/:id', requirePermission('transit.cargo.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
@@ -2027,6 +1888,7 @@ router.post('/transit/irops/reassign', requirePermission('transit.trips.manage')
             tripId: result.newTrip.id,
             title: 'Your coach has changed',
             action: 'TRANSIT_TRIP_REASSIGNED',
+            notify: req.app.get('notificationService') || null,
             extra: { fromTripId: sourceTripId, newTripId: result.newTrip.id, departureAt: result.newTrip.departureAt, ...(reason ? { reason: String(reason).slice(0, 200) } : {}) },
             bodyFor: (b) => require('../services/transitPassengerNotice').reassignedBody(b, {
                 trip: result.newTrip, plate, when, moved: seatMoves.get(b.id),
@@ -2035,6 +1897,9 @@ router.post('/transit/irops/reassign', requirePermission('transit.trips.manage')
     } catch (err) {
         logger.warn({ err: err.message, newTripId: result.newTrip.id }, '[irops/reassign] passenger notice failed');
     }
+    const crewTold = await require('../services/businessOS/crewService').tellCrewOf(req.app, {
+        businessProfileId: bpId, tripId: result.newTrip.id, kind: 'VEHICLE', except: req.user.id,
+    });
     res.json({
         success: true,
         passengersTold: told ? told.told : null,
@@ -2043,6 +1908,7 @@ router.post('/transit/irops/reassign', requirePermission('transit.trips.manage')
         passengersNotReached: told ? (told.notReached || 0) : null,
         message: `Reassigned ${result.passengerCount} passengers and ${result.cargoCount} cargo items to replacement vehicle`,
         newTripId: result.newTrip.id,
+        crewCount: result.crewCount, crewTold,
         passengerCount: result.passengerCount, cargoCount: result.cargoCount,
         // Passengers who now sit somewhere else, so the operator can tell them.
         seatChanges: result.seatChanges,
@@ -2068,46 +1934,6 @@ router.get('/transit/routes', requirePermission('transit.trips.view'), wrap(asyn
     res.json({ success: true, templates });
 }));
 
-// POST /api/business-os/transit/routes — create route template
-router.post('/transit/routes', requirePermission('transit.trips.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    // Cedi first: a route's fare is entered in cedis (typicalFareGhs).
-    let typicalFareGhs = null;
-    if (req.body.typicalFareGhs != null && req.body.typicalFareGhs !== '') {
-        try {
-            typicalFareGhs = require('../services/transitFares').parseFareGhs(req.body.typicalFareGhs, 'The route fare');
-        } catch (e) {
-            return res.status(400).json({ success: false, code: e.code, message: e.message });
-        }
-    }
-    // The vehicle must be this business's own: the answer carries its plate and
-    // driver, and the route's trips would run on it.
-    if (req.body.vehicleId) {
-        const own = await prisma.transitVehicle.findFirst({
-            where: { id: String(req.body.vehicleId), businessProfileId: bpId }, select: { id: true },
-        });
-        if (!own) return res.status(404).json({ success: false, code: 'VEHICLE_NOT_FOUND', message: 'That vehicle is not in your fleet.' });
-    }
-    const tpl = await prisma.transitRouteTemplate.create({
-        data: {
-            businessProfileId: bpId,
-            name: req.body.name,
-            origin: req.body.origin,
-            destination: req.body.destination,
-            typicalFareUsdc: req.body.typicalFareUsdc || 0,
-            typicalFareGhs,
-            typicalDurationMins: req.body.typicalDurationMins || null,
-            vehicleId: req.body.vehicleId || null,
-            defaultDepartureTimes: req.body.defaultDepartureTimes || null,
-            notes: req.body.notes || null,
-            isActive: true,
-        },
-        include: { vehicle: true },
-    });
-    res.status(201).json({ success: true, template: tpl });
-}));
-
 // DELETE /api/business-os/transit/routes/:id — delete route template
 router.delete('/transit/routes/:id', requirePermission('transit.trips.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
@@ -2118,72 +1944,6 @@ router.delete('/transit/routes/:id', requirePermission('transit.trips.manage'), 
     if (!tpl) return res.status(404).json({ success: false, message: 'Route template not found' });
     await prisma.transitRouteTemplate.delete({ where: { id: req.params.id } });
     res.json({ success: true });
-}));
-
-// POST /api/business-os/transit/routes/generate-trips — generate trips from template
-router.post('/transit/routes/generate-trips', requirePermission('transit.trips.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { templateId, startDate, daysAhead } = req.body;
-    if (!templateId || !startDate) {
-        return res.status(400).json({ success: false, message: 'templateId and startDate are required' });
-    }
-    const tpl = await prisma.transitRouteTemplate.findFirst({
-        where: { id: templateId, businessProfileId: bpId },
-    });
-    if (!tpl) return res.status(404).json({ success: false, message: 'Route template not found' });
-    // A trip needs a coach: a template without one cannot make trips.
-    if (!tpl.vehicleId) {
-        return res.status(409).json({ success: false, code: 'TEMPLATE_NO_VEHICLE', message: 'Pick a vehicle for this route first, then make its trips.' });
-    }
-    if (tpl.typicalFareGhs == null && !(Number(tpl.typicalFareUsdc) > 0)) {
-        return res.status(409).json({ success: false, code: 'TEMPLATE_NO_FARE', message: 'Set this route fare in cedis first, then make its trips.' });
-    }
-    // Days are Ghana days (UTC all year): times are HH:MM in Accra.
-    const start = /^\d{4}-\d{2}-\d{2}$/.test(String(startDate)) ? new Date(`${startDate}T00:00:00.000Z`) : new Date(startDate);
-    if (Number.isNaN(start.getTime())) return res.status(400).json({ success: false, code: 'DATE_INVALID', message: 'startDate is not a valid day.' });
-    const days = Math.min(Math.max(parseInt(daysAhead, 10) || 30, 1), 90);
-    const departureTimes = (Array.isArray(tpl.defaultDepartureTimes) && tpl.defaultDepartureTimes.length)
-        ? tpl.defaultDepartureTimes : ['07:00'];
-    // Seats from the coach's seat map (real seats only), as for a single trip.
-    // Only this business's own vehicle: a route saved before that was checked
-    // may still name somebody else's.
-    const vehicle = await prisma.transitVehicle.findFirst({ where: { id: tpl.vehicleId, businessProfileId: bpId }, include: { seatMap: true } });
-    if (!vehicle) {
-        return res.status(409).json({ success: false, code: 'TEMPLATE_NO_VEHICLE', message: 'Pick a vehicle for this route first, then make its trips.' });
-    }
-    const seatsPerTrip = vehicle && vehicle.seatMap
-        ? require('../services/transitSeatLayout').bookableSeats(vehicle.seatMap.layout).length
-        : (vehicle ? vehicle.capacity : 0);
-    const created = [];
-    let skipped = 0;
-    const now = Date.now();
-    for (let d = 0; d < days; d++) {
-        for (const timeStr of departureTimes) {
-            const m = /^(\d{1,2}):(\d{2})$/.exec(String(timeStr));
-            if (!m) { skipped++; continue; }
-            const departureAt = new Date(start.getTime() + d * 86400000 + (Number(m[1]) * 60 + Number(m[2])) * 60000);
-            // A departure that has passed, or one the coach already makes, is skipped.
-            if (departureAt.getTime() <= now) { skipped++; continue; }
-            const exists = await prisma.transitTrip.findFirst({
-                where: { vehicleId: tpl.vehicleId, departureAt, status: { not: 'CANCELLED' } }, select: { id: true },
-            });
-            if (exists) { skipped++; continue; }
-            const arrivalAt = tpl.typicalDurationMins
-                ? new Date(departureAt.getTime() + tpl.typicalDurationMins * 60000) : null;
-            const trip = await prisma.transitTrip.create({
-                data: {
-                    businessProfileId: bpId, vehicleId: tpl.vehicleId,
-                    routeName: tpl.name, origin: tpl.origin, destination: tpl.destination,
-                    departureAt, arrivalAt, fareUsdc: tpl.typicalFareUsdc, fareGhs: tpl.typicalFareGhs,
-                    availableSeats: seatsPerTrip,
-                    status: 'SCHEDULED',
-                },
-            });
-            created.push(trip);
-        }
-    }
-    res.status(201).json({ success: true, count: created.length, skipped, trips: created });
 }));
 
 // POST /api/business-os/transit/trips/:id/status — the crew's taps
@@ -2497,6 +2257,8 @@ router.get('/transit/reservations', requirePermission(['transit.counter.sell', '
     const reservations = await require('../services/transitReservationService').listReservations(getPrisma(req), {
         businessProfileId: await getBusinessProfileId(req),
         tripId: typeof req.query.tripId === 'string' && req.query.tripId ? req.query.tripId : null,
+        // ?unpaid=true: also the seats kept to be paid later, with the time left.
+        kept: req.query.unpaid === 'true', viewerId: req.user.id,
     });
     res.json({ success: true, currency: 'GHS', reservations });
 }));
@@ -2596,7 +2358,9 @@ router.post('/transit/trips/:id/cancel', requirePermission('transit.trips.manage
     res.json({
         success: true,
         message: `Trip ${result.cancelled ? 'cancelled' : 'already cancelled'}.${result.summary.refunded ? ` ${result.summary.refunded} booking(s) refunded.` : ''}`
-            + `${result.summary.toGiveBack.payments ? ` You have to give back GH₵ ${result.summary.toGiveBack.amountGhs} that was paid to you directly.` : ''}`,
+            + `${result.summary.toGiveBack.payments ? ` You have to give back GH₵ ${result.summary.toGiveBack.amountGhs} that was paid to you directly.` : ''}`
+            + `${result.counterCash.tickets ? ` Give back cash for ${result.counterCash.tickets} ticket${result.counterCash.tickets === 1 ? '' : 's'}${result.counterCash.amountGhs ? `, GH₵ ${result.counterCash.amountGhs}` : ''}.` : ''}`
+            + `${result.parcels.length ? ` ${result.parcels.length} parcel${result.parcels.length === 1 ? '' : 's'} still on it: move ${result.parcels.length === 1 ? 'it' : 'them'} to another trip.` : ''}`,
         ...result,
     });
 }));
@@ -2607,30 +2371,13 @@ router.get('/transit/maintenance/overdue', requirePermission('transit.maintenanc
     const bpId = await getBusinessProfileId(req);
     const vehicles = await prisma.transitVehicle.findMany({
         where: { businessProfileId: bpId, isActive: true },
-        include: { maintenances: { where: { status: 'SCHEDULED' }, orderBy: { scheduledDate: 'asc' } } },
+        include: { maintenances: { where: { status: 'SCHEDULED', workshopBackAt: null }, orderBy: { scheduledDate: 'asc' } } },
     });
     const now = new Date();
     const overdue = vehicles.filter(v => v.maintenances.some(m => new Date(m.scheduledDate) < now))
         .map(v => ({ id: v.id, make: v.make, model: v.model, licensePlate: v.licensePlate,
             overdueSince: v.maintenances.find(m => new Date(m.scheduledDate) < now)?.scheduledDate }));
     res.json({ success: true, overdue });
-}));
-
-// PATCH /api/business-os/transit/cargo/:id/proof — attach proof of delivery
-router.patch('/transit/cargo/:id/proof', requirePermission('transit.cargo.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const cargo = await prisma.cargoParcel.findFirst({ where: { id: req.params.id, businessProfileId: bpId } });
-    if (!cargo) return res.status(404).json({ success: false, message: 'Cargo parcel not found' });
-    const updated = await prisma.cargoParcel.update({
-        where: { id: req.params.id },
-        data: {
-            proofOfDeliveryUrl: req.body.proofOfDeliveryUrl,
-            status: cargo.status === 'IN_TRANSIT' ? 'DELIVERED' : cargo.status,
-            deliveredAt: cargo.status === 'IN_TRANSIT' ? new Date() : cargo.deliveredAt,
-        },
-    });
-    res.json({ success: true, cargo: updated });
 }));
 
 
@@ -2950,6 +2697,7 @@ router.post('/restaurant/inventory/deduct/:orderId', requirePermission('restaura
 // GET /api/business-os/permission-templates — list all available templates + keys
 router.get('/permission-templates', wrap(async (req, res) => {
     const { PERMISSION_KEYS, ALL_KEYS, ROLE_TEMPLATES, EMPLOYEE_ROLE_TEMPLATES, ASSIGNABLE_EMPLOYEE_ROLES } = require('../config/permissionTemplates');
+    const words = require('../config/permissionWords');
     res.json({
         success: true,
         templates: ROLE_TEMPLATES,
@@ -2962,6 +2710,10 @@ router.get('/permission-templates', wrap(async (req, res) => {
         ),
         permissionKeys: PERMISSION_KEYS,
         allKeys: ALL_KEYS,
+        // The words people read (config/permissionWords.js).
+        staffRoles: words.rolesInWords(),
+        rights: words.rightsInWords(),
+        groups: words.GROUPS,
     });
 }));
 
@@ -3004,7 +2756,7 @@ router.post('/permission-templates', requirePermission('settings.manage'), wrap(
 router.get('/audit-log', requirePermission('audit.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    const { actorId, action, targetType, startDate, endDate, page = 1, limit = 50 } = req.query;
+    const { actorId, action, targetType, name, startDate, endDate, page = 1, limit = 50 } = req.query;
     const pageNum = Math.max(1, parseInt(page));
     const limitNum = Math.min(200, parseInt(limit) || 50);
     const skip = (pageNum - 1) * limitNum;
@@ -3022,6 +2774,14 @@ router.get('/audit-log', requirePermission('audit.view'), wrap(async (req, res) 
     if (actorId) where.AND.push({ actorId: Number(actorId) });
     if (action) where.AND.push({ action: { contains: action, mode: 'insensitive' } });
     if (targetType) where.AND.push({ targetType });
+    // Whom it was about, or who did it.
+    if (typeof name === 'string' && name.trim()) {
+        const text = name.trim().slice(0, 100);
+        where.AND.push({ OR: [
+            { metadata: { path: ['name'], string_contains: text, mode: 'insensitive' } },
+            { actorName: { contains: text, mode: 'insensitive' } },
+        ] });
+    }
 
     // Date range filter
     if (startDate || endDate) {
@@ -3043,7 +2803,7 @@ router.get('/audit-log', requirePermission('audit.view'), wrap(async (req, res) 
 
     res.json({
         success: true,
-        entries,
+        entries: entries.map((entry) => people.recordFor(entry, req.resolvedPermissions)),
         pagination: {
             page: pageNum,
             limit: limitNum,
@@ -3118,19 +2878,19 @@ router.post('/locations/:locationId/hours-exceptions', requirePermission('locati
         where: { id: req.params.locationId, businessProfileId: bpId },
     });
     if (!loc) return res.status(404).json({ success: false, message: 'Location not found.' });
-    const { date, isClosed, openTime, closeTime, note } = req.body;
-    if (!date) return res.status(400).json({ success: false, message: 'date is required.' });
+    let day;
+    try {
+        day = require('../services/openStateService').cleanSpecialDay(req.body || {});
+    } catch (err) {
+        if (err.code !== 'HOURS_NOT_CLEAR') throw err;
+        return res.status(400).json({ success: false, code: err.code, message: err.message });
+    }
+    const { date, ...hours } = day;
+    const note = typeof req.body.note === 'string' && req.body.note.trim() ? req.body.note.trim().slice(0, 200) : null;
     const exception = await prisma.businessLocationHoursException.upsert({
-        where: { locationId_date: { locationId: req.params.locationId, date: new Date(date) } },
-        update: { isClosed: !!isClosed, openTime, closeTime, note },
-        create: {
-            locationId: req.params.locationId,
-            date: new Date(date),
-            isClosed: !!isClosed,
-            openTime,
-            closeTime,
-            note,
-        },
+        where: { locationId_date: { locationId: loc.id, date } },
+        update: { ...hours, note },
+        create: { locationId: loc.id, date, ...hours, note },
     });
     res.json({ success: true, exception });
 }));
@@ -3396,97 +3156,35 @@ router.patch('/overbooking', requirePermission('settings.manage'), wrap(async (r
     res.json({ success: true, allowOverbooking: bp.allowOverbooking });
 }));
 
-// ── Reservation Reschedule/Negotiation ──────────────────────────────────────
+// ── Requests that wait, and other dates (services/reservationWaiting, reservationOffers) ──
 
-// POST /api/business-os/reservations/:id/propose-reschedule — owner proposes new time
-router.post('/reservations/:id/propose-reschedule', requirePermission('reservations.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { proposedStartDatetime, proposedEndDatetime, message } = req.body;
-    if (!proposedStartDatetime) {
-        return res.status(400).json({ success: false, message: 'proposedStartDatetime is required.' });
-    }
-    const reservation = await prisma.reservation.findFirst({
-        where: { id: req.params.id, businessProfileId: bpId },
-    });
-    if (!reservation) return res.status(404).json({ success: false, message: 'Reservation not found.' });
-    if (reservation.status !== 'PENDING' && reservation.status !== 'CONFIRMED') {
-        return res.status(400).json({ success: false, message: 'Can only reschedule PENDING or CONFIRMED reservations.' });
-    }
-    // A booking paid in Azaman keeps its dates: its price, its escrow's expiry
-    // and its no-show timing were fixed for them. Checked under the row lock.
-    const { assertDatesMovableTx } = require('../services/stayPaymentService');
-    let updated;
-    try {
-        updated = await prisma.$transaction(async (tx) => {
-            await assertDatesMovableTx(tx, reservation.id);
-            return tx.reservation.update({
-                where: { id: reservation.id },
-                data: {
-                    proposedStartDatetime: new Date(proposedStartDatetime),
-                    proposedEndDatetime: proposedEndDatetime ? new Date(proposedEndDatetime) : null,
-                    counterProposeMessage: message || null,
-                    counterProposedAt: new Date(),
-                },
-            });
-        });
-    } catch (err) {
-        if (err && err.code === 'PAID_DATES_FIXED') return res.status(409).json({ success: false, code: err.code, message: err.message });
-        throw err;
-    }
-    res.json({ success: true, reservation: updated });
+// GET /api/business-os/reservations/waiting — every request still waiting for
+// an answer, for any date, soonest deadline first.
+router.get('/reservations/waiting', requirePermission(['reservations.view', 'reservations.manage', 'hotel.front_desk.manage']), wrap(async (req, res) => {
+    res.json({ success: true, ...await waitingFor(getPrisma(req), { businessProfileId: await getBusinessProfileId(req) }) });
 }));
 
-// POST /api/business-os/reservations/:id/respond-reschedule — owner responds to customer's reschedule request
-router.post('/reservations/:id/respond-reschedule', requirePermission('reservations.manage'), wrap(async (req, res) => {
+// POST /api/business-os/reservations/:id/propose-reschedule — the business offers other dates
+router.post('/reservations/:id/propose-reschedule', requirePermission(['reservations.manage', 'hotel.front_desk.manage']), wrap(async (req, res) => {
     const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { accept } = req.body;
-    const reservation = await prisma.reservation.findFirst({
-        where: { id: req.params.id, businessProfileId: bpId },
+    const { proposedStartDatetime, proposedEndDatetime, message } = req.body || {};
+    const reservation = await reservationOffers.offer(prisma, {
+        reservationId: req.params.id, businessProfileId: await getBusinessProfileId(req), actorId: req.user.id,
+        start: proposedStartDatetime, end: proposedEndDatetime, message,
     });
-    if (!reservation) return res.status(404).json({ success: false, message: 'Reservation not found.' });
-    if (!reservation.proposedStartDatetime) {
-        return res.status(400).json({ success: false, message: 'No pending reschedule proposal.' });
-    }
-    if (accept) {
-        // Apply the proposed times. A booking paid in Azaman keeps its dates
-        // (PAID_DATES_FIXED), checked under the reservation's row lock.
-        const { assertDatesMovableTx } = require('../services/stayPaymentService');
-        let updated;
-        try {
-            updated = await prisma.$transaction(async (tx) => {
-                await assertDatesMovableTx(tx, reservation.id);
-                return tx.reservation.update({
-                    where: { id: reservation.id },
-                    data: {
-                        startDatetime: reservation.proposedStartDatetime,
-                        endDatetime: reservation.proposedEndDatetime || reservation.endDatetime,
-                        proposedStartDatetime: null,
-                        proposedEndDatetime: null,
-                        counterProposeMessage: null,
-                        counterProposedAt: null,
-                    },
-                });
-            });
-        } catch (err) {
-            if (err && err.code === 'PAID_DATES_FIXED') return res.status(409).json({ success: false, code: err.code, message: err.message });
-            throw err;
-        }
-        res.json({ success: true, reservation: updated, action: 'accepted' });
-    } else {
-        // Reject the proposal
-        const updated = await prisma.reservation.update({
-            where: { id: req.params.id },
-            data: {
-                proposedStartDatetime: null,
-                proposedEndDatetime: null,
-                counterProposeMessage: null,
-                counterProposedAt: null,
-            },
-        });
-        res.json({ success: true, reservation: updated, action: 'rejected' });
-    }
+    await require('../controllers/reservationController').tellOtherDates(req, prisma, reservation);
+    res.json({ success: true, reservation });
+}));
+
+// POST /api/business-os/reservations/:id/respond-reschedule { accept: false } —
+// the business takes its offer back. Saying yes is the guest's.
+router.post('/reservations/:id/respond-reschedule', requirePermission(['reservations.manage', 'hotel.front_desk.manage']), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const where = { reservationId: req.params.id, businessProfileId: await getBusinessProfileId(req) };
+    if (req.body?.accept) await reservationOffers.refuseOwnAnswer(prisma, where);
+    const reservation = await reservationOffers.takeBack(prisma, where);
+    await reservationNotices.offerTakenBack(req.app, reservation.id);
+    res.json({ success: true, reservation, action: 'rejected' });
 }));
 
 // ── Slot Preview ─────────────────────────────────────────────────────────────
@@ -3564,6 +3262,16 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
         return res.status(400).json({ success: false, message: 'Invalid status.' });
     }
 
+    // Cancelling is one order at a time inside: it can owe money back, puts the
+    // stock back, and the customer is told (services/shopOrderCancelService).
+    // Older portals send no reason.
+    if (status === 'CANCELLED') {
+        const { answerBulkCancel } = require('../services/shopOrderCancelService');
+        return answerBulkCancel(req.app, res, {
+            businessProfileId: bpId, orderIds, reason: req.body.reason, actor: { id: req.user.id, username: req.user.username }, ip: req.ip,
+        });
+    }
+
     // §r41 — BULK STATUS CLAIMS (final-audit: status bypass). The old
     // updateMany wrote ANY target status onto ANY current status: a REFUNDED
     // (escrow money returned) or DISPUTED order could be resurrected to
@@ -3577,7 +3285,6 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
         PAID: ['AWAITING_PAYMENT'],
         DELIVERED: ['PAID'],
         COMPLETED: ['PAID', 'DELIVERED'],
-        CANCELLED: ['AWAITING_PAYMENT', 'PAID', 'DELIVERED'],
     };
     const allowedFrom = BULK_ALLOWED_FROM[status];
     const bulkWhere = {
@@ -3596,7 +3303,6 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
     const updateData = { status };
     if (status === 'DELIVERED') updateData.deliveredAt = new Date();
     if (status === 'COMPLETED') updateData.completedAt = new Date();
-    if (status === 'CANCELLED') updateData.cancelledAt = new Date();
 
     const [eligible, result] = await prisma.$transaction([
         prisma.businessOrder.count({ where: { id: { in: orderIds }, businessProfileId: bpId } }),
@@ -3606,24 +3312,21 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
     if (result.count === 0 && eligible > 0) {
         return res.status(409).json({
             success: false,
-            message: 'No order is in a state that allows this transition (escrow-owned, terminal or mismatched statuses are never bulk-overwritten).' +
-                (status === 'CANCELLED' ? ' Escrow-backed orders must be cancelled via the refund path.' : ''),
+            message: 'No order is in a state that allows this transition (escrow-owned, terminal or mismatched statuses are never bulk-overwritten).',
             skipped,
         });
     }
 
-    // Store rewards: a paid order may earn a voucher, a cancelled one takes back
-    // what only it earned. Run for the orders now in the requested status (one
+    // Store rewards: a paid order may earn a voucher (a cancelled one takes back
+    // what only it earned, in the cancelling). Run for the orders now in the
+    // requested status (one
     // already there was handled before, and the keys make a repeat do nothing).
     // Fail-soft: a rewards problem never changes this response.
-    if (result.count > 0 && ['PAID', 'DELIVERED', 'COMPLETED', 'CANCELLED'].includes(status)) {
+    if (result.count > 0) {
         try {
             const hooks = require('../services/storeRewards/orderHooks');
             const moved = await prisma.businessOrder.findMany({ where: { id: { in: orderIds }, businessProfileId: bpId, status, escrowId: null }, select: { id: true }, take: 500 });
-            for (const m of moved) {
-                if (status === 'CANCELLED') await hooks.afterOrderReversed(prisma, m.id);
-                else await hooks.afterOrderPaid(prisma, m.id);
-            }
+            for (const m of moved) await hooks.afterOrderPaid(prisma, m.id);
         } catch (err) {
             logger.warn({ err: err && err.message }, '[storeRewards] bulk-status hook failed');
         }
@@ -4216,12 +3919,12 @@ router.post('/kiosk/pin-auth', wrap(async (req, res) => {
         select: { id: true, pinCode: true, userId: true, role: true, title: true, department: true },
     });
 
-    let matched = null;
-    for (const emp of employees) {
-        if (await bcrypt.compare(pinCode, emp.pinCode)) {
-            matched = emp;
-            break;
-        }
+    // Every PIN is compared: two people may still share one from before a PIN
+    // in use was refused, and hours must not land on whoever is found first.
+    const answers = await Promise.all(employees.map((emp) => bcrypt.compare(String(pinCode), emp.pinCode)));
+    const [matched, second] = employees.filter((_, i) => answers[i]);
+    if (second) {
+        return res.status(409).json({ success: false, code: 'PIN_SHARED', message: 'Ask a manager for a new PIN. This one cannot be used any more.' });
     }
 
     if (!matched) {
@@ -4357,70 +4060,18 @@ router.post('/kiosk/clock-in', wrap(async (req, res) => {
         kioskPinGuard.recordSuccess(bpId, employeeId);
     }
 
-    // ── Serialized mutation: employee row lock, then claim checks ──
-    const now = new Date();
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-
-    const result = await prisma.$transaction(async (tx) => {
-        // Per-employee serialization: concurrent kiosk clock-ins for this
-        // employee queue here; the predicate carries the tenant scope, so a
-        // foreign employee never even locks.
-        const locked = await tx.$queryRaw`SELECT id FROM "BusinessEmployee" WHERE id = ${employeeId} AND "businessProfileId" = ${bpId} FOR UPDATE`;
-        if (locked.length === 0) throw new Error('Employee not found');
-
-        // One active shift per employee, ever — not just today. (r34: the
-        // ShiftStatus enum is SCHEDULED/CLOCKED_IN/LATE/CLOCKED_OUT/NO_SHOW —
-        // the pre-r34 'OPEN'/'COMPLETED' literals never existed in the enum,
-        // so those handlers failed Prisma validation on every call.)
-        const existing = await tx.shift.findFirst({
-            where: { employeeId, businessProfileId: bpId, status: { in: ['CLOCKED_IN', 'LATE'] }, clockInTime: { not: null }, clockOutTime: null },
-        });
-        if (existing) return { shift: existing, message: 'Already clocked in — one open shift per employee', duplicate: true };
-
-        // Claim today's SCHEDULED shift with a conditional updateMany: only
-        // one racer can turn the SCHEDULED→OPEN transition.
-        const scheduled = await tx.shift.findFirst({
-            where: { employeeId, businessProfileId: bpId, shiftDate: { gte: today, lt: tomorrow }, status: 'SCHEDULED' },
-        });
-        if (scheduled) {
-            const isLate = now > new Date(scheduled.startTime.getTime() + 5 * 60 * 1000);
-            const lateMinutes = isLate ? Math.floor((now - scheduled.startTime) / 60000) : 0;
-            const claim = await tx.shift.updateMany({
-                where: { id: scheduled.id, businessProfileId: bpId, status: 'SCHEDULED' },
-                data: { status: isLate ? 'LATE' : 'CLOCKED_IN', clockInTime: now, isLate, lateMinutes },
-            });
-            if (claim.count === 1) {
-                const shift = await tx.shift.findUnique({ where: { id: scheduled.id } });
-                return { shift, message: isLate ? 'Clocked in (late)' : 'Clocked in' };
-            }
-            // Lost the claim race (impossible under the row lock, kept as a
-            // defense in depth): fall through to the open-shift re-read above.
-        }
-
-        // No scheduled shift — ad-hoc clock-in, still under the lock.
-        const endTime = new Date(now);
-        endTime.setHours(endTime.getHours() + 8); // default 8hr shift
-        const adHocShift = await tx.shift.create({
-            data: {
-                businessProfileId: bpId,
-                employeeId,
-                userId: emp.userId,
-                locationId: locationId || null,
-                shiftDate: now,
-                startTime: now,
-                endTime,
-                status: 'CLOCKED_IN',
-                clockInTime: now,
-                notes: 'Ad-hoc kiosk clock-in',
-            },
-        });
-        return { shift: adHocShift, message: 'Clocked in (ad-hoc)' };
-    }, { timeout: 10000 });
-
-    res.json({ success: true, shift: result.shift, message: result.message });
+    if (locationId) {
+        const own = await prisma.businessLocation.findFirst({ where: { id: String(locationId), businessProfileId: bpId }, select: { id: true } });
+        if (!own) return res.status(404).json({ success: false, message: 'Location not found for this business.' });
+    }
+    // The same clock-in as the phone (one late rule, one open shift, the
+    // employee row locked): services/businessOS/shiftService.
+    const { shift, alreadyOpen, planned } = await getServices(req).shiftService.clockInUnplanned({
+        employee: { id: emp.id, businessProfileId: bpId, userId: emp.userId }, locationId: locationId || null, ipAddress: req.ip,
+    });
+    const message = alreadyOpen ? 'Already clocked in — one open shift per employee'
+        : planned ? (shift.isLate ? 'Clocked in (late)' : 'Clocked in') : 'Clocked in (ad-hoc)';
+    res.json({ success: true, shift, message });
 }));
 
 // POST /api/business-os/kiosk/clock-out — clock out using PIN auth
@@ -4484,42 +4135,9 @@ router.post('/kiosk/clock-out', wrap(async (req, res) => {
         kioskPinGuard.recordSuccess(bpId, employeeId);
     }
 
-    const now = new Date();
-    const updated = await prisma.$transaction(async (tx) => {
-        // Serialize against concurrent clock-out/clock-in for this employee.
-        const locked = await tx.$queryRaw`SELECT id FROM "BusinessEmployee" WHERE id = ${employeeId} AND "businessProfileId" = ${bpId} FOR UPDATE`;
-        if (locked.length === 0) throw new Error('Employee not found');
-
-        const shift = await tx.shift.findFirst({
-            where: { employeeId, businessProfileId: bpId, status: { in: ['CLOCKED_IN', 'LATE'] }, clockInTime: { not: null }, clockOutTime: null },
-            orderBy: { clockInTime: 'desc' },
-        });
-        if (!shift) throw Object.assign(new Error('No open shift to clock out from'), { statusCode: 404 });
-
-        const actualMinutes = Math.floor((now - shift.clockInTime) / 60000);
-
-        // Conditional claim: only one racer can complete the shift. A loss
-        // (count 0) throws and rolls back — the stats below never run twice.
-        const claim = await tx.shift.updateMany({
-            where: { id: shift.id, businessProfileId: bpId, status: { in: ['CLOCKED_IN', 'LATE'] }, clockOutTime: null },
-            data: { status: 'CLOCKED_OUT', clockOutTime: now, actualMinutes },
-        });
-        if (claim.count === 0) throw Object.assign(new Error('Shift was already clocked out'), { statusCode: 409 });
-
-        // Employee stats increment ONLY for the claim winner, in the SAME
-        // transaction: a rolled-back claim never inflates the counters.
-        await tx.businessEmployee.update({
-            where: { id: employeeId },
-            data: {
-                totalShifts: { increment: 1 },
-                totalHours: { increment: actualMinutes / 60 },
-            },
-        });
-
-        return { shift: await tx.shift.findUnique({ where: { id: shift.id } }), actualMinutes };
-    }, { timeout: 10000 });
-
-    res.json({ success: true, shift: updated.shift, actualMinutes: updated.actualMinutes, message: 'Clocked out' });
+    // The same clock-out as the phone: the break comes off and the pay counts.
+    const { shift, actualMinutes } = await getServices(req).shiftService.clockOutOpen({ id: emp.id, businessProfileId: bpId });
+    res.json({ success: true, shift, actualMinutes, message: 'Clocked out' });
 }));
 
 // ── Phase 2: Cash Payment + Idempotency (Section 2.4) ────────────────────────
@@ -4616,6 +4234,7 @@ router.post('/pos/cash-close-tab', requirePermission('orders.manage'), wrap(asyn
             // Explicit at the boundary: a Ghana till closes in cedis. Omitted keeps
             // the legacy behaviour for callers that have not opted in.
             currency,
+            io: req.app.get('socketio') || null,
         });
         const payload = {
             success: true,
@@ -4641,7 +4260,7 @@ router.post('/pos/cash-close-tab', requirePermission('orders.manage'), wrap(asyn
             CURRENCY_MISMATCH: 409,
             GHS_PRICE_UNAVAILABLE: 422,
         };
-        const status = statusByCode[err.code] || 400;
+        const status = statusByCode[err.code] || err.status || err.httpStatus || 400;
         if (status >= 500) logger.error({ err }, '[pos/cash-close-tab]');
         res.status(status).json({ success: false, code: err.code || undefined, message: err.message });
     }
@@ -4650,52 +4269,15 @@ router.post('/pos/cash-close-tab', requirePermission('orders.manage'), wrap(asyn
 // ── Phase 2: Employee PIN Management (Section 2.4) ──────────────────────────
 // POST /api/business-os/employees/:id/set-pin — set or update kiosk PIN
 router.post('/employees/:id/set-pin', protect, protectActive, requirePermission('employees.update'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { pinCode } = req.body;
-    if (!pinCode || pinCode.length < 4 || pinCode.length > 8) {
-        return res.status(400).json({ success: false, message: 'PIN must be 4-8 digits' });
-    }
-
-    const emp = await prisma.businessEmployee.findFirst({
-        where: { id: req.params.id, businessProfileId: bpId },
-    });
-    if (!emp) return res.status(404).json({ success: false, message: 'Employee not found' });
     // A PIN clocks you in as that person: set one only for people within
-    // your own rights (your own PIN is fine).
-    if (emp.userId !== req.user.id) {
-        require('../services/businessOS/employeeService').assertMayManage(emp, { id: req.user.id, permissions: req.resolvedPermissions || [] }, 'Setting this PIN');
-    }
-
-    const bcrypt = require('bcryptjs');
-    const hashedPin = await bcrypt.hash(pinCode, 10);
-
-    await prisma.businessEmployee.update({
-        where: { id: emp.id },
-        data: { pinCode: hashedPin },
-    });
-
+    // your own rights (your own PIN is fine), and never one already used here.
+    await people.setPin(req.app, people.actOf(req), req.params.id, req.body?.pinCode);
     res.json({ success: true, message: 'PIN set successfully' });
 }));
 
 // DELETE /api/business-os/employees/:id/pin — remove kiosk PIN
 router.delete('/employees/:id/pin', protect, protectActive, requirePermission('employees.update'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-
-    const emp = await prisma.businessEmployee.findFirst({
-        where: { id: req.params.id, businessProfileId: bpId },
-    });
-    if (!emp) return res.status(404).json({ success: false, message: 'Employee not found' });
-    if (emp.userId !== req.user.id) {
-        require('../services/businessOS/employeeService').assertMayManage(emp, { id: req.user.id, permissions: req.resolvedPermissions || [] }, 'Removing this PIN');
-    }
-
-    await prisma.businessEmployee.update({
-        where: { id: emp.id },
-        data: { pinCode: null },
-    });
-
+    await people.removePin(req.app, people.actOf(req), req.params.id);
     res.json({ success: true, message: 'PIN removed' });
 }));
 
@@ -4875,6 +4457,11 @@ router.post('/messages/:conversationId/send', refuseStickers, wrap(async (req, r
         if (bizConv.participantBId !== req.user.id) {
             io.to(`user_${bizConv.participantBId}`).emit('biz_new_message', msgPayload);
         }
+    }
+
+    // A customer hears of the answer also with the app closed.
+    if (bizConv.channel === 'CUSTOMER_SUPPORT') {
+        setImmediate(() => require('../services/storeChatNotices').tellOtherSide(req.app, { conversation: bizConv, message }));
     }
 
     res.status(201).json({ success: true, message });
@@ -5064,7 +4651,7 @@ router.get('/marketing/promotions', requirePermission(['marketing.view', 'market
         where: { businessProfileId: bpId },
         orderBy: { createdAt: 'desc' },
     });
-    res.json({ data: promos });
+    res.json({ data: promos.map(require('../services/promotionService').ownerPromotionView) });
 }));
 
 router.post('/marketing/promotions', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
@@ -5084,7 +4671,7 @@ router.post('/marketing/promotions', requirePermission(['marketing.publish', 'ma
     const promo = await svc.prisma.businessPromotion.create({
         data: { ...data, businessProfileId: bpId },
     });
-    res.json({ data: promo });
+    res.json({ data: promotionService.ownerPromotionView(promo) });
 }));
 
 router.patch('/marketing/promotions/:id', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
@@ -5121,7 +4708,7 @@ router.patch('/marketing/promotions/:id', requirePermission(['marketing.publish'
     const promo = await svc.prisma.businessPromotion.findFirst({
         where: { id: req.params.id, businessProfileId: bpId },
     });
-    res.json({ data: promo });
+    res.json({ data: promotionService.ownerPromotionView(promo) });
 }));
 
 router.delete('/marketing/promotions/:id', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
@@ -5728,7 +5315,7 @@ const EXPORT_EMPLOYEE_BASE = [
     'totalShifts', 'totalHours', 'lateCount', 'noShowCount', 'rating', 'ratingCount', 'createdAt',
 ];
 const EXPORT_EMPLOYEE_PAY = [
-    'payrollType', 'salaryAmount', 'hourlyRate', 'paymentPreference', 'accruedWages', 'withdrawnEarly', 'ewaEligible',
+    'payrollType', 'salaryAmountGhs', 'hourlyRateGhs', 'salaryAmount', 'hourlyRate', 'paymentPreference', 'accruedWages', 'withdrawnEarly', 'ewaEligible',
 ];
 const EXPORT_PAY_RIGHTS = ['payroll.view', 'payroll.process'];
 function exportEmployeeSelect(permissions) {
@@ -5878,48 +5465,6 @@ router.post('/finance/payout', requirePermission(['settings.manage', 'finance.pa
         status: request.status,
     });
 }));
-
-// PATCH /api/business-os/transit/vehicles/:id/status — update vehicle status
-router.patch('/transit/vehicles/:id/status', requirePermission('transit.fleet.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req); // r36: async helper — getBizProfileId never existed
-    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
-    const { id } = req.params;
-    const { status } = req.body;
-
-    if (!status) return res.status(400).json({ success: false, message: 'Status required' });
-
-    const vehicle = await prisma.transitVehicle.findFirst({
-        where: { id, businessProfileId: bpId },
-    });
-    if (!vehicle) return res.status(404).json({ success: false, message: 'Vehicle not found' });
-
-    // isActive maps to status ACTIVE/INACTIVE
-    const isActive = status === 'ACTIVE' || status === 'active';
-    const updated = await prisma.transitVehicle.update({
-        where: { id },
-        data: { isActive },
-    });
-
-    res.json({ success: true, vehicle: updated });
-}));
-
-// GET /api/business-os/transit/trips — list business transit trips
-router.get('/transit/trips', requirePermission('transit.trips.view'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req); // r36: async helper — getBizProfileId never existed
-    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
-
-    const trips = await prisma.transitTrip.findMany({
-        where: { businessProfileId: bpId },
-        orderBy: { departureAt: 'desc' },
-        take: 100,
-    });
-
-    res.json(trips);
-}));
-
-
 
 // =============================================================================
 // PHASE 3 RETAIL: Suppliers, Purchase Orders, Stock Counts, Barcode/SKU
@@ -6139,45 +5684,7 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage'), 
 
     const po = await prisma.$transaction(async (tx) => {
         if (status === 'RECEIVED') {
-            // CAS: only the first receiver flips an open PO to RECEIVED. Open
-            // only, so a receive can never overtake a cancellation that landed
-            // after the check above.
-            const claimed = await tx.purchaseOrder.updateMany({
-                where: { id, businessProfileId: bpId, status: { in: ['DRAFT', 'SUBMITTED'] } },
-                data: updateData,
-            });
-            if (claimed.count !== 1) {
-                const now = await tx.purchaseOrder.findFirst({ where: { id, businessProfileId: bpId }, select: { status: true } });
-                throw new Error(now?.status === 'CANCELLED'
-                    ? 'Purchase order was cancelled. No stock was added.'
-                    : 'Purchase order already received.');
-            }
-            const items = await tx.purchaseOrderItem.findMany({ where: { purchaseOrderId: id } });
-            const held = await stockMovements.lockProducts(tx, bpId, items.map((i) => i.productId));
-            const received = [];
-            for (const item of items) {
-                const product = item.productId ? held.get(item.productId) : null;
-                if (!product) continue;
-                // Increment atomically, scoped to the effective business. A
-                // product nobody counts (stockQty NULL) stays uncounted.
-                // A line ordered in packs adds packs x units per pack.
-                const units = retailCost.unitsOf(item);
-                await tx.businessProduct.updateMany({
-                    where: { id: item.productId, businessProfileId: bpId },
-                    data: { stockQty: { increment: units } },
-                });
-                const before = product.stockQty;
-                product.stockQty = before === null ? null : before + units;
-                // `quantity` is always units here; packs say how they came.
-                received.push({
-                    itemId: item.id, productId: item.productId, quantity: units,
-                    ...(item.unitsPerPack ? { packs: item.quantity, unitsPerPack: item.unitsPerPack } : {}),
-                    before, after: product.stockQty,
-                });
-            }
-            await stockMovements.recordStockChange(tx, 'RECEIPT', {
-                businessProfileId: bpId, actor: req.user, targetId: id, ipAddress: req.ip, metadata: { lines: received },
-            });
+            await receivePurchaseOrder(tx, { businessProfileId: bpId, id, data: updateData, sizes: req.body.sizes, actor: req.user, ipAddress: req.ip });
         } else {
             // Conditional on the status checked above: a cancellation or a note
             // that arrives late can never reopen or overwrite a received order,
@@ -6213,11 +5720,12 @@ router.post('/retail/stock-counts', requirePermission('retail.manage'), wrap(asy
 
     const { notes } = req.body;
 
-    // Get all products that have stock tracking enabled
-    const products = await prisma.businessProduct.findMany({
+    // Get all products that have stock tracking enabled. A count line is one
+    // figure, so a product counted by size is counted in the product itself.
+    const products = (await prisma.businessProduct.findMany({
         where: { businessProfileId: bpId, isActive: true, stockQty: { not: null } },
-        select: { id: true, stockQty: true, name: true, sku: true },
-    });
+        select: { id: true, stockQty: true, name: true, sku: true, sizeStock: true },
+    })).filter((product) => !sizeStock.sizesOf(product));
 
     // r36/P1: countNumber comes from the durable per-(business, docType)
     // sequence INSIDE the creation transaction (see PurchaseOrder).
@@ -6316,7 +5824,7 @@ router.get('/retail/low-stock', requirePermission('retail.view'), wrap(async (re
         select: { id: true, name: true, sku: true, stockQty: true, lowStockThreshold: true, priceUsdc: true, imageUrls: true },
     });
 
-    const lowStockItems = products.filter(p => (p.stockQty || 0) <= (p.lowStockThreshold || 5));
+    const lowStockItems = products.filter(p => (p.stockQty || 0) <= lowStockAtOf(p));
     const reservedOf = await stockReservations.reservedLookup(prisma, { businessProfileId: bpId });
     res.json({ success: true, items: lowStockItems.map((p) => ({ ...p, reservedQty: reservedOf(p) })) });
 }));
@@ -6349,8 +5857,9 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
     if (stock.error) return res.status(400).json({ success: false, code: 'INVALID_STOCK_SETTING', error: stock.error, message: stock.error });
 
     const updateData = { ...stock.data };
-    if (sku !== undefined) updateData.sku = sku;
-    if (barcode !== undefined) updateData.barcode = barcode;
+    // An emptied code is no code: two products without one do not clash.
+    if (sku !== undefined) updateData.sku = String(sku ?? '').trim() || null;
+    if (barcode !== undefined) updateData.barcode = String(barcode ?? '').trim() || null;
     if (costPrice !== undefined) updateData.costPrice = costPrice;
     if (costPriceGhs !== undefined) updateData.costPriceGhs = costGhs;
     if (lowStockThreshold !== undefined) updateData.lowStockThreshold = lowStockThreshold;
@@ -6360,7 +5869,7 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
         where: { id, businessProfileId: bpId },
         data: updateData,
         select: { id: true, name: true, sku: true, barcode: true, costPrice: true, costPriceGhs: true, stockQty: true, outOfStockDisplay: true, lowStockThreshold: true, supplierId: true },
-    });
+    }).catch((err) => { refuseSkuTaken(err); throw err; });
     // A new figure is recorded with who typed it and what it replaced, in the
     // transaction that writes it; the same figure again is not a movement.
     const product = stock.data.stockQty === undefined ? await write(prisma) : await prisma.$transaction(async (tx) => {
@@ -6370,6 +5879,9 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
         }
         const before = row.stockQty ?? null;
         stockCounts.checkCorrection(req.body, before);
+        // One figure cannot replace the figure of each size; "not counted" can.
+        if (stock.data.stockQty === null) updateData.sizeStock = Prisma.DbNull;
+        else if (stock.data.stockQty !== before) sizeStock.refuseOneFigure(row);
         const saved = await write(tx);
         if (before !== saved.stockQty) {
             await stockMovements.recordStockChange(tx, 'ADJUST', {
@@ -6387,7 +5899,8 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
 // Quick lookup product by barcode or SKU — used by barcode scanner.
 // reservedQty: units set aside for orders awaiting handover, already off
 // stockQty; null when the product is not tracked or the figure is unknown.
-router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(async (req, res) => {
+// A stock keeper needs it as much as the till does.
+router.get('/retail/products/lookup', requirePermission(['orders.view', 'retail.view', 'retail.manage']), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     const { barcode, sku } = req.query;
@@ -6404,7 +5917,7 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
             id: true, name: true, priceUsdc: true, sku: true, barcode: true,
             stockQty: true, outOfStockDisplay: true, lowStockThreshold: true, costPrice: true, costPriceGhs: true,
             supplierId: true, isActive: true, isAvailable: true,
-            imageUrls: true, category: true,
+            imageUrls: true, category: true, locationId: true, variants: true, modifierGroups: true, sizeStock: true,
         },
     });
 
@@ -6419,7 +5932,7 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
     const ghsRow = resolvedGhs.get(product.id);
     const priceGhs = ghsRow ? priceService.pesewasToGhsString(priceService.toPesewas(ghsRow.amountExact)) : null;
 
-    const isLowStock = product.stockQty !== null && product.stockQty <= (product.lowStockThreshold || 5);
+    const isLowStock = product.stockQty !== null && product.stockQty <= lowStockAtOf(product);
     const reservedOf = await stockReservations.reservedLookup(prisma, { businessProfileId: bpId, productId: product.id });
     // What the shop paid, and to whom, is for people who look after the stock.
     // The till looks a product up with orders.view alone.
@@ -6427,7 +5940,9 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
     if (!['*', 'retail.view', 'retail.manage'].some((right) => rights.includes(right))) {
         for (const field of ['costPrice', 'costPriceGhs', 'supplierId']) delete product[field];
     }
-    res.json({ ...product, reservedQty: reservedOf(product), priceGhs, isLowStock });
+    // The sizes and options to choose from at the till, and what is left of each.
+    const { sizeStock: _counted, ...found } = product;
+    res.json({ ...found, stockBySize: sizeStock.sizeList(product), reservedQty: reservedOf(product), priceGhs, isLowStock });
 }));
 
 module.exports = router;

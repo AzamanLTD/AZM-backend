@@ -31,8 +31,10 @@ const { audit } = require('../../utils/audit');
 const sharedBills = require('../sharedBillService');
 const transit = require('../transitReservationService');
 const invoices = require('../invoiceOutsidePaymentService');
+const roomBill = require('../stayFolioService');
 const { addIncome } = require('./income');
 const { billNumberOf } = require('../billNumber');
+const { tableLeft } = require('../tableState');
 
 const money = (value) => (value == null ? null : new Prisma.Decimal(value).toFixed(2));
 const positive = (value) => (value != null && new Prisma.Decimal(value).gt(0) ? money(value) : null);
@@ -139,6 +141,7 @@ const TABLE = {
             },
         });
         if (closed.count !== 1) throw changedElsewhere();
+        await tableLeft(tx, tab.tableId, now);
         if (tab.invoice?.status === 'SENT') {
             await tx.businessInvoice.updateMany({
                 where: { id: tab.invoice.id, status: 'SENT', payTxHash: null },
@@ -197,15 +200,23 @@ const STAY = {
     async load(tx, id, { lock }) {
         if (lock) await tx.$queryRaw`SELECT id FROM "Reservation" WHERE id=${id} FOR UPDATE`;
         const row = await tx.reservation.findUnique({ where: { id }, include: { escrow: { select: { status: true } }, businessProfile: { select: { category: true } } } });
-        if (!row) return null;
+        // A walk-in without an Azaman account has nobody to send a proof.
+        if (!row || row.customerId == null) return null;
         const direct = objectOf(objectOf(row.metadata).directPayment);
         const held = holdsMoney(row.escrow);
-        const amount = row.currency === 'GHS' ? positive(row.amountGhs) : null;
+        // What is left after a deposit the desk took.
+        const owed = roomBill.nightsOwed(row);
+        const amount = owed ? positive(owed) : null;
+        // Brought or settled with the nights on it, the room bill is where they are paid.
+        const onBill = direct.at ? null : await roomBill.nightsOnBill(tx, row.id);
+        const billed = onBill && onBill.tab.status !== 'OPEN'
+            ? blockedBy('ON_ROOM_BILL', row.dayStay ? 'This day stay is on the room bill. Pay it there.' : 'These nights are on the room bill. Pay them there.', { instead: { kind: 'TABLE', id: onBill.tab.id } }) : null;
         return {
             kind: 'STAY', id: row.id, businessId: row.businessProfileId, outlet: row.locationId, payer: row.customerId,
-            reference: row.reservationRef, title: row.businessProfile.category === 'HOSPITALITY' ? 'Room booking' : 'Booking', amount,
+            reference: row.reservationRef, title: row.dayStay ? 'Day stay' : row.businessProfile.category === 'HOSPITALITY' ? 'Room booking' : 'Booking', amount,
             paid: Boolean(direct.at || held), open: ['PENDING', 'CONFIRMED', 'CHECKED_IN'].includes(row.status) && !direct.at,
-            blocked: row.escrow && !['EXPIRED', 'REFUNDED'].includes(row.escrow.status) ? IN_AZAMAN : row.currency !== 'GHS' ? NOT_CEDIS : amount ? null : NO_AMOUNT,
+            blocked: row.escrow && !['EXPIRED', 'REFUNDED'].includes(row.escrow.status) ? IN_AZAMAN
+                : row.currency !== 'GHS' ? NOT_CEDIS : billed || (amount ? null : NO_AMOUNT),
             closed: closedAs(['CANCELLED_CUSTOMER', 'CANCELLED_BUSINESS'].includes(row.status) && !direct.at && !held, row.cancelReason, row.cancelledAt),
             issuedAt: row.createdAt,
             direct: direct.at ? { method: direct.method ?? null, at: direct.at } : null,
@@ -216,6 +227,7 @@ const STAY = {
         const { row } = bill;
         const pending = row.status === 'PENDING';
         const payment = { method, by: actor.id, at: now.toISOString(), amountGhs: bill.amount };
+        if (!(await roomBill.takeNightsOff(tx, row.id))) throw changedElsewhere();
         const claimed = await tx.reservation.updateMany({
             where: { id: row.id, status: row.status },
             data: {

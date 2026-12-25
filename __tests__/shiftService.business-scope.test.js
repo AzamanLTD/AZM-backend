@@ -42,7 +42,7 @@ describe('ShiftService business scoping and atomicity', () => {
         // scope; no overlap work is added for a non-time update.
         expect(tx.shift.findFirst).toHaveBeenCalledWith({
             where: { id: 'shift-b', businessProfileId: bpA },
-            select: { id: true, employeeId: true, startTime: true, endTime: true },
+            select: { id: true, employeeId: true, userId: true, status: true, startTime: true, endTime: true },
         });
         expect(tx.shift.update).not.toHaveBeenCalled();
     });

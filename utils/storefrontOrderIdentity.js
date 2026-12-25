@@ -67,6 +67,7 @@ function checkoutFingerprint(body) {
   const fulfilment = body.fulfilment == null ? '' : String(body.fulfilment).trim().toUpperCase();
   if (fulfilment !== '') material.fulfilment = fulfilment;
   if (body.addressId != null && String(body.addressId) !== '') material.addressId = String(body.addressId);
+  if (body.locationId != null && String(body.locationId) !== '') material.locationId = String(body.locationId);
   return sha256(stableJson(material));
 }
 
@@ -98,6 +99,7 @@ function orderFingerprint(body) {
   const fulfilment = body.fulfilment == null ? '' : String(body.fulfilment).trim().toUpperCase();
   if (fulfilment !== '') material.fulfilment = fulfilment;
   if (body.addressId != null && String(body.addressId) !== '') material.addressId = String(body.addressId);
+  if (body.locationId != null && String(body.locationId) !== '') material.locationId = String(body.locationId);
   return sha256(stableJson(material));
 }
 

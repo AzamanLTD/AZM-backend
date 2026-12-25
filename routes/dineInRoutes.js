@@ -41,6 +41,9 @@ router.post('/floor/tabs/:tabId/claim',                  protect, kybGate, floor
 router.post('/floor/tabs/:tabId/release',                protect, kybGate, floorServe, floor.release);
 router.post('/floor/tabs/:tabId/assign',                 protect, kybGate, floorAssign, floor.assign);
 router.post('/floor/tabs/:tabId/items',                  protect, kybGate, floorServe, floor.addItem);
+router.post('/floor/tabs/:tabId/lines/:lineId/remove',   protect, kybGate, floorServe, floor.takeOff);
+router.post('/floor/tabs/:tabId/lines/:lineId/hold',     protect, kybGate, floorServe, floor.holdCourse);
+router.post('/floor/tabs/:tabId/lines/:lineId/fire',     protect, kybGate, floorServe, floor.fireCourse);
 router.post('/floor/tabs/:tabId/confirm',                protect, kybGate, floorServe, floor.confirm);
 router.post('/floor/tabs/:tabId/tickets/:orderId/decline', protect, kybGate, floorServe, floor.decline);
 router.post('/floor/tabs/:tabId/served',                 protect, kybGate, floorServe, floor.serve);
@@ -59,6 +62,7 @@ const bookingsRead = requirePermission(['reservations.view', 'reservations.manag
 const bookingsWrite = requirePermission(['reservations.manage', 'restaurant.tables.manage']);
 router.get('/bookings/business',                 protect, kybGate, bookingsRead,  bookingCtrl.forDay);
 router.post('/bookings/business',                protect, kybGate, bookingsWrite, bookingCtrl.bookForGuest);
+router.post('/bookings/business/:id/confirm',    protect, kybGate, bookingsWrite, bookingCtrl.confirm);
 router.post('/bookings/business/:id/arrive',     protect, kybGate, bookingsWrite, bookingCtrl.arrive);
 router.post('/bookings/business/:id/cancel',     protect, kybGate, bookingsWrite, bookingCtrl.cancel);
 router.post('/bookings/business/:id/no-show',    protect, kybGate, bookingsWrite, bookingCtrl.noShow);

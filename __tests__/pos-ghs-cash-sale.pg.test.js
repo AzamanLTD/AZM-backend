@@ -362,7 +362,7 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
     });
 
     // ── what a cedi cash sale cannot carry ───────────────────────────────────
-    test('a tip, a variant or an add-on is refused on both routes and writes nothing', async () => {
+    test('a tip, or an option the product does not have, is refused on both routes and writes nothing', async () => {
         const { owner, profile } = await seed();
         const waakye = await seedProduct(profile, owner, { name: 'Waakye', priceGhs: '12.35', stockQty: 3 });
         const before = await snapshot(profile);
@@ -375,12 +375,23 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
         expect(tipAlias.status).toBe(422);
         expect(tipAlias.body.code).toBe('POS_TIP_UNSUPPORTED');
 
+        // A size the product does not have. A line names its size and is priced
+        // like the basket's (till-sizes-undo.pg.test.js); this one has none.
+        const unknown = await posOrder({
+            items: [{ productId: waakye.id, quantity: 1, variants: { Size: 'Large' } }], cashGiven: '20.00', idempotencyKey: `till-${seq}-unknown`,
+        });
+        expect(unknown.status).toBe(400);
+        expect(unknown.body.code).toBe('INVALID_PRODUCT_OPTIONS');
+        expect(unknown.body.productId).toBe(waakye.id);
+
+        // A size nobody priced in cedis (one with a cedi price is sold:
+        // eat-kitchen-tickets.pg.test.js).
+        await db.businessProduct.update({ where: { id: waakye.id }, data: { variants: [{ name: 'Size', options: [{ name: 'Large', priceDelta: 2 }] }] } });
         const optioned = await posOrder({
-            items: [{ productId: waakye.id, quantity: 1, variants: { Size: 'Large' } }], cashGiven: '20.00',
+            items: [{ productId: waakye.id, quantity: 1, variants: { Size: 'Large' } }], cashGiven: '20.00', idempotencyKey: `till-${seq}-option`,
         });
         expect(optioned.status).toBe(422);
         expect(optioned.body.code).toBe('GHS_OPTION_PRICE_UNAVAILABLE');
-        expect(optioned.body.productIds).toEqual([waakye.id]);
 
         expect(await snapshot(profile)).toEqual(before);
     });

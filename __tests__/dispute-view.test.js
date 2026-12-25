@@ -41,6 +41,19 @@ describeOrSkip('reading one dispute', () => {
         expect(seen.openedAt).toEqual(dispute.createdAt);
     });
 
+    test('the people who rule on disputes are told what each one is about, with the reason and pictures', async () => {
+        const { ticket, dispute } = await disputed({ evidenceUrls: ['https://res.cloudinary.com/azaman/a.jpg'] });
+        const { getEscrowDisputes } = require('../controllers/adminController');
+        const res = { status(code) { this.code = code; return this; }, json(body) { this.body = body; return this; } };
+        await getEscrowDisputes({ query: {}, app: { get: (name) => (name === 'prisma' ? prisma : undefined) } }, res);
+        expect(res.code).toBe(200);
+        expect(res.body.disputes).toHaveLength(1);
+        expect(res.body.disputes[0]).toMatchObject({
+            id: dispute.id, reason: 'It never came.', evidenceUrls: ['https://res.cloudinary.com/azaman/a.jpg'],
+            about: { kind: 'AGREEMENT', id: ticket.id, reference: null, businessName: null },
+        });
+    });
+
     test('money that is not cedis is unknown, not nought', async () => {
         const { payer, dispute } = await disputed();
         expect((await readDispute(prisma, { disputeId: dispute.id, userId: payer.id })).amountGhs).toBeNull();

@@ -205,7 +205,7 @@ run('r35/P0 — atomic dine-in cash close', () => {
         expect(byStatus[0].body.message).toBeUndefined();
         expect(byStatus[1].status).toBe(409);
         expect(byStatus[1].body.success).toBe(false);
-        expect(byStatus[1].body.message).toMatch(/closed by another request|not OPEN|another/i);
+        expect(byStatus[1].body.message).toMatch(/closed by another request|not OPEN|another|already paid/i); // the bill is locked first, so the second reads it paid
         const ledger = await ledgerRows(tab.id);
         expect(ledger).toHaveLength(1);
         const finalTab = await db.dineInTab.findUnique({ where: { id: tab.id } });

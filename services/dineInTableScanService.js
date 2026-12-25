@@ -17,7 +17,8 @@
 // paused by its owner.
 //
 // Concurrency: one active tab per table is a database rule
-// (DineInTab_active_tab_per_table_key, every tab not CLOSED). The join runs in
+// (DineInTab_active_tab_per_table_key, every tab that is not over, see
+// services/tableState.js: a paid table is free for the next guest at once). The join runs in
 // one transaction that takes a per-customer-per-business advisory lock and
 // then locks the table row, so a double tap (or two phones) serialize: the
 // second request finds the first one's tab and returns it. If the insert still
@@ -28,19 +29,18 @@
 
 const crypto = require('crypto');
 const { shareLink } = require('../src/config/shareLinks');
+const { isOver, notOver, tableTaken } = require('./tableState');
 
 const SCAN_URL_BASE = shareLink('/t/');
 const TOKEN_BYTES = 24;
 // base64url of 24 bytes is exactly 32 characters from [A-Za-z0-9_-].
 const TOKEN_RE = /^[A-Za-z0-9_-]{32}$/;
 const OPENED_VIA_TABLE_QR = 'TABLE_QR';
-// The customer's own tab at the table is rejoined whatever its status short
-// of CLOSED: OPEN, FINALIZED (waiting for them to pay), or a floor-plan state
-// a waiter set (SEATED, ORDERED, EATING, BILLING, CLEANING: the floor-plan
-// route PATCH /restaurant/tables/:id/status writes the table's state into
-// the active tab's status). Refusing those would lock the customer out of
-// their own tab.
-const isRejoinable = (tab, customerId) => !!tab && tab.customerId === customerId && tab.status !== 'CLOSED';
+// The customer's own tab at the table is rejoined until it is over: OPEN,
+// FINALIZED (waiting for them to pay), or a floor-plan state an older release
+// wrote on the bill (SEATED, ORDERED, EATING, BILLING, CLEANING). Refusing
+// those would lock the customer out of their own tab.
+const isRejoinable = (tab, customerId) => !!tab && tab.customerId === customerId && !isOver(tab.status);
 
 const fail = (httpStatus, code, message, extra = {}) =>
     Object.assign(new Error(message), { httpStatus, code, ...extra });
@@ -186,7 +186,7 @@ const joinTable = async (prisma, { token, customerId }) => {
         }
 
         const active = await tx.dineInTab.findFirst({
-            where: { tableId: table.id, status: { not: 'CLOSED' } },
+            where: { tableId: table.id, status: notOver() },
             select: ACTIVE_TAB_SELECT,
             orderBy: { openedAt: 'desc' },
         });
@@ -206,10 +206,10 @@ const joinTable = async (prisma, { token, customerId }) => {
         // The staff path refuses a second open tab for a customer at one
         // business; so does this one, and it says where the open tab is.
         const elsewhere = await tx.dineInTab.findFirst({
-            // Any tab of theirs that is not closed, floor-plan states included.
+            // Any tab of theirs that is not over, floor-plan states included.
             // A room bill (a hotel stay's tab) is not a table: a guest can
             // sit at the hotel's restaurant while their room bill is open.
-            where: { businessProfileId, customerId, status: { not: 'CLOSED' }, reservationId: null },
+            where: { businessProfileId, customerId, status: notOver(), reservationId: null },
             select: { id: true, tableId: true },
         });
         if (elsewhere) {
@@ -230,6 +230,7 @@ const joinTable = async (prisma, { token, customerId }) => {
             },
             select: { id: true },
         });
+        await tableTaken(tx, table.id);
         return { tabId: tab.id, created: true, role: 'HOST' };
     });
 
@@ -241,7 +242,7 @@ const joinTable = async (prisma, { token, customerId }) => {
         // Lost a create race on the one-active-tab-per-table index: return the
         // winner's tab when it is the caller's, otherwise the table is taken.
         const winner = await prisma.dineInTab.findFirst({
-            where: { tableId: table.id, status: { not: 'CLOSED' } },
+            where: { tableId: table.id, status: notOver() },
             select: ACTIVE_TAB_SELECT,
             orderBy: { openedAt: 'desc' },
         });

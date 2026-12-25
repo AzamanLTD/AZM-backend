@@ -31,13 +31,13 @@ const { TransitOpsService } = require('../services/businessOS/transitOpsService'
 const { employeeOmit, EMPLOYEE_PEER_SELECT } = require('../services/businessOS/employeeFields');
 
 const SECRET = ['pinCode'];
-const PAY = ['salaryAmount', 'hourlyRate', 'accruedWages', 'withdrawnEarly', 'payrollType', 'paymentPreference', 'ewaEligible'];
+const PAY = ['salaryAmount', 'hourlyRate', 'salaryAmountGhs', 'hourlyRateGhs', 'accruedWages', 'withdrawnEarly', 'payrollType', 'paymentPreference', 'ewaEligible'];
 const PRIVATE = ['emergencyContact', 'notes', 'smartRouteId', 'permissions'];
 
 const USER = { id: 40, username: 'kwame', email: 'kwame@x.com', password: '$2a$10$pw', twoFactorSecret: 'SEED', pinHash: '$2a$10$userpin' };
 const EMPLOYEE = {
     id: 'emp-1', businessProfileId: 'biz', userId: 40, role: 'WAITER', status: 'ACTIVE', title: 'Waiter', department: 'Floor',
-    payrollType: 'HOURLY', salaryAmount: 0, hourlyRate: 12.5, paymentPreference: 'AZAMAN_BALANCE', smartRouteId: 'sr-1',
+    payrollType: 'HOURLY', salaryAmount: 0, hourlyRate: 12.5, salaryAmountGhs: null, hourlyRateGhs: 190, paymentPreference: 'AZAMAN_BALANCE', smartRouteId: 'sr-1',
     permissions: ['shifts.view'], totalShifts: 3, totalHours: 24, lateCount: 0, noShowCount: 0, rating: 5, ratingCount: 1,
     accruedWages: 300, withdrawnEarly: 50, ewaEligible: true, hireDate: new Date(0), terminationDate: null,
     emergencyContact: { name: 'Ama', phone: '+233200000000' }, notes: 'late twice in May', pinCode: '$2a$10$kioskpin',
@@ -127,7 +127,7 @@ const PAYROLL_CLERK = { id: 8, permissions: ['employees.view', 'payroll.view'] }
 const OWNER = { id: 1, permissions: ['*'] };
 
 describe('employee shown beside something else: the narrow select', () => {
-    const PEER = { id: true, role: true, title: true, department: true, status: true, userId: true, user: { select: { id: true, username: true } } };
+    const PEER = { id: true, role: true, title: true, department: true, status: true, userId: true, user: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } };
     test('the select is exactly what the portal and the app read', () => {
         expect(EMPLOYEE_PEER_SELECT).toEqual(PEER);
     });
@@ -158,6 +158,7 @@ describe('employee shown beside something else: the narrow select', () => {
             businessProfileId: 'biz', employeeId: 'emp-1', shiftDate: '2026-12-01', startTime: '2026-12-01T08:00:00Z', endTime: '2026-12-01T16:00:00Z',
         });
         p.shift.findFirst = jest.fn(async () => null);
+        p.timeOffRequest.findFirst = jest.fn(async () => null); // no day off then
         const out = runWithBusinessRequestContext ? await runWithBusinessRequestContext({ businessProfileId: 'biz' }, run) : await run();
         expectNone(out, everything);
     });
@@ -194,6 +195,15 @@ describe('the team list, the employee page and create/update answers', () => {
         expectNone(out, [...SECRET, ...PAY]);
         expect(out[0].notes).toBe('late twice in May');
         expect(out[0].user.username).toBe('kwame');
+    });
+
+    test('GET /employees says who is at work now, and not which shift', async () => {
+        const p = fakePrisma();
+        p.businessEmployee.findMany = jest.fn(async () => [{ ...EMPLOYEE, shifts: [{ id: 's1' }] }, { ...EMPLOYEE, id: 'emp-2', shifts: [] }]);
+        const out = await new EmployeeService(p).listEmployees('biz', {}, { viewerPermissions: MANAGER.permissions });
+        expect(out.map((row) => row.atWork)).toEqual([true, false]);
+        expect(out[0].shifts).toBeUndefined();
+        expect(p.businessEmployee.findMany.mock.calls[0][0].include.user.select.profilePictureUrl).toBe(true);
     });
 
     test('GET /employees: payroll staff and the owner get pay, never the PIN hash', async () => {

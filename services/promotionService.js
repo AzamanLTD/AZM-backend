@@ -6,16 +6,18 @@
 //
 // The BusinessPromotion model (prisma/schema.prisma) supports:
 //   discountType  PERCENT      discountValue is a percent, 0 < v <= 100
-//                 FLAT         discountValue is a USDC amount off
+//                 FLAT         amountOffGhs is a cedi amount off (older rows:
+//                              discountValue, a USDC amount off)
 //                 BUY_X_GET_Y  buy buyQuantity, get getQuantity free (the
 //                              cheapest eligible units are the free ones)
 //   scope         ORDER        every line of the order is eligible
 //                 PRODUCT      only lines in applicableProductIds
 //                 FIRST_TIME   only a customer's first order with the business
-//                 MIN_SPEND    only when the order subtotal reaches minSpendUsdc
+//                 MIN_SPEND    only when the order subtotal reaches minSpendGhs
+//                              (older rows: minSpendUsdc)
 //   applicableProductIds  narrows the eligible lines under any scope (empty =
 //                 all products; PRODUCT scope requires at least one)
-//   minSpendUsdc  a minimum order subtotal under any scope
+//   minSpendGhs / minSpendUsdc  a minimum order subtotal under any scope
 //   startDate/endDate, usageLimit (all customers), perCustomerLimit
 //   code          null = automatic: applied without a code when it is the
 //                 best automatic promotion for the cart
@@ -24,12 +26,20 @@
 //   • One promotion per order; promotions never stack. A sent code is the
 //     only promotion considered; with no code, the automatic promotion giving
 //     the largest discount is applied, if any.
-//   • The model's FLAT value and minSpendUsdc are USDC amounts. A cedi cart
-//     (currency 'GHS') takes the promotions that need no amount of money:
-//     PERCENT and BUY_X_GET_Y without a minimum spend. A FLAT or minimum-
-//     spend promotion is not applied to a cedi cart
-//     (PROMOTION_CURRENCY_UNSUPPORTED); nothing is converted. A cedi discount
-//     is rounded half-up to the pesewa.
+//   • PRICE OFFERS (isPriceOffer) are the exception, on cedi carts: an
+//     automatic percent off with no condition attached. A shop shows them as
+//     "was 100, now 80" on the product, so that is what each piece costs: every
+//     product takes its own best price offer, several products each theirs, and
+//     the price of one piece is rounded to the pesewa before it is multiplied.
+//     A product never takes two. They count together as the one promotion of the
+//     order: another automatic promotion replaces them when it takes off more,
+//     and a code that takes off less than they do is refused
+//     (PROMOTION_BETTER_ALREADY) instead of making the order dearer.
+//   • An amount is used only in its own currency; nothing is converted. A cedi
+//     cart (currency 'GHS') reads amountOffGhs and minSpendGhs, a USDC cart
+//     discountValue and minSpendUsdc. A promotion with only the other one is
+//     not applied (PROMOTION_CURRENCY_UNSUPPORTED). A cedi discount is rounded
+//     half-up to the pesewa.
 //   • The discount is computed with exact decimals on the authoritative
 //     configured line prices, rounded half-up to 6 places (USDC precision),
 //     and never exceeds the eligible subtotal. A promotion that would make
@@ -38,8 +48,8 @@
 //   • A usage is one order. Cancelled orders still count, so a customer
 //     cannot cancel and reuse a single-use code (usageCount is never given
 //     back).
-//   • The single-item POST /order route and dine-in tabs do not take
-//     promotions.
+//   • The single-item POST /order route takes the price offers (its page shows
+//     them), and no other promotion. Dine-in tabs and the till take none.
 // =============================================================================
 
 const { Prisma } = require('@prisma/client');
@@ -55,6 +65,7 @@ const DECIMAL_RE = /^\d{1,12}(\.\d{1,8})?$/;
 // discountValue is Decimal(10, 4): at most 6 whole digits and 4 decimals. A
 // wider value would overflow the column (a 500) or be rounded silently.
 const DISCOUNT_VALUE_RE = /^\d{1,6}(\.\d{1,4})?$/;
+const GHS_RE = /^\d{1,10}(\.\d{1,2})?$/;
 const MAX_APPLICABLE_PRODUCTS = 200;
 
 class PromotionError extends Error {
@@ -80,6 +91,13 @@ const decimalOrNull = (value, field) => {
     if (value === null || value === '') return null;
     const text = String(value).trim();
     if (!DECIMAL_RE.test(text)) throw new PromotionError('INVALID_PROMOTION', `${field} must be a plain decimal amount.`, 400);
+    return text;
+};
+
+const cedisOrNull = (value, field) => {
+    if (value === null || value === '') return null;
+    const text = String(value).trim();
+    if (!GHS_RE.test(text) || D(text).lte(0)) throw new PromotionError('INVALID_PROMOTION', `${field} must be an amount in cedis above 0, like 20 or 20.50.`, 400);
     return text;
 };
 
@@ -120,7 +138,10 @@ function promotionWriteData(body, { partial = false, existing = null } = {}) {
         if (!DISCOUNT_TYPES.includes(t)) throw new PromotionError('INVALID_PROMOTION', `discountType must be one of ${DISCOUNT_TYPES.join(', ')}.`, 400);
         data.discountType = t;
     }
-    if (has('discountValue') || !partial) {
+    if (has('amountOffGhs')) data.amountOffGhs = cedisOrNull(b.amountOffGhs, 'amountOffGhs');
+    // An amount in cedis needs no other figure: 0 takes nothing off a USDC order.
+    if (data.amountOffGhs && !has('discountValue')) data.discountValue = '0';
+    else if (has('discountValue') || !partial) {
         const v = decimalOrNull(b.discountValue, 'discountValue');
         if (v === null) throw new PromotionError('INVALID_PROMOTION', 'discountValue is required.', 400);
         if (!DISCOUNT_VALUE_RE.test(v)) {
@@ -136,6 +157,7 @@ function promotionWriteData(body, { partial = false, existing = null } = {}) {
         data.scope = s;
     }
     if (has('minSpendUsdc')) data.minSpendUsdc = decimalOrNull(b.minSpendUsdc, 'minSpendUsdc');
+    if (has('minSpendGhs')) data.minSpendGhs = cedisOrNull(b.minSpendGhs, 'minSpendGhs');
     if (has('applicableProductIds') || !partial) {
         const ids = b.applicableProductIds == null ? [] : b.applicableProductIds;
         if (!Array.isArray(ids) || ids.length > MAX_APPLICABLE_PRODUCTS || ids.some((id) => typeof id !== 'string' || !id.trim())) {
@@ -155,11 +177,16 @@ function promotionWriteData(body, { partial = false, existing = null } = {}) {
 
     // Cross-field rules on the promotion as it will be stored.
     const merged = { ...(existing || {}), ...data };
+    // An amount off belongs to FLAT only.
+    if (merged.discountType !== 'FLAT' && merged.amountOffGhs != null) {
+        data.amountOffGhs = null;
+        merged.amountOffGhs = null;
+    }
     const value = D(merged.discountValue ?? 0);
     if (merged.discountType === 'PERCENT' && (value.lte(0) || value.gt(100))) {
         throw new PromotionError('INVALID_PROMOTION', 'A percent discount must be more than 0 and at most 100.', 400);
     }
-    if (merged.discountType === 'FLAT' && value.lte(0)) {
+    if (merged.discountType === 'FLAT' && value.lte(0) && merged.amountOffGhs == null) {
         throw new PromotionError('INVALID_PROMOTION', 'A flat discount must be more than 0.', 400);
     }
     if (merged.discountType === 'BUY_X_GET_Y' && (!merged.buyQuantity || !merged.getQuantity)) {
@@ -168,8 +195,8 @@ function promotionWriteData(body, { partial = false, existing = null } = {}) {
     if (merged.scope === 'PRODUCT' && !(merged.applicableProductIds || []).length) {
         throw new PromotionError('INVALID_PROMOTION', 'A product promotion needs at least one product in applicableProductIds.', 400);
     }
-    if (merged.scope === 'MIN_SPEND' && (merged.minSpendUsdc == null || D(merged.minSpendUsdc).lte(0))) {
-        throw new PromotionError('INVALID_PROMOTION', 'A minimum-spend promotion needs minSpendUsdc above 0.', 400);
+    if (merged.scope === 'MIN_SPEND' && merged.minSpendGhs == null && (merged.minSpendUsdc == null || D(merged.minSpendUsdc).lte(0))) {
+        throw new PromotionError('INVALID_PROMOTION', 'A minimum-spend promotion needs minSpendGhs (or minSpendUsdc) above 0.', 400);
     }
     if (merged.startDate && merged.endDate && new Date(merged.endDate) <= new Date(merged.startDate)) {
         throw new PromotionError('INVALID_PROMOTION', 'endDate must be after startDate.', 400);
@@ -199,6 +226,12 @@ async function assertPromotionReferences(prisma, { businessProfileId, data, excl
 // ── Public read ──────────────────────────────────────────────────────────────
 
 const decimalText = (v) => (v === null || v === undefined ? null : D(v).toString());
+const cedisText = (v) => (v === null || v === undefined ? null : D(v).toFixed(2));
+// The 0 beside an amount in cedis is a stand-in, not a discount.
+const discountValueText = (p) => (p.amountOffGhs != null && D(p.discountValue).isZero() ? null : decimalText(p.discountValue));
+
+// What the business's own pages get: the whole row, and no stand-in figure.
+const ownerPromotionView = (p) => p && ({ ...p, discountValue: discountValueText(p), amountOffGhs: cedisText(p.amountOffGhs), minSpendGhs: cedisText(p.minSpendGhs) });
 
 // What a customer may see. Usage counts, total usage limits and the
 // business's notes are not published.
@@ -209,11 +242,13 @@ function publicPromotionView(p) {
         code: p.code ?? null,
         automatic: p.code == null,
         discountType: p.discountType,
-        discountValue: decimalText(p.discountValue),
+        discountValue: discountValueText(p),
+        amountOffGhs: cedisText(p.amountOffGhs),
         buyQuantity: p.buyQuantity ?? null,
         getQuantity: p.getQuantity ?? null,
         scope: p.scope,
         minSpendUsdc: decimalText(p.minSpendUsdc),
+        minSpendGhs: cedisText(p.minSpendGhs),
         applicableProductIds: p.applicableProductIds || [],
         perCustomerLimit: p.perCustomerLimit ?? null,
         startDate: p.startDate,
@@ -253,16 +288,76 @@ function cartLines(items, currency) {
 
 const sumLines = (lines) => lines.reduce((s, l) => s.plus(l.total), ZERO);
 
+// Its amounts are in this currency. One that needs no amount fits any.
+function usableIn(promotion, currency) {
+    const [amount, minSpend, otherMinSpend] = currency === 'GHS'
+        ? [promotion.amountOffGhs, promotion.minSpendGhs, promotion.minSpendUsdc]
+        : [promotion.amountOffGhs != null && D(promotion.discountValue).isZero() ? null : promotion.discountValue, promotion.minSpendUsdc, promotion.minSpendGhs];
+    return !(promotion.discountType === 'FLAT' && amount == null) && !(minSpend == null && otherMinSpend != null);
+}
+
+// ── Price offers: what one piece costs now ───────────────────────────────────
+
+// An automatic percent off with nothing to fulfil and no number of uses: the
+// only kind a shop can promise on the product itself. 100 percent is not a price.
+const isPriceOffer = (p) => p.code == null && p.discountType === 'PERCENT' && ['ORDER', 'PRODUCT'].includes(p.scope)
+    && p.minSpendGhs == null && p.minSpendUsdc == null && p.usageLimit == null && p.perCustomerLimit == null
+    && D(p.discountValue).gt(0) && D(p.discountValue).lt(100);
+
+const covers = (promotion, productId) => {
+    const only = promotion.applicableProductIds || [];
+    return only.length === 0 || only.includes(productId);
+};
+
+// The best price offer on one piece in cedis: { promotion, was, now } or null.
+// An offer too small to change the price, or that would make it nothing, is none.
+function priceOnOffer(promotions, productId, unitGhs) {
+    const was = D(unitGhs).toDecimalPlaces(GHS_DP, Prisma.Decimal.ROUND_HALF_UP);
+    let best = null;
+    for (const promotion of promotions) {
+        if (!isPriceOffer(promotion) || !covers(promotion, productId)) continue;
+        const now = was.times(D(100).minus(D(promotion.discountValue))).dividedBy(100).toDecimalPlaces(GHS_DP, Prisma.Decimal.ROUND_HALF_UP);
+        if (now.lte(0) || now.gte(was)) continue;
+        if (!best || now.lt(best.now) || (now.eq(best.now) && promotion.id < best.promotion.id)) best = { promotion, was, now };
+    }
+    return best;
+}
+
+// Every line of a cedi cart at its price offer, in the shape selectPromotion
+// answers, or null when no line has one. `parts` is what each offer took off,
+// the largest first; `prices` says, line by line, the price of one piece now.
+function priceOffersOn(promotions, items) {
+    const lines = cartLines(items, 'GHS');
+    const prices = lines.map((line) => priceOnOffer(promotions, line.productId, line.unit));
+    const taken = new Map();
+    lines.forEach((line, i) => {
+        if (!prices[i]) return;
+        const { promotion, was, now } = prices[i];
+        const part = taken.get(promotion.id) || { promotion, discount: ZERO };
+        part.discount = part.discount.plus(was.minus(now).times(line.quantity));
+        taken.set(promotion.id, part);
+    });
+    if (taken.size === 0) return null;
+    const parts = [...taken.values()].sort((a, b) => b.discount.comparedTo(a.discount) || (a.promotion.id < b.promotion.id ? -1 : 1));
+    const subtotal = sumLines(lines);
+    const discount = parts.reduce((s, part) => s.plus(part.discount), ZERO);
+    return { promotion: parts[0].promotion, parts, prices: prices.map((p) => p && p.now), subtotal, discount, total: subtotal.minus(discount) };
+}
+
 // Returns the discount (Decimal) or throws PromotionError. Does not look at
 // dates, limits or the customer: see checkEligibility.
 function computeDiscount(promotion, items, { currency = 'USDC' } = {}) {
-    if (currency === 'GHS' && (promotion.discountType === 'FLAT' || promotion.minSpendUsdc != null)) {
-        throw new PromotionError('PROMOTION_CURRENCY_UNSUPPORTED', 'This promotion cannot be used on a cedi order.');
+    const cedi = currency === 'GHS';
+    if (!usableIn(promotion, currency)) {
+        throw new PromotionError('PROMOTION_CURRENCY_UNSUPPORTED', cedi ? 'This promotion cannot be used on a cedi order.' : 'This promotion is for orders in cedis.');
     }
     const lines = cartLines(items, currency);
     const subtotal = sumLines(lines);
-    if (promotion.minSpendUsdc != null && subtotal.lt(D(promotion.minSpendUsdc))) {
-        throw new PromotionError('PROMOTION_MIN_SPEND_NOT_MET', `This promotion needs an order of at least ${D(promotion.minSpendUsdc).toString()} USDC.`);
+    const minSpend = cedi ? promotion.minSpendGhs : promotion.minSpendUsdc;
+    if (minSpend != null && subtotal.lt(D(minSpend))) {
+        throw new PromotionError('PROMOTION_MIN_SPEND_NOT_MET', cedi
+            ? `This offer needs an order of at least GHS ${cedisText(minSpend)}.`
+            : `This promotion needs an order of at least ${D(minSpend).toString()} USDC.`);
     }
     const only = promotion.applicableProductIds || [];
     const eligible = only.length ? lines.filter((l) => only.includes(l.productId)) : lines;
@@ -270,7 +365,7 @@ function computeDiscount(promotion, items, { currency = 'USDC' } = {}) {
         throw new PromotionError('PROMOTION_NOT_APPLICABLE', 'This promotion does not apply to anything in your cart.');
     }
     const eligibleSubtotal = sumLines(eligible);
-    const value = D(promotion.discountValue);
+    const value = D(cedi && promotion.discountType === 'FLAT' ? promotion.amountOffGhs : promotion.discountValue);
     let discount;
     if (promotion.discountType === 'PERCENT') {
         discount = eligibleSubtotal.times(value).dividedBy(100);
@@ -332,7 +427,11 @@ async function checkEligibility(db, promotion, { customerId, now = new Date(), e
 // Returns { promotion, discount, subtotal, total } or null (no code sent and
 // no automatic promotion fits). Throws PromotionError when a sent code cannot
 // be used. items carry the authoritative configured unit prices.
+// With price offers the answer also has their `parts` and `prices` (priceOffersOn).
 async function selectPromotion(prisma, { businessProfileId, customerId, code, items, now = new Date(), excludeOrderId = null, currency = 'USDC' }) {
+    const automaticOnes = () => prisma.businessPromotion.findMany({
+        where: { ...runningWhere(businessProfileId, now), code: null },
+    });
     if (code != null && String(code).trim() !== '') {
         const wanted = normalizeCode(code);
         const promotion = await prisma.businessPromotion.findFirst({
@@ -341,13 +440,17 @@ async function selectPromotion(prisma, { businessProfileId, customerId, code, it
         });
         if (!promotion) throw new PromotionError('PROMOTION_NOT_FOUND', 'This promotion code is not valid.', 404);
         await checkEligibility(prisma, promotion, { customerId, now, excludeOrderId });
-        return { promotion, ...computeDiscount(promotion, items, { currency }) };
+        const chosen = { promotion, ...computeDiscount(promotion, items, { currency }) };
+        const offers = currency === 'GHS' ? priceOffersOn(await automaticOnes(), items) : null;
+        if (offers && offers.discount.gte(chosen.discount)) {
+            throw new PromotionError('PROMOTION_BETTER_ALREADY', 'The offers in your basket already take off more than this code.', 409);
+        }
+        return chosen;
     }
-    const automatic = await prisma.businessPromotion.findMany({
-        where: { ...runningWhere(businessProfileId, now), code: null },
-    });
-    let best = null;
+    const automatic = await automaticOnes();
+    let best = currency === 'GHS' ? priceOffersOn(automatic, items) : null;
     for (const promotion of automatic) {
+        if (best && currency === 'GHS' && isPriceOffer(promotion)) continue;
         try {
             await checkEligibility(prisma, promotion, { customerId, now, excludeOrderId });
             const result = computeDiscount(promotion, items, { currency });
@@ -374,6 +477,42 @@ async function orderHasRewardVoucher(db, orderId) {
     }
 }
 
+// The price offers on these lines as they stand now, or null.
+async function readPriceOffers(db, { businessProfileId, items, now = new Date(), only = null }) {
+    const running = await db.businessPromotion.findMany({
+        where: { ...runningWhere(businessProfileId, now), code: null, ...(only ? { id: { in: only } } : {}) },
+    });
+    return priceOffersOn(running, items);
+}
+
+const offersAppliedOf = (chosen) => chosen.parts.map(({ promotion, discount }) => ({
+    promotionId: promotion.id, name: promotion.name, discountGhs: discount.toFixed(GHS_DP),
+}));
+
+// One order is one use of each promotion it took, if there is a use left.
+async function countUses(tx, chosen) {
+    for (const { promotion } of [...(chosen.parts || [chosen])].sort((a, b) => (a.promotion.id < b.promotion.id ? -1 : 1))) {
+        const counted = await tx.$executeRaw`
+            UPDATE "BusinessPromotion"
+            SET "usageCount" = "usageCount" + 1, "updatedAt" = NOW()
+            WHERE id = ${promotion.id}
+              AND ("usageLimit" IS NULL OR "usageCount" < "usageLimit")
+        `;
+        if (counted !== 1) throw new PromotionError('PROMOTION_LIMIT_REACHED', 'This promotion has been fully used.', 409);
+    }
+}
+
+// The order fields of a new cedi order that takes the price offers from the
+// start (POST /order), or null. The uses are counted by the caller, in the
+// transaction that writes the order: countUses(tx, chosen).
+async function priceOffersForNewOrder(tx, { businessProfileId, items }) {
+    const chosen = await readPriceOffers(tx, { businessProfileId, items });
+    return chosen && {
+        chosen,
+        fields: { amountGhs: chosen.total, promotionId: chosen.promotion.id, discountAmount: chosen.discount, offersApplied: offersAppliedOf(chosen) },
+    };
+}
+
 const escrowFeePct = async (tx) => {
     const settings = await tx.globalSettings.findUnique({ where: { id: 1 }, select: { smartEscrowFeePct: true } });
     const pct = settings?.smartEscrowFeePct != null ? Number(settings.smartEscrowFeePct) : NaN;
@@ -388,7 +527,10 @@ const escrowFeePct = async (tx) => {
 // the promotion can no longer be used; the caller decides what that means
 // for the order. Returns the applied { promotionId, promotionCode,
 // discountAmount, amountUsdc } as Decimal-safe strings.
-async function applyPromotionToOrder(prisma, { order, promotionId, customerId, items, paymentMode, now = new Date() }) {
+//
+// priceOfferIds: the price offers chosen for a cedi order, instead of one
+// promotionId. Those still running are worked out again on the same lines.
+async function applyPromotionToOrder(prisma, { order, promotionId, priceOfferIds = null, customerId, items, paymentMode, now = new Date() }) {
     const currency = order.currency === 'GHS' ? 'GHS' : 'USDC';
     if (order.currency != null && !['USDC', 'GHS'].includes(order.currency)) {
         throw new PromotionError('PROMOTION_CURRENCY_UNSUPPORTED', 'Promotions apply to USDC and cedi orders only.');
@@ -413,23 +555,28 @@ async function applyPromotionToOrder(prisma, { order, promotionId, customerId, i
         if (await orderHasRewardVoucher(tx, order.id)) {
             throw new PromotionError('PROMOTION_ORDER_NOT_OPEN', 'The order already has a voucher applied.', 409);
         }
-        const locked = await tx.$queryRaw`
-            SELECT id FROM "BusinessPromotion"
-            WHERE id = ${promotionId} AND "businessProfileId" = ${order.businessProfileId}
-            FOR UPDATE
-        `;
-        if (!locked.length) throw new PromotionError('PROMOTION_NOT_FOUND', 'This promotion code is not valid.', 404);
-        const promotion = await tx.businessPromotion.findUnique({ where: { id: promotionId } });
-        await checkEligibility(tx, promotion, { customerId, now, excludeOrderId: order.id });
-        const { discount, total } = computeDiscount(promotion, items, { currency });
-
-        const counted = await tx.$executeRaw`
-            UPDATE "BusinessPromotion"
-            SET "usageCount" = "usageCount" + 1, "updatedAt" = NOW()
-            WHERE id = ${promotionId}
-              AND ("usageLimit" IS NULL OR "usageCount" < "usageLimit")
-        `;
-        if (counted !== 1) throw new PromotionError('PROMOTION_LIMIT_REACHED', 'This promotion has been fully used.', 409);
+        let chosen;
+        if (priceOfferIds) {
+            await tx.$queryRaw`
+                SELECT id FROM "BusinessPromotion"
+                WHERE id = ANY(${priceOfferIds}) AND "businessProfileId" = ${order.businessProfileId}
+                ORDER BY id FOR UPDATE
+            `;
+            chosen = await readPriceOffers(tx, { businessProfileId: order.businessProfileId, items, now, only: priceOfferIds });
+            if (!chosen) throw new PromotionError('PROMOTION_EXPIRED', 'This promotion has ended.');
+        } else {
+            const locked = await tx.$queryRaw`
+                SELECT id FROM "BusinessPromotion"
+                WHERE id = ${promotionId} AND "businessProfileId" = ${order.businessProfileId}
+                FOR UPDATE
+            `;
+            if (!locked.length) throw new PromotionError('PROMOTION_NOT_FOUND', 'This promotion code is not valid.', 404);
+            const one = await tx.businessPromotion.findUnique({ where: { id: promotionId } });
+            await checkEligibility(tx, one, { customerId, now, excludeOrderId: order.id });
+            chosen = { promotion: one, ...computeDiscount(one, items, { currency }) };
+        }
+        const { promotion, discount, total } = chosen;
+        await countUses(tx, chosen);
 
         const repriced = await tx.businessOrder.updateMany({
             where: { id: order.id, status: 'AWAITING_PAYMENT', promotionId: null, ...(seenGhs !== null ? { amountGhs: seenGhs } : {}) },
@@ -438,6 +585,7 @@ async function applyPromotionToOrder(prisma, { order, promotionId, customerId, i
                 promotionId: promotion.id,
                 promotionCode: promotion.code ?? null,
                 discountAmount: discount,
+                ...(chosen.parts ? { offersApplied: offersAppliedOf(chosen) } : {}),
             },
         });
         if (repriced.count !== 1) {
@@ -490,7 +638,8 @@ async function applyCheckoutPromotion(prisma, { order, choice, codeSent, custome
     if (!choice || !order?.id) return { order };
     try {
         const applied = await applyPromotionToOrder(prisma, {
-            order, promotionId: choice.promotion.id, customerId, items, paymentMode,
+            order, promotionId: choice.promotion.id, priceOfferIds: choice.parts ? choice.parts.map((part) => part.promotion.id) : null,
+            customerId, items, paymentMode,
         });
         if (applied.currency === 'GHS') order.amountGhs = applied.amountGhs;
         else order.amountUsdc = applied.amountUsdc;
@@ -518,12 +667,15 @@ async function applyCheckoutPromotion(prisma, { order, choice, codeSent, custome
 // customer is never charged a price they did not agree to. Its idempotency
 // key is released: a retry with the same key is a new checkout (and meets the
 // same refusal), never a replay of the withdrawn order as a success.
-async function withdrawUnpaidOrder(prisma, order) {
+//
+// withPromotion: the promotion this request put on the order itself, when what
+// it came to is not what the customer agreed to pay.
+async function withdrawUnpaidOrder(prisma, order, { withPromotion = null } = {}) {
     await prisma.$transaction(async (tx) => {
         // promotionId null: an order a concurrent replay has just discounted
         // is the customer's agreed price and stays.
         const withdrawn = await tx.businessOrder.updateMany({
-            where: { id: order.id, status: 'AWAITING_PAYMENT', promotionId: null },
+            where: { id: order.id, status: 'AWAITING_PAYMENT', promotionId: withPromotion },
             data: { status: 'CANCELLED', cancelledAt: new Date(), idempotencyKey: null, idempotencyRequestHash: null },
         });
         if (withdrawn.count === 1 && order.escrowId) {
@@ -606,7 +758,16 @@ module.exports = {
     promotionWriteData,
     assertPromotionReferences,
     publicPromotionView,
+    ownerPromotionView,
     listActivePromotions,
+    runningWhere,
+    hasUsesLeft,
+    usableIn,
+    covers,
+    isPriceOffer,
+    priceOnOffer,
+    priceOffersForNewOrder,
+    countUses,
     computeDiscount,
     checkEligibility,
     selectPromotion,

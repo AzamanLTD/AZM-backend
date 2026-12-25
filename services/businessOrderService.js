@@ -358,7 +358,9 @@ const markDelivered = async (prisma, { orderId, businessProfileId, deliveryNotes
     const pre = await prisma.businessOrder.findUnique({ where: { id: orderId }, select: { escrowId: true } });
     const data = {
         ...(extraData || {}),
-        status: 'DELIVERED', deliveredAt: new Date(), deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
+        status: 'DELIVERED', deliveredAt: new Date(),
+        // Nothing said at the hand-over leaves the customer's own words standing.
+        ...(deliveryNotes ? { deliveryNotes: String(deliveryNotes).slice(0, 500) } : {}),
     };
     // A suspended store cannot hand orders over (the claim fails for it).
     const claimWhere = { id: orderId, businessProfileId, status: 'PAID', businessProfile: { is: { isSuspended: false } } };

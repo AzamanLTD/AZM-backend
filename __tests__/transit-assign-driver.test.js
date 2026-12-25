@@ -111,7 +111,7 @@ describe('who and what can be assigned', () => {
     });
 
     test('another business\'s employee, trip or vehicle is refused', async () => {
-        await expect(assign(store(), { employeeId: 'stranger' })).rejects.toThrow('Employee does not belong to this business.');
+        await expect(assign(store(), { employeeId: 'stranger' })).rejects.toThrow('Employee not found.'); // the same as one that does not exist
         await expect(assign(store({ trips: { t1: { businessProfileId: 'other' } } }))).rejects.toThrow('Trip not found for this business.');
         await expect(assign(store(), { vehicleId: 'vx' })).rejects.toThrow('Vehicle not found for this business.');
     });

@@ -36,6 +36,7 @@
 // =============================================================================
 'use strict';
 
+const { Prisma } = require('@prisma/client');
 const settings = require('./orderExpirySettingsService');
 const fares = require('./transitFares');
 const proofs = require('./outsidePayments/record');
@@ -284,6 +285,10 @@ const releaseReservation = async (prisma, { bookingId, businessProfileId, actorU
         throw _err('NOT_FOUND', 'Reservation not found.', 404);
     }
     if (_meta(booking.metadata).channel === 'COUNTER') throw _err('COUNTER_TICKET', 'This ticket was sold at the counter.');
+    // The passenger gives up their own seats from their ticket, not from here.
+    if (booking.customerId === actorUserId) {
+        throw _err('OWN_RESERVATION', 'You cannot release your own reservation here. Give up the seats from your trips, or ask someone else at the operator.', 403);
+    }
     const { cancelTransitBooking } = require('./transitBookingService');
     const out = await cancelTransitBooking(prisma, {
         bookingId: booking.id,
@@ -311,20 +316,45 @@ const releaseReservation = async (prisma, { bookingId, businessProfileId, actorU
     return { booking: out.booking, released: !out.alreadyCancelled };
 };
 
-/** The operator's unpaid reservations, soonest release first. */
-const listReservations = async (prisma, { businessProfileId, tripId = null, now = new Date(), take = 200 }) => {
+// Kept by the operator to be paid later: confirmed, with nothing recorded as
+// paid. Only the passengers of coming trips; the rest is history.
+const _keptUnpaid = (b) => !directPaymentOf(b) && !_meta(b.metadata).paidBy && _meta(b.metadata).channel !== 'COUNTER';
+
+/**
+ * The operator's unpaid reservations, soonest release first. With `kept`, also
+ * the seats kept to be paid later, on trips that have not ended: one list of
+ * everything reserved and not paid. `viewerId` marks what that person reserved
+ * themselves, which somebody else has to answer.
+ */
+const listReservations = async (prisma, { businessProfileId, tripId = null, now = new Date(), take = 200, kept = false, viewerId = null }) => {
+    const include = {
+        seats: { select: { seatId: true, passengerName: true } },
+        trip: { select: { id: true, origin: true, destination: true, departureAt: true, status: true } },
+        customer: { select: { azamanId: true, displayName: true, username: true } },
+    };
+    const own = { businessProfileId, escrowId: null, tripId: tripId ? String(tripId) : { not: null } };
     const rows = await prisma.transitBooking.findMany({
-        where: { businessProfileId, status: 'PENDING', escrowId: null, tripId: tripId ? String(tripId) : { not: null } },
-        orderBy: [{ expiresAt: 'asc' }, { id: 'asc' }],
-        take,
-        include: {
-            seats: { select: { seatId: true, passengerName: true } },
-            trip: { select: { id: true, origin: true, destination: true, departureAt: true, status: true } },
-            customer: { select: { azamanId: true, displayName: true, username: true } },
-        },
+        where: { ...own, status: 'PENDING' }, orderBy: [{ expiresAt: 'asc' }, { id: 'asc' }], take, include,
     });
+    let proofOf = new Map();
+    if (kept) {
+        const later = await prisma.transitBooking.findMany({
+            where: {
+                ...own, status: { in: ['CONFIRMED', 'IN_PROGRESS'] }, customerId: { not: null },
+                trip: { is: { status: { notIn: ['CANCELLED', 'ARRIVED', 'COMPLETED'] } } },
+            },
+            orderBy: [{ scheduledAt: 'asc' }, { id: 'asc' }], take, include,
+        });
+        rows.push(...later.filter(_keptUnpaid));
+        const sent = await prisma.outsidePayment.findMany({
+            where: { kind: 'SEAT', billId: { in: rows.map((b) => b.id) } }, select: { billId: true, status: true, received: true },
+        });
+        proofOf = new Map(sent.map((p) => [p.billId, p]));
+    }
     return rows.map((b) => {
         const amount = b.currency === 'GHS' ? fares.ghsOrNull(b.amountGhs) : null;
+        const waiting = b.status === 'PENDING';
+        const proof = proofOf.get(b.id) || null;
         return {
             id: b.id,
             bookingRef: b.bookingRef,
@@ -337,8 +367,18 @@ const listReservations = async (prisma, { businessProfileId, tripId = null, now 
             customerNote: b.customerNote || null,
             amountGhs: amount == null ? null : amount.toFixed(2),
             heldUntil: b.expiresAt,
-            overdue: !!b.expiresAt && b.expiresAt <= now,
+            overdue: waiting && !!b.expiresAt && b.expiresAt <= now,
             createdAt: b.createdAt,
+            ...(kept ? {
+                // RESERVED: goes back on sale at heldUntil. KEPT: stays until paid or released.
+                state: waiting ? 'RESERVED' : 'KEPT',
+                minutesLeft: waiting && b.expiresAt ? Math.max(0, Math.ceil((new Date(b.expiresAt) - now) / 60000)) : null,
+                // The passenger sent a proof: answered under Payments to check.
+                paymentToCheck: !!proof && proof.status === proofs.WAITING,
+                // Less what the business already said it received.
+                owedGhs: amount == null ? null : Prisma.Decimal.max(0, amount.minus(proof ? proof.received : 0)).toFixed(2),
+                yours: viewerId !== null && b.customerId === viewerId,
+            } : {}),
         };
     });
 };
@@ -385,7 +425,8 @@ const tellOperatorReserved = (prisma, { bookingId, notify = null, io = null }) =
         const title = 'Seats reserved, not paid';
         const body = `${who} reserved ${_seatText(b)}, ${_tripText(b)}. ${owed ? `Collect ${owed}` : 'Collect the fare'} and confirm`
             + `${b.expiresAt ? ` before ${_when(b.expiresAt)}, or the seats go back on sale` : ''}. Ref ${b.bookingRef}.`;
-        const ids = { bookingId: b.id, bookingRef: b.bookingRef, tripId: b.tripId };
+        // A tap opens the trip, where the seats reserved and not paid are answered.
+        const ids = { bookingId: b.id, bookingRef: b.bookingRef, tripId: b.tripId, opens: 'TRIP' };
         const row = await require('./bizNotificationService').notifyTransitReservation(prisma, {
             businessProfileId: b.businessProfile.id, ownerUserId: b.businessProfile.userId, title, body, metadata: ids, io,
         });
@@ -397,7 +438,7 @@ const tellOperatorReserved = (prisma, { bookingId, notify = null, io = null }) =
                 category: 'STOREFRONT',
                 // The app opens this action as the owner's business
                 // notifications, where the row written above is.
-                actionPayload: { route: '/business/notifications', action: 'VIEW_BUSINESS_ORDER', type: 'TRANSIT_BOOKING_NEW', ...ids },
+                actionPayload: { route: '/business/notifications', action: 'VIEW_BUSINESS_ORDER', type: 'TRANSIT_BOOKING_NEW', side: 'BUSINESS', businessId: b.businessProfile.id, ...ids },
                 actorId: b.customerId,
             });
         }
@@ -451,6 +492,32 @@ const tellPassengerDeclined = (prisma, { bookingId, notify = null }) => _tellPas
 });
 
 /**
+ * A passenger gave up their seats (transitBookingService.cancelTransitBooking):
+ * whoever sells seats hears that they are free again, and what the passenger
+ * had paid the operator directly. Returns that: { amountGhs } or null.
+ */
+const tellOperatorGivenUp = async (app, { bookingId, seatIds = [] }) => {
+    const prisma = app.get('prisma');
+    return _bestEffort('given-up notice', bookingId, async () => {
+        const b = await _loadForNotice(prisma, bookingId);
+        const direct = directPaymentOf(b);
+        const proof = await prisma.outsidePayment.findUnique({ where: { kind_billId: { kind: 'SEAT', billId: bookingId } }, select: { received: true } });
+        const came = proof && fares.ghsOrNull(proof.received);
+        const amount = came && came.gt(0) ? came : direct ? fares.ghsOrNull(b.amountGhs) : null;
+        const paid = amount || direct ? { amountGhs: amount ? amount.toFixed(2) : null } : null;
+        const who = String((b.customer && (b.customer.displayName || b.customer.username)) || 'A passenger').slice(0, 60);
+        const seats = _seatText({ seats: seatIds.map((seatId) => ({ seatId })) });
+        await require('./tellBusiness').tellBusiness(app, {
+            businessProfileId: b.businessProfile.id, rights: ['transit.counter.sell', 'transit.trips.manage'],
+            title: seatIds.length === 1 ? 'A seat is free again' : 'Seats are free again',
+            body: `${who} gave up ${seats}, ${_tripText(b)}. Ref ${b.bookingRef}.${paid ? ` They had paid you${paid.amountGhs ? ` GH₵${paid.amountGhs}` : ''} directly: agree with them about that money.` : ''}`,
+            opens: 'TRIP', ids: { tripId: b.tripId, bookingId: b.id, bookingRef: b.bookingRef }, except: b.customerId,
+        });
+        return paid;
+    });
+};
+
+/**
  * Tells passengers whose seats are about to be released, once each. Only for
  * a hold long enough that the reminder adds something.
  */
@@ -498,5 +565,5 @@ module.exports = {
     LATE_HOLD_MINUTES, MIN_HOLD_MINUTES, MAX_RELEASED_PER_TRIP, WARN_BEFORE_MINUTES, PAID_METHODS, PASSENGER_LINK,
     directPaymentOf, heldUntil, reservationTerms, assertMayReserveTx, shortenHoldsTx,
     confirmReservation, confirmReservationTx, releaseReservation, listReservations,
-    tellOperatorReserved, tellPassengerConfirmed, tellPassengerDeclined, warnBeforeRelease,
+    tellOperatorReserved, tellOperatorGivenUp, tellPassengerConfirmed, tellPassengerDeclined, warnBeforeRelease,
 };

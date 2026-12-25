@@ -99,6 +99,7 @@ describe('GET /api/business/:bizId/products: a bad cursor is the caller\'s mista
         expect(res.body.products).toEqual([{
             id: 'p2', name: 'Waakye', businessProfileId: 'biz-1', priceGhs: null, soldOut: false,
             stockState: 'UNTRACKED', stockLeft: null, restockExpected: null, restockEta: null,
+            offer: null, stockBySize: null,
         }]);
     });
 });

@@ -66,6 +66,17 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20261225130000_payments_to_check', created: ['OutsidePaymentRefund'] },
     { name: '20261225130000_story_daily_limit', created: ['StorySellingDay'] },
     { name: '20261226090000_business_from_phone', created: ['BusinessEmployee', 'hourlyRateGhs'] },
+    { name: '20261226100000_eat_tables_and_dishes', created: ['BusinessProduct', 'soldOutUntil'] },
+    { name: '20261226100000_ride_operator', created: ['CargoParcelEvent'] },
+    { name: '20261226100000_shop_order_care', created: ['ShopOrderProblem'] },
+    { name: '20261226101000_shop_products', created: ['ProductSave'] },
+    { name: '20261226102000_size_stock', created: ['BusinessProduct', 'sizeStock'] },
+    { name: '20261226103000_offers_in_cedis', created: ['BusinessOrder', 'offersApplied'] },
+    { name: '20261226103000_payroll_in_cedis', created: ['PayrollRecord', 'netAmountGhs'] },
+    { name: '20261226103000_stay_from_phone', created: ['HotelRoom', 'retiredAt'] },
+    // Not marked by Reservation.dayStay: the capacity authority runs before this
+    // on a release and adds that column for its trigger.
+    { name: '20261226140000_day_stay', created: ['HotelRoom', 'dayPriceGhs'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.

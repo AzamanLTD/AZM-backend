@@ -375,7 +375,11 @@ run('payments to check (PostgreSQL)', () => {
         const said = notices.filter((x) => x.title === 'Your stay was cancelled').map((x) => x.body);
         expect(said[0]).toMatch(/^Makola Trading cancelled .*They have to give back the GH₵ 450\.00 you paid them directly\./);
         expect(said[1]).toMatch(/They still have to answer the proof of payment you sent\./);
-        expect(said[2]).toMatch(/Nothing was charged\./);
+        // Never accepted and never paid: a request turned down, not a stay cancelled.
+        expect(said).toHaveLength(2);
+        const turnedDown = notices.filter((x) => x.title === 'Your request was declined');
+        expect(turnedDown).toEqual([expect.objectContaining({ userId: ama.id, body: expect.stringMatching(/Nothing was charged\. Reason: Water damage$/) })]);
+        expect(turnedDown[0].actionPayload).toMatchObject({ route: '/bookings?tab=reservations', reservationId: unpaid.id });
     });
 
     // ── Never paid twice ─────────────────────────────────────────────────────

@@ -26,6 +26,7 @@ function matches(row, where = {}) {
     return Object.entries(where).every(([key, want]) => {
         if (want === undefined) return true;
         if (key === 'OR') return want.some((w) => matches(row, w));
+        if (key === 'NOT') return !matches(row, want);
         const value = row[key];
         if (want === null || typeof want !== 'object') return (value ?? null) === want;
         if (want instanceof Date) return +value === +want;

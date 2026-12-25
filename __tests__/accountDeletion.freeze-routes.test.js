@@ -17,6 +17,7 @@ const { MOUNT_DEFAULTS, DENY_ROUTES, ALLOW_ROUTES, classify, listedRule, ALLOW, 
 // Route files that no mount line in src/routes/index.js names directly.
 const OTHER_MOUNTS = {
     'repairReceiptRoutes.js': ['/api/business-os'],
+    'businessOSRideRoutes.js': ['/api/business-os'],
     'businessTaxPresetCanonicalRoutes.js': ['/api/business-os'],
     'chatUploadRoutesExtended.js': ['/api/chat'],
     'outsidePaymentRoutes.js': ['/api/external-payments/bills'],

@@ -58,7 +58,7 @@ router.post('/hotel/housekeeping/:id/take', requirePermission('hotel.housekeepin
 
 router.post('/hotel/housekeeping/:id/done', requirePermission('hotel.housekeeping.manage'), handle(async (req, res, prisma, bpId) => {
     const task = await staff.finishTask(prisma, {
-        taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, note: req.body?.note, photoUrl: req.body?.photoUrl,
+        taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, note: req.body?.note, photoUrl: req.body?.photoUrl, app: req.app,
     });
     return res.json({ success: true, data: task });
 }));

@@ -206,6 +206,48 @@ async function endMine(prisma, { userId, id, io, now = new Date() }) {
     return endOne(prisma, p, { byUserId: userId, io, now });
 }
 
+/**
+ * Ends every pairing that rests on one person's job here: the phone they
+ * paired, and, when `started` is true, the codes and phones they paired as
+ * the person at the portal. Call inside the change that ends their access and
+ * hand the rows to tellEnded after the commit.
+ */
+async function endForPerson(db, { businessProfileId, userId, started = false, byUserId, now = new Date() }) {
+    const rows = await db.devicePairing.findMany({
+        where: {
+            businessProfileId,
+            status: { in: ['PAIRED', 'PENDING'] },
+            OR: [{ staffUserId: userId }, ...(started ? [{ createdById: userId }] : [])],
+        },
+    });
+    if (!rows.length) return [];
+    const ended = { status: 'ENDED', endedAt: now, endedById: byUserId };
+    await db.devicePairing.updateMany({ where: { id: { in: rows.map((p) => p.id) }, status: { not: 'ENDED' } }, data: ended });
+    // One past its end time, or a code nobody scanned in time, was over already.
+    return rows
+        .filter((p) => (p.status === 'PENDING' ? p.expiresAt > now : isLive(p, now)))
+        .map((p) => ({ ...p, ...ended }));
+}
+
+/** The live signal for pairings ended by endForPerson. */
+function tellEnded(io, rows) {
+    for (const p of rows) {
+        const pairing = view(p);
+        for (const userId of new Set([p.createdById, p.staffUserId])) emitTo(io, userId, EVENTS.DEVICE_ENDED, { pairing });
+    }
+}
+
+/** How many phones and waiting codes endForPerson would end. */
+const countForPerson = (db, { businessProfileId, userId, now = new Date() }) => db.devicePairing.count({
+    where: {
+        businessProfileId,
+        AND: [
+            { OR: [{ staffUserId: userId }, { createdById: userId }] },
+            { status: 'PAIRED', OR: [{ endsAt: null }, { endsAt: { gt: now } }] },
+        ],
+    },
+});
+
 /** Phone: send what it scanned into the paired portal page. */
 async function relayScan(prisma, { userId, id, kind, value, io, now = new Date() }) {
     const k = typeof kind === 'string' ? kind.toUpperCase() : '';
@@ -242,6 +284,9 @@ module.exports = {
     mine,
     endByBusiness,
     endMine,
+    endForPerson,
+    tellEnded,
+    countForPerson,
     relayScan,
     tokenFrom,
     hash,

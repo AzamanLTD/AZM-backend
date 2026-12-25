@@ -12,7 +12,8 @@
 //   • waiters     — bills, covers and cedi sales per waiter (the waiter on the
 //                   bill when it was paid; "No waiter" when nobody took it).
 //
-// Paid bills only (DineInTab status CLOSED), by the time they were paid, in
+// Paid bills only (DineInTab status PAID, in cash or directly, or CLOSED, in
+// Azaman), by the time they were paid, in
 // cedis only: merchants never see USDC. An older bill kept in USDC is counted
 // as "not in these figures", never converted. Money is summed in integer
 // pesewas and published as "123.45" strings.
@@ -192,7 +193,7 @@ async function readReport(prisma, { businessProfileId, from, to, locationId = nu
     const { start, end } = parseRange(from, to, now);
     const where = {
         businessProfileId,
-        status: 'CLOSED',
+        status: { in: ['CLOSED', 'PAID'] },
         closedAt: { gte: start, lt: end },
         ...(locationId ? { locationId } : {}),
     };

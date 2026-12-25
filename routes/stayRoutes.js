@@ -94,7 +94,7 @@ const guest = (fn, status = 200) => async (req, res) => {
 
 router.get('/:reservationId/requests', protect, guest((prisma, a) => requests.listRequests(prisma, a)));
 router.post('/:reservationId/requests', protect, checkBan, guest(async (prisma, a) => requests.createRequest(prisma, {
-    ...a, username: a.req.user.username || null, kind: a.body.kind, note: a.body.note, io: getIo(a.req),
+    ...a, username: a.req.user.username || null, kind: a.body.kind, note: a.body.note, io: getIo(a.req), app: a.req.app,
 }), (d) => (d.duplicate ? 200 : 201)));
 router.get('/:reservationId/extras', protect, guest((prisma, a) => requests.stayExtras(prisma, a)));
 router.get('/:reservationId/extension', protect, guest((prisma, a) => requests.quoteExtension(prisma, { ...a, nights: a.req.query.nights })));
@@ -109,7 +109,7 @@ router.post('/:reservationId/early-check-in', protect, checkBan, guest((prisma, 
 })));
 
 const { BusinessDirectMessageService } = require('../services/businessOS/businessDirectMessageService');
-const messages = (req) => new BusinessDirectMessageService(getPrisma(req), getIo(req) || null);
+const messages = (req) => new BusinessDirectMessageService(getPrisma(req), getIo(req) || null, req.app);
 router.get('/:reservationId/front-desk', protect, guest((prisma, a) => requests.frontDeskThread(prisma, { ...a, service: messages(a.req) })));
 router.post('/:reservationId/front-desk', protect, checkBan, refuseStickers, guest((prisma, a) => requests.messageFrontDesk(prisma, {
     ...a, text: a.body.text, service: messages(a.req),

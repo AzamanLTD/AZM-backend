@@ -7,6 +7,7 @@ const sharp = require('sharp');
 const MAX_PICTURES = 6;
 const LIMITS = { fileSize: 3 * 1024 * 1024 + 1, fields: 6, fieldSize: 1024 };
 const upload = multer({ storage: multer.memoryStorage(), limits: { ...LIMITS, files: 1 } }).single('receipt');
+const uploadOne = multer({ storage: multer.memoryStorage(), limits: { ...LIMITS, files: 1 } }).single('photo');
 const uploadMany = multer({ storage: multer.memoryStorage(), limits: { ...LIMITS, files: MAX_PICTURES, fields: 10 } }).array('receipt', MAX_PICTURES);
 
 // Decode and re-encode so neither private EXIF/GPS nor arbitrary appended
@@ -40,6 +41,17 @@ const uploadReceipt = (req, res, next) => upload(req, res, async err => {
     next();
 });
 
+/** One private photo of a paper (field `photo`), cleaned the same way. */
+const uploadPaperPhoto = (req, res, next) => uploadOne(req, res, async err => {
+    const oversized = err?.code === 'LIMIT_FILE_SIZE' || req.file?.size > 3 * 1024 * 1024;
+    if (err || oversized || !(await cleanReceipt(req.file))) {
+        return res.status(oversized ? 413 : 400).json({
+            success: false, code: 'INVALID_PHOTO', message: 'Choose a JPEG or PNG photo up to 3 MiB and 16 megapixels.',
+        });
+    }
+    next();
+});
+
 /** One to six pictures, in the order they were sent: a message that does not fit one screen. */
 const uploadReceipts = (req, res, next) => uploadMany(req, res, async err => {
     const files = req.files ?? [];
@@ -60,3 +72,4 @@ const uploadReceipts = (req, res, next) => uploadMany(req, res, async err => {
 
 module.exports = uploadReceipt;
 module.exports.uploadReceipts = uploadReceipts;
+module.exports.uploadPaperPhoto = uploadPaperPhoto;
