@@ -261,6 +261,13 @@ run('trips (PostgreSQL)', () => {
             expect(await texts()).toHaveLength(0);
         });
 
+        test('cancelling from the trip page answers the same', async () => {
+            const trip = await w.trip(biz, coach);
+            await w.counter(trip, ['S2']);
+            const out = await w.patch(owner, `${TRIPS}/${trip.id}`, { status: 'CANCELLED' });
+            expect(out.body).toMatchObject({ trip: { status: 'CANCELLED' }, counterCash: { tickets: 1, amountGhs: '120.00' }, parcels: [] });
+        });
+
         test('a trip with parcels cannot be deleted away with them', async () => {
             const trip = await w.trip(biz, coach);
             await w.db.cargoParcel.create({ data: { transitTripId: trip.id, businessProfileId: biz.id, senderName: 'A', receiverName: 'B', receiverPhone: '1', description: 'Box', weightKg: 3 } });

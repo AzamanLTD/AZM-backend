@@ -91,13 +91,13 @@ class TransitOpsService {
                     where: { id: String(employeeId) },
                 });
                 // Another business's employee answers like one that does not exist.
-                if (!employee || employee.businessProfileId !== businessProfileId) throw new Error('Employee not found.');
+                if (!employee || employee.businessProfileId !== businessProfileId) throw _status(new Error('Employee not found.'), 404, 'EMPLOYEE_NOT_FOUND');
                 if (employee.status !== 'ACTIVE') {
                     throw _status(new Error('Only active employees can be assigned to trips.'), 409, 'EMPLOYEE_NOT_ACTIVE');
                 }
                 // Anybody active may be the conductor; the wheel is for drivers.
                 if (role === 'DRIVER' && employee.role !== 'DRIVER' && employee.role !== 'MANAGER') {
-                    throw new Error('Only drivers or managers can be assigned to trips.');
+                    throw _status(new Error('Only drivers or managers can be assigned to trips.'), 409, 'NOT_A_DRIVER');
                 }
                 userId = employee.userId;
                 person = { employeeId: String(employeeId) };
@@ -110,7 +110,7 @@ class TransitOpsService {
                 trip = await tx.transitTrip.findFirst({
                     where: { id: tripId, businessProfileId },
                 });
-                if (!trip) throw new Error('Trip not found for this business.');
+                if (!trip) throw _status(new Error('Trip not found for this business.'), 404, 'TRIP_NOT_FOUND');
                 if (closedTripStatuses.includes(trip.status)) {
                     throw _status(new Error('Cannot assign a driver to a closed trip.'), 409, 'TRIP_CLOSED');
                 }
@@ -120,7 +120,7 @@ class TransitOpsService {
                 const vehicle = await tx.transitVehicle.findFirst({
                     where: { id: vehicleId, businessProfileId },
                 });
-                if (!vehicle) throw new Error('Vehicle not found for this business.');
+                if (!vehicle) throw _status(new Error('Vehicle not found for this business.'), 404, 'VEHICLE_NOT_FOUND');
                 if (trip && trip.vehicleId !== vehicleId) {
                     throw _status(new Error('This vehicle is not the one making the trip.'), 409, 'VEHICLE_NOT_ON_TRIP');
                 }

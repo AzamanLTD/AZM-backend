@@ -274,7 +274,11 @@ const noteSwap = (tx, { parcels, tripId, actor = null }) => (parcels.length ? tx
 async function alongWithTrip(tx, { trip, event, at, actorUserId }) {
     if (!['DEPARTED', 'ARRIVED'].includes(event)) return [];
     const left = event === 'DEPARTED';
-    const parcels = await tx.cargoParcel.findMany({ where: { transitTripId: trip.id, status: left ? 'LOADED' : 'IN_TRANSIT' } });
+    const where = { transitTripId: trip.id, status: left ? 'LOADED' : 'IN_TRANSIT' };
+    if (!await tx.cargoParcel.count({ where })) return [];
+    // Held, then read: one taken off the coach at this moment is not on the way.
+    await tx.$queryRawUnsafe('SELECT "id" FROM "CargoParcel" WHERE "transitTripId" = $1 ORDER BY "id" FOR UPDATE', trip.id);
+    const parcels = await tx.cargoParcel.findMany({ where });
     if (!parcels.length) return [];
     if (left) await tx.cargoParcel.updateMany({ where: { id: { in: parcels.map((p) => p.id) }, status: 'LOADED' }, data: { status: 'IN_TRANSIT' } });
     await tx.cargoParcelEvent.createMany({

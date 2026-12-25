@@ -806,7 +806,8 @@ exports.updateTransitTrip = async (req, res) => {
                 });
             }
             emitTripUpdated(updated);
-            return res.status(200).json({ success: true, trip: updated, summary: result.summary });
+            const { counterCash, counterBuyersTold, parcels } = result;
+            return res.status(200).json({ success: true, trip: updated, summary: result.summary, counterCash, counterBuyersTold, parcels });
         }
         emitTripUpdated(updated);
         return res.status(200).json({ success: true, trip: updated, moved });

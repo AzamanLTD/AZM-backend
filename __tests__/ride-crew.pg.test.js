@@ -51,14 +51,17 @@ run('crew (PostgreSQL)', () => {
 
     test('anybody active may be the conductor; only a driver or manager drives', async () => {
         const seller = await w.staff(biz, []);
-        expect((await assign({ employeeId: seller.employee.id })).status).toBeGreaterThanOrEqual(400);
+        const wheel = await assign({ employeeId: seller.employee.id });
+        expect([wheel.status, wheel.body.code]).toEqual([409, 'NOT_A_DRIVER']);
         const conductor = await assign({ employeeId: seller.employee.id, role: 'CONDUCTOR' });
         expect([conductor.status, conductor.body.assignment.role]).toEqual([201, 'CONDUCTOR']);
         expect(w.toldTo(seller)[0].body).toContain('You are the conductor');
         expect((await assign({ employeeId: driver.employee.id, role: 'PILOT' })).body.code).toBe('ROLE_INVALID');
         const stranger = await w.staff(other.biz, [], { role: 'DRIVER' });
         const notOurs = await assign({ employeeId: stranger.employee.id });
-        expect(notOurs.body.message).toBe((await assign({ employeeId: 'none' })).body.message);
+        expect([notOurs.status, notOurs.body.code]).toEqual([404, 'EMPLOYEE_NOT_FOUND']);
+        expect(notOurs.body).toEqual((await assign({ employeeId: 'none' })).body);
+        expect((await assign({ employeeId: driver.employee.id, tripId: 'none' })).body.code).toBe('TRIP_NOT_FOUND');
     });
 
     test('an owner who drives is on the trip, on the lists, and not on two trips at once', async () => {
