@@ -30,7 +30,7 @@ function parseSchema() {
         for (const raw of m[2].split('\n')) {
             const line = raw.trim();
             if (!line || line.startsWith('//') || line.startsWith('///')) continue;
-            if (line.startsWith('@@unique')) {
+            if (line.startsWith('@@unique') || line.startsWith('@@id')) {
                 uniques.push(/\[(.*?)\]/.exec(line)[1].split(',').map((s) => s.trim()));
                 continue;
             }

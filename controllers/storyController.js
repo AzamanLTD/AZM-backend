@@ -4,7 +4,7 @@ const { resolveBusinessActor } = require('../services/businessActor');
 const { BUSINESS_HEADER } = require('../services/businessSelection');
 const { storyMediaFrom } = require('../services/storyMedia');
 const { StoryError } = require('../services/storyError');
-const { MAX_ITEMS, parseOffers, checkOffers, offersForStories } = require('../services/marketplace/storyItems');
+const { MAX_ITEMS, parseOffers, checkOffers, withOffers } = require('../services/marketplace/storyItems');
 const { isCannotContact, refuse } = require('../services/userBlockService');
 
 // Publishing a story in a business's name is publishing its marketing.
@@ -14,8 +14,8 @@ const prismaOf = (req) => req.prisma || req.app.get('prisma');
 
 // The story is stored: what it sells is added when it can be read.
 const answerPosted = async (req, res, story) => {
-    const offers = await offersForStories(prismaOf(req), [story]);
-    return res.status(201).json({ success: true, story: { ...story, offers: offers ? offers.get(story.id) || [] : null } });
+    const [posted] = await withOffers(prismaOf(req), [story]);
+    return res.status(201).json({ success: true, story: posted });
 };
 
 // May the caller publish for exactly this business? Its owner may, and so may

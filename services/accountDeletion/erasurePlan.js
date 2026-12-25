@@ -110,6 +110,7 @@ const CLASSIFICATION = Object.freeze({
     StoryCloseFriend: L(ACTION.ERASE, 'close-friends lists, both directions'),
     BusinessFollower: L(ACTION.ERASE, 'businesses the person follows'),
     BusinessBookmark: L(ACTION.ERASE, 'saved businesses'),
+    SavedProduct: L(ACTION.ERASE, 'saved products'),
     BusinessRecommendationFeedback: L(ACTION.ERASE, 'recommendation feedback'),
 
     // ── Shared rows: the person's words, files and identity details are blanked ──
@@ -350,6 +351,7 @@ const STATEMENTS = Object.freeze([
     del('storyCloseFriend.member', 'storyCloseFriend', byUser('friendId')),
     del('businessFollower', 'businessFollower', byUser('customerId')),
     del('businessBookmark', 'businessBookmark', byUser('customerId')),
+    del('savedProduct', 'savedProduct', byUser('userId')),
     del('businessRecommendationFeedback', 'businessRecommendationFeedback', byUser('userId')),
 
     // ── blanked ──

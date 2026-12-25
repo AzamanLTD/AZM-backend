@@ -497,7 +497,50 @@ async function resolveEffectiveGhsPrices(client, businessProductIds) {
     return resolved;
 }
 
+// ─── the price before a reduction ────────────────────────────────────────────
+
+const REDUCTION_DAYS = 30;
+const DAY = 24 * 60 * 60 * 1000;
+const MIN_DAYS_ON_SALE = 7;
+
+/**
+ * The price a product really had before its present one, for "was GH₵ 60":
+ * Map productId → "60.00". A product is left out unless all of this holds:
+ *   - the present price began within the last 30 days (an old reduction is just
+ *     the price);
+ *   - the product had a confirmed cedi price for at least 7 of the 30 days
+ *     before that;
+ *   - the LOWEST price in those 30 days is above the present one. Raising a
+ *     price for an hour to cut it again therefore shows nothing.
+ * `current` is what resolveEffectiveGhsPrices answered.
+ */
+async function resolveEarlierGhsPrices(client, current, now = new Date()) {
+    const recent = [...current].filter(([, row]) => now.getTime() - row.effectiveFrom.getTime() < REDUCTION_DAYS * DAY);
+    if (recent.length === 0) return new Map();
+    const past = await client.businessPrice.findMany({
+        where: {
+            businessProductId: { in: recent.map(([id]) => id) },
+            currency: 'GHS', scope: 'DEFAULT', locationId: null, status: 'ARCHIVED',
+            confirmedByType: { in: ['BUSINESS', 'ADMIN'] }, confirmedAt: { not: null },
+            effectiveTo: { gt: new Date(now.getTime() - 2 * REDUCTION_DAYS * DAY) },
+        },
+        select: { businessProductId: true, amountExact: true, effectiveFrom: true, effectiveTo: true },
+    });
+    const earlier = new Map();
+    for (const [id, row] of recent) {
+        const until = row.effectiveFrom.getTime();
+        const from = until - REDUCTION_DAYS * DAY;
+        const stood = past.filter((p) => p.businessProductId === id && p.effectiveTo.getTime() > from && p.effectiveFrom.getTime() < until);
+        const onSale = stood.reduce((sum, p) => sum + Math.min(p.effectiveTo.getTime(), until) - Math.max(p.effectiveFrom.getTime(), from), 0);
+        if (onSale < MIN_DAYS_ON_SALE * DAY) continue;
+        const lowest = stood.map((p) => toPesewas(p.amountExact)).reduce((a, b) => (b < a ? b : a));
+        if (lowest > toPesewas(row.amountExact)) earlier.set(id, pesewasToGhsString(lowest));
+    }
+    return earlier;
+}
+
 module.exports = {
+    resolveEarlierGhsPrices,
     BusinessPriceError,
     parseGhsDecimal,
     parseBaseGhsAmount,

@@ -12,6 +12,14 @@
 //           SOLD_OUT   it has run out, or the coach is full
 //           NO_PRICE   the shop has not given a cedi price, so nobody can pay
 //
+// Beside the state: `pictures` (up to eight, in the shop's order), `stockLeft`
+// (the exact count only when five or fewer are left, as on the shelf) and
+// `wasGhs` (a price it really had before a recent reduction, by the rule in
+// businessPriceService.resolveEarlierGhsPrices; null otherwise).
+//
+// An item somebody else is paying for is not known here yet. When holds exist,
+// readers.PRODUCT is the one place to answer it: state 'HELD' with `heldUntil`.
+//
 // An item that is no longer offered (removed, hidden, a room out of use, a trip
 // that has left) is not returned at all: it drops out of the story. So does one
 // that does not belong to the business the story names.
@@ -24,7 +32,7 @@
 const logger = require('../../src/config/logger');
 const { StoryError } = require('../storyError');
 const { PROFILE_SELECT, resolveExperience } = require('./merchantExperience');
-const { shelfVisibleWhere, isSoldOut } = require('../productStockDisplay');
+const { shelfVisibleWhere, isSoldOut, stockState } = require('../productStockDisplay');
 const priceService = require('../businessPriceService');
 const { fareSummary, ghsOrNull } = require('../transitFares');
 const { OPEN_STATUSES } = require('../transitSearchService');
@@ -32,6 +40,7 @@ const { findClosureRefusal, accraNow } = require('../storeClosureService');
 const { openStateAt } = require('../openStateService');
 
 const MAX_ITEMS = 5;
+const MAX_PICTURES = 8;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const COLUMN = Object.freeze({ PRODUCT: 'productId', ROOM: 'roomId', TRIP: 'tripId' });
@@ -43,15 +52,26 @@ const cedis = (value) => {
     return amount && amount.gt(0) ? amount.toFixed(2) : null;
 };
 
+// The earlier price is an extra: without it the item is still sold.
+async function earlierPrices(prisma, prices, now) {
+    try {
+        return await priceService.resolveEarlierGhsPrices(prisma, prices, now);
+    } catch (err) {
+        logger.warn({ err }, '[storyItems] earlier prices could not be read; none are shown');
+        return new Map();
+    }
+}
+
 // Each reader answers { businessProfileId, state, canAsk, pictures, item } for
 // the ids that are offered now, and nothing for the others.
 const readers = {
-    async PRODUCT(prisma, ids) {
+    async PRODUCT(prisma, ids, now) {
         const rows = await prisma.businessProduct.findMany({
             where: { id: { in: ids }, isActive: true, AND: [shelfVisibleWhere()] },
             select: { id: true, businessProfileId: true, name: true, imageUrls: true, isAvailable: true, stockQty: true },
         });
         const prices = await priceService.resolveEffectiveGhsPrices(prisma, rows.map((r) => r.id));
+        const earlier = await earlierPrices(prisma, prices, now);
         return rows.map((row) => {
             const price = prices.get(row.id);
             const priceGhs = price ? priceService.pesewasToGhsString(priceService.toPesewas(price.amountExact)) : null;
@@ -61,7 +81,10 @@ const readers = {
                 canAsk: row.isAvailable,
                 state: isSoldOut(row) ? 'SOLD_OUT' : priceGhs === null ? 'NO_PRICE' : 'READY',
                 pictures: pictures(row.imageUrls),
-                item: { kind: 'PRODUCT', id: row.id, name: row.name, priceGhs },
+                item: {
+                    kind: 'PRODUCT', id: row.id, name: row.name, priceGhs, wasGhs: earlier.get(row.id) || null,
+                    stockLeft: stockState(row) === 'LOW' ? Number(row.stockQty) : null,
+                },
             };
         });
     },
@@ -142,10 +165,19 @@ async function businessNow(prisma, business, now) {
     return closed ? { state: 'CLOSED', reopensAt: closed.reopensAt } : { state: 'READY', reopensAt: null };
 }
 
+const SHOP_SELECT = Object.freeze({ id: true, bizId: true, businessName: true, logoUrl: true, brandAccentColor: true });
+
+/** The shop as a story shows it. accentColor is its own brand colour, or null. */
+const shopView = (business) => ({
+    id: business.id, bizId: business.bizId, name: business.businessName, logoUrl: business.logoUrl,
+    accentColor: business.brandAccentColor || null, vertical: resolveExperience(business).vertical,
+});
+
 /** One item as it is sent out, with the state of the business over it. */
 const shown = (entry, open) => ({
     ...entry.item,
     imageUrl: entry.pictures[0] || null,
+    pictures: entry.pictures.slice(0, MAX_PICTURES),
     state: open.state === 'PAUSED' || entry.state === 'READY' ? open.state : entry.state,
 });
 
@@ -167,38 +199,50 @@ async function offerRefs(prisma, storyIds) {
 }
 
 /**
- * What each story sells now, as Map storyId → items. `stories` is
+ * What each story sells now, as Map storyId → { shop, items }. `stories` is
  * [{ id, businessProfileId }]. A failed read never keeps the stories from
  * loading: it answers null, which means unknown, not "nothing for sale".
  */
 async function offersForStories(prisma, stories, now = new Date()) {
-    const shops = stories.filter((s) => s.businessProfileId);
+    const posted = stories.filter((s) => s.businessProfileId);
     try {
-        const refs = await offerRefs(prisma, shops.map((s) => s.id));
+        const refs = await offerRefs(prisma, posted.map((s) => s.id));
         if (refs.size === 0) return new Map();
-        const selling = shops.filter((s) => refs.has(s.id));
+        const selling = posted.filter((s) => refs.has(s.id));
         const [found, businesses] = await Promise.all([
             readItems(prisma, [...refs.values()].flat(), now),
             prisma.businessProfile.findMany({
                 where: { id: { in: [...new Set(selling.map((s) => s.businessProfileId))] }, isSuspended: false },
-                select: PROFILE_SELECT,
+                select: { ...PROFILE_SELECT, ...SHOP_SELECT },
             }),
         ]);
         const open = new Map(await Promise.all(businesses.map(async (b) => [b.id, await businessNow(prisma, b, now)])));
-        return new Map(selling.map((story) => [story.id, !open.has(story.businessProfileId) ? [] : refs.get(story.id)
-            .map((ref) => found.get(keyOf(ref)))
-            .filter((entry) => entry && entry.businessProfileId === story.businessProfileId)
-            .map((entry) => shown(entry, open.get(story.businessProfileId)))]));
+        const shops = new Map(businesses.map((b) => [b.id, shopView(b)]));
+        return new Map(selling.map((story) => [story.id, {
+            shop: shops.get(story.businessProfileId) || null,
+            items: !open.has(story.businessProfileId) ? [] : refs.get(story.id)
+                .map((ref) => found.get(keyOf(ref)))
+                .filter((entry) => entry && entry.businessProfileId === story.businessProfileId)
+                .map((entry) => shown(entry, open.get(story.businessProfileId))),
+        }]));
     } catch (err) {
         logger.error({ err }, '[storyItems] what these stories sell could not be read');
         return null;
     }
 }
 
-/** The stories with `offers` on each: the items, none, or null when unknown. */
+/**
+ * The fields a story is sent with: `offers` (the items, none, or null when
+ * unknown) and `shop`, who sells them, only on a story that sells.
+ */
+const offerFields = (selling, storyId) => ({
+    offers: selling ? selling.get(storyId)?.items || [] : null,
+    shop: selling?.get(storyId)?.shop || null,
+});
+
 async function withOffers(prisma, stories, now = new Date()) {
-    const offers = await offersForStories(prisma, stories, now);
-    return stories.map((s) => ({ ...s, offers: offers ? offers.get(s.id) || [] : null }));
+    const selling = await offersForStories(prisma, stories, now);
+    return stories.map((s) => ({ ...s, ...offerFields(selling, s.id) }));
 }
 
 /**
@@ -244,5 +288,6 @@ async function checkOffers(prisma, businessProfileId, refs, { picture, now = new
 const offerRows = (refs) => refs.map((ref, position) => ({ position, [COLUMN[ref.kind]]: ref.id }));
 
 module.exports = {
+    SHOP_SELECT, shopView, offerFields,
     MAX_ITEMS, keyOf, readItems, businessNow, shown, offerRefs, offersForStories, withOffers, parseOffers, checkOffers, offerRows,
 };
