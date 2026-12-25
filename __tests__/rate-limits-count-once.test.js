@@ -39,7 +39,7 @@ const passRouter = () => {
     // The shapes the registry reads off some route modules.
     Object.assign(r, {
         router: r, userRouter: r, adminRouter: r, publicRouter: r,
-        customerRouter: r, staffRouter: r,
+        customerRouter: r, staffRouter: r, tillRouter: r, salesRouter: r,
         imageUpload: { single: () => pass },
         vendorDocsUpload: { fields: () => pass },
     });
@@ -154,6 +154,8 @@ describe('one request, one count per limiter', () => {
         ['a Business OS read', 'get', '/api/business-os/finance/dashboard', { general: 1 }],
         ['a Business OS write that moves no money', 'post', '/api/business-os/restaurant/kds', { general: 1 }],
         ['a till sale', 'post', '/api/business-os/pos/order', { general: 1, businessMoney: 1 }],
+        // Its own router answers it; the empty one here lets it pass on to the general limit.
+        ['an item shown to the customer while it is rung up', 'put', '/api/business-os/pos/live/b-1', { general: 1, tillLive: 1 }],
         ['a payout request', 'post', '/api/business-os/finance/payout', { general: 1, businessMoney: 1 }],
         ['a refund', 'post', '/api/business-os/orders/ord-1/refund', { general: 1, businessMoney: 1 }],
         ['the waiter\'s tab list', 'get', '/api/dine-in/tabs', { general: 1 }],
@@ -479,7 +481,7 @@ describe('the money route lists', () => {
     test('the registry puts each list behind the limiter it names', () => {
         expect(REGISTRY).toMatch(/const dineInMoneyLimit = limitRoutes\(financialLimiter, DINE_IN_MONEY_ROUTES\);/);
         expect(REGISTRY).toMatch(/app\.use\('\/api\/dine-in', generalLimiter, dineInMoneyLimit, require\('\.\.\/\.\.\/routes\/dineInRoutes'\)\);/);
-        expect(REGISTRY).toMatch(/mountBusinessOS\(app, \{ businessMoneyLimiter, generalLimiter \}\);/);
+        expect(REGISTRY).toMatch(/mountBusinessOS\(app, \{ businessMoneyLimiter, generalLimiter, tillLiveLimiter \}\);/);
         expect(REGISTRY).toMatch(/limitRoutes\(businessMoneyLimiter, BUSINESS_OS_MONEY_ROUTES\)/);
         expect(REGISTRY).not.toMatch(/app\.use\('\/api\/dine-in', financialLimiter/);
         expect(REGISTRY).toMatch(/const passkeyLoginLimit = limitRoutes\(authLimiter, PASSKEY_LOGIN_ROUTES\);/);

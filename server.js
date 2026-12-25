@@ -85,6 +85,7 @@ const {
     financialLimiter,
     businessMoneyLimiter,
     generalLimiter,
+    tillLiveLimiter,
     webhookLimiter
 } = require('./middleware/rateLimitMiddleware');
 
@@ -294,6 +295,7 @@ mountRoutes(app, {
     financialLimiter,
     businessMoneyLimiter,
     generalLimiter,
+    tillLiveLimiter,
     webhookLimiter,
 });
 

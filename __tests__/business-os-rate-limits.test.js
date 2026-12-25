@@ -55,7 +55,7 @@ function build() {
         const app = express();
         app.set('prisma', fakePrisma());
         app.use(express.json());
-        registry.mountBusinessOS(app, { businessMoneyLimiter: limiters.businessMoneyLimiter, generalLimiter: limiters.generalLimiter });
+        registry.mountBusinessOS(app, { businessMoneyLimiter: limiters.businessMoneyLimiter, generalLimiter: limiters.generalLimiter, tillLiveLimiter: limiters.tillLiveLimiter });
         built = { app, limiters, registry };
     });
     return built;

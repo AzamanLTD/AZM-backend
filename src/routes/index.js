@@ -7,6 +7,7 @@ function mountRoutes(app, {
     financialLimiter,
     businessMoneyLimiter,
     generalLimiter,
+    tillLiveLimiter,
     webhookLimiter,
 }) {
     const logger = require('../../src/config/logger');
@@ -213,7 +214,7 @@ function mountRoutes(app, {
     app.use('/api/admin/control-plane', generalLimiter, require('../../routes/adminReconciliationRoutes'));
 
     app.use('/api/marketplace', generalLimiter, require('../../routes/marketplaceRoutes'));
-    mountBusinessOS(app, { businessMoneyLimiter, generalLimiter });
+    mountBusinessOS(app, { businessMoneyLimiter, generalLimiter, tillLiveLimiter });
     // routes/developerRoutes.js (/api/developer: API keys and webhooks) is not
     // mounted. It checked only that the caller was signed in, never whose
     // business a key or webhook belonged to: any user could read every
@@ -425,8 +426,9 @@ function mountAuth(app, { authLimiter, sessionLimiter, generalLimiter }) {
  * overlay convergence flips businessOSReady. Never serve a request against
  * an unverified schema; the rest of the platform keeps serving.
  */
-function mountBusinessOS(app, { businessMoneyLimiter, generalLimiter, tillLiveLimiter = require('../../middleware/rateLimitMiddleware').tillLiveLimiter }) {
+function mountBusinessOS(app, { businessMoneyLimiter, generalLimiter, tillLiveLimiter }) {
     if (typeof businessMoneyLimiter !== 'function') throw new Error('mountBusinessOS needs the business money limiter');
+    if (typeof tillLiveLimiter !== 'function') throw new Error('mountBusinessOS needs the limiter of the live till');
     const { businessOSReadiness } = require('../../src/boot/businessOS');
     // Every item rung up is one request, so this has a limit of its own.
     app.use('/api/business-os/pos/live', tillLiveLimiter, businessOSReadiness, require('../../routes/tillLiveRoutes').tillRouter);
