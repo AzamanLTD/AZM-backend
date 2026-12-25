@@ -3435,7 +3435,7 @@ router.get('/reservations/waiting', requirePermission(['reservations.view', 'res
 }));
 
 // POST /api/business-os/reservations/:id/propose-reschedule — the business offers other dates
-router.post('/reservations/:id/propose-reschedule', requirePermission(reservationNotices.ANSWER_RIGHTS), wrap(async (req, res) => {
+router.post('/reservations/:id/propose-reschedule', requirePermission(['reservations.manage', 'hotel.front_desk.manage']), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const { proposedStartDatetime, proposedEndDatetime, message } = req.body || {};
     const reservation = await reservationOffers.offer(prisma, {
@@ -3448,7 +3448,7 @@ router.post('/reservations/:id/propose-reschedule', requirePermission(reservatio
 
 // POST /api/business-os/reservations/:id/respond-reschedule { accept: false } —
 // the business takes its offer back. Saying yes is the guest's.
-router.post('/reservations/:id/respond-reschedule', requirePermission(reservationNotices.ANSWER_RIGHTS), wrap(async (req, res) => {
+router.post('/reservations/:id/respond-reschedule', requirePermission(['reservations.manage', 'hotel.front_desk.manage']), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const where = { reservationId: req.params.id, businessProfileId: await getBusinessProfileId(req) };
     if (req.body?.accept) await reservationOffers.refuseOwnAnswer(prisma, where);
