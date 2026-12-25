@@ -19,6 +19,7 @@ const _escrowError = (code) => Object.assign(new Error(code), { code });
 
 const { Prisma } = require('@prisma/client');
 const ledger = require('./ledgerService');
+const { refuseSecondPayment } = require('./outsidePayments/record');
 const _exact = (n) => (n instanceof Prisma.Decimal ? n.toFixed(8) : Number(n).toFixed(8));
 
 // Cedi booking escrows (a coach seat at a cedi fare): the money moves through
@@ -168,6 +169,12 @@ const _createBookingEscrowTx = async (tx, {
         err.code = 'BOOKING_ESCROW_LINK_CONFLICT';
         throw err;
     }
+    // The booking's row is held by the update above. Money the business already
+    // has for it, or a proof it has to check, stops this payment.
+    const booking = typeof tx[model].findFirst === 'function' ? await tx[model].findFirst({ where: { id: bookingId }, select: { metadata: true } }) : null;
+    await refuseSecondPayment(tx, bookingType === 'RESERVATION' ? 'STAY' : 'SEAT', bookingId, {
+        direct: Boolean(booking?.metadata?.directPayment || booking?.metadata?.paidBy === 'CASH'),
+    });
 
     return { ticket, escrow };
 };

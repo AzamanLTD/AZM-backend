@@ -136,6 +136,8 @@ async function run(db) {
     await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261225100000_outside_payments/migration.sql'),'utf8'));
     await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261225110000_item_hold_and_refunds/migration.sql'),'utf8'));
     await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261225120000_payment_history/migration.sql'),'utf8'));
+    await db.exec(`CREATE TYPE "BizNotifType" AS ENUM ('ORDER_PLACED')`);
+    await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261225130000_payments_to_check/migration.sql'),'utf8'));
     const shop=require('../services/shopReceipts');
     const base='/shop/business/biz';
     const order='/shop/orders/one';

@@ -37,7 +37,9 @@ const _ownedProfile = async (prisma, user, anyOf = INVOICE_WORK) => {
   }
   return p;
 };
-const _err = (res, err) => res.status(err.status || 400).json({ success: false, message: err.message });
+const _err = (res, err) => res.status(err.status || 400).json({
+  success: false, message: err.message, ...(err.status && err.code ? { code: err.code } : {}),
+});
 
 // POST /api/business/invoices — create a DRAFT invoice
 exports.createInvoice = async (req, res) => {

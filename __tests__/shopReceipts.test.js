@@ -117,10 +117,15 @@ test('editing receiving details resets approval and a stale revision cannot be a
     const tx = transaction({ userId: owner }, { userId: owner });
     const result = await configure(tx, owner, 'shop', { method: { type: 'MOMO' } });
     expect(result.approved).toBe(false);
-    expect(tx.$executeRaw.mock.calls[0][0].join('?')).toContain('approved=false');
-    tx.$executeRaw.mockResolvedValueOnce(0);
+    // Every version is kept beside, for the payments made to it; the writes that change something are counted without that.
+    const keeps = (sql) => sql.includes('"ShopReceivingAccountVersion"');
+    const statements = () => tx.$executeRaw.mock.calls.map(([sql]) => sql.join('?'));
+    const changes = () => statements().filter((sql) => !keeps(sql));
+    expect(changes()[0]).toContain('approved=false');
+    expect(statements().map(keeps)).toEqual([true, false, true, false]);
+    tx.$executeRaw.mockResolvedValueOnce(0).mockResolvedValueOnce(0);
     await expect(approve(tx, 13, 'shop', 'stale', true)).rejects.toMatchObject({ status: 409 });
-    expect(tx.$executeRaw).toHaveBeenCalledTimes(3);
+    expect(changes()).toHaveLength(3);
 });
 
 describe('a discounted quote for one direct order', () => {

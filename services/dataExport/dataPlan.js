@@ -161,14 +161,16 @@ const SECTIONS = Object.freeze([
         with: {
             profile: BUSINESS,
             attempts: { ...only('number proof due details status received reason note createdAt reviewedAt'), orderBy: { number: 'asc' } },
+            refunds: { ...only('number amount method sentOn reference state sentAt answeredAt'), orderBy: { number: 'asc' } },
         },
         // What the person sent, and what the business answered. Both are sealed.
-        shape: ({ attempts, refundReference, ...row }) => ({
+        shape: ({ attempts, refunds = [], refundReference, ...row }) => ({
             ...row,
             refundReference: opened(refundReference),
             proofs: attempts.map(({ details, note, status, received, reason, reviewedAt, ...sent }) => ({
                 ...sent, details: opened(details), answer: reviewedAt ? { status, received, reason, note: opened(note), at: reviewedAt } : null,
             })),
+            sentBack: refunds.map(({ reference, ...sent }) => ({ ...sent, reference: opened(reference) })),
         }),
     }),
     list('stayBookings', 'Reservation', mine('customerId'),
@@ -341,6 +343,7 @@ const LEFT_OUT = Object.freeze({
     ExternalPayment: 'kept encrypted with the payment details of both sides; shown in the chat it belongs to',
     ExternalPaymentEvent: 'the history of ExternalPayment, with proof pictures of both sides',
     ShopReceivingAccount: 'kept encrypted; shown in the business portal',
+    ShopReceivingAccountVersion: 'earlier details of ShopReceivingAccount, kept encrypted with the payments made to them',
 
     DevicePairing: BUSINESS_RECORD, ShopReceiptGrant: BUSINESS_RECORD, ShopPaymentActivity: BUSINESS_RECORD, BusinessPayoutRequest: BUSINESS_RECORD,
     PurchaseOrder: BUSINESS_RECORD, StockCount: BUSINESS_RECORD, DineInTabLineSplit: BUSINESS_RECORD, KitchenOrder: BUSINESS_RECORD,
@@ -349,6 +352,7 @@ const LEFT_OUT = Object.freeze({
     BusinessVerificationDocument: BUSINESS_RECORD,
 
     OutsidePaymentAttempt: 'listed inside paymentsToBusinesses',
+    OutsidePaymentRefund: 'listed inside paymentsToBusinesses',
     OutsidePaymentPicture: 'pictures the person sent; each opens in the app from the bill it belongs to',
 
     DineInTabItem: 'listed inside tableBills', OrderTracking: 'listed inside orders', GroupChat: 'listed inside groups',

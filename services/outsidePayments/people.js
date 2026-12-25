@@ -9,6 +9,7 @@
 const logger = require('../../src/config/logger');
 const { resolvePermissions } = require('../../middleware/requirePermission');
 const { emitToRooms, ROOMS } = require('../../src/sockets/liveChannels');
+const { notifyPaymentToCheck } = require('../bizNotificationService');
 
 const LIVE_EVENT = 'outside_payment_updated';
 
@@ -46,7 +47,8 @@ async function reviewersToTell(db, { business, outlet, payer }) {
     return [...new Set([business.userId, ...named.map((grant) => grant.holder)])].filter((id) => id !== payer);
 }
 
-// Where each kind opens in the app today. New apps read `type`, `kind` and `billId`.
+// Where each kind opens in released apps. Newer ones and the portal open the
+// payment itself: `type`, `side`, `kind` and `billId` say which, and as whom.
 const PAGES = Object.freeze({
     INVOICE: (id) => ({ action: 'OPEN_INVOICE', invoiceId: id, route: `/bills/${id}` }),
     TABLE: () => ({ route: '/notifications' }),
@@ -61,11 +63,14 @@ const TO_SHOP = Object.freeze({
     PROOF: 'A customer says they have paid. Check that the money reached your own account, then confirm it.',
     LATE: 'A customer says they had already paid for something that is no longer kept for them. Check whether the money reached your account.',
     REFUND_RECEIVED: 'A customer confirmed that they have their money back.',
+    REFUND_MISSING: 'A customer says the money you sent back did not arrive. Check it and send it again.',
     NUDGE: 'A customer is still waiting for you to check their payment.',
 });
+const SHOP_TITLE = Object.freeze({ REFUND_RECEIVED: 'Money given back', REFUND_MISSING: 'Money did not arrive' });
 const TO_PAYER = Object.freeze({
     CONFIRMED: (name) => `${name} confirmed that your payment arrived.`,
     REFUND_OWED: (name) => `${name} received your payment too late and will send the money back.`,
+    CANCELLED_OWED: (name) => `${name} cancelled and has to give back what you paid. You will be told when it is sent.`,
     REFUND_SENT: (name) => `${name} says your money is on its way back. Tell them when it arrives.`,
     PROBLEM: (name) => `${name} could not match your payment. Open it to see why.`,
 });
@@ -73,29 +78,36 @@ const TO_PAYER = Object.freeze({
 /** After the commit. A notice that fails never undoes or repeats what was saved. */
 async function tell(app, { what, bill, business, payment, state }) {
     const service = app.get('notificationService');
+    const db = app.get('prisma');
     let shopSide = [business.userId];
     try {
-        shopSide = await reviewersToTell(app.get('prisma'), { business, outlet: payment.outlet, payer: bill.payer });
+        shopSide = await reviewersToTell(db, { business, outlet: payment.outlet, payer: bill.payer });
     } catch (err) {
         logger.warn({ err }, '[outsidePayment] could not read who reviews');
     }
     emitToRooms([ROOMS.user(bill.payer), ROOMS.businessOrders(business.id), ...shopSide.map(ROOMS.user)], LIVE_EVENT, {
         kind: bill.kind, billId: bill.id, businessId: business.id, state, version: payment.version,
     });
-    if (!service) return;
     const test = payment.test ? 'Test: ' : '';
-    const send = async (userId, title, body, page) => {
+    if (TO_SHOP[what]) {
+        await notifyPaymentToCheck(db, {
+            businessProfileId: business.id, reviewers: shopSide, title: `${test}${SHOP_TITLE[what] ?? 'Payment to check'}`, body: TO_SHOP[what],
+            metadata: { kind: bill.kind, billId: bill.id, reference: bill.reference, state }, io: app.get('socketio'),
+        });
+    }
+    if (!service) return;
+    const send = async (userId, side, title, body, page) => {
         try {
             await service.sendNotification({
                 userId, category: 'MONEY', title: `${test}${title}`, body,
-                actionPayload: { ...page, type: 'OUTSIDE_PAYMENT', kind: bill.kind, billId: bill.id, state },
+                actionPayload: { ...page, type: 'OUTSIDE_PAYMENT', side, businessId: business.id, kind: bill.kind, billId: bill.id, state },
             });
         } catch (err) {
             logger.warn({ err, userId }, '[outsidePayment] notice failed');
         }
     };
-    if (TO_SHOP[what]) for (const id of shopSide) await send(id, 'Payment to check', TO_SHOP[what], { route: '/business/notifications' });
-    if (TO_PAYER[what]) await send(bill.payer, 'Your payment', TO_PAYER[what](business.businessName), PAGES[bill.kind](bill.id));
+    if (TO_SHOP[what]) for (const id of shopSide) await send(id, 'BUSINESS', SHOP_TITLE[what] ?? 'Payment to check', TO_SHOP[what], { route: '/business/notifications' });
+    if (TO_PAYER[what]) await send(bill.payer, 'PAYER', 'Your payment', TO_PAYER[what](business.businessName), PAGES[bill.kind](bill.id));
 }
 
 module.exports = { LIVE_EVENT, reviewerIn, mayReview, tell };

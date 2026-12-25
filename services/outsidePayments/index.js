@@ -18,8 +18,9 @@
 //            turn paid, with one line in the shop's income book.
 //   CLOSED   the bill was cancelled, is over, or somebody else bought the item
 //            (services/itemHold). Where to pay is not shown any more.
-//   REFUND   the money came after that, and the shop owes it back; REFUNDED once
-//            the customer has it.
+//   REFUND   all of the money goes back: it came after that, or the shop called
+//            off what was paid. REFUNDED once the customer has it. When only a
+//            part goes back the bill stays PAID and `refund` says how far it is.
 //
 // MONEY THAT COMES TOO LATE. For 30 days the customer of a closed bill can still
 // say "I had already paid", with proof. The shop then hands over the item after
@@ -37,6 +38,7 @@
 // business (an admin in one of Azaman's testing businesses acts as its owner).
 // =============================================================================
 
+const { Prisma } = require('@prisma/client');
 const { reject } = require('../externalPaymentStore');
 const { testingTag } = require('../testingBusiness');
 const record = require('./record');
@@ -45,6 +47,8 @@ const { bringBack, followReceipt, writeReceipt } = require('./orders');
 const { tellThoseWhoLost } = require('../itemHold');
 const { reviewerIn, mayReview, tell } = require('./people');
 const { issued, shown, fingerprintOf, historyOf } = require('./history');
+const { TEST_DETAILS, accountOf, keepVersions, wasApproved, lastShown, detailsBehind } = require('./accounts');
+const { RECEIVED, isWhole, leftOf, mostOf, refundView } = require('./refundState');
 
 const { WAITING, PROBLEM, CONFIRMED, REFUND } = record;
 const KIND_NAMES = Object.freeze(Object.keys(KINDS));
@@ -64,9 +68,6 @@ const DETAIL_FIELDS = Object.freeze([
 ]);
 
 const TEST_NOTICE = 'This is a test shop. Do not send money.';
-const TEST_REVISION = 'test';
-// Not a number anyone could pay to.
-const TEST_DETAILS = Object.freeze({ channel: 'MOMO', provider: 'TEST NETWORK', accountName: 'TEST SHOP, DO NOT PAY', accountNumber: '000 000 0000' });
 
 const BUSINESS = {
     id: true, userId: true, bizId: true, businessName: true, logoUrl: true, brandAccentColor: true, adAccentColor: true, isTesting: true, isSuspended: true,
@@ -85,23 +86,6 @@ async function open(tx, { kind, id, lock = true }) {
     return { adapter, bill, business, payment };
 }
 
-/** The approved account of the business as it is now, or null. */
-async function accountOf(tx, business) {
-    if (business.isTesting) return { revision: TEST_REVISION, details: TEST_DETAILS };
-    const [row] = await tx.$queryRaw`SELECT revision,details FROM "ShopReceivingAccount"
-        WHERE business=${business.id} AND owner=${business.userId}::int AND approved`;
-    if (!row) return null;
-    const { channel, provider, accountName, accountNumber } = record.read(row.details);
-    return { revision: row.revision, details: { channel, provider, accountName, accountNumber } };
-}
-
-/** Were these details once approved for this business? Then somebody may have paid to them. */
-async function wasApproved(tx, business, revision) {
-    const [row] = await tx.$queryRaw`SELECT id FROM "ShopPaymentActivity"
-        WHERE business=${business.id} AND revision=${revision} AND action IN ('APPROVED','APPROVED_BY_NAME') LIMIT 1`;
-    return Boolean(row);
-}
-
 /** The branch: the bill's own, or the only one the business has. */
 async function outletOf(tx, bill) {
     if (bill.outlet) return bill.outlet;
@@ -110,7 +94,7 @@ async function outletOf(tx, bill) {
 }
 
 function stateOf(bill, payment) {
-    if (payment?.status === REFUND) return payment.refundState === 'RECEIVED' ? 'REFUNDED' : 'REFUND';
+    if (isWhole(payment)) return payment.refundState === RECEIVED ? 'REFUNDED' : 'REFUND';
     if (bill.paid || payment?.status === CONFIRMED) return 'PAID';
     if (payment) return payment.status;
     return bill.open ? 'TO_PAY' : 'CLOSED';
@@ -127,11 +111,6 @@ function holdOf(bill, payment, now) {
     return { until: at(bill.heldUntil), state: new Date(bill.heldUntil).getTime() > now ? 'HELD' : 'UNTIL_WANTED' };
 }
 
-const refundOf = (payment) => (payment?.status === REFUND ? {
-    state: payment.refundState, amount: payment.refundAmount, reference: payment.refundReference ? record.read(payment.refundReference) : null,
-    owedAt: at(payment.refundOwedAt), sentAt: at(payment.refundSentAt), receivedAt: at(payment.refundReceivedAt),
-} : null);
-
 /** Why the customer cannot pay this now, or null. */
 function refusal(bill, business, payment) {
     if (bill.blocked) return bill.blocked;
@@ -144,7 +123,7 @@ function refusal(bill, business, payment) {
 
 const at = (time) => (time ? new Date(time).toISOString() : null);
 
-function attemptView(attempt, { forShop }) {
+function attemptView(attempt, { forShop, paidTo, names }) {
     const proof = attempt.details ? record.read(attempt.details) : {};
     return {
         number: attempt.number,
@@ -162,11 +141,13 @@ function attemptView(attempt, { forShop }) {
         missing: proof.missing ?? [],
         pictures: attempt.pictures.map((p) => ({ number: p.number, ...(forShop ? { sha256: p.sha256 } : {}) })),
         paidToOldDetails: attempt.paidToOldDetails,
+        // Where the customer was told to pay, as it was then. Null when nothing was kept.
+        paidTo: paidTo(attempt.revision),
         reviewedAt: at(attempt.reviewedAt),
         received: attempt.received,
         problem: attempt.status === PROBLEM
             ? { reason: attempt.reason, received: attempt.received, note: attempt.note ? record.read(attempt.note) : null } : null,
-        ...(forShop ? { method: attempt.method, amountDiffers: proof.amount != null && proof.amount !== attempt.due } : {}),
+        ...(forShop ? { method: attempt.method, reviewedBy: names.get(attempt.reviewedBy) ?? null, amountDiffers: proof.amount != null && proof.amount !== attempt.due } : {}),
     };
 }
 
@@ -181,10 +162,14 @@ function nudgeOf(payment, now) {
 
 /** From when both sides are pointed to Azaman, and what a message to it can name. */
 function askAzamanOf(bill, payment, now) {
-    if (!payment || payment.status === CONFIRMED || (bill.paid && payment.status !== REFUND) || payment.refundState === 'RECEIVED') return null;
-    const from = payment.status === REFUND ? new Date(payment.refundOwedAt).getTime() + REFUND_LONG_AFTER : payment.status === PROBLEM ? new Date(payment.updatedAt).getTime()
-        : new Date(record.latestOf(payment).createdAt).getTime() + ASK_AZAMAN_AFTER;
-    return { from: at(from), now: now >= from, kind: 'PROBLEM', topic: 'PAYMENTS', link: bill.support };
+    const goesBack = Boolean(payment?.refundState) && payment.refundState !== RECEIVED;
+    if (!payment || (!goesBack && (bill.paid || [CONFIRMED, REFUND].includes(payment.status)))) return null;
+    const time = (value) => new Date(value).getTime();
+    // The shop said it was sent, and it did not arrive.
+    const atOnce = goesBack ? refundView(payment).missing : payment.status === PROBLEM;
+    let from = time(payment.updatedAt);
+    if (!atOnce) from = goesBack ? time(payment.refundOwedAt) + REFUND_LONG_AFTER : time(record.latestOf(payment).createdAt) + ASK_AZAMAN_AFTER;
+    return { from: at(from), now: atOnce || now >= from, kind: 'PROBLEM', topic: 'PAYMENTS', link: bill.support };
 }
 
 const common = ({ bill, business, payment }) => {
@@ -207,7 +192,7 @@ const common = ({ bill, business, payment }) => {
         state,
         billOpen: bill.open,
         closed: bill.closed ? { reason: bill.closed.reason, at: at(bill.closed.at) } : null,
-        refund: refundOf(payment),
+        refund: refundView(payment),
         version: payment ? payment.version : 0,
         test: business.isTesting,
         notice: business.isTesting ? TEST_NOTICE : null,
@@ -224,6 +209,7 @@ async function customerView(tx, { bill, business, payment }, now, { keep = false
     const account = owes ? await accountOf(tx, business) : null;
     const nudge = nudgeOf(payment, now);
     const ask = askAzamanOf(bill, payment, now);
+    const paidTo = await detailsBehind(tx, business, (payment?.attempts ?? []).map((attempt) => attempt.revision));
     // `keep`: this is the customer looking, with the bill held.
     if (keep && account) await shown(tx, { bill, business, revision: account.revision, outlet: payment?.outlet ?? bill.outlet });
     return {
@@ -240,11 +226,12 @@ async function customerView(tx, { bill, business, payment }, now, { keep = false
             ...(why?.code === 'PRICE_OFFERED' ? ['ANSWER_OFFER'] : []),
             ...(mayBeLate(bill, payment, now) ? ['ALREADY_PAID'] : []),
             ...(['OWED', 'SENT'].includes(payment?.refundState) ? ['REFUND_RECEIVED'] : []),
+            ...(payment?.refunds.some((row) => row.state === 'SENT') ? ['REFUND_MISSING'] : []),
             ...(nudge?.canNow ? ['NUDGE'] : []),
             ...(ask?.now ? ['ASK_AZAMAN'] : []),
         ],
         attemptsLeft: Math.max(MAX_ATTEMPTS - (payment?.attempts.length ?? 0), 0),
-        attempts: (payment?.attempts ?? []).map((attempt) => attemptView(attempt, { forShop: false })),
+        attempts: (payment?.attempts ?? []).map((attempt) => attemptView(attempt, { forShop: false, paidTo })),
         nudge: nudge && { left: nudge.left, from: nudge.from },
         askAzaman: ask,
     };
@@ -285,10 +272,16 @@ async function shopView(tx, { bill, business, payment }, now, { latestOnly = fal
     const customer = await tx.user.findUnique({ where: { id: bill.payer }, select: { id: true, username: true, displayName: true, profilePictureUrl: true } });
     const latest = record.latestOf(payment);
     const undecided = Boolean(payment) && [WAITING, PROBLEM].includes(payment.status) && !bill.paid;
+    const read = latestOnly && latest ? [latest] : payment?.attempts ?? [];
+    const paidTo = await detailsBehind(tx, business, read.map((attempt) => attempt.revision));
+    const names = await namesOf(tx, read.map((attempt) => attempt.reviewedBy));
     const attempts = [];
-    for (const attempt of latestOnly && latest ? [latest] : payment?.attempts ?? []) {
-        attempts.push({ ...attemptView(attempt, { forShop: true }), usedBefore: await usedBefore(tx, { bill, payment }, attempt) });
+    for (const attempt of read) {
+        attempts.push({ ...attemptView(attempt, { forShop: true, paidTo, names }), usedBefore: await usedBefore(tx, { bill, payment }, attempt) });
     }
+    const left = payment ? leftOf(payment) : 0n;
+    // Also what the shop wrote down itself, with no proof sent.
+    const most = payment ? ([CONFIRMED, REFUND].includes(payment.status) ? mostOf(payment) : 0n) : bill.direct && bill.amount ? record.pesewas(bill.amount) : 0n;
     return {
         ...common({ bill, business, payment }),
         role: 'BUSINESS',
@@ -301,12 +294,26 @@ async function shopView(tx, { bill, business, payment }, now, { latestOnly = fal
         next: [
             ...(undecided && !bill.blocked && (bill.open || bill.closed) ? ['CONFIRM'] : []),
             ...(undecided ? ['PROBLEM'] : []),
+            // Money that is owed back, or an entry about it that can still be put right.
             ...(['OWED', 'SENT'].includes(payment?.refundState) ? ['REFUND_SENT'] : []),
+            ...(payment?.status !== REFUND && left === 0n && most > 0n ? ['GIVE_BACK'] : []),
         ],
+        // The most that can still go back to the customer.
+        canGiveBack: record.cedis(most),
+        // Written down by the shop itself.
+        direct: bill.direct ? { method: bill.direct.method, at: at(bill.direct.at) } : null,
         customerWord: undecided ? 'This is what the customer says. Check your own account before you confirm.' : null,
         attempts,
         askAzaman: askAzamanOf(bill, payment, now),
     };
+}
+
+/** { id, name } of those who answered. */
+async function namesOf(tx, ids) {
+    const asked = [...new Set(ids.filter(Boolean))];
+    if (!asked.length) return new Map();
+    const people = await tx.user.findMany({ where: { id: { in: asked } }, select: { id: true, username: true, displayName: true } });
+    return new Map(people.map((person) => [person.id, { id: person.id, name: person.displayName || person.username }]));
 }
 
 /** Which side of the bill is this person on? The payer always reads as the payer. */
@@ -366,8 +373,9 @@ async function sendProof(prisma, who, { kind, id, proof, input, files = [], now 
         }
         const outlet = payment?.outlet ?? await outletOf(tx, bill);
         await issued(tx, { bill, business, outlet });
+        await keepVersions(tx, business.id);
         const saved = await record.addAttempt(tx, {
-            payment, bill, business, outlet, proof, details, due, revision, paidToOldDetails: !tooLate && !current, test: business.isTesting,
+            payment, bill, business, outlet, proof, details, due, revision: revision ?? await lastShown(tx, bill), paidToOldDetails: !tooLate && !current, test: business.isTesting,
             method: account?.details.channel ?? 'MOMO',
             pictures,
         });
@@ -505,21 +513,56 @@ async function pageOf(tx, rows, make) {
     return { payments, more: rows.length > PAGE };
 }
 
-// What lets staff see each kind in the list; the bill itself is asked again.
-const RIGHTS = Object.freeze({
-    INVOICE: ['invoices.manage'], TABLE: ['orders.manage', 'hotel.folio.settle'], TABLE_SHARE: ['orders.manage', 'hotel.folio.settle'],
-    ORDER: [], STAY: ['reservations.manage'], SEAT: ['transit.counter.sell', 'transit.trips.manage'],
+/** Is it the bill of a hotel room, and not of a table? The desk settles it, not the floor. */
+const OF_ROOM = Prisma.sql`EXISTS (SELECT 1 FROM "DineInTab" t WHERE t."reservationId" IS NOT NULL AND t.id=CASE WHEN p.kind='TABLE' THEN p."billId"
+    ELSE (SELECT b."subjectId" FROM "SharedBillShare" s JOIN "SharedBill" b ON b.id=s."billId" WHERE s.id=p."billId") END)`;
+const IS_TABLE = Prisma.sql`p.kind IN ('TABLE','TABLE_SHARE')`;
+// What lets staff see payments they were not named for by branch: the same rights
+// each bill asks for (./kinds).
+const SEEN_WITH = Object.freeze([
+    [['invoices.manage'], Prisma.sql`p.kind='INVOICE'`],
+    [['orders.manage'], Prisma.sql`(${IS_TABLE} AND NOT ${OF_ROOM})`],
+    [['hotel.folio.settle'], Prisma.sql`(${IS_TABLE} AND ${OF_ROOM})`],
+    [['reservations.manage'], Prisma.sql`p.kind='STAY'`],
+    [['transit.counter.sell', 'transit.trips.manage'], Prisma.sql`p.kind='SEAT'`],
+]);
+
+/** The business, and which of its payments this person may see. Nobody sees their own as the shop. */
+async function shopSide(tx, who, businessId) {
+    const business = await tx.businessProfile.findUnique({ where: { id: businessId }, select: BUSINESS });
+    const reviewer = business && await reviewerIn(tx, { actor: who.actorFor(business.id), business });
+    if (!reviewer) missing();
+    const outlets = reviewer.grants.map((grant) => grant.outlet);
+    const may = SEEN_WITH.filter(([rights]) => mayReview({ ...reviewer, grants: [] }, { rights, outlet: null })).map(([, kinds]) => kinds);
+    if (outlets.length) may.push(Prisma.sql`p.outlet=ANY(${outlets}::text[])`);
+    if (reviewer.owner) may.push(Prisma.sql`true`);
+    if (!may.length) missing();
+    return { business, visible: Prisma.sql`p.business=${businessId} AND p.payer<>${who.user}::int AND (${Prisma.join(may, ' OR ')})` };
+}
+
+/** What waits for the shop: proofs to answer, and money it still has to send back. */
+async function countOf(tx, visible) {
+    const [counts] = await tx.$queryRaw`SELECT COUNT(*) FILTER (WHERE p.status='WAITING')::int AS waiting,
+        COUNT(*) FILTER (WHERE p."refundState"='OWED')::int AS "refundsOwed" FROM "OutsidePayment" p WHERE ${visible}`;
+    return counts;
+}
+
+const countsFor = (prisma, who, { businessId }) => prisma.$transaction(async (tx) => ({ counts: await countOf(tx, (await shopSide(tx, who, businessId)).visible) }), TX);
+
+const SHOWN = Object.freeze({
+    ANSWERED: Prisma.sql`p.status<>'WAITING'`,
+    // Money going back, whether it came too late or had been confirmed.
+    REFUND: Prisma.sql`(p.status='REFUND' OR p."refundState" IS NOT NULL)`,
 });
 
-/** The shop's payments: those that wait first, the longest waiting at the top. */
-async function forBusiness(prisma, who, { businessId, status = null, page = 0, now = Date.now() }) {
+/**
+ * The shop's payments: those that wait first, the longest waiting at the top.
+ * `newest` puts what happened last on top instead. `bills` are the ones a page of
+ * the shop has on screen: { kind, ids }.
+ */
+async function forBusiness(prisma, who, { businessId, status = null, bills = null, newest = false, page = 0, now = Date.now() }) {
     return prisma.$transaction(async (tx) => {
-        const business = await tx.businessProfile.findUnique({ where: { id: businessId }, select: BUSINESS });
-        const reviewer = business && await reviewerIn(tx, { actor: who.actorFor(business.id), business });
-        if (!reviewer) missing();
-        const outlets = reviewer.grants.map((grant) => grant.outlet);
-        const kinds = KIND_NAMES.filter((kind) => mayReview({ ...reviewer, grants: [] }, { rights: RIGHTS[kind], outlet: null }));
-        if (!kinds.length && !outlets.length) missing();
+        const { business, visible } = await shopSide(tx, who, businessId);
         // Proofs sent through the older routes before this path existed.
         const older = await tx.$queryRaw`SELECT r."orderId" AS id FROM "ShopReceipt" r WHERE r.business=${businessId} AND r.version=2 AND r.payload IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM "OutsidePayment" p WHERE p.kind='ORDER' AND p."billId"=r."orderId") ORDER BY r."orderId" LIMIT 50`;
@@ -527,12 +570,14 @@ async function forBusiness(prisma, who, { businessId, status = null, page = 0, n
             await tx.$queryRaw`SELECT id FROM "BusinessOrder" WHERE id=${order.id} FOR UPDATE`;
             await followReceipt(tx, order.id);
         }
-        const rows = await tx.$queryRaw`SELECT p.kind,p."billId" FROM "OutsidePayment" p WHERE p.business=${businessId}
-            AND (${status}::text IS NULL OR p.status=${status}::text) AND p.payer<>${who.user}::int
-            AND (p.kind=ANY(${kinds}::text[]) OR p.outlet=ANY(${outlets}::text[]))
-            ORDER BY (p.status='WAITING') DESC,CASE WHEN p.status='WAITING' THEN p."updatedAt" END ASC,p."updatedAt" DESC,p.id
-            LIMIT ${PAGE + 1}::int OFFSET ${page * PAGE}::int`;
-        return pageOf(tx, rows, ({ bill, payment }) => shopView(tx, { bill, business, payment }, now, { latestOnly: true }));
+        const asked = bills ? Prisma.sql`p.kind=${bills.kind} AND p."billId"=ANY(${bills.ids}::text[])` : Prisma.sql`true`;
+        const chosen = !status ? asked : Prisma.sql`${asked} AND ${SHOWN[status] ?? Prisma.sql`p.status=${status}`}`;
+        const order = newest ? Prisma.sql`p."updatedAt" DESC,p.id`
+            : Prisma.sql`(p.status='WAITING') DESC,CASE WHEN p.status='WAITING' THEN p."updatedAt" END ASC,p."updatedAt" DESC,p.id`;
+        const rows = await tx.$queryRaw`SELECT p.kind,p."billId" FROM "OutsidePayment" p WHERE ${visible} AND ${chosen}
+            ORDER BY ${order} LIMIT ${PAGE + 1}::int OFFSET ${page * PAGE}::int`;
+        const found = await pageOf(tx, rows, ({ bill, payment }) => shopView(tx, { bill, business, payment }, now, { latestOnly: true }));
+        return { ...found, counts: await countOf(tx, visible) };
     }, TX);
 }
 
@@ -558,5 +603,5 @@ async function announce(app, { what, adapter, bill, business, payment, lost = []
 module.exports = {
     KIND_NAMES, DETAIL_FIELDS, MAX_ATTEMPTS, NUDGE_AFTER, ASK_AZAMAN_AFTER, TEST_NOTICE, TEST_DETAILS,
     REFUND_LONG_AFTER, TX, open, sideOf, customerView, shopView, stale, missing,
-    historyForAzaman, read, sendProof, review, nudge, picture, history, forBusiness, mine, announce,
+    historyForAzaman, read, sendProof, review, nudge, picture, history, forBusiness, countsFor, mine, announce,
 };

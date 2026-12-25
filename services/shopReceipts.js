@@ -4,6 +4,7 @@ const { seal, read, checked, reject } = require('./externalPaymentStore');
 const { normalizeAmount, parseAmountToPesewas, pesewasToAmountString } = require('./paymentRequestService');
 const domain = require('./externalPaymentRecord');
 const { putAccount } = require('./receivingAccount');
+const { keepVersions } = require('./outsidePayments/accounts');
 
 // Proof that came as text (services/outsidePayments/orders writes this sender).
 const TEXT_ONLY = 'No picture: details only';
@@ -65,6 +66,7 @@ async function approve(tx,actor,business,revision,approved) {
     requireThat(actor !== owner);
     // New details that wait beside an approved account take its place when they
     // are approved, and are dropped when they are not: the account in use stays.
+    await keepVersions(tx,business);
     const count = await tx.$executeRaw`UPDATE "ShopReceivingAccount" SET
             approved=CASE WHEN "pendingRevision"=${revision} THEN approved OR ${approved}::boolean ELSE ${approved}::boolean END,
             revision=CASE WHEN "pendingRevision"=${revision} AND ${approved}::boolean THEN "pendingRevision" ELSE revision END,

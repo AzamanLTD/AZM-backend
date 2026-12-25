@@ -217,6 +217,9 @@ const describeForShop = async (prisma, invoice, { mayManage = false, now = new D
   const outside = isPaidOutside(invoice);
   const until = undoUntil(invoice);
   const tab = await prisma.dineInTab.findFirst({ where: { invoiceId: invoice.id }, select: { id: true } });
+  // Money already going back keeps the paid mark (outsidePayments/refunds).
+  const back = outside && typeof prisma.outsidePayment?.count === 'function'
+    && await prisma.outsidePayment.count({ where: { kind: 'INVOICE', billId: invoice.id, refundState: { not: null } } }) > 0;
   let recorded = null;
   if (outside) {
     const row = await prisma.auditLog.findFirst({
@@ -231,7 +234,7 @@ const describeForShop = async (prisma, invoice, { mayManage = false, now = new D
   return {
     methods: [...OUTSIDE_METHODS],
     canMark: Boolean(mayManage && !tab && invoice.status === 'SENT' && invoice.currency === 'GHS'),
-    canUndo: Boolean(mayManage && !tab && until && now.getTime() <= until.getTime()),
+    canUndo: Boolean(mayManage && !tab && !back && until && now.getTime() <= until.getTime()),
     undoUntil: until ? until.toISOString() : null,
     recorded,
   };

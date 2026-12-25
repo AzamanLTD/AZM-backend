@@ -5,7 +5,9 @@
 // behind its sign-in, no-store and sealing checks.
 //
 //   GET  /mine?page=                          the customer's payments
-//   GET  /business/:businessId?status=&page=  the shop's, waiting ones first
+//   GET  /business/:businessId?status=&sort=&page=  the shop's, waiting ones first
+//        ?kind=SEAT&ids=a,b                 only those of these bills (30 at most)
+//   GET  /business/:businessId/counts         how many wait for the shop
 //   GET  /:kind/:id                           one bill, as payer or as the shop
 //   POST /:kind/:id/proof/details             proof without a picture (JSON)
 //   POST /:kind/:id/proof/picture             proof with 1 to 6 (multipart, `receipt`)
@@ -14,6 +16,7 @@
 //   POST /:kind/:id/review                    the shop's answer
 //   POST /:kind/:id/refund/sent               the shop sent the money back
 //   POST /:kind/:id/refund/received           the customer has it
+//   POST /:kind/:id/refund/missing            it did not arrive
 //   GET  /:kind/:id/history                   who did what, for the shop
 
 const router = require('express').Router();
@@ -82,6 +85,14 @@ const answer = z.discriminatedUnion('type', [
     }),
 ]);
 
+// How much, how, on which day, and the shop's own reference. Released pages send
+// only the reference: then it is all that is owed.
+const backAgain = z.strictObject({
+    // 0 for a payment the shop wrote down itself, with no proof.
+    version: z.number().int().min(0), amount: cedis.optional(), method: z.enum(['MOMO', 'BANK', 'CASH']).optional(),
+    sentOn: z.iso.date().optional(), reference: text(120).optional(),
+});
+
 const fail = (res, status, code, message) => res.status(status).json({ success: false, code, message });
 
 /** Who asks, and who they act as: an admin works in a testing business as its owner. */
@@ -117,11 +128,18 @@ const handle = (work) => async (req, res) => {
     }
 };
 
+/** The bills a page has on screen, or null for all of them. */
+const askedBills = ({ kind, ids }) => (kind === undefined && ids === undefined ? null : {
+    kind: place.shape.kind.parse(kind), ids: z.array(id).min(1).max(30).parse(String(ids ?? '').split(',')),
+});
+
 router.get('/mine', handle((db, who, req) => payments.mine(db, who, { page: pageNumber.parse(req.query.page) })));
 router.get('/business/:businessId', handle((db, who, req) => payments.forBusiness(db, who, {
     businessId: id.parse(req.params.businessId), page: pageNumber.parse(req.query.page),
-    status: z.enum(['WAITING', 'PROBLEM', 'CONFIRMED', 'REFUND']).optional().parse(req.query.status) ?? null,
+    status: z.enum(['WAITING', 'ANSWERED', 'PROBLEM', 'CONFIRMED', 'REFUND']).optional().parse(req.query.status) ?? null,
+    newest: z.enum(['waiting', 'newest']).optional().parse(req.query.sort) === 'newest', bills: askedBills(req.query),
 })));
+router.get('/business/:businessId/counts', handle((db, who, req) => payments.countsFor(db, who, { businessId: id.parse(req.params.businessId) })));
 router.get('/:kind/:id', handle((db, who, req) => payments.read(db, who, place.parse(req.params))));
 router.post('/:kind/:id/proof/details', handle((db, who, req) =>
     payments.sendProof(db, who, { ...place.parse(req.params), proof: 'DETAILS', input: details.parse(req.body) })));
@@ -140,9 +158,12 @@ router.post('/:kind/:id/nudge', handle((db, who, req) => payments.nudge(db, who,
 router.post('/:kind/:id/review', handle((db, who, req) =>
     payments.review(db, who, { ...place.parse(req.params), input: answer.parse(req.body), name: req.user.username || null, ip: req.ip || null })));
 router.post('/:kind/:id/refund/sent', handle((db, who, req) => refunds.sent(db, who, {
-    ...place.parse(req.params), input: z.strictObject({ version: z.number().int().positive(), reference: text(120).optional() }).parse(req.body),
+    ...place.parse(req.params), input: backAgain.parse(req.body),
 })));
 router.post('/:kind/:id/refund/received', handle((db, who, req) => refunds.received(db, who, {
+    ...place.parse(req.params), input: z.strictObject({ version: z.number().int().positive() }).parse(req.body),
+})));
+router.post('/:kind/:id/refund/missing', handle((db, who, req) => refunds.missing(db, who, {
     ...place.parse(req.params), input: z.strictObject({ version: z.number().int().positive() }).parse(req.body),
 })));
 router.get('/:kind/:id/history', handle((db, who, req) => payments.history(db, who, place.parse(req.params))));
