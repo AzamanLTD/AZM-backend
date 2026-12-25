@@ -138,11 +138,15 @@ const requireProductPhotoUploader = async (req, res, next) => {
         const { actorProfile } = require('./businessActor');
         // The request, not req.user: an admin looking in is then answered
         // (and their change logged) as on every other product route.
-        const profile = await actorProfile(req.app.get('prisma'), req, PRODUCT_PHOTO_WORK, { id: true });
+        // A vehicle's picture is the work of whoever manages the vehicles.
+        const vehicles = folder === 'vehicles';
+        const profile = await actorProfile(req.app.get('prisma'), req, vehicles ? ['transit.fleet.manage'] : PRODUCT_PHOTO_WORK, { id: true });
         if (!profile) {
             return res.status(403).json({
                 success: false,
-                message: 'You are not allowed to upload product photos for a business.',
+                message: vehicles
+                    ? 'You are not allowed to add vehicle pictures for this business.'
+                    : 'You are not allowed to upload product photos for a business.',
             });
         }
         return next();

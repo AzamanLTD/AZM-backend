@@ -8,6 +8,8 @@
 // The driver beside an assignment: the drivers page reads user.username,
 // title and id. Never the PIN hash, pay or contacts.
 const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT } = require('./employeeFields');
+const { attentionOf, repairView, picturesOf } = require('./vehicleService');
+const { paperView, PAPER_SELECT } = require('./vehiclePapers');
 
 const _status = (err, statusCode, code) => Object.assign(err, { statusCode, ...(code ? { code } : {}) });
 const _withStatus = async (fn) => {
@@ -36,19 +38,6 @@ class TransitOpsService {
     }
 
     // ═══ FLEET MANAGEMENT ═════════════════════════════════════════════════════
-
-    async createVehicle({ businessProfileId, type, make, model, year, color, licensePlate, capacity, imageUrl, driverName, driverPhone, driverPhotoUrl }) {
-        return this.prisma.transitVehicle.create({
-            data: {
-                businessProfileId,
-                type: type || 'CAR',
-                make, model, year, color, licensePlate,
-                capacity: capacity || 4,
-                imageUrl, driverName, driverPhone, driverPhotoUrl,
-                isActive: true,
-            },
-        });
-    }
 
     // ═══ DRIVER ROSTERING ═════════════════════════════════════════════════════
 
@@ -374,7 +363,9 @@ class TransitOpsService {
                 maintenances: {
                     where: { status: { in: ['SCHEDULED', 'IN_PROGRESS', 'OVERDUE'] } },
                     orderBy: { scheduledDate: 'asc' },
+                    include: { repairEvents: { orderBy: { revision: 'desc' }, take: 1, select: { action: true, amountGhs: true } } },
                 },
+                papers: { select: PAPER_SELECT, orderBy: { endsOn: 'asc' } },
                 driverAssignments: {
                     where: { status: { in: ['ASSIGNED', 'CHECKED_IN', 'ON_DUTY'] } },
                     take: 1,
@@ -396,11 +387,18 @@ class TransitOpsService {
             driverName: v.driverName,
             driverPhone: v.driverPhone,
             imageUrl: v.imageUrl,
+            imageUrls: picturesOf(v),
+            // Sent back when the vehicle is saved (expectedUpdatedAt).
+            updatedAt: v.updatedAt,
             currentStatus: v.isActive ? 'ACTIVE' : 'INACTIVE',
             activeAssignment: v.driverAssignments?.[0] || null,
-            pendingMaintenance: v.maintenances || [],
+            pendingMaintenance: (v.maintenances || []).map(({ repairEvents, ...record }) => record),
             needsMaintenance: (v.maintenances || []).length > 0,
             seatMap: v.seatMap || null,
+            // What needs somebody, worst first: [{ kind, text }].
+            attention: attentionOf({ ...v, seatMap: v.seatMap || null }, {
+                papers: (v.papers || []).map((p) => paperView(p)), repairs: (v.maintenances || []).map(repairView),
+            }),
         }));
     }
 

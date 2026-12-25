@@ -1728,13 +1728,6 @@ router.put('/transit/vehicles/:id/seat-map', requirePermission('transit.fleet.ma
     res.json({ success: true, seatMap });
 }));
 
-router.post('/transit/fleet', requirePermission('transit.fleet.manage'), wrap(async (req, res) => {
-    const svc = getServices(req);
-    const bpId = await getBusinessProfileId(req);
-    const vehicle = await svc.transitOpsService.createVehicle({ ...req.body, businessProfileId: bpId });
-    res.status(201).json({ success: true, vehicle });
-}));
-
 router.get('/transit/fleet/maintenance', requirePermission('transit.maintenance.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
@@ -1750,6 +1743,7 @@ router.post('/transit/fleet/maintenance', requirePermission('transit.maintenance
 }));
 
 require('./repairReceiptRoutes')(router, requirePermission, getBusinessProfileId, getPrisma);
+require('./businessOSRideRoutes')(router, requirePermission, getBusinessProfileId, getPrisma);
 const repairJournal = require('../services/businessOS/repairJournal');
 const journalRoute = (write) => wrap(async (req, res) => {
     if (isAdminLookingIn(req)) return res.status(403).json({ success: false, message: 'Use a workplace account.' });
@@ -5891,31 +5885,6 @@ router.post('/finance/payout', requirePermission(['settings.manage', 'finance.pa
         payoutId: request.id,
         status: request.status,
     });
-}));
-
-// PATCH /api/business-os/transit/vehicles/:id/status — update vehicle status
-router.patch('/transit/vehicles/:id/status', requirePermission('transit.fleet.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req); // r36: async helper — getBizProfileId never existed
-    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
-    const { id } = req.params;
-    const { status } = req.body;
-
-    if (!status) return res.status(400).json({ success: false, message: 'Status required' });
-
-    const vehicle = await prisma.transitVehicle.findFirst({
-        where: { id, businessProfileId: bpId },
-    });
-    if (!vehicle) return res.status(404).json({ success: false, message: 'Vehicle not found' });
-
-    // isActive maps to status ACTIVE/INACTIVE
-    const isActive = status === 'ACTIVE' || status === 'active';
-    const updated = await prisma.transitVehicle.update({
-        where: { id },
-        data: { isActive },
-    });
-
-    res.json({ success: true, vehicle: updated });
 }));
 
 // GET /api/business-os/transit/trips — list business transit trips

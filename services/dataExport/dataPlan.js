@@ -243,6 +243,7 @@ const SECTIONS = Object.freeze([
     list('workFeedbackYouGave', 'EmployeeFeedback', mine('givenByUserId'), 'rating tags comment isAnonymous createdAt'),
     list('roomTasks', 'HotelHousekeepingTask', mine('userId'), 'taskType status assignedAt startedAt completedAt'),
     list('driving', 'DriverAssignment', mine('userId'), 'assignmentDate role shiftLabel status routeName departureTime checkedInAt startedAt completedAt'),
+    list('parcels', 'CargoParcel', either('senderUserId', 'receiverUserId'), 'waybillNumber description status loadedAt deliveredAt createdAt', { with: { businessProfile: BUSINESS } }),
 
     // ── Money ────────────────────────────────────────────────────────────────
     list('transactions', 'TransactionHistory', mine('userId'), 'type status amountGhs amountUsdc feeUsdc settlementCurrency txHash providerRef createdAt'),
@@ -348,6 +349,7 @@ const LEFT_OUT = Object.freeze({
     DevicePairing: BUSINESS_RECORD, ShopReceiptGrant: BUSINESS_RECORD, ShopPaymentActivity: BUSINESS_RECORD, BusinessPayoutRequest: BUSINESS_RECORD,
     PurchaseOrder: BUSINESS_RECORD, StockCount: BUSINESS_RECORD, DineInTabLineSplit: BUSINESS_RECORD, KitchenOrder: BUSINESS_RECORD,
     KitchenControl: BUSINESS_RECORD, PresenceBeacon: BUSINESS_RECORD, BusinessRole: BUSINESS_RECORD, EmployeeRoleAssignment: BUSINESS_RECORD,
+    VehiclePaper: BUSINESS_RECORD, CargoParcelEvent: BUSINESS_RECORD,
     VehicleRepairReceipt: BUSINESS_RECORD, VehicleRepairReceiptCorrection: BUSINESS_RECORD, VehicleRepairEvent: BUSINESS_RECORD,
     BusinessVerificationDocument: BUSINESS_RECORD,
 
