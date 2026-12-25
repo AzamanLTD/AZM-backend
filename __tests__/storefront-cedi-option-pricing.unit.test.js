@@ -172,6 +172,8 @@ describe('POST /:id/checkout in cedis', () => {
           businessProductId: 'p1', amountExact: new Prisma.Decimal(BASE), confirmedByType: 'BUSINESS', confirmedAt: new Date(0), effectiveFrom: new Date(0),
         }],
       },
+      // This shop has no branches, so no order asks for one.
+      businessLocation: { findMany: async () => [] },
       storefrontAnalyticsEvent: { create: async () => ({}) },
       user: { findUnique: async () => ({ displayName: 'Ama' }) },
       businessNotification: { create: async () => ({}) },

@@ -73,10 +73,12 @@ async function methodOf(tx, receipt) {
     return account && read(account.details).channel === 'BANK' ? 'BANK' : 'MOMO';
 }
 
-/** The branch an order is paid at: the one the shop chose, else its products' own, else the first that is open. */
+/** The branch an order is paid at: the one the shop chose, else the order's own, else its products', else the first that is open. */
 async function outletFor(tx, order) {
     const [chosen] = await tx.$queryRaw`SELECT outlet FROM "ShopReceipt" WHERE "orderId"=${order.id}`;
     if (chosen) return chosen.outlet;
+    const [named] = await tx.$queryRaw`SELECT l.id FROM "BusinessOrder" o JOIN "BusinessLocation" l ON l.id=o."locationId" AND l."isActive" WHERE o.id=${order.id}`;
+    if (named) return named.id;
     const own = await tx.$queryRaw`SELECT DISTINCT l.id FROM "BusinessLocation" l JOIN "BusinessProduct" p ON p."locationId"=l.id
         WHERE l."businessProfileId"=${order.business} AND l."isActive" AND (p.id=${order.productId}
         OR p.id IN (SELECT "productId" FROM "BusinessOrderItem" WHERE "orderId"=${order.id}))`;

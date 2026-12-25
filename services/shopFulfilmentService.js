@@ -40,6 +40,7 @@ const { emitBusinessOrder, EVENTS } = liveChannels;
 const logger = require('../src/config/logger');
 const { isTesting, testingTag } = require('./testingBusiness');
 const { PROBLEM_SELECT, problemView } = require('./shopOrderProblemView');
+const work = require('./shopOrderWork');
 
 const FULFILMENTS = Object.freeze(['PICKUP', 'DELIVERY']);
 const STAGES = Object.freeze(['ACCEPTED', 'PACKED', 'READY', 'OUT_FOR_DELIVERY', 'HANDED_OVER']);
@@ -111,13 +112,21 @@ function stepsFor(order) {
     const fulfilment = fulfilmentOf(order);
     const third = fulfilment === 'DELIVERY' ? 'OUT_FOR_DELIVERY' : 'READY';
     const reached = order.shopStage ? STAGE_RANK[order.shopStage] || 0 : 0;
+    const taken = new Map(work.standingSteps(order).map((step) => [step.step, step]));
     const placed = { stage: 'PLACED', done: true, at: order.createdAt };
     const list = ['ACCEPTED', 'PACKED', third, 'HANDED_OVER'].map((stage) => ({
         stage,
         done: reached >= STAGE_RANK[stage],
-        at: order.shopStage === stage ? order.shopStageAt : null,
+        at: reached >= STAGE_RANK[stage] ? taken.get(stage)?.at ?? (order.shopStage === stage ? order.shopStageAt : null) : null,
     }));
     return [placed, ...list];
+}
+
+/** The step before the present one: from the history, else the one just before it in order. Null: only placed. */
+function stageBefore(order) {
+    const standing = work.standingSteps(order).map((step) => step.step);
+    if (standing.length) return standing.filter((step) => STAGE_RANK[step] < STAGE_RANK[order.shopStage]).pop() ?? null;
+    return { PACKED: 'ACCEPTED', READY: 'PACKED', OUT_FOR_DELIVERY: 'PACKED' }[order.shopStage] ?? null;
 }
 
 /** The steps staff may move this order to next (never HANDED_OVER). */
@@ -176,7 +185,12 @@ const ORDER_SELECT = Object.freeze({
     deliveryNotes: true,
     customerNotes: true,
     createdAt: true,
-    items: { select: { id: true, name: true, quantity: true, productId: true, unitPriceGhs: true, lineTotalGhs: true } },
+    cancelledAt: true,
+    cancelReason: true,
+    cancelNote: true,
+    items: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: work.LINE_SELECT },
+    steps: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: work.STEP_SELECT },
+    location: { select: work.BRANCH_SELECT },
     customer: { select: { id: true, displayName: true } },
     problems: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: PROBLEM_SELECT },
     businessProfile: { select: { isTesting: true } },
@@ -189,6 +203,8 @@ function staffView(order) {
         title: order.title,
         status: order.status,
         payment: paymentOf(order),
+        // NOT_PAID, PROOF_TO_CHECK or CONFIRMED (services/shopOrderWork).
+        paymentState: work.paymentState(order),
         // A testing business is never paid, so nothing has to be confirmed.
         externalReceiptRequired: order.currency === 'GHS' && paysAtStore(order) && !isTesting(order.businessProfile),
         fulfilment: fulfilmentOf(order),
@@ -196,6 +212,14 @@ function staffView(order) {
         stageAt: order.shopStageAt || null,
         steps: stepsFor(order),
         nextStages: workable(order) ? nextStagesFor(order) : [],
+        // The step a wrong tap goes back to; canStepBack until it is handed over.
+        canStepBack: workable(order) && Boolean(order.shopStage),
+        stageBefore: order.shopStage ? stageBefore(order) : null,
+        history: work.historyOf(order),
+        cancelled: work.cancelledOf(order),
+        branch: work.branchOf(order),
+        // The shop has several branches and nobody said which.
+        branchNeeded: workable(order) && !order.location && order.branchCount > 1,
         canHandOver: workable(order),
         // Five wrong codes: the customer must ask for a new code first.
         pickupLocked: Boolean(order.pickupLockedAt),
@@ -203,7 +227,7 @@ function staffView(order) {
         deliveryNotes: order.deliveryNotes || null,
         customerNotes: order.customerNotes || null,
         customer: order.customer ? { id: order.customer.id, displayName: order.customer.displayName || null } : null,
-        items: (order.items || []).map((i) => ({ id: i.id, name: i.name, quantity: i.quantity, productId: i.productId })),
+        items: (order.items || []).map(work.lineOf),
         ...moneyOf(order),
         createdAt: order.createdAt,
         // What the customer said is wrong, newest first (services/shopOrderProblemService).
@@ -233,12 +257,12 @@ function customerView(order) {
     const view = staffView(order);
     delete view.customer;
     delete view.nextStages;
-    delete view.canHandOver;
+    for (const field of ['canHandOver', 'canStepBack', 'stageBefore', 'history', 'branchNeeded']) delete view[field];
     // The customer's own lines carry their cedi prices (the app's receipt shows
     // them). Staff and portal reads of the same order are unchanged.
     const cedis = order.currency === 'GHS';
     view.items = (order.items || []).map((i) => ({
-        id: i.id, name: i.name, quantity: i.quantity, productId: i.productId,
+        ...work.lineOf(i),
         unitPriceGhs: cedis ? cediText(i.unitPriceGhs) : null,
         lineTotalGhs: cedis ? cediText(i.lineTotalGhs) : null,
     }));
@@ -461,7 +485,8 @@ const OPEN_WHERE = Object.freeze({
     ],
 });
 
-async function listStaffOrders(prisma, { businessProfileId, view = 'open', limit = 50 }) {
+/** `branchId`: that branch's orders, and those nobody gave a branch yet. */
+async function listStaffOrders(prisma, { businessProfileId, view = 'open', limit = 50, branchId = null }) {
     const take = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 100);
     const where = view === 'done'
         ? { businessProfileId, shopStage: 'HANDED_OVER', ...shopOrders() }
@@ -470,13 +495,14 @@ async function listStaffOrders(prisma, { businessProfileId, view = 'open', limit
             ...shopOrders(),
             AND: [OPEN_WHERE, { OR: [{ shopStage: null }, { shopStage: { not: 'HANDED_OVER' } }] }],
         };
+    if (typeof branchId === 'string' && branchId) (where.AND ??= []).push({ OR: [{ locationId: branchId }, { locationId: null }] });
     const rows = await prisma.businessOrder.findMany({
         where,
         orderBy: view === 'done' ? { shopStageAt: 'desc' } : { createdAt: 'asc' },
         take,
         select: ORDER_SELECT,
     });
-    return rows.map(staffView);
+    return (await work.withWork(prisma, rows)).map(staffView);
 }
 
 async function loadOwnOrder(prisma, businessProfileId, orderId) {
@@ -488,6 +514,7 @@ async function loadOwnOrder(prisma, businessProfileId, orderId) {
     if (!order) fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
     order.isSuspendedStore = Boolean(order.businessProfile?.isSuspended);
     order.isTestingStore = isTesting(order.businessProfile);
+    await work.withWork(prisma, [order]);
     return order;
 }
 
@@ -576,7 +603,7 @@ function announceNewOrder(order) {
 }
 
 /** `onMoved(order)` is for the caller to tell the customer; called only by the request that moved it. */
-async function moveStage(prisma, { businessProfileId, orderId, stage, onMoved = null }) {
+async function moveStage(prisma, { businessProfileId, orderId, stage, actorId = null, onMoved = null }) {
     const target = String(stage || '').trim().toUpperCase();
     if (!STAGES.includes(target) || target === 'HANDED_OVER') {
         fail(400, 'INVALID_STAGE', 'Choose accepted, packed, ready or out for delivery.');
@@ -588,15 +615,55 @@ async function moveStage(prisma, { businessProfileId, orderId, stage, onMoved = 
         if (target === 'OUT_FOR_DELIVERY' && fulfilmentOf(order) === 'PICKUP') fail(409, 'WRONG_STAGE_FOR_FULFILMENT', 'A pickup is ready for pickup, not out for delivery.');
         fail(409, 'STAGE_NOT_FORWARD', 'An order only moves forward.');
     }
-    // Claimed against the step read above, so two staff moving the same order
-    // at once cannot move it backwards.
+    return staffView(await claimStage(prisma, order, { to: target, step: target, actorId, onMoved }));
+}
+
+/**
+ * Claimed against the step read before, so two staff moving the same order at once
+ * cannot move it backwards; its line in the history is written with it.
+ */
+async function claimStage(prisma, order, { to, step, actorId, onMoved }) {
     const now = new Date();
+    await prisma.$transaction(async (tx) => {
+        const claimed = await tx.businessOrder.updateMany({
+            where: { id: order.id, businessProfileId: order.businessProfileId, shopStage: order.shopStage, status: order.status },
+            data: { shopStage: to, shopStageAt: to ? now : null },
+        });
+        if (claimed.count === 0) fail(409, 'ORDER_CHANGED', 'This order just changed. Refresh and try again.');
+        await tx.shopOrderStep.create({ data: { orderId: order.id, step, backTo: step === 'TAKEN_BACK' ? to : null, byId: actorId, createdAt: now } });
+    });
+    const updated = await loadOwnOrder(prisma, order.businessProfileId, order.id);
+    notify(updated, EVENTS.SHOP_ORDER_UPDATED);
+    if (onMoved) onMoved(updated);
+    return updated;
+}
+
+/**
+ * A wrong tap taken back, one step, until the order is handed over. `from`: the step
+ * the person saw, so a second tap does not take back another one.
+ */
+async function stepBack(prisma, { businessProfileId, orderId, from, actorId = null, onMoved = null }) {
+    const order = await loadOwnOrder(prisma, businessProfileId, orderId);
+    assertWorkable(order);
+    if (!order.shopStage) fail(409, 'NOTHING_TO_TAKE_BACK', 'Nothing was done on this order yet.');
+    if (from !== order.shopStage) fail(409, 'ORDER_CHANGED', 'This order just changed. Refresh and try again.');
+    return staffView(await claimStage(prisma, order, { to: stageBefore(order), step: 'TAKEN_BACK', actorId, onMoved }));
+}
+
+/** Somebody at the shop says which branch packs it. `onMoved` when it changed. */
+async function setBranch(prisma, { businessProfileId, orderId, locationId, onMoved = null }) {
+    const order = await loadOwnOrder(prisma, businessProfileId, orderId);
+    assertWorkable(order);
+    const branch = typeof locationId === 'string' && locationId
+        ? await prisma.businessLocation.findFirst({ where: { id: locationId, businessProfileId, isActive: true }, select: { id: true } }) : null;
+    if (!branch) fail(404, 'BRANCH_NOT_FOUND', 'Choose one of your branches.');
+    if (order.location?.id === branch.id) return staffView(order);
     const claimed = await prisma.businessOrder.updateMany({
-        where: { id: order.id, businessProfileId, shopStage: order.shopStage, status: order.status },
-        data: { shopStage: target, shopStageAt: now },
+        where: { id: order.id, businessProfileId, status: order.status, locationId: order.location?.id ?? null, OR: [{ shopStage: null }, { shopStage: { not: 'HANDED_OVER' } }] },
+        data: { locationId: branch.id },
     });
     if (claimed.count === 0) fail(409, 'ORDER_CHANGED', 'This order just changed. Refresh and try again.');
-    const updated = { ...order, shopStage: target, shopStageAt: now };
+    const updated = await loadOwnOrder(prisma, businessProfileId, order.id);
     notify(updated, EVENTS.SHOP_ORDER_UPDATED);
     if (onMoved) onMoved(updated);
     return staffView(updated);
@@ -666,6 +733,7 @@ async function handOver(prisma, { businessProfileId, orderId, code, collected, a
         // store rewards (an escrow order is counted when its payment is held).
         if (!order.isTestingStore) await require('./storeRewards/orderHooks').afterOrderPaid(prisma, order.id);
     }
+    await prisma.shopOrderStep.create({ data: { orderId: order.id, step: 'HANDED_OVER', byId: actorId ?? null, createdAt: now } });
     const fresh = await loadOwnOrder(prisma, businessProfileId, order.id);
     notify(fresh, EVENTS.SHOP_ORDER_UPDATED);
     return staffView(fresh);
@@ -680,6 +748,7 @@ async function customerOrder(prisma, { userId, orderId }) {
         select: { ...ORDER_SELECT, businessProfile: { select: STORE_SELECT } },
     });
     if (!order) fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
+    await work.withWork(prisma, [order]);
     return { ...customerView(order), store: storeOf(order.businessProfile) };
 }
 
@@ -708,7 +777,7 @@ async function customerOrders(prisma, { userId, limit = 20 }) {
         take,
         select: { ...ORDER_SELECT, businessProfile: { select: STORE_SELECT } },
     });
-    return rows.map((o) => ({ ...customerView(o), store: storeOf(o.businessProfile) }));
+    return (await work.withWork(prisma, rows)).map((o) => ({ ...customerView(o), store: storeOf(o.businessProfile) }));
 }
 
 function sendError(res, err) {
@@ -746,6 +815,8 @@ module.exports = {
     listStaffOrders,
     staffOrder,
     moveStage,
+    stepBack,
+    setBranch,
     handOver,
     customerOrder,
     customerOrders,

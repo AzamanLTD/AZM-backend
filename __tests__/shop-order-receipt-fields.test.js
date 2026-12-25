@@ -38,6 +38,12 @@ const prismaWith = (rows) => ({
         findFirst: jest.fn(async () => rows[0] || null),
         findMany: jest.fn(async () => rows),
     },
+    // What an order answer also reads: its payment, its receipt, its branches
+    // and the names of the people who moved it. None of them here.
+    outsidePayment: { findMany: jest.fn(async () => []) },
+    shopReceipt: { findMany: jest.fn(async () => []) },
+    businessLocation: { groupBy: jest.fn(async () => []), findMany: jest.fn(async () => []) },
+    user: { findMany: jest.fn(async () => []) },
 });
 
 describe('the customer order read', () => {
@@ -45,8 +51,8 @@ describe('the customer order read', () => {
         const out = await service.customerOrder(prismaWith([orderRow()]), { userId: 7, orderId: 'ord-1' });
         expect(out.store).toEqual({ id: 'biz-1', name: 'Ama Stores', accentColor: '#1E6FD9' });
         expect(out.items).toEqual([
-            { id: 'i1', name: 'Rice', quantity: 2, productId: 'p1', unitPriceGhs: '12.50', lineTotalGhs: '25.00' },
-            { id: 'i2', name: 'Bag', quantity: 1, productId: 'p2', unitPriceGhs: '22.50', lineTotalGhs: '22.50' },
+            { id: 'i1', name: 'Rice', quantity: 2, productId: 'p1', options: [], imageUrl: null, unitPriceGhs: '12.50', lineTotalGhs: '25.00' },
+            { id: 'i2', name: 'Bag', quantity: 1, productId: 'p2', options: [], imageUrl: null, unitPriceGhs: '22.50', lineTotalGhs: '22.50' },
         ]);
         expect(out.amount).toBe('47.50');
     });
@@ -99,15 +105,17 @@ describe('the customer order read', () => {
             expect(text).not.toContain(leak);
         }
         expect(Object.keys(out.store).sort()).toEqual(['accentColor', 'id', 'name']);
-        expect(Object.keys(out.items[0]).sort()).toEqual(['id', 'lineTotalGhs', 'name', 'productId', 'quantity', 'unitPriceGhs']);
+        expect(Object.keys(out.items[0]).sort()).toEqual(['id', 'imageUrl', 'lineTotalGhs', 'name', 'options', 'productId', 'quantity', 'unitPriceGhs']);
     });
 });
 
-describe('staff reads of the same order are unchanged', () => {
-    test('the staff list keeps the four item fields and gains no colour', async () => {
+// A line also says its size (options) and shows its picture since the shop asked
+// to see what it packs; prices and the colour still stay out of the staff list.
+describe('staff reads of the same order', () => {
+    test('the staff list says what to pack, with no prices and no colour', async () => {
         const prisma = prismaWith([orderRow()]);
         const out = await service.listStaffOrders(prisma, { businessProfileId: 'biz-1' });
-        expect(Object.keys(out[0].items[0]).sort()).toEqual(['id', 'name', 'productId', 'quantity']);
+        expect(Object.keys(out[0].items[0]).sort()).toEqual(['id', 'imageUrl', 'name', 'options', 'productId', 'quantity']);
         expect(JSON.stringify(out[0])).not.toContain('accentColor');
     });
 });

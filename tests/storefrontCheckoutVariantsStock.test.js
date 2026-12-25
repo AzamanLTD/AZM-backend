@@ -63,6 +63,8 @@ function makePrisma({ products = [TEE], createImpl } = {}) {
       findMany: jest.fn().mockResolvedValue(products),
       findFirst: jest.fn().mockResolvedValue(products[0] ? { ...products[0], isActive: true, isAvailable: true } : null),
     },
+    // This shop has no branches, so no order asks for one.
+    businessLocation: { findMany: jest.fn().mockResolvedValue([]) },
     storefrontAnalyticsEvent: { create: jest.fn().mockResolvedValue({}) },
     user: { findUnique: jest.fn().mockResolvedValue({ displayName: 'Ama' }) },
     businessNotification: { create: jest.fn().mockResolvedValue({}) },
@@ -106,11 +108,10 @@ describe('POST /:id/checkout — options', () => {
     expect(data.amountUsdc.toString()).toBe('31.2');
     expect(line.name).toBe('Tee — Size: Large · Extras: Gift wrap');
 
-    // The selection snapshot is written to the line in the same transaction.
-    expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
-    const values = tx.$executeRaw.mock.calls[0].slice(1);
-    expect(JSON.parse(values[0])).toEqual({ Size: 'Large', Extras: ['Gift wrap'] });
-    expect(values[1]).toBe('line-1');
+    // The selection snapshot is written WITH the line, no longer by a second
+    // statement after it: the size stock trigger reads it when the line is added.
+    expect(line.variants).toEqual({ Size: 'Large', Extras: ['Gift wrap'] });
+    expect(tx.$executeRaw).not.toHaveBeenCalled();
     expect(res.body.data.order.items[0].variants).toEqual({ Size: 'Large', Extras: ['Gift wrap'] });
 
     expect(tx.businessProduct.update).toHaveBeenCalledWith(expect.objectContaining({
@@ -133,10 +134,9 @@ describe('POST /:id/checkout — options', () => {
     const lines = createdData(tx).items.create;
     expect(lines.map(l => l.unitPrice.toString())).toEqual(['10.1', '10.4']);
     expect(createdData(tx).amountUsdc.toString()).toBe('30.9');
-    const snapshots = tx.$executeRaw.mock.calls.map(call => [call[2], JSON.parse(call[1])]);
-    expect(snapshots).toEqual([
-      ['line-1', { Size: 'Small' }],
-      ['line-2', { Size: 'Large', Extras: ['Card', 'Gift wrap'] }],
+    expect(lines.map(l => l.variants)).toEqual([
+      { Size: 'Small' },
+      { Size: 'Large', Extras: ['Card', 'Gift wrap'] },
     ]);
   });
 
@@ -236,7 +236,7 @@ describe('POST /:id/order — options, currency and stock', () => {
     expect(line).toMatchObject({ productId: 'product-1', name: 'Tee — Size: Large · Extras: Gift wrap', quantity: 2 });
     expect(line.unitPrice.toString()).toBe('10.4');
     expect(line.lineTotal.toString()).toBe('20.8');
-    expect(JSON.parse(tx.$executeRaw.mock.calls[0][1])).toEqual({ Size: 'Large', Extras: ['Gift wrap'] });
+    expect(line.variants).toEqual({ Size: 'Large', Extras: ['Gift wrap'] });
   });
 
   test('GHS: refuses options that change the price, takes ones that do not', async () => {

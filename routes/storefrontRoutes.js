@@ -50,6 +50,7 @@ const { shelfVisibleWhere, publicStockFields, restockFor } = require('../service
 const itemHold = require('../services/itemHold');
 
 const shopFulfilment = require('../services/shopFulfilmentService');
+const { branchForOrder } = require('../services/shopOrderBranch');
 const orderNotices = require('../services/shopOrderNotices');
 // The menu check repeated inside the order's own transaction, on locked rows.
 const { findOrderRefusalLocked, sendOrderRefusal, OrderAvailabilityError } = require('../services/menuAvailabilityService');
@@ -722,7 +723,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
 
   const products = await prisma.businessProduct.findMany({
     where: { id: { in: productIds }, businessProfileId, isActive: true, isAvailable: true },
-    select: { id: true, name: true, priceUsdc: true, variants: true, modifierGroups: true, stockQty: true, sizeStock: true },
+    select: { id: true, name: true, priceUsdc: true, variants: true, modifierGroups: true, stockQty: true, sizeStock: true, locationId: true },
   });
 
   const productMap = new Map(products.map(p => [p.id, p]));
@@ -817,6 +818,13 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   // Paid outside Azaman: the counted items are this buyer's for a few minutes,
   // and then until somebody else wants them (services/itemHold).
   const heldUntil = cedi && mode !== 'ESCROW' ? await itemHold.holdUntil(prisma, products) : null;
+  let locationId;
+  try {
+    locationId = await branchForOrder(prisma, { businessProfileId, products, locationId: req.body.locationId });
+  } catch (err) {
+    if (!(err instanceof shopFulfilment.ShopFulfilmentError)) throw err;
+    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+  }
   let taken = [];
 
   const result = await itemHold.withRetry(() => prisma.$transaction(async (tx) => {
@@ -896,6 +904,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         // How checkout said it is paid. Staff treat an unpaid order as
         // pay-at-the-store only when this says DIRECT (shopFulfilmentService).
         paymentMode: mode === 'ESCROW' ? 'ESCROW' : 'DIRECT',
+        ...(locationId ? { locationId } : {}),
         expiresAt: orderExpiresAt,
         ...(heldUntil ? { heldUntil } : {}),
         idempotencyKey: idempotencyKey || null,
@@ -1062,7 +1071,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   // Get product and validate
   const product = await prisma.businessProduct.findFirst({
     where: { id: productId, businessProfileId, isActive: true, isAvailable: true },
-    select: { id: true, name: true, priceUsdc: true, isActive: true, isAvailable: true, variants: true, modifierGroups: true, stockQty: true, sizeStock: true },
+    select: { id: true, name: true, priceUsdc: true, isActive: true, isAvailable: true, variants: true, modifierGroups: true, stockQty: true, sizeStock: true, locationId: true },
   });
   if (!product) {
     return res.status(404).json({ success: false, message: 'Product not available.' });
@@ -1157,6 +1166,13 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   const orderRef = await newBillNumber((ref) => prisma.businessOrder.findUnique({ where: { orderRef: ref } }));
 
   const heldUntil = requestedCurrency === 'GHS' ? await itemHold.holdUntil(prisma, [product]) : null;
+  let locationId;
+  try {
+    locationId = await branchForOrder(prisma, { businessProfileId, products: [product], locationId: req.body.locationId });
+  } catch (err) {
+    if (!(err instanceof shopFulfilment.ShopFulfilmentError)) throw err;
+    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+  }
   let taken = [];
 
   let order;
@@ -1181,6 +1197,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
           fulfilment: fulfilmentFields.fulfilment,
           ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
           paymentMode: 'DIRECT',
+          ...(locationId ? { locationId } : {}),
           expiresAt: orderExpiresAt,
           ...(heldUntil ? { heldUntil } : {}),
           idempotencyKey: idempotencyKey || null,

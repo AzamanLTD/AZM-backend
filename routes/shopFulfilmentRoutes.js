@@ -3,8 +3,12 @@
 // Shop fulfilment (services/shopFulfilmentService.js).
 //
 // Staff, mounted at /api/business-os (the caller's own business only):
-//   GET  /shop/orders?view=open|done            orders.view | orders.manage
+//   GET  /shop/orders?view=open|done&branchId=  orders.view | orders.manage
+//   GET  /shop/orders/:orderId                  orders.view | orders.manage
 //   POST /shop/orders/:orderId/stage {stage}    orders.manage
+//   POST /shop/orders/:orderId/stage/back {from} orders.manage; a wrong tap, until
+//        it is handed over
+//   POST /shop/orders/:orderId/branch {locationId} orders.manage
 //   POST /shop/orders/:orderId/cancel {reason}  orders.manage
 //   POST /shop/orders/cancel {orderIds, reason} orders.manage
 //   POST /shop/orders/:orderId/handover {code, collected}
@@ -21,7 +25,8 @@
 //                                               retail.manage | storefront.manage
 //
 // Public, mounted at /api/storefront:
-//   GET /:businessProfileId/fulfilment-options   { pickup, delivery }
+//   GET /:businessProfileId/fulfilment-options   { options: { pickup, delivery },
+//        askBranch, branches: [{ id, label, address, phone }] }
 //
 // Customer, mounted at /api/me:
 //   GET    /addresses, POST /addresses, PATCH /addresses/:id,
@@ -44,6 +49,7 @@ const service = require('../services/shopFulfilmentService');
 const notices = require('../services/shopOrderNotices');
 const cancelling = require('../services/shopOrderCancelService');
 const problems = require('../services/shopOrderProblemService');
+const { branchChoice } = require('../services/shopOrderBranch');
 
 const prismaOf = (req) => req.app.get('prisma');
 const handle = (fn) => async (req, res) => {
@@ -59,8 +65,13 @@ staff.get('/shop/orders', requirePermission(['orders.view', 'orders.manage']), h
         businessProfileId: req.businessProfileId,
         view: req.query.view === 'done' ? 'done' : 'open',
         limit: req.query.limit,
+        branchId: req.query.branchId,
     });
     res.json({ success: true, orders });
+}));
+
+staff.get('/shop/orders/:orderId', requirePermission(['orders.view', 'orders.manage']), handle(async (req, res) => {
+    res.json({ success: true, order: await service.staffOrder(prismaOf(req), { businessProfileId: req.businessProfileId, orderId: req.params.orderId }) });
 }));
 
 staff.post('/shop/orders/handover', requirePermission(['orders.manage']), handle(async (req, res) => {
@@ -117,7 +128,25 @@ staff.post('/shop/orders/:orderId/stage', requirePermission(['orders.manage']), 
         businessProfileId: req.businessProfileId,
         orderId: req.params.orderId,
         stage: req.body?.stage,
+        actorId: req.user.id,
         onMoved: (moved) => setImmediate(() => notices.stageReached(req.app, moved, moved.businessProfile?.businessName)),
+    });
+    res.json({ success: true, order });
+}));
+
+staff.post('/shop/orders/:orderId/stage/back', requirePermission(['orders.manage']), handle(async (req, res) => {
+    const from = String(req.body?.from ?? '').trim().toUpperCase();
+    const order = await service.stepBack(prismaOf(req), {
+        businessProfileId: req.businessProfileId, orderId: req.params.orderId, from, actorId: req.user.id,
+        onMoved: (moved) => setImmediate(() => notices.stageTakenBack(req.app, moved, { from, shopName: moved.businessProfile?.businessName })),
+    });
+    res.json({ success: true, order });
+}));
+
+staff.post('/shop/orders/:orderId/branch', requirePermission(['orders.manage']), handle(async (req, res) => {
+    const order = await service.setBranch(prismaOf(req), {
+        businessProfileId: req.businessProfileId, orderId: req.params.orderId, locationId: req.body?.locationId,
+        onMoved: (moved) => setImmediate(() => notices.branchSet(req.app, moved)),
     });
     res.json({ success: true, order });
 }));
@@ -146,7 +175,8 @@ staff.patch('/shop/fulfilment-settings', requirePermission(['retail.manage', 'st
 // ── Public ───────────────────────────────────────────────────────────────────
 const publicRouter = express.Router();
 publicRouter.get('/:businessProfileId/fulfilment-options', handle(async (req, res) => {
-    res.json({ success: true, options: await service.readStoreOptions(prismaOf(req), req.params.businessProfileId) });
+    const options = await service.readStoreOptions(prismaOf(req), req.params.businessProfileId);
+    res.json({ success: true, options, ...await branchChoice(prismaOf(req), req.params.businessProfileId) });
 }));
 
 // ── Customer ─────────────────────────────────────────────────────────────────

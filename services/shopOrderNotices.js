@@ -6,6 +6,8 @@
 //
 //   newOrder             the owner, and staff who may work on orders
 //   stageReached         the customer: accepted, ready, on its way
+//   stageTakenBack       the customer, when they were told to come and must not yet
+//   branchSet            the customer who collects it: where
 //   cancelledByShop      the customer
 //   cancelledByCustomer  the owner and the same staff
 //   problemAsked         the owner and the same staff
@@ -66,6 +68,24 @@ const stageReached = (app, order, shopName) => quietly(async () => {
     await tellPerson(app, { userId: order.customerId, ...words(shopName || 'The shop', order.orderRef), payload: orderPage(order, order.shopStage) });
 });
 
+/** Somebody tapped "ready" too early. Other steps were nothing to act on. */
+const stageTakenBack = (app, order, { from, shopName }) => quietly(async () => {
+    if (!['READY', 'OUT_FOR_DELIVERY'].includes(from)) return;
+    await tellPerson(app, {
+        userId: order.customerId, title: from === 'READY' ? 'Not ready yet' : 'Not sent yet',
+        body: `${shopName || 'The shop'} is still working on your order ${order.orderRef}. You will hear when it is ${from === 'READY' ? 'ready' : 'on its way'}.`,
+        payload: orderPage(order, order.shopStage ?? order.status),
+    });
+});
+
+const branchSet = (app, order) => quietly(async () => {
+    if (order.fulfilment === 'DELIVERY' || !order.location) return;
+    await tellPerson(app, {
+        userId: order.customerId, title: `Collect at ${order.location.label}`,
+        body: `Your order ${order.orderRef} will be at ${order.location.label}, ${order.location.address}.`, payload: orderPage(order, order.shopStage ?? order.status),
+    });
+});
+
 const cancelledByShop = (app, order, { shopName, reason }) => quietly(() => tellPerson(app, {
     userId: order.customerId, title: 'Order cancelled',
     body: `${shopName || 'The shop'} cancelled your order ${order.orderRef}.${reason ? ` Reason: ${reason}` : ''}`,
@@ -100,4 +120,4 @@ const problemAnswered = (app, order, { problem, shopName }) => quietly(() => {
     });
 });
 
-module.exports = { ORDER_RIGHTS, problemAsked, problemAnswered, orderPage, newOrder, stageReached, cancelledByShop, cancelledByCustomer };
+module.exports = { ORDER_RIGHTS, problemAsked, problemAnswered, orderPage, newOrder, stageReached, stageTakenBack, branchSet, cancelledByShop, cancelledByCustomer };
