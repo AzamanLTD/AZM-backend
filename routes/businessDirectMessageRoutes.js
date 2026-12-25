@@ -32,6 +32,7 @@ const wrap = (handler) => async (req, res) => {
 const getService = (req) => new BusinessDirectMessageService(
     req.app.get('prisma') || require('../prisma/client'),
     req.app.get('socketio') || null,
+    req.app,
 );
 
 router.get('/my-inbox', protect, protectActive, wrap(async (req, res) => {

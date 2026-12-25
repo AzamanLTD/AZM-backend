@@ -29,6 +29,7 @@
 const { resolveBusinessContext, resolvePermissions } = require('../../middleware/requirePermission');
 const { PROFILE_SELECT, resolveExperience } = require('../marketplace/merchantExperience');
 const { onShelfWhere } = require('../shopShelvesService');
+const storeChatNotices = require('../storeChatNotices');
 const { assertCanContact, hiddenUserIds, CannotContactError } = require('../userBlockService');
 
 // Customer chats are private. The owner and full-access admins read them;
@@ -82,9 +83,11 @@ const assertRiderNotBlocked = async (prisma, { businessProfileId, riderId, staff
 };
 
 class BusinessDirectMessageService {
-    constructor(prisma, io = null) {
+    // app: with it, the other side's phone rings (services/storeChatNotices).
+    constructor(prisma, io = null, app = null) {
         this.prisma = prisma;
         this.io = io;
+        this.app = app;
     }
 
     // Server-derived staff context for the authenticated caller. This is the
@@ -446,7 +449,7 @@ class BusinessDirectMessageService {
             ? `${product.name.slice(0, PRODUCT_LABEL_MAX - 1).trimEnd()}…`
             : product.name;
         const { message } = await this._appendMessage({
-            conv, senderId: user.id, content: `About ${label}: ${question}`, viewerIsStaff: false,
+            conv, senderId: user.id, content: `About ${label}: ${question}`, viewerIsStaff: false, about: label,
         });
         return { message: customerMessage(message) };
     }
@@ -485,7 +488,7 @@ class BusinessDirectMessageService {
         // The portal shows only the text, so the text names the trip.
         const label = `${shorten(trip.origin, PLACE_LABEL_MAX)} to ${shorten(trip.destination, PLACE_LABEL_MAX)}, ${departureLabel(trip.departureAt)}`;
         const { message } = await this._appendMessage({
-            conv, senderId: user.id, content: `About ${label}: ${question}`, viewerIsStaff: false,
+            conv, senderId: user.id, content: `About ${label}: ${question}`, viewerIsStaff: false, about: label,
         });
         return { message: customerMessage(message) };
     }
@@ -553,7 +556,7 @@ class BusinessDirectMessageService {
     }
 
     // One transaction: the message AND the conversation preview commit together.
-    async _appendMessage({ conv, senderId, content, viewerIsStaff, notifyIds = [] }) {
+    async _appendMessage({ conv, senderId, content, viewerIsStaff, notifyIds = [], about = null }) {
         const result = await this.prisma.$transaction(async (tx) => {
             const message = await tx.message.create({
                 data: {
@@ -586,6 +589,8 @@ class BusinessDirectMessageService {
                 if (extra !== senderId) this.io.to(`user_${extra}`).emit('new_message', { message: result });
             }
         }
+        // And a notice, for an app that is closed. Not waited for.
+        if (this.app) setImmediate(() => storeChatNotices.tellOtherSide(this.app, { conversation: conv, message: result, about }));
 
         return {
             message: {

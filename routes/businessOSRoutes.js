@@ -4886,6 +4886,11 @@ router.post('/messages/:conversationId/send', refuseStickers, wrap(async (req, r
         }
     }
 
+    // A customer hears of the answer also with the app closed.
+    if (bizConv.channel === 'CUSTOMER_SUPPORT') {
+        setImmediate(() => require('../services/storeChatNotices').tellOtherSide(req.app, { conversation: bizConv, message }));
+    }
+
     res.status(201).json({ success: true, message });
 }));
 
