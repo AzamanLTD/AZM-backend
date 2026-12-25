@@ -39,6 +39,7 @@ const liveChannels = require('../src/sockets/liveChannels');
 const { emitBusinessOrder, EVENTS } = liveChannels;
 const logger = require('../src/config/logger');
 const { isTesting, testingTag } = require('./testingBusiness');
+const { PROBLEM_SELECT, problemView } = require('./shopOrderProblemView');
 
 const FULFILMENTS = Object.freeze(['PICKUP', 'DELIVERY']);
 const STAGES = Object.freeze(['ACCEPTED', 'PACKED', 'READY', 'OUT_FOR_DELIVERY', 'HANDED_OVER']);
@@ -177,6 +178,7 @@ const ORDER_SELECT = Object.freeze({
     createdAt: true,
     items: { select: { id: true, name: true, quantity: true, productId: true, unitPriceGhs: true, lineTotalGhs: true } },
     customer: { select: { id: true, displayName: true } },
+    problems: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: PROBLEM_SELECT },
     businessProfile: { select: { isTesting: true } },
 });
 
@@ -204,6 +206,8 @@ function staffView(order) {
         items: (order.items || []).map((i) => ({ id: i.id, name: i.name, quantity: i.quantity, productId: i.productId })),
         ...moneyOf(order),
         createdAt: order.createdAt,
+        // What the customer said is wrong, newest first (services/shopOrderProblemService).
+        problems: (order.problems || []).map((problem) => problemView(problem, order.items)),
         // Never the pickup code: staff ask the customer for it.
     };
 }
@@ -708,7 +712,8 @@ async function customerOrders(prisma, { userId, limit = 20 }) {
 }
 
 function sendError(res, err) {
-    if (err instanceof ShopFulfilmentError) {
+    // A RecordError comes from the payment beside the order (services/externalPaymentStore).
+    if (err instanceof ShopFulfilmentError || err instanceof require('./externalPaymentStore').RecordError) {
         return res.status(err.status).json({ success: false, code: err.code, message: err.message });
     }
     if (err && /must be in PAID status|not paid/i.test(err.message || '')) {

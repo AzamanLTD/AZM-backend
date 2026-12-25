@@ -11,6 +11,10 @@
 //                                               orders.manage
 //   POST /shop/orders/handover {code, collected}
 //        the scanned QR names the order        orders.manage
+//   GET  /shop/problems?view=open|done          orders.view | orders.manage
+//   POST /shop/problems/:problemId/answer {answer, note?, amountGhs?}
+//        EXCHANGE, REFUSED: orders.manage; MONEY_BACK: also orders.refund
+//   POST /shop/problems/:problemId/goods {back, given?}   once; orders.manage
 //   GET  /shop/fulfilment-settings              orders.view | orders.manage |
 //                                               retail.manage | storefront.manage
 //   PATCH /shop/fulfilment-settings {pickup?, delivery?, deliveryPlan?: {inHouse, couriers}}
@@ -25,6 +29,8 @@
 //   GET    /shop-orders, GET /shop-orders/:orderId
 //        steps, fulfilment and (while open) the pickup code and QR
 //   POST   /shop-orders/:orderId/cancel {reason?}   nobody accepted it, nothing paid
+//   POST   /shop-orders/:orderId/problem {what, wants, note?, lines?}
+//   DELETE /shop-orders/:orderId/problem        take it back
 //   POST   /shop-orders/:orderId/pickup-code   a new code; unlocks a handover
 //        locked after five wrong codes
 // =============================================================================
@@ -37,6 +43,7 @@ const { requirePermission } = require('../middleware/requirePermission');
 const service = require('../services/shopFulfilmentService');
 const notices = require('../services/shopOrderNotices');
 const cancelling = require('../services/shopOrderCancelService');
+const problems = require('../services/shopOrderProblemService');
 
 const prismaOf = (req) => req.app.get('prisma');
 const handle = (fn) => async (req, res) => {
@@ -83,6 +90,26 @@ staff.post('/shop/orders/:orderId/cancel', requirePermission(['orders.manage']),
     });
     if (!cancelled) return res.status(status || 500).json({ success: false, code, message });
     return res.json({ success: true, ...rest, order: await service.staffOrder(prismaOf(req), { businessProfileId: req.businessProfileId, orderId }) });
+}));
+
+// ── Something is wrong with an order ─────────────────────────────────────────
+staff.get('/shop/problems', requirePermission(['orders.view', 'orders.manage']), handle(async (req, res) => {
+    res.json({ success: true, problems: await problems.listForShop(prismaOf(req), { businessProfileId: req.businessProfileId, view: req.query.view, limit: req.query.limit }) });
+}));
+const answered = async (req, res, { already, orderId }) => res.json({
+    success: true, already, order: await service.staffOrder(prismaOf(req), { businessProfileId: req.businessProfileId, orderId }),
+});
+staff.post('/shop/problems/:problemId/answer', requirePermission(['orders.manage']), handle(async (req, res) => {
+    const held = req.resolvedPermissions || [];
+    await answered(req, res, await problems.answer(req.app, {
+        businessProfileId: req.businessProfileId, problemId: req.params.problemId, actor: actorOf(req), input: req.body || {},
+        mayGiveBack: held.includes('*') || held.includes('orders.refund'),
+    }));
+}));
+staff.post('/shop/problems/:problemId/goods', requirePermission(['orders.manage']), handle(async (req, res) => {
+    await answered(req, res, await problems.goods(req.app, {
+        businessProfileId: req.businessProfileId, problemId: req.params.problemId, actor: actorOf(req), ip: req.ip, input: req.body || {},
+    }));
 }));
 
 staff.post('/shop/orders/:orderId/stage', requirePermission(['orders.manage']), handle(async (req, res) => {
@@ -148,6 +175,15 @@ customer.get('/shop-orders/:orderId', handle(async (req, res) => {
 customer.post('/shop-orders/:orderId/cancel', handle(async (req, res) => {
     const { already } = await cancelling.cancelByCustomer(req.app, { userId: req.user.id, orderId: req.params.orderId, reason: req.body?.reason });
     res.json({ success: true, already, order: await service.customerOrder(prismaOf(req), { userId: req.user.id, orderId: req.params.orderId }) });
+}));
+const asked = async (req, res, { already }) => res.json({
+    success: true, already, order: await service.customerOrder(prismaOf(req), { userId: req.user.id, orderId: req.params.orderId }),
+});
+customer.post('/shop-orders/:orderId/problem', handle(async (req, res) => {
+    await asked(req, res, await problems.ask(req.app, { userId: req.user.id, orderId: req.params.orderId, input: req.body || {} }));
+}));
+customer.delete('/shop-orders/:orderId/problem', handle(async (req, res) => {
+    await asked(req, res, await problems.withdraw(req.app, { userId: req.user.id, orderId: req.params.orderId }));
 }));
 // A new pickup code: the old one stops working, and a handover locked after
 // five wrong codes opens again.

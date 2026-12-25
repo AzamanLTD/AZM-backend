@@ -8,6 +8,8 @@
 //   stageReached         the customer: accepted, ready, on its way
 //   cancelledByShop      the customer
 //   cancelledByCustomer  the owner and the same staff
+//   problemAsked         the owner and the same staff
+//   problemAnswered      the customer
 //
 // Every tap opens the order. Call after the commit, and only by the request that
 // made the change: a repeated request finds the change already made and tells
@@ -77,4 +79,25 @@ const cancelledByCustomer = (app, order, { reason }) => quietly(() => tellBusine
     ids: { orderId: order.id, orderRef: order.orderRef },
 }));
 
-module.exports = { ORDER_RIGHTS, orderPage, newOrder, stageReached, cancelledByShop, cancelledByCustomer };
+/** The customer says something is wrong with it (services/shopOrderProblemService.js). */
+const problemAsked = (app, order, { problem, what }) => quietly(() => tellBusiness(app, {
+    businessProfileId: order.businessProfileId, rights: ORDER_RIGHTS, opens: 'ORDER', except: order.customerId,
+    title: `Something is wrong with order ${order.orderRef}`,
+    body: `${what}. The customer asks for ${problem.wants === 'EXCHANGE' ? 'another one' : 'their money back'}.${problem.note ? ` "${problem.note}"` : ''}`,
+    ids: { orderId: order.id, orderRef: order.orderRef, problemId: problem.id },
+}));
+
+const problemAnswered = (app, order, { problem, shopName }) => quietly(() => {
+    const shop = shopName || 'The shop';
+    const said = {
+        EXCHANGE: `${shop} will give you another one.`,
+        MONEY_BACK: `${shop} agreed to give back ${problem.amountGhs == null ? 'money' : fmtGhs(problem.amountGhs.toFixed(2))}.`,
+        REFUSED: `${shop} did not agree.`,
+    }[problem.status];
+    return tellPerson(app, {
+        userId: order.customerId, title: `Your request about order ${order.orderRef}`, body: `${said}${problem.answerNote ? ` ${problem.answerNote}` : ''}`,
+        payload: { ...orderPage(order, order.status), problemId: problem.id },
+    });
+});
+
+module.exports = { ORDER_RIGHTS, problemAsked, problemAnswered, orderPage, newOrder, stageReached, cancelledByShop, cancelledByCustomer };

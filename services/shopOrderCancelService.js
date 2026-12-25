@@ -176,4 +176,4 @@ async function answerBulkCancel(app, res, input) {
     return res.json({ success: true, updated, skipped: own.length - updated, results });
 }
 
-module.exports = { BY_SHOP, BY_CUSTOMER, MAX_AT_ONCE, cancelByShop, cancelByCustomer, answerBulkCancel };
+module.exports = { BY_SHOP, BY_CUSTOMER, MAX_AT_ONCE, lockOrder, cancelByShop, cancelByCustomer, answerBulkCancel };
