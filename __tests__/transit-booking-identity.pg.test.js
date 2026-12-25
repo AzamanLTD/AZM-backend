@@ -78,20 +78,22 @@ run('transit booking identity (PostgreSQL)', () => {
 
     // Counter (cash) bookings have no customer, so another suite truncating
     // "User" no longer sweeps them away. Start from empty tables too.
-    const wipe = () => prisma.$executeRawUnsafe(
-        'TRUNCATE TABLE "User", "BusinessProfile", "BusinessProduct", "TransitVehicle", ' +
-        '"TransitTrip", "TransitSeatMap", "TransitBooking", "TransitBookingSeat", ' +
-        '"FinancialOperation" RESTART IDENTITY CASCADE'
-    );
-    beforeAll(wipe, 15000);
-
-    afterEach(async () => {
-        await prisma.$executeRawUnsafe(
-            'TRUNCATE TABLE "User", "BusinessProfile", "BusinessProduct", "TransitVehicle", ' +
-            '"TransitTrip", "TransitSeatMap", "TransitBooking", "TransitBookingSeat", ' +
-            '"FinancialOperation" RESTART IDENTITY CASCADE'
-        );
-    }, 15000);
+    // A notice still being written after an answer can hold these tables for a
+    // moment: the wipe waits for it instead of losing to it.
+    const wipe = async (tries = 5) => {
+        try {
+            await prisma.$executeRawUnsafe(
+                'TRUNCATE TABLE "User", "BusinessProfile", "BusinessProduct", "TransitVehicle", ' +
+                '"TransitTrip", "TransitSeatMap", "TransitBooking", "TransitBookingSeat", ' +
+                '"FinancialOperation" RESTART IDENTITY CASCADE'
+            );
+        } catch (err) {
+            if (tries <= 1 || !String(err.message).includes('40P01')) throw err;
+            await wipe(tries - 1);
+        }
+    };
+    beforeAll(() => wipe(), 15000);
+    afterEach(() => wipe(), 15000);
 
     // ── harness ─────────────────────────────────────────────────────────────
 
