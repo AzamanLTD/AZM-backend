@@ -62,14 +62,17 @@ router.get('/business-inbox', protect, protectActive, wrap(async (req, res) => {
 // GET /api/direct-messages/thread
 // Authority: staff of the exact business, or a participant of the exact
 // BusinessConversation. Caller-supplied ids are locators, never authority.
+// ?limit=1..100 (the newest) and ?before=<createdAt> read a long chat in parts.
 router.get('/thread', protect, protectActive, wrap(async (req, res) => {
     const result = await getService(req).thread({
         adminScope: req.adminBusinessScope ?? null,
         user: req.user,
         businessId: req.query.businessId,
         userId: req.query.userId,
+        limit: req.query.limit,
+        before: req.query.before,
     });
-    res.json({ success: true, messages: result.messages });
+    res.json({ success: true, messages: result.messages, more: result.more });
 }));
 
 // POST /api/direct-messages/send
@@ -77,7 +80,7 @@ router.get('/thread', protect, protectActive, wrap(async (req, res) => {
 // business) may CREATE a conversation. Everyone else may only write into a
 // conversation they already participate in.
 router.post('/send', protect, protectActive, refuseStickers, wrap(async (req, res) => {
-    const { businessId, userId, text } = req.body;
+    const { businessId, userId, text, localId } = req.body;
     // An admin looking in reads a business's messages and never answers them;
     // in one of Azaman's own testing businesses the admin works as the owner.
     if (req.adminBusinessScope && !(await resolveBusinessActor(req.app.get('prisma'), req))) {
@@ -89,6 +92,7 @@ router.post('/send', protect, protectActive, refuseStickers, wrap(async (req, re
         businessId,
         userId,
         text,
+        localId,
     });
     return res.json({ success: true, message: result.message });
 }));

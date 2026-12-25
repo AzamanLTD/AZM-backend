@@ -39,6 +39,7 @@ function lateness(startTime, now) {
 }
 
 const CLOCK_REASON_MAX = 200;
+const SHIFTS_AT_ONCE = 200;
 
 /** The one way a shift is started. False when it was no longer waiting to start. */
 async function startShift(tx, shift, { businessProfileId, now }) {
@@ -235,16 +236,16 @@ class ShiftService {
             where: { id: employeeId },
         });
         if (!employee || employee.businessProfileId !== businessProfileId) {
-            throw new Error('Employee not found in this business.');
+            throw swapRefusal(404, 'PERSON_NOT_FOUND', 'Employee not found in this business.');
         }
         if (employee.status !== 'ACTIVE') {
-            throw new Error('Cannot schedule an inactive employee.');
+            throw swapRefusal(409, 'PERSON_NOT_ACTIVE', 'Cannot schedule an inactive employee.');
         }
         if (locationId) {
             const own = await this.prisma.businessLocation.findFirst({
                 where: { id: locationId, businessProfileId }, select: { id: true },
             });
-            if (!own) throw new Error('Location not found for this business.');
+            if (!own) throw swapRefusal(404, 'BRANCH_NOT_FOUND', 'Location not found for this business.');
         }
         refuseBadTimes(new Date(startTime), new Date(endTime));
 
@@ -255,18 +256,19 @@ class ShiftService {
         return this.prisma.$transaction(async (tx) => {
             await this._lockEmployeeSchedule(tx, employeeId);
 
+            // By the times alone: shiftDate carries a time of its own, so two
+            // shifts of one day need not have the same one.
             const existing = await tx.shift.findFirst({
                 where: {
                     businessProfileId,
                     employeeId,
-                    shiftDate: new Date(shiftDate),
                     status: { in: ['SCHEDULED', 'CLOCKED_IN', 'LATE'] },
                     startTime: { lt: new Date(endTime) },
                     endTime: { gt: new Date(startTime) },
                 },
             });
             if (existing) {
-                throw new Error('Employee already has a conflicting shift at this time.');
+                throw swapRefusal(409, 'SHIFT_OVERLAP', 'Employee already has a conflicting shift at this time.');
             }
             await this._assertNotOnLeave(tx, { businessProfileId, employeeId, start: new Date(startTime), end: new Date(endTime) });
 
@@ -291,23 +293,41 @@ class ShiftService {
         });
     }
 
-    async createShiftRotation({ businessProfileId, employeeIds, startDate, endDate, rotationPattern, locationId, shiftLabel, breakMinutes = 30 }) {
-        const shifts = [];
-        for (const pattern of rotationPattern) {
-            const shift = await this.createShift({
-                businessProfileId,
-                employeeId: pattern.employeeId,
-                shiftDate: pattern.date,
-                startTime: pattern.startTime,
-                endTime: pattern.endTime,
-                locationId,
-                breakMinutes,
-                shiftLabel: pattern.label || shiftLabel,
-                rotationId: pattern.rotationId,
-            });
-            shifts.push(shift);
+    /**
+     * Several shifts at once: some days for one person, or a whole week again.
+     * skipRefused: a shift that cannot be (a day off, another shift then, somebody
+     * who left) is left out and answered with its reason, and the others are made.
+     * Without it the first refusal ends the call, after the ones before it.
+     */
+    async createShiftRotation({ businessProfileId, rotationPattern, locationId, shiftLabel, breakMinutes = 30, skipRefused = false }) {
+        if (!Array.isArray(rotationPattern) || rotationPattern.length === 0) {
+            throw swapRefusal(400, 'SHIFTS_REQUIRED', 'Choose at least one shift.');
         }
-        return shifts;
+        if (rotationPattern.length > SHIFTS_AT_ONCE) {
+            throw swapRefusal(400, 'TOO_MANY_SHIFTS', `Plan at most ${SHIFTS_AT_ONCE} shifts at once.`);
+        }
+        const shifts = [];
+        const skipped = [];
+        for (const [index, pattern] of rotationPattern.entries()) {
+            try {
+                shifts.push(await this.createShift({
+                    businessProfileId,
+                    employeeId: pattern?.employeeId,
+                    shiftDate: pattern?.date,
+                    startTime: pattern?.startTime,
+                    endTime: pattern?.endTime,
+                    locationId: pattern?.locationId ?? locationId,
+                    breakMinutes: pattern?.breakMinutes ?? breakMinutes,
+                    shiftLabel: pattern?.label || shiftLabel,
+                    rotationId: pattern?.rotationId,
+                }));
+            } catch (error) {
+                // Only what the plan itself caused: a server in trouble ends the call.
+                if (!skipRefused || !(error.statusCode >= 400 && error.statusCode < 500)) throw error;
+                skipped.push({ index, code: error.code, message: error.message });
+            }
+        }
+        return { shifts, skipped };
     }
 
     // ── Clock In ───────────────────────────────────────────────────────────
@@ -693,7 +713,7 @@ class ShiftService {
                     select: { id: true },
                 });
                 if (conflict) {
-                    throw new Error('Employee already has a conflicting shift at this time.');
+                    throw swapRefusal(409, 'SHIFT_OVERLAP', 'Employee already has a conflicting shift at this time.');
                 }
                 await this._assertNotOnLeave(tx, {
                     businessProfileId: context.businessProfileId, employeeId: workerId, start: candidateStart, end: candidateEnd,

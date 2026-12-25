@@ -634,13 +634,17 @@ router.post('/shifts', requirePermission('shifts.create'), wrap(async (req, res)
     res.status(201).json({ success: true, shift });
 }));
 
-// POST /api/business-os/shifts/rotation
+// POST /api/business-os/shifts/rotation — body { rotationPattern: [{ employeeId, date,
+// startTime, endTime, label?, locationId?, breakMinutes? }], skipRefused? }
+// skipped: [{ index, code, message }], one for each shift that could not be.
 router.post('/shifts/rotation', requirePermission(['shifts.create', 'shifts.publish']), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const shifts = await svc.shiftService.createShiftRotation({ ...req.body, businessProfileId: bpId });
+    const { shifts, skipped } = await svc.shiftService.createShiftRotation({
+        ...req.body, businessProfileId: bpId, skipRefused: req.body?.skipRefused === true,
+    });
     await workNotices.shiftsGiven(req.app, { shifts, by: req.user.id });
-    res.status(201).json({ success: true, shifts });
+    res.status(201).json({ success: true, shifts, skipped });
 }));
 
 // PATCH /api/business-os/shifts/:id — employeeId in the body gives it to somebody else
@@ -4479,6 +4483,18 @@ router.get('/finance/dashboard', requirePermission('finance.view'), wrap(async (
     const bpId = req.businessProfileId;
     const stats = await svc.ledgerService.getDashboardStats(bpId);
     res.json({ data: stats });
+}));
+
+// ── Ledger: what came in on one day, or in seven ─────────────────────────────
+// GET /api/business-os/finance/takings?date=YYYY-MM-DD&days=1|7 (businessOS/takingsService)
+router.get('/finance/takings', requirePermission('finance.view'), wrap(async (req, res) => {
+    const prisma = getPrisma(req);
+    const { createdAt } = await prisma.businessProfile.findUnique({ where: { id: req.businessProfileId }, select: { createdAt: true } });
+    const takings = await require('../services/businessOS/takingsService').getTakings(prisma, {
+        businessProfileId: req.businessProfileId, joinedAt: createdAt, date: req.query.date, days: req.query.days,
+    });
+    res.set('Cache-Control', 'private, no-store');
+    res.json({ success: true, takings });
 }));
 
 // ── Ledger: P&L with prior-period comparison ─────────────────────────────────

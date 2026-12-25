@@ -111,6 +111,47 @@ run('shifts, cover and time off (real PostgreSQL)', () => {
             expect(after.status).toBe(201);
             expect((await w.call(owner, 'patch', `/shifts/${after.body.shift.id}`, { startTime: '2031-03-05T08:00:00Z' })).body.code).toBe('ON_LEAVE');
         });
+
+        test('two shifts of one day never overlap, whatever day each was filed under', async () => {
+            const { owner, biz } = await w.business();
+            const ama = await w.staff(biz, 'WAITER');
+            const plan = (from, to) => w.call(owner, 'post', '/shifts', { employeeId: ama.row.id, shiftDate: from, startTime: from, endTime: to });
+            expect((await plan('2031-03-06T08:00:00Z', '2031-03-06T16:00:00Z')).status).toBe(201);
+            const second = await plan('2031-03-06T12:00:00Z', '2031-03-06T18:00:00Z');
+            expect([second.status, second.body.code]).toEqual([409, 'SHIFT_OVERLAP']);
+            expect((await plan('2031-03-06T16:00:00Z', '2031-03-06T20:00:00Z')).status).toBe(201);
+        });
+
+        test('a week at once: what cannot be is named, the rest is made, and each person is told once', async () => {
+            const { owner, biz } = await w.business();
+            const ama = await w.staff(biz, 'WAITER');
+            const kofi = await w.staff(biz, 'WAITER');
+            const gone = await w.staff(biz, 'WAITER', { status: 'TERMINATED' });
+            await w.db.timeOffRequest.create({
+                data: { businessProfileId: biz.id, employeeId: ama.row.id, userId: ama.user.id, type: 'VACATION', status: 'APPROVED', startDate: new Date('2031-03-04'), endDate: new Date('2031-03-04') },
+            });
+            const one = (person, day, more = {}) => ({
+                employeeId: person.row.id, date: `2031-03-0${day}T08:00:00Z`, startTime: `2031-03-0${day}T08:00:00Z`, endTime: `2031-03-0${day}T16:00:00Z`, ...more,
+            });
+            const week = [one(ama, 3, { breakMinutes: 45 }), one(ama, 4), one(ama, 5), one(kofi, 3), one(gone, 3)];
+            const lay = (body) => w.call(owner, 'post', '/shifts/rotation', body);
+            const laid = await lay({ rotationPattern: week, skipRefused: true });
+            expect(laid.status).toBe(201);
+            expect(laid.body.shifts).toHaveLength(3);
+            expect(laid.body.shifts[0].breakMinutes).toBe(45);
+            expect(laid.body.skipped.map((s) => [s.index, s.code])).toEqual([[1, 'ON_LEAVE'], [4, 'PERSON_NOT_ACTIVE']]);
+            expect(titles(ama)).toEqual(['You have new shifts']);
+            expect(titles(kofi)).toHaveLength(1);
+
+            // The same week sent again makes nothing twice.
+            const again = await lay({ rotationPattern: week, skipRefused: true });
+            expect(again.body.shifts).toHaveLength(0);
+            expect(again.body.skipped).toHaveLength(5);
+            expect((await lay({ rotationPattern: [one(kofi, 3)] })).body.code).toBe('SHIFT_OVERLAP');
+            expect((await lay({ rotationPattern: [] })).body.code).toBe('SHIFTS_REQUIRED');
+            expect((await lay({})).body.code).toBe('SHIFTS_REQUIRED');
+            expect((await lay({ rotationPattern: Array(201).fill(one(kofi, 6)) })).body.code).toBe('TOO_MANY_SHIFTS');
+        });
     });
 
     describe('time off', () => {
