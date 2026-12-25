@@ -814,6 +814,12 @@ a server that has no limit: say nothing about a count then.
 posted. The server decides: a client shows `today` and never refuses by itself
 from an old one.
 
+### What each item says of itself: `about`
+Every item in a story's `offers` that can be shown carries `about`, one line of
+90 characters at most, for the words under the picture: the first line of a
+product's description, or for how many guests a room is. Null when the shop wrote
+nothing. A trip has no `about`; it has `departureAt`.
+
 ---
 
 ## Team badges — `teamBadge`
