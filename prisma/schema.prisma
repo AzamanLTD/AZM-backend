@@ -9767,6 +9767,8 @@ model LaunchEditionSetting {
   lockedFeatures String[] @default(["save", "susu", "bills", "send", "wallet_tools"])
   updatedById    Int?
   updatedAt      DateTime @updatedAt
+  /// How Azaman takes part in money, 1 to 3 (services/moneyPhase.js).
+  moneyPhase     Int      @default(1)
 }
 
 // A person's request to delete their account (15 Dec 2026), the store-required

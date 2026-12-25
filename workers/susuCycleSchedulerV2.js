@@ -45,7 +45,8 @@ class SusuCycleSchedulerV2 {
     }
   }
 
-  async _tick() {
+  /** `mayStart`: may a new cycle begin to collect now? One that began is finished either way. */
+  async _tick({ mayStart = async () => true } = {}) {
     if (this._running) return; // single-flight per process
     this._running = true;
     try {
@@ -60,7 +61,7 @@ class SusuCycleSchedulerV2 {
       const due = await this.prisma.susuCycle.findMany({
         where: {
           OR: [
-            { status: 'PENDING', collectionDate: { lte: now } },
+            ...(await mayStart() ? [{ status: 'PENDING', collectionDate: { lte: now } }] : []),
             { status: 'COLLECTING_GRACE' },
           ],
           // Skip cycles whose parent Susu is frozen (Req 11.10)
