@@ -125,6 +125,7 @@ function restaurantWorld(db, tag) {
         await db.kitchenOrder.deleteMany({ where: own });
         await db.tableBooking.deleteMany({ where: own });
         await db.restaurantWaitlistEntry.deleteMany({ where: own });
+        await db.availabilityRule.deleteMany({ where: own });
         await db.dineInTab.deleteMany({ where: own });
         await db.businessInvoice.deleteMany({ where: own });
         await db.businessOrder.deleteMany({ where: own });

@@ -541,7 +541,7 @@ async function moveWaitlist(prisma, { businessProfileId, id, status, tableId, no
     const calling = status === CALLED;
     const { count } = await prisma.restaurantWaitlistEntry.updateMany({
         where: calling
-            ? { ...own, OR: [{ status: { not: CALLED } }, { notifiedAt: null }, { notifiedAt: { lt: new Date(now.getTime() - CALL_AGAIN_MS) } }] }
+            ? { ...own, OR: [{ status: WAITING }, { status: CALLED, notifiedAt: null }, { status: CALLED, notifiedAt: { lt: new Date(now.getTime() - CALL_AGAIN_MS) } }] }
             : own,
         data: {
             ...(status ? { status } : {}),
@@ -552,6 +552,8 @@ async function moveWaitlist(prisma, { businessProfileId, id, status, tableId, no
     });
     const entry = await prisma.restaurantWaitlistEntry.findFirst({ where: own });
     if (!entry) throw fail('WAITLIST_NOT_FOUND', 'Entry not found', 404);
+    // Nobody is called to a table after they left or sat down.
+    if (calling && !IN_QUEUE.includes(entry.status)) throw fail('WAITLIST_NOT_OPEN', 'This party is no longer waiting.', 409);
     return { entry, call: calling && count === 1 };
 }
 
