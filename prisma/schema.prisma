@@ -6745,6 +6745,13 @@ model PayrollRecord {
   bonusAmount    Decimal @default(0.0) @db.Decimal(20, 8)
   tipsAmount     Decimal @default(0.0) @db.Decimal(20, 8)
 
+  // The same earnings in cedis, exact, when the pay was agreed in cedis. NULL:
+  // an older row. netAmountGhs is also NULL when part was taken early in USDC.
+  baseAmountGhs     Decimal? @db.Decimal(20, 2)
+  overtimeAmountGhs Decimal? @db.Decimal(20, 2)
+  grossAmountGhs    Decimal? @db.Decimal(20, 2)
+  netAmountGhs      Decimal? @db.Decimal(20, 2)
+
   // Deductions
   deductionAmount Decimal @default(0.0) @db.Decimal(20, 8)
   ewaDeduction    Decimal @default(0.0) @db.Decimal(20, 8) // EWA withdrawals to deduct

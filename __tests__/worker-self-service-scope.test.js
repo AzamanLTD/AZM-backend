@@ -21,14 +21,16 @@ const JOBS = [
 const rowsFor = (extra) => JOBS.map((e) => ({ id: `row-${e.id}`, businessProfileId: e.businessProfileId, ...extra(e) }));
 const TABLES = {
     businessEmployee: JOBS,
-    payrollRecord: rowsFor((e) => ({ employeeId: e.id })),
+    payrollRecord: rowsFor((e) => ({ employeeId: e.id, userId: e.userId })),
     employeeFeedback: rowsFor((e) => ({ receiverEmployeeId: e.id })),
     timeOffRequest: rowsFor((e) => ({ employeeId: e.id })),
     businessLedgerEntry: rowsFor((e) => ({ sourceType: 'EWA', sourceId: e.id })),
     shift: rowsFor((e) => ({ userId: e.userId })),
 };
-const matches = (row, where = {}) => Object.entries(where).every(([k, v]) => (
-    v === undefined || (v && v.in ? v.in.includes(row[k]) : row[k] === v)));
+const matches = (row, where = {}) => Object.entries(where).every(([k, v]) => {
+    if (k === 'NOT') return !matches(row, v);
+    return v === undefined || (v && v.in ? v.in.includes(row[k]) : row[k] === v);
+});
 
 function setup({ owns = null } = {}) {
     const created = [];
@@ -41,6 +43,10 @@ function setup({ owns = null } = {}) {
         }];
     }));
     prisma.timeOffRequest.create = jest.fn(async ({ data }) => { created.push(data); return { id: 'new', ...data }; });
+    // Filing holds the person's schedule and looks for days already asked for.
+    prisma.timeOffRequest.findFirst = jest.fn(async () => null);
+    prisma.$queryRawUnsafe = jest.fn(async () => [{ locked: 1 }]);
+    prisma.$transaction = jest.fn(async (work) => work(prisma));
     prisma.user = { findUnique: jest.fn(async () => ({ tokenVersion: 0, banStatus: 'ACTIVE', isDeleted: false })) };
     const owned = owns ? { id: owns, userId: WORKER, createdAt: new Date('2026-01-01') } : null;
     prisma.businessProfile = {

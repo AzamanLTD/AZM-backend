@@ -101,8 +101,19 @@ async function listWorkplaces(prisma, userId) {
     }));
 }
 
+/** Where this person worked before: their payslips there can still be read. */
+async function listPastWorkplaces(prisma, userId) {
+    const jobs = await prisma.businessEmployee.findMany({
+        where: { userId, status: 'TERMINATED' },
+        orderBy: { terminationDate: 'desc' },
+        select: { terminationDate: true, businessProfile: { select: { id: true, businessName: true } } },
+    });
+    return jobs.map(({ terminationDate, businessProfile }) => ({ ...businessProfile, leftOn: terminationDate }));
+}
+
 module.exports = {
     listWorkplaces,
+    listPastWorkplaces,
     BUSINESS_HEADER,
     employmentOrder,
     requestedBusinessIdOf,

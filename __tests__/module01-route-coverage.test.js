@@ -37,6 +37,9 @@ const SELF_SERVICE_PATH_PATTERNS = [
     /^\/employees\/clock-(in|out)$/,
     /^\/employees\/shifts\/[^/]+\/request-swap$/,
     /^\/employees\/time-off$/,
+    // Taking back one's own request: both services look it up by the caller.
+    /^\/employees\/time-off\/:requestId$/,
+    /^\/employees\/shift-swaps\/:swapId$/,
     // Worker files an own time-off request; approvals stay guarded behind
     // shifts.approve_timeoff on the approve/reject routes.
     /^\/time-off$/,

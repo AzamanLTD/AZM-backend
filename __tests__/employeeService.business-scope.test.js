@@ -48,7 +48,7 @@ describe('EmployeeService business scoping', () => {
 
         expect(prisma.businessEmployee.findFirst).toHaveBeenCalledWith({
             where: { id: 'employee-a', businessProfileId: 'business-a' },
-            select: { id: true, userId: true, permissions: true },
+            select: { id: true, userId: true, permissions: true, status: true },
         });
         expect(prisma.businessEmployee.update).toHaveBeenCalledWith(expect.objectContaining({
             where: { id: 'employee-a' },

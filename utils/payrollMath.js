@@ -32,7 +32,7 @@ const toDecimal = (value) => {
     return new Prisma.Decimal(String(value));
 };
 
-const money = (d) => d.toDecimalPlaces(MONEY_SCALE, Prisma.Decimal.ROUND_HALF_UP);
+const money = (d, scale = MONEY_SCALE) => d.toDecimalPlaces(scale, Prisma.Decimal.ROUND_HALF_UP);
 const hours = (d) => d.toDecimalPlaces(HOURS_SCALE, Prisma.Decimal.ROUND_HALF_UP);
 
 /**
@@ -44,8 +44,9 @@ const hours = (d) => d.toDecimalPlaces(HOURS_SCALE, Prisma.Decimal.ROUND_HALF_UP
  *   overtimeAmount, ewaDeduction, taxAmount, deductionAmount }) and Decimal
  *   2dp hour quantities ({ totalHours, overtimeHours, regularHours }) plus
  *   shiftCount. Money fields are exact at 8dp — persist and compare as-is.
+ * @param {object} options - { scale }: 2 for pay in cedis (whole pesewas).
  */
-function calculatePayroll(employee, shifts = []) {
+function calculatePayroll(employee, shifts = [], { scale = MONEY_SCALE } = {}) {
   const workedMinutesOf = (s) => Math.max(0, (s.actualMinutes || 0) - (s.breakMinutes || 0));
   const sumWorkedMinutes = shifts.reduce((sum, s) => sum + workedMinutesOf(s), 0);
   const overtimeMinutes = shifts.reduce(
@@ -60,11 +61,11 @@ function calculatePayroll(employee, shifts = []) {
 
   let baseAmount = ZERO;
   if (payrollType === 'SALARY') {
-    baseAmount = money(toDecimal(employee && employee.salaryAmount));
+    baseAmount = money(toDecimal(employee && employee.salaryAmount), scale);
   } else if (payrollType === 'HOURLY') {
     const rate = toDecimal(employee && employee.hourlyRate);
     // Full rate for every worked minute; ONE division, ONE 8dp rounding.
-    baseAmount = money(rate.times(sumWorkedMinutes).div(60));
+    baseAmount = money(rate.times(sumWorkedMinutes).div(60), scale);
   }
 
   // Overtime bonus: 0.5x on top of the regular rate already in baseAmount.
@@ -72,7 +73,7 @@ function calculatePayroll(employee, shifts = []) {
   let overtimeAmount = ZERO;
   if (payrollType === 'HOURLY') {
     const rate = toDecimal(employee && employee.hourlyRate);
-    overtimeAmount = money(rate.times(overtimeMinutes).div(120));
+    overtimeAmount = money(rate.times(overtimeMinutes).div(120), scale);
   }
 
   const grossAmount = baseAmount.plus(overtimeAmount);
