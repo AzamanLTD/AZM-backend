@@ -3241,6 +3241,7 @@ model BusinessProfile {
   user                  User                           @relation(fields: [userId], references: [id], onDelete: Cascade)
   tickets               Ticket[]
   products              BusinessProduct[]
+  productSaves          ProductSave[]
   orders                BusinessOrder[]
   verificationDocuments BusinessVerificationDocument[]
   notifications         BusinessNotification[]
@@ -3848,7 +3849,7 @@ model BusinessProduct {
   preparationMins   Int? // estimated prep time in minutes
   tags              String[] // ["SPICY","VEGAN","GLUTEN_FREE","POPULAR","NEW"]
   // Phase 3 Retail: barcode/SKU + stock tracking
-  sku               String?  @unique @db.VarChar(50) // Stock Keeping Unit
+  sku               String?  @db.VarChar(50) // Stock Keeping Unit, unique inside the business
   barcode           String?  @db.VarChar(100) // Barcode (EAN/UPC/QR)
   costPrice         Decimal? @db.Decimal(20, 8) // Cost for margin calculation
   // What one unit costs the business, in cedis (exact pesewas, 2dp). The
@@ -3891,6 +3892,7 @@ model BusinessProduct {
   storyOffers    StoryOffer[]
   savedBy        SavedProduct[]
 
+  @@unique([businessProfileId, sku])
   @@index([businessProfileId])
   @@index([businessProfileId, isActive])
   @@index([slug])
@@ -4313,6 +4315,21 @@ model BusinessOrderItem {
 /// Who moved an order to which step and when, also a step that was taken back.
 /// Only ever added to (services/shopFulfilmentService). Orders worked on before
 /// this have no rows, and only their newest step has a time.
+/// The key of a product save, so the same save sent twice is one save
+/// (services/productSaveService.js).
+model ProductSave {
+  businessProfileId String
+  key               String   @db.VarChar(80)
+  /// Of everything that was sent with it.
+  hash              String   @db.Char(64)
+  productId         String
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
+
+  businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+
+  @@id([businessProfileId, key])
+}
+
 model ShopOrderStep {
   id        String   @id @default(uuid())
   orderId   String

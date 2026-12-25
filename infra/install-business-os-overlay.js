@@ -446,7 +446,8 @@ STATEMENTS.push('ALTER TABLE "BusinessProduct" ADD COLUMN IF NOT EXISTS "costPri
 STATEMENTS.push('ALTER TABLE "BusinessProduct" ADD COLUMN IF NOT EXISTS "stockQty" INTEGER DEFAULT 0;');
 STATEMENTS.push('ALTER TABLE "BusinessProduct" ADD COLUMN IF NOT EXISTS "lowStockThreshold" INTEGER DEFAULT 5;');
 STATEMENTS.push('ALTER TABLE "BusinessProduct" ADD COLUMN IF NOT EXISTS "supplierId" VARCHAR(36);');
-STATEMENTS.push('CREATE UNIQUE INDEX IF NOT EXISTS "BusinessProduct_sku_key" ON "BusinessProduct"("sku");');
+// A SKU is unique inside one business: migration 20261226101000_shop_products. The
+// index over all businesses that used to be made here must not come back.
 
 // ── Phase 3 Retail: Supplier ─────────────────────────────────────────────────
 STATEMENTS.push(`CREATE TABLE IF NOT EXISTS "Supplier" (

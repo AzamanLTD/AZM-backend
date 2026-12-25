@@ -23,6 +23,7 @@ const { businessRegisterSchema, businessUpdateSchema } = require('../services/va
 const ctrl        = require('../controllers/businessController');
 const { optionalAuth } = require('../middleware/optionalAuth');
 const productCtrl = require('../controllers/businessProductController');
+const productWork = require('../controllers/productWorkController');
 
 const { requirePermission } = require('../middleware/requirePermission');
 const { resolveBusinessActor } = require('../services/businessActor');
@@ -93,6 +94,11 @@ router.get('/kyb/status',   protect, kybCtrl.getKybStatus);
 // Product routes
 router.get('/products',               protect, productCtrl.listMyProducts);
 router.post('/products',              protect, productCtrl.createProduct);
+// Before /products/:productId, which would read "manage" as an id.
+router.get('/products/manage',            protect, productWork.list);
+router.get('/products/manage/:productId', protect, productWork.read);
+router.post('/products/save',             protect, productWork.save);
+router.put('/products/:productId/save',   protect, productWork.save);
 router.get('/products/:productId',             productCtrl.getProduct);   // PUBLIC
 router.patch('/products/:productId/photos', protect, productCtrl.updateProductPhotos);
 router.patch('/products/:productId',  protect, productCtrl.updateProduct);

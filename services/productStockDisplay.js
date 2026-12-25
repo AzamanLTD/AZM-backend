@@ -85,17 +85,21 @@ function stockState(product) {
 
 // What the merchant sees on their own product list, decided once by the
 // server so the portal, the till and the app cannot disagree. The alert level
-// is the owner's lowStockThreshold, or the fixed 5 the low-stock report has
-// always used when none is set.
+// is the owner's lowStockThreshold (0 means only when it is gone), or the fixed 5
+// the low-stock report has always used when none is set.
 //   stockLevel  'UNTRACKED' (not counted) | 'OUT' (0 or below) |
 //               'LOW' (at or under the alert level) | 'OK'
 //   lowStockAt  the effective alert level (a whole number)
 // Never returned on a public read.
 const DEFAULT_LOW_STOCK_AT = 5;
 
+const lowStockAtOf = (product) => {
+    const level = product ? product.lowStockThreshold : null;
+    return Number.isInteger(level) && level >= 0 ? level : DEFAULT_LOW_STOCK_AT;
+};
+
 function merchantStockFields(product) {
-    const threshold = Number(product && product.lowStockThreshold);
-    const lowStockAt = Number.isInteger(threshold) && threshold > 0 ? threshold : DEFAULT_LOW_STOCK_AT;
+    const lowStockAt = lowStockAtOf(product);
     const qty = product ? product.stockQty : null;
     let stockLevel = 'UNTRACKED';
     if (qty !== null && qty !== undefined) {
@@ -200,6 +204,7 @@ module.exports = {
     stockState,
     publicStockFields,
     merchantStockFields,
+    lowStockAtOf,
     DEFAULT_LOW_STOCK_AT,
     restockByProduct,
     restockFor,

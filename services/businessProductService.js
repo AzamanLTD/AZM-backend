@@ -172,6 +172,13 @@ const _setPriceRow = (tx, { productId, amountGhs, actor, note }) => priceService
 
 const _ghsText = (row) => (row ? priceService.pesewasToGhsString(priceService.toPesewas(row.amountExact)) : null);
 
+/** A SKU another product of this business has (unique inside one business only). */
+const refuseSkuTaken = (err) => {
+    if (err?.code === 'P2002' && /sku/i.test(`${err.meta?.target ?? ''} ${err.meta?.constraint ?? ''}`)) {
+        throw Object.assign(priceFail('SKU_TAKEN', 'Another of your products already has this SKU.', 409), { field: 'sku' });
+    }
+};
+
 // Two writers raced for the same product's current price: the partial unique
 // index let one through. The other is told to reload, never retried blind.
 const _isPriceRace = (err) => err && err.code === 'P2002';
@@ -395,6 +402,23 @@ const _resolveLocation = async (prisma, businessProfileId, locationId) => {
     return location && location.businessProfileId === businessProfileId ? location.id : null;
 };
 
+/**
+ * data.subcategory for a write: the one chosen, checked against the marketplace the
+ * thing is in. Moved to another marketplace without choosing, one that does not
+ * belong there is taken off, and the thing is unsorted again. `product`: null when new.
+ */
+const _settleSubcategory = async (prisma, { data, wanted, product, businessCategory }) => {
+    const itsCategory = ('category' in data ? data.category : product?.category) || businessCategory;
+    if (wanted !== undefined) {
+        data.subcategory = await checkSubcategory(prisma, itsCategory, wanted);
+    } else if (product?.subcategory && 'category' in data && data.category !== product.category) {
+        await checkSubcategory(prisma, itsCategory, product.subcategory).catch((err) => {
+            if (!/^SUBCATEGORY_/.test(err.code || '')) throw err;
+            data.subcategory = null;
+        });
+    }
+};
+
 const _generateSlug = async (prisma, businessName, productName) => {
     const base = `${businessName}-${productName}`
         .toLowerCase()
@@ -518,18 +542,7 @@ const updateProduct = async (prisma, { productId, businessProfileId, updates, pr
     if ('catalogSectionId' in data) data.catalogSectionId = await _resolveSection(prisma, businessProfileId, data.catalogSectionId);
     if ('locationId' in data) data.locationId = await _resolveLocation(prisma, businessProfileId, data.locationId);
     if ('isActive' in filtered) data.isActive = !!filtered.isActive;
-    const itsCategory = ('category' in data ? data.category : product.category) || product.businessProfile?.category;
-    if (filtered.subcategory !== undefined) {
-        data.subcategory = await checkSubcategory(prisma, itsCategory, filtered.subcategory);
-    } else if (product.subcategory && 'category' in data && data.category !== product.category) {
-        // Moved to another marketplace by a client that does not know
-        // subcategories: one that does not belong there is taken off, and the
-        // thing is unsorted again.
-        await checkSubcategory(prisma, itsCategory, product.subcategory).catch((err) => {
-            if (!/^SUBCATEGORY_/.test(err.code || '')) throw err;
-            data.subcategory = null;
-        });
-    }
+    await _settleSubcategory(prisma, { data, wanted: filtered.subcategory, product, businessCategory: product.businessProfile?.category });
 
     if (data.name && data.name !== product.name) {
         data.slug = await _generateSlug(prisma, product.businessProfile.businessName, data.name);
@@ -781,4 +794,7 @@ const updateProductPhotos = async (prisma, { productId, businessProfileId, image
 module.exports = {
     createProduct, updateProduct, updateProductPhotos, listProducts, getProduct, deleteProduct,
     setProductGhsPrice, setProductGhsPricesBulk, BULK_GHS_MAX,
+    // The checks of one product write, for services/productSaveService.
+    validateFields: _validateFields, cleanBaseGhs: _cleanBaseGhs, assertGhsDeltas: _assertGhsDeltas, assertNoUsdcDeltas: _assertNoUsdcDeltasWithoutUsdcPrice,
+    settleSubcategory: _settleSubcategory, generateSlug: _generateSlug, setPriceRow: _setPriceRow, attachGhsPrices: _attachGhsPrices, refuseSkuTaken,
 };

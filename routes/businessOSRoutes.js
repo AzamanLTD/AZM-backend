@@ -65,6 +65,8 @@ const retailCost = require('../services/retailCostService');
 const stockMovements = require('../services/businessOS/stockMovementService');
 const stockCounts = require('../services/businessOS/stockCountService');
 const stockReservations = require('../services/businessOS/stockReservationService');
+const { lowStockAtOf } = require('../services/productStockDisplay');
+const { refuseSkuTaken } = require('../services/businessProductService');
 const hotelStaff = require('../services/hotelStaffService');
 const { audit } = require('../utils/audit');
 const { withOwnStars } = require('../services/messageStarService');
@@ -6335,7 +6337,7 @@ router.get('/retail/low-stock', requirePermission('retail.view'), wrap(async (re
         select: { id: true, name: true, sku: true, stockQty: true, lowStockThreshold: true, priceUsdc: true, imageUrls: true },
     });
 
-    const lowStockItems = products.filter(p => (p.stockQty || 0) <= (p.lowStockThreshold || 5));
+    const lowStockItems = products.filter(p => (p.stockQty || 0) <= lowStockAtOf(p));
     const reservedOf = await stockReservations.reservedLookup(prisma, { businessProfileId: bpId });
     res.json({ success: true, items: lowStockItems.map((p) => ({ ...p, reservedQty: reservedOf(p) })) });
 }));
@@ -6368,8 +6370,9 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
     if (stock.error) return res.status(400).json({ success: false, code: 'INVALID_STOCK_SETTING', error: stock.error, message: stock.error });
 
     const updateData = { ...stock.data };
-    if (sku !== undefined) updateData.sku = sku;
-    if (barcode !== undefined) updateData.barcode = barcode;
+    // An emptied code is no code: two products without one do not clash.
+    if (sku !== undefined) updateData.sku = String(sku ?? '').trim() || null;
+    if (barcode !== undefined) updateData.barcode = String(barcode ?? '').trim() || null;
     if (costPrice !== undefined) updateData.costPrice = costPrice;
     if (costPriceGhs !== undefined) updateData.costPriceGhs = costGhs;
     if (lowStockThreshold !== undefined) updateData.lowStockThreshold = lowStockThreshold;
@@ -6379,7 +6382,7 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
         where: { id, businessProfileId: bpId },
         data: updateData,
         select: { id: true, name: true, sku: true, barcode: true, costPrice: true, costPriceGhs: true, stockQty: true, outOfStockDisplay: true, lowStockThreshold: true, supplierId: true },
-    });
+    }).catch((err) => { refuseSkuTaken(err); throw err; });
     // A new figure is recorded with who typed it and what it replaced, in the
     // transaction that writes it; the same figure again is not a movement.
     const product = stock.data.stockQty === undefined ? await write(prisma) : await prisma.$transaction(async (tx) => {
@@ -6406,7 +6409,8 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
 // Quick lookup product by barcode or SKU — used by barcode scanner.
 // reservedQty: units set aside for orders awaiting handover, already off
 // stockQty; null when the product is not tracked or the figure is unknown.
-router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(async (req, res) => {
+// A stock keeper needs it as much as the till does.
+router.get('/retail/products/lookup', requirePermission(['orders.view', 'retail.view', 'retail.manage']), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     const { barcode, sku } = req.query;
@@ -6438,7 +6442,7 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
     const ghsRow = resolvedGhs.get(product.id);
     const priceGhs = ghsRow ? priceService.pesewasToGhsString(priceService.toPesewas(ghsRow.amountExact)) : null;
 
-    const isLowStock = product.stockQty !== null && product.stockQty <= (product.lowStockThreshold || 5);
+    const isLowStock = product.stockQty !== null && product.stockQty <= lowStockAtOf(product);
     const reservedOf = await stockReservations.reservedLookup(prisma, { businessProfileId: bpId, productId: product.id });
     // What the shop paid, and to whom, is for people who look after the stock.
     // The till looks a product up with orders.view alone.
