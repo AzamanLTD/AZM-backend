@@ -31,8 +31,9 @@ function createNotifier({ notificationService, emailService } = {}) {
     const mail = async (to, subject, text) => {
         if (!emailService || typeof emailService.send !== 'function' || !to) return false;
         try {
-            await emailService.send({ to, subject, text });
-            return true;
+            const sent = await emailService.send({ to, subject, text });
+            // Without a provider the live server sends nothing and says so.
+            return sent?.success !== false;
         } catch (err) {
             logger.warn({ err }, '[accountDeletion] email notice failed');
             return false;
