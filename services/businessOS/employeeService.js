@@ -322,7 +322,7 @@ class EmployeeService {
             where,
             omit: employeeOmit(viewerPermissions),
             include: {
-                user: { select: { id: true, username: true, email: true, profilePictureUrl: true } },
+                user: { select: { id: true, username: true, displayName: true, email: true, profilePictureUrl: true } },
                 // Clocked in and not out: they are at work now.
                 shifts: { where: OPEN_SHIFT, select: { id: true }, take: 1 },
             },

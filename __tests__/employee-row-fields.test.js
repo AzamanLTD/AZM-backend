@@ -127,7 +127,7 @@ const PAYROLL_CLERK = { id: 8, permissions: ['employees.view', 'payroll.view'] }
 const OWNER = { id: 1, permissions: ['*'] };
 
 describe('employee shown beside something else: the narrow select', () => {
-    const PEER = { id: true, role: true, title: true, department: true, status: true, userId: true, user: { select: { id: true, username: true } } };
+    const PEER = { id: true, role: true, title: true, department: true, status: true, userId: true, user: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } };
     test('the select is exactly what the portal and the app read', () => {
         expect(EMPLOYEE_PEER_SELECT).toEqual(PEER);
     });

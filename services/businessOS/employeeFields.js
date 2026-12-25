@@ -21,7 +21,7 @@ const EMPLOYEE_PEER_SELECT = {
     department: true,
     status: true,
     userId: true,
-    user: { select: { id: true, username: true } },
+    user: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
 };
 
 // The name shown for a person, in records and notices.
