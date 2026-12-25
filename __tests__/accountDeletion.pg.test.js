@@ -77,7 +77,9 @@ run('Account deletion (real PostgreSQL)', () => {
     }
 
     test('every statement of the erasure plan is valid against the real schema', async () => {
-        const user = await seedUser();
+        // A number no suite has used: some tables keep rows of a person who is gone,
+        // and numbering starts again when another suite empties the people table.
+        const user = await seedUser({ id: 2_100_000_000 });
         const steps = await previewErasure(db, user.id);
         expect(steps).toHaveLength(STATEMENTS.length);
         expect(steps.every((s) => s.count === 0)).toBe(true);
