@@ -14,6 +14,9 @@
 //     (withTestingTruth; services/marketplace/featuredBusiness).
 //   • Moves no real money: middleware/testingBusinessMoney refuses every
 //     request that would charge, pay out or settle.
+//   • May ring up cash sales while the till is closed to everybody else
+//     (services/businessOS/posOrderService). They are records marked as tests, and a
+//     business that has any stays a testing one.
 //   • Left out of platform totals (REAL_BUSINESS, below).
 //   • An admin holding business.manage may act in it as its owner would; any
 //     other business is look-only (middleware/requirePermission
@@ -120,6 +123,9 @@ async function setTestingMark(prisma, { bizId, testing, actor, ipAddress = null 
             if (held > 0) {
                 throw new TestingBusinessError('Customers\' money is still held for this business. Settle or return it before marking it as testing.', 409, 'BUSINESS_HOLDS_MONEY');
             }
+        } else if (await tx.businessLedgerEntry.findFirst({ where: { businessProfileId: before.id, metadata: { path: ['testing'], equals: true } }, select: { id: true } })) {
+            // Its till sales were tests. Without the mark they would read as real takings.
+            throw new TestingBusinessError('This business has test sales in its books, so it stays a testing business. Register the real one on its own.', 409, 'BUSINESS_HAS_TEST_SALES');
         }
 
         const after = await tx.businessProfile.update({

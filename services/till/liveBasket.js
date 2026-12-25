@@ -27,6 +27,7 @@ const { emitUser, EVENTS } = require('../../src/sockets/liveChannels');
 const { AttemptLimitStore } = require('../attemptLimitStore');
 const { tellPerson } = require('../tellBusiness');
 const { readShown, digestOf, countingWrongOnes } = require('./shoppingCode');
+const { testingTag } = require('../testingBusiness');
 
 const LIVE_MS = 30 * 60 * 1000;
 const ASK_MS = 3 * 60 * 1000;
@@ -64,8 +65,8 @@ async function forTill(prisma, row) {
     };
 }
 
-const SHOP = Object.freeze({ id: true, businessName: true, logoUrl: true, category: true });
-const shopShown = (shop) => (shop ? { id: shop.id, name: shop.businessName, logoUrl: shop.logoUrl || null, category: shop.category } : null);
+const SHOP = Object.freeze({ id: true, businessName: true, logoUrl: true, category: true, isTesting: true });
+const shopShown = (shop) => (shop ? { id: shop.id, name: shop.businessName, logoUrl: shop.logoUrl || null, category: shop.category, ...testingTag(shop) } : null);
 
 /** For the customer. While they are only asked, nothing of the basket is said: it may not be theirs. */
 async function forCustomer(prisma, row) {

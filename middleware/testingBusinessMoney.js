@@ -14,7 +14,8 @@
 //   • the business side: the business the caller acts for, resolved exactly
 //     as the route itself resolves it (resolveBusinessContext).
 //
-// Ordering, booking and chatting carry no payment and pass. Anything that is
+// Ordering, booking and chatting carry no payment and pass, and so does a cash sale
+// rung up at the till, which is a record and nothing more. Anything that is
 // not a testing business passes untouched. Without a valid sign-in nothing is
 // read: the route itself refuses. When the business cannot be read the request
 // is refused: it would move money.
@@ -57,6 +58,8 @@ async function OF_ACTOR(db, req) {
 
 const paysFromWallet = (req) => req.body != null && req.body.payWith != null;
 const notADirectCediOrder = (req) => !req.body || req.body.currency !== 'GHS' || (req.body.paymentMode ?? 'DIRECT') !== 'DIRECT';
+// Cash at a testing till is only written down, and marked as a test (posOrderService).
+const notCash = (req) => String((req.body && req.body.paymentMethod) || 'CASH').toUpperCase() !== 'CASH';
 const recordsPayment = (req) => !req.body || req.body.paid !== false;
 
 /** [method, path, whose business, only when]. Paths are under /api. */
@@ -84,12 +87,13 @@ const REFUSED = Object.freeze([
     ['post', '/admin/shop-accounts/:id/:revision/approve', OF_STORE],
     // The business side: taking, returning, paying out and settling.
     ...[
-        '/pos/order', '/pos/cash-sale', '/pos/cash-close-tab',
+        '/pos/cash-sale', '/pos/cash-close-tab',
         '/hotel/stays/:reservationId/settle-cash',
         '/transit/counter/sales', '/transit/counter/wallet-holds', '/transit/trips/:id/settle', '/transit/trips/:id/cancel',
         '/payroll/disburse', '/ewa/withdraw', '/employees/my-ewa-request',
         '/orders/:id/refund', '/finance/payout',
     ].map((path) => ['post', `/business-os${path}`, OF_ACTOR]),
+    ['post', '/business-os/pos/order', OF_ACTOR, notCash],
     ['post', '/business-os/transit/reservations/:id/confirm', OF_ACTOR, recordsPayment],
 ]);
 

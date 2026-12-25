@@ -37,7 +37,7 @@ function stand({ isTesting, broken = false }) {
 
 const token = `Bearer ${jwt.sign({ id: OWNER, role: 'USER', tokenVersion: 0 }, process.env.JWT_SECRET)}`;
 // What makes each conditional route a payment.
-const BODY = { payWith: 'GHS', currency: 'GHS', paymentMode: 'ESCROW', escrowId: 'esc-1', paid: true };
+const BODY = { payWith: 'GHS', currency: 'GHS', paymentMode: 'ESCROW', escrowId: 'esc-1', paid: true, paymentMethod: 'MOMO' };
 const call = (app, method, path, { body = BODY, signedIn = true } = {}) => {
     const req = request(app)[method](`/api${path.replace(/:\w+/g, 'x1')}`);
     return (signedIn ? req.set('Authorization', token) : req).send(body);
@@ -57,6 +57,8 @@ describe('a testing business', () => {
             ['/storefront/x1/checkout', { currency: 'GHS', paymentMode: 'DIRECT' }], ['/storefront/x1/order', { currency: 'GHS' }],
             ['/marketplace/business/x1/reservations', {}], ['/marketplace/transit/trips/x1/book', {}],
             ['/business-os/transit/reservations/x1/confirm', { paid: false }],
+            // Cash at the till is a record, marked as a test, and moves nothing.
+            ['/business-os/pos/order', { paymentMethod: 'CASH' }], ['/business-os/pos/order', {}],
         ];
         for (const [path, body] of free) expect([path, (await call(app, 'post', path, { body })).body]).toEqual([path, { passed: true }]);
     });
