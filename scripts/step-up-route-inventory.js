@@ -166,6 +166,7 @@ const REGISTRY = {
     'businessDirectMessageRoutes.js|POST|/send': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|POST|/employees/my-ewa-request': R(CLASS.NON_VALUE, 'creates an EWA request record; the payout is POST /ewa/withdraw'),
     'businessOSRoutes.js|POST|/employees/shifts/:shiftId/request-swap': R(CLASS.NON_VALUE, NON_VALUE_REASON),
+    'businessOSRoutes.js|DELETE|/employees/time-off/:requestId': R(CLASS.NON_VALUE, 'a person takes back their own time off request; no money is involved'),
     'businessOSRoutes.js|PATCH|/restaurant/tables/:id/metadata': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     // A hotel guest asks for towels, a clean or a repair: a housekeeping task (services/stayRequestService).
     'stayRoutes.js|POST|/:reservationId/requests': R(CLASS.NON_VALUE, 'creates a housekeeping task for the room of the stay; no money'),
