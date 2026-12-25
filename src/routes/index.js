@@ -449,7 +449,7 @@ function mountBusinessImageUpload(app, { generalLimiter }) {
     const logger = require('../../src/config/logger');
     const { protect } = require('../../middleware/authMiddleware');
     const { imageUpload } = require('../../routes/chatUploadRoutesExtended');
-    const { requireProductPhotoUploader, isAllowedPhotoMime } = require('../../services/productMedia');
+    const { requireProductPhotoUploader, isAllowedPhotoMime, pictureFolder } = require('../../services/productMedia');
     const papers = require('../../services/privatePapers');
     const { answerRefused } = require('../../services/uploadCleaner');
     app.post('/api/business/upload/image', generalLimiter, protect, requireProductPhotoUploader, imageUpload.single('file'), async (req, res) => {
@@ -458,8 +458,7 @@ function mountBusinessImageUpload(app, { generalLimiter }) {
             return res.status(415).json({ success: false, message: 'Upload a JPEG, PNG, WebP, GIF or HEIC picture.' });
         }
         try {
-            const folder = req.query.folder === 'logos' ? 'business/logos' : req.query.folder === 'kyb' ? 'business/kyb'
-                : req.query.folder === 'vehicles' ? 'business/vehicles' : req.query.folder === 'rooms' ? 'business/rooms' : 'business/products';
+            const folder = pictureFolder(req.query.folder);
             if (folder === 'business/kyb') {
                 const url = await papers.keepPaper(req.file, req.user.id);
                 return res.status(200).json({ success: true, url, mimeType: req.file.mimetype, size: req.file.size, filename: req.file.originalname });
