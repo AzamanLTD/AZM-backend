@@ -50,11 +50,13 @@ function parseSchema() {
 const SCHEMA = parseSchema();
 const camel = (n) => n[0].toLowerCase() + n.slice(1);
 
+let lastSerial = 1000000;
 function defaultOf(field) {
     const d = /@default\((.*?)\)(?:\s|$)/.exec(field.attrs);
     if (!d) return undefined;
     const v = d[1];
     if (v === 'uuid()') return crypto.randomUUID();
+    if (v === 'autoincrement()') return ++lastSerial;
     if (v === 'now()') return new Date();
     if (v === 'true') return true;
     if (v === 'false') return false;

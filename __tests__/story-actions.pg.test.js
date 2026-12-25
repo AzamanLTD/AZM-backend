@@ -1,0 +1,167 @@
+/**
+ * Story deletion, replies, viewers, figures and the shop action on real
+ * PostgreSQL, through the real routes (only sign-in is stood in for, and
+ * nothing is pushed or uploaded).
+ *
+ * WHAT THIS PROVES
+ *   • several sends of one reply at the same moment are one message;
+ *   • the figures find replies by the story they answer;
+ *   • deleting a story takes its views, reactions, figures and highlight copies
+ *     with it, and leaves the reply with its words and without the picture;
+ *   • each vertical's action can be read from the real tables.
+ */
+const request = require('supertest');
+const express = require('express');
+
+jest.mock('../middleware/authMiddleware', () => ({ protect: (req, _res, next) => { req.user = global.__SA_USER__; next(); } }));
+jest.mock('../utils/firebaseService', () => ({ sendPushNotification: jest.fn(async () => true) }));
+jest.mock('../services/cloudinaryService', () => ({ uploadToCloudinary: jest.fn(), deleteFromCloudinary: jest.fn(async () => {}) }));
+
+const { PrismaClient } = require('@prisma/client');
+
+const url = process.env.TEST_DATABASE_URL;
+if (!url) console.warn('[story-actions] TEST_DATABASE_URL not set — skipping.');
+const run = url ? describe : describe.skip;
+
+run('stories (real PostgreSQL)', () => {
+    const StoryService = require('../services/storyService');
+    const dms = require('../controllers/directMessageController');
+    const USER = 'storyact-user';
+    let db;
+    let app;
+    let emitted;
+    let seq = 0;
+
+    async function cleanup() {
+        const user = { username: { startsWith: USER } };
+        await db.businessProfile.deleteMany({ where: { user } });
+        await db.user.deleteMany({ where: user });
+    }
+
+    beforeAll(() => {
+        db = new PrismaClient({ datasources: { db: { url } } });
+        const io = { to: () => ({ emit: (event, payload) => emitted.push({ event, payload }) }), in: () => ({ allSockets: async () => new Set() }) };
+        app = express();
+        app.use(express.json());
+        app.set('prisma', db);
+        app.set('socketio', io);
+        app.set('storyService', new StoryService(io, db, null, null));
+        app.use('/api/stories', require('../routes/storyRoutes'));
+        app.use('/api/stories', require('../routes/storyHighlightRoutes'));
+        app.get('/chat/:friendshipId', require('../middleware/authMiddleware').protect, dms.getMessages);
+    });
+    beforeEach(async () => { await cleanup(); emitted = []; });
+    afterAll(async () => { await cleanup(); await db.$disconnect(); });
+
+    async function person(tag) {
+        seq += 1;
+        const stamp = `${Date.now()}-${seq}`;
+        return db.user.create({
+            data: {
+                username: `${USER}-${tag}${stamp}`, email: `storyact-${tag}${stamp}@t.test`, password: 'x',
+                azamanId: `AZM-${String(700000000 + (Date.now() % 100000000) + seq).slice(-9)}`,
+            },
+        });
+    }
+    const story = (userId, over = {}) => db.story.create({
+        data: { userId, mediaUrl: 'https://cdn.example/a.jpg', expiresAt: new Date(Date.now() + 3_600_000), ...over },
+    });
+    const as = (user) => { global.__SA_USER__ = { id: user.id, username: user.username }; return request(app); };
+
+    test('a reply is stored once, counted, shown with its picture, and outlives the story without it', async () => {
+        const [ama, kojo] = [await person('ama'), await person('kojo')];
+        const friendship = await db.friendship.create({ data: { requesterId: kojo.id, addresseeId: ama.id, status: 'ACCEPTED' } });
+        const posted = await story(ama.id);
+        const highlight = await db.storyHighlight.create({
+            data: { userId: ama.id, title: 'Kept', items: { create: [{ storyId: posted.id, mediaUrl: posted.mediaUrl }] } },
+        });
+        await as(kojo).post(`/api/stories/${posted.id}/view`);
+
+        const client = as(kojo);
+        const sends = await Promise.all([1, 2, 3, 4].map(() => client.post(`/api/stories/${posted.id}/reply`).send({ text: 'Lovely', localId: 'k1' })));
+        expect(sends.map((r) => r.status)).toEqual([201, 201, 201, 201]);
+        expect(new Set(sends.map((r) => r.body.message.id)).size).toBe(1);
+        expect(emitted.filter((e) => e.event === 'friend_message')).toHaveLength(1);
+        expect((await client.post(`/api/stories/${posted.id}/reply`).send({ reaction: '🔥', localId: 'k2' })).status).toBe(201);
+
+        const viewers = (await as(ama).get(`/api/stories/${posted.id}/viewers`)).body;
+        expect(viewers).toMatchObject({ success: true, total: 1, viewers: [{ id: kojo.id, reaction: '🔥' }] });
+        const figures = (await as(ama).get(`/api/stories/analytics/${posted.id}`)).body.data;
+        expect(figures).toMatchObject({ viewCount: 1, reactionCount: 1, replyCount: 2 });
+
+        const pictures = async () => (await as(ama).get(`/chat/${friendship.id}`)).body.messages
+            .map((m) => [m.content, m.metadata.storyReply.picture?.mediaUrl ?? null]);
+        expect(await pictures()).toEqual([['Lovely', posted.mediaUrl], ['🔥', posted.mediaUrl]]);
+
+        expect((await as(kojo).delete(`/api/stories/${posted.id}`)).status).toBe(403);
+        expect((await as(ama).delete(`/api/stories/${posted.id}`)).body).toEqual({ success: true, alreadyGone: false });
+        expect((await as(ama).delete(`/api/stories/${posted.id}`)).body).toEqual({ success: true, alreadyGone: true });
+        const where = { storyId: posted.id };
+        expect(await Promise.all([db.storyView.count({ where }), db.storyReaction.count({ where }), db.storyAnalytics.count({ where })])).toEqual([0, 0, 0]);
+        expect(await db.storyHighlightItem.count({ where: { highlightId: highlight.id } })).toBe(0);
+        expect(await pictures()).toEqual([['Lovely', null], ['🔥', null]]);
+    });
+
+    test.each(['FOOD_BEVERAGE', 'RETAIL', 'HOSPITALITY', 'LOGISTICS'])('the action of a %s story reads the real tables', async (category) => {
+        const [owner, kojo] = [await person('owner'), await person('kojo')];
+        seq += 1;
+        const business = await db.businessProfile.create({
+            data: { userId: owner.id, bizId: `BIZ-SA${Date.now()}${seq}`, businessName: 'Story shop', category },
+        });
+        const posted = await story(owner.id, { businessProfileId: business.id });
+        const action = async () => (await as(kojo).get(`/api/stories/${posted.id}/action`)).body.action;
+        expect(await action()).toMatchObject({ state: 'NOTHING', item: null, following: false, message: null, business: { bizId: business.bizId, vertical: category } });
+
+        const link = {
+            FOOD_BEVERAGE: 'product', RETAIL: 'product', HOSPITALITY: 'room', LOGISTICS: null,
+        }[category];
+        let id;
+        if (link === 'product') {
+            const made = await db.businessProduct.create({ data: { businessProfileId: business.id, name: 'Jollof', slug: `sa-${Date.now()}-${seq}` } });
+            await db.businessPrice.create({ data: { businessProductId: made.id, currency: 'GHS', amountExact: '45.50', confirmedById: String(owner.id), confirmedAt: new Date() } });
+            id = made.id;
+        } else if (link === 'room') {
+            id = (await db.hotelRoom.create({ data: { businessProfileId: business.id, roomNumber: '1', roomType: 'DELUXE', basePriceUsdc: 40, basePriceGhs: '45.50' } })).id;
+        } else {
+            const vehicle = await db.transitVehicle.create({ data: { businessProfileId: business.id, type: 'VAN', capacity: 40 } });
+            id = (await db.transitTrip.create({
+                data: {
+                    businessProfileId: business.id, vehicleId: vehicle.id, routeName: 'Accra to Kumasi', origin: 'Accra', destination: 'Kumasi',
+                    departureAt: new Date(Date.now() + 7_200_000), fareUsdc: 9, fareGhs: '45.50', availableSeats: 3,
+                },
+            })).id;
+        }
+        const address = link ? `https://azaman.tech/business/${business.bizId}?${link}=${id}` : `https://azaman.tech/ride/${id}`;
+        await db.story.update({ where: { id: posted.id }, data: { caption: `Look\n${address}` } });
+        expect(await action()).toMatchObject({ state: 'READY', item: { id, priceGhs: '45.50' } });
+    });
+
+    test('a shop posts its own product and it is read as it is now, until it is deleted', async () => {
+        const [owner, kojo] = [await person('owner'), await person('kojo')];
+        seq += 1;
+        const business = await db.businessProfile.create({
+            data: { userId: owner.id, bizId: `BIZ-SO${Date.now()}${seq}`, businessName: 'Story shop', category: 'RETAIL' },
+        });
+        await db.businessFollower.create({ data: { businessProfileId: business.id, customerId: kojo.id } });
+        const products = [];
+        for (const name of ['Mug', 'Cap']) {
+            const made = await db.businessProduct.create({
+                data: { businessProfileId: business.id, name, slug: `so-${name}-${Date.now()}-${seq}`, stockQty: 2, imageUrls: [`https://cdn.example/${name}.jpg`] },
+            });
+            await db.businessPrice.create({ data: { businessProductId: made.id, currency: 'GHS', amountExact: '45.50', confirmedById: String(owner.id), confirmedAt: new Date() } });
+            products.push(made.id);
+        }
+        const posted = await as(owner).post('/api/stories').send({ linkedBizId: business.id, offers: products.map((id) => ({ kind: 'PRODUCT', id })) });
+        expect([posted.status, posted.body.story?.mediaUrl]).toEqual([201, 'https://cdn.example/Mug.jpg']);
+        const seen = async () => (await as(kojo).get('/api/stories/feed')).body.groups[0].stories[0].offers.map((o) => [o.name, o.priceGhs, o.state]);
+        expect(await seen()).toEqual([['Mug', '45.50', 'READY'], ['Cap', '45.50', 'READY']]);
+
+        await db.businessProduct.update({ where: { id: products[0] }, data: { stockQty: 0 } });
+        await db.businessPrice.updateMany({ where: { businessProductId: products[1] }, data: { amountExact: '50' } });
+        expect(await seen()).toEqual([['Mug', '45.50', 'SOLD_OUT'], ['Cap', '50.00', 'READY']]);
+        await db.businessProduct.delete({ where: { id: products[0] } });
+        expect(await seen()).toEqual([['Cap', '50.00', 'READY']]);
+        await as(owner).delete(`/api/stories/${posted.body.story.id}`);
+        expect(await db.storyOffer.count({ where: { productId: products[1] } })).toBe(0);
+    });
+});

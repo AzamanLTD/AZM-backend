@@ -9,7 +9,11 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 
  
 router.post('/',              protect, upload.single('file'), storyController.createStory);
 router.get('/feed',           protect, storyController.getFeed);
+router.get('/selling',        protect, storyController.getSelling);
 router.post('/:id/view',      protect, storyController.markViewed);
+router.post('/:id/reply',     protect, storyController.replyToStory);
+router.get('/:id/action',     protect, storyController.getAction);
+router.get('/:id/viewers',    protect, storyController.getViewers);
 router.post('/:id/boost',     protect, storyController.boostStory);
 router.delete('/:id',         protect, storyController.deleteStory);
  
