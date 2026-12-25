@@ -3,6 +3,7 @@
 const router = require('express').Router();
 const uploadReceipt = require('../middleware/receiptImage');
 const { z } = require('zod');
+const logger = require('../src/config/logger');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 const store = require('../services/externalPaymentStore');
 const cipher = require('../services/crypto/fieldCipher');
@@ -124,6 +125,8 @@ function handle(fn) {
                     accountName: error.accountName, businessName: error.businessName });
             }
             if (error instanceof z.ZodError) return fail(res, 400, 'INVALID_INPUT', 'Check the required fields and try again.');
+            // Never the message: a refused query can carry account details.
+            logger.error({ code: error?.code || error?.name, path: req.route?.path }, '[externalPayment] request failed');
             return fail(res, 503, 'UNAVAILABLE', 'Payment records are unavailable. Refresh before retrying.');
         }
     };
