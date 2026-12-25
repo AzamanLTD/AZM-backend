@@ -76,14 +76,40 @@ const createLocation = async (prisma, { businessProfileId, label, address, city,
   });
 };
 
+// Holiday and special hours count from today in Ghana (Africa/Accra, UTC+0);
+// @db.Date values compare against midnight UTC of that day.
+const DAY_MS = 24 * 60 * 60 * 1000;
+const accraToday = (now = new Date()) => {
+  const ymd = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Accra', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+  return new Date(`${ymd}T00:00:00.000Z`);
+};
+const publicHoursException = (e) => ({
+  date: e.date instanceof Date ? e.date.toISOString().slice(0, 10) : String(e.date).slice(0, 10),
+  isClosed: !!e.isClosed,
+  openTime: e.isClosed ? null : (e.openTime ?? null),
+  closeTime: e.isClosed ? null : (e.closeTime ?? null),
+});
+
 // ── List My Locations ────────────────────────────────────────────────────────
-const listMyLocations = async (prisma, { businessProfileId }) => {
-  return prisma.businessLocation.findMany({
+// Each branch also says whether it is open now (openState, as on the map) and
+// its special days from today on: { id, date, isClosed, openTime, closeTime, note }.
+const listMyLocations = async (prisma, { businessProfileId, now = new Date() }) => {
+  const today = accraToday(now);
+  const locations = await prisma.businessLocation.findMany({
     where: { businessProfileId },
     // The table QR token is served only by the QR route (tables.manage).
-    include: { tables: { where: { isActive: true }, omit: TABLE_TOKEN_OMIT, orderBy: { label: "asc" } } },
+    include: {
+      tables: { where: { isActive: true }, omit: TABLE_TOKEN_OMIT, orderBy: { label: "asc" } },
+      hoursExceptions: { where: { date: { gte: new Date(today.getTime() - DAY_MS) } }, orderBy: { date: 'asc' }, take: 60 },
+    },
     orderBy: [{ isPrimary: "desc" }, { createdAt: "asc" }],
   });
+  return locations.map(({ hoursExceptions = [], ...location }) => ({
+    ...location,
+    openState: openStateAt({ operatingHours: location.operatingHours, hoursExceptions }, now),
+    specialDays: hoursExceptions.filter((e) => e.date >= today)
+      .map((e) => ({ id: e.id, note: e.note ?? null, ...publicHoursException(e) })),
+  }));
 };
 
 // ── Get Public Locations (for a business page) ───────────────────────────────
@@ -94,21 +120,6 @@ const listMyLocations = async (prisma, { businessProfileId }) => {
 // The business's own note on an exception is not published: it is written
 // in the portal for staff and may hold internal text.
 const PUBLIC_HOURS_EXCEPTION_DAYS = 30;
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-// Midnight UTC of today's date in Accra; @db.Date values compare against it.
-const accraToday = (now = new Date()) => {
-  const ymd = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Accra', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
-  return new Date(`${ymd}T00:00:00.000Z`);
-};
-
-const publicHoursException = (e) => ({
-  date: e.date instanceof Date ? e.date.toISOString().slice(0, 10) : String(e.date).slice(0, 10),
-  isClosed: !!e.isClosed,
-  openTime: e.isClosed ? null : (e.openTime ?? null),
-  closeTime: e.isClosed ? null : (e.closeTime ?? null),
-});
-
 const getPublicLocations = async (prisma, { businessProfileId, now = new Date(), includePreviousDay = false }) => {
   const from = accraToday(now);
   // After midnight yesterday's special opening may still be in effect.

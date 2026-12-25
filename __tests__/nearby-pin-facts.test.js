@@ -4,7 +4,7 @@
 // whether the branch is open now, and whether it has Azaman Presence.
 
 const { openStateAt, cleanWeek, cleanSpecialDay } = require('../services/openStateService');
-const { searchNearby } = require('../services/businessLocationService');
+const { searchNearby, listMyLocations } = require('../services/businessLocationService');
 
 const hours = { mon: '8:00-22:00', tue: '20:00-02:00', wed: '08:00-17:00' };
 // 21 Dec 2026 is a Monday. Accra is UTC+0.
@@ -30,6 +30,24 @@ describe('hours a branch may keep', () => {
     for (const wrong of [{}, { date: 'soon', isClosed: true }, { date: '2027-02-30', isClosed: true }, { date: '2027-03-06' }, { date: '2027-03-06', openTime: '09:00' }]) {
       expect(() => cleanSpecialDay(wrong)).toThrow(expect.objectContaining({ code: 'HOURS_NOT_CLEAR' }));
     }
+  });
+});
+
+describe('the branches as their business sees them', () => {
+  test('each says whether it is open now, and its special days from today on', async () => {
+    const day = (id, date, more) => ({ id, date: new Date(`${date}T00:00:00.000Z`), isClosed: false, openTime: null, closeTime: null, note: null, ...more });
+    const prisma = { businessLocation: { findMany: jest.fn(async () => [{
+      id: 'l1', operatingHours: hours, tables: [],
+      hoursExceptions: [day('e0', '2026-12-20', { isClosed: true }), day('e1', '2026-12-21', { isClosed: true, note: 'Stocktaking' }), day('e2', '2026-12-25', { openTime: '09:00', closeTime: '13:00' })],
+    }]) } };
+    const [branch] = await listMyLocations(prisma, { businessProfileId: 'b1', now: at('21', '12:00') });
+    expect(branch.openState).toBe('closed');
+    expect(branch.specialDays).toEqual([
+      { id: 'e1', note: 'Stocktaking', date: '2026-12-21', isClosed: true, openTime: null, closeTime: null },
+      { id: 'e2', note: null, date: '2026-12-25', isClosed: false, openTime: '09:00', closeTime: '13:00' },
+    ]);
+    expect(branch).not.toHaveProperty('hoursExceptions');
+    expect(prisma.businessLocation.findMany.mock.calls[0][0].include.tables.omit).toEqual({ scanToken: true });
   });
 });
 
