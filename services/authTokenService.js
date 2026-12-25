@@ -234,6 +234,9 @@ async function rotateRefreshToken(prisma, inboundRefreshToken, meta = {}) {
 
     try {
         const pair = await issueTokenPair(prisma, row.user, meta);
+        // The refresh token is what a session is named by, so a known phone
+        // follows its session to the new name.
+        await require('./signIn/trustedDevices').followSession(prisma, row.user.id, row.id, pair.refreshToken);
         return { ...pair, user: row.user };
     } catch (err) {
         if (err instanceof SessionsEndedError) return null;
@@ -288,6 +291,8 @@ async function revokeAllForUser(prisma, userId) {
             where: { userId, revokedAt: null },
             data: { revokedAt: new Date() },
         }),
+        // No phone signs in with its PIN after "sign out everywhere".
+        ...(prisma.trustedDevice ? [prisma.trustedDevice.deleteMany({ where: { userId } })] : []),
     ]);
     return { tokenVersion: user.tokenVersion, revokedCount: revoked.count };
 }

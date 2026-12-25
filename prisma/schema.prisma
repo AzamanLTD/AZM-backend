@@ -2018,13 +2018,13 @@ model AttemptLimit {
   windowEndsAt DateTime @db.Timestamptz(3)
 }
 
-// A password reset that was asked for (24 Dec 2026). Written only by
-// services/signIn/passwordReset.js. "id" is the digest of the secret in the
+// A reset of a password or PIN that was asked for (24 Dec 2026). Written only by
+// services/signIn/passwordReset.js, pinReset.js and pinSignIn.js. "id" is the digest of the secret in the
 // link, or of the request a texted code belongs to.
 model PasswordReset {
   id           String   @id
   userId       Int
-  channel      String // LINK | TEXT
+  channel      String // LINK | TEXT (password), PIN_LINK (PIN), NEW_PHONE
   codeDigest   String?
   sentToDigest String
   tokenVersion Int
@@ -2033,6 +2033,25 @@ model PasswordReset {
   expiresAt    DateTime
 
   @@index([userId, createdAt])
+}
+
+// A phone that may sign in to one account with its PIN (24 Dec 2026). Written
+// only by services/signIn/trustedDevices.js. The secret is on the phone; only
+// its digest is here. "passwordDigest" ties it to the password it was made
+// under, and "session" is the handle of the session it was last used for.
+model TrustedDevice {
+  id             String   @id @default(uuid())
+  userId         Int
+  secretDigest   String   @unique
+  passwordDigest String
+  session        String?
+  wrongPins      Int      @default(0)
+  userAgent      String?
+  ipAddress      String?
+  createdAt      DateTime @default(now())
+  lastUsedAt     DateTime @default(now())
+
+  @@index([userId, session])
 }
 
 model FiatProviderEvent {

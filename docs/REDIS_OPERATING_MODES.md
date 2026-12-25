@@ -98,7 +98,7 @@ five attempts in fifteen minutes, one SQL statement per attempt, counted before
 the guess is compared. If `REDIS_URL` is set but cannot be used, or the database
 cannot answer, the guess is refused with `APP_UNLOCK_STATE_UNAVAILABLE`.
 
-Texted codes (phone verification, SMS-code app unlock) do not need it either.
+Texted codes (phone verification) do not need it either.
 Updated 2026-12-24: with `REDIS_URL` unset in production they are kept in
 PostgreSQL (`services/smsCodeStore.js`, tables `SmsCode` and
 `SmsCodeSendLimit`) with the same limits: codes stored only as keyed digests,

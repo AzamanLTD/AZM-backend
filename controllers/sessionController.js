@@ -10,12 +10,14 @@
 //   POST /api/security/sessions/revoke-all — sign out everywhere
 //   POST /api/security/sessions/revoke-others — sign out everywhere but here
 //   POST /api/security/sessions/:id/revoke — revoke a single session
+//   POST /api/security/devices/:id/forget — a phone that may sign in with the PIN
 // =============================================================================
 
 const logger = require('../src/config/logger');
 const { revokeAllForUser, signAccessToken } = require('../services/authTokenService');
 // Sessions are listed and revoked by a hash, never by the refresh token's id.
 const { sessionHandle, currentHandle, closeConnections } = require('../services/sessionHandle');
+const { knownPhones, forgetPhone } = require('../services/signIn/trustedDevices');
 
 /**
  * GET /api/security/sessions
@@ -60,9 +62,20 @@ exports.listSessions = async (req, res) => {
             };
         });
 
+        const phones = await knownPhones(prisma, userId);
         return res.json({
             success: true,
             sessions: formatted,
+            // Phones that may sign in with the PIN, signed in now or not.
+            // null: they could not be read.
+            knownDevices: phones && phones.map((p) => ({
+                id: p.id,
+                device: _parseUserAgent(p.userAgent),
+                ipAddress: p.ipAddress,
+                createdAt: p.createdAt,
+                lastUsedAt: p.lastUsedAt,
+                isCurrent: Boolean(here) && p.session === here,
+            })),
             count: formatted.length,
             // false: this device could not be told apart, so none is marked.
             currentKnown: formatted.some(s => s.isCurrent),
@@ -148,6 +161,8 @@ exports.revokeOtherSessions = async (req, res) => {
                 where: { userId, revokedAt: null, id: { not: kept.id } },
                 data: { revokedAt: now },
             });
+            // Nor may the others come back with the PIN.
+            await tx.trustedDevice?.deleteMany({ where: { userId, OR: [{ session: null }, { session: { not: here } }] } });
             return { signedOut: live.length - 1, accessToken: signAccessToken(user, { refreshTokenId: kept.id }) };
         });
 
@@ -217,6 +232,7 @@ exports.revokeSession = async (req, res) => {
                 data: { tokenVersion: { increment: 1 } },
                 select: { id: true },
             });
+            await tx.trustedDevice?.deleteMany({ where: { userId, session: handle } });
             return tx.refreshToken.updateMany({
                 where: { id, userId, revokedAt: null },
                 data: { revokedAt: now },
@@ -241,6 +257,19 @@ exports.revokeSession = async (req, res) => {
             success: false,
             message: 'Could not revoke session.',
         });
+    }
+};
+
+/** POST /api/security/devices/:id/forget: that phone can no longer sign in with the PIN. */
+exports.forgetDevice = async (req, res) => {
+    try {
+        const forgotten = await forgetPhone(req.app.get('prisma'), req.user.id, String(req.params.id || ''));
+        return forgotten
+            ? res.json({ success: true, message: 'That device can no longer sign in with your PIN.' })
+            : res.status(404).json({ success: false, message: 'Device not found.' });
+    } catch (e) {
+        logger.error({ code: e.code || e.name }, '[sessions] forget device error');
+        return res.status(500).json({ success: false, message: 'Could not forget that device.' });
     }
 };
 

@@ -58,10 +58,10 @@ run('attempt budgets in PostgreSQL', () => {
 
     test('a PIN can be changed with the current one, and only with it', async () => {
         const user = await member();
-        expect(await unlock().setPin(user, { newPin: '5678', currentPin: '0000' })).toMatchObject({ ok: false, code: 'PIN_INVALID' });
-        expect(await unlock().setPin(user, { newPin: '5678', currentPin: '1234' })).toMatchObject({ ok: true });
+        expect(await unlock().setPin(user, { newPin: '4826', currentPin: '0000' })).toMatchObject({ ok: false, code: 'PIN_INVALID' });
+        expect(await unlock().setPin(user, { newPin: '4826', currentPin: '1234' })).toMatchObject({ ok: true });
         const now = await db.user.findUnique({ where: { id: user.id } });
-        expect(await unlock().verifyPin(now, '5678')).toMatchObject({ ok: true });
+        expect(await unlock().verifyPin(now, '4826')).toMatchObject({ ok: true });
     });
 
     test('wrong PINs sent at once to several servers share one budget', async () => {
