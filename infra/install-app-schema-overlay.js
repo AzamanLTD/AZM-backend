@@ -79,6 +79,7 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20261226140000_day_stay', created: ['HotelRoom', 'dayPriceGhs'] },
     { name: '20261227090000_till_on_phone', created: ['TillReceipt'] },
     { name: '20261227100000_push_session', created: ['User', 'fcmSession'] },
+    { name: '20261228090000_expense_notes', created: ['BusinessExpenseNote'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.
