@@ -38,6 +38,7 @@ const { protectActive } = require('../middleware/banGuardMiddleware');
 const refuseStickers = require('../middleware/refuseStickers');
 const { requirePermission } = require("../middleware/requirePermission");
 const webhookDispatcher = require('../services/webhookDispatcher');
+const MESSAGES = require('../services/messagingChannels');
 
 // Helper: get the shared PrismaClient from the Express app (adapter-backed)
 // The existing server.js creates ONE PrismaClient with PrismaPg adapter and
@@ -5563,13 +5564,14 @@ router.post('/sync-outbox', requirePermission('orders.manage'), wrap(async (req,
 router.get("/messaging-config", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
     const bpId = req.businessProfileId;
-    if (!bpId) return res.json({ waConnected: false, smsConnected: false });
+    if (!bpId) return res.json({ open: MESSAGES.OPEN, waConnected: false, smsConnected: false });
 
     const config = await prisma.businessMessagingConfig.findUnique({
         where: { businessProfileId: bpId },
     });
 
     res.json({
+        open: MESSAGES.OPEN,
         waConnected: config?.waConnected || false,
         waPhoneNumber: config?.waPhoneNumber || '',
         smsConnected: config?.smsConnected || false,
@@ -5580,13 +5582,18 @@ router.get("/messaging-config", requirePermission("settings.manage"), wrap(async
     });
 }));
 
-// POST /api/business-os/messaging-config/whatsapp — connect/disconnect WhatsApp
+// No gateway sends for a business's own number or key yet. Until one does, no
+// key is taken in, nothing is called connected and no test message is claimed.
+// Disconnecting stays possible, so a key given earlier can be taken away.
+const messagesNotOpen = (res) => res.status(503).json({ success: false, code: 'MESSAGES_NOT_OPEN', message: MESSAGES.NOT_OPEN });
+
+// POST /api/business-os/messaging-config/whatsapp — disconnect WhatsApp
 router.post("/messaging-config/whatsapp", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
     const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
-    const { action, phoneNumber, apiKey } = req.body; // action: 'connect' | 'disconnect'
+    const { action } = req.body;
 
     if (action === 'disconnect') {
         await prisma.businessMessagingConfig.upsert({
@@ -5597,29 +5604,16 @@ router.post("/messaging-config/whatsapp", requirePermission("settings.manage"), 
         return res.json({ success: true, waConnected: false });
     }
 
-    // Connect
-    if (!phoneNumber || !apiKey) return res.status(400).json({ success: false, message: "Phone number and API key required" });
-
-    // Simple encryption: base64 (replace with real encryption in production)
-    const crypto = require('crypto');
-    const encrypted = crypto.createHash('sha256').update(apiKey).digest('hex') + ':' + Buffer.from(apiKey).toString('base64');
-
-    await prisma.businessMessagingConfig.upsert({
-        where: { businessProfileId: bpId },
-        update: { waConnected: true, waPhoneNumber: phoneNumber, waApiKeyEncrypted: encrypted },
-        create: { businessProfileId: bpId, waConnected: true, waPhoneNumber: phoneNumber, waApiKeyEncrypted: encrypted },
-    });
-
-    res.json({ success: true, waConnected: true, waPhoneNumber: phoneNumber });
+    return messagesNotOpen(res);
 }));
 
-// POST /api/business-os/messaging-config/sms — connect/disconnect SMS
+// POST /api/business-os/messaging-config/sms — disconnect SMS
 router.post("/messaging-config/sms", requirePermission("settings.manage"), wrap(async (req, res) => {
     const prisma = req.app.get("prisma");
     const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
     if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
 
-    const { action, apiKey, senderId, provider } = req.body;
+    const { action } = req.body;
 
     if (action === 'disconnect') {
         await prisma.businessMessagingConfig.upsert({
@@ -5630,75 +5624,11 @@ router.post("/messaging-config/sms", requirePermission("settings.manage"), wrap(
         return res.json({ success: true, smsConnected: false });
     }
 
-    if (!apiKey || !senderId) return res.status(400).json({ success: false, message: "API key and sender ID required" });
-
-    const crypto = require('crypto');
-    const encrypted = crypto.createHash('sha256').update(apiKey).digest('hex') + ':' + Buffer.from(apiKey).toString('base64');
-
-    await prisma.businessMessagingConfig.upsert({
-        where: { businessProfileId: bpId },
-        update: { smsConnected: true, smsApiKeyEncrypted: encrypted, smsSenderId: senderId, smsProvider: provider || 'africas_talking' },
-        create: { businessProfileId: bpId, smsConnected: true, smsApiKeyEncrypted: encrypted, smsSenderId: senderId, smsProvider: provider || 'africas_talking' },
-    });
-
-    res.json({ success: true, smsConnected: true, smsSenderId: senderId });
+    return messagesNotOpen(res);
 }));
 
 // POST /api/business-os/messaging-config/test — send a test message
-router.post("/messaging-config/test", requirePermission("settings.manage"), wrap(async (req, res) => {
-    const prisma = req.app.get("prisma");
-    const bpId = req.businessProfileId || (await findOwnedBusiness(prisma, req.user.id, { select: { id: true } }))?.id;
-    if (!bpId) return res.status(400).json({ success: false, message: "No business profile" });
-
-    const { phoneNumber, channel } = req.body; // channel: 'whatsapp' | 'sms'
-    if (!phoneNumber) return res.status(400).json({ success: false, message: "Phone number required" });
-
-    const config = await prisma.businessMessagingConfig.findUnique({ where: { businessProfileId: bpId } });
-    if (!config) return res.status(400).json({ success: false, message: "No messaging config found" });
-
-    const bizProfile = await prisma.businessProfile.findFirst({ where: { id: bpId }, select: { businessName: true } });
-    const testMessage = `Hello from ${bizProfile?.businessName || 'Azaman Business'} — this is a test message. Your messaging channel is working!`;
-
-    let status = 'SENT', errorMsg = null;
-
-    try {
-        if (channel === 'whatsapp' && config.waConnected) {
-            // TODO: Replace with actual WhatsApp Cloud API call
-            logger.info(`[MessagingTest] WhatsApp to ${phoneNumber}: "${testMessage}"`);
-        } else if (channel === 'sms' && config.smsConnected) {
-            // TODO: Replace with actual SMS gateway call (Africa's Talking, Twilio, etc.)
-            logger.info(`[MessagingTest] SMS to ${phoneNumber}: "${testMessage}"`);
-        } else {
-            return res.status(400).json({ success: false, message: `Channel ${channel} is not connected` });
-        }
-    } catch (err) {
-        status = 'FAILED';
-        errorMsg = err.message;
-    }
-
-    // Log the message
-    await prisma.businessMessageLog.create({
-        data: {
-            businessProfileId: bpId,
-            channel,
-            recipient: phoneNumber,
-            message: testMessage,
-            status,
-            error: errorMsg,
-            eventType: 'test',
-            costGhs: channel === 'whatsapp' ? 0.035 : 0.05,
-        },
-    });
-
-    // Update last test info
-    await prisma.businessMessagingConfig.update({
-        where: { businessProfileId: bpId },
-        data: { lastTestNumber: phoneNumber, lastTestAt: new Date() },
-    });
-
-    if (status === 'FAILED') return res.status(500).json({ success: false, message: errorMsg });
-    res.json({ success: true, message: `Test message sent to ${phoneNumber}` });
-}));
+router.post("/messaging-config/test", requirePermission("settings.manage"), wrap(async (_req, res) => messagesNotOpen(res)));
 
 // PATCH /api/business-os/messaging-config/preferences — update notification routing
 router.patch("/messaging-config/preferences", requirePermission("settings.manage"), wrap(async (req, res) => {

@@ -4,12 +4,17 @@
  * Dispatches notifications to external channels (SMS, WhatsApp) based on
  * BusinessNotificationPreference + BusinessMessagingConfig.
  * 
- * Logs every send to BusinessMessageLog for cost tracking.
+ * No gateway for a business's own number or key exists yet: OPEN says so to the
+ * routes that would connect one, and every send is refused.
  */
 const logger = require('../../src/config/logger');
 const { PrismaClient } = require('@prisma/client');
 const prisma = global.prisma || new PrismaClient();
 if (process.env.NODE_ENV !== 'production') global.prisma = prisma;
+
+const OPEN = false;
+const NOT_OPEN = 'Messages from your own WhatsApp or text account are not open yet.';
+const notOpenYet = () => Object.assign(new Error(NOT_OPEN), { status: 503, code: 'MESSAGES_NOT_OPEN' });
 
 class MessagingChannelsService {
     async getConfig(businessProfileId) {
@@ -19,6 +24,7 @@ class MessagingChannelsService {
     }
 
     async isChannelEnabled(businessProfileId, eventType, channel) {
+        if (!OPEN) return false;
         try {
             const prefs = await prisma.businessNotificationPreference.findUnique({
                 where: { businessProfileId },
@@ -41,55 +47,12 @@ class MessagingChannelsService {
         }
     }
 
-    async sendSMS(businessProfileId, phoneNumber, message, eventType = null) {
-        const config = await this.getConfig(businessProfileId);
-        if (!config?.smsConnected) throw new Error('SMS channel not connected');
+    // Nothing here is connected to a gateway yet, so nothing is sent, written
+    // down as sent, or counted as a cost. Texts from Azaman itself go through
+    // services/smsService.js.
+    async sendSMS() { throw notOpenYet(); }
 
-        // TODO: Replace with real Africa's Talking / Twilio API call
-        logger.info(`[MessagingChannels] SMS to ${phoneNumber}: "${message}"`);
-
-        const result = { success: true, providerMessageId: `sms_${Date.now()}`, costGhs: 0.05 };
-
-        await prisma.businessMessageLog.create({
-            data: {
-                businessProfileId,
-                channel: 'sms',
-                recipient: phoneNumber,
-                message: message.substring(0, 500),
-                status: 'SENT',
-                providerMessageId: result.providerMessageId,
-                costGhs: result.costGhs,
-                eventType,
-            },
-        });
-
-        return result;
-    }
-
-    async sendWhatsApp(businessProfileId, phoneNumber, message, eventType = null) {
-        const config = await this.getConfig(businessProfileId);
-        if (!config?.waConnected) throw new Error('WhatsApp channel not connected');
-
-        // TODO: Replace with real Meta WhatsApp Cloud API call
-        logger.info(`[MessagingChannels] WhatsApp to ${phoneNumber}: "${message}"`);
-
-        const result = { success: true, providerMessageId: `wa_${Date.now()}`, costGhs: 0.035 };
-
-        await prisma.businessMessageLog.create({
-            data: {
-                businessProfileId,
-                channel: 'whatsapp',
-                recipient: phoneNumber,
-                message: message.substring(0, 500),
-                status: 'SENT',
-                providerMessageId: result.providerMessageId,
-                costGhs: result.costGhs,
-                eventType,
-            },
-        });
-
-        return result;
-    }
+    async sendWhatsApp() { throw notOpenYet(); }
 
     async dispatchNotification(businessProfileId, customerPhone, eventType, message) {
         if (!customerPhone) return { sent: 0, channels: [] };
@@ -132,4 +95,4 @@ class MessagingChannelsService {
     }
 }
 
-module.exports = new MessagingChannelsService();
+module.exports = Object.assign(new MessagingChannelsService(), { OPEN, NOT_OPEN });
