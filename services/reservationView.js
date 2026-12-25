@@ -33,7 +33,7 @@ function whenWords({ start, end, hotel }) {
 
 /** Who is coming: their account, or the name and phone the desk wrote down. */
 function guestOf(r) {
-    if (r.customerId == null) {
+    if (r.customerId == null && !r.customer) {
         return { name: r.guestName || null, phone: r.guestPhone || null, hasAzaman: false, profilePictureUrl: null };
     }
     return {

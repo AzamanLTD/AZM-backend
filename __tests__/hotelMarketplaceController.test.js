@@ -16,6 +16,7 @@ function responseDouble() {
 
 describe('hotelMarketplaceController', () => {
     beforeEach(() => jest.clearAllMocks());
+    afterEach(() => jest.restoreAllMocks());
 
     test('exposes HotelRoom inventory with explicit floor and status', async () => {
         const prisma = {
@@ -88,6 +89,8 @@ describe('hotelMarketplaceController', () => {
     });
 
     test('calculates nightly hotel total from authoritative rate data before delegating reservation creation', async () => {
+        // The nights below are ahead of this clock: a day gone by is refused.
+        jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-09-01T12:00:00.000Z'));
         const prisma = {
             businessProfile: {
                 findUnique: jest.fn()

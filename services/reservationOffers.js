@@ -50,7 +50,8 @@ async function heldReservation(tx, reservationId) {
 
 /** Money already settles the dates. */
 async function assertNotPaid(tx, r) {
-    await assertDatesMovableTx(tx, r.id);
+    // Its refusal, in the shape every route here reads (statusCode as well).
+    await assertDatesMovableTx(tx, r.id).catch((err) => { throw err.httpStatus ? fail(err.httpStatus, err.code, err.message) : err; });
     if (_obj(_obj(r.metadata).directPayment).at) {
         throw fail(409, 'PAID_DATES_FIXED', 'This booking is paid, so its dates cannot be moved here. Cancel it, give the money back, and book the new dates.');
     }

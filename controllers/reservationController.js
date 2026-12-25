@@ -382,7 +382,7 @@ exports.declineReservation = async (req, res) => {
         const reason = req.body && typeof req.body.reason === 'string' ? req.body.reason : null;
         let owed = null;
         // A request turned down is not a stay cancelled: say which.
-        const before = await prisma.reservation.findFirst({ where: { id: req.params.reservationId, businessProfileId: profile.id }, select: { status: true, escrowId: true } });
+        const { status: was, escrowId: held } = await prisma.reservation.findFirst({ where: { id: req.params.reservationId, businessProfileId: profile.id }, select: { status: true, escrowId: true } }) || {};
         const reservation = await reservationLifecycle.businessCancelReservation(prisma, {
             reservationId: req.params.reservationId,
             businessProfileId: profile.id,
@@ -391,10 +391,10 @@ exports.declineReservation = async (req, res) => {
             onOwed: (told) => { owed = told; },
         });
         if (owed) await require('../services/outsidePayments').announce(req.app, owed).catch((err) => logger.warn({ err }, '[reservation.decline] refund notice failed'));
-        if (['CANCELLED_CUSTOMER', 'CANCELLED_BUSINESS'].includes(before?.status)) {
+        if (['CANCELLED_CUSTOMER', 'CANCELLED_BUSINESS'].includes(was)) {
             return res.status(200).json({ success: true, reservation }); // answered before: the guest heard then
         }
-        if (before?.status === 'PENDING' && !before.escrowId && !owed && !(await _proofWaits(prisma, reservation.id))) {
+        if (was === 'PENDING' && !held && !owed && !(await _proofWaits(prisma, reservation.id))) {
             await notices.declined(req.app, reservation.id, { reason });
             return res.status(200).json({ success: true, reservation });
         }

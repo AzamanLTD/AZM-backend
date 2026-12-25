@@ -63,6 +63,7 @@ function hotel({ serviceItemId = 'room-1', roomOfBusiness = true, room: roomOver
             findMany: async ({ where }) => tasks.filter((t) => matches(t, where)),
             create: async ({ data }) => { const t = { id: `t${tasks.length + 1}`, status: 'PENDING', ...data }; tasks.push(t); return t; },
             update: async ({ where, data }) => { const t = tasks.find((x) => x.id === where.id); Object.assign(t, data); return { ...t }; },
+            updateMany: async ({ where, data }) => { const hit = tasks.filter((t) => matches(t, where)); hit.forEach((t) => Object.assign(t, data)); return { count: hit.length }; },
         },
     });
     const finishClean = (taskId) => new HotelOpsService(prisma).completeHousekeeping(taskId, {}, 'bp-1');
