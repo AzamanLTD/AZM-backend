@@ -76,12 +76,12 @@ const TAB_SELECT = Object.freeze({
     customer: { select: { id: true, username: true } },
     table: { select: { id: true, label: true } },
     items: {
-        select: { id: true, name: true, quantity: true, productId: true, lineTotalGhs: true, addedAt: true },
+        select: { id: true, name: true, quantity: true, productId: true, lineTotalGhs: true, addedAt: true, note: true, options: true },
         orderBy: { addedAt: 'asc' },
     },
     kitchenOrders: {
         select: {
-            id: true, status: true, ticketNumber: true, station: true, sentAt: true, readyAt: true, createdAt: true,
+            id: true, status: true, ticketNumber: true, station: true, sentAt: true, readyAt: true, createdAt: true, courseHeldAt: true,
             items: { select: { id: true, name: true, quantity: true, status: true, dineInTabItemId: true }, orderBy: { createdAt: 'asc' } },
         },
         orderBy: { createdAt: 'asc' },
@@ -99,6 +99,11 @@ async function usernames(prisma, ids) {
 function tableView(tab, { userId, names }) {
     const lines = kitchenRouting.lineKitchenStates(tab.items, tab.kitchenOrders);
     const prices = new Map((tab.items || []).map((i) => [i.id, i]));
+    // Dishes a waiter holds back for a later course.
+    const heldSince = new Map();
+    for (const t of tab.kitchenOrders || []) {
+        if (t.status === 'HELD' && t.courseHeldAt) for (const i of t.items || []) if (i.dineInTabItemId) heldSince.set(i.dineInTabItemId, t.courseHeldAt);
+    }
     const tickets = (tab.kitchenOrders || []).filter((t) => ACTIVE_TICKET.includes(t.status)).map((t) => ({
         id: t.id,
         status: t.status,
@@ -106,6 +111,7 @@ function tableView(tab, { userId, names }) {
         station: t.station,
         sentAt: t.sentAt,
         readyAt: t.readyAt,
+        heldForCourseAt: t.courseHeldAt || null,
         items: (t.items || []).filter((i) => i.status !== 'CANCELLED'),
     }));
     const readyItems = [];
@@ -138,6 +144,9 @@ function tableView(tab, { userId, names }) {
         mine: tab.waiterUserId != null && tab.waiterUserId === userId,
         lines: lines.map((l) => ({
             ...l,
+            note: prices.get(l.tabItemId)?.note || null,
+            options: prices.get(l.tabItemId)?.options || [],
+            heldAt: heldSince.get(l.tabItemId) || null,
             lineTotalGhs: tab.currency === 'GHS' ? pesewasToGhs(toPesewas(prices.get(l.tabItemId)?.lineTotalGhs)) : null,
         })),
         tickets,
@@ -157,7 +166,8 @@ const attention = (t) => (t.readyItems.length ? 3 : 0) + (t.counts.awaitingConfi
 async function readFloor(prisma, { businessProfileId, userId, permissions, locationId = null }) {
     if (locationId != null && locationId !== '' && !isId(locationId)) throw fail('INVALID_INPUT', 'locationId is not valid.');
     const where = { businessProfileId, status: { in: [...FLOOR_TAB_STATUSES] } };
-    if (locationId) where.locationId = locationId;
+    // One branch's tables. A bill opened without a branch shows in each.
+    if (locationId) where.OR = [{ locationId }, { locationId: null }];
     const rows = await prisma.dineInTab.findMany({ where, select: TAB_SELECT, orderBy: { openedAt: 'asc' }, take: MAX_TABLES });
     const marked = await billRequests.withBillRequests(prisma, rows);
     const names = await usernames(prisma, marked.map((t) => t.waiterUserId));
@@ -173,7 +183,7 @@ async function readFloor(prisma, { businessProfileId, userId, permissions, locat
     if (locationId) tableWhere.locationId = locationId;
     const allTables = await prisma.businessTable.findMany({
         where: tableWhere,
-        select: { id: true, label: true, locationId: true, metadata: true },
+        select: { id: true, label: true, locationId: true, metadata: true, needsCleaningAt: true },
         orderBy: { label: 'asc' },
         take: MAX_TABLES,
     });
@@ -182,6 +192,8 @@ async function readFloor(prisma, { businessProfileId, userId, permissions, locat
         label: t.label,
         locationId: t.locationId,
         seats: Number.isInteger(t.metadata?.seats) ? t.metadata.seats : null,
+        // A mark only: guests can be seated here, and seating them clears it.
+        needsCleaning: Boolean(t.needsCleaningAt),
     }));
 
     const out = { me: { userId }, canAssign: canAssign(permissions), tables, freeTables };
@@ -417,24 +429,34 @@ async function readMenu(prisma, { businessProfileId, locationId = null }) {
         }),
         prisma.businessProduct.findMany({
             where: { businessProfileId, isActive: true, ...branch },
-            select: { id: true, name: true, catalogSectionId: true, isAvailable: true, imageUrls: true, preparationMins: true },
+            select: { id: true, name: true, catalogSectionId: true, isAvailable: true, soldOutUntil: true, imageUrls: true, preparationMins: true, variants: true, modifierGroups: true },
             orderBy: { name: 'asc' },
             take: 500,
         }),
     ]);
     const { resolveEffectiveGhsPrices, pesewasToGhsString, toPesewas: toP } = require('./businessPriceService');
     const prices = await resolveEffectiveGhsPrices(prisma, products.map((p) => p.id));
+    // The choices and their cedi prices, as the guest's menu shows them. Choices
+    // that cannot be priced in cedis are left out: the server would refuse them.
+    const { serializeVariantGhs } = require('./marketplace/discoveryService')._internal;
+    const choices = (p, row) => {
+        try { return (row && serializeVariantGhs(p.variants, p.modifierGroups, row.amountExact)) || {}; } catch { return {}; }
+    };
     const firstImage = (v) => (Array.isArray(v) && typeof v[0] === 'string' ? v[0] : null);
     const dish = (p) => {
         const row = prices.get(p.id);
+        const { variants = null, modifierGroups = null } = choices(p, row);
         return {
             id: p.id,
             name: p.name,
             sectionId: p.catalogSectionId || null,
             priceGhs: row ? pesewasToGhsString(toP(row.amountExact)) : null,
             soldOut: p.isAvailable === false,
+            soldOutUntil: p.soldOutUntil || null,
             imageUrl: firstImage(p.imageUrls),
             preparationMins: p.preparationMins ?? null,
+            variants,
+            modifierGroups,
         };
     };
     const known = new Set(sections.map((s) => s.id));

@@ -1006,6 +1006,7 @@ async function markSharePaid(tx, { tab, bill, share, payerId, amount, paymentId,
             },
         });
         if (closed.count !== 1) throw fail(409, 'BILL_STATE_CONFLICT', 'This bill changed. Please reload it.');
+        await require('./tableState').tableLeft(tx, tab.tableId, now);
     }
     return { fullyPaid, cards, paidGhs };
 }

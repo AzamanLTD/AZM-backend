@@ -74,6 +74,8 @@ exports.addItem = async (req, res) => {
             name: req.body.name,
             unitPriceUsdc: req.body.unitPriceUsdc,
             priceGhs: req.body.priceGhs,
+            selection: req.body.selection ?? req.body.variants,
+            note: req.body.note ?? req.body.notes,
             quantity: req.body.quantity,
         }));
         res.json(result);
@@ -91,6 +93,7 @@ exports.addCustomerItem = async (req, res) => {
             customerId: req.user.id,
             productId: req.body.productId,
             selection: req.body.selection ?? req.body.variants ?? {},
+            note: req.body.note ?? req.body.notes,
             quantity: req.body.quantity,
         }));
         res.status(201).json({ success: true, item: result });

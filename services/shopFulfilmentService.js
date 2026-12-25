@@ -352,13 +352,30 @@ const addressSnapshot = (a) => ({
     longitude: a.longitude ?? null,
 });
 
+const ADDRESS_LINE_MAX = 200;
+const isBlank = (value) => value == null || String(value).trim() === '';
+
 /**
- * Checkout's fulfilment fields -> the order's columns. Omitted fulfilment is
- * a pickup. DELIVERY needs one of the customer's own saved addresses, and a
- * store that has turned delivery off refuses it.
+ * How a food order that does not say so is to be received. The app's basket for
+ * a restaurant sends no choice: a delivery has its address in the delivery note
+ * and "Delivery" on the dishes, a pickup has neither.
  */
-async function fulfilmentForCheckout(prisma, { userId, business, fulfilment, addressId }) {
-    const wanted = fulfilment == null || fulfilment === '' ? 'PICKUP' : String(fulfilment).trim().toUpperCase();
+function foodFulfilment({ addressId, deliveryNotes, items }) {
+    const saysDelivery = (Array.isArray(items) ? items : []).some((i) => String(i?.notes ?? '').trim().toLowerCase() === 'delivery');
+    return saysDelivery || !isBlank(addressId) || !isBlank(deliveryNotes) ? 'DELIVERY' : 'PICKUP';
+}
+
+/**
+ * Checkout's fulfilment fields -> the order's columns. A shop's order that does
+ * not say how is a pickup; a food order is worked out (foodFulfilment), so one
+ * with an address is never kept as a pickup. DELIVERY needs one of the
+ * customer's own saved addresses, or, for such a food order, the address they
+ * typed; a store that has turned delivery off refuses it.
+ */
+async function fulfilmentForCheckout(prisma, { userId, business, fulfilment, addressId, deliveryNotes = null, items = null }) {
+    const unsaid = isBlank(fulfilment);
+    const food = business?.category === 'FOOD_BEVERAGE';
+    const wanted = unsaid ? (food ? foodFulfilment({ addressId, deliveryNotes, items }) : 'PICKUP') : String(fulfilment).trim().toUpperCase();
     if (!FULFILMENTS.includes(wanted)) fail(400, 'INVALID_FULFILMENT', 'Choose pickup or delivery.');
     const options = storeFulfilmentOptions(business);
     if (wanted === 'PICKUP') {
@@ -366,7 +383,17 @@ async function fulfilmentForCheckout(prisma, { userId, business, fulfilment, add
         return { fulfilment: 'PICKUP', deliveryAddress: undefined };
     }
     if (!options.delivery) fail(409, 'DELIVERY_UNAVAILABLE', 'This store does not deliver.');
-    if (addressId == null || addressId === '') fail(400, 'ADDRESS_REQUIRED', 'Choose where to deliver.');
+    if (unsaid && isBlank(addressId) && !isBlank(deliveryNotes)) {
+        // The typed text is the address. When it is too long for the address
+        // line, the whole of it stays the delivery note as well.
+        const typed = String(deliveryNotes).trim().slice(0, 500);
+        return {
+            fulfilment: 'DELIVERY',
+            deliveryAddress: addressSnapshot({ id: null, line1: typed.slice(0, ADDRESS_LINE_MAX) }),
+            deliveryNotes: typed.length > ADDRESS_LINE_MAX ? typed : null,
+        };
+    }
+    if (isBlank(addressId)) fail(400, 'ADDRESS_REQUIRED', 'Choose where to deliver.');
     const address = await prisma.customerAddress.findFirst({ where: { id: String(addressId), userId } });
     if (!address) fail(404, 'ADDRESS_NOT_FOUND', 'Address not found.');
     return { fulfilment: 'DELIVERY', deliveryAddress: addressSnapshot(address) };
@@ -583,14 +610,45 @@ async function moveStage(prisma, { businessProfileId, orderId, stage }) {
     // Claimed against the step read above, so two staff moving the same order
     // at once cannot move it backwards.
     const now = new Date();
-    const claimed = await prisma.businessOrder.updateMany({
-        where: { id: order.id, businessProfileId, shopStage: order.shopStage, status: order.status },
-        data: { shopStage: target, shopStageAt: now },
+    const tickets = require('./businessOS/orderTicketService');
+    const { made, moved } = await prisma.$transaction(async (tx) => {
+        const claimed = await tx.businessOrder.updateMany({
+            where: { id: order.id, businessProfileId, shopStage: order.shopStage, status: order.status },
+            data: { shopStage: target, shopStageAt: now },
+        });
+        if (claimed.count === 0) fail(409, 'ORDER_CHANGED', 'This order just changed. Refresh and try again.');
+        // Accepting food sends it to the kitchen in the same step.
+        if (target === 'ACCEPTED') return { made: await tickets.ticketForOrder(tx, { businessProfileId, orderId: order.id }) };
+        return { moved: await tickets.followOrder(tx, order.id, target) };
     });
-    if (claimed.count === 0) fail(409, 'ORDER_CHANGED', 'This order just changed. Refresh and try again.');
+    const kitchen = require('./businessOS/kitchenRoutingService');
+    if (made?.created) await kitchen.announce(prisma, [], { created: [made.id] });
+    if (moved) await kitchen.announce(prisma, [moved]);
     const updated = { ...order, shopStage: target, shopStageAt: now };
     notify(updated, EVENTS.SHOP_ORDER_UPDATED);
     return staffView(updated);
+}
+
+/**
+ * The kitchen finished this order's food: a pickup is ready, a delivery is
+ * packed and waits for its rider. Only ever forward, and only an order that is
+ * still being worked on; anything else is left as it is.
+ */
+async function kitchenReady(prisma, orderId) {
+    const order = await prisma.businessOrder.findFirst({
+        where: { id: orderId, ...shopOrders() },
+        select: { ...ORDER_SELECT, businessProfile: { select: { isSuspended: true, isTesting: true } } },
+    });
+    if (!order || !workable(order)) return false;
+    const target = fulfilmentOf(order) === 'DELIVERY' ? 'PACKED' : 'READY';
+    if (!nextStagesFor(order).includes(target)) return false;
+    const now = new Date();
+    const claimed = await prisma.businessOrder.updateMany({
+        where: { id: order.id, shopStage: order.shopStage, status: order.status },
+        data: { shopStage: target, shopStageAt: now },
+    });
+    if (claimed.count) notify({ ...order, shopStage: target, shopStageAt: now }, EVENTS.SHOP_ORDER_UPDATED);
+    return claimed.count > 0;
 }
 
 /** Did the shop confirm this exact amount of this customer (services/outsidePayments)? */
@@ -657,6 +715,9 @@ async function handOver(prisma, { businessProfileId, orderId, code, collected, a
         // store rewards (an escrow order is counted when its payment is held).
         if (!order.isTestingStore) await require('./storeRewards/orderHooks').afterOrderPaid(prisma, order.id);
     }
+    // Gone with the customer: it leaves the kitchen's list too.
+    const served = await require('./businessOS/orderTicketService').followOrder(prisma, order.id, 'HANDED_OVER');
+    if (served) await require('./businessOS/kitchenRoutingService').announce(prisma, [served]);
     const fresh = await loadOwnOrder(prisma, businessProfileId, order.id);
     notify(fresh, EVENTS.SHOP_ORDER_UPDATED);
     return staffView(fresh);
@@ -735,6 +796,7 @@ module.exports = {
     deleteAddress,
     listStaffOrders,
     moveStage,
+    kitchenReady,
     handOver,
     customerOrder,
     customerOrders,

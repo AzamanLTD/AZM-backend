@@ -4,7 +4,10 @@ const {
     validateConfiguredProduct,
     configuredUnitPrice,
     normalizedSelection,
+    selectionLabel,
 } = require('./storefrontProductConfigurationService');
+const { priceConfiguredGhsLine } = require('./storefrontCheckoutLines');
+const { audit } = require('../utils/audit');
 // Who added a line; a walk-in tab (no customer) needs the staff member.
 const { lineAuthor } = require('./dineInWalkIn');
 // Every new tab line gets its own kitchen ticket in the same transaction:
@@ -15,12 +18,14 @@ const live = require('../src/sockets/liveChannels');
 const sharedBills = require('./sharedBillService');
 const { findOrderRefusalLocked, lockProductsForOrder } = require('./menuAvailabilityService');
 
-const selectionLabel = (selection) => {
-    const entries = Object.entries(selection || {});
-    if (!entries.length) return '';
-    return entries
-        .map(([group, value]) => `${group}: ${(Array.isArray(value) ? value : [value]).join(', ')}`)
-        .join(' · ');
+const NOTE_MAX = 300;
+/** What the guest asks for with a dish ("no pepper"). Trimmed; empty is none. */
+const noteOf = (value) => {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'string') throw ghsFail('INVALID_INPUT', 'The note must be text.');
+    const note = value.trim();
+    if (note.length > NOTE_MAX) throw ghsFail('NOTE_TOO_LONG', `Keep the note under ${NOTE_MAX} letters.`);
+    return note || null;
 };
 
 const lockOpenTab = async (tx, tabId) => {
@@ -79,31 +84,6 @@ const priceService = require('./businessPriceService');
 
 const ghsFail = (code, message) => Object.assign(new Error(message), { code });
 
-// Does the selection pick an option that carries a cedi price of its own
-// (priceDeltaGhs, any stored shape)? Matched by option name, so a name used
-// in two groups counts as chosen in both: the refusal errs on the safe side.
-const choosesCediOptionPrice = (product, normalized) => {
-    const priced = new Set();
-    const walk = (value) => {
-        if (Array.isArray(value)) { value.forEach(walk); return; }
-        if (!value || typeof value !== 'object') return;
-        if (Array.isArray(value.options)) value.options.forEach(walk);
-        if (Array.isArray(value.values)) value.values.forEach(walk);
-        const delta = value.priceDeltaGhs;
-        if (delta !== undefined && delta !== null && Number(delta) !== 0) {
-            const name = String(value.name ?? value.label ?? value.value ?? '').trim();
-            if (name) priced.add(name);
-        }
-        if (!Array.isArray(value.options) && !Array.isArray(value.values) && value.priceDeltaGhs === undefined) {
-            Object.values(value).filter(Array.isArray).forEach(walk); // legacy { Size: [...] }
-        }
-    };
-    walk(product.variants);
-    walk(product.modifierGroups);
-    if (priced.size === 0) return false;
-    return Object.values(normalized || {}).flat().some((name) => priced.has(String(name)));
-};
-
 async function confirmedGhsPesewas(tx, productId) {
     const resolved = await priceService.resolveEffectiveGhsPrices(tx, [productId]);
     const row = resolved.get(productId);
@@ -112,6 +92,50 @@ async function confirmedGhsPesewas(tx, productId) {
     }
     return priceService.toPesewas(row.amountExact);
 }
+
+const DISH_SELECT = { id: true, name: true, priceUsdc: true, variants: true, modifierGroups: true };
+
+// A dish as chosen, priced and written the way the same dish is for a pickup:
+// on a cedi bill the confirmed cedi price plus each option's own cedi price
+// (services/storefrontCheckoutLines). An option with a price but none in cedis
+// is refused, never converted. Answers the line's columns.
+// `asItIs`: staff who sent no choice sell the dish at its own price, as before.
+async function configuredLine(tx, { tab, product, selection, quantity, asItIs = false }) {
+    if (tab.currency === 'GHS') {
+        const unit = await confirmedGhsPesewas(tx, product.id);
+        if (asItIs) return { name: product.name, options: [], ...ghsLineData(unit, quantity) };
+        const line = priceConfiguredGhsLine(product, selection, quantity, priceService.pesewasToGhsString(unit));
+        if (line.error) throw ghsFail(line.code, line.error);
+        return {
+            name: line.name,
+            options: kitchenRouting.optionWords(line.selection),
+            unitPriceGhs: line.unitPriceGhs.toFixed(2),
+            lineTotalGhs: line.lineTotalGhs.toFixed(2),
+            unitPriceUsdc: 0,
+            lineTotalUsdc: 0,
+        };
+    }
+    // A product priced only in cedis has no USDC price: a USDC tab refuses it
+    // with a code, never prices it at 0 or by conversion.
+    if (product.priceUsdc === null || product.priceUsdc === undefined) {
+        throw ghsFail('USDC_PRICE_UNAVAILABLE', 'This item is priced in cedis only. Add it to a cedi tab.');
+    }
+    const checked = asItIs ? {} : validateConfiguredProduct(product, selection);
+    if (checked.error) throw ghsFail('INVALID_PRODUCT_OPTIONS', checked.error);
+    const chosen = asItIs ? {} : normalizedSelection(product, selection);
+    const unitPrice = asItIs ? Number(product.priceUsdc) : configuredUnitPrice(product, chosen);
+    if (!Number.isFinite(unitPrice) || unitPrice <= 0) throw new Error('Product price must be positive.');
+    const label = selectionLabel(chosen);
+    return {
+        name: String(label ? `${product.name} — ${label}` : product.name).slice(0, 200),
+        options: kitchenRouting.optionWords(chosen),
+        unitPriceUsdc: unitPrice,
+        lineTotalUsdc: unitPrice * quantity,
+    };
+}
+
+const nothingChosen = (selection) => selection === undefined || selection === null
+    || (typeof selection === 'object' && !Array.isArray(selection) && Object.keys(selection).length === 0);
 
 function customGhsPesewas(priceGhs) {
     if (typeof priceGhs !== 'string' || !/^\d+(\.\d{1,2})?$/.test(priceGhs.trim())) {
@@ -131,7 +155,8 @@ function ghsLineData(unitPesewas, quantity) {
     };
 }
 
-const addItem = async (prisma, { tabId, businessProfileId, productId, name, price, priceGhs, quantity, addedBy, io }) => {
+const addItem = async (prisma, { tabId, businessProfileId, productId, name, price, priceGhs, selection, note, quantity, addedBy, io }) => {
+    const words = noteOf(note);
     const added = await prisma.$transaction(async (tx) => {
         const tab = await lockOpenTab(tx, tabId);
         // r32 item F: a business-side mutation may only touch a tab of the
@@ -140,78 +165,42 @@ const addItem = async (prisma, { tabId, businessProfileId, productId, name, pric
         if (businessProfileId && tab.businessProfileId !== businessProfileId) {
             throw new Error('Tab not found.');
         }
-        // The availability read below stays true until the line is written: a
-        // dish being marked sold out waits for this, or is seen by it.
+        let line;
         if (productId) {
+            // The availability read below stays true until the line is written:
+            // a dish being marked sold out waits for this, or is seen by it.
             await lockProductsForOrder(tx, { businessProfileId: tab.businessProfileId, productIds: [productId], lock: 'SHARE' });
-        }
-        if (tab.currency === 'GHS') {
-            let itemName = name;
-            let unitPesewas;
-            if (productId) {
-                const product = await tx.businessProduct.findFirst({
-                    where: productWhereForTab(tab, productId),
-                    select: { id: true, name: true },
-                });
-                if (!product) throw new Error('Product is unavailable for this restaurant/location.');
-                itemName = product.name;
-                unitPesewas = await confirmedGhsPesewas(tx, product.id);
-            } else {
-                unitPesewas = customGhsPesewas(priceGhs);
-            }
-            if (!itemName) throw new Error('name is required.');
-            const item = await tx.dineInTabItem.create({
-                data: {
-                    dineInTabId: tabId,
-                    productId: productId || null,
-                    name: String(itemName).slice(0, 200),
-                    quantity,
-                    ...ghsLineData(unitPesewas, quantity),
-                    addedBy: lineAuthor(addedBy, tab),
-                },
-            });
-            emitToCustomer(io, tab, 'dine_in_item_added', { tabId, item });
-            return withKitchenTicket(tx, tab, item);
-        }
-        let itemName = name;
-        let authoritativePrice = productId ? null : Number(price);
-
-        if (productId) {
-            const product = await tx.businessProduct.findFirst({
-                where: productWhereForTab(tab, productId),
-                select: { id: true, name: true, priceUsdc: true },
-            });
+            const product = await tx.businessProduct.findFirst({ where: productWhereForTab(tab, productId), select: DISH_SELECT });
             if (!product) throw new Error('Product is unavailable for this restaurant/location.');
-            // A product priced only in cedis has no USDC price: a USDC tab
-            // refuses it with a code, never prices it at 0 or by conversion.
-            if (product.priceUsdc === null || product.priceUsdc === undefined) {
-                throw ghsFail('USDC_PRICE_UNAVAILABLE', 'This item is priced in cedis only. Add it to a cedi tab.');
-            }
-            authoritativePrice = Number(product.priceUsdc);
-            itemName = product.name;
+            line = await configuredLine(tx, { tab, product, selection, quantity, asItIs: nothingChosen(selection) });
+        } else if (tab.currency === 'GHS') {
+            const unitPesewas = customGhsPesewas(priceGhs);
+            if (!name) throw new Error('name is required.');
+            line = { name: String(name).slice(0, 200), ...ghsLineData(unitPesewas, quantity) };
+        } else {
+            const unitPrice = Number(price);
+            if (!name) throw new Error('name is required.');
+            if (!Number.isFinite(unitPrice) || unitPrice <= 0) throw new Error('price must be positive.');
+            line = { name: String(name).slice(0, 200), unitPriceUsdc: unitPrice, lineTotalUsdc: unitPrice * quantity };
         }
-        if (!itemName) throw new Error('name is required.');
-        if (!Number.isFinite(authoritativePrice) || authoritativePrice <= 0) throw new Error('price must be positive.');
-
         const item = await tx.dineInTabItem.create({
             data: {
                 dineInTabId: tabId,
                 productId: productId || null,
-                name: String(itemName).slice(0, 200),
-                unitPriceUsdc: authoritativePrice,
                 quantity,
-                lineTotalUsdc: authoritativePrice * quantity,
+                ...line,
+                ...(words ? { note: words } : {}),
                 addedBy: lineAuthor(addedBy, tab),
             },
         });
-
         emitToCustomer(io, tab, 'dine_in_item_added', { tabId, item });
         return withKitchenTicket(tx, tab, item);
     });
     return announceNewLine(prisma, added);
 };
 
-const addCustomerItem = async (prisma, { tabId, customerId, productId, selection, quantity, io }) => {
+const addCustomerItem = async (prisma, { tabId, customerId, productId, selection, note, quantity, io }) => {
+    const words = noteOf(note);
     const added = await prisma.$transaction(async (tx) => {
         const tab = await lockOpenTab(tx, tabId);
         // The host, or a guest at the host's table (shared bills). The line
@@ -228,62 +217,82 @@ const addCustomerItem = async (prisma, { tabId, customerId, productId, selection
         const refusal = await findOrderRefusalLocked(tx, { businessProfileId: tab.businessProfileId, productIds: [productId], lock: 'SHARE', refuseOutOfStock: true });
         if (refusal) throw refusal;
 
-        const product = await tx.businessProduct.findFirst({
-            where: productWhereForTab(tab, productId),
-            select: { id: true, name: true, priceUsdc: true, variants: true, modifierGroups: true },
-        });
+        const product = await tx.businessProduct.findFirst({ where: productWhereForTab(tab, productId), select: DISH_SELECT });
         if (!product) throw new Error('Product is unavailable for this restaurant/location.');
-
-        const validation = validateConfiguredProduct(product, selection);
-        if (validation.error) throw new Error(validation.error);
-        const normalized = normalizedSelection(product, selection);
-        const unitPrice = configuredUnitPrice(product, normalized);
-        const label = selectionLabel(normalized);
-        if (tab.currency === 'GHS') {
-            // Option prices on a cedi tab are not charged yet: a selection
-            // that carries a USDC or a cedi option price is refused rather
-            // than converted or ignored. Measured on the options alone, so a
-            // product priced only in cedis (priceUsdc NULL) is still served.
-            const usdcOptions = configuredUnitPrice({ ...product, priceUsdc: 0 }, normalized);
-            if (usdcOptions !== 0 || choosesCediOptionPrice(product, normalized)) {
-                throw ghsFail('GHS_OPTION_PRICE_UNAVAILABLE', 'These options change the price and are not yet priced in GHS.');
-            }
-            const unitPesewas = await confirmedGhsPesewas(tx, product.id);
-            const item = await tx.dineInTabItem.create({
-                data: {
-                    dineInTabId: tabId,
-                    productId: product.id,
-                    name: String(label ? `${product.name} — ${label}` : product.name).slice(0, 200),
-                    quantity,
-                    ...ghsLineData(unitPesewas, quantity),
-                    addedBy: customerId,
-                },
-            });
-            io?.to(`user_${tab.customerId}`).emit('dine_in_item_added', { tabId, item });
-            if (customerId !== tab.customerId) io?.to(`user_${customerId}`).emit('dine_in_item_added', { tabId, item });
-            return withKitchenTicket(tx, tab, item);
-        }
-
-        if (product.priceUsdc === null || product.priceUsdc === undefined) {
-            throw ghsFail('USDC_PRICE_UNAVAILABLE', 'This item is priced in cedis only. Add it to a cedi tab.');
-        }
-        if (!(unitPrice > 0)) throw new Error('Product price must be positive.');
+        const line = await configuredLine(tx, { tab, product, selection, quantity });
         const item = await tx.dineInTabItem.create({
-            data: {
-                dineInTabId: tabId,
-                productId: product.id,
-                name: String(label ? `${product.name} — ${label}` : product.name).slice(0, 200),
-                unitPriceUsdc: unitPrice,
-                quantity,
-                lineTotalUsdc: unitPrice * quantity,
-                addedBy: customerId,
-            },
+            data: { dineInTabId: tabId, productId: product.id, quantity, ...line, ...(words ? { note: words } : {}), addedBy: customerId },
         });
-
-        io?.to(`user_${tab.customerId}`).emit('dine_in_item_added', { tabId, item });
+        emitToCustomer(io, tab, 'dine_in_item_added', { tabId, item });
+        if (customerId !== tab.customerId) io?.to(`user_${customerId}`).emit('dine_in_item_added', { tabId, item });
         return withKitchenTicket(tx, tab, item);
     });
     return announceNewLine(prisma, added);
+};
+
+const REASON_MAX = 200;
+// The kitchen has begun, or finished: taking it off now costs the restaurant.
+const COOKING = ['PREPARING', 'READY', 'SERVED'];
+
+/**
+ * Take a wrong dish off an open bill, with the reason. Whoever serves tables
+ * may do it until the kitchen starts on the dish; from then on it takes a
+ * manager (`mayTakeCooked`). What was not served yet leaves the kitchen too.
+ * Who, what, how much and why are written in the same transaction, so a dish
+ * never leaves a bill without a record.
+ */
+const takeOffBill = async (prisma, { businessProfileId, tabId, itemId, reason, mayTakeCooked = false, actor = {} }) => {
+    const refuse = (statusCode, code, message) => Object.assign(new Error(message), { statusCode, code });
+    const why = typeof reason === 'string' ? reason.trim().slice(0, REASON_MAX) : '';
+    if (!why) throw refuse(400, 'REASON_REQUIRED', 'Say why the dish comes off the bill.');
+    const out = await prisma.$transaction(async (tx) => {
+        const [tab] = await tx.$queryRawUnsafe(
+            'SELECT "id", "status", "customerId", "currency" FROM "DineInTab" WHERE "id" = $1 AND "businessProfileId" = $2 FOR UPDATE', String(tabId || ''), businessProfileId,
+        );
+        const item = tab ? await tx.dineInTabItem.findFirst({ where: { id: String(itemId || ''), dineInTabId: tab.id } }) : null;
+        if (!item) throw refuse(404, 'LINE_NOT_FOUND', 'This dish is not on the bill.');
+        if (tab.status === 'FINALIZED') throw refuse(409, 'BILL_SENT', 'This bill was already brought to the guest, so it cannot change.');
+        if (tab.status !== 'OPEN') throw refuse(409, 'TAB_NOT_OPEN', 'This bill is no longer open.');
+        await tx.$queryRawUnsafe(
+            `SELECT ko."id" FROM "KitchenOrder" ko WHERE ko."id" IN (SELECT "kitchenOrderId" FROM "KitchenOrderItem" WHERE "dineInTabItemId" = $1) ORDER BY ko."id" FOR UPDATE`, item.id,
+        );
+        const tickets = await tx.kitchenOrder.findMany({
+            where: { items: { some: { dineInTabItemId: item.id } }, status: { not: 'CANCELLED' } },
+            select: { id: true, status: true, items: { select: { id: true, status: true, dineInTabItemId: true } } },
+        });
+        const cooking = tickets.some((t) => t.items.some((i) => i.dineInTabItemId === item.id && i.status !== 'CANCELLED'
+            && (COOKING.includes(i.status) || COOKING.includes(t.status))));
+        if (cooking && !mayTakeCooked) {
+            throw refuse(403, 'MANAGER_NEEDED', 'The kitchen has already started on this dish. Ask a manager to take it off.');
+        }
+        for (const ticket of tickets) {
+            if (ticket.status === 'SERVED') continue;
+            const mine = ticket.items.filter((i) => i.dineInTabItemId === item.id && !['CANCELLED', 'SERVED'].includes(i.status)).map((i) => i.id);
+            await tx.kitchenOrderItem.updateMany({ where: { id: { in: mine } }, data: { status: 'CANCELLED' } });
+            const rest = ticket.items.filter((i) => !mine.includes(i.id) && i.status !== 'CANCELLED');
+            if (!rest.length) await tx.kitchenOrder.update({ where: { id: ticket.id }, data: { status: 'CANCELLED' } });
+            else if (['NEW', 'PREPARING'].includes(ticket.status) && rest.every((i) => ['READY', 'SERVED'].includes(i.status))) {
+                await tx.kitchenOrder.update({ where: { id: ticket.id }, data: { status: 'READY', readyAt: new Date() } });
+            }
+        }
+        await tx.dineInTabItem.delete({ where: { id: item.id } });
+        await audit(tx, {
+            actorId: actor.id ?? null,
+            actorName: actor.name ?? null,
+            action: 'BILL_DISH_REMOVED',
+            targetType: 'DINE_IN_TAB',
+            targetId: tab.id,
+            metadata: {
+                businessProfileId, dish: item.name, quantity: item.quantity, reason: why, cookingStarted: cooking,
+                amountGhs: tab.currency === 'GHS' && item.lineTotalGhs != null ? priceService.pesewasToGhsString(priceService.toPesewas(item.lineTotalGhs)) : null,
+            },
+            ipAddress: actor.ip ?? null,
+        }, { throwOnError: true });
+        return { removed: { id: item.id, name: item.name, quantity: item.quantity, reason: why }, ticketIds: tickets.map((t) => t.id) };
+    });
+    if (out.ticketIds.length) await kitchenRouting.announce(prisma, out.ticketIds);
+    await kitchenRouting.emitTabPicture(prisma, tabId);
+    return out.removed;
 };
 
 const removeItem = async (prisma, { tabId, itemId }) => {
@@ -310,6 +319,7 @@ module.exports = {
     addItem,
     addCustomerItem,
     removeItem,
+    takeOffBill,
     // The room bill (services/stayFolioService) prices its postings the same way.
     confirmedGhsPesewas,
     customGhsPesewas,

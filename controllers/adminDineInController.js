@@ -7,10 +7,11 @@ function numeric(value) {
     return Number(value || 0);
 }
 
-// Known dine-in tab lifecycle states: OPEN -> FINALIZED -> CLOSED (CANCELLED
-// is terminal). Included with zero defaults so the admin projection always
+// Known dine-in tab lifecycle states: OPEN -> FINALIZED -> CLOSED (paid in
+// Azaman) or PAID (in cash or directly to the business). CANCELLED is terminal. Included with zero defaults so the admin projection always
 // exposes the full lifecycle shape, not only states that currently exist.
-const KNOWN_STATUSES = ['OPEN', 'FINALIZED', 'CLOSED', 'CANCELLED'];
+const KNOWN_STATUSES = ['OPEN', 'FINALIZED', 'CLOSED', 'PAID', 'CANCELLED'];
+const PAID_STATUSES = { in: ['CLOSED', 'PAID'] };
 
 /**
  * Admin dine-in lifecycle projection. The backend is the sole authority for
@@ -30,10 +31,10 @@ exports.getDineInOverview = async (req, res) => {
             // Tabs at Azaman's own testing businesses are not platform activity.
             prisma.dineInTab.groupBy({ by: ['status'], where: { ...OF_REAL_BUSINESS }, _count: { _all: true } }),
             prisma.dineInTab.aggregate({
-                where: { status: 'CLOSED', closedAt: { gte: since24h }, ...OF_REAL_BUSINESS },
+                where: { status: PAID_STATUSES, closedAt: { gte: since24h }, ...OF_REAL_BUSINESS },
                 _sum: { grandTotalUsdc: true, tipUsdc: true },
             }),
-            prisma.dineInTab.count({ where: { status: 'CLOSED', closedAt: { gte: sinceToday }, ...OF_REAL_BUSINESS } }),
+            prisma.dineInTab.count({ where: { status: PAID_STATUSES, closedAt: { gte: sinceToday }, ...OF_REAL_BUSINESS } }),
             prisma.dineInTab.findMany({
                 where: { ...OF_REAL_BUSINESS },
                 orderBy: { openedAt: 'desc' },

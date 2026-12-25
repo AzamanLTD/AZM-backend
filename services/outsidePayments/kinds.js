@@ -33,6 +33,7 @@ const transit = require('../transitReservationService');
 const invoices = require('../invoiceOutsidePaymentService');
 const { addIncome } = require('./income');
 const { billNumberOf } = require('../billNumber');
+const { tableLeft } = require('../tableState');
 
 const money = (value) => (value == null ? null : new Prisma.Decimal(value).toFixed(2));
 const positive = (value) => (value != null && new Prisma.Decimal(value).gt(0) ? money(value) : null);
@@ -139,6 +140,7 @@ const TABLE = {
             },
         });
         if (closed.count !== 1) throw changedElsewhere();
+        await tableLeft(tx, tab.tableId, now);
         if (tab.invoice?.status === 'SENT') {
             await tx.businessInvoice.updateMany({
                 where: { id: tab.invoice.id, status: 'SENT', payTxHash: null },

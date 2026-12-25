@@ -4,6 +4,7 @@
 const invoiceService = require('../businessInvoiceService');
 const sharedBills = require('../sharedBillService');
 const { refuseSecondPayment } = require('../outsidePayments/record');
+const { tableLeft, tableTaken } = require('../tableState');
 const { Prisma } = require('@prisma/client');
 const {
     validateConfiguredProduct,
@@ -128,6 +129,7 @@ class DineInService {
                     if (isWalkIn && !walkInLabel) {
                         throw walkInFail('WALK_IN_LABEL_REQUIRED', 'A walk-in tab needs a guest name, or a table that has a label.');
                     }
+                    await tableTaken(tx, tableId);
                     return tx.dineInTab.create({
                         data: {
                             businessProfileId,
@@ -144,14 +146,14 @@ class DineInService {
                 this._emitToCustomer(tab.customerId, 'dine_in_tab_opened', { tabId: tab.id, businessProfileId, locationId: locationId || null, tableId: tableId || null });
                 return tab;
             } catch (error) {
-                // One tab per table until the table is cleared is a database
-                // rule (DineInTab_active_tab_per_table_key counts every tab
-                // that is not CLOSED, so a paid tab still holds its table until
-                // staff set the table back to OPEN). Say so plainly instead of
-                // passing Prisma's unique-constraint text to the waiter.
+                // One tab per table is a database rule
+                // (DineInTab_active_tab_per_table_key counts every tab that is
+                // not over, services/tableState.js; a paid one is). Say so
+                // plainly instead of passing Prisma's unique-constraint text to
+                // the waiter.
                 if (error?.code === 'P2002' && tableId) {
                     throw walkInFail('TABLE_NOT_CLEARED',
-                        'This table still has a tab that has not been cleared. Clear the table before opening another tab on it.');
+                        'This table still has an open bill. Take its payment before you seat somebody else.');
                 }
                 if (!isSerializableConflict(error) || attempt === SERIALIZABLE_RETRY_LIMIT - 1) throw error;
                 await waitForSerializableRetry(attempt);
@@ -444,6 +446,7 @@ class DineInService {
                 data: { status: 'CLOSED', closedAt: new Date(), ...closedData, paymentMethod: 'AZAMAN_BALANCE' },
             });
             if (closedUpdate.count !== 1) throw new Error('Tab could not be closed after payment; transaction rolled back.');
+            await tableLeft(tx, tab.tableId);
             const closed = await tx.dineInTab.findUnique({ where: { id: tabId }, include: { items: true, invoice: true } });
             return { closed, payment };
         });
@@ -485,7 +488,9 @@ class DineInService {
         if (tab.customerId !== customerId) throw new Error('Not authorized.');
         if (tab.status !== 'FINALIZED') throw new Error('Tab must be FINALIZED before confirmation.');
         await sharedBills.assertNoSharedPayments(this.prisma, tabId);
-        return this.prisma.dineInTab.update({ where: { id: tabId }, data: { status: 'CLOSED', closedAt: new Date() }, include: { items: true } });
+        const closed = await this.prisma.dineInTab.update({ where: { id: tabId }, data: { status: 'CLOSED', closedAt: new Date() }, include: { items: true } });
+        await tableLeft(this.prisma, tab.tableId);
+        return closed;
     }
 
     async cancelTab(tabId, expectedBusinessProfileId = null) {

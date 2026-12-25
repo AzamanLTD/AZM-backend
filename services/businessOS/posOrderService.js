@@ -8,6 +8,9 @@ const priceService = require('../businessPriceService');
 const { readOrderAmount, readOrderLineAmount } = require('../../src/lib/businessOrderCurrency');
 const saleTax = require('./saleTax');
 const { newBillNumber } = require('../billNumber');
+const { priceConfiguredGhsLine } = require('../storefrontCheckoutLines');
+const kitchen = require('./kitchenRoutingService');
+const orderTickets = require('./orderTicketService');
 const { TILL_ORDER_REF_PREFIX, tillOrdersOnly } = require('../../src/lib/tillOrder');
 
 // =============================================================================
@@ -52,8 +55,15 @@ const { TILL_ORDER_REF_PREFIX, tillOrdersOnly } = require('../../src/lib/tillOrd
 //   • A tip (POS_TIP_UNSUPPORTED). BusinessOrder has no tip column, so a tip
 //     could only be folded into the sale total and booked as the merchant's
 //     sales income, which is not what a tip is.
-//   • A line that selects a variant or add-on (GHS_OPTION_PRICE_UNAVAILABLE).
-//     Option price deltas are USDC numbers with no confirmed cedi counterpart.
+//   • A choice the merchant has not priced in cedis (GHS_OPTION_PRICE_UNAVAILABLE).
+//     A size or an extra with its own cedi price is sold at the dish's price
+//     plus that, the same sum as on the storefront
+//     (services/storefrontCheckoutLines.priceConfiguredGhsLine). Choices are
+//     named by their group: `selection` (or `variants`): { Size: 'Large' }.
+//
+// A sale of food makes its kitchen ticket in the same transaction
+// (services/businessOS/orderTicketService): one sale, one ticket, also when
+// the till asks again.
 //
 // The contract is a CODE gate and not an environment flag. It is deliberately
 // TWO conditions — `enabled` alone cannot open the till, because a contract
@@ -155,12 +165,11 @@ class PosGhsPriceUnavailableError extends PosOrderError {
     }
 }
 
-/** A line selects a variant or add-on, which has no confirmed cedi price. */
+/** A line picks a choice with no cedi price, or names it in a way nobody can price. */
 class PosOptionPriceUnavailableError extends PosOrderError {
-    constructor(productIds) {
+    constructor(productIds, message) {
         super(
-            'Variants and add-ons are not yet priced in GHS, so a till line cannot select them. '
-            + 'Sell the item without options. Nothing was recorded.',
+            `${message || 'These choices have no price in cedis yet.'} Set one, or sell the item without it. Nothing was recorded.`,
             POS_OPTION_PRICE_UNAVAILABLE_CODE,
             422,
             { currency: 'GHS', productIds },
@@ -270,16 +279,31 @@ const parsePosMoney = (value, field) => {
 const GHS_DP = 2;
 const toPesewaExact = (dec) => new Prisma.Decimal(dec).toDecimalPlaces(GHS_DP, Prisma.Decimal.ROUND_HALF_UP);
 
-// A till line is a product and a quantity. A line that names a variant or an
-// add-on asks for a price the catalogue cannot state in cedis yet.
-const OPTION_FIELDS = Object.freeze(['variant', 'variants', 'selection', 'modifiers', 'modifierGroups', 'options', 'addOns']);
+// A till line is a product, a quantity, and what was chosen for it by group
+// (`selection` or `variants`). The other fields name a choice without its
+// group, which nobody can price: they are refused, never dropped.
+const LOOSE_OPTION_FIELDS = Object.freeze(['variant', 'modifiers', 'modifierGroups', 'options', 'addOns']);
+const LINE_NOTE_MAX = 300;
 const carriesSelection = (value) => {
     if (value === null || value === undefined || value === '' || value === false) return false;
     if (Array.isArray(value)) return value.length > 0;
     if (typeof value === 'object') return Object.keys(value).length > 0;
     return true;
 };
-const selectsOptions = (item) => OPTION_FIELDS.some((field) => carriesSelection(item[field]));
+const isPlain = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const namesLooseOptions = (item) => LOOSE_OPTION_FIELDS.some((field) => carriesSelection(item[field]))
+    || ['selection', 'variants'].some((field) => carriesSelection(item[field]) && !isPlain(item[field]));
+// What was chosen, with the groups in one order so a retry reads the same.
+const selectionOf = (item) => {
+    const chosen = [item.selection, item.variants].find((value) => isPlain(value) && Object.keys(value).length > 0);
+    return chosen ? Object.fromEntries(Object.entries(chosen).sort(([a], [b]) => (a < b ? -1 : 1))) : null;
+};
+const lineNoteOf = (item) => {
+    const note = item.note ?? item.notes;
+    if (note === null || note === undefined || note === '') return null;
+    if (typeof note !== 'string' || note.trim().length > LINE_NOTE_MAX) throw posValidation(`A note on a dish is at most ${LINE_NOTE_MAX} characters.`);
+    return note.trim() || null;
+};
 
 // The cedi line columns are created by the release overlay, not by this code.
 // Once seen they are never looked for again: a release only adds them.
@@ -338,8 +362,14 @@ function buildIdempotencyFingerprint({ businessProfileId, actorId, normalizedIte
         businessProfileId: String(businessProfileId),
         actorId: Number(actorId),
         items: [...normalizedItems]
-            .map(({ productId, quantity }) => ({ productId: String(productId), quantity: Number(quantity) }))
-            .sort((a, b) => a.productId.localeCompare(b.productId) || a.quantity - b.quantity),
+            // A line without choices or a note reads as it always did, so an
+            // older sale still replays.
+            .map(({ productId, quantity, selection, note }) => ({
+                productId: String(productId), quantity: Number(quantity),
+                ...(selection ? { selection } : {}), ...(note ? { note } : {}),
+            }))
+            .sort((a, b) => a.productId.localeCompare(b.productId) || a.quantity - b.quantity
+                || JSON.stringify(a).localeCompare(JSON.stringify(b))),
         paymentMethod,
         cash: toFixed8(cash),
         requestedAzm: toFixed8(requestedAzm),
@@ -351,6 +381,8 @@ function buildIdempotencyFingerprint({ businessProfileId, actorId, normalizedIte
     };
     return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }
+
+const ticketAnswer = ({ id, ticketNumber, status }) => ({ id, ticketNumber, status });
 
 class PosOrderService {
     constructor(prisma) { this.prisma = prisma; }
@@ -381,7 +413,14 @@ class PosOrderService {
         const pm = String(paymentMethod || 'CASH').toUpperCase();
         if (!['CASH', 'AZM', 'SPLIT'].includes(pm)) throw posValidation(`Invalid payment method: ${pm}`);
         if (items.some((item) => !item || typeof item !== 'object')) throw posValidation('Each item requires a valid productId and integer quantity from 1 to 50.');
-        const normalizedItems = items.map((item) => ({ productId: item.productId, quantity: Number(item.qty ?? item.quantity ?? 1) }));
+        const normalizedItems = items.map((item) => {
+            const selection = selectionOf(item);
+            const note = lineNoteOf(item);
+            return {
+                productId: item.productId, quantity: Number(item.qty ?? item.quantity ?? 1),
+                ...(selection ? { selection } : {}), ...(note ? { note } : {}),
+            };
+        });
         for (const item of normalizedItems) {
             if (!item.productId || !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 50) throw posValidation('Each item requires a valid productId and integer quantity from 1 to 50.');
         }
@@ -435,8 +474,11 @@ class PosOrderService {
         // (4) WHAT A NEW CEDI CASH SALE CANNOT CARRY. Each is refused outright
         // rather than dropped from the sale without the cashier knowing.
         if (!tip.isZero()) throw new PosTipUnsupportedError();
-        const optioned = items.filter(selectsOptions);
-        if (optioned.length > 0) throw new PosOptionPriceUnavailableError([...new Set(optioned.map((item) => String(item.productId)))]);
+        const loose = items.filter(namesLooseOptions);
+        if (loose.length > 0) {
+            throw new PosOptionPriceUnavailableError([...new Set(loose.map((item) => String(item.productId)))],
+                'Say which group each choice belongs to, for example Size: Large.');
+        }
         // Sub-pesewa cash does not exist in a drawer. Postgres would round it to
         // the column scale silently, so it is refused here, where it is still exact.
         if (cash.decimalPlaces() > GHS_DP) throw posValidation('cashGiven must be a cedi amount with at most 2 decimal places.');
@@ -453,6 +495,10 @@ class PosOrderService {
         const currency = POS_SETTLEMENT_CONTRACT.orderCurrency;
         // The prefix is what marks a till sale everywhere else (src/lib/tillOrder.js).
         const orderRef = await newBillNumber((ref) => this.prisma.businessOrder.findUnique({ where: { orderRef: ref } }), { prefix: TILL_ORDER_REF_PREFIX });
+        // Counted outside the sale: two tills would otherwise refuse each other
+        // over a number that is only a label.
+        const ticketNumber = typeof this.prisma.kitchenOrder?.count === 'function'
+            ? await kitchen.nextTicketNumber(this.prisma, businessProfileId, locationId) : null;
         for (let attempt = 0; attempt < SERIALIZABLE_RETRY_LIMIT; attempt += 1) {
             try {
                 const result = await this.prisma.$transaction(async (tx) => {
@@ -504,7 +550,13 @@ class PosOrderService {
                         orderId: order.id, productId: item.productId, name: item.name, quantity: item.quantity,
                         unitPrice: null, lineTotal: null,
                         unitPriceGhs: item.unitPriceGhs, lineTotalGhs: item.lineTotalGhs,
+                        ...(item.note ? { notes: item.note } : {}),
                     })) });
+                    const food = computed.items.filter((item) => item.food);
+                    const ticket = food.length ? await orderTickets.writeTicket(tx, {
+                        businessProfileId, orderId: order.id, lines: food, locationId: locationId || null, ticketNumber,
+                        tableNumber: tableId ? (await tx.businessTable.findUnique({ where: { id: tableId }, select: { label: true } }))?.label : null,
+                    }) : null;
                     // The financial record commits WITH the order or not at all.
                     // Native GHS income carries NO USDC amount: `amount` stays
                     // NULL and the cedi figure goes to its own column
@@ -527,10 +579,11 @@ class PosOrderService {
                             ...(idempotencyFingerprint ? { posIdempotencyFingerprint: idempotencyFingerprint } : {}),
                         },
                     } });
-                    return { order, duplicate: false, lines: computed.items, taxLines: taxResult.lines, computedSubtotal: computed.subtotal, computedTax, computedGrand, change: cashChange };
+                    return { order, ticket, duplicate: false, lines: computed.items, taxLines: taxResult.lines, computedSubtotal: computed.subtotal, computedTax, computedGrand, change: cashChange };
                 }, { isolationLevel: 'Serializable' });
                 logger.info({ businessProfileId, actorId, orderId: result.order.id, duplicate: result.duplicate }, '[POS] order settled atomically');
                 if (result.duplicate) return this._replayResult(result.order);
+                if (result.ticket) await kitchen.announce(this.prisma, [], { created: [result.ticket.id] });
                 // Wire serialization ONLY at the response boundary: the internal
                 // authority stays Decimal end-to-end, and every money value
                 // leaves as an exact decimal string in `currency`.
@@ -545,9 +598,11 @@ class PosOrderService {
                     // Every default preset, applied or not: one that was not
                     // applied says why, so no tax is left out silently.
                     taxLines: saleTax.taxLinesForResponse(result.taxLines, currency),
+                    ...(result.ticket ? { kitchenTicket: ticketAnswer(result.ticket) } : {}),
                     lines: result.lines.map((line) => ({
                         productId: line.productId,
                         name: line.name,
+                        ...(line.note ? { note: line.note } : {}),
                         quantity: line.quantity,
                         unitPrice: line.unitPriceGhs.toFixed(GHS_DP),
                         lineTotal: line.lineTotalGhs.toFixed(GHS_DP),
@@ -597,9 +652,14 @@ class PosOrderService {
             });
             lines = items.map((item) => {
                 const line = readOrderLineAmount(order, item);
-                return { productId: item.productId, name: item.name, quantity: item.quantity, unitPrice: line.unitPrice, lineTotal: line.lineTotal };
+                return {
+                    productId: item.productId, name: item.name, ...(item.notes ? { note: item.notes } : {}),
+                    quantity: item.quantity, unitPrice: line.unitPrice, lineTotal: line.lineTotal,
+                };
             });
         }
+        const ticket = client.kitchenOrder?.findUnique
+            ? await client.kitchenOrder.findUnique({ where: { businessOrderId: order.id }, select: { id: true, ticketNumber: true, status: true } }) : null;
         return {
             order,
             duplicate: true,
@@ -611,6 +671,7 @@ class PosOrderService {
             change: exact(order.cashChange ?? 0),
             // As recorded with the sale; null for a sale that recorded none.
             taxLines: saleTax.taxLinesFromLedger(recorded, money.currency),
+            ...(ticket ? { kitchenTicket: ticketAnswer(ticket) } : {}),
             lines,
         };
     }
@@ -712,7 +773,7 @@ class PosOrderService {
             const where = { id: item.productId, businessProfileId, isActive: true, isAvailable: true };
             if (locationId) where.OR = [{ locationId: null }, { locationId }];
             else where.locationId = null;
-            const product = await tx.businessProduct.findFirst({ where, select: { id: true, name: true, stockQty: true } });
+            const product = await tx.businessProduct.findFirst({ where, select: { id: true, ...orderTickets.FOOD_SELECT, stockQty: true, variants: true, modifierGroups: true } });
             if (!product) {
                 throw posValidation(locationId ? `Invalid, unavailable, or out-of-location product: ${item.productId}` : `Invalid or unavailable global product: ${item.productId}`);
             }
@@ -738,9 +799,20 @@ class PosOrderService {
                 unpriced.set(product.id, { productId: product.id, name: product.name });
                 continue;
             }
-            const lineTotal = unit.times(item.quantity);
-            subtotal = subtotal.plus(lineTotal);
-            priced.push({ ...item, name: product.name, unitPriceGhs: unit, lineTotalGhs: lineTotal, trackedStockQty: product.stockQty });
+            // With nothing chosen the dish is sold at its own price, as before.
+            const line = item.selection
+                ? priceConfiguredGhsLine(product, item.selection, item.quantity, unit)
+                : { name: product.name, unitPriceGhs: unit, lineTotalGhs: unit.times(item.quantity) };
+            if (line.error) {
+                if (line.code === POS_OPTION_PRICE_UNAVAILABLE_CODE) throw new PosOptionPriceUnavailableError([product.id], line.error);
+                throw posValidation(line.error);
+            }
+            subtotal = subtotal.plus(line.lineTotalGhs);
+            priced.push({
+                ...item, name: line.name, unitPriceGhs: line.unitPriceGhs, lineTotalGhs: line.lineTotalGhs, trackedStockQty: product.stockQty,
+                dish: product.name, options: kitchen.optionWords(line.selection),
+                food: orderTickets.isFood(product), station: product.catalogSection?.station || null, locationId: product.locationId || null,
+            });
         }
         if (unpriced.size > 0) throw new PosGhsPriceUnavailableError([...unpriced.values()]);
         return { currency: 'GHS', subtotal, items: priced };

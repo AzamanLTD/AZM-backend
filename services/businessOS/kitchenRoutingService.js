@@ -114,6 +114,11 @@ async function holdMap(db, businessProfileId, lock = '') {
     };
 }
 
+/** Is a ticket of this branch to wait now? Holds the switch to the end of the transaction. */
+async function isOnHold(tx, businessProfileId, locationId) {
+    return isHeldFor(await holdMap(tx, businessProfileId, 'FOR SHARE'), locationId);
+}
+
 const isHeldFor = (holds, locationId) => holds.businessWide || (locationId != null && holds.branches.includes(locationId));
 
 async function userName(db, userId) {
@@ -134,7 +139,7 @@ async function getSettings(db, businessProfileId, { locationId } = {}) {
     const scope = { businessProfileId };
     if (locationId) scope.locationId = locationId;
     const [queuedCount, pendingCount, sections] = await Promise.all([
-        db.kitchenOrder.count({ where: { ...scope, status: 'HELD' } }),
+        db.kitchenOrder.count({ where: { ...scope, status: 'HELD', courseHeldAt: null } }),
         db.kitchenOrder.count({ where: { ...scope, status: 'PENDING' } }),
         db.catalogSection.findMany({ where: { businessProfileId, station: { not: null } }, select: { station: true } }),
     ]);
@@ -296,15 +301,35 @@ function announceWithdrawn(businessProfileId, locationId, ids) {
     }
 }
 
+// ── What the cook reads ──────────────────────────────────────────────────────
+
+/** A chosen { Size: 'Large', Sauce: ['Pepper'] } as ["Size: Large", "Sauce: Pepper"]. */
+const optionWords = (selection) => (selection && typeof selection === 'object' && !Array.isArray(selection)
+    ? Object.entries(selection).map(([group, value]) => `${group}: ${(Array.isArray(value) ? value : [value]).join(', ')}`)
+    : []);
+
+/**
+ * One line of a ticket: the dish by its own name, and each choice as an entry
+ * of its own. A bill keeps both in one name ("Suya — Size: Large"); `dish` is
+ * the product's name, and `options` what was chosen, read from the name when
+ * the line did not keep it. A note on the dish comes last.
+ */
+function kitchenWords({ name, dish, options, note }) {
+    const full = String(name || '');
+    const chosen = dish && full.startsWith(`${dish} — `) ? full.slice(dish.length + 3) : '';
+    const words = (options || []).length ? options : (chosen ? chosen.split(' · ') : []);
+    const said = note == null ? '' : String(note).trim();
+    return { name: chosen ? dish : full, modifiers: [...words, ...(said ? [`Note: ${said}`] : [])] };
+}
+
 // ── A tab line's own ticket ──────────────────────────────────────────────────
 
-async function stationFor(tx, productId) {
-    if (!productId) return DEFAULT_STATION;
-    const product = await tx.businessProduct.findUnique({
+async function dishFor(tx, productId) {
+    const product = productId ? await tx.businessProduct.findUnique({
         where: { id: productId },
-        select: { catalogSection: { select: { station: true } } },
-    });
-    return product?.catalogSection?.station || DEFAULT_STATION;
+        select: { name: true, catalogSection: { select: { station: true } } },
+    }) : null;
+    return { dish: product?.name || null, station: product?.catalogSection?.station || DEFAULT_STATION };
 }
 
 async function nextTicketNumber(tx, businessProfileId, locationId) {
@@ -336,14 +361,15 @@ async function tableLabel(tx, tableId) {
 
 // Called inside the transaction that added `item` to `tab` (the tab row is
 // locked). Creates the line's ticket: PENDING (CONFIRM), HELD (AUTO, kitchen on
-// hold) or NEW (AUTO). Returns the ticket id.
+// hold) or NEW (AUTO). It carries what was chosen and the note of the line.
+// Returns the ticket id.
 async function ticketForTabLine(tx, { tab, item }) {
     const rows = await controlRows(tx, tab.businessProfileId, tab.locationId, 'FOR SHARE');
     const controls = effectiveControls(rows, tab.locationId);
     let status;
     if (controls.kitchenRouting === ROUTING.CONFIRM) status = 'PENDING';
     else status = controls.holdActive ? 'HELD' : 'NEW';
-    const station = await stationFor(tx, item.productId);
+    const { dish, station } = await dishFor(tx, item.productId);
     const ticket = await tx.kitchenOrder.create({
         data: {
             businessProfileId: tab.businessProfileId,
@@ -354,14 +380,14 @@ async function ticketForTabLine(tx, { tab, item }) {
             station,
             status,
             allergyAlerts: [],
+            specialInstructions: item.note || null,
             items: {
                 create: [{
                     productId: item.productId || null,
                     dineInTabItemId: item.id,
-                    name: item.name,
+                    ...kitchenWords({ name: item.name, dish, options: item.options }),
                     quantity: item.quantity,
                     station,
-                    modifiers: [],
                     status,
                 }],
             },
@@ -382,6 +408,61 @@ const syncItems = async (tx, ticketIds, fromStatus) => {
         ticketIds,
     );
 };
+
+// ── A later course ───────────────────────────────────────────────────────────
+
+// The ticket of one dish on an open bill, locked after its bill. A dish added
+// to a bill always has its own; one an older release put on a ticket with
+// others cannot be held by itself.
+async function lineTicket(tx, businessProfileId, tabId, lineId) {
+    const [tab] = await tx.$queryRawUnsafe(
+        'SELECT "id" FROM "DineInTab" WHERE "id" = $1 AND "businessProfileId" = $2 FOR UPDATE', String(tabId || ''), businessProfileId,
+    );
+    const ticket = tab && await tx.kitchenOrder.findFirst({
+        where: { dineInTabId: tab.id, status: { not: 'CANCELLED' }, items: { some: { dineInTabItemId: String(lineId || ''), status: { not: 'CANCELLED' } } } },
+        select: { id: true, status: true, locationId: true, courseHeldAt: true, items: { select: { dineInTabItemId: true } } },
+        orderBy: { createdAt: 'desc' },
+    });
+    if (!ticket) throw fail('LINE_NOT_FOUND', 'This dish is not with the kitchen.', 404);
+    if (ticket.items.some((i) => i.dineInTabItemId !== lineId)) throw fail('SHARED_TICKET', 'This dish went to the kitchen together with others.', 409);
+    return ticket;
+}
+
+async function moveCourse(tx, businessProfileId, ticket, { from, status, courseHeldAt, actorId }) {
+    const moved = await tx.kitchenOrder.updateMany({
+        where: { id: ticket.id, businessProfileId, status: { in: from } },
+        data: {
+            status, courseHeldAt,
+            // Fired by a waiter is confirmed by a waiter.
+            ...(courseHeldAt ? {} : { confirmedAt: new Date(), confirmedById: actorId ?? null, sentAt: new Date() }),
+        },
+    });
+    if (!moved.count) throw fail('COOKING', 'The kitchen has already started on this dish.', 409);
+    await tx.kitchenOrderItem.updateMany({ where: { kitchenOrderId: ticket.id, status: { in: from } }, data: { status } });
+}
+
+/** Keep one dish back until the waiter fires it. Not once it is being cooked. */
+async function holdCourse(prisma, businessProfileId, { tabId, lineId, actorId }) {
+    const id = await prisma.$transaction(async (tx) => {
+        const ticket = await lineTicket(tx, businessProfileId, tabId, lineId);
+        if (ticket.status === 'HELD' && ticket.courseHeldAt) return ticket.id;
+        await moveCourse(tx, businessProfileId, ticket, { from: ['PENDING', 'HELD', 'NEW'], status: 'HELD', courseHeldAt: new Date(), actorId });
+        return ticket.id;
+    });
+    await announce(prisma, [id]);
+}
+
+/** The table is ready for it. A kitchen on hold still queues it. Firing twice changes nothing. */
+async function fireCourse(prisma, businessProfileId, { tabId, lineId, actorId }) {
+    const id = await prisma.$transaction(async (tx) => {
+        const ticket = await lineTicket(tx, businessProfileId, tabId, lineId);
+        if (ticket.status !== 'HELD' || !ticket.courseHeldAt) return ticket.id;
+        const status = (await isOnHold(tx, businessProfileId, ticket.locationId)) ? 'HELD' : 'NEW';
+        await moveCourse(tx, businessProfileId, ticket, { from: ['HELD'], status, courseHeldAt: null, actorId });
+        return ticket.id;
+    });
+    await announce(prisma, [id]);
+}
 
 // PENDING -> NEW, or HELD when the kitchen (or that branch) is on hold.
 async function confirm(prisma, businessProfileId, { orderIds, dineInTabId, actorId }) {
@@ -431,7 +512,7 @@ async function release(prisma, businessProfileId, { orderIds, locationId, actorI
         let rows;
         if (named) {
             rows = await tx.$queryRawUnsafe(
-                `UPDATE "KitchenOrder" SET "status" = 'NEW', "releasedAt" = NOW(), "releasedById" = $3, "sentAt" = NOW(), "updatedAt" = NOW()
+                `UPDATE "KitchenOrder" SET "status" = 'NEW', "courseHeldAt" = NULL, "releasedAt" = NOW(), "releasedById" = $3, "sentAt" = NOW(), "updatedAt" = NOW()
                   WHERE "id" = ANY($1::text[]) AND "businessProfileId" = $2 AND "status" = 'HELD'
                   RETURNING "id"`,
                 orderIds, businessProfileId, actorId ?? null,
@@ -441,7 +522,7 @@ async function release(prisma, businessProfileId, { orderIds, locationId, actorI
             const stillHeld = locationId ? [] : holds.branches;
             rows = await tx.$queryRawUnsafe(
                 `UPDATE "KitchenOrder" SET "status" = 'NEW', "releasedAt" = NOW(), "releasedById" = $2, "sentAt" = NOW(), "updatedAt" = NOW()
-                  WHERE "businessProfileId" = $1 AND "status" = 'HELD'
+                  WHERE "businessProfileId" = $1 AND "status" = 'HELD' AND "courseHeldAt" IS NULL
                     AND ($3::text IS NULL OR "locationId" = $3)
                     AND ("locationId" IS NULL OR NOT ("locationId" = ANY($4::text[])))
                   RETURNING "id"`,
@@ -592,6 +673,9 @@ async function markItemOut(prisma, businessProfileId, orderId, itemId) {
         }
         return { product, removedTabItemId: removed ? item.dineInTabItemId : null };
     });
+    // The last dish it waited for is out: what is left is ready.
+    const after = await prisma.kitchenOrder.findUnique({ where: { id: orderId }, select: { status: true, businessOrderId: true } });
+    if (after?.businessOrderId && after.status === 'READY') await require('../shopFulfilmentService').kitchenReady(prisma, after.businessOrderId);
     if (outcome.product) {
         await live.emitKitchenEverywhere(prisma, businessProfileId, live.EVENTS.MENU_ITEM_AVAILABILITY, {
             businessProfileId, productId: outcome.product.id, isAvailable: false,
@@ -617,10 +701,16 @@ module.exports = {
     decline,
     markItemOut,
     ticketForTabLine,
+    kitchenWords,
+    optionWords,
+    nextTicketNumber,
+    isOnHold,
     lineKitchenStates,
     emitTabPicture,
     announce,
     announceWithdrawn,
     loadTickets,
+    holdCourse,
+    fireCourse,
     _internal: { effectiveControls, isHeldFor },
 };
