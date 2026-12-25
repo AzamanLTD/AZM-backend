@@ -75,12 +75,17 @@ run('payments to check (PostgreSQL)', () => {
             currency: 'GHS', amountGhs: '45.00', paymentMode: 'DIRECT', fulfilment: 'PICKUP',
         },
     });
-    const stay = (over = {}) => db.reservation.create({
-        data: {
-            reservationRef: `RES-${n()}`, businessProfileId: biz.id, customerId: ama.id, startDatetime: new Date(Date.now() + 48 * HOUR),
-            endDatetime: new Date(Date.now() + 72 * HOUR), amountUsdc: 0, currency: 'GHS', amountGhs: '450.00', status: 'PENDING', ...over,
-        },
-    });
+    // The database refuses two stays of one hotel at the same time, so every stay here has a night of its own.
+    let night = 1;
+    const stay = (over = {}) => {
+        night += 1;
+        return db.reservation.create({
+            data: {
+                reservationRef: `RES-${n()}`, businessProfileId: biz.id, customerId: ama.id, startDatetime: new Date(Date.now() + night * 24 * HOUR),
+                endDatetime: new Date(Date.now() + (night + 1) * 24 * HOUR - 60000), amountUsdc: 0, currency: 'GHS', amountGhs: '450.00', status: 'PENDING', ...over,
+            },
+        });
+    };
     const FUFU = () => [['Fufu', '45.00', ama.id]];
     const tab = (over = {}, lines = FUFU()) => db.dineInTab.create({
         data: {
