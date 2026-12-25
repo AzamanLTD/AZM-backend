@@ -42,7 +42,7 @@ CREATE UNIQUE INDEX "OutsidePaymentRefund_paymentId_number_key" ON "OutsidePayme
 CREATE INDEX "OutsidePaymentRefund_business_sentAt_idx" ON "OutsidePaymentRefund"("business", "sentAt");
 
 -- Money a business confirmed can go back too, not only money that came too late.
-ALTER TABLE "OutsidePayment" DROP CONSTRAINT "OutsidePayment_refund_check";
+ALTER TABLE "OutsidePayment" DROP CONSTRAINT IF EXISTS "OutsidePayment_refund_check";
 ALTER TABLE "OutsidePayment" ADD CONSTRAINT "OutsidePayment_refund_check" CHECK (
   ("status" <> 'REFUND' OR "refundState" IS NOT NULL)
   AND ("refundState" IS NULL OR ("status" IN ('CONFIRMED','REFUND') AND "refundState" IN ('OWED','SENT','RECEIVED') AND "refundAmount" > 0 AND "refundOwedAt" IS NOT NULL)));
