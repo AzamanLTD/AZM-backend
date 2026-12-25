@@ -66,6 +66,14 @@ run('trips (PostgreSQL)', () => {
             const after = await ids();
             expect(after).toContain(sold.id);
             expect(after).not.toContain(empty.id);
+
+            // An old link is no way around it; the trip the operator kept still sells.
+            const guest = await w.person();
+            const book = (trip, seat) => w.post(guest, `/api/marketplace/transit/trips/${trip.id}/book`, { seatIds: [seat] });
+            const refused = await book(empty, 'S1');
+            expect([refused.status, refused.body.code]).toEqual([409, 'TRIP_UNAVAILABLE']);
+            expect(await w.db.transitBooking.count({ where: { tripId: empty.id } })).toBe(0);
+            expect((await book(sold, 'S2')).status).toBeLessThan(300);
         });
 
         test('an arrival before the departure is refused', async () => {

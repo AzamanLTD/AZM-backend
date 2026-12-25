@@ -343,6 +343,13 @@ const bookSeats = async (prisma, {
                     // against: a trip postponed since the read refuses it
                     // (the booking would carry the old time and escrow expiry).
                     departureAt: trip.departureAt,
+                    // The same rule as the search: a vehicle off the road
+                    // takes nobody new, unless the operator kept a trip that
+                    // already has passengers. An old link is no way around it.
+                    OR: [
+                        { vehicle: { is: { isActive: true } } },
+                        { seats: { some: { bookingId: { not: b.id }, booking: { status: { in: ['PENDING', 'CONFIRMED', 'IN_PROGRESS'] } } } } },
+                    ],
                 },
                 data: { availableSeats: { decrement: seatIds.length } }
             });

@@ -103,7 +103,7 @@ function makeDb({ passengerBalance = 100, operatorId = 20, fee = null, departInD
             routeName: 'Circle - Madina',
             origin: 'Circle', destination: 'Madina', departureAt: new Date(Date.now() + departInDays * DAY),
             fareUsdc: 2, availableSeats: 3, metadata: { tierFares: { VIP: 5 } },
-            vehicle: { seatMap: { layout: LAYOUT } },
+            vehicle: { isActive: true, seatMap: { layout: LAYOUT } },
             businessProfile: { id: 'bp-1', userId: operatorId, isSuspended: false },
         }]),
         transitBookingSeat: table([]),
