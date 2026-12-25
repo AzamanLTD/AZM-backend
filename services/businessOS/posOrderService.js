@@ -13,6 +13,7 @@ const orderTickets = require('./orderTicketService');
 const { TILL_ORDER_REF_PREFIX, tillOrdersOnly } = require('../../src/lib/tillOrder');
 const { priceConfiguredGhsLine, selectionOf } = require('../storefrontCheckoutLines');
 const { chosenSize, changeSize } = require('../sizeStock');
+const { isTestingBusiness } = require('../testingBusiness');
 
 // =============================================================================
 // TILL (POS) SETTLEMENT CONTRACT
@@ -77,6 +78,11 @@ const { chosenSize, changeSize } = require('../sizeStock');
 // release overlay (infra/install-business-currency-overlay.js) has run and the
 // owner has opened the till, a new sale is refused with
 // POS_SETTLEMENT_NOT_ENABLED and nothing is written.
+//
+// One of Azaman's own testing businesses (services/testingBusiness) does not wait
+// for the owner's switch, so the till can be tried before it opens for anybody.
+// Its sales are marked `testing` in the ledger's metadata, and its receipts and
+// baskets say so. No money moves: cash is only written down.
 // =============================================================================
 const POS_SETTLEMENT_CONTRACT = Object.freeze({
     enabled: true,
@@ -357,11 +363,20 @@ async function tillOpenedByOwner(client) {
     }
 }
 
-/** The till takes a new sale only when the contract, the owner and the schema all say so. */
-async function tillOpen(client) {
-    return settlementContractOpen()
-        && await tillOpenedByOwner(client)
-        && await cediLineSchemaInstalled(client);
+/** One of Azaman's own testing businesses. What cannot be read is not one. */
+async function isTestTill(client, businessProfileId) {
+    if (typeof client?.businessProfile?.findUnique !== 'function') return false;
+    return isTestingBusiness(client, businessProfileId).catch(() => false);
+}
+
+/**
+ * The till takes a new sale only when the contract, the schema and the owner say
+ * so; a testing business does not wait for the owner. { open, testing }
+ */
+async function tillDoor(client, businessProfileId) {
+    const byOwner = settlementContractOpen() && await tillOpenedByOwner(client);
+    const testing = settlementContractOpen() && await isTestTill(client, businessProfileId);
+    return { open: (byOwner || testing) && await cediLineSchemaInstalled(client), testing };
 }
 
 function buildIdempotencyFingerprint({ businessProfileId, actorId, normalizedItems, paymentMethod, cash, requestedAzm, source, locationId, tableId, requestedCustomerId, tipAmount }) {
@@ -445,12 +460,13 @@ class PosOrderService {
      * Whether the till can record a sale right now, and in what. This is what
      * a client asks instead of assuming: `available` is false while the
      * contract is closed OR the cedi line columns have not been installed, and
-     * then no currency and no method is offered.
+     * then no currency and no method is offered. `testing: true` when it is the till
+     * of a testing business: nothing sold there is real.
      */
-    async getSettlement() {
-        const open = await tillOpen(this.prisma);
+    async getSettlement(businessProfileId) {
+        const { open, testing } = await tillDoor(this.prisma, businessProfileId);
         return open
-            ? { available: true, currency: POS_SETTLEMENT_CONTRACT.orderCurrency, methods: [...POS_SETTLEMENT_METHODS] }
+            ? { available: true, currency: POS_SETTLEMENT_CONTRACT.orderCurrency, methods: [...POS_SETTLEMENT_METHODS], ...(testing ? { testing } : {}) }
             : { available: false, currency: null, methods: [] };
     }
 
@@ -639,6 +655,7 @@ class PosOrderService {
                             ...(ingredientsTaken.length ? { ingredientsTaken } : {}),
                             stockTakenFor: [...new Set(computed.items.filter((i) => i.trackedStockQty != null).map((i) => i.productId))],
                             ...(idempotencyFingerprint ? { posIdempotencyFingerprint: idempotencyFingerprint } : {}),
+                            ...(await isTestTill(tx, businessProfileId) ? { testing: true } : {}),
                         },
                     } });
                     // The receipt is the customer's who is on the basket at this moment.
@@ -753,7 +770,7 @@ class PosOrderService {
      * in progress.
      */
     async _refuseNewSettlement({ businessProfileId, idempotencyKey, idempotencyFingerprint }) {
-        if (await tillOpen(this.prisma)) {
+        if ((await tillDoor(this.prisma, businessProfileId)).open) {
             return null;
         }
         if (idempotencyKey) {
@@ -969,4 +986,5 @@ module.exports = {
     PosInsufficientStockError,
     applyPosErrorResponse,
     isPosOrderError,
+    tillOpenedByOwner,
 };

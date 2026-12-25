@@ -15,7 +15,8 @@
 //
 // The customer, mounted at /api/me:
 //   POST   /shopping-code                   { code, qr, expiresAt }
-//   GET    /till-baskets, GET /till-baskets/:basketId
+//   GET    /till-baskets                    { baskets, codes }: whether to offer the code
+//   GET    /till-baskets/:basketId
 //   POST   /till-baskets/:basketId/yes, POST /till-baskets/:basketId/not-mine
 //   GET    /till-receipts?q=&before=        { receipts, next }
 //   POST   /till-receipts/keep {link}
@@ -32,7 +33,7 @@ const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 const { requirePermission } = require('../middleware/requirePermission');
 const { applyPosErrorResponse, isPosOrderError } = require('../services/businessOS/posOrderService');
-const { newShoppingCode } = require('../services/till/shoppingCode');
+const { newShoppingCode, codesFor } = require('../services/till/shoppingCode');
 const live = require('../services/till/liveBasket');
 const receipts = require('../services/till/receipts');
 
@@ -72,7 +73,9 @@ const onPhone = (req) => ({ basketId: req.params.basketId, userId: req.user.id }
 const theirs = (req) => ({ orderId: req.params.orderId, userId: req.user.id });
 
 customer.post('/shopping-code', handle(async (req) => newShoppingCode(prismaOf(req), req.user.id)));
-customer.get('/till-baskets', handle(async (req) => ({ baskets: await live.openForCustomer(prismaOf(req), req.user.id) })));
+customer.get('/till-baskets', handle(async (req) => ({
+    baskets: await live.openForCustomer(prismaOf(req), req.user.id), codes: await codesFor(prismaOf(req), req.user),
+})));
 customer.get('/till-baskets/:basketId', handle(async (req) => ({ basket: await live.showTo(prismaOf(req), onPhone(req)) })));
 customer.post('/till-baskets/:basketId/yes', handle(async (req) => ({ basket: await live.sayYes(prismaOf(req), onPhone(req)) })));
 customer.post('/till-baskets/:basketId/not-mine', handle(async (req) => ({ basket: await live.notMine(prismaOf(req), onPhone(req)) })));

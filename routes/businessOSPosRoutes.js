@@ -43,9 +43,10 @@ router.use(protect, protectActive);
 // schema, so a client asks instead of hard-coding it:
 //   { success: true, available: true,  currency: 'GHS', methods: ['CASH'] }
 //   { success: true, available: false, currency: null,  methods: [] }
+// `testing: true` beside them at the till of a testing business.
 // Same right as ringing up a sale.
 router.get('/pos/settlement', requirePermission('orders.manage'), wrap(async (req, res) => {
-    const settlement = await new PosOrderService(getPrisma(req)).getSettlement();
+    const settlement = await new PosOrderService(getPrisma(req)).getSettlement(await getBusinessProfileId(req));
     // Only the rates used at this till are needed for the pre-sale estimate.
     // The charge still reads the current defaults inside its own transaction.
     if (req.query.includeTax === '1' && settlement.available) {

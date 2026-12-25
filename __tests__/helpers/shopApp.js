@@ -36,6 +36,7 @@ async function openShopApp(mount) {
     world.app = app;
 
     const token = (user) => jwt.sign({ id: user.id, role: user.role, tokenVersion: user.tokenVersion ?? 0 }, process.env.JWT_SECRET, { expiresIn: '10m' });
+    world.token = token;
     /** call(user, 'post', '/path', body) as that person; the answer has status and body. */
     world.call = (user, method, path, body) => {
         const req = request(app)[method](`/api${path}`).set('Authorization', `Bearer ${token(user)}`);

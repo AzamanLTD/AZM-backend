@@ -18,7 +18,8 @@
 
 const crypto = require('crypto');
 const { AttemptLimitStore } = require('../attemptLimitStore');
-const { PosOrderError } = require('../businessOS/posOrderService');
+const { isAdminUser } = require('../../middleware/adminAccess');
+const { PosOrderError, tillOpenedByOwner } = require('../businessOS/posOrderService');
 
 const CODE_MS = 5 * 60 * 1000;
 const WRONG_WINDOW_MS = 10 * 60 * 1000;
@@ -56,6 +57,18 @@ async function newShoppingCode(prisma, userId) {
 }
 
 /**
+ * Is there a till this person could show a code at? While the till is closed, only
+ * at a testing business, so only the people of one and Azaman's own team are
+ * offered it. Showing the code opens nothing: the till decides.
+ */
+async function codesFor(prisma, user) {
+    if (await tillOpenedByOwner(prisma) || isAdminUser(user)) return true;
+    return await prisma.businessProfile.count({
+        where: { isTesting: true, OR: [{ userId: user.id }, { employees: { some: { userId: user.id, status: 'ACTIVE' } } }] },
+    }) > 0;
+}
+
+/**
  * What was typed or scanned into the till's one field.
  * { kind: 'code' | 'token' | 'number', value }, or null when it is none of them.
  */
@@ -86,4 +99,4 @@ async function countingWrongOnes(prisma, { businessProfileId, cashierId }, compa
     return found;
 }
 
-module.exports = { newShoppingCode, readShown, digestOf, countingWrongOnes, CODE_MS, WRONG_BY_CASHIER, WRONG_BY_BUSINESS };
+module.exports = { newShoppingCode, codesFor, readShown, digestOf, countingWrongOnes, CODE_MS, WRONG_BY_CASHIER, WRONG_BY_BUSINESS };

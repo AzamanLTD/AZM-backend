@@ -341,4 +341,64 @@ run('the till on the customer\'s phone (PostgreSQL)', () => {
         expect((await page('?q=nothing-like-this')).receipts).toEqual([]);
         expect((await world.call(kofi, 'get', '/me/till-receipts?before=zz')).status).toBe(400);
     });
+
+    describe('while the till is closed to everybody', () => {
+        const { setTestingMark } = require('../services/testingBusiness');
+        const { testingBusinessMoney } = require('../middleware/testingBusinessMoney');
+        const setTill = (open) => db.$executeRaw`UPDATE "GlobalSettings" SET "posCashTillEnabled" = ${open} WHERE id = 1`;
+        let test1; let seller; let bread;
+        beforeAll(async () => {
+            await setTill(false);
+            test1 = await world.shop({ pay: false });
+            await db.businessProfile.update({ where: { id: test1.biz.id }, data: { isTesting: true, kybStatus: 'UNVERIFIED', isVerified: false } });
+            seller = await world.staff(test1.biz, ['orders.view', 'orders.manage']);
+            bread = await world.product(test1.biz, { name: 'Bread', price: '18.00' });
+        }, 60000);
+        afterAll(() => setTill(true));
+        const codes = async (who) => (await world.call(who, 'get', '/me/till-baskets')).body.codes;
+        const settlement = async (who) => (await world.call(who, 'get', '/business-os/pos/settlement')).body;
+
+        test('a testing business sells, and everything about it says it is a test', async () => {
+            expect(await settlement(seller)).toMatchObject({ available: true, currency: 'GHS', methods: ['CASH'], testing: true });
+            const basket = (await connect((await code()).code, seller)).body.basket;
+            await ring(basket, 1, [[bread, 2]], seller);
+            expect((await phone(basket)).body.basket).toMatchObject({ totalGhs: '36.00', shop: { id: test1.biz.id, isTesting: true } });
+            const sold = await sell([[bread, 2]], { liveBasketId: basket.id }, seller);
+            expect(sold.body).toMatchObject({ computedGrand: '36.00', receipt: { kept: true } });
+            const { receipt } = (await world.call(ama, 'get', `/me/till-receipts/${sold.body.order.id}`)).body;
+            expect(receipt.shop).toMatchObject({ isTesting: true });
+            expect((await world.call(ama, 'get', '/me/till-receipts')).body.receipts[0].shop.isTesting).toBe(true);
+            const entry = await db.businessLedgerEntry.findFirst({ where: { businessProfileId: test1.biz.id, sourceId: sold.body.order.id } });
+            expect(entry.metadata).toMatchObject({ testing: true });
+            // Real takings are never made of tests.
+            await expect(setTestingMark(db, { bizId: test1.biz.bizId, testing: false, actor: test1.owner }))
+                .rejects.toMatchObject({ status: 409, code: 'BUSINESS_HAS_TEST_SALES' });
+        });
+
+        test('every other business is still refused and nothing is written', async () => {
+            expect(await settlement(cashier)).toEqual({ success: true, available: false, currency: null, methods: [] });
+            const before = await db.businessOrder.count({ where: { businessProfileId: shop.biz.id } });
+            expect((await sell([[rice, 1]])).body.code).toBe('POS_SETTLEMENT_NOT_ENABLED');
+            expect(await db.businessOrder.count({ where: { businessProfileId: shop.biz.id } })).toBe(before);
+        });
+
+        test('the shopping code is offered to whoever could use it, and to everybody once the till is open', async () => {
+            expect(await Promise.all([seller, test1.owner, ama, cashier].map(codes))).toEqual([true, true, false, false]);
+            await setTill(true);
+            expect([await codes(ama), await settlement(cashier)]).toMatchObject([true, { available: true }]);
+            expect((await settlement(cashier)).testing).toBeUndefined();
+            await setTill(false);
+        });
+
+        test('cash passes the gate that keeps real money out of a testing business, and nothing else does', async () => {
+            const app = require('express')();
+            app.set('prisma', db);
+            app.use(require('express').json());
+            app.use('/api', testingBusinessMoney());
+            app.use((req, res) => res.json({ passed: true }));
+            const pay = (body) => request(app).post('/api/business-os/pos/order').set('Authorization', `Bearer ${world.token(seller)}`).send(body);
+            for (const body of [{}, { paymentMethod: 'CASH' }, { paymentMethod: 'cash' }]) expect((await pay(body)).body).toEqual({ passed: true });
+            for (const paymentMethod of ['MOMO', 'AZM', 'SPLIT']) expect((await pay({ paymentMethod })).body.code).toBe('TESTING_BUSINESS_NO_MONEY');
+        });
+    });
 });

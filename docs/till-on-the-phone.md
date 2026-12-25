@@ -18,6 +18,12 @@ receipt stays there. No paper is needed. Code: `services/till/`,
   only from the yes until the customer is off the basket. Somebody who scanned a
   receipt is not named to the shop at all.
 
+- **While the till is closed** (`GlobalSettings.posCashTillEnabled` off) only Azaman's own
+  testing businesses can sell. `shop.isTesting` is then on the basket and the receipt, and
+  both must be shown with the "Testing" tag. `codes` is true for their people and for
+  Azaman's own team, and for everybody once the till is open. An Azaman number still
+  asks anybody's phone, so a test needs no account of a special kind.
+
 ## The till (`orders.manage`)
 
 One field takes all of: the scanned QR (`azaman://shop/<token>`), the six digits, or an
@@ -52,7 +58,7 @@ number is answered exactly like a known one: `ASKING`.
 | Request | Answer |
 |---|---|
 | `POST /api/me/shopping-code` | `{ code, qr, expiresAt }`: five minutes, one basket; ends the one before |
-| `GET /api/me/till-baskets` | `{ baskets }` open now |
+| `GET /api/me/till-baskets` | `{ baskets, codes }`: open now, and whether to offer the shopping code |
 | `GET /api/me/till-baskets/:id` | `{ basket }` |
 | `POST /api/me/till-baskets/:id/yes`, `/not-mine` | `{ basket }`; `409 BASKET_CLOSED`, `409 BASKET_DONE` |
 | `GET /api/me/till-receipts?q=&before=` | `{ receipts, next }`, twenty at a time |
