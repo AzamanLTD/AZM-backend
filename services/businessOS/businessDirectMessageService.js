@@ -26,11 +26,15 @@
 
 'use strict';
 
+const { Prisma } = require('@prisma/client');
 const { resolveBusinessContext, resolvePermissions } = require('../../middleware/requirePermission');
 const { PROFILE_SELECT, resolveExperience } = require('../marketplace/merchantExperience');
 const { onShelfWhere } = require('../shopShelvesService');
 const storeChatNotices = require('../storeChatNotices');
+const { whoCanAnswer } = require('../tellBusiness');
+const { createOnce, readLocalId, LOCAL_ID_REFUSAL } = require('../chat/sendOnce');
 const { assertCanContact, hiddenUserIds, CannotContactError } = require('../userBlockService');
+const logger = require('../../src/config/logger');
 
 // Customer chats are private. The owner and full-access admins read them;
 // an employee needs this right (every active employee could read every chat).
@@ -49,6 +53,12 @@ const parseUserId = (value, field = 'userId') => {
     if (!Number.isInteger(n) || n < 1) throw fail(400, 'INVALID_INPUT', `${field} must be a valid user id.`);
     return n;
 };
+
+// The newest chats and messages one answer brings; older ones are asked for.
+const INBOX_MAX = 200;
+const PAGE_MAX = 100;
+const STAFF_NAME = { id: true, username: true, displayName: true };
+const nameOf = (person) => person?.displayName?.trim() || person?.username || null;
 
 const requireId = (value, field) => {
     if (typeof value !== 'string' || !value.trim()) throw fail(400, 'INVALID_INPUT', `${field} required`);
@@ -108,7 +118,11 @@ class BusinessDirectMessageService {
         const context = await resolveBusinessContext(this.prisma, user, {
             adminScoped: Boolean(adminScope),
             adminScopedBusinessId: adminScope?.businessProfileId ?? null,
+            // Somebody with several businesses says which. It answers only when
+            // they own it or work there.
+            requestedBusinessId: adminScope ? null : advisoryBusinessId,
         });
+        if (!context && advisoryBusinessId) throw fail(403, 'FORBIDDEN', 'Caller is not authorized for this business.');
         if (!context) return null;
         // An advisory businessId supplied by the caller must match the
         // server-derived context or it is a refusal, never a downgrade.
@@ -134,6 +148,7 @@ class BusinessDirectMessageService {
         const context = await resolveBusinessContext(this.prisma, user, {
             adminScoped: Boolean(adminScope),
             adminScopedBusinessId: adminScope?.businessProfileId ?? null,
+            requestedBusinessId: adminScope ? null : businessProfileId,
         });
         if (!context || context.businessProfileId !== businessProfileId) return false;
         // Staff of this business without the messages right are not
@@ -141,7 +156,7 @@ class BusinessDirectMessageService {
         return this._mayReadCustomerChats(context, user);
     }
 
-    _conversationSummary(conv, viewerId) {
+    _conversationSummary(conv, viewerId, waiting) {
         // A colleague opening this inbox may be neither participant. A support
         // thread always addresses the customer in B, including when the owner
         // opened it on the shop's behalf. Legacy rows have no fixed ordering.
@@ -151,13 +166,41 @@ class BusinessDirectMessageService {
             id: conv.conversationId,
             user: {
                 id: other?.id,
-                name: other?.username,
+                name: nameOf(other),
                 // Legacy envelope field name, sourced from the real column.
                 avatarUrl: other?.profilePictureUrl,
             },
             lastMessagePreview: conv.lastMessagePreview,
             lastMessageTime: conv.lastMessageAt,
-            unreadCount: 0,
+            // What the customer wrote since anybody here last answered: one
+            // answer from a colleague settles it for everybody.
+            unreadCount: waiting.get(conv.conversationId) ?? 0,
+        };
+    }
+
+    async _waiting(conversationIds) {
+        if (!conversationIds.length) return new Map();
+        const rows = await this.prisma.$queryRaw`
+            SELECT bc."conversationId" AS id, COUNT(m."id")::int AS n
+              FROM "BusinessConversation" bc
+              JOIN "Message" m ON m."conversationId" = bc."conversationId" AND m."senderId" = bc."participantBId"
+             WHERE bc."conversationId" IN (${Prisma.join(conversationIds)}) AND bc."channel" = 'CUSTOMER_SUPPORT'
+               AND NOT EXISTS (
+                     SELECT 1 FROM "Message" a
+                      WHERE a."conversationId" = bc."conversationId" AND a."createdAt" >= m."createdAt"
+                        AND a."senderId" IS DISTINCT FROM bc."participantBId")
+             GROUP BY 1`;
+        return new Map(rows.map((row) => [row.id, row.n]));
+    }
+
+    // For the business side: whatever the customer did not write, the shop did,
+    // whoever answered. `by` names a colleague, never shown to the customer.
+    _staffMessage(msg, viewerId, customerId) {
+        const ours = msg.senderId !== customerId;
+        return {
+            id: msg.id, text: msg.content, createdAt: msg.createdAt, senderId: msg.senderId,
+            senderType: ours ? 'business' : 'user',
+            by: ours && msg.senderId !== viewerId ? nameOf(msg.sender) : null,
         };
     }
 
@@ -186,14 +229,16 @@ class BusinessDirectMessageService {
             include: {
                 // NOTE: User has profilePictureUrl — the legacy code selected a
                 // nonexistent avatarUrl, which made the inbox 500 at runtime.
-                participantA: { select: { id: true, username: true, profilePictureUrl: true } },
-                participantB: { select: { id: true, username: true, profilePictureUrl: true } },
+                participantA: { select: { ...STAFF_NAME, profilePictureUrl: true } },
+                participantB: { select: { ...STAFF_NAME, profilePictureUrl: true } },
             },
             orderBy: { lastMessageAt: 'desc' },
+            take: INBOX_MAX,
         });
+        const waiting = await this._waiting(conversations.map((conv) => conv.conversationId));
         return {
             businessProfileId: context.businessProfileId,
-            conversations: conversations.map((conv) => this._conversationSummary(conv, user.id)),
+            conversations: conversations.map((conv) => this._conversationSummary(conv, user.id, waiting)),
         };
     }
 
@@ -235,14 +280,20 @@ class BusinessDirectMessageService {
     // GET /thread — two authority paths:
     //   staff: the caller's server-derived context covers this business;
     //   customer: the caller PARTICIPATES in the exact conversation.
-    async thread({ user, businessId, userId, adminScope = null }) {
+    // limit: only the newest so many, oldest first; before: those older than
+    // that moment. Without a limit everything, as the portal asks.
+    async thread({ user, businessId, userId, limit = null, before = null, adminScope = null }) {
         const targetUserId = parseUserId(userId);
         if (!businessId || typeof businessId !== 'string' || !businessId.trim()) {
             throw fail(400, 'INVALID_INPUT', 'businessId required');
         }
         const bizId = businessId.trim();
+        const take = limit === null || limit === undefined || limit === '' ? null : Number(limit);
+        if (take !== null && !(Number.isInteger(take) && take >= 1 && take <= PAGE_MAX)) throw fail(400, 'INVALID_INPUT', `limit is 1 to ${PAGE_MAX}.`);
+        const until = before ? new Date(String(before)) : null;
+        if (until && Number.isNaN(until.getTime())) throw fail(400, 'INVALID_INPUT', 'before must be a moment.');
         const conv = await this._findConversation(bizId, targetUserId);
-        if (!conv) return { messages: [] };
+        if (!conv) return { messages: [], more: false };
 
         const staff = await this._isStaffOf(user, bizId, adminScope);
         const isSupportThread = conv.channel === 'CUSTOMER_SUPPORT';
@@ -255,19 +306,27 @@ class BusinessDirectMessageService {
             throw fail(403, 'FORBIDDEN', 'Not authorized to read this conversation.');
         }
 
-        const messages = await this.prisma.message.findMany({
-            where: { conversationId: conv.conversationId },
-            orderBy: { createdAt: 'asc' },
+        const read = await this.prisma.message.findMany({
+            where: { conversationId: conv.conversationId, ...(until ? { createdAt: { lt: until } } : {}) },
+            orderBy: { createdAt: take ? 'desc' : 'asc' },
+            ...(take ? { take: take + 1 } : {}),
+            ...(staff ? { include: { sender: { select: STAFF_NAME } } } : {}),
         });
+        const more = take !== null && read.length > take;
+        const messages = take ? read.slice(0, take).reverse() : read;
         return {
-            messages: messages.map((msg) => this._messageSummary(msg, user.id, staff)),
+            messages: messages.map((msg) => (staff
+                ? this._staffMessage(msg, user.id, targetUserId)
+                : this._messageSummary(msg, user.id, false))),
+            more,
         };
     }
 
     // POST /send — staff may open a conversation with a customer of THEIR
     // business; everyone else may only write into a conversation they
     // PARTICIPATE in. Duplicate conversation creation converges.
-    async send({ user, businessId, userId, text, adminScope = null }) {
+    // localId: the same one on a second try answers with the first message.
+    async send({ user, businessId, userId, text, localId: rawLocalId = null, adminScope = null }) {
         const targetUserId = parseUserId(userId);
         if (!businessId || typeof businessId !== 'string' || !businessId.trim()) {
             throw fail(400, 'INVALID_INPUT', 'businessId required');
@@ -277,6 +336,8 @@ class BusinessDirectMessageService {
             throw fail(400, 'INVALID_INPUT', 'Message text required');
         }
         const content = text.trim().slice(0, 4000);
+        const { ok, localId } = readLocalId(rawLocalId);
+        if (!ok) throw fail(400, LOCAL_ID_REFUSAL.code, LOCAL_ID_REFUSAL.message);
 
         const staff = await this._isStaffOf(user, bizId, adminScope);
         if (!staff) {
@@ -290,13 +351,13 @@ class BusinessDirectMessageService {
                 throw fail(403, 'FORBIDDEN', 'Not authorized to message this business conversation.');
             }
             await assertRiderNotBlocked(this.prisma, { businessProfileId: bizId, riderId: user.id });
-            return this._appendMessage({ conv, senderId: user.id, content, viewerIsStaff: false });
+            return this._appendMessage({ conv, senderId: user.id, content, localId, viewerIsStaff: false });
         }
 
         await assertRiderNotBlocked(this.prisma, { businessProfileId: bizId, riderId: targetUserId, staffId: user.id });
         // Staff path — serialize conversation creation per business.
         const conv = await this._ensureSupportThread(bizId, targetUserId, { openerId: user.id, createdById: user.id });
-        return this._appendMessage({ conv, senderId: user.id, content, viewerIsStaff: true, notifyIds: [targetUserId] });
+        return this._appendMessage({ conv, senderId: user.id, content, localId, viewerIsStaff: true, notifyIds: [targetUserId] });
     }
 
     // The one support thread between a business and a customer, created if
@@ -556,16 +617,13 @@ class BusinessDirectMessageService {
     }
 
     // One transaction: the message AND the conversation preview commit together.
-    async _appendMessage({ conv, senderId, content, viewerIsStaff, notifyIds = [], about = null }) {
-        const result = await this.prisma.$transaction(async (tx) => {
-            const message = await tx.message.create({
-                data: {
-                    conversationId: conv.conversationId,
-                    senderId,
-                    messageType: 'TEXT',
-                    content,
-                },
-            });
+    async _appendMessage({ conv, senderId, content, viewerIsStaff, localId = null, notifyIds = [], about = null }) {
+        const scope = { conversationId: conv.conversationId, senderId };
+        const store = (db) => db.message.create({
+            data: { ...scope, messageType: 'TEXT', content, ...(localId ? { localId, sendOnceId: localId } : {}) },
+        });
+        const write = (keep) => this.prisma.$transaction(async (tx) => {
+            const message = await keep(tx);
             await tx.businessConversation.update({
                 where: { id: conv.id },
                 data: {
@@ -575,6 +633,23 @@ class BusinessDirectMessageService {
             });
             return message;
         });
+        // The message is written inside the transaction; when this localId is
+        // already there, the whole of it is undone and the first one answers.
+        const { message: result, repeated } = await createOnce(
+            { create: () => write(store), findFirst: (args) => this.prisma.message.findFirst(args) },
+            { scope, localId, data: {} },
+        );
+        const answer = {
+            message: {
+                id: result.id,
+                text: result.content,
+                createdAt: result.createdAt,
+                senderId: result.senderId,
+                senderType: viewerIsStaff ? 'business' : 'user',
+            },
+            conversation: conv,
+        };
+        if (repeated) return answer;
 
         // Real-time fan-out (preserved from the legacy envelope).
         if (this.io) {
@@ -591,17 +666,21 @@ class BusinessDirectMessageService {
         }
         // And a notice, for an app that is closed. Not waited for.
         if (this.app) setImmediate(() => storeChatNotices.tellOtherSide(this.app, { conversation: conv, message: result, about }));
+        // Everybody who shares the inbox sees it move, a colleague's answer too.
+        if (this.io && this.app) setImmediate(() => this._moveInbox(conv, senderId));
 
-        return {
-            message: {
-                id: result.id,
-                text: result.content,
-                createdAt: result.createdAt,
-                senderId: result.senderId,
-                senderType: viewerIsStaff ? 'business' : 'user',
-            },
-            conversation: conv,
-        };
+        return answer;
+    }
+
+    async _moveInbox(conv, exceptId) {
+        try {
+            const people = await whoCanAnswer(this.prisma, { businessProfileId: conv.businessProfileId, rights: [MESSAGES_RIGHT] });
+            for (const { userId } of people) {
+                if (userId !== exceptId) this.io.to(`user_${userId}`).emit('customer_chat_changed', { businessId: conv.businessProfileId, customerId: conv.participantBId });
+            }
+        } catch (err) {
+            logger.warn({ err: err && err.message }, '[businessChats] the inbox signal was not sent');
+        }
     }
 }
 

@@ -14,7 +14,7 @@ const { resolveBusinessContext, resolvePermissions } = require('../middleware/re
 const { BusinessDirectMessageService } = require('../services/businessOS/businessDirectMessageService');
 const { EMPLOYEE_ROLE_TEMPLATES, ROLE_TEMPLATES, ALL_KEYS } = require('../config/permissionTemplates');
 
-const prisma = { businessConversation: { findMany: jest.fn(async () => []) } };
+const prisma = { businessConversation: { findMany: jest.fn(async () => []) }, $queryRaw: jest.fn(async () => []) };
 const svc = () => new BusinessDirectMessageService(prisma);
 const employeeOf = (bp) => resolveBusinessContext.mockResolvedValue({ businessProfileId: bp, isBusinessOwner: false, isEmployee: true, isAdminImpersonation: false });
 
