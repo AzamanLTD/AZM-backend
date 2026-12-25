@@ -188,10 +188,10 @@ const photoWorkView = (product) => (product ? {
 // What the public product reads (GET /products/:id, /:bizId/products,
 // /:bizId/menu, /api/marketplace/business/:bizId) never send: what the
 // business pays for the product, who supplies it, what it has sold and when
-// it reorders. These routes are open to anyone; the owner, staff with a
+// it reorders (sizes are said as stockBySize, services/productStockDisplay). These routes are open to anyone; the owner, staff with a
 // product right and admins read the whole row from GET /api/business/products.
 // stockQty (availability), sku and barcode stay.
-const PUBLIC_HIDDEN_FIELDS = ['costPrice', 'costPriceGhs', 'supplierId', 'totalRevenue', 'lowStockThreshold'];
+const PUBLIC_HIDDEN_FIELDS = ['costPrice', 'costPriceGhs', 'supplierId', 'totalRevenue', 'lowStockThreshold', 'sizeStock'];
 
 // A product as the public sees it: none of PUBLIC_HIDDEN_FIELDS, and no
 // media.studio (the edit record, for the business's own Photo Studio); the

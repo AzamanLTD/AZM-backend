@@ -8,10 +8,11 @@ const priceService = require('../businessPriceService');
 const { readOrderAmount, readOrderLineAmount } = require('../../src/lib/businessOrderCurrency');
 const saleTax = require('./saleTax');
 const { newBillNumber } = require('../billNumber');
-const { priceConfiguredGhsLine } = require('../storefrontCheckoutLines');
 const kitchen = require('./kitchenRoutingService');
 const orderTickets = require('./orderTicketService');
 const { TILL_ORDER_REF_PREFIX, tillOrdersOnly } = require('../../src/lib/tillOrder');
+const { priceConfiguredGhsLine, selectionOf } = require('../storefrontCheckoutLines');
+const { chosenSize, changeSize } = require('../sizeStock');
 
 // =============================================================================
 // TILL (POS) SETTLEMENT CONTRACT
@@ -55,11 +56,13 @@ const { TILL_ORDER_REF_PREFIX, tillOrdersOnly } = require('../../src/lib/tillOrd
 //   • A tip (POS_TIP_UNSUPPORTED). BusinessOrder has no tip column, so a tip
 //     could only be folded into the sale total and booked as the merchant's
 //     sales income, which is not what a tip is.
-//   • A choice the merchant has not priced in cedis (GHS_OPTION_PRICE_UNAVAILABLE).
-//     A size or an extra with its own cedi price is sold at the dish's price
-//     plus that, the same sum as on the storefront
-//     (services/storefrontCheckoutLines.priceConfiguredGhsLine). Choices are
-//     named by their group: `selection` (or `variants`): { Size: 'Large' }.
+//   • An option with no cedi price of its own (GHS_OPTION_PRICE_UNAVAILABLE).
+//     A line names its size and add-ons by their group, as `variants` (or
+//     `selection`), exactly as the basket does, and is priced by the basket's
+//     code (storefrontCheckoutLines).
+//   • A size that must be chosen and was not (INVALID_PRODUCT_OPTIONS), and a
+//     product kept at one branch when several exist and none was named
+//     (BRANCH_REQUIRED). With one branch, that branch is where it was sold.
 //
 // A sale of food makes its kitchen ticket in the same transaction
 // (services/businessOS/orderTicketService): one sale, one ticket, also when
@@ -90,6 +93,8 @@ const POS_INTERNAL_CODE = 'POS_INTERNAL_ERROR';
 const POS_GHS_PRICE_UNAVAILABLE_CODE = 'GHS_PRICE_UNAVAILABLE';
 const POS_OPTION_PRICE_UNAVAILABLE_CODE = 'GHS_OPTION_PRICE_UNAVAILABLE';
 const POS_TIP_UNSUPPORTED_CODE = 'POS_TIP_UNSUPPORTED';
+const POS_OPTIONS_INVALID_CODE = 'INVALID_PRODUCT_OPTIONS';
+const POS_BRANCH_REQUIRED_CODE = 'BRANCH_REQUIRED';
 const POS_INSUFFICIENT_CASH_CODE = 'POS_INSUFFICIENT_CASH';
 const POS_INSUFFICIENT_STOCK_CODE = 'POS_INSUFFICIENT_STOCK';
 
@@ -165,16 +170,24 @@ class PosGhsPriceUnavailableError extends PosOrderError {
     }
 }
 
-/** A line picks a choice with no cedi price, or names it in a way nobody can price. */
+/** A line picks an option with no confirmed cedi price, or names it in a way nobody can price. */
 class PosOptionPriceUnavailableError extends PosOrderError {
     constructor(productIds, message) {
         super(
-            `${message || 'These choices have no price in cedis yet.'} Set one, or sell the item without it. Nothing was recorded.`,
+            `${message || 'An option on this sale has no price in cedis yet. Set its price in the product, then sell it.'} Nothing was recorded.`,
             POS_OPTION_PRICE_UNAVAILABLE_CODE,
             422,
             { currency: 'GHS', productIds },
         );
         this.name = 'PosOptionPriceUnavailableError';
+    }
+}
+
+/** A size or option was not chosen, or is not one of the product's. */
+class PosOptionsInvalidError extends PosOrderError {
+    constructor(product, message) {
+        super(`${product.name}: ${message} Nothing was recorded.`, POS_OPTIONS_INVALID_CODE, 400, { productId: product.id, name: product.name });
+        this.name = 'PosOptionsInvalidError';
     }
 }
 
@@ -294,7 +307,7 @@ const isPlain = (value) => value !== null && typeof value === 'object' && !Array
 const namesLooseOptions = (item) => LOOSE_OPTION_FIELDS.some((field) => carriesSelection(item[field]))
     || ['selection', 'variants'].some((field) => carriesSelection(item[field]) && !isPlain(item[field]));
 // What was chosen, with the groups in one order so a retry reads the same.
-const selectionOf = (item) => {
+const chosenOf = (item) => {
     const chosen = [item.selection, item.variants].find((value) => isPlain(value) && Object.keys(value).length > 0);
     return chosen ? Object.fromEntries(Object.entries(chosen).sort(([a], [b]) => (a < b ? -1 : 1))) : null;
 };
@@ -414,7 +427,7 @@ class PosOrderService {
         if (!['CASH', 'AZM', 'SPLIT'].includes(pm)) throw posValidation(`Invalid payment method: ${pm}`);
         if (items.some((item) => !item || typeof item !== 'object')) throw posValidation('Each item requires a valid productId and integer quantity from 1 to 50.');
         const normalizedItems = items.map((item) => {
-            const selection = selectionOf(item);
+            const selection = chosenOf(item);
             const note = lineNoteOf(item);
             return {
                 productId: item.productId, quantity: Number(item.qty ?? item.quantity ?? 1),
@@ -507,7 +520,8 @@ class PosOrderService {
                     await this._validateOrderContext(tx, businessProfileId, locationId, tableId);
                     // Cedi prices, read at transaction time. Throws — and so
                     // rolls back with nothing written — if any line has none.
-                    const computed = await this._priceItems(tx, businessProfileId, normalizedItems, locationId);
+                    const branchId = locationId || await this._onlyBranch(tx, businessProfileId);
+                    const computed = await this._priceItems(tx, businessProfileId, normalizedItems, branchId);
                     const taxResult = await this._computeTax(tx, businessProfileId, computed.subtotal);
                     // A cedi sale settles to the pesewa. The subtotal is exact
                     // 2dp already (2dp prices x integer quantities); each tax
@@ -525,7 +539,7 @@ class PosOrderService {
                     if (cash.lt(computedGrand)) throw new PosInsufficientCashError({ required: computedGrand, received: cash });
                     const cashChange = cash.minus(computedGrand);
 
-                    await this._consumeInventory(tx, businessProfileId, computed.items);
+                    const ingredientsTaken = await this._consumeInventory(tx, businessProfileId, computed.items);
 
                     // A walk-in sale is recorded against no one: customerId is
                     // NULL. It used to be the cashier who rang it up, which put
@@ -543,18 +557,19 @@ class PosOrderService {
                         currency, amountGhs: computedGrand, amountUsdc: null,
                         paymentMethod: pm, idempotencyKey,
                         cashReceived: cash, cashChange, completedAt: new Date(),
+                        ...(branchId ? { locationId: branchId } : {}),
                     } });
                     // Cedi lines in the cedi columns; the USDC line columns stay
                     // NULL (ck_businessorderitem_currency_shape).
                     await tx.businessOrderItem.createMany({ data: computed.items.map((item) => ({
                         orderId: order.id, productId: item.productId, name: item.name, quantity: item.quantity,
                         unitPrice: null, lineTotal: null,
-                        unitPriceGhs: item.unitPriceGhs, lineTotalGhs: item.lineTotalGhs,
+                        unitPriceGhs: item.unitPriceGhs, lineTotalGhs: item.lineTotalGhs, ...selectionOf(item),
                         ...(item.note ? { notes: item.note } : {}),
                     })) });
                     const food = computed.items.filter((item) => item.food);
                     const ticket = food.length ? await orderTickets.writeTicket(tx, {
-                        businessProfileId, orderId: order.id, lines: food, locationId: locationId || null, ticketNumber,
+                        businessProfileId, orderId: order.id, lines: food, locationId: branchId || null, ticketNumber,
                         tableNumber: tableId ? (await tx.businessTable.findUnique({ where: { id: tableId }, select: { label: true } }))?.label : null,
                     }) : null;
                     // The financial record commits WITH the order or not at all.
@@ -572,9 +587,11 @@ class PosOrderService {
                             taxLines: saleTax.appliedLinesForLedger(taxResult.lines),
                             ...(taxResult.lines.some((l) => !l.applied) ? { taxLinesNotApplied: saleTax.notAppliedLinesForLedger(taxResult.lines) } : {}),
                             cashReceived: cash.toFixed(GHS_DP), cashChange: cashChange.toFixed(GHS_DP),
-                            items: normalizedItems.length, locationId, tableId,
+                            items: normalizedItems.length, locationId: branchId ?? undefined, tableId,
                             // The products whose counted stock this sale took
                             // (_consumeInventory); the rest are not counted.
+                            // Undoing the sale gives back exactly these (tillUndoService).
+                            ...(ingredientsTaken.length ? { ingredientsTaken } : {}),
                             stockTakenFor: [...new Set(computed.items.filter((i) => i.trackedStockQty != null).map((i) => i.productId))],
                             ...(idempotencyFingerprint ? { posIdempotencyFingerprint: idempotencyFingerprint } : {}),
                         },
@@ -602,6 +619,7 @@ class PosOrderService {
                     lines: result.lines.map((line) => ({
                         productId: line.productId,
                         name: line.name,
+                        ...selectionOf(line),
                         ...(line.note ? { note: line.note } : {}),
                         quantity: line.quantity,
                         unitPrice: line.unitPriceGhs.toFixed(GHS_DP),
@@ -653,7 +671,7 @@ class PosOrderService {
             lines = items.map((item) => {
                 const line = readOrderLineAmount(order, item);
                 return {
-                    productId: item.productId, name: item.name, ...(item.notes ? { note: item.notes } : {}),
+                    productId: item.productId, name: item.name, ...(item.variants ? { variants: item.variants } : {}), ...(item.notes ? { note: item.notes } : {}),
                     quantity: item.quantity, unitPrice: line.unitPrice, lineTotal: line.lineTotal,
                 };
             });
@@ -752,8 +770,18 @@ class PosOrderService {
         }
     }
 
+    /** Where a sale that names no branch was made, when the business has just one. */
+    async _onlyBranch(tx, businessProfileId) {
+        if (typeof tx.businessLocation?.findMany !== 'function') return null;
+        const branches = await tx.businessLocation.findMany({ where: { businessProfileId, isActive: true }, select: { id: true }, take: 2 });
+        return branches.length === 1 ? branches[0].id : null;
+    }
+
     /**
      * Price every line IN CEDIS from the merchant's confirmed cedi price.
+     *
+     * The size and add-ons a line names change its price as they do in the basket
+     * (priceConfiguredGhsLine), by their own cedi figures only.
      *
      * The catalogue scoping is unchanged (the business's own active, available
      * products; global ones, plus the branch's when a location is given). The
@@ -773,8 +801,11 @@ class PosOrderService {
             const where = { id: item.productId, businessProfileId, isActive: true, isAvailable: true };
             if (locationId) where.OR = [{ locationId: null }, { locationId }];
             else where.locationId = null;
-            const product = await tx.businessProduct.findFirst({ where, select: { id: true, ...orderTickets.FOOD_SELECT, stockQty: true, variants: true, modifierGroups: true } });
+            const product = await tx.businessProduct.findFirst({ where, select: { id: true, ...orderTickets.FOOD_SELECT, stockQty: true, variants: true, modifierGroups: true, sizeStock: true } });
             if (!product) {
+                if (!locationId && await tx.businessProduct.findFirst({ where: { id: item.productId, businessProfileId, isActive: true, isAvailable: true, locationId: { not: null } }, select: { id: true } })) {
+                    throw new PosOrderError('Choose the branch you are selling at. Nothing was recorded.', POS_BRANCH_REQUIRED_CODE, 422, { productId: item.productId });
+                }
                 throw posValidation(locationId ? `Invalid, unavailable, or out-of-location product: ${item.productId}` : `Invalid or unavailable global product: ${item.productId}`);
             }
             found.push({ item, product });
@@ -789,6 +820,7 @@ class PosOrderService {
         let subtotal = new Prisma.Decimal(0);
         const priced = [];
         const unpriced = new Map();
+        const unpricedOptions = new Map();
         for (const { item, product } of found) {
             const row = resolved.get(product.id);
             const unit = row ? new Prisma.Decimal(row.amountExact) : null;
@@ -799,34 +831,40 @@ class PosOrderService {
                 unpriced.set(product.id, { productId: product.id, name: product.name });
                 continue;
             }
-            // With nothing chosen the dish is sold at its own price, as before.
-            const line = item.selection
-                ? priceConfiguredGhsLine(product, item.selection, item.quantity, unit)
-                : { name: product.name, unitPriceGhs: unit, lineTotalGhs: unit.times(item.quantity) };
+            const line = priceConfiguredGhsLine(product, item.selection, item.quantity, unit);
+            if (line.code === POS_OPTIONS_INVALID_CODE) throw new PosOptionsInvalidError(product, line.error);
             if (line.error) {
-                if (line.code === POS_OPTION_PRICE_UNAVAILABLE_CODE) throw new PosOptionPriceUnavailableError([product.id], line.error);
-                throw posValidation(line.error);
+                unpricedOptions.set(product.id, line.error);
+                continue;
             }
             subtotal = subtotal.plus(line.lineTotalGhs);
             priced.push({
-                ...item, name: line.name, unitPriceGhs: line.unitPriceGhs, lineTotalGhs: line.lineTotalGhs, trackedStockQty: product.stockQty,
+                productId: item.productId, quantity: item.quantity, ...(item.note ? { note: item.note } : {}),
+                name: line.name, selection: line.selection, size: chosenSize(product, line.selection),
+                unitPriceGhs: line.unitPriceGhs, lineTotalGhs: line.lineTotalGhs, trackedStockQty: product.stockQty,
                 dish: product.name, options: kitchen.optionWords(line.selection),
                 food: orderTickets.isFood(product), station: product.catalogSection?.station || null, locationId: product.locationId || null,
             });
         }
         if (unpriced.size > 0) throw new PosGhsPriceUnavailableError([...unpriced.values()]);
+        if (unpricedOptions.size > 0) throw new PosOptionPriceUnavailableError([...unpricedOptions.keys()], `${[...unpricedOptions.values()].join(' ')} Set the price in the product, then sell it.`);
         return { currency: 'GHS', subtotal, items: priced };
     }
 
+    /** Takes the stock and the ingredients. Returns the ingredients: [{ inventoryItemId, quantity }]. */
     async _consumeInventory(tx, businessProfileId, items) {
         for (const item of items) {
-            if (item.trackedStockQty != null) {
+            if (item.size != null) {
+                if (!await changeSize(tx, { productId: item.productId, size: item.size, units: -item.quantity, onSale: true })) {
+                    throw new PosInsufficientStockError(`Insufficient stock for product: ${item.name}`, { productId: item.productId, name: item.name, size: item.size });
+                }
+            } else if (item.trackedStockQty != null) {
                 const result = await tx.businessProduct.updateMany({ where: { id: item.productId, businessProfileId, isActive: true, isAvailable: true, stockQty: { gte: item.quantity } }, data: { stockQty: { decrement: item.quantity } } });
                 if (result.count !== 1) throw new PosInsufficientStockError(`Insufficient stock for product: ${item.name}`, { productId: item.productId, name: item.name });
             }
         }
         const recipes = await tx.recipeIngredient.findMany({ where: { productId: { in: items.map((item) => item.productId) } }, select: { productId: true, inventoryItemId: true, quantityRequired: true } });
-        if (recipes.length === 0) return;
+        if (recipes.length === 0) return [];
         const quantityByProduct = new Map();
         for (const item of items) quantityByProduct.set(item.productId, (quantityByProduct.get(item.productId) || 0) + item.quantity);
         const requiredByInventory = new Map();
@@ -856,6 +894,7 @@ class PosOrderService {
             const result = await tx.inventoryItem.updateMany({ where: { id: inventoryItemId, businessProfileId, isActive: true, currentStock: { gte: Number(required.toFixed(8)) } }, data: { currentStock: { decrement: Number(required.toFixed(8)) } } });
             if (result.count !== 1) throw new PosInsufficientStockError(`Insufficient ingredient stock: ${inventoryItemId}`, { inventoryItemId });
         }
+        return [...requiredByInventory].filter(([, required]) => !required.isZero()).map(([inventoryItemId, required]) => ({ inventoryItemId, quantity: required.toFixed() }));
     }
 }
 
@@ -870,6 +909,8 @@ module.exports = {
     POS_GHS_PRICE_UNAVAILABLE_CODE,
     POS_OPTION_PRICE_UNAVAILABLE_CODE,
     POS_TIP_UNSUPPORTED_CODE,
+    POS_OPTIONS_INVALID_CODE,
+    POS_BRANCH_REQUIRED_CODE,
     POS_INSUFFICIENT_CASH_CODE,
     POS_INSUFFICIENT_STOCK_CODE,
     PosOrderError,

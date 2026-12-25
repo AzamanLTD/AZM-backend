@@ -86,7 +86,8 @@ describe('PosOrderService location/table/product boundaries', () => {
                 isAvailable: true,
                 OR: [{ locationId: null }, { locationId: 'loc-1' }],
             },
-            select: expect.objectContaining({ id: true, name: true, stockQty: true, variants: true, modifierGroups: true }),
+            // The size and options of a line are priced and counted, so they are read too.
+            select: expect.objectContaining({ id: true, name: true, stockQty: true, variants: true, modifierGroups: true, sizeStock: true }),
         });
         // The USDC price is not selected: the till prices in cedis only.
         expect(transaction.businessProduct.findFirst.mock.calls[0][0].select).not.toHaveProperty('priceUsdc');

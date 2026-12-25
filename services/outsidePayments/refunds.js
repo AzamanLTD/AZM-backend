@@ -199,6 +199,24 @@ async function oweForCancelled(tx, { kind, id, actor }) {
     return { what: 'CANCELLED_OWED', ...next, amount: cedis(total - backOf(payment)) };
 }
 
+/**
+ * The shop agreed to give a part of what it confirmed back, or all of it: an item
+ * was wrong, broken or missing. It then stands like any refund. In the caller's
+ * transaction; returns what to announce after the commit.
+ */
+async function oweAgreed(tx, { kind, id, actor, amount }) {
+    const found = await payments.open(tx, { kind, id });
+    const payment = await confirmedOr(tx, found);
+    if (payment?.status !== CONFIRMED) reject(409, 'NOTHING_PAID', 'You have not confirmed a payment for this, so there is no money to give back.');
+    const most = mostOf(payment) - leftOf(payment);
+    const more = pesewas(amount);
+    if (more > most) reject(409, 'TOO_MUCH_BACK', most > 0n ? `You can give back at most GH₵ ${cedis(most)} of this payment.` : 'All of this payment is already given back or owed.');
+    const before = payment.refundState ? pesewas(payment.refundAmount) : 0n;
+    const next = { ...found, payment: await stand(tx, payment, { total: before + more, restart: [null, RECEIVED].includes(payment.refundState) }) };
+    await record.log(tx, { actor, action: 'REFUND_OWED', business: found.business.id, outlet: payment.outlet, bill: found.bill, amount: cedis(more), reason: 'AGREED_WITH_CUSTOMER' });
+    return { what: 'AGREED_OWED', ...next, amount: cedis(more) };
+}
+
 /** For Azaman's operators: every refund still open, the oldest first. Tests are left out. */
 async function openRefunds(prisma, { page = 0, now = Date.now() } = {}) {
     return prisma.$transaction(async (tx) => {
@@ -222,4 +240,4 @@ async function openRefunds(prisma, { page = 0, now = Date.now() } = {}) {
     }, payments.TX);
 }
 
-module.exports = { sent, received, missing, oweForCancelled, openRefunds };
+module.exports = { sent, received, missing, oweForCancelled, oweAgreed, openRefunds };

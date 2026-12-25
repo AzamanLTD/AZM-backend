@@ -240,6 +240,7 @@ function selectedGhsDeltas(product, selected) {
 }
 
 module.exports = {
+  normalizeVariantGroups,
   selectedGhsDeltas,
   validateConfiguredProduct,
   selectionChangesPrice,

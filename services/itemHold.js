@@ -31,6 +31,7 @@
 const { Prisma } = require('@prisma/client');
 const settings = require('./orderExpirySettingsService');
 const logger = require('../src/config/logger');
+const { sizesOf, chosenSize, stockKey } = require('./sizeStock');
 
 const SETTING = 'shop.itemHoldMinutes';
 const TAKEN_OVER = 'TAKEN_OVER';
@@ -64,30 +65,71 @@ async function takeableUnits(prisma, productIds, { buyer = null } = {}) {
     return new Map(rows.map((row) => [row.id, row.units]));
 }
 
+/** The size of a line (as i) of a product counted by size (as p); NULL for any other. */
+const LINE_SIZE = Prisma.sql`i.variants->>(p."sizeStock"->>'group')`;
+
+/** The same for products counted by size: stockKey -> units. */
+async function takeableSizes(prisma, productIds, { buyer = null } = {}) {
+    if (!productIds.length) return new Map();
+    const rows = await prisma.$queryRaw`SELECT i."productId" AS id,${LINE_SIZE} AS size,SUM(i.quantity)::int AS units
+        FROM "BusinessOrderItem" i JOIN "BusinessOrder" o ON o.id=i."orderId" JOIN "BusinessProduct" p ON p.id=i."productId"
+        WHERE i."productId" IN (${Prisma.join(productIds)}) AND i."stockReserved" AND p."sizeStock" IS NOT NULL AND ${MAY_BE_TAKEN}
+        AND o."customerId" IS DISTINCT FROM ${buyer}::int GROUP BY 1,2`;
+    return new Map(rows.map((row) => [stockKey(row.id, row.size), row.units]));
+}
+
+/** What an order needs of counted stock: stockKey -> { productId, size, units }. Lines are { productId, quantity, selection }. */
+function needsOf(products, lines) {
+    const counted = new Map(products.filter((p) => p.stockQty !== null && p.stockQty !== undefined).map((p) => [p.id, p]));
+    const needs = new Map();
+    for (const { productId, quantity, selection } of lines) {
+        if (!counted.has(productId)) continue;
+        const size = chosenSize(counted.get(productId), selection);
+        const key = stockKey(productId, size);
+        needs.set(key, { productId, size, units: (needs.get(key)?.units || 0) + quantity });
+    }
+    return needs;
+}
+
+/** What others may lose of just these: stockKey -> units. */
+async function takeableFor(prisma, needs, { buyer = null } = {}) {
+    const ids = (sized) => [...new Set([...needs.values()].filter((need) => (need.size !== null) === sized).map((need) => need.productId))];
+    return new Map([...await takeableUnits(prisma, ids(false), { buyer }), ...await takeableSizes(prisma, ids(true), { buyer })]);
+}
+
 /**
  * For the public shelf: count units others may take as in stock, on the rows
  * given. A shelf is never taken down by this read; the item then says sold out.
  */
 async function countTakeable(prisma, products, most) {
-    const low = (products || []).filter((p) => p && p.stockQty !== null && p.stockQty !== undefined && Number(p.stockQty) <= most);
+    const lowSize = (p) => Object.values(sizesOf(p)?.left ?? {}).some((left) => left <= most);
+    const low = (products || []).filter((p) => p && p.stockQty !== null && p.stockQty !== undefined && (Number(p.stockQty) <= most || lowSize(p)));
     if (!low.length || typeof prisma?.$queryRaw !== 'function') return;
     try {
         const units = await takeableUnits(prisma, low.map((p) => p.id));
+        const sized = low.filter(sizesOf);
+        const bySize = await takeableSizes(prisma, sized.map((p) => p.id));
         for (const product of low) product.stockQty = Number(product.stockQty) + (units.get(product.id) || 0);
+        for (const product of sized) {
+            const { group, left } = product.sizeStock;
+            product.sizeStock = { group, left: Object.fromEntries(Object.entries(left).map(([size, n]) => [size, n + (bySize.get(stockKey(product.id, size)) || 0)])) };
+        }
     } catch (err) {
         logger.warn({ err: err && err.message }, '[itemHold] could not count items others may take');
     }
 }
 
-/** What the buyer is still short of: productId -> units. */
+/** What the buyer is still short of: the needs there is too little for. */
 async function shortOf(tx, needs) {
-    const rows = await tx.$queryRaw`SELECT id,"stockQty" FROM "BusinessProduct"
-        WHERE id IN (${Prisma.join([...needs.keys()])}) AND "stockQty" IS NOT NULL`;
-    return new Map(rows.map((row) => [row.id, needs.get(row.id) - row.stockQty]).filter(([, units]) => units > 0));
+    const rows = await tx.$queryRaw`SELECT id,"stockQty","sizeStock" FROM "BusinessProduct"
+        WHERE id IN (${Prisma.join([...new Set([...needs.values()].map((need) => need.productId))])}) AND "stockQty" IS NOT NULL`;
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    const left = ({ productId, size }) => (size === null ? byId.get(productId).stockQty : sizesOf(byId.get(productId))?.left[size] ?? 0);
+    return new Map([...needs].filter(([, need]) => byId.has(need.productId) && need.units > left(need)));
 }
 
 /**
- * Make room for an order of `needs` (productId -> units) by `buyer`, before it is
+ * Make room for an order of `needs` (needsOf) by `buyer`, before it is
  * written, in its transaction. Returns the orders that were taken, to be told
  * once it has committed.
  */
@@ -97,12 +139,13 @@ async function takeOver(tx, { businessProfileId, buyer, needs }) {
     if (!short.size) return [];
     const candidates = await tx.$queryRaw`SELECT o.id FROM "BusinessOrder" o
         WHERE o."businessProfileId"=${businessProfileId} AND o."customerId" IS NOT NULL AND o."customerId"<>${buyer}::int AND ${MAY_BE_TAKEN}
-        AND EXISTS (SELECT 1 FROM "BusinessOrderItem" i WHERE i."orderId"=o.id AND i."stockReserved" AND i."productId" IN (${Prisma.join([...short.keys()])}))
+        AND EXISTS (SELECT 1 FROM "BusinessOrderItem" i WHERE i."orderId"=o.id AND i."stockReserved" AND i."productId" IN (${Prisma.join([...short.values()].map((need) => need.productId))}))
         ORDER BY o."createdAt",o.id`;
     const taken = [];
     for (const { id } of candidates) {
-        const held = await tx.$queryRaw`SELECT DISTINCT "productId" AS id FROM "BusinessOrderItem" WHERE "orderId"=${id} AND "stockReserved"`;
-        if (!held.some((item) => short.has(item.id))) continue;
+        const held = await tx.$queryRaw`SELECT DISTINCT i."productId" AS id,${LINE_SIZE} AS size FROM "BusinessOrderItem" i
+            JOIN "BusinessProduct" p ON p.id=i."productId" WHERE i."orderId"=${id} AND i."stockReserved"`;
+        if (!held.some((item) => short.has(stockKey(item.id, item.size)))) continue;
         await tx.$queryRaw`SELECT id FROM "BusinessOrder" WHERE id=${id} FOR UPDATE`;
         const [order] = await tx.$queryRaw`UPDATE "BusinessOrder" o SET status='CANCELLED',"cancelledAt"=clock_timestamp() AT TIME ZONE 'UTC',
             "cancelReason"=${TAKEN_OVER},"updatedAt"=clock_timestamp() AT TIME ZONE 'UTC'
@@ -155,4 +198,4 @@ async function tellThoseWhoLost(app, taken) {
     }
 }
 
-module.exports = { SETTING, TAKEN_OVER, holdUntil, startAgain, takeableUnits, countTakeable, takeOver, withRetry, tellThoseWhoLost };
+module.exports = { SETTING, TAKEN_OVER, LINE_SIZE, holdUntil, startAgain, needsOf, takeableFor, takeableUnits, countTakeable, takeOver, withRetry, tellThoseWhoLost };

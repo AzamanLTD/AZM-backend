@@ -150,6 +150,8 @@ describe('merchant stock level', () => {
         expect(merchantStockFields({ stockQty: 4, lowStockThreshold: 3 }).stockLevel).toBe('OK');
         expect(merchantStockFields({ stockQty: 5, lowStockThreshold: null })).toEqual({ stockLevel: 'LOW', lowStockAt: 5 });
         expect(merchantStockFields({ stockQty: 6, lowStockThreshold: null }).stockLevel).toBe('OK');
-        expect(merchantStockFields({ stockQty: 2, lowStockThreshold: 0 }).lowStockAt).toBe(5);
+        // The owner's own 0 means: no warning before it is gone.
+        expect(merchantStockFields({ stockQty: 2, lowStockThreshold: 0 })).toEqual({ stockLevel: 'OK', lowStockAt: 0 });
+        expect(merchantStockFields({ stockQty: 0, lowStockThreshold: 0 }).stockLevel).toBe('OUT');
     });
 });

@@ -362,7 +362,7 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
     });
 
     // ── what a cedi cash sale cannot carry ───────────────────────────────────
-    test('a tip, a variant or an add-on is refused on both routes and writes nothing', async () => {
+    test('a tip, or an option the product does not have, is refused on both routes and writes nothing', async () => {
         const { owner, profile } = await seed();
         const waakye = await seedProduct(profile, owner, { name: 'Waakye', priceGhs: '12.35', stockQty: 3 });
         const before = await snapshot(profile);
@@ -381,9 +381,11 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
         const optioned = await posOrder({
             items: [{ productId: waakye.id, quantity: 1, variants: { Size: 'Large' } }], cashGiven: '20.00', idempotencyKey: `till-${seq}-option`,
         });
-        expect(optioned.status).toBe(422);
-        expect(optioned.body.code).toBe('GHS_OPTION_PRICE_UNAVAILABLE');
-        expect(optioned.body.productIds).toEqual([waakye.id]);
+        // A line names its size now and is priced like the basket's
+        // (till-sizes-undo.pg.test.js); this product has none.
+        expect(optioned.status).toBe(400);
+        expect(optioned.body.code).toBe('INVALID_PRODUCT_OPTIONS');
+        expect(optioned.body.productId).toBe(waakye.id);
 
         expect(await snapshot(profile)).toEqual(before);
     });

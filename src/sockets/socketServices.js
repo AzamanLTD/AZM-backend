@@ -20,6 +20,7 @@ const { setSocketIO: setBusinessNotificationSocketIO } = require('../../services
 const { setSocketIO: setEscrowSocketIO } = require('../../services/escrowService');
 const { attachFinancialCorrelation } = require('./financialCorrelation');
 const { setLiveIO } = require('./liveChannels');
+const { rememberApp } = require('../../services/tellBusiness');
 
 const vendorStatus = new Map();
 
@@ -48,6 +49,8 @@ function createSocketServices(io, prisma, app) {
 
     app.set('notificationService', notificationService);
     app.set('webrtcSocketService', webrtcSocketService);
+    // Notices about work that no request caused (services/tellBusiness.js).
+    rememberApp(app);
 
     return {
         tradeSocketService,

@@ -63,6 +63,9 @@ function isSoldOut(product) {
 //               'LOW'       - counted, 1..PUBLIC_LOW_STOCK_MAX left
 //               'SOLD_OUT'  - counted at zero, or marked unavailable
 //   stockLeft   the exact count, only when LOW ("only 2 left"); otherwise null
+//   stockBySize each size when the owner counts by size (services/sizeStock), in
+//               the order they are sold in: [{ name, soldOut, left }], with
+//               `left` said only when it is low. Otherwise null.
 //   restockExpected / restockEta
 //               only when SOLD_OUT: true when the business has a submitted
 //               purchase order for it that has not arrived ("back soon"), and
@@ -85,17 +88,21 @@ function stockState(product) {
 
 // What the merchant sees on their own product list, decided once by the
 // server so the portal, the till and the app cannot disagree. The alert level
-// is the owner's lowStockThreshold, or the fixed 5 the low-stock report has
-// always used when none is set.
+// is the owner's lowStockThreshold (0 means only when it is gone), or the fixed 5
+// the low-stock report has always used when none is set.
 //   stockLevel  'UNTRACKED' (not counted) | 'OUT' (0 or below) |
 //               'LOW' (at or under the alert level) | 'OK'
 //   lowStockAt  the effective alert level (a whole number)
 // Never returned on a public read.
 const DEFAULT_LOW_STOCK_AT = 5;
 
+const lowStockAtOf = (product) => {
+    const level = product ? product.lowStockThreshold : null;
+    return Number.isInteger(level) && level >= 0 ? level : DEFAULT_LOW_STOCK_AT;
+};
+
 function merchantStockFields(product) {
-    const threshold = Number(product && product.lowStockThreshold);
-    const lowStockAt = Number.isInteger(threshold) && threshold > 0 ? threshold : DEFAULT_LOW_STOCK_AT;
+    const lowStockAt = lowStockAtOf(product);
     const qty = product ? product.stockQty : null;
     let stockLevel = 'UNTRACKED';
     if (qty !== null && qty !== undefined) {
@@ -107,6 +114,14 @@ function merchantStockFields(product) {
     return { stockLevel, lowStockAt };
 }
 
+// Asked for here, because services/sizeStock reads this file.
+function publicSizes(product) {
+    const sizes = require('./sizeStock').sizeList(product);
+    return sizes && sizes.map(({ name, left }) => ({
+        name, soldOut: product.isAvailable === false || left <= 0, left: left > 0 && left <= PUBLIC_LOW_STOCK_MAX ? left : null,
+    }));
+}
+
 function publicStockFields(product, restockByProduct) {
     const state = stockState(product);
     const restock = state === 'SOLD_OUT' && restockByProduct ? restockByProduct.get(product.id) : null;
@@ -114,6 +129,7 @@ function publicStockFields(product, restockByProduct) {
         soldOut: isSoldOut(product),
         stockState: state,
         stockLeft: state === 'LOW' ? Number(product.stockQty) : null,
+        stockBySize: publicSizes(product),
         // null when the purchase-order read failed: unknown, not "no".
         restockExpected: state === 'SOLD_OUT' && restockByProduct ? Boolean(restock) : null,
         restockEta: restock && restock.eta ? restock.eta : null,
@@ -200,6 +216,7 @@ module.exports = {
     stockState,
     publicStockFields,
     merchantStockFields,
+    lowStockAtOf,
     DEFAULT_LOW_STOCK_AT,
     restockByProduct,
     restockFor,

@@ -130,4 +130,10 @@ const tellWorker = (app, { userId, businessProfileId, title, body, opens = 'PERS
     });
 };
 
-module.exports = { tellBusiness, tellPerson, tellWorker, whoCanAnswer, OPENS };
+// Set once at start, for work that has no request behind it (the kitchen finishing
+// an order). Null until then, and in a process that sends nothing.
+let running = null;
+const rememberApp = (app) => { running = app || null; };
+const theApp = () => running;
+
+module.exports = { tellBusiness, tellPerson, tellWorker, whoCanAnswer, rememberApp, theApp, OPENS };

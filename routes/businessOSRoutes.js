@@ -68,7 +68,11 @@ const { nextDocumentNumber } = require('../services/businessOS/documentNumberSer
 const retailCost = require('../services/retailCostService');
 const stockMovements = require('../services/businessOS/stockMovementService');
 const stockCounts = require('../services/businessOS/stockCountService');
+const { receivePurchaseOrder } = require('../services/businessOS/purchaseReceiveService');
+const sizeStock = require('../services/sizeStock');
 const stockReservations = require('../services/businessOS/stockReservationService');
+const { lowStockAtOf } = require('../services/productStockDisplay');
+const { refuseSkuTaken } = require('../services/businessProductService');
 const hotelStaff = require('../services/hotelStaffService');
 const hotelRates = require('../services/hotelRates');
 const reservationOffers = require('../services/reservationOffers');
@@ -3230,6 +3234,16 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
         return res.status(400).json({ success: false, message: 'Invalid status.' });
     }
 
+    // Cancelling is one order at a time inside: it can owe money back, puts the
+    // stock back, and the customer is told (services/shopOrderCancelService).
+    // Older portals send no reason.
+    if (status === 'CANCELLED') {
+        const { answerBulkCancel } = require('../services/shopOrderCancelService');
+        return answerBulkCancel(req.app, res, {
+            businessProfileId: bpId, orderIds, reason: req.body.reason, actor: { id: req.user.id, username: req.user.username }, ip: req.ip,
+        });
+    }
+
     // §r41 — BULK STATUS CLAIMS (final-audit: status bypass). The old
     // updateMany wrote ANY target status onto ANY current status: a REFUNDED
     // (escrow money returned) or DISPUTED order could be resurrected to
@@ -3243,7 +3257,6 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
         PAID: ['AWAITING_PAYMENT'],
         DELIVERED: ['PAID'],
         COMPLETED: ['PAID', 'DELIVERED'],
-        CANCELLED: ['AWAITING_PAYMENT', 'PAID', 'DELIVERED'],
     };
     const allowedFrom = BULK_ALLOWED_FROM[status];
     const bulkWhere = {
@@ -3262,7 +3275,6 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
     const updateData = { status };
     if (status === 'DELIVERED') updateData.deliveredAt = new Date();
     if (status === 'COMPLETED') updateData.completedAt = new Date();
-    if (status === 'CANCELLED') updateData.cancelledAt = new Date();
 
     const [eligible, result] = await prisma.$transaction([
         prisma.businessOrder.count({ where: { id: { in: orderIds }, businessProfileId: bpId } }),
@@ -3272,24 +3284,21 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
     if (result.count === 0 && eligible > 0) {
         return res.status(409).json({
             success: false,
-            message: 'No order is in a state that allows this transition (escrow-owned, terminal or mismatched statuses are never bulk-overwritten).' +
-                (status === 'CANCELLED' ? ' Escrow-backed orders must be cancelled via the refund path.' : ''),
+            message: 'No order is in a state that allows this transition (escrow-owned, terminal or mismatched statuses are never bulk-overwritten).',
             skipped,
         });
     }
 
-    // Store rewards: a paid order may earn a voucher, a cancelled one takes back
-    // what only it earned. Run for the orders now in the requested status (one
+    // Store rewards: a paid order may earn a voucher (a cancelled one takes back
+    // what only it earned, in the cancelling). Run for the orders now in the
+    // requested status (one
     // already there was handled before, and the keys make a repeat do nothing).
     // Fail-soft: a rewards problem never changes this response.
-    if (result.count > 0 && ['PAID', 'DELIVERED', 'COMPLETED', 'CANCELLED'].includes(status)) {
+    if (result.count > 0) {
         try {
             const hooks = require('../services/storeRewards/orderHooks');
             const moved = await prisma.businessOrder.findMany({ where: { id: { in: orderIds }, businessProfileId: bpId, status, escrowId: null }, select: { id: true }, take: 500 });
-            for (const m of moved) {
-                if (status === 'CANCELLED') await hooks.afterOrderReversed(prisma, m.id);
-                else await hooks.afterOrderPaid(prisma, m.id);
-            }
+            for (const m of moved) await hooks.afterOrderPaid(prisma, m.id);
         } catch (err) {
             logger.warn({ err: err && err.message }, '[storeRewards] bulk-status hook failed');
         }
@@ -4422,6 +4431,11 @@ router.post('/messages/:conversationId/send', refuseStickers, wrap(async (req, r
         }
     }
 
+    // A customer hears of the answer also with the app closed.
+    if (bizConv.channel === 'CUSTOMER_SUPPORT') {
+        setImmediate(() => require('../services/storeChatNotices').tellOtherSide(req.app, { conversation: bizConv, message }));
+    }
+
     res.status(201).json({ success: true, message });
 }));
 
@@ -4609,7 +4623,7 @@ router.get('/marketing/promotions', requirePermission(['marketing.view', 'market
         where: { businessProfileId: bpId },
         orderBy: { createdAt: 'desc' },
     });
-    res.json({ data: promos });
+    res.json({ data: promos.map(require('../services/promotionService').ownerPromotionView) });
 }));
 
 router.post('/marketing/promotions', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
@@ -4629,7 +4643,7 @@ router.post('/marketing/promotions', requirePermission(['marketing.publish', 'ma
     const promo = await svc.prisma.businessPromotion.create({
         data: { ...data, businessProfileId: bpId },
     });
-    res.json({ data: promo });
+    res.json({ data: promotionService.ownerPromotionView(promo) });
 }));
 
 router.patch('/marketing/promotions/:id', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
@@ -4666,7 +4680,7 @@ router.patch('/marketing/promotions/:id', requirePermission(['marketing.publish'
     const promo = await svc.prisma.businessPromotion.findFirst({
         where: { id: req.params.id, businessProfileId: bpId },
     });
-    res.json({ data: promo });
+    res.json({ data: promotionService.ownerPromotionView(promo) });
 }));
 
 router.delete('/marketing/promotions/:id', requirePermission(['marketing.publish', 'marketing.promotions.manage']), wrap(async (req, res) => {
@@ -5642,45 +5656,7 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage'), 
 
     const po = await prisma.$transaction(async (tx) => {
         if (status === 'RECEIVED') {
-            // CAS: only the first receiver flips an open PO to RECEIVED. Open
-            // only, so a receive can never overtake a cancellation that landed
-            // after the check above.
-            const claimed = await tx.purchaseOrder.updateMany({
-                where: { id, businessProfileId: bpId, status: { in: ['DRAFT', 'SUBMITTED'] } },
-                data: updateData,
-            });
-            if (claimed.count !== 1) {
-                const now = await tx.purchaseOrder.findFirst({ where: { id, businessProfileId: bpId }, select: { status: true } });
-                throw new Error(now?.status === 'CANCELLED'
-                    ? 'Purchase order was cancelled. No stock was added.'
-                    : 'Purchase order already received.');
-            }
-            const items = await tx.purchaseOrderItem.findMany({ where: { purchaseOrderId: id } });
-            const held = await stockMovements.lockProducts(tx, bpId, items.map((i) => i.productId));
-            const received = [];
-            for (const item of items) {
-                const product = item.productId ? held.get(item.productId) : null;
-                if (!product) continue;
-                // Increment atomically, scoped to the effective business. A
-                // product nobody counts (stockQty NULL) stays uncounted.
-                // A line ordered in packs adds packs x units per pack.
-                const units = retailCost.unitsOf(item);
-                await tx.businessProduct.updateMany({
-                    where: { id: item.productId, businessProfileId: bpId },
-                    data: { stockQty: { increment: units } },
-                });
-                const before = product.stockQty;
-                product.stockQty = before === null ? null : before + units;
-                // `quantity` is always units here; packs say how they came.
-                received.push({
-                    itemId: item.id, productId: item.productId, quantity: units,
-                    ...(item.unitsPerPack ? { packs: item.quantity, unitsPerPack: item.unitsPerPack } : {}),
-                    before, after: product.stockQty,
-                });
-            }
-            await stockMovements.recordStockChange(tx, 'RECEIPT', {
-                businessProfileId: bpId, actor: req.user, targetId: id, ipAddress: req.ip, metadata: { lines: received },
-            });
+            await receivePurchaseOrder(tx, { businessProfileId: bpId, id, data: updateData, sizes: req.body.sizes, actor: req.user, ipAddress: req.ip });
         } else {
             // Conditional on the status checked above: a cancellation or a note
             // that arrives late can never reopen or overwrite a received order,
@@ -5716,11 +5692,12 @@ router.post('/retail/stock-counts', requirePermission('retail.manage'), wrap(asy
 
     const { notes } = req.body;
 
-    // Get all products that have stock tracking enabled
-    const products = await prisma.businessProduct.findMany({
+    // Get all products that have stock tracking enabled. A count line is one
+    // figure, so a product counted by size is counted in the product itself.
+    const products = (await prisma.businessProduct.findMany({
         where: { businessProfileId: bpId, isActive: true, stockQty: { not: null } },
-        select: { id: true, stockQty: true, name: true, sku: true },
-    });
+        select: { id: true, stockQty: true, name: true, sku: true, sizeStock: true },
+    })).filter((product) => !sizeStock.sizesOf(product));
 
     // r36/P1: countNumber comes from the durable per-(business, docType)
     // sequence INSIDE the creation transaction (see PurchaseOrder).
@@ -5819,7 +5796,7 @@ router.get('/retail/low-stock', requirePermission('retail.view'), wrap(async (re
         select: { id: true, name: true, sku: true, stockQty: true, lowStockThreshold: true, priceUsdc: true, imageUrls: true },
     });
 
-    const lowStockItems = products.filter(p => (p.stockQty || 0) <= (p.lowStockThreshold || 5));
+    const lowStockItems = products.filter(p => (p.stockQty || 0) <= lowStockAtOf(p));
     const reservedOf = await stockReservations.reservedLookup(prisma, { businessProfileId: bpId });
     res.json({ success: true, items: lowStockItems.map((p) => ({ ...p, reservedQty: reservedOf(p) })) });
 }));
@@ -5852,8 +5829,9 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
     if (stock.error) return res.status(400).json({ success: false, code: 'INVALID_STOCK_SETTING', error: stock.error, message: stock.error });
 
     const updateData = { ...stock.data };
-    if (sku !== undefined) updateData.sku = sku;
-    if (barcode !== undefined) updateData.barcode = barcode;
+    // An emptied code is no code: two products without one do not clash.
+    if (sku !== undefined) updateData.sku = String(sku ?? '').trim() || null;
+    if (barcode !== undefined) updateData.barcode = String(barcode ?? '').trim() || null;
     if (costPrice !== undefined) updateData.costPrice = costPrice;
     if (costPriceGhs !== undefined) updateData.costPriceGhs = costGhs;
     if (lowStockThreshold !== undefined) updateData.lowStockThreshold = lowStockThreshold;
@@ -5863,7 +5841,7 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
         where: { id, businessProfileId: bpId },
         data: updateData,
         select: { id: true, name: true, sku: true, barcode: true, costPrice: true, costPriceGhs: true, stockQty: true, outOfStockDisplay: true, lowStockThreshold: true, supplierId: true },
-    });
+    }).catch((err) => { refuseSkuTaken(err); throw err; });
     // A new figure is recorded with who typed it and what it replaced, in the
     // transaction that writes it; the same figure again is not a movement.
     const product = stock.data.stockQty === undefined ? await write(prisma) : await prisma.$transaction(async (tx) => {
@@ -5873,6 +5851,9 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
         }
         const before = row.stockQty ?? null;
         stockCounts.checkCorrection(req.body, before);
+        // One figure cannot replace the figure of each size; "not counted" can.
+        if (stock.data.stockQty === null) updateData.sizeStock = Prisma.DbNull;
+        else if (stock.data.stockQty !== before) sizeStock.refuseOneFigure(row);
         const saved = await write(tx);
         if (before !== saved.stockQty) {
             await stockMovements.recordStockChange(tx, 'ADJUST', {
@@ -5890,7 +5871,8 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
 // Quick lookup product by barcode or SKU — used by barcode scanner.
 // reservedQty: units set aside for orders awaiting handover, already off
 // stockQty; null when the product is not tracked or the figure is unknown.
-router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(async (req, res) => {
+// A stock keeper needs it as much as the till does.
+router.get('/retail/products/lookup', requirePermission(['orders.view', 'retail.view', 'retail.manage']), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     const { barcode, sku } = req.query;
@@ -5907,7 +5889,7 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
             id: true, name: true, priceUsdc: true, sku: true, barcode: true,
             stockQty: true, outOfStockDisplay: true, lowStockThreshold: true, costPrice: true, costPriceGhs: true,
             supplierId: true, isActive: true, isAvailable: true,
-            imageUrls: true, category: true,
+            imageUrls: true, category: true, locationId: true, variants: true, modifierGroups: true, sizeStock: true,
         },
     });
 
@@ -5922,7 +5904,7 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
     const ghsRow = resolvedGhs.get(product.id);
     const priceGhs = ghsRow ? priceService.pesewasToGhsString(priceService.toPesewas(ghsRow.amountExact)) : null;
 
-    const isLowStock = product.stockQty !== null && product.stockQty <= (product.lowStockThreshold || 5);
+    const isLowStock = product.stockQty !== null && product.stockQty <= lowStockAtOf(product);
     const reservedOf = await stockReservations.reservedLookup(prisma, { businessProfileId: bpId, productId: product.id });
     // What the shop paid, and to whom, is for people who look after the stock.
     // The till looks a product up with orders.view alone.
@@ -5930,7 +5912,9 @@ router.get('/retail/products/lookup', requirePermission('orders.view'), wrap(asy
     if (!['*', 'retail.view', 'retail.manage'].some((right) => rights.includes(right))) {
         for (const field of ['costPrice', 'costPriceGhs', 'supplierId']) delete product[field];
     }
-    res.json({ ...product, reservedQty: reservedOf(product), priceGhs, isLowStock });
+    // The sizes and options to choose from at the till, and what is left of each.
+    const { sizeStock: _counted, ...found } = product;
+    res.json({ ...found, stockBySize: sizeStock.sizeList(product), reservedQty: reservedOf(product), priceGhs, isLowStock });
 }));
 
 module.exports = router;

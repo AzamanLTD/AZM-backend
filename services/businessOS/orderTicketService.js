@@ -19,7 +19,8 @@
 //   THE ORDER FOLLOWS THE KITCHEN: a ticket that is ready makes a pickup ready
 //   and a delivery packed (services/shopFulfilmentService.kitchenReady). THE
 //   TICKET FOLLOWS THE ORDER: an order staff packed or handed over leaves the
-//   kitchen's list.
+//   kitchen's list, and so does an order that is cancelled or no longer
+//   accepted. A step taken back gives the kitchen its ticket again.
 // =============================================================================
 'use strict';
 
@@ -119,15 +120,23 @@ async function linesOf(tx, orderId) {
 /**
  * The one ticket of this order, made now if it has none. Null when the order
  * holds no food (`all` sends every line all the same: somebody asked for it).
+ * `again`: the order was accepted once more after somebody took that back, so its
+ * cancelled ticket comes back to the kitchen as a new one.
  * Answers { id, ticketNumber, status, created }.
  */
-async function ticketForOrder(tx, { businessProfileId, orderId, all = false, ...extra }) {
+async function ticketForOrder(tx, { businessProfileId, orderId, all = false, again = false, ...extra }) {
     const [order] = await tx.$queryRawUnsafe(
         'SELECT "id", "customerNotes" FROM "BusinessOrder" WHERE "id" = $1 AND "businessProfileId" = $2 FOR UPDATE', orderId, businessProfileId,
     );
     if (!order) return null;
-    const there = await tx.kitchenOrder.findUnique({ where: { businessOrderId: orderId }, select: { id: true, ticketNumber: true, status: true } });
-    if (there) return { ...there, created: false };
+    const there = await tx.kitchenOrder.findUnique({ where: { businessOrderId: orderId }, select: { id: true, ticketNumber: true, status: true, locationId: true } });
+    if (there && again && there.status === 'CANCELLED') {
+        const status = (await kitchen.isOnHold(tx, businessProfileId, there.locationId)) ? 'HELD' : 'NEW';
+        await tx.kitchenOrder.update({ where: { id: there.id }, data: { status, sentAt: new Date(), startedAt: null, readyAt: null } });
+        await tx.kitchenOrderItem.updateMany({ where: { kitchenOrderId: there.id }, data: { status } });
+        return { id: there.id, ticketNumber: there.ticketNumber, status, created: true };
+    }
+    if (there) return { id: there.id, ticketNumber: there.ticketNumber, status: there.status, created: false };
     const lines = (await linesOf(tx, orderId)).filter((line) => all || line.food);
     if (!lines.length) return null;
     return writeTicket(tx, { businessProfileId, orderId, lines, ...extra, note: extra.note || order.customerNotes });
@@ -152,4 +161,39 @@ async function followOrder(tx, orderId, stage) {
     return ticket.id;
 }
 
-module.exports = { FOOD_SELECT, isFood, writeTicket, ticketForOrder, followOrder };
+/**
+ * Staff took a step back. `to` null: the order is not accepted after all, so an
+ * untouched ticket leaves the kitchen; one being cooked stays, and { started: true }
+ * tells the caller to refuse. Back to accepted: food marked ready is being made again.
+ * Answers { id } of the ticket that changed, { id: null }, or { started: true }.
+ */
+async function takeBack(tx, orderId, to) {
+    const ticket = await tx.kitchenOrder.findUnique({ where: { businessOrderId: orderId }, select: { id: true, status: true } });
+    if (!ticket || ['CANCELLED', 'SERVED'].includes(ticket.status)) return { id: null };
+    if (to === null) {
+        if (!['PENDING', 'HELD', 'NEW'].includes(ticket.status) || !await cancelTicket(tx, ticket)) return { started: true };
+        return { id: ticket.id };
+    }
+    if (to !== 'ACCEPTED' || ticket.status !== 'READY') return { id: null };
+    const moved = await tx.kitchenOrder.updateMany({ where: { id: ticket.id, status: 'READY' }, data: { status: 'PREPARING', readyAt: null } });
+    if (!moved.count) return { id: null };
+    await tx.kitchenOrderItem.updateMany({ where: { kitchenOrderId: ticket.id, status: 'READY' }, data: { status: 'PREPARING' } });
+    return { id: ticket.id };
+}
+
+async function cancelTicket(tx, ticket) {
+    const moved = await tx.kitchenOrder.updateMany({ where: { id: ticket.id, status: ticket.status }, data: { status: 'CANCELLED' } });
+    if (!moved.count) return false;
+    await tx.kitchenOrderItem.updateMany({ where: { kitchenOrderId: ticket.id, status: { not: 'SERVED' } }, data: { status: 'CANCELLED' } });
+    return true;
+}
+
+/** The order is cancelled: nobody cooks it any more. The id of the ticket, or null. */
+async function cancelForOrder(tx, orderId) {
+    await tx.$queryRawUnsafe('SELECT "id" FROM "KitchenOrder" WHERE "businessOrderId" = $1 FOR UPDATE', orderId);
+    const ticket = await tx.kitchenOrder.findUnique({ where: { businessOrderId: orderId }, select: { id: true, status: true } });
+    if (!ticket || ['CANCELLED', 'SERVED'].includes(ticket.status)) return null;
+    return await cancelTicket(tx, ticket) ? ticket.id : null;
+}
+
+module.exports = { FOOD_SELECT, isFood, writeTicket, ticketForOrder, followOrder, takeBack, cancelForOrder };

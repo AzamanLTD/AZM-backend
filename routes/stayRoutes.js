@@ -109,7 +109,7 @@ router.post('/:reservationId/early-check-in', protect, checkBan, guest((prisma, 
 })));
 
 const { BusinessDirectMessageService } = require('../services/businessOS/businessDirectMessageService');
-const messages = (req) => new BusinessDirectMessageService(getPrisma(req), getIo(req) || null);
+const messages = (req) => new BusinessDirectMessageService(getPrisma(req), getIo(req) || null, req.app);
 router.get('/:reservationId/front-desk', protect, guest((prisma, a) => requests.frontDeskThread(prisma, { ...a, service: messages(a.req) })));
 router.post('/:reservationId/front-desk', protect, checkBan, refuseStickers, guest((prisma, a) => requests.messageFrontDesk(prisma, {
     ...a, text: a.body.text, service: messages(a.req),

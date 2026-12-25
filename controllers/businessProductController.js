@@ -27,6 +27,7 @@ const {
     isPhotoOnlyActor, photoWorkView, publicProductView,
 } = require('../services/productMedia');
 const { publicStockFields, restockFor } = require('../services/productStockDisplay');
+const { withOffers } = require('../services/productOffers');
 const PRODUCT_READ = [...PRODUCT_FULL_READ, PRODUCT_PHOTO_RIGHT];
 const PRODUCT_WORK = ['restaurant.menu.manage', 'retail.manage'];
 async function _ownedProfile(prisma, user, anyOf) {
@@ -174,7 +175,8 @@ exports.getProduct = async (req, res) => {
             includeBusinessProfile: true
         });
         if (!product) return res.status(404).json({ success: false, message: 'Product not found.' });
-        return res.status(200).json({ success: true, product: publicProductView(product) });
+        const [shown] = await withOffers(prisma, [publicProductView(product)], product.businessProfileId);
+        return res.status(200).json({ success: true, product: shown });
     } catch (err) {
         logger.error({ err: err }, '[getProduct] error');
         return res.status(500).json({ success: false, message: 'We could not load this product. Try again.' });
@@ -283,6 +285,7 @@ exports.listProductsByBizId = async (req, res) => {
         // stockState / stockLeft / restock: services/productStockDisplay.
         const restock = await restockFor(prisma, result.products, logger);
         result.products = result.products.map((p) => ({ ...publicProductView(p), ...publicStockFields(p, restock) }));   // PUBLIC: the public view
+        await withOffers(prisma, result.products, biz.id);
 
         return res.status(200).json({ success: true, ...result });
     } catch (err) {

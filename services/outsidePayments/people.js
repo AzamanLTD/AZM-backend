@@ -71,6 +71,7 @@ const TO_PAYER = Object.freeze({
     CONFIRMED: (name) => `${name} confirmed that your payment arrived.`,
     REFUND_OWED: (name) => `${name} received your payment too late and will send the money back.`,
     CANCELLED_OWED: (name) => `${name} cancelled and has to give back what you paid. You will be told when it is sent.`,
+    AGREED_OWED: (name) => `${name} agreed to give money back. You will be told when it is sent.`,
     REFUND_SENT: (name) => `${name} says your money is on its way back. Tell them when it arrives.`,
     PROBLEM: (name) => `${name} could not match your payment. Open it to see why.`,
 });
