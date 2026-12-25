@@ -987,7 +987,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   try {
     const customer = await prisma.user.findUnique({
       where: { id: userId },
-      select: { displayName: true, walletAddress: true },
+      select: { displayName: true },
     });
     await prisma.businessNotification.create({
       data: {
@@ -1256,7 +1256,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   try {
     const customer = await prisma.user.findUnique({
       where: { id: userId },
-      select: { displayName: true, walletAddress: true },
+      select: { displayName: true },
     });
     await prisma.businessNotification.create({
       data: {
