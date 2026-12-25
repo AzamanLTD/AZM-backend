@@ -8,6 +8,7 @@ const setPasswordController = require('../controllers/setPasswordController');
 const backupCodesController = require('../controllers/backupCodesController');
 const authMiddleware = require('../middleware/authMiddleware.js');
 const { validate } = require('../middleware/validate');
+const { currentPasswordLimiter, strictLimiter } = require('../middleware/rateLimitMiddleware');
 const {
     changePasswordSchema,
     setPasswordSchema,
@@ -36,7 +37,10 @@ router.post('/pin/set', protect, validate(setPinRotationSchema, 'singleMessage')
 // A forgotten PIN: a fresh Google or Apple sign-in of this account instead.
 router.post('/pin/reset', protect, pinResetController.byProvider);
 router.post('/pin/verify', protect, validate(verifyPinSchema, 'singleMessage'), securityController.verifyPin);
-router.post('/change-password', protect, validate(changePasswordSchema, 'singleMessage'), securityController.changePassword);
+// The page asks for the current password first and says whether it is right,
+// before a new one is chosen. The change itself proves it again.
+router.post('/password/verify', protect, currentPasswordLimiter, securityController.verifyPassword);
+router.post('/change-password', protect, currentPasswordLimiter, validate(changePasswordSchema, 'singleMessage'), securityController.changePassword);
 // How this account signs in, and a first password for one that joined with
 // Google or Apple and has none (controllers/setPasswordController.js).
 router.get('/sign-in-methods', protect, setPasswordController.signInMethods);
@@ -57,7 +61,6 @@ router.post('/sessions/:id/revoke', protect, sessionController.revokeSession);
 router.post('/devices/:id/forget', protect, sessionController.forgetDevice);
 
 // ── GDPR Data Export (Enterprise Readiness) ───────────────────────────────
-const { strictLimiter } = require('../middleware/rateLimitMiddleware');
 const dataExportController = require('../controllers/dataExportController');
 router.get('/data-export', protect, dataExportController.exportUserData);
 router.get('/data-export/file', protect, strictLimiter, dataExportController.downloadUserData);

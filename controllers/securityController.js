@@ -279,6 +279,7 @@ exports.changePassword = async (req, res) => {
         if (!isMatch) {
             return res.status(401).json({
                 success: false,
+                code: 'PASSWORD_INCORRECT',
                 message: 'Current password is incorrect.',
             });
         }
@@ -368,6 +369,45 @@ exports.changePassword = async (req, res) => {
     } catch (error) {
         logger.error({ err: error }, '[SECURITY] changePassword error');
         return res.status(500).json({ success: false, error: error.message });
+    }
+};
+
+// =============================================================================
+// VERIFY PASSWORD
+//
+// A verdict and nothing more: it opens nothing and changes nothing. Refused
+// tries here and at changePassword spend one budget (currentPasswordLimiter).
+// 400, not 401: the session is good, only the password is not.
+// =============================================================================
+exports.verifyPassword = async (req, res) => {
+    const prisma = req.app.get('prisma');
+    const { currentPassword } = req.body ?? {};
+    if (!currentPassword || typeof currentPassword !== 'string' || currentPassword.length > 1024) {
+        return res.status(400).json({ success: false, code: 'PASSWORD_REQUIRED', message: 'Current password is required.' });
+    }
+    try {
+        const user = await prisma.user.findUnique({ where: { id: req.user.id }, select: { password: true } });
+        if (!user) {
+            return res.status(404).json({ success: false, code: 'USER_NOT_FOUND', message: 'User not found' });
+        }
+        if (!user.password) {
+            return res.status(400).json({
+                success: false,
+                code: 'PASSWORD_NOT_SET',
+                message: 'This account has no password yet. Set one first.',
+            });
+        }
+        if (!await bcrypt.compare(currentPassword, user.password)) {
+            return res.status(400).json({
+                success: false,
+                code: 'PASSWORD_INCORRECT',
+                message: 'Current password is incorrect.',
+            });
+        }
+        return res.status(200).json({ success: true });
+    } catch (error) {
+        logger.error({ err: error }, '[SECURITY] verifyPassword error');
+        return res.status(500).json({ success: false, message: 'The password could not be checked. Try again.' });
     }
 };
 
