@@ -6,8 +6,8 @@
 // =============================================================================
 
 const { Prisma } = require('@prisma/client');
-const { randomBytes } = require('crypto');
 const { EMPLOYEE_PEER_SELECT } = require('./employeeFields');
+const { newBillNumber } = require('../billNumber');
 const roomAvailability = require('../hotelRoomAvailability');
 
 // The housekeeping tasks that clean a room (and the inspection of a clean):
@@ -729,7 +729,7 @@ HotelOpsService.prototype.createWalkIn = async function(businessProfileId, { cus
     return this.prisma.$transaction(async (tx) => {
         const reservation = await tx.reservation.create({
             data: {
-                reservationRef: `RES-${randomBytes(8).toString('hex').toUpperCase()}`,
+                reservationRef: await newBillNumber((ref) => tx.reservation.findUnique({ where: { reservationRef: ref }, select: { id: true } })),
                 ...(cediTotal ? { currency: 'GHS', amountGhs: cediTotal } : {}),
                 businessProfileId,
                 serviceItemId: roomId,

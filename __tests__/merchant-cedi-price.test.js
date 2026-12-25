@@ -463,8 +463,12 @@ describe('USDC charging paths refuse a product with no USDC price', () => {
 describe('priceUsdc becomes nullable through the boot-time installer', () => {
     test('the discovery overlay drops NOT NULL only when the catalogue says it is still there', async () => {
         const sql = [];
+        const catalogue = { createMany: async ({ data }) => ({ count: data.length }), findMany: async () => [] };
         const prisma = {
             $executeRawUnsafe: async (s) => { sql.push(s); return 0; },
+            businessStorefrontTheme: catalogue,
+            businessStorefrontWidgetCatalog: catalogue,
+            businessStorefrontLayoutTemplate: catalogue,
             $queryRawUnsafe: async () => [{ name: 'x', valid: true }],
             catalogSectionTaxonomy: { upsert: async () => ({}) },
             catalogSection: { findMany: async () => [], update: async () => ({}) },

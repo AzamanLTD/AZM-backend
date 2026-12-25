@@ -202,6 +202,11 @@ describe('reading what the agent types', () => {
         expect(normalizePhone('+44 20 7946 0958')).toBe('+442079460958');
         for (const bad of ['12', '0244', 'call me', '', null, 244123456]) expect(normalizePhone(bad)).toBeNull();
     });
+    test('a ticket QR carries today\'s long number, and the short ones already sold still scan', () => {
+        const ref = 'AZM-20261225-123456789';
+        expect(parseTicket(ticketPayload(ref, 'ABC234'))).toEqual({ bookingRef: ref, code: 'ABC234' });
+        expect(parseTicket('AZT1.AZM-2026-123.ABC234')).toBeNull();
+    });
     test('a ticket QR is the prefix, the booking ref and the code, nothing else', () => {
         expect(parseTicket(ticketPayload('TRN-0A1B2C3D', 'ABC234'))).toEqual({ bookingRef: 'TRN-0A1B2C3D', code: 'ABC234' });
         expect(parseTicket(' azt1.trn-0a1b2c3d.abc234 ')).toEqual({ bookingRef: 'TRN-0A1B2C3D', code: 'ABC234' });

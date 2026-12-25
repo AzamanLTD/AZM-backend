@@ -14,6 +14,7 @@
 //   The random number comes from the thing's id and the hour the person started
 //   (`seed`), so it never moves while they scroll and is another mix later.
 //   When the person's city is known, everything in it comes before the rest.
+//   Azaman's testing shops come after every real one.
 //   Then no more than two things in a row from one shop: a third waits until
 //   another shop has been shown (dealOut).
 //
@@ -29,7 +30,7 @@
 'use strict';
 
 const { Prisma } = require('@prisma/client');
-const { utc, openShopSql, wantedShopSql, JOINS, CATEGORY, withinSql, onShelfSql, pricedSql } = require('./browseSql');
+const { utc, listedShopSql, wantedShopSql, JOINS, CATEGORY, withinSql, onShelfSql, pricedSql } = require('./browseSql');
 
 const MAX_IN_A_ROW = 2;
 const MAX_WAITING = 24;             // things held back for a later page
@@ -47,15 +48,15 @@ function orderSql({ category, within, q, nearCity, seed, asOf }, after, take) {
     const inCity = (column) => Prisma.sql`(SELECT ${Prisma.raw(`l."${column}"`)} FROM "BusinessLocation" l
         WHERE l."isActive" AND lower(btrim(l."city")) = lower(${nearCity}))`;
     const far = nearCity
-        ? Prisma.sql`CASE WHEN (p."locationId" IS NULL AND p."businessProfileId" IN ${inCity('businessProfileId')})
+        ? Prisma.sql`CASE WHEN b."isTesting" THEN 2 WHEN (p."locationId" IS NULL AND p."businessProfileId" IN ${inCity('businessProfileId')})
               OR p."locationId" IN ${inCity('id')} THEN 0 ELSE 1 END`
-        : Prisma.sql`0`;
+        : Prisma.sql`CASE WHEN b."isTesting" THEN 2 ELSE 0 END`;
     return Prisma.sql`SELECT "id", shop_id AS "shopId", far, card * size AS place FROM (
         SELECT p."id", p."businessProfileId" AS shop_id, ${far} AS far,
                (hashtextextended(p."id", ${seed}::bigint) & 9007199254740991)::float8 / 9007199254740992 AS card,
                count(*) OVER (PARTITION BY p."businessProfileId")::float8 AS size
           FROM "BusinessProduct" p JOIN "BusinessProfile" b ON b."id" = p."businessProfileId"
-         WHERE ${openShopSql} AND p."createdAt" <= ${utc(asOf)} AND (p."isActive" OR p."updatedAt" > ${utc(asOf)})
+         WHERE ${listedShopSql} AND p."createdAt" <= ${utc(asOf)} AND (p."isActive" OR p."updatedAt" > ${utc(asOf)})
            AND ${CATEGORY} = ${category}
            ${within ? Prisma.sql`AND ${withinSql(within)}` : Prisma.empty}
            ${q ? Prisma.sql`AND (p."name" ILIKE ${likeText(q)} OR p."description" ILIKE ${likeText(q)})` : Prisma.empty}
@@ -72,7 +73,7 @@ const notHiddenSql = (viewerId) => (viewerId
 // Which of these can be shown to this person now.
 const checkSql = (ids, { viewerId = null, includeSoldOut = false, now }) => Prisma.sql`
     SELECT p."id" FROM "BusinessProduct" p ${JOINS}
-     WHERE p."id" = ANY(${ids}::text[]) AND ${openShopSql} AND ${wantedShopSql(viewerId)} AND ${notHiddenSql(viewerId)}
+     WHERE p."id" = ANY(${ids}::text[]) AND ${listedShopSql} AND ${wantedShopSql(viewerId)} AND ${notHiddenSql(viewerId)}
        AND ${onShelfSql({ includeSoldOut, now })} AND ${pricedSql(now)}`;
 
 // ─── the order, remembered ───────────────────────────────────────────────────

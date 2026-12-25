@@ -4380,7 +4380,7 @@ model AvailabilityRule {
 // =============================================================================
 model Reservation {
   id                 String            @id @default(uuid())
-  reservationRef     String            @unique // RES-XXXXXXXX
+  reservationRef     String            @unique // services/billNumber.js; RES-... before 25 Dec 2026
   clientRequestKey   String?           @db.VarChar(128)
   requestFingerprint String?           @db.VarChar(64)
   businessProfileId  String
@@ -4528,7 +4528,7 @@ model TransitBooking {
   cancelReason      String?              @db.VarChar(40)
   rating            Int? // 1–5 customer rating after completion
   reviewComment     String?              @db.VarChar(1000)
-  bookingRef        String               @unique // e.g. "TRN-2806-A1B2"
+  bookingRef        String               @unique // services/billNumber.js; TRN-... before 25 Dec 2026
   metadata          Json?
 
   businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)

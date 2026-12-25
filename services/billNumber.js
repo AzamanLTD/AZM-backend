@@ -1,6 +1,8 @@
 // services/billNumber.js
 // =============================================================================
-// The number on every bill a customer is asked to pay: invoices and orders.
+// The number on every bill a customer is asked to pay (invoices, orders, table
+// and room bills) and on every booking and receipt: stays, tables, seats, parts
+// of a shared bill.
 //
 //   AZM-20261224-482719365
 //       │        └ eight random digits, then one check digit
@@ -12,12 +14,12 @@
 // noticed and never matched to somebody else's bill. The random part keeps a
 // shop's number of sales out of its bills.
 //
-// Numbers made before this (INV-..., ORD-...) stay as they are. Till sales keep
+// Numbers made before this (INV-..., ORD-..., RES-..., TRN-...) stay as they are. Till sales keep
 // the prefix that marks them (src/lib/tillOrder.js) in front of the same digits.
 // =============================================================================
 'use strict';
 
-const { randomInt } = require('crypto');
+const { createHash, randomInt } = require('crypto');
 
 const BILL_PREFIX = 'AZM-';
 const RANDOM_DIGITS = 8;
@@ -38,11 +40,20 @@ const checkDigit = (digits) => {
     return String((10 - (sum % 10)) % 10);
 };
 
-const makeNumber = (prefix, now) => {
-    const day = now.toISOString().slice(0, 10).replace(/-/g, '');
-    const random = String(randomInt(10 ** RANDOM_DIGITS)).padStart(RANDOM_DIGITS, '0');
-    return `${prefix}${day}-${random}${checkDigit(day + random)}`;
+const written = (prefix, at, number) => {
+    const day = at.toISOString().slice(0, 10).replace(/-/g, '');
+    const digits = String(number).padStart(RANDOM_DIGITS, '0');
+    return `${prefix}${day}-${digits}${checkDigit(day + digits)}`;
 };
+const makeNumber = (prefix, now) => written(prefix, now, randomInt(10 ** RANDOM_DIGITS));
+
+/**
+ * The number of a bill that keeps none of its own (a table's tab): always the
+ * same one for the same row, worked out from its id and the day it was opened.
+ */
+const billNumberOf = (id, openedAt) => written(
+    BILL_PREFIX, new Date(openedAt), Number(BigInt(`0x${createHash('sha256').update(String(id)).digest('hex').slice(0, 24)}`) % BigInt(10 ** RANDOM_DIGITS)),
+);
 
 /**
  * A number nobody has yet.
@@ -76,4 +87,4 @@ function readBillNumber(text) {
     return `${BILL_PREFIX}${parts[1]}-${parts[2]}${parts[3]}`;
 }
 
-module.exports = { BILL_PREFIX, newBillNumber, readBillNumber };
+module.exports = { BILL_PREFIX, newBillNumber, billNumberOf, readBillNumber };

@@ -32,6 +32,7 @@ const sharedBills = require('../sharedBillService');
 const transit = require('../transitReservationService');
 const invoices = require('../invoiceOutsidePaymentService');
 const { addIncome } = require('./income');
+const { billNumberOf } = require('../billNumber');
 
 const money = (value) => (value == null ? null : new Prisma.Decimal(value).toFixed(2));
 const positive = (value) => (value != null && new Prisma.Decimal(value).gt(0) ? money(value) : null);
@@ -85,7 +86,7 @@ const INVOICE = {
 };
 
 // The table's bill, and the room bill of a hotel, which is the same kind of tab.
-const tabReference = (tab) => `T-${tab.id.slice(0, 8).toUpperCase()}`;
+const tabReference = (tab) => billNumberOf(tab.id, tab.openedAt);
 
 async function tabAmount(tx, tab) {
     // A bill already written as an invoice is that invoice's total.

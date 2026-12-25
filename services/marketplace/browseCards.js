@@ -13,6 +13,7 @@ const logger = require('../../src/config/logger');
 const priceService = require('../businessPriceService');
 const { picturesOf } = require('../pictureInfo');
 const discovery = require('./discoveryService');
+const { testingTag } = require('../testingBusiness');
 const { thingState } = require('./thingState');
 const { keptForSomebodyElse } = require('./itemHold');
 const { servedSql, nowMinutes, JOINS } = require('./browseSql');
@@ -23,7 +24,7 @@ const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const cardsSql = (ids, { now, nearCity = null, viewerId = null }) => Prisma.sql`
     SELECT p."id", p."name", p."isAvailable", p."stockQty", p."preparationMins", p."createdAt", p."imageUrls",
            p."variants", p."modifierGroups", COALESCE(p."category", b."category")::text AS category,
-           b."id" AS "businessId", b."bizId", b."businessName", b."logoUrl", b."brandAccentColor", b."adAccentColor",
+           b."id" AS "businessId", b."bizId", b."businessName", b."isTesting", b."logoUrl", b."brandAccentColor", b."adAccentColor",
            x."id" AS "subcategoryId", x."label" AS "subcategoryLabel", s."availableFrom", s."availableTo",
            (s."id" IS NULL OR ${servedSql('s', nowMinutes(now))}) AS served,
            (p."isActive" AND NOT b."isSuspended" AND NOT b."isPausedByOwner"
@@ -80,6 +81,7 @@ function card(row, amount, hasOptions, kept, extra) {
         businessId: row.businessId,
         bizId: row.bizId,
         businessName: row.businessName,
+        ...testingTag(row),
         businessLogoUrl: publicLogoUrl(row.logoUrl),
         businessAccentColor: publicAccentColor(row),
         businessCategory: row.category,

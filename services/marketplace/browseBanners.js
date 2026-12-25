@@ -21,6 +21,10 @@
 // own people do not count, nor does anybody who switched "Picks for you" off.
 //
 // Nothing here can be bought by a shop.
+//
+// While no real shop has a banner, one of Azaman's testing shops may show its
+// own (kind SHOP, marked as testing), so the page can be tried. It is never in
+// a banner that says anything about what people buy.
 // =============================================================================
 'use strict';
 
@@ -28,7 +32,7 @@ const { Prisma } = require('@prisma/client');
 const priceService = require('../businessPriceService');
 const order = require('./browseOrder');
 const { cardsFor } = require('./browseCards');
-const { utc } = require('./browseSql');
+const { utc, listedShopSql, JOINS, CATEGORY } = require('./browseSql');
 const { boughtSql, notOff } = require('./ranking/itemFigures');
 
 const HOUR = 60 * 60 * 1000;
@@ -87,6 +91,13 @@ const ofShops = (prisma, category, now) => prisma.$queryRaw`
      WHERE x.things >= ${LEAST} AND x.place <= ${MOST}
      ORDER BY x.turn, x."businessProfileId", x.place LIMIT ${SHOP_BANNERS * 4 * MOST}`;
 
+/** The same of Azaman's testing shops, which have no figures and no popularity. */
+const ofTestingShops = (prisma, category) => prisma.$queryRaw`
+    SELECT p."id", p."businessProfileId" AS "shopId" FROM "BusinessProduct" p ${JOINS}
+     WHERE b."isTesting" AND ${listedShopSql} AND ${CATEGORY} = ${category}
+       AND jsonb_typeof(p."imageUrls") = 'array' AND jsonb_array_length(p."imageUrls") > 0
+     ORDER BY p."businessProfileId", p."id" LIMIT ${MOST * 2}`;
+
 /** One of every shop first, then a second of each: the more shops the better. */
 function shareOut(rows, used) {
     const rounds = Array.from({ length: PER_SHOP }, () => []);
@@ -123,14 +134,22 @@ async function bannersFor(prisma, category, { viewerId = null, now = new Date() 
         for (const c of cards) used.add(c.id);
         joined.push({ kind, ...more, items: cards });
     }
-    const shops = new Map();
-    for (const c of await cardsFor(prisma, own.filter((r) => ok.has(r.id) && !used.has(r.id)), { viewerId, now })) {
-        if (!c.state.canBuy || c.pictures.length === 0) continue;
-        if (!shops.has(c.businessId)) shops.set(c.businessId, []);
-        shops.get(c.businessId).push(c);
+    const bannersOf = async (rows) => {
+        const shops = new Map();
+        for (const c of await cardsFor(prisma, rows, { viewerId, now })) {
+            if (!c.state.canBuy || c.pictures.length === 0) continue;
+            if (!shops.has(c.businessId)) shops.set(c.businessId, []);
+            shops.get(c.businessId).push(c);
+        }
+        return [...shops.values()].filter((items) => items.length >= LEAST).slice(0, SHOP_BANNERS)
+            .map((items) => ({ kind: 'SHOP', items: items.slice(0, MOST) }));
+    };
+    let single = await bannersOf(own.filter((r) => ok.has(r.id) && !used.has(r.id)));
+    if (single.length === 0 && joined.length === 0) {
+        const testing = await ofTestingShops(prisma, category);
+        const shown = await order.showable(prisma, testing.map((r) => r.id), { viewerId, now });
+        single = await bannersOf(testing.filter((r) => shown.has(r.id)));
     }
-    const single = [...shops.values()].filter((items) => items.length >= LEAST).slice(0, SHOP_BANNERS)
-        .map((items) => ({ kind: 'SHOP', items }));
     // One of each sort in turn.
     const banners = [];
     for (let i = 0; i < Math.max(joined.length, single.length); i += 1) {

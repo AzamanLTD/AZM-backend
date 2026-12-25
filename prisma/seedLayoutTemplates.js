@@ -1,33 +1,21 @@
 'use strict';
 
 const logger = require('../src/config/logger');
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
-
-async function seedTemplates() {
-  logger.info('[Seed] Seeding storefront layout templates...');
-
-  // First ensure we have the themes to reference
-  const classicLight = await prisma.businessStorefrontTheme.findUnique({ where: { key: 'classic_light' } });
-  const warmSunset = await prisma.businessStorefrontTheme.findUnique({ where: { key: 'warm_sunset' } });
-  const oceanBreeze = await prisma.businessStorefrontTheme.findUnique({ where: { key: 'ocean_breeze' } });
-  const royalGold = await prisma.businessStorefrontTheme.findUnique({ where: { key: 'royal_gold' } });
-  const neonPulse = await prisma.businessStorefrontTheme.findUnique({ where: { key: 'neon_pulse' } });
-  const minimalMono = await prisma.businessStorefrontTheme.findUnique({ where: { key: 'minimal_mono' } });
-
-  const templates = [
+// The platform puts the free ones in place on every release
+// (infra/lib/storeCatalogueRows.js); this script also adds those that need a stake.
+const TEMPLATES = [
     {
       name: 'Restaurant Starter',
       description: 'Hero header + quick info + product grid + reviews + contact',
       category: 'RESTAURANT',
       tier: 'FREE',
       minAzmStake: 0,
-      themeId: classicLight?.id || null,
+      themeKey: 'classic_light',
       layoutJson: {
         schemaVersion: 1,
         gridColumns: 4,
         tiles: [
-          { id: 'tile_h001', widgetType: 'hero_header', position: { row: 0, col: 0, rowSpan: 2, colSpan: 4 }, props: { mediaUrl: null, title: null, subtitle: 'Restaurant · Open until 10 PM', overlayOpacity: 0.3, height: 'standard' } },
+          { id: 'tile_h001', widgetType: 'hero_header', position: { row: 0, col: 0, rowSpan: 2, colSpan: 4 }, props: { mediaUrl: null, title: null, subtitle: null, overlayOpacity: 0.3, height: 'standard' } },
           { id: 'tile_q002', widgetType: 'quick_info_bar', position: { row: 2, col: 0, rowSpan: 1, colSpan: 4 }, props: { showHours: true, showRating: true, showCategory: true, customInfo: '' } },
           { id: 'tile_p003', widgetType: 'product_grid', position: { row: 3, col: 0, rowSpan: 3, colSpan: 4 }, props: { title: 'Popular Dishes', maxItems: 6, columns: 2, showPrice: true } },
           { id: 'tile_r004', widgetType: 'review_carousel', position: { row: 6, col: 0, rowSpan: 2, colSpan: 4 }, props: { title: 'What People Say', maxReviews: 5, minRating: 4 } },
@@ -42,7 +30,7 @@ async function seedTemplates() {
       category: 'HOTEL',
       tier: 'FREE',
       minAzmStake: 0,
-      themeId: classicLight?.id || null,
+      themeKey: 'classic_light',
       layoutJson: {
         schemaVersion: 1,
         gridColumns: 4,
@@ -62,7 +50,7 @@ async function seedTemplates() {
       category: 'RETAIL',
       tier: 'FREE',
       minAzmStake: 0,
-      themeId: classicLight?.id || null,
+      themeKey: 'classic_light',
       layoutJson: {
         schemaVersion: 1,
         gridColumns: 4,
@@ -81,7 +69,7 @@ async function seedTemplates() {
       category: 'RESTAURANT',
       tier: 'NITRO_BRONZE',
       minAzmStake: 500,
-      themeId: warmSunset?.id || null,
+      themeKey: 'warm_sunset',
       layoutJson: {
         schemaVersion: 1,
         gridColumns: 4,
@@ -102,7 +90,7 @@ async function seedTemplates() {
       category: 'UNIVERSAL',
       tier: 'NITRO_GOLD',
       minAzmStake: 5000,
-      themeId: royalGold?.id || null,
+      themeKey: 'royal_gold',
       layoutJson: {
         schemaVersion: 1,
         gridColumns: 4,
@@ -123,7 +111,7 @@ async function seedTemplates() {
       category: 'UNIVERSAL',
       tier: 'FREE',
       minAzmStake: 0,
-      themeId: minimalMono?.id || null,
+      themeKey: 'minimal_mono',
       layoutJson: {
         schemaVersion: 1,
         gridColumns: 4,
@@ -136,9 +124,15 @@ async function seedTemplates() {
       },
       isActive: true, displayOrder: 5,
     },
-  ];
+];
 
-  for (const tpl of templates) {
+async function seedTemplates(prisma) {
+  logger.info('[Seed] Seeding storefront layout templates...');
+
+  const themeIds = new Map((await prisma.businessStorefrontTheme.findMany({ select: { id: true, key: true } })).map((t) => [t.key, t.id]));
+
+  for (const { themeKey, ...rest } of TEMPLATES) {
+    const tpl = { ...rest, themeId: themeIds.get(themeKey) ?? null };
     const existing = await prisma.businessStorefrontLayoutTemplate.findFirst({
       where: { name: tpl.name },
     });
@@ -152,13 +146,15 @@ async function seedTemplates() {
     }
   }
 
-  logger.info(`[Seed] ${templates.length} storefront templates seeded`);
+  logger.info(`[Seed] ${TEMPLATES.length} storefront templates seeded`);
 }
 
-module.exports = { seedTemplates };
+module.exports = { seedTemplates, TEMPLATES };
 
 if (require.main === module) {
-  seedTemplates()
+  const { PrismaClient } = require('@prisma/client');
+  const prisma = new PrismaClient();
+  seedTemplates(prisma)
     .catch((e) => { logger.error(e); process.exit(1); })
     .finally(() => prisma.$disconnect());
 }

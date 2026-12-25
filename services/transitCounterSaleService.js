@@ -37,6 +37,7 @@
 
 const crypto = require('crypto');
 const fares = require('./transitFares');
+const { newBillNumber } = require('./billNumber');
 const seatHolds = require('./transitSeatHoldService');
 const { bookableSeatIds } = require('./transitSeatLayout');
 const { normalizeAzamanId } = require('./transitBoardingService');
@@ -62,7 +63,7 @@ const _ticketCode = () => {
     for (const b of bytes) out += CODE_ALPHABET[b % CODE_ALPHABET.length];
     return out;
 };
-const _genRef = () => 'TRN-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+const _genRef = (prisma) => newBillNumber((bookingRef) => prisma.transitBooking.findUnique({ where: { bookingRef }, select: { id: true } }));
 
 /**
  * A Ghana phone number as +233…, or another country's in E.164. Spaces,
@@ -81,7 +82,8 @@ const normalizePhone = (value) => {
 const ticketPayload = (bookingRef, code) => `${TICKET_PREFIX}.${bookingRef}.${code}`;
 const parseTicket = (value) => {
     const v = typeof value === 'string' ? value.trim().toUpperCase() : '';
-    const m = /^AZT1\.(TRN-[0-9A-F]{8})\.([A-Z0-9]{6})$/.exec(v);
+    // Tickets sold before 25 Dec 2026 carry a short number (TRN-...).
+    const m = /^AZT1\.(AZM-\d{8}-\d{9}|TRN-[0-9A-F]{8})\.([A-Z0-9]{6})$/.exec(v);
     return m ? { bookingRef: m[1], code: m[2] } : null;
 };
 
@@ -294,7 +296,7 @@ const sellForCash = async (prisma, {
     }
 
     const code = _ticketCode();
-    const bookingRef = _genRef();
+    const bookingRef = await _genRef(prisma);
     let out;
     try {
         out = await prisma.$transaction(async (tx) => {

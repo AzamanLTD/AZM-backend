@@ -1,6 +1,6 @@
 'use strict';
 
-const { newBillNumber, readBillNumber } = require('../services/billNumber');
+const { newBillNumber, billNumberOf, readBillNumber } = require('../services/billNumber');
 const { isTillOrder, TILL_ORDER_REF_PREFIX } = require('../src/lib/tillOrder');
 
 const free = async () => null;
@@ -52,6 +52,15 @@ describe('bill numbers', () => {
         for (const text of ['INV-261224-AB12', 'AZM-123456789', 'AZM-20261399-000000000', '', null, undefined, 12, 'A'.repeat(500)]) {
             expect(readBillNumber(text)).toBeNull();
         }
+    });
+
+    test('an open tab, which stores no number, always gives the same one', () => {
+        const openedAt = new Date('2026-12-24T10:00:00Z');
+        const ref = billNumberOf('tab-1', openedAt);
+        expect(ref).toMatch(/^AZM-20261224-\d{9}$/);
+        expect(readBillNumber(ref)).toBe(ref);
+        expect(billNumberOf('tab-1', openedAt.toISOString())).toBe(ref);
+        expect(billNumberOf('tab-2', openedAt)).not.toBe(ref);
     });
 
     test('a till sale keeps the prefix that marks it', async () => {

@@ -8,7 +8,7 @@
 
 const { Prisma } = require('@prisma/client');
 const discovery = require('./discoveryService');
-const { openShopSql, onShelfSql, pricedSql, JOINS, CATEGORY, SUBCATEGORY } = require('./browseSql');
+const { listedShopSql, onShelfSql, pricedSql, JOINS, CATEGORY, SUBCATEGORY } = require('./browseSql');
 
 const { DiscoveryParamError } = discovery;
 const { VALID_CATEGORIES } = discovery._internal;
@@ -68,7 +68,7 @@ async function pairsNow(prisma, now) {
     const pairs = prisma.$queryRaw(Prisma.sql`SELECT DISTINCT ${CATEGORY} AS category, ${SUBCATEGORY} AS sub
           FROM "BusinessProduct" p ${JOINS}
          WHERE (p."subcategory" IS NOT NULL OR s."taxonomy" <> 'UNMAPPED')
-           AND ${openShopSql} AND ${onShelfSql({ now })} AND ${pricedSql(now)}`)
+           AND ${listedShopSql} AND ${onShelfSql({ now })} AND ${pricedSql(now)}`)
         .then((rows) => new Set(rows.map((r) => `${r.category}|${r.sub}`)));
     listed = { at: now.getTime(), pairs, prisma };
     pairs.catch(() => { if (listed?.pairs === pairs) listed = null; });

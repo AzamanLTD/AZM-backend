@@ -233,7 +233,7 @@ async function getOrCreateDraft(prisma, businessProfileId, category) {
         orderBy: { displayOrder: 'asc' },
       });
       if (!anyTheme) {
-        throw noThemesError('No active themes found. Run seed scripts: node scripts/seed-storefront-catalog.js');
+        throw noThemesError('No active themes found. The release step adds them (infra/lib/storeCatalogueRows.js).');
       }
     }
 
@@ -242,7 +242,7 @@ async function getOrCreateDraft(prisma, businessProfileId, category) {
     }) || await prisma.businessStorefrontTheme.findFirst({ where: { isActive: true } });
 
     if (!themeToUse) {
-      throw noThemesError('No active themes found. Run: node scripts/seed-storefront-catalog.js');
+      throw noThemesError('No active themes found. The release step adds them (infra/lib/storeCatalogueRows.js).');
     }
 
     const layoutJson = generateDefaultLayout(businessProfileId, category);

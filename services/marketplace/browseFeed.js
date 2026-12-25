@@ -42,6 +42,7 @@ const CURSOR_MAX_LEN = 4096;
 const MAX_SUBCATEGORIES = 10;
 const CAROUSEL_DEFAULT = 5;
 const CAROUSEL_MAX = 10;
+const CAROUSEL_LEAST = 3;            // one in the middle, one leaning on each side
 const START = Object.freeze({ n: 0, ...order.START, waiting: [], run: ['', 0] });
 
 // ─── what may be asked ───────────────────────────────────────────────────────
@@ -102,11 +103,11 @@ function decodeCursor(raw, view) {
     if (!idOrNone(c.l) || !Number.isSafeInteger(c.n) || c.n < 0) return null;
     if (!Number.isSafeInteger(c.s) || c.s < 0) return null;
     if (!Number.isSafeInteger(c.t) || c.t > now + 60_000 || c.t < now - lists.KEEP_MS) return null;
-    if (c.f !== 0 && c.f !== 1) return null;
+    if (![0, 1, 2].includes(c.f)) return null;
     if (typeof c.p !== 'number' || !Number.isFinite(c.p) || c.p < -1) return null;
     if (!idOrNone(c.i)) return null;
     if (!Array.isArray(c.w) || c.w.length > MAX_WAITING || !c.w.every((w) => Array.isArray(w) && w.length === 4 && id(w[0]) && id(w[1])
-        && (w[2] === 0 || w[2] === 1) && (w[3] === 0 || /^[A-Z_]{1,30}$/.test(w[3])))) return null;
+        && [0, 1, 2].includes(w[2]) && (w[3] === 0 || /^[A-Z_]{1,30}$/.test(w[3])))) return null;
     if (!Array.isArray(c.r) || c.r.length !== 2 || !idOrNone(c.r[0])
         || !Number.isInteger(c.r[1]) || c.r[1] < 0 || c.r[1] > MAX_IN_A_ROW) return null;
     return {
@@ -201,8 +202,9 @@ const featuredSql = ({ category, now }) => Prisma.sql`
      WHERE b."isFeatured" AND (b."featuredUntil" IS NULL OR b."featuredUntil" > ${now}) ORDER BY x."popularity" DESC LIMIT 40`;
 
 /**
- * A few real things with a picture that can be ordered now, each from another
- * shop: what most people bought lately, then featured shops, then the ranking.
+ * A few things with a picture that can be ordered now, each from another shop:
+ * what most people bought lately, then featured shops, then the ranking. While
+ * fewer than three shops have one, their other things fill it up to three.
  */
 async function carousel(prisma, query = {}, { viewerId = null, now = new Date() } = {}) {
     const category = feedCategory(query.category);
@@ -225,8 +227,14 @@ async function carousel(prisma, query = {}, { viewerId = null, now = new Date() 
     const shops = new Set();
     // A few more than asked: a hold or a damaged price can still take one out.
     const picked = candidates.filter((r) => ok.has(r.id) && !shops.has(r.shopId) && shops.add(r.shopId)).slice(0, limit * 3);
-    const cards = await cardsFor(prisma, picked, { viewerId, now, nearCity });
-    return { items: cards.filter((c) => c.state.canBuy && c.pictures.length > 0).slice(0, limit) };
+    const read = async (rows) => (await cardsFor(prisma, rows, { viewerId, now, nearCity })).filter((c) => c.state.canBuy && c.pictures.length > 0);
+    const items = (await read(picked)).slice(0, limit);
+    const least = Math.min(limit, CAROUSEL_LEAST);
+    if (items.length < least) {
+        const more = candidates.filter((r) => ok.has(r.id) && !picked.includes(r)).slice(0, limit * 3);
+        items.push(...(await read(more)).slice(0, least - items.length));
+    }
+    return { items };
 }
 
 /** The banners between the pictures (browseBanners.js). */

@@ -9,11 +9,12 @@
 const logger = require('../src/config/logger');
 const { emitWebhookEvent } = require('../services/webhookEmitter');
 const crypto = require('crypto');
+const { newBillNumber } = require('../services/billNumber');
 const { Prisma } = require('@prisma/client');
 const reservationLifecycle = require('../services/reservationLifecycleService');
 
-function genRef() {
-    return 'RES-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+function genRef(prisma) {
+    return newBillNumber((reservationRef) => prisma.reservation.findUnique({ where: { reservationRef }, select: { id: true } }));
 }
 
 async function _getBiz(prisma, bizId) {
@@ -112,7 +113,7 @@ exports.createReservation = async (req, res) => {
 
         const reservation = await prisma.reservation.create({
             data: {
-                reservationRef:    genRef(),
+                reservationRef:    await genRef(prisma),
                 clientRequestKey,
                 requestFingerprint: fingerprint,
                 businessProfileId: biz.id,

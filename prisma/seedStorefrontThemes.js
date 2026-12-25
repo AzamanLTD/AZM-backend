@@ -1,13 +1,9 @@
 'use strict';
 
 const logger = require('../src/config/logger');
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
-
-async function seedThemes() {
-  logger.info('[Seed] Seeding storefront themes...');
-
-  const themes = [
+// The platform puts the free ones in place on every release
+// (infra/lib/storeCatalogueRows.js); this script also adds those that need a stake.
+const THEMES = [
     {
       key: 'classic_light',
       name: 'Classic Light',
@@ -232,9 +228,12 @@ async function seedThemes() {
       isActive: true,
       displayOrder: 7,
     },
-  ];
+];
 
-  for (const theme of themes) {
+async function seedThemes(prisma) {
+  logger.info('[Seed] Seeding storefront themes...');
+
+  for (const theme of THEMES) {
     await prisma.businessStorefrontTheme.upsert({
       where: { key: theme.key },
       create: theme,
@@ -242,13 +241,15 @@ async function seedThemes() {
     });
   }
 
-  logger.info(`[Seed] ${themes.length} storefront themes seeded`);
+  logger.info(`[Seed] ${THEMES.length} storefront themes seeded`);
 }
 
-module.exports = { seedThemes };
+module.exports = { seedThemes, THEMES };
 
 if (require.main === module) {
-  seedThemes()
+  const { PrismaClient } = require('@prisma/client');
+  const prisma = new PrismaClient();
+  seedThemes(prisma)
     .catch((e) => { logger.error(e); process.exit(1); })
     .finally(() => prisma.$disconnect());
 }
