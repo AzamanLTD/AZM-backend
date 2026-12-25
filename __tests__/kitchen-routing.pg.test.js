@@ -211,7 +211,9 @@ run('kitchen routing, hold and pass (real PostgreSQL)', () => {
         const tabId = await customerTab(r);
 
         asUser(r.owner);
-        expect((await api.settings()).body.settings).toMatchObject({ kitchenRouting: 'CONFIRM', pendingCount: 0, queuedCount: 0 });
+        const kitchen = (await api.settings()).body;
+        expect(kitchen.settings).toMatchObject({ kitchenRouting: 'CONFIRM', pendingCount: 0, queuedCount: 0 });
+        expect(kitchen.branches.map((b) => b.id).sort()).toEqual([r.location.id, r.otherBranch.id].sort());
 
         // The customer orders from the app; the waiter adds a dish.
         asUser(r.customer);

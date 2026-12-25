@@ -1315,8 +1315,13 @@ const kitchenRouting = require('../services/businessOS/kitchenRoutingService');
 
 router.get('/restaurant/kitchen/settings', requirePermission(['restaurant.kitchen.view', 'restaurant.dinein.manage', 'settings.manage']), wrap(async (req, res) => {
     const bpId = await getBusinessProfileId(req);
-    const settings = await kitchenRouting.getSettings(getPrisma(req), bpId, { locationId: req.query.locationId });
-    res.json({ success: true, settings });
+    const prisma = getPrisma(req);
+    const settings = await kitchenRouting.getSettings(prisma, bpId, { locationId: req.query.locationId });
+    // The branches by name, so a cook's phone can keep to its own kitchen.
+    const branches = await prisma.businessLocation.findMany({
+        where: { businessProfileId: bpId, isActive: true }, select: { id: true, label: true }, orderBy: { label: 'asc' },
+    });
+    res.json({ success: true, settings, branches });
 }));
 
 router.put('/restaurant/kitchen/settings', requirePermission('settings.manage'), wrap(async (req, res) => {
