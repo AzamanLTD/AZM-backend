@@ -17,7 +17,7 @@
 //   ORDER { orderId } · RESERVATION { reservationId } · TRIP { tripId } ·
 //   TABLE_BOOKING { bookingId } · PERSON { employeeId } · TIME_OFF { requestId } ·
 //   SWAP { swapId } · ROOM_TASK { taskId } · CUSTOMER_CHAT { customerId } ·
-//   REVIEW { reviewId } · VEHICLE { vehicleId }
+//   REVIEW { reviewId } · VEHICLE { vehicleId } · INVOICE { invoiceId }
 // Older apps do not know it and open the business's notices, or Work for staff.
 //
 // Money: an amount is said in cedis or not at all. Never a phone number, an
@@ -29,7 +29,7 @@ const logger = require('../src/config/logger');
 const { normalizePermissions } = require('../config/permissionTemplates');
 const { createNotification } = require('./bizNotificationService');
 
-const OPENS = Object.freeze(['ORDER', 'RESERVATION', 'TRIP', 'TABLE_BOOKING', 'PERSON', 'TIME_OFF', 'SWAP', 'ROOM_TASK', 'CUSTOMER_CHAT', 'REVIEW', 'VEHICLE']);
+const OPENS = Object.freeze(['ORDER', 'RESERVATION', 'TRIP', 'TABLE_BOOKING', 'PERSON', 'TIME_OFF', 'SWAP', 'ROOM_TASK', 'CUSTOMER_CHAT', 'REVIEW', 'VEHICLE', 'INVOICE']);
 
 const holdsOne = (stored, rights) => {
     const held = normalizePermissions(stored || []);

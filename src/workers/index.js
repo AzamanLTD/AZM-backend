@@ -141,6 +141,8 @@ async function startWorkers(app, {
     await register('transit-reminders', '*/15 * * * *', () => sweepTransitReminders(prisma, { notificationService }));
     // A vehicle's papers: 30, 7 and 1 day before the end, once each. In the day only.
     await register('vehicle-papers', '10 7-19 * * *', () => require('../../services/businessOS/vehiclePapers').remindPapers(app));
+    // An invoice that repeats: the next one is made as a draft, and the shop is told.
+    await register('invoice-repeats', '20 7-19 * * *', () => require('../../services/businessOS/invoiceDesk').repeatAll(app));
     // Ride: an arrived trip settles once its wait is over (a conductor's
     // Arrived pays nobody straight away).
     const { sweepDueTripSettlements } = require('../../workers/transitSettlementWorker');

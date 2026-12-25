@@ -37,9 +37,24 @@ const _parseMoneyStrict = (value, label) => {
   }
 };
 
+// A branch or table named on an invoice is the shop's own.
+const _placeIsOurs = async (prisma, { businessProfileId, locationId, tableId }) => {
+  const refuse = (message) => { throw Object.assign(new Error(message), { status: 400, code: 'PLACE_NOT_FOUND' }); };
+  if (locationId && !(await prisma.businessLocation.findFirst({ where: { id: String(locationId), businessProfileId }, select: { id: true } }))) {
+    refuse('Choose one of your branches.');
+  }
+  if (tableId && !(await prisma.businessTable.findFirst({ where: { id: String(tableId), location: { businessProfileId } }, select: { id: true } }))) {
+    refuse('Choose one of your tables.');
+  }
+};
+
+// On the answer of a send that found the invoice already sent: nobody is told twice.
+const ALREADY_SENT = Symbol('already sent');
+const _already = (invoice) => Object.assign(invoice, { [ALREADY_SENT]: true });
+
 const createInvoice = async (prisma, {
   businessProfileId, customerId, locationId, tableId,
-  lineItems, taxLines, businessNote, idempotencyKey, currency = null,
+  lineItems, taxLines, businessNote, idempotencyKey, currency = null, dueDate = null,
 }) => {
   // `currency` is explicit: 'GHS' bills the customer in cedis at exact 2dp and
   // writes NO USDC amount; null keeps the historical untagged-USDC bill.
@@ -102,6 +117,7 @@ const createInvoice = async (prisma, {
     select: { id: true, username: true },
   });
   if (!customer) throw new Error('Customer not found.');
+  await _placeIsOurs(prisma, { businessProfileId, locationId, tableId });
 
   const invoiceRef = await newBillNumber((ref) => prisma.businessInvoice.findUnique({ where: { invoiceRef: ref } }));
 
@@ -118,6 +134,7 @@ const createInvoice = async (prisma, {
         : {}),
       subtotalUsdc, taxTotalUsdc, billTotalUsdc,
       businessNote: businessNote ? String(businessNote).slice(0, 500) : null,
+      dueDate,
       lineItems: { create: cleanLineItems },
       taxLines: { create: cleanTaxLines },
     },
@@ -145,7 +162,7 @@ const sendInvoice = async (prisma, { invoiceId, businessProfileId }) => {
   if (invoice.businessProfileId !== businessProfileId) throw new Error('Not authorized.');
   // Same-target duplicate converges (never an error): the invoice is already
   // in the requested terminal-for-send state — idempotent by construction.
-  if (invoice.status === 'SENT') return invoice;
+  if (invoice.status === 'SENT') return _already(invoice);
   if (invoice.status !== 'DRAFT') {
     const conflict = new Error(`Cannot send invoice with status ${invoice.status}.`);
     conflict.code = 'INVOICE_STATE_CHANGED';
@@ -173,7 +190,7 @@ const sendInvoice = async (prisma, { invoiceId, businessProfileId }) => {
         include: { lineItems: true, taxLines: true,
           customer: { select: { id: true, username: true, profilePictureUrl: true } } },
       });
-      if (current && current.status === 'SENT') return current; // idempotent converge
+      if (current && current.status === 'SENT') return _already(current); // idempotent converge
       const conflict = new Error(
         `Cannot send invoice with status ${current ? current.status : 'UNKNOWN'} (changed concurrently).`
       );
@@ -436,7 +453,7 @@ const getInvoice = async (prisma, { invoiceId }) => {
       lineItems: true,
       taxLines: true,
       review: true,
-      customer: { select: { id: true, username: true, profilePictureUrl: true } },
+      customer: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
       businessProfile: { select: { id: true, bizId: true, businessName: true, isTesting: true, logoUrl: true, ...SHOP_COLOURS } },
       location: { select: { id: true, label: true, address: true } },
       table: { select: { id: true, label: true } },
@@ -445,19 +462,28 @@ const getInvoice = async (prisma, { invoiceId }) => {
   return withShopColour(invoice);
 };
 
-const listInvoicesForBusiness = async (prisma, { businessProfileId, status, limit, cursor }) => {
-  const take = Math.min(parseInt(limit, 10) || 20, 50);
+const STATUSES = Object.freeze(['DRAFT', 'SENT', 'PAID', 'VOIDED']);
+const listInvoicesForBusiness = async (prisma, { businessProfileId, status, limit, cursor, word }) => {
+  const take = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
   const where = { businessProfileId };
-  if (status) where.status = status;
+  if (status) {
+    if (!STATUSES.includes(status)) throw Object.assign(new Error('status must be DRAFT, SENT, PAID or VOIDED.'), { status: 400, code: 'INVALID_STATUS' });
+    where.status = status;
+  }
+  const q = typeof word === 'string' ? word.trim().slice(0, 60) : '';
+  if (q) {
+    const contains = { contains: q, mode: 'insensitive' };
+    where.OR = [{ invoiceRef: contains }, { customer: { username: contains } }, { customer: { displayName: contains } }];
+  }
   const invoices = await prisma.businessInvoice.findMany({
     where, take: take + 1,
     orderBy: { createdAt: 'desc' },
     include: {
-      customer: { select: { id: true, username: true, profilePictureUrl: true } },
+      customer: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
       location: { select: { label: true } },
       table: { select: { label: true } },
     },
-    ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+    ...(cursor ? { cursor: { id: String(cursor) }, skip: 1 } : {}),
   });
   const hasMore = invoices.length > take;
   return { invoices: invoices.slice(0, take), hasMore, nextCursor: hasMore ? invoices[take-1].id : null };
@@ -485,9 +511,12 @@ const lookupCustomerByAzamanId = async (prisma, { azamanId }) => {
   if (!azamanId || !String(azamanId).trim()) return null;
   return prisma.user.findUnique({
     where: { azamanId: String(azamanId).trim() },
-    select: { id: true, username: true, profilePictureUrl: true, azamanId: true },
+    select: { id: true, username: true, displayName: true, profilePictureUrl: true, azamanId: true },
   });
 };
 
-module.exports = { createInvoice, sendInvoice, voidInvoice, payInvoice,
+/** True when the send that answered this invoice found it already sent. */
+const wasAlreadySent = (invoice) => Boolean(invoice && invoice[ALREADY_SENT]);
+
+module.exports = { createInvoice, sendInvoice, wasAlreadySent, voidInvoice, payInvoice,
   getInvoice, listInvoicesForBusiness, listInvoicesForCustomer, lookupCustomerByAzamanId };

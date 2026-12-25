@@ -11,7 +11,6 @@ const logger = require('../src/config/logger');
 const { downloadInvoicePdf } = require('../controllers/invoiceController');
 const { Prisma } = require('@prisma/client'); // r39 exact-decimal aggregation
 const { isTillOrder } = require('../src/lib/tillOrder');
-const { newBillNumber } = require('../services/billNumber');
 const express = require('express');
 const router = express.Router();
 
@@ -68,6 +67,7 @@ const { nextDocumentNumber } = require('../services/businessOS/documentNumberSer
 const retailCost = require('../services/retailCostService');
 const stockMovements = require('../services/businessOS/stockMovementService');
 const stockCounts = require('../services/businessOS/stockCountService');
+const invoiceDesk = require('../services/businessOS/invoiceDesk');
 const { receivePurchaseOrder, listPurchaseOrders } = require('../services/businessOS/purchaseReceiveService');
 const suppliers = require('../services/businessOS/supplierService');
 const { withPapers } = require('../services/businessOS/spendingService');
@@ -3441,12 +3441,13 @@ router.post('/orders/:id/refund', requirePermission('orders.refund'), wrap(async
 // ── Invoice Stats ────────────────────────────────────────────────────────────
 
 // GET /api/business-os/invoices/stats — invoice dashboard stats
-router.get('/invoices/stats', requirePermission('invoices.view'), wrap(async (req, res) => {
+router.get('/invoices/stats', requirePermission(['invoices.view', 'invoices.manage']), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     // No business: say so, never zeros that read as "no invoices".
     if (!bpId) return res.status(404).json({ success: false, message: 'No business found for this account.' });
-    const [draft, sent, paid, voided, totalRevenue, totalRevenueGhs] = await Promise.all([
+    const [toPay, draft, sent, paid, voided, totalRevenue, totalRevenueGhs] = await Promise.all([
+        invoiceDesk.waiting(prisma, { businessProfileId: bpId }),
         prisma.businessInvoice.count({ where: { businessProfileId: bpId, status: 'DRAFT' } }),
         prisma.businessInvoice.count({ where: { businessProfileId: bpId, status: 'SENT' } }),
         prisma.businessInvoice.count({ where: { businessProfileId: bpId, status: 'PAID' } }),
@@ -3470,6 +3471,8 @@ router.get('/invoices/stats', requirePermission('invoices.view'), wrap(async (re
         success: true,
         stats: {
             draft, sent, paid, voided,
+            // Still to be paid, in cedis: { count, ghs, late, lateGhs }.
+            waiting: toPay,
             totalRevenueUsdc: totalRevenue._sum.billTotalUsdc?.toString() || '0',
             totalRevenueGhs: totalRevenueGhs._sum.billTotalGhs != null ? new Prisma.Decimal(totalRevenueGhs._sum.billTotalGhs).toFixed(2) : '0.00',
         },
@@ -3487,9 +3490,7 @@ router.get('/invoices/recurring', requirePermission('invoices.view'), wrap(async
 
     const invoices = await prisma.businessInvoice.findMany({
         where: { businessProfileId: bpId, isRecurring: true },
-        // User has no full_name column (the select made this answer 400);
-        // the recurring panel shows the customer's name, else their email.
-        include: { lineItems: true, customer: { select: { id: true, email: true, username: true } } },
+        include: { lineItems: true, customer: { select: { id: true, username: true, displayName: true } } },
         orderBy: { recurringNextDate: 'asc' },
     });
     res.json({ success: true, invoices });
@@ -3506,15 +3507,7 @@ router.post('/invoices/:id/enable-recurring', requirePermission('invoices.manage
         return res.status(400).json({ success: false, message: 'Invalid interval.' });
     }
 
-    const now = new Date();
-    let nextDate = new Date(now);
-    switch (interval) {
-        case 'DAILY':     nextDate.setDate(now.getDate() + 1); break;
-        case 'WEEKLY':    nextDate.setDate(now.getDate() + 7); break;
-        case 'MONTHLY':   nextDate.setMonth(now.getMonth() + 1); break;
-        case 'QUARTERLY': nextDate.setMonth(now.getMonth() + 3); break;
-        case 'YEARLY':    nextDate.setFullYear(now.getFullYear() + 1); break;
-    }
+    const nextDate = invoiceDesk.nextTime(interval, new Date());
 
     const invoice = await prisma.businessInvoice.update({
         where: { id, businessProfileId: bpId },
@@ -3544,86 +3537,9 @@ router.get('/invoices/:id/pdf', requirePermission('invoices.view'), downloadInvo
 router.post('/invoices/process-recurring', requirePermission('invoices.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    const now = new Date();
-
-    const dueTemplates = await prisma.businessInvoice.findMany({
-        where: {
-            businessProfileId: bpId,
-            isRecurring: true,
-            recurringNextDate: { lte: now },
-            status: { in: ['PAID', 'SENT'] },
-        },
-        include: { lineItems: true, taxLines: true },
-    });
-
-    const created = [];
-    for (const template of dueTemplates) {
-        const newRef = await newBillNumber((ref) => prisma.businessInvoice.findUnique({ where: { invoiceRef: ref } }), { now });
-
-        // The copy carries the template's money as it is stored. A tax line
-        // is { name, type, value, computedAmount(, computedAmountGhs) }: the
-        // copy wrote `label` and `amount`, which BusinessInvoiceTaxLine does
-        // not have, so a template with taxes could not be processed. A cedi
-        // template (currency 'GHS') keeps its money in the *Ghs columns with
-        // the *Usdc columns at zero; the copy took only the USDC figures and
-        // came out as a zero-value invoice in no currency.
-        const newInvoice = await prisma.businessInvoice.create({
-            data: {
-                businessProfileId: template.businessProfileId,
-                locationId: template.locationId,
-                tableId: null,
-                customerId: template.customerId,
-                invoiceRef: newRef,
-                status: 'DRAFT',
-                currency: template.currency,
-                subtotalGhs: template.subtotalGhs,
-                taxTotalGhs: template.taxTotalGhs,
-                billTotalGhs: template.billTotalGhs,
-                subtotalUsdc: template.subtotalUsdc,
-                taxTotalUsdc: template.taxTotalUsdc,
-                billTotalUsdc: template.billTotalUsdc,
-                businessNote: template.businessNote,
-                recurringParentId: template.id,
-                lineItems: {
-                    create: template.lineItems.map(li => ({
-                        description: li.description,
-                        quantity: li.quantity,
-                        unitPriceGhs: li.unitPriceGhs,
-                        lineTotalGhs: li.lineTotalGhs,
-                        unitPrice: li.unitPrice,
-                        lineTotal: li.lineTotal,
-                    })),
-                },
-                taxLines: {
-                    create: template.taxLines.map(tl => ({
-                        name: tl.name,
-                        type: tl.type,
-                        value: tl.value,
-                        computedAmountGhs: tl.computedAmountGhs,
-                        computedAmount: tl.computedAmount,
-                    })),
-                },
-            },
-        });
-
-        let nextDate = new Date(now);
-        switch (template.recurringInterval) {
-            case 'DAILY':     nextDate.setDate(now.getDate() + 1); break;
-            case 'WEEKLY':    nextDate.setDate(now.getDate() + 7); break;
-            case 'MONTHLY':   nextDate.setMonth(now.getMonth() + 1); break;
-            case 'QUARTERLY': nextDate.setMonth(now.getMonth() + 3); break;
-            case 'YEARLY':    nextDate.setFullYear(now.getFullYear() + 1); break;
-        }
-
-        await prisma.businessInvoice.update({
-            where: { id: template.id },
-            data: { recurringNextDate: nextDate },
-        });
-
-        created.push({ id: newInvoice.id, ref: newRef });
-    }
-
-    res.json({ success: true, generated: created.length, invoices: created });
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business found for this account.' });
+    const made = await invoiceDesk.makeRepeats(prisma, { businessProfileId: bpId });
+    res.json({ success: true, generated: made.length, invoices: made.map((i) => ({ id: i.id, ref: i.invoiceRef })) });
 }));
 
 // ── Booking Dashboard ────────────────────────────────────────────────────────

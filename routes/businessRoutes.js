@@ -159,8 +159,10 @@ router.get('/customers/lookup',            protect,                invoiceCtrl.l
 router.get('/invoices/lookup/:azmId',      protect,                invoiceCtrl.lookupByAzmId);
 router.post('/invoices',                   protect, protectActive, invoiceCtrl.createInvoice);
 router.get('/invoices',                    protect,                invoiceCtrl.listInvoices);
+router.get('/invoices/people',             protect,                invoiceCtrl.listPeople); // before /:invoiceId
 router.get('/invoices/:invoiceId',         protect,                invoiceCtrl.getInvoice);
 router.post('/invoices/:invoiceId/send',   protect, protectActive, invoiceCtrl.sendInvoice);
+router.post('/invoices/:invoiceId/remind', protect, protectActive, invoiceCtrl.remindInvoice);
 router.post('/invoices/:invoiceId/email',  protect, protectActive, invoiceCtrl.emailInvoice);
 router.post('/invoices/:invoiceId/void',   protect, protectActive, invoiceCtrl.voidInvoice);
 // The shop records a payment made to it directly (cash, MoMo, bank); no money moves.

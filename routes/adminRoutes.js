@@ -120,6 +120,8 @@ router.get('/team', requireEffectivePermission('users.role_change'), azamanTeamC
 router.get('/team/refused-names', requireEffectivePermission('users.role_change'), azamanTeamController.refusedNames);
 router.post('/team/find', requireEffectivePermission('users.role_change'), azamanTeamController.find);
 router.post('/team/roles', requireEffectivePermission('users.role_change'), azamanTeamController.give);
+router.get('/team/numbers', requireEffectivePermission('users.role_change'), azamanTeamController.listNumbers);
+router.post('/team/numbers', requireEffectivePermission('users.role_change'), azamanTeamController.giveNumber);
 router.delete('/team/:userId/roles/:role', requireEffectivePermission('users.role_change'), azamanTeamController.remove);
 
 // ─── SUPPORT PEOPLE ──────────────────────────────────────────────────────────
