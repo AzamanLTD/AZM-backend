@@ -283,11 +283,16 @@ run('walk-in dine-in tab (real PostgreSQL)', () => {
         expect(cancel.body.message).toBe('Cannot cancel a tab that has been paid.');
         expect((await tabRow(tabId)).status).toBe('PAID');
 
-        // The paid tab still holds T7 until staff clear the table; the waiter
-        // is told so in plain words.
+        // A paid bill is over: T7 is free for the next party at once, and says
+        // that it still has to be cleaned until somebody sits down.
+        const paidTable = await db.businessTable.findUnique({ where: { id: r.table.id } });
+        expect(paidTable.needsCleaningAt).not.toBeNull();
         const next = await openTab({ walkIn: true, guestLabel: 'Esi', currency: 'GHS', locationId: r.location.id, tableId: r.table.id });
-        expect(next.status).toBe(409);
-        expect(next.body.code).toBe('TABLE_NOT_CLEARED');
+        expect(next.status).toBe(201);
+        // Now an open bill stands on it, and nobody else is seated there.
+        const third = await openTab({ walkIn: true, guestLabel: 'Yaw', currency: 'GHS', locationId: r.location.id, tableId: r.table.id });
+        expect(third.status).toBe(409);
+        expect(third.body.code).toBe('TABLE_NOT_CLEARED');
     });
 
     // ── nobody's purchase ────────────────────────────────────────────────────
@@ -411,7 +416,7 @@ run('walk-in dine-in tab (real PostgreSQL)', () => {
         const seated = await request(app).patch(`/api/business-os/restaurant/tables/${r.otherTable.id}/status`).send({ status: 'SEATED' });
         expect(seated.status).toBe(200);
         const tab = await db.dineInTab.findFirst({ where: { tableId: r.otherTable.id } });
-        expect(tab).toMatchObject({ customerId: null, guestLabel: 'T8', status: 'SEATED', currency: 'GHS' });
+        expect(tab).toMatchObject({ customerId: null, guestLabel: 'T8', status: 'OPEN', currency: 'GHS' });
 
         const floor = await request(app).get('/api/business-os/restaurant/tables');
         const t8 = floor.body.tables.find((t) => t.id === r.otherTable.id);

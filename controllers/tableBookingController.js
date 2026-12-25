@@ -14,6 +14,7 @@ const logger = require('../src/config/logger');
 
 const prismaOf = (req) => req.prisma || req.app.get('prisma');
 const ioOf = (req) => (req.app && typeof req.app.get === 'function' ? (req.app.get('socketio') || req.app.get('io')) : undefined);
+const text = (v) => (typeof v === 'string' && v ? v : null);
 const int = (v) => (typeof v === 'number' ? v : (typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : v));
 
 const handle = (where, fn) => async (req, res) => {
@@ -46,9 +47,11 @@ exports.book = handle('book', async (req, res, prisma) => {
         startsAt: body.startsAt,
         partySize: body.partySize,
         note: body.note,
+        locationId: text(body.locationId),
         by: { customerId: req.user.id },
     });
     res.status(201).json({ success: true, booking });
+    bookings.tellBooked(req.app, booking);
 });
 
 exports.mine = handle('mine', async (req, res, prisma) => {
@@ -56,12 +59,14 @@ exports.mine = handle('mine', async (req, res, prisma) => {
 });
 
 exports.cancelMine = handle('cancelMine', async (req, res, prisma) => {
-    res.json({ success: true, booking: await bookings.cancelByGuest(prisma, { id: req.params.id, customerId: req.user.id }) });
+    const booking = await bookings.cancelByGuest(prisma, { id: req.params.id, customerId: req.user.id });
+    res.json({ success: true, booking });
+    bookings.tellCancelledByGuest(req.app, booking);
 });
 
 exports.joinWaitlist = handle('joinWaitlist', async (req, res, prisma) => {
     const body = req.body || {};
-    const entry = await bookings.joinWaitlist(prisma, { bizId: body.bizId, partySize: body.partySize, customerId: req.user.id });
+    const entry = await bookings.joinWaitlist(prisma, { bizId: body.bizId, partySize: body.partySize, customerId: req.user.id, locationId: text(body.locationId) });
     res.status(201).json({ success: true, entry });
 });
 
@@ -76,7 +81,8 @@ exports.leaveWaitlist = handle('leaveWaitlist', async (req, res, prisma) => {
 // ── Business ───────────────────────────────────────────────────────────────
 exports.forDay = handle('forDay', async (req, res, prisma) => {
     const date = typeof req.query.date === 'string' && req.query.date ? req.query.date : new Date().toISOString().slice(0, 10);
-    res.json({ success: true, date, bookings: await bookings.listForDay(prisma, { businessProfileId: req.businessProfileId, date }) });
+    const rows = await bookings.listForDay(prisma, { businessProfileId: req.businessProfileId, date, locationId: text(req.query.locationId) });
+    res.json({ success: true, date, bookings: rows });
 });
 
 exports.bookForGuest = handle('bookForGuest', async (req, res, prisma) => {
@@ -86,10 +92,19 @@ exports.bookForGuest = handle('bookForGuest', async (req, res, prisma) => {
         startsAt: body.startsAt,
         partySize: body.partySize,
         note: body.note,
-        tableId: typeof body.tableId === 'string' && body.tableId ? body.tableId : null,
+        locationId: text(body.locationId),
+        tableId: text(body.tableId),
         by: { staffId: req.user.id, guestName: body.guestName, phone: body.phone },
     });
     res.status(201).json({ success: true, booking });
+});
+
+// `guestTold`: false when the guest has no Azaman account (a booking taken by
+// phone): staff call them.
+exports.confirm = handle('confirm', async (req, res, prisma) => {
+    const { booking, first } = await bookings.confirmByStaff(prisma, { id: req.params.id, businessProfileId: req.businessProfileId, staffId: req.user.id });
+    const guestTold = first ? await bookings.tellGuest(req.app, booking, 'CONFIRMED') : booking.customer != null;
+    res.json({ success: true, booking, guestTold });
 });
 
 exports.arrive = handle('arrive', async (req, res, prisma) => {
@@ -104,7 +119,8 @@ exports.arrive = handle('arrive', async (req, res, prisma) => {
 });
 
 exports.cancel = handle('cancel', async (req, res, prisma) => {
-    res.json({ success: true, booking: await bookings.cancelByStaff(prisma, { id: req.params.id, businessProfileId: req.businessProfileId }) });
+    const booking = await bookings.cancelByStaff(prisma, { id: req.params.id, businessProfileId: req.businessProfileId });
+    res.json({ success: true, booking, guestTold: await bookings.tellGuest(req.app, booking, 'CANCELLED') });
 });
 
 exports.noShow = handle('noShow', async (req, res, prisma) => {

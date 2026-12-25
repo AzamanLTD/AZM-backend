@@ -704,7 +704,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   let fulfilmentFields;
   try {
     fulfilmentFields = await shopFulfilment.fulfilmentForCheckout(prisma, {
-      userId, business, fulfilment: req.body.fulfilment, addressId: req.body.addressId,
+      userId, business, fulfilment: req.body.fulfilment, addressId: req.body.addressId, deliveryNotes, items,
     });
   } catch (err) {
     if (!(err instanceof shopFulfilment.ShopFulfilmentError)) throw err;
@@ -896,6 +896,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
         fulfilment: fulfilmentFields.fulfilment,
         ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
+        ...(fulfilmentFields.deliveryNotes !== undefined ? { deliveryNotes: fulfilmentFields.deliveryNotes } : {}),
         // How checkout said it is paid. Staff treat an unpaid order as
         // pay-at-the-store only when this says DIRECT (shopFulfilmentService).
         paymentMode: mode === 'ESCROW' ? 'ESCROW' : 'DIRECT',
@@ -1076,7 +1077,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   let fulfilmentFields;
   try {
     fulfilmentFields = await shopFulfilment.fulfilmentForCheckout(prisma, {
-      userId, business, fulfilment: req.body.fulfilment, addressId: req.body.addressId,
+      userId, business, fulfilment: req.body.fulfilment, addressId: req.body.addressId, deliveryNotes,
     });
   } catch (err) {
     if (!(err instanceof shopFulfilment.ShopFulfilmentError)) throw err;
@@ -1210,6 +1211,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
           deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
           fulfilment: fulfilmentFields.fulfilment,
           ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
+          ...(fulfilmentFields.deliveryNotes !== undefined ? { deliveryNotes: fulfilmentFields.deliveryNotes } : {}),
           paymentMode: 'DIRECT',
           expiresAt: orderExpiresAt,
           ...(heldUntil ? { heldUntil } : {}),

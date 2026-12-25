@@ -30,7 +30,7 @@ describe('my tabs', () => {
 
     test('closed, a capped limit, and an unknown set refused', async () => {
         const closed = await call({ set: 'closed', limit: '500' });
-        expect(closed.findMany.mock.calls[0][0].where.status).toEqual({ in: ['CLOSED', 'CANCELLED'] });
+        expect(closed.findMany.mock.calls[0][0].where.status).toEqual({ in: ['CLOSED', 'PAID', 'CANCELLED'] });
         expect(closed.findMany.mock.calls[0][0].take).toBe(50);
         const bad = await call({ set: 'everyone' });
         expect(bad.status).toBe(400);

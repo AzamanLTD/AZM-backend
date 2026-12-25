@@ -100,7 +100,7 @@ describe('routes', () => {
     const src = require('fs').readFileSync(require.resolve('../routes/dineInRoutes.js'), 'utf8');
     test('business booking routes are KYB-gated and need a reservations or tables right', () => {
         const lines = src.split('\n').filter((l) => /router\.(get|post)\('\/bookings\/business/.test(l));
-        expect(lines).toHaveLength(5);
+        expect(lines).toHaveLength(6); // with confirm
         for (const l of lines) expect(l).toMatch(/protect, kybGate, bookings(Read|Write),/);
         expect(src).toMatch(/const bookingsWrite = requirePermission\(\['reservations\.manage', 'restaurant\.tables\.manage'\]\)/);
     });

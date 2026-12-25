@@ -286,7 +286,7 @@ const BY_ACTION = new Map([
     ...ofKind('messages', ['FRIEND_CHAT', 'GROUP_CHAT', 'TRADE_CHAT', 'OPEN_CHAT']),
     ...ofKind('friends', ['OPEN_FRIEND_REQUEST', 'OPEN_GROUP', 'OPEN_GROUP_INVITE', 'OPEN_GROUP_PROFILE', 'OPEN_JOIN_REQUESTS']),
     ...ofKind('orders', ['OPEN_ORDER', 'ORDER_TRACKING', 'VIEW_BUSINESS_ORDER', 'VIEW_TICKET', 'OPEN_TRANSIT_TRIPS', 'COUNTER_PROPOSAL',
-        'COUNTER_PROPOSAL_ACCEPTED', 'BOOKING_RELEASED', 'TABLE_BOOKED', 'REVIEW_RECEIVED']),
+        'COUNTER_PROPOSAL_ACCEPTED', 'BOOKING_RELEASED', 'TABLE_BOOKED', 'TABLE_BOOKING', 'TABLE_READY', 'REVIEW_RECEIVED']),
     ...ofKind('payments', ['OPEN_WALLET', 'WITHDRAWAL_STATUS', 'OPEN_INVOICE', 'OPEN_ESCROW', 'OPEN_PAYMENT_REQUESTS',
         'OPEN_FRIEND_TRANSFER_REQUEST', 'OPEN_SHARED_BILL', 'OPEN_SHARED_BILL_REQUEST', 'PAYMENT_TRANSFER', 'MONEY_REQUEST',
         'VIEW_SAVINGS', 'VIEW_VAULT', 'VIEW_VAULT_RECEIPT', 'OPEN_TRADE', 'OPEN_TRADE_ACCOUNTS', 'OPEN_QUEUE', 'OPEN_AD', 'PING_TOPUP',
@@ -315,11 +315,11 @@ function kindOf(category, payload) {
 
 const ON_ITS_WAY = new Set(['READY', 'OUT_FOR_DELIVERY']);
 
-/** An order or a ride that is on its way, or a waiter being called: it cannot wait for the morning. */
+/** An order or a ride that is on its way, a table that is ready, or a waiter being called: it cannot wait for the morning. */
 function cannotWait(payload) {
     const p = objectOf(payload);
     const name = String(p.type || p.action || '');
-    if (name.startsWith('WAITER_') || ['TRANSIT_REMINDER', 'TRANSIT_COUNTER_HOLD'].includes(name) || name.startsWith('TRANSIT_TRIP_')) return true;
+    if (name.startsWith('WAITER_') || ['TRANSIT_REMINDER', 'TRANSIT_COUNTER_HOLD', 'TABLE_READY'].includes(name) || name.startsWith('TRANSIT_TRIP_')) return true;
     return name === 'ORDER_TRACKING' && ON_ITS_WAY.has(String(p.status || '').trim().toUpperCase());
 }
 

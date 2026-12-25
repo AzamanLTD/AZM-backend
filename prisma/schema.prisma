@@ -3454,6 +3454,9 @@ model BusinessTable {
   // first read of the QR payload and replaced when staff rotate it, which
   // retires the old code at once. Installed by infra/lib/tableScanDdl.js.
   scanToken  String? @unique @db.VarChar(64)
+  // Since when the table waits to be cleaned; NULL when it does not. A mark on
+  // the table: the bill that was paid there is over (services/tableState.js).
+  needsCleaningAt DateTime?
 
   location BusinessLocation  @relation(fields: [locationId], references: [id], onDelete: Cascade)
   invoices BusinessInvoice[]
@@ -3532,6 +3535,10 @@ model TableBooking {
   cancelledAt       DateTime?
   /// GUEST | STAFF
   cancelledBy       String?   @db.VarChar(16)
+  /// When the restaurant told the guest it expects them, and who did. A booking
+  /// holds its table from the start, confirmed or not.
+  confirmedAt       DateTime?
+  confirmedById     Int?
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
 
@@ -3847,6 +3854,9 @@ model BusinessProduct {
   // it (services/marketplace/productSubcategoryService.js).
   subcategory       String?  @db.VarChar(40)
   isAvailable       Boolean  @default(true) // real-time sold-out toggle
+  // Sold out for today: when it comes back by itself (services/soldOutService.js).
+  // NULL with isAvailable false = sold out until somebody puts it back.
+  soldOutUntil      DateTime?
   preparationMins   Int? // estimated prep time in minutes
   tags              String[] // ["SPICY","VEGAN","GLUTEN_FREE","POPULAR","NEW"]
   // Phase 3 Retail: barcode/SKU + stock tracking
@@ -6169,6 +6179,11 @@ model DineInTabItem {
   unitPriceUsdc Decimal  @db.Decimal(20, 8)
   quantity      Int      @default(1)
   lineTotalUsdc Decimal  @db.Decimal(20, 8)
+  // What was chosen ("Size: Large", one entry per choice) and what the guest
+  // asked for. The kitchen ticket carries the same words. A line written
+  // before 26 Dec 2026 has its choices in the name only.
+  options       String[] @default([])
+  note          String?  @db.VarChar(300)
   addedAt       DateTime @default(now())
   addedBy       Int
 
@@ -7081,6 +7096,9 @@ model KitchenOrder {
   confirmedById Int?
   releasedAt    DateTime?
   releasedById  Int?
+  // A waiter holds this dish back for a later course: HELD until they fire it.
+  // Letting the kitchen's own queue go leaves it where it is.
+  courseHeldAt  DateTime?
 
   businessProfile BusinessProfile    @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location        BusinessLocation?  @relation(fields: [locationId], references: [id])

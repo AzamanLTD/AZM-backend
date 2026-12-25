@@ -372,7 +372,8 @@ const _validateFields = ({
         if (estimatedDelivery != null && String(estimatedDelivery).length > 120) throw new Error('estimatedDelivery must be max 120 chars.');
         data.estimatedDelivery = estimatedDelivery ? String(estimatedDelivery) : null;
     }
-    if (isAvailable !== undefined) data.isAvailable = !!isAvailable;
+    // Set by hand: until it is set by hand again.
+    if (isAvailable !== undefined) { data.isAvailable = !!isAvailable; data.soldOutUntil = null; }
 
     return data;
 };

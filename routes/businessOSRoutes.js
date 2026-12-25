@@ -1415,104 +1415,35 @@ router.get('/restaurant/tables', requirePermission('restaurant.tables.manage'), 
     res.json({ success: true, tables });
 }));
 
-// PATCH /api/business-os/restaurant/tables/:id/status — update table status
-// Updates the active DineInTab status on the BusinessTable, or creates one if needed.
+// PATCH /api/business-os/restaurant/tables/:id/status { status } — see
+// services/tableState.js. A bill with something to pay is never ended here
+// (409 BILL_NOT_PAID, with tabId and amountGhs).
 router.patch('/restaurant/tables/:id/status', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { status } = req.body;
-    const validStatuses = ['OPEN', 'SEATED', 'ORDERED', 'EATING', 'BILLING', 'CLEANING'];
-    if (!validStatuses.includes(status)) {
-        return res.status(400).json({ success: false, message: 'Invalid status. Must be one of: ' + validStatuses.join(', ') });
-    }
-
-    // Verify table belongs to this business
-    const table = await prisma.businessTable.findUnique({
-        where: { id: req.params.id },
-        include: { location: { select: { businessProfileId: true } } },
-    });
-    if (!table || table.location.businessProfileId !== bpId) {
-        return res.status(404).json({ success: false, message: 'Table not found' });
-    }
-
-    // r36/P1 — ONE AUTHORITATIVE TRANSACTION. The legacy read-modify-write
-    // (find active tab → update/create) had no transaction and no convergence
-    // rule: two concurrent PATCHes both saw "no active tab" and created two
-    // tabs on one table, and a racing close could interleave with an update.
-    // Now every status change is serialized per table by a row lock on
-    // BusinessTable, the active-tab lookup happens INSIDE the transaction,
-    // and the partial unique index (one non-CLOSED tab per table) is the
-    // database backstop: the losing creator converges on the winner's tab.
-    const finalStatus = await prisma.$transaction(async (tx) => {
-        await tx.$queryRawUnsafe('SELECT "id" FROM "BusinessTable" WHERE "id" = $1 FOR UPDATE', table.id);
-
-        const activeTab = await tx.dineInTab.findFirst({
-            where: { tableId: table.id, status: { not: 'CLOSED' } },
-            orderBy: { openedAt: 'desc' },
+    const businessProfileId = await getBusinessProfileId(req);
+    try {
+        const table = await require('../services/tableState').setTableStatus(getPrisma(req), {
+            businessProfileId, tableId: req.params.id, status: req.body?.status,
+            actor: { id: req.user?.id, name: req.user?.username, ip: req.ip },
         });
-
-        if (status === 'OPEN') {
-            // Going back to OPEN: close any active tab exactly once (idempotent
-            // for a racing duplicate — the second close finds no active tab).
-            if (activeTab) {
-                const closed = await tx.dineInTab.updateMany({
-                    where: { id: activeTab.id, status: { not: 'CLOSED' } },
-                    data: { status: 'CLOSED', closedAt: new Date() },
-                });
-                if (closed.count !== 1) throw new Error('Tab close lost the race — retry.');
-            }
-            return 'OPEN';
-        }
-        if (activeTab) {
-            await tx.dineInTab.update({ where: { id: activeTab.id }, data: { status } });
-            return status;
-        }
-        // No active tab — create one with this status. It belongs to no
-        // customer account (it used to borrow a shared "guest-walkin" user,
-        // which only worked if that account existed and gave that account every
-        // walk-in's tab), is labelled with the table, and is in cedis like every
-        // walk-in tab. NOTE: this route stores the TABLE's state (SEATED,
-        // ORDERED, ...) in the tab's status, and only an OPEN tab takes lines
-        // or a cash close; a tab created here cannot be served until that is
-        // separated. Open a serviceable walk-in tab with POST /api/dine-in/tabs.
-        try {
-            await tx.dineInTab.create({
-                data: {
-                    businessProfileId: bpId,
-                    locationId: table.locationId,
-                    tableId: table.id,
-                    customerId: null,
-                    guestLabel: (String(table.label || '').trim() || 'Walk-in').slice(0, 100),
-                    currency: 'GHS',
-                    status,
-                },
-            });
-        } catch (e) {
-            if (e?.code !== 'P2002') throw e;
-            // Lost the create race to a concurrent writer that just opened a
-            // tab: converge on THEIR tab instead of forcing a second one.
-            const winner = await tx.dineInTab.findFirst({
-                where: { tableId: table.id, status: { not: 'CLOSED' } },
-                orderBy: { openedAt: 'desc' },
-            });
-            if (!winner) throw e;
-            await tx.dineInTab.update({ where: { id: winner.id }, data: { status } });
-        }
-        return status;
-    });
-
-    res.json({ success: true, tableId: table.id, status: finalStatus });
+        res.json({ success: true, ...table });
+    } catch (err) {
+        if (!err.httpStatus) throw err;
+        res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message, ...(err.tabId ? { tabId: err.tabId, amountGhs: err.amountGhs } : {}) });
+    }
 }));
 
 // Menu Engineering (86'd items)
-router.get('/restaurant/86ed-items', requirePermission('restaurant.menu.view'), wrap(async (req, res) => {
+router.get('/restaurant/86ed-items', requirePermission(['restaurant.menu.view', 'retail.view', 'retail.manage']), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const items = await svc.restaurantOpsService.get86edItems(bpId);
     res.json({ success: true, items });
 }));
 
-router.post('/restaurant/toggle-86', requirePermission('restaurant.menu.manage'), wrap(async (req, res) => {
+// { productId, is86ed, until? }: until 'TODAY' brings it back by itself the
+// next day; without it, it stays out until somebody puts it back. Shops use the
+// same switch.
+router.post('/restaurant/toggle-86', requirePermission(['restaurant.menu.manage', 'retail.manage']), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const product = await svc.restaurantOpsService.toggleItem86({ ...req.body, businessProfileId: bpId });
@@ -1525,10 +1456,9 @@ router.post('/restaurant/toggle-86', requirePermission('restaurant.menu.manage')
 router.get('/restaurant/waitlist', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    const entries = await prisma.restaurantWaitlistEntry.findMany({
-        where: { businessProfileId: bpId, status: req.query.status || 'WAITING' },
-        orderBy: { createdAt: 'asc' },
-        include: { table: { select: { label: true, id: true } } },
+    // Everyone still to be seated, called or not; ?status= for one kind.
+    const entries = await require('../services/tableBookingService').listWaitlist(prisma, {
+        businessProfileId: bpId, status: req.query.status, locationId: req.query.locationId ? String(req.query.locationId) : null,
     });
     res.json({ success: true, data: entries });
 }));
@@ -1563,32 +1493,17 @@ router.post('/restaurant/waitlist', requirePermission('restaurant.tables.manage'
 router.patch('/restaurant/waitlist/:id', requirePermission('restaurant.tables.manage'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    const { status, tableId } = req.body;
-    const WAITLIST_STATUSES = ['WAITING', 'NOTIFIED', 'SEATED', 'LEFT', 'CANCELLED'];
-    if (status && !WAITLIST_STATUSES.includes(status)) {
-        return res.status(400).json({ success: false, message: 'Invalid waitlist status' });
+    const waitlist = require('../services/tableBookingService');
+    try {
+        // NOTIFIED tells the guest that their table is ready. `guestTold` is
+        // false when the party has no Azaman account: staff call them.
+        const { entry, call } = await waitlist.moveWaitlist(prisma, { businessProfileId: bpId, id: req.params.id, status: req.body?.status, tableId: req.body?.tableId });
+        const guestTold = call ? await waitlist.tellTableReady(req.app, entry) : null;
+        res.json({ success: true, ...(guestTold === null ? {} : { guestTold }) });
+    } catch (err) {
+        if (!err.statusCode) throw err;
+        res.status(err.statusCode).json({ success: false, code: err.code, message: err.message });
     }
-    // Seating may only reference a table of the SAME business.
-    if (tableId) {
-        const table = await prisma.businessTable.findFirst({
-            where: { id: tableId, location: { businessProfileId: bpId } },
-            select: { id: true },
-        });
-        if (!table) return res.status(404).json({ success: false, message: 'Table not found' });
-    }
-    const updateData = {};
-    if (status) updateData.status = status;
-    if (tableId) updateData.tableId = tableId;
-    if (status === 'SEATED') updateData.seatedAt = new Date();
-    if (status === 'NOTIFIED') updateData.notifiedAt = new Date();
-
-    // Tenant-scoped mutation: the entry resolves by { id, businessProfileId }.
-    const entry = await prisma.restaurantWaitlistEntry.updateMany({
-        where: { id: req.params.id, businessProfileId: bpId },
-        data: updateData,
-    });
-    if (!entry.count) return res.status(404).json({ success: false, message: 'Entry not found' });
-    res.json({ success: true });
 }));
 
 // DELETE /api/business-os/restaurant/waitlist/:id — remove from waitlist
@@ -4513,6 +4428,7 @@ router.post('/pos/cash-close-tab', requirePermission('orders.manage'), wrap(asyn
             // Explicit at the boundary: a Ghana till closes in cedis. Omitted keeps
             // the legacy behaviour for callers that have not opted in.
             currency,
+            io: req.app.get('socketio') || null,
         });
         const payload = {
             success: true,
@@ -4538,7 +4454,7 @@ router.post('/pos/cash-close-tab', requirePermission('orders.manage'), wrap(asyn
             CURRENCY_MISMATCH: 409,
             GHS_PRICE_UNAVAILABLE: 422,
         };
-        const status = statusByCode[err.code] || 400;
+        const status = statusByCode[err.code] || err.status || err.httpStatus || 400;
         if (status >= 500) logger.error({ err }, '[pos/cash-close-tab]');
         res.status(status).json({ success: false, code: err.code || undefined, message: err.message });
     }

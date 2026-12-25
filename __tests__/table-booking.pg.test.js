@@ -44,6 +44,7 @@ jest.mock('../utils/firebaseService', () => ({ sendPushNotification: jest.fn(asy
 const { PrismaClient } = require('@prisma/client');
 const dineInRoutes = require('../routes/dineInRoutes');
 const live = require('../src/sockets/liveChannels');
+const NotificationService = require('../services/notificationService');
 const { EMPLOYEE_ROLE_TEMPLATES } = require('../config/permissionTemplates');
 
 const url = process.env.TEST_DATABASE_URL;
@@ -67,6 +68,8 @@ run('booking a table (real PostgreSQL)', () => {
         app = express();
         app.use(express.json());
         app.set('prisma', db);
+        // The restaurant is told through the one way there is (tellBusiness).
+        app.set('notificationService', new NotificationService(db, { to: () => ({ emit() {} }), in: () => ({ fetchSockets: async () => [{}] }) }));
         app.use('/api/dine-in', dineInRoutes);
         live.setLiveIO({ to: () => ({ to() { return this; }, emit() {} }) });
     });

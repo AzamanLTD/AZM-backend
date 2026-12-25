@@ -10,11 +10,18 @@
 //                enough seats. Every booking of a business is decided under
 //                one transaction-scoped advisory lock, so two guests can never
 //                be given the same table for overlapping times.
+//   confirm    — staff say they expect the guest. The table is held from the
+//                moment of booking, confirmed or not. The guest is told once.
 //   arrive     — staff seat the party: a cedi tab opens at the booked table
 //                (or another free one staff choose), with the party size, and
 //                the booking points to it.
 //   waitlist   — a guest joins the restaurant's waitlist from the app and sees
-//                their place; staff seat or notify them from the waitlist.
+//                their place; staff seat them or call them ("your table is
+//                ready") from the waitlist, and the call reaches the guest.
+//
+// Who is told: the restaurant, of a booking a guest made or cancelled; the
+// guest, when staff confirm or cancel it (tellBooked, tellCancelledByGuest,
+// tellGuest). The controller calls these after the answer is saved.
 //
 // Times are UTC; Ghana keeps GMT all year, so opening hours ("12:00") read
 // as UTC. A table without a seat count (metadata.seats) is taken to seat
@@ -26,6 +33,8 @@ const crypto = require('crypto');
 const live = require('../src/sockets/liveChannels');
 const logger = require('../src/config/logger');
 const { testingTag } = require('./testingBusiness');
+const { notOver } = require('./tableState');
+const { tellBusiness, tellPerson } = require('./tellBusiness');
 
 const BOOKING_MINUTES = 90;      // how long a booking holds its table
 const DEFAULT_STEP = 30;         // minutes between slots when a rule says none
@@ -155,7 +164,7 @@ async function busyBetween(db, businessProfileId, from, to) {
 
 async function openTableIds(db, businessProfileId) {
     const tabs = await db.dineInTab.findMany({
-        where: { businessProfileId, status: 'OPEN', tableId: { not: null } },
+        where: { businessProfileId, status: notOver(), tableId: { not: null } },
         select: { tableId: true },
     });
     return new Set(tabs.map((t) => t.tableId));
@@ -208,6 +217,7 @@ function bookingView(b, { tableLabel = null, customer = null } = {}) {
         endsAt: b.endsAt,
         status: b.status,
         note: b.note,
+        confirmedAt: b.confirmedAt || null,
         dineInTabId: b.dineInTabId,
         seatedAt: b.seatedAt,
         cancelledAt: b.cancelledAt,
@@ -307,21 +317,44 @@ async function book(prisma, { businessProfileId, bizId, startsAt, partySize, not
     }, { timeout: 15000 });
     const view = bookingView(created.row, { tableLabel: created.label });
     announce(created.row, 'BOOKED');
-    if (fromGuest) notifyBusiness(prisma, biz, created.row, created.label);
     return view;
 }
 
-function notifyBusiness(prisma, biz, row, label) {
-    const when = row.startsAt.toISOString().slice(0, 16).replace('T', ' ');
-    prisma.notification.create({
-        data: {
-            userId: biz.userId,
-            category: 'STOREFRONT',
-            title: 'New table booking',
-            body: `A table for ${row.partySize} at ${when} (${label}). Ref ${row.bookingRef}.`,
-            actionPayload: { type: 'TABLE_BOOKED', bookingId: row.id, businessProfileId: row.businessProfileId },
-        },
-    }).catch((err) => logger.warn({ err: err && err.message }, '[table-booking] owner notification failed'));
+const whenText = (startsAt) => new Date(startsAt).toISOString().slice(0, 16).replace('T', ' ');
+// Who runs the bookings, besides the owner.
+const BOOKING_RIGHTS = Object.freeze(['reservations.manage', 'restaurant.tables.manage']);
+const tellRestaurant = (app, booking, title, body) => tellBusiness(app, {
+    businessProfileId: booking.businessProfileId, rights: BOOKING_RIGHTS, opens: 'TABLE_BOOKING', ids: { bookingId: booking.id }, title, body,
+});
+
+/** The restaurant hears of a booking a guest just made. The notice opens it. */
+const tellBooked = (app, b) => tellRestaurant(app, b, 'New table booking',
+    `A table for ${b.partySize} at ${whenText(b.startsAt)}${b.table?.label ? ` (${b.table.label})` : ''}. Ref ${b.ref}.`);
+/** And of one the guest cancelled: that table is free again. */
+const tellCancelledByGuest = (app, b) => tellRestaurant(app, b, 'Table booking cancelled',
+    `The guest cancelled the table for ${b.partySize} at ${whenText(b.startsAt)}. Ref ${b.ref}.`);
+
+// A tap opens the restaurant's page, where the guest's booking and place in the
+// queue are.
+const guestPayload = (businessProfileId, type, ids) => ({
+    ...ids, type, action: 'OPEN_MARKETPLACE', route: `/storefront/${businessProfileId}`, businessProfileId,
+});
+const nameOf = async (prisma, businessProfileId) => (await prisma.businessProfile.findUnique({
+    where: { id: businessProfileId }, select: { businessName: true },
+}))?.businessName || 'The restaurant';
+
+/** The guest hears that staff confirmed or cancelled. False when they have no account to tell. */
+async function tellGuest(app, b, what) {
+    if (b.customer?.id == null) return false;
+    const name = await nameOf(app.get('prisma'), b.businessProfileId);
+    const table = `${b.partySize} at ${whenText(b.startsAt)}. Ref ${b.ref}.`;
+    return tellPerson(app, {
+        userId: b.customer.id,
+        ...(what === 'CONFIRMED'
+            ? { title: 'Your table is confirmed', body: `${name} expects you: a table for ${table}` }
+            : { title: 'Your table booking was cancelled', body: `${name} cancelled your table for ${table}` }),
+        payload: guestPayload(b.businessProfileId, 'TABLE_BOOKING', { bookingId: b.id, status: what }),
+    });
 }
 
 async function labelsFor(prisma, rows) {
@@ -346,10 +379,13 @@ async function listMine(prisma, { customerId, now = new Date() }) {
     }));
 }
 
-async function listForDay(prisma, { businessProfileId, date }) {
+/** A business with two branches reads one: its own rows, and those of no branch. */
+const atBranch = (locationId) => (locationId ? { OR: [{ locationId }, { locationId: null }] } : {});
+
+async function listForDay(prisma, { businessProfileId, date, locationId = null }) {
     const day = parseDay(date);
     const rows = await prisma.tableBooking.findMany({
-        where: { businessProfileId, startsAt: { gte: day, lt: new Date(day.getTime() + 86400000) } },
+        where: { businessProfileId, startsAt: { gte: day, lt: new Date(day.getTime() + 86400000) }, ...atBranch(locationId) },
         orderBy: [{ startsAt: 'asc' }, { createdAt: 'asc' }],
     });
     const labels = await labelsFor(prisma, rows);
@@ -359,18 +395,36 @@ async function listForDay(prisma, { businessProfileId, date }) {
     return rows.map((r) => bookingView(r, { tableLabel: labels.get(r.tableId) || null, customer: byUser.get(r.customerId) || null }));
 }
 
+const notOpen = (row) => fail('BOOKING_NOT_OPEN', `This booking is already ${row.status.toLowerCase().replace('_', '-')}.`, 409, { status: row.status });
+const staffView = async (prisma, row) => bookingView(row, { tableLabel: (await labelsFor(prisma, [row])).get(row.tableId) || null });
+
 /** Move a BOOKED row to a new status with one conditional update. */
 async function settle(prisma, { id, where, data, missing }) {
     const { count } = await prisma.tableBooking.updateMany({ where: { id, status: 'BOOKED', ...where }, data });
     if (count !== 1) {
         const row = await prisma.tableBooking.findFirst({ where: { id, ...where } });
         if (!row) throw fail('BOOKING_NOT_FOUND', missing || 'Booking not found.', 404);
-        throw fail('BOOKING_NOT_OPEN', `This booking is already ${row.status.toLowerCase().replace('_', '-')}.`, 409, { status: row.status });
+        throw notOpen(row);
     }
     const row = await prisma.tableBooking.findUnique({ where: { id } });
     announce(row, data.status);
-    const labels = await labelsFor(prisma, [row]);
-    return bookingView(row, { tableLabel: labels.get(row.tableId) || null });
+    return staffView(prisma, row);
+}
+
+/**
+ * Staff say they expect the guest. Answers { booking, first }: a second tap
+ * changes nothing, and the guest is not told again.
+ */
+async function confirmByStaff(prisma, { id, businessProfileId, staffId }) {
+    const own = { id: String(id), businessProfileId };
+    const { count } = await prisma.tableBooking.updateMany({
+        where: { ...own, status: 'BOOKED', confirmedAt: null }, data: { confirmedAt: new Date(), confirmedById: staffId ?? null },
+    });
+    const row = await prisma.tableBooking.findFirst({ where: own });
+    if (!row) throw fail('BOOKING_NOT_FOUND', 'Booking not found.', 404);
+    if (row.status !== 'BOOKED') throw notOpen(row);
+    if (count) announce(row, 'CONFIRMED');
+    return { booking: await staffView(prisma, row), first: count === 1 };
 }
 
 const cancelByGuest = (prisma, { id, customerId }) => settle(prisma, {
@@ -434,11 +488,17 @@ async function arrive(prisma, { id, businessProfileId, tableId = null, io }) {
 // ── Waitlist from the app ────────────────────────────────────────────────────
 
 const WAITING = 'WAITING';
+const CALLED = 'NOTIFIED';
+/** Still to be seated. */
+const IN_QUEUE = Object.freeze([WAITING, CALLED]);
+const WAITLIST_STATUSES = Object.freeze([WAITING, CALLED, 'SEATED', 'LEFT', 'CANCELLED']);
+// Calling a guest again sooner than this is the same call.
+const CALL_AGAIN_MS = 2 * 60000;
 
 async function waitlistView(prisma, entry, biz) {
     const ahead = entry.status === WAITING
         ? await prisma.restaurantWaitlistEntry.count({
-            where: { businessProfileId: entry.businessProfileId, status: WAITING, createdAt: { lt: entry.createdAt } },
+            where: { businessProfileId: entry.businessProfileId, status: WAITING, createdAt: { lt: entry.createdAt }, ...atBranch(entry.locationId) },
         })
         : null;
     return {
@@ -446,6 +506,9 @@ async function waitlistView(prisma, entry, biz) {
         business: biz ? { id: biz.id, bizId: biz.bizId, name: biz.businessName, ...testingTag(biz) } : { id: entry.businessProfileId },
         partySize: entry.partySize,
         status: entry.status,
+        locationId: entry.locationId || null,
+        // The table is ready and the restaurant waits for them.
+        called: entry.status === CALLED,
         position: ahead == null ? null : ahead + 1,
         quotedWaitMinutes: entry.quotedWaitMinutes,
         notifiedAt: entry.notifiedAt,
@@ -454,11 +517,66 @@ async function waitlistView(prisma, entry, biz) {
     };
 }
 
-async function joinWaitlist(prisma, { bizId, partySize, customerId }) {
+/** Staff: who is still to be seated, oldest first. One branch's queue when named. */
+async function listWaitlist(prisma, { businessProfileId, status = null, locationId = null }) {
+    return prisma.restaurantWaitlistEntry.findMany({
+        where: { businessProfileId, status: status ? String(status) : { in: [...IN_QUEUE] }, ...atBranch(locationId) },
+        orderBy: { createdAt: 'asc' },
+        include: { table: { select: { label: true, id: true } } },
+    });
+}
+
+/**
+ * Staff move an entry on. Answers { entry, call }: `call` is true when the guest
+ * has to be told now that their table is ready (tellTableReady).
+ */
+async function moveWaitlist(prisma, { businessProfileId, id, status, tableId, now = new Date() }) {
+    if (status && !WAITLIST_STATUSES.includes(status)) throw fail('INVALID_STATUS', 'Invalid waitlist status', 400);
+    // Seating may only reference a table of the SAME business.
+    if (tableId) {
+        const table = await prisma.businessTable.findFirst({ where: { id: String(tableId), location: { businessProfileId } }, select: { id: true } });
+        if (!table) throw fail('TABLE_NOT_FOUND', 'Table not found', 404);
+    }
+    const own = { id: String(id), businessProfileId };
+    const calling = status === CALLED;
+    const { count } = await prisma.restaurantWaitlistEntry.updateMany({
+        where: calling
+            ? { ...own, OR: [{ status: WAITING }, { status: CALLED, notifiedAt: null }, { status: CALLED, notifiedAt: { lt: new Date(now.getTime() - CALL_AGAIN_MS) } }] }
+            : own,
+        data: {
+            ...(status ? { status } : {}),
+            ...(tableId ? { tableId: String(tableId) } : {}),
+            ...(status === 'SEATED' ? { seatedAt: now } : {}),
+            ...(calling ? { notifiedAt: now } : {}),
+        },
+    });
+    const entry = await prisma.restaurantWaitlistEntry.findFirst({ where: own });
+    if (!entry) throw fail('WAITLIST_NOT_FOUND', 'Entry not found', 404);
+    // Nobody is called to a table after they left or sat down.
+    if (calling && !IN_QUEUE.includes(entry.status)) throw fail('WAITLIST_NOT_OPEN', 'This party is no longer waiting.', 409);
+    return { entry, call: calling && count === 1 };
+}
+
+/** "Your table is ready." False when the party has no Azaman account: staff call them. */
+async function tellTableReady(app, entry) {
+    if (entry.customerId == null) return false;
+    const name = await nameOf(app.get('prisma'), entry.businessProfileId);
+    return tellPerson(app, {
+        userId: entry.customerId,
+        title: 'Your table is ready',
+        body: `${name} is ready for your party of ${entry.partySize}. Please go to the host.`,
+        payload: guestPayload(entry.businessProfileId, 'TABLE_READY', { waitlistEntryId: entry.id }),
+    });
+}
+
+async function joinWaitlist(prisma, { bizId, partySize, customerId, locationId = null }) {
     checkParty(partySize);
     const biz = await businessFor(prisma, bizId);
     if (!biz.acceptsReservations) throw fail('BOOKINGS_OFF', `${biz.businessName} is not taking bookings or a waitlist.`, 409);
     if (biz.userId === customerId) throw fail('OWN_BUSINESS', 'You cannot join your own waitlist.', 409);
+    if (locationId && !(await prisma.businessLocation.findFirst({ where: { id: locationId, businessProfileId: biz.id, isActive: true }, select: { id: true } }))) {
+        throw fail('BRANCH_NOT_FOUND', 'Branch not found.', 404);
+    }
     const user = await prisma.user.findUnique({ where: { id: customerId }, select: { username: true, phoneNumber: true } });
     const entry = await prisma.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`waitlist:${biz.id}:${customerId}`}))`;
@@ -471,6 +589,7 @@ async function joinWaitlist(prisma, { bizId, partySize, customerId }) {
                 partyName: String(user?.username || 'Azaman guest').slice(0, 100),
                 phone: user?.phoneNumber ? String(user.phoneNumber).slice(0, 20) : null,
                 partySize,
+                ...(locationId ? { locationId } : {}),
             },
         });
     });
@@ -494,7 +613,7 @@ async function myWaitlist(prisma, { customerId }) {
 }
 
 async function leaveWaitlist(prisma, { id, customerId }) {
-    const { count } = await prisma.restaurantWaitlistEntry.updateMany({ where: { id, customerId, status: WAITING }, data: { status: 'LEFT' } });
+    const { count } = await prisma.restaurantWaitlistEntry.updateMany({ where: { id, customerId, status: { in: [...IN_QUEUE] } }, data: { status: 'LEFT' } });
     if (count !== 1) {
         const row = await prisma.restaurantWaitlistEntry.findFirst({ where: { id, customerId } });
         if (!row) throw fail('WAITLIST_NOT_FOUND', 'Not on that waitlist.', 404);
@@ -512,10 +631,17 @@ module.exports = {
     book,
     listMine,
     listForDay,
+    confirmByStaff,
+    tellBooked,
+    tellCancelledByGuest,
+    tellGuest,
     cancelByGuest,
     cancelByStaff,
     markNoShow,
     arrive,
+    listWaitlist,
+    moveWaitlist,
+    tellTableReady,
     joinWaitlist,
     myWaitlist,
     leaveWaitlist,

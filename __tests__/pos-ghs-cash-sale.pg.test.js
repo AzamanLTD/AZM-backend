@@ -375,8 +375,11 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
         expect(tipAlias.status).toBe(422);
         expect(tipAlias.body.code).toBe('POS_TIP_UNSUPPORTED');
 
+        // A size nobody priced in cedis (one with a cedi price is sold:
+        // eat-kitchen-tickets.pg.test.js).
+        await db.businessProduct.update({ where: { id: waakye.id }, data: { variants: [{ name: 'Size', options: [{ name: 'Large', priceDelta: 2 }] }] } });
         const optioned = await posOrder({
-            items: [{ productId: waakye.id, quantity: 1, variants: { Size: 'Large' } }], cashGiven: '20.00',
+            items: [{ productId: waakye.id, quantity: 1, variants: { Size: 'Large' } }], cashGiven: '20.00', idempotencyKey: `till-${seq}-option`,
         });
         expect(optioned.status).toBe(422);
         expect(optioned.body.code).toBe('GHS_OPTION_PRICE_UNAVAILABLE');

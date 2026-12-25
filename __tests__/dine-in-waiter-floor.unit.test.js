@@ -120,7 +120,8 @@ describe('waiter rights', () => {
         const fs = require('fs');
         const src = fs.readFileSync(require.resolve('../routes/dineInRoutes.js'), 'utf8');
         const lines = src.split('\n').filter((l) => /router\.(get|post)\('\/floor/.test(l));
-        expect(lines).toHaveLength(13);
+        // 16 with taking a dish off, holding a course and firing it.
+        expect(lines).toHaveLength(16);
         expect(lines.some(l => l.includes("'/floor/attention'") && l.includes('floorServe, floor.attention'))).toBe(true);
         for (const l of lines) {
             expect(l).toMatch(/protect, kybGate, (floorServe|floorAssign),/);
