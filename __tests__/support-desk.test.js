@@ -71,7 +71,10 @@ describe('a support sign-in in the whole route registry', () => {
         return found;
     };
 
+    const browsing = process.env.AZM_MARKETPLACE_DISCOVERY_ENABLED;
     beforeAll(() => {
+        // Switched off, those routes are "not found" to everybody, before any sign-in.
+        process.env.AZM_MARKETPLACE_DISCOVERY_ENABLED = 'true';
         app = express();
         app.set('prisma', prismaWith());
         app.use(express.json());
@@ -90,6 +93,11 @@ describe('a support sign-in in the whole route registry', () => {
             // or passes on; the route that answers is in this list as well.
             .filter((r) => r.guards[r.guards.length - 1].name !== 'testingBusinessCheck')
             .map((r) => ({ ...r, signedIn: r.guards.includes(protect) || r.guards.includes(protectActive) }));
+    });
+
+    afterAll(() => {
+        if (browsing === undefined) delete process.env.AZM_MARKETPLACE_DISCOVERY_ENABLED;
+        else process.env.AZM_MARKETPLACE_DISCOVERY_ENABLED = browsing;
     });
 
     const send = (route, token) => request(app)[route.method](route.path.replace(/[:*]\w+\??/g, '1').replace(/[{}]/g, ''))
