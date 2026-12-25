@@ -19,6 +19,7 @@ const { validate } = require('../middleware/validate');
 const { fundEscrowSchema, raiseDisputeSchema } = require('../services/validation/financialSchemas');
 
 router.get('/ticket/:ticketId', protect, ctrl.getEscrowForTicket);
+router.get('/dispute/:disputeId', protect, ctrl.getDispute);
 // §r42.1 wired: the claim commits INSIDE the funding $transaction, so an
 // IN_PROGRESS claim after a 4xx is durable proof of rollback — the key is
 // safely releasable (releaseOn4xx). 5xx stays RETAIN (default): a post-
