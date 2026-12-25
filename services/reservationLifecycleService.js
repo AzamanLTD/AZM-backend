@@ -89,6 +89,12 @@ const confirmReservation = async (prisma, { reservationId, businessProfileId, bu
                 status: 'CONFIRMED',
                 confirmedAt,
                 businessNotes,
+                // Yes to what the guest asked for: other dates offered
+                // meanwhile are off the table.
+                proposedStartDatetime: null,
+                proposedEndDatetime: null,
+                counterProposeMessage: null,
+                counterProposedAt: null,
             },
         });
 
@@ -171,7 +177,7 @@ const cancelReservation = async (prisma, { reservationId, customerId }) =>
 // rolls back with the refused claim.
 // reason is 'UNPAID_TIMEOUT' (CANCELLED_CUSTOMER: the guest did not pay) or
 // 'NOT_ACCEPTED_TIMEOUT' (CANCELLED_BUSINESS: the business did not answer).
-const expirePendingReservation = async (prisma, { reservationId, reason, cutoff }) => {
+const expirePendingReservation = async (prisma, { reservationId, reason, cutoff, asOf = new Date() }) => {
     if (!['UNPAID_TIMEOUT', 'NOT_ACCEPTED_TIMEOUT'].includes(reason)) throw fail('BAD_REASON', 'Unknown expiry reason.');
     if (!(cutoff instanceof Date)) throw fail('BAD_CUTOFF', 'A cutoff time is required.');
     const target = reason === 'NOT_ACCEPTED_TIMEOUT' ? 'CANCELLED_BUSINESS' : 'CANCELLED_CUSTOMER';
@@ -206,7 +212,12 @@ const expirePendingReservation = async (prisma, { reservationId, reason, cutoff 
         const freed = await claimReservation(tx, {
             reservationId,
             from: ['PENDING'],
-            where: { createdAt: { lte: cutoff } },
+            // A deadline moved while this ran (other dates were offered or
+            // answered) wins as well.
+            where: {
+                createdAt: { lte: cutoff },
+                ...(reason === 'NOT_ACCEPTED_TIMEOUT' ? { OR: [{ expiresAt: null }, { expiresAt: { lte: asOf } }] } : {}),
+            },
             data: { status: target, cancelledAt: new Date(), cancelReason: reason },
         });
         if (!escrow) await released(tx, { kind: 'STAY', id: reservationId, business: reservation.businessProfileId, reason });
@@ -219,18 +230,25 @@ const expirePendingReservation = async (prisma, { reservationId, reason, cutoff 
 // included (feeRefundPolicy: the business cancelled).
 //
 // unansweredAsOf (the request-expiry sweep): close it only while it is still
-// an unanswered request at that moment (PENDING, and started or 72h old),
+// an unanswered request at that moment (PENDING, and started or 72h old, and
+// past the deadline it was given, if any: a hotel's answer window, or the time
+// a guest has to answer other dates. A hotel's night starts at midnight, so
+// without the deadline a request for tonight was closed within the hour),
 // re-checked in the claim's own conditional UPDATE, so a business confirming
 // (or a guest's deposit confirming it) at the same instant wins and the
 // refund rolls back with the refused claim.
 const REQUEST_ANSWER_WINDOW_MS = 72 * 60 * 60 * 1000;
 const _unansweredWhere = (asOf) => ({
-    OR: [
-        { startDatetime: { lte: asOf } },
-        { createdAt: { lte: new Date(asOf.getTime() - REQUEST_ANSWER_WINDOW_MS) } },
+    AND: [
+        { OR: [{ expiresAt: null }, { expiresAt: { lte: asOf } }] },
+        { OR: [
+            { startDatetime: { lte: asOf } },
+            { createdAt: { lte: new Date(asOf.getTime() - REQUEST_ANSWER_WINDOW_MS) } },
+        ] },
     ],
 });
 const _isUnanswered = (r, asOf) => r.status === 'PENDING'
+    && (!r.expiresAt || new Date(r.expiresAt) <= asOf)
     && ((r.startDatetime && new Date(r.startDatetime) <= asOf)
         || (r.createdAt && new Date(r.createdAt).getTime() <= asOf.getTime() - REQUEST_ANSWER_WINDOW_MS));
 
@@ -490,6 +508,7 @@ const checkOutReservation = async (prisma, { reservationId, businessProfileId })
 
 module.exports = {
     REQUEST_ANSWER_WINDOW_MS,
+    unansweredWhere: _unansweredWhere,
     confirmReservation,
     cancelReservation,
     expirePendingReservation,

@@ -353,18 +353,17 @@ const UNANSWERED_REASON = 'Not confirmed by the business in time (request expire
 const NOTIFY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
 const sweepUnansweredRequests = async (prisma, { now = new Date(), pageSize = 100, maxScan = 500, notify = null } = {}) => {
-    const cutoff = new Date(now.getTime() - REQUEST_ANSWER_WINDOW_MS);
     const results = { expired: 0, errors: 0, scanned: 0 };
     const seen = [];
-    const { businessCancelReservation } = require('../services/reservationLifecycleService');
+    const { businessCancelReservation, unansweredWhere } = require('../services/reservationLifecycleService');
     while (results.scanned < maxScan) {
         const page = await prisma.reservation.findMany({
             where: {
                 status: 'PENDING',
-                OR: [{ startDatetime: { lte: now } }, { createdAt: { lte: cutoff } }],
+                ...unansweredWhere(now),
                 ...(seen.length ? { id: { notIn: seen } } : {}),
             },
-            select: { id: true, businessProfileId: true, customerId: true, reservationRef: true, createdAt: true },
+            select: { id: true, businessProfileId: true, customerId: true, reservationRef: true, createdAt: true, proposedStartDatetime: true },
             orderBy: { createdAt: 'asc' },
             take: Math.min(pageSize, maxScan - results.scanned),
         });
@@ -392,8 +391,8 @@ const sweepUnansweredRequests = async (prisma, { now = new Date(), pageSize = 10
             try {
                 await notify({
                     userId: r.customerId,
-                    title: 'Your request was not confirmed',
-                    body: `${r.reservationRef}: the business did not confirm in time, so the request was closed. `
+                    title: r.proposedStartDatetime ? 'Your request was closed' : 'Your request was not confirmed',
+                    body: `${r.reservationRef}: ${r.proposedStartDatetime ? 'the other dates were not answered in time' : 'the business did not confirm in time'}, so the request was closed. `
                         + 'Anything you paid for it is back in your wallet.',
                     category: 'STOREFRONT',
                     actionPayload: { route: '/bookings?tab=reservations' },

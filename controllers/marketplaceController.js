@@ -52,11 +52,12 @@ exports.generateCheckInQR = async (req, res) => {
  *
  * transit: the caller may also see the passenger's transit bookings in an
  * AZM-ID search (the owner, or staff with a transit manifest right);
- * front-desk staff with only reservations.manage see the reservations.
+ * front-desk staff with only reservations.manage or
+ * hotel.front_desk.manage see the reservations.
  */
 const _checkInActor = async (prisma, req) => {
     const { resolveBusinessActor, hasPermission } = require('../services/businessActor');
-    const actor = await resolveBusinessActor(prisma, req, { anyOf: ['reservations.manage'] });
+    const actor = await resolveBusinessActor(prisma, req, { anyOf: ['reservations.manage', 'hotel.front_desk.manage'] });
     if (!actor) return null;
     return {
         businessProfileId: actor.businessProfileId,
@@ -85,7 +86,8 @@ exports.businessCheckIn = async (req, res) => {
         if (!token && !azamanId && !reservationId) {
             return res.status(400).json({ success: false, message: 'Provide token, azamanId, or reservationId.' });
         }
-        // The owner, or front-desk staff with reservations.manage, for the
+        // The owner, or front-desk staff (reservations.manage or
+        // hotel.front_desk.manage, as every way of checking in), for the
         // business they act for.
         const actor = await _checkInActor(prisma, req);
         if (!actor) return _notCheckingIn(res);

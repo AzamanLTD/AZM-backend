@@ -70,7 +70,7 @@ async function stayFacts(prisma, ids, out, now) {
     const today = utcDay(now);
     const tomorrow = new Date(today.getTime() + 24 * 60 * 60 * 1000);
     const rooms = await prisma.hotelRoom.findMany({
-        where: { businessProfileId: { in: ids } },
+        where: { businessProfileId: { in: ids }, retiredAt: null },
         select: {
             id: true,
             businessProfileId: true,

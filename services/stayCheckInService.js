@@ -66,7 +66,8 @@ const checkInByIdCheck = async (prisma, { reservationId, businessProfileId, acto
         if (!stayCheckInPolicy(r.businessProfile).allowIdCheck) {
             throw _err('ID_CHECK_DISABLED', 'Your business checks guests in by QR only. You can change this in check-in settings.', 409);
         }
-        const guest = await tx.user.findUnique({ where: { id: r.customerId }, select: { id: true, azamanId: true } });
+        const guest = r.customerId == null ? null
+            : await tx.user.findUnique({ where: { id: r.customerId }, select: { id: true, azamanId: true } });
         if (!guest || normalizeAzamanId(guest.azamanId || '') !== given) {
             throw _err('AZAMAN_ID_MISMATCH', 'That AZM-ID is not the guest on this reservation.', 409);
         }

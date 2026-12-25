@@ -37,6 +37,7 @@ const sharedBills = require('./sharedBillService');
 const { startOfUtcDay, addUtcDays, findNightlyRates, nightlyGhsTotal } = require('./hotelPricingService');
 const { isOutOfService, findBlock, findOverlappingStay } = require('./hotelRoomAvailability');
 const { ghsLineData } = require('./dineInTabMutationService');
+const notices = require('./reservationNotices');
 
 const fail = (httpStatus, code, message, extra = {}) =>
     Object.assign(new Error(message), { statusCode: httpStatus, httpStatus, code, ...extra });
@@ -192,6 +193,14 @@ function requestView(task) {
     };
 }
 
+/** A finished task's name when a guest asked for it (a repair staff reported is not one), or null. */
+function guestAskedFor(task) {
+    const kind = task.reservationId ? KIND_OF_TASK[task.taskType] : null;
+    if (!kind) return null;
+    const { label } = REQUEST_KINDS[kind];
+    return task.guestNote || String(task.description || '').startsWith(label) ? label : null;
+}
+
 // The board shows the task's description (label, the guest's words, who
 // asked); staff may add to it. The guest is only ever shown guestNote, their
 // own words, so nothing staff write reaches the guest.
@@ -212,7 +221,7 @@ async function listRequests(prisma, { reservationId, userId }) {
  * asks the hotel. The same kind asked again while the first is still open
  * answers the open one (a double tap is one request).
  */
-async function createRequest(prisma, { reservationId, userId, username = null, kind, note = null, io = null }) {
+async function createRequest(prisma, { reservationId, userId, username = null, kind, note = null, io = null, app = null }) {
     const k = typeof kind === 'string' ? kind.trim().toUpperCase() : '';
     const spec = REQUEST_KINDS[k];
     if (!spec) throw fail(400, 'INVALID_KIND', `Ask for one of: ${Object.keys(REQUEST_KINDS).join(', ')}.`);
@@ -254,6 +263,11 @@ async function createRequest(prisma, { reservationId, userId, username = null, k
         tell(io, result.reservation.businessProfileId, 'hotel:guest_request', {
             taskId: result.task.id, reservationId: result.reservation.id, kind: k, roomNumber: result.room?.roomNumber ?? null,
         });
+        if (app) {
+            await notices.guestAsked(app, result.reservation.id, {
+                request: requestView(result.task), roomNumber: result.room?.roomNumber ?? null, askedBy: userId,
+            });
+        }
     }
     return { request: requestView(result.task), duplicate: result.duplicate };
 }
@@ -588,6 +602,7 @@ module.exports = {
     lockForMoreTime,
     REQUEST_KINDS,
     GUEST_TASK_TYPES,
+    guestAskedFor,
     MAX_OPEN_REQUESTS,
     hotelExtras,
     getHotelExtras,

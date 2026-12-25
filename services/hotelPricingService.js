@@ -4,8 +4,13 @@
 // the paid stay, so all three price a night the same way).
 //
 // A night is priced by, in order: a rate override for that date (room >
-// room type > hotel-wide), the weekend rate on nights dated Saturday or
-// Sunday (UTC), else the base rate. Days are UTC calendar days.
+// room type > hotel-wide; the newest when two are equal), the weekend rate on
+// the nights the hotel calls its weekend (BusinessProfile.weekendNights), else
+// the base rate. Days are UTC calendar days. The rate calendar uses the same
+// function (services/hotelRates.js), so what it shows is what is charged.
+//
+// A hotel that never chose its weekend keeps Saturday and Sunday nights, as
+// before it could choose. New hotels start with Friday and Saturday nights.
 //
 // Cedis (2026-12-08): each night also carries priceGhs, by the same rule on
 // the cedi columns (an override's priceGhs, else the weekend cedi rate on a
@@ -29,31 +34,46 @@ function addUtcDays(value, days) {
     return d;
 }
 
-async function findNightlyRates(prisma, room, checkInDay, checkOutDay) {
+/** Saturday and Sunday nights: a hotel from before it could choose. */
+const UNCHOSEN_WEEKEND = Object.freeze([6, 0]);
+
+/** The nights this hotel charges its weekend price (0 Sunday to 6 Saturday). */
+function weekendNightsOf(business) {
+    const chosen = Array.isArray(business?.weekendNights) ? business.weekendNights.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6) : [];
+    return chosen.length ? [...new Set(chosen)] : [...UNCHOSEN_WEEKEND];
+}
+
+/** Everything that prices the hotel's nights from checkInDay up to checkOutDay. */
+async function loadPricing(prisma, businessProfileId, checkInDay, checkOutDay) {
+    const overrides = await prisma.hotelRateOverride.findMany({
+        where: { businessProfileId, date: { gte: checkInDay, lt: checkOutDay } },
+        orderBy: [{ date: 'asc' }],
+    });
+    const business = prisma.businessProfile && typeof prisma.businessProfile.findUnique === 'function'
+        ? await prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { weekendNights: true } })
+        : null;
+    return { overrides, weekendNights: weekendNightsOf(business) };
+}
+
+const changedAt = (override) => new Date(override.updatedAt || override.createdAt || 0).getTime();
+
+/** The price of each night of one room, from what loadPricing read. */
+function priceNights({ overrides, weekendNights }, room, checkInDay, checkOutDay) {
     const nights = [];
     for (let cursor = new Date(checkInDay); cursor < checkOutDay; cursor = addUtcDays(cursor, 1)) {
         nights.push(new Date(cursor));
     }
 
-    const overrides = await prisma.hotelRateOverride.findMany({
-        where: {
-            businessProfileId: room.businessProfileId,
-            date: { gte: checkInDay, lt: checkOutDay },
-            OR: [
-                { roomId: room.id },
-                { roomId: null, roomType: room.roomType },
-                { roomId: null, roomType: null },
-            ],
-        },
-        orderBy: [{ date: 'asc' }],
-    });
-
     const overrideMap = new Map();
     for (const override of overrides) {
+        const priority = override.roomId ? (override.roomId === room.id ? 3 : 0)
+            : override.roomType ? (override.roomType === room.roomType ? 2 : 0)
+                : 1;
+        if (!priority) continue;
         const dateKey = new Date(override.date).toISOString().slice(0, 10);
-        const priority = override.roomId === room.id ? 3 : override.roomType === room.roomType ? 2 : 1;
         const existing = overrideMap.get(dateKey);
-        if (!existing || priority > existing.priority) {
+        if (!existing || priority > existing.priority
+            || (priority === existing.priority && changedAt(override) > changedAt(existing.override))) {
             overrideMap.set(dateKey, { override, priority });
         }
     }
@@ -61,8 +81,7 @@ async function findNightlyRates(prisma, room, checkInDay, checkOutDay) {
     return nights.map((date) => {
         const dateKey = date.toISOString().slice(0, 10);
         const override = overrideMap.get(dateKey)?.override;
-        const day = date.getUTCDay();
-        const weekend = day === 0 || day === 6;
+        const weekend = weekendNights.includes(date.getUTCDay());
         const base = weekend && room.weekendPriceUsdc != null
             ? room.weekendPriceUsdc
             : room.basePriceUsdc;
@@ -78,9 +97,15 @@ async function findNightlyRates(prisma, room, checkInDay, checkOutDay) {
             priceGhs: ghs != null && new Prisma.Decimal(String(ghs)).gt(0)
                 ? new Prisma.Decimal(String(ghs)).toFixed(2)
                 : null,
-            source: override ? 'OVERRIDE' : weekend && room.weekendPriceUsdc != null ? 'WEEKEND' : 'BASE',
+            source: override ? 'OVERRIDE' : weekend && (room.weekendPriceUsdc != null || room.weekendPriceGhs != null) ? 'WEEKEND' : 'BASE',
+            isWeekend: weekend,
+            override: override || null,
         };
     });
+}
+
+async function findNightlyRates(prisma, room, checkInDay, checkOutDay) {
+    return priceNights(await loadPricing(prisma, room.businessProfileId, checkInDay, checkOutDay), room, checkInDay, checkOutDay);
 }
 
 /** The exact cedi total of priced nights (Decimal), or null when any night has no cedi price. */
@@ -115,4 +140,6 @@ function parseGhsRate(value, field = 'price') {
     return d.toFixed(2);
 }
 
-module.exports = { startOfUtcDay, addUtcDays, findNightlyRates, nightlyGhsTotal, parseGhsRate };
+module.exports = {
+    startOfUtcDay, addUtcDays, weekendNightsOf, loadPricing, priceNights, findNightlyRates, nightlyGhsTotal, parseGhsRate,
+};

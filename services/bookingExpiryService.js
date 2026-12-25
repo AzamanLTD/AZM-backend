@@ -31,15 +31,24 @@ const COPY = Object.freeze({
     }),
 });
 
+/** The hotel answered with other dates and the guest did not: neither side is told the hotel was silent. */
+const OFFER_UNANSWERED = Object.freeze({
+    guest: (ref) => ({ title: 'Booking released', body: `We released your booking ${ref} because the other dates were not answered in time. You can ask again.` }),
+    hotel: (ref) => `Booking ${ref} was released: the guest did not answer the other dates in time.`,
+});
+
 async function notifyStay(notificationService, reservation, ownerId, reason) {
     if (!notificationService) return;
+    const unansweredOffer = reason === 'NOT_ACCEPTED_TIMEOUT' && Boolean(reservation.proposedStartDatetime);
     const payload = {
         type: 'BOOKING_RELEASED', bookingId: reservation.id, bookingRef: reservation.reservationRef,
         reason, route: '/my-bookings',
     };
     try {
         await notificationService.sendNotification({
-            userId: reservation.customerId, ...COPY[reason](reservation.reservationRef), category: 'GENERAL', actionPayload: payload,
+            userId: reservation.customerId,
+            ...(unansweredOffer ? OFFER_UNANSWERED.guest : COPY[reason])(reservation.reservationRef),
+            category: 'GENERAL', actionPayload: payload,
         });
     } catch (err) {
         logger.warn({ err, reservationId: reservation.id }, '[bookingExpiry] customer notification failed');
@@ -48,7 +57,8 @@ async function notifyStay(notificationService, reservation, ownerId, reason) {
         try {
             await notificationService.sendNotification({
                 userId: ownerId, title: 'Booking released',
-                body: `Booking ${reservation.reservationRef} was released automatically (${reason === 'UNPAID_TIMEOUT' ? 'not paid in time' : 'not accepted in time'}).`,
+                body: unansweredOffer ? OFFER_UNANSWERED.hotel(reservation.reservationRef)
+                    : `Booking ${reservation.reservationRef} was released automatically (${reason === 'UNPAID_TIMEOUT' ? 'not paid in time' : 'not accepted in time'}).`,
                 category: 'GENERAL', actionPayload: { ...payload, route: '/business/reservations' },
             });
         } catch (err) {
@@ -80,7 +90,7 @@ async function sweepPendingStays(prisma, { notificationService = null, now = new
         orderBy: { createdAt: 'asc' },
         take: BATCH,
         select: {
-            id: true, reservationRef: true, customerId: true, createdAt: true, expiresAt: true, businessProfileId: true,
+            id: true, reservationRef: true, customerId: true, createdAt: true, expiresAt: true, businessProfileId: true, proposedStartDatetime: true,
             escrow: { select: { id: true, status: true } },
             businessProfile: { select: { id: true, userId: true } },
         },
@@ -99,7 +109,7 @@ async function sweepPendingStays(prisma, { notificationService = null, now = new
             const stamped = !unpaid && r.expiresAt ? r.expiresAt.getTime() > now.getTime() : false;
             if (r.createdAt.getTime() > cutoff.getTime() || stamped) { result.skipped += 1; continue; }
 
-            await lifecycle.expirePendingReservation(prisma, { reservationId: r.id, reason, cutoff });
+            await lifecycle.expirePendingReservation(prisma, { reservationId: r.id, reason, cutoff, asOf: now });
             result.released += 1;
             logger.info({ reservationId: r.id, reason }, '[bookingExpiry] stay released');
             await notifyStay(notificationService, r, r.businessProfile?.userId, reason);

@@ -3153,6 +3153,9 @@ model BusinessProfile {
   amenities         String[] // ["WIFI","PARKING","AC","POOL"] — profile-level amenities
   cuisineTypes      String[] // Food & Bev only: ["GHANAIAN","CHINESE","CONTINENTAL"]
   businessMeta      Json? // category-specific extended fields
+  // The nights a hotel charges its weekend price (0 Sunday to 6 Saturday).
+  // Empty: a hotel from before it could choose; Saturday and Sunday nights.
+  weekendNights     Int[]   @default([5, 6])
   businessName      String             @db.VarChar(100)
   category          BusinessCategory   @default(OTHER)
   description       String?            @db.VarChar(500)
@@ -4386,7 +4389,11 @@ model Reservation {
   requestFingerprint String?           @db.VarChar(64)
   businessProfileId  String
   locationId         String?
-  customerId         Int
+  // NULL: a walk-in guest without an Azaman account, by guestName (and
+  // guestPhone when given). One of the two is always there.
+  customerId         Int?
+  guestName          String?           @db.VarChar(100)
+  guestPhone         String?           @db.VarChar(20)
   serviceItemId      String? // BusinessProduct.id (room type, service slot)
   status             ReservationStatus @default(PENDING)
   startDatetime      DateTime
@@ -4412,7 +4419,7 @@ model Reservation {
   metadata           Json?
 
   businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id])
-  customer        User            @relation("CustomerReservations", fields: [customerId], references: [id])
+  customer        User?           @relation("CustomerReservations", fields: [customerId], references: [id], onDelete: Restrict)
   escrow          SmartEscrow?    @relation(fields: [escrowId], references: [id])
   // The room bill of this stay, once it is checked in (stayFolioEnabled).
   roomBill        DineInTab?
@@ -6889,6 +6896,10 @@ model HotelRoom {
   // Maintenance
   lastInspectedAt DateTime?
   notes           String?   @db.VarChar(500)
+
+  // Set: the hotel no longer lets this room. Its status is MAINTENANCE too,
+  // so everything that refuses a room out of service refuses it.
+  retiredAt DateTime?
 
   businessProfile   BusinessProfile         @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   location          BusinessLocation?       @relation(fields: [locationId], references: [id])

@@ -94,7 +94,7 @@ const guest = (fn, status = 200) => async (req, res) => {
 
 router.get('/:reservationId/requests', protect, guest((prisma, a) => requests.listRequests(prisma, a)));
 router.post('/:reservationId/requests', protect, checkBan, guest(async (prisma, a) => requests.createRequest(prisma, {
-    ...a, username: a.req.user.username || null, kind: a.body.kind, note: a.body.note, io: getIo(a.req),
+    ...a, username: a.req.user.username || null, kind: a.body.kind, note: a.body.note, io: getIo(a.req), app: a.req.app,
 }), (d) => (d.duplicate ? 200 : 201)));
 router.get('/:reservationId/extras', protect, guest((prisma, a) => requests.stayExtras(prisma, a)));
 router.get('/:reservationId/extension', protect, guest((prisma, a) => requests.quoteExtension(prisma, { ...a, nights: a.req.query.nights })));
