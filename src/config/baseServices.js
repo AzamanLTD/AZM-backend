@@ -6,16 +6,10 @@
 // composite service (see src/services/registry.js) builds on top of.
 // =============================================================================
 
-const { PrismaClient, Prisma } = require('@prisma/client');
+const { PrismaClient } = require('@prisma/client');
 const { Pool } = require('pg');
 const logger = require('../config/logger');
-
-Prisma.Decimal.prototype.toJSON = function () {
-    return Number(this.toString());
-};
-Prisma.Decimal.prototype.valueOf = function () {
-    return Number(this.toString());
-};
+require('./decimalNumbers');
 
 const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
