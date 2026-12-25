@@ -62,7 +62,7 @@ const leave = wrap('leave', async (req, res) => {
 const launchEdition = wrap('launchEdition', async (req, res) => {
     const setting = await getLaunchEdition(prismaOf(req));
     res.set('Cache-Control', 'no-store');
-    res.json({ success: true, launchEdition: setting.launchEdition, lockedFeatures: setting.lockedFeatures });
+    res.json({ success: true, launchEdition: setting.launchEdition, lockedFeatures: setting.lockedFeatures, moneyPhase: setting.moneyPhase });
 });
 
 const adminGetLaunchEdition = wrap('adminGetLaunchEdition', async (req, res) => {

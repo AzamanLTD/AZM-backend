@@ -38,7 +38,8 @@ class VaultWorker {
         if (this.interval) clearInterval(this.interval);
     }
 
-    async _tick() {
+    /** `mayStart`: may money begin to move now? A matured vault is paid out either way. */
+    async _tick({ mayStart = async () => true } = {}) {
         // Overlap guard: runAutoRule is a stale-read TOCTOU (the due-list
         // findMany happens before runAutoRule re-stamps autoRuleNextRun), so
         // two concurrent ticks would BOTH execute the same due auto-rule and
@@ -47,7 +48,7 @@ class VaultWorker {
         if (this._running) return;
         this._running = true;
         try {
-            await this._fireAutoRules().catch((e) => logger.error({ err: e }, '[VaultWorker.autoRules]'));
+            if (await mayStart()) await this._fireAutoRules().catch((e) => logger.error({ err: e }, '[VaultWorker.autoRules]'));
             await this._sweepMatured().catch((e) => logger.error({ err: e }, '[VaultWorker.matured]'));
         } finally {
             this._running = false;

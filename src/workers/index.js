@@ -91,6 +91,13 @@ async function startWorkers(app, {
     const DisappearingMessageWorker = require('../../workers/disappearingMessageWorker');
     const disappearingMessageWorker = new DisappearingMessageWorker(prisma);
 
+    // Jobs that start moving money Azaman holds wait for that phase
+    // (services/moneyPhase.js). Finishing what was started, and giving money
+    // back, never waits: escrow-expiry, transit-settlements, matured vaults.
+    const { PHASE, phaseReached } = require('../../services/moneyPhase');
+    const mayStart = () => phaseReached(prisma, PHASE.HOLDS);
+    const held = { register: (name, every, run) => register(name, every, async () => { if (await mayStart()) await run(); }) };
+
     await register('leaderboard', '0 0 * * 0', () => leaderboardWorker.computeWeeklyLeaderboard());
     await register('analytics', '0 * * * *', () => analyticsWorker.aggregateDailySnapshot());
     await register('cfo', '0 * * * *', () => cfoWorker.analyzeExpenses());
@@ -98,13 +105,13 @@ async function startWorkers(app, {
     // Settlement is a user-visible financial lifecycle. Keep the reconciliation
     // cadence short enough that a missed provider webhook is repaired quickly.
     await register('withdrawal-recon', String(30 * 1000), () => withdrawalReconciliationWorker._tick());
-    await register('payout-batch', String(2 * 60 * 1000), () => payoutBatchWorker._tick());
+    await held.register('payout-batch', String(2 * 60 * 1000), () => payoutBatchWorker._tick());
     await register('deposit-recon', String(60 * 1000), () => depositReconciliationWorker._tick());
     await register('escrow-expiry', String(30 * 60 * 1000), () => escrowExpiryWorker._tick());
-    await register('vault', String(60 * 60 * 1000), () => vaultWorker._tick());
-    await register('susu', String(60 * 1000), () => susuWorker._tick());
-    await register('smart-route', String(60 * 1000), () => smartRouteWorker._tick());
-    await register('azm-auction', String(5 * 60 * 1000), () => azmAuctionWorker._tick());
+    await register('vault', String(60 * 60 * 1000), () => vaultWorker._tick({ mayStart }));
+    await register('susu', String(60 * 1000), () => susuWorker._tick({ mayStart }));
+    await held.register('smart-route', String(60 * 1000), () => smartRouteWorker._tick());
+    await held.register('azm-auction', String(5 * 60 * 1000), () => azmAuctionWorker._tick());
     await register('onchain-sweep', String(60 * 60 * 1000), () => onchainSweepWorker._tick());
 
     // r22: dedicated custody recovery cadence. Customer withdrawals may not
@@ -238,7 +245,7 @@ async function startWorkers(app, {
             const cycleSchedulerV2 = new SusuCycleSchedulerV2(prisma, susuCycleService);
             const reminderCron = new SusuReminderCron(prisma, notificationService);
             const porExpirySweep = new PorExpirySweep(prisma, app.get('susuMemberService'), notificationService);
-            await scheduler.register('susu-cycle-v2', String(60 * 1000), () => cycleSchedulerV2._tick());
+            await scheduler.register('susu-cycle-v2', String(60 * 1000), () => cycleSchedulerV2._tick({ mayStart }));
             await scheduler.register('susu-reminder', String(5 * 60 * 1000), () => reminderCron._tick());
             await scheduler.register('por-expiry', String(60 * 1000), () => porExpirySweep._tick());
             app.set('susuCycleSchedulerV2', cycleSchedulerV2);

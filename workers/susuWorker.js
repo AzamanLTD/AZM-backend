@@ -27,7 +27,8 @@ class SusuWorker {
         if (this.interval) clearInterval(this.interval);
     }
 
-    async _tick() {
+    /** `mayStart`: may a new cycle begin to collect now? One that began is finished either way. */
+    async _tick({ mayStart = async () => true } = {}) {
         try {
             const now = new Date();
             // Skip cycles whose parent SusuGroup is on the V2 code path
@@ -40,7 +41,7 @@ class SusuWorker {
                     susu: { contractVersion: null },
                     OR: [
                         // Fresh cycles awaiting their first collection tick.
-                        { status: 'PENDING' },
+                        ...(await mayStart() ? [{ status: 'PENDING' }] : []),
                         // Cycles stranded in COLLECTING by a crashed tick —
                         // processCycle's claim CAS re-claims them after the
                         // 5-minute stall window, so a mid-flight crash can

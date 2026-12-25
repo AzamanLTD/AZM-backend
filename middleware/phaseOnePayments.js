@@ -5,10 +5,12 @@
 const router = require('express').Router();
 const { externalPaymentsOnly: stop } = require('./externalPaymentsOnly');
 
-// Cancelling a coach trip is not stopped: what was paid to the operator directly is
-// noted as owed back, and money Azaman still holds from earlier may always go back.
-// Every POST stopped whatever it carries. services/moneyActions.js reads this
-// list too, so what a page is told and what is refused cannot disagree.
+// Every POST stopped until Azaman may hold money (services/moneyPhase.js),
+// whatever it carries. services/moneyActions.js reads this list too, so what a
+// page is told and what is refused cannot disagree.
+//
+// Cancelling a coach trip is open in every phase: what was paid to the operator
+// directly is noted as owed back, and money Azaman still holds may always go back.
 const STOPPED_POSTS = Object.freeze([
     '/business-os/transit/trips/:id/settle',
     '/vaults/:id/auto-rule', '/vaults/:id/yield/toggle-auto',
