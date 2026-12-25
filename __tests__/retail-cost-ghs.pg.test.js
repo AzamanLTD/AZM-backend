@@ -87,14 +87,14 @@ run('retail cost prices in cedis (PostgreSQL)', () => {
     test('G1. cost is set and cleared in cedis; the USDC cost is untouched', async () => {
         const set = await patchProduct(product.id, { costPriceGhs: '45.5' });
         expect(set.status).toBe(200);
-        expect(set.body.product.costPriceGhs).toBe('45.5');
+        expect(set.body.product.costPriceGhs).toBe(45.5);
         let r = await row(product.id);
         expect(str(r.costPriceGhs)).toBe('45.50');
         expect(r.costPrice.toString()).toBe('1.25');
 
         const look = await request(app).get(`/api/business-os/retail/products/lookup?barcode=${product.barcode}`);
         expect(look.status).toBe(200);
-        expect(look.body.costPriceGhs).toBe('45.5');
+        expect(look.body.costPriceGhs).toBe(45.5);
 
         const cleared = await patchProduct(product.id, { costPriceGhs: null });
         expect(cleared.status).toBe(200);
@@ -125,17 +125,18 @@ run('retail cost prices in cedis (PostgreSQL)', () => {
         });
         expect(res.status).toBe(200);
         const po = res.body.purchaseOrder;
-        expect(po.totalCostGhs).toBe('86.75');
-        expect(po.totalCost).toBe('0');
+        expect(po.totalCostGhs).toBe(86.75);
+        expect(po.totalCost).toBe(0);
+        expect(str((await db.purchaseOrder.findUnique({ where: { id: po.id } })).totalCostGhs)).toBe('86.75');
         const lines = [...po.items].sort((a, b) => a.productName.localeCompare(b.productName));
         expect(lines.map((l) => [l.productName, l.quantity, l.unitCostGhs, l.lineTotalGhs, l.unitCost, l.lineTotal])).toEqual([
-            ['Cooking oil 1L', 7, '12.35', '86.45', '0', '0'],
-            [product.name, 3, '0.1', '0.3', '0', '0'],
+            ['Cooking oil 1L', 7, 12.35, 86.45, 0, 0],
+            [product.name, 3, 0.1, 0.3, 0, 0],
         ]);
 
         const listed = (await listPOs()).body.purchaseOrders;
         expect(listed).toHaveLength(1);
-        expect(listed[0].totalCostGhs).toBe('86.75');
+        expect(listed[0].totalCostGhs).toBe(86.75);
 
         expect((await receive(po.id)).status).toBe(200);
         expect((await row(product.id)).stockQty).toBe(13);
@@ -163,7 +164,7 @@ run('retail cost prices in cedis (PostgreSQL)', () => {
         });
         expect(res.status).toBe(200);
         expect(res.body.purchaseOrder.totalCostGhs).toBeNull();
-        expect(res.body.purchaseOrder.items[0]).toMatchObject({ unitCostGhs: null, lineTotalGhs: null, unitCost: '2', lineTotal: '4' });
+        expect(res.body.purchaseOrder.items[0]).toMatchObject({ unitCostGhs: null, lineTotalGhs: null, unitCost: 2, lineTotal: 4 });
     });
 
     test('G6. the database refuses a negative cedi cost and a half-set cedi line; the DDL re-runs', async () => {
