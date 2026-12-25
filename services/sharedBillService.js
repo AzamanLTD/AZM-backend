@@ -50,6 +50,7 @@
 const crypto = require('crypto');
 const { Prisma } = require('@prisma/client');
 const ledger = require('./ledgerService');
+const { refuseSecondPayment } = require('./outsidePayments/record');
 const saleTax = require('./businessOS/saleTax');
 const { commitOperation } = require('../middleware/idempotency');
 const logger = require('../src/config/logger');
@@ -1016,6 +1017,10 @@ async function markSharePaid(tx, { tab, bill, share, payerId, amount, paymentId,
  * paid. Returns { payment, fullyPaid, cards, bill } (bill: paid so far).
  */
 async function settleShare(tx, { tab, bill, share, payerId, request = null, business, pct }) {
+    // The restaurant has the money for this part, or for the whole table, or has
+    // a proof to check first.
+    await refuseSecondPayment(tx, 'TABLE', tab.id);
+    await refuseSecondPayment(tx, 'TABLE_SHARE', share.id);
     const amount = q2(share.amountGhs);
     const remaining = D(bill.totalGhs).minus(D(bill.paidGhs));
     if (amount.gt(remaining)) throw fail(409, 'BILL_STATE_CONFLICT', 'This bill changed. Please reload it.');

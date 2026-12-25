@@ -8,6 +8,7 @@
 //   OutsidePaymentAttempt   one per proof the customer sent. Never overwritten.
 //   OutsidePaymentPicture   its pictures, in order, each with the SHA-256 of the
 //                           file as it arrived.
+//   OutsidePaymentRefund    one each time the shop sent money back (./refunds).
 //
 // Every writer locks the bill's own row first and this record second, so two
 // people deciding at once take turns. `version` goes up with every change.
@@ -18,7 +19,7 @@
 // =============================================================================
 
 const { createHmac, randomUUID } = require('node:crypto');
-const { seal, read } = require('../externalPaymentStore');
+const { seal, read, reject } = require('../externalPaymentStore');
 const { parseAmountToPesewas, pesewasToAmountString } = require('../paymentRequestService');
 
 const WAITING = 'WAITING';
@@ -55,7 +56,15 @@ async function find(db, kind, billId, { lock = false } = {}) {
         FROM "OutsidePaymentAttempt" WHERE "paymentId"=${payment.id} ORDER BY number`;
     const pictures = await db.$queryRaw`SELECT "attemptId",number,sha256,image IS NOT NULL AS kept FROM "OutsidePaymentPicture"
         WHERE "paymentId"=${payment.id} ORDER BY number`;
-    return { ...payment, attempts: attempts.map((attempt) => ({ ...attempt, pictures: pictures.filter((p) => p.attemptId === attempt.id) })) };
+    const refunds = await db.$queryRaw`SELECT id,number,amount::text,method,to_char("sentOn",'YYYY-MM-DD') AS "sentOn",reference,state,"sentBy","sentAt","answeredAt"
+        FROM "OutsidePaymentRefund" WHERE "paymentId"=${payment.id} ORDER BY number`;
+    return { ...payment, refunds, attempts: attempts.map((attempt) => ({ ...attempt, pictures: pictures.filter((p) => p.attemptId === attempt.id) })) };
+}
+
+/** Everything the shop said arrived for this bill, more than the bill too. */
+function cameIn(payment) {
+    if (!payment.attempts.length) return pesewas(payment.received);
+    return payment.attempts.reduce((sum, a) => sum + (a.received && (a.status === CONFIRMED || ['LESS', 'MORE'].includes(a.reason)) ? pesewas(a.received) : 0n), 0n);
 }
 
 const latestOf = (payment) => (payment && payment.attempts.length ? payment.attempts[payment.attempts.length - 1] : null);
@@ -102,11 +111,25 @@ async function addAttempt(tx, { payment, bill, business, outlet, proof, details,
 }
 
 /**
+ * The shop has this money and no proof was sent: it recorded the payment by
+ * hand. `direct` is what the bill says of it.
+ */
+async function byHand(tx, { bill, business, outlet = null }) {
+    const id = randomUUID();
+    await tx.$executeRaw`INSERT INTO "OutsidePayment" (id,kind,"billId",business,outlet,owner,payer,amount,received,status,version,test,"confirmedAt")
+        VALUES (${id},${bill.kind},${bill.id},${business.id},${outlet},${business.userId}::int,${bill.payer}::int,${bill.amount}::numeric,${bill.amount}::numeric,
+        ${CONFIRMED},1,${Boolean(business.isTesting)}::boolean,${bill.direct.at ? new Date(bill.direct.at) : null}::timestamptz)`;
+    return find(tx, bill.kind, bill.id, { lock: true });
+}
+
+/**
  * Write what the shop decided on the latest attempt. `method` is how the money
  * came; null keeps what the attempt says.
  */
-async function decide(tx, payment, { status, received = null, reason = null, note = null, reviewer, method = null }) {
+async function decide(tx, payment, { status, received: given = null, reason = null, note = null, reviewer, method = null }) {
     const latest = latestOf(payment);
+    // It said more had come, and now that the bill is paid: what came stays written.
+    const received = status === CONFIRMED && latest.reason === 'MORE' && pesewas(latest.received) > pesewas(given) ? latest.received : given;
     const decided = { ...latest, status, received, reason };
     const sum = total([...payment.attempts.slice(0, -1), decided]);
     const owed = pesewas(payment.amount);
@@ -125,8 +148,7 @@ async function decide(tx, payment, { status, received = null, reason = null, not
  */
 async function owe(tx, payment, { received, reviewer, method = null }) {
     const latest = latestOf(payment);
-    const before = payment.attempts.slice(0, -1)
-        .reduce((sum, a) => sum + (a.received && (a.status === CONFIRMED || ['LESS', 'MORE'].includes(a.reason)) ? pesewas(a.received) : 0n), 0n);
+    const before = payment.attempts.length > 1 ? cameIn({ attempts: payment.attempts.slice(0, -1) }) : 0n;
     await tx.$executeRaw`UPDATE "OutsidePaymentAttempt" SET status=${CONFIRMED},received=${received}::numeric,reason=NULL,note=NULL,
         "reviewedBy"=${reviewer}::int,"reviewedAt"=clock_timestamp(),method=COALESCE(${method},method) WHERE id=${latest.id}`;
     await tx.$executeRaw`UPDATE "OutsidePayment" SET status=${REFUND},version=version+1,"updatedAt"=clock_timestamp(),
@@ -145,6 +167,7 @@ async function settledByHand(tx, kind, billId, { reviewer, method = null }) {
 async function openAgain(tx, kind, billId) {
     const payment = await find(tx, kind, billId, { lock: true });
     if (!payment || payment.status !== CONFIRMED) return payment;
+    if (payment.refundState) reject(409, 'REFUND_OPEN', 'Money for this bill was given back, so it cannot be marked as not paid.');
     const before = total(payment.attempts.slice(0, -1));
     await tx.$executeRaw`UPDATE "OutsidePaymentAttempt" SET status=${WAITING},received=NULL,reason=NULL,note=NULL,"reviewedBy"=NULL,"reviewedAt"=NULL
         WHERE id=${latestOf(payment).id}`;
@@ -166,6 +189,24 @@ async function keepsBooking(db, kind, billId, now = Date.now()) {
         || now - new Date(payment.updatedAt).getTime() < PROBLEM_KEEPS_MS;
 }
 
+/**
+ * One bill, one way. Called by everything that pays a bill from a balance, with
+ * the bill's row held: money the shop already has, or a proof it has to look at
+ * first, stops that payment. The other way round, a bill paid in Azaman takes no
+ * proof (./kinds: `blocked` and `paid`).
+ */
+async function refuseSecondPayment(db, kind, billId, { direct = false } = {}) {
+    // Written down by the business itself, with no proof sent.
+    if (direct) reject(409, 'ALREADY_PAID', 'The business already has the money for this bill.');
+    // Older unit adapters have no such table.
+    if (!billId || typeof db?.outsidePayment?.findUnique !== 'function') return;
+    const payment = await db.outsidePayment.findUnique({ where: { kind_billId: { kind, billId: String(billId) } }, select: { status: true, received: true } });
+    if (!payment) return;
+    if (payment.status === WAITING) reject(409, 'PAYMENT_BEING_CHECKED', 'Proof was already sent that this was paid to the business. Wait for its answer.');
+    if ([CONFIRMED, REFUND].includes(payment.status)) reject(409, 'ALREADY_PAID', 'The business already has the money for this bill.');
+    if (Number(payment.received) > 0) reject(409, 'PART_PAID_DIRECTLY', 'The business already has a part of this money. Pay the rest the same way.');
+}
+
 const LOG = (db, { actor, action, business, outlet = null, bill, amount = null, reason = null, revision = null, employee = null }) => db.$executeRaw`
     INSERT INTO "ShopPaymentActivity" (actor,action,business,outlet,"orderId","billKind","billId",employee,revision,amount,reason)
     VALUES (${actor}::int,${action},${business},${outlet},${bill.kind === 'ORDER' ? bill.id : null},${bill.kind},${bill.id},${employee},
@@ -173,5 +214,5 @@ const LOG = (db, { actor, action, business, outlet = null, bill, amount = null, 
 
 module.exports = {
     WAITING, PROBLEM, CONFIRMED, REFUND, pesewas, cedis, find, latestOf, dueOn, expectedOf, plainId, hashOf,
-    addAttempt, decide, owe, settledByHand, openAgain, keepsBooking, log: LOG, seal, read,
+    cameIn, addAttempt, byHand, decide, owe, settledByHand, openAgain, keepsBooking, refuseSecondPayment, log: LOG, seal, read, reject,
 };

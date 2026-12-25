@@ -33,6 +33,7 @@ const { reject, seal, read } = require('./externalPaymentStore');
 const { AttemptLimitStore } = require('./attemptLimitStore');
 const { MoolreNameLookup, NameLookupUnavailable } = require('./moolreNameLookup');
 const { sameName } = require('./accountNameMatch');
+const { keepVersions } = require('./outsidePayments/accounts');
 
 const TOKEN_MS = 15 * 60 * 1000;
 const KEPT_MS = 10 * 60 * 1000;
@@ -207,11 +208,13 @@ async function readyToSave(prisma, { userId, business, checkToken, acceptDiffere
 
 /**
  * Write the account. `live` puts it in use now. Otherwise an approved account
- * of this owner stays in use and the new one waits beside it.
+ * of this owner stays in use and the new one waits beside it. Every version is
+ * kept for the payments made to it (./outsidePayments/accounts).
  */
 async function putAccount(tx, { business, owner, details, live }) {
     const revision = randomUUID();
     const sealed = seal(details);
+    await keepVersions(tx, business);
     await tx.$executeRaw`INSERT INTO "ShopReceivingAccount" AS a (business,owner,revision,details,approved)
         VALUES (${business},${owner}::int,${revision},${sealed},${live}::boolean)
         ON CONFLICT (business) DO UPDATE SET
@@ -222,6 +225,7 @@ async function putAccount(tx, { business, owner, details, live }) {
             "pendingDetails"=CASE WHEN a.approved=false OR a.owner<>excluded.owner OR excluded.approved THEN NULL ELSE excluded.details END,
             "pendingAt"=CASE WHEN a.approved=false OR a.owner<>excluded.owner OR excluded.approved THEN NULL ELSE clock_timestamp() END,
             owner=excluded.owner`;
+    await keepVersions(tx, business);
     return revision;
 }
 
@@ -254,6 +258,7 @@ async function saveAccount(prisma, { userId, business, held, verdict }) {
 async function removeAccount(prisma, { userId, business }) {
     await ownBusiness(prisma, userId, business);
     return prisma.$transaction(async (tx) => {
+        await keepVersions(tx, business);
         const removed = await tx.$executeRaw`DELETE FROM "ShopReceivingAccount" WHERE business=${business} AND owner=${userId}::int`;
         if (removed) await activity(tx, { userId, business, action: 'OWNER_REMOVED' });
         return { removed: removed > 0 };

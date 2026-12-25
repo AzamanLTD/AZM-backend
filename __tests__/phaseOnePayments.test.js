@@ -58,7 +58,13 @@ const inventory = require('../src/routes/index');
 const cashAndHandover = new Set([
     '/pos/order', '/pos/cash-sale', '/pos/cash-close-tab', '/hotel/stays/:reservationId/settle-cash',
     '/shop/orders/handover', '/shop/orders/:orderId/handover',
+    // Gives back what Azaman still holds from earlier, and notes what the operator
+    // owes the passengers who paid it directly. It takes money from no customer.
+    '/transit/trips/:id/cancel',
 ]);
+test('phase one lets an operator cancel a trip', async () => {
+    await request(app).post('/api/business-os/transit/trips/one/cancel').send({}).expect(204);
+});
 for (const [prefix, routes] of [
     ['business-os', inventory.BUSINESS_OS_MONEY_ROUTES],
     ['business', inventory.BUSINESS_MONEY_ROUTES],

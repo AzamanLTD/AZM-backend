@@ -19,6 +19,7 @@ const ledger = require('./ledgerService');
 // retired from this financial rail.
 const { computeLineItemsExact, computeTaxLinesExact, parseExactDecimal, quantize8 } = require('../utils/exactInvoiceMath');
 const { newBillNumber } = require('./billNumber');
+const { refuseSecondPayment } = require('./outsidePayments/record');
 const { emitWebhookEvent } = require('./webhookEmitter');
 
 // r39/P0 — strict exact-decimal parse for client-supplied payment money.
@@ -283,6 +284,7 @@ const payInvoice = async (prisma, {
       if (claim.count !== 1) {
         throw new Error('INVOICE_ALREADY_PAID');
       }
+      await refuseSecondPayment(tx, 'INVOICE', invoiceId);
 
       // The balance mutation itself is the concurrency guard. A read-then-
       // unconditional decrement is unsafe when the same customer pays two

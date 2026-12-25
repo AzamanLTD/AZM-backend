@@ -3,6 +3,7 @@
 
 const invoiceService = require('../businessInvoiceService');
 const sharedBills = require('../sharedBillService');
+const { refuseSecondPayment } = require('../outsidePayments/record');
 const { Prisma } = require('@prisma/client');
 const {
     validateConfiguredProduct,
@@ -365,6 +366,7 @@ class DineInService {
         if (tab.status !== 'FINALIZED' && tab.status !== 'CLOSED') throw new Error('Tab must be FINALIZED before payment.');
         // Shares already paid at the table: the rest is paid share by share.
         await sharedBills.assertNoSharedPayments(this.prisma, tabId);
+        await refuseSecondPayment(this.prisma, 'TABLE', tabId);
         let invoice = tab.invoice;
 
         if (invoice?.status === 'PAID') {
@@ -421,6 +423,11 @@ class DineInService {
             if (typeof tx.$queryRawUnsafe === 'function') {
                 await sharedBills.lockTabRow(tx, tabId);
                 await sharedBills.assertNoSharedPayments(tx, tabId);
+                // Parts of the bill too: paid to the restaurant, or being checked.
+                if (await sharedBills.paidByShares(tx, tabId)) {
+                    throw Object.assign(new Error('People at the table are paying their own parts of this bill.'), { status: 409, code: 'PAID_BY_SHARES' });
+                }
+                await refuseSecondPayment(tx, 'TABLE', tabId);
             }
             const scopedPrisma = transactionScopedPrisma(this.prisma, tx);
             const payment = await invoiceService.payInvoice(scopedPrisma, { invoiceId: invoice.id, customerId, tipUsdc });

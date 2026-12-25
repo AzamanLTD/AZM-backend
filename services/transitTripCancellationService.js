@@ -33,11 +33,17 @@
 //      second economic mutation; DISPUTED escrows stay in the dispute
 //      channel's custody and are reported distinctly, never as refunded.
 //
+// Seats paid to the operator directly have no money in Azaman. In the same
+// transaction as the booking's cancellation the operator is noted as owing that
+// money back (services/outsidePayments/refunds); it sends it itself and the
+// passenger says whether it came.
+//
 // The route holds NO refund/ledger logic of its own.
 // =============================================================================
 
 const { REFUND_CAUSE, refundsFeeNow } = require('./feeRefundPolicy');
 const { randomUUID } = require('crypto');
+const { Prisma } = require('@prisma/client');
 const {
     _refundBookingEscrowTx,
     REFUND_CLAIMABLE,
@@ -66,11 +72,17 @@ const _summary = (outcomes) => {
         // Counter tickets paid in cash: the operator gives that cash back at
         // the counter (Azaman never held it).
         counterCashToRefund: outcomes.filter((o) => o.counterCash && o.outcome === 'CANCELLED_NO_ESCROW').length,
+        // Paid to the operator directly by people with an Azaman account.
+        toGiveBack: {
+            payments: outcomes.filter((o) => o.toGiveBackGhs).length,
+            amountGhs: outcomes.reduce((sum, o) => sum.plus(o.toGiveBackGhs || 0), new Prisma.Decimal(0)).toFixed(2),
+        },
     };
 };
 
 // Resolves each booking (claim + canonical refund) in its own transaction.
-const _resolveBookings = async (prisma, bookings) => {
+const _resolveBookings = async (prisma, bookings, { actorUserId, told }) => {
+    const { oweForCancelled } = require('./outsidePayments/refunds');
     const outcomes = [];
 
     for (const booking of bookings) {
@@ -131,11 +143,13 @@ const _resolveBookings = async (prisma, bookings) => {
                     }
                     return { outcome: 'CANCELLED_NO_ESCROW', escrowStatus: null };
                 }
-                return claim.count === 1
-                    ? { outcome: 'CANCELLED_NO_ESCROW', escrowStatus: null }
-                    : { outcome: 'ALREADY_RESOLVED', escrowStatus: null };
+                if (claim.count !== 1) return { outcome: 'ALREADY_RESOLVED', escrowStatus: null };
+                const owed = await oweForCancelled(tx, { kind: 'SEAT', id: booking.id, actor: actorUserId ?? 0 });
+                return { outcome: 'CANCELLED_NO_ESCROW', escrowStatus: null, ...(owed ? { owed, toGiveBackGhs: owed.amount } : {}) };
             });
-            outcomes.push({ ...entry, ...result });
+            const { owed, ...outcome } = result;
+            if (owed) told.push(owed);
+            outcomes.push({ ...entry, ...outcome });
         } catch (err) {
             // The whole booking+refund pair rolled back: the booking stays in
             // its prior active state, recoverable by retrying this same route.
@@ -148,6 +162,29 @@ const _resolveBookings = async (prisma, bookings) => {
     return outcomes;
 };
 
+/** Best effort, after the commit: a notice can never announce a change that rolled back. */
+const _tellPassengers = async (app, { trip, outcomes, told }) => {
+    const { announce } = require('./outsidePayments');
+    for (const owed of told) {
+        try { await announce(app, owed); } catch (err) { logger.warn({ err }, '[transitTripCancellation] refund notice failed'); }
+    }
+    const notify = app.get('notificationService');
+    if (!notify || typeof notify.sendNotification !== 'function') return;
+    // Those who are owed money were told so above.
+    const others = outcomes.filter((o) => o.customerId != null && !o.toGiveBackGhs && ['CANCELLED_NO_ESCROW', 'REFUNDED'].includes(o.outcome));
+    for (const o of others) {
+        try {
+            await notify.sendNotification({
+                userId: o.customerId, category: 'GENERAL', title: 'Trip cancelled',
+                body: `${trip.origin} to ${trip.destination} was cancelled by the operator.${o.outcome === 'REFUNDED' ? ' Your money is back in your wallet.' : ''}`,
+                actionPayload: { route: '/marketplace/transit/my-trips', action: 'TRANSIT_TRIP_CANCELLED', type: 'TRANSIT_TRIP_CANCELLED', bookingId: o.bookingId, tripId: trip.id },
+            });
+        } catch (err) {
+            logger.warn({ err, bookingId: o.bookingId }, '[transitTripCancellation] could not tell a passenger');
+        }
+    }
+};
+
 /**
  * cancelTripWithRefunds — cancel a business transit trip and resolve every
  * funded customer escrow through the canonical refund authority.
@@ -156,6 +193,8 @@ const _resolveBookings = async (prisma, bookings) => {
  * @param {object} args
  *   tripId: the trip's id
  *   businessProfileId: the caller's resolved business profile (tenant scope)
+ *   actorUserId: who cancels, for the history of what is owed back
+ *   app: when given, passengers are told once everything has committed
  *
  * @returns {object} {
  *   notFound?: true,                                  // trip not in tenant scope
@@ -167,7 +206,8 @@ const _resolveBookings = async (prisma, bookings) => {
  *                 refundReference?, error? }],
  * }
  */
-const cancelTripWithRefunds = async (prisma, { tripId, businessProfileId }) => {
+const cancelTripWithRefunds = async (prisma, { tripId, businessProfileId, actorUserId = null, app = null }) => {
+    const told = [];
     // Tenant-scoped load. Eligible bookings: still active, OR already
     // CANCELLED with a still-claimable escrow (legacy stranding recovery —
     // the old route could cancel a booking while leaving its escrow funded).
@@ -189,7 +229,7 @@ const cancelTripWithRefunds = async (prisma, { tripId, businessProfileId }) => {
         return { notFound: true };
     }
 
-    const outcomes = await _resolveBookings(prisma, trip.bookings);
+    const outcomes = await _resolveBookings(prisma, trip.bookings, { actorUserId, told });
 
     let summary = _summary(outcomes);
 
@@ -220,10 +260,12 @@ const cancelTripWithRefunds = async (prisma, { tripId, businessProfileId }) => {
             include: { escrow: true },
         });
         if (late.length > 0) {
-            outcomes.push(...await _resolveBookings(prisma, late));
+            outcomes.push(...await _resolveBookings(prisma, late, { actorUserId, told }));
             summary = _summary(outcomes);
         }
     }
+
+    if (app) await _tellPassengers(app, { trip, outcomes, told });
 
     const tripAfter = await prisma.transitTrip.findUnique({ where: { id: tripId }, select: { status: true } });
 

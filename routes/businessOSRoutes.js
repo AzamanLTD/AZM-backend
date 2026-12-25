@@ -2562,7 +2562,7 @@ router.post('/transit/trips/:id/cancel', requirePermission('transit.trips.manage
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     const { cancelTripWithRefunds } = require('../services/transitTripCancellationService');
-    const result = await cancelTripWithRefunds(prisma, { tripId: req.params.id, businessProfileId: bpId });
+    const result = await cancelTripWithRefunds(prisma, { tripId: req.params.id, businessProfileId: bpId, actorUserId: req.user.id, app: req.app });
     if (result.notFound) return res.status(404).json({ success: false, message: 'Trip not found' });
     if (result.summary.failed > 0) {
         // Explicit partial failure: failed bookings remain in their prior
@@ -2577,7 +2577,8 @@ router.post('/transit/trips/:id/cancel', requirePermission('transit.trips.manage
     }
     res.json({
         success: true,
-        message: `Trip ${result.cancelled ? 'cancelled' : 'already cancelled'}. ${result.summary.refunded} booking(s) refunded, ${result.summary.cancelledWithoutEscrow} cancelled without escrow.`,
+        message: `Trip ${result.cancelled ? 'cancelled' : 'already cancelled'}.${result.summary.refunded ? ` ${result.summary.refunded} booking(s) refunded.` : ''}`
+            + `${result.summary.toGiveBack.payments ? ` You have to give back GH₵ ${result.summary.toGiveBack.amountGhs} that was paid to you directly.` : ''}`,
         ...result,
     });
 }));

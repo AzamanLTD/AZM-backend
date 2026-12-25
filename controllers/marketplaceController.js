@@ -370,10 +370,13 @@ exports.cancelTransitBooking = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const transitSvc = require('../services/transitBookingService');
+        let owed = null;
         const result = await transitSvc.cancelTransitBooking(prisma, {
             bookingId: req.params.id,
             cancelledBy: req.user.id,
+            onOwed: (told) => { owed = told; },
         });
+        if (owed) await require('../services/outsidePayments').announce(req.app, owed).catch((err) => logger.warn({ err }, '[transit] refund notice failed'));
         return res.status(200).json(result);
     } catch (err) {
         const code = err.message.includes('Not authorized') ? 403 : 400;
@@ -786,7 +789,7 @@ exports.updateTransitTrip = async (req, res) => {
         }
         if (cancelling) {
             const { cancelTripWithRefunds } = require('../services/transitTripCancellationService');
-            const result = await cancelTripWithRefunds(prisma, { tripId: id, businessProfileId: profile.id });
+            const result = await cancelTripWithRefunds(prisma, { tripId: id, businessProfileId: profile.id, actorUserId: userId, app: req.app });
             updated = await prisma.transitTrip.findUnique({ where: { id } });
             if (!result.cancelled || result.summary.failed > 0) {
                 return res.status(409).json({

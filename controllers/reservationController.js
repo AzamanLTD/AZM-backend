@@ -348,11 +348,15 @@ exports.declineReservation = async (req, res) => {
         if (!actor) return _notPermitted(res);
         const profile = { id: actor.businessProfileId };
         const reason = req.body && typeof req.body.reason === 'string' ? req.body.reason : null;
+        let owed = null;
         const reservation = await reservationLifecycle.businessCancelReservation(prisma, {
             reservationId: req.params.reservationId,
             businessProfileId: profile.id,
             reason,
+            actorUserId: req.user.id,
+            onOwed: (told) => { owed = told; },
         });
+        if (owed) await require('../services/outsidePayments').announce(req.app, owed).catch((err) => logger.warn({ err }, '[reservation.decline] refund notice failed'));
         try {
             const notifier = req.app.get('notificationService');
             if (notifier && typeof notifier.sendNotification === 'function') {
@@ -370,7 +374,14 @@ exports.declineReservation = async (req, res) => {
                     const [w, f = ''] = t.split('.');
                     return `${w}.${f.padEnd(2, '0')} USDC`;
                 };
+                const [business, direct] = await Promise.all([
+                    prisma.businessProfile.findUnique({ where: { id: profile.id }, select: { businessName: true } }),
+                    prisma.outsidePayment?.findUnique({ where: { kind_billId: { kind: 'STAY', billId: reservation.id } }, select: { status: true } }),
+                ]);
+                // Money paid to the hotel directly never was in Azaman.
                 let refunded = 'Nothing was charged.';
+                if (owed) refunded = `They have to give back the GH₵ ${owed.amount} you paid them directly.`;
+                else if (direct?.status === 'WAITING') refunded = 'They still have to answer the proof of payment you sent.';
                 const ghs = (n) => `GH₵ ${Number(n).toFixed(2)}`;
                 if (escrow && escrow.status === 'REFUNDED' && escrow.currency === 'GHS') {
                     // A cedi stay: the refund recorded what came back in cedis.
@@ -397,7 +408,7 @@ exports.declineReservation = async (req, res) => {
                 await notifier.sendNotification({
                     userId: reservation.customerId,
                     title: 'Your stay was cancelled',
-                    body: `${profile.businessName} cancelled ${reservation.reservationRef}. ${refunded}`
+                    body: `${business?.businessName || 'The hotel'} cancelled ${reservation.reservationRef}. ${refunded}`
                         + (reason ? ` Reason: ${String(reason).slice(0, 140)}` : ''),
                     category: 'MONEY',
                     actionPayload: { route: '/bookings?tab=reservations' },

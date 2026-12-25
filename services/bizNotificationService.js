@@ -13,7 +13,7 @@ const VALID_TYPES = new Set([
     'NEW_ORDER', 'ORDER_FUNDED', 'ORDER_SATISFIED', 'ORDER_DISPUTED',
     'ORDER_SETTLED', 'ORDER_CANCELLED', 'ORDER_REFUNDED', 'KYB_STATUS_CHANGED',
     'DINE_IN_TAB_OPENED', 'DINE_IN_TAB_FINALIZED', 'DINE_IN_TAB_PAID',
-    'DINE_IN_BILL_REQUESTED', 'TRANSIT_BOOKING_NEW',
+    'DINE_IN_BILL_REQUESTED', 'TRANSIT_BOOKING_NEW', 'PAYMENT_TO_CHECK',
 ]);
 
 const DINE_IN_TYPES = new Set([
@@ -174,6 +174,13 @@ const notifyTransitReservation = async (prisma, { businessProfileId, ownerUserId
     return notification;
 };
 
+/** Persist and signal a payment made outside Azaman for everyone who may check it (services/outsidePayments). */
+const notifyPaymentToCheck = async (prisma, { businessProfileId, reviewers, title, body, metadata, io }) => {
+    const notification = await createNotification(prisma, { businessProfileId, type: 'PAYMENT_TO_CHECK', title, body, metadata });
+    if (notification) for (const userId of reviewers) _emitNotificationSignal(notification, { userId }, io);
+    return notification;
+};
+
 const _encodeCursor = ({ createdAt, id }) => Buffer.from(JSON.stringify({ createdAt: new Date(createdAt).toISOString(), id }), 'utf8').toString('base64url');
 const _decodeCursor = (cursor) => {
     try {
@@ -226,4 +233,4 @@ const markAllAsRead = async (prisma, businessProfileId) => {
     return { updated: result.count };
 };
 
-module.exports = { createNotification, notifyOrderEvent, notifyDineInEvent, notifyTransitReservation, getNotifications, getUnreadCount, markAsRead, markAllAsRead, setSocketIO };
+module.exports = { createNotification, notifyOrderEvent, notifyDineInEvent, notifyTransitReservation, notifyPaymentToCheck, getNotifications, getUnreadCount, markAsRead, markAllAsRead, setSocketIO };
