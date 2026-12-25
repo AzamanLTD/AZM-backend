@@ -115,4 +115,4 @@ async function refreshPairs(prisma, now = new Date()) {
     return { written };
 }
 
-module.exports = { refreshFigures, refreshPairs };
+module.exports = { refreshFigures, refreshPairs, boughtSql, notOff };

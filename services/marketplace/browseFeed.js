@@ -30,6 +30,7 @@ const { expandSubcategories, textOf, one, categoryOf, limitOf } = require('./bro
 const order = require('./browseOrder');
 const { cardsFor, ID_RE } = require('./browseCards');
 const lists = require('./ranking/rankedList');
+const banners = require('./browseBanners');
 
 const { DiscoveryParamError } = discovery;
 const { dealOut, MAX_WAITING, MAX_IN_A_ROW } = order;
@@ -199,27 +200,40 @@ const featuredSql = ({ category, now }) => Prisma.sql`
          WHERE f."businessProfileId" = b."id" AND f."category" = ${category} AND f."hasPicture" ORDER BY f."popularity" DESC LIMIT 4) x
      WHERE b."isFeatured" AND (b."featuredUntil" IS NULL OR b."featuredUntil" > ${now}) ORDER BY x."popularity" DESC LIMIT 40`;
 
-/** A few real things with a picture that can be ordered now, each from another shop. */
+/**
+ * A few real things with a picture that can be ordered now, each from another
+ * shop: what most people bought lately, then featured shops, then the ranking.
+ */
 async function carousel(prisma, query = {}, { viewerId = null, now = new Date() } = {}) {
     const category = feedCategory(query.category);
     const nearCity = textOf(query.nearCity, 100, 'nearCity');
     const limit = limitOf(query.limit, CAROUSEL_DEFAULT, CAROUSEL_MAX);
     await assertCategoryStored(prisma, category);
     const view = viewKey({ category, subcategories: [], q: null, nearCity });
-    const [featured, list] = await Promise.all([
+    const [featured, list, bought] = await Promise.all([
         prisma.$queryRaw(featuredSql({ category, now })),
         lists.sharedList(prisma, { view, category, within: null, nearCity, now }),
+        banners.boughtMost(prisma, category, now),
     ]);
     const rest = list.rows.length ? list.rows.filter((r) => r.parts.picture === 1).slice(0, 120)
         : await order.nextInOrder(prisma, { category, within: null, q: null, nearCity, ...order.startOf(now) }, order.START, 120);
     const ranked = new Map(list.rows.map((r) => [r.id, r]));
-    const candidates = [...new Map([...featured.map((f) => ranked.get(f.id) || f), ...rest].map((r) => [r.id, r])).values()];
+    const first = new Map(); // a thing keeps its first place, and the reason it has there
+    for (const r of [...bought, ...featured.map((f) => ranked.get(f.id) || f), ...rest]) if (!first.has(r.id)) first.set(r.id, r);
+    const candidates = [...first.values()];
     const ok = await order.showable(prisma, candidates.map((r) => r.id), { viewerId, now });
     const shops = new Set();
     // A few more than asked: a hold or a damaged price can still take one out.
     const picked = candidates.filter((r) => ok.has(r.id) && !shops.has(r.shopId) && shops.add(r.shopId)).slice(0, limit * 3);
     const cards = await cardsFor(prisma, picked, { viewerId, now, nearCity });
     return { items: cards.filter((c) => c.state.canBuy && c.pictures.length > 0).slice(0, limit) };
+}
+
+/** The banners between the pictures (browseBanners.js). */
+async function feedBanners(prisma, query = {}, { viewerId = null, now = new Date() } = {}) {
+    const category = feedCategory(query.category);
+    await assertCategoryStored(prisma, category);
+    return banners.bannersFor(prisma, category, { viewerId, now });
 }
 
 // ─── saved ───────────────────────────────────────────────────────────────────
@@ -250,7 +264,7 @@ async function savedItems(prisma, userId, query = {}, { now = new Date() } = {})
 }
 
 module.exports = {
-    browseFeed, carousel, savedItems, FEED_CATEGORIES,
-    forget: () => { order.forget(); lists.forget(); },
+    browseFeed, carousel, feedBanners, savedItems, FEED_CATEGORIES,
+    forget: () => { order.forget(); lists.forget(); banners.forget(); },
     _internal: { parseFeedParams, decodeCursor, encodeCursor, viewKey, START },
 };

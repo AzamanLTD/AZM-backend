@@ -254,7 +254,7 @@ describe('behind the switch', () => {
 
     test('off: every address is hidden and the background work does nothing', async () => {
         delete process.env.AZM_MARKETPLACE_DISCOVERY_ENABLED;
-        for (const p of ['/subcategories', '/feed?category=RETAIL', '/carousel?category=RETAIL', '/items/abc/similar', '/items/abc/state', '/saved']) {
+        for (const p of ['/subcategories', '/feed?category=RETAIL', '/carousel?category=RETAIL', '/banners?category=RETAIL', '/items/abc/similar', '/items/abc/state', '/saved']) {
             const res = await request(app).get(`/api/discovery${p}`);
             expect([p, res.status]).toEqual([p, 404]);
         }
