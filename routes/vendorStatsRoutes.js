@@ -15,54 +15,12 @@ const vendorStatsController = require('../controllers/vendorStatsController');
 const vendorApplicationController = require('../controllers/vendorApplicationController');
 const { protect } = require('../middleware/authMiddleware');
 const { isAdmin } = require('../middleware/adminMiddleware');
-const multer = require('multer');
-const { uploadToCloudinary } = require('../services/cloudinaryService');
+const { readPapers, savePapers } = require('../middleware/paperUpload');
 
 // ── VENDOR DOCUMENT UPLOAD ───────────────────────────────────────────────────
 // POST /api/vendor/upload-docs (multipart: idFront, idBack, selfie, addressProof)
-const vendorDocUpload = multer({
-    storage: multer.diskStorage({
-        destination: (req, file, cb) => {
-            const fs = require('fs');
-            const dir = 'uploads/vendor/';
-            if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-            cb(null, dir);
-        },
-        filename: (req, file, cb) => {
-            const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-            const path = require('path');
-            cb(null, `vendor-${req.user?.id || 'anon'}-${uniqueSuffix}${path.extname(file.originalname)}`);
-        }
-    }),
-    limits: { fileSize: 5 * 1024 * 1024 },
-    // No fileFilter — image_picker on the client already constrains to images,
-    // and Cloudinary validates on upload. Removing the filter fixes Android
-    // devices that report incorrect MIME types for camera captures.
-});
-
-router.post('/upload-docs', protect, vendorDocUpload.fields([
-    { name: 'idFront', maxCount: 1 },
-    { name: 'idBack', maxCount: 1 },
-    { name: 'selfie', maxCount: 1 },
-    { name: 'addressProof', maxCount: 1 },
-]), async (req, res) => {
-    try {
-        const urls = {};
-        const fields = ['idFront', 'idBack', 'selfie', 'addressProof'];
-
-        for (const field of fields) {
-            if (req.files && req.files[field] && req.files[field][0]) {
-                const { url } = await uploadToCloudinary(req.files[field][0], 'vendor-docs');
-                urls[field] = url;
-            }
-        }
-
-        return res.status(200).json({ success: true, urls });
-    } catch (error) {
-        logger.error({ err: error }, '[vendor.uploadDocs] error');
-        return res.status(500).json({ success: false, message: error.message });
-    }
-});
+// Kept privately. Answers names to send with /apply, not addresses.
+router.post('/upload-docs', protect, readPapers, savePapers);
 
 // ── VENDOR APPLICATION ENDPOINTS ─────────────────────────────────────────────
 

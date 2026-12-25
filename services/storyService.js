@@ -10,6 +10,16 @@ const { offersForStories, offerFields, offerRows } = require('./marketplace/stor
 const { withPlace } = require('./storyDailyLimit');
 
 const MAX_VIEWERS = 200;
+const EXPIRE_BATCH = 200;
+
+// Apps know an author by a number, and 0 or less is nobody they could open,
+// block or call. Each business gets one of its own from its id, so two of them
+// in one feed are still told apart.
+const nobodyFor = (businessProfileId) => {
+    let n = 7;
+    for (const char of String(businessProfileId)) n = (n * 31 + char.charCodeAt(0)) % 2147483646;
+    return -(n + 1);
+};
 
 class ProductStoryError extends Error {
     constructor(message) {
@@ -47,7 +57,7 @@ class StoryService {
         const friendIds = await this._getFriendIds(authorId);
         for (const fid of linkedBizId ? friendIds : await this._mayBeTold(authorId, friendIds)) {
             this.io?.to(`user_${fid}`).emit('new_story', {
-                storyId: story.id, authorId, createdAt: story.createdAt,
+                storyId: story.id, authorId: linkedBizId ? null : authorId, createdAt: story.createdAt,
             });
         }
         return story;
@@ -192,17 +202,24 @@ class StoryService {
  
         const selling = await offersForStories(this.prisma, stories);
 
+        // A story posted for a business is that business's, whoever posted it:
+        // which worker did is told to nobody but that worker, who finds it with
+        // their own stories and can delete it there.
         const byAuthor = new Map();
         for (const s of stories) {
-            if (!byAuthor.has(s.userId)) byAuthor.set(s.userId, []);
-            byAuthor.get(s.userId).push(s);
+            const author = s.businessProfileId && s.userId !== viewerId ? nobodyFor(s.businessProfileId) : s.userId;
+            if (!byAuthor.has(author)) byAuthor.set(author, []);
+            byAuthor.get(author).push(s);
         }
  
         const groups = [...byAuthor.entries()].map(([authorId, items]) => {
             const isBusiness = !!items[0].businessProfileId;
+            const { user, businessProfile } = items[0];
             return {
                 authorId,
-                author: items[0].user,
+                author: authorId < 0
+                    ? { id: null, username: businessProfile?.businessName ?? null, profilePictureUrl: businessProfile?.logoUrl ?? null }
+                    : user,
                 isBusiness,
                 business: items[0].businessProfile,
                 hasUnseen: items.some(i => i.views.length === 0),
@@ -312,7 +329,9 @@ class StoryService {
                 : [];
             const people = new Set([story.userId, ...await this._getFriendIds(story.userId), ...followers.map((f) => f.customerId)]);
             for (const id of people) {
-                this.io.to(`user_${id}`).emit('story_deleted', { storyId: story.id, authorId: story.userId });
+                this.io.to(`user_${id}`).emit('story_deleted', {
+                    storyId: story.id, authorId: story.businessProfileId && id !== story.userId ? null : story.userId,
+                });
             }
         } catch (err) {
             logger.error({ err }, '[storyService] story_deleted was not announced');
@@ -374,11 +393,22 @@ class StoryService {
         };
     }
  
-    // Cron target -- run every 15 min: DELETE FROM "Story" WHERE "expiresAt" < now()
+    // Cron target -- run every 15 min. The file goes with its story, under the
+    // same rules as when the author deletes it. Returns { count }.
     async expireOldStories() {
-        return this.prisma.story.deleteMany({
-            where: { expiresAt: { lt: new Date() } }
-        });
+        const over = { expiresAt: { lt: new Date() } };
+        let count = 0;
+        for (;;) {
+            const batch = await this.prisma.story.findMany({
+                where: over, select: { id: true, mediaUrl: true }, orderBy: { id: 'asc' }, take: EXPIRE_BATCH,
+            });
+            if (batch.length === 0) return { count };
+            const removed = await this.prisma.story.deleteMany({ where: { ...over, id: { in: batch.map((s) => s.id) } } });
+            count += removed.count;
+            for (const story of batch) await this._deleteStoryFile(story);
+            // Nothing went although some were found: leave them to the next run.
+            if (removed.count === 0) return { count };
+        }
     }
 }
  

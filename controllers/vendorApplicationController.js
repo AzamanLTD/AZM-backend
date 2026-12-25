@@ -10,6 +10,7 @@
 // =============================================================================
 const logger = require('../src/config/logger');
 const { dropEndedPhone } = require('../services/pushTokens');
+const papers = require('../services/privatePapers');
 
 /**
  * POST /api/vendor/apply
@@ -108,6 +109,10 @@ exports.submitApplication = async (req, res) => {
       'Other': 'OTHER',
     };
 
+    // Each becomes the name of a paper kept privately, or is refused.
+    const sent = [idImageFront, idImageBack, selfieWithId, proofOfAddress];
+    const [front, back, selfie, address] = await Promise.all(sent.map((value) => papers.acceptPaper(value, userId)));
+
     const application = await prisma.vendorApplication.create({
       data: {
         userId,
@@ -127,12 +132,13 @@ exports.submitApplication = async (req, res) => {
         paymentMethods: paymentMethods,
         acceptedTerms: true,
         collateralAmount: collateralAmount || 500,
-        idImageFront: idImageFront || null,
-        idImageBack: idImageBack || null,
-        selfieWithId: selfieWithId || null,
-        proofOfAddress: proofOfAddress || null,
+        idImageFront: front,
+        idImageBack: back,
+        selfieWithId: selfie,
+        proofOfAddress: address,
       },
     });
+    for (const value of sent) void papers.dropFirstCopy(prisma, value);
 
     logger.info(`✅ [Vendor] New application submitted: user=${userId}, app=${application.id}`);
 
@@ -158,6 +164,7 @@ exports.submitApplication = async (req, res) => {
       status: application.status,
     });
   } catch (error) {
+    if (papers.answerPaperError(res, error)) return undefined;
     logger.error('❌ [Vendor] Application submission error:', error);
     return res.status(500).json({
       success: false,
@@ -245,7 +252,7 @@ exports.listApplications = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      applications,
+      applications: applications.map((row) => papers.dressApplication(req, row)),
       pagination: {
         total,
         page: parseInt(page),

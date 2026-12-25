@@ -4,6 +4,8 @@ const { inviteCodeOf } = require('../services/onboarding/referralService');
 const { currentHandle } = require('../services/sessionHandle');
 const { NO_PHONE, TOKEN_MAX, savePushToken } = require('../services/pushTokens');
 const { PERSON, checkName } = require('../services/names/nameGuard');
+const { isOurMedia, REFUSED: OUTSIDE } = require('../services/ourMedia');
+const { answerRefused } = require('../services/uploadCleaner');
 const { parseOnboardingAnswers, answersFromRow } = require('../services/onboarding/onboardingAnswers');
 
 // What the onboarding routes read back from the saved row.
@@ -222,6 +224,12 @@ exports.updateProfile = async (req, res) => {
         }
 
         if (profilePictureUrl !== undefined) {
+            // Everyone who sees this profile loads the picture. Sent back
+            // unchanged, the one they have stays (it may be from Google).
+            if (profilePictureUrl && !isOurMedia(profilePictureUrl)) {
+                const stored = await prisma.user.findUnique({ where: { id: userId }, select: { profilePictureUrl: true } });
+                if (stored?.profilePictureUrl !== profilePictureUrl) return res.status(400).json({ success: false, ...OUTSIDE });
+            }
             updateData.profilePictureUrl = profilePictureUrl || null;
         }
 
@@ -713,6 +721,7 @@ exports.uploadAvatar = async (req, res) => {
             data: updated,
         });
     } catch (error) {
+        if (answerRefused(res, error)) return undefined;
         logger.error({ err: error }, '[profile.uploadAvatar] error');
         return res.status(500).json({ success: false, message: error.message });
     }

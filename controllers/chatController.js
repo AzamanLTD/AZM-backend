@@ -185,6 +185,7 @@ exports.sendImageMessage = async (req, res) => {
 
         return res.status(201).json({ success: true, message });
     } catch (error) {
+        if (require('../services/uploadCleaner').answerRefused(res, error)) return undefined;
         logger.error({ err: error }, 'chat.sendImageMessage error');
         return res.status(500).json({ success: false, error: error.message });
     }

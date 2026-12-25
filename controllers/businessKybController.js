@@ -26,6 +26,7 @@ const VALID_KYB_DOC_TYPES = new Set([
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
+const papers = require('../services/privatePapers');
 const { isTesting, isAdminLookingIn } = require('../services/testingBusiness');
 
 // One of Azaman's own testing businesses is never verified, so nothing is
@@ -81,7 +82,9 @@ exports.submitKybDocuments = async (req, res) => {
             }
         }
 
-        const savedDocs = [];
+        // Every paper is made private before anything is written, so a refused
+        // one leaves nothing half sent.
+        const ready = [];
         const skipped = [];
         for (const doc of documents) {
             // Skip documents already approved — don't overwrite a verified doc.
@@ -98,7 +101,11 @@ exports.submitKybDocuments = async (req, res) => {
                 skipped.push(doc.documentType);
                 continue;
             }
+            ready.push({ documentType: doc.documentType, sent: doc.documentUrl, documentUrl: await papers.acceptPaper(doc.documentUrl, userId) });
+        }
 
+        const savedDocs = [];
+        for (const doc of ready) {
             const saved = await prisma.businessVerificationDocument.upsert({
                 where: {
                     businessProfileId_documentType: {
@@ -109,18 +116,19 @@ exports.submitKybDocuments = async (req, res) => {
                 create: {
                     businessProfileId: profile.id,
                     documentType: doc.documentType,
-                    documentUrl: doc.documentUrl.trim(),
+                    documentUrl: doc.documentUrl,
                     status: 'PENDING'
                 },
                 update: {
-                    documentUrl: doc.documentUrl.trim(),
+                    documentUrl: doc.documentUrl,
                     status: 'PENDING',
                     reviewedById: null,
                     reviewNotes: null,
                     reviewedAt: null
                 }
             });
-            savedDocs.push(saved);
+            savedDocs.push(papers.dressDocument(req, saved));
+            void papers.dropFirstCopy(prisma, doc.sent.trim());
         }
 
         // Bump profile to PENDING if it was UNVERIFIED or REJECTED.
@@ -136,6 +144,7 @@ exports.submitKybDocuments = async (req, res) => {
 
         return res.status(201).json({ success: true, documents: savedDocs, skipped, kybStatus });
     } catch (err) {
+        if (papers.answerPaperError(res, err)) return undefined;
         return res.status(400).json({ success: false, message: err.message });
     }
 };
@@ -157,7 +166,9 @@ exports.getKybStatus = async (req, res) => {
             orderBy: { createdAt: 'desc' }
         });
 
-        return res.status(200).json({ success: true, kybStatus: profile.kybStatus, documents });
+        return res.status(200).json({
+            success: true, kybStatus: profile.kybStatus, documents: documents.map((doc) => papers.dressDocument(req, doc)),
+        });
     } catch (err) {
         return res.status(400).json({ success: false, message: err.message });
     }
@@ -185,7 +196,9 @@ exports.getKybQueue = async (req, res) => {
         });
 
         const hasMore = rows.length > take;
-        const businesses = hasMore ? rows.slice(0, take) : rows;
+        const businesses = (hasMore ? rows.slice(0, take) : rows).map((row) => ({
+            ...row, verificationDocuments: (row.verificationDocuments || []).map((doc) => papers.dressDocument(req, doc)),
+        }));
         const nextCursor = hasMore ? businesses[businesses.length - 1].id : null;
 
         return res.status(200).json({ success: true, businesses, hasMore, nextCursor });
@@ -226,7 +239,7 @@ exports.reviewKybDocument = async (req, res) => {
             }
         });
 
-        return res.status(200).json({ success: true, document });
+        return res.status(200).json({ success: true, document: papers.dressDocument(req, document) });
     } catch (err) {
         return res.status(400).json({ success: false, message: err.message });
     }

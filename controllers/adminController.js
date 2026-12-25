@@ -525,8 +525,9 @@ exports.getPendingKyc = async (req, res) => {
         // pass through unchanged; tryDecrypt returns null on any failure
         // so a bad row degrades to null instead of 500-ing the queue.
         const fieldCipher = require('../services/crypto/fieldCipher');
+        const { dressPerson } = require('../services/privatePapers');
         const decrypted = applications.map((u) => ({
-            ...u,
+            ...dressPerson(req, u),
             idNumber: u.idNumber ? fieldCipher.tryDecrypt(u.idNumber) : null,
         }));
 

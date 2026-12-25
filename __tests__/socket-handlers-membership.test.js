@@ -23,6 +23,7 @@
 //  friendship, block or rate check, and no client sends it.
 // =============================================================================
 
+process.env.CLOUDINARY_CLOUD_NAME = 'x'; // our own picture store, in the addresses below
 jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
 jest.mock('../utils/firebaseService', () => ({ sendPushNotification: jest.fn(async () => {}) }));
 const mockNotify = jest.fn(async () => ({}));

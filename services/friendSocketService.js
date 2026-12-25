@@ -22,6 +22,7 @@ const privacy = require('./privacyChoices');
 const { addTeamBadges } = require('./teamBadgeService');
 const { ordinaryType, checkOrdinaryMessage } = require('./ordinaryChatMessage');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
+const { previewFor } = require('./messagePreview');
 const crypto = require('crypto');
 
 const WITH_SENDER = { sender: { select: { id: true, username: true, profilePictureUrl: true } } };
@@ -372,7 +373,7 @@ class FriendSocketService {
                         mediaMimeType: mediaMimeType || null, mediaSize: mediaSize || null,
                         mediaDuration: mediaDuration || null,
                         mediaWaveformPeaks: mediaWaveformPeaks || null,
-                        linkPreview: linkPreview ? linkPreview : null,
+                        linkPreview: await previewFor(this.prisma, { type: checked.type, content, mediaUrl, linkPreview }),
                         ...(mediaDims ? { metadata: withMediaDimensions(null, mediaDims) } : {}),
                         stickerAssetPath: stickerAssetPath || null,
                         stickerIsAnimated: stickerIsAnimated === true ? true : null,

@@ -13,6 +13,10 @@
 //   const result = await uploadToCloudinary(req.file, 'avatars');
 //   // result = { url: 'https://res.cloudinary.com/...', publicId: '...' }
 //
+// This is the door for PUBLIC pictures and films. Every one of them is cleaned
+// first (services/uploadCleaner). Identity and business papers never come this
+// way: services/privatePapers.js keeps them, through storePrivately() below.
+//
 // Env vars required:
 //   CLOUDINARY_CLOUD_NAME
 //   CLOUDINARY_API_KEY
@@ -24,6 +28,7 @@ const providerActivity = require('../src/observability/providerActivity');
 const cloudinary = require('cloudinary').v2;
 const fs = require('fs');
 const path = require('path');
+const { cleanUpload, UploadRefused } = require('./uploadCleaner');
 
 // Configure from env vars
 cloudinary.config({
@@ -73,8 +78,38 @@ function resolveFolder(key) {
     return FOLDER_MAP[key] || key;
 }
 
+// These folders also take files that are no picture: a voice note, a PDF.
+const TAKES_ANYTHING = new Set(['chat/audio', 'chat/video', 'chat/documents']);
+
+const isMock = () => !IS_CONFIGURED ||
+    process.env.CLOUDINARY_CLOUD_NAME.includes('mock') || process.env.CLOUDINARY_API_KEY.includes('mock');
+
+/** A multer file's bytes. A copy it left on the disk is removed. */
+async function bytesOf(file) {
+    if (file.buffer) return file.buffer;
+    if (!file.path) throw new Error('File has neither path nor buffer');
+    try {
+        return await fs.promises.readFile(file.path);
+    } finally {
+        fs.unlink(file.path, () => {});
+    }
+}
+
+const send = (buffer, options) => new Promise((resolve, reject) => {
+    cloudinary.uploader.upload_stream(options, (error, result) => {
+        if (error) {
+            logger.error({ err: error }, '[Cloudinary] Upload error');
+            providerActivity.failed('storage', error);
+            return reject(error);
+        }
+        providerActivity.succeeded('storage');
+        return resolve(result);
+    }).end(buffer);
+});
+
 /**
- * Upload a multer file to Cloudinary.
+ * Upload a multer file to Cloudinary, without the place and the other facts a
+ * phone writes into it. A picture that cannot be read is refused (UploadRefused).
  *
  * @param {object} file - multer file object (has .path or .buffer)
  * @param {string} folder - entity/type key ('avatars', 'chat/images', etc.)
@@ -82,29 +117,24 @@ function resolveFolder(key) {
  * @returns {Promise<{url: string, publicId: string, width?: number|null, height?: number|null}>}
  */
 async function uploadToCloudinary(file, folder = 'others', options = {}) {
-    const isMock = !IS_CONFIGURED ||
-                   (process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_CLOUD_NAME.includes('mock')) ||
-                   (process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_KEY.includes('mock'));
+    const clean = await cleanUpload({ buffer: await bytesOf(file), mimetype: file.mimetype }, {
+        anything: options.resource_type === 'raw' || TAKES_ANYTHING.has(folder),
+    });
 
-    if (isMock) {
+    if (isMock()) {
+        // Only the picture store can write this one again without the place.
+        if (clean.transform) throw new UploadRefused('This kind of photo cannot be saved here. Send a JPEG.');
         const resolvedFolder = resolveFolder(folder);
         const uploadsDir = path.join(__dirname, '../uploads', resolvedFolder);
         
         fs.mkdirSync(uploadsDir, { recursive: true });
         
-        const ext = file.originalname ? path.extname(file.originalname) : '.dat';
+        const ext = clean.extension || (file.originalname ? path.extname(file.originalname) : '.dat');
         const filename = `${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`;
         const destPath = path.join(uploadsDir, filename);
         
-        if (file.buffer) {
-            fs.writeFileSync(destPath, file.buffer);
-        } else if (file.path) {
-            fs.copyFileSync(file.path, destPath);
-            fs.unlink(file.path, () => {});
-        } else {
-            throw new Error('File has neither buffer nor path');
-        }
-        
+        fs.writeFileSync(destPath, clean.buffer);
+
         // Return an absolute URL so Flutter/web clients can actually load it.
         // RENDER WARNING: /uploads/ is ephemeral — files are lost on redeploy.
         // Set CLOUDINARY_CLOUD_NAME + CLOUDINARY_API_KEY + CLOUDINARY_API_SECRET
@@ -117,53 +147,57 @@ async function uploadToCloudinary(file, folder = 'others', options = {}) {
         return { url: localUrl, publicId: null };
     }
 
-    return new Promise((resolve, reject) => {
-        const resolvedFolder = resolveFolder(folder);
-        const uploadOptions = {
-            folder: `azaman/${resolvedFolder}`,
-            resource_type: 'auto',
-            ...options,
-        };
-
-        const uploadStream = cloudinary.uploader.upload_stream(
-            uploadOptions,
-            (error, result) => {
-                if (error) {
-                    logger.error({ err: error }, '[Cloudinary] Upload error');
-                    providerActivity.failed('storage', error);
-                    reject(error);
-                } else {
-                    providerActivity.succeeded('storage');
-                    resolve({
-                        url: result.secure_url,
-                        publicId: result.public_id,
-                        // Pixel size for photos and videos (absent for raw
-                        // files); chat lays a photo out at its own shape.
-                        width: Number.isInteger(result.width) ? result.width : null,
-                        height: Number.isInteger(result.height) ? result.height : null,
-                    });
-                }
-            }
-        );
-
-        // If multer stored to disk, read and pipe
-        if (file.path) {
-            const fs = require('fs');
-            const stream = fs.createReadStream(file.path);
-            stream.pipe(uploadStream);
-            // Clean up local temp file after upload
-            stream.on('end', () => {
-                fs.unlink(file.path, () => {}); // fire-and-forget cleanup
-            });
-        } else if (file.buffer) {
-            // If multer used memory storage
-            const { Readable } = require('stream');
-            const readable = Readable.from(file.buffer);
-            readable.pipe(uploadStream);
-        } else {
-            reject(new Error('File has neither path nor buffer'));
-        }
+    const result = await send(clean.buffer, {
+        folder: `azaman/${resolveFolder(folder)}`,
+        resource_type: 'auto',
+        ...options,
+        ...clean.transform,
     });
+    return {
+        url: result.secure_url,
+        publicId: result.public_id,
+        // Pixel size for photos and videos (absent for raw files); chat lays a
+        // photo out at its own shape.
+        width: Number.isInteger(result.width) ? result.width : null,
+        height: Number.isInteger(result.height) ? result.height : null,
+    };
+}
+
+// ── Private files (services/privatePapers.js) ───────────────────────────────
+// Stored as `authenticated`: the plain address of such a file opens for nobody.
+// The only way in is privateLink(), which ends by itself. Nothing here ever
+// falls back to the public store or to this server's disk.
+
+/** Can private files be kept? Needs the same three settings as the pictures. */
+const canKeepPrivately = () => !isMock();
+
+/**
+ * Keeps `source` (bytes, or the address of a file already in our own store)
+ * under `publicId`. Never replaces a file: a paper that was reviewed stays the
+ * paper that was reviewed. Resolves with { resourceType, format }.
+ */
+async function storePrivately(source, { publicId, resourceType, ...extra }) {
+    if (!canKeepPrivately()) throw new Error('private storage is not set up');
+    const options = { public_id: publicId, resource_type: resourceType, type: 'authenticated', overwrite: false, ...extra };
+    const result = Buffer.isBuffer(source) ? await send(source, options) : await cloudinary.uploader.upload(source, options);
+    return { resourceType: result.resource_type || resourceType, format: result.format || null };
+}
+
+/** An address that opens one stored file until `expiresAt` (a Date). */
+function privateLink({ publicId, resourceType, format, type = 'authenticated' }, expiresAt) {
+    if (!canKeepPrivately()) throw new Error('private storage is not set up');
+    return cloudinary.utils.private_download_url(publicId, format || '', {
+        resource_type: resourceType, type, expires_at: Math.floor(expiresAt.getTime() / 1000),
+    });
+}
+
+/**
+ * The address of someone else's picture as fetched by our picture store, so the
+ * reader's phone asks us and not them. Null without a picture store.
+ */
+function throughOurStore(address) {
+    if (isMock()) return null;
+    return cloudinary.url(address, { type: 'fetch', sign_url: true, secure: true });
 }
 
 /**
@@ -180,4 +214,7 @@ async function deleteFromCloudinary(publicId, resourceType = 'image') {
     }
 }
 
-module.exports = { uploadToCloudinary, deleteFromCloudinary, IS_CONFIGURED };
+module.exports = {
+    uploadToCloudinary, deleteFromCloudinary, IS_CONFIGURED,
+    canKeepPrivately, storePrivately, privateLink, throughOurStore,
+};

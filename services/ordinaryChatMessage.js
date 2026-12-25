@@ -16,6 +16,8 @@
 // Server code that writes event cards does not go through this check.
 // =============================================================================
 
+const { mayCarry, REFUSED } = require('./ourMedia');
+
 const ORDINARY_TYPES = new Set(['TEXT', 'LINK', 'IMAGE', 'VIDEO', 'AUDIO', 'DOCUMENT', 'STICKER']);
 const MEDIA_FILE_TYPES = new Set(['IMAGE', 'VIDEO', 'AUDIO', 'DOCUMENT']);
 
@@ -70,6 +72,8 @@ function checkOrdinaryMessage({ type: rawType, content, mediaUrl, stickerAssetPa
     if ((type === 'TEXT' || type === 'LINK') && !hasText && !mediaUrl) {
         return refuse('INVALID_MESSAGE', 'Message content is required.');
     }
+    // The reader's phone loads this address by itself.
+    if (!mayCarry({ type, content, mediaUrl })) return refuse(REFUSED.code, REFUSED.message);
     return { ok: true, type };
 }
 

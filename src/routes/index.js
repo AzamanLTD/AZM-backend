@@ -240,25 +240,9 @@ function mountRoutes(app, {
     app.use('/api/admin/storefront', generalLimiter, require('../../routes/adminStorefrontRoutes'));
     app.use('/api/changelog', generalLimiter, require('../../routes/changelogRoutes'));
 
-    const chatUploadExtended = require('../../routes/chatUploadRoutesExtended');
-    app.use('/api/chat', chatUploadExtended);
+    app.use('/api/chat', require('../../routes/chatUploadRoutesExtended'));
     mountBusinessImageUpload(app, { generalLimiter });
-
-    const { protect: protectVendorUpload } = require('../../middleware/authMiddleware');
-    const vendorDocsUpload = chatUploadExtended.vendorDocsUpload;
-    app.post('/api/vendor/upload-docs', protectVendorUpload, vendorDocsUpload.fields([{ name: 'idFront', maxCount: 1 }, { name: 'idBack', maxCount: 1 }, { name: 'selfie', maxCount: 1 }, { name: 'addressProof', maxCount: 1 }]), async (req, res) => {
-        try {
-            if (!req.files || Object.keys(req.files).length === 0) return res.status(400).json({ success: false, message: 'No files uploaded' });
-            const { uploadToCloudinary } = require('../../services/cloudinaryService');
-            const urls = {};
-            for (const [field, files] of Object.entries(req.files)) if (files && files.length > 0) urls[field] = (await uploadToCloudinary(files[0], 'vendor-docs')).url;
-            logger.info({ userId: req.user.id, keys: Object.keys(urls) }, 'Vendor: documents uploaded');
-            return res.status(200).json({ success: true, urls });
-        } catch (err) {
-            logger.error({ err }, 'Vendor docs upload error');
-            res.status(500).json({ success: false, message: 'Upload failed' });
-        }
-    });
+    app.use('/api/papers', require('../../middleware/rateLimitMiddleware').paperLimiter, require('../../routes/paperRoutes'));
 }
 
 /**
@@ -457,12 +441,17 @@ function mountBusinessOS(app, { businessMoneyLimiter, generalLimiter, tillLiveLi
  * because they are uploaded while a business is still being registered.
  * Pictures only: JPEG, PNG, WebP, GIF or HEIC; anything else (SVG included)
  * is refused with 415.
+ *
+ * A paper (?folder=kyb) is kept privately: its `url` is a name to send with
+ * POST /api/business/kyb/submit, and opens nothing by itself.
  */
 function mountBusinessImageUpload(app, { generalLimiter }) {
     const logger = require('../../src/config/logger');
     const { protect } = require('../../middleware/authMiddleware');
     const { imageUpload } = require('../../routes/chatUploadRoutesExtended');
     const { requireProductPhotoUploader, isAllowedPhotoMime } = require('../../services/productMedia');
+    const papers = require('../../services/privatePapers');
+    const { answerRefused } = require('../../services/uploadCleaner');
     app.post('/api/business/upload/image', generalLimiter, protect, requireProductPhotoUploader, imageUpload.single('file'), async (req, res) => {
         if (!req.file) return res.status(400).json({ success: false, message: 'No file uploaded' });
         if (!isAllowedPhotoMime(req.file.mimetype)) {
@@ -471,6 +460,10 @@ function mountBusinessImageUpload(app, { generalLimiter }) {
         try {
             const folder = req.query.folder === 'logos' ? 'business/logos' : req.query.folder === 'kyb' ? 'business/kyb'
                 : req.query.folder === 'vehicles' ? 'business/vehicles' : req.query.folder === 'rooms' ? 'business/rooms' : 'business/products';
+            if (folder === 'business/kyb') {
+                const url = await papers.keepPaper(req.file, req.user.id);
+                return res.status(200).json({ success: true, url, mimeType: req.file.mimetype, size: req.file.size, filename: req.file.originalname });
+            }
             const { uploadToCloudinary } = require('../../services/cloudinaryService');
             const { measurePicture, rememberPicture } = require('../../services/pictureInfo');
             // A product picture's size and main colour are kept beside its
@@ -483,13 +476,14 @@ function mountBusinessImageUpload(app, { generalLimiter }) {
             // What the bytes cannot tell us (HEIC), the picture store may know.
             const info = measured || { width: stored.width ?? null, height: stored.height ?? null, color: null };
             if (isProduct) await rememberPicture(req.app.get('prisma'), stored.url, info);
-            res.status(200).json({
+            return res.status(200).json({
                 success: true, url: stored.url, mimeType: req.file.mimetype, size: req.file.size, filename: req.file.originalname,
                 ...(isProduct ? info : {}),
             });
         } catch (err) {
+            if (papers.answerPaperError(res, err) || answerRefused(res, err)) return undefined;
             logger.error({ err }, 'Business image upload error');
-            res.status(500).json({ success: false, message: 'Upload failed' });
+            return res.status(500).json({ success: false, message: 'Upload failed' });
         }
     });
 }

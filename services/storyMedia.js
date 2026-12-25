@@ -80,4 +80,4 @@ const uploadedStoryFile = (mediaUrl, cloudName = process.env.CLOUDINARY_CLOUD_NA
     return { publicId: match[3], resourceType: match[2].toLowerCase() };
 };
 
-module.exports = { storyMediaFrom, storyMediaType, uploadedStoryFile };
+module.exports = { typeOf, storyMediaFrom, storyMediaType, uploadedStoryFile };
