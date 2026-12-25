@@ -115,7 +115,9 @@ run('r33 W1.2 — hotel room-move concurrency authority (real PostgreSQL)', () =
 
         const a = await roomState(roomA.id);
         const b = await roomState(roomB.id);
-        expect(a).toMatchObject({ status: 'DIRTY', currentReservationId: null });
+        // The room left behind waits for its clean, which is on the list.
+        expect(a).toMatchObject({ status: 'CLEANING', currentReservationId: null });
+        expect(await db.hotelHousekeepingTask.count({ where: { roomId: roomA.id, taskType: 'CHECKOUT_CLEAN', status: 'PENDING' } })).toBe(1);
         expect(b).toMatchObject({ status: 'OCCUPIED', currentReservationId: res.id });
     });
 
@@ -177,8 +179,10 @@ run('r33 W1.2 — hotel room-move concurrency authority (real PostgreSQL)', () =
 
         // The reservation points at exactly the winner's room.
         expect(reservation.serviceItemId).toBe(winnerRoom.id);
-        // The old room was released exactly once — never an orphan.
-        expect(a).toMatchObject({ status: 'DIRTY', currentReservationId: null });
+        // The old room was released exactly once — never an orphan — and gets
+        // one clean, not one per try.
+        expect(a).toMatchObject({ status: 'CLEANING', currentReservationId: null });
+        expect(await db.hotelHousekeepingTask.count({ where: { roomId: roomA.id } })).toBe(1);
         expect(w).toMatchObject({ status: 'OCCUPIED', currentReservationId: res.id });
         // The loser's target-room claim was rolled back: still AVAILABLE and
         // holding no reservation.

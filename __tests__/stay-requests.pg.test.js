@@ -134,6 +134,8 @@ run('what a hotel guest asks for (real PostgreSQL)', () => {
                 category: 'HOSPITALITY',
                 kybStatus: 'VERIFIED',
                 isVerified: true,
+                // This hotel's weekend nights: Saturday and Sunday.
+                weekendNights: [6, 0],
             },
         });
         const location = await db.businessLocation.create({

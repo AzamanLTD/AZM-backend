@@ -216,7 +216,7 @@ const REGISTRY = {
     'orderTrackingRoutes.js|POST|/:orderId/tracking/status': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'p2pRoutes.js|POST|/underpayment': R(CLASS.NON_VALUE, 'dispute marking'),
     'p2pRoutes.js|POST|/overpayment': R(CLASS.NON_VALUE, 'dispute marking'),
-    'reservationRoutes.js|POST|/:id/counter-propose': R(CLASS.NON_VALUE, NON_VALUE_REASON),
+    'reservationRoutes.js|POST|/:reservationId/counter-propose': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'securityRoutes.js|POST|/phone/send-otp': R(CLASS.NON_VALUE, 'sends an OTP challenge; no value moves'),
     'securityRoutes.js|POST|/app-unlock/sms/send': R(CLASS.NON_VALUE, 'always refuses: app unlock texts no codes; no value moves'),
     'showcaseRoutes.js|POST|/reorder': R(CLASS.NON_VALUE, NON_VALUE_REASON),

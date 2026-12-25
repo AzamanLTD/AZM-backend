@@ -50,10 +50,10 @@ describe('HotelOpsService business scoping', () => {
         expect(prisma.hotelRoomBlock.delete).not.toHaveBeenCalled();
     });
 
-    test('requires a registered Azaman customer for walk-in bookings', async () => {
+    test('a walk-in names its guest: an Azaman account, or a name', async () => {
         const prisma = { hotelRoom: { findFirst: jest.fn() }, user: { findUnique: jest.fn() } };
         const svc = new HotelOpsService(prisma);
-        await expect(svc.createWalkIn(bpA, { roomId: 'room-a', nights: 1 })).rejects.toThrow('A registered Azaman customer is required for a walk-in booking.');
+        await expect(svc.createWalkIn(bpA, { roomId: 'room-a', nights: 1 })).rejects.toThrow('Say who the guest is: their Azaman account, or their name.');
         expect(prisma.hotelRoom.findFirst).not.toHaveBeenCalled();
     });
 
@@ -132,7 +132,9 @@ describe('HotelOpsService business scoping', () => {
         await new HotelOpsService(prisma).createWalkIn(bpA, { customerId: 42, roomId: 'room-a', nights: 2 });
         const { data } = tx.reservation.create.mock.calls[0][0];
         expect(data.status).toBe('CHECKED_IN');
-        expect(data.checkedInAt).toEqual(data.startDatetime);
+        // The nights are whole days, as a booking's are; the arrival is the moment.
+        expect(data.startDatetime.toISOString()).toBe(`${data.checkedInAt.toISOString().slice(0, 10)}T00:00:00.000Z`);
+        expect(data.endDatetime - data.startDatetime).toBe(2 * 86400000);
         expect(data.checkedInAt.getTime()).toBeGreaterThanOrEqual(before);
         expect(data.checkedInAt.getTime()).toBeLessThanOrEqual(Date.now());
         // No cedi rate: the older USDC price, no currency.
@@ -177,6 +179,7 @@ describe('HotelOpsService business scoping', () => {
         const txReservationCas = jest.fn().mockResolvedValue({ count: 1 });
         const txReservationFindUnique = jest.fn().mockResolvedValue(moved);
         const txClaimRoom = jest.fn().mockResolvedValue({ count: 1 });    // target claim
+        const txCreateTask = jest.fn().mockResolvedValue({ id: 'clean-old' });
         const txReleaseOldRoom = jest.fn().mockResolvedValue({ count: 1 }); // old-room cleanup
         const prisma = {
             reservation: { findFirst: jest.fn().mockResolvedValue(reservation) },
@@ -192,6 +195,8 @@ describe('HotelOpsService business scoping', () => {
                     updateMany: jest.fn().mockImplementation(({ where }) =>
                         where && where.currentReservationId ? txReleaseOldRoom({ where }) : txClaimRoom({ where })),
                 },
+                // The room left behind gets its clean in the same transaction.
+                hotelHousekeepingTask: { updateMany: jest.fn().mockResolvedValue({ count: 0 }), findMany: jest.fn().mockResolvedValue([]), create: txCreateTask },
             })),
         };
         const svc = new HotelOpsService(prisma);
@@ -208,5 +213,6 @@ describe('HotelOpsService business scoping', () => {
         expect(txClaimRoom).toHaveBeenCalledWith(
             expect.objectContaining({ where: expect.objectContaining({ id: 'room-new', status: 'AVAILABLE' }) }),
         );
+        expect(txCreateTask).toHaveBeenCalledWith({ data: expect.objectContaining({ roomId: 'room-old', taskType: 'CHECKOUT_CLEAN', businessProfileId: bpA }) });
     });
 });
