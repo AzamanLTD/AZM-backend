@@ -263,6 +263,7 @@ async function installMarketplaceDiscoveryOverlay(prisma) {
     await prisma.catalogSection.update({
       where: { id: section.id },
       data: { taxonomy: target },
+      select: { id: true },
     });
     mapped += 1;
   }

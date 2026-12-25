@@ -161,6 +161,37 @@ test('the new columns come before anything that reads User through Prisma', asyn
     expect(drift).toBeLessThan(susuSeed);
 });
 
+test('a step that runs before the migrations are applied names the columns it reads', () => {
+    // Prisma asks for every column of the new schema when a call has no
+    // `select`. A release that adds a column would stop at such a step,
+    // because the column is added later in the chain.
+    const fs = require('fs');
+    const path = require('path');
+    const chain = require('../package.json').scripts.release.split(' && ').map((s) => s.trim());
+    const migrations = chain.indexOf('node infra/install-app-schema-overlay.js');
+    expect(migrations).toBeGreaterThan(0);
+    const careless = [];
+    let looked = 0;
+    for (const step of chain.slice(0, migrations)) {
+        const file = step.replace(/^node /, '');
+        const code = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+        const calls = /\b(?:prisma|db|tx|client)\.[a-z]\w*\.(?:find\w+|create|update|upsert|delete)\(/g;
+        for (let m = calls.exec(code); m; m = calls.exec(code)) {
+            let depth = 1;
+            let end = calls.lastIndex;
+            while (depth && end < code.length) {
+                if (code[end] === '(') depth += 1;
+                if (code[end] === ')') depth -= 1;
+                end += 1;
+            }
+            looked += 1;
+            if (!/\bselect:/.test(code.slice(m.index, end))) careless.push(`${file}: ${m[0]}`);
+        }
+    }
+    expect(looked).toBeGreaterThan(3);
+    expect(careless).toEqual([]);
+});
+
 // =============================================================================
 // The admin role tables (found missing in production on 1 Dec 2026): every admin
 // request checks the admin's role in AdminRoleAssignment and fails closed with
