@@ -28,10 +28,11 @@ const { TransitOpsService } = require('../services/businessOS/transitOpsService'
 const { EmployeeFeedbackService, withoutHiddenGiver } = require('../services/businessOS/employeeFeedbackService');
 const { BusinessGroupService } = require("../services/businessOS/businessGroupService");
 const { OWN_EMPLOYEE_OMIT } = require('../services/businessOS/employeeFields');
-const { BUSINESS_HEADER, findActiveEmployment, findCurrentEmployment, requestedBusinessIdOf, listWorkplaces } = require('../services/businessSelection');
+const { BUSINESS_HEADER, findActiveEmployment, findCurrentEmployment, requestedBusinessIdOf, listWorkplaces, listPastWorkplaces } = require('../services/businessSelection');
 const people = require('../services/businessOS/people');
 const workRequests = require('../services/businessOS/workRequests');
 const workNotices = require('../services/businessOS/workNotices');
+const cediPay = require('../services/businessOS/cediPay');
 const { takeCedis, PAY_FIELDS, REPEAT_ENTRY_FIELDS } = require('../services/cediEntry');
 const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
 
@@ -164,8 +165,9 @@ router.use(protect, protectActive);
 router.get('/employees/my-workplaces', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const workplaces = await listWorkplaces(getPrisma(req), req.user.id);
+    const past = await listPastWorkplaces(getPrisma(req), req.user.id);
     res.set('Cache-Control', 'private, no-store');
-    res.json({ success: true, workplaces });
+    res.json({ success: true, workplaces, past });
 }));
 
 // GET /api/business-os/employees/me — get current user's employee record
@@ -239,18 +241,14 @@ router.get('/employees/my-team', wrap(async (req, res) => {
     res.json({ success: true, teamOnDuty, upcomingTeam });
 }));
 
-// GET /api/business-os/employees/my-payroll — get current user's payroll records
+// GET /api/business-os/employees/my-payroll — the caller's own payslips: at the
+// workplace the request names, also one they left; else at the job they have
+// now; else all of them. Cedis: services/businessOS/cediPay (payslip).
 router.get('/employees/my-payroll', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const prisma = getPrisma(req);
-    const employee = await findCurrentEmployment(prisma, req, {
-    });
-    if (!employee) return res.json({ success: true, records: [] });
-    const svc = getServices(req);
-    const records = await svc.payrollService.getPayrollRecords(employee.businessProfileId, {
-        employeeId: employee.id,
-        period: req.query.period,
-    });
+    const businessProfileId = requestedBusinessIdOf(req) || (await findCurrentEmployment(prisma, req))?.businessProfileId || null;
+    const records = await cediPay.payslipsOf(prisma, { userId: req.user.id, businessProfileId, period: req.query.period });
     res.json({ success: true, records });
 }));
 
@@ -264,16 +262,7 @@ router.get('/employees/my-earnings', wrap(async (req, res) => {
     const svc = getServices(req);
     const ewaHistory = await svc.ewaService.getEwaHistory(employee.id, employee.businessProfileId);
     const ewaEligible = await svc.ewaService.checkEligibility(employee.id, employee.businessProfileId);
-    const accrued = parseFloat(employee.accruedWages);
-    const withdrawn = parseFloat(employee.withdrawnEarly);
-    res.json({
-        success: true,
-        ewaHistory,
-        ewaEligible,
-        ewaAvailable: Math.max(0, accrued * 0.30 - withdrawn),
-        accruedWages: accrued,
-        withdrawnEarly: withdrawn,
-    });
+    res.json({ success: true, ewaHistory, ewaEligible, ...(await cediPay.earningsOf(prisma, employee)) });
 }));
 
 // POST /api/business-os/employees/my-ewa-request — request EWA withdrawal
@@ -837,7 +826,7 @@ router.get('/payroll', requirePermission('payroll.view'), wrap(async (req, res) 
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const records = await svc.payrollService.getPayrollRecords(bpId, req.query);
-    res.json({ success: true, records });
+    res.json({ success: true, records: await cediPay.payrollRows(svc.prisma, records) });
 }));
 
 router.post('/payroll/process', requirePermission('payroll.process'), wrap(async (req, res) => {
@@ -846,10 +835,11 @@ router.post('/payroll/process', requirePermission('payroll.process'), wrap(async
     const { period, employeeId } = req.body;
     if (employeeId) {
         const result = await svc.payrollService.processEmployeePayroll({ businessProfileId: bpId, employeeId, period });
-        res.json({ success: true, result });
+        res.json({ success: true, result: (await cediPay.payrollRows(svc.prisma, [result]))[0] });
     } else {
         const results = await svc.payrollService.processAllPayroll(bpId, period);
-        res.json({ success: true, results });
+        const rows = new Map((await cediPay.payrollRows(svc.prisma, results.flatMap((r) => r.payroll || []))).map((row) => [row.id, row]));
+        res.json({ success: true, results: results.map((r) => (r.payroll ? { ...r, payroll: rows.get(r.payroll.id) } : r)) });
     }
     const { logBusinessAudit } = require('../utils/businessAudit');
     await logBusinessAudit(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'PAYROLL_PROCESSED', targetType: 'Payroll', targetId: null, metadata: { period }, ipAddress: req.ip });
@@ -5630,7 +5620,7 @@ const EXPORT_EMPLOYEE_BASE = [
     'totalShifts', 'totalHours', 'lateCount', 'noShowCount', 'rating', 'ratingCount', 'createdAt',
 ];
 const EXPORT_EMPLOYEE_PAY = [
-    'payrollType', 'salaryAmount', 'hourlyRate', 'paymentPreference', 'accruedWages', 'withdrawnEarly', 'ewaEligible',
+    'payrollType', 'salaryAmountGhs', 'hourlyRateGhs', 'salaryAmount', 'hourlyRate', 'paymentPreference', 'accruedWages', 'withdrawnEarly', 'ewaEligible',
 ];
 const EXPORT_PAY_RIGHTS = ['payroll.view', 'payroll.process'];
 function exportEmployeeSelect(permissions) {

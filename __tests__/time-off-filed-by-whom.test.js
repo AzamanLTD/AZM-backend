@@ -49,7 +49,10 @@ function app() {
                 return byId[where.id] || null;
             }),
         },
-        timeOffRequest: { create: jest.fn(async ({ data }) => { created.push(data); return { id: `to-${created.length}`, ...data }; }) },
+        // Filing holds the person's schedule and looks for days already asked for.
+        $queryRawUnsafe: jest.fn(async () => [{ locked: 1 }]),
+        $transaction: jest.fn(async (work) => work(prisma)),
+        timeOffRequest: { findFirst: jest.fn(async () => null), create: jest.fn(async ({ data }) => { created.push(data); return { id: `to-${created.length}`, ...data }; }) },
     };
     const a = express();
     a.set('prisma', prisma);
@@ -60,7 +63,8 @@ function app() {
 
 const token = (id) => `Bearer ${jwt.sign({ id, tokenVersion: 0 }, process.env.JWT_SECRET)}`;
 const file = (a, id, body) => request(a).post('/api/business-os/time-off').set('Authorization', token(id))
-    .send({ type: 'ANNUAL', startDate: '2026-12-20', endDate: '2026-12-24', reason: 'Christmas', ...body });
+    // VACATION, a kind the database has: an unknown one is refused by name now.
+    .send({ type: 'VACATION', startDate: '2026-12-20', endDate: '2026-12-24', reason: 'Christmas', ...body });
 
 describe('POST /api/business-os/time-off', () => {
     test('a member of staff cannot file leave for a colleague', async () => {

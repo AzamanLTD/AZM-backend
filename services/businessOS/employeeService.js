@@ -14,6 +14,7 @@ const { PrismaClient, Prisma } = require('@prisma/client');
 const { EwaService } = require('./ewaService');
 const { withoutHiddenGiver } = require('./employeeFeedbackService');
 const { findActiveEmployment } = require('../businessSelection');
+const { earningsOf, payrollRows } = require('./cediPay');
 const { EMPLOYEE_ROLE_TEMPLATES, normalizePermissions, ASSIGNABLE_EMPLOYEE_ROLES, ALL_PERMISSION_KEYS } = require('../../config/permissionTemplates');
 const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT, employeeOmit, holdsPayRight, answerOmit } = require('./employeeFields');
 
@@ -44,12 +45,15 @@ const EMPLOYEE_UPDATE_FORBIDDEN_FIELDS = ['role', 'permissions', 'status', 'term
 // a role change reseeds the permission set, which is an authority-bearing
 // mutation. It lives on the dedicated role authority (updateRole) behind
 // employees.permissions, with its own delegation ceiling.
-const EMPLOYEE_UPDATE_ALLOWED_FIELDS = ['title', 'department', 'payrollType', 'salaryAmount', 'hourlyRate', 'paymentPreference', 'emergencyContact', 'notes', 'ewaEligible'];
+const EMPLOYEE_UPDATE_ALLOWED_FIELDS = ['title', 'department', 'payrollType', 'salaryAmount', 'hourlyRate', 'salaryAmountGhs', 'hourlyRateGhs', 'paymentPreference', 'emergencyContact', 'notes', 'ewaEligible'];
 // Pay fields decide how much of the owner's money an employee earns and can
 // draw early (EWA). Changing them needs the payroll right (payroll.process),
 // and nobody but the owner changes their own: a manager holding
 // employees.update could otherwise raise their own rate and draw it.
-const EMPLOYEE_PAY_FIELDS = ['payrollType', 'salaryAmount', 'hourlyRate', 'ewaEligible'];
+const EMPLOYEE_PAY_FIELDS = ['payrollType', 'salaryAmount', 'hourlyRate', 'salaryAmountGhs', 'hourlyRateGhs', 'ewaEligible'];
+// Each older USDC column with the cedi column that decides when it is filled.
+const PAY_IN_CEDIS = [['salaryAmount', 'salaryAmountGhs'], ['hourlyRate', 'hourlyRateGhs']];
+const PAY_AMOUNTS = PAY_IN_CEDIS.flat();
 const PAY_AUTHORITY = 'payroll.process';
 
 // r26/P0-B (follow-up review) — ROLE CHANGES ARE AUTHORITY-BEARING. Changing
@@ -149,7 +153,7 @@ class EmployeeService {
         }
     }
 
-    async addEmployee({ businessProfileId, userId, azmId, role = 'STAFF', title, department, payrollType = 'SALARY', salaryAmount, hourlyRate, paymentPreference = 'AZAMAN_BALANCE', permissions, emergencyContact, notes }, { actor } = {}) {
+    async addEmployee({ businessProfileId, userId, azmId, role = 'STAFF', title, department, payrollType = 'SALARY', salaryAmount, hourlyRate, salaryAmountGhs, hourlyRateGhs, paymentPreference = 'AZAMAN_BALANCE', permissions, emergencyContact, notes }, { actor } = {}) {
         // r26/P0-2: an employee row may never carry OWNER (fail closed).
         assertAssignableRole(role);
         // r26/P0-A (follow-up review) — CREATION DELEGATION CEILING.
@@ -178,7 +182,7 @@ class EmployeeService {
         // the payroll right could hire someone at any rate. Leaving pay
         // unset (no amount, the default SALARY type) needs no payroll right.
         const given = (v) => v !== undefined && v !== null && v !== '' && Number(v) !== 0;
-        const setsPay = given(salaryAmount) || given(hourlyRate) || (payrollType !== undefined && payrollType !== 'SALARY');
+        const setsPay = [salaryAmount, hourlyRate, salaryAmountGhs, hourlyRateGhs].some(given) || (payrollType !== undefined && payrollType !== 'SALARY');
         const creatorPerms = Array.isArray(actor.permissions) ? actor.permissions : [];
         if (setsPay && !creatorPerms.includes('*') && !normalizePermissions(creatorPerms).includes(PAY_AUTHORITY)) {
             throw Object.assign(new Error('Setting pay needs the payroll permission (Process payroll). Add the employee without pay, or ask someone who holds it.'),
@@ -248,6 +252,9 @@ class EmployeeService {
         // Over-precision and negative pay inputs are rejected explicitly.
         const salaryDecimal = salaryAmount ? this._parsePayField(salaryAmount, 'salaryAmount') : null;
         const hourlyDecimal = hourlyRate ? this._parsePayField(hourlyRate, 'hourlyRate') : null;
+        const inCedis = Object.fromEntries(Object.entries({ salaryAmountGhs, hourlyRateGhs })
+            .filter(([, value]) => value !== undefined && value !== null)
+            .map(([field, value]) => [field, this._parsePayField(value, field)]));
 
         const employee = await this.prisma.businessEmployee.create({
             data: {
@@ -259,6 +266,7 @@ class EmployeeService {
                 payrollType,
                 salaryAmount: salaryDecimal,
                 hourlyRate: hourlyDecimal,
+                ...inCedis,
                 paymentPreference,
                 permissions: finalPermissions,
                 emergencyContact,
@@ -280,7 +288,7 @@ class EmployeeService {
     // records go only to payroll staff (employeeFields.js).
     async getEmployee(employeeId, businessProfileId, { viewerPermissions = [] } = {}) {
         if (!businessProfileId) throw new Error('Business context required.');
-        return this.prisma.businessEmployee.findFirst({
+        const employee = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
             omit: employeeOmit(viewerPermissions),
             include: {
@@ -291,6 +299,8 @@ class EmployeeService {
                     : {}),
             },
         });
+        if (!employee?.payrollRecords?.length) return employee;
+        return { ...employee, payrollRecords: await payrollRows(this.prisma, employee.payrollRecords) };
     }
 
     // ── Get Employee by Business + User ────────────────────────────────────
@@ -345,7 +355,7 @@ class EmployeeService {
         const data = {};
         for (const key of EMPLOYEE_UPDATE_ALLOWED_FIELDS) {
             if (key in updates) {
-                if (key === 'salaryAmount' || key === 'hourlyRate') {
+                if (PAY_AMOUNTS.includes(key)) {
                     data[key] = updates[key] !== null
                         ? this._parsePayField(updates[key], key)
                         : null;
@@ -357,7 +367,10 @@ class EmployeeService {
 
         const existing = await this.prisma.businessEmployee.findFirst({
             where: { id: employeeId, businessProfileId },
-            select: { id: true, userId: true, permissions: true, payrollType: true, salaryAmount: true, hourlyRate: true, ewaEligible: true },
+            select: {
+                id: true, userId: true, permissions: true, ewaEligible: true,
+                payrollType: true, salaryAmount: true, hourlyRate: true, salaryAmountGhs: true, hourlyRateGhs: true,
+            },
         });
         if (!existing) throw new Error('Employee not found.');
         // A pay field sent with the value it already has is not a change: a
@@ -382,9 +395,24 @@ class EmployeeService {
             return a === b;
         };
         if (mayReadPay) {
+            for (const [usdc, ghs] of PAY_IN_CEDIS) {
+                if (existing[ghs] == null) continue;
+                if (ghs in data) {
+                    // The same cedis again, whatever the rate did since.
+                    if (samePay(data[ghs], existing[ghs])) { delete data[usdc]; delete data[ghs]; }
+                } else if (usdc in data && existing[usdc] == null && (data[usdc] == null || data[usdc].isZero())) {
+                    // An older page sends 0 for a USDC figure there never was.
+                    delete data[usdc];
+                }
+            }
             for (const key of EMPLOYEE_PAY_FIELDS) {
                 if (key in data && samePay(data[key], existing[key])) delete data[key];
             }
+        }
+        // Pay changed in USDC alone (an older page): the cedis agreed before no
+        // longer say what this person earns.
+        for (const [usdc, ghs] of PAY_IN_CEDIS) {
+            if (usdc in data && !(ghs in data) && existing[ghs] != null) data[ghs] = null;
         }
         // Editing someone else: only within your own rights. Your own record
         // you may edit (pay excepted, below).
@@ -853,11 +881,19 @@ class EmployeeService {
             },
         });
 
-        // Calculate salary countdown
-        const salaryInfo = this._calculateSalaryCountdown(employee);
-
-        // EWA available
-        const ewaAvailable = parseFloat(employee.accruedWages) * 0.30 - parseFloat(employee.withdrawnEarly);
+        // Salary countdown and what may be drawn early. Pay agreed in cedis is
+        // counted in cedis (currency GHS); older pay is as it was (null).
+        const earnings = await earningsOf(this.prisma, employee);
+        const salaryInfo = {
+            ...(earnings.currency === 'GHS'
+                ? this._calculateSalaryCountdown({
+                    ...employee, salaryAmount: employee.salaryAmountGhs, hourlyRate: employee.hourlyRateGhs,
+                    accruedWages: earnings.accruedWages, withdrawnEarly: earnings.withdrawnEarly,
+                })
+                : this._calculateSalaryCountdown(employee)),
+            currency: earnings.currency,
+            pay: earnings.pay,
+        };
 
         // Recent feedback
         const recentFeedback = await this.prisma.employeeFeedback.findMany({
@@ -884,7 +920,7 @@ class EmployeeService {
                 startTime: upcomingTeam.startTime,
             } : null,
             salaryInfo,
-            ewaAvailable: Math.max(0, ewaAvailable),
+            ewaAvailable: earnings.ewaAvailable,
             recentFeedback: recentFeedback.map(withoutHiddenGiver),
         };
     }
@@ -894,7 +930,9 @@ class EmployeeService {
         const now = new Date();
         const accrued = parseFloat(employee.accruedWages);
         const withdrawn = parseFloat(employee.withdrawnEarly);
-        const netAccrued = accrued - withdrawn;
+        // Not known when part was taken early in USDC and the pay is in cedis.
+        const netAccrued = employee.withdrawnEarly === null ? null : accrued - withdrawn;
+        const cents = (value) => (value === null ? null : Math.round(value * 100) / 100);
 
         if (employee.payrollType === 'SALARY' && employee.salaryAmount) {
             // Monthly salary — countdown to end of month
@@ -910,7 +948,7 @@ class EmployeeService {
                 type: 'SALARY',
                 monthlySalary,
                 expectedAccrued: Math.round(expectedAccrued * 100) / 100,
-                netAccrued: Math.round(netAccrued * 100) / 100,
+                netAccrued: cents(netAccrued),
                 daysUntilPayday,
                 payday: endOfMonth,
             };
@@ -919,7 +957,7 @@ class EmployeeService {
                 type: 'HOURLY',
                 hourlyRate: parseFloat(employee.hourlyRate),
                 totalHours: parseFloat(employee.totalHours),
-                netAccrued: Math.round(netAccrued * 100) / 100,
+                netAccrued: cents(netAccrued),
             };
         }
 

@@ -9,6 +9,7 @@ const crypto = require('crypto');
 const { audit } = require('../../utils/audit');
 const { nameOf, NAME_SELECT } = require('./employeeFields');
 const { getBusinessRequestContext } = require('../../src/lib/businessRequestContext');
+const { earned } = require('./cediPay');
 const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT } = require('./employeeFields');
 
 const SERIALIZABLE_RETRY_LIMIT = 3;
@@ -87,7 +88,9 @@ async function finishShift(tx, shift, { employee, businessProfileId, at }) {
             ...(accrued > 0 ? { accruedWages: { increment: accrued } } : {}),
         },
     });
-    return { actualMinutes, workedHours, accrued };
+    // What the person is told: in cedis when their pay is agreed in cedis.
+    const cedis = earned(employee, [{ actualMinutes, breakMinutes: shift.breakMinutes }]);
+    return { actualMinutes, workedHours, accrued: cedis === null ? accrued : Number(cedis), currency: cedis === null ? null : 'GHS' };
 }
 
 // One clock-in request, one row: the shift's id is made from the person's
@@ -473,7 +476,7 @@ class ShiftService {
                 });
             }
             const updated = await tx.shift.findUnique({ where: { id: shiftId } });
-            return { shift: updated, workedHours: done.workedHours, accruedThisShift: done.accrued };
+            return { shift: updated, workedHours: done.workedHours, accruedThisShift: done.accrued, currency: done.currency };
         });
     }
 

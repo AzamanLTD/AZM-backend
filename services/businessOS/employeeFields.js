@@ -30,7 +30,7 @@ const nameOf = (user) => user?.displayName?.trim() || user?.username || 'Somebod
 
 // Pay columns: sent only to holders of a payroll right (the export's rule).
 const EMPLOYEE_PAY_FIELDS = [
-    'payrollType', 'salaryAmount', 'hourlyRate', 'paymentPreference', 'accruedWages', 'withdrawnEarly', 'ewaEligible',
+    'payrollType', 'salaryAmount', 'hourlyRate', 'salaryAmountGhs', 'hourlyRateGhs', 'paymentPreference', 'accruedWages', 'withdrawnEarly', 'ewaEligible',
 ];
 const PAY_RIGHTS = ['payroll.view', 'payroll.process'];
 

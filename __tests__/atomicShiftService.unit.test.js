@@ -18,6 +18,7 @@ const openSwap = {
 const withContext = (fn, overrides = {}) => runWithBusinessRequestContext({ ...context, ...overrides }, fn);
 
 describe('ShiftService atomic state transitions', () => {
+    // Six minutes: the phone now counts as the tablet does, late after five.
     test('clock-in accepts only SCHEDULED and increments lateness once', async () => {
         const tx = {
             shift: {
@@ -30,7 +31,7 @@ describe('ShiftService atomic state transitions', () => {
             shift: {
                 findFirst: jest.fn().mockResolvedValue({
                     id: 'shift-1', businessProfileId: 'biz-1', status: 'SCHEDULED',
-                    startTime: new Date(Date.now() - 60_000), employeeId: 'emp-1',
+                    startTime: new Date(Date.now() - 6 * 60_000), employeeId: 'emp-1',
                     employee: { userId: 101 },
                 }),
             },

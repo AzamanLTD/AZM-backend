@@ -55,11 +55,17 @@ describe('time off is answered only at the business it was asked at', () => {
         expect(db.timeOffRequest.updateMany).toHaveBeenCalledTimes(1);
     });
 
+    // The routes answer through workRequests.answerTimeOff now; the business
+    // still comes from the right that was checked (people.actOf), never a body.
     test('both routes say which business the right was checked at', () => {
-        const text = fs.readFileSync(path.join(root, 'routes/businessOSRoutes.js'), 'utf8');
-        for (const act of ['approveTimeOff', 'rejectTimeOff']) {
-            expect(text).toMatch(new RegExp(`${act}\\([^;]*await getBusinessProfileId\\(req\\)\\)`));
+        const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
+        for (const approve of [true, false]) {
+            expect(read('routes/businessOSRoutes.js')).toMatch(new RegExp(`answerTimeOff\\(req\\.app, people\\.actOf\\(req\\), req\\.params\\.id, \\{ approve: ${approve}`));
         }
+        for (const act of ['approveTimeOff', 'rejectTimeOff']) {
+            expect(read('services/businessOS/workRequests.js')).toMatch(new RegExp(`${act}\\([^;]*act\\.businessProfileId\\)`));
+        }
+        expect(read('services/businessOS/people.js')).toMatch(/businessProfileId: req\.businessProfileId,/);
     });
 });
 

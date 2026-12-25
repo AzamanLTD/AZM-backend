@@ -232,13 +232,13 @@ const SECTIONS = Object.freeze([
     list('businessGroupsYouOwn', 'BusinessGroup', mine('ownerUserId'), 'name createdAt'),
     list('businessAccess', 'BusinessCollaborator', mine('userId'), 'status createdAt approvedAt expiresAt revokedAt'),
     list('jobs', 'BusinessEmployee', mine('userId'),
-        `title department role status payrollType salaryAmount hourlyRate paymentPreference totalShifts totalHours lateCount noShowCount
+        `title department role status payrollType salaryAmountGhs hourlyRateGhs salaryAmount hourlyRate paymentPreference totalShifts totalHours lateCount noShowCount
          hireDate terminationDate createdAt`, { with: { businessProfile: BUSINESS } }),
     list('shifts', 'Shift', mine('userId'), 'shiftDate startTime endTime breakMinutes status clockInTime clockOutTime actualMinutes isLate lateMinutes shiftLabel', { with: { businessProfile: BUSINESS } }),
     list('shiftSwapsYouAskedFor', 'ShiftSwap', mine('requestingUserId'), 'status reason requestedAt respondedAt'),
     list('timeOff', 'TimeOffRequest', mine('userId'), 'type status startDate endDate reason managerNote isEmergency createdAt'),
     list('pay', 'PayrollRecord', mine('userId'),
-        `period payrollType grossAmount netAmount baseAmount overtimeAmount bonusAmount tipsAmount deductionAmount ewaDeduction taxAmount
+        `period payrollType grossAmountGhs netAmountGhs baseAmountGhs overtimeAmountGhs grossAmount netAmount baseAmount overtimeAmount bonusAmount tipsAmount deductionAmount ewaDeduction taxAmount
          totalHours overtimeHours status paidAt createdAt`, { with: { businessProfile: BUSINESS } }),
     list('workFeedbackYouGave', 'EmployeeFeedback', mine('givenByUserId'), 'rating tags comment isAnonymous createdAt'),
     list('roomTasks', 'HotelHousekeepingTask', mine('userId'), 'taskType status assignedAt startedAt completedAt'),
