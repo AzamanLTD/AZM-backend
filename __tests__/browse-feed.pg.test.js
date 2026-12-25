@@ -51,7 +51,7 @@ run('the feed (real PostgreSQL)', () => {
     async function shop({ category = 'RETAIL', city = null, days = 200, ...data } = {}) {
         const owner = await person();
         const profile = await db.businessProfile.create({
-            data: { userId: owner.id, businessName: `${MARK} ${next()}`, bizId: `BIZ-F${next()}`.slice(0, 20), category, createdAt: new Date(Date.now() - days * DAY), ...data },
+            data: { userId: owner.id, businessName: `${MARK} ${next()}`, bizId: `BIZ-F${String(next()).slice(-15)}`, category, createdAt: new Date(Date.now() - days * DAY), ...data },
         });
         if (city) await db.businessLocation.create({ data: { businessProfileId: profile.id, label: 'Main', address: 'x', city, isPrimary: true } });
         return profile;
