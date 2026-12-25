@@ -7,6 +7,7 @@ const { storyMediaType, uploadedStoryFile } = require('./storyMedia');
 const { addTeamBadges } = require('./teamBadgeService');
 const { StoryError, storyIdOf } = require('./storyError');
 const { offersForStories, offerFields, offerRows } = require('./marketplace/storyItems');
+const { withPlace } = require('./storyDailyLimit');
 
 const MAX_VIEWERS = 200;
 
@@ -26,7 +27,7 @@ class StoryService {
     }
  
     async create({ authorId, mediaUrl, mediaType, thumbnailUrl, caption, linkedBizId, durationSeconds, offers }) {
-        const story = await this.prisma.story.create({
+        const write = (db) => db.story.create({
             data: {
                 userId: authorId, mediaUrl, 
                 // Removed mediaType from schema, keeping it simple as we omitted it in Prisma
@@ -37,6 +38,8 @@ class StoryService {
             },
             include: { user: { select: { id: true, username: true, profilePictureUrl: true } } },
         });
+        // A shop sells from only so many stories a day.
+        const story = offers ? await withPlace(this.prisma, linkedBizId, write) : await write(this.prisma);
  
         // Real-time fanout: notify friends so their story rail updates live.
         // A business's story is public; a personal one is hidden in a block and
@@ -314,6 +317,11 @@ class StoryService {
         } catch (err) {
             logger.error({ err }, '[storyService] story_deleted was not announced');
         }
+    }
+
+    /** Removes a file that was uploaded for a story that was then refused. */
+    async discardUpload(mediaUrl) {
+        await this._deleteStoryFile({ id: null, mediaUrl });
     }
 
     // The uploaded file goes too, unless something else still shows it or a

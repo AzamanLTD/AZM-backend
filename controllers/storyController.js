@@ -5,6 +5,7 @@ const { BUSINESS_HEADER } = require('../services/businessSelection');
 const { storyMediaFrom } = require('../services/storyMedia');
 const { StoryError } = require('../services/storyError');
 const { MAX_ITEMS, parseOffers, checkOffers, withOffers } = require('../services/marketplace/storyItems');
+const { sellingToday, requireRoom } = require('../services/storyDailyLimit');
 const { isCannotContact, refuse } = require('../services/userBlockService');
 
 // Publishing a story in a business's name is publishing its marketing.
@@ -12,10 +13,22 @@ const STORY_WORK = ['marketing.publish'];
 
 const prismaOf = (req) => req.prisma || req.app.get('prisma');
 
+// What a business may still post today, or null when it cannot be read: the
+// count is information here, and posting asks again.
+const todayOf = async (req, businessProfileId) => {
+    try {
+        return await sellingToday(prismaOf(req), businessProfileId);
+    } catch (err) {
+        logger.error({ err }, '[storyController] the stories left today could not be read');
+        return null;
+    }
+};
+
 // The story is stored: what it sells is added when it can be read.
 const answerPosted = async (req, res, story) => {
     const [posted] = await withOffers(prismaOf(req), [story]);
-    return res.status(201).json({ success: true, story: posted });
+    const today = posted.offers?.length ? { today: await todayOf(req, story.businessProfileId) } : {};
+    return res.status(201).json({ success: true, story: posted, ...today });
 };
 
 // May the caller publish for exactly this business? Its owner may, and so may
@@ -35,6 +48,7 @@ const mayPublishFor = async (req, businessProfileId) => {
 
 exports.createStory = async (req, res) => {
     const storyService = req.app.get('storyService');
+    let uploaded = null;
     try {
         // Share a public marketplace product to the author's own story: no
         // media upload, the product's public photo becomes the story media.
@@ -68,6 +82,7 @@ exports.createStory = async (req, res) => {
             throw new StoryError(400, 'OFFERS_NEED_A_BUSINESS', 'Only a business can sell from a story.');
         }
         const chosen = offers && await checkOffers(prismaOf(req), linkedBizId, offers, { picture: req.body.picture });
+        if (offers) await requireRoom(prismaOf(req), linkedBizId);
         if (!req.file) {
             if (!chosen.picture) {
                 throw new StoryError(400, 'OFFER_HAS_NO_PICTURE', 'What you chose has no picture. Add a photo to the story.');
@@ -86,6 +101,7 @@ exports.createStory = async (req, res) => {
         // Use cloudinaryService directly instead of app.get('_uploadChatMediaUrl')
         const uploadResult = await uploadToCloudinary(media, 'stories');
         const mediaUrl = uploadResult.url;
+        uploaded = mediaUrl;
 
         const story = await storyService.create({
             authorId: req.user.id, mediaUrl, mediaType,
@@ -94,7 +110,11 @@ exports.createStory = async (req, res) => {
         });
         await answerPosted(req, res, story);
     } catch (err) {
-        if (err instanceof StoryError) return answerError(res, err);
+        if (err instanceof StoryError) {
+            // Another phone took the last place while this photo was sent.
+            if (uploaded) void storyService.discardUpload(uploaded);
+            return answerError(res, err);
+        }
         logger.error({ err: err }, '[createStory]');
         res.status(500).json({ success: false, message: 'Could not confirm story publication.' });
     }
@@ -102,8 +122,22 @@ exports.createStory = async (req, res) => {
  
 // Can a shop put its items on a story here? An app or portal asks before it
 // offers that: a server without this route would post the photo and drop the
-// items without a word.
-exports.getSelling = (_req, res) => res.json({ success: true, maxItems: MAX_ITEMS });
+// items without a word. With ?businessProfileId= it also answers `today`, how
+// many such stories that business has left: { limit, used, left, opensAt }, or
+// null when that is unknown.
+exports.getSelling = async (req, res) => {
+    const businessProfileId = req.query.businessProfileId;
+    if (businessProfileId === undefined) return res.json({ success: true, maxItems: MAX_ITEMS });
+    try {
+        if (!(await mayPublishFor(req, businessProfileId))) {
+            return res.status(403).json({ success: false, message: 'You do not have permission to post stories for this business.' });
+        }
+        return res.json({ success: true, maxItems: MAX_ITEMS, today: await todayOf(req, businessProfileId) });
+    } catch (err) {
+        logger.error({ err }, '[getSelling]');
+        return res.status(500).json({ success: false, message: 'We could not load what you can post today. Try again.' });
+    }
+};
 
 exports.getFeed = async (req, res) => {
     const storyService = req.app.get('storyService');
@@ -134,7 +168,9 @@ exports.boostStory = async (req, res) => {
 // database text goes out.
 const answerError = (res, err, where, message) => {
     if (err instanceof StoryError) {
-        return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        return res.status(err.status).json({
+            success: false, code: err.code, message: err.message, ...(err.today ? { today: err.today } : {}),
+        });
     }
     logger.error({ err }, `[${where}]`);
     return res.status(500).json({ success: false, message });

@@ -9,7 +9,8 @@
 // behind each number.
 //
 // All windows are whole MINUTES internally. The few counts that go with a window
-// (COUNTS: how many unpaid seats one person may keep) are stored in the same
+// (COUNTS: how many unpaid seats one person may keep), and one that goes with
+// none (how many stories a shop may sell from in a day), are stored in the same
 // table and column, are resolved, clamped and written the same way, and are
 // described with unit 'count'.
 // =============================================================================
@@ -49,6 +50,11 @@ const COUNTS = Object.freeze({
     // Trips one passenger may keep unpaid seats on at the same time, across all
     // operators: a platform rule, so no business override.
     'ride.reserveOpenTrips':        Object.freeze({ default: 3, min: 1, max: 10, platformOnly: true }),
+    // Stories that sell something, one business in one day (storyDailyLimit).
+    // Five to start with: morning, midday and evening and two to spare. A
+    // follower sees each of them on the whole screen, so more than that and
+    // their stories belong to one shop instead of to their friends.
+    'story.productsPerDay':         Object.freeze({ default: 5, min: 1, max: 50 }),
 });
 const SETTINGS = Object.freeze({ ...WINDOWS, ...COUNTS });
 

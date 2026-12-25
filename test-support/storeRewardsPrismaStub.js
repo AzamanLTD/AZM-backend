@@ -232,6 +232,15 @@ function createStore(seed = {}) {
                 list().push(row);
                 return { ...row };
             },
+            createMany: async ({ data, skipDuplicates }) => {
+                let count = 0;
+                for (const row of data) {
+                    try { await delegate(table).create({ data: row }); count += 1; } catch (err) {
+                        if (!skipDuplicates || err.code !== 'P2002') throw err;
+                    }
+                }
+                return { count };
+            },
             update: async ({ where, data }) => {
                 checkColumns(table, Object.keys(data), 'update');
                 const row = find({ where })[0];

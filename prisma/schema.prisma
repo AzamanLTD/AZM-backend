@@ -3261,6 +3261,7 @@ model BusinessProfile {
   updatedAt DateTime @updatedAt
 
   stories                    Story[]
+  storySellingDays           StorySellingDay[]
   storyAnalytics             StoryAnalytics[]
   loyaltyPrograms            LoyaltyProgram[]
   transitTrips               TransitTrip[]
@@ -5833,6 +5834,19 @@ model StoryOffer {
   @@index([productId])
   @@index([roomId])
   @@index([tripId])
+}
+
+// How many stories that sell something a business has posted on one day in Accra
+// (services/storyDailyLimit.js). Kept apart from the stories: a deleted or
+// expired one still counts for its day.
+model StorySellingDay {
+  businessProfileId String
+  day               DateTime @db.Date
+  posted            Int      @default(0)
+
+  business BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+
+  @@id([businessProfileId, day])
 }
 
 model StoryView {
