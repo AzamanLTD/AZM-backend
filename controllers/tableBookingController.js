@@ -81,8 +81,9 @@ exports.leaveWaitlist = handle('leaveWaitlist', async (req, res, prisma) => {
 // ── Business ───────────────────────────────────────────────────────────────
 exports.forDay = handle('forDay', async (req, res, prisma) => {
     const date = typeof req.query.date === 'string' && req.query.date ? req.query.date : new Date().toISOString().slice(0, 10);
-    const rows = await bookings.listForDay(prisma, { businessProfileId: req.businessProfileId, date, locationId: text(req.query.locationId) });
-    res.json({ success: true, date, bookings: rows });
+    const where = { businessProfileId: req.businessProfileId, locationId: text(req.query.locationId) };
+    const [rows, toConfirm] = await Promise.all([bookings.listForDay(prisma, { ...where, date }), bookings.daysToConfirm(prisma, where)]);
+    res.json({ success: true, date, bookings: rows, toConfirm });
 });
 
 exports.bookForGuest = handle('bookForGuest', async (req, res, prisma) => {

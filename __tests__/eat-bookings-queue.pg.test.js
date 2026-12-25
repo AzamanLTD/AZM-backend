@@ -97,6 +97,23 @@ run('bookings and the queue (real PostgreSQL)', () => {
             expect(await list(`?date=${dayFrom(5)}&locationId=${r.tema.id}`)).toEqual([tema.id]);
             expect(await list(`?date=${dayFrom(5)}&locationId=${r.osu.id}`)).toEqual([osu.id]);
         });
+
+        test('every answer names the coming days that wait for a yes; what staff wrote down does not wait', async () => {
+            const r = await open();
+            const guests = await Promise.all(['a', 'b', 'c'].map((n) => eat.user(n)));
+            const first = (await book(r, guests[0], `${dayFrom(2)}T12:00:00.000Z`)).body.booking;
+            await book(r, guests[1], `${dayFrom(4)}T12:00:00.000Z`);
+            await book(r, guests[2], `${dayFrom(4)}T18:00:00.000Z`);
+            const phone = await eat.post(r.owner, '/dine-in/bookings/business', { startsAt: `${dayFrom(2)}T15:00:00.000Z`, partySize: 2, guestName: 'Ama' });
+            expect(phone.body.booking.confirmedAt).toBeTruthy();
+            const waiting = async (query = '') => (await eat.get(r.owner, `/dine-in/bookings/business${query}`)).body.toConfirm;
+            expect(await waiting()).toEqual([{ date: dayFrom(2), count: 1 }, { date: dayFrom(4), count: 2 }]);
+            expect(await waiting(`?locationId=${r.tema.id}`)).toEqual([]);
+            await eat.post(r.owner, `/dine-in/bookings/business/${first.id}/confirm`, {});
+            expect(await waiting()).toEqual([{ date: dayFrom(4), count: 2 }]);
+            const other = await eat.restaurant();
+            expect((await eat.get(other.owner, '/dine-in/bookings/business')).body.toConfirm).toEqual([]);
+        });
     });
 
     describe('the waiting list', () => {
