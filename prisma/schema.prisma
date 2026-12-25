@@ -407,6 +407,7 @@ enum BizNotifType {
   DINE_IN_TAB_PAID
   DINE_IN_BILL_REQUESTED // a customer at an open tab asked for the bill
   PAYMENT_TO_CHECK // a customer paid outside Azaman and waits for the business's answer
+  BUSINESS_UPDATE // something waits for the business; metadata.opens says what (services/tellBusiness.js)
   PENALTY_CHARGED
   PENALTY_REFUNDED
   TRUST_LEVEL_CHANGED
@@ -6557,6 +6558,10 @@ model BusinessEmployee {
   payrollType       PayrollType               @default(SALARY)
   salaryAmount      Decimal?                  @db.Decimal(20, 8) // monthly salary in USDC
   hourlyRate        Decimal?                  @db.Decimal(20, 8) // hourly rate in USDC
+  // What was agreed, in cedis, exactly as typed. It decides; the two USDC
+  // columns above are kept for older rows and readers. NULL: agreed before this.
+  salaryAmountGhs   Decimal?                  @db.Decimal(20, 2)
+  hourlyRateGhs     Decimal?                  @db.Decimal(20, 2)
   paymentPreference EmployeePaymentPreference @default(AZAMAN_BALANCE)
 
   // Smart Route for payroll — employee sets their own routing
