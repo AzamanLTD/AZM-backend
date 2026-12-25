@@ -10,7 +10,8 @@ const roomAvailability = require('../hotelRoomAvailability');
 const hotelRooms = require('../hotelRooms');
 const hotelRates = require('../hotelRates');
 const { startOfUtcDay, addUtcDays, findNightlyRates, nightlyGhsTotal } = require('../hotelPricingService');
-const { withGuest, otherDatesOf, nightsBetween, ghs2 } = require('../reservationView');
+const { dayPriceOf } = require('../hotelDayStay');
+const { withGuest, otherDatesOf, nightsBetween, stayKind, guestTimes, timeWords, ghs2 } = require('../reservationView');
 
 // The housekeeping tasks that clean a room (and the inspection of a clean):
 // only these put a CLEANING room back on sale (_freeAfterTask).
@@ -139,15 +140,16 @@ class HotelOpsService {
         // A room is occupied on the date when a checked-in or confirmed stay
         // covers it; a pending request is shown but does not occupy it. When
         // several stays touch the date (one leaving, one arriving), the
-        // checked-in one is shown first, then a confirmed one.
+        // checked-in one is shown first, then a confirmed one, and of two
+        // alike the one for the day before the one for the night.
         const RANK = { CHECKED_IN: 0, CONFIRMED: 1, PENDING: 2 };
         const OCCUPYING = new Set(['CHECKED_IN', 'CONFIRMED']);
         return rooms.map((row) => {
             const room = hotelRooms.withBlocks(row);
-            const stays = reservations.filter((r) => r.serviceItemId === room.id).map(withGuest);
+            const stays = reservations.filter((r) => r.serviceItemId === room.id).map((r) => ({ ...withGuest(r), ...stayKind(r) }));
             const reservation = stays
                 .filter((r) => count === 1 || (r.startDatetime < nextDay && r.endDatetime > targetDate))
-                .sort((a, b) => RANK[a.status] - RANK[b.status])[0];
+                .sort((a, b) => RANK[a.status] - RANK[b.status] || Number(b.dayStay) - Number(a.dayStay))[0];
             const today = targetDate.toISOString().slice(0, 10);
             return {
                 ...room,
@@ -155,12 +157,11 @@ class HotelOpsService {
                 isOccupied: !!reservation && OCCUPYING.has(reservation.status),
                 guestName: reservation?.guest.name || null,
                 isClosed: room.blocks.some((b) => b.firstDay <= today && b.lastDay >= today),
-                ...(count > 1 ? {
-                    stays: stays.sort((a, b) => a.startDatetime - b.startDatetime).map((r) => ({
-                        id: r.id, reservationRef: r.reservationRef, status: r.status, guestName: r.guest.name,
-                        startDatetime: r.startDatetime, endDatetime: r.endDatetime,
-                    })),
-                } : {}),
+                // One day too: a room can have a day guest and a night guest.
+                stays: stays.sort((a, b) => a.startDatetime - b.startDatetime).map((r) => ({
+                    id: r.id, reservationRef: r.reservationRef, status: r.status, guestName: r.guest.name,
+                    startDatetime: r.startDatetime, endDatetime: r.endDatetime, kind: r.kind, from: r.from, until: r.until,
+                })),
             };
         });
     }
@@ -549,9 +550,16 @@ class HotelOpsService {
             })
             : [];
         const roomMap = Object.fromEntries(rooms.map(r => [r.id, r]));
+        const business = inHouse.length
+            ? await this.prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { businessMeta: true } })
+            : null;
+        const now = new Date();
         const enrich = (list) => list.map(r => ({
             ...withGuest(r),
+            ...stayKind(r),
             nights: nightsBetween(r.startDatetime, r.endDatetime),
+            // Still here after they should have left: a day guest the same day.
+            lateDeparture: r.status === 'CHECKED_IN' && now > lastMoment(r, business),
             otherDates: otherDatesOf(r),
             room: r.serviceItemId ? (roomMap[r.serviceItemId] || null) : null,
         }));
@@ -634,6 +642,19 @@ function checkoutDueOf(reservation) {
 }
 
 /**
+ * From when a guest still in the house is late to leave: past the end of a day
+ * stay, or past check-out time (or the late checkout they took) on the last
+ * day. A hotel that gave no check-out time has until that day is over.
+ */
+function lastMoment(reservation, business) {
+    if (reservation.dayStay) return new Date(reservation.endDatetime);
+    const due = new Date(checkoutDueOf(reservation));
+    if (due > startOfUtcDay(due)) return due;
+    const { checkOutTime } = guestTimes(reservation, business);
+    return checkOutTime ? new Date(`${due.toISOString().slice(0, 10)}T${checkOutTime}:00.000Z`) : addUtcDays(due, 1);
+}
+
+/**
  * Another room for a guest who has not arrived: only the booking changes. What
  * the rooms are doing today says nothing about the nights booked, so the new
  * room is checked for those nights and neither room is touched. The price the
@@ -642,9 +663,9 @@ function checkoutDueOf(reservation) {
 async function changeBookedRoom(tx, { reservation, targetRoom, businessProfileId, reason }) {
     const why = await roomAvailability.whyNotFree(tx, {
         room: targetRoom, businessProfileId, start: reservation.startDatetime, end: reservation.endDatetime,
-        guests: reservation.partySize, except: reservation.id,
+        dayStay: reservation.dayStay, guests: reservation.partySize, except: reservation.id,
     });
-    if (why) throw refusal(409, why, roomAvailability.REASON_WORDS[why]);
+    if (why) throw refusal(409, why, roomAvailability.reasonText(why, reservation));
     const moved = await tx.reservation.updateMany({
         where: { id: reservation.id, businessProfileId, serviceItemId: reservation.serviceItemId, status: reservation.status },
         data: {
@@ -664,8 +685,8 @@ async function changeBookedRoom(tx, { reservation, targetRoom, businessProfileId
 async function moveFigures(prisma, reservation) {
     if (reservation?.currency !== 'GHS' || reservation.amountGhs == null) return null;
     const room = await prisma.hotelRoom.findFirst({ where: { id: reservation.serviceItemId, businessProfileId: reservation.businessProfileId } });
-    const nights = room && await findNightlyRates(prisma, room, startOfUtcDay(reservation.startDatetime), startOfUtcDay(reservation.endDatetime));
-    const total = nightlyGhsTotal(nights);
+    const total = reservation.dayStay ? dayPriceOf(room)
+        : nightlyGhsTotal(room && await findNightlyRates(prisma, room, startOfUtcDay(reservation.startDatetime), startOfUtcDay(reservation.endDatetime)));
     return { agreedGhs: ghs2(reservation.amountGhs), newRoomGhs: total ? total.toFixed(2) : null };
 }
 
@@ -765,6 +786,9 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                     throw refusal(409, 'STAY_OVER', 'This stay is over, so its room cannot change.');
                 }
                 if (targetRoom.status !== 'AVAILABLE') throw refusal(409, 'ROOM_NOT_READY', 'New room is not available: it is not ready for a guest now.');
+                const forTheDay = reservation.dayStay ? null
+                    : await roomAvailability.dayStayToCome(tx, { businessProfileId, roomId: newRoomId, except: reservationId, now: new Date() });
+                if (forTheDay) throw refusal(409, 'BOOKED', `That room is let for the day until ${timeWords(forTheDay.endDatetime)}.`);
 
                 // 2. CAS the reservation move FIRST: it must still own
                 //    originRoomId. This statement is what the r31 capacity

@@ -43,6 +43,7 @@
 // =============================================================================
 
 const crypto = require('crypto');
+const { isHotel, kindOf } = require('./reservationView');
 
 const KEY_ENV = 'QR_CHECKIN_SIGNING_KEY';
 const MIN_KEY_BYTES = 32;
@@ -376,6 +377,7 @@ const searchByAzamanId = async (prisma, { azamanId, businessProfileId }) => {
     // by the guest's QR, or by an ID check where the business allows it).
     const reservations = rows.map(({ escrow, ...r }) => ({
         ...r,
+        ...kindOf(r, isHotel(profile)),
         paid: !!escrow && PAID_ESCROW_STATUSES.includes(escrow.status),
     }));
     const { stayCheckInPolicy } = require('./stayCheckInService');

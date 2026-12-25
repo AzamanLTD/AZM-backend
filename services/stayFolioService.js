@@ -99,6 +99,13 @@ function nightsOwed(reservation) {
     return owed.gt(0) ? owed : new Prisma.Decimal(0);
 }
 
+/** What the stay was sold as, on its bill: "2 nights" or "Day stay". */
+const soldAs = (reservation) => {
+    if (reservation.dayStay) return 'Day stay';
+    const nights = nightsOf(reservation);
+    return `${nights} ${nights === 1 ? 'night' : 'nights'}`;
+};
+
 const roomLabel = (room) => (room?.roomNumber ? `Room ${room.roomNumber}` : 'Your room');
 
 /**
@@ -138,7 +145,6 @@ async function ensureRoomBill(tx, { reservation, room, actorId = null }) {
         || Boolean(_obj(_obj(reservation.metadata).directPayment).at);
     const owed = nightsOwed(reservation);
     if (!paid && owed && owed.gt(0)) {
-        const nights = nightsOf(reservation);
         const deposit = D(reservation.depositGhs);
         let author = actorId;
         if (author == null) {
@@ -153,7 +159,7 @@ async function ensureRoomBill(tx, { reservation, room, actorId = null }) {
             data: {
                 dineInTabId: tab.id,
                 productId: null,
-                name: `${roomLabel(room)} · ${nights} ${nights === 1 ? 'night' : 'nights'}${deposit.gt(0) ? `, less the GH₵ ${money(deposit)} deposit` : ''}`.slice(0, 200),
+                name: `${roomLabel(room)} · ${soldAs(reservation)}${deposit.gt(0) ? `, less the GH₵ ${money(deposit)} deposit` : ''}`.slice(0, 200),
                 quantity: 1,
                 ...ghsLineData(pesewas, 1),
                 addedBy: author,
@@ -187,8 +193,8 @@ async function ensureRoomBill(tx, { reservation, room, actorId = null }) {
     return tab;
 }
 
-/** The first line ensureRoomBill writes: "Room 12 · 2 nights". Not "2 more nights". */
-const NIGHTS_LINE = / · \d+ nights?(,|$)/;
+/** The first line ensureRoomBill writes: "Room 12 · 2 nights" or "Room 12 · Day stay". Not "2 more nights". */
+const NIGHTS_LINE = / · (\d+ nights?|Day stay)(,|$)/;
 
 /** The stay's bill when its nights are on it: { tab, item }, or null. */
 async function nightsOnBill(client, reservationId) {
@@ -220,7 +226,7 @@ async function takeNightsOff(tx, reservationId) {
 async function assertNightsNotBeingChecked(client, reservationId) {
     if (typeof client?.outsidePayment?.findUnique !== 'function' || !(await nightsOnBill(client, reservationId))) return;
     if (await require('./outsidePayments/record').keepsBooking(client, 'STAY', reservationId)) {
-        throw fail(409, 'PAYMENT_BEING_CHECKED', 'The guest sent proof that they paid for the nights. Answer that first, then bring the bill.');
+        throw fail(409, 'PAYMENT_BEING_CHECKED', 'The guest sent proof that they paid for the stay. Answer that first, then bring the bill.');
     }
 }
 

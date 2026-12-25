@@ -7,7 +7,8 @@
 //              hotel's room must be free for them, and their price (the
 //              hotel's own rates) is fixed at that moment, so the guest agrees
 //              to what they were shown. While the guest thinks, a request is
-//              not closed for want of an answer.
+//              not closed for want of an answer. A day stay is offered another
+//              day, at the hotel's hours and the room's day price.
 //   accept     only the guest. The dates, and the price that came with them,
 //              become the booking's, and it is confirmed: both sides agreed.
 //   decline    the guest: the offer goes. A request waits for the business
@@ -23,8 +24,9 @@ const { Prisma } = require('@prisma/client');
 const { assertDatesMovableTx, MAX_STAY_NIGHTS } = require('./stayPaymentService');
 const { stayAcceptDeadline } = require('./bookingExpiryService');
 const { startOfUtcDay, findNightlyRates, nightlyGhsTotal } = require('./hotelPricingService');
-const { whyNotFree, REASON_WORDS } = require('./hotelRoomAvailability');
-const { isHotel, nightsBetween, otherDatesOf } = require('./reservationView');
+const { whyNotFree, reasonText } = require('./hotelRoomAvailability');
+const { GUEST_LAST_CALL_MS, DAY_STAY_SETTINGS, readDayStay, dayPriceOf } = require('./hotelDayStay');
+const { isHotel, nightsBetween, otherDatesOf, dayText } = require('./reservationView');
 
 const HOUR = 60 * 60 * 1000;
 const GUEST_ANSWER_HOURS = 24;
@@ -44,7 +46,7 @@ async function heldReservation(tx, reservationId) {
     await tx.$executeRaw`SELECT id FROM "Reservation" WHERE "id" = ${id} FOR UPDATE`;
     const r = await tx.reservation.findUnique({ where: { id } });
     if (!r) return null;
-    const business = await tx.businessProfile.findUnique({ where: { id: r.businessProfileId }, select: { id: true, category: true, businessName: true, userId: true } });
+    const business = await tx.businessProfile.findUnique({ where: { id: r.businessProfileId }, select: { id: true, category: true, businessName: true, userId: true, ...DAY_STAY_SETTINGS } });
     return { r, hotel: isHotel(business), business };
 }
 
@@ -71,14 +73,19 @@ async function assertRoomFree(tx, r, { start, end }) {
         ? await tx.hotelRoom.findFirst({ where: { id: r.serviceItemId, businessProfileId: r.businessProfileId } })
         : null;
     if (!room) return null;
-    const reason = await whyNotFree(tx, { room, businessProfileId: r.businessProfileId, start, end, except: r.id });
-    if (reason) throw fail(409, reason, REASON_WORDS[reason]);
+    const reason = await whyNotFree(tx, { room, businessProfileId: r.businessProfileId, start, end, dayStay: r.dayStay, except: r.id });
+    if (reason) throw fail(409, reason, reasonText(reason, r));
     return room;
 }
 
 /** The price of the dates by the hotel's rates, in the booking's own currency. */
 async function priceOf(tx, r, room, { start, end }) {
     if (!room) return {};
+    if (r.dayStay) {
+        const price = dayPriceOf(room);
+        if (!price) throw fail(409, 'NO_PRICE', reasonText('NO_PRICE', r));
+        return { amountGhs: price.toFixed(2) };
+    }
     const nightly = await findNightlyRates(tx, room, start, end);
     if (r.currency === 'GHS') {
         const total = nightlyGhsTotal(nightly);
@@ -89,7 +96,18 @@ async function priceOf(tx, r, room, { start, end }) {
     return total.gt(0) ? { amountUsdc: total.toFixed(8) } : {};
 }
 
-function readDates({ start, end, message }, { r, hotel, now }) {
+function readMessage(message) {
+    const words = message == null ? '' : String(message).replace(/\s+/g, ' ').trim();
+    if (words.length > MAX_MESSAGE) throw fail(400, 'MESSAGE_TOO_LONG', `Keep it under ${MAX_MESSAGE} characters.`);
+    return words || null;
+}
+
+function readDates({ start, end }, { r, hotel, business, now }) {
+    if (r.dayStay) {
+        // Another day: `start` as a date, or a moment of that day.
+        const day = typeof start === 'string' ? start.slice(0, 10) : start && dayText(start);
+        return readDayStay(business, day, { now, lastCallMs: GUEST_LAST_CALL_MS });
+    }
     const from = hotel ? startOfUtcDay(start) : new Date(start);
     if (!start || !from || Number.isNaN(from.getTime())) throw fail(400, 'DATES_INVALID', 'Choose the new dates.');
     // Only the start was sent: as long as the booking is now.
@@ -101,9 +119,7 @@ function readDates({ start, end, message }, { r, hotel, now }) {
     if (!to || Number.isNaN(to.getTime()) || to <= from) throw fail(400, 'DATES_INVALID', hotel ? 'Check-out must be after check-in.' : 'The end must be after the start.');
     if (from < (hotel ? startOfUtcDay(now) : now)) throw fail(400, 'DATES_PAST', 'The new dates cannot be in the past.');
     if (hotel && nightsBetween(from, to) > MAX_STAY_NIGHTS) throw fail(400, 'STAY_TOO_LONG', `A stay can be at most ${MAX_STAY_NIGHTS} nights.`);
-    const words = message == null ? '' : String(message).replace(/\s+/g, ' ').trim();
-    if (words.length > MAX_MESSAGE) throw fail(400, 'MESSAGE_TOO_LONG', `Keep it under ${MAX_MESSAGE} characters.`);
-    return { start: from, end: to, message: words || null };
+    return { start: from, end: to };
 }
 
 /** The business offers other dates. Returns the reservation. */
@@ -111,11 +127,12 @@ async function offer(prisma, { reservationId, businessProfileId, start, end, mes
     return prisma.$transaction(async (tx) => {
         const held = await heldReservation(tx, reservationId);
         if (!held || held.r.businessProfileId !== businessProfileId) throw notFound();
-        const { r, hotel } = held;
+        const { r, hotel, business } = held;
         assertOpen(r);
         if (r.customerId === null) throw fail(409, 'NO_ACCOUNT', 'This guest has no Azaman account to answer with. Call them instead.');
         await assertNotPaid(tx, r);
-        const dates = readDates({ start, end, message }, { r, hotel, now });
+        const dates = readDates({ start, end }, { r, hotel, business, now });
+        const words = readMessage(message);
         const room = hotel ? await assertRoomFree(tx, r, dates) : null;
         const price = hotel ? await priceOf(tx, r, room, dates) : {};
         const thinkUntil = new Date(now.getTime() + GUEST_ANSWER_HOURS * HOUR);
@@ -124,7 +141,7 @@ async function offer(prisma, { reservationId, businessProfileId, start, end, mes
             data: {
                 proposedStartDatetime: dates.start,
                 proposedEndDatetime: dates.end,
-                counterProposeMessage: dates.message,
+                counterProposeMessage: words,
                 counterProposedAt: now,
                 ...(r.status === 'PENDING' && (!r.expiresAt || new Date(r.expiresAt) < thinkUntil) ? { expiresAt: thinkUntil } : {}),
                 metadata: { ..._obj(r.metadata), offer: { ...price, by: actorId, at: now.toISOString() } },
@@ -154,7 +171,10 @@ async function accept(prisma, { reservationId, customerId, now = new Date() }) {
             await assertNotPaid(tx, r);
             assertOpen(r);
             const { startDatetime: start, endDatetime: end } = otherDatesOf(r);
-            if (new Date(start) < (hotel ? startOfUtcDay(now) : now)) throw fail(409, 'DATES_PAST', 'Those dates have passed. Ask for others.');
+            // A day stay can still be taken until an hour before it ends.
+            const over = r.dayStay ? new Date(end).getTime() - GUEST_LAST_CALL_MS < new Date(now).getTime()
+                : new Date(start) < (hotel ? startOfUtcDay(now) : now);
+            if (over) throw fail(409, 'DATES_PAST', 'Those dates have passed. Ask for others.');
             if (hotel) await assertRoomFree(tx, r, { start, end });
             const agreed = _obj(_obj(r.metadata).offer);
             const wasPending = r.status === 'PENDING';
@@ -183,7 +203,7 @@ async function accept(prisma, { reservationId, customerId, now = new Date() }) {
 /** Without an answer to the offer: a request waits for the business again, with a fresh window. */
 async function clearOffer(tx, { r, hotel, now }) {
     const fresh = r.status !== 'PENDING' ? null
-        : (hotel && await stayAcceptDeadline(tx, { businessProfileId: r.businessProfileId, createdAt: now })) || new Date(now.getTime() + GUEST_ANSWER_HOURS * HOUR);
+        : (hotel && await stayAcceptDeadline(tx, { ...r, createdAt: now })) || new Date(now.getTime() + GUEST_ANSWER_HOURS * HOUR);
     return tx.reservation.update({
         where: { id: r.id },
         data: { ...CLEARED, ...(fresh ? { expiresAt: fresh } : {}), metadata: withoutOffer(r.metadata, { offerAnsweredAt: now.toISOString() }) },

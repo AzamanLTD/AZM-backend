@@ -7,8 +7,12 @@
 //                    calendar shows is what a guest is asked for.
 //   setNightPrices   one price for a run of nights or a set of nights, for one
 //                    room, one type or every room; all of them or none.
-//   settings         which nights are the weekend, and the hotel's check-in
-//                    and check-out times (BusinessProfile.businessMeta).
+//   setDayPrice      one day price (services/hotelDayStay.js) for one room,
+//                    one type or every room.
+//   settings         the hotel's own choices: whether it has a weekend price
+//                    and which nights that is for, whether it sells rooms for
+//                    the day and from when until when, and its check-in and
+//                    check-out times (BusinessProfile.businessMeta).
 //
 // A price for a date beats the weekend price. A price for one room beats its
 // type's, and that beats one for every room. Bookings already made keep the
@@ -18,6 +22,7 @@
 
 const { startOfUtcDay, addUtcDays, parseGhsRate, loadPricing, priceNights, weekendNightsOf } = require('./hotelPricingService');
 const { hotelTimes, dayText, HHMM } = require('./reservationView');
+const { DAY_STAY_SETTINGS } = require('./hotelDayStay');
 
 const MAX_NIGHTS = 366;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -101,6 +106,23 @@ function readNights({ from, to, nights }, now) {
     return list;
 }
 
+/** Which rooms are meant: { roomId } | { roomType } | { allRooms: true }; as { roomId, roomType }, both null for all. */
+async function readScope(prisma, businessProfileId, body) {
+    const said = [body.roomId, body.roomType, body.allRooms === true].filter(Boolean).length;
+    if (said !== 1) throw fail(400, 'ROOMS_REQUIRED', 'Say which rooms: one room, one type, or all of them.');
+    if (body.roomId) {
+        const room = await prisma.hotelRoom.findFirst({ where: { id: String(body.roomId), businessProfileId }, select: { id: true } });
+        if (!room) throw fail(404, 'ROOM_NOT_FOUND', 'Room not found.');
+        return { roomId: room.id, roomType: null };
+    }
+    if (body.roomType) {
+        const one = await prisma.hotelRoom.findFirst({ where: { roomType: String(body.roomType), businessProfileId }, select: { roomType: true } });
+        if (!one) throw fail(404, 'ROOM_TYPE_NOT_FOUND', 'You have no rooms of that type.');
+        return { roomId: null, roomType: one.roomType };
+    }
+    return { roomId: null, roomType: null };
+}
+
 /**
  * PUT /hotel/rates { from, to } | { nights: [] }, with { roomId } | { roomType }
  * | { allRooms: true }, and { priceGhs, note } or { clear: true }. The last
@@ -109,23 +131,12 @@ function readNights({ from, to, nights }, now) {
 async function setNightPrices(prisma, businessProfileId, body, now = new Date()) {
     if (!businessProfileId) throw new Error('Business profile context is required.');
     const nights = readNights(body, now);
-    const said = [body.roomId, body.roomType, body.allRooms === true].filter(Boolean).length;
-    if (said !== 1) throw fail(400, 'ROOMS_REQUIRED', 'Say which rooms: one room, one type, or all of them.');
+    const scope = await readScope(prisma, businessProfileId, body);
     const clear = body.clear === true;
     const priceGhs = clear ? null : parseGhsRate(body.priceGhs, 'priceGhs');
     if (!clear && !priceGhs) throw fail(400, 'PRICE_REQUIRED', 'Set the price for those nights in cedis.');
     const note = body.note == null ? null : String(body.note).replace(/\s+/g, ' ').trim().slice(0, 255) || null;
 
-    const scope = { roomId: null, roomType: null };
-    if (body.roomId) {
-        const room = await prisma.hotelRoom.findFirst({ where: { id: String(body.roomId), businessProfileId }, select: { id: true } });
-        if (!room) throw fail(404, 'ROOM_NOT_FOUND', 'Room not found.');
-        scope.roomId = room.id;
-    } else if (body.roomType) {
-        const one = await prisma.hotelRoom.findFirst({ where: { roomType: String(body.roomType), businessProfileId }, select: { roomType: true } });
-        if (!one) throw fail(404, 'ROOM_TYPE_NOT_FOUND', 'You have no rooms of that type.');
-        scope.roomType = one.roomType;
-    }
     await prisma.$transaction(async (tx) => {
         await tx.hotelRateOverride.deleteMany({
             // A room's own price is found by the room, whatever type it had then.
@@ -136,20 +147,85 @@ async function setNightPrices(prisma, businessProfileId, body, now = new Date())
     return { nights: nights.map(dayText), count: nights.length, priceGhs, cleared: clear, roomId: scope.roomId, roomType: scope.roomType };
 }
 
-// ═══ The hotel's own choices ════════════════════════════════════════════════
-
-const settingsView = (business) => ({ weekendNights: weekendNightsOf(business).sort((a, b) => a - b), ...hotelTimes(business) });
-
-/** GET /hotel/settings — { weekendNights: 0 Sunday to 6 Saturday, checkInTime, checkOutTime }. */
-async function getSettings(prisma, businessProfileId) {
-    const business = await prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { weekendNights: true, businessMeta: true } });
-    if (!business) throw fail(404, 'BUSINESS_NOT_FOUND', 'Business not found.');
-    return settingsView(business);
+/**
+ * PUT /hotel/day-price { roomId } | { roomType } | { allRooms: true }, and
+ * { priceGhs } or { clear: true }: what those rooms cost for one day. Rooms the
+ * hotel no longer lets are left out. It can be set before day stays are on.
+ */
+async function setDayPrice(prisma, businessProfileId, body) {
+    if (!businessProfileId) throw new Error('Business profile context is required.');
+    const scope = await readScope(prisma, businessProfileId, body);
+    const clear = body.clear === true;
+    const priceGhs = clear ? null : parseGhsRate(body.priceGhs, 'priceGhs');
+    if (!clear && !priceGhs) throw fail(400, 'PRICE_REQUIRED', 'Set the price for the day in cedis.');
+    const { count } = await prisma.hotelRoom.updateMany({
+        where: {
+            businessProfileId, retiredAt: null,
+            ...(scope.roomId ? { id: scope.roomId } : {}),
+            ...(scope.roomType ? { roomType: scope.roomType } : {}),
+        },
+        data: { dayPriceGhs: priceGhs },
+    });
+    return { count, priceGhs, cleared: clear, ...scope };
 }
 
-/** PUT /hotel/settings — any of the three; what is not sent stays as it is. */
-async function setSettings(prisma, businessProfileId, { weekendNights, checkInTime, checkOutTime }) {
+// ═══ The hotel's own choices ════════════════════════════════════════════════
+
+const SETTINGS = Object.freeze({ weekendNights: true, weekendPriceOn: true, businessMeta: true, ...DAY_STAY_SETTINGS });
+
+/** The choices as they stand. A hotel that never said has a weekend price when one of its rooms does. */
+async function settingsView(prisma, businessProfileId, business) {
+    const weekendPriceOn = business.weekendPriceOn ?? Boolean(await prisma.hotelRoom.findFirst({
+        where: { businessProfileId, retiredAt: null, OR: [{ weekendPriceGhs: { gt: 0 } }, { weekendPriceUsdc: { gt: 0 } }] },
+        select: { id: true },
+    }));
+    return {
+        weekendPriceOn,
+        weekendNights: weekendNightsOf(business).sort((a, b) => a - b),
+        ...hotelTimes(business),
+        dayStayOn: business.dayStayOn === true,
+        dayStayFrom: business.dayStayFrom || null,
+        dayStayUntil: business.dayStayUntil || null,
+    };
+}
+
+/**
+ * GET /hotel/settings — { weekendPriceOn, weekendNights: 0 Sunday to 6 Saturday,
+ * checkInTime, checkOutTime, dayStayOn, dayStayFrom, dayStayUntil }.
+ */
+async function getSettings(prisma, businessProfileId) {
+    const business = await prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: SETTINGS });
+    if (!business) throw fail(404, 'BUSINESS_NOT_FOUND', 'Business not found.');
+    return settingsView(prisma, businessProfileId, business);
+}
+
+/**
+ * A hotel that sells rooms for the day has said from when until when, and when
+ * its night guests come and leave: one room is let for both on one date.
+ */
+function assertDayStayReady({ dayStayOn, dayStayFrom, dayStayUntil, businessMeta }) {
+    if (dayStayFrom && dayStayUntil && dayStayFrom >= dayStayUntil) {
+        throw fail(400, 'DAY_HOURS_INVALID', 'A day stay must end later than it begins.');
+    }
+    if (dayStayOn !== true) return;
+    const { checkInTime, checkOutTime } = hotelTimes({ businessMeta });
+    const missing = [
+        [dayStayFrom, 'when a day stay begins'], [dayStayUntil, 'when a day stay ends'],
+        [checkInTime, 'your check-in time'], [checkOutTime, 'your check-out time'],
+    ].filter(([said]) => !said).map(([, words]) => words);
+    if (!missing.length) return;
+    const list = missing.length === 1 ? missing[0] : `${missing.slice(0, -1).join(', ')} and ${missing[missing.length - 1]}`;
+    throw fail(400, 'DAY_STAY_NOT_READY', `To sell rooms for the day, first say ${list}.`);
+}
+
+/** PUT /hotel/settings — any of them; what is not sent stays as it is. Stays already booked keep their hours and price. */
+async function setSettings(prisma, businessProfileId, { weekendNights, checkInTime, checkOutTime, ...body }) {
     const data = {};
+    for (const [key, words] of [['weekendPriceOn', 'a weekend price'], ['dayStayOn', 'day stays']]) {
+        if (body[key] === undefined) continue;
+        if (typeof body[key] !== 'boolean') throw fail(400, 'INVALID_SWITCH', `Say true or false for ${words}.`);
+        data[key] = body[key];
+    }
     if (weekendNights !== undefined) {
         const nights = Array.isArray(weekendNights) ? [...new Set(weekendNights)] : [];
         if (!nights.length || nights.some((d) => !Number.isInteger(d) || d < 0 || d > 6)) {
@@ -157,22 +233,24 @@ async function setSettings(prisma, businessProfileId, { weekendNights, checkInTi
         }
         data.weekendNights = nights.sort((a, b) => a - b);
     }
-    const times = {};
-    for (const [key, value, words] of [['checkInTime', checkInTime, 'check-in'], ['checkOutTime', checkOutTime, 'check-out']]) {
-        if (value === undefined) continue;
+    const readTime = (value, words) => {
         const time = value === null || value === '' ? null : String(value).trim();
         if (time !== null && !HHMM.test(time)) throw fail(400, 'INVALID_TIME', `Send the ${words} time as 14:00.`);
-        times[key] = time;
-    }
+        return time;
+    };
+    const times = {};
+    if (checkInTime !== undefined) times.checkInTime = readTime(checkInTime, 'check-in');
+    if (checkOutTime !== undefined) times.checkOutTime = readTime(checkOutTime, 'check-out');
+    if (body.dayStayFrom !== undefined) data.dayStayFrom = readTime(body.dayStayFrom, 'day stay\'s first');
+    if (body.dayStayUntil !== undefined) data.dayStayUntil = readTime(body.dayStayUntil, 'day stay\'s last');
     return prisma.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT id FROM "BusinessProfile" WHERE "id" = ${businessProfileId} FOR UPDATE`;
-        const business = await tx.businessProfile.findUnique({ where: { id: businessProfileId }, select: { businessMeta: true } });
+        const business = await tx.businessProfile.findUnique({ where: { id: businessProfileId }, select: SETTINGS });
         if (!business) throw fail(404, 'BUSINESS_NOT_FOUND', 'Business not found.');
         if (Object.keys(times).length) data.businessMeta = { ..._obj(business.businessMeta), ...times };
-        return settingsView(await tx.businessProfile.update({
-            where: { id: businessProfileId }, data, select: { weekendNights: true, businessMeta: true },
-        }));
+        assertDayStayReady({ ...business, ...data });
+        return settingsView(tx, businessProfileId, await tx.businessProfile.update({ where: { id: businessProfileId }, data, select: SETTINGS }));
     });
 }
 
-module.exports = { rateCalendar, setNightPrices, getSettings, setSettings };
+module.exports = { rateCalendar, setNightPrices, setDayPrice, getSettings, setSettings };

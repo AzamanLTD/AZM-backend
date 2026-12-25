@@ -276,7 +276,7 @@ router.get('/checkin/recent', protect, forCheckIns, async (req, res) => {
             orderBy: [{ checkedInAt: { sort: 'desc', nulls: 'last' } }, { updatedAt: 'desc' }],
             take: limit,
             skip,
-            select: { id: true, reservationRef: true, customerId: true, startDatetime: true, partySize: true, amountUsdc: true, currency: true, amountGhs: true, checkedInAt: true, updatedAt: true },
+            select: { id: true, reservationRef: true, customerId: true, startDatetime: true, endDatetime: true, dayStay: true, partySize: true, amountUsdc: true, currency: true, amountGhs: true, checkedInAt: true, updatedAt: true },
         });
 
         res.json(recent);

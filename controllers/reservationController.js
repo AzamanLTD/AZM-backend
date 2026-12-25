@@ -15,6 +15,10 @@ const reservationLifecycle = require('../services/reservationLifecycleService');
 const notices = require('../services/reservationNotices');
 const offers = require('../services/reservationOffers');
 const view = require('../services/reservationView');
+const { findOverlappingStay } = require('../services/hotelRoomAvailability');
+
+/** A check-in or check-out answer: a day stay says so, with its hours. */
+const withDayHours = (r) => (r && r.dayStay ? { ...r, ...view.stayKind(r) } : r);
 
 function genRef(prisma) {
     return newBillNumber((reservationRef) => prisma.reservation.findUnique({ where: { reservationRef }, select: { id: true } }));
@@ -56,6 +60,8 @@ exports.createReservation = async (req, res) => {
             !deposit.isFinite() || deposit.lt(0) || deposit.decimalPlaces() > 8)
             return res.status(400).json({ success: false, message: 'Amounts must be nonnegative with at most 8 decimal places; amountUsdc must be positive.' });
 
+        // A room for the day, said by the hotel adapter in the same way.
+        const dayStay = Boolean(res.locals && res.locals.hotelDayStay === true);
         const start = new Date(startDatetime);
         const end   = new Date(endDatetime);
         if (isNaN(start.getTime()) || isNaN(end.getTime()) || end <= start)
@@ -64,7 +70,8 @@ exports.createReservation = async (req, res) => {
         const biz = await _getBiz(prisma, bizId);
         // A hotel's price and room come from the hotel (its booking route sets
         // them here), never from the request body.
-        if (view.isHotel(biz) && !(res.locals && res.locals.hotelStayPriced === true)) {
+        const hotel = view.isHotel(biz);
+        if (hotel && !(res.locals && res.locals.hotelStayPriced === true)) {
             return res.status(409).json({ success: false, code: 'CHOOSE_A_ROOM', message: 'Choose a room on the hotel\'s page to book a stay.' });
         }
 
@@ -76,6 +83,8 @@ exports.createReservation = async (req, res) => {
             serviceItemId: serviceItemId || null, start: start.toISOString(), end: end.toISOString(),
             partySize: parseInt(partySize, 10) || 1, amount: amount.toFixed(8), deposit: deposit.toFixed(8),
             ...(cediAmount ? { amountGhs: cediAmount } : {}),
+            // Only when true: a retry of a request made before keeps its mark.
+            ...(dayStay ? { dayStay } : {}),
             cancellationPolicy: cancellationPolicy || null, customerNotes: customerNotes || null,
         })).digest('hex');
         const suppliedKey = req.headers?.['idempotency-key'] || req.get?.('Idempotency-Key');
@@ -95,7 +104,8 @@ exports.createReservation = async (req, res) => {
         // ── Availability conflict check (Phase 2.3) ──────────────────────────
         // Prevent double-booking: reject if an overlapping PENDING/CONFIRMED/
         // CHECKED_IN reservation exists for the same business (+ optional
-        // location/service item).
+        // location/service item). A hotel room can be let for the day and for
+        // the same night, so there the one rule for rooms decides.
         const conflictWhere = {
             businessProfileId: biz.id,
             status: { in: ['PENDING', 'CONFIRMED', 'CHECKED_IN'] },
@@ -106,7 +116,12 @@ exports.createReservation = async (req, res) => {
         if (locationId) conflictWhere.locationId = locationId;
         if (serviceItemId) conflictWhere.serviceItemId = serviceItemId;
 
-        const conflict = await prisma.reservation.findFirst({ where: conflictWhere });
+        const clash = hotel
+            ? await findOverlappingStay(prisma, { businessProfileId: biz.id, roomId: serviceItemId, start, end, dayStay })
+            : null;
+        const conflict = hotel
+            ? clash && await prisma.reservation.findUnique({ where: { id: clash.id } })
+            : await prisma.reservation.findFirst({ where: conflictWhere });
         if (conflict?.clientRequestKey === clientRequestKey && conflict.requestFingerprint === fingerprint &&
             conflict.customerId === customerId) {
             return res.status(200).json({ success: true, reservation: conflict, replayed: true });
@@ -114,6 +129,7 @@ exports.createReservation = async (req, res) => {
         if (conflict) {
             return res.status(409).json({
                 success: false,
+                ...(hotel ? { code: 'BOOKED' } : {}),
                 message: 'This time slot is already booked. Please choose another time.',
                 conflict: { id: conflict.id, start: conflict.startDatetime, end: conflict.endDatetime },
             });
@@ -130,6 +146,7 @@ exports.createReservation = async (req, res) => {
                 serviceItemId:     serviceItemId || null,
                 startDatetime:     start,
                 endDatetime:       end,
+                ...(dayStay ? { dayStay } : {}),
                 partySize:         parseInt(partySize, 10) || 1,
                 amountUsdc:        amount,
                 depositUsdc:       deposit,
@@ -141,7 +158,7 @@ exports.createReservation = async (req, res) => {
                 // released (services/bookingExpiryService). Other reservation
                 // types keep the existing request expiry.
                 ...(biz.category === 'HOSPITALITY'
-                    ? { expiresAt: await require('../services/bookingExpiryService').stayAcceptDeadline(prisma, { businessProfileId: biz.id }) }
+                    ? { expiresAt: await require('../services/bookingExpiryService').stayAcceptDeadline(prisma, { businessProfileId: biz.id, dayStay, endDatetime: end }) }
                     : {}),
             },
         });
@@ -153,11 +170,11 @@ exports.createReservation = async (req, res) => {
             customerId,
             startDatetime: start.toISOString(),
             endDatetime: end.toISOString(),
+            ...(dayStay ? { dayStay } : {}),
             partySize: reservation.partySize,
             amountUsdc: reservation.amountUsdc,
         });
         // Whoever can answer hears at once, with the time they have.
-        const hotel = view.isHotel(biz);
         await notices.newRequest(req.app, reservation.id, {
             answerBy: hotel ? reservation.expiresAt : require('../services/reservationWaiting').answerDeadline(reservation, { hotel: false }),
         });
@@ -186,11 +203,15 @@ exports.createReservation = async (req, res) => {
 /**
  * What the guest's own answers add: other dates waiting for their yes or no
  * (null when none), and a hotel's check-in and check-out times ("14:00", or
- * null when the hotel never said). The business's settings stay out of it.
+ * null when the hotel never said; a day stay's own hours), and whether the stay
+ * is for the day or the night. The business's settings stay out of it.
  */
 const forGuest = (r) => {
     const { businessMeta, ...business } = r.businessProfile || {};
-    return { ...r, businessProfile: business, otherDates: view.otherDatesOf(r), ...view.hotelTimes({ businessMeta }) };
+    return {
+        ...r, businessProfile: business, otherDates: view.otherDatesOf(r),
+        ...view.kindOf(r, view.isHotel(business)), ...view.guestTimes(r, { businessMeta }),
+    };
 };
 
 // ── GET /api/reservations/me — customer's own reservations ──────────────────
@@ -312,6 +333,7 @@ exports.listBusinessReservations = async (req, res) => {
             take: take + 1,
             orderBy: { startDatetime: 'asc' },
             include: {
+                businessProfile: { select: { category: true } },
                 customer: { select: { id: true, username: true, profilePictureUrl: true, phoneNumber: true } },
             },
             ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
@@ -319,7 +341,9 @@ exports.listBusinessReservations = async (req, res) => {
         const hasMore = rows.length > take;
         return res.status(200).json({
             success: true,
-            reservations: (hasMore ? rows.slice(0, take) : rows).map((r) => ({ ...view.withGuest(r), otherDates: view.otherDatesOf(r) })),
+            reservations: (hasMore ? rows.slice(0, take) : rows).map(({ businessProfile, ...r }) => ({
+                ...view.withGuest(r), otherDates: view.otherDatesOf(r), ...view.kindOf(r, view.isHotel(businessProfile)),
+            })),
             hasMore,
             nextCursor: hasMore ? rows[take - 1].id : null,
         });
@@ -513,7 +537,7 @@ exports.checkInById = async (req, res) => {
     }
     return res.status(200).json({
         success: true,
-        reservation: result.reservation,
+        reservation: withDayHours(result.reservation),
         paymentHeld: result.paymentHeld,
         holdUntil: result.holdUntil,
     });
@@ -630,7 +654,7 @@ exports.checkInReservation = async (req, res) => {
             reservationId: req.params.reservationId,
             businessProfileId: actor.businessProfileId,
         });
-        return res.status(200).json({ success: true, reservation });
+        return res.status(200).json({ success: true, reservation: withDayHours(reservation) });
     } catch (err) {
         if (err.code === 'RESERVATION_NOT_FOUND') return res.status(404).json({ success: false, message: err.message });
         if (['RESERVATION_NOT_CHECKIN_READY', 'RESERVATION_STATE_CONFLICT', 'ESCROW_IN_DISPUTE', 'ESCROW_ECONOMIC_CONFLICT', 'ESCROW_ALREADY_FINALIZED', 'QR_CHECKIN_REQUIRED'].includes(err.code)) {
@@ -673,7 +697,7 @@ exports.checkOutReservation = async (req, res) => {
             reservationId: req.params.reservationId,
             businessProfileId: actor.businessProfileId,
         });
-        return res.status(200).json({ success: true, reservation: updated });
+        return res.status(200).json({ success: true, reservation: withDayHours(updated) });
     } catch (err) {
         if (err.code === 'RESERVATION_NOT_FOUND') return res.status(404).json({ success: false, message: err.message });
         if (['RESERVATION_NOT_CHECKOUT_READY', 'RESERVATION_STATE_CONFLICT'].includes(err.code)) {
@@ -795,7 +819,7 @@ const tellOtherDates = async (req, prisma, reservation) => {
     });
     const hotel = view.isHotel(business);
     const dates = view.otherDatesOf(reservation);
-    const when = view.whenWords({ start: dates.startDatetime, end: dates.endDatetime, hotel });
+    const when = view.whenWords({ start: dates.startDatetime, end: dates.endDatetime, hotel, dayStay: reservation.dayStay });
     const payload = {
         action: 'COUNTER_PROPOSAL',
         type: 'COUNTER_PROPOSAL',

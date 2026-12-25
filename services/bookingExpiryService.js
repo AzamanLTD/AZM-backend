@@ -67,11 +67,20 @@ async function notifyStay(notificationService, reservation, ownerId, reason) {
     }
 }
 
+/**
+ * When a stay request asked at `since` runs out of time: the hotel's window
+ * after that, and for a day stay never later than its last hour.
+ */
+function answerWindowEnds({ since, minutes, dayStay = false, endDatetime = null }) {
+    const window = new Date(since).getTime() + minutes * 60 * 1000;
+    return new Date(dayStay && endDatetime ? Math.min(window, new Date(endDatetime).getTime()) : window);
+}
+
 /** Deadline for a new stay request, for stamping expiresAt at creation. */
-async function stayAcceptDeadline(prisma, { businessProfileId, createdAt = new Date() }) {
+async function stayAcceptDeadline(prisma, { businessProfileId, createdAt = new Date(), dayStay = false, endDatetime = null }) {
     try {
-        const m = await settings.resolveMinutes(prisma, 'stay.merchantAcceptMinutes', businessProfileId);
-        return new Date(createdAt.getTime() + m * 60 * 1000);
+        const minutes = await settings.resolveMinutes(prisma, 'stay.merchantAcceptMinutes', businessProfileId);
+        return answerWindowEnds({ since: createdAt, minutes, dayStay, endDatetime });
     } catch (err) {
         logger.warn({ err }, '[bookingExpiry] could not compute a stay deadline');
         return null;
@@ -84,13 +93,14 @@ async function sweepPendingStays(prisma, { notificationService = null, now = new
     const rows = await prisma.reservation.findMany({
         where: {
             status: 'PENDING',
-            createdAt: { lt: new Date(now.getTime() - earliest) },
+            OR: [{ createdAt: { lt: new Date(now.getTime() - earliest) } }, { dayStay: true, endDatetime: { lte: now } }],
             businessProfile: { category: 'HOSPITALITY' },
         },
         orderBy: { createdAt: 'asc' },
         take: BATCH,
         select: {
             id: true, reservationRef: true, customerId: true, createdAt: true, expiresAt: true, businessProfileId: true, proposedStartDatetime: true,
+            dayStay: true, endDatetime: true,
             escrow: { select: { id: true, status: true } },
             businessProfile: { select: { id: true, userId: true } },
         },
@@ -105,9 +115,11 @@ async function sweepPendingStays(prisma, { notificationService = null, now = new
             const minutes = await settings.resolveMinutes(prisma, key, r.businessProfileId) + (unpaid ? graceMin : 0);
             // The window is counted from creation; a stamped expiresAt can only
             // hold a request longer (a business-specific deadline), never shorten it.
-            const cutoff = new Date(now.getTime() - minutes * 60 * 1000);
+            const over = answerWindowEnds({ since: r.createdAt, minutes, dayStay: r.dayStay, endDatetime: r.endDatetime }) <= now;
             const stamped = !unpaid && r.expiresAt ? r.expiresAt.getTime() > now.getTime() : false;
-            if (r.createdAt.getTime() > cutoff.getTime() || stamped) { result.skipped += 1; continue; }
+            if (!over || stamped) { result.skipped += 1; continue; }
+            // A request whose day is over is closed however new it is.
+            const cutoff = r.dayStay && r.endDatetime <= now ? now : new Date(now.getTime() - minutes * 60 * 1000);
 
             await lifecycle.expirePendingReservation(prisma, { reservationId: r.id, reason, cutoff, asOf: now });
             result.released += 1;
@@ -124,4 +136,4 @@ async function sweepPendingStays(prisma, { notificationService = null, now = new
     return result;
 }
 
-module.exports = { sweepPendingStays, stayAcceptDeadline, COPY };
+module.exports = { sweepPendingStays, stayAcceptDeadline, answerWindowEnds, COPY };

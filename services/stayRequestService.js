@@ -316,7 +316,11 @@ async function quoteNights(client, { reservation, room, nights }) {
     let unavailable = null;
     if (isOutOfService(fullRoom)) unavailable = 'The room is out of service for those nights.';
     else if (await findBlock(client, room.id, from, to)) unavailable = 'The room is closed for those nights.';
-    else if (await findOverlappingStay(client, { businessProfileId: reservation.businessProfileId, roomId: room.id, start: from, end: to })) {
+    // The whole stay as it would be: the guest is in the room between now and
+    // then, so nobody can have it for the day on what is now their last day.
+    else if (await findOverlappingStay(client, {
+        businessProfileId: reservation.businessProfileId, roomId: room.id, start: reservation.startDatetime, end: to, except: reservation.id,
+    })) {
         unavailable = 'Another guest has the room booked for those nights.';
     }
     return {
@@ -328,6 +332,13 @@ async function quoteNights(client, { reservation, room, nights }) {
         available: !unavailable,
         reason: unavailable || (total ? null : 'The hotel has not priced these nights in cedis yet. Ask the front desk.'),
     };
+}
+
+const DAY_STAY_WORDS = 'A day stay ends the same day. To stay longer or the night, ask the front desk.';
+
+/** More nights, late checkout and early check-in belong to a night stay. */
+function assertNightStay(reservation) {
+    if (reservation.dayStay) throw fail(409, 'DAY_STAY_NO_EXTRAS', DAY_STAY_WORDS);
 }
 
 const LATE_TAKEN_WORDS = 'You have late checkout on your last day. To stay longer, ask the front desk: they can move it to your new last day.';
@@ -355,6 +366,7 @@ async function assertCanCharge(client, reservation) {
 async function quoteExtension(prisma, { reservationId, userId, nights }) {
     const n = readNights(nights);
     const { reservation, room } = await guestStay(prisma, { reservationId, userId, hostOnly: true });
+    assertNightStay(reservation);
     await assertCanCharge(prisma, reservation);
     if (!room) throw fail(409, 'NO_ROOM', 'The hotel has not given this stay a room yet. Ask the front desk.');
     assertNoLateCheckout(reservation);
@@ -381,6 +393,7 @@ async function extendStay(prisma, { reservationId, userId, nights, totalGhs, fro
         const first = await guestStay(tx, { reservationId, userId, hostOnly: true });
         await lockForMoreTime(tx, { businessProfileId: first.reservation.businessProfileId, reservationId: first.reservation.id, roomId: first.room?.id });
         const { reservation, room, business } = await guestStay(tx, { reservationId, userId, hostOnly: true });
+        assertNightStay(reservation);
         await assertCanCharge(tx, reservation);
         if (!room) throw fail(409, 'NO_ROOM', 'The hotel has not given this stay a room yet. Ask the front desk.');
         assertNoLateCheckout(reservation);
@@ -461,7 +474,7 @@ const stayLeavingThatDay = (client, { reservation, roomId, day }) => client.rese
  */
 async function stayExtras(prisma, { reservationId, userId }) {
     const { reservation, room, role, business } = await guestStay(prisma, { reservationId, userId });
-    const offers = hotelExtras(business);
+    const offers = reservation.dayStay ? {} : hotelExtras(business);
     const meta = _obj(reservation.metadata);
     const charging = await folio.isEnabled(prisma);
     const host = role === 'HOST';
@@ -479,9 +492,9 @@ async function stayExtras(prisma, { reservationId, userId }) {
         role,
         charging,
         extend: {
-            possible: host && charging && reservation.status === 'CHECKED_IN' && Boolean(room) && !meta.lateCheckout,
+            possible: host && charging && reservation.status === 'CHECKED_IN' && Boolean(room) && !meta.lateCheckout && !reservation.dayStay,
             maxNights: MAX_EXTRA_NIGHTS,
-            reason: meta.lateCheckout ? LATE_TAKEN_WORDS : null,
+            reason: reservation.dayStay ? DAY_STAY_WORDS : meta.lateCheckout ? LATE_TAKEN_WORDS : null,
         },
         lateCheckout: late ? {
             priceGhs: late.priceGhs,
@@ -512,6 +525,7 @@ async function takeLateCheckout(prisma, { reservationId, userId, priceGhs, io = 
         const first = await guestStay(tx, { reservationId, userId, hostOnly: true });
         await lockForMoreTime(tx, { businessProfileId: first.reservation.businessProfileId, reservationId: first.reservation.id, roomId: first.room?.id });
         const { reservation, room, business } = await guestStay(tx, { reservationId, userId, hostOnly: true });
+        assertNightStay(reservation);
         await assertCanCharge(tx, reservation);
         if (!room) throw fail(409, 'NO_ROOM', 'The hotel has not given this stay a room yet. Ask the front desk.');
         const offer = hotelExtras(business).lateCheckout;
@@ -554,6 +568,7 @@ async function askEarlyCheckIn(prisma, { reservationId, userId, priceGhs, io = n
         const first = await guestStay(tx, { reservationId, userId, hostOnly: true });
         await lockStay(tx, first.reservation.id);
         const { reservation, room, business } = await guestStay(tx, { reservationId, userId, hostOnly: true });
+        assertNightStay(reservation);
         if (reservation.status !== 'CONFIRMED') throw fail(409, 'NOT_BEFORE_ARRIVAL', 'Early check-in is asked before you arrive.');
         if (!room) throw fail(409, 'NO_ROOM', 'The hotel has not given this stay a room yet. Ask the front desk.');
         const offer = hotelExtras(business).earlyCheckIn;

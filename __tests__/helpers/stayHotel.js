@@ -10,6 +10,8 @@ const { PrismaClient } = require('@prisma/client');
 const { EMPLOYEE_ROLE_TEMPLATES } = require('../../config/permissionTemplates');
 
 const DAY = 86400000;
+// When this file was read: names stay apart between test files, a pinned clock or not.
+const born = Date.now();
 let seq = 0;
 
 /** A date `n` days from today, as people send it. */
@@ -34,7 +36,7 @@ function createWorld() {
 
     async function person(name) {
         seq += 1;
-        const stamp = `${Date.now()}${seq}`;
+        const stamp = `${born}${seq}`;
         const user = await db.user.create({
             data: { username: `${name}${stamp}`, email: `${name}${stamp}@t.test`, password: 'x', kycStatus: 'VERIFIED', azamanId: `AZM-${stamp.slice(-9)}` },
         });
@@ -46,7 +48,7 @@ function createWorld() {
         seq += 1;
         const owner = await person('owner');
         const profile = await db.businessProfile.create({
-            data: { userId: owner.id, businessName: `Test hotel ${seq}`, bizId: `BIZ-ST-${seq}-${String(Date.now()).slice(-6)}`, category, kybStatus: 'VERIFIED', isVerified: true, ...profileData },
+            data: { userId: owner.id, businessName: `Test hotel ${seq}`, bizId: `BIZ-ST-${seq}-${String(born).slice(-6)}`, category, kybStatus: 'VERIFIED', isVerified: true, ...profileData },
         });
         madeHotels.push(profile.id);
         const room = (roomNumber, data = {}) => db.hotelRoom.create({
@@ -61,7 +63,7 @@ function createWorld() {
             seq += 1;
             return db.reservation.create({
                 data: {
-                    reservationRef: `ST-${Date.now()}-${seq}`, businessProfileId: profile.id, customerId: guest ? guest.id : null, serviceItemId: room?.id ?? null,
+                    reservationRef: `ST-${born}-${seq}`, businessProfileId: profile.id, customerId: guest ? guest.id : null, serviceItemId: room?.id ?? null,
                     status: 'CONFIRMED', startDatetime: new Date(day(from)), endDatetime: new Date(day(to)), amountUsdc: 0, currency: 'GHS', amountGhs: 300 * (to - from), ...data,
                 },
             });

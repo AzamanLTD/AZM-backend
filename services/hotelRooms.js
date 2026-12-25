@@ -16,7 +16,8 @@
 'use strict';
 
 const { startOfUtcDay, addUtcDays, parseGhsRate, loadPricing, priceNights, nightlyGhsTotal } = require('./hotelPricingService');
-const { takenOver, whyNotBookable, REASON_WORDS, ACTIVE_RESERVATION_STATUSES } = require('./hotelRoomAvailability');
+const { takenOver, whyNotBookable, reasonText, ACTIVE_RESERVATION_STATUSES } = require('./hotelRoomAvailability');
+const { DAY_STAY_SETTINGS, readDayStay, dayPriceOf } = require('./hotelDayStay');
 const { dayText, dayWords } = require('./reservationView');
 const { readPhoto } = require('./hotelStaffService');
 
@@ -73,6 +74,8 @@ function readDetails(body, current = null) {
         imageUrls: readPictures(body.imageUrls, current?.imageUrls),
         basePriceGhs: parseGhsRate(body.basePriceGhs, 'basePriceGhs'),
         weekendPriceGhs: parseGhsRate(body.weekendPriceGhs, 'weekendPriceGhs'),
+        // The room for one day, the guest gone the same day; null: not sold so.
+        dayPriceGhs: parseGhsRate(body.dayPriceGhs, 'dayPriceGhs'),
     };
     if (data.capacity === null) throw fail(400, 'INVALID_ROOM', 'Say how many people the room sleeps, from 1 to 50.');
     if (data.roomType === null) throw fail(400, 'INVALID_ROOM', 'Say what type of room it is.');
@@ -119,25 +122,31 @@ const blockView = (b) => ({ id: b.id, firstDay: dayText(b.startDate), lastDay: d
 /** Closures not over yet, soonest first; for a room's `roomBlocks`. */
 const blocksFrom = (day) => ({ where: { endDate: { gt: day } }, orderBy: { startDate: 'asc' } });
 
-function readStay({ from, to, guests }) {
-    if (!from && !to) return null;
+/** The stay asked about: `day` for a day stay, or `from` and `to`; or null. */
+async function readStay(prisma, businessProfileId, { from, to, day, guests }, now) {
+    if (!from && !to && !day) return null;
+    const people = guests == null || guests === '' ? null : Number(guests);
+    if (people !== null && !Number.isInteger(people)) throw fail(400, 'INVALID_GUESTS', 'Say how many guests.');
+    if (day) {
+        const business = await prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: DAY_STAY_SETTINGS });
+        const { start, end } = readDayStay(business, day, { now });
+        return { start, end, dayStay: true, guests: people };
+    }
     const start = startOfUtcDay(from);
     const end = startOfUtcDay(to);
     if (!from || !to || !start || !end || end <= start) throw fail(400, 'DATES_INVALID', 'Send a check-in and a later check-out day.');
-    const people = guests == null || guests === '' ? null : Number(guests);
-    if (people !== null && !Number.isInteger(people)) throw fail(400, 'INVALID_GUESTS', 'Say how many guests.');
-    return { start, end, guests: people };
+    return { start, end, dayStay: false, guests: people };
 }
 
 /**
  * GET /hotel/rooms — the rooms, with `bookable` by the one rule
- * (hotelRoomAvailability.whyNotBookable): at all, or for from..to when given,
- * where priceGhs is then the whole stay's price. `ready` is about now: a guest
+ * (hotelRoomAvailability.whyNotBookable): at all, or for from..to (nights) or
+ * day (a day stay) when given, where stayPriceGhs is then the whole stay's price. `ready` is about now: a guest
  * can move in. Rooms no longer let are left out unless retired is asked for.
  */
 async function listRooms(prisma, businessProfileId, query = {}, now = new Date()) {
     const { status, roomType, floor, locationId, retired } = query;
-    const stay = readStay(query);
+    const stay = await readStay(prisma, businessProfileId, query, now);
     const where = { businessProfileId };
     if (status) where.status = status;
     if (roomType) where.roomType = roomType;
@@ -153,14 +162,17 @@ async function listRooms(prisma, businessProfileId, query = {}, now = new Date()
     });
     const [taken, pricing] = stay
         ? await Promise.all([
-            takenOver(prisma, { businessProfileId, roomIds: rooms.map((r) => r.id), start: stay.start, end: stay.end }),
-            loadPricing(prisma, businessProfileId, stay.start, stay.end),
+            takenOver(prisma, { businessProfileId, roomIds: rooms.map((r) => r.id), start: stay.start, end: stay.end, dayStay: stay.dayStay }),
+            stay.dayStay ? null : loadPricing(prisma, businessProfileId, stay.start, stay.end),
         ])
         : [null, null];
     return rooms.map((room) => {
-        const total = stay ? nightlyGhsTotal(priceNights(pricing, room, stay.start, stay.end)) : null;
+        const total = pricing ? nightlyGhsTotal(priceNights(pricing, room, stay.start, stay.end)) : stay && dayPriceOf(room);
         const reason = whyNotBookable(room, stay
-            ? { checkInDay: stay.start, guests: stay.guests, blocked: taken.blocked.has(room.id), booked: taken.booked.has(room.id), now }
+            ? {
+                checkInDay: stay.start, guests: stay.guests, blocked: taken.blocked.has(room.id), booked: taken.booked.has(room.id),
+                priced: !stay.dayStay || total !== null, now,
+            }
             : { now });
         return {
             ...withBlocks(room),
@@ -168,7 +180,7 @@ async function listRooms(prisma, businessProfileId, query = {}, now = new Date()
             ready: room.status === 'AVAILABLE' && !room.currentReservationId,
             bookable: reason === null,
             notBookableReason: reason,
-            notBookableText: reason ? REASON_WORDS[reason] : null,
+            notBookableText: reasonText(reason, { dayStay: Boolean(stay?.dayStay) }),
             ...(stay ? { stayPriceGhs: total ? total.toFixed(2) : null } : {}),
         };
     });
@@ -326,12 +338,12 @@ async function blockRoom(prisma, roomId, body, businessProfileId, now = new Date
     const booked = () => fail(409, 'ROOM_HAS_BOOKINGS', `Room ${room.roomNumber} is booked on some of those days. Give the guest another room first.`);
     const standing = await prisma.reservation.findFirst({
         where: { businessProfileId, serviceItemId: room.id, status: { in: ACTIVE_RESERVATION_STATUSES }, startDatetime: { lt: open }, endDatetime: { gt: first } },
-        select: { startDatetime: true, endDatetime: true },
+        select: { startDatetime: true, endDatetime: true, dayStay: true },
         orderBy: { startDatetime: 'asc' },
     });
     if (standing) {
-        throw fail(409, 'ROOM_HAS_BOOKINGS',
-            `Room ${room.roomNumber} is booked ${dayWords(standing.startDatetime)} to ${dayWords(standing.endDatetime)}. Give the guest another room first.`);
+        const when = standing.dayStay ? `for the day on ${dayWords(standing.startDatetime)}` : `${dayWords(standing.startDatetime)} to ${dayWords(standing.endDatetime)}`;
+        throw fail(409, 'ROOM_HAS_BOOKINGS', `Room ${room.roomNumber} is booked ${when}. Give the guest another room first.`);
     }
     try {
         const block = await prisma.hotelRoomBlock.create({ data: { roomId: room.id, startDate: first, endDate: open, reason } });
