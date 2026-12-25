@@ -16,6 +16,7 @@ const jwt = require('jsonwebtoken');
 const request = require('supertest');
 const { PrismaClient } = require('@prisma/client');
 const { seedUser, seedBusiness } = require('./helpers/factories');
+const { installPaymentHistory, removePaymentHistory } = require('./helpers/paymentHistoryDatabase');
 
 const url = process.env.TEST_DATABASE_URL;
 const run = url ? describe : describe.skip;
@@ -29,6 +30,7 @@ run('holding an item (PostgreSQL)', () => {
     beforeAll(async () => {
         process.env.ENCRYPTION_KEY = key || 'ab'.repeat(32);
         db = new PrismaClient();
+        await installPaymentHistory(db);
         app = express();
         app.use(express.json());
         app.set('prisma', db);
@@ -47,6 +49,7 @@ run('holding an item (PostgreSQL)', () => {
         await db.orderExpirySetting.deleteMany({ where: { windowKey: 'shop.itemHoldMinutes' } });
         // Nothing is left for suites that read every shop.
         await db.$executeRawUnsafe('TRUNCATE TABLE "User", "BusinessProfile" RESTART IDENTITY CASCADE');
+        await removePaymentHistory(db);
         await db.$disconnect();
         if (key === undefined) delete process.env.ENCRYPTION_KEY;
     }, 120000);

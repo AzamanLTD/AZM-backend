@@ -11,6 +11,7 @@ const request = require('supertest');
 const sharp = require('sharp');
 const { PrismaClient } = require('@prisma/client');
 const { seedUser, seedBusiness } = require('./helpers/factories');
+const { installPaymentHistory, removePaymentHistory } = require('./helpers/paymentHistoryDatabase');
 
 const url = process.env.TEST_DATABASE_URL;
 const run = url ? describe : describe.skip;
@@ -31,6 +32,7 @@ run('paying a business outside Azaman (PostgreSQL)', () => {
     beforeAll(async () => {
         process.env.ENCRYPTION_KEY = key || 'ab'.repeat(32);
         db = new PrismaClient();
+        await installPaymentHistory(db);
         payments = require('../services/outsidePayments');
         store = require('../services/externalPaymentStore');
         picture = await sharp({ create: { width: 3, height: 3, channels: 3, background: 'red' } }).png().toBuffer();
@@ -51,6 +53,7 @@ run('paying a business outside Azaman (PostgreSQL)', () => {
         // Nothing is left for suites that read every shop.
         await db.$executeRawUnsafe('TRUNCATE TABLE "User", "BusinessProfile" RESTART IDENTITY CASCADE');
         await db.globalSettings.updateMany({ data: { sharedBillsEnabled: false } });
+        await removePaymentHistory(db);
         await db.$disconnect();
         if (key === undefined) delete process.env.ENCRYPTION_KEY;
     }, 120000);

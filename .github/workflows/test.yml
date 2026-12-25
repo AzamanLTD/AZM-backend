@@ -19,11 +19,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  # The whole suite takes about 50 minutes on one machine, because the suites
+  # that share a database cannot run side by side. Each part here has a machine
+  # and a database of its own, so nothing is shared between parts and every part
+  # stays serial inside. `test`, below, passes only when every part has.
+  suite:
+    name: tests, part ${{ matrix.part }} of 6
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-latest
-    # Run 50790471896 needed 44 minutes for the first 808-suite pass.
-    # Allow two full passes plus database setup and the portal route check.
-    timeout-minutes: 120
+    timeout-minutes: 60
 
     # The database guard authenticates the runner with an OIDC token. This is a
     # job-level block: it ADDS id-token: write to whatever the workflow grants.
@@ -421,7 +428,10 @@ jobs:
         # allowlist or the run identity changes.
         #
         # Retry once only to absorb a transient CI database/runner timeout;
-        # genuine test failures must reproduce and still fail the job.
+        # genuine test failures must reproduce and still fail the job. The
+        # files that failed run again, not the ones that passed. When the first
+        # attempt left no list of failures (it crashed, or was cut off), the
+        # whole part runs again: an empty list is never read as a pass.
         run: |
           set +e
           if [ -z "${AZM_EXPECTED_TEST_DB_ADDRESS:-}" ]; then
@@ -457,18 +467,30 @@ jobs:
           RENEW_PID=$!
           trap 'kill "$RENEW_PID" 2>/dev/null' EXIT
 
-          npm test -- --runInBand --forceExit
+          RESULTS="${RUNNER_TEMP:-/tmp}/suite-results.json"
+          rm -f "$RESULTS"
+          npm test -- --shard=${{ matrix.part }}/6 --json --outputFile="$RESULTS"
           code=$?
           if [ $code -ne 0 ]; then
-            echo "::warning::Test suite failed on first attempt — retrying once for transient CI-environment failures."
+            mapfile -t FAILED < <(node -e '
+              const { testResults } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+              for (const file of testResults) if (file.status === "failed") console.log(file.name);
+            ' "$RESULTS")
             refresh_oidc
-            npm test -- --runInBand --forceExit
+            if [ "${#FAILED[@]}" -gt 0 ]; then
+              echo "::warning::${#FAILED[@]} test file(s) failed on the first attempt; running those once more for transient CI-environment failures: ${FAILED[*]##*/}"
+              npm test -- --runTestsByPath "${FAILED[@]}"
+            else
+              echo "::warning::The first attempt failed without naming a test file; running this part once more."
+              npm test -- --shard=${{ matrix.part }}/6
+            fi
             code=$?
           fi
           exit $code
 
 
       - name: Checkout authoritative frontend (AZM-businessPortal)
+        if: matrix.part == 1
         # route-check is a FRONTEND/BACKEND compatibility gate: it must scan
         # the real frontend API layer, never pass vacuously on a backend-only
         # workspace. The frontend repository is public, so no cross-repo
@@ -482,6 +504,7 @@ jobs:
           path: frontend/AZM-businessPortal
 
       - name: Verify route registry against frontend API usage
+        if: matrix.part == 1
         # Fail-closed: ROUTE_CHECK_REQUIRE_FRONTEND=1 makes an absent or
         # empty frontend source fail the gate instead of a zero-call PASS.
         env:
@@ -490,10 +513,28 @@ jobs:
         run: npm run route-check
 
       - name: Database backup and restore drill
+        if: matrix.part == 1
         env:
           PG_ADMIN_URL: postgres://postgres:postgres@localhost:5432/postgres
           BACKUP_DRILL_ALLOW_MUTATION: '1'
         run: npm run db:recovery-drill
+
+  # The REQUIRED check. It keeps the name the branch protection asks for, and
+  # runs whatever became of the parts, so a part that failed, was cancelled or
+  # never ran is a failure here and not a check that quietly went missing.
+  test:
+    needs: suite
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every part passed
+        env:
+          RESULT: ${{ needs.suite.result }}
+        run: |
+          echo "The parts together: ${RESULT}"
+          test "$RESULT" = success
 
   # ── production dependency audit — its own REQUIRED job ──────────────────────
   # It used to be a step inside `test`, so one advisory skipped every test,
