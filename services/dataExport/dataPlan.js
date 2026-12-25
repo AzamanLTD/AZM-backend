@@ -19,6 +19,8 @@
 // =============================================================================
 'use strict';
 
+const cipher = require('../crypto/fieldCipher');
+
 const PERSON = Object.freeze({ select: { username: true } });
 const BUSINESS = Object.freeze({ select: { businessName: true } });
 const NAMED = Object.freeze({ select: { name: true } });
@@ -61,6 +63,12 @@ function ownTrade(row, userId) {
     const { userId: buyer, vendorId: vendor } = row;
     if (buyer !== userId) return drop(row, 'buyerPaymentDetails', 'proofUrl', 'senderFiatName');
     return vendor === userId ? { ...row } : drop(row, 'vendorPaymentDetails');
+}
+
+/** A sealed value, or null when it was blanked or cannot be opened. */
+function opened(sealed) {
+    const text = sealed ? cipher.tryDecrypt(sealed) : null;
+    return text ? JSON.parse(text) : null;
 }
 
 const MESSAGE = 'content createdAt editedAt mediaUrl mediaType';
@@ -148,6 +156,21 @@ const SECTIONS = Object.freeze([
         }),
     list('orderQuotes', 'ShopOrderQuote', mine('buyer'), 'original total created expiresAt decision decidedAt', { noId: true, with: { order: only('orderRef') } }),
     list('orderReceipts', 'ShopReceipt', mine('buyer'), 'amount created updated', { id: 'orderId', with: { order: only('orderRef') } }),
+    list('paymentsToBusinesses', 'OutsidePayment', mine('payer'), 'kind amount received status test createdAt confirmedAt refundState refundAmount refundReference refundOwedAt refundSentAt refundReceivedAt', {
+        whenPresent: true,
+        with: {
+            profile: BUSINESS,
+            attempts: { ...only('number proof due details status received reason note createdAt reviewedAt'), orderBy: { number: 'asc' } },
+        },
+        // What the person sent, and what the business answered. Both are sealed.
+        shape: ({ attempts, refundReference, ...row }) => ({
+            ...row,
+            refundReference: opened(refundReference),
+            proofs: attempts.map(({ details, note, status, received, reason, reviewedAt, ...sent }) => ({
+                ...sent, details: opened(details), answer: reviewedAt ? { status, received, reason, note: opened(note), at: reviewedAt } : null,
+            })),
+        }),
+    }),
     list('stayBookings', 'Reservation', mine('customerId'),
         `reservationRef status startDatetime endDatetime partySize currency amountGhs depositGhs penaltyAmountGhs amountUsdc depositUsdc
          cancellationPolicy customerNotes cancelReason createdAt confirmedAt checkedInAt checkedOutAt cancelledAt`,
@@ -188,6 +211,9 @@ const SECTIONS = Object.freeze([
     list('reviewsYouWrote', 'BusinessReview', mine('reviewerId'), 'rating comment photoUrls businessResponse businessResponseAt createdAt', { with: { businessProfile: BUSINESS } }),
     list('businessesYouFollow', 'BusinessFollower', mine('customerId'), 'createdAt', { with: { businessProfile: BUSINESS } }),
     list('savedBusinesses', 'BusinessBookmark', mine('customerId'), 'createdAt', { with: { businessProfile: BUSINESS } }),
+    list('savedProducts', 'SavedProduct', mine('userId'), 'createdAt', {
+        noId: true, whenPresent: true, with: { product: { select: { name: true, businessProfile: BUSINESS } } },
+    }),
     list('recommendationAnswers', 'BusinessRecommendationFeedback', mine('userId'), 'feedbackType createdAt', { with: { businessProfile: BUSINESS } }),
     list('itemsYouLookedAt', 'ItemInterest', mine('userId'),
         'seenCount openedCount askedCount lastSeenAt lastOpenedAt lastAskedAt savedAt hiddenAt createdAt', {
@@ -321,6 +347,9 @@ const LEFT_OUT = Object.freeze({
     KitchenControl: BUSINESS_RECORD, PresenceBeacon: BUSINESS_RECORD, BusinessRole: BUSINESS_RECORD, EmployeeRoleAssignment: BUSINESS_RECORD,
     VehicleRepairReceipt: BUSINESS_RECORD, VehicleRepairReceiptCorrection: BUSINESS_RECORD, VehicleRepairEvent: BUSINESS_RECORD,
     BusinessVerificationDocument: BUSINESS_RECORD,
+
+    OutsidePaymentAttempt: 'listed inside paymentsToBusinesses',
+    OutsidePaymentPicture: 'pictures the person sent; each opens in the app from the bill it belongs to',
 
     DineInTabItem: 'listed inside tableBills', OrderTracking: 'listed inside orders', GroupChat: 'listed inside groups',
     SusuGroup: 'listed inside susu', SharedVault: 'listed inside sharedVaults', SupportMessage: 'listed inside supportConversations',

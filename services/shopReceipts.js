@@ -5,6 +5,11 @@ const { normalizeAmount, parseAmountToPesewas, pesewasToAmountString } = require
 const domain = require('./externalPaymentRecord');
 const { putAccount } = require('./receivingAccount');
 
+// Proof that came as text (services/outsidePayments/orders writes this sender).
+const TEXT_ONLY = 'No picture: details only';
+const EMPTY_PICTURE = Object.freeze({ mime:'image/png',
+    bytes:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==' });
+
 // What was found out about the name is for the owner and Azaman, not for buyers.
 const shown = ({ check, ...method }) => method;
 
@@ -206,6 +211,9 @@ async function payment(tx, actor, orderId, op, input = {}, file) {
     if (op==='image') {
         requireThat(record?.proof,404);
         const [entry]=await tx.$queryRaw`SELECT image FROM "ShopReceipt" WHERE "orderId"=${orderId}`;
+        // Details without a picture: older pages always load one, so they get an empty one.
+        if (!entry.image && record.proof.sender===TEXT_ONLY) return EMPTY_PICTURE;
+        requireThat(entry.image,404);
         return read(entry.image);
     }
     let next;

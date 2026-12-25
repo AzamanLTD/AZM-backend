@@ -431,6 +431,31 @@ async function assertNoSharedPayments(client, tabId) {
     }
 }
 
+/** Payments outside Azaman for parts of this bill that wait, or brought some of the money. */
+async function partsBeingChecked(client, billId) {
+    // Older unit adapters have no such table.
+    if (typeof client?.outsidePayment?.count !== 'function') return 0;
+    const shares = await client.sharedBillShare.findMany({ where: { billId, status: 'UNPAID' }, select: { id: true } });
+    if (!shares.length) return 0;
+    return client.outsidePayment.count({
+        where: { kind: 'TABLE_SHARE', billId: { in: shares.map((s) => s.id) }, OR: [{ status: 'WAITING' }, { received: { gt: 0 } }] },
+    });
+}
+
+/** Are people at this table paying their own parts, in Azaman or outside it? */
+async function paidByShares(client, tabId) {
+    const bill = await client.sharedBill.findUnique({
+        where: { subjectType_subjectId: { subjectType: SUBJECT_DINE_IN_TAB, subjectId: String(tabId) } }, select: { id: true, paidGhs: true },
+    });
+    return Boolean(bill && (D(bill.paidGhs).gt(0) || await partsBeingChecked(client, bill.id)));
+}
+
+async function assertNothingBeingChecked(client, billId) {
+    if (await partsBeingChecked(client, billId)) {
+        throw fail(409, 'PAYMENT_BEING_CHECKED', 'Somebody sent proof of paying their part. The split stays as it is until the restaurant has checked it.');
+    }
+}
+
 /** Lock a tab row for the rest of the transaction (same lock payShare takes). */
 async function lockTabRow(tx, tabId) {
     await tx.$queryRawUnsafe('SELECT "id" FROM "DineInTab" WHERE "id" = $1 FOR UPDATE', String(tabId || ''));
@@ -718,6 +743,9 @@ async function syncBill(tx, tab) {
         bill = await lockBill(tx, row.id);
     }
     if (bill.status !== 'OPEN') return { bill, cancelled: [] };
+    // Somebody paid the restaurant directly and waits for its answer: what each
+    // person owes stands still until then.
+    if (await partsBeingChecked(tx, bill.id)) return { bill, cancelled: [] };
 
     const paidShares = bill.shares.filter((s) => s.status === 'PAID');
     const people = await tabParticipants(tx, tab);
@@ -810,6 +838,7 @@ async function setDineInSplit(prisma, { tabId, userId, mode, amounts }) {
         if (D(bill.paidGhs).gt(0) || bill.status !== 'OPEN') {
             throw fail(409, 'SPLIT_LOCKED', 'Someone has already paid, so the split can no longer change.');
         }
+        await assertNothingBeingChecked(tx, bill.id);
         const people = await tabParticipants(tx, tab);
         const previousMode = bill.splitMode;
         // A new split replaces every share, so every card out is cancelled.
@@ -860,6 +889,7 @@ async function setLineSplit(prisma, { tabId, userId, itemId, action }) {
         const bill = row ? await lockBill(tx, row.id) : null;
         if (bill) {
             if (bill.status !== 'OPEN') throw fail(409, 'BILL_CLOSED', 'This bill is already settled.');
+            await assertNothingBeingChecked(tx, bill.id);
             if (!['BY_ITEM', 'WHOLE'].includes(bill.splitMode)) {
                 throw fail(409, 'SPLIT_NOT_BY_ITEM', 'The host has split this bill another way, so lines are not shared out one by one.');
             }
@@ -930,6 +960,55 @@ const assertFinalized = (tab) => {
 };
 
 /**
+ * One share is paid, however the money went: mark it, add it to the bill, end
+ * the cards sent for it, and close the tab with the last one. The tab and the
+ * bill are locked. `method` is how the tab reads when this one paid all of it.
+ */
+async function markSharePaid(tx, { tab, bill, share, payerId, amount, paymentId, method, request = null }) {
+    const now = new Date();
+    const claimed = await tx.sharedBillShare.updateMany({
+        where: { id: share.id, status: 'UNPAID' },
+        data: { status: 'PAID', paidById: payerId, paidAt: now },
+    });
+    if (claimed.count !== 1) throw fail(409, 'SHARE_ALREADY_PAID', 'This part of the bill has already been paid.');
+
+    const paidGhs = D(bill.paidGhs).plus(amount);
+    const fullyPaid = paidGhs.eq(D(bill.totalGhs));
+    await tx.sharedBill.update({
+        where: { id: bill.id },
+        data: { paidGhs, ...(fullyPaid ? { status: 'PAID', paidAt: now } : {}) },
+    });
+
+    const cards = [];
+    if (request) {
+        await tx.sharedBillPayRequest.update({ where: { id: request.id }, data: { status: 'PAID', respondedAt: now } });
+        await setCardStatus(tx, [request.messageId], 'PAID', { paymentId, paidAt: now.toISOString() });
+        cards.push({ ...request, status: 'PAID' });
+    }
+    // Any other card out for this share can no longer be paid.
+    cards.push(...await endPendingRequests(tx, { shareIds: [share.id], status: 'EXPIRED', exceptRequestId: request?.id || null }));
+    if (fullyPaid) {
+        // Nobody can pay anything else on a settled bill.
+        cards.push(...await endPendingRequests(tx, { billId: bill.id, status: 'EXPIRED' }));
+        const paymentCount = await tx.sharedBillPayment.count({ where: { billId: bill.id } });
+        const closed = await tx.dineInTab.updateMany({
+            where: { id: tab.id, status: 'FINALIZED' },
+            data: {
+                status: 'CLOSED',
+                closedAt: now,
+                subtotalGhs: D(bill.subtotalGhs),
+                taxTotalGhs: D(bill.taxTotalGhs),
+                tipGhs: new Prisma.Decimal(0),
+                grandTotalGhs: D(bill.totalGhs),
+                paymentMethod: paymentCount > 1 ? 'SPLIT' : method,
+            },
+        });
+        if (closed.count !== 1) throw fail(409, 'BILL_STATE_CONFLICT', 'This bill changed. Please reload it.');
+    }
+    return { fullyPaid, cards, paidGhs };
+}
+
+/**
  * Move the money for one unpaid share, inside the caller's transaction (the
  * tab and the bill are locked): payer's cedi wallet → the business, less the
  * fee; a balanced GHS ledger entry; the business's income line; a history row
@@ -997,46 +1076,9 @@ async function settleShare(tx, { tab, bill, share, payerId, request = null, busi
             ledgerKey,
         },
     });
-    const now = new Date();
-    const claimed = await tx.sharedBillShare.updateMany({
-        where: { id: share.id, status: 'UNPAID' },
-        data: { status: 'PAID', paidById: payerId, paidAt: now },
+    const { fullyPaid, cards, paidGhs } = await markSharePaid(tx, {
+        tab, bill, share, payerId, amount, paymentId, method: 'AZAMAN_BALANCE', request,
     });
-    if (claimed.count !== 1) throw fail(409, 'SHARE_ALREADY_PAID', 'This part of the bill has already been paid.');
-
-    const paidGhs = D(bill.paidGhs).plus(amount);
-    const fullyPaid = paidGhs.eq(D(bill.totalGhs));
-    await tx.sharedBill.update({
-        where: { id: bill.id },
-        data: { paidGhs, ...(fullyPaid ? { status: 'PAID', paidAt: now } : {}) },
-    });
-
-    const cards = [];
-    if (request) {
-        await tx.sharedBillPayRequest.update({ where: { id: request.id }, data: { status: 'PAID', respondedAt: now } });
-        await setCardStatus(tx, [request.messageId], 'PAID', { paymentId, paidAt: now.toISOString() });
-        cards.push({ ...request, status: 'PAID' });
-    }
-    // Any other card out for this share can no longer be paid.
-    cards.push(...await endPendingRequests(tx, { shareIds: [share.id], status: 'EXPIRED', exceptRequestId: request?.id || null }));
-    if (fullyPaid) {
-        // Nobody can pay anything else on a settled bill.
-        cards.push(...await endPendingRequests(tx, { billId: bill.id, status: 'EXPIRED' }));
-        const paymentCount = await tx.sharedBillPayment.count({ where: { billId: bill.id } });
-        const closed = await tx.dineInTab.updateMany({
-            where: { id: tab.id, status: 'FINALIZED' },
-            data: {
-                status: 'CLOSED',
-                closedAt: now,
-                subtotalGhs: D(bill.subtotalGhs),
-                taxTotalGhs: D(bill.taxTotalGhs),
-                tipGhs: new Prisma.Decimal(0),
-                grandTotalGhs: D(bill.totalGhs),
-                paymentMethod: paymentCount > 1 ? 'SPLIT' : 'AZAMAN_BALANCE',
-            },
-        });
-        if (closed.count !== 1) throw fail(409, 'BILL_STATE_CONFLICT', 'This bill changed. Please reload it.');
-    }
 
     // The business's books: one bill, one income line per payment.
     await tx.businessLedgerEntry.create({
@@ -1104,6 +1146,28 @@ async function settleShare(tx, { tab, bill, share, payerId, request = null, busi
         cards,
         bill: { ...bill, paidGhs, status: fullyPaid ? 'PAID' : bill.status },
     };
+}
+
+/**
+ * One share the restaurant says it was paid directly (services/outsidePayments).
+ * No wallet, fee, platform ledger or history row: Azaman moved nothing. The
+ * caller holds the tab and the bill, and writes the income line.
+ */
+async function settleShareOutside(tx, { tab, billId, shareId, method }) {
+    const bill = await lockBill(tx, billId);
+    const share = bill.shares.find((s) => s.id === shareId);
+    if (!share || share.status !== 'UNPAID') throw fail(409, 'SHARE_ALREADY_PAID', 'This part of the bill has already been paid.');
+    assertFinalized(tab);
+    const amount = q2(share.amountGhs);
+    if (amount.gt(D(bill.totalGhs).minus(D(bill.paidGhs)))) throw fail(409, 'BILL_STATE_CONFLICT', 'This bill changed. Please reload it.');
+    const payment = await tx.sharedBillPayment.create({
+        data: {
+            billId, shareId, payerId: share.userId, onBehalfOfId: share.userId, amountGhs: amount, feeGhs: new Prisma.Decimal(0),
+            businessReceivesGhs: amount, receiptRef: receiptRefFor(), ledgerKey: `outside:shared-bill:${shareId}`,
+        },
+    });
+    const { fullyPaid } = await markSharePaid(tx, { tab, bill, share, payerId: share.userId, amount, paymentId: payment.id, method });
+    return { payment, fullyPaid };
 }
 
 /**
@@ -1872,6 +1936,7 @@ async function announceGuestRemoved(prisma, io, outcome) {
 }
 
 module.exports = {
+    tabTotals, lockBill, paidByShares, settleShareOutside,
     SUBJECT_DINE_IN_TAB,
     SPLIT_MODES,
     LINE_ACTIONS,

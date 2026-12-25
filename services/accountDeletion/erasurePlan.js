@@ -68,6 +68,9 @@ const CLASSIFICATION = Object.freeze({
     Contact: L(ACTION.ERASE, 'the person\'s address book, and entries other people saved of them'),
     ShopReceivingAccount: L(ACTION.ERASE, 'owner receiving instructions'),
     ShopReceipt: LS(['payload','image'], 'private payment evidence and notes'),
+    OutsidePayment: LS(['refundReference'], 'what the business wrote about money it sent back; the figures and dates stay for both sides'),
+    OutsidePaymentAttempt: LS(['details','note'], 'what the customer sent as proof, and what the business wrote back'),
+    OutsidePaymentPicture: LS(['image'], 'pictures sent as proof of a payment'),
     ShopPaymentActivity: L(ACTION.RETAIN_SHARED, SHARED),
     ShopOrderQuote: L(ACTION.RETAIN_SHARED, SHARED),
     ShopReceiptGrant: L(ACTION.ERASE, 'delegated review access'),
@@ -304,6 +307,14 @@ const STATEMENTS = Object.freeze([
     del('shopReceiptGrant.owner', 'shopReceiptGrant', byUser('owner')),
     del('shopReceiptGrant.holder', 'shopReceiptGrant', byUser('holder')),
     ...['buyer','owner'].map(side => upd('shopReceipt.' + side, 'shopReceipt', byUser(side), () => ({ payload: null, image: null }))),
+    ...['payer','owner'].flatMap(side => {
+        const payments = { model: 'outsidePayment', where: byUser(side), pick: 'id' };
+        return [
+            upd('outsidePayment.' + side, 'outsidePayment', byUser(side), () => ({ refundReference: null })),
+            updVia('outsidePaymentAttempt.' + side, 'outsidePaymentAttempt', payments, 'paymentId', () => ({ details: null, note: null })),
+            updVia('outsidePaymentPicture.' + side, 'outsidePaymentPicture', payments, 'paymentId', () => ({ image: null })),
+        ];
+    }),
     del('rideSearchHistory', 'rideSearchHistory', byUser('ownerId')),
     del('externalReceivingMethod', 'externalReceivingMethod', byUser('ownerId')),
     ...['requesterId', 'addresseeId'].flatMap(side => {

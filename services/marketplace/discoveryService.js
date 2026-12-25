@@ -25,8 +25,9 @@
 
 const { Prisma } = require('@prisma/client');
 const priceService = require('../businessPriceService');
-const { publicStockFields, isSoldOut } = require('../productStockDisplay');
+const { publicStockFields, isSoldOut, PUBLIC_LOW_STOCK_MAX } = require('../productStockDisplay');
 const { describePictures, pictureUrls, picturesOf } = require('../pictureInfo');
+const { countTakeable } = require('../itemHold');
 const logger = require('../../src/config/logger');
 const categoryAvailability = require('../businessCategoryAvailability');
 
@@ -417,12 +418,15 @@ const INCLUDE = {
 };
 
 async function fetchRound(prisma, where, take) {
-    return prisma.businessProduct.findMany({
+    const products = await prisma.businessProduct.findMany({
         where,
         take,
         orderBy: [{ totalOrders: 'desc' }, { createdAt: 'desc' }, { id: 'asc' }],
         include: INCLUDE,
     });
+    // An item somebody left unpaid is offered again (services/itemHold).
+    await countTakeable(prisma, products, PUBLIC_LOW_STOCK_MAX);
+    return products;
 }
 
 // ─── DTO assembly (§3.1) ─────────────────────────────────────────────────────

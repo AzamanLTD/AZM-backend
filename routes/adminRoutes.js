@@ -530,6 +530,38 @@ router.get('/disputes/resolutions', requireEffectivePermission('disputes.view'),
 
 // ─── SMART ESCROW DISPUTES (2026-06-14) ──────────────────────────────────────
 // protect + adminOnly are already applied globally via router.use at the top.
+// What businesses confirmed as received outside Azaman, exactly, and the rows
+// behind it (services/outsidePayments/totals).
+const outsideFigures = (work) => async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+        res.json({ success: true, ...await work(req.app.get('prisma'), req) });
+    } catch (err) {
+        if (err.status) return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        logger.error({ err }, '[admin/outside-payments]');
+        return res.status(500).json({ success: false, message: 'This could not be loaded. Try again.' });
+    }
+    return undefined;
+};
+const daysAsked = ({ query }) => ({ from: query.from || undefined, to: query.to || undefined });
+router.get('/outside-payments/totals', requireEffectivePermission('reports.view'), outsideFigures((db, req) =>
+    require('../services/outsidePayments/totals').confirmedTotals(db, daysAsked(req))));
+router.get('/outside-payments/rows', requireEffectivePermission('reports.view'), outsideFigures((db, req) =>
+    require('../services/outsidePayments/totals').confirmedRows(db, { ...daysAsked(req), page: /^[0-9]{1,5}$/.test(req.query.page) ? Number(req.query.page) : 0 })));
+router.get('/outside-payments/:kind/:id/history', requireEffectivePermission('disputes.view'), outsideFigures((db, req) =>
+    require('../services/outsidePayments').historyForAzaman(db, { kind: String(req.params.kind), id: String(req.params.id) })));
+
+// Money businesses owe back to customers who paid outside Azaman, oldest first.
+router.get('/outside-refunds', requireEffectivePermission('disputes.view'), async (req, res) => {
+    try {
+        const page = /^[0-9]{1,5}$/.test(req.query.page) ? Number(req.query.page) : 0;
+        res.set('Cache-Control', 'private, no-store');
+        res.json({ success: true, ...await require('../services/outsidePayments/refunds').openRefunds(req.app.get('prisma'), { page }) });
+    } catch (err) {
+        logger.error({ err }, '[admin/outside-refunds]');
+        res.status(500).json({ success: false, message: 'The refunds could not be loaded. Try again.' });
+    }
+});
 router.get('/escrow-disputes', requireEffectivePermission('disputes.view'), adminController.getEscrowDisputes);
 router.post('/escrow-disputes/:id/assign', requireEffectivePermission('disputes.resolve'), adminController.assignEscrowDispute);
 router.post('/escrow-disputes/:id/resolve', requireEffectivePermission('disputes.resolve'), adminController.resolveEscrowDispute);

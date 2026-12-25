@@ -11,6 +11,7 @@ function makeDb(orders, { escrowStatus = 'DRAFT' } = {}) {
     const state = { orders: orders.map((o) => ({ ...o })), escrow: { status: escrowStatus }, tickets: [] };
     const db = {
         $queryRaw: jest.fn(async () => [{ id: 'o1' }]),
+        $executeRaw: jest.fn(async () => 1),
         shopReceipt: { findUnique: jest.fn(async () => null) },
         orderExpirySetting: { findMany: jest.fn(async () => []) },
         businessOrder: {
@@ -142,6 +143,8 @@ describe('unpaid order sweep', () => {
         const ns = { sendNotification: jest.fn() };
         expect((await sweep.sweepUnpaidOrders(db, { now, notificationService: ns })).cancelled).toBe(1);
         expect(ns.sendNotification.mock.calls[0][0].body).toContain('contact the store');
+        // The history of the bill says it was let go.
+        expect(db.$executeRaw.mock.calls[0].slice(1)).toEqual(expect.arrayContaining(['RELEASED', 'UNPAID_TIMEOUT']));
         expect(ns.sendNotification.mock.calls[1][0].body).toContain('Check your records');
         expect(db.businessOrder.findMany.mock.calls[0][0].where.shopReceipt).toEqual({ isNot: { version: { gte: 2 } } });
     });

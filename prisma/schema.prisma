@@ -3132,6 +3132,7 @@ model BusinessSubcategory {
 
 model BusinessProfile {
   shopReceivingAccount ShopReceivingAccount?
+  outsidePayments      OutsidePayment[]
   id                String             @id @default(uuid())
   userId            Int
   bizId             String             @unique // BIZ-XXXXXXXXX (9 digits after prefix)
@@ -4207,6 +4208,8 @@ model BusinessOrder {
   // Both nullable: legacy rows fall back to createdAt + the window.
   // Installed by infra/lib/orderExpiryDdl.js.
   expiresAt              DateTime?
+  /// Until when nobody else can take the counted items (services/itemHold).
+  heldUntil              DateTime? @db.Timestamptz(3)
   cancelReason           String?   @db.VarChar(40)
 
   updatedAt DateTime @updatedAt
@@ -9939,7 +9942,99 @@ model ShopPaymentActivity {
   amount Decimal? @db.Decimal(20,2)
   reason String?
   created DateTime @default(now()) @db.Timestamptz(3)
+  /// Any kind of bill (services/outsidePayments/kinds); orderId stays for orders.
+  billKind String? @db.VarChar(16)
+  billId String?
+  /// Set by the database: the bill's chain, the place in it, and the fingerprints
+  /// (services/outsidePayments/history). Never written by a client.
+  chain String?
+  place Int?
+  prevHash String? @db.VarChar(64)
+  hash String? @db.VarChar(64)
   @@index([orderId])
+  @@index([billKind, billId])
+  @@unique([chain, place])
+}
+/// A bill paid to a business outside Azaman: what is owed, what the business
+/// says it received, and where it stands (services/outsidePayments).
+model OutsidePayment {
+  id          String    @id @default(uuid())
+  kind        String    @db.VarChar(16)
+  billId      String
+  business    String
+  outlet      String?
+  owner       Int
+  payer       Int
+  amount      Decimal   @db.Decimal(20, 2)
+  received    Decimal   @default(0) @db.Decimal(20, 2)
+  status      String    @db.VarChar(16)
+  version     Int       @default(1)
+  test        Boolean   @default(false)
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime  @default(now()) @db.Timestamptz(3)
+  confirmedAt DateTime? @db.Timestamptz(3)
+  /// Money that came after the bill was gone, on its way back (services/outsidePayments/refunds).
+  refundState      String?   @db.VarChar(10)
+  refundAmount     Decimal?  @db.Decimal(20, 2)
+  refundReference  String?
+  refundOwedAt     DateTime? @db.Timestamptz(3)
+  refundSentAt     DateTime? @db.Timestamptz(3)
+  refundReceivedAt DateTime? @db.Timestamptz(3)
+
+  profile  BusinessProfile         @relation(fields: [business], references: [id], onDelete: Cascade)
+  attempts OutsidePaymentAttempt[]
+  pictures OutsidePaymentPicture[]
+
+  @@unique([kind, billId])
+  @@index([business, status, updatedAt])
+  @@index([payer, updatedAt])
+  @@index([refundState, refundOwedAt])
+}
+/// One proof the customer sent, and what the business answered. Never overwritten.
+model OutsidePaymentAttempt {
+  id               String    @id @default(uuid())
+  paymentId        String
+  business         String
+  number           Int
+  proof            String    @db.VarChar(8)
+  due              Decimal   @db.Decimal(20, 2)
+  details          String?
+  transactionHash  String?   @db.VarChar(64)
+  revision         String?
+  method           String    @db.VarChar(8)
+  paidToOldDetails Boolean   @default(false)
+  status           String    @default("WAITING") @db.VarChar(16)
+  received         Decimal?  @db.Decimal(20, 2)
+  reason           String?   @db.VarChar(16)
+  note             String?
+  reviewedBy       Int?
+  reviewedAt       DateTime? @db.Timestamptz(3)
+  nudges           Int       @default(0)
+  nudgedAt         DateTime? @db.Timestamptz(3)
+  createdAt        DateTime  @default(now()) @db.Timestamptz(3)
+
+  payment  OutsidePayment          @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  pictures OutsidePaymentPicture[]
+
+  @@unique([paymentId, number])
+  @@index([business, transactionHash])
+}
+/// The pictures of one proof, in order. sha256 is of the file as it arrived.
+model OutsidePaymentPicture {
+  id        String  @id @default(uuid())
+  paymentId String
+  attemptId String
+  business  String
+  number    Int
+  image     String?
+  sha256    String? @db.VarChar(64)
+
+  payment OutsidePayment        @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  attempt OutsidePaymentAttempt @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+
+  @@unique([attemptId, number])
+  @@index([paymentId])
+  @@index([sha256])
 }
 
 model ShopOrderQuote {

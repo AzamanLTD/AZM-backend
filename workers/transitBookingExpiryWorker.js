@@ -17,6 +17,8 @@ const logger = require('../src/config/logger');
 const FIVE_MIN_MS = 5 * 60 * 1000;
 const settings = require('../services/orderExpirySettingsService');
 const reservations = require('../services/transitReservationService');
+const { keepsBooking } = require('../services/outsidePayments/record');
+const { released } = require('../services/outsidePayments/history');
 // The candidate scan uses the smallest allowed hold; a booking with no
 // expiresAt is then judged against its own business's window.
 const MIN_HOLD_MS = settings.WINDOWS['ride.seatHoldMinutes'].min * 60 * 1000;
@@ -104,6 +106,14 @@ class TransitBookingExpiryWorker {
                         note: noteText,
                         onlyFromStatuses: ['PENDING'],
                         cancelReason: 'UNPAID_TIMEOUT',
+                        // The passenger says they paid the operator: asked
+                        // under the claim, so a proof sent just now counts.
+                        beforeCommit: async (tx) => {
+                            if (await keepsBooking(tx, 'SEAT', booking.id, now)) {
+                                throw Object.assign(new Error('A payment is being checked.'), { code: 'NOT_CANCELLABLE' });
+                            }
+                            if (!booking.escrowId) await released(tx, { kind: 'SEAT', id: booking.id, business: booking.businessProfileId, reason: 'UNPAID_TIMEOUT' });
+                        },
                     });
                     if (result && result.alreadyCancelled) continue;
 

@@ -19,6 +19,7 @@ const OTHER_MOUNTS = {
     'repairReceiptRoutes.js': ['/api/business-os'],
     'businessTaxPresetCanonicalRoutes.js': ['/api/business-os'],
     'chatUploadRoutesExtended.js': ['/api/chat'],
+    'outsidePaymentRoutes.js': ['/api/external-payments/bills'],
     'liabilityContractRoutes.js': ['/api/liability-contract', '/api/admin/liability-contract'],
     'proofOfResidencyRoutes.js': ['/api/users/proof-of-residency', '/api/admin/proof-of-residency'],
 };
@@ -95,6 +96,8 @@ describe('the decisions the owner named', () => {
         ['PUT', '/api/external-payments/shop/business/b1/grant', DENY], ['POST', '/api/external-payments/shop/orders/o1/accept', DENY],
         ['POST', '/api/external-payments/p1/proof', ALLOW], ['POST', '/api/external-payments/p1/review', ALLOW],
         ['POST', '/api/external-payments/shop/orders/o1/proof', ALLOW], ['POST', '/api/external-payments/shop/orders/o1/review', ALLOW],
+        ['POST', '/api/external-payments/bills/INVOICE/i1/proof/details', ALLOW], ['POST', '/api/external-payments/bills/INVOICE/i1/review', ALLOW],
+        ['POST', '/api/external-payments/bills/ORDER/o1/refund/sent', ALLOW], ['POST', '/api/external-payments/bills/ORDER/o1/refund/received', ALLOW],
         ['POST', '/api/trades/dispute', ALLOW], ['POST', '/api/p2p/complete', ALLOW], ['POST', '/api/escrow/satisfy', ALLOW],
         ['PATCH', '/api/orders/5/status', ALLOW], ['POST', '/api/wallet/withdraw', ALLOW], ['POST', '/api/payment-requests/5/decline', ALLOW],
     ])('%s %s is %s', (method, p, expected) => {
