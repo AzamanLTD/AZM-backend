@@ -4,6 +4,8 @@
 // Production uses `prisma db push`, so safety-critical overlay objects must be
 // converged at boot rather than relying on migration history alone.
 
+const sizes = require('./lib/sizeStockDdl');
+
 async function installRetailCheckoutIntegrity(prisma) {
   const steps = [];
   const run = async (label, query) => {
@@ -18,21 +20,12 @@ async function installRetailCheckoutIntegrity(prisma) {
   await run('add immutable variant snapshot column', 'ALTER TABLE "BusinessOrderItem" ADD COLUMN IF NOT EXISTS "variants" JSONB');
   await run('add stock reservation marker', 'ALTER TABLE "BusinessOrderItem" ADD COLUMN IF NOT EXISTS "stockReserved" BOOLEAN NOT NULL DEFAULT FALSE');
 
-  await run('install atomic inventory reservation function', `CREATE OR REPLACE FUNCTION azaman_retail_reserve_stock()
-RETURNS trigger
-LANGUAGE plpgsql
-AS $$
-DECLARE tracked_stock INTEGER; parent_status TEXT;
-BEGIN
-  SELECT "status" INTO parent_status FROM "BusinessOrder" WHERE id = NEW."orderId";
-  IF parent_status IS DISTINCT FROM 'AWAITING_PAYMENT' THEN NEW."stockReserved" := FALSE; RETURN NEW; END IF;
-  SELECT "stockQty" INTO tracked_stock FROM "BusinessProduct" WHERE id = NEW."productId" FOR UPDATE;
-  IF tracked_stock IS NULL THEN NEW."stockReserved" := FALSE; RETURN NEW; END IF;
-  IF tracked_stock < NEW.quantity THEN RAISE EXCEPTION 'INSUFFICIENT_STOCK:%:%', NEW."productId", tracked_stock USING ERRCODE = 'P0001'; END IF;
-  UPDATE "BusinessProduct" SET "stockQty" = "stockQty" - NEW.quantity WHERE id = NEW."productId";
-  NEW."stockReserved" := TRUE; RETURN NEW;
-END;
-$$`);
+  // Stock for each size, before the triggers that read it (./lib/sizeStockDdl).
+  await run('add stock by size', sizes.SIZE_STOCK_COLUMN);
+  await run('install the sum rule of stock by size', sizes.SIZE_STOCK_FITS_FUNCTION);
+  await run('add the sum rule of stock by size', sizes.SIZE_STOCK_CHECK);
+
+  await run('install atomic inventory reservation function', sizes.RESERVE_FUNCTION);
 
   await run('install atomic inventory reservation trigger', `CREATE OR REPLACE TRIGGER azaman_retail_reserve_stock BEFORE INSERT ON "BusinessOrderItem" FOR EACH ROW EXECUTE FUNCTION azaman_retail_reserve_stock()`,);
 
@@ -42,27 +35,7 @@ $$`);
   // after delivery does not return the goods, so the hold is just closed.
   // "stockReserved" makes the release exactly-once; a product whose tracking
   // was switched off meanwhile (stockQty NULL) stays NULL.
-  await run('install inventory release function', `CREATE OR REPLACE FUNCTION azaman_retail_release_stock()
-RETURNS trigger
-LANGUAGE plpgsql
-AS $$
-BEGIN
-  IF NEW.status IN ('CANCELLED', 'REFUNDED') AND OLD.status NOT IN ('CANCELLED', 'REFUNDED') THEN
-    IF OLD."deliveredAt" IS NULL AND NEW."deliveredAt" IS NULL AND OLD.status NOT IN ('DELIVERED', 'COMPLETED') THEN
-      WITH release_totals AS (
-        SELECT "productId", SUM(quantity) AS quantity
-        FROM "BusinessOrderItem"
-        WHERE "orderId" = NEW.id AND "stockReserved" = TRUE
-        GROUP BY "productId"
-      )
-      UPDATE "BusinessProduct" p SET "stockQty" = p."stockQty" + release_totals.quantity
-      FROM release_totals WHERE p.id = release_totals."productId" AND p."stockQty" IS NOT NULL;
-    END IF;
-    UPDATE "BusinessOrderItem" SET "stockReserved" = FALSE WHERE "orderId" = NEW.id AND "stockReserved" = TRUE;
-  END IF;
-  RETURN NEW;
-END;
-$$`);
+  await run('install inventory release function', sizes.RELEASE_FUNCTION);
 
   await run('install inventory release trigger', `CREATE OR REPLACE TRIGGER azaman_retail_release_stock AFTER UPDATE OF status ON "BusinessOrder" FOR EACH ROW EXECUTE FUNCTION azaman_retail_release_stock()`,);
 

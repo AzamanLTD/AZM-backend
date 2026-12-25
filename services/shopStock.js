@@ -12,9 +12,11 @@
 
 const { ShopFulfilmentError } = require('./shopFulfilmentService');
 const { lockProducts, recordStockChange } = require('./businessOS/stockMovementService');
+const { sizesOf, changeSize } = require('./sizeStock');
 
 /**
- * moves: [{ productId, units }] with units below zero for things that leave.
+ * moves: [{ productId, size, units }] with units below zero for things that leave.
+ * `size` is needed when the product is counted by size, and ignored otherwise.
  * Every product must be the business's own. Returns what each figure was and is:
  * [{ productId, name, before, after }], null twice when it is not counted.
  */
@@ -32,11 +34,20 @@ async function moveStock(tx, { businessProfileId, moves, actor, ip = null, why =
             continue;
         }
         const after = before + move.units;
-        if (after < 0) throw new ShopFulfilmentError(409, 'INSUFFICIENT_STOCK', `Only ${before} of ${product.name} in stock.`);
-        await tx.businessProduct.update({ where: { id: product.id }, data: { stockQty: after } });
+        const left = sizesOf(product)?.left;
+        const size = left && typeof move.size === 'string' && Object.hasOwn(left, move.size) ? move.size : null;
+        if (left && size === null) throw new ShopFulfilmentError(400, 'SIZE_REQUIRED', `Which size of ${product.name}? Choose ${Object.keys(left).join(', ')}.`);
+        const had = left ? left[size] : before;
+        if (had + move.units < 0) throw new ShopFulfilmentError(409, 'INSUFFICIENT_STOCK', `Only ${had} of ${product.name}${left ? ` (${size})` : ''} in stock.`);
+        if (left) {
+            await changeSize(tx, { productId: product.id, size, units: move.units });
+            left[size] += move.units;
+        } else {
+            await tx.businessProduct.update({ where: { id: product.id }, data: { stockQty: after } });
+        }
         await recordStockChange(tx, 'ADJUST', {
             businessProfileId, actor, targetId: businessProfileId, ipAddress: ip,
-            metadata: { ...why, productId: product.id, name: product.name, before, after },
+            metadata: { ...why, productId: product.id, name: product.name, ...(left ? { size } : {}), before, after },
         });
         product.stockQty = after;
         done.push({ productId: product.id, name: product.name, before, after });

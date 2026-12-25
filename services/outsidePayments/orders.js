@@ -18,7 +18,8 @@
 
 const record = require('./record');
 const { addIncome } = require('./income');
-const { TAKEN_OVER, takeOver } = require('../itemHold');
+const { TAKEN_OVER, LINE_SIZE, takeOver } = require('../itemHold');
+const { stockKey, changeSize } = require('../sizeStock');
 const { isTillOrder } = require('../../src/lib/tillOrder');
 const { emitBusinessOrder, EVENTS } = require('../../src/sockets/liveChannels');
 
@@ -125,12 +126,17 @@ async function writeReceipt(tx, bill, payment, image) {
  * the unpaid orders that made room for it.
  */
 async function bringBack(tx, bill) {
-    const rows = await tx.$queryRaw`SELECT i."productId" AS id,SUM(i.quantity)::int AS units FROM "BusinessOrderItem" i
-        JOIN "BusinessProduct" p ON p.id=i."productId" WHERE i."orderId"=${bill.id} AND p."stockQty" IS NOT NULL GROUP BY i."productId" ORDER BY i."productId"`;
-    const taken = await takeOver(tx, { businessProfileId: bill.businessId, buyer: bill.payer, needs: new Map(rows.map((row) => [row.id, row.units])) });
-    for (const { id, units } of rows) {
-        const moved = await tx.$executeRaw`UPDATE "BusinessProduct" SET "stockQty"="stockQty"-${units}::int WHERE id=${id} AND "stockQty">=${units}::int`;
-        if (moved !== 1) return null;
+    const rows = await tx.$queryRaw`SELECT i."productId" AS id,${LINE_SIZE} AS size,p."sizeStock" IS NOT NULL AS sized,SUM(i.quantity)::int AS units FROM "BusinessOrderItem" i
+        JOIN "BusinessProduct" p ON p.id=i."productId" WHERE i."orderId"=${bill.id} AND p."stockQty" IS NOT NULL GROUP BY 1,2,3 ORDER BY 1,2`;
+    // Counted by size since, and the line names none: nobody can say which it was.
+    if (rows.some((row) => row.sized && row.size === null)) return null;
+    const needs = new Map(rows.map(({ id, size, units }) => [stockKey(id, size), { productId: id, size, units }]));
+    const taken = await takeOver(tx, { businessProfileId: bill.businessId, buyer: bill.payer, needs });
+    for (const { id, size, units } of rows) {
+        const moved = size === null
+            ? await tx.$executeRaw`UPDATE "BusinessProduct" SET "stockQty"="stockQty"-${units}::int WHERE id=${id} AND "sizeStock" IS NULL AND "stockQty">=${units}::int` === 1
+            : await changeSize(tx, { productId: id, size, units: -units });
+        if (!moved) return null;
         await tx.$executeRaw`UPDATE "BusinessOrderItem" SET "stockReserved"=true WHERE "orderId"=${bill.id} AND "productId"=${id}`;
     }
     const back = await tx.$executeRaw`UPDATE "BusinessOrder" SET status='AWAITING_PAYMENT',"cancelledAt"=NULL,"cancelReason"=NULL,

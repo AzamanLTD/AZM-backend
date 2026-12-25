@@ -63,6 +63,9 @@ function isSoldOut(product) {
 //               'LOW'       - counted, 1..PUBLIC_LOW_STOCK_MAX left
 //               'SOLD_OUT'  - counted at zero, or marked unavailable
 //   stockLeft   the exact count, only when LOW ("only 2 left"); otherwise null
+//   stockBySize each size when the owner counts by size (services/sizeStock), in
+//               the order they are sold in: [{ name, soldOut, left }], with
+//               `left` said only when it is low. Otherwise null.
 //   restockExpected / restockEta
 //               only when SOLD_OUT: true when the business has a submitted
 //               purchase order for it that has not arrived ("back soon"), and
@@ -111,6 +114,14 @@ function merchantStockFields(product) {
     return { stockLevel, lowStockAt };
 }
 
+// Asked for here, because services/sizeStock reads this file.
+function publicSizes(product) {
+    const sizes = require('./sizeStock').sizeList(product);
+    return sizes && sizes.map(({ name, left }) => ({
+        name, soldOut: product.isAvailable === false || left <= 0, left: left > 0 && left <= PUBLIC_LOW_STOCK_MAX ? left : null,
+    }));
+}
+
 function publicStockFields(product, restockByProduct) {
     const state = stockState(product);
     const restock = state === 'SOLD_OUT' && restockByProduct ? restockByProduct.get(product.id) : null;
@@ -118,6 +129,7 @@ function publicStockFields(product, restockByProduct) {
         soldOut: isSoldOut(product),
         stockState: state,
         stockLeft: state === 'LOW' ? Number(product.stockQty) : null,
+        stockBySize: publicSizes(product),
         // null when the purchase-order read failed: unknown, not "no".
         restockExpected: state === 'SOLD_OUT' && restockByProduct ? Boolean(restock) : null,
         restockEta: restock && restock.eta ? restock.eta : null,

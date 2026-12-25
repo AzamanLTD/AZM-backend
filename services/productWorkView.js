@@ -13,6 +13,7 @@
 
 const { createHash } = require('node:crypto');
 const { merchantStockFields, isSoldOut } = require('./productStockDisplay');
+const { sizesOf, sizeList } = require('./sizeStock');
 
 const EDITED = Object.freeze([
     'name', 'description', 'imageUrls', 'media', 'category', 'subcategory', 'catalogSectionId', 'locationId', 'tags', 'calorieCount', 'preparationMins',
@@ -43,6 +44,7 @@ function rowView(product) {
         branch: product.location ? { id: product.location.id, label: product.location.label } : null,
         sku: product.sku ?? null, barcode: product.barcode ?? null,
         counted: product.stockQty !== null, stockQty: product.stockQty, ...merchantStockFields(product),
+        countedGroup: sizesOf(product)?.group ?? null, stockBySize: sizeList(product),
         hidden: !product.isActive, soldOut: isSoldOut(product), noPicture: pictures.length === 0,
         revision: revisionOf(product),
     };
@@ -59,6 +61,15 @@ const editorView = (product) => ({
     supplierId: product.supplierId ?? null, createdAt: product.createdAt, updatedAt: product.updatedAt,
 });
 
+/** What the till needs to sell it. Nothing about what the shop paid. */
+const tillView = (product) => {
+    const { id, name, priceGhs, imageUrl, section, branch, sku, barcode, counted, stockQty, countedGroup, stockBySize, soldOut } = rowView(product);
+    return {
+        id, name, priceGhs, imageUrl, section, branch, sku, barcode, counted, stockQty, countedGroup, stockBySize, soldOut,
+        variants: product.variants ?? [], modifierGroups: product.modifierGroups ?? [],
+    };
+};
+
 /** Somebody who only makes the pictures sees nothing commercial (services/productMedia). */
 const photoView = (product) => ({
     id: product.id, name: product.name, imageUrl: picturesOf(product)[0] ?? null, imageUrls: picturesOf(product), media: product.media ?? null,
@@ -67,4 +78,4 @@ const photoView = (product) => ({
 
 const WITH = Object.freeze({ catalogSection: { select: { id: true, name: true } }, location: { select: { id: true, label: true } } });
 
-module.exports = { WITH, hashOf, revisionOf, rowView, editorView, photoView };
+module.exports = { WITH, hashOf, revisionOf, rowView, editorView, tillView, photoView };

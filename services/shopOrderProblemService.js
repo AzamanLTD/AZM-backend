@@ -32,6 +32,8 @@ const { lockOrder } = require('./shopOrderCancelService');
 const { ShopFulfilmentError } = require('./shopFulfilmentService');
 const { PROBLEM_SELECT, problemView } = require('./shopOrderProblemView');
 const { moveStock } = require('./shopStock');
+const { lockProducts } = require('./businessOS/stockMovementService');
+const { chosenSize } = require('./sizeStock');
 const notices = require('./shopOrderNotices');
 
 const WHAT = Object.freeze({
@@ -70,7 +72,7 @@ function linesOf(raw, items, leftOf = (item) => item.quantity) {
     });
 }
 
-const itemsOf = (tx, orderId) => tx.businessOrderItem.findMany({ where: { orderId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, name: true, quantity: true, productId: true } });
+const itemsOf = (tx, orderId) => tx.businessOrderItem.findMany({ where: { orderId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, name: true, quantity: true, productId: true, variants: true } });
 
 /** The payment of this order the shop said arrived, or null. */
 const paidTo = (tx, orderId) => tx.outsidePayment.findFirst({ where: { kind: 'ORDER', billId: orderId, status: 'CONFIRMED' }, select: { id: true } });
@@ -179,7 +181,7 @@ function givenFrom(raw, status) {
         if (typeof line?.productId !== 'string' || !line.productId || !Number.isInteger(quantity) || quantity < 1 || quantity > 999) {
             fail(400, 'GIVEN_INVALID', 'Choose what you handed out instead, and how many.');
         }
-        return { productId: line.productId, quantity };
+        return { productId: line.productId, quantity, ...(typeof line.size === 'string' && line.size ? { size: line.size.slice(0, 80) } : {}) };
     });
 }
 
@@ -195,9 +197,14 @@ async function goods(app, { businessProfileId, problemId, actor, ip, input = {} 
         const back = linesOf(input.back ?? [], items, (item) => item.quantity - (before.get(item.id) || 0));
         const given = givenFrom(input.given, problem.status);
         if (!back.length && !given.length) fail(400, 'NOTHING_CHOSEN', 'Choose what came back or what you handed out.');
+        const products = await lockProducts(tx, businessProfileId, [...items, ...given].map((line) => line.productId));
         const moves = [
-            ...back.map((line) => ({ productId: items.find((item) => item.id === line.itemId).productId, units: line.quantity })).filter((move) => move.productId),
-            ...given.map((line) => ({ productId: line.productId, units: -line.quantity })),
+            // Back into the size it was sold in.
+            ...back.map((line) => {
+                const item = items.find((one) => one.id === line.itemId);
+                return { productId: item.productId, size: chosenSize(products.get(item.productId), item.variants), units: line.quantity };
+            }).filter((move) => move.productId),
+            ...given.map((line) => ({ productId: line.productId, size: line.size, units: -line.quantity })),
         ];
         const moved = await moveStock(tx, { businessProfileId, moves, actor, ip, why: { orderId: order.id, orderRef: order.orderRef, problemId: problem.id } });
         const nameOf = (id) => moved.find((one) => one.productId === id)?.name ?? null;

@@ -14,7 +14,8 @@
 //   • `revision`: from the product as it was opened. Changed since: 409 with the
 //     product as it is now.
 //   • `stockQty` with `expectedStockQty`, the figure the person saw. The same figure
-//     twice means "not touched", so what was sold meanwhile stays sold.
+//     twice means "not touched", so what was sold meanwhile stays sold. The same for
+//     `stockBySize` with `expectedStockBySize` when stock is counted by size.
 //
 // The older routes (PATCH /products/:id, /photos, /price-ghs, /retail/.../barcode)
 // keep working and are checked by the same code (businessProductService).
@@ -30,11 +31,14 @@ const { recordStockChange } = require('./businessOS/stockMovementService');
 const { hasPermission } = require('./businessActor');
 const { logBusinessAudit } = require('../utils/businessAudit');
 const { WITH, hashOf, revisionOf, editorView } = require('./productWorkView');
+const sizes = require('./sizeStock');
+
+const { sizesOf, sizeList, sameSizes } = sizes;
 
 const PRODUCT_WORK = Object.freeze(['restaurant.menu.manage', 'retail.manage']);
 const PARTS = Object.freeze([
     { rights: PRODUCT_PHOTO_WORK, fields: ['imageUrls', 'media'], words: 'the pictures' },
-    { rights: ['retail.manage'], fields: ['stockQty', 'outOfStockDisplay', 'lowStockThreshold', 'costPriceGhs', 'sku', 'barcode', 'supplierId'], words: 'stock, cost and codes' },
+    { rights: ['retail.manage'], fields: ['stockQty', 'outOfStockDisplay', 'lowStockThreshold', 'costPriceGhs', 'sku', 'barcode', 'supplierId', 'stockBySize', 'countedGroup'], words: 'stock, cost and codes' },
     {
         rights: PRODUCT_WORK, words: 'this product',
         fields: ['name', 'priceGhs', 'description', 'category', 'subcategory', 'catalogSectionId', 'locationId', 'tags', 'calorieCount', 'preparationMins',
@@ -136,9 +140,46 @@ function stockToWrite({ wanted, seen, before }) {
     if (wanted === undefined) return undefined;
     if (!before) return wanted;
     if (wanted === before.stockQty || seen === wanted) return undefined;
+    checkSeen(seen, before);
+    return wanted;
+}
+
+function checkSeen(seen, before) {
     if (seen === undefined) refuse(400, 'STOCK_SEEN_REQUIRED', 'Open the product again before changing its stock.');
     if (seen !== before.stockQty) refuse(409, 'STOCK_COUNT_CHANGED', 'Stock changed. Reopen the product and count it again.', { stockQty: before.stockQty });
-    return wanted;
+}
+
+/**
+ * What to write of the stock: the product's own figure, or the figure of each size
+ * (services/sizeStock) with their sum. Nothing when it was not touched.
+ */
+async function stockChange(tx, { sent, body, wanted, before, variants }) {
+    const sized = sizesOf(before);
+    const bySize = sent.stockBySize;
+    if (bySize) {
+        const asked = sent.countedGroup ?? sized?.group;
+        if (sized && asked === sized.group && sameSizes(body.expectedStockBySize, bySize)) {
+            sizes.keepsNames(before, variants);
+            return {};
+        }
+        const next = sizes.readSizes(bySize, { variants: variants ?? before?.variants, group: sent.countedGroup, had: sized?.group });
+        if (sized) {
+            if (!body.expectedStockBySize) refuse(400, 'STOCK_SEEN_REQUIRED', 'Open the product again before changing its stock.');
+            if (!sameSizes(body.expectedStockBySize, sizeList(before))) {
+                refuse(409, 'STOCK_COUNT_CHANGED', 'Stock changed. Reopen the product and count it again.', { stockQty: before.stockQty, stockBySize: sizeList(before) });
+            }
+            await sizes.refuseHeld(tx, before, next);
+        } else if (before && before.stockQty !== null) {
+            checkSeen(body.expectedStockQty, before);
+        }
+        return { stockQty: sizes.total(next), sizeStock: next };
+    }
+    const stockQty = stockToWrite({ wanted, seen: body.expectedStockQty, before });
+    if (!sized) return stockQty === undefined ? {} : { stockQty };
+    if (bySize === null || stockQty === null) return { stockQty: stockQty === undefined ? before.stockQty : stockQty, sizeStock: null };
+    if (stockQty !== undefined) sizes.refuseOneFigure(before);
+    sizes.keepsNames(before, variants);
+    return {};
 }
 
 async function readForWork(db, { businessProfileId, productId }) {
@@ -204,8 +245,10 @@ async function saveProduct(prisma, { business, actor, permissions, productId = n
         products.assertNoUsdcDeltas(before?.priceUsdc ?? null, data.variants, data.modifierGroups);
         products.assertGhsDeltas(price ?? before?.priceGhs ?? null, data.variants ?? before?.variants, data.modifierGroups ?? before?.modifierGroups);
 
-        const stockQty = stockToWrite({ wanted, seen: body.expectedStockQty, before });
+        const stock = await stockChange(tx, { sent, body, wanted, before, variants: data.variants });
+        const { stockQty } = stock;
         if (stockQty !== undefined) data.stockQty = stockQty;
+        if (stock.sizeStock !== undefined) data.sizeStock = stock.sizeStock ?? Prisma.DbNull;
         if (isNew) {
             const slug = await products.generateSlug(tx, business.businessName, data.name);
             await tx.businessProduct.create({ data: { imageUrls: [], tags: [], variants: [], modifierGroups: [], ...data, id, businessProfileId, priceUsdc: null, slug } });
@@ -214,9 +257,10 @@ async function saveProduct(prisma, { business, actor, permissions, productId = n
         }
         const name = data.name ?? before.name;
         const had = before?.stockQty ?? null;
-        if (stockQty !== undefined && stockQty !== had) {
+        if (stockQty !== undefined && (stockQty !== had || stock.sizeStock)) {
             await recordStockChange(tx, 'ADJUST', {
-                businessProfileId, actor, targetId: businessProfileId, ipAddress: ip, metadata: { productId: id, name, before: had, after: stockQty },
+                businessProfileId, actor, targetId: businessProfileId, ipAddress: ip,
+                metadata: { productId: id, name, before: had, after: stockQty, ...(stock.sizeStock ? { sizes: { before: sizesOf(before)?.left ?? null, after: stock.sizeStock.left } } : {}) },
             });
         }
         const previousPriceGhs = before?.priceGhs ?? null;

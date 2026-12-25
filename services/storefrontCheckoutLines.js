@@ -14,9 +14,8 @@
 //
 // SELECTION. The picked options must exist on the product
 // (validateConfiguredProduct). The normalized selection is kept on the line
-// twice: as the line's "variants" JSONB snapshot (column installed by
-// infra/install-retail-checkout-integrity.js, not declared in Prisma, so it is
-// written with raw SQL in the same transaction), and in the line's name
+// twice: as the line's "variants" JSONB snapshot (selectionOf), and in the
+// line's name
 // ("Tee — Size: Large · Colour: Black") so every order reader shows it.
 //
 // STOCK. A product whose stockQty is NULL is not tracked and never refused. A
@@ -42,6 +41,7 @@ const {
   selectedGhsDeltas,
 } = require('./storefrontProductConfigurationService');
 const { Prisma } = require('@prisma/client');
+const { sizesOf, chosenSize, stockKey } = require('./sizeStock');
 
 const INSUFFICIENT_STOCK_CODE = 'INSUFFICIENT_STOCK';
 const NAME_MAX = 200;
@@ -110,24 +110,28 @@ function priceConfiguredGhsLine(product, selected, quantity, baseGhs) {
 }
 
 // Tracked products the lines ask for more of than is on hand, summed per
-// product (one product can sit on several lines with different options).
-// `takeable` (productId -> units): in orders others may take over
-// (services/itemHold), so they count as there.
+// product (one product can sit on several lines with different options), or per
+// size when it is counted by size. `takeable` (stockKey -> units): in orders others
+// may take over (services/itemHold), so they count as there.
 function stockShortfalls(productsById, lines, takeable = new Map()) {
   const requested = new Map();
-  for (const line of lines) {
-    requested.set(line.productId, (requested.get(line.productId) || 0) + line.quantity);
+  for (const { productId, quantity, selection } of lines) {
+    const size = chosenSize(productsById.get(productId), selection);
+    const key = stockKey(productId, size);
+    requested.set(key, { productId, size, quantity: (requested.get(key)?.quantity || 0) + quantity });
   }
   const shortfalls = [];
-  for (const [productId, quantity] of requested.entries()) {
+  for (const [key, { productId, size, quantity }] of requested.entries()) {
     const product = productsById.get(productId);
     if (!product || product.stockQty === null || product.stockQty === undefined) continue;
-    if (quantity > product.stockQty + (takeable.get(productId) || 0)) {
+    const left = size === null ? product.stockQty : sizesOf(product).left[size] ?? 0;
+    if (quantity > left + (takeable.get(key) || 0)) {
       shortfalls.push({
         productId,
-        name: product.name,
+        name: size === null ? product.name : `${product.name} (${size})`,
+        ...(size === null ? {} : { size }),
         requested: quantity,
-        available: Math.max(0, product.stockQty),
+        available: Math.max(0, left),
       });
     }
   }
@@ -138,6 +142,9 @@ function stockShortfalls(productsById, lines, takeable = new Map()) {
 // Prisma surfaces it inside the error message; anything else is not ours.
 function insufficientStockFromError(err) {
   const text = `${err?.message || ''} ${err?.meta?.message || ''}`;
+  // Counted by size since it was priced here, so the line names no size.
+  const unsized = /STOCK_SIZE_REQUIRED:([0-9A-Za-z_-]+)/.exec(text);
+  if (unsized) return { productId: unsized[1], available: 0 };
   const match = /INSUFFICIENT_STOCK:([0-9A-Za-z_-]+):(-?\d+)/.exec(text);
   if (!match) return null;
   return { productId: match[1], available: Math.max(0, parseInt(match[2], 10)) };
@@ -155,24 +162,9 @@ function insufficientStockResponse(res, shortfalls) {
   });
 }
 
-// Write each line's selection snapshot. The returned lines are matched to the
-// requested ones by (productId, name): the name carries the selection label,
-// so two lines that share both also share the same selection.
-async function recordLineSelections(tx, order, lines) {
-  const byKey = new Map(lines.map(line => [`${line.productId}\u0000${line.name}`, line.selection]));
-  for (const item of order.items || []) {
-    const selection = byKey.get(`${item.productId}\u0000${item.name}`) || {};
-    item.variants = selection;
-    if (Object.keys(selection).length === 0) continue;
-    await tx.$executeRaw`
-      UPDATE "BusinessOrderItem"
-      SET variants = ${JSON.stringify(selection)}::jsonb
-      WHERE id = ${item.id}
-        AND "orderId" = ${order.id}
-    `;
-  }
-  return order;
-}
+// A line's selection snapshot, written with the line: the reservation trigger
+// reads the size from it.
+const selectionOf = (line) => (Object.keys(line.selection || {}).length ? { variants: line.selection } : {});
 
 module.exports = {
   INSUFFICIENT_STOCK_CODE,
@@ -181,5 +173,5 @@ module.exports = {
   stockShortfalls,
   insufficientStockFromError,
   insufficientStockResponse,
-  recordLineSelections,
+  selectionOf,
 };

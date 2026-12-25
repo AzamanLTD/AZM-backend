@@ -23,6 +23,7 @@ const priceService = require('./businessPriceService');
 const { Prisma } = require('@prisma/client');
 const { cleanImageUrls, cleanProductMedia, storedPictureUrls } = require('./productMedia');
 const { checkSubcategory } = require('./marketplace/productSubcategoryService');
+const { keepsNames } = require('./sizeStock');
 
 const VALID_CATEGORIES = new Set([
     'FREELANCE_SERVICES', 'RETAIL', 'FOOD_BEVERAGE', 'TECHNOLOGY', 'REAL_ESTATE',
@@ -550,6 +551,7 @@ const updateProduct = async (prisma, { productId, businessProfileId, updates, pr
 
     if (Object.keys(data).length === 0 && !cleanGhs) throw new Error('No valid fields to update.');
 
+    keepsNames(product, data.variants);
     const optionsChange = 'variants' in data || 'modifierGroups' in data;
     if (optionsChange) {
         // The stored row always carries the column: NULL means cedi-only.

@@ -14,7 +14,7 @@
 const { Prisma } = require('@prisma/client');
 const { DEFAULT_LOW_STOCK_AT } = require('./productStockDisplay');
 const { attachGhsPrices } = require('./businessProductService');
-const { WITH, rowView, photoView } = require('./productWorkView');
+const { WITH, rowView, tillView, photoView } = require('./productWorkView');
 
 const MARKS = Object.freeze({
     HIDDEN: Prisma.sql`NOT p."isActive"`,
@@ -36,8 +36,13 @@ function marksFrom(raw, allowed) {
     return marks;
 }
 
-/** query: { q, sectionId ('none': in no section), branchId, marks, limit, cursor } */
-async function listForWork(prisma, { businessProfileId, query = {}, photoOnly = false }) {
+/**
+ * photoOnly: for somebody who only makes the pictures. view 'TILL': what is on the
+ * shelf, for selling.
+ * query: { q, sectionId ('none': in no section), branchId, marks, limit, cursor }
+ */
+async function listForWork(prisma, { businessProfileId, query = {}, photoOnly = false, view = null }) {
+    const forTill = view === 'TILL';
     const take = Math.min(Math.max(parseInt(query.limit, 10) || 30, 1), 100);
     const word = text(query.q, 100);
     const section = text(query.sectionId, 64);
@@ -46,7 +51,7 @@ async function listForWork(prisma, { businessProfileId, query = {}, photoOnly = 
     const marks = marksFrom(query.marks, photoOnly ? PHOTO_MARKS : Object.keys(MARKS));
 
     // What the counts are of: the search as it is, whatever marks are chosen.
-    const found = [Prisma.sql`p."businessProfileId"=${businessProfileId}`];
+    const found = [Prisma.sql`p."businessProfileId"=${businessProfileId}`, ...(forTill ? [MARKS.SHOWN] : [])];
     if (word) {
         const like = `%${word.replace(/[\\%_]/g, '\\$&')}%`;
         found.push(photoOnly ? Prisma.sql`p.name ILIKE ${like}` : Prisma.sql`(p.name ILIKE ${like} OR p.sku ILIKE ${like} OR p.barcode ILIKE ${like})`);
@@ -71,7 +76,7 @@ async function listForWork(prisma, { businessProfileId, query = {}, photoOnly = 
     await attachGhsPrices(prisma, rows);
     const byId = new Map(rows.map((row) => [row.id, row]));
     return {
-        products: shown.filter((id) => byId.has(id)).map((id) => (photoOnly ? photoView : rowView)(byId.get(id))),
+        products: shown.filter((id) => byId.has(id)).map((id) => (photoOnly ? photoView : forTill ? tillView : rowView)(byId.get(id))),
         counts: photoOnly ? { all: counts.all, hidden: counts.hidden, noPicture: counts.noPicture } : counts,
         nextCursor: ids.length > take ? shown[shown.length - 1] : null,
     };

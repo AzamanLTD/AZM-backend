@@ -42,6 +42,7 @@ const PRODUCT_SELECT = Object.freeze({
     variants: true,
     slug: true,
     stockQty: true,
+    sizeStock: true,
     isAvailable: true,
     catalogSectionId: true,
     totalOrders: true,

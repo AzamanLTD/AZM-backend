@@ -16,7 +16,9 @@
 //                 puts its units back once. A refund after hand-over is not one.
 //   RECEIPT       a purchase order received from a supplier.
 //   COUNT         a reconciled stock count.
-//   ADJUST        a figure typed in by staff (PATCH /retail/products/:id/barcode).
+//   ADJUST        a figure typed in by staff (the product's save, or PATCH
+//                 /retail/products/:id/barcode), or goods that came back or were
+//                 handed out for an order (services/shopStock), with its `ref`.
 //
 // Receipts, counts and adjustments also write an append-only AuditLog row in
 // the SAME transaction as the stock write: who did it, and the figure before
@@ -63,7 +65,7 @@ async function lockProducts(tx, businessProfileId, ids) {
     const wanted = [...new Set(ids.filter(Boolean))];
     if (wanted.length === 0) return new Map();
     const rows = await tx.$queryRaw`
-        SELECT id, name, "stockQty" FROM "BusinessProduct"
+        SELECT id, name, "stockQty", "sizeStock" FROM "BusinessProduct"
         WHERE "businessProfileId" = ${businessProfileId} AND id IN (${Prisma.join(wanted)})
         ORDER BY id FOR UPDATE`;
     return new Map(rows.map((r) => [r.id, r]));
@@ -113,7 +115,8 @@ const SOURCES = [
         type: 'SALE', model: 'businessOrder', time: 'createdAt',
         where: ({ bp, lineWhere }) => ({
             businessProfileId: bp, items: { some: lineWhere || {} },
-            OR: [{ orderRef: { startsWith: TILL_ORDER_REF_PREFIX }, status: 'COMPLETED' }, excludingTillOrders()],
+            // A till sale that was undone was still a sale; what came back is an ADJUST after it.
+            OR: [{ orderRef: { startsWith: TILL_ORDER_REF_PREFIX }, OR: [{ status: 'COMPLETED' }, { cancelReason: 'TILL_UNDONE' }] }, excludingTillOrders()],
         }),
         query: ({ lineWhere }) => ({ select: ORDER_SELECT(lineWhere) }),
         shape: shapeSale,
@@ -357,7 +360,7 @@ function shapeAdjust(row, at, facts) {
     const { productId, name, before = null, after = null } = row.metadata || {};
     const product = facts.products.get(productId);
     return movement({
-        id: `adjust:${row.id}`, kind: 'ADJUST', at, by: row.actorName || null, lineCount: 1,
+        id: `adjust:${row.id}`, kind: 'ADJUST', at, ref: row.metadata?.orderRef || null, by: row.actorName || null, lineCount: 1,
         lines: [line({
             productId: product ? productId : null, name: name || product?.name || null, photoUrl: photoOf(product),
             before, after, change: before === null || after === null ? null : after - before, effect: 'APPLIED',

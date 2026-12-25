@@ -44,18 +44,11 @@ const {
   stockShortfalls,
   insufficientStockFromError,
   insufficientStockResponse,
-  recordLineSelections,
+  selectionOf,
 } = require('../services/storefrontCheckoutLines');
 const { shelfVisibleWhere, publicStockFields, restockFor } = require('../services/productStockDisplay');
 const itemHold = require('../services/itemHold');
 
-// productId -> units asked for, of the products whose stock is counted.
-const countedNeeds = (products, lines) => {
-  const counted = new Set(products.filter((p) => p.stockQty !== null && p.stockQty !== undefined).map((p) => p.id));
-  const needs = new Map();
-  for (const { productId, quantity } of lines) if (counted.has(productId)) needs.set(productId, (needs.get(productId) || 0) + quantity);
-  return needs;
-};
 const shopFulfilment = require('../services/shopFulfilmentService');
 const orderNotices = require('../services/shopOrderNotices');
 // The menu check repeated inside the order's own transaction, on locked rows.
@@ -233,6 +226,7 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
       modifierGroups: true,
       slug: true,
       stockQty: true,
+      sizeStock: true,
       isAvailable: true,
     },
     orderBy: [{ catalogSectionId: 'asc' }, { name: 'asc' }],
@@ -293,6 +287,8 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
 
   const rows = products.map(p => ({
     ...p,
+    // Said as stockBySize, without the exact figures.
+    sizeStock: undefined,
     // null for a product priced only in cedis, never 0.
     priceUsdc: p.priceUsdc === null || p.priceUsdc === undefined ? null : Number(p.priceUsdc),
     imageUrls: p.imageUrls || [],
@@ -726,7 +722,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
 
   const products = await prisma.businessProduct.findMany({
     where: { id: { in: productIds }, businessProfileId, isActive: true, isAvailable: true },
-    select: { id: true, name: true, priceUsdc: true, variants: true, modifierGroups: true, stockQty: true },
+    select: { id: true, name: true, priceUsdc: true, variants: true, modifierGroups: true, stockQty: true, sizeStock: true },
   });
 
   const productMap = new Map(products.map(p => [p.id, p]));
@@ -789,8 +785,8 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
   // Tracked stock (stockQty not NULL) must cover every product's total across
   // the cart. The reservation trigger re-checks under a row lock at insert.
   // Units in unpaid orders past their five minutes are there for the taking.
-  const needs = countedNeeds(products, pricedLines);
-  const takeable = await itemHold.takeableUnits(prisma, [...needs.keys()], { buyer: userId });
+  const needs = itemHold.needsOf(products, pricedLines);
+  const takeable = await itemHold.takeableFor(prisma, needs, { buyer: userId });
   const shortfalls = stockShortfalls(productMap, pricedLines, takeable);
   if (shortfalls.length > 0) return insufficientStockResponse(res, shortfalls);
 
@@ -801,6 +797,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     quantity: line.quantity,
     notes: line.notes,
     lineTotal: line.lineTotal,
+    ...selectionOf(line),
     ...(cedi ? { unitPriceGhs: line.unitPriceGhs, lineTotalGhs: line.lineTotalGhs } : {}),
   }));
   // Display-only copies (analytics, notification metadata, socket): the order
@@ -911,9 +908,6 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
       },
       include: { items: true, escrow: true },
     });
-
-    // The chosen size/colour/add-ons, on each line, in the same transaction.
-    await recordLineSelections(tx, order, pricedLines);
 
     // Update product order counts. totalRevenue is the product's USDC
     // revenue (its historical meaning); a cedi line does not add to it. A
@@ -1068,7 +1062,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   // Get product and validate
   const product = await prisma.businessProduct.findFirst({
     where: { id: productId, businessProfileId, isActive: true, isAvailable: true },
-    select: { id: true, name: true, priceUsdc: true, isActive: true, isAvailable: true, variants: true, modifierGroups: true, stockQty: true },
+    select: { id: true, name: true, priceUsdc: true, isActive: true, isAvailable: true, variants: true, modifierGroups: true, stockQty: true, sizeStock: true },
   });
   if (!product) {
     return res.status(404).json({ success: false, message: 'Product not available.' });
@@ -1082,9 +1076,10 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   if (line.error) {
     return res.status(400).json({ success: false, code: line.code, message: line.error });
   }
-  const needs = countedNeeds([product], [{ productId: product.id, quantity: qty }]);
-  const takeable = await itemHold.takeableUnits(prisma, [...needs.keys()], { buyer: userId });
-  const shortfalls = stockShortfalls(new Map([[product.id, product]]), [{ productId: product.id, quantity: qty }], takeable);
+  const wanted = [{ productId: product.id, quantity: qty, selection: line.selection }];
+  const needs = itemHold.needsOf([product], wanted);
+  const takeable = await itemHold.takeableFor(prisma, needs, { buyer: userId });
+  const shortfalls = stockShortfalls(new Map([[product.id, product]]), wanted, takeable);
   if (shortfalls.length > 0) return insufficientStockResponse(res, shortfalls);
 
   // ── Currency is explicit, server-priced and durable ───────────────────────
@@ -1193,12 +1188,11 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
           // The line: what was bought, with its options, in the order's own
           // currency. Inserting it holds tracked stock (reservation trigger).
           items: {
-            create: [{ productId, name: line.name, quantity: qty, ...lineMoney }],
+            create: [{ productId, name: line.name, quantity: qty, ...lineMoney, ...selectionOf(line) }],
           },
         },
         include: { items: true },
       });
-      await recordLineSelections(tx, created, [{ productId, name: line.name, selection: line.selection }]);
       return created;
     }));
   } catch (err) {

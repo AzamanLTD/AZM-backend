@@ -7,6 +7,8 @@ const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 const { requirePermission } = require('../middleware/requirePermission');
 const { PosOrderService, applyPosErrorResponse } = require('../services/businessOS/posOrderService');
+const { undoTillSale } = require('../services/businessOS/tillUndoService');
+const { listForWork } = require('../services/productListService');
 const { findOwnedBusiness } = require('../services/ownedBusiness');
 
 function getPrisma(req) { return req.app.get('prisma'); }
@@ -62,7 +64,8 @@ router.get('/pos/settlement', requirePermission('orders.manage'), wrap(async (re
 //     computedGrand, change, taxLines, lines }
 // Every money value is an exact decimal string in `currency`. The request must
 // carry an idempotencyKey, and must not name a customerId: the sale belongs to
-// no one (order.customerId is null).
+// no one (order.customerId is null). Each item: { productId, quantity, variants? },
+// `variants` naming the size and add-ons as the basket does. `locationId`: the branch.
 router.post('/pos/order', requirePermission('orders.manage'), wrap(async (req, res) => {
     const businessProfileId = await getBusinessProfileId(req);
     const result = await new PosOrderService(getPrisma(req)).createOrder({
@@ -82,6 +85,26 @@ router.post('/pos/order', requirePermission('orders.manage'), wrap(async (req, r
         tipAmount: req.body.tipAmount,
     });
     res.status(result.duplicate ? 200 : 201).json({ success: true, ...result });
+}));
+
+// GET /api/business-os/pos/products?branchId&q&sectionId&limit&cursor — what the till
+// can sell at that branch, with sizes, options and what is left of each.
+router.get('/pos/products', requirePermission('orders.manage'), wrap(async (req, res) => {
+    const businessProfileId = await getBusinessProfileId(req);
+    res.set('Cache-Control', 'private, no-store');
+    try {
+        res.json({ success: true, ...await listForWork(getPrisma(req), { businessProfileId, query: req.query, view: 'TILL' }) });
+    } catch (err) {
+        if (err.status !== 400) throw err;
+        res.status(400).json({ success: false, code: err.code, message: err.message });
+    }
+}));
+
+// POST /api/business-os/pos/orders/:orderId/undo { reason } — a cash sale taken back,
+// once, by somebody who may give refunds (services/businessOS/tillUndoService).
+router.post('/pos/orders/:orderId/undo', requirePermission('orders.refund'), wrap(async (req, res) => {
+    const businessProfileId = await getBusinessProfileId(req);
+    res.json({ success: true, ...await undoTillSale(getPrisma(req), { businessProfileId, orderId: req.params.orderId, reason: req.body?.reason, actor: req.user, ip: req.ip }) });
 }));
 
 module.exports = router;

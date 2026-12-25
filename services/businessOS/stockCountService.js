@@ -16,6 +16,9 @@
 // the audit log. A caller that sends no `systemQty` counts against the figure
 // the line already has.
 //
+// A line is one figure, so a product counted by size (services/sizeStock) is not in
+// a new count, and one that became so since is refused (COUNTED_BY_SIZE).
+//
 // Every write locks the count first and the products second, so a line cannot
 // change while its count is being applied, and a count is applied once.
 // =============================================================================
@@ -23,6 +26,7 @@
 const stockMovements = require('./stockMovementService');
 const { reservedLookup } = require('./stockReservationService');
 const { MAX_STOCK_QTY } = require('../productStockDisplay');
+const { refuseOneFigure } = require('../sizeStock');
 
 const refusal = (statusCode, message, code) => Object.assign(new Error(message), { statusCode, ...(code ? { code } : {}) });
 const isCounted = (item) => item.countedQty !== null && item.countedQty !== undefined;
@@ -100,6 +104,7 @@ async function recordCountLine(prisma, { businessProfileId, countId, itemId, cou
         const state = lineState({ systemQty: against }, product);
         if (state === 'MISSING') throw refusal(409, 'This product is no longer in your shop. Take it out of the count.', 'STOCK_COUNT_PRODUCT_MISSING');
         if (state === 'NOT_TRACKED') throw refusal(409, 'The stock of this product is no longer tracked. Take it out of the count.', 'STOCK_COUNT_NOT_TRACKED');
+        refuseOneFigure(product);
         if (state === 'CHANGED') {
             throw refusal(409, `Stock moved while this product was being counted: the system had ${against} and now has ${product.stockQty}. Count it again.`, 'STOCK_COUNT_CHANGED');
         }
@@ -131,6 +136,7 @@ async function reconcileStockCount(prisma, { businessProfileId, countId, actor, 
 
         const items = (await tx.stockCountItem.findMany({ where: { stockCountId: countId } })).filter(isCounted);
         const held = await stockMovements.lockProducts(tx, businessProfileId, items.map((i) => i.productId));
+        held.forEach(refuseOneFigure);
         stockMovements.assertCurrentCount(items, held);
         // r36/P1: ALL-OR-NOTHING. Every counted line must resolve to exactly
         // one of this business's products, or the whole transaction rolls

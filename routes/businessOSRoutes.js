@@ -64,6 +64,8 @@ const { nextDocumentNumber } = require('../services/businessOS/documentNumberSer
 const retailCost = require('../services/retailCostService');
 const stockMovements = require('../services/businessOS/stockMovementService');
 const stockCounts = require('../services/businessOS/stockCountService');
+const { receivePurchaseOrder } = require('../services/businessOS/purchaseReceiveService');
+const sizeStock = require('../services/sizeStock');
 const stockReservations = require('../services/businessOS/stockReservationService');
 const { lowStockAtOf } = require('../services/productStockDisplay');
 const { refuseSkuTaken } = require('../services/businessProductService');
@@ -6160,45 +6162,7 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage'), 
 
     const po = await prisma.$transaction(async (tx) => {
         if (status === 'RECEIVED') {
-            // CAS: only the first receiver flips an open PO to RECEIVED. Open
-            // only, so a receive can never overtake a cancellation that landed
-            // after the check above.
-            const claimed = await tx.purchaseOrder.updateMany({
-                where: { id, businessProfileId: bpId, status: { in: ['DRAFT', 'SUBMITTED'] } },
-                data: updateData,
-            });
-            if (claimed.count !== 1) {
-                const now = await tx.purchaseOrder.findFirst({ where: { id, businessProfileId: bpId }, select: { status: true } });
-                throw new Error(now?.status === 'CANCELLED'
-                    ? 'Purchase order was cancelled. No stock was added.'
-                    : 'Purchase order already received.');
-            }
-            const items = await tx.purchaseOrderItem.findMany({ where: { purchaseOrderId: id } });
-            const held = await stockMovements.lockProducts(tx, bpId, items.map((i) => i.productId));
-            const received = [];
-            for (const item of items) {
-                const product = item.productId ? held.get(item.productId) : null;
-                if (!product) continue;
-                // Increment atomically, scoped to the effective business. A
-                // product nobody counts (stockQty NULL) stays uncounted.
-                // A line ordered in packs adds packs x units per pack.
-                const units = retailCost.unitsOf(item);
-                await tx.businessProduct.updateMany({
-                    where: { id: item.productId, businessProfileId: bpId },
-                    data: { stockQty: { increment: units } },
-                });
-                const before = product.stockQty;
-                product.stockQty = before === null ? null : before + units;
-                // `quantity` is always units here; packs say how they came.
-                received.push({
-                    itemId: item.id, productId: item.productId, quantity: units,
-                    ...(item.unitsPerPack ? { packs: item.quantity, unitsPerPack: item.unitsPerPack } : {}),
-                    before, after: product.stockQty,
-                });
-            }
-            await stockMovements.recordStockChange(tx, 'RECEIPT', {
-                businessProfileId: bpId, actor: req.user, targetId: id, ipAddress: req.ip, metadata: { lines: received },
-            });
+            await receivePurchaseOrder(tx, { businessProfileId: bpId, id, data: updateData, sizes: req.body.sizes, actor: req.user, ipAddress: req.ip });
         } else {
             // Conditional on the status checked above: a cancellation or a note
             // that arrives late can never reopen or overwrite a received order,
@@ -6234,11 +6198,12 @@ router.post('/retail/stock-counts', requirePermission('retail.manage'), wrap(asy
 
     const { notes } = req.body;
 
-    // Get all products that have stock tracking enabled
-    const products = await prisma.businessProduct.findMany({
+    // Get all products that have stock tracking enabled. A count line is one
+    // figure, so a product counted by size is counted in the product itself.
+    const products = (await prisma.businessProduct.findMany({
         where: { businessProfileId: bpId, isActive: true, stockQty: { not: null } },
-        select: { id: true, stockQty: true, name: true, sku: true },
-    });
+        select: { id: true, stockQty: true, name: true, sku: true, sizeStock: true },
+    })).filter((product) => !sizeStock.sizesOf(product));
 
     // r36/P1: countNumber comes from the durable per-(business, docType)
     // sequence INSIDE the creation transaction (see PurchaseOrder).
@@ -6392,6 +6357,9 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
         }
         const before = row.stockQty ?? null;
         stockCounts.checkCorrection(req.body, before);
+        // One figure cannot replace the figure of each size; "not counted" can.
+        if (stock.data.stockQty === null) updateData.sizeStock = Prisma.DbNull;
+        else if (stock.data.stockQty !== before) sizeStock.refuseOneFigure(row);
         const saved = await write(tx);
         if (before !== saved.stockQty) {
             await stockMovements.recordStockChange(tx, 'ADJUST', {
@@ -6427,7 +6395,7 @@ router.get('/retail/products/lookup', requirePermission(['orders.view', 'retail.
             id: true, name: true, priceUsdc: true, sku: true, barcode: true,
             stockQty: true, outOfStockDisplay: true, lowStockThreshold: true, costPrice: true, costPriceGhs: true,
             supplierId: true, isActive: true, isAvailable: true,
-            imageUrls: true, category: true,
+            imageUrls: true, category: true, locationId: true, variants: true, modifierGroups: true, sizeStock: true,
         },
     });
 
@@ -6450,7 +6418,9 @@ router.get('/retail/products/lookup', requirePermission(['orders.view', 'retail.
     if (!['*', 'retail.view', 'retail.manage'].some((right) => rights.includes(right))) {
         for (const field of ['costPrice', 'costPriceGhs', 'supplierId']) delete product[field];
     }
-    res.json({ ...product, reservedQty: reservedOf(product), priceGhs, isLowStock });
+    // The sizes and options to choose from at the till, and what is left of each.
+    const { sizeStock: _counted, ...found } = product;
+    res.json({ ...found, stockBySize: sizeStock.sizeList(product), reservedQty: reservedOf(product), priceGhs, isLowStock });
 }));
 
 module.exports = router;

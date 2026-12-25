@@ -3866,6 +3866,10 @@ model BusinessProduct {
   // the public shelf until restocked). CHECK-constrained by the installer.
   // services/productStockDisplay.js.
   outOfStockDisplay String   @default("SHOW_SOLD_OUT") @db.VarChar(16)
+  // { group: "Size", left: { S: 3, M: 0 } }: stock for each choice of one option
+  // group; stockQty is then their sum (CHECK). NULL = not counted by size.
+  // services/sizeStock.js, infra/lib/sizeStockDdl.js.
+  sizeStock         Json?
   lowStockThreshold Int?     @default(5) // Low-stock alert threshold
   supplierId        String? // Linked Supplier for POs
   calorieCount      Int?
@@ -4301,6 +4305,9 @@ model BusinessOrderItem {
   unitPriceGhs Decimal? @db.Decimal(20, 2)
   /// Exact native GHS, 2dp pesewas: unitPriceGhs x quantity.
   lineTotalGhs Decimal? @db.Decimal(20, 2)
+  /// What was chosen: { "Size": "M", "Extras": ["Laces"] }. The stock triggers read
+  /// the size from it (infra/lib/sizeStockDdl.js).
+  variants     Json?
 
   order   BusinessOrder   @relation(fields: [orderId], references: [id], onDelete: Cascade)
   product BusinessProduct @relation(fields: [productId], references: [id])

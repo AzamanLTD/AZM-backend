@@ -34,7 +34,8 @@ describe('POS global/branch product boundary', () => {
         isAvailable: true,
         locationId: null,
       },
-      select: { id: true, name: true, stockQty: true },
+      // The size and options of a line are priced and counted, so they are read too.
+      select: { id: true, name: true, stockQty: true, variants: true, modifierGroups: true, sizeStock: true },
     });
   });
 
