@@ -210,10 +210,10 @@ const STAY = {
         // Brought or settled with the nights on it, the room bill is where they are paid.
         const onBill = direct.at ? null : await roomBill.nightsOnBill(tx, row.id);
         const billed = onBill && onBill.tab.status !== 'OPEN'
-            ? blockedBy('ON_ROOM_BILL', 'These nights are on the room bill. Pay them there.', { instead: { kind: 'TABLE', id: onBill.tab.id } }) : null;
+            ? blockedBy('ON_ROOM_BILL', row.dayStay ? 'This day stay is on the room bill. Pay it there.' : 'These nights are on the room bill. Pay them there.', { instead: { kind: 'TABLE', id: onBill.tab.id } }) : null;
         return {
             kind: 'STAY', id: row.id, businessId: row.businessProfileId, outlet: row.locationId, payer: row.customerId,
-            reference: row.reservationRef, title: row.businessProfile.category === 'HOSPITALITY' ? 'Room booking' : 'Booking', amount,
+            reference: row.reservationRef, title: row.dayStay ? 'Day stay' : row.businessProfile.category === 'HOSPITALITY' ? 'Room booking' : 'Booking', amount,
             paid: Boolean(direct.at || held), open: ['PENDING', 'CONFIRMED', 'CHECKED_IN'].includes(row.status) && !direct.at,
             blocked: row.escrow && !['EXPIRED', 'REFUNDED'].includes(row.escrow.status) ? IN_AZAMAN
                 : row.currency !== 'GHS' ? NOT_CEDIS : billed || (amount ? null : NO_AMOUNT),

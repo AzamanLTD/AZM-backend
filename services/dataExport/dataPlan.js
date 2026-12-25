@@ -175,7 +175,7 @@ const SECTIONS = Object.freeze([
         }),
     }),
     list('stayBookings', 'Reservation', mine('customerId'),
-        `reservationRef status startDatetime endDatetime partySize currency amountGhs depositGhs penaltyAmountGhs amountUsdc depositUsdc
+        `reservationRef status startDatetime endDatetime dayStay partySize currency amountGhs depositGhs penaltyAmountGhs amountUsdc depositUsdc
          cancellationPolicy customerNotes cancelReason createdAt confirmedAt checkedInAt checkedOutAt cancelledAt`,
         { with: { businessProfile: BUSINESS } }),
     list('rideBookings', 'TransitBooking', mine('customerId'),

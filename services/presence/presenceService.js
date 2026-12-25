@@ -34,6 +34,7 @@
 const crypto = require('crypto');
 const { canonicalBeaconKey } = require('./beaconKey');
 const { testingTag } = require('../testingBusiness');
+const { startOfUtcDay } = require('../hotelPricingService');
 
 const CONSENT_VERSION = 1;
 const CHALLENGE_TTL_MS = 120 * 1000;
@@ -429,7 +430,12 @@ async function venueSignalCandidates(prisma, userId, workplaces, shifts, now) {
         where: {
             customerId: userId,
             status: 'CHECKED_IN',
-            endDatetime: { gte: new Date(now.getTime() - STAY_GRACE_MS) },
+            // A night stay is stored to midnight of the day they leave; a day
+            // stay by its hours. Either way: until that day is over.
+            OR: [
+                { dayStay: false, endDatetime: { gte: new Date(now.getTime() - STAY_GRACE_MS) } },
+                { dayStay: true, endDatetime: { gte: startOfUtcDay(now) } },
+            ],
         },
         select: { id: true, businessProfileId: true, locationId: true },
         orderBy: { checkedInAt: 'desc' },

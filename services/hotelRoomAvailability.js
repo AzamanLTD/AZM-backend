@@ -11,8 +11,8 @@
 //     is refused for every date (the database refuses MAINTENANCE while the
 //     room has bookings ahead; infra/install-reservation-capacity-overlay.js);
 //   - a closure (HotelRoomBlock) over any of the nights;
-//   - another active reservation (PENDING, CONFIRMED, CHECKED_IN) over any of
-//     the nights;
+//   - another active reservation (PENDING, CONFIRMED, CHECKED_IN) it clashes
+//     with (staysClash);
 //   - a guest still in the room (HotelRoom.currentReservationId) whose stay
 //     has run past its check-out day: the room is theirs until they check
 //     out, so it is not sold for tonight. Their own reservation covers the
@@ -22,9 +22,16 @@
 // staff's room list and a move before arrival; the capacity trigger follows
 // the same rules. The front-desk walk-in follows them too, and also needs the
 // room ready (AVAILABLE) now, because the guest moves in now.
+//
+// One room can be let for the day and again for that same night. staysClash
+// says when two stays clash: two of a kind when their times overlap, and a day
+// and a night by the clock, the night running from the hotel's check-in time
+// to its check-out time. azm_stays_clash in the capacity installer is the same
+// rule in the database, which decides under a race.
 // =============================================================================
 
-const { startOfUtcDay } = require('./hotelPricingService');
+const { startOfUtcDay, addUtcDays } = require('./hotelPricingService');
+const { hotelTimes } = require('./reservationView');
 
 const ACTIVE_RESERVATION_STATUSES = ['PENDING', 'CONFIRMED', 'CHECKED_IN'];
 const OUT_OF_SERVICE_STATUSES = ['MAINTENANCE'];
@@ -39,23 +46,72 @@ const isOutOfService = (room) => OUT_OF_SERVICE_STATUSES.includes(room.status);
 const isHeldTonight = (room, checkInDay, now = Date.now()) => Boolean(room.currentReservationId)
     && startOfUtcDay(checkInDay).getTime() <= startOfUtcDay(now).getTime();
 
+/** Closures are whole days, kept without a time: those that touch any day of [start, end), a day stay's one day too. */
+const closedOver = (start, end) => ({
+    startDate: { lt: addUtcDays(startOfUtcDay(new Date(end).getTime() - 1), 1) }, endDate: { gt: startOfUtcDay(start) },
+});
+
 /** The closure over [start, end) for a room, or null. */
 const findBlock = (db, roomId, start, end) => db.hotelRoomBlock.findFirst({
-    where: { roomId, startDate: { lt: end }, endDate: { gt: start } },
+    where: { roomId, ...closedOver(start, end) },
     select: { id: true, reason: true },
 });
 
-/** Another active booking of the room over [start, end), or null. `except` is the booking being moved. */
-const findOverlappingStay = (db, { businessProfileId, roomId, start, end, except = null }) => db.reservation.findFirst({
+/** "14:00" as milliseconds from midnight; a time the hotel never gave is midnight. */
+const clockMs = (time) => (time ? (Number(time.slice(0, 2)) * 60 + Number(time.slice(3))) * 60000 : 0);
+
+/**
+ * THE RULE for two stays in one room, each { startDatetime, endDatetime,
+ * dayStay }. `times` are the hotel's { checkInTime, checkOutTime }; they count
+ * only between a day stay and a night stay.
+ */
+function staysClash(a, b, times = {}) {
+    const mixed = Boolean(a.dayStay) !== Boolean(b.dayStay);
+    const span = (stay) => (mixed && !stay.dayStay
+        ? [startOfUtcDay(stay.startDatetime).getTime() + clockMs(times.checkInTime), startOfUtcDay(stay.endDatetime).getTime() + clockMs(times.checkOutTime)]
+        : [new Date(stay.startDatetime).getTime(), new Date(stay.endDatetime).getTime()]);
+    const [aStart, aEnd] = span(a);
+    const [bStart, bEnd] = span(b);
+    return aStart < bEnd && aEnd > bStart;
+}
+
+/** The active bookings of these rooms that clash with a stay over [start, end). `except` is the booking being moved. */
+async function clashingStays(db, { businessProfileId, roomIds, start, end, dayStay = false, except = null }) {
+    const near = await db.reservation.findMany({
+        where: {
+            businessProfileId,
+            serviceItemId: { in: roomIds },
+            ...(except ? { id: { not: except } } : {}),
+            status: { in: ACTIVE_RESERVATION_STATUSES },
+            // A day either side: a night is stored to midnight and may run on
+            // to check-out time. staysClash decides.
+            startDatetime: { lt: addUtcDays(end, 1) },
+            endDatetime: { gt: addUtcDays(start, -1) },
+        },
+        select: { id: true, serviceItemId: true, startDatetime: true, endDatetime: true, dayStay: true },
+    });
+    const times = near.some((stay) => Boolean(stay.dayStay) !== Boolean(dayStay))
+        ? hotelTimes(await db.businessProfile.findUnique({ where: { id: businessProfileId }, select: { businessMeta: true } }))
+        : {};
+    const wanted = { startDatetime: start, endDatetime: end, dayStay };
+    return near.filter((stay) => staysClash(wanted, stay, times));
+}
+
+/** Another active booking of the room that clashes with a stay over [start, end), or null. */
+const findOverlappingStay = async (db, { roomId, ...stay }) => (await clashingStays(db, { ...stay, roomIds: [roomId] }))[0] || null;
+
+/**
+ * A day stay of this room that still has hours to run today, or null. Whoever
+ * goes into the room NOW needs those hours too, even when their own night only
+ * begins after them.
+ */
+const dayStayToCome = (db, { businessProfileId, roomId, except, now }) => db.reservation.findFirst({
     where: {
-        businessProfileId,
-        serviceItemId: roomId,
-        ...(except ? { id: { not: except } } : {}),
+        businessProfileId, serviceItemId: roomId, id: { not: except }, dayStay: true,
         status: { in: ACTIVE_RESERVATION_STATUSES },
-        startDatetime: { lt: end },
-        endDatetime: { gt: start },
+        startDatetime: { lt: addUtcDays(startOfUtcDay(now), 1) }, endDatetime: { gt: new Date(now) },
     },
-    select: { id: true },
+    select: { id: true, endDatetime: true },
 });
 
 /** Why a room cannot be booked, in words the guest and the desk both read. */
@@ -67,6 +123,15 @@ const REASON_WORDS = Object.freeze({
     OCCUPIED: 'A guest is still in this room tonight.',
     NO_PRICE: 'This room has no price for those nights.',
 });
+const DAY_REASON_WORDS = Object.freeze({
+    ...REASON_WORDS,
+    BLOCKED: 'This room is closed that day.',
+    BOOKED: 'This room is taken during those hours.',
+    OCCUPIED: 'A guest is still in this room.',
+    NO_PRICE: 'This room is not sold for the day.',
+});
+/** The reason in words, or null when there is none. */
+const reasonText = (reason, { dayStay = false } = {}) => (reason ? (dayStay ? DAY_REASON_WORDS : REASON_WORDS)[reason] : null);
 
 /**
  * THE RULE: null when the room can be booked, or why not. With no dates it
@@ -83,25 +148,15 @@ function whyNotBookable(room, { checkInDay = null, guests = null, blocked = fals
     return null;
 }
 
-/** What closes or takes these rooms over [start, end): { blocked, booked } as maps by room id. */
-async function takenOver(db, { businessProfileId, roomIds, start, end, except = null }) {
+/** What closes or takes these rooms for a stay over [start, end): { blocked, booked } as maps by room id. */
+async function takenOver(db, { businessProfileId, roomIds, start, end, dayStay = false, except = null }) {
     if (!roomIds.length) return { blocked: new Map(), booked: new Map() };
     const [blocks, stays] = await Promise.all([
         db.hotelRoomBlock.findMany({
-            where: { roomId: { in: roomIds }, startDate: { lt: end }, endDate: { gt: start } },
+            where: { roomId: { in: roomIds }, ...closedOver(start, end) },
             select: { roomId: true, reason: true },
         }),
-        db.reservation.findMany({
-            where: {
-                businessProfileId,
-                serviceItemId: { in: roomIds },
-                status: { in: ACTIVE_RESERVATION_STATUSES },
-                startDatetime: { lt: end },
-                endDatetime: { gt: start },
-                ...(except ? { id: { not: except } } : {}),
-            },
-            select: { id: true, serviceItemId: true },
-        }),
+        clashingStays(db, { businessProfileId, roomIds, start, end, dayStay, except }),
     ]);
     return {
         blocked: new Map(blocks.map((b) => [b.roomId, b])),
@@ -109,9 +164,9 @@ async function takenOver(db, { businessProfileId, roomIds, start, end, except = 
     };
 }
 
-/** The rule for one room and one set of dates, read from `db`. */
-async function whyNotFree(db, { room, businessProfileId, start, end, guests = null, except = null, now = Date.now() }) {
-    const { blocked, booked } = await takenOver(db, { businessProfileId, roomIds: [room.id], start, end, except });
+/** The rule for one room and one stay, read from `db`. */
+async function whyNotFree(db, { room, businessProfileId, start, end, dayStay = false, guests = null, except = null, now = Date.now() }) {
+    const { blocked, booked } = await takenOver(db, { businessProfileId, roomIds: [room.id], start, end, dayStay, except });
     // The booking being moved may be the one in the room.
     const seen = except && room.currentReservationId === except ? { ...room, currentReservationId: null } : room;
     return whyNotBookable(seen, { checkInDay: start, guests, blocked: blocked.has(room.id), booked: booked.has(room.id), now });
@@ -119,6 +174,10 @@ async function whyNotFree(db, { room, businessProfileId, start, end, guests = nu
 
 module.exports = {
     REASON_WORDS,
+    reasonText,
+    staysClash,
+    clashingStays,
+    dayStayToCome,
     whyNotBookable,
     whyNotFree,
     takenOver,

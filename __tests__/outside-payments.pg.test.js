@@ -496,6 +496,20 @@ run('paying a business outside Azaman (PostgreSQL)', () => {
         expect((await books()).map((e) => [e.category, e.amountGhs.toFixed(2)])).toEqual([['ROOM', '450.00']]);
     });
 
+    test('a room for the day is paid to the hotel exactly as a night is', async () => {
+        await db.businessProfile.update({ where: { id: biz.id }, data: { category: 'HOSPITALITY' } });
+        const day = new Date(Date.now() + 48 * HOUR).toISOString().slice(0, 10);
+        const bill = await stay({
+            dayStay: true, startDatetime: new Date(`${day}T09:00:00.000Z`), endDatetime: new Date(`${day}T17:00:00.000Z`), amountGhs: '120.00',
+        });
+        expect(await see(customer, 'STAY', bill)).toMatchObject({ title: 'Day stay', due: '120.00', state: 'TO_PAY' });
+        await prove('STAY', bill);
+        expect((await answer('STAY', bill, {}, await staff(['reservations.manage']))).body.payment.state).toBe('PAID');
+        expect(await db.reservation.findUnique({ where: { id: bill.id } }))
+            .toMatchObject({ status: 'CONFIRMED', dayStay: true, metadata: { directPayment: { method: 'MOMO', amountGhs: '120.00' } } });
+        expect((await books()).map((e) => [e.category, e.amountGhs.toFixed(2)])).toEqual([['ROOM', '120.00']]);
+    });
+
     test('a coach seat: kept while proof waits, confirmed by the same rule as at the counter', async () => {
         const bill = await seat({ createdAt: new Date(Date.now() - 24 * HOUR), expiresAt: new Date(Date.now() - HOUR) });
         await prove('SEAT', bill);

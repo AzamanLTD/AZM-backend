@@ -9,7 +9,8 @@
 //
 // The deadline is the one the sweeps close by (services/bookingExpiryService
 // for hotels, workers/reservationNoShowWorker for every kind):
-//   a hotel's request: its answer window (a setting), or expiresAt when later;
+//   a hotel's request: its answer window (a setting), for a day stay no later
+//   than its last hour, or expiresAt when that is later;
 //   any other: when it starts, or 72 hours after it was made, or expiresAt
 //   when that is later (other dates were offered and the guest is thinking).
 // =============================================================================
@@ -19,7 +20,8 @@ const logger = require('../src/config/logger');
 const settings = require('./orderExpirySettingsService');
 const notices = require('./reservationNotices');
 const { REQUEST_ANSWER_WINDOW_MS } = require('./reservationLifecycleService');
-const { isHotel, nightsBetween, dayText, ghs2, guestOf, otherDatesOf } = require('./reservationView');
+const { answerWindowEnds } = require('./bookingExpiryService');
+const { isHotel, nightsBetween, kindOf, dayText, ghs2, guestOf, otherDatesOf } = require('./reservationView');
 
 const MINUTE = 60 * 1000;
 const REMIND_BEFORE_MS = 30 * MINUTE;
@@ -31,7 +33,7 @@ const time = (d) => (d ? new Date(d).getTime() : 0);
 /** When the request is closed if nobody answers. `acceptMinutes` is the hotel's window. */
 function answerDeadline(r, { hotel, acceptMinutes }) {
     const own = hotel
-        ? time(r.createdAt) + acceptMinutes * MINUTE
+        ? answerWindowEnds({ since: r.createdAt, minutes: acceptMinutes, dayStay: r.dayStay, endDatetime: r.endDatetime }).getTime()
         : Math.min(time(r.startDatetime), time(r.createdAt) + REQUEST_ANSWER_WINDOW_MS);
     return new Date(Math.max(own, time(r.expiresAt)));
 }
@@ -41,7 +43,7 @@ const waitsFor = (r) => (otherDatesOf(r) || r.escrow?.status === 'DRAFT' ? 'GUES
 
 const SELECT = Object.freeze({
     id: true, reservationRef: true, status: true, businessProfileId: true, serviceItemId: true, partySize: true,
-    startDatetime: true, endDatetime: true, createdAt: true, expiresAt: true, currency: true, amountGhs: true, customerNotes: true,
+    startDatetime: true, endDatetime: true, dayStay: true, createdAt: true, expiresAt: true, currency: true, amountGhs: true, customerNotes: true,
     customerId: true, guestName: true, guestPhone: true, metadata: true,
     proposedStartDatetime: true, proposedEndDatetime: true, counterProposeMessage: true, counterProposedAt: true,
     customer: { select: { id: true, username: true, phoneNumber: true, profilePictureUrl: true } },
@@ -76,6 +78,7 @@ async function waitingFor(prisma, { businessProfileId, now = new Date() }) {
             checkIn: dayText(r.startDatetime),
             checkOut: dayText(r.endDatetime),
             nights: hotel ? nightsBetween(r.startDatetime, r.endDatetime) : null,
+            ...kindOf(r, hotel),
             partySize: r.partySize,
             room: roomById.get(r.serviceItemId) || null,
             amountGhs: r.currency === 'GHS' ? ghs2(r.amountGhs) : null,

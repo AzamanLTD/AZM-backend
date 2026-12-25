@@ -49,7 +49,7 @@ async function load(app, reservationId) {
         business: r.businessProfile.businessName,
         who: guestOf(r).name || 'A guest',
         what: room ? `Room ${room.roomNumber}, ` : '',
-        when: whenWords({ start: r.startDatetime, end: r.endDatetime, hotel }),
+        when: whenWords({ start: r.startDatetime, end: r.endDatetime, hotel, dayStay: r.dayStay }),
         price: r.currency === 'GHS' && r.amountGhs != null && Number(r.amountGhs) > 0 ? `GH₵ ${ghs2(r.amountGhs)}` : null,
     };
 }
@@ -124,7 +124,7 @@ const otherDatesAnswered = quietly('otherDatesAnswered', (app, seen, { accepted,
     title: accepted ? 'The guest said yes' : 'The guest said no',
     body: accepted
         ? `${seen.who} takes ${seen.what}${seen.when}${seen.price ? `, ${seen.price}` : ''}. It is confirmed.`
-        : `${seen.who} cannot come ${offered ? whenWords({ ...offered, hotel: seen.hotel }) : 'on the dates you offered'}. `
+        : `${seen.who} cannot come ${offered ? whenWords({ ...offered, hotel: seen.hotel, dayStay: seen.r.dayStay }) : 'on the dates you offered'}. `
             + (seen.r.status === 'PENDING' ? `Their request for ${seen.when} still waits for you.` : `Their booking for ${seen.when} stays as it was.`),
     except: seen.r.customerId,
 }));

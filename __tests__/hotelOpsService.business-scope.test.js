@@ -64,9 +64,9 @@ describe('HotelOpsService business scoping', () => {
             // The nights asked for are free: no closure, no other booking.
             hotelRoomBlock: { findFirst: jest.fn().mockResolvedValue(null) },
             hotelRateOverride: { findMany: jest.fn().mockResolvedValue([]) },
-            reservation: { findFirst: jest.fn().mockResolvedValue(null) },
+            reservation: { findMany: jest.fn().mockResolvedValue([]) },
             $transaction: jest.fn(async (callback) => callback({
-                reservation: { create: jest.fn().mockResolvedValue({ id: 'reservation-a' }), findUnique: jest.fn().mockResolvedValue(null) },
+                reservation: { create: jest.fn().mockResolvedValue({ id: 'reservation-a' }), findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
                 // r34: the occupancy claim is a conditional updateMany
                 // (AVAILABLE -> OCCUPIED); the loser's claim matches 0 rows.
                 hotelRoom: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
@@ -93,7 +93,7 @@ describe('HotelOpsService business scoping', () => {
 
     test('rolls back a walk-in reservation when room occupancy update fails', async () => {
         const tx = {
-            reservation: { create: jest.fn().mockResolvedValue({ id: 'reservation-a' }), findUnique: jest.fn().mockResolvedValue(null) },
+            reservation: { create: jest.fn().mockResolvedValue({ id: 'reservation-a' }), findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
             // r34: the conditional claim fails -> the whole booking rolls back.
             hotelRoom: { updateMany: jest.fn().mockRejectedValue(new Error('room update failed')) },
         };
@@ -103,7 +103,7 @@ describe('HotelOpsService business scoping', () => {
             // The nights asked for are free: no closure, no other booking.
             hotelRoomBlock: { findFirst: jest.fn().mockResolvedValue(null) },
             hotelRateOverride: { findMany: jest.fn().mockResolvedValue([]) },
-            reservation: { findFirst: jest.fn().mockResolvedValue(null) },
+            reservation: { findMany: jest.fn().mockResolvedValue([]) },
             $transaction: jest.fn(async callback => callback(tx)),
         };
         const svc = new HotelOpsService(prisma);
@@ -116,7 +116,7 @@ describe('HotelOpsService business scoping', () => {
         // Without it a walk-in is checked in with no arrival time, and is
         // missing from every figure that counts check-ins by arrival.
         const tx = {
-            reservation: { create: jest.fn().mockResolvedValue({ id: 'reservation-a' }), findUnique: jest.fn().mockResolvedValue(null) },
+            reservation: { create: jest.fn().mockResolvedValue({ id: 'reservation-a' }), findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
             hotelRoom: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
         };
         const prisma = {
@@ -125,7 +125,7 @@ describe('HotelOpsService business scoping', () => {
             // The nights asked for are free: no closure, no other booking.
             hotelRoomBlock: { findFirst: jest.fn().mockResolvedValue(null) },
             hotelRateOverride: { findMany: jest.fn().mockResolvedValue([]) },
-            reservation: { findFirst: jest.fn().mockResolvedValue(null) },
+            reservation: { findMany: jest.fn().mockResolvedValue([]) },
             $transaction: jest.fn(async callback => callback(tx)),
         };
         const before = Date.now();
@@ -143,7 +143,7 @@ describe('HotelOpsService business scoping', () => {
 
     test('a walk-in into a room with cedi rates is a cedi stay', async () => {
         const tx = {
-            reservation: { create: jest.fn().mockResolvedValue({ id: 'reservation-a' }), findUnique: jest.fn().mockResolvedValue(null) },
+            reservation: { create: jest.fn().mockResolvedValue({ id: 'reservation-a' }), findUnique: jest.fn().mockResolvedValue(null), findFirst: jest.fn().mockResolvedValue(null) },
             hotelRoom: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
         };
         const prisma = {
@@ -151,7 +151,7 @@ describe('HotelOpsService business scoping', () => {
             user: { findUnique: jest.fn().mockResolvedValue({ id: 42 }) },
             hotelRoomBlock: { findFirst: jest.fn().mockResolvedValue(null) },
             hotelRateOverride: { findMany: jest.fn().mockResolvedValue([]) },
-            reservation: { findFirst: jest.fn().mockResolvedValue(null) },
+            reservation: { findMany: jest.fn().mockResolvedValue([]) },
             $transaction: jest.fn(async callback => callback(tx)),
         };
         await new HotelOpsService(prisma).createWalkIn(bpA, { customerId: 42, roomId: 'room-a', nights: 2 });
@@ -186,7 +186,8 @@ describe('HotelOpsService business scoping', () => {
             hotelRoom: { findFirst: jest.fn().mockResolvedValue({ id: 'room-new', status: 'AVAILABLE', businessProfileId: bpA }) },
             $transaction: jest.fn(async (callback) => callback({
                 reservation: {
-                    findFirst: jest.fn().mockResolvedValue(reservation),
+                    // Nobody has the new room for the day.
+                    findFirst: jest.fn(async ({ where }) => (where.dayStay ? null : reservation)),
                     updateMany: txReservationCas,
                     findUnique: txReservationFindUnique,
                 },

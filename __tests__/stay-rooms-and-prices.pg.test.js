@@ -239,7 +239,10 @@ run('rooms and prices from the phone (real PostgreSQL)', () => {
         const dear = async () => (await call('get', '/hotel/rate-calendar?days=7')).body.data.calendar
             .filter((d) => d.cells.STANDARD.priceGhs === '150.00').map((d) => new Date(d.date).getUTCDay()).sort();
         // Made today: Friday and Saturday nights.
-        expect(await settings()).toEqual({ weekendNights: [5, 6], checkInTime: null, checkOutTime: null });
+        // Its one room has a weekend price, so it reads as on; day stays are off.
+        expect(await settings()).toEqual({
+            weekendPriceOn: true, weekendNights: [5, 6], checkInTime: null, checkOutTime: null, dayStayOn: false, dayStayFrom: null, dayStayUntil: null,
+        });
         expect(await dear()).toEqual([5, 6]);
         // From before the choice existed: Saturday and Sunday nights.
         await w.db.$executeRaw`UPDATE "BusinessProfile" SET "weekendNights" = NULL WHERE id = ${h.profile.id}`;

@@ -74,6 +74,9 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20261226101000_shop_products', created: ['ProductSave'] },
     { name: '20261226102000_size_stock', created: ['BusinessProduct', 'sizeStock'] },
     { name: '20261226103000_offers_in_cedis', created: ['BusinessOrder', 'offersApplied'] },
+    // Not marked by Reservation.dayStay: the capacity authority runs before this
+    // on a release and adds that column for its trigger.
+    { name: '20261226140000_day_stay', created: ['HotelRoom', 'dayPriceGhs'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.

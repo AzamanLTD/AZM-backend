@@ -1103,7 +1103,14 @@ router.put('/hotel/rates', requirePermission('hotel.rates.manage'), wrap(async (
     res.json({ success: true, data });
 }));
 
-// Which nights are the hotel's weekend, and its check-in and check-out times.
+// PUT /hotel/day-price — what one room, one type or every room costs for one day.
+router.put('/hotel/day-price', requirePermission('hotel.rates.manage'), wrap(async (req, res) => {
+    const data = await hotelRates.setDayPrice(getPrisma(req), await getBusinessProfileId(req), req.body || {});
+    res.json({ success: true, data });
+}));
+
+// The hotel's own choices: whether it has a weekend price and for which nights,
+// whether it sells rooms for the day, and its check-in and check-out times.
 router.get('/hotel/settings', requirePermission(['hotel.rates.manage', 'settings.manage', 'hotel.front_desk.manage']), wrap(async (req, res) => {
     res.json({ success: true, settings: await hotelRates.getSettings(getPrisma(req), await getBusinessProfileId(req)) });
 }));
@@ -1162,7 +1169,7 @@ router.post('/hotel/front-desk/walk-in', requirePermission('hotel.front_desk.man
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const reservation = await svc.hotelOpsService.createWalkIn(bpId, req.body || {}, { actorId: req.user.id });
-    res.json({ data: reservation });
+    res.json({ data: { ...reservation, ...require('../services/reservationView').stayKind(reservation) } });
 }));
 
 // ── Hotel: Room Move ──────────────────────────────────────────────────────────

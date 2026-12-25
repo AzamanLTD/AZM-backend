@@ -9,6 +9,11 @@
 // the base rate. Days are UTC calendar days. The rate calendar uses the same
 // function (services/hotelRates.js), so what it shows is what is charged.
 //
+// A hotel that switched its weekend price off (weekendPriceOn false) has no
+// weekend nights here, so its weekend rates count nowhere; they stay on the
+// rooms for when it is switched on again. A hotel that never said (null) keeps
+// charging the weekend rates it has.
+//
 // A hotel that never chose its weekend keeps Saturday and Sunday nights, as
 // before it could choose. New hotels start with Friday and Saturday nights.
 //
@@ -43,6 +48,9 @@ function weekendNightsOf(business) {
     return chosen.length ? [...new Set(chosen)] : [...UNCHOSEN_WEEKEND];
 }
 
+/** The nights whose weekend price counts: none when the hotel switched it off. */
+const chargedWeekendNightsOf = (business) => (business?.weekendPriceOn === false ? [] : weekendNightsOf(business));
+
 /** Everything that prices the hotel's nights from checkInDay up to checkOutDay. */
 async function loadPricing(prisma, businessProfileId, checkInDay, checkOutDay) {
     const overrides = await prisma.hotelRateOverride.findMany({
@@ -50,9 +58,9 @@ async function loadPricing(prisma, businessProfileId, checkInDay, checkOutDay) {
         orderBy: [{ date: 'asc' }],
     });
     const business = prisma.businessProfile && typeof prisma.businessProfile.findUnique === 'function'
-        ? await prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { weekendNights: true } })
+        ? await prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { weekendNights: true, weekendPriceOn: true } })
         : null;
-    return { overrides, weekendNights: weekendNightsOf(business) };
+    return { overrides, weekendNights: chargedWeekendNightsOf(business) };
 }
 
 const changedAt = (override) => new Date(override.updatedAt || override.createdAt || 0).getTime();
@@ -141,5 +149,5 @@ function parseGhsRate(value, field = 'price') {
 }
 
 module.exports = {
-    startOfUtcDay, addUtcDays, weekendNightsOf, loadPricing, priceNights, findNightlyRates, nightlyGhsTotal, parseGhsRate,
+    startOfUtcDay, addUtcDays, weekendNightsOf, chargedWeekendNightsOf, loadPricing, priceNights, findNightlyRates, nightlyGhsTotal, parseGhsRate,
 };

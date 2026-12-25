@@ -39,6 +39,7 @@ const priceService = require('../businessPriceService');
 const { fareSummary, ghsOrNull } = require('../transitFares');
 const { OPEN_STATUSES } = require('../transitSearchService');
 const { findClosureRefusal, accraNow } = require('../storeClosureService');
+const { DAY_STAY_SETTINGS, dayStayOf } = require('../hotelDayStay');
 const { openStateAt } = require('../openStateService');
 
 const MAX_ITEMS = 5;
@@ -74,6 +75,13 @@ async function earlierPrices(prisma, prices, now) {
     }
 }
 
+/** Only for a room its hotel sells by the day: what a day costs, and from when until when. */
+const forTheDay = (room) => {
+    const hours = dayStayOf(room.businessProfile);
+    const price = hours && cedis(room.dayPriceGhs);
+    return price ? { dayPriceGhs: price, dayStay: hours } : {};
+};
+
 // Each reader answers { businessProfileId, state, canAsk, pictures, item } for
 // the ids that are offered now, and nothing for the others.
 const readers = {
@@ -104,7 +112,10 @@ const readers = {
     async ROOM(prisma, ids) {
         const rows = await prisma.hotelRoom.findMany({
             where: { id: { in: ids }, status: { not: 'MAINTENANCE' } },
-            select: { id: true, businessProfileId: true, roomType: true, imageUrls: true, basePriceGhs: true, capacity: true },
+            select: {
+                id: true, businessProfileId: true, roomType: true, imageUrls: true, basePriceGhs: true, capacity: true, dayPriceGhs: true,
+                businessProfile: { select: DAY_STAY_SETTINGS },
+            },
         });
         return rows.map((row) => ({
             businessProfileId: row.businessProfileId,
@@ -113,6 +124,7 @@ const readers = {
             pictures: pictures(row.imageUrls),
             item: {
                 kind: 'ROOM', id: row.id, name: row.roomType, priceGhs: cedis(row.basePriceGhs),
+                ...forTheDay(row),
                 about: row.capacity > 0 ? `For ${row.capacity} ${row.capacity === 1 ? 'guest' : 'guests'}` : null,
             },
         }));

@@ -3156,6 +3156,13 @@ model BusinessProfile {
   // The nights a hotel charges its weekend price (0 Sunday to 6 Saturday).
   // Empty: a hotel from before it could choose; Saturday and Sunday nights.
   weekendNights     Int[]   @default([5, 6])
+  // Does the hotel charge a weekend price? false: its weekend prices are kept
+  // on the rooms and count nowhere. null: it never said; they count, as before.
+  weekendPriceOn    Boolean?
+  // Rooms for the day, the guest gone the same day ("HH:MM", Ghana time).
+  dayStayOn         Boolean @default(false)
+  dayStayFrom       String? @db.VarChar(5)
+  dayStayUntil      String? @db.VarChar(5)
   businessName      String             @db.VarChar(100)
   category          BusinessCategory   @default(OTHER)
   description       String?            @db.VarChar(500)
@@ -4501,6 +4508,9 @@ model Reservation {
   status             ReservationStatus @default(PENDING)
   startDatetime      DateTime
   endDatetime        DateTime
+  // A room for the day: the hours of one day. A night stay runs midnight to
+  // midnight. services/hotelRoomAvailability.staysClash compares the two.
+  dayStay            Boolean           @default(false)
   partySize          Int?              @default(1)
   amountUsdc         Decimal           @db.Decimal(20, 8)
   depositUsdc        Decimal           @default(0) @db.Decimal(20, 8)
@@ -7023,6 +7033,8 @@ model HotelRoom {
   // infra/lib/stayCediDdl.js.
   basePriceGhs     Decimal? @db.Decimal(20, 2)
   weekendPriceGhs  Decimal? @db.Decimal(20, 2)
+  // The price of the room for one day (cedis only). NULL: not sold by the day.
+  dayPriceGhs      Decimal? @db.Decimal(20, 2)
 
   // Amenities
   amenities String[] // ["AC", "WIFI", "TV", "MINIBAR", "BALCONY", "OCEAN_VIEW"]

@@ -24,9 +24,23 @@ function nightsBetween(start, end) {
     return Math.max(0, Math.round((day(end) - day(start)) / DAY_MS));
 }
 
-/** "12 Jan to 14 Jan, 2 nights" for a stay; "12 Jan at 14:00" for anything else. */
-function whenWords({ start, end, hotel }) {
+/**
+ * Which kind of hotel stay: { kind: 'DAY', from: '09:00', until: '17:00' }, or
+ * { kind: 'NIGHT', from: null, until: null }.
+ */
+const stayKind = (r) => (r.dayStay
+    ? { kind: 'DAY', from: timeWords(r.startDatetime), until: timeWords(r.endDatetime) }
+    : { kind: 'NIGHT', from: null, until: null });
+/** The same for a reservation of any business: all null when it is not a hotel's. */
+const kindOf = (r, hotel) => (hotel ? stayKind(r) : { kind: null, from: null, until: null });
+
+/**
+ * "12 Jan to 14 Jan, 2 nights" for a stay, "12 Jan, 09:00 to 17:00, day stay"
+ * for a room by the day; "12 Jan at 14:00" for anything else.
+ */
+function whenWords({ start, end, hotel, dayStay = false }) {
     if (!hotel) return `${dayWords(start)} at ${timeWords(start)}`;
+    if (dayStay) return `${dayWords(start)}, ${timeWords(start)} to ${timeWords(end)}, day stay`;
     const nights = nightsBetween(start, end);
     return `${dayWords(start)} to ${dayWords(end)}, ${nights} ${nights === 1 ? 'night' : 'nights'}`;
 }
@@ -57,6 +71,13 @@ function hotelTimes(business) {
     return { checkInTime: time(meta.checkInTime), checkOutTime: time(meta.checkOutTime) };
 }
 
+/** The times this guest goes by: their own hours for a day stay, else the hotel's. */
+function guestTimes(r, business) {
+    if (!r.dayStay) return hotelTimes(business);
+    const { from, until } = stayKind(r);
+    return { checkInTime: from, checkOutTime: until };
+}
+
 /** The other dates the business offered, waiting for the guest's yes or no; or null. */
 function otherDatesOf(r) {
     if (!r.proposedStartDatetime || !['PENDING', 'CONFIRMED'].includes(r.status)) return null;
@@ -70,6 +91,8 @@ function otherDatesOf(r) {
         checkIn: dayText(start),
         checkOut: dayText(end),
         nights: nightsBetween(start, end),
+        // A day stay is offered another day, with the hours of that day.
+        ...(r.dayStay ? stayKind({ dayStay: true, startDatetime: start, endDatetime: end }) : {}),
         // The price of those dates, when the hotel's own rates give one.
         priceGhs: offer.amountGhs ?? null,
         message: r.counterProposeMessage || null,
@@ -78,4 +101,4 @@ function otherDatesOf(r) {
     };
 }
 
-module.exports = { isHotel, nightsBetween, whenWords, dayWords, dayText, timeWords, ghs2, guestOf, withGuest, hotelTimes, otherDatesOf, HHMM };
+module.exports = { isHotel, nightsBetween, stayKind, kindOf, whenWords, guestTimes, dayWords, dayText, timeWords, ghs2, guestOf, withGuest, hotelTimes, otherDatesOf, HHMM };
