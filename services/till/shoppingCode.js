@@ -63,9 +63,9 @@ async function newShoppingCode(prisma, userId) {
  */
 async function codesFor(prisma, user) {
     if (await tillOpenedByOwner(prisma) || isAdminUser(user)) return true;
-    return Boolean(await prisma.businessProfile.findFirst({
-        where: { isTesting: true, OR: [{ userId: user.id }, { employees: { some: { userId: user.id, status: 'ACTIVE' } } }] }, select: { id: true },
-    }));
+    return await prisma.businessProfile.count({
+        where: { isTesting: true, OR: [{ userId: user.id }, { employees: { some: { userId: user.id, status: 'ACTIVE' } } }] },
+    }) > 0;
 }
 
 /**
