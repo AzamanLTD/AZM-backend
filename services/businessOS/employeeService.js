@@ -15,6 +15,7 @@ const { EwaService } = require('./ewaService');
 const { withoutHiddenGiver } = require('./employeeFeedbackService');
 const { findActiveEmployment } = require('../businessSelection');
 const { earningsOf, payrollRows } = require('./cediPay');
+const { OPEN_SHIFT } = require('./shiftService');
 const { EMPLOYEE_ROLE_TEMPLATES, normalizePermissions, ASSIGNABLE_EMPLOYEE_ROLES, ALL_PERMISSION_KEYS } = require('../../config/permissionTemplates');
 const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT, employeeOmit, holdsPayRight, answerOmit } = require('./employeeFields');
 
@@ -317,11 +318,13 @@ class EmployeeService {
         if (role) where.role = role;
         if (department) where.department = department;
 
-        return this.prisma.businessEmployee.findMany({
+        const rows = await this.prisma.businessEmployee.findMany({
             where,
             omit: employeeOmit(viewerPermissions),
             include: {
-                user: { select: { id: true, username: true, email: true } },
+                user: { select: { id: true, username: true, email: true, profilePictureUrl: true } },
+                // Clocked in and not out: they are at work now.
+                shifts: { where: OPEN_SHIFT, select: { id: true }, take: 1 },
             },
             orderBy: [
                 { status: 'asc' }, // ACTIVE first
@@ -329,6 +332,7 @@ class EmployeeService {
                 { hireDate: 'desc' },
             ],
         });
+        return rows.map(({ shifts, ...row }) => ({ ...row, atWork: Boolean(shifts?.length) }));
     }
 
     // ── Update Employee ────────────────────────────────────────────────────

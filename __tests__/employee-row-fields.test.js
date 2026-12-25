@@ -197,6 +197,15 @@ describe('the team list, the employee page and create/update answers', () => {
         expect(out[0].user.username).toBe('kwame');
     });
 
+    test('GET /employees says who is at work now, and not which shift', async () => {
+        const p = fakePrisma();
+        p.businessEmployee.findMany = jest.fn(async () => [{ ...EMPLOYEE, shifts: [{ id: 's1' }] }, { ...EMPLOYEE, id: 'emp-2', shifts: [] }]);
+        const out = await new EmployeeService(p).listEmployees('biz', {}, { viewerPermissions: MANAGER.permissions });
+        expect(out.map((row) => row.atWork)).toEqual([true, false]);
+        expect(out[0].shifts).toBeUndefined();
+        expect(p.businessEmployee.findMany.mock.calls[0][0].include.user.select.profilePictureUrl).toBe(true);
+    });
+
     test('GET /employees: payroll staff and the owner get pay, never the PIN hash', async () => {
         for (const viewer of [PAYROLL_CLERK, OWNER]) {
             const out = await new EmployeeService(fakePrisma()).listEmployees('biz', {}, { viewerPermissions: viewer.permissions });
