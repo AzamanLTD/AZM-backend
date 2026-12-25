@@ -32,7 +32,7 @@ const exactMoneyEq = (left, right) => toDecimal(left).toDecimalPlaces(MONEY_SCAL
 const exactHoursEq = (left, right) => toDecimal(left).toDecimalPlaces(HOURS_SCALE).toFixed(HOURS_SCALE)
     === toDecimal(right).toDecimalPlaces(HOURS_SCALE).toFixed(HOURS_SCALE);
 
-const isSerializableConflict = (error) => error?.code === 'P2034';
+const { isTransactionConflict: isSerializableConflict } = require('../../utils/transactionConflict');
 
 const waitForSerializableRetry = (attempt) => new Promise((resolve) => {
     setTimeout(resolve, SERIALIZABLE_BACKOFF_MS * (2 ** attempt));

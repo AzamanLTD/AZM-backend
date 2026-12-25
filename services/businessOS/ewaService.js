@@ -54,7 +54,7 @@ const settlementError = (code, message) => {
     return err;
 };
 
-const isSerializableConflict = (error) => error?.code === 'P2034';
+const { isTransactionConflict: isSerializableConflict } = require('../../utils/transactionConflict');
 
 // ── Issue #330: server-owned withdrawal-intent lifecycle ────────────────────
 const EWA_INTENT_STATUS = { PENDING: 'PENDING', COMMITTED: 'COMMITTED', REFUSED: 'REFUSED' };

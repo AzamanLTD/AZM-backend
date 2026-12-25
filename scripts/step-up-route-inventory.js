@@ -182,6 +182,7 @@ const REGISTRY = {
     'businessOSRoutes.js|POST|/reservations/:id/propose-reschedule': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|POST|/orders/bulk-status': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|POST|/messages/:conversationId/send': R(CLASS.NON_VALUE, NON_VALUE_REASON),
+    'businessOSPosRoutes.js|POST|/pos/orders/:orderId/undo': R(CLASS.NON_VALUE, 'records that a cash sale at the till was taken back by staff who may give refunds; the cash changes hands in the shop, no balance changes'),
     'businessOSRoutes.js|POST|/retail/suppliers': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|PATCH|/retail/suppliers/:id': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|DELETE|/retail/suppliers/:id': R(CLASS.NON_VALUE, NON_VALUE_REASON),

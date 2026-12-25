@@ -14,7 +14,7 @@ const { notOver, shownStatus } = require('../tableState');
 // consistent parent-order status, so the item write + parent recompute run
 // under Serializable isolation and retry on serialization conflicts.
 const SERIALIZABLE_RETRY_LIMIT = 3;
-const isSerializableConflict = (error) => error?.code === 'P2034';
+const { isTransactionConflict: isSerializableConflict } = require('../../utils/transactionConflict');
 
 // What a kitchen ticket carries of its order. Kitchen staff are shown no
 // customer details beyond a name: the order used to come with the customer's

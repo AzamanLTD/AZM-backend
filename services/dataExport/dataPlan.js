@@ -152,6 +152,7 @@ const SECTIONS = Object.freeze([
                 businessProfile: BUSINESS,
                 items: only('name quantity unitPriceGhs lineTotalGhs unitPrice lineTotal notes'),
                 orderTracking: only('deliveryAddress estimatedArrival actualArrival'),
+                steps: { ...only('step backTo createdAt'), orderBy: { createdAt: 'asc' } },
             },
         }),
     list('orderProblems', 'ShopOrderProblem', mine('customerId'), 'what wants note status answerNote amountGhs createdAt answeredAt', { with: { order: only('orderRef') } }),
@@ -358,7 +359,7 @@ const LEFT_OUT = Object.freeze({
     OutsidePaymentRefund: 'listed inside paymentsToBusinesses',
     OutsidePaymentPicture: 'pictures the person sent; each opens in the app from the bill it belongs to',
 
-    DineInTabItem: 'listed inside tableBills', OrderTracking: 'listed inside orders', GroupChat: 'listed inside groups',
+    DineInTabItem: 'listed inside tableBills', OrderTracking: 'listed inside orders', ShopOrderStep: 'listed inside orders', GroupChat: 'listed inside groups',
     SusuGroup: 'listed inside susu', SharedVault: 'listed inside sharedVaults', SupportMessage: 'listed inside supportConversations',
     Conversation: 'its messages are listed', BusinessConversation: 'its messages are listed',
 

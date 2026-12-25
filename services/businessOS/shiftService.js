@@ -15,7 +15,8 @@ const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT } = require('./employeeFields');
 const SERIALIZABLE_RETRY_LIMIT = 3;
 const SERIALIZABLE_BACKOFF_MS = 10;
 
-const isSerializableConflict = (error) => error?.code === 'P2034' || error?.code === 'SCHEDULE_BUSY';
+const { isTransactionConflict } = require('../../utils/transactionConflict');
+const isSerializableConflict = (error) => isTransactionConflict(error) || error?.code === 'SCHEDULE_BUSY';
 
 // A shift that still occupies its worker's time.
 const ACTIVE_SHIFT_STATUSES = ['SCHEDULED', 'CLOCKED_IN', 'LATE'];

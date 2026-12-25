@@ -244,7 +244,8 @@ run('team badges (real PostgreSQL)', () => {
         const staff = await seedUser('staff', { role: 'ADMIN' });
         const dev = await seedUser('dev');
         const team = (method, path = '', body = undefined) => as(staff, method, `/api/admin/team${path}`, body);
-        const log = async () => (await db.auditLog.findMany({ where: { actorId: staff.id }, orderBy: { createdAt: 'asc' } }))
+        // Other suites hand out the same low user ids again; only rows since this person joined are theirs.
+        const log = async () => (await db.auditLog.findMany({ where: { actorId: staff.id, createdAt: { gte: staff.createdAt } }, orderBy: { createdAt: 'asc' } }))
             .map((r) => [r.action, r.targetId]);
 
         const found = await team('post', '/find', { email: ` ${dev.email.toUpperCase()} ` });
@@ -285,6 +286,6 @@ run('team badges (real PostgreSQL)', () => {
             expect([res.status, res.body.code]).toEqual([status, code]);
         }
         expect(await db.azamanTeamRole.count()).toBe(before);
-        expect(await db.auditLog.count({ where: { actorId: staff.id } })).toBe(0);
+        expect(await db.auditLog.count({ where: { actorId: staff.id, createdAt: { gte: staff.createdAt } } })).toBe(0);
     });
 });
