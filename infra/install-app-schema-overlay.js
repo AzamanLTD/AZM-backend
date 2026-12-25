@@ -77,6 +77,7 @@ const APP_MIGRATIONS = Object.freeze([
     // Not marked by Reservation.dayStay: the capacity authority runs before this
     // on a release and adds that column for its trigger.
     { name: '20261226140000_day_stay', created: ['HotelRoom', 'dayPriceGhs'] },
+    { name: '20261227090000_till_on_phone', created: ['TillReceipt'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.

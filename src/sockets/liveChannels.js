@@ -73,6 +73,11 @@ const EVENTS = Object.freeze({
     TABLE_BOOKING_UPDATED: 'table_booking_updated',
     // What a member of staff may do here changed, or their job ended.
     WORK_ACCESS_CHANGED: 'work_access_changed',
+    // A basket a till is ringing up (services/till): to the customer on it, to the
+    // cashier when the customer answers, and to whoever keeps the receipt.
+    TILL_BASKET_CHANGED: 'till_basket_changed',
+    TILL_CUSTOMER_CHANGED: 'till_customer_changed',
+    TILL_RECEIPT_CHANGED: 'till_receipt_changed',
 });
 
 // restaurant.floor.serve: a waiter's phone follows the kitchen, its tabs and

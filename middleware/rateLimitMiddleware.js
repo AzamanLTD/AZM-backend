@@ -274,6 +274,17 @@ const businessMoneyOpts = _opts({
 });
 const businessMoneyLimiter = _countOnce('businessMoney', _failSafe('Business money', _tier('businessMoney', rateLimit(businessMoneyOpts)), businessMoneyOpts));
 
+// The basket a till shows the customer while it is rung up: one request for
+// every item, four a second at the very most. Moves no money.
+const tillLiveOpts = _opts({
+    windowMs: 60_000,
+    max: 240,
+    prefix: 'rl:till-live:',
+    keyGenerator: _personKey,
+    message: 'One moment, then try again.',
+});
+const tillLiveLimiter = _countOnce('tillLive', _failSafe('Till', _tier('tillLive', rateLimit(tillLiveOpts)), tillLiveOpts));
+
 // ── GENERAL API: 60 requests per minute per PERSON (per IP when signed out) ──
 // Counted against the signed-in person, like the money tiers; a request
 // without a valid token is counted against its address. It was counted per
@@ -533,6 +544,7 @@ module.exports = {
     sessionLimiter,
     financialLimiter,
     businessMoneyLimiter,
+    tillLiveLimiter,
     generalLimiter,
     handleCheckLimiter,
     handleHoldLimiter,

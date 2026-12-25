@@ -30,6 +30,8 @@ function mountRoutes(app, {
         require('../../middleware/banGuardMiddleware').protectActive);
 
     app.use('/api/public', generalLimiter, require('../../routes/publicRoutes'));
+    // A till sale's receipt, for whoever holds its link.
+    app.use('/api/public', generalLimiter, require('../../routes/tillLiveRoutes').publicRouter);
     const { adminBusinessScope } = require('../../middleware/adminBusinessScope');
     app.use(adminBusinessScope);
     // Compatibility replacement for /admin/stats with complete volume fields.
@@ -81,6 +83,8 @@ function mountRoutes(app, {
     app.use('/api/account-deletions', generalLimiter, require('../../routes/accountDeletionRoutes').adminRouter);
     // A customer's saved delivery addresses and their shop orders' steps.
     app.use('/api/me', generalLimiter, require('../../routes/shopFulfilmentRoutes').customerRouter);
+    // The basket a till is ringing up for them, and their receipts.
+    app.use('/api/me', generalLimiter, require('../../routes/tillLiveRoutes').customerRouter);
     app.use('/api/stories', generalLimiter, require('../../routes/storyRoutes'));
     app.use('/api/stories', generalLimiter, require('../../routes/storyHighlightRoutes'));
     app.use('/api/loyalty', generalLimiter, require('../../routes/loyaltyRoutes'));
@@ -421,13 +425,16 @@ function mountAuth(app, { authLimiter, sessionLimiter, generalLimiter }) {
  * overlay convergence flips businessOSReady. Never serve a request against
  * an unverified schema; the rest of the platform keeps serving.
  */
-function mountBusinessOS(app, { businessMoneyLimiter, generalLimiter }) {
+function mountBusinessOS(app, { businessMoneyLimiter, generalLimiter, tillLiveLimiter = require('../../middleware/rateLimitMiddleware').tillLiveLimiter }) {
     if (typeof businessMoneyLimiter !== 'function') throw new Error('mountBusinessOS needs the business money limiter');
     const { businessOSReadiness } = require('../../src/boot/businessOS');
+    // Every item rung up is one request, so this has a limit of its own.
+    app.use('/api/business-os/pos/live', tillLiveLimiter, businessOSReadiness, require('../../routes/tillLiveRoutes').tillRouter);
     app.use('/api/business-os', generalLimiter, businessOSReadiness, limitRoutes(businessMoneyLimiter, BUSINESS_OS_MONEY_ROUTES));
     app.use('/api/business-os', require('../../routes/businessOSFinanceRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSInventoryRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSPosRoutes'));
+    app.use('/api/business-os', require('../../routes/tillLiveRoutes').salesRouter);
     app.use('/api/business-os', require('../../routes/shopFulfilmentRoutes').staffRouter);
     app.use('/api/business-os', require('../../routes/businessOSPresenceRoutes'));
     app.use('/api/business-os', require('../../routes/businessOSStayFolioRoutes'));

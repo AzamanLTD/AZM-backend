@@ -38,6 +38,11 @@ class AttemptLimitStore {
         return held ? Number(held.attempts) : 0;
     }
 
+    /** Takes back one counted attempt that turned out right; the wrong ones stay. */
+    async giveBack(key) {
+        await this.prisma.$executeRaw`UPDATE "AttemptLimit" SET "attempts" = "attempts" - 1 WHERE "key" = ${key} AND "attempts" > 0`;
+    }
+
     /** A right answer gives the whole budget back. */
     async clear(key) {
         await this.prisma.$executeRaw`DELETE FROM "AttemptLimit" WHERE "key" = ${key}`;

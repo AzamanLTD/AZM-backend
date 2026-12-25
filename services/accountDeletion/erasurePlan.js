@@ -78,6 +78,9 @@ const CLASSIFICATION = Object.freeze({
     ShopOrderStep: L(ACTION.RETAIN_SHARED, SHARED),
     ShopOrderProblem: LS(['note', 'answerNote'], 'what the person and the shop wrote is blanked; what was asked, answered and agreed stays with the order'),
     ShopReceiptGrant: L(ACTION.ERASE, 'delegated review access'),
+    ShoppingCode: L(ACTION.ERASE, 'digests of the code this person last showed at a till'),
+    TillBasket: L(ACTION.ERASE, 'baskets a till rang up with this person beside them; the sale is an order of its own'),
+    TillReceipt: L(ACTION.SCRUB, 'the person is taken off the receipts they kept; the shop\'s sale stays, and never named them'),
     RideSearchHistory: L(ACTION.ERASE, 'recent Ride searches'),
     ExternalReceivingMethod: L(ACTION.ERASE, 'private bank or mobile money details'),
     ExternalPayment: LS(['payload'], 'remove personal descriptions, sender and reference, keeping the encrypted figures in the events'),
@@ -371,6 +374,8 @@ const STATEMENTS = Object.freeze([
     del('businessFollower', 'businessFollower', byUser('customerId')),
     del('businessBookmark', 'businessBookmark', byUser('customerId')),
     del('savedProduct', 'savedProduct', byUser('userId')),
+    del('shoppingCode', 'shoppingCode', byUser('userId')),
+    del('tillBasket', 'tillBasket', byUser('customerId')),
     del('businessRecommendationFeedback', 'businessRecommendationFeedback', byUser('userId')),
 
     // ── blanked ──
@@ -387,6 +392,7 @@ const STATEMENTS = Object.freeze([
     upd('businessTeamMessage', 'businessTeamMessage', byUser('senderId'), () => ({ text: '' })),
     upd('ticketMessage', 'ticketMessage', byUser('senderId'), (now) => ({ content: null, mediaUrl: null, editedContent: null, replyToText: null, deletedAt: now })),
     upd('review', 'review', byUser('reviewerId'), () => ({ comment: null })),
+    upd('tillReceipt', 'tillReceipt', byUser('customerId'), () => ({ customerId: null, keptBy: null, keptAt: null })),
     upd('businessReview', 'businessReview', byUser('reviewerId'), () => ({ comment: null })),
     upd('contentReport.made', 'contentReport', byUser('reporterId'), () => ({ reporterId: null, details: null, openKey: null })),
     upd('contentReport.received', 'contentReport', byUser('targetUserId'), () => ({ targetUserId: null, snapshot: JSON_NULL })),
