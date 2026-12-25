@@ -128,6 +128,12 @@ class ShiftService {
         if (employee.status !== 'ACTIVE') {
             throw new Error('Cannot schedule an inactive employee.');
         }
+        if (locationId) {
+            const own = await this.prisma.businessLocation.findFirst({
+                where: { id: locationId, businessProfileId }, select: { id: true },
+            });
+            if (!own) throw new Error('Location not found for this business.');
+        }
 
         // Conflict check + insert in ONE serialized transaction. The
         // read-then-write shape below could race two concurrent createShift

@@ -63,7 +63,7 @@ router.use(gate);
 
 // Register / rotate a device's public keys. Idempotent per deviceId.
 router.post('/devices', wrap(async (req, res) => {
-    const result = await service(req).registerDevice({ userId: req.user.id, ...req.body });
+    const result = await service(req).registerDevice({ ...req.body, userId: req.user.id });
     res.json({ success: true, data: result });
 }));
 

@@ -9,8 +9,8 @@ const logger = require('../src/config/logger');
 exports.createHighlight = async (req, res) => {
   try {
     const hl = await svc.createHighlight(req.app.get('prisma'), {
-      userId: req.user.id,
       ...req.body,
+      userId: req.user.id,
     });
     res.status(201).json({ success: true, data: hl });
   } catch (e) { logger.error('createHighlight', e); res.status(400).json({ success: false, ...(e.refusalCode ? { code: e.refusalCode } : {}), message: e.message }); }
