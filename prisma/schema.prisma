@@ -1065,6 +1065,7 @@ model User {
 
   @@index([phoneHash])
   @@index([fcmToken])
+  @@index([profilePictureUrl], type: Hash)
 }
 
 // =============================================================================
@@ -1439,6 +1440,7 @@ model Message {
   @@unique([conversationId, senderId, sendOnceId])
   @@index([localId])
   @@index([expiresAt])
+  @@index([mediaUrl], type: Hash)
 }
 
 model Contact {
@@ -2504,6 +2506,8 @@ model DirectMessage {
   @@unique([friendshipId, senderId, sendOnceId])
   @@index([localId])
   @@index([expiresAt])
+  @@index([mediaUrl], type: Hash)
+  @@index([deletedAt])
 }
 
 model PeerTransfer {
@@ -5106,6 +5110,8 @@ model GroupMessage {
   @@unique([groupId, senderId, sendOnceId])
   @@index([localId])
   @@index([expiresAt])
+  @@index([mediaUrl], type: Hash)
+  @@index([deletedAt])
 }
 
 // How far one member has read one group chat. Written only through
@@ -10507,4 +10513,38 @@ model OrderExpirySetting {
 
   @@unique([windowKey, scopeKey])
   @@index([scopeKey])
+}
+
+// Files that nothing may show any more, waiting to leave the picture store.
+// Written by the database itself when a row stops showing one
+// (migration 20270102090000_file_leftovers, services/storedFiles.js).
+model FileLeftover {
+  address String   @id
+  since   DateTime @default(now())
+  tries   Int      @default(0)
+
+  @@index([since])
+}
+
+// What was done with an account, and which doors refused somebody. Never what
+// was sent or answered. Kept for 30 days (services/activity/record.js).
+//   • kind: SIGN_IN, SIGN_OUT, DID or REFUSED
+//   • door: the route as the server names it, "POST /api/friends/:id"
+//   • times: the same thing again within a few seconds is counted, not repeated
+model AccountEvent {
+  id      BigInt   @id @default(autoincrement())
+  userId  Int?
+  kind    String   @db.VarChar(12)
+  door    String   @db.VarChar(160)
+  status  Int
+  code    String?  @db.VarChar(60)
+  address String?  @db.VarChar(64)
+  device  String?  @db.VarChar(200)
+  times   Int      @default(1)
+  firstAt DateTime
+  at      DateTime
+
+  @@index([userId, id(sort: Desc)])
+  @@index([kind, at(sort: Desc)])
+  @@index([at])
 }

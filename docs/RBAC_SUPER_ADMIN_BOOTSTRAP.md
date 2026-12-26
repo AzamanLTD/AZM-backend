@@ -150,7 +150,8 @@ Tranche 2 covers exactly these operations (same conventions):
 | `POST /api/admin/business-kyb/:documentId/review`, `POST /api/admin/business-kyb/:bizId/approve` | `users.kyc_approve` |
 | `POST /api/admin/business-kyb/:bizId/reject` | `users.kyc_reject` |
 | `POST /api/admin/businesses/:bizId/suspend`, `POST /api/admin/businesses/:bizId/unsuspend`, `DELETE /api/admin/businesses/:bizId`, `DELETE /api/admin/ad-posts/:id` | `business.manage` — RESERVED |
-| `GET /api/admin/users`, `GET /api/admin/users/:id/detail` | `users.view` |
+| `GET /api/admin/users`, `GET /api/admin/users/:id/detail`, `GET /api/admin/users/:id/activity` | `users.view` |
+| `GET /api/admin/refused-doors` | `audit.view` |
 | `GET /api/admin/kyc/pending` | `users.view` |
 | `GET /api/admin/business-kyb` | `users.view` |
 | `GET /api/admin/withdrawals/pending` | `withdrawals.review` |

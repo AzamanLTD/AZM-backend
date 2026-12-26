@@ -40,6 +40,9 @@ function configureMiddleware(app, { IS_PRODUCTION }) {
   // carries the id the client received.
   app.use(replyErrorGuard);
 
+  // ── What was done, and which doors refused (admin portal, Activity) ──────
+  app.use(require('../../services/activity/record').recorder);
+
   // ── HTTP Access Logging (morgan) ─────────────────────────────────────────
   // "combined" format + request id. Skipped under NODE_ENV=test to keep test
   // output clean.

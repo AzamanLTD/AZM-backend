@@ -280,6 +280,10 @@ app.set('scheduler', getScheduler()); // surfaced in /health as `scheduler` (ope
     // Storefront stake: daily tier check + hourly unstake queue
     await scheduler.register('storefront-stake-daily', String(24 * 60 * 60 * 1000), () => storefrontStakeWorker.dailyStakeCheckTick(prisma));
     await scheduler.register('storefront-stake-unstake', String(60 * 60 * 1000), () => storefrontStakeWorker.processUnstakeQueueTick(prisma));
+    // What people did and which doors refused them: written every few seconds, kept 30 days
+    const activity = require('./services/activity/record');
+    if (process.env.NODE_ENV !== 'test') activity.start(prisma);
+    await scheduler.register('account-events-old', String(24 * 60 * 60 * 1000), () => activity.forgetOld(prisma));
     // Stories expiration
     await scheduler.register('stories-expire', '*/15 * * * *', () => app.get('storyService')?.expireOldStories().catch(err => logger.error({ err }, 'StoryCron error')));
 })();
@@ -394,6 +398,8 @@ const shutdown = async (signal) => {
     io.close(() => {
         logger.info('Shutdown: Socket.IO closed');
     });
+
+    await require('./services/activity/record').flush();
 
     // Disconnect Prisma
     try {

@@ -119,6 +119,9 @@ const protectWith = ({ allowScope = null, allowSuspended = false } = {}) => asyn
         });
     }
 
+    // Whose sign-in this is, also when it is refused below (services/activity).
+    req.triedAccount = decoded.id;
+
     // ── Phase K: live-user check (USER_GONE / BANNED / TOKEN_STALE) ────
     //
     // This is the single DB round-trip per request. If perf becomes an

@@ -76,6 +76,7 @@ const MESSAGE = 'content createdAt editedAt mediaUrl mediaType';
 const SECTIONS = Object.freeze([
     // ── The account and its settings ─────────────────────────────────────────
     list('devices', 'RefreshToken', mine('userId'), 'userAgent ipAddress createdAt expiresAt revokedAt'),
+    list('activityLast30Days', 'AccountEvent', mine('userId'), 'kind door status address device times firstAt at'),
     list('phonesWithPinSignIn', 'TrustedDevice', mine('userId'), 'userAgent ipAddress createdAt lastUsedAt'),
     list('passkeys', 'WebAuthnCredential', mine('userId'), 'name deviceType createdAt lastUsedAt'),
     list('privacyChoices', 'PrivacyChoice', mine('userId'), 'lastSeen readMarks friendRequests groupAdds stories personalFeed updatedAt', { noId: true, whenPresent: true }),

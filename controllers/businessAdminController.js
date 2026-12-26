@@ -96,6 +96,7 @@ exports.getBusinesses = async (req, res) => {
                     id: true,
                     bizId: true,
                     businessName: true, isTesting: true,
+                    logoUrl: true,
                     category: true,
                     kybStatus: true,
                     isVerified: true,

@@ -261,6 +261,18 @@ run('the Azaman team (real PostgreSQL)', () => {
         expect(await found(money, { q: owner.email })).toBe(false);
     });
 
+    test('a list of people and of businesses carries a face for each row, and a person is found by name or Azaman ID', async () => {
+        const who = await person({ displayName: 'Efua Team Power', azamanId: 'AZM-990000417', profilePictureUrl: 'https://res.cloudinary.com/x/image/upload/a.jpg' });
+        const biz = await shop(who, { logoUrl: 'https://res.cloudinary.com/x/image/upload/l.jpg' });
+        for (const words of ['efua team', 'AZM-990000417', ' azm-990 000417 ']) {
+            const found = await call(lead, 'get', `/api/admin/users?search=${encodeURIComponent(words)}`);
+            expect(found.body.data.users.map((u) => [u.id, u.displayName, u.azamanId, u.profilePictureUrl]))
+                .toEqual([[who.id, 'Efua Team Power', 'AZM-990000417', 'https://res.cloudinary.com/x/image/upload/a.jpg']]);
+        }
+        const list = await call(lead, 'get', `/api/admin/businesses?q=${encodeURIComponent(biz.businessName)}`);
+        expect(list.body.businesses).toEqual([expect.objectContaining({ bizId: biz.bizId, logoUrl: 'https://res.cloudinary.com/x/image/upload/l.jpg', category: 'RETAIL' })]);
+    });
+
     test('a payment the shop says did not come is counted, listed and waits on the to-do list', async () => {
         const [owner, customer] = [await person(), await person()];
         const biz = await shop(owner);

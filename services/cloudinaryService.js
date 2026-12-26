@@ -214,7 +214,17 @@ async function deleteFromCloudinary(publicId, resourceType = 'image') {
     }
 }
 
+/**
+ * The same for a clean-up that tries again: it fails when the store did not
+ * answer. A file that is already gone is no failure.
+ */
+async function removeFromStore({ publicId, resourceType }) {
+    if (isMock()) throw new Error('the picture store is not set up');
+    const { result } = await cloudinary.uploader.destroy(publicId, { resource_type: resourceType, invalidate: true });
+    if (result !== 'ok' && result !== 'not found') throw new Error(`the picture store answered "${result}"`);
+}
+
 module.exports = {
-    uploadToCloudinary, deleteFromCloudinary, IS_CONFIGURED,
+    uploadToCloudinary, deleteFromCloudinary, removeFromStore, IS_CONFIGURED,
     canKeepPrivately, storePrivately, privateLink, throughOurStore,
 };

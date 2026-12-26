@@ -340,6 +340,7 @@ async function secondStep(req, user, totpToken, res) {
         return null;
     }
     if (verdict.ok) return verdict.backupCodesLeft === undefined ? {} : { backupCodesLeft: verdict.backupCodesLeft };
+    req.triedAccount = user.id;
     if (verdict.guess) await recordFailedAttempt(req.app.get('prisma'), user.id);
     res.status(403).json({ success: false, code: 'SSO_TOTP_DENIED', message: 'Use a fresh authenticator code and try again.' });
     return null;
@@ -505,6 +506,7 @@ exports.login = async (req, res) => {
 
         const isMatch = await bcrypt.compare(password, user.password);
         if (!isMatch) {
+            req.triedAccount = user.id; // shown to the team as a refused door
             // Record failed attempt — may trigger lockout
             await recordFailedAttempt(prisma, user.id);
             return res.status(401).json({
