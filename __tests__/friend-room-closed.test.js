@@ -30,7 +30,7 @@ test('a message to the room reaches neither of them afterwards', async () => {
         const prisma = { friendship: {
             findUnique: async () => ({ id: 'f1', requesterId: 1, addresseeId: 2, status: 'ACCEPTED' }),
             delete: async () => ({}),
-        } };
+        }, storyCloseFriend: { deleteMany: async () => ({ count: 0 }) }, $transaction: (steps) => Promise.all(steps) };
         const res = answer();
         await removeFriend({ params: { id: 'f1' }, user: { id: 1 }, app: { get: (k) => ({ prisma, socketio: io }[k]) } }, res);
         expect(res.code).toBe(200);
