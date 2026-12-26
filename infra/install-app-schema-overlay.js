@@ -82,6 +82,7 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20261228090000_expense_notes', created: ['BusinessExpenseNote'] },
     { name: '20261228120000_invoice_due_date', created: ['BusinessInvoice', 'dueDate'] },
     { name: '20261229090000_content_hide', created: ['ContentHide'] },
+    { name: '20261230090000_fuel_board', created: ['FuelBoardEntry'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.

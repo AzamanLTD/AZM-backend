@@ -1740,6 +1740,7 @@ router.post('/transit/fleet/maintenance', requirePermission('transit.maintenance
 
 require('./repairReceiptRoutes')(router, requirePermission, getBusinessProfileId, getPrisma);
 require('./businessOSRideRoutes')(router, requirePermission, getBusinessProfileId, getPrisma);
+require('./businessOSFuelRoutes')(router, requirePermission, getBusinessProfileId, getPrisma);
 require('./businessOSSpendingRoutes')(router, requirePermission, getBusinessProfileId, getPrisma);
 const repairJournal = require('../services/businessOS/repairJournal');
 const journalRoute = (write) => wrap(async (req, res) => {

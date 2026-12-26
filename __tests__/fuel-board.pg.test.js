@@ -1,0 +1,170 @@
+'use strict';
+
+/**
+ * The fuel board on real PostgreSQL through the real routes: what a station
+ * has, what it costs, how old that word is, who may say it, and what a driver
+ * is shown.
+ */
+const fs = require('fs');
+const path = require('path');
+const { rideWorld, HOUR } = require('./helpers/ride');
+
+const run = process.env.TEST_DATABASE_URL ? describe : describe.skip;
+
+run('the fuel board (PostgreSQL)', () => {
+    const w = rideWorld();
+    let owner; let biz; let one; let two;
+
+    // `prisma db push` makes the table without the database's own rules. A
+    // release installs them from the migration, so they are read from there.
+    beforeAll(async () => {
+        await w.start();
+        const sql = fs.readFileSync(path.join(__dirname, '..', 'prisma', 'migrations', '20261230090000_fuel_board', 'migration.sql'), 'utf8');
+        for (const [, name, rule] of sql.matchAll(/CONSTRAINT "(ck_\w+)" (CHECK .*?),\r?\n/g)) {
+            await w.db.$executeRawUnsafe(`ALTER TABLE "FuelBoardEntry" DROP CONSTRAINT IF EXISTS "${name}"`);
+            await w.db.$executeRawUnsafe(`ALTER TABLE "FuelBoardEntry" ADD CONSTRAINT "${name}" ${rule}`);
+        }
+    }, 120000);
+    afterAll(w.stop, 120000);
+    beforeEach(async () => {
+        ({ owner, biz } = await w.company('Volta Fuel'));
+        await w.db.businessProfile.update({ where: { id: biz.id }, data: { category: 'FUEL', isPubliclyDiscoverable: true } });
+        one = await station('Spintex', { isPrimary: true });
+        two = await station('Tema');
+    });
+    const station = (label, over = {}, of = biz) => w.db.businessLocation.create({
+        data: { businessProfileId: of.id, label, address: 'Accra', latitude: 5.6, longitude: -0.1, ...over },
+    });
+    const say = (at, grade, body, by = owner) => w.put(by, `/fuel/stations/${at.id}/grades/${grade}`, body);
+    const list = async (by = owner) => (await w.get(by, '/fuel/stations')).body;
+    const publicly = async () => (await w.get(owner, `/api/business/${biz.bizId}/locations`)).body.locations;
+    const older = (at, hours) => w.db.fuelBoardEntry.updateMany({ where: { locationId: at.id }, data: { saidAt: new Date(Date.now() - hours * HOUR) } });
+
+    test('a station starts with nothing said, not with "finished"', async () => {
+        const body = await list();
+        expect(body.stations.map((s) => [s.label, s.board])).toEqual([['Spintex', []], ['Tema', []]]);
+        expect(body.grades.map((g) => [g.id, g.unit])).toEqual([['PETROL', 'litre'], ['PREMIUM', 'litre'], ['DIESEL', 'litre'], ['LPG', 'kilogram']]);
+        expect((await publicly()).map((l) => l.fuel)).toEqual([[], []]);
+    });
+
+    test('there is some, at a price; then it is finished and the price stays', async () => {
+        const said = await say(one, 'petrol', { isAvailable: true, priceGhs: '15.5' });
+        expect(said.status).toBe(200);
+        expect(said.body.station.board).toEqual([expect.objectContaining({ grade: 'PETROL', state: 'AVAILABLE', priceGhs: '15.50', unit: 'litre' })]);
+        const pricedAt = said.body.station.board[0].pricedAt;
+        const finished = await say(one, 'PETROL', { isAvailable: false });
+        expect(finished.body.station.board[0]).toMatchObject({ state: 'FINISHED', priceGhs: '15.50', pricedAt });
+        const bare = await say(one, 'PETROL', { isAvailable: true, priceGhs: null });
+        expect(bare.body.station.board[0]).toMatchObject({ state: 'AVAILABLE', priceGhs: null, pricedAt: null });
+        expect(await w.db.auditLog.count({ where: { action: 'FUEL_BOARD_CHANGED', targetId: one.id, actorId: owner.id } })).toBe(3);
+    });
+
+    test('an old word is not repeated as if it were true', async () => {
+        await say(one, 'PETROL', { isAvailable: true, priceGhs: 15.5 });
+        await say(one, 'DIESEL', { isAvailable: false });
+        await older(one, 11);
+        expect((await publicly())[0].fuel.map((f) => f.state)).toEqual(['AVAILABLE', 'FINISHED']);
+        await older(one, 13);
+        const [line] = (await publicly())[0].fuel;
+        expect(line).toMatchObject({ grade: 'PETROL', state: 'NOT_CONFIRMED', priceGhs: '15.50' });
+        // One tap says it is all still so.
+        const again = await w.post(owner, `/fuel/stations/${one.id}/still-right`);
+        expect(again.status).toBe(200);
+        expect(again.body.station.board.map((f) => f.state)).toEqual(['AVAILABLE', 'FINISHED']);
+        // The price of diesel was never given, and that did not make one.
+        expect(again.body.station.board[1]).toMatchObject({ priceGhs: null, pricedAt: null });
+        const empty = await w.post(owner, `/fuel/stations/${two.id}/still-right`);
+        expect([empty.status, empty.body.code]).toEqual([409, 'BOARD_EMPTY']);
+    });
+
+    test('the station nobody spoke about longest comes first', async () => {
+        await say(one, 'PETROL', { isAvailable: true });
+        await say(two, 'PETROL', { isAvailable: true });
+        await older(two, 5);
+        expect((await list()).stations.map((s) => s.label)).toEqual(['Tema', 'Spintex']);
+    });
+
+    test.each([
+        ['no word on whether there is any', 'PETROL', { priceGhs: '15' }, 'AVAILABLE_REQUIRED'],
+        ['a word that is no yes or no', 'PETROL', { isAvailable: 'yes' }, 'AVAILABLE_REQUIRED'],
+        ['an unknown fuel', 'WATER', { isAvailable: true }, 'GRADE_UNKNOWN'],
+        ['a price of nothing', 'PETROL', { isAvailable: true, priceGhs: 0 }, 'PRICE_INVALID'],
+        ['a price below nothing', 'PETROL', { isAvailable: true, priceGhs: -3 }, 'PRICE_INVALID'],
+        ['three decimals', 'PETROL', { isAvailable: true, priceGhs: '15.555' }, 'PRICE_INVALID'],
+        ['a price that is no number', 'PETROL', { isAvailable: true, priceGhs: { a: 1 } }, 'PRICE_INVALID'],
+        ['a price with its point missing', 'PETROL', { isAvailable: true, priceGhs: '1550' }, 'PRICE_TOO_HIGH'],
+    ])('%s is refused and nothing is kept', async (_, grade, body, code) => {
+        const res = await say(one, grade, body);
+        expect([res.status, res.body.code]).toEqual([400, code]);
+        expect(await w.db.fuelBoardEntry.count({ where: { locationId: one.id } })).toBe(0);
+    });
+
+    test('not sold here any more takes the line away', async () => {
+        await say(one, 'LPG', { isAvailable: true });
+        const gone = await w.delete(owner, `/fuel/stations/${one.id}/grades/LPG`);
+        expect([gone.status, gone.body.station.board]).toEqual([200, []]);
+        expect((await w.delete(owner, `/fuel/stations/${one.id}/grades/LPG`)).status).toBe(200);
+    });
+
+    test('one price everywhere reaches the stations that sell it, and does not say there is any', async () => {
+        await say(one, 'PETROL', { isAvailable: false, priceGhs: '15' });
+        await say(two, 'DIESEL', { isAvailable: true, priceGhs: '16' });
+        await older(one, 13);
+        const res = await w.put(owner, '/fuel/grades/PETROL/price', { priceGhs: '14.75' });
+        expect([res.status, res.body.changed]).toEqual([200, 1]);
+        expect(res.body.stations.find((s) => s.id === one.id).board[0]).toMatchObject({ priceGhs: '14.75', state: 'NOT_CONFIRMED' });
+        expect(res.body.stations.find((s) => s.id === two.id).board).toEqual([expect.objectContaining({ grade: 'DIESEL', priceGhs: '16.00' })]);
+        const none = await w.put(owner, '/fuel/grades/LPG/price', { priceGhs: '14.75' });
+        expect([none.status, none.body.code]).toEqual([409, 'NOBODY_SELLS_IT']);
+    });
+
+    test('only with the right, only in the own business, only for a fuel station', async () => {
+        const without = await w.staff(biz, ['orders.view']);
+        expect((await say(one, 'PETROL', { isAvailable: true }, without)).status).toBe(403);
+        expect((await w.get(without, '/fuel/stations')).status).toBe(403);
+        const attendant = await w.staff(biz, ['fuel.board.manage']);
+        expect((await say(one, 'PETROL', { isAvailable: true }, attendant)).status).toBe(200);
+
+        const other = await w.company('Other Fuel');
+        await w.db.businessProfile.update({ where: { id: other.biz.id }, data: { category: 'FUEL' } });
+        expect((await say(one, 'PETROL', { isAvailable: false }, other.owner)).status).toBe(403);
+        expect((await w.post(other.owner, `/fuel/stations/${one.id}/still-right`)).status).toBe(403);
+        expect((await publicly())[0].fuel[0].state).toBe('AVAILABLE');
+
+        const shop = await w.company('A Shop');
+        const branch = await station('Shop', {}, shop.biz);
+        const refused = await say(branch, 'PETROL', { isAvailable: true }, shop.owner);
+        expect([refused.status, refused.body.code]).toEqual([409, 'NOT_A_FUEL_BUSINESS']);
+        const [plain] = (await w.get(owner, `/api/business/${shop.biz.bizId}/locations`)).body.locations;
+        expect('fuel' in plain).toBe(false);
+    });
+
+    test('a person who works at one station sees and changes only that one', async () => {
+        const person = await w.staff(biz, []);
+        const role = await w.db.businessRole.create({ data: { businessProfileId: biz.id, key: 'pump', label: 'Pump', permissions: ['fuel.board.manage'] } });
+        await w.db.employeeRoleAssignment.create({ data: { employeeId: person.employee.id, businessProfileId: biz.id, roleId: role.id, locationId: two.id } });
+        expect((await list(person)).stations.map((s) => s.label)).toEqual(['Tema']);
+        expect((await say(two, 'PETROL', { isAvailable: true }, person)).status).toBe(200);
+        expect((await say(one, 'PETROL', { isAvailable: true }, person)).status).toBe(403);
+        expect((await w.put(person, '/fuel/grades/PETROL/price', { priceGhs: '15' })).status).toBe(403);
+    });
+
+    test('a driver sees the board on the map and never who wrote it', async () => {
+        // A town of its own: the stations of the other tests stand elsewhere.
+        await w.db.businessLocation.update({ where: { id: one.id }, data: { latitude: 9.4, longitude: -0.8 } });
+        await say(one, 'PETROL', { isAvailable: true, priceGhs: '15.50' });
+        const near = (await w.get(owner, '/api/business/search/nearby?lat=9.4&lng=-0.8&category=FUEL')).body.locations;
+        const seen = near.find((l) => l.id === one.id);
+        expect(seen.fuel).toEqual([{ grade: 'PETROL', label: 'Petrol', unit: 'litre', state: 'AVAILABLE', saidAt: expect.any(String), priceGhs: '15.50', pricedAt: expect.any(String) }]);
+        expect(JSON.stringify([near, await publicly()])).not.toMatch(/saidBy|pricedBy/);
+        // The station's own people do see it.
+        expect((await list()).stations.find((s) => s.id === one.id).board[0].saidBy).toBeTruthy();
+    });
+
+    test('the database itself refuses an unknown fuel and a price without its day', async () => {
+        const row = { locationId: one.id, isAvailable: true, saidAt: new Date() };
+        await expect(w.db.fuelBoardEntry.create({ data: { ...row, grade: 'WATER' } })).rejects.toThrow();
+        await expect(w.db.fuelBoardEntry.create({ data: { ...row, grade: 'PETROL', priceGhs: '15' } })).rejects.toThrow();
+        await expect(w.db.fuelBoardEntry.create({ data: { ...row, grade: 'PETROL', priceGhs: '0', pricedAt: new Date() } })).rejects.toThrow();
+    });
+});

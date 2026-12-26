@@ -13,6 +13,7 @@ const logger = require('../src/config/logger');
 const { openStateAt, cleanWeek } = require('./openStateService');
 const { isPresenceEnabled } = require('./presence/presenceFlag');
 const { isTesting, withTestingTruth } = require('./testingBusiness');
+const { publicBoards } = require('./businessOS/fuelBoardService');
 
 const MAX_GALLERY_URLS = 10;
 const MAX_LOCATIONS_PER_BUSINESS = 20;
@@ -132,6 +133,7 @@ const getPublicLocations = async (prisma, { businessProfileId, now = new Date(),
       id: true, label: true, address: true, city: true, region: true,
       country: true, latitude: true, longitude: true, phoneNumber: true,
       operatingHours: true, galleryUrls: true, isPrimary: true,
+      businessProfile: { select: { category: true } },
       tables: { where: { isActive: true }, select: { id: true, label: true } },
       hoursExceptions: {
         where: { date: { gte: lower, lt: until } },
@@ -143,14 +145,30 @@ const getPublicLocations = async (prisma, { businessProfileId, now = new Date(),
   });
   const today = from.toISOString().slice(0, 10);
   const previous = lower.toISOString().slice(0, 10);
-  return locations.map(({ hoursExceptions, ...location }) => {
+  const boards = await boardsOf(prisma, locations, now);
+  return locations.map(({ hoursExceptions, businessProfile, ...location }) => {
     const days = (hoursExceptions || []).map(publicHoursException);
     return {
       ...location,
+      ...(boards.has(location.id) ? { fuel: boards.get(location.id) } : {}),
       ...(includePreviousDay ? { previousHoursException: days.find((d) => d.date === previous) ?? null } : {}),
       upcomingHoursExceptions: days.filter((d) => d.date >= today),
     };
   });
+};
+
+// What each fuel station says it has (services/businessOS/fuelBoardService.js).
+// A place that is not a fuel station has no board at all. A board that cannot
+// be read is an empty one: the station is still on the map.
+const boardsOf = async (prisma, locations, now) => {
+  const ids = locations.filter((l) => l.businessProfile && l.businessProfile.category === 'FUEL').map((l) => l.id);
+  if (!ids.length) return new Map();
+  try {
+    return await publicBoards(prisma, ids, now);
+  } catch (err) {
+    logger.warn({ err: err && err.message }, '[fuel] boards could not be read');
+    return new Map(ids.map((id) => [id, []]));
+  }
 };
 
 // ── Update Location ──────────────────────────────────────────────────────────
@@ -346,6 +364,7 @@ const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, veri
   const pageItems = allSorted.slice(pageNum * take, (pageNum + 1) * take);
   const hasMore = allSorted.length > (pageNum + 1) * take;
   const presentAt = await branchesWithPresence(prisma, pageItems.map((loc) => loc.id));
+  const boards = await boardsOf(prisma, pageItems, now);
 
   return {
     locations: pageItems.map(({ hoursExceptions, businessProfile, ...loc }) => {
@@ -357,6 +376,7 @@ const searchNearby = async (prisma, { lat, lng, radiusKm = 10, category, q, veri
         businessProfile: shop,
         openState: openStateAt({ operatingHours: loc.operatingHours, hoursExceptions }, now),
         hasPresence: presentAt.has(loc.id),
+        ...(boards.has(loc.id) ? { fuel: boards.get(loc.id) } : {}),
       };
     }),
     hasMore,
