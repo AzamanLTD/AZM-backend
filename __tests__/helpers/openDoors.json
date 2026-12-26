@@ -1,7 +1,6 @@
 [
   "DELETE /api/discovery/items/:id/hide",
   "DELETE /api/discovery/items/:id/save",
-  "DELETE /api/security/webauthn/credentials/:id",
   "GET /api/ad-posts/active/:businessProfileId",
   "GET /api/ads/active",
   "GET /api/auth/password-reset/options",
@@ -49,7 +48,6 @@
   "GET /api/qr/go",
   "GET /api/qr/go/:slug",
   "GET /api/reservations/availability",
-  "GET /api/security/webauthn/credentials",
   "GET /api/showcases/:businessProfileId",
   "GET /api/storefront/:businessProfileId/experience",
   "GET /api/storefront/:businessProfileId/fulfilment-options",
@@ -100,8 +98,6 @@
   "POST /api/kyc/webhook/dojah",
   "POST /api/security/webauthn/login/begin",
   "POST /api/security/webauthn/login/finish",
-  "POST /api/security/webauthn/register/begin",
-  "POST /api/security/webauthn/register/finish",
   "POST /api/storefront/:businessProfileId/events",
   "PUT /api/discovery/items/:id/hide",
   "PUT /api/discovery/items/:id/save"
