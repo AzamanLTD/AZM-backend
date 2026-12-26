@@ -439,6 +439,8 @@ describe.each(DIRECTIONS)('what is hidden: %s', (_who, pairs) => {
         test('their highlights read as not found', async () => {
             const w = world(pairs);
             w.db.storyHighlight.findUnique = async () => ({ id: 1, userId: KOJO, items: [] });
+            // Highlights are for the author's friends, and the block still wins.
+            w.db.friendship.findFirst = async () => ({ id: 'friends' });
             await expect(highlights.getHighlight(w.db, { highlightId: 1, requesterId: ME })).rejects.toThrow('Highlight not found');
             await expect(highlights.getHighlight(w.db, { highlightId: 1, requesterId: ESI })).resolves.toMatchObject({ id: 1 });
         });

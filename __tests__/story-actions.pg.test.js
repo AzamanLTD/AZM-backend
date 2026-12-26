@@ -103,6 +103,28 @@ run('stories (real PostgreSQL)', () => {
         expect(await pictures()).toEqual([['Lovely', null], ['🔥', null]]);
     });
 
+    test('highlights keep the author\'s own stories, for the author\'s friends', async () => {
+        const [ama, kojo, yaw] = [await person('ama'), await person('kojo'), await person('yaw')];
+        await db.friendship.create({ data: { requesterId: kojo.id, addresseeId: ama.id, status: 'ACCEPTED' } });
+        const [mine, second, notMine] = [await story(ama.id), await story(ama.id), await story(kojo.id)];
+
+        const made = await as(ama).post('/api/stories/highlights').send({ title: 'Accra', storyIds: [mine.id] });
+        expect(made.status).toBe(201);
+        const at = `/api/stories/highlights/${made.body.data.id}`;
+        await as(ama).post('/api/stories/highlights').send({ title: 'Empty' });
+        expect((await as(ama).post(`${at}/items`).send({ storyId: notMine.id })).status).toBe(404);
+        // Kept twice is kept once.
+        for (let i = 0; i < 2; i += 1) expect((await as(ama).post(`${at}/items`).send({ storyId: second.id })).status).toBe(201);
+        expect((await as(kojo).post(`${at}/items`).send({ storyId: notMine.id })).status).toBe(404);
+
+        const list = async (who, of) => (await as(who).get(`/api/stories/highlights${of ? `?userId=${of.id}` : ''}`)).body.data.map((h) => [h.title, h.itemCount]);
+        expect(await list(ama)).toEqual([['Empty', 0], ['Accra', 2]]);
+        expect(await list(kojo, ama)).toEqual([['Accra', 2]]);
+        expect(await list(yaw, ama)).toEqual([]);
+        expect((await as(kojo).get(at)).body.data.items).toHaveLength(2);
+        expect((await as(yaw).get(at)).status).toBe(404);
+    });
+
     test.each(['FOOD_BEVERAGE', 'RETAIL', 'HOSPITALITY', 'LOGISTICS'])('the action of a %s story reads the real tables', async (category) => {
         const [owner, kojo] = [await person('owner'), await person('kojo')];
         seq += 1;

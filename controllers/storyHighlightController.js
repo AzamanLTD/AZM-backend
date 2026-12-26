@@ -5,6 +5,14 @@
 const svc = require('../services/storyHighlightService');
 const logger = require('../src/config/logger');
 
+// A refusal is said in its own words; a fault of ours never is.
+function refuse(res, e, where) {
+  const status = e.refusalCode ? 400 : e.status;
+  if (status) return res.status(status).json({ success: false, ...(e.refusalCode ? { code: e.refusalCode } : {}), message: e.message });
+  logger.error({ err: e }, `[storyHighlight] ${where}`);
+  return res.status(500).json({ success: false, message: 'Something went wrong. Try again.' });
+}
+
 // ── Highlights ──────────────────────────────────────────────────────────────────
 exports.createHighlight = async (req, res) => {
   try {
@@ -13,14 +21,17 @@ exports.createHighlight = async (req, res) => {
       userId: req.user.id,
     });
     res.status(201).json({ success: true, data: hl });
-  } catch (e) { logger.error('createHighlight', e); res.status(400).json({ success: false, ...(e.refusalCode ? { code: e.refusalCode } : {}), message: e.message }); }
+  } catch (e) { refuse(res, e, 'createHighlight'); }
 };
 
 exports.listHighlights = async (req, res) => {
   try {
-    const list = await svc.listHighlights(req.app.get('prisma'), { userId: req.user.id });
+    // ?userId= for another person's; without it the caller's own.
+    const userId = req.query.userId === undefined ? req.user.id : Number(req.query.userId);
+    if (!Number.isInteger(userId) || userId <= 0) return res.status(400).json({ success: false, message: 'Unknown person.' });
+    const list = await svc.listHighlights(req.app.get('prisma'), { userId, requesterId: req.user.id });
     res.json({ success: true, data: list });
-  } catch (e) { logger.error('listHighlights', e); res.status(400).json({ success: false, message: e.message }); }
+  } catch (e) { refuse(res, e, 'listHighlights'); }
 };
 
 exports.getHighlight = async (req, res) => {
@@ -30,14 +41,14 @@ exports.getHighlight = async (req, res) => {
       requesterId: req.user.id,
     });
     res.json({ success: true, data: hl });
-  } catch (e) { logger.error('getHighlight', e); res.status(404).json({ success: false, message: e.message }); }
+  } catch (e) { refuse(res, e, 'getHighlight'); }
 };
 
 exports.deleteHighlight = async (req, res) => {
   try {
     await svc.deleteHighlight(req.app.get('prisma'), { highlightId: parseInt(req.params.id), userId: req.user.id });
     res.json({ success: true });
-  } catch (e) { logger.error('deleteHighlight', e); res.status(400).json({ success: false, message: e.message }); }
+  } catch (e) { refuse(res, e, 'deleteHighlight'); }
 };
 
 exports.addItem = async (req, res) => {
@@ -48,7 +59,7 @@ exports.addItem = async (req, res) => {
       storyId: req.body.storyId,
     });
     res.status(201).json({ success: true, data: item });
-  } catch (e) { logger.error('addItem', e); res.status(400).json({ success: false, message: e.message }); }
+  } catch (e) { refuse(res, e, 'addItem'); }
 };
 
 exports.removeItem = async (req, res) => {
@@ -59,7 +70,7 @@ exports.removeItem = async (req, res) => {
       userId: req.user.id,
     });
     res.json({ success: true });
-  } catch (e) { logger.error('removeItem', e); res.status(400).json({ success: false, message: e.message }); }
+  } catch (e) { refuse(res, e, 'removeItem'); }
 };
 
 // ── Close Friends ────────────────────────────────────────────────────────────────
