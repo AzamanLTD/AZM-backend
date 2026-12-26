@@ -198,7 +198,7 @@ exports.searchUsers = async (req, res) => {
 // Body: { addresseeId, message }
 // =============================================================================
 exports.sendFriendRequest = async (req, res) => {
-    const prisma = getReadPrisma(req.app);
+    const prisma = primary(req);
     const io = req.app.get('socketio');
 
     try {
@@ -503,7 +503,7 @@ exports.getSentRequests = async (req, res) => {
 // PUT /api/friends/request/:id/accept
 // =============================================================================
 exports.acceptFriendRequest = async (req, res) => {
-    const prisma = getReadPrisma(req.app);
+    const prisma = primary(req);
     const io = req.app.get('socketio');
 
     try {
@@ -586,7 +586,7 @@ exports.acceptFriendRequest = async (req, res) => {
 // PUT /api/friends/request/:id/reject
 // =============================================================================
 exports.rejectFriendRequest = async (req, res) => {
-    const prisma = getReadPrisma(req.app);
+    const prisma = primary(req);
 
     try {
         const { id } = req.params;
@@ -903,7 +903,7 @@ exports.getFriends = async (req, res) => {
 // DELETE /api/friends/:id
 // =============================================================================
 exports.removeFriend = async (req, res) => {
-    const prisma = getReadPrisma(req.app);
+    const prisma = primary(req);
 
     try {
         const { id } = req.params;

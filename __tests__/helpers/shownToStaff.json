@@ -1,0 +1,9 @@
+[
+  "GET /api/access/me",
+  "GET /api/business-os/employees/me",
+  "GET /api/business-os/employees/my-dashboard",
+  "GET /api/business-os/employees/my-workplaces",
+  "GET /api/business-os/employees/team",
+  "GET /api/business-os/shifts/my-schedule",
+  "GET /api/security/data-export/file"
+]
