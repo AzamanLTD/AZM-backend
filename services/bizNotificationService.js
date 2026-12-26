@@ -44,27 +44,39 @@ const _defaultCopy = (type, order, amountText = null) => {
     const ref = _orderLabel(order);
     const item = order.title ? `\"${order.title}\"` : ref;
     switch (type) {
-        case 'NEW_ORDER': return { title: 'New Order', body: _withAmount(amountText, (a) => `New order ${item} · ${a}`, `New order ${item}.`) };
-        case 'ORDER_FUNDED': return { title: 'Escrow Funded', body: _withAmount(amountText, (a) => `A buyer paid ${a} for order ${ref}. It is held until the order is complete.`, `A buyer paid for order ${ref}. It is held until the order is complete.`) };
-        case 'ORDER_SATISFIED': return { title: 'Order Marked Satisfied', body: `The buyer marked order ${ref} satisfied.` };
-        case 'ORDER_DISPUTED': return { title: 'Dispute Raised', body: `A dispute was raised on order ${ref}.` };
-        case 'ORDER_SETTLED': return { title: 'Order Settled', body: _withAmount(amountText, (a) => `Payment released: ${a} for order ${ref}.`, `Payment released for order ${ref}.`) };
-        case 'ORDER_REFUNDED': return { title: 'Order Refunded', body: `Order ${ref} was refunded to the buyer.` };
-        case 'ORDER_CANCELLED': return { title: 'Order Cancelled', body: `Order ${ref} was cancelled before funding.` };
-        default: return { title: 'Order Update', body: `Order ${ref} was updated.` };
+        case 'NEW_ORDER': return { title: 'New order', body: _withAmount(amountText, (a) => `New order ${item} · ${a}`, `New order ${item}.`) };
+        case 'ORDER_FUNDED': return { title: 'Order paid', body: _withAmount(amountText, (a) => `A buyer paid ${a} for order ${ref}. It is held until the order is complete.`, `A buyer paid for order ${ref}. It is held until the order is complete.`) };
+        case 'ORDER_SATISFIED': return { title: 'The customer has the order', body: `The customer confirmed order ${ref}.` };
+        case 'ORDER_DISPUTED': return { title: 'A customer disputes an order', body: `A dispute was raised on order ${ref}.` };
+        case 'ORDER_SETTLED': return { title: 'Payment released', body: _withAmount(amountText, (a) => `Payment released: ${a} for order ${ref}.`, `Payment released for order ${ref}.`) };
+        case 'ORDER_REFUNDED': return { title: 'Order refunded', body: `Order ${ref} was refunded to the buyer.` };
+        case 'ORDER_CANCELLED': return { title: 'Order cancelled', body: `Order ${ref} was cancelled before it was paid.` };
+        default: return { title: 'Order changed', body: `Order ${ref} was updated.` };
     }
 };
 
 const ORDER_TYPES_WITH_AMOUNT = new Set(['NEW_ORDER', 'ORDER_FUNDED', 'ORDER_SETTLED']);
 
-const _dineInCopy = (type, { tabId } = {}, amountText = null) => {
-    const ref = tabId ? `Tab ${String(tabId).slice(-8)}` : 'Dine-in tab';
+/**
+ * What people call a tab: its table ("Test table 1", a bare "4" as "Table 4"),
+ * else the walk-in's name, else the end of its id. `who` is the guest.
+ */
+const _tabNames = (tab, tabId) => {
+    const label = tab?.table?.label?.trim();
+    const place = label ? (/^[A-Za-z]?\d+[A-Za-z]?$/.test(label) ? `Table ${label}` : label) : tab?.guestLabel?.trim();
+    return {
+        place: place || (tabId ? `Tab ${String(tabId).slice(-8)}` : 'A tab'),
+        who: tab?.customer?.displayName || (tab?.customer?.username ? `@${tab.customer.username}` : null),
+    };
+};
+
+const _dineInCopy = (type, { place, who }, amountText = null) => {
     switch (type) {
-        case 'DINE_IN_TAB_OPENED': return { title: 'Dine-in Tab Opened', body: `${ref} was opened.` };
-        case 'DINE_IN_TAB_FINALIZED': return { title: 'Dine-in Tab Finalized', body: `${ref} is awaiting customer payment${amountText ? ` · ${amountText}` : ''}.` };
-        case 'DINE_IN_TAB_PAID': return { title: 'Dine-in Tab Paid', body: `${ref} has been paid and closed.` };
-        case 'DINE_IN_BILL_REQUESTED': return { title: 'A table asks for the bill', body: `${ref}: the customer would like the bill.` };
-        default: return { title: 'Dine-in Update', body: `${ref} was updated.` };
+        case 'DINE_IN_TAB_OPENED': return { title: 'A tab is open', body: who ? `${place}: a tab is open for ${who}.` : `${place}: a tab is open.` };
+        case 'DINE_IN_TAB_FINALIZED': return { title: 'The bill is with the guest', body: `${place} is awaiting customer payment${amountText ? ` · ${amountText}` : ''}.` };
+        case 'DINE_IN_TAB_PAID': return { title: 'A tab is paid', body: `${place} has been paid and closed.` };
+        case 'DINE_IN_BILL_REQUESTED': return { title: 'A table asks for the bill', body: `${place}: the customer would like the bill.` };
+        default: return { title: 'A tab changed', body: `${place} was changed.` };
     }
 };
 
@@ -163,19 +175,28 @@ const notifyDineInEvent = async (prisma, {
         if (!businessId) return null;
         const business = await prisma.businessProfile.findUnique({ where: { id: businessId }, select: { id: true, userId: true } });
         if (!business) return null;
+        let tab = null;
+        if (!title || !body) {
+            try {
+                tab = await prisma.dineInTab.findUnique({
+                    where: { id: tabId },
+                    select: {
+                        currency: true, grandTotalGhs: true, guestLabel: true,
+                        table: { select: { label: true } }, customer: { select: { displayName: true, username: true } },
+                    },
+                });
+            } catch (_) { /* the notice still goes, by the end of the tab's id and with no amount */ }
+        }
         // A tab's total is said in cedis: a cedi tab's own grand total, else
         // the USDC total converted (≈), else no amount.
         let amountText = null;
         if (!body && type === 'DINE_IN_TAB_FINALIZED') {
             let parts = {};
-            try {
-                const tab = await prisma.dineInTab.findUnique({ where: { id: tabId }, select: { currency: true, grandTotalGhs: true } });
-                if (tab?.currency === 'GHS') parts = { ghs: tab.grandTotalGhs };
-                else if (tab && totalAmount != null) parts = { usdc: totalAmount };
-            } catch (_) { /* currency unknown: no amount rather than a wrong one */ }
+            if (tab?.currency === 'GHS') parts = { ghs: tab.grandTotalGhs };
+            else if (tab && totalAmount != null) parts = { usdc: totalAmount };
             amountText = await cediTextFor(prisma, parts);
         }
-        const copy = _dineInCopy(type, { tabId }, amountText);
+        const copy = _dineInCopy(type, _tabNames(tab, tabId), amountText);
         const notification = await createNotification(prisma, {
             businessProfileId: business.id, type, title: title || copy.title, body: body || copy.body,
             metadata: { tabId, ...(totalAmount != null ? { totalAmount: Number(totalAmount) } : {}), ...(extraMetadata || {}) }
