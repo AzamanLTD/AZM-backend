@@ -60,6 +60,7 @@ const SHARED = 'also belongs to another person or a business; kept, and now poin
 const CLASSIFICATION = Object.freeze({
     // ── Personal and private: deleted ────────────────────────────────────────
     RefreshToken: L(ACTION.ERASE, 'sign-in sessions'),
+    AccountEvent: L(ACTION.ERASE, 'what was done with the account in the last 30 days, and from where'),
     WebAuthnCredential: L(ACTION.ERASE, 'passkeys'),
     TotpStepClaim: L(ACTION.ERASE, 'spent authenticator codes of this person'),
     AuthenticatorBackupCodes: L(ACTION.ERASE, 'digests of this person\'s backup codes'),
@@ -309,6 +310,7 @@ const byUser = (col) => (u) => ({ [col]: u });
 const STATEMENTS = Object.freeze([
     // ── deleted ──
     del('refreshToken', 'refreshToken', byUser('userId')),
+    del('accountEvent', 'accountEvent', byUser('userId')),
     del('webAuthnCredential', 'webAuthnCredential', byUser('userId')),
     del('totpStepClaim', 'totpStepClaim', byUser('userId')),
     del('authenticatorBackupCodes', 'authenticatorBackupCodes', byUser('userId')),

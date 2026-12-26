@@ -170,6 +170,7 @@ router.put('/fee-profiles/:id',      requireEffectivePermission('fees.manage'), 
 router.delete('/fee-profiles/:id',   requireEffectivePermission('fees.manage'), feeProfileController.deactivateFeeProfile);
 
 // ─── GLOBAL SETTINGS & FINANCIAL PARAMETERS ──────────────────────────────────
+const activity = require('../services/activity/read');
 const adminSettingsController = require('../controllers/adminSettingsController');
 router.get('/settings',              requireEffectivePermission('platform.settings'), adminSettingsController.getSettings);
 router.put('/settings',              requireEffectivePermission('platform.settings'), requireAdminProof(), adminSettingsController.updateSettings);
@@ -306,6 +307,24 @@ router.get("/users/:id/detail", requireEffectivePermission('users.view'), async 
         return res.status(500).json({ success: false, message: error.message });
     }
 });
+// ─── WHAT PEOPLE DID, AND WHICH DOORS REFUSED THEM (services/activity) ──────
+const told = (read, failed) => async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+        const found = await read(req.app.get('prisma'), req);
+        if (!found) return res.status(404).json({ success: false, code: 'USER_NOT_FOUND', message: 'There is no such person.' });
+        return res.json({ success: true, ...found });
+    } catch (err) {
+        if (err.status) return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        logger.error({ err }, '[admin/activity]');
+        return res.status(500).json({ success: false, message: failed });
+    }
+};
+router.get('/users/:id/activity', requireEffectivePermission('users.view'),
+    told((prisma, req) => activity.activityOf(prisma, Number(req.params.id), req.query), 'The activity could not be read. Try again.'));
+router.get('/refused-doors', requireEffectivePermission('audit.view'),
+    told((prisma, req) => activity.refusedDoors(prisma, req.query), 'The refused doors could not be read. Try again.'));
+
 router.get('/audit-log',             requireEffectivePermission('audit.view'), adminSettingsController.getAuditLog);
 
 // ─── TRADE ACCOUNT VERIFICATION ──────────────────────────────────────────────
