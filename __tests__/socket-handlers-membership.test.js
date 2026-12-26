@@ -74,6 +74,7 @@ function fakePrisma(overrides = {}) {
     const rec = (model, method) => jest.fn(async (args) => { writes.push({ model, method, args }); return { count: 1, id: 'new', createdAt: new Date(), ...((args && args.data) || {}) }; });
     const prisma = {
         writes,
+        $transaction: (work) => work(prisma),
         trade: { findUnique: jest.fn(async () => tradeRow()), update: rec('trade', 'update') },
         conversation: {
             findUnique: jest.fn(async () => ({ id: 'conv-7', tradeId: '7', participants: [{ id: BUYER }, { id: VENDOR }] })),
