@@ -35,6 +35,7 @@ if (hasDb) {
 maybe('native-GHS reversal atomicity (real PostgreSQL)', () => {
     const express = require('express');
     const request = require('supertest');
+    const { asProved } = require('./helpers/adminProof');
     const jwt = require('jsonwebtoken');
     const { randomUUID } = require('crypto');
     const { PrismaClient, Prisma } = require('@prisma/client');
@@ -76,7 +77,7 @@ maybe('native-GHS reversal atomicity (real PostgreSQL)', () => {
     }
 
     const tokenFor = (user) => jwt.sign({ id: user.id, role: user.role || 'ADMIN' }, JWT_SECRET, { expiresIn: '1h' });
-    const auth = (req, user) => req.set('Authorization', `Bearer ${tokenFor(user)}`);
+    const auth = (req, user) => req.set(asProved(tokenFor(user)));
 
     /** A bank payout parked in NEEDS_MANUAL_REVIEW with PRE_DISPATCH evidence. */
     async function seedParkedPayout({ amountGhs = '80.00' } = {}) {

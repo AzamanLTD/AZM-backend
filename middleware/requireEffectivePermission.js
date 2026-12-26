@@ -54,6 +54,7 @@
 
 const logger = require('../src/config/logger');
 const rbac = require('../controllers/adminRbacController');
+const { adminDoorClosed, CLOSED } = require('../services/signIn/door');
 
 function requireEffectivePermission(...permissions) {
     // Resolve at wiring time, not per request: a gate with no permission
@@ -72,6 +73,10 @@ function requireEffectivePermission(...permissions) {
                 message: 'Authentication required.',
             });
         }
+
+        // The role below is the account's. A sign-in made at the app does not
+        // carry it.
+        if (adminDoorClosed(req.user)) return res.status(403).json({ ...CLOSED });
 
         const prisma = req.app.get('prisma');
 
@@ -132,6 +137,7 @@ function requireEffectiveAdminRole() {
         if (!req.user || !req.user.id) {
             return res.status(401).json({ success: false, message: 'Authentication required.' });
         }
+        if (adminDoorClosed(req.user)) return res.status(403).json({ ...CLOSED });
         let effectiveRole;
         try {
             effectiveRole = await rbac.resolveEffectiveAdminRole(req.app.get('prisma'), req.user.id);

@@ -32,6 +32,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const { throughDoor } = require('../services/signIn/door');
 const { deletionFreeze } = require('../services/accountDeletion/freeze');
 const jwt = require('jsonwebtoken');
 
@@ -189,7 +190,8 @@ const protectWith = ({ allowScope = null, allowSuspended = false } = {}) => asyn
         });
     }
 
-    req.user = decoded;
+    // An administrator's power goes only with a portal's sign-in.
+    req.user = throughDoor(decoded);
     next();
 };
 

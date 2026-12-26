@@ -30,6 +30,7 @@ const rbac = require('../controllers/adminRbacController');
 const { cleanUpload, UploadRefused } = require('./uploadCleaner');
 const { inOurStore } = require('./ourMedia');
 const { audit } = require('../utils/audit');
+const { adminDoorClosed } = require('./signIn/door');
 
 const OPEN_FOR_MS = 5 * 60 * 1000;
 const PREFIX = 'azaman/private';
@@ -195,8 +196,10 @@ const REVIEW = ['users.kyc_approve', 'users.kyc_reject'];
 const RIGHTS = { application: REVIEW, business: REVIEW, residency: [...REVIEW, 'susu.oversee'], user: [...REVIEW, 'susu.oversee'] };
 
 /** 'OWNER', 'REVIEWER' or null. Read from the database at every opening. */
-async function openerAs(prisma, viewerId, paper) {
+async function openerAs(prisma, viewer, paper) {
+    const viewerId = viewer.id;
     if (paper.personId !== null && paper.personId === viewerId) return 'OWNER';
+    if (adminDoorClosed(viewer)) return null;
     const role = await rbac.resolveEffectiveAdminRole(prisma, viewerId);
     return role && RIGHTS[paper.area].some((right) => rbac.checkAdminPermission({ id: viewerId, role }, right)) ? 'REVIEWER' : null;
 }
@@ -228,7 +231,7 @@ function addressOf(value, until) {
  */
 async function openPaper(prisma, viewer, of, { ip = null, until = FIVE_MINUTES() } = {}) {
     const paper = await findPaper(prisma, of);
-    const as = paper && await openerAs(prisma, viewer.id, paper);
+    const as = paper && await openerAs(prisma, viewer, paper);
     if (!as || !paper.value) throw notFound();
     const { url, kind, old, outside: elsewhere = false } = addressOf(paper.value, until);
     try {

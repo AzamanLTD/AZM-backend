@@ -37,11 +37,12 @@ router.get('/application-status', protect, vendorApplicationController.getApplic
 // Each application carries the applicant's account (email, KYC status): it
 // needs users.view, as the admin user and KYB lists do, not just any admin.
 const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
+const { requireAdminProof } = require('../middleware/requireAdminProof');
 router.get('/applications', protect, isAdmin, requireEffectivePermission('users.view'), vendorApplicationController.listApplications);
 
 // Admin: Approve or reject an application
 // POST /api/vendor/applications/:id/review
-router.post('/applications/:id/review', protect, isAdmin, requireEffectivePermission('users.kyc_approve'), vendorApplicationController.reviewApplication);
+router.post('/applications/:id/review', protect, isAdmin, requireEffectivePermission('users.kyc_approve'), requireAdminProof(), vendorApplicationController.reviewApplication);
 
 // ── VENDOR STATS & GAMIFICATION ──────────────────────────────────────────────
 

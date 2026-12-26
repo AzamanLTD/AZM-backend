@@ -29,6 +29,7 @@ const run = url ? describe : describe.skip;
 
 run('the support desk (real PostgreSQL)', () => {
     const { signAccessToken } = require('../services/authTokenService');
+    const { proofFor } = require('./helpers/adminProof');
     const { handOut } = require('../services/support/routing');
     const conversations = require('../services/support/conversations');
     const { LIMITS } = require('../services/support/rules');
@@ -88,7 +89,7 @@ run('the support desk (real PostgreSQL)', () => {
 
     const send = (method, path, token) => (body) => request(app)[method](path).set('authorization', `Bearer ${token}`).send(body);
     const appOf = (user) => {
-        const token = signAccessToken(user);
+        const token = signAccessToken(user, { door: 'ADMIN' });
         return {
             open: (body = {}) => send('post', '/api/support', token)({ kind: 'PROBLEM', topic: 'PAYMENTS', text: 'My money is missing', sendOnceId: `o${seq += 1}`, ...body }),
             write: (id, body = {}) => send('post', `/api/support/${id}/messages`, token)({ text: 'Any news?', sendOnceId: `w${seq += 1}`, ...body }),
@@ -98,7 +99,7 @@ run('the support desk (real PostgreSQL)', () => {
         };
     };
     const deskOf = (user) => {
-        const token = user.role === 'ADMIN' ? signAccessToken(user) : signAccessToken(user, { scope: 'support' });
+        const token = user.role === 'ADMIN' ? signAccessToken(user, { door: 'ADMIN' }) : signAccessToken(user, { scope: 'support' });
         const at = (id) => `/api/support-desk/conversations/${id}`;
         return {
             me: () => send('get', '/api/support-desk/me', token)(),
@@ -422,7 +423,7 @@ run('the support desk (real PostgreSQL)', () => {
 
     describe('choosing support people', () => {
         const PATH = '/api/admin/support-people';
-        const as = (user) => (method, path, body) => request(app)[method](`${PATH}${path}`).set('authorization', `Bearer ${signAccessToken(user)}`).send(body);
+        const as = (user) => (method, path, body) => request(app)[method](`${PATH}${path}`).set('authorization', `Bearer ${signAccessToken(user, { door: 'ADMIN' })}`).set(proofFor(user)).send(body);
 
         test('by an admin who may change roles, once however often, and recorded once', async () => {
             const [admin, esi] = [await seedUser('admin', { role: 'ADMIN' }), await seedUser('esi')];

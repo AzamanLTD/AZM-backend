@@ -14,6 +14,7 @@ const { withOwnStars } = require('../services/messageStarService');
 const { withReadMarks } = require('../services/privacyChoices');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../services/chat/sendOnce');
 const { addTeamBadges } = require('../services/teamBadgeService');
+const { adminDoorClosed } = require('../services/signIn/door');
 
 // ── Helper ───────────────────────────────────────────────────────────────────
 
@@ -47,8 +48,9 @@ const _getOrCreateTradeConversation = async (client, trade) => {
  * disputes.view (support, read-only, super and legacy full admins); a
  * finance or compliance admin, or anyone who is not an admin, may not.
  */
-const canAdminReadTradeChat = async (prisma, userId) => {
-    if (userId == null) return false;
+const canAdminReadTradeChat = async (prisma, me) => {
+    const userId = me.id;
+    if (userId == null || adminDoorClosed(me)) return false;
     const rbac = require('./adminRbacController');
     const role = await rbac.resolveEffectiveAdminRole(prisma, userId);
     if (!role) return false;
@@ -225,7 +227,7 @@ exports.getChatHistory = async (req, res) => {
         });
         const me = req.user || {};
         const isParty = !!parties && me.id != null && (parties.userId === me.id || parties.vendorId === me.id);
-        if (!parties || (!isParty && !(await canAdminReadTradeChat(prisma, me.id)))) {
+        if (!parties || (!isParty && !(await canAdminReadTradeChat(prisma, me)))) {
             return res.status(404).json({ success: false, message: 'Trade not found.' });
         }
         // The trade's two people see read marks only when both share them.

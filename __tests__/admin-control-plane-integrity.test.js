@@ -18,6 +18,7 @@ let mockAuditFailure = false;
 jest.mock('../middleware/authMiddleware', () => ({
   protect: (req, _res, next) => {
     req.user = mockAuthUser;
+    require('./helpers/adminProof').proved(req);
     next();
   },
 }));

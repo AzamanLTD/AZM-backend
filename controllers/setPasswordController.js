@@ -30,6 +30,7 @@ const logger = require('../src/config/logger');
 const { verifyProviderSignIn } = require('../services/providerReauth');
 const { signAccessToken, REFRESH_EXPIRY_DAYS } = require('../services/authTokenService');
 const { currentHandle } = require('../services/sessionHandle');
+const { doorToKeep } = require('../services/signIn/door');
 const pushTokens = require('../services/pushTokens');
 const { isBusinessPortalClient, setBusinessSessionCookie } = require('./businessSessionController');
 
@@ -105,6 +106,7 @@ exports.setPassword = async (req, res) => {
                 data: {
                     id: refreshToken, userId, expiresAt: refreshExpiresAt,
                     userAgent: req.headers['user-agent'] ?? null, ipAddress: req.ip ?? null,
+                    ...(doorToKeep(req.user.door) ? { door: req.user.door } : {}),
                 },
             });
             await tx.auditLog.create({
@@ -133,7 +135,7 @@ exports.setPassword = async (req, res) => {
             logger.warn({ err: err.message }, '[SECURITY] password-set notification failed');
         }
 
-        const accessToken = signAccessToken(updated, { refreshTokenId: refreshToken });
+        const accessToken = signAccessToken(updated, { refreshTokenId: refreshToken, door: req.user.door });
         const body = {
             success: true,
             message: 'Password saved. You can now sign in with your email and password.',

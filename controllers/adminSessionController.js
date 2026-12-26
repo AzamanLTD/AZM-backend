@@ -1,5 +1,8 @@
 const logger = require('../src/config/logger');
 const { rotateRefreshToken, revokeRefreshToken, signAccessToken } = require('../services/authTokenService');
+const { ADMIN } = require('../services/signIn/door');
+const adminProof = require('../services/signIn/adminProof');
+const { sendTotpFailure, sendTotpUnavailable, TOTP_CODES } = require('../src/services/totpStepClaimService');
 const { SUPPORT_SCOPE, supportAccount } = require('../services/support/access');
 
 const COOKIE_NAME = 'azm_admin_refresh';
@@ -53,6 +56,7 @@ const bridge = (signIn, failure) => async (req, res) => {
   let statusCode = 200;
   let payload = null;
   let sent = false;
+  req.sessionDoor = ADMIN;
 
   const internalRes = {
     status(code) { statusCode = code; return this; },
@@ -133,6 +137,12 @@ exports.bootstrap = async (req, res) => {
       clearAdminSessionCookie(res);
       return res.status(403).json({ success: false, message: 'Admin credentials required.', code: 'ADMIN_REQUIRED' });
     }
+    // A sign-in made somewhere else does not become an admin session here.
+    if (!support && result.door !== ADMIN) {
+      await revokeRefreshToken(prisma, result.refreshToken);
+      clearAdminSessionCookie(res);
+      return res.status(401).json({ success: false, message: 'Sign in again to open the admin portal.', code: 'REFRESH_INVALID' });
+    }
     setAdminSessionCookie(res, result.refreshToken, result.refreshExpiresAt);
     return res.json({
       success: true,
@@ -143,6 +153,30 @@ exports.bootstrap = async (req, res) => {
   } catch (err) {
     logger.error({ err }, '[admin-session] bootstrap error');
     return res.status(500).json({ success: false, message: 'Unable to restore admin session.' });
+  }
+};
+
+// POST /api/auth/admin-session/proof — "is it really you?", answered once for a
+// quarter of an hour (services/signIn/adminProof). Behind protect, adminOnly and
+// a limit on refused tries.
+exports.proof = async (req, res) => {
+  try {
+    if (req.user.door !== undefined && req.user.door !== ADMIN) {
+      return res.status(403).json({ success: false, code: 'ADMIN_SIGN_IN_REQUIRED', message: 'This belongs to the admin portal. Sign in there.' });
+    }
+    const verdict = await adminProof.check(req.app.get('prisma'), req.user.id, req.body || {});
+    if (verdict.totp) {
+      return sendTotpFailure(res, verdict.totp, { invalidStatus: 401, invalidMessage: 'That authenticator code is not right.' });
+    }
+    if (!verdict.ok) {
+      const { status, code, message, ways } = verdict;
+      return res.status(status).json({ success: false, code, message, ...(ways ? { ways } : {}) });
+    }
+    return res.json({ success: true, ...adminProof.make(req.user) });
+  } catch (err) {
+    if (err?.code === TOTP_CODES.UNAVAILABLE) return sendTotpUnavailable(res);
+    logger.error({ err }, '[admin-session] proof error');
+    return res.status(500).json({ success: false, message: 'Could not confirm it is you. Nothing was changed.' });
   }
 };
 

@@ -24,6 +24,7 @@ const { isTillOrder } = require('../lib/tillOrder');
 const { registerLiveChannelHandlers } = require('./liveChannels');
 const { joinGroupRoom } = require('./groupRoom');
 const privacy = require('../../services/privacyChoices');
+const { adminDoorClosed } = require('../../services/signIn/door');
 
 function setupSocketHandlers(io, deps) {
     const {
@@ -274,6 +275,7 @@ function setupSocketHandlers(io, deps) {
         socket.on('join_admin_spy', async () => {
             const denied = () => socket.emit('error', { message: 'Access denied: an admin role is required.' });
             try {
+                if (adminDoorClosed(socket.user)) return denied();
                 const rbac = require('../../controllers/adminRbacController');
                 const role = await rbac.resolveEffectiveAdminRole(prisma, userId);
                 if (!role) return denied();

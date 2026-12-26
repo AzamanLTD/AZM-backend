@@ -1,6 +1,7 @@
 const express = require('express');
 const { protect } = require('../middleware/authMiddleware');
 const { hasPermission, getStaffProfile, recordActivity } = require('../services/controlPlaneService');
+const { requireAdminProof } = require('../middleware/requireAdminProof');
 const escrowService = require('../services/escrowService');
 const { tellDisputeDecided } = require('../services/disputeNotices');
 
@@ -131,7 +132,7 @@ router.post('/disputes/:escrowId/assign', async (req, res) => {
   }
 });
 
-router.post('/disputes/:escrowId/resolve', async (req, res) => {
+router.post('/disputes/:escrowId/resolve', requireAdminProof(), async (req, res) => {
   if (!(await authorize(req, 'staff.dispute.resolve'))) return deny(res, 'staff.dispute.resolve');
   const { ruling, rulingNotes, payerPct, payeePct } = req.body || {};
   if (!new Set(['FULL_RELEASE', 'FULL_REFUND', 'SPLIT']).has(ruling)) return res.status(400).json({ success: false, message: 'ruling must be FULL_RELEASE, FULL_REFUND, or SPLIT.' });

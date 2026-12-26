@@ -1,6 +1,7 @@
 jest.mock('../middleware/authMiddleware', () => ({
   protect: (req, _res, next) => {
     req.user = { id: 7, role: 'USER' };
+    require('./helpers/adminProof').proved(req);
     next();
   },
 }));

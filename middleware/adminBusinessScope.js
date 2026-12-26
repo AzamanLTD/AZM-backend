@@ -26,6 +26,7 @@
 
 const logger = require('../src/config/logger');
 const jwt = require('jsonwebtoken');
+const { throughDoor } = require('../services/signIn/door');
 const { SUPPORT_SCOPE } = require('../services/support/access');
 
 exports.adminBusinessScope = async (req, res, next) => {
@@ -40,7 +41,7 @@ exports.adminBusinessScope = async (req, res, next) => {
             const decoded = jwt.verify(token, process.env.JWT_SECRET);
             // A support desk sign-in is nobody outside the desk's own routes.
             if (decoded.scope !== SUPPORT_SCOPE) {
-                user = decoded;
+                user = throughDoor(decoded);
                 req.user = user;
             }
         } catch (e) {

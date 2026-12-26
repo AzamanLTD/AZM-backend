@@ -73,7 +73,7 @@ async function openSession(req, user) {
     const { accessToken, refreshToken, refreshExpiresAt } = await issueTokenPair(
         prisma,
         signedIn,
-        { userAgent: req.headers['user-agent'], ipAddress: req.ip }
+        { userAgent: req.headers['user-agent'], ipAddress: req.ip, door: req.sessionDoor }
     );
 
     return { refreshToken, answer: {

@@ -2,6 +2,8 @@
 // Uses the existing Prisma connection through req.app.get('prisma') so this
 // additive layer does not require changing the existing User.role enum.
 
+const { adminDoorClosed } = require('./signIn/door');
+
 const ADMIN_ROLES = new Set([
   'SUPER_ADMIN',
   'FINANCE_ADMIN',
@@ -28,7 +30,7 @@ async function getStaffProfile(prisma, userId) {
 }
 
 async function hasPermission(prisma, user, permission) {
-  if (!user) return false;
+  if (!user || adminDoorClosed(user)) return false;
   if (normalize(user.role) === 'ADMIN') return true;
 
   const staff = await getStaffProfile(prisma, user.id);

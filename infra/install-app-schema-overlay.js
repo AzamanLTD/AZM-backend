@@ -87,6 +87,7 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20261231090000_staff_notices', created: ['BusinessNoticeRead'] },
     { name: '20261231120000_chat_timer', created: ['GroupChat', 'disappearAfterSeconds'] },
     { name: '20270101090000_story_audience', created: ['ChatPreference', 'storiesMutedAt'] },
+    { name: '20270101100000_sign_in_door', created: ['RefreshToken', 'door'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.

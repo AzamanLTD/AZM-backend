@@ -47,6 +47,8 @@ const DECIDES_INSIDE = new Set([
     'adminRoutes.js POST /2fa/verify',
     'adminRoutes.js POST /2fa/disable',
     'adminRoutes.js GET /2fa/status',
+    // Their own password or code, before a grave act.
+    'authRoutes.js POST /admin-session/proof',
 ]);
 
 const isAdminGuard = (fn) => fn === adminOnly || fn === isAdmin;

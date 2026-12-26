@@ -164,7 +164,7 @@ exports.revokeOtherSessions = async (req, res) => {
             });
             // Nor may the others come back with the PIN.
             await tx.trustedDevice?.deleteMany({ where: { userId, OR: [{ session: null }, { session: { not: here } }] } });
-            return { signedOut: live.length - 1, accessToken: signAccessToken(user, { refreshTokenId: kept.id }) };
+            return { signedOut: live.length - 1, accessToken: signAccessToken(user, { refreshTokenId: kept.id, door: req.user.door }) };
         });
 
         await dropEndedPhone(prisma, userId);

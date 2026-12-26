@@ -6,6 +6,7 @@ const { requireEffectivePermission } = require('../middleware/requireEffectivePe
 const rbac = require('../controllers/adminRbacController');
 const roleAdmin = require('../controllers/adminRoleAdminController');
 const { require2FA } = require('../middleware/require2FA');
+const { requireAdminProof } = require('../middleware/requireAdminProof');
 
 const protect = authMiddleware.protect;
 
@@ -32,7 +33,7 @@ router.post('/admins/:id/deprovision', require2FA(), roleAdmin.deprovisionAdmin)
 // Multi-step approvals
 router.post('/approvals',                rbac.createApprovalRequest);
 router.get('/approvals',                requireEffectivePermission('audit.view'), rbac.listApprovals);
-router.post('/approvals/:id/approve',   rbac.approveRequest);
+router.post('/approvals/:id/approve',   requireAdminProof(), rbac.approveRequest);
 router.post('/approvals/:id/reject',    rbac.rejectRequest);
 
 // Audit log export

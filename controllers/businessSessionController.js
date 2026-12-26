@@ -1,5 +1,6 @@
 const logger = require('../src/config/logger');
 const { rotateRefreshToken, revokeRefreshToken } = require('../services/authTokenService');
+const { BUSINESS } = require('../services/signIn/door');
 
 const COOKIE_NAME = 'azm_business_refresh';
 const BUSINESS_CLIENT_HEADER = 'x-auth-client';
@@ -40,6 +41,7 @@ const bridge = (signIn, failure) => async (req, res) => {
   let statusCode = 200;
   let payload = null;
   let sent = false;
+  req.sessionDoor = BUSINESS;
 
   const internalRes = {
     status(code) { statusCode = code; return this; },
@@ -93,6 +95,13 @@ exports.bootstrap = async (req, res) => {
     if (!result) {
       clearBusinessSessionCookie(res);
       return res.status(401).json({ success: false, message: 'Business session is invalid or expired.', code: 'REFRESH_INVALID' });
+    }
+    // An administrator looks into businesses here, so theirs must be a sign-in
+    // made here, not one brought from the app.
+    if (result.user.role === 'ADMIN' && result.door !== BUSINESS) {
+      await revokeRefreshToken(prisma, result.refreshToken);
+      clearBusinessSessionCookie(res);
+      return res.status(401).json({ success: false, message: 'Sign in again to open the business portal.', code: 'REFRESH_INVALID' });
     }
     setBusinessSessionCookie(res, result.refreshToken, result.refreshExpiresAt);
     return res.json({ success: true, accessToken: result.accessToken, refreshExpiresAt: result.refreshExpiresAt.toISOString(), user: { id: result.user.id, username: result.user.username, role: result.user.role } });

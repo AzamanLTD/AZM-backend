@@ -441,7 +441,7 @@ exports.login = async (req, res) => {
             const { accessToken, refreshToken, refreshExpiresAt } = await issueTokenPair(
                 prisma,
                 user,
-                { userAgent: req.headers['user-agent'], ipAddress: req.ip }
+                { userAgent: req.headers['user-agent'], ipAddress: req.ip, door: req.sessionDoor }
             );
 
             // Fire-and-forget security notification for new login

@@ -22,6 +22,7 @@ const logger = require('../src/config/logger');
 const p2pService = require('../services/p2p.service');
 const { requireConsumedStepUp, isStepUpRejection, respondStepUpRejected } = require('../middleware/requireActionStepUp');
 const { audit } = require('../utils/audit');
+const { adminDoorClosed } = require('../services/signIn/door');
 
 /**
  * Phase N helper: fire any _notifications returned by p2p.service functions
@@ -289,7 +290,8 @@ exports.markUnderpaid = async (req, res) => {
             tradeId,
             callerUserId,
             paidAmountFiat,
-            intentional
+            intentional,
+            asOrdinaryPerson: adminDoorClosed(req.user),
         });
 
         // Phase N: deliver notifications via full pipeline (DB + socket + FCM)

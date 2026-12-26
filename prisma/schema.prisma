@@ -1091,6 +1091,9 @@ model RefreshToken {
   revokedAt DateTime?
   userAgent String?
   ipAddress String?
+  // The portal this sign-in was made at, 'ADMIN' or 'BUSINESS'. Empty: the app
+  // (services/signIn/door.js).
+  door      String?
   createdAt DateTime  @default(now())
 
   @@index([userId])

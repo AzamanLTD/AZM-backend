@@ -318,7 +318,7 @@ exports.ssoLogin = async (req, res) => {
         const { accessToken, refreshToken, refreshExpiresAt } = await issueTokenPair(
             prisma,
             user,
-            { userAgent: req.headers['user-agent'], ipAddress: req.ip }
+            { userAgent: req.headers['user-agent'], ipAddress: req.ip, door: req.sessionDoor }
         );
 
         return res.status(isNewUser ? 201 : 200).json({

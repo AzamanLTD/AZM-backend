@@ -28,6 +28,8 @@
 //       typ: 'access',
 //       sid: string,                 ← which device this is (sessionHandle.js):
 //                                      a hash, never the refresh token.
+//       door: 'ADMIN' | 'BUSINESS' | 'APP',  ← administrators only: the portal
+//                                      they signed in at (signIn/door.js).
 //     }
 //     expiresIn: 15 minutes (override via JWT_ACCESS_EXPIRY env var)
 //
@@ -49,6 +51,7 @@ const logger = require('../src/config/logger');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const { sessionHandle } = require('./sessionHandle');
+const { doorToKeep, doorClaim } = require('./signIn/door');
 const pushTokens = require('./pushTokens');
 
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -71,9 +74,11 @@ const REFRESH_EXPIRY_DAYS = parseInt(process.env.JWT_REFRESH_EXPIRY_DAYS || '30'
  *   with, so that a request can be told apart from the person's other devices
  * @param {string} [options.scope] the only part of Azaman the token works in
  *   (middleware/authMiddleware.js protectWith)
+ * @param {string} [options.door] the portal this sign-in was made at. Left out,
+ *   an administrator's token has an ordinary person's power (signIn/door.js)
  * @returns {string} signed JWT
  */
-function signAccessToken(user, { refreshTokenId, scope } = {}) {
+function signAccessToken(user, { refreshTokenId, scope, door } = {}) {
     // Phase K review-pass: every callsite should pass an explicit
     // tokenVersion. Defaulting to 0 silently masks programmer error —
     // an updated user fetched without selecting tokenVersion would mint
@@ -97,6 +102,7 @@ function signAccessToken(user, { refreshTokenId, scope } = {}) {
             typ: 'access',
             ...(refreshTokenId ? { sid: sessionHandle(refreshTokenId) } : {}),
             ...(scope ? { scope } : {}),
+            ...doorClaim(user.role, door),
         },
         JWT_SECRET,
         { expiresIn: ACCESS_EXPIRY }
@@ -109,7 +115,7 @@ function signAccessToken(user, { refreshTokenId, scope } = {}) {
  *
  * @param {object} prisma Prisma client (req.app.get('prisma'))
  * @param {number} userId
- * @param {{userAgent?:string, ipAddress?:string, tokenId?:string}} [meta]
+ * @param {{userAgent?:string, ipAddress?:string, tokenId?:string, door?:string}} [meta]
  * @returns {Promise<{token:string, expiresAt:Date}>}
  */
 async function issueRefreshToken(prisma, userId, meta = {}) {
@@ -122,6 +128,7 @@ async function issueRefreshToken(prisma, userId, meta = {}) {
             expiresAt,
             userAgent: meta.userAgent ?? null,
             ipAddress: meta.ipAddress ?? null,
+            ...(doorToKeep(meta.door) ? { door: meta.door } : {}),
         },
     });
     return { token: id, expiresAt };
@@ -135,7 +142,7 @@ async function issueRefreshToken(prisma, userId, meta = {}) {
 async function issueTokenPair(prisma, user, meta = {}) {
     const tokenId = crypto.randomUUID();
     meta = { ...meta, tokenId };
-    const accessToken = signAccessToken(user, { refreshTokenId: tokenId });
+    const accessToken = signAccessToken(user, { refreshTokenId: tokenId, door: meta.door });
     const { token: refreshToken, expiresAt: refreshExpiresAt } = await issueRefreshToken(
         prisma,
         user.id,
@@ -180,7 +187,7 @@ async function endedMeanwhile(prisma, user) {
  * @param {object} prisma
  * @param {string} inboundRefreshToken
  * @param {{userAgent?:string, ipAddress?:string}} [meta]
- * @returns {Promise<null|{accessToken:string, refreshToken:string, refreshExpiresAt:Date, user:object}>}
+ * @returns {Promise<null|{accessToken:string, refreshToken:string, refreshExpiresAt:Date, user:object, door:string|null}>}
  */
 async function rotateRefreshToken(prisma, inboundRefreshToken, meta = {}) {
     if (!inboundRefreshToken || typeof inboundRefreshToken !== 'string') {
@@ -234,12 +241,13 @@ async function rotateRefreshToken(prisma, inboundRefreshToken, meta = {}) {
     if (rotated.count !== 1) return null;
 
     try {
-        const pair = await issueTokenPair(prisma, row.user, meta);
+        // A renewed sign-in is still the one made at that door.
+        const pair = await issueTokenPair(prisma, row.user, { ...meta, door: row.door });
         // The refresh token is what a session is named by, so a known phone
         // follows its session to the new name.
         await require('./signIn/trustedDevices').followSession(prisma, row.user.id, row.id, pair.refreshToken);
         await pushTokens.moveSession(prisma, row.user.id, sessionHandle(row.id), pair.refreshToken);
-        return { ...pair, user: row.user };
+        return { ...pair, user: row.user, door: doorToKeep(row.door) };
     } catch (err) {
         if (err instanceof SessionsEndedError) return null;
         throw err;

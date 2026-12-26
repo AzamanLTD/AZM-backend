@@ -12,6 +12,7 @@ run('the Azaman team (real PostgreSQL)', () => {
     const express = require('express');
     const jwt = require('jsonwebtoken');
     const request = require('supertest');
+    const { proofFor } = require('./helpers/adminProof');
     const TAG = 'team-power';
     const PASSWORD = 'correct horse';
     let db;
@@ -33,7 +34,7 @@ run('the Azaman team (real PostgreSQL)', () => {
     const call = async (user, method, url, body) => {
         const live = await db.user.findUnique({ where: { id: user.id }, select: { tokenVersion: true, role: true } });
         const token = jwt.sign({ id: user.id, username: user.username, ...live }, process.env.JWT_SECRET);
-        const req = request(app)[method](url).set('Authorization', `Bearer ${token}`);
+        const req = request(app)[method](url).set('Authorization', `Bearer ${token}`).set(proofFor({ id: user.id, ...live }));
         return body === undefined ? req : req.send(body);
     };
     const shop = (owner, over = {}) => {
