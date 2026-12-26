@@ -1002,7 +1002,7 @@ exports.getUsers = async (req, res) => {
         const page = Math.max(1, parseInt(req.query.page) || 1);
         const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
         const skip = (page - 1) * limit;
-        const search = req.query.search || '';
+        const search = String(req.query.search || '').trim();
         const role = req.query.role || '';
         const banStatus = req.query.banStatus || '';
         const kycStatus = req.query.kycStatus || '';
@@ -1014,7 +1014,9 @@ exports.getUsers = async (req, res) => {
             where.OR = [
                 { username: { contains: search, mode: 'insensitive' } },
                 { email: { contains: search, mode: 'insensitive' } },
-                { legalName: { contains: search, mode: 'insensitive' } }
+                { legalName: { contains: search, mode: 'insensitive' } },
+                { displayName: { contains: search, mode: 'insensitive' } },
+                { azamanId: { contains: search.replace(/\s/g, ''), mode: 'insensitive' } }
             ];
         }
         if (role) where.role = role;
@@ -1030,6 +1032,9 @@ exports.getUsers = async (req, res) => {
                 select: {
                     id: true,
                     username: true,
+                    displayName: true,
+                    azamanId: true,
+                    profilePictureUrl: true,
                     email: true,
                     role: true,
                     kycStatus: true,
