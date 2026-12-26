@@ -55,7 +55,13 @@ describe('dine-in tab service adapter', () => {
       addedBy: 42,
       io,
       note: 'No pepper', // what the bill line keeps and the kitchen reads
+      send: false, // it waits as before, unless whoever adds it says to send it
     });
+
+    // Only a plain true sends it; a word or a number in its place does not.
+    await adapter.addItem(prisma, { tabId: 'tab-1', productId: 'product-1', name: 'Jollof rice', unitPriceUsdc: '12.50', quantity: 1, userId: 42, io, send: true });
+    await adapter.addItem(prisma, { tabId: 'tab-1', productId: 'product-1', name: 'Jollof rice', unitPriceUsdc: '12.50', quantity: 1, userId: 42, io, send: 'yes' });
+    expect(addItem.mock.calls.map(([, item]) => item.send)).toEqual([false, true, false]);
   });
 
   test('rejects invalid item quantities before reaching the domain service', async () => {
