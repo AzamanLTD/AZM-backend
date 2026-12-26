@@ -18,6 +18,7 @@ const { SusuError, ErrorCodes } = require('./errors');
 const ProofOfResidencyRepo = require('../../repositories/proofOfResidencyRepo');
 const SusuMemberService = require('./susuMember.service');
 const { PaperError, keepPaper } = require('../privatePapers');
+const { audit } = require('../../utils/audit');
 
 const MIN_BYTES = 10 * 1024;          // strictly greater than 10 KB
 const MAX_BYTES = 10 * 1024 * 1024;   // less than or equal to 10 MB
@@ -109,7 +110,7 @@ class ProofOfResidencyService {
    * On approve, advances any PENDING_VOUCH SusuMember rows of this user
    * to PENDING_CONTRACT (Req 14.2) — same transaction.
    */
-  async reviewSubmission({ adminUserId, targetUserId, decision, reason }) {
+  async reviewSubmission({ adminUserId, adminName, ipAddress, targetUserId, decision, reason }) {
     if (!targetUserId) {
       throw new SusuError(ErrorCodes.SUSU_VALIDATION_FAILED, 'targetUserId required.', 400);
     }
@@ -128,6 +129,10 @@ class ProofOfResidencyService {
       );
     }
 
+    const keep = (tx, action, said = null) => audit(tx, {
+      actorId: adminUserId, actorName: adminName, ipAddress, action, targetType: 'USER', targetId: targetUserId, metadata: { reason: said },
+    }, { throwOnError: true });
+
     if (decision === 'reject') {
       const trimmed = (reason || '').trim();
       if (trimmed.length < 1 || trimmed.length > 500) {
@@ -137,7 +142,11 @@ class ProofOfResidencyService {
           400,
         );
       }
-      return this.repo.recordRejection(targetUserId, { reason: trimmed });
+      return this.prisma.$transaction(async (tx) => {
+        const updated = await this.repo.recordRejection(targetUserId, { reason: trimmed }, tx);
+        await keep(tx, 'REFUSE_PROOF_OF_ADDRESS', trimmed);
+        return updated;
+      });
     }
 
     // approve path — open a transaction so the User flip and any
@@ -145,6 +154,7 @@ class ProofOfResidencyService {
     return this.prisma.$transaction(async (tx) => {
       const updated = await this.repo.recordApproval(targetUserId, tx);
       await this.susuMemberService.promotePendingVouchForUser(targetUserId, tx);
+      await keep(tx, 'APPROVE_PROOF_OF_ADDRESS');
       return updated;
     });
   }

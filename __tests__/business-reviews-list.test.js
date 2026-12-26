@@ -70,7 +70,7 @@ test('staff with reviews.view read their business reviews, shaped for the page',
     const { prisma, calls } = buildPrisma();
     const res = await get(prisma, REVIEWS_CLERK);
     expect(res.status).toBe(200);
-    expect(calls[0].where).toEqual({ businessProfileId: 'biz-A' });
+    expect(calls[0].where).toEqual({ businessProfileId: 'biz-A', hiddenAt: null });
     expect(res.body.reviews[0]).toEqual(expect.objectContaining({
         id: 'rv-1', rating: 4, comment: 'Lovely room', source: 'reservation', verified: true,
         customerName: 'Ama K.', customerAzamanId: 'AZM-000000044', ownerResponse: 'Thank you!', location: 'Osu',
@@ -87,7 +87,7 @@ test('staff without a review right are refused', async () => {
 test('rating and source filter; bad values are refused', async () => {
     const { prisma, calls } = buildPrisma();
     expect((await get(prisma, OWNER, { rating: '5', source: 'order' })).status).toBe(200);
-    expect(calls[0].where).toEqual({ businessProfileId: 'biz-A', rating: 5, sourceType: 'ORDER' });
+    expect(calls[0].where).toEqual({ businessProfileId: 'biz-A', hiddenAt: null, rating: 5, sourceType: 'ORDER' });
     expect((await get(prisma, OWNER, { rating: '9' })).status).toBe(400);
     expect((await get(prisma, OWNER, { source: 'gossip' })).status).toBe(400);
 });

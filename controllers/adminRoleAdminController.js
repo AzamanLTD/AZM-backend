@@ -44,6 +44,9 @@
 // =============================================================================
 
 const rbac = require('./adminRbacController');
+const logger = require('../src/config/logger');
+const { reasonOf } = require('../utils/audit');
+const { dropEndedPhone } = require('../services/pushTokens');
 
 // The catalog is the single source of assignable specialized roles.
 const ASSIGNABLE_ROLES = Object.keys(rbac.ADMIN_ROLES);
@@ -81,18 +84,27 @@ async function listAdmins(req, res) {
         code: 'RBAC_SUPER_ADMIN_REQUIRED',
         message: 'Effective SUPER_ADMIN authority is required to view the administrator roster.',
         yourRole: actingRole,
+        // false: nobody leads the team yet (docs/RBAC_SUPER_ADMIN_BOOTSTRAP.md).
+        teamHasLeader: await teamIsLed(prisma),
       });
     }
 
     const [admins, assignments] = await Promise.all([
       prisma.user.findMany({
         where: { role: 'ADMIN', isDeleted: false },
-        select: { id: true, username: true, email: true, banStatus: true, createdAt: true },
+        select: {
+          id: true, username: true, email: true, banStatus: true, createdAt: true,
+          azamanId: true, displayName: true, profilePictureUrl: true, isTwoFactorEnabled: true,
+        },
         orderBy: { id: 'asc' },
       }),
       prisma.adminRoleAssignment.findMany(),
     ]);
     const byUser = new Map(assignments.map((a) => [a.userId, a]));
+    const givers = await prisma.user.findMany({
+      where: { id: { in: assignments.map((a) => a.assignedBy).filter(Boolean) } }, select: { id: true, username: true },
+    });
+    const nameOf = new Map(givers.map((u) => [u.id, u.username]));
 
     const payload = await Promise.all(admins.map(async (u) => {
       const effectiveRole = await rbac.resolveEffectiveAdminRole(prisma, u.id);
@@ -101,12 +113,16 @@ async function listAdmins(req, res) {
         id: u.id,
         username: u.username,
         email: u.email,
+        azamanId: u.azamanId,
+        displayName: u.displayName,
+        profilePictureUrl: u.profilePictureUrl,
+        twoStepOn: u.isTwoFactorEnabled,
         banStatus: u.banStatus,
         createdAt: u.createdAt,
         effectiveRole, // null when banned: the account holds no admin powers
         legacyFullAdmin: effectiveRole === 'ADMIN',
         assignment: assignment
-          ? { role: assignment.role, assignedBy: assignment.assignedBy, assignedAt: assignment.assignedAt }
+          ? { role: assignment.role, assignedBy: assignment.assignedBy, assignedByName: nameOf.get(assignment.assignedBy) ?? null, assignedAt: assignment.assignedAt }
           : null,
       };
     }));
@@ -126,6 +142,22 @@ async function authorizeMutation(tx, req) {
       { yourRole: actingRole });
   }
   return actingRole;
+}
+
+// End every session the person has, so the new rights (or none) count from now.
+const endSessions = (tx, userId) => tx.refreshToken.updateMany({
+  where: { userId, revokedAt: null },
+  data: { revokedAt: new Date() },
+});
+
+// Is there an active Super Admin? From then on people join and leave the team
+// only through this file (see adminController.changeUserRole).
+async function teamIsLed(db) {
+  const holders = await db.adminRoleAssignment.findMany({ where: { role: 'SUPER_ADMIN' }, select: { userId: true } });
+  for (const { userId } of holders) {
+    if (await rbac.resolveEffectiveAdminRole(db, userId) === 'SUPER_ADMIN') return true;
+  }
+  return false;
 }
 
 async function loadTarget(tx, targetId, actingId) {
@@ -220,6 +252,7 @@ async function assignAdminRole(req, res) {
             targetUsername: target.username,
             oldEffectiveRole: previousEffectiveRole,
             newEffectiveRole: requestedRole,
+            reason: reasonOf(req.body?.reason),
             outcome: 'SUCCESS',
           },
           ipAddress: req.ip || null,
@@ -258,6 +291,73 @@ async function assignAdminRole(req, res) {
   }
 }
 
+// ── Handler: add an administrator with one job ──────────────────────────────
+// One step for what used to be two: the account becomes an administrator and
+// gets its job in the same transaction, so nobody is ever an administrator
+// with every right in between. Their sessions end and they sign in again.
+async function addAdmin(req, res) {
+  const prisma = req.app.get('prisma');
+  try {
+    const role = String(req.body?.role || '').trim().toUpperCase();
+    if (!ASSIGNABLE_ROLES.includes(role)) {
+      throw roleManagementError('RBAC_INVALID_ROLE', 400, 'Choose what this person will do.', { assignableRoles: ASSIGNABLE_ROLES });
+    }
+    const reason = reasonOf(req.body?.reason);
+    if (!reason || reason.length < 5) throw roleManagementError('REASON_NEEDED', 400, 'Write why this person joins the team.');
+
+    const admin = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ROLE_MANAGEMENT_LOCK_KEY})`;
+      await authorizeMutation(tx, req);
+      const target = await loadTarget(tx, req.body?.userId, req.user.id);
+      if (target.role === 'ADMIN') {
+        throw roleManagementError('ALREADY_ADMIN', 409, 'This person is already an administrator. Change their job instead.');
+      }
+      await tx.user.update({ where: { id: target.id }, data: { role: 'ADMIN', tokenVersion: { increment: 1 } } });
+      const assignedAt = new Date();
+      await tx.adminRoleAssignment.upsert({
+        where: { userId: target.id },
+        create: { userId: target.id, role, assignedBy: req.user.id, assignedAt },
+        update: { role, assignedBy: req.user.id, assignedAt },
+      });
+      await endSessions(tx, target.id);
+      await tx.auditLog.create({
+        data: {
+          actorId: req.user.id,
+          actorName: req.user?.username || null,
+          action: 'RBAC_ADD_ADMIN',
+          targetType: 'USER',
+          targetId: String(target.id),
+          metadata: { targetUsername: target.username, oldRole: target.role, newEffectiveRole: role, reason, outcome: 'SUCCESS' },
+          ipAddress: req.ip || null,
+        },
+      });
+      if (await rbac.resolveEffectiveAdminRole(tx, target.id) !== role) {
+        throw roleManagementError('RBAC_TRANSITION_INCONSISTENT', 500, 'The job was not given; nothing was changed.');
+      }
+      return { id: target.id, username: target.username, effectiveRole: role, job: rbac.ADMIN_ROLES[role].job };
+    });
+
+    await tellPerson(req, admin.id, {
+      title: 'You are now on the Azaman team',
+      body: `Your job: ${admin.job}. Sign in to the admin portal again to start.`,
+    });
+    return res.status(201).json({ success: true, message: `${admin.username} is on the team: ${admin.job}.`, admin });
+  } catch (err) {
+    return sendError(res, err);
+  }
+}
+
+// Tell the person, then drop the phone whose sessions just ended. The change
+// is saved by now, so a failure here is logged and nothing more.
+async function tellPerson(req, userId, { title, body }) {
+  try {
+    await req.app.get('notificationService')?.sendNotification({ userId, title, body, category: 'ADMIN_SYSTEM', actionPayload: { action: 'ROLE_CHANGE' } });
+  } catch (err) {
+    logger.error({ err }, '[adminRole] could not tell the person');
+  }
+  await dropEndedPhone(req.app.get('prisma'), userId);
+}
+
 // ── Handler: full deprovision (safe removal of ALL admin access) ───────────
 async function deprovisionAdmin(req, res) {
   const prisma = req.app.get('prisma');
@@ -290,6 +390,7 @@ async function deprovisionAdmin(req, res) {
         },
         select: { id: true, username: true, role: true, tokenVersion: true },
       });
+      await endSessions(tx, target.id);
 
       await tx.auditLog.create({
         data: {
@@ -304,6 +405,7 @@ async function deprovisionAdmin(req, res) {
             newEffectiveRole: null,
             assignmentRemoved: removed.count > 0,
             tokenVersionInvalidated: true,
+            reason: reasonOf(req.body?.reason),
             outcome: 'SUCCESS',
           },
           ipAddress: req.ip || null,
@@ -321,6 +423,7 @@ async function deprovisionAdmin(req, res) {
       return { target, updated, previousEffectiveRole };
     });
 
+    await dropEndedPhone(prisma, result.target.id);
     return res.status(200).json({
       success: true,
       message: 'Administrator fully deprovisioned; outstanding tokens invalidated.',
@@ -343,6 +446,8 @@ module.exports = {
   ASSIGNABLE_ROLES,
   ROLE_MANAGEMENT_LOCK_KEY,
   listAdmins,
+  addAdmin,
+  teamIsLed,
   assignAdminRole,
   deprovisionAdmin,
 };

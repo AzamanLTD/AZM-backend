@@ -21,6 +21,15 @@ const express = require('express');
 const router = express.Router();
 const { protect, adminOnly } = require('../middleware/authMiddleware');
 const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
+const { auditAct } = require('../utils/audit');
+
+// Printed codes lead people to these addresses, so every change is kept with
+// where the code led before.
+const recorded = (prisma, req, act, change) => prisma.$transaction(async (tx) => {
+  const { result, targetId, metadata } = await change(tx);
+  await auditAct(tx, req, { action: act, targetType: 'QR_CODE', targetId, metadata });
+  return result;
+});
 
 function slugify(str) {
   return str.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 100);
@@ -126,11 +135,15 @@ router.patch('/destination', protect, adminOnly, requireEffectivePermission('pla
     if (!url || typeof url !== 'string' || !url.startsWith('http')) {
       return res.status(400).json({ success: false, message: 'A valid URL is required.' });
     }
-    const updated = await prisma.globalSettings.upsert({
-      where: { id: 1 },
-      create: { id: 1, qrRedirectUrl: url, qrLabel: label || 'Azaman QR' },
-      update: { qrRedirectUrl: url, ...(label !== undefined && { qrLabel: label }) },
-      select: { qrRedirectUrl: true, qrLabel: true },
+    const updated = await recorded(prisma, req, 'CHANGE_QR_ADDRESS', async (tx) => {
+      const before = await tx.globalSettings.findUnique({ where: { id: 1 }, select: { qrRedirectUrl: true } });
+      const result = await tx.globalSettings.upsert({
+        where: { id: 1 },
+        create: { id: 1, qrRedirectUrl: url, qrLabel: label || 'Azaman QR' },
+        update: { qrRedirectUrl: url, ...(label !== undefined && { qrLabel: label }) },
+        select: { qrRedirectUrl: true, qrLabel: true },
+      });
+      return { result, targetId: 'default', metadata: { from: before?.qrRedirectUrl ?? null, to: url } };
     });
     res.json({ success: true, url: updated.qrRedirectUrl, label: updated.qrLabel });
   } catch (err) {
@@ -169,8 +182,11 @@ router.post('/campaigns', protect, adminOnly, requireEffectivePermission('platfo
     if (existing) {
       slug = `${slug}-${Date.now().toString(36).slice(-4)}`;
     }
-    const campaign = await prisma.qrCampaign.create({
-      data: { name, slug, destinationUrl, label: label || name },
+    const campaign = await recorded(prisma, req, 'ADD_QR_CODE', async (tx) => {
+      const result = await tx.qrCampaign.create({
+        data: { name, slug, destinationUrl, label: label || name },
+      });
+      return { result, targetId: result.id, metadata: { name, slug, to: destinationUrl } };
     });
     res.status(201).json({ success: true, campaign });
   } catch (err) {
@@ -195,7 +211,11 @@ router.patch('/campaigns/:id', protect, adminOnly, requireEffectivePermission('p
     if (label !== undefined) data.label = label;
     if (isActive !== undefined) data.isActive = isActive;
 
-    const updated = await prisma.qrCampaign.update({ where: { id: req.params.id }, data });
+    const updated = await recorded(prisma, req, 'CHANGE_QR_CODE', async (tx) => {
+      const result = await tx.qrCampaign.update({ where: { id: req.params.id }, data });
+      const kept = (row) => ({ name: row.name, label: row.label, to: row.destinationUrl, isActive: row.isActive });
+      return { result, targetId: existing.id, metadata: { slug: existing.slug, before: kept(existing), after: kept(result) } };
+    });
     res.json({ success: true, campaign: updated });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -208,7 +228,10 @@ router.delete('/campaigns/:id', protect, adminOnly, requireEffectivePermission('
     const prisma = req.app.get('prisma');
     const existing = await prisma.qrCampaign.findUnique({ where: { id: req.params.id } });
     if (!existing) return res.status(404).json({ success: false, message: 'Campaign not found.' });
-    await prisma.qrCampaign.delete({ where: { id: req.params.id } });
+    await recorded(prisma, req, 'DELETE_QR_CODE', async (tx) => {
+      const result = await tx.qrCampaign.delete({ where: { id: req.params.id } });
+      return { result, targetId: existing.id, metadata: { name: existing.name, slug: existing.slug, from: existing.destinationUrl } };
+    });
     res.json({ success: true, message: 'Campaign deleted.' });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });

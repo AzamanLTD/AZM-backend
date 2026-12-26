@@ -46,4 +46,16 @@ async function audit(prisma, payload, opts = {}) {
   }
 }
 
-module.exports = { audit };
+/** Who is acting, for an audit row, from the request. */
+const actorOf = (req) => ({ actorId: req.user?.id, actorName: req.user?.username, ipAddress: req.ip });
+
+/**
+ * The record of an administrator's act, written in the same transaction as the
+ * act (`tx`). If it cannot be written the act does not happen either.
+ */
+const auditAct = (tx, req, act) => audit(tx, { ...actorOf(req), ...act }, { throwOnError: true });
+
+/** A written reason as it is kept: one line of plain text, or null. */
+const reasonOf = (value) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, 500) : null);
+
+module.exports = { audit, actorOf, auditAct, reasonOf };

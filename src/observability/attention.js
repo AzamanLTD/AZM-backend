@@ -41,6 +41,14 @@ const QUEUES = [
         read: (prisma) => oldest(prisma, 'trade', { status: 'DISPUTED' }) },
     { key: 'escrowDisputes', label: 'Order and booking disputes', permission: 'disputes.view',
         read: (prisma) => oldest(prisma, 'escrowDispute', { status: { not: 'RESOLVED' } }) },
+    { key: 'shopSaysNotPaid', label: 'Payments a shop says it did not get', permission: 'disputes.view',
+        read: (prisma) => require('../../services/outsidePayments/problems').countProblems(prisma) },
+    { key: 'refundsOwed', label: 'Money shops still owe back to customers', permission: 'disputes.view',
+        read: (prisma) => require('../../services/outsidePayments/problems').countRefunds(prisma) },
+    { key: 'support', label: 'People waiting for an answer', permission: 'support.desk',
+        read: (prisma) => oldest(prisma, 'supportConversation', { status: { in: ['NEW', 'OPEN'] }, waitingSince: { not: null } }, 'waitingSince') },
+    { key: 'receivingAccounts', label: 'Receiving accounts to check', permission: 'users.kyc_approve',
+        read: (prisma) => require('../../services/shopReceipts').waiting(prisma) },
     { key: 'reports', label: 'People and content reported', permission: 'messages.view',
         async read(prisma) {
             if (!prisma.contentReport) return { available: false, count: null, oldestAt: null, reason: 'Reports are not in this version of the server yet.' };

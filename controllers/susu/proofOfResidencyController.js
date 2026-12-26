@@ -50,6 +50,8 @@ exports.reviewSubmission = wrap(async (req, res) => {
   const svc = req.app.get('proofOfResidencyService');
   const updated = await svc.reviewSubmission({
     adminUserId: req.user.id,
+    adminName: req.user.username,
+    ipAddress: req.ip,
     targetUserId: parseInt(req.params.userId, 10),
     decision: req.body?.decision,
     reason: req.body?.reason,

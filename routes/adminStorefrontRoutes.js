@@ -11,6 +11,7 @@ const logger = require('../src/config/logger');
 const router = require('express').Router();
 const { protect, adminOnly } = require('../middleware/authMiddleware');
 const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
+const { auditAct, reasonOf } = require('../utils/audit');
 
 function wrap(handler) {
   return async (req, res) => {
@@ -25,14 +26,27 @@ function wrap(handler) {
 
 router.use(protect, adminOnly);
 
+/** Switch a shop's page off or on, and keep who did it and why. */
+async function setPage(prisma, req, disabled) {
+  const { businessProfileId } = req.params;
+  await prisma.$transaction(async (tx) => {
+    const { bizId, businessName } = await tx.businessProfile.update({
+      where: { id: businessProfileId },
+      data: { storefrontDisabled: disabled },
+      select: { bizId: true, businessName: true },
+    });
+    await auditAct(tx, req, {
+      action: disabled ? 'SWITCH_OFF_SHOP_PAGE' : 'SWITCH_ON_SHOP_PAGE', targetType: 'BUSINESS', targetId: bizId,
+      metadata: { businessName, reason: reasonOf(req.body?.reason) },
+    });
+  });
+}
+
 // PATCH /api/admin/storefront/:businessProfileId/disable — disable a storefront
 router.patch('/:businessProfileId/disable', requireEffectivePermission('business.manage'), wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
   const { businessProfileId } = req.params;
-  await prisma.businessProfile.update({
-    where: { id: businessProfileId },
-    data: { storefrontDisabled: true },
-  });
+  await setPage(prisma, req, true);
   // Invalidate render cache
   const renderService = require('../services/storefrontRenderService');
   await renderService.invalidateCache(businessProfileId);
@@ -43,10 +57,7 @@ router.patch('/:businessProfileId/disable', requireEffectivePermission('business
 router.patch('/:businessProfileId/enable', requireEffectivePermission('business.manage'), wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
   const { businessProfileId } = req.params;
-  await prisma.businessProfile.update({
-    where: { id: businessProfileId },
-    data: { storefrontDisabled: false },
-  });
+  await setPage(prisma, req, false);
   // Enabling changes the public renderability state just like disabling does.
   const renderService = require('../services/storefrontRenderService');
   await renderService.invalidateCache(businessProfileId);
@@ -96,7 +107,15 @@ router.post('/:businessProfileId/revert/:versionId', requireEffectivePermission(
   const prisma = req.app.get('prisma');
   const { businessProfileId, versionId } = req.params;
   const storefrontService = require('../services/storefrontService');
-  const draft = await storefrontService.revertToVersion(prisma, businessProfileId, versionId);
+  const draft = await prisma.$transaction(async (tx) => {
+    const saved = await storefrontService.revertToVersion(tx, businessProfileId, versionId);
+    const business = await tx.businessProfile.findUnique({ where: { id: businessProfileId }, select: { bizId: true, businessName: true } });
+    await auditAct(tx, req, {
+      action: 'PUT_BACK_SHOP_PAGE', targetType: 'BUSINESS', targetId: business.bizId,
+      metadata: { businessName: business.businessName, versionId, reason: reasonOf(req.body?.reason) },
+    });
+    return saved;
+  });
   // Invalidate delivery cache
   const renderService = require('../services/storefrontRenderService');
   await renderService.invalidateCache(businessProfileId);

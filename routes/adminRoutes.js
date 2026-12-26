@@ -70,13 +70,14 @@ router.get('/me/permissions', async (req, res) => {
 
 // ─── PLATFORM OVERVIEW ───────────────────────────────────────────────────────
 router.get('/stats', requireEffectivePermission('reports.view'), adminController.getPlatformStats);
+// This one shows Azaman's own balances, so the servers' right is not enough.
 router.get('/system-health', requireEffectivePermission('reports.view'), adminController.getSystemHealth);
-router.get('/system-health/operations', requireEffectivePermission('reports.view'), require('../src/observability/operations').getOperations);
-router.get('/system-health/traces', requireEffectivePermission('reports.view'), require('../src/observability/traceSummary').getSummary);
+router.get('/system-health/operations', requireEffectivePermission('system.view', 'reports.view'), require('../src/observability/operations').getOperations);
+router.get('/system-health/traces', requireEffectivePermission('system.view', 'reports.view'), require('../src/observability/traceSummary').getSummary);
 // The admin System page (read-only). The overview is the whole system on one
 // answer; "attention" is the counts of work waiting for a person, each count
 // given only to an admin whose role may open the page where it is handled.
-router.get('/system-health/overview', requireEffectivePermission('reports.view'), require('../src/observability/systemView').getOverview);
+router.get('/system-health/overview', requireEffectivePermission('system.view', 'reports.view'), require('../src/observability/systemView').getOverview);
 router.get('/system-health/attention', requireEffectiveAdminRole(), require('../src/observability/attention').getAttention);
 // ─── WP-I RECONCILIATION (read-only operator visibility) ─────────────────────
 // Read-only by construction: quarantined observations and unresolved evidence
@@ -283,12 +284,9 @@ router.get("/users/:id/detail", requireEffectivePermission('users.view'), async 
         ]);
 
         // Recent audit log entries for this user
-        const recentActions = await readPrisma.adminSettingsAuditLog.findMany({
-            where: { targetId: String(userId) },
-            orderBy: { createdAt: "desc" },
-            take: 10,
-            select: { id: true, action: true, adminName: true, changes: true, createdAt: true }
-        });
+        // From both audit logs: bans and reports are kept in one, settings in the other.
+        const recentActions = (await require('../services/auditSearch').done(readPrisma, { about: userId, size: 10 })).rows
+            .map(({ actorName, details, ...row }) => ({ ...row, adminName: actorName, changes: details }));
 
         return res.status(200).json({
             success: true,
@@ -447,10 +445,15 @@ router.put('/version-gate', requireEffectivePermission('platform.settings'), asy
             return res.status(400).json({ success: false, message: 'No fields to update' });
         }
 
-        const settings = await prisma.globalSettings.update({
-            where: { id: 1 },
-            data: updateData,
-            select: { minAppVersion: true, forceUpdateUrl: true, updateMessage: true },
+        // It can shut everybody with an older app out, so what stood before is kept.
+        const select = { minAppVersion: true, forceUpdateUrl: true, updateMessage: true };
+        const settings = await prisma.$transaction(async (tx) => {
+            const before = await tx.globalSettings.findUnique({ where: { id: 1 }, select });
+            const after = await tx.globalSettings.update({ where: { id: 1 }, data: updateData, select });
+            await require('../utils/audit').auditAct(tx, req, {
+                action: 'CHANGE_LOWEST_APP_VERSION', targetType: 'SYSTEM', targetId: 'version-gate', metadata: { before, after },
+            });
+            return after;
         });
 
         logger.info(`[Admin] Version gate updated: minAppVersion=${settings.minAppVersion}`);
@@ -554,6 +557,9 @@ router.get('/outside-payments/totals', requireEffectivePermission('reports.view'
     require('../services/outsidePayments/totals').confirmedTotals(db, daysAsked(req))));
 router.get('/outside-payments/rows', requireEffectivePermission('reports.view'), outsideFigures((db, req) =>
     require('../services/outsidePayments/totals').confirmedRows(db, { ...daysAsked(req), page: /^[0-9]{1,5}$/.test(req.query.page) ? Number(req.query.page) : 0 })));
+// Paid, the customer says, and the shop says it did not come: the longest wait first.
+router.get('/outside-payments/problems', requireEffectivePermission('disputes.view'), outsideFigures((db, req) =>
+    require('../services/outsidePayments/problems').openProblems(db, { page: /^[0-9]{1,5}$/.test(req.query.page) ? Number(req.query.page) : 0 })));
 router.get('/outside-payments/:kind/:id/history', requireEffectivePermission('disputes.view'), outsideFigures((db, req) =>
     require('../services/outsidePayments').historyForAzaman(db, { kind: String(req.params.kind), id: String(req.params.id) })));
 
@@ -626,6 +632,18 @@ router.delete('/ad-posts/:id',               requireEffectivePermission('busines
 // AuditLog model written by utils/audit.js. protect + adminOnly applied globally.
 // GET /api/admin/audit-log/general?page=1&limit=50&action=APPROVE_KYC&targetType=USER
 router.get('/audit-log/general', requireEffectivePermission('audit.view'), adminController.getAuditLog);
+// Both logs as one, by plain words, days, who did it and whom it was about.
+router.get('/audit-log/search', requireEffectivePermission('audit.view'), async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+        res.json({ success: true, ...await require('../services/auditSearch').done(req.app.get('prisma'), req.query) });
+    } catch (err) {
+        if (err.status) return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        logger.error({ err }, '[admin/audit-search]');
+        return res.status(500).json({ success: false, message: 'The audit log could not be searched. Try again.' });
+    }
+    return undefined;
+});
 
 // ─── MARKETPLACE OVERSIGHT (Admin View-All Mode) ─────────────────────────────
 router.get('/marketplace-businesses', requireEffectiveAdminRole(), async (req, res) => {
@@ -638,12 +656,8 @@ router.get('/marketplace-businesses', requireEffectiveAdminRole(), async (req, r
         const where = {};
         if (category) where.category = category;
         if (kybStatus) where.kybStatus = kybStatus;
-        if (search) {
-            where.OR = [
-                { businessName: { contains: search, mode: 'insensitive' } },
-                { bizId: { contains: search, mode: 'insensitive' } },
-            ];
-        }
+        const words = businessAdminCtrl.searchFor(search, owner);
+        if (words) where.OR = words;
 
         const businesses = await prisma.businessProfile.findMany({
             where,
@@ -876,7 +890,7 @@ router.get('/2fa/status', async (req, res) => {
 module.exports = router;
 
 // ── Payment Provider Health (Phase 2: Failover) ─────────────────────────────
-router.get('/payment-providers/health', requireEffectivePermission('reports.view'), async (req, res) => {
+router.get('/payment-providers/health', requireEffectivePermission('system.view', 'reports.view'), async (req, res) => {
     try {
         const failoverService = req.app.get('paymentFailoverService');
         if (!failoverService) {

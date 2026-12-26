@@ -6,6 +6,7 @@
 
 const logger = require('../../src/config/logger');
 const { SusuError } = require('../../services/susu/errors');
+const { auditAct } = require('../../utils/audit');
 
 function ok(res, data, status = 200) { return res.status(status).json({ success: true, data }); }
 function fail(res, err) {
@@ -38,6 +39,11 @@ exports.getSusuDetail = wrap(async (req, res) => {
 exports.getMemberDetail = wrap(async (req, res) => {
   const svc = req.app.get('adminSusuMonitorService');
   const detail = await svc.getMemberDetail(req.params.userId);
+  // This page shows a person's whole ID number, so opening it is kept. No
+  // record, no page.
+  await auditAct(req.app.get('prisma'), req, {
+    action: 'READ_ID_NUMBER', targetType: 'USER', targetId: detail.user.id, metadata: { page: 'Susu member' },
+  });
   const { dressPerson } = require('../../services/privatePapers');
   ok(res, { ...detail, user: dressPerson(req, detail.user) });
 });
@@ -46,6 +52,8 @@ exports.resolveSusu = wrap(async (req, res) => {
   const svc = req.app.get('adminSusuMonitorService');
   const result = await svc.resolveFrozenSusu({
     adminUserId: req.user.id,
+    adminName: req.user.username,
+    ipAddress: req.ip,
     susuGroupId: req.params.id,
     action: req.body?.action,
     notes: req.body?.notes,

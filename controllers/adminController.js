@@ -2,7 +2,7 @@
 const logger = require('../src/config/logger');
 const { getReadPrisma } = require('../src/config/readReplica');
 const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
-const { audit } = require('../utils/audit');
+const { audit, auditAct, reasonOf } = require('../utils/audit');
 const { REAL_BUSINESS, OF_REAL_BUSINESS } = require('../services/testingBusiness');
 const { Prisma } = require('@prisma/client');
 const ledger = require('../services/ledgerService');
@@ -1260,17 +1260,32 @@ exports.changeUserRole = async (req, res) => {
         // every device for a no-op write.
         const isActualChange = user.role !== role;
 
+        // Once somebody leads the team, administrators are added and removed on
+        // the team page only: there each gets one job, and the last leader
+        // cannot be removed. Here the account would have every right.
+        if (isActualChange && [user.role, role].includes('ADMIN')
+            && await require('./adminRoleAdminController').teamIsLed(prisma)) {
+            return res.status(409).json({
+                success: false, code: 'USE_AZAMAN_TEAM',
+                message: 'Add or remove administrators on the Azaman team page, where each gets one job.',
+            });
+        }
+
         if (isActualChange) {
-            await prisma.$transaction([
-                prisma.user.update({
+            await prisma.$transaction(async (tx) => {
+                await tx.user.update({
                     where: { id: userId },
                     data: { role, tokenVersion: { increment: 1 } }
-                }),
-                prisma.refreshToken.updateMany({
+                });
+                await tx.refreshToken.updateMany({
                     where: { userId, revokedAt: null },
                     data: { revokedAt: new Date() },
-                }),
-            ]);
+                });
+                await auditAct(tx, req, {
+                    action: 'CHANGE_ROLE', targetType: 'USER', targetId: userId,
+                    metadata: { username: user.username, from: user.role, to: role, reason: reasonOf(req.body?.reason) },
+                });
+            });
         } else {
             await prisma.user.update({
                 where: { id: userId },

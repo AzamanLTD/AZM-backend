@@ -26,6 +26,7 @@ const logger = require('../../src/config/logger');
 const { Prisma } = require('@prisma/client');
 const ledger = require('../ledgerService');
 const { SusuError, ErrorCodes } = require('./errors');
+const { audit } = require('../../utils/audit');
 const fieldCipher = require('../crypto/fieldCipher');
 
 class AdminSusuMonitorService {
@@ -318,7 +319,7 @@ class AdminSusuMonitorService {
   }
 
   // ── Resolve a FROZEN_DISPUTE Susu (RESUME | REFUND_AND_CLOSE) ──────────
-  async resolveFrozenSusu({ adminUserId, susuGroupId, action, notes, alertId }) {
+  async resolveFrozenSusu({ adminUserId, adminName, ipAddress, susuGroupId, action, notes, alertId }) {
     if (!['RESUME', 'REFUND_AND_CLOSE'].includes(action)) {
       throw new SusuError(ErrorCodes.SUSU_VALIDATION_FAILED, 'action must be RESUME or REFUND_AND_CLOSE.', 400);
     }
@@ -345,6 +346,16 @@ class AdminSusuMonitorService {
     // racing the cycle worker — could both pass the stale check and move
     // money twice. The database is now the single arbiter.
 
+    // Who decided, why and what was given back, in the same transaction.
+    const keep = async (tx, outcome) => {
+      await audit(tx, {
+        actorId: adminUserId, actorName: adminName, ipAddress,
+        action: action === 'RESUME' ? 'RESUME_SUSU' : 'CLOSE_SUSU', targetType: 'SUSU', targetId: susuGroupId,
+        metadata: { name: susu.groupChat?.name ?? null, reason: trimmed, ...outcome },
+      }, { throwOnError: true });
+      return outcome;
+    };
+
     const result = await this.prisma.$transaction(async (tx) => {
       if (action === 'RESUME') {
         // Lift the freeze; cycles resume on the next scheduler tick.
@@ -360,7 +371,7 @@ class AdminSusuMonitorService {
           const fresh = await tx.susuGroup.findUnique({ where: { id: susuGroupId }, select: { status: true } });
           throw new SusuError(ErrorCodes.SUSU_FROZEN, `Susu is ${fresh?.status || 'unknown'}, not FROZEN_DISPUTE (concurrent resolution won).`, 409);
         }
-        return { status: 'ACTIVE', refundedMembers: 0, refundedTotal: '0' };
+        return keep(tx, { status: 'ACTIVE', refundedMembers: 0, refundedTotal: '0' });
       }
 
       // r272 finding 1: REFUND_AND_CLOSE claims the group row FIRST, inside
@@ -471,11 +482,11 @@ class AdminSusuMonitorService {
         await this.susuVouchService.voidVouchesForSusu(susuGroupId, tx);
       }
 
-      return {
+      return keep(tx, {
         status: 'CANCELLED',
         refundedMembers,
         refundedTotal: refundedTotal.toString(),
-      };
+      });
     });
 
     // Mark the related unresolved alert(s) for this Susu as resolved.

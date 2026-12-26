@@ -330,4 +330,12 @@ async function queue(tx,page=0) {
         row(at,details,{ revision,approved }),
     ]) };
 }
-module.exports={buyerRecords,configure,approve,payment,audience,inbox,queue};
+/** How many accounts of `queue` wait for an answer. An account kept before
+ * changes were dated has no age. */
+async function waiting(db) {
+    const [row]=await db.$queryRaw`SELECT COUNT(*)::int AS count,MIN(a."pendingAt") AS "oldestAt"
+        FROM "ShopReceivingAccount" a JOIN "BusinessProfile" b ON b.id=a.business AND b."userId"=a.owner
+        WHERE NOT a.approved OR a."pendingRevision" IS NOT NULL`;
+    return row;
+}
+module.exports={buyerRecords,configure,approve,payment,audience,inbox,queue,waiting};

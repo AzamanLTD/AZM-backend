@@ -5,6 +5,7 @@ const { isAdmin } = require('../middleware/adminMiddleware');
 const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
 const rbac = require('../controllers/adminRbacController');
 const roleAdmin = require('../controllers/adminRoleAdminController');
+const { require2FA } = require('../middleware/require2FA');
 
 const protect = authMiddleware.protect;
 
@@ -22,8 +23,11 @@ router.get('/roles', rbac.getAdminRoles);
 // effective SUPER_ADMIN. A route-level isAdmin check alone is NOT the
 // authorization for these operations.
 router.get('/admins',                   roleAdmin.listAdmins);
-router.post('/admins/:id/role',        roleAdmin.assignAdminRole);
-router.post('/admins/:id/deprovision', roleAdmin.deprovisionAdmin);
+// Every change to the team also asks for the acting person's authenticator code
+// or password, so a computer left open is not enough.
+router.post('/admins',                 require2FA(), roleAdmin.addAdmin);
+router.post('/admins/:id/role',        require2FA(), roleAdmin.assignAdminRole);
+router.post('/admins/:id/deprovision', require2FA(), roleAdmin.deprovisionAdmin);
 
 // Multi-step approvals
 router.post('/approvals',                rbac.createApprovalRequest);
