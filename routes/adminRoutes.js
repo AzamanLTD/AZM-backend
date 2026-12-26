@@ -25,6 +25,7 @@ const adminController = require('../controllers/adminController');
 const profitBreakdownController = require('../controllers/adminProfitBreakdownController');
 const { protect, adminOnly } = require('../middleware/authMiddleware');
 const { requireEffectivePermission, requireEffectiveAdminRole } = require('../middleware/requireEffectivePermission');
+const { requireAdminProof } = require('../middleware/requireAdminProof');
 const { authorizeAdminImpersonation } = require('../middleware/requirePermission');
 const adminReconciliationController = require('../controllers/adminReconciliationController');
 const { idempotency } = require('../middleware/idempotency');
@@ -97,8 +98,8 @@ router.get('/profit-breakdown', requireEffectivePermission('fees.manage'), profi
 // ─── TRADE OVERSIGHT ─────────────────────────────────────────────────────────
 router.get('/trades/live', requireEffectivePermission('trades.view'), adminController.getLiveTrades);
 router.get('/disputes', requireEffectivePermission('disputes.view'), adminController.getAllDisputes);
-router.post('/disputes/force-release', requireEffectivePermission('disputes.resolve'), validate(forceReleaseSchema), adminController.forceRelease);
-router.post('/disputes/force-cancel', requireEffectivePermission('disputes.resolve'), validate(forceReleaseSchema), adminController.forceCancel);
+router.post('/disputes/force-release', requireEffectivePermission('disputes.resolve'), requireAdminProof(), validate(forceReleaseSchema), adminController.forceRelease);
+router.post('/disputes/force-cancel', requireEffectivePermission('disputes.resolve'), requireAdminProof(), validate(forceReleaseSchema), adminController.forceCancel);
 
 // ─── REPORTS OF PEOPLE AND CONTENT ───────────────────────────────────────────
 // A report can hold a private message, so reading them takes messages.view.
@@ -108,13 +109,13 @@ router.get('/reports', requireEffectivePermission('messages.view'), contentRepor
 router.get('/reports/:id', requireEffectivePermission('messages.view'), contentReportController.open);
 router.patch('/reports/:id', requireEffectivePermission('users.ban'), contentReportController.review);
 // Hide the thing that was reported (and warn or ban), or put it back.
-router.post('/reports/:id/act', requireEffectivePermission('users.ban'), contentReportController.act);
+router.post('/reports/:id/act', requireEffectivePermission('users.ban'), requireAdminProof({ when: (req) => Boolean(req.body?.ban) }), contentReportController.act);
 router.post('/hidden/:hideId/put-back', requireEffectivePermission('users.ban'), contentReportController.putBack);
 
 // ─── USER MANAGEMENT ─────────────────────────────────────────────────────────
 router.get('/users', requireEffectivePermission('users.view'), adminController.getUsers);
-router.post('/users/:id/ban', requireEffectivePermission('users.ban', 'users.unban'), validate(banUserSchema), adminController.banUser);
-router.post('/users/:id/role', requireEffectivePermission('users.role_change'), adminController.changeUserRole);
+router.post('/users/:id/ban', requireEffectivePermission('users.ban', 'users.unban'), requireAdminProof(), validate(banUserSchema), adminController.banUser);
+router.post('/users/:id/role', requireEffectivePermission('users.role_change'), requireAdminProof(), adminController.changeUserRole);
 
 // ─── AZAMAN TEAM ─────────────────────────────────────────────────────────────
 // Who is on the team, and as what. DEV shows "Dev" beside the name. It grants
@@ -124,10 +125,10 @@ const azamanTeamController = require('../controllers/azamanTeamController');
 router.get('/team', requireEffectivePermission('users.role_change'), azamanTeamController.list);
 router.get('/team/refused-names', requireEffectivePermission('users.role_change'), azamanTeamController.refusedNames);
 router.post('/team/find', requireEffectivePermission('users.role_change'), azamanTeamController.find);
-router.post('/team/roles', requireEffectivePermission('users.role_change'), azamanTeamController.give);
+router.post('/team/roles', requireEffectivePermission('users.role_change'), requireAdminProof(), azamanTeamController.give);
 router.get('/team/numbers', requireEffectivePermission('users.role_change'), azamanTeamController.listNumbers);
-router.post('/team/numbers', requireEffectivePermission('users.role_change'), azamanTeamController.giveNumber);
-router.delete('/team/:userId/roles/:role', requireEffectivePermission('users.role_change'), azamanTeamController.remove);
+router.post('/team/numbers', requireEffectivePermission('users.role_change'), requireAdminProof(), azamanTeamController.giveNumber);
+router.delete('/team/:userId/roles/:role', requireEffectivePermission('users.role_change'), requireAdminProof(), azamanTeamController.remove);
 
 // ─── SUPPORT PEOPLE ──────────────────────────────────────────────────────────
 // Who may answer at the support desk, and their weekly shifts. The right opens
@@ -136,29 +137,29 @@ router.delete('/team/:userId/roles/:role', requireEffectivePermission('users.rol
 const supportPeople = require('../controllers/supportPeopleController');
 router.get('/support-people', requireEffectivePermission('users.role_change'), supportPeople.list);
 router.post('/support-people/find', requireEffectivePermission('users.role_change'), supportPeople.find);
-router.post('/support-people', requireEffectivePermission('users.role_change'), supportPeople.give);
-router.delete('/support-people/:userId', requireEffectivePermission('users.role_change'), supportPeople.remove);
+router.post('/support-people', requireEffectivePermission('users.role_change'), requireAdminProof(), supportPeople.give);
+router.delete('/support-people/:userId', requireEffectivePermission('users.role_change'), requireAdminProof(), supportPeople.remove);
 router.post('/support-people/:userId/shifts', requireEffectivePermission('users.role_change'), supportPeople.addShift);
 router.delete('/support-people/:userId/shifts/:shiftId', requireEffectivePermission('users.role_change'), supportPeople.removeShift);
 
 // ─── KYC MANAGEMENT ──────────────────────────────────────────────────────────
 router.get('/kyc/pending', requireEffectivePermission('users.view'), adminController.getPendingKyc);
-router.post('/kyc/approve', requireEffectivePermission('users.kyc_approve'), validate(approveKycSchema), adminController.approveKyc);
+router.post('/kyc/approve', requireEffectivePermission('users.kyc_approve'), requireAdminProof(), validate(approveKycSchema), adminController.approveKyc);
 router.post('/kyc/reject', requireEffectivePermission('users.kyc_reject'), validate(rejectKycSchema), adminController.rejectKyc);
 
 // ─── WITHDRAWAL MANAGEMENT ───────────────────────────────────────────────────
 router.get('/withdrawals/pending', requireEffectivePermission('withdrawals.review'), adminController.getPendingWithdrawals);
-router.post('/withdrawals/:id/approve', adminController.approveWithdrawal);
+router.post('/withdrawals/:id/approve', requireAdminProof(), adminController.approveWithdrawal);
 router.post('/withdrawals/:id/reject', requireEffectivePermission('withdrawals.approve'), adminController.rejectWithdrawal);
 // P0 (NEEDS_MANUAL_REVIEW dead-end): deterministic operator resolution of
 // parked withdrawals — backend-proven eligibility, single-winner CAS.
-router.post('/withdrawals/:id/resolve-review', requireEffectivePermission('withdrawals.approve'), adminController.resolveManualReview);
+router.post('/withdrawals/:id/resolve-review', requireEffectivePermission('withdrawals.approve'), requireAdminProof(), adminController.resolveManualReview);
 
 // ─── CHAT INTERVENTION ───────────────────────────────────────────────────────
 router.post('/chat/inject', requireEffectivePermission('messages.inject'), adminController.sendAdminMessage);
 
 // ─── PROFIT OPERATIONS ───────────────────────────────────────────────────────
-router.post('/profits/liquidate', requireEffectivePermission('fees.manage'), adminController.liquidateProfits);
+router.post('/profits/liquidate', requireEffectivePermission('fees.manage'), requireAdminProof(), adminController.liquidateProfits);
 
 // ─── FEE PROFILES (Phase Q1) ─────────────────────────────────────────────────
 const feeProfileController = require('../controllers/adminFeeProfileController');
@@ -171,8 +172,8 @@ router.delete('/fee-profiles/:id',   requireEffectivePermission('fees.manage'), 
 // ─── GLOBAL SETTINGS & FINANCIAL PARAMETERS ──────────────────────────────────
 const adminSettingsController = require('../controllers/adminSettingsController');
 router.get('/settings',              requireEffectivePermission('platform.settings'), adminSettingsController.getSettings);
-router.put('/settings',              requireEffectivePermission('platform.settings'), adminSettingsController.updateSettings);
-router.post('/users/:id/risk-tier',  requireEffectivePermission('users.risk_tier'), adminSettingsController.setUserRiskTier);
+router.put('/settings',              requireEffectivePermission('platform.settings'), requireAdminProof(), adminSettingsController.updateSettings);
+router.post('/users/:id/risk-tier',  requireEffectivePermission('users.risk_tier'), requireAdminProof(), adminSettingsController.setUserRiskTier);
 
 // ─── EXPIRY WINDOWS (how long unpaid orders, stays and seats are kept) ───────
 // Platform values, or one business's override (businessProfileId). Bounds and
@@ -322,7 +323,7 @@ router.get('/trade-accounts/pending', requireEffectivePermission('trades.view'),
     }
 });
 
-router.post('/trade-accounts/:id/approve', requireEffectivePermission('trades.account_approve'), async (req, res) => {
+router.post('/trade-accounts/:id/approve', requireEffectivePermission('trades.account_approve'), requireAdminProof(), async (req, res) => {
     const prisma = req.app.get('prisma');
     const notificationService = req.app.get('notificationService');
     try {
@@ -404,12 +405,12 @@ router.post('/trade-accounts/:id/reject', requireEffectivePermission('trades.acc
 // a COMMITTED claim replays the exact stored response bytes. Non-economic
 // post-commit work (emitBalanceUpdate) runs AFTER the wire in a res-silent
 // phase, so a push failure can never release a committed credit.
-router.post('/users/:id/credit', requireEffectivePermission('fees.manage'), idempotency({ failurePolicy: 'RELEASE', releaseOn4xx: true }), adminController.creditUserBalance);
+router.post('/users/:id/credit', requireEffectivePermission('fees.manage'), requireAdminProof(), idempotency({ failurePolicy: 'RELEASE', releaseOn4xx: true }), adminController.creditUserBalance);
 
 // ─── AUTONOMOUS PAYOUTS (Phase Q8) ──────────────────────────────────────────
-router.post('/payouts/batch-process',   requireEffectivePermission('withdrawals.approve'), adminController.batchProcessPayouts);
+router.post('/payouts/batch-process',   requireEffectivePermission('withdrawals.approve'), requireAdminProof(), adminController.batchProcessPayouts);
 router.get('/payouts/settings',         requireEffectivePermission('withdrawals.review'), adminController.getPayoutSettings);
-router.put('/payouts/settings',         requireEffectivePermission('withdrawals.approve'), adminController.updatePayoutSettings);
+router.put('/payouts/settings',         requireEffectivePermission('withdrawals.approve'), requireAdminProof(), adminController.updatePayoutSettings);
 router.get('/payouts/needs-review',     requireEffectivePermission('withdrawals.review'), adminController.getNeedsManualReview);
 
 // ─── APP VERSION GATE (Phase Q15) ────────────────────────────────────────────
@@ -464,7 +465,7 @@ router.put('/version-gate', requireEffectivePermission('platform.settings'), asy
 });
 
 // Phase Q14: Dispute Resolution
-router.post('/disputes/:tradeId/resolve', requireEffectivePermission('disputes.resolve'), async (req, res) => {
+router.post('/disputes/:tradeId/resolve', requireEffectivePermission('disputes.resolve'), requireAdminProof(), async (req, res) => {
     const DisputeResolutionService = require('../services/disputeResolutionService');
     const prisma = req.app.get('prisma');
     const notificationService = req.app.get('notificationService');
@@ -576,7 +577,7 @@ router.get('/outside-refunds', requireEffectivePermission('disputes.view'), asyn
 });
 router.get('/escrow-disputes', requireEffectivePermission('disputes.view'), adminController.getEscrowDisputes);
 router.post('/escrow-disputes/:id/assign', requireEffectivePermission('disputes.resolve'), adminController.assignEscrowDispute);
-router.post('/escrow-disputes/:id/resolve', requireEffectivePermission('disputes.resolve'), adminController.resolveEscrowDispute);
+router.post('/escrow-disputes/:id/resolve', requireEffectivePermission('disputes.resolve'), requireAdminProof(), adminController.resolveEscrowDispute);
 
 // BUSINESS KYB REVIEW (2026-06-16)
 // protect + adminOnly are already applied globally via router.use at the top.
@@ -596,12 +597,12 @@ function reviewAccount(action) {
     };
 }
 router.get('/shop-accounts', requireEffectivePermission('users.kyc_approve'), reviewAccount('list'));
-router.post('/shop-accounts/:business/:revision/approve', requireEffectivePermission('users.kyc_approve'), reviewAccount('approve'));
+router.post('/shop-accounts/:business/:revision/approve', requireEffectivePermission('users.kyc_approve'), requireAdminProof(), reviewAccount('approve'));
 router.post('/shop-accounts/:business/:revision/revoke', requireEffectivePermission('users.kyc_reject'), reviewAccount('revoke'));
 
 router.get('/business-kyb',                            requireEffectivePermission('users.view'), businessKybCtrl.getKybQueue);
 router.post('/business-kyb/:documentId/review',        requireEffectivePermission('users.kyc_approve'), businessKybCtrl.reviewKybDocument);
-router.post('/business-kyb/:bizId/approve',            requireEffectivePermission('users.kyc_approve'), businessKybCtrl.approveBusinessKyb);
+router.post('/business-kyb/:bizId/approve',            requireEffectivePermission('users.kyc_approve'), requireAdminProof(), businessKybCtrl.approveBusinessKyb);
 router.post('/business-kyb/:bizId/reject',             requireEffectivePermission('users.kyc_reject'), businessKybCtrl.rejectBusinessKyb);
 
 // ─── BUSINESS MANAGEMENT (WS4, 2026-06-18) ───────────────────────────────────
@@ -613,17 +614,17 @@ const businessAdminCtrl = require('../controllers/businessAdminController');
 // holding users.view; without it they are left out and the answer carries
 // contactsHidden: true (businessAdminCtrl.ownerView).
 router.get('/businesses',                    requireEffectiveAdminRole(), businessAdminCtrl.getBusinesses);
-router.post('/businesses/:bizId/suspend',    requireEffectivePermission('business.manage'), businessAdminCtrl.suspendBusiness);
-router.post('/businesses/:bizId/unsuspend',  requireEffectivePermission('business.manage'), businessAdminCtrl.unsuspendBusiness);
+router.post('/businesses/:bizId/suspend',    requireEffectivePermission('business.manage'), requireAdminProof(), businessAdminCtrl.suspendBusiness);
+router.post('/businesses/:bizId/unsuspend',  requireEffectivePermission('business.manage'), requireAdminProof(), businessAdminCtrl.unsuspendBusiness);
 // Marketplace banner flag (services/marketplace/featuredBusiness): the same
 // back-office right as suspending a business, audit-logged.
 router.put('/businesses/:bizId/featured',    requireEffectivePermission('business.manage'), businessAdminCtrl.setBusinessFeatured);
 // Azaman's own testing businesses: the mark, the name, and making one.
-router.put('/businesses/:bizId/testing',     requireEffectivePermission('business.manage'), businessAdminCtrl.setBusinessTesting);
+router.put('/businesses/:bizId/testing',     requireEffectivePermission('business.manage'), requireAdminProof(), businessAdminCtrl.setBusinessTesting);
 router.patch('/businesses/:bizId/name',      requireEffectivePermission('business.manage'), businessAdminCtrl.renameTestingBusiness);
 router.get('/testing-businesses',            requireEffectivePermission('business.manage'), businessAdminCtrl.listTestingBusinesses);
 router.post('/testing-businesses',           requireEffectivePermission('business.manage'), businessAdminCtrl.createTestingBusiness);
-router.delete('/businesses/:bizId',          requireEffectivePermission('business.manage'), businessAdminCtrl.deleteBusiness);
+router.delete('/businesses/:bizId',          requireEffectivePermission('business.manage'), requireAdminProof(), businessAdminCtrl.deleteBusiness);
 router.delete('/ad-posts/:id',               requireEffectivePermission('business.manage'), businessAdminCtrl.deleteAdPost);
 
 // ─── GENERAL AUDIT LOG (append-only ledger of privileged actions) ────────────

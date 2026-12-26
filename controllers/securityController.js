@@ -10,6 +10,7 @@ const QRCode = require('qrcode');
 const { firstBackupCodes } = require('./backupCodesController');
 const { hashPhone, normalizeE164 } = require('../services/identity/phoneHash');
 const { currentHandle } = require('../services/sessionHandle');
+const { doorToKeep } = require('../services/signIn/door');
 const pushTokens = require('../services/pushTokens');
 const { claimVerifiedPhone } = require('../services/identity/phoneOwnership');
 
@@ -325,6 +326,7 @@ exports.changePassword = async (req, res) => {
                     expiresAt: refreshExpiresAt,
                     userAgent: req.headers['user-agent'] ?? null,
                     ipAddress: req.ip ?? null,
+                    ...(doorToKeep(req.user.door) ? { door: req.user.door } : {}),
                 },
             }),
         ]);
@@ -334,7 +336,7 @@ exports.changePassword = async (req, res) => {
         // the post-commit tokenVersion. signAccessToken throws if the
         // user object is missing tokenVersion (Phase K invariant).
         const { signAccessToken } = require('../services/authTokenService');
-        const accessToken = signAccessToken(updatedUser, { refreshTokenId: newRefreshTokenId });
+        const accessToken = signAccessToken(updatedUser, { refreshTokenId: newRefreshTokenId, door: req.user.door });
         const refreshToken = newRefreshTokenId;
         // This phone goes on with its new session; any other gets no more notices.
         await pushTokens.moveSession(prisma, userId, currentHandle(req), newRefreshTokenId);

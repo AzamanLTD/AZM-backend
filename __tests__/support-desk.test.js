@@ -32,7 +32,7 @@ const ROOT = path.join(__dirname, '..');
 const PERSON = { id: 7, username: 'esi', displayName: 'Esi', role: 'USER', tokenVersion: 0, banStatus: 'ACTIVE', isDeleted: false };
 const scoped = `Bearer ${signAccessToken(PERSON, { scope: SUPPORT_SCOPE })}`;
 const fromTheApp = `Bearer ${signAccessToken(PERSON)}`;
-const asAdmin = `Bearer ${signAccessToken({ ...PERSON, role: 'ADMIN' })}`;
+const asAdmin = `Bearer ${signAccessToken({ ...PERSON, role: 'ADMIN' }, { door: 'ADMIN' })}`;
 
 /** One account. `right`: holds the support right. `assigned`: a specialised admin role. */
 function prismaWith({ right = true, assigned = null, user = {} } = {}) {
@@ -148,6 +148,7 @@ test('every place that reads an access token is one that knows about scopes', ()
         'middleware/optionalAuth.js',
         'middleware/rateLimitMiddleware.js', // only counts requests
         'services/businessOS/kioskCapability.js', // takes its own scope only
+        'services/signIn/adminProof.js', // reads its own note, which signs nobody in
         'src/sockets/socketAuth.js',
         'src/sockets/wsBridge.js', // after socketAuth has admitted the connection
     ]);
@@ -203,6 +204,11 @@ describe('who reaches the desk', () => {
         ['FINANCE_ADMIN', 403], ['COMPLIANCE_ADMIN', 403], ['READ_ONLY_ADMIN', 403],
     ])('an admin whose role is %s gets %i', async (assigned, status) => {
         expect((await visit(prismaWith({ right: false, assigned, user: { role: 'ADMIN' } }), asAdmin)).status).toBe(status);
+    });
+
+    test('an admin signed in to the app is not at the desk', async () => {
+        const inApp = `Bearer ${signAccessToken({ ...PERSON, role: 'ADMIN' })}`;
+        expect((await visit(prismaWith({ right: true, assigned: 'SUPER_ADMIN', user: { role: 'ADMIN' } }), inApp)).status).toBe(403);
     });
 
     test('an admin role without it can be given the right like anyone', async () => {

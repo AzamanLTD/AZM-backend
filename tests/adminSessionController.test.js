@@ -74,6 +74,7 @@ describe('admin session controller', () => {
       refreshToken: 'new-refresh',
       refreshExpiresAt: new Date('2030-02-01T00:00:00.000Z'),
       user: { id: 1, username: 'admin', role: 'ADMIN' },
+      door: 'ADMIN',
     });
     const req = {
       app: { get: jest.fn().mockReturnValue(prisma) },

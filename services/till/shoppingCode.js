@@ -19,6 +19,7 @@
 const crypto = require('crypto');
 const { AttemptLimitStore } = require('../attemptLimitStore');
 const { isAdminUser } = require('../../middleware/adminAccess');
+const { adminDoorClosed } = require('../signIn/door');
 const { PosOrderError, tillOpenedByOwner } = require('../businessOS/posOrderService');
 
 const CODE_MS = 5 * 60 * 1000;
@@ -62,7 +63,7 @@ async function newShoppingCode(prisma, userId) {
  * offered it. Showing the code opens nothing: the till decides.
  */
 async function codesFor(prisma, user) {
-    if (await tillOpenedByOwner(prisma) || isAdminUser(user)) return true;
+    if (await tillOpenedByOwner(prisma) || isAdminUser(user) || adminDoorClosed(user)) return true;
     return await prisma.businessProfile.count({
         where: { isTesting: true, OR: [{ userId: user.id }, { employees: { some: { userId: user.id, status: 'ACTIVE' } } }] },
     }) > 0;

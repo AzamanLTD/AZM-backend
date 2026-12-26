@@ -23,6 +23,10 @@ jest.mock('firebase-admin/messaging', () => ({
     getMessaging: jest.fn(),
 }));
 
+// Its checker cannot be loaded by the test runner (an ES module inside).
+const mockCheckToken = jest.fn();
+jest.mock('firebase-admin/auth', () => ({ getAuth: () => ({ verifyIdToken: mockCheckToken }) }));
+
 // The service (and everything it requires inside jest.isolateModules) gets
 // this mocked logger — the SAME instance this file asserts on. A fresh
 // module registry under isolateModules would otherwise hand the service a
@@ -280,9 +284,55 @@ describe('ssoController uses the v14 modular auth API', () => {
         expect(src).not.toMatch(/admin\.auth\(\)/);
         expect(src).not.toMatch(/require\('firebase-admin'\);/);
         // …and the modular entry points are used instead.
-        expect(src).toMatch(/require\('firebase-admin\/app'\)/);
         expect(src).toMatch(/require\('firebase-admin\/auth'\)/);
-        expect(src).toMatch(/getApps\(\)\.length === 0/);
+        expect(src).toMatch(/if \(!initializeFirebase\(\)\)/);
         expect(src).toMatch(/getAuth\(\)\.verifyIdToken/);
+    });
+});
+
+describe('signing in with Google or Apple does not wait for a notice to be sent first', () => {
+    const answer = () => {
+        const res = { statusCode: 200, body: null };
+        res.status = (code) => { res.statusCode = code; return res; };
+        res.json = (body) => { res.body = body; return res; };
+        return res;
+    };
+
+    // Only the sign-in is loaded, as on a server that has just started.
+    async function signInOnAFreshServer(credential) {
+        const saved = [process.env.FIREBASE_SERVICE_ACCOUNT, process.env.FIREBASE_SERVICE_ACCOUNT_BASE64];
+        delete process.env.FIREBASE_SERVICE_ACCOUNT_BASE64;
+        if (credential) process.env.FIREBASE_SERVICE_ACCOUNT = credential; else delete process.env.FIREBASE_SERVICE_ACCOUNT;
+        // It asks for Firebase when somebody signs in, from this file's own modules.
+        scopes.push({ getApps });
+        expect(getApps()).toHaveLength(0);
+        const { ssoLogin } = require('../controllers/ssoController');
+        const res = answer();
+        try {
+            await ssoLogin({ app: { get: () => ({}) }, body: { idToken: 'not-a-token', provider: 'google' }, headers: {} }, res);
+        } finally {
+            [process.env.FIREBASE_SERVICE_ACCOUNT, process.env.FIREBASE_SERVICE_ACCOUNT_BASE64] = saved;
+            if (saved[0] === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT;
+            if (saved[1] === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT_BASE64;
+        }
+        return res;
+    }
+
+    test('the first request is checked: a false token is refused as false', async () => {
+        mockCheckToken.mockRejectedValue(new Error('Decoding failed'));
+        const res = await signInOnAFreshServer(JSON.stringify(FAKE_SERVICE_ACCOUNT));
+        expect(mockCheckToken).toHaveBeenCalledWith('not-a-token', true);
+        expect(res.statusCode).toBe(401);
+    });
+
+    test('with no credential it refuses, and never trusts the token', async () => {
+        const res = await signInOnAFreshServer(null);
+        expect(mockCheckToken).not.toHaveBeenCalled();
+        expect(res.statusCode).toBe(503);
+    });
+
+    test('the server starts it before the first request', () => {
+        const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+        expect(server).toMatch(/^require\('\.\/utils\/firebaseApp'\)\.initializeFirebase\(\);/m);
     });
 });

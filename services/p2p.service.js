@@ -272,7 +272,7 @@ const acceptPing = async (prisma, { tradeId, vendorId, topUpAmount }) => {
  *   intentional:     boolean   // true → apply strike
  * }} params
  */
-const markUnderpaid = async (prisma, { tradeId, callerUserId, paidAmountFiat, intentional }) => {
+const markUnderpaid = async (prisma, { tradeId, callerUserId, paidAmountFiat, intentional, asOrdinaryPerson = false }) => {
     if (paidAmountFiat < 0) throw new Error('paidAmountFiat cannot be negative.');
 
     // Pre-fetch trade + caller outside the transaction (read-only)
@@ -297,7 +297,7 @@ const markUnderpaid = async (prisma, { tradeId, callerUserId, paidAmountFiat, in
     if (!caller) throw new Error('Caller not found.');
 
     const isVendor = trade.vendorId === callerUserId;
-    const isAdmin  = caller.role === 'ADMIN';
+    const isAdmin  = caller.role === 'ADMIN' && !asOrdinaryPerson;
     if (!isVendor && !isAdmin) {
         throw new Error('Only the vendor or an admin can mark a trade as underpaid.');
     }

@@ -39,6 +39,7 @@ if (hasDb) {
 maybe('native-GHS payout in the operator review queue (real PostgreSQL)', () => {
     const express = require('express');
     const request = require('supertest');
+    const { asProved } = require('./helpers/adminProof');
     const jwt = require('jsonwebtoken');
     const { randomUUID } = require('crypto');
     const { PrismaClient, Prisma } = require('@prisma/client');
@@ -242,7 +243,7 @@ maybe('native-GHS payout in the operator review queue (real PostgreSQL)', () => 
         const app = buildApp({ capabilities: () => ({ canInitiateBankPayout: true, canValidateBankAccount: true, mode: 'sandbox' }), initiateBankTransfer: jest.fn() });
         const list = await request(app)
             .get('/api/admin/payouts/needs-review')
-            .set('Authorization', `Bearer ${tokenFor(admin)}`);
+            .set(asProved(tokenFor(admin)));
         expect(list.status).toBe(200);
         if (list.status === 200) {
             const row = (list.body.withdrawals || []).find((w) => w.id === mirror.id);
@@ -273,7 +274,7 @@ maybe('native-GHS payout in the operator review queue (real PostgreSQL)', () => 
         const app = buildApp({ capabilities: () => ({ canInitiateBankPayout: true, canValidateBankAccount: true, mode: 'sandbox' }), initiateBankTransfer: jest.fn() });
         const res = await request(app)
             .post(`/api/admin/withdrawals/${mirror.id}/resolve-review`)
-            .set('Authorization', `Bearer ${tokenFor(admin)}`)
+            .set(asProved(tokenFor(admin)))
             .send({ action: 'RESUME', reason: 'operator believes the account is fine now' });
 
         expect(res.status).toBe(409);
@@ -315,7 +316,7 @@ maybe('native-GHS payout in the operator review queue (real PostgreSQL)', () => 
         const app = buildApp({ capabilities: () => ({ canInitiateBankPayout: true, canValidateBankAccount: true, mode: 'sandbox' }), initiateBankTransfer: jest.fn() });
         const list = await request(app)
             .get('/api/admin/payouts/needs-review')
-            .set('Authorization', `Bearer ${tokenFor(admin)}`);
+            .set(asProved(tokenFor(admin)));
         expect(list.status).toBe(200);
         if (list.status === 200) {
             const row = (list.body.withdrawals || []).find((w) => w.id === mirror.id);
@@ -356,7 +357,7 @@ maybe('native-GHS payout in the operator review queue (real PostgreSQL)', () => 
         const app = buildApp({ capabilities: () => ({ canInitiateBankPayout: true, canValidateBankAccount: true, mode: 'sandbox' }), initiateBankTransfer: jest.fn() });
         const list = await request(app)
             .get('/api/admin/payouts/needs-review')
-            .set('Authorization', `Bearer ${tokenFor(admin)}`);
+            .set(asProved(tokenFor(admin)));
         expect(list.status).toBe(200);
 
         const row = (list.body.withdrawals || []).find((w) => w.id === mirror.id);
@@ -399,7 +400,7 @@ maybe('native-GHS payout in the operator review queue (real PostgreSQL)', () => 
         const app = buildApp({ capabilities: () => ({ canInitiateBankPayout: true, canValidateBankAccount: true, mode: 'sandbox' }), initiateBankTransfer: jest.fn() });
         const res = await request(app)
             .post(`/api/admin/withdrawals/${mirror.id}/resolve-review`)
-            .set('Authorization', `Bearer ${tokenFor(admin)}`)
+            .set(asProved(tokenFor(admin)))
             .send({ action: 'REJECT', reason: 'customer re-confirmed a different account' });
 
         expect(res.status).toBe(200);
@@ -424,7 +425,7 @@ maybe('native-GHS payout in the operator review queue (real PostgreSQL)', () => 
         // Refunded once: a second resolve is refused and moves nothing.
         const again = await request(app)
             .post(`/api/admin/withdrawals/${mirror.id}/resolve-review`)
-            .set('Authorization', `Bearer ${tokenFor(admin)}`)
+            .set(asProved(tokenFor(admin)))
             .send({ action: 'REJECT', reason: 'retry' });
         expect(again.status).toBeGreaterThanOrEqual(400);
         const after2 = await prisma.user.findUnique({ where: { id: user.id }, select: { nativeGhsBalance: true } });
@@ -469,7 +470,7 @@ maybe('native-GHS payout in the operator review queue (real PostgreSQL)', () => 
         const app = buildApp({ capabilities: () => ({ canInitiateBankPayout: true, canValidateBankAccount: true, mode: 'sandbox' }), initiateBankTransfer: jest.fn() });
         const list = await request(app)
             .get('/api/admin/payouts/needs-review')
-            .set('Authorization', `Bearer ${tokenFor(admin)}`);
+            .set(asProved(tokenFor(admin)));
         expect(list.status).toBe(200);
 
         // THE WHOLE RESPONSE, not just manualReview.reasons.

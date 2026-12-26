@@ -32,6 +32,7 @@ const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const request = require('supertest');
+const { asProved } = require('./helpers/adminProof');
 const jwt = require('jsonwebtoken');
 
 const ROUTES_DIR = path.join(__dirname, '..', 'routes');
@@ -107,11 +108,11 @@ describeOrSkip('r274 tranche 2 — remaining adminRoutes surface (real PostgreSQ
     };
 
     const get = (app, admin, url) =>
-        request(app).get(url).set('Authorization', `Bearer ${tokenFor(admin)}`);
+        request(app).get(url).set(asProved(tokenFor(admin)));
     const post = (app, admin, url, body) =>
-        request(app).post(url).set('Authorization', `Bearer ${tokenFor(admin)}`).send(body || {});
+        request(app).post(url).set(asProved(tokenFor(admin))).send(body || {});
     const put = (app, admin, url, body) =>
-        request(app).put(url).set('Authorization', `Bearer ${tokenFor(admin)}`).send(body || {});
+        request(app).put(url).set(asProved(tokenFor(admin))).send(body || {});
 
     const expectDenied = async (res) => {
         expect(res.status).toBe(403);
@@ -410,7 +411,7 @@ describeOrSkip('r274 tranche 2 — remaining adminRoutes surface (real PostgreSQ
 
             for (const claim of ['FINANCE_ADMIN', 'SUPER_ADMIN']) {
                 const res = await post(app, sup, `/api/admin/users/${target.id}/risk-tier`, { tier: 'LOW' })
-                    .set('Authorization', `Bearer ${tokenFor(sup, claim)}`);
+                    .set(asProved(tokenFor(sup, claim)));
                 expect(res.status).toBe(403);
             }
 

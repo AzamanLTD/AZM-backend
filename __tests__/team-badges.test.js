@@ -12,7 +12,7 @@
 
 jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
 jest.mock('../middleware/authMiddleware', () => ({
-    protect: (req, _res, next) => { req.user = { id: 1, username: 'ama' }; next(); },
+    protect: (req, _res, next) => { req.user = { id: 1, username: 'ama' }; require('./helpers/adminProof').proved(req); next(); },
     adminOnly: (_req, _res, next) => next(),
 }));
 

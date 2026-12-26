@@ -1,6 +1,8 @@
 const express = require('express');
 const { protect } = require('../middleware/authMiddleware');
 const { hasPermission, getStaffProfile, recordActivity } = require('../services/controlPlaneService');
+const { requireAdminProof } = require('../middleware/requireAdminProof');
+const { adminDoorClosed } = require('../services/signIn/door');
 
 const router = express.Router();
 router.use(protect);
@@ -25,7 +27,7 @@ function deny(res, permission) {
 }
 
 async function actorProfile(req, p) {
-  return getStaffProfile(p, Number(req.user.id));
+  return adminDoorClosed(req.user) ? null : getStaffProfile(p, Number(req.user.id));
 }
 
 async function isGlobalController(req, p) {
@@ -188,9 +190,9 @@ router.get('/presence', async (req, res) => {
   }
 });
 
-router.post('/staff/:id/suspend', async (req, res) => transitionStaffLifecycle(req, res, 'SUSPENDED', 'STAFF_SUSPENDED'));
-router.post('/staff/:id/activate', async (req, res) => transitionStaffLifecycle(req, res, 'ACTIVE', 'STAFF_ACTIVATED'));
-router.post('/staff/:id/deactivate', async (req, res) => transitionStaffLifecycle(req, res, 'INACTIVE', 'STAFF_DEACTIVATED'));
+router.post('/staff/:id/suspend', requireAdminProof(), async (req, res) => transitionStaffLifecycle(req, res, 'SUSPENDED', 'STAFF_SUSPENDED'));
+router.post('/staff/:id/activate', requireAdminProof(), async (req, res) => transitionStaffLifecycle(req, res, 'ACTIVE', 'STAFF_ACTIVATED'));
+router.post('/staff/:id/deactivate', requireAdminProof(), async (req, res) => transitionStaffLifecycle(req, res, 'INACTIVE', 'STAFF_DEACTIVATED'));
 
 router.get('/departments', async (req, res) => {
   if (!(await authorize(req, 'staff.view'))) return deny(res, 'staff.view');
@@ -367,7 +369,7 @@ router.get('/staff/:id', async (req, res) => {
   }
 });
 
-router.post('/staff', async (req, res) => {
+router.post('/staff', requireAdminProof(), async (req, res) => {
   if (!(await authorize(req, 'staff.manage'))) return deny(res, 'staff.manage');
   const { userId, authorityClass, adminType, employeeType, departmentId, supervisorId, isGlobalSuperAdmin = false } = req.body || {};
   const authority = String(authorityClass || '').toUpperCase();
@@ -430,7 +432,7 @@ router.post('/staff', async (req, res) => {
   }
 });
 
-router.patch('/staff/:id', async (req, res) => {
+router.patch('/staff/:id', requireAdminProof(), async (req, res) => {
   if (!(await authorize(req, 'staff.manage'))) return deny(res, 'staff.manage');
   const allowed = ['status', 'presence', 'departmentId', 'supervisorId', 'employeeType', 'adminType'];
   const body = req.body || {};
@@ -502,7 +504,7 @@ router.get('/permissions', async (req, res) => {
   return res.json({ success: true, permissions: rows });
 });
 
-router.put('/staff/:id/permissions', async (req, res) => {
+router.put('/staff/:id/permissions', requireAdminProof(), async (req, res) => {
   if (!(await authorize(req, 'staff.permissions.manage'))) return deny(res, 'staff.permissions.manage');
   const keys = Array.isArray(req.body?.permissions) ? [...new Set(req.body.permissions.map(String))] : [];
   try {

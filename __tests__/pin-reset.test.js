@@ -8,7 +8,7 @@ const mockEmail = { provider: 'resend', send: jest.fn(async () => ({ success: tr
 jest.mock('../services/emailService', () => mockEmail);
 const mockApps = [{}];
 jest.mock('firebase-admin/app', () => ({ getApps: () => mockApps }));
-jest.mock('../middleware/authMiddleware', () => ({ protect: (req, _res, next) => { req.user = { id: 1 }; next(); } }));
+jest.mock('../middleware/authMiddleware', () => ({ protect: (req, _res, next) => { req.user = { id: 1 }; next(); }, adminOnly: (_req, res) => res.sendStatus(403) }));
 
 const express = require('express');
 const request = require('supertest');

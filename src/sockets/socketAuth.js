@@ -13,6 +13,7 @@
 
 const jwt = require('jsonwebtoken');
 const logger = require('../config/logger');
+const { throughDoor } = require('../../services/signIn/door');
 
 function createSocketAuthMiddleware(JWT_SECRET, prisma) {
     // Passed in, and required: these checks were once skipped whenever the
@@ -75,7 +76,7 @@ function createSocketAuthMiddleware(JWT_SECRET, prisma) {
             return next(new Error('Authentication unavailable. Try again.'));
         }
 
-        socket.user = decoded;
+        socket.user = throughDoor(decoded);
         // Which device this is, for signing one out (services/sessionHandle.js).
         if (socket.data) socket.data.sid = decoded.sid ?? null;
         next();

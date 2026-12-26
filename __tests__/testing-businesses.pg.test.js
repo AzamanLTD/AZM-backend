@@ -18,6 +18,7 @@ describeDb('testing businesses (real PostgreSQL)', () => {
     const express = require('express');
     const request = require('supertest');
     const jwt = require('jsonwebtoken');
+    const { proofFor } = require('./helpers/adminProof');
 
     let prisma;
     let app;
@@ -30,6 +31,7 @@ describeDb('testing businesses (real PostgreSQL)', () => {
 
     const as = (user, method, url, { body, scope } = {}) => {
         const call = request(app)[method](url).set('Authorization', `Bearer ${jwt.sign({ id: user.id, role: user.role, tokenVersion: 0 }, process.env.JWT_SECRET)}`);
+        if (user.role === 'ADMIN') call.set(proofFor(user));
         if (scope) call.set('x-admin-business-id', scope);
         return body === undefined ? call : call.send(body);
     };

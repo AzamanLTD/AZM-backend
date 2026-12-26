@@ -49,7 +49,10 @@ PostgreSQL catalogs and returns UNKNOWN when it cannot.
 - `GET /healthz` — liveness. No dependencies. 200 while the process runs.
 - `GET /readyz` — readiness. 200 only when the database answers; Redis is
   reported and gates readiness only when `REDIS_REQUIRED=1`.
-- `GET /health` — legacy aggregate (version gate, stats). Kept for clients.
+- `GET /health` — public: the database answers, and the oldest welcome app
+  version (`versionGate`, read by the app before sign-in). Nothing else.
+- `GET /api/admin/system-health/details` — administrators with `system.view`:
+  workers, scheduler mode, counts and what the last release did.
 
 ## Reproducible test stack
 

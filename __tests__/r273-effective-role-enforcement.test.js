@@ -37,6 +37,7 @@ const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const request = require('supertest');
+const { asProved } = require('./helpers/adminProof');
 const jwt = require('jsonwebtoken');
 
 const ROUTES_DIR = path.join(__dirname, '..', 'routes');
@@ -179,7 +180,7 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
 
             const res = await request(app)
                 .post(`/api/admin/users/${target.id}/credit`)
-                .set('Authorization', `Bearer ${forged}`)
+                .set(asProved(forged))
                 .set('Idempotency-Key', 'r273-forge-1')
                 .send({ amount: '1000', reason: 'forged claim' });
 
@@ -208,7 +209,7 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
 
             const res = await request(app)
                 .post(`/api/admin/users/${target.id}/credit`)
-                .set('Authorization', `Bearer ${token}`)
+                .set(asProved(token))
                 .set('Idempotency-Key', 'r273-demoted-1')
                 .send({ amount: '10', reason: 'lingering assignment' });
 
@@ -227,7 +228,7 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
             // still deny: the DB says READ_ONLY_ADMIN.
             const realistic = await request(app)
                 .post(`/api/admin/users/${target.id}/credit`)
-                .set('Authorization', `Bearer ${tokenFor(readOnly, 'ADMIN')}`)
+                .set(asProved(tokenFor(readOnly, 'ADMIN')))
                 .set('Idempotency-Key', 'r273-ro-realistic-1')
                 .send({ amount: '500', reason: 'claim ok, DB says no' });
             expect(realistic.status).toBe(403);
@@ -238,7 +239,7 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
             for (const claim of ['FINANCE_ADMIN', 'SUPER_ADMIN']) {
                 const res = await request(app)
                     .post(`/api/admin/users/${target.id}/credit`)
-                    .set('Authorization', `Bearer ${tokenFor(readOnly, claim)}`)
+                    .set(asProved(tokenFor(readOnly, claim)))
                     .set('Idempotency-Key', `r273-ro-${claim}`)
                     .send({ amount: '500', reason: 'claim says FINANCE' });
                 expect(res.status).toBe(403);
@@ -288,7 +289,7 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
 
             const res = await request(app)
                 .post(`/api/admin/users/${target.id}/credit`)
-                .set('Authorization', `Bearer ${tokenFor(fin, 'ADMIN')}`)
+                .set(asProved(tokenFor(fin, 'ADMIN')))
                 .set('Idempotency-Key', 'r273-fin-credit-1')
                 .send({ amount: '50', reason: 'finance credit' });
 
@@ -307,7 +308,7 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
 
             const res = await request(app)
                 .post(`/api/admin/withdrawals/${withdrawal.id}/reject`)
-                .set('Authorization', `Bearer ${tokenFor(fin, 'ADMIN')}`)
+                .set(asProved(tokenFor(fin, 'ADMIN')))
                 .send({ reason: 'r273 matrix' });
 
             expect(res.status).toBe(200);
@@ -319,13 +320,13 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
             const app = buildApp();
             const victim = await mkUser({ kycStatus: 'PENDING' });
             const fin = await mkAssignedAdmin('FINANCE_ADMIN');
-            const tok = `Bearer ${tokenFor(fin, 'ADMIN')}`;
+            const tok = asProved(tokenFor(fin, 'ADMIN'));
 
-            const ban = await request(app).post(`/api/admin/users/${victim.id}/ban`).set('Authorization', tok).send({ action: 'BAN_24H' });
+            const ban = await request(app).post(`/api/admin/users/${victim.id}/ban`).set(tok).send({ action: 'BAN_24H' });
             expect(ban.status).toBe(403);
-            const kyc = await request(app).post('/api/admin/kyc/approve').set('Authorization', tok).send({ userId: victim.id });
+            const kyc = await request(app).post('/api/admin/kyc/approve').set(tok).send({ userId: victim.id });
             expect(kyc.status).toBe(403);
-            const role = await request(app).post(`/api/admin/users/${victim.id}/role`).set('Authorization', tok).send({ role: 'VENDOR' });
+            const role = await request(app).post(`/api/admin/users/${victim.id}/role`).set(tok).send({ role: 'VENDOR' });
             expect(role.status).toBe(403);
 
             const after = await prisma.user.findUnique({ where: { id: victim.id } });
@@ -340,12 +341,12 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
             const app = buildApp();
             const member = await mkUser({ kycStatus: 'PENDING' });
             const support = await mkAssignedAdmin('SUPPORT_ADMIN');
-            const tok = `Bearer ${tokenFor(support, 'ADMIN')}`;
+            const tok = asProved(tokenFor(support, 'ADMIN'));
 
-            const kyc = await request(app).post('/api/admin/kyc/approve').set('Authorization', tok).send({ userId: member.id });
+            const kyc = await request(app).post('/api/admin/kyc/approve').set(tok).send({ userId: member.id });
             expect(kyc.status).toBe(200);
 
-            const ban = await request(app).post(`/api/admin/users/${member.id}/ban`).set('Authorization', tok).send({ action: 'BAN_24H' });
+            const ban = await request(app).post(`/api/admin/users/${member.id}/ban`).set(tok).send({ action: 'BAN_24H' });
             expect(ban.status).toBe(200);
             const after = await prisma.user.findUnique({ where: { id: member.id } });
             expect(after.banStatus).toBe('BANNED_24H');
@@ -358,11 +359,11 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
                 data: { userId: member.id, amount: 25, status: 'PENDING', payoutMethod: 'MTN_MOMO', destination: '0241234567', network: 'MTN' },
             });
             const support = await mkAssignedAdmin('SUPPORT_ADMIN');
-            const tok = `Bearer ${tokenFor(support, 'ADMIN')}`;
+            const tok = asProved(tokenFor(support, 'ADMIN'));
 
             const credit = await request(app)
                 .post(`/api/admin/users/${member.id}/credit`)
-                .set('Authorization', tok)
+                .set(tok)
                 .set('Idempotency-Key', 'r273-sup-credit-1')
                 .send({ amount: '999', reason: 'should fail' });
             expect(credit.status).toBe(403);
@@ -370,7 +371,7 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
 
             const reject = await request(app)
                 .post(`/api/admin/withdrawals/${withdrawal.id}/reject`)
-                .set('Authorization', tok)
+                .set(tok)
                 .send({ reason: 'should fail' });
             expect(reject.status).toBe(403);
             expect((await prisma.withdrawal.findUnique({ where: { id: withdrawal.id } })).status).toBe('PENDING');
@@ -382,20 +383,20 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
             const app = buildApp();
             const member = await mkUser({ availableBalance: 100, kycStatus: 'PENDING' });
             const compliance = await mkAssignedAdmin('COMPLIANCE_ADMIN');
-            const tok = `Bearer ${tokenFor(compliance, 'ADMIN')}`;
+            const tok = asProved(tokenFor(compliance, 'ADMIN'));
 
-            const kyc = await request(app).post('/api/admin/kyc/reject').set('Authorization', tok).send({ userId: member.id, reason: 'blurry id' });
+            const kyc = await request(app).post('/api/admin/kyc/reject').set(tok).send({ userId: member.id, reason: 'blurry id' });
             expect(kyc.status).toBe(200);
 
             const credit = await request(app)
                 .post(`/api/admin/users/${member.id}/credit`)
-                .set('Authorization', tok)
+                .set(tok)
                 .set('Idempotency-Key', 'r273-comp-credit-1')
                 .send({ amount: '10', reason: 'should fail' });
             expect(credit.status).toBe(403);
             expect((await prisma.user.findUnique({ where: { id: member.id } })).availableBalance.toString()).toBe('100');
 
-            const role = await request(app).post(`/api/admin/users/${member.id}/role`).set('Authorization', tok).send({ role: 'ADMIN' });
+            const role = await request(app).post(`/api/admin/users/${member.id}/role`).set(tok).send({ role: 'ADMIN' });
             expect(role.status).toBe(403);
             expect((await prisma.user.findUnique({ where: { id: member.id } })).role).toBe('USER');
         });
@@ -409,25 +410,25 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
                 data: { userId: member.id, amount: 25, status: 'PENDING', payoutMethod: 'MTN_MOMO', destination: '0241234567', network: 'MTN' },
             });
             const ro = await mkAssignedAdmin('READ_ONLY_ADMIN');
-            const tok = `Bearer ${tokenFor(ro, 'ADMIN')}`;
+            const tok = asProved(tokenFor(ro, 'ADMIN'));
 
             const credit = await request(app)
                 .post(`/api/admin/users/${member.id}/credit`)
-                .set('Authorization', tok)
+                .set(tok)
                 .set('Idempotency-Key', 'r273-ro-credit-1')
                 .send({ amount: '10', reason: 'read-only must not move money' });
             expect(credit.status).toBe(403);
 
-            const reject = await request(app).post(`/api/admin/withdrawals/${withdrawal.id}/reject`).set('Authorization', tok).send({ reason: 'r273 matrix' });
+            const reject = await request(app).post(`/api/admin/withdrawals/${withdrawal.id}/reject`).set(tok).send({ reason: 'r273 matrix' });
             expect(reject.status).toBe(403);
 
-            const ban = await request(app).post(`/api/admin/users/${member.id}/ban`).set('Authorization', tok).send({ action: 'BAN_24H' });
+            const ban = await request(app).post(`/api/admin/users/${member.id}/ban`).set(tok).send({ action: 'BAN_24H' });
             expect(ban.status).toBe(403);
 
-            const kyc = await request(app).post('/api/admin/kyc/approve').set('Authorization', tok).send({ userId: member.id });
+            const kyc = await request(app).post('/api/admin/kyc/approve').set(tok).send({ userId: member.id });
             expect(kyc.status).toBe(403);
 
-            const role = await request(app).post(`/api/admin/users/${member.id}/role`).set('Authorization', tok).send({ role: 'ADMIN' });
+            const role = await request(app).post(`/api/admin/users/${member.id}/role`).set(tok).send({ role: 'ADMIN' });
             expect(role.status).toBe(403);
 
             const after = await prisma.user.findUnique({ where: { id: member.id } });
@@ -447,7 +448,7 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
 
             const res = await request(app)
                 .post(`/api/admin/users/${member.id}/role`)
-                .set('Authorization', `Bearer ${tokenFor(superAdmin, 'ADMIN')}`)
+                .set(asProved(tokenFor(superAdmin, 'ADMIN')))
                 .send({ role: 'VENDOR' });
             expect(res.status).toBe(200);
             expect((await prisma.user.findUnique({ where: { id: member.id } })).role).toBe('VENDOR');
@@ -457,17 +458,17 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
             const app = buildApp();
             const member = await mkUser({ availableBalance: 100 });
             const legacyAdmin = await mkUser({ role: 'ADMIN' }); // no AdminRoleAssignment row
-            const tok = `Bearer ${tokenFor(legacyAdmin, 'ADMIN')}`;
+            const tok = asProved(tokenFor(legacyAdmin, 'ADMIN'));
 
             const credit = await request(app)
                 .post(`/api/admin/users/${member.id}/credit`)
-                .set('Authorization', tok)
+                .set(tok)
                 .set('Idempotency-Key', 'r273-legacy-credit-1')
                 .send({ amount: '10', reason: 'legacy admin' });
             expect(credit.status).toBe(200);
             expect(Number((await prisma.user.findUnique({ where: { id: member.id } })).availableBalance)).toBeCloseTo(110, 8);
 
-            const role = await request(app).post(`/api/admin/users/${member.id}/role`).set('Authorization', tok).send({ role: 'VENDOR' });
+            const role = await request(app).post(`/api/admin/users/${member.id}/role`).set(tok).send({ role: 'VENDOR' });
             expect(role.status).toBe(200);
         });
     });
@@ -553,7 +554,7 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
             // before: finance can credit
             const before = await request(app)
                 .post(`/api/admin/users/${member.id}/credit`)
-                .set('Authorization', `Bearer ${tokenFor(fin, 'ADMIN')}`)
+                .set(asProved(tokenFor(fin, 'ADMIN')))
                 .set('Idempotency-Key', 'r273-reassign-1')
                 .send({ amount: '10', reason: 'before reassignment' });
             expect(before.status).toBe(200);
@@ -568,7 +569,7 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
             // the pre-reassignment token dies at the token-version gate
             const stale = await request(app)
                 .post(`/api/admin/users/${member.id}/credit`)
-                .set('Authorization', `Bearer ${tokenFor(fin, 'ADMIN', 0)}`)
+                .set(asProved(tokenFor(fin, 'ADMIN', 0)))
                 .set('Idempotency-Key', 'r273-reassign-2')
                 .send({ amount: '10', reason: 'stale token' });
             expect(stale.status).toBe(401);
@@ -577,7 +578,7 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
             // a FRESH token gets exactly READ_ONLY behavior
             const fresh = await request(app)
                 .post(`/api/admin/users/${member.id}/credit`)
-                .set('Authorization', `Bearer ${tokenFor(fin, 'ADMIN', 1)}`)
+                .set(asProved(tokenFor(fin, 'ADMIN', 1)))
                 .set('Idempotency-Key', 'r273-reassign-3')
                 .send({ amount: '10', reason: 'fresh token, read-only' });
             expect(fresh.status).toBe(403);
@@ -598,7 +599,7 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
 
             const res = await request(app)
                 .post(`/api/admin/users/${member.id}/credit`)
-                .set('Authorization', `Bearer ${tokenFor(fin, 'ADMIN', 1)}`)
+                .set(asProved(tokenFor(fin, 'ADMIN', 1)))
                 .set('Idempotency-Key', 'r273-deprov-1')
                 .send({ amount: '10', reason: 'deprovisioned' });
             expect(res.status).toBe(403);

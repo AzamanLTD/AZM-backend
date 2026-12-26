@@ -18,7 +18,7 @@ const request = require('supertest');
 const express = require('express');
 
 jest.mock('../middleware/authMiddleware', () => ({
-    protect: (req, _res, next) => { req.user = global.__TB_USER__; next(); },
+    protect: (req, _res, next) => { req.user = global.__TB_USER__; if (req.user) require('./helpers/adminProof').proved(req); next(); },
     adminOnly: (_req, _res, next) => next(),
 }));
 jest.mock('../middleware/banGuardMiddleware', () => {

@@ -9,12 +9,12 @@ const adminSessionController = require('../controllers/adminSessionController');
 const passwordResetController = require('../controllers/passwordResetController');
 const pinResetController = require('../controllers/pinResetController');
 const pinSignInController = require('../controllers/pinSignInController');
-const { passwordResetLimiter, pinSignInLimiter } = require('../middleware/rateLimitMiddleware');
+const { passwordResetLimiter, pinSignInLimiter, currentPasswordLimiter } = require('../middleware/rateLimitMiddleware');
 const authMiddleware = require('../middleware/authMiddleware.js');
 const { validate } = require('../middleware/validate');
 const { registerSchema, loginSchema } = require('../services/validation/authSchemas');
 
-const protect = authMiddleware.protect;
+const { protect, adminOnly } = authMiddleware;
 
 router.post('/register', validate(registerSchema, 'authList'), authController.register);
 router.post('/login', validate(loginSchema, 'authList'), authController.login);
@@ -55,6 +55,8 @@ router.post('/admin-session/login', validate(loginSchema, 'authList'), adminSess
 router.post('/admin-session/sso', adminSessionController.sso);
 router.post('/admin-session', adminSessionController.bootstrap);
 router.post('/admin-session/logout', adminSessionController.logout);
+// "Is it really you?" before the gravest acts (middleware/requireAdminProof).
+router.post('/admin-session/proof', protect, adminOnly, currentPasswordLimiter, adminSessionController.proof);
 
 router.get('/settings/rates', authController.getPublicRates);
 
