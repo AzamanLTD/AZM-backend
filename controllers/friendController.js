@@ -857,7 +857,7 @@ exports.getFriends = async (req, res) => {
                         isVerifiedVendor
                     },
                     latestMessage: latest ? {
-                        content: latest.messageType === 'TEXT'
+                        content: ['TEXT', 'SYSTEM'].includes(latest.messageType)
                             ? latest.content
                             : `[${latest.messageType.replace(/_/g, ' ')}]`,
                         createdAt: latest.createdAt,

@@ -110,7 +110,7 @@ run('the disappearing timer (real PostgreSQL)', () => {
         const read = (await as(kofi, 'get', `/friends/chat/${f.id}/messages`)).body;
         expect(read.disappearAfterSeconds).toBe(86400);
         const lines = read.messages.filter((m) => m.messageType === 'SYSTEM');
-        expect(lines.map((m) => [m.content, m.expiresAt])).toEqual([['Ama set new messages to disappear after 24 hours.', null]]);
+        expect(lines.map((m) => [m.content, m.expiresAt])).toEqual([['Ama set new messages to disappear after 24 hours', null]]);
         // A line in the chat is not something unread.
         expect(await db.directMessage.count({ where: { friendshipId: f.id, receiverId: kofi.id, isRead: false } })).toBe(0);
 
@@ -136,6 +136,6 @@ run('the disappearing timer (real PostgreSQL)', () => {
             expect((await as(kofi, 'get', `/group-chats/${g.id}/${list}`)).body.disappearAfterSeconds).toBe(3600);
         }
         const line = await db.groupMessage.findFirst({ where: { groupId: g.id, type: 'SYSTEM' } });
-        expect(line).toMatchObject({ senderId: null, expiresAt: null, content: 'Ama set new messages to disappear after 1 hour.' });
+        expect(line).toMatchObject({ senderId: null, expiresAt: null, content: 'Ama set new messages to disappear after 1 hour' });
     });
 });

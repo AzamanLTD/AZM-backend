@@ -62,8 +62,8 @@ const groupExpiry = async (prisma, groupId, asked) =>
     expiryOf({ disappearAfterSeconds: await timerOfGroup(prisma, groupId) }, asked);
 
 const said = (name, seconds) => (seconds
-    ? `${name} set new messages to disappear after ${CHOICES.find((c) => c.seconds === seconds).label}.`
-    : `${name} turned off disappearing messages.`);
+    ? `${name} set new messages to disappear after ${CHOICES.find((c) => c.seconds === seconds).label}`
+    : `${name} turned off disappearing messages`);
 
 const nameOf = async (prisma, userId) =>
     personName(await prisma.user.findUnique({ where: { id: userId }, select: { username: true, displayName: true } }), 'Somebody');
@@ -89,7 +89,7 @@ async function setFriendTimer({ prisma, io }, { friendshipId, userId, seconds })
         prisma.directMessage.create({
             data: {
                 friendshipId, senderId: userId, receiverId, content, messageType: 'SYSTEM',
-                metadata: { chatTimer: { seconds, byId: userId } },
+                metadata: { kind: 'CHAT_TIMER', actorId: userId, seconds },
                 isRead: true, // a line in the chat, not something unread
             },
             include: WITH_SENDER,
@@ -115,7 +115,7 @@ async function setGroupTimer({ prisma, io }, { groupId, userId, seconds }) {
     const [, message] = await prisma.$transaction([
         prisma.groupChat.update({ where: { id: groupId }, data: { disappearAfterSeconds: seconds } }),
         prisma.groupMessage.create({
-            data: { groupId, senderId: null, type: 'SYSTEM', content, metadata: { chatTimer: { seconds, byId: userId } } },
+            data: { groupId, senderId: null, type: 'SYSTEM', content, metadata: { kind: 'CHAT_TIMER', actorId: userId, seconds } },
         }),
     ]);
     io?.to(`group_${groupId}`).emit('chat_timer_changed', { context: 'group', contextId: groupId, seconds, byId: userId });
