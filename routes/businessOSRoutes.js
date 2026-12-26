@@ -4809,7 +4809,7 @@ router.post('/marketing/broadcast', requirePermission(['marketing.publish', 'fol
         if (err && err.statusCode) return res.status(err.statusCode).json({ message: err.message });
         throw err;
     }
-    res.json({ ok: true, sentTo: notices.length });
+    res.json({ ok: true, sentTo: notices.sentTo });
     const notifier = req.app.get('notificationService');
     if (notifier) await shopNews.announceNews(notifier, notices);
 }));
@@ -4818,11 +4818,12 @@ router.post('/marketing/broadcast', requirePermission(['marketing.publish', 'fol
 router.get('/marketing/followers', requirePermission(['marketing.view', 'followers.broadcast']), wrap(async (req, res) => {
     const svc = getServices(req); // r34 fix — handler used svc without declaring it (ReferenceError on every call)
     const bpId = req.businessProfileId;
-    const [total, recent] = await Promise.all([
+    const [total, wantNews, recent] = await Promise.all([
         svc.prisma.businessFollower.count({ where: { businessProfileId: bpId } }),
+        svc.prisma.businessFollower.count({ where: { businessProfileId: bpId, newsOff: false } }),
         svc.prisma.businessFollower.count({ where: { businessProfileId: bpId, createdAt: { gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) } } }),
     ]);
-    res.json({ data: { total, newThisMonth: recent } });
+    res.json({ data: { total, wantNews, newThisMonth: recent } });
 }));
 
 // ── Analytics: customer + operational ─────────────────────────────────────────

@@ -79,9 +79,30 @@ run('news of a shop (PostgreSQL)', () => {
         const history = (await w.get(owner, '/marketing/broadcast/history')).body;
         expect(history.total).toBe(3);
         expect(history.broadcasts[0]).toMatchObject({ title: null, message: 'news 3', recipientCount: 2 });
+        expect(history).toMatchObject({ perWeek: 3, leftThisWeek: 0 });
+        const first = history.broadcasts[2].sentAt;
+        expect(Date.parse(history.nextAt) - Date.parse(first)).toBe(7 * 86400000);
         // The next week it may again.
         await w.db.auditLog.updateMany({ where: { action: 'FOLLOWERS_BROADCAST', targetId: biz.id }, data: { createdAt: new Date(Date.now() - 8 * 86400000) } });
         expect((await send({ message: 'news 5' })).status).toBe(200);
+    });
+
+    test('the same words twice in a row go out once', async () => {
+        const both = await Promise.all([send({ message: 'Open till ten' }), send({ message: 'Open till ten' })]);
+        expect(both.map((r) => [r.status, r.body.sentTo])).toEqual([[200, 2], [200, 2]]);
+        expect(await noticesOf(ama)).toHaveLength(1);
+        expect((await w.get(owner, '/marketing/broadcast/history')).body).toMatchObject({ total: 1, leftThisWeek: 2, nextAt: null });
+        expect((await send({ title: 'Tonight', message: 'Open till ten' })).body.sentTo).toBe(2);
+        expect(await noticesOf(ama)).toHaveLength(2);
+        // A day later the same words are new again.
+        await w.db.auditLog.updateMany({ where: { action: 'FOLLOWERS_BROADCAST', targetId: biz.id }, data: { createdAt: new Date(Date.now() - 86400000) } });
+        expect((await send({ message: 'Open till ten' })).status).toBe(200);
+        expect(await noticesOf(ama)).toHaveLength(3);
+    });
+
+    test('the shop knows how many want its news', async () => {
+        await w.put(ama, `/api/follows/${biz.id}/news`, { wanted: false });
+        expect((await w.get(owner, '/marketing/followers')).body.data).toEqual({ total: 2, wantNews: 1, newThisMonth: 2 });
     });
 
     test('a suspended or paused store does not send, nor somebody without the right', async () => {

@@ -21,12 +21,20 @@ const PER_WEEK = 3;
 const TITLE_MAX = 120;
 const MESSAGE_MAX = 1000;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const SAME_MS = 10 * 60 * 1000;
 const PUSH_BODY_MAX = 240;
 const AT_ONCE = 20;
 const ROWS_AT_ONCE = 1000;
 
 const recordsOf = (businessProfileId) => ({ action: ACTION, targetType: 'BUSINESS', targetId: String(businessProfileId) });
 const refusal = (status, message) => Object.assign(new Error(message), { statusCode: status });
+
+/** The news of the last seven days, the oldest first. */
+const sentThisWeek = (client, businessProfileId, now) => client.auditLog.findMany({
+    where: { ...recordsOf(businessProfileId), createdAt: { gte: new Date(now.getTime() - WEEK_MS) } },
+    orderBy: { createdAt: 'asc' },
+    select: { createdAt: true, metadata: true },
+});
 
 /** The message as it will go out, or a refusal. */
 function readNews(body) {
@@ -51,8 +59,8 @@ async function readersOf(tx, business) {
 }
 
 /**
- * Writes the news. Resolves the notices that were stored; `announceNews` tells
- * people about them afterwards.
+ * Writes the news. Resolves the notices that were stored, with `sentTo`, how
+ * many people have it; `announceNews` tells them afterwards.
  */
 async function storeNews(prisma, { businessProfileId, body, actor, ipAddress, now = new Date() }) {
     const { message, title } = readNews(body);
@@ -64,8 +72,12 @@ async function storeNews(prisma, { businessProfileId, body, actor, ipAddress, no
         });
         if (!business || business.isSuspended) throw refusal(409, 'This business cannot send news now.');
         if (business.isPausedByOwner) throw refusal(409, 'Your store is paused. Open it before you send news.');
-        const recent = await tx.auditLog.count({ where: { ...recordsOf(businessProfileId), createdAt: { gte: new Date(now.getTime() - WEEK_MS) } } });
-        if (recent >= PER_WEEK) throw refusal(429, `Broadcast limit reached (${PER_WEEK} per week). Try again later.`);
+        const sent = await sentThisWeek(tx, businessProfileId, now);
+        // A lost answer or a second tap sends the same words again: they are out already.
+        const same = sent.find((row) => now.getTime() - row.createdAt.getTime() < SAME_MS
+            && row.metadata?.message === message && (row.metadata?.title ?? null) === title);
+        if (same) return Object.assign([], { sentTo: same.metadata?.recipientCount || 0 });
+        if (sent.length >= PER_WEEK) throw refusal(429, `Broadcast limit reached (${PER_WEEK} per week). Try again later.`);
 
         const readers = await readersOf(tx, business);
         await audit(tx, {
@@ -90,7 +102,7 @@ async function storeNews(prisma, { businessProfileId, body, actor, ipAddress, no
                 })),
             }));
         }
-        return notices;
+        return Object.assign(notices, { sentTo: notices.length });
     }, { timeout: 30000 });
 }
 
@@ -104,14 +116,16 @@ async function announceNews(notifier, notices) {
 }
 
 /** What was sent, newest first. */
-async function newsHistory(prisma, { businessProfileId, page, limit }) {
+async function newsHistory(prisma, { businessProfileId, page, limit, now = new Date() }) {
     const take = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 100);
     const at = Math.max(parseInt(page, 10) || 1, 1);
     const where = recordsOf(businessProfileId);
-    const [rows, total] = await Promise.all([
+    const [rows, total, week] = await Promise.all([
         prisma.auditLog.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (at - 1) * take, take, select: { id: true, metadata: true, createdAt: true } }),
         prisma.auditLog.count({ where }),
+        sentThisWeek(prisma, businessProfileId, now),
     ]);
+    const left = Math.max(PER_WEEK - week.length, 0);
     return {
         broadcasts: rows.map((row) => ({
             id: row.id,
@@ -123,6 +137,10 @@ async function newsHistory(prisma, { businessProfileId, page, limit }) {
         total,
         page: at,
         totalPages: Math.ceil(total / take),
+        perWeek: PER_WEEK,
+        leftThisWeek: left,
+        // When none is left: the moment the oldest of this week stops counting.
+        nextAt: left ? null : new Date(week[week.length - PER_WEEK].createdAt.getTime() + WEEK_MS),
     };
 }
 

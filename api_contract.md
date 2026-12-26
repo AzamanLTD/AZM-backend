@@ -2083,6 +2083,14 @@ stored notice (kind `news`) with a push, `data.type` `STORE_NEWS` and
 - `GET /follows/check/:businessProfileId` also returns `news`: `true`, `false`,
   or `null` for somebody who does not follow.
 
+The shop's side is under `/api/business-os/marketing`:
+
+- `POST /broadcast` with `{ message, title? }` answers `{ ok, sentTo }`. The same
+  words again within ten minutes go out once and get the same answer.
+- `GET /broadcast/history` answers `{ broadcasts, total, page, totalPages, perWeek,
+  leftThisWeek, nextAt }`. `nextAt` is when the next one may go, or `null`.
+- `GET /followers` answers `{ data: { total, wantNews, newThisMonth } }`.
+
 ---
 
 ## Business profile — `/business` (registration & offered categories)
