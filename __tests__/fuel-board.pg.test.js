@@ -59,6 +59,16 @@ run('the fuel board (PostgreSQL)', () => {
         expect(await w.db.auditLog.count({ where: { action: 'FUEL_BOARD_CHANGED', targetId: one.id, actorId: owner.id } })).toBe(3);
     });
 
+    test('a price alone changes the price and says nothing about stock', async () => {
+        const early = await say(one, 'PETROL', { priceGhs: '15' });
+        expect([early.status, early.body.code]).toEqual([400, 'AVAILABLE_REQUIRED']);
+        await say(one, 'PETROL', { isAvailable: true });
+        await older(one, 13);
+        const res = await say(one, 'PETROL', { priceGhs: '15' });
+        expect(res.body.station.board[0]).toMatchObject({ state: 'NOT_CONFIRMED', priceGhs: '15.00' });
+        expect((await say(one, 'PETROL', { priceGhs: null })).body.station.board[0]).toMatchObject({ state: 'NOT_CONFIRMED', priceGhs: null });
+    });
+
     test('an old word is not repeated as if it were true', async () => {
         await say(one, 'PETROL', { isAvailable: true, priceGhs: 15.5 });
         await say(one, 'DIESEL', { isAvailable: false });
@@ -88,7 +98,7 @@ run('the fuel board (PostgreSQL)', () => {
     });
 
     test.each([
-        ['no word on whether there is any', 'PETROL', { priceGhs: '15' }, 'AVAILABLE_REQUIRED'],
+        ['no word on whether there is any', 'PETROL', {}, 'AVAILABLE_REQUIRED'],
         ['a word that is no yes or no', 'PETROL', { isAvailable: 'yes' }, 'AVAILABLE_REQUIRED'],
         ['an unknown fuel', 'WATER', { isAvailable: true }, 'GRADE_UNKNOWN'],
         ['a price of nothing', 'PETROL', { isAvailable: true, priceGhs: 0 }, 'PRICE_INVALID'],
@@ -146,7 +156,8 @@ run('the fuel board (PostgreSQL)', () => {
         const person = await w.staff(biz, []);
         const role = await w.db.businessRole.create({ data: { businessProfileId: biz.id, key: 'pump', label: 'Pump', permissions: ['fuel.board.manage'] } });
         await w.db.employeeRoleAssignment.create({ data: { employeeId: person.employee.id, businessProfileId: biz.id, roleId: role.id, locationId: two.id } });
-        expect((await list(person)).stations.map((s) => s.label)).toEqual(['Tema']);
+        expect(await list(person)).toMatchObject({ everyStation: false, stations: [{ label: 'Tema' }] });
+        expect((await list()).everyStation).toBe(true);
         expect((await say(two, 'PETROL', { isAvailable: true }, person)).status).toBe(200);
         expect((await say(one, 'PETROL', { isAvailable: true }, person)).status).toBe(403);
         expect((await w.put(person, '/fuel/grades/PETROL/price', { priceGhs: '15' })).status).toBe(403);

@@ -108,25 +108,34 @@ const oneStation = async (prisma, businessProfileId, locationId, now) => (
     (await listStations(prisma, { businessProfileId, only: [locationId], now })).stations[0]
 );
 
-/** There is some, or it is finished; and the price when it was given (null takes it off). */
+/**
+ * There is some, or it is finished; and the price when it was given (null takes
+ * it off). A price alone changes only the price: it says nothing about stock.
+ */
 async function sayGrade(prisma, { businessProfileId, locationId, grade, body, actor, ipAddress, now = new Date() }) {
     const id = gradeOf(grade);
     const { isAvailable, priceGhs } = body || {};
-    if (typeof isAvailable !== 'boolean') throw refusal(400, 'AVAILABLE_REQUIRED', 'Say whether the station has it.');
+    const priceOnly = isAvailable === undefined && priceGhs !== undefined;
+    if (!priceOnly && typeof isAvailable !== 'boolean') throw refusal(400, 'AVAILABLE_REQUIRED', 'Say whether the station has it.');
     const priced = priceGhs === undefined ? {}
         : priceGhs === null ? { priceGhs: null, pricedAt: null, pricedById: null }
             : { priceGhs: priceOf(priceGhs), pricedAt: now, pricedById: actor.id };
     const station = await stationOf(prisma, businessProfileId, locationId);
-    const said = { isAvailable, saidAt: now, saidById: actor.id, ...priced };
-    await prisma.fuelBoardEntry.upsert({
-        where: { locationId_grade: { locationId, grade: id } },
-        create: { locationId, grade: id, ...said },
-        update: said,
-    });
+    if (priceOnly) {
+        const { count } = await prisma.fuelBoardEntry.updateMany({ where: { locationId, grade: id }, data: priced });
+        if (!count) throw refusal(400, 'AVAILABLE_REQUIRED', 'Say first whether the station has it.');
+    } else {
+        const said = { isAvailable, saidAt: now, saidById: actor.id, ...priced };
+        await prisma.fuelBoardEntry.upsert({
+            where: { locationId_grade: { locationId, grade: id } },
+            create: { locationId, grade: id, ...said },
+            update: said,
+        });
+    }
     await logBusinessAudit(prisma, {
         businessProfileId, actorId: actor.id, actorName: actor.username, action: 'FUEL_BOARD_CHANGED',
         targetType: 'BUSINESS_LOCATION', targetId: locationId, ipAddress,
-        metadata: { station: station.label, grade: id, isAvailable, ...(priceGhs === undefined ? {} : { priceGhs: priced.priceGhs }) },
+        metadata: { station: station.label, grade: id, ...(priceOnly ? {} : { isAvailable }), ...(priceGhs === undefined ? {} : { priceGhs: priced.priceGhs }) },
     });
     return { station: await oneStation(prisma, businessProfileId, locationId, now) };
 }

@@ -43,7 +43,11 @@ module.exports = function register(router, requirePermission, getBusinessProfile
             req.fuelStations = await stationsOf(req);
             return req.fuelStations ? req.fuelStations[0] : null;
         },
-    }), route((prisma, { businessProfileId }, req) => board.listStations(prisma, { businessProfileId, only: req.fuelStations || null })));
+    }), route(async (prisma, { businessProfileId }, req) => ({
+        ...await board.listStations(prisma, { businessProfileId, only: req.fuelStations || null }),
+        // Whether one price for all of them is theirs to set.
+        everyStation: !req.fuelStations,
+    })));
     router.put('/fuel/stations/:locationId/grades/:grade', here, route(board.sayGrade));
     router.delete('/fuel/stations/:locationId/grades/:grade', here, route(board.dropGrade));
     router.post('/fuel/stations/:locationId/still-right', here, route(board.stillRight));
