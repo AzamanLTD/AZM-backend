@@ -712,6 +712,30 @@ Returns `{ unreadCount }`.
 
 ---
 
+## Notices of a business — `/business/notifications`
+
+Read by the owner (all of them) and by active staff who hold
+`notifications.view` (only those of the work they hold a right for: orders with
+`orders.*`, bookings with `reservations.*`, tables with `restaurant.dinein.manage`
+or `restaurant.floor.serve`, and so on; the list is
+`services/businessNoticeReaders.js`). `403` when none of them is theirs. Notices
+about the business itself (papers, penalties, trust) stay with the owner.
+"Read" belongs to the person: a member of staff reading one leaves it unread for
+the owner and for everybody else.
+
+### `GET /business/notifications?limit=&cursor=&unreadOnly=` (auth)
+`{ notifications, hasMore, nextCursor, unreadCount }`, newest first.
+### `GET /business/notifications/unread-count` (auth)
+`{ count }`.
+### `POST /business/notifications/read/:id` and `POST /business/notifications/read-all` (auth)
+
+A table that asks for its bill (`POST /dine-in/tabs/:tabId/request-bill`) also
+sends `waiter_bill_asked { tabId, tableLabel, text }` and a push of type
+`WAITER_BILL_ASKED` to the waiter of that table; to everybody on duty who may wait
+on it when nobody looks after it yet; and a push to the owner when nobody is on duty.
+
+---
+
 ## Message actions — `/messages`
 
 Search, pins, stars and forwarding for direct, group and trade messages.
@@ -2039,6 +2063,57 @@ Body: `{ amountUsdc }`. Delegates to `finance.service.liquidateProfits`.
 Body: `{ amountUsdc, direction (TO_COLD|TO_HOT), notes? }`. Audit-trail
 record only — the on-chain movement is performed out-of-band on the
 hardware wallet.
+
+---
+
+## Fuel board — `/api/business-os/fuel` (business in the `x-business-id` header)
+
+What a station has and what it costs, as its own people said it. Only a FUEL
+business has a board. Right: `fuel.board.manage`. Somebody who may work at some
+stations only sees and changes those.
+
+The word on stock and the price are two facts with two times. A word on stock
+counts for `freshHours` (12). After that the state is `NOT_CONFIRMED`, for the
+public and for the station.
+
+- `GET /fuel/stations` answers `{ freshHours, grades: [{ id, label, unit }],
+  everyStation, stations: [{ id, label, address, city, board: [{ grade, label,
+  unit, state, isAvailable, saidAt, saidBy, priceGhs, pricedAt, pricedBy }] }] }`,
+  the oldest word first. `grade` is `PETROL`, `PREMIUM`, `DIESEL` or `LPG`;
+  `state` is `AVAILABLE`, `FINISHED` or `NOT_CONFIRMED`.
+- `PUT /fuel/stations/:locationId/grades/:grade` with `{ isAvailable?, priceGhs? }`.
+  A price alone changes only the price, and needs a line that is there already
+  (400 `AVAILABLE_REQUIRED`). `priceGhs: null` takes the price away. A price
+  over GHS 200 is refused (`PRICE_TOO_HIGH`).
+- `DELETE` on the same address takes the fuel off the board.
+- `POST /fuel/stations/:locationId/still-right` confirms the whole board.
+- `PUT /fuel/grades/:grade/price` with `{ priceGhs }` sets one price at every
+  station that sells this fuel. Needs the right for the whole business.
+
+Public answers with locations of a business (`fuel` on each location, also in
+the nearby search) carry the same lines without `isAvailable`, `saidBy` and
+`pricedBy`. The key is there only for FUEL businesses.
+
+---
+
+## News of a shop — `/api/follows`
+
+A shop may send news to the people who follow it: at most 3 in 7 days. It is a
+stored notice (kind `news`) with a push, `data.type` `STORE_NEWS` and
+`data.action` `OPEN_MARKETPLACE`.
+
+- `PUT /follows/:businessProfileId/news` with `{ wanted }`: this follower wants
+  the news of this shop, or not. Following itself does not change.
+- `GET /follows/check/:businessProfileId` also returns `news`: `true`, `false`,
+  or `null` for somebody who does not follow.
+
+The shop's side is under `/api/business-os/marketing`:
+
+- `POST /broadcast` with `{ message, title? }` answers `{ ok, sentTo }`. The same
+  words again within ten minutes go out once and get the same answer.
+- `GET /broadcast/history` answers `{ broadcasts, total, page, totalPages, perWeek,
+  leftThisWeek, nextAt }`. `nextAt` is when the next one may go, or `null`.
+- `GET /followers` answers `{ data: { total, wantNews, newThisMonth } }`.
 
 ---
 

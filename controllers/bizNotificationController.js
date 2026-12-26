@@ -2,14 +2,14 @@
 // =============================================================================
 // AZAMAN — BUSINESS NOTIFICATION CONTROLLER (2026-06-17)
 //
-// HTTP layer for the owner-facing notification feed in the Business Portal.
+// HTTP layer for the notices of a business, in the Business Portal and the app.
 // Mirrors businessProductController.js / businessOrderController.js:
 //   prisma = req.app.get('prisma'); io = req.app.get('socketio');
 //   userId = req.user.id;
 //   success → { success: true, ... }; error → { success: false, message }.
 //
-// Every endpoint is owner-scoped: the caller must own a BusinessProfile, and a
-// notification can only be read by the business it belongs to.
+// A notice can only be read by the business it belongs to: its owner, and the
+// staff whose work it is.
 // =============================================================================
 
 const logger = require('../src/config/logger');
@@ -18,15 +18,13 @@ const bizNotificationService = require('../services/bizNotificationService');
 // ── helpers ───────────────────────────────────────────────────────────────────
 
 /**
- * Load the BusinessProfile owned by the calling user (null if none).
- * Owner-only on purpose: the feed carries settlement amounts, invoice
- * payments, penalties and KYB rejection reasons, and its read state is
- * shared, while notifications.view is in every staff template. Which staff
- * may see it is for the owner to decide.
+ * Whose notices the caller reads. The owner reads all of them; a member of staff
+ * reads those of the work they hold a right for, with their own "read" marks.
+ * The feed also carries money received, penalties and why papers were refused,
+ * so a right to see notices alone opens nothing (services/businessNoticeReaders).
  */
-async function _ownedProfile(prisma, userId) {
-    return require('../services/ownedBusiness').findOwnedBusiness(prisma, userId, { select: { id: true } });
-}
+const { readerOf } = require('../services/businessNoticeReaders');
+const NOBODY = { success: false, message: 'There are no business notices for you here.' };
 
 // =============================================================================
 // 1. GET /api/business/notifications — paginated feed + unread count.
@@ -34,17 +32,15 @@ async function _ownedProfile(prisma, userId) {
 exports.getNotifications = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const profile = await _ownedProfile(prisma, req.user.id);
-        if (!profile) {
-            return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
-        }
+        const reader = await readerOf(prisma, req);
+        if (!reader) return res.status(403).json(NOBODY);
 
         const { limit, cursor, unreadOnly } = req.query;
-        const result = await bizNotificationService.getNotifications(prisma, profile.id, {
+        const result = await bizNotificationService.getNotifications(prisma, reader.businessProfileId, {
             limit,
             cursor,
             unreadOnly
-        });
+        }, reader.staff);
 
         return res.status(200).json({ success: true, ...result });
     } catch (err) {
@@ -58,12 +54,10 @@ exports.getNotifications = async (req, res) => {
 exports.getUnreadCount = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const profile = await _ownedProfile(prisma, req.user.id);
-        if (!profile) {
-            return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
-        }
+        const reader = await readerOf(prisma, req);
+        if (!reader) return res.status(403).json(NOBODY);
 
-        const count = await bizNotificationService.getUnreadCount(prisma, profile.id);
+        const count = await bizNotificationService.getUnreadCount(prisma, reader.businessProfileId, reader.staff);
         return res.status(200).json({ success: true, count });
     } catch (err) {
         return res.status(400).json({ success: false, message: err.message });
@@ -71,18 +65,16 @@ exports.getUnreadCount = async (req, res) => {
 };
 
 // =============================================================================
-// 3. POST /api/business/notifications/read/:id — mark one read (owner only).
+// 3. POST /api/business/notifications/read/:id — mark one read, for this person.
 // =============================================================================
 exports.markAsRead = async (req, res) => {
     const prisma = req.app.get('prisma');
     const io = req.app.get('socketio');
     try {
-        const profile = await _ownedProfile(prisma, req.user.id);
-        if (!profile) {
-            return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
-        }
+        const reader = await readerOf(prisma, req);
+        if (!reader) return res.status(403).json(NOBODY);
 
-        const notification = await bizNotificationService.markAsRead(prisma, req.params.id, profile.id);
+        const notification = await bizNotificationService.markAsRead(prisma, req.params.id, reader.businessProfileId, reader.staff);
 
         // Multi-device badge sync — best-effort, never fatal.
         try {
@@ -104,18 +96,16 @@ exports.markAsRead = async (req, res) => {
 };
 
 // =============================================================================
-// 4. POST /api/business/notifications/read-all — bulk clear (owner only).
+// 4. POST /api/business/notifications/read-all — mark all read, for this person.
 // =============================================================================
 exports.markAllAsRead = async (req, res) => {
     const prisma = req.app.get('prisma');
     const io = req.app.get('socketio');
     try {
-        const profile = await _ownedProfile(prisma, req.user.id);
-        if (!profile) {
-            return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
-        }
+        const reader = await readerOf(prisma, req);
+        if (!reader) return res.status(403).json(NOBODY);
 
-        const result = await bizNotificationService.markAllAsRead(prisma, profile.id);
+        const result = await bizNotificationService.markAllAsRead(prisma, reader.businessProfileId, reader.staff);
 
         try {
             if (io) {

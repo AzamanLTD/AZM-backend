@@ -1053,6 +1053,8 @@ model User {
   contentHidden       ContentHide[] @relation("ContentHideTargetUser")
   contentIHid         ContentHide[] @relation("ContentHideHiddenBy")
   contentIPutBack     ContentHide[] @relation("ContentHidePutBackBy")
+  fuelISaid           FuelBoardEntry[] @relation("FuelBoardSaidBy")
+  fuelIPriced         FuelBoardEntry[] @relation("FuelBoardPricedBy")
   azamanTeamRoles      AzamanTeamRole[]       @relation("AzamanTeamRoleHolder")
   azamanTeamRolesGiven AzamanTeamRole[]       @relation("AzamanTeamRoleGiver")
   supportConversations SupportConversation[]  @relation("SupportPerson")
@@ -3440,6 +3442,7 @@ model BusinessLocation {
   hoursExceptions BusinessLocationHoursException[]
   presenceBeacons  PresenceBeacon[]
   presenceSessions PresenceSession[]
+  fuelBoard        FuelBoardEntry[]
 
   // Outlets and permissions (13 Dec 2026): the outlet's vertical, and the
   // role assignments that are limited to this outlet. Additive, nullable.
@@ -4528,9 +4531,24 @@ model BusinessNotification {
   // Owner response to review
   businessResponse   String?         @db.VarChar(1000)
   businessResponseAt DateTime?
+  // Staff who read this one (the owner's mark is isRead)
+  reads              BusinessNoticeRead[]
 
   @@index([businessProfileId, isRead])
   @@index([businessProfileId, createdAt(sort: Desc)])
+}
+
+// A notice one member of staff has read, newer than their noticesReadAt.
+model BusinessNoticeRead {
+  employeeId     String
+  notificationId String
+  createdAt      DateTime @default(now())
+
+  employee     BusinessEmployee     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  notification BusinessNotification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+
+  @@id([employeeId, notificationId])
+  @@index([notificationId])
 }
 
 // =============================================================================
@@ -6241,6 +6259,7 @@ model BusinessFollower {
   businessProfileId String
   customerId        Int
   createdAt         DateTime @default(now())
+  newsOff           Boolean  @default(false) // follows the shop, without its news
 
   businessProfile BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
   customer        User            @relation("BusinessFollower", fields: [customerId], references: [id], onDelete: Cascade)
@@ -6859,6 +6878,10 @@ model BusinessEmployee {
   kitchenOrders     KitchenOrder[]          @relation("KitchenChefEmployee")
   driverAssignments DriverAssignment[]
   roleAssignments   EmployeeRoleAssignment[]
+
+  // Notices of the business up to here are read by this person
+  noticesReadAt DateTime             @default(now())
+  noticesRead   BusinessNoticeRead[]
 
   createdAt DateTime @default(now())
 
@@ -7777,6 +7800,26 @@ model RecipeIngredient {
 // ── Business Location Hours Exceptions ─────────────────────────────────────
 // Holiday/exception hours per location — overrides the recurring operatingHours
 // JSON for specific dates (e.g. New Year's Eve, public holidays).
+/// What fuel a station has and at what price, as its own people said it, and
+/// when (services/businessOS/fuelBoardService.js). Information, never a sale.
+model FuelBoardEntry {
+  id          String   @id @default(uuid())
+  locationId  String
+  grade       String   @db.VarChar(12) // PETROL | PREMIUM | DIESEL | LPG (CHECK)
+  isAvailable Boolean
+  saidAt      DateTime // when somebody last said whether there is any
+  saidById    Int?
+  priceGhs    Decimal? @db.Decimal(8, 2) // a litre; a kilogram for LPG
+  pricedAt    DateTime? // when the price was last said to be right
+  pricedById  Int?
+
+  location BusinessLocation @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  saidBy   User?            @relation("FuelBoardSaidBy", fields: [saidById], references: [id], onDelete: SetNull)
+  pricedBy User?            @relation("FuelBoardPricedBy", fields: [pricedById], references: [id], onDelete: SetNull)
+
+  @@unique([locationId, grade])
+}
+
 model BusinessLocationHoursException {
   id         String   @id @default(uuid())
   locationId String

@@ -299,6 +299,9 @@ describe('followers broadcast', () => {
         let stub;
         const handlers = {
             businessFollower: { findMany: async () => [{ customerId: 21 }, { customerId: 22 }] },
+            businessProfile: { findUnique: async () => ({ id: BIZ, userId: OWNER, businessName: 'Volta Foods', isSuspended: false, isPausedByOwner: false }) },
+            userBlock: { findMany: async () => [] },
+            notification: { createManyAndReturn: async ({ data }) => data.map((row, i) => ({ id: `n${i}`, ...row })) },
             auditLog: {
                 count: async ({ where }) => log.filter((r) => !where.createdAt || r.createdAt >= where.createdAt.gte).length,
                 create: async ({ data }) => { const row = { id: `a${log.length + 1}`, createdAt: new Date(), ...data }; log.push(row); return row; },
@@ -328,15 +331,20 @@ describe('followers broadcast', () => {
         return stub;
     }
 
+    // Who was told, by the one service every notice goes through.
+    const teller = () => {
+        const sent = [];
+        return { sent, notificationService: { announce: async (notice) => { sent.push(notice); } } };
+    };
+
     test('send records the broadcast, reaches each follower, and history lists it', async () => {
         const prisma = broadcastDb();
         const { log } = prisma;
-        const sent = [];
-        const io = { to: (room) => ({ emit: (event, payload) => sent.push({ room, event, payload }) }) };
-        const send = await call('post', '/marketing/broadcast', prisma, { body: { title: 'New menu', message: 'Jollof Fridays' }, appGets: { socketio: io } });
+        const { sent, notificationService } = teller();
+        const send = await call('post', '/marketing/broadcast', prisma, { body: { title: 'New menu', message: 'Jollof Fridays' }, appGets: { notificationService } });
         expect(send.status).toBe(200);
         expect(send.json).toEqual({ ok: true, sentTo: 2 });
-        expect(sent.map((s) => s.room)).toEqual(['user_21', 'user_22']);
+        expect(sent.map((s) => [s.userId, s.title, s.body])).toEqual([[21, 'Volta Foods: New menu', 'Jollof Fridays'], [22, 'Volta Foods: New menu', 'Jollof Fridays']]);
         expect(log[0]).toEqual(expect.objectContaining({ action: 'FOLLOWERS_BROADCAST', targetType: 'BUSINESS', targetId: BIZ }));
 
         const history = await call('get', '/marketing/broadcast/history', prisma);
@@ -352,9 +360,8 @@ describe('followers broadcast', () => {
         ['a message that is not text', { title: 'Hi', message: ['Open late'] }],
     ])('%s is refused with 400 and nothing is recorded or sent', async (_w, body) => {
         const prisma = broadcastDb();
-        const sent = [];
-        const io = { to: (room) => ({ emit: () => sent.push(room) }) };
-        const out = await call('post', '/marketing/broadcast', prisma, { body, appGets: { socketio: io } });
+        const { sent, notificationService } = teller();
+        const out = await call('post', '/marketing/broadcast', prisma, { body, appGets: { notificationService } });
         expect(out.status).toBe(400);
         expect(prisma.log).toEqual([]);
         expect(sent).toEqual([]);
@@ -362,7 +369,7 @@ describe('followers broadcast', () => {
 
     test('the longest allowed title and message go out', async () => {
         const prisma = broadcastDb();
-        const out = await call('post', '/marketing/broadcast', prisma, { body: { title: 't'.repeat(120), message: 'm'.repeat(1000) }, appGets: { socketio: { to: () => ({ emit: () => {} }) } } });
+        const out = await call('post', '/marketing/broadcast', prisma, { body: { title: 't'.repeat(120), message: 'm'.repeat(1000) }, appGets: teller() });
         expect(out.status).toBe(200);
     });
 
@@ -373,11 +380,10 @@ describe('followers broadcast', () => {
             { id: 'a1', createdAt: now, action: 'FOLLOWERS_BROADCAST' },
             { id: 'a2', createdAt: now, action: 'FOLLOWERS_BROADCAST' },
         ]);
-        const sent = [];
-        const io = { to: (room) => ({ emit: () => sent.push(room) }) };
+        const { sent, notificationService } = teller();
         const results = await Promise.all([
-            call('post', '/marketing/broadcast', prisma, { body: { message: 'one' }, appGets: { socketio: io } }),
-            call('post', '/marketing/broadcast', prisma, { body: { message: 'two' }, appGets: { socketio: io } }),
+            call('post', '/marketing/broadcast', prisma, { body: { message: 'one' }, appGets: { notificationService } }),
+            call('post', '/marketing/broadcast', prisma, { body: { message: 'two' }, appGets: { notificationService } }),
         ]);
         expect(results.map((r) => r.status).sort()).toEqual([200, 429]);
         expect(prisma.log).toHaveLength(3);

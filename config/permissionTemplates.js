@@ -75,6 +75,9 @@ const PERMISSION_KEYS = {
     { key: 'restaurant.floor.assign', label: 'Give tables to waiters',  module: 'Restaurants' },
     { key: 'restaurant.reports.view', label: 'See restaurant reports (covers, table turns, sellers, waiters)', module: 'Restaurants' },
   ],
+  fuel: [
+    { key: 'fuel.board.manage',      label: 'Say what fuel there is and its price', module: 'Fuel' },
+  ],
   transit: [
     { key: 'transit.fleet.view',     label: 'View fleet',               module: 'Transit' },
     { key: 'transit.fleet.manage',    label: 'Manage fleet',             module: 'Transit' },
@@ -181,6 +184,7 @@ const ROLE_TEMPLATES = {
       'transit.drivers.manage', 'transit.manifests.view', 'transit.manifests.manage',
       'transit.counter.sell',
       'transit.cargo.view', 'transit.cargo.manage', 'transit.maintenance.manage',
+      'fuel.board.manage',
       'reservations.view', 'reservations.manage', 'reservations.override_price',
       'orders.view', 'orders.manage', 'orders.refund',
       'invoices.view', 'invoices.manage', 'invoices.void',
@@ -215,6 +219,7 @@ const ROLE_TEMPLATES = {
       'restaurant.floor.serve', 'restaurant.floor.assign', 'restaurant.reports.view',
       'transit.fleet.view', 'transit.trips.view', 'transit.manifests.view',
       'transit.cargo.view',
+      'fuel.board.manage',
       'reservations.view', 'reservations.manage',
       'orders.view', 'orders.manage',
       'invoices.view', 'invoices.manage',
@@ -294,6 +299,8 @@ const ROLE_TEMPLATES = {
       'restaurant.dinein.manage',
       'restaurant.kitchen.view',
       'orders.view', 'orders.manage',
+      // A fuel station's cashier says what the station has.
+      'fuel.board.manage',
       'invoices.view',
       'notifications.view',
     ],
@@ -459,7 +466,7 @@ const EMPLOYEE_ROLE_TEMPLATES = {
     description: 'Restaurant till: settles tabs, takes counter sales, confirms dishes to the kitchen.',
     // hotel.folio.post: at a hotel's restaurant, the till charges a table
     // to a guest's room.
-    permissions: ['shifts.view', 'restaurant.menu.view', 'restaurant.dinein.manage', 'restaurant.kitchen.view', 'orders.view', 'orders.manage', 'invoices.view', 'notifications.view', 'feedback.give', 'feedback.view', 'hotel.folio.post'],
+    permissions: ['shifts.view', 'restaurant.menu.view', 'restaurant.dinein.manage', 'restaurant.kitchen.view', 'orders.view', 'orders.manage', 'invoices.view', 'notifications.view', 'feedback.give', 'feedback.view', 'hotel.folio.post', 'fuel.board.manage'],
     system: true,
   },
   RECEPTIONIST: {

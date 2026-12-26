@@ -103,6 +103,7 @@ const RIGHTS = Object.freeze({
     'retail.view': right('STOCK', 'See shop stock', 'See suppliers, purchases and stock.'),
     'retail.manage': right('STOCK', 'Manage shop stock', 'Order from suppliers, receive goods and count stock.'),
     'products.photos.manage': right('STOCK', 'Take product photos', 'Take and edit pictures of products, and nothing else about them.'),
+    'fuel.board.manage': right('STOCK', 'Say what fuel there is', 'Tell drivers which fuel the station has and what it costs.'),
     // Rooms
     'hotel.rooms.view': right('ROOMS', 'See rooms', 'See rooms and which are free.'),
     'hotel.rooms.manage': right('ROOMS', 'Manage rooms', 'Add and change rooms.'),

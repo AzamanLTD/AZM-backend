@@ -48,6 +48,15 @@ class FollowService {
         return !!record;
     }
 
+    /** Whether this person wants the shop's news; null when they do not follow it. */
+    async wantsNews(userId, businessProfileId) {
+        const record = await this.prisma.businessFollower.findUnique({
+            where: { businessProfileId_customerId: { customerId: userId, businessProfileId } },
+            select: { newsOff: true },
+        });
+        return record ? !record.newsOff : null;
+    }
+
     // FIX (2026-07-06): the caller (businessFollowerService.getFollowing) has
     // always passed a single `{ userId, limit, offset }` object here, but this
     // method's signature only ever accepted a bare `userId` -- meaning the

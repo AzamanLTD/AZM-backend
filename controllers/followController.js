@@ -1,6 +1,7 @@
 const logger = require('../src/config/logger');
 const { followBusiness, unfollowBusiness, isFollowing, getFollowers, getFollowing } = require('../services/businessFollowerService');
 const FollowService = require('../services/marketplace/followService');
+const { wantNews } = require('../services/marketplace/shopNews');
 
 exports.follow = async (req, res) => {
     try {
@@ -36,8 +37,21 @@ exports.checkFollowing = async (req, res) => {
         // client-side only).
         const svc = new FollowService(req.prisma);
         const followerCount = await svc.getFollowerCount(req.params.businessProfileId);
-        res.json({ success: true, isFollowing: following, followerCount });
+        // Whether the shop's news comes to them; null when they do not follow it.
+        const news = following ? await svc.wantsNews(req.user.id, req.params.businessProfileId) : null;
+        res.json({ success: true, isFollowing: following, followerCount, news });
     } catch (err) { res.status(400).json({ success: false, message: err.message }); }
+};
+
+// PUT /follows/:businessProfileId/news  { wanted }: follow the shop, without its news
+exports.setNews = async (req, res) => {
+    try {
+        const result = await wantNews(req.prisma, { customerId: req.user.id, businessProfileId: req.params.businessProfileId, wanted: req.body?.wanted });
+        res.json({ success: true, ...result });
+    } catch (err) {
+        if (!err.statusCode) logger.error({ err }, '[follows] news choice failed');
+        res.status(err.statusCode || 500).json({ success: false, message: err.statusCode ? err.message : 'That did not work. Try again.' });
+    }
 };
 
 exports.myFollowing = async (req, res) => {

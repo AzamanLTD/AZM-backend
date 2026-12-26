@@ -45,7 +45,7 @@ function rowView(product) {
         sku: product.sku ?? null, barcode: product.barcode ?? null,
         counted: product.stockQty !== null, stockQty: product.stockQty, ...merchantStockFields(product),
         countedGroup: sizesOf(product)?.group ?? null, stockBySize: sizeList(product),
-        hidden: !product.isActive, soldOut: isSoldOut(product), noPicture: pictures.length === 0,
+        hidden: !product.isActive, hiddenByAzaman: Boolean(product.hiddenAt), soldOut: isSoldOut(product), noPicture: pictures.length === 0,
         revision: revisionOf(product),
     };
 }
@@ -73,7 +73,7 @@ const tillView = (product) => {
 /** Somebody who only makes the pictures sees nothing commercial (services/productMedia). */
 const photoView = (product) => ({
     id: product.id, name: product.name, imageUrl: picturesOf(product)[0] ?? null, imageUrls: picturesOf(product), media: product.media ?? null,
-    hidden: !product.isActive, noPicture: picturesOf(product).length === 0, revision: revisionOf(product),
+    hidden: !product.isActive, hiddenByAzaman: Boolean(product.hiddenAt), noPicture: picturesOf(product).length === 0, revision: revisionOf(product),
 });
 
 const WITH = Object.freeze({ catalogSection: { select: { id: true, name: true } }, location: { select: { id: true, label: true } } });

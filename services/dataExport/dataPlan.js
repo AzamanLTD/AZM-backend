@@ -218,7 +218,7 @@ const SECTIONS = Object.freeze([
 
     // ── Businesses, as a customer, a colleague or the owner ──────────────────
     list('reviewsYouWrote', 'BusinessReview', mine('reviewerId'), 'rating comment photoUrls businessResponse businessResponseAt createdAt', { with: { businessProfile: BUSINESS } }),
-    list('businessesYouFollow', 'BusinessFollower', mine('customerId'), 'createdAt', { with: { businessProfile: BUSINESS } }),
+    list('businessesYouFollow', 'BusinessFollower', mine('customerId'), 'createdAt newsOff', { with: { businessProfile: BUSINESS } }),
     list('savedBusinesses', 'BusinessBookmark', mine('customerId'), 'createdAt', { with: { businessProfile: BUSINESS } }),
     list('savedProducts', 'SavedProduct', mine('userId'), 'createdAt', {
         noId: true, whenPresent: true, with: { product: { select: { name: true, businessProfile: BUSINESS } } },
@@ -344,6 +344,7 @@ const LEFT_OUT = Object.freeze({
     JournalEntry: LEDGER, LedgerAccount: LEDGER, LedgerTransaction: LEDGER, RestrictedObligation: LEDGER, OrderBookTrade: LEDGER,
     StoreRewardEvent: 'the history behind rewards that are already listed',
     ShoppingCode: SECRET,
+    FuelBoardEntry: 'what a fuel station said it has and its price; it belongs to the station',
     TillBasket: 'a basket while it was being rung up, kept for a day; what was bought is in tillReceipts',
     BrowseSession: 'the order things were shown in, made from itemsYouLookedAt and orders and kept for a day',
     ItemSignalBatch: 'random names of messages from the app; what they said is in itemsYouLookedAt',

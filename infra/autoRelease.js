@@ -164,6 +164,14 @@ async function autoRelease(prisma, opts = {}) {
       log(`treasury probe failed (will attempt seed): ${e.code || e.message}`);
       alreadySeeded = false;
     }
+    if (alreadySeeded) {
+      try {
+        const { settleTreasuryAccount } = require('./seed-susu-foundation');
+        if (await settleTreasuryAccount(prisma)) log('treasury account: no longer an administrator, no longer found by people.');
+      } catch (e) {
+        log(`treasury account was not settled (non-fatal): ${e.message}`);
+      }
+    }
 
     // WORKSTREAM D (PR #366) — offeredCategories column. Same exported-
     // function convention as the other boot-time installers; idempotent and
