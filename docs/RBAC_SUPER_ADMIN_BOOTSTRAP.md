@@ -217,6 +217,7 @@ from the codebase:
 - `routes/adminSusuRoutes.js`
 - `routes/adminWarRoomRoutes.js`
 - `routes/aiRoutes.js`
+- `routes/authRoutes.js`
 - `routes/businessOSRoutes.js`
 - `routes/changelogRoutes.js`
 - `routes/creditScoreRoutes.js`

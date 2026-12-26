@@ -428,6 +428,8 @@ run('the support desk (real PostgreSQL)', () => {
         test('by an admin who may change roles, once however often, and recorded once', async () => {
             const [admin, esi] = [await seedUser('admin', { role: 'ADMIN' }), await seedUser('esi')];
             const call = as(admin);
+            // What an earlier suite left under the same number is not this person's.
+            const older = (await db.auditLog.findMany({ where: { actorId: admin.id }, select: { id: true } })).map((a) => a.id);
             expect((await call('post', '/find', { email: esi.email })).body).toMatchObject({ person: { id: esi.id }, hasSupportRight: false });
             const gives = await Promise.all([call('post', '', { azamanId: esi.azamanId }), call('post', '', { email: esi.email })]);
             expect(gives.map((r) => r.status).sort()).toEqual([200, 201]);
@@ -445,7 +447,7 @@ run('the support desk (real PostgreSQL)', () => {
 
             expect((await call('delete', `/${esi.id}`)).body.removed).toBe(true);
             expect((await call('delete', `/${esi.id}`)).body.removed).toBe(false);
-            const actions = (await db.auditLog.findMany({ where: { actorId: admin.id }, orderBy: { createdAt: 'asc' } })).map((a) => a.action);
+            const actions = (await db.auditLog.findMany({ where: { actorId: admin.id, id: { notIn: older } }, orderBy: { createdAt: 'asc' } })).map((a) => a.action);
             expect(actions).toEqual(['GIVE_SUPPORT_RIGHT', 'ADD_SUPPORT_SHIFT', 'REMOVE_SUPPORT_SHIFT', 'REMOVE_SUPPORT_RIGHT']);
             expect((await db.user.findUnique({ where: { id: esi.id } })).role).toBe('USER');
         });
