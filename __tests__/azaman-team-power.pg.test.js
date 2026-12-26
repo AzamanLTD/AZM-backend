@@ -3,6 +3,7 @@
  * with a name and a reason. Over HTTP on real PostgreSQL.
  */
 const run = process.env.TEST_DATABASE_URL ? describe : describe.skip;
+const { installPaymentHistory, removePaymentHistory } = require('./helpers/paymentHistoryDatabase');
 jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
 jest.mock('uuid', () => ({ v4: () => require('node:crypto').randomUUID() }));
 
@@ -59,6 +60,7 @@ run('the Azaman team (real PostgreSQL)', () => {
         process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-only-secret-for-the-team';
         const { PrismaClient } = require('@prisma/client');
         db = new PrismaClient();
+        await installPaymentHistory(db);
         hash = await bcrypt.hash(PASSWORD, 4);
         app = express();
         app.set('prisma', db);
@@ -75,7 +77,7 @@ run('the Azaman team (real PostgreSQL)', () => {
         notices = [];
         lead = await onTeam('SUPER_ADMIN');
     });
-    afterAll(async () => { await cleanup(); await db.$disconnect(); });
+    afterAll(async () => { await cleanup(); await removePaymentHistory(db); await db.$disconnect(); });
 
     describe('joining and leaving', () => {
         const add = (who, body) => call(who, 'post', '/api/admin/rbac/admins', { password: PASSWORD, reason: 'Joins the support desk.', ...body });

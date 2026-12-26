@@ -5,6 +5,8 @@
 process.env.CLOUDINARY_CLOUD_NAME = 'azm-test';
 jest.mock('../services/cloudinaryService', () => ({ uploadToCloudinary: jest.fn(), deleteFromCloudinary: jest.fn(async () => {}) }));
 
+const fs = require('node:fs');
+const path = require('node:path');
 const { PrismaClient } = require('@prisma/client');
 const { createReport, readReport } = require('../services/contentReportService');
 const { hideReported, putBack, withHidden, historyOf } = require('../services/contentHideService');
@@ -54,7 +56,17 @@ run('hiding what was reported (real PostgreSQL)', () => {
     const back = (hideId, over = {}) => putBack(ctx, { hideId, actor: staff, holds: () => true, reason: 'We were wrong.', ...over });
     const code = (p) => p.then(() => null, (e) => e.code);
 
-    beforeAll(() => { db = new PrismaClient(); });
+    // A database made by `prisma db push` has the columns but not the database's
+    // own rule. A release installs it from the migration, so it is read from there.
+    const RULE = 'ck_businessproduct_hidden_is_off';
+    let addedRule = false;
+    beforeAll(async () => {
+        db = new PrismaClient();
+        if ((await db.$queryRaw`SELECT 1 FROM pg_constraint WHERE conname=${RULE}`).length) return;
+        const sql = fs.readFileSync(path.join(__dirname, '..', 'prisma', 'migrations', '20261229090000_content_hide', 'migration.sql'), 'utf8');
+        await db.$executeRawUnsafe(sql.match(/ALTER TABLE "BusinessProduct" ADD CONSTRAINT[^;]*;/)[0]);
+        addedRule = true;
+    });
     beforeEach(async () => {
         await cleanup();
         told = [];
@@ -71,7 +83,11 @@ run('hiding what was reported (real PostgreSQL)', () => {
         chat = await db.friendship.create({ data: { requesterId: writer.id, addresseeId: reader.id, status: 'ACCEPTED' } });
         shop = await db.businessProfile.create({ data: { userId: writer.id, bizId: `BIZ-HIDE-${writer.id}`, businessName: 'Hide Shop', category: 'RETAIL' } });
     });
-    afterAll(async () => { await cleanup(); await db.$disconnect(); });
+    afterAll(async () => {
+        await cleanup();
+        if (addedRule) await db.$executeRawUnsafe(`ALTER TABLE "BusinessProduct" DROP CONSTRAINT "${RULE}"`);
+        await db.$disconnect();
+    });
 
     it('a story leaves the feed and the highlights, and both come back', async () => {
         const story = await db.story.create({ data: { userId: writer.id, mediaUrl: FILE('a'), caption: 'rude', expiresAt: new Date(Date.now() + 3_600_000) } });
