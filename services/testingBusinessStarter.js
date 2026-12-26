@@ -7,10 +7,11 @@
 // in the same transaction that names the admin who made it. It then gets a
 // little starter content so every page of its vertical has something to show.
 //
-// All of them belong to one house account (HOUSE_ACCOUNT), not to the admin.
+// Each belongs to a house account of its own (houseAccount), not to the admin:
+// one account owns one business, and the database holds to that.
 // An owner cannot order from, book with or write to their own business, so an
 // admin who owned them could not try them as a customer. Nobody can sign in to
-// the house account: its password is not a hash, so no password matches it, and
+// a house account: its password is not a hash, so no password matches it, and
 // its address cannot receive mail. An admin works in the businesses through the
 // business portal (middleware/requirePermission authorizeAdminImpersonation).
 //
@@ -43,12 +44,16 @@ const VERTICALS = Object.freeze({
     FUEL: Object.freeze({ category: 'FUEL', name: 'Azaman Fuel' }),
 });
 
-const HOUSE_ACCOUNT = Object.freeze({
-    username: 'azaman.testing',
-    email: 'testing-businesses@azaman.invalid',
-    displayName: 'Azaman testing',
-    password: '!no-sign-in:azaman-testing-businesses',
-});
+/** The account a testing business belongs to. `turn` counts up when an earlier one still has a business that was taken down. */
+const houseAccount = (vertical, turn = 1) => {
+    const name = `${vertical.toLowerCase()}${turn > 1 ? turn : ''}`;
+    return {
+        username: `azaman.testing.${name}`,
+        email: `testing-businesses-${name}@azaman.invalid`,
+        displayName: `${VERTICALS[vertical].name} testing`,
+        password: '!no-sign-in:azaman-testing-businesses',
+    };
+};
 
 const ABOUT = 'A testing business run by Azaman to try the app. Nothing here is for sale and no money is taken.';
 const ITEM_NOTE = 'A test item. Nothing is prepared, sold or delivered.';
@@ -174,25 +179,27 @@ function readRequest(body) {
 }
 
 /**
- * The account every testing business belongs to, made the first time one is
- * created. A row with the name that is not the house account (its password
- * would let someone sign in) is never given a business.
+ * The account this testing business belongs to, made with it. A row with the
+ * name that is not the house account (its password would let someone sign in)
+ * is never given a business, and one that has a business is never given another.
  */
-async function houseAccountId(tx) {
+async function houseAccountId(tx, vertical, turn = 1) {
+    const account = houseAccount(vertical, turn);
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('testing-business:house-account'))`;
     const found = await tx.user.findFirst({
-        where: { OR: [{ username: HOUSE_ACCOUNT.username }, { email: HOUSE_ACCOUNT.email }] },
+        where: { OR: [{ username: account.username }, { email: account.email }] },
         select: { id: true, username: true, email: true, password: true, role: true },
     });
     if (found) {
-        const ours = found.username === HOUSE_ACCOUNT.username && found.email === HOUSE_ACCOUNT.email
-            && found.password === HOUSE_ACCOUNT.password && found.role === 'USER';
+        const ours = found.username === account.username && found.email === account.email
+            && found.password === account.password && found.role === 'USER';
         if (!ours) throw new TestingBusinessError('The account that owns the testing businesses was changed, so nothing was made.', 409, 'TESTING_ACCOUNT_CHANGED');
-        return found.id;
+        const has = await tx.businessProfile.findFirst({ where: { userId: found.id }, select: { id: true } });
+        return has ? houseAccountId(tx, vertical, turn + 1) : found.id;
     }
     const { IdentityService } = require('./identity/identity.service');
     const made = await tx.user.create({
-        data: { ...HOUSE_ACCOUNT, azamanId: await new IdentityService(tx).generateUniqueAzamanId(tx) },
+        data: { ...account, azamanId: await new IdentityService(tx).generateUniqueAzamanId(tx) },
         select: { id: true },
     });
     return made.id;
@@ -214,7 +221,7 @@ async function createProfile(prisma, { vertical, category, businessName, actor, 
 
         const business = await tx.businessProfile.create({
             data: {
-                userId: await houseAccountId(tx),
+                userId: await houseAccountId(tx, vertical),
                 bizId,
                 businessName,
                 category,
@@ -357,4 +364,4 @@ async function createTestingBusiness(prisma, { body, actor, ipAddress = null, no
     return { business, starter: { made, missing } };
 }
 
-module.exports = { VERTICALS, PICTURES, PICTURES_AT, TRIP_DAYS, HOUSE_ACCOUNT, listVerticals, createTestingBusiness, readRequest, seatLayout };
+module.exports = { VERTICALS, PICTURES, PICTURES_AT, TRIP_DAYS, houseAccount, listVerticals, createTestingBusiness, readRequest, seatLayout };
