@@ -156,7 +156,7 @@ class EmployeeFeedbackService {
                 role: true,
                 rating: true,
                 ratingCount: true,
-                user: { select: { username: true } },
+                user: { select: { username: true, displayName: true } },
             },
         });
 

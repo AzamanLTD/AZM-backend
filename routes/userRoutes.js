@@ -7,6 +7,7 @@
 const logger = require('../src/config/logger');
 const express = require('express');
 const router = express.Router();
+require('../middleware/wholeNumberParams').wholeNumberParams(router, 'id');
 const userController = require('../controllers/userController');
 const userPreferencesController = require('../controllers/userPreferencesController');
 const profileController = require('../controllers/profileController');
@@ -34,6 +35,7 @@ router.put('/discoverable', protect, identityController.setDiscoverable);
 router.get('/profile', protect, profileController.getProfile);
 router.put('/profile', protect, profileController.updateProfile);
 // The username of an account that started with one nobody chose; once.
+router.get('/handle', protect, profileController.myHandle);
 router.put('/handle', protect, handleCheckLimiter, profileController.chooseHandle);
 // Phase K — dedicated avatar upload endpoint. Stores under /uploads/avatars/
 // (was de-facto /uploads/proofs/ via the trade-proof multer config — KYC

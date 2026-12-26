@@ -19,6 +19,11 @@ jest.mock('../utils/firebaseService', () => ({ sendPushNotification: jest.fn(asy
 
 const { PrismaClient } = require('@prisma/client');
 const { seedUser } = require('./helpers/factories');
+const { checkHandle, holdHandle } = require('../services/onboarding/handleService');
+const { findCodeOwner } = require('../services/onboarding/referralService');
+const { findPeople } = require('../services/people/find');
+
+const DAY = 24 * 60 * 60 * 1000;
 
 const run = process.env.TEST_DATABASE_URL ? describe : describe.skip;
 
@@ -36,7 +41,7 @@ run('the names of people (PostgreSQL)', () => {
         app.use('/api/group-chats', require('../routes/groupChatRoutes'));
         app.use('/api/users', require('../routes/userRoutes'));
     });
-    const clear = () => db.$executeRawUnsafe('TRUNCATE TABLE "User" RESTART IDENTITY CASCADE');
+    const clear = () => db.$executeRawUnsafe('TRUNCATE TABLE "User", "PastUsername" RESTART IDENTITY CASCADE');
     beforeEach(async () => {
         await clear();
         me = await seedUser(db, { username: 'kojo', displayName: 'Kojo Mensah' });
@@ -52,7 +57,7 @@ run('the names of people (PostgreSQL)', () => {
     const told = async (user) => (await db.notification.findMany({ where: { userId: user.id } })).map((n) => n.body);
     const friends = (over = {}) => db.friendship.create({ data: { requesterId: me.id, addresseeId: ama.id, status: 'ACCEPTED', ...over } });
 
-    test('a username nobody chose is chosen once', async () => {
+    test('a username nobody chose is chosen, and changed once in 30 days', async () => {
         const choose = (user, handle) => as(user, 'put', '/api/users/handle', { handle });
         const refused = async (handle) => { const r = await choose(ama, handle); return [r.status, r.body.code]; };
         expect(await refused('am')).toEqual([400, 'HANDLE_INVALID']);
@@ -64,9 +69,53 @@ run('the names of people (PostgreSQL)', () => {
 
         expect((await choose(ama, ' ama_owusu ')).body).toEqual({ success: true, username: 'ama_owusu' });
         expect((await choose(ama, 'ama_owusu')).body.success).toBe(true); // the answer was lost
-        expect(await refused('another')).toEqual([409, 'HANDLE_ALREADY_CHOSEN']);
         expect((await db.user.findUnique({ where: { id: ama.id } })).username).toBe('ama_owusu');
-        expect((await choose(me, 'kojo2')).body.code).toBe('HANDLE_ALREADY_CHOSEN');
+        expect(await db.pastUsername.count()).toBe(0); // the stand-in was nobody's name
+
+        // The first change is open, the next one waits.
+        expect((await as(ama, 'get', '/api/users/handle')).body).toEqual({ success: true, username: 'ama_owusu', chosen: true, mayChangeFrom: null });
+        expect((await choose(ama, 'ama_o')).body).toEqual({ success: true, username: 'ama_o' });
+        const early = await choose(ama, 'ama_again');
+        expect([early.status, early.body.code]).toEqual([409, 'HANDLE_CHANGED_LATELY']);
+        expect(early.body.message).toMatch(/You can change it again on \d+ \w+\./);
+        const mine = (await as(ama, 'get', '/api/users/handle')).body;
+        expect(new Date(mine.mayChangeFrom).getTime()).toBeGreaterThan(Date.now() + 29 * DAY);
+        expect((await db.user.findUnique({ where: { id: ama.id } })).username).toBe('ama_o');
+    });
+
+    test('a name somebody left stays theirs for a while', async () => {
+        const choose = (user, handle) => as(user, 'put', '/api/users/handle', { handle });
+        const aged = (days) => db.pastUsername.updateMany({ data: { leftAt: new Date(Date.now() - days * DAY) } });
+        expect((await choose(me, 'kojo_m')).body.success).toBe(true);
+
+        // Nobody else gets it: not by choosing it, nor at sign-up.
+        expect((await choose(ama, 'KOJO')).body.code).toBe('HANDLE_TAKEN');
+        expect((await checkHandle(db, 'kojo')).status).toBe('TAKEN');
+        expect((await holdHandle(db, 'kojo', 'device-0123456789')).code).toBe('HANDLE_TAKEN');
+        // It still leads to them, whole; and so does an invitation with it.
+        const find = async (q) => (await as(ama, 'get', `/api/friends/search?q=${q}`)).body.users.map((u) => u.username);
+        expect(await find('Kojo')).toEqual(['kojo_m']);
+        expect((await findCodeOwner(db, 'KOJO')).id).toBe(me.id);
+        const [first] = (await findPeople(db, '@kojo')).people;
+        expect(first).toMatchObject({ id: me.id, by: { what: 'OLD_USERNAME', reference: '@kojo' } });
+
+        // They can take it back, and then the other one is kept for them.
+        await aged(31);
+        expect((await choose(me, 'kojo')).body).toEqual({ success: true, username: 'kojo' });
+        expect((await db.pastUsername.findMany()).map((n) => n.name)).toEqual(['kojo_m']);
+        expect((await choose(ama, 'kojo_m')).body.code).toBe('HANDLE_TAKEN');
+
+        // After half a year it is free, and whoever takes it has it.
+        await aged(181);
+        expect((await choose(ama, 'kojo_m')).body.success).toBe(true);
+        expect((await findPeople(db, 'kojo_m')).people[0].id).toBe(ama.id);
+    });
+
+    test('only the size of the letters changed: nothing is given up', async () => {
+        const choose = (handle) => as(me, 'put', '/api/users/handle', { handle });
+        expect((await choose('Kojo')).body).toEqual({ success: true, username: 'Kojo' });
+        expect((await checkHandle(db, 'kojo')).status).toBe('TAKEN');
+        expect((await choose('KoJo')).body.code).toBe('HANDLE_CHANGED_LATELY');
     });
 
     test('a friend is listed with the chosen name, and a nickname only for whoever gave it', async () => {

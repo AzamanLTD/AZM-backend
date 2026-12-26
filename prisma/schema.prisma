@@ -10526,6 +10526,17 @@ model FileLeftover {
   @@index([since])
 }
 
+// A username somebody had before. It stays theirs for a while, so nobody can
+// pose as them (services/onboarding/pastUsernames.js).
+model PastUsername {
+  nameKey String   @id @db.VarChar(255)
+  userId  Int
+  name    String   @db.VarChar(255)
+  leftAt  DateTime
+
+  @@index([userId, leftAt(sort: Desc)])
+}
+
 // What was done with an account, and which doors refused somebody. Never what
 // was sent or answered. Kept for 30 days (services/activity/record.js).
 //   • kind: SIGN_IN, SIGN_OUT, DID or REFUSED

@@ -1,6 +1,7 @@
 const logger = require('../src/config/logger');
 const express = require('express');
 const router = express.Router();
+require('../middleware/wholeNumberParams').wholeNumberParams(router, 'id', 'userId');
 const multer = require('multer');
 const { protect } = require('../middleware/authMiddleware');
 const storyController = require('../controllers/storyController');

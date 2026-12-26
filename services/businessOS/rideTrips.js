@@ -50,7 +50,7 @@ const TRIP_SELECT = {
         where: { status: { in: LIVE_CREW } },
         select: {
             id: true, role: true, status: true, checkedInAt: true, employeeId: true, userId: true,
-            user: { select: { username: true } },
+            user: { select: { username: true, displayName: true } },
         },
         orderBy: { createdAt: 'asc' },
     },
@@ -74,7 +74,7 @@ async function seatsTaken(db, tripIds) {
 
 const crewMember = (row) => ({
     assignmentId: row.id,
-    name: (row.user && row.user.username) || null,
+    name: (row.user && (row.user.displayName || row.user.username)) || null,
     role: row.role,
     status: row.status,
     checkedInAt: row.checkedInAt || null,

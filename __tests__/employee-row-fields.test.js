@@ -34,7 +34,7 @@ const SECRET = ['pinCode'];
 const PAY = ['salaryAmount', 'hourlyRate', 'salaryAmountGhs', 'hourlyRateGhs', 'accruedWages', 'withdrawnEarly', 'payrollType', 'paymentPreference', 'ewaEligible'];
 const PRIVATE = ['emergencyContact', 'notes', 'smartRouteId', 'permissions'];
 
-const USER = { id: 40, username: 'kwame', email: 'kwame@x.com', password: '$2a$10$pw', twoFactorSecret: 'SEED', pinHash: '$2a$10$userpin' };
+const USER = { id: 40, username: 'kwame', azamanId: 'AZM-000000040', email: 'kwame@x.com', phoneNumber: '+233200000000', password: '$2a$10$pw', twoFactorSecret: 'SEED', pinHash: '$2a$10$userpin' };
 const EMPLOYEE = {
     id: 'emp-1', businessProfileId: 'biz', userId: 40, role: 'WAITER', status: 'ACTIVE', title: 'Waiter', department: 'Floor',
     payrollType: 'HOURLY', salaryAmount: 0, hourlyRate: 12.5, salaryAmountGhs: null, hourlyRateGhs: 190, paymentPreference: 'AZAMAN_BALANCE', smartRouteId: 'sr-1',
@@ -195,6 +195,18 @@ describe('the team list, the employee page and create/update answers', () => {
         expectNone(out, [...SECRET, ...PAY]);
         expect(out[0].notes).toBe('late twice in May');
         expect(out[0].user.username).toBe('kwame');
+    });
+
+    test('a person is their name and Azaman number to the business, never their email, whoever asks', async () => {
+        for (const viewer of [MANAGER, OWNER]) {
+            const people = new EmployeeService(fakePrisma());
+            const out = [
+                ...await people.listEmployees('biz', {}, { viewerPermissions: viewer.permissions }),
+                await people.getEmployee('emp-1', 'biz', { viewerPermissions: viewer.permissions }),
+            ];
+            expectNone(out, ['email', 'phoneNumber']);
+            expect(out.every((row) => row.user.azamanId === 'AZM-000000040')).toBe(true);
+        }
     });
 
     test('GET /employees says who is at work now, and not which shift', async () => {

@@ -15,6 +15,7 @@ const userBlocks = require('../services/userBlockService');
 const privacy = require('../services/privacyChoices');
 const { takeAllowance } = require('../services/dailyAllowance');
 const { isKnownTo } = require('../services/identity/knownPerson');
+const { keptFor } = require('../services/onboarding/pastUsernames');
 const { closeFriendRoom } = require('../src/sockets/groupRoom');
 const { teamBadgeOf, teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
 const { personName } = require('../services/names/personName');
@@ -86,6 +87,8 @@ exports.searchUsers = async (req, res) => {
             }
         }
 
+        // The whole of a name somebody left lately still finds them.
+        const before = await keptFor(prisma, query);
         // Also search by username (case-insensitive contains)
         const usersByUsername = await prisma.user.findMany({
             where: {
@@ -93,17 +96,18 @@ exports.searchUsers = async (req, res) => {
                     { id: { not: userId, ...(hidden.size > 0 ? { notIn: [...hidden] } : {}) } },
                     { isDeleted: false },
                     {
-                        username: {
-                            contains: query,
-                            mode: 'insensitive'
-                        }
+                        OR: [
+                            { username: { contains: query, mode: 'insensitive' } },
+                            ...(before ? [{ id: before }] : [])
+                        ]
                     },
                     // A handle nobody chose is not something to browse: "me"
                     // would list strangers. A whole one still finds its owner.
                     {
                         OR: [
                             { username: { not: { startsWith: 'member_' } } },
-                            { username: query.toLowerCase() }
+                            { username: query.toLowerCase() },
+                            ...(before ? [{ id: before }] : [])
                         ]
                     }
                 ]
