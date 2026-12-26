@@ -577,6 +577,9 @@ router.get('/outside-payments/totals', requireEffectivePermission('reports.view'
     require('../services/outsidePayments/totals').confirmedTotals(db, daysAsked(req))));
 router.get('/outside-payments/rows', requireEffectivePermission('reports.view'), outsideFigures((db, req) =>
     require('../services/outsidePayments/totals').confirmedRows(db, { ...daysAsked(req), page: /^[0-9]{1,5}$/.test(req.query.page) ? Number(req.query.page) : 0 })));
+// People who joined, businesses that joined and what was ordered, day by day.
+router.get('/platform-days', requireEffectivePermission('reports.view'), outsideFigures((db, req) =>
+    require('../services/platformDays').platformDays(db, { days: req.query.days })));
 // Paid, the customer says, and the shop says it did not come: the longest wait first.
 router.get('/outside-payments/problems', requireEffectivePermission('disputes.view'), outsideFigures((db, req) =>
     require('../services/outsidePayments/problems').openProblems(db, { page: /^[0-9]{1,5}$/.test(req.query.page) ? Number(req.query.page) : 0 })));
