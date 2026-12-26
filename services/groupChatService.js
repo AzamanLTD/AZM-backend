@@ -30,6 +30,7 @@ const { THING, assertName } = require('./names/nameGuard');
 const { assertMayAddToGroup } = require('./privacyChoices');
 const { isOurMedia, REFUSED: OUTSIDE } = require('./ourMedia');
 const { previewFor } = require('./messagePreview');
+const { groupExpiry, timerOfGroup } = require('./chat/disappearing');
 
 const MAX_GROUP_MEMBERS = 256;
 const MAX_GROUP_ADMINS = 2; // the brief: "1 or 2 Admins"
@@ -460,6 +461,8 @@ class GroupChatService {
             data.stickerIsAnimated = stickerIsAnimated === true ? true : null;
         }
 
+        Object.assign(data, await groupExpiry(this.prisma, groupId));
+
         const { message: msg, repeated } = await createOnce(this.prisma.groupMessage, { ...once, data });
         await addTeamBadges(this.prisma, [msg.sender]);
         if (repeated) return msg;
@@ -504,6 +507,7 @@ class GroupChatService {
         await addTeamBadges(this.prisma, messages.map((m) => m.sender));
         const own = await withOwnStars(this.prisma, 'group', userId, messages);
         return {
+            disappearAfterSeconds: await timerOfGroup(this.prisma, groupId),
             messages: await withCurrentQuotes(this.prisma.groupMessage, { groupId }, own.map(visibleMessage)),
             nextCursor: messages.length === take ? messages[messages.length - 1].id : null,
         };

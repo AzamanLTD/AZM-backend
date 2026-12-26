@@ -70,6 +70,7 @@ async function forward({ from = 'direct', to = 'direct', type = 'TEXT', fields =
                 return mine && where.status === friendStatus ? { id: 'f-dst', requesterId: FRIEND, addresseeId: ME } : null;
             },
         },
+        groupChat: { findUnique: async () => ({ disappearAfterSeconds: null }) },
         ...handlers,
     });
     const settings = { prisma: db, socketio: channel([]) };
@@ -211,7 +212,7 @@ describe('delivery', () => {
     test('a stored copy answers success even when the live update fails', async () => {
         const { status, creates } = await forward({
             to: 'group', fields: { content: 'hi' },
-            handlers: { groupChat: { update: async () => { throw new Error('down'); } } },
+            handlers: { groupChat: { findUnique: async () => null, update: async () => { throw new Error('down'); } } },
         });
         expect(status).toBe(200);
         expect(creates).toHaveLength(1);

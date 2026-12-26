@@ -13,6 +13,7 @@ const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/
 const { addTeamBadges } = require('./teamBadgeService');
 const { previewFor } = require('./messagePreview');
 const { personName } = require('./names/personName');
+const { groupExpiry } = require('./chat/disappearing');
 
 class GroupChatSocketService {
   constructor(io, prisma) {
@@ -123,9 +124,7 @@ class GroupChatSocketService {
         const sent = await findSent(this.prisma.groupMessage, once);
         if (sent) return await answerRepeat(sent);
 
-        const expiresAt = disappearAfterSeconds
-          ? new Date(Date.now() + disappearAfterSeconds * 1000)
-          : null;
+        const expiry = await groupExpiry(this.prisma, groupId, disappearAfterSeconds);
 
         const mediaDims = readMediaDimensions(mediaWidth, mediaHeight);
         const { message, repeated } = await createOnce(this.prisma.groupMessage, {
@@ -146,8 +145,7 @@ class GroupChatSocketService {
             ...(mediaDims ? { metadata: withMediaDimensions(null, mediaDims) } : {}),
             stickerAssetPath: stickerAssetPath || null,
             stickerIsAnimated: stickerIsAnimated === true ? true : null,
-            disappearAfterSeconds: disappearAfterSeconds || null,
-            expiresAt,
+            ...expiry,
           }
         });
         if (repeated) return await answerRepeat(message);

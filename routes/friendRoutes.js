@@ -12,11 +12,13 @@ const { requireKyc } = require('../middleware/requireKyc');
 const express = require('express');
 const router = express.Router();
 const authMiddleware = require('../middleware/authMiddleware');
+const { protectActive } = require('../middleware/banGuardMiddleware');
 const friendController = require('../controllers/friendController');
 const directMessageController = require('../controllers/directMessageController');
 const chatProfileController = require('../controllers/chatProfileController');
 const peerTransferController = require('../controllers/peerTransferController');
 const chatPreferenceController = require('../controllers/chatPreferenceController');
+const chatTimerController = require('../controllers/chatTimerController');
 
 const { externalPaymentsOnly } = require('../middleware/externalPaymentsOnly');
 const protect = authMiddleware.protect;
@@ -76,6 +78,8 @@ router.get('/:friendshipId/trust-metrics', protect, chatProfileController.getTru
 // Mute / archive this chat for the caller only (2026-12-08). Two segments with
 // a fixed second one, so it never meets DELETE /:id or the /chat/... routes.
 router.put('/:friendshipId/chat-preferences', protect, chatPreferenceController.setFriendChatPreferences);
+// How long new messages stay in this chat, for both friends.
+router.put('/:friendshipId/disappearing', protectActive, chatTimerController.setFriendTimer);
 
 // =============================================================================
 // PEER TRANSFERS

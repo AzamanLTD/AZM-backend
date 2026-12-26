@@ -488,7 +488,7 @@ exports.getTicket = async (req, res) => {
             orderBy: { createdAt: 'desc' },
             take: 50,
             include: {
-                sender: { select: { id: true, username: true, profilePictureUrl: true } }
+                sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } }
             }
         });
 
@@ -542,7 +542,7 @@ exports.sendTicketMessage = async (req, res) => {
         // the ticket was closed after it was stored.
         const once = {
             scope: { ticketId: id, senderId: userId }, localId: key.localId,
-            include: { sender: { select: { id: true, username: true, profilePictureUrl: true } } }
+            include: { sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } }
         };
         const sent = await findSent(prisma.ticketMessage, once);
         if (sent) await _addSenderBadges(prisma, auth.ticket, [sent]);

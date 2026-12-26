@@ -32,7 +32,7 @@ exports.getDetail = wrap(async function getDetail(req, res) {
         include: {
             members: {
                 include: {
-                    user: { select: { id: true, username: true, profilePictureUrl: true } },
+                    user: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
                 },
                 orderBy: { cycleSlot: 'asc' },
             },
@@ -159,7 +159,7 @@ exports.getTransparencyReport = wrap(async function getTransparencyReport(req, r
         where: { id: req.params.id },
         include: {
             members: {
-                include: { user: { select: { id: true, username: true, profilePictureUrl: true } } },
+                include: { user: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
                 orderBy: { cycleSlot: 'asc' },
             },
         },

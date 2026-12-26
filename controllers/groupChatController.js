@@ -11,6 +11,7 @@ const privacy = require('../services/privacyChoices');
 const { LOCAL_ID_REFUSAL, readLocalId } = require('../services/chat/sendOnce');
 const { addTeamBadges } = require('../services/teamBadgeService');
 const { withGroupActivity } = require('../services/groupActivityService');
+const { timerOfGroup } = require('../services/chat/disappearing');
 
 const SERVER_FAULT = 'Something went wrong. Try again.';
 
@@ -273,7 +274,7 @@ exports.getGroupMessagesPaginated = async (req, res) => {
       take: limit,
       orderBy: { createdAt: 'desc' },
       include: {
-        sender: { select: { id: true, username: true, profilePictureUrl: true } }
+        sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } }
       }
     };
 
@@ -291,6 +292,7 @@ exports.getGroupMessagesPaginated = async (req, res) => {
       success: true,
       messages: await withCurrentQuotes(prisma.groupMessage, { groupId }, own.map(visibleMessage)),
       nextCursor,
+      disappearAfterSeconds: await timerOfGroup(prisma, groupId),
     });
   } catch (error) { res.status(500).json({ error: 'Server error' }); }
 };

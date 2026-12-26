@@ -20,6 +20,7 @@ const { WITH_SENDER, friendMessagePayload, deliverFriendMessage } = require('../
 const { withStoryPictures } = require('../services/chat/storyReplies');
 const { previewFor } = require('../services/messagePreview');
 const { editRefusal, friendRooms } = require('../services/chat/messageActs');
+const { expiryOf } = require('../services/chat/disappearing');
 const { personName } = require('../services/names/personName');
 
 // Phase UI-3 helper: render a one-line preview body for FCM pushes when the
@@ -47,14 +48,14 @@ exports.getMessages = async (req, res) => {
     try {
         const { friendshipId } = req.params;
         const userId = req.user.id;
-        const page = parseInt(req.query.page, 10) || 1;
-        const limit = parseInt(req.query.limit, 10) || 50;
+        const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+        const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
         const skip = (page - 1) * limit;
 
         // Verify the user is part of this friendship
         const friendship = await prisma.friendship.findUnique({
             where: { id: friendshipId },
-            select: { requesterId: true, addresseeId: true, status: true }
+            select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true }
         });
 
         if (!friendship) {
@@ -109,6 +110,7 @@ exports.getMessages = async (req, res) => {
             success: true,
             messages: chronological,
             friend: friend || null,
+            disappearAfterSeconds: friendship.disappearAfterSeconds ?? null,
             total,
             page,
             limit,
@@ -193,7 +195,7 @@ exports.sendMessage = async (req, res) => {
         // Verify friendship exists and user is a participant
         const friendship = await prisma.friendship.findUnique({
             where: { id: friendshipId },
-            select: { requesterId: true, addresseeId: true, status: true }
+            select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true }
         });
 
         if (!friendship) {
@@ -253,7 +255,8 @@ exports.sendMessage = async (req, res) => {
                 replyToText: replyToText || null,
                 replyToSenderName: replyToSenderName || null,
                 stickerAssetPath: stickerAssetPath || null,
-                stickerIsAnimated: stickerIsAnimated === true ? true : null
+                stickerIsAnimated: stickerIsAnimated === true ? true : null,
+                ...expiryOf(friendship)
             }
         });
         if (repeated) return await answerRepeat(message);

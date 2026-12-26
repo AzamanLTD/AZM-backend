@@ -181,14 +181,14 @@ const sendInvoice = async (prisma, { invoiceId, businessProfileId }) => {
       where: { id: invoiceId, status: 'DRAFT' },
       data: { status: 'SENT', sentAt: new Date() },
       include: { lineItems: true, taxLines: true,
-        customer: { select: { id: true, username: true, profilePictureUrl: true } } },
+        customer: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
     });
   } catch (err) {
     if (err && err.code === 'P2025') {
       const current = await prisma.businessInvoice.findUnique({
         where: { id: invoiceId },
         include: { lineItems: true, taxLines: true,
-          customer: { select: { id: true, username: true, profilePictureUrl: true } } },
+          customer: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
       });
       if (current && current.status === 'SENT') return _already(current); // idempotent converge
       const conflict = new Error(

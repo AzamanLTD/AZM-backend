@@ -224,7 +224,7 @@ exports.getSusuDetail = wrap(async (req, res) => {
         select: {
           id: true, userId: true, cycleSlot: true, status: true,
           autoRetainNextCycle: true,
-          user: { select: { username: true, profilePictureUrl: true } },
+          user: { select: { username: true, displayName: true, profilePictureUrl: true } },
         },
         orderBy: { cycleSlot: 'asc' },
       },
@@ -251,7 +251,7 @@ exports.listMembers = wrap(async (req, res) => {
       id: true,
       cycleSlot: true,
       status: true,
-      user: { select: { username: true, profilePictureUrl: true } },
+      user: { select: { username: true, displayName: true, profilePictureUrl: true } },
     },
     orderBy: { cycleSlot: 'asc' },
   });

@@ -79,6 +79,9 @@ run('r36/P1 — direct-message tenant rail', () => {
     afterAll(async () => { await db.$disconnect(); });
     afterEach(async () => {
         global.__R36_DM_USER__ = null;
+        // The notice of a message is written after the answer; it would meet
+        // the truncate half way.
+        await new Promise((resolve) => { setTimeout(resolve, 300); });
         await db.$executeRawUnsafe('TRUNCATE TABLE "Message", "Conversation", "BusinessConversation", "BusinessEmployee", "BusinessProduct", "BusinessProfile", "User" RESTART IDENTITY CASCADE');
     });
     beforeEach(async () => {

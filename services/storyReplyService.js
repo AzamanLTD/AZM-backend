@@ -23,6 +23,7 @@ const { addTeamBadges } = require('./teamBadgeService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 const { WITH_SENDER, friendMessagePayload, deliverFriendMessage } = require('./chat/friendMessageDelivery');
 const { withPicture, withStoryPictures } = require('./chat/storyReplies');
+const { expiryOf } = require('./chat/disappearing');
 
 const MAX_REPLY_LENGTH = 1000;
 const REACTIONS = Object.freeze(['❤️', '🔥', '😂', '👏', '😮', '😢']);
@@ -63,7 +64,7 @@ async function openStory(prisma, id, senderId) {
                 { requesterId: story.userId, addresseeId: senderId },
             ],
         },
-        select: { id: true },
+        select: { id: true, disappearAfterSeconds: true },
     });
     if (!friendship) throw new StoryError(403, 'NOT_FRIENDS', 'You can only chat with accepted friends.');
     await userBlocks.assertCanContact(prisma, senderId, story.userId);
@@ -72,7 +73,7 @@ async function openStory(prisma, id, senderId) {
     if (!(await privacy.maySeeStories(prisma, senderId, story.userId))) {
         throw new StoryError(410, 'STORY_GONE', 'This story is no longer available.');
     }
-    return { story, friendshipId: friendship.id };
+    return { story, friendshipId: friendship.id, expiry: expiryOf(friendship) };
 }
 
 // Also true of a reply its author has since deleted: sending it again must not
@@ -100,7 +101,7 @@ async function replyToStory(prisma, io, { storyId, senderId, text, reaction, loc
     const sent = await findSent(prisma.directMessage, { scope: { senderId }, localId: key.localId, include: WITH_SENDER });
     if (sent && answers(sent, id)) return repeatAnswer(prisma, senderId, sent);
 
-    const { story, friendshipId } = await openStory(prisma, id, senderId);
+    const { story, friendshipId, expiry } = await openStory(prisma, id, senderId);
     const { message, repeated } = await createOnce(prisma.directMessage, {
         scope: { friendshipId, senderId },
         localId: key.localId,
@@ -110,6 +111,7 @@ async function replyToStory(prisma, io, { storyId, senderId, text, reaction, loc
             content: reply.content,
             messageType: 'TEXT',
             metadata: { storyReply: { storyId: id, ownerId: story.userId, reaction: reply.reaction } },
+            ...expiry,
         },
     });
     if (repeated) {

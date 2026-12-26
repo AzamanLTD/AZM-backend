@@ -25,6 +25,7 @@ const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/
 const { previewFor } = require('./messagePreview');
 const crypto = require('crypto');
 const { personName } = require('./names/personName');
+const { expiryOf } = require('./chat/disappearing');
 
 const WITH_SENDER = { sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } };
 
@@ -187,9 +188,7 @@ class FriendSocketService {
                 }
 
                 // Persist message
-                const expiresAt = disappearAfterSeconds
-                    ? new Date(Date.now() + disappearAfterSeconds * 1000)
-                    : null;
+                const expiry = expiryOf(friendship, disappearAfterSeconds);
 
                 const { message, repeated } = await createOnce(this.prisma.directMessage, {
                     ...once,
@@ -197,8 +196,7 @@ class FriendSocketService {
                         receiverId,
                         content: content.trim(),
                         messageType: finalType,
-                        disappearAfterSeconds: disappearAfterSeconds || null,
-                        expiresAt,
+                        ...expiry,
                     }
                 });
                 if (repeated) {
@@ -226,8 +224,8 @@ class FriendSocketService {
                     createdAt: message.createdAt,
                     localId: message.localId,
                     tempId: tempId || null,
-                    disappearAfterSeconds: disappearAfterSeconds || null,
-                    expiresAt: expiresAt,
+                    disappearAfterSeconds: message.disappearAfterSeconds ?? null,
+                    expiresAt: message.expiresAt ?? null,
                 };
 
                 // Broadcast to friend chat room
@@ -333,6 +331,7 @@ class FriendSocketService {
                     mediaWidth: stored.metadata?.media?.width ?? null,
                     mediaHeight: stored.metadata?.media?.height ?? null,
                     stickerAssetPath: stored.stickerAssetPath, stickerIsAnimated: stored.stickerIsAnimated,
+                    disappearAfterSeconds: stored.disappearAfterSeconds, expiresAt: stored.expiresAt,
                 });
                 const acknowledge = (stored) => socket.emit('message_ack', {
                     localId, id: stored.id, status: 'sent', createdAt: stored.createdAt
@@ -355,9 +354,7 @@ class FriendSocketService {
                     return socket.emit('message_error', userBlocks.socketRefusal({ localId }));
                 }
 
-                const expiresAt = disappearAfterSeconds
-                    ? new Date(Date.now() + disappearAfterSeconds * 1000)
-                    : null;
+                const expiry = expiryOf(friendship, disappearAfterSeconds);
 
                 const mediaDims = readMediaDimensions(mediaWidth, mediaHeight);
                 const { message, repeated } = await createOnce(this.prisma.directMessage, {
@@ -379,8 +376,7 @@ class FriendSocketService {
                         ...(mediaDims ? { metadata: withMediaDimensions(null, mediaDims) } : {}),
                         stickerAssetPath: stickerAssetPath || null,
                         stickerIsAnimated: stickerIsAnimated === true ? true : null,
-                        disappearAfterSeconds: disappearAfterSeconds || null,
-                        expiresAt,
+                        ...expiry,
                     }
                 });
                 if (repeated) return await answerRepeat(message);
