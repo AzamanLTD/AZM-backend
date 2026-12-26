@@ -126,7 +126,7 @@ const ALLOW_ROUTES = Object.freeze([
     'POST /api/friends/request', 'PUT /api/friends/request/:id/accept', 'POST /api/friends/transfer/send', 'PUT /api/friends/transfer/:id/fulfill', 'PUT /api/friends/transfer/:id/decline',
     'POST /api/group-chats/:id/susu/cancel', 'POST /api/group-chats/:id/join-requests', 'POST /api/group-chats/:id/join-requests/:reqId/approve', 'POST /api/group-chats/:id/join-requests/:reqId/reject',
     // staff and operator actions on a business's own books (its customers' orders still arrive; these settle them)
-    'POST /api/business-os/payroll/disburse', 'POST /api/business-os/finance/payout', 'POST /api/business-os/invoices/:id/disable-recurring', 'PATCH /api/business-os/retail/purchase-orders/:id',
+    'POST /api/business-os/payroll/disburse', 'POST /api/business-os/payroll/paid-by-hand', 'POST /api/business-os/payroll/:id/not-paid', 'POST /api/business-os/finance/payout', 'POST /api/business-os/invoices/:id/disable-recurring', 'PATCH /api/business-os/retail/purchase-orders/:id',
     'POST /api/business-os/transit/counter/holds', 'POST /api/business-os/transit/counter/sales/:bookingId/ticket/sms',
     'POST /api/business/invoices', 'POST /api/business/invoices/:invoiceId/send', 'POST /api/business/invoices/:invoiceId/email', 'POST /api/business/invoices/:invoiceId/remind', 'POST /api/business/invoices/:invoiceId/void', 'POST /api/business/invoices/:invoiceId/mark-paid', 'POST /api/business/invoices/:invoiceId/undo-paid',
     'POST /api/dine-in/floor/tabs', 'POST /api/dine-in/tabs/:tabId/request-bill', 'PATCH /api/reservations/:reservationId/checkout',

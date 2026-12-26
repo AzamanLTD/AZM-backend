@@ -135,6 +135,8 @@ const REGISTRY = {
     'businessOSInventoryRoutes.js|POST|/restaurant/inventory/restock-intents/:id/cancel': R(CLASS.BUSINESS, BUSINESS_REASON),
     'businessOSPosRoutes.js|POST|/pos/order': R(CLASS.BUSINESS, BUSINESS_REASON),
     'businessOSRoutes.js|POST|/payroll/process': R(CLASS.BUSINESS, 'runs a payroll batch for the operator\'s own business (payroll.process permission)'),
+    'businessOSRoutes.js|POST|/payroll/paid-by-hand': R(CLASS.BUSINESS, 'writes down wages the business paid itself; moves nothing (payroll.disburse permission)'),
+    'businessOSRoutes.js|POST|/payroll/:id/not-paid': R(CLASS.BUSINESS, 'takes back wages marked as paid by mistake; moves nothing (payroll.disburse permission)'),
     'businessOSRoutes.js|POST|/payroll/disburse': R(CLASS.BUSINESS, 'disburses the operator\'s own business payroll (payroll.disburse permission)'),
     'businessOSRoutes.js|POST|/pos/cash-sale': R(CLASS.BUSINESS, BUSINESS_REASON),
     'businessOSRoutes.js|POST|/pos/cash-close-tab': R(CLASS.BUSINESS, BUSINESS_REASON),

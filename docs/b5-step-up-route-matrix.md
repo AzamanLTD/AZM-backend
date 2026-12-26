@@ -106,6 +106,8 @@ are the boundary, not customer step-up.
 | `businessOSInventory POST /restaurant/inventory/restock-intents/:id/ack` | KYB-scoped business operator acting on their own business; membership + KYB gated |
 | `businessOSInventory POST /restaurant/inventory/restock-intents/:id/cancel` | KYB-scoped business operator acting on their own business; membership + KYB gated |
 | `businessOSPos POST /pos/order` | KYB-scoped business operator acting on their own business; membership + KYB gated |
+| `businessOS POST /payroll/paid-by-hand` | writes down wages the business paid itself; moves nothing (payroll.disburse permission) |
+| `businessOS POST /payroll/:id/not-paid` | takes back wages marked as paid by mistake; moves nothing (payroll.disburse permission) |
 | `businessOS POST /payroll/disburse` | disburses the operator's own business payroll (payroll.disburse permission) |
 | `businessOS POST /payroll/process` | runs a payroll batch for the operator's own business (payroll.process permission) |
 | `businessOS POST /pos/cash-close-tab` | KYB-scoped business operator acting on their own business; membership + KYB gated |
