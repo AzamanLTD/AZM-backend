@@ -322,6 +322,11 @@ const told = (read, failed) => async (req, res) => {
 };
 router.get('/users/:id/activity', requireEffectivePermission('users.view'),
     told((prisma, req) => activity.activityOf(prisma, Number(req.params.id), req.query), 'The activity could not be read. Try again.'));
+// One person, everything under them, and what may be wrong (services/people).
+const people = require('../controllers/peopleController');
+router.get('/people/find', requireEffectivePermission('users.view'), people.find);
+router.get('/people/:id', requireEffectivePermission('users.view'), people.read);
+router.post('/people/:id/sign-out', requireEffectivePermission('users.ban'), requireAdminProof(), people.signOut);
 router.get('/refused-doors', requireEffectivePermission('audit.view'),
     told((prisma, req) => activity.refusedDoors(prisma, req.query), 'The refused doors could not be read. Try again.'));
 

@@ -5,7 +5,7 @@
 
 const { audit } = require('../../utils/audit');
 const { ACTIVE_ACCOUNT } = require('../teamBadgeService');
-const { OWED, SupportError, invalid, notFound, referenceOf, numberOf, choice, textOf, sendOnceIdOf } = require('./rules');
+const { OWED, TOPICS, SupportError, invalid, notFound, referenceOf, numberOf, choice, textOf, sendOnceIdOf } = require('./rules');
 const { linkedThing } = require('./links');
 const { isOn } = require('./shifts');
 const { tellPerson, tellStaff } = require('./notices');
@@ -166,6 +166,39 @@ async function answer(prisma, me, id, body, { now = new Date(), notificationServ
     return { ...await readForDesk(prisma, me, id), created: Boolean(answered) };
 }
 
+/**
+ * Write to somebody first: a conversation that starts with our own message and
+ * waits for them. It is the writer's until the person answers.
+ */
+async function writeFirst(prisma, me, userId, body, { actor, ipAddress, now = new Date(), notificationService } = {}) {
+    const to = Number(userId);
+    const text = textOf(body?.text);
+    const topic = choice(body?.topic ?? 'ACCOUNT', TOPICS, 'INVALID_TOPIC', 'Choose what this is about.');
+    // Beside the person's own ids, which are kept in the same column.
+    const sendOnceId = `staff:${me}:${sendOnceIdOf(body?.sendOnceId)}`;
+    if (to === me) throw new SupportError(409, 'OWN_CONVERSATION', 'You cannot write to yourself.');
+    const person = Number.isInteger(to) && to > 0
+        ? await prisma.user.findFirst({ where: { id: to, isDeleted: false }, select: { id: true } }) : null;
+    if (!person) throw new SupportError(404, 'USER_NOT_FOUND', 'There is no such person.');
+
+    const { id, created } = await prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`support-person:${to}`}))`;
+        const first = await tx.supportConversation.findUnique({ where: { userId_sendOnceId: { userId: to, sendOnceId } }, select: { id: true } });
+        if (first) return { id: first.id, created: null };
+        const row = await tx.supportConversation.create({
+            data: {
+                userId: to, kind: 'PROBLEM', topic, status: 'WAITING', sendOnceId,
+                assignedToId: me, assignedAt: now, answeredAt: now, supportSeenAt: now, createdAt: now, lastMessageAt: now,
+                messages: { create: { from: 'SUPPORT', authorId: me, text, createdAt: now } },
+            },
+        });
+        await record(tx, { actor, ipAddress }, 'WRITE_TO_PERSON', row, { to });
+        return { id: row.id, created: row };
+    });
+    if (created) await tellPerson(notificationService, created);
+    return { ...await readForDesk(prisma, me, id), created: Boolean(created) };
+}
+
 /** A note for staff. It changes nothing the person can see. */
 async function addNote(prisma, me, id, body, { now = new Date() } = {}) {
     const text = textOf(body?.text);
@@ -242,4 +275,4 @@ async function changeStatus(prisma, id, status, { actor, ipAddress, now = new Da
     return readForDesk(prisma, actor.id, id);
 }
 
-module.exports = { listForDesk, readForDesk, deskCounts, answer, addNote, handOver, changeStatus };
+module.exports = { listForDesk, readForDesk, deskCounts, answer, writeFirst, addNote, handOver, changeStatus };
