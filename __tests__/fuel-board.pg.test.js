@@ -67,6 +67,9 @@ run('the fuel board (PostgreSQL)', () => {
         await older(one, 13);
         const [line] = (await publicly())[0].fuel;
         expect(line).toMatchObject({ grade: 'PETROL', state: 'NOT_CONFIRMED', priceGhs: '15.50' });
+        // A driver is not told what the old word was; the station is.
+        expect('isAvailable' in line).toBe(false);
+        expect((await list()).stations.find((s) => s.id === one.id).board[0]).toMatchObject({ state: 'NOT_CONFIRMED', isAvailable: true });
         // One tap says it is all still so.
         const again = await w.post(owner, `/fuel/stations/${one.id}/still-right`);
         expect(again.status).toBe(200);

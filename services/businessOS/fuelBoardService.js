@@ -98,7 +98,8 @@ async function listStations(prisma, { businessProfileId, only = null, now = new 
         grades: GRADES,
         stations: stations.map((s) => ({ s, at: oldest(s) })).sort((a, b) => a.at - b.at).map(({ s: { fuelBoard, ...station } }) => ({
             ...station,
-            board: inOrder(fuelBoard).map((row) => ({ ...lineOf(row, now), saidBy: nameOf(row.saidBy), pricedBy: nameOf(row.pricedBy) })),
+            // The last word too, however old: it is what "still right" repeats.
+            board: inOrder(fuelBoard).map((row) => ({ ...lineOf(row, now), isAvailable: row.isAvailable, saidBy: nameOf(row.saidBy), pricedBy: nameOf(row.pricedBy) })),
         })),
     };
 }
