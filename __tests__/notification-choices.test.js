@@ -231,6 +231,22 @@ describe('saving', () => {
         expect(w.row().notificationPrefs).toBeNull();
     });
 
+    test('messages may be kept off the locked screen, and no other save brings them back', async () => {
+        const { as, row } = world();
+        expect((await as('get', '/me/notification-choices')).body.data.messageText).toBe(true);
+        expect((await as('put', '/me/notification-choices', { messageText: 'no' })).status).toBe(400);
+        const saved = await as('put', '/me/notification-choices', { messageText: false });
+        expect(saved.body.data).toMatchObject({ messageText: false, pushEnabled: true, kinds: allOn });
+        await as('put', '/me/notification-choices', { kinds: { news: false } });
+        await as('put', '/me/settings', { settingsPreferences: { chatNotifications: true } });
+        expect(choices.choicesOf(row()).messageText).toBe(false);
+
+        const notice = { title: 'Ama', body: 'see you at six', data: {}, category: 'CHAT' };
+        await choices.pushTo(row(), { ...notice, withoutWords: 'Sent you a message' });
+        await choices.pushTo(row(), notice);
+        expect(sendPushNotification.mock.calls.map((c) => c[2])).toEqual(['Sent you a message', 'see you at six']);
+    });
+
     test('the older notification page reads and changes the same answer without touching kinds it does not know', async () => {
         const w = world();
         await w.as('put', '/me/notification-choices', { kinds: { work: false, messages: false } }).expect(200);

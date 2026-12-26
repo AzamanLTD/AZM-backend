@@ -5,7 +5,8 @@
  *   • either friend sets it, it holds for both, and the chat says who did;
  *   • what either of them sends next expires, whatever their app asked for;
  *   • in a group only an admin sets it, and a stranger learns nothing;
- *   • turned off, new messages stay.
+ *   • turned off, new messages stay;
+ *   • a message past its time is neither found by search nor among the starred.
  */
 const request = require('supertest');
 const express = require('express');
@@ -61,6 +62,7 @@ run('the disappearing timer (real PostgreSQL)', () => {
         app.set('groupChatService', new GroupChatService(db, io, null));
         app.use('/api/friends', require('../routes/friendRoutes'));
         app.use('/api/group-chats', require('../routes/groupChatRoutes'));
+        app.use('/api/messages', require('../routes/messageActionRoutes'));
     });
 
     async function cleanup() {
@@ -137,5 +139,37 @@ run('the disappearing timer (real PostgreSQL)', () => {
         }
         const line = await db.groupMessage.findFirst({ where: { groupId: g.id, type: 'SYSTEM' } });
         expect(line).toMatchObject({ senderId: null, expiresAt: null, content: 'Ama set new messages to disappear after 1 hour' });
+    });
+
+    test('what is past its time, taken back or written by the server is not found', async () => {
+        const [ama, kofi] = [await person('Ama'), await person('Kofi')];
+        const f = await db.friendship.create({ data: { requesterId: ama.id, addresseeId: kofi.id, status: 'ACCEPTED' } });
+        const g = await db.groupChat.create({
+            data: { name: 'Found', createdById: ama.id, members: { create: [{ userId: ama.id, role: 'ADMIN' }, { userId: kofi.id }] } },
+        });
+        const past = new Date(Date.now() - 1000);
+        const later = new Date(Date.now() + 60000);
+        const direct = { friendshipId: f.id, senderId: kofi.id, receiverId: ama.id };
+        const inGroup = { groupId: g.id, senderId: kofi.id };
+        const kinds = [
+            ['harbour stays', {}], ['harbour later', { expiresAt: later }],
+            ['harbour past', { expiresAt: past }], ['harbour gone', { deletedAt: past }],
+        ];
+        for (const [content, more] of kinds) {
+            const d = await db.directMessage.create({ data: { ...direct, content, ...more } });
+            const m = await db.groupMessage.create({ data: { ...inGroup, type: 'TEXT', content, ...more } });
+            await db.messageStar.createMany({ data: [{ userId: ama.id, directMessageId: d.id }, { userId: ama.id, groupMessageId: m.id }] });
+        }
+        await db.directMessage.create({ data: { ...direct, content: 'harbour line', messageType: 'SYSTEM' } });
+        await db.groupMessage.create({ data: { ...inGroup, type: 'SYSTEM', content: 'harbour line' } });
+
+        const found = (await as(ama, 'post', '/messages/search', { query: ' Harbour ' })).body.data;
+        const starred = (await as(ama, 'get', '/messages/starred')).body.data;
+        for (const rows of [found, starred]) {
+            expect(rows.map((m) => `${m.context} ${m.content}`).sort()).toEqual([
+                'direct harbour later', 'direct harbour stays', 'group harbour later', 'group harbour stays',
+            ]);
+        }
+        expect((await as(ama, 'post', '/messages/search', { query: { contains: 'x' } })).body.data).toEqual([]);
     });
 });

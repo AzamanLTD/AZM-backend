@@ -3,7 +3,8 @@
 //
 // Both stored the message and announced it live, but someone with the app
 // closed was never told. They now get an alert under the same online and mute
-// rules as the socket senders, with copy that gives nothing away.
+// rules as the socket senders, and in the same words: who wrote, and what. A
+// person who keeps messages off the locked screen is told only who wrote.
 //
 // Also: search and starred lists showed an edited message as it read before
 // the edit.
@@ -16,6 +17,7 @@ jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), err
 jest.mock('../utils/firebaseService', () => ({ sendPushNotification: jest.fn(async () => {}) }));
 
 const { sendPushNotification } = require('../utils/firebaseService');
+const { lineOf, names, pushDirectMessage, pushGroupMessage } = require('../services/chatOfflinePush');
 const actions = require('../controllers/messageActionController');
 const { GroupChatService } = require('../services/groupChatService');
 const { schemaCheckedPrisma } = require('./helpers/schemaCheckedPrisma');
@@ -26,7 +28,8 @@ const MEMBER = 3;
 const SECRET = 'the rent is under the mat';
 
 const flush = () => new Promise((resolve) => { setImmediate(resolve); });
-const person = (id, extra = {}) => ({ id, fcmToken: `tok-${id}`, notificationPrefs: null, ...extra });
+const NAMES = { 1: 'ama', 2: 'kofi', 3: 'esi' };
+const person = (id, extra = {}) => ({ id, username: NAMES[id], fcmToken: `tok-${id}`, notificationPrefs: null, ...extra });
 
 beforeEach(() => {
     sendPushNotification.mockReset();
@@ -54,6 +57,7 @@ function world({ online = [], muted = [], people = {}, removed = [], handlers = 
                     && r.user.fcmToken !== where.user.fcmToken.not);
             },
         },
+        groupChat: { findUnique: async () => ({ name: 'Osu Runners' }), update: async () => ({}) },
         user: { findUnique: async ({ where }) => users[where.id] },
         chatPreference: {
             findMany: async ({ where }) => {
@@ -97,13 +101,15 @@ const groupRest = async (options) => {
 const GROUP = {
     recipients: [FRIEND, MEMBER],
     conversation: { groupId: 'g1' },
-    alert: ['New group message', 'You have a new group message.', { type: 'GROUP_CHAT', groupId: 'g1', route: '/group/g1' }],
+    alert: ['Osu Runners', `ama: ${SECRET}`, { type: 'GROUP_CHAT', groupId: 'g1', route: '/group/g1' }],
+    withoutWords: 'ama sent a message',
 };
 const PATHS = [
     ['forward to a friend chat', forward('direct'), {
         recipients: [FRIEND],
         conversation: { friendshipId: 'f1' },
-        alert: ['New message', 'You have a new message.', { type: 'FRIEND_CHAT', friendshipId: 'f1', route: '/friends/chat/f1' }],
+        alert: ['ama', SECRET, { type: 'FRIEND_CHAT', friendshipId: 'f1', senderId: '1', route: '/friends/chat/f1' }],
+        withoutWords: 'Sent you a message',
     }],
     ['forward to a group', forward('group'), GROUP],
     ['group REST send', groupRest, GROUP],
@@ -111,18 +117,24 @@ const PATHS = [
 const pushed = () => sendPushNotification.mock.calls.map((c) => c[0]).sort();
 const tokens = (ids) => ids.map((id) => `tok-${id}`);
 
-describe.each(PATHS)('%s', (_name, send, { recipients, conversation, alert }) => {
+describe.each(PATHS)('%s', (_name, send, { recipients, conversation, alert, withoutWords }) => {
     const others = recipients.filter((id) => id !== FRIEND);
 
-    test('alerts everyone offline except the sender, and says nothing about the message', async () => {
+    test('alerts everyone offline except the sender, with who wrote and what', async () => {
         const { ok, lookups } = await send();
         expect(ok).toBe(true);
         expect(pushed()).toEqual(tokens(recipients));
         for (const [, ...rest] of sendPushNotification.mock.calls) {
             expect(rest).toEqual(alert);
-            expect(JSON.stringify(rest)).not.toMatch(/rent|ama/);
         }
         expect(lookups).toEqual([{ ...conversation, userId: { in: recipients }, mutedAt: { not: null } }]);
+    });
+
+    test('someone who keeps messages off the locked screen is told only who wrote', async () => {
+        await send({ people: { [FRIEND]: { notificationPrefs: { messageText: false } } } });
+        const theirs = sendPushNotification.mock.calls.find((c) => c[0] === `tok-${FRIEND}`);
+        expect(theirs.slice(1, 3)).toEqual([alert[0], withoutWords]);
+        expect(JSON.stringify(theirs)).not.toContain('rent');
     });
 
     test('someone online is not alerted', async () => {
@@ -173,6 +185,76 @@ describe.each(PATHS)('%s', (_name, send, { recipients, conversation, alert }) =>
 test.each([['forward', forward('group')], ['REST send', groupRest]])('group %s: a removed member is not alerted', async (_name, send) => {
     await send({ removed: [MEMBER] });
     expect(pushed()).toEqual(tokens([FRIEND]));
+});
+
+describe('somebody named with @ in a group', () => {
+    const say = (content, options) => {
+        const w = world(options);
+        const sender = { id: ME, username: 'ama', displayName: 'Ama Mensah' };
+        return pushGroupMessage({ ...w, message: { groupId: 'g1', senderId: ME, content, sender } });
+    };
+    const told = () => Object.fromEntries(sendPushNotification.mock.calls.map((c) => [c[0], c[2]]));
+
+    test('is told so, and the others are told what was said', async () => {
+        await say('@kofi bring the ball');
+        expect(told()).toEqual({
+            'tok-2': 'Ama Mensah named you: @kofi bring the ball',
+            'tok-3': 'Ama Mensah: @kofi bring the ball',
+        });
+    });
+
+    test('is told even when the group is muted for them', async () => {
+        await say('@kofi bring the ball', { muted: [FRIEND, MEMBER] });
+        expect(Object.keys(told())).toEqual(['tok-2']);
+    });
+
+    test('is not told what was said when messages stay off the locked screen', async () => {
+        await say('@kofi bring the ball', { people: { [FRIEND]: { notificationPrefs: { messageText: false } } } });
+        expect(told()['tok-2']).toBe('Ama Mensah named you');
+    });
+
+    test('is not told with chat alerts off, or while online', async () => {
+        await say('@kofi @esi hello', {
+            online: [MEMBER],
+            people: { [FRIEND]: { notificationPrefs: { pushEnabled: true, categories: { chat: false } } } },
+        });
+        expect(told()).toEqual({});
+    });
+
+    test.each([
+        ['@kofi', true], ['hello @Kofi!', true], ['(@kofi)', true], ['ask @kofi.', true],
+        ['@kofi2', false], ['@kofi.b', false], ['kofi', false], ['mail@kofi', false], ['', false], [null, false],
+    ])('%s names kofi: %s', (text, is) => expect(names(text, 'kofi')).toBe(is));
+    test('a person without a username is never named', () => expect(names('@ hello', null)).toBe(false));
+});
+
+describe('what a message says in one line', () => {
+    test.each([
+        [{ messageType: 'TEXT', content: ' two\n lines ' }, 'two lines'],
+        [{ messageType: 'IMAGE', mediaUrl: 'u' }, '📷 Photo'],
+        [{ messageType: 'IMAGE', mediaUrl: 'u', content: 'the shop' }, '📷 the shop'],
+        [{ messageType: 'VIDEO', mediaUrl: 'u' }, '🎥 Video'],
+        [{ messageType: 'AUDIO', mediaUrl: 'u' }, '🎙️ Voice note'],
+        [{ messageType: 'DOCUMENT', mediaUrl: 'u', content: 'lease.pdf' }, '📄 lease.pdf'],
+        [{ messageType: 'STICKER', stickerAssetPath: 'a/b.webp' }, 'Sticker'],
+        [{ mediaUrl: 'u' }, '📎 Attachment'],
+        [{}, 'New message'],
+    ])('%j → %s', (message, line) => expect(lineOf(message)).toBe(line));
+
+    test('a long one is cut after whole characters', () => {
+        const line = lineOf({ messageType: 'TEXT', content: '😀'.repeat(300) });
+        expect(line).toBe(`${'😀'.repeat(99)}…`);
+        expect(lineOf({ messageType: 'TEXT', content: 'a'.repeat(100) })).toBe('a'.repeat(100));
+    });
+});
+
+test('a reply to a story says so in place of the message', async () => {
+    const w = world();
+    await pushDirectMessage({
+        ...w, line: 'Replied to your story: nice',
+        message: { friendshipId: 'f1', senderId: ME, receiverId: FRIEND, content: 'nice', sender: { username: 'ama' } },
+    });
+    expect(sendPushNotification.mock.calls[0].slice(1, 3)).toEqual(['ama', 'Replied to your story: nice']);
 });
 
 test('a refused forward alerts nobody', async () => {

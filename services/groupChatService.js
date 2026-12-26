@@ -482,7 +482,7 @@ class GroupChatService {
         }
         // Not awaited: the answer waits for neither the lists nor the push service.
         announceGroupActivity({ prisma: this.prisma, io: this.io, groupId, message: msg });
-        pushGroupMessage({ prisma: this.prisma, io: this.io, groupId, senderId });
+        pushGroupMessage({ prisma: this.prisma, io: this.io, message: msg });
 
         return msg;
     }

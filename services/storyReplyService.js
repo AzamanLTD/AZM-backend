@@ -136,7 +136,7 @@ async function replyToStory(prisma, io, { storyId, senderId, text, reaction, loc
     try {
         await deliverFriendMessage({
             prisma, io, message: shown,
-            preview: reply.reaction
+            line: reply.reaction
                 ? `Reacted ${reply.content} to your story`
                 : `Replied to your story: ${[...reply.content].slice(0, 100).join('')}`,
         });

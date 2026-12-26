@@ -260,6 +260,7 @@ class ChatSocketService {
             await this._sendFcmIfOffline(recipientId, {
               title: `Trade #${cleanId}`,
               body: (content && content.trim()) ? content.substring(0, 100) : 'Sent an attachment',
+              withoutWords: 'You have a new message',
               data: { type: 'TRADE_CHAT', tradeId: cleanId, route: `/trade/${cleanId}` }
             });
           }
@@ -440,9 +441,9 @@ class ChatSocketService {
   }
 
   // ── INTERNAL FCM HELPER ───────────────────────────────────────────────
-  async _sendFcmIfOffline(userId, { title, body, data }) {
+  async _sendFcmIfOffline(userId, notice) {
     try {
-      await pushToUser(this.prisma, userId, { title, body, data });
+      await pushToUser(this.prisma, userId, notice);
     } catch (e) { /* non-fatal */ }
   }
 }

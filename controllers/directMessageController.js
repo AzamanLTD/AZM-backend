@@ -23,20 +23,6 @@ const { editRefusal, friendRooms } = require('../services/chat/messageActs');
 const { expiryOf } = require('../services/chat/disappearing');
 const { personName } = require('../services/names/personName');
 
-// Phase UI-3 helper: render a one-line preview body for FCM pushes when the
-// message is a media artifact (no text content).
-const _previewBodyForMedia = (type) => {
-    switch (type) {
-        case 'IMAGE': return '📷 Photo';
-        case 'VIDEO': return '🎥 Video';
-        case 'AUDIO': return '🎙️ Voice message';
-        case 'DOCUMENT': return '📄 Document';
-        case 'LINK': return '🔗 Shared a link';
-        case 'TICKET_LINK': return '🎟️ Created a ticket';
-        default: return 'New message';
-    }
-};
-
 // =============================================================================
 // 1. GET MESSAGES — Paginated message history for a friendship
 //
@@ -264,7 +250,6 @@ exports.sendMessage = async (req, res) => {
 
         const payload = await deliverFriendMessage({
             prisma, io, message,
-            preview: isMedia ? _previewBodyForMedia(finalType) : (content || '').substring(0, 100)
         });
 
         return res.status(201).json({
@@ -277,11 +262,6 @@ exports.sendMessage = async (req, res) => {
         return res.status(500).json({ success: false, message: error.message });
     }
 };
-
-// Internal helper used by sendMessage to render a preview line for FCM
-// pushes when the message itself is a media artifact (no text body).
-// Exported as a property so callers can override / extend if needed.
-exports._previewBodyForMedia = _previewBodyForMedia;
 
 // =============================================================================
 // 3. MARK MESSAGES AS READ — Mark all unread messages in a conversation as read

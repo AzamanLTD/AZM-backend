@@ -229,7 +229,7 @@ describe('replying to a person\'s story', () => {
         // The picture is never stored with the message.
         expect(db.tables.directMessage[0].metadata).toEqual({ storyReply: { storyId: 10, ownerId: AMA, reaction: false } });
         expect(emitted).toEqual([{ rooms: ['user_1', 'friend_chat_f-kojo'], event: 'friend_message', payload: expect.objectContaining({ content: 'Beautiful' }) }]);
-        expect(sendPushNotification).toHaveBeenCalledWith('tok-1', 'Message from kojo', 'Replied to your story: Beautiful', expect.objectContaining({ type: 'FRIEND_CHAT', friendshipId: 'f-kojo' }));
+        expect(sendPushNotification).toHaveBeenCalledWith('tok-1', 'kojo', 'Replied to your story: Beautiful', expect.objectContaining({ type: 'FRIEND_CHAT', friendshipId: 'f-kojo' }));
     });
 
     test('a quick reaction is a message too, and is counted on the story', async () => {
