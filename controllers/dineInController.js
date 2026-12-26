@@ -1,6 +1,7 @@
 const dineInTabService = require('../services/dineInTabService');
 const billRequests = require('../services/dineInBillRequestService');
-const { resolvePermissions, resolveBusinessContext } = require('../middleware/requirePermission');
+const { resolveBusinessContext } = require('../middleware/requirePermission');
+const { resolveBusinessActor } = require('../services/businessActor');
 const tableScan = require('../services/dineInTableScanService');
 const { requestedBusinessIdOf } = require('../services/businessSelection');
 const { notifyDineInEvent } = require('../services/bizNotificationService');
@@ -193,14 +194,9 @@ exports.getTab = async (req, res) => {
         // A business identity is only granted to the shared-read adapter after
         // resolving the same canonical permission used by business mutations.
         // Otherwise the request remains customer-scoped by req.user.id.
-        const candidateBusinessProfileId = await getEffectiveBusinessProfileId(req, prisma);
-        let businessProfileId = null;
-        if (candidateBusinessProfileId) {
-            const permissions = await resolvePermissions(prisma, req.user.id, candidateBusinessProfileId);
-            if (permissions.includes('*') || permissions.includes('restaurant.dinein.manage')) {
-                businessProfileId = candidateBusinessProfileId;
-            }
-        }
+        // The actor resolver answers an administrator as the mutations do.
+        const actor = await resolveBusinessActor(prisma, req, { anyOf: ['restaurant.dinein.manage'] });
+        const businessProfileId = actor ? actor.businessProfileId : null;
         const tab = await readTabView(req, prisma, {
             tabId: req.params.tabId,
             customerId: req.user.id,

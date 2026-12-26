@@ -142,6 +142,7 @@ run('the five testing businesses, from order to done (PostgreSQL)', () => {
             const table = (await runs('GET', '/business-os/restaurant/tables')).tables.find((t) => t.label === 'Test table 2');
             const tab = (await runs('POST', '/dine-in/floor/tabs', { tableId: table.id, walkIn: true, partySize: 2 })).table.tabId;
             await runs('POST', `/dine-in/floor/tabs/${tab}/items`, { productId: (await thing('Test jollof')).id, quantity: 1 });
+            expect((await runs('GET', `/dine-in/tabs/${tab}`)).tab.items).toHaveLength(1); // the counter page reads it
             const paid = await runs('POST', '/business-os/pos/cash-close-tab', { tabId: tab, cashReceived: '50.00', currency: 'GHS', idempotencyKey: `cash-${stamp}` });
             expect(paid).toMatchObject({ grandTotal: 40, change: 10 });
             const [entry] = await db.businessLedgerEntry.findMany({ where: { businessProfileId: biz.id, sourceType: 'DINE_IN_CASH' } });
