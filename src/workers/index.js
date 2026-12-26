@@ -148,6 +148,8 @@ async function startWorkers(app, {
     // Arrived pays nobody straight away).
     const { sweepDueTripSettlements } = require('../../workers/transitSettlementWorker');
     await register('transit-settlements', '*/5 * * * *', () => sweepDueTripSettlements(prisma));
+    // Azaman's own testing businesses keep trips to book and a board to read.
+    await register('testing-businesses', '35 * * * *', () => require('../../services/testingBusinessUpkeep').keepTestingBusinessesReady(prisma));
     // Dishes that were sold out for a day that is over go back on the menu.
     await register('sold-out-for-today', '*/5 * * * *', () => require('../../services/soldOutService').putBackDue(prisma));
     await register('expired-ads', '*/30 * * * *', () => sweepExpiredAds(prisma));

@@ -149,7 +149,7 @@ describeDb('testing businesses (real PostgreSQL)', () => {
 
     test('the admin who made them can order and book as a customer, without paying', async () => {
         const shop = made.SHOP.body.business;
-        const product = await prisma.businessProduct.findFirst({ where: { businessProfileId: shop.id } });
+        const product = await prisma.businessProduct.findFirst({ where: { businessProfileId: shop.id, name: 'Test mug' } });
         const order = await as(who.admin, 'post', `/api/storefront/${shop.id}/checkout`, { body: { currency: 'GHS', paymentMode: 'DIRECT', items: [{ productId: product.id, quantity: 1 }] } });
         expect([order.status, order.body.message, order.body.code]).toEqual([201, undefined, undefined]);
         const paid = await as(who.admin, 'post', `/api/storefront/${shop.id}/checkout`, { body: { currency: 'GHS', paymentMode: 'ESCROW', items: [{ productId: product.id, quantity: 1 }] } });
@@ -218,7 +218,7 @@ describeDb('testing businesses (real PostgreSQL)', () => {
         const { search } = require('../services/transitSearchService');
         const day = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10);
         const { departures } = await search(prisma, { from: 'Accra', to: 'Kumasi', date: day, businessProfileId: made.RIDE.body.business.id });
-        expect(departures).toHaveLength(2);
+        expect(departures).toHaveLength(4);
         expect(departures[0]).toMatchObject({ operator: { isTesting: true }, bookable: true, fare: { currency: 'GHS' } });
     });
 

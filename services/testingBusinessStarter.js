@@ -32,9 +32,8 @@ const { audit } = require('../utils/audit');
 const { isCategoryAvailable, unavailableMessage } = require('./businessCategoryAvailability');
 const { rememberPicture } = require('./pictureInfo');
 const { TestingBusinessError } = require('./testingBusiness');
+const { ROUTE, TRIP_DAYS, FARE_GHS, needsOf } = require('./testingBusinessUpkeep');
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-const TRIP_DAYS = 14;
 
 const VERTICALS = Object.freeze({
     EAT: Object.freeze({ category: 'FOOD_BEVERAGE', name: 'Azaman Eats' }),
@@ -113,6 +112,13 @@ const MENUS = Object.freeze({
             { name: 'Test lamp', priceGhs: '150.00', picture: 'lamp', subcategory: 'HOME_FURNITURE' },
             { name: 'Test candle', priceGhs: '25.00', picture: 'candle', subcategory: 'HOME_FURNITURE' },
             { name: 'Test headphones', priceGhs: '220.00', picture: 'headphones', subcategory: 'ELECTRONICS' },
+        ] },
+    ],
+    STAY: [
+        { section: 'Test room service', station: 'HOT', items: [
+            { name: 'Test breakfast rice', priceGhs: '45.00', preparationMins: 15, picture: 'jollof', category: 'FOOD_BEVERAGE' },
+            { name: 'Test club burger', priceGhs: '60.00', preparationMins: 15, picture: 'burger', category: 'FOOD_BEVERAGE' },
+            { name: 'Test cold sobolo', priceGhs: '15.00', preparationMins: 2, picture: 'sobolo', category: 'FOOD_BEVERAGE' },
         ] },
     ],
     FUEL: [
@@ -252,9 +258,9 @@ async function createProfile(prisma, { vertical, category, businessName, actor, 
 async function addCatalogue(prisma, business, vertical, priceActor) {
     const { createProduct } = require('./businessProductService');
     let order = 0;
-    for (const { section, items } of MENUS[vertical]) {
+    for (const { section, station = null, items } of MENUS[vertical]) {
         const row = await prisma.catalogSection.create({
-            data: { businessProfileId: business.id, name: section, displayOrder: order++ },
+            data: { businessProfileId: business.id, name: section, displayOrder: order++, ...(station ? { station } : {}) },
             select: { id: true },
         });
         for (const { picture, ...item } of items) {
@@ -264,6 +270,13 @@ async function addCatalogue(prisma, business, vertical, priceActor) {
             await createProduct(prisma, { ...item, imageUrls, description: ITEM_NOTE, businessProfileId: business.id, catalogSectionId: row.id, priceActor });
         }
     }
+}
+
+/** For one made before its kind had a menu: only when it sells nothing yet. */
+async function addMenuOnce(prisma, business, vertical) {
+    if (await prisma.businessProduct.count({ where: { businessProfileId: business.id } })) return 0;
+    await addCatalogue(prisma, business, vertical, { type: 'BUSINESS', id: String(business.userId) });
+    return MENUS[vertical].reduce((sum, { items }) => sum + items.length, 0);
 }
 
 async function addRooms(prisma, business, location) {
@@ -280,34 +293,20 @@ async function addRooms(prisma, business, location) {
     });
 }
 
-async function addTrips(prisma, business, now) {
+/** The van and its route. Its trips come with the upkeep, which keeps adding them. */
+async function addVan(prisma, business) {
     const { saveVehicleSeatMap } = require('./transitSeatLayout');
     const vehicle = await prisma.transitVehicle.create({
         data: { businessProfileId: business.id, type: 'VAN', capacity: 16, licensePlate: 'TEST 01', driverName: 'Test driver' },
         select: { id: true },
     });
-    const seats = seatLayout();
-    await saveVehicleSeatMap(prisma, { vehicleId: vehicle.id, ...seats });
-    const route = { routeName: 'Test route', origin: 'Accra (test)', destination: 'Kumasi (test)' };
+    await saveVehicleSeatMap(prisma, { vehicleId: vehicle.id, ...seatLayout() });
     await prisma.transitRouteTemplate.create({
         data: {
-            businessProfileId: business.id, vehicleId: vehicle.id, name: route.routeName, origin: route.origin,
-            destination: route.destination, typicalFareGhs: '120.00', typicalDurationMins: 300, defaultDepartureTimes: ['08:00', '15:00'],
+            businessProfileId: business.id, vehicleId: vehicle.id, name: ROUTE.routeName, origin: ROUTE.origin,
+            destination: ROUTE.destination, typicalFareGhs: FARE_GHS, typicalDurationMins: 90, defaultDepartureTimes: ['08:00', '16:00'],
         },
     });
-    const midnight = Math.floor(now.getTime() / DAY_MS) * DAY_MS;
-    const trips = [];
-    for (let day = 1; day <= TRIP_DAYS; day++) {
-        for (const hour of [8, 15]) {
-            const departureAt = new Date(midnight + day * DAY_MS + hour * 60 * 60 * 1000);
-            trips.push({
-                businessProfileId: business.id, vehicleId: vehicle.id, ...route,
-                departureAt, arrivalAt: new Date(departureAt.getTime() + 5 * 60 * 60 * 1000),
-                fareUsdc: 0, fareGhs: '120.00', availableSeats: seats.layout.length,
-            });
-        }
-    }
-    await prisma.transitTrip.createMany({ data: trips });
 }
 
 async function publishStorefront(prisma, business) {
@@ -358,10 +357,11 @@ async function createTestingBusiness(prisma, { body, actor, ipAddress = null, no
     }
     if (MENUS[vertical]) await step('products', () => addCatalogue(prisma, business, vertical, { type: 'ADMIN', id: String(actor.id) }));
     if (vertical === 'STAY') await step('rooms', () => addRooms(prisma, business, location));
-    if (vertical === 'RIDE') await step('trips', () => addTrips(prisma, business, now));
+    if (vertical === 'RIDE') await step('van', () => addVan(prisma, business));
+    for (const [name, run] of needsOf(prisma, business, now)) await step(name, run);
     await step('storefront', () => publishStorefront(prisma, business));
 
     return { business, starter: { made, missing } };
 }
 
-module.exports = { VERTICALS, PICTURES, PICTURES_AT, TRIP_DAYS, houseAccount, listVerticals, createTestingBusiness, readRequest, seatLayout };
+module.exports = { VERTICALS, PICTURES, PICTURES_AT, TRIP_DAYS, houseAccount, addMenuOnce, listVerticals, createTestingBusiness, readRequest, seatLayout };

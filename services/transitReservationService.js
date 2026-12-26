@@ -172,9 +172,10 @@ const confirmReservation = async (prisma, {
         if (out.paymentRecorded) {
             const { bookingRef, currency, amountGhs } = out.booking;
             if (currency === 'GHS' && amountGhs != null && amountGhs.gt(0)) {
+                const testing = await require('./testingBusiness').isTestingBusiness(tx, businessProfileId);
                 await addIncome(tx, {
                     business: businessProfileId, sourceType: 'SEAT_OUTSIDE', sourceId: out.booking.id, category: 'TRANSIT', amount: amountGhs.toFixed(2),
-                    description: `Coach seats ${bookingRef} paid by ${how}`, metadata: { reference: bookingRef, paymentMethod: how, recordedBy: actorUserId },
+                    description: `Coach seats ${bookingRef} paid by ${how}`, metadata: { reference: bookingRef, paymentMethod: how, recordedBy: actorUserId, ...(testing ? { testing: true } : {}) },
                 });
             }
             await proofs.settledByHand(tx, 'SEAT', out.booking.id, { reviewer: actorUserId, method: ['CASH', 'BANK'].includes(how) ? how : 'MOMO' });

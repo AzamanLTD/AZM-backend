@@ -38,7 +38,7 @@
 
 const { Prisma } = require('@prisma/client');
 const sharedBills = require('./sharedBillService');
-const { isTesting } = require('./testingBusiness');
+const { isTestingBusiness } = require('./testingBusiness');
 const saleTax = require('./businessOS/saleTax');
 const userBlocks = require('./userBlockService');
 const { confirmedGhsPesewas, customGhsPesewas, ghsLineData } = require('./dineInTabMutationService');
@@ -54,15 +54,31 @@ const OPEN_STATES = Object.freeze(['OPEN', 'FINALIZED']);
 /** An escrow that paid the stay in the app (held, or paid to the hotel). */
 const PAID_IN_APP = Object.freeze(['FUNDED', 'IN_PROGRESS', 'PENDING_SETTLEMENT', 'SETTLED', 'RELEASED']);
 
-async function isEnabled(client) {
+/**
+ * May this hotel run a room bill: when the switch is on, and always in one of
+ * Azaman's own testing hotels, which takes no money (middleware/testingBusinessMoney).
+ */
+async function isEnabled(client, businessProfileId = null) {
     if (!client?.globalSettings || typeof client.globalSettings.findUnique !== 'function') return false;
     const settings = await client.globalSettings.findUnique({ where: { id: 1 }, select: { stayFolioEnabled: true } });
-    return settings?.stayFolioEnabled === true;
+    if (settings?.stayFolioEnabled === true) return true;
+    if (!businessProfileId || typeof client.businessProfile?.findUnique !== 'function') return false;
+    return isTestingBusiness(client, businessProfileId).catch(() => false);
 }
 
-async function assertEnabled(client) {
-    if (!(await isEnabled(client))) {
-        throw fail(403, 'STAY_FOLIO_DISABLED', 'Room bills are not switched on yet.');
+/** The same, for a caller that knows the stay and not yet the hotel. */
+async function isEnabledForStay(client, reservationId) {
+    if (await isEnabled(client)) return true;
+    if (typeof reservationId !== 'string' || typeof client?.reservation?.findUnique !== 'function') return false;
+    const stay = await client.reservation.findUnique({ where: { id: reservationId }, select: { businessProfileId: true } });
+    return Boolean(stay) && isEnabled(client, stay.businessProfileId);
+}
+
+const notSwitchedOn = () => fail(403, 'STAY_FOLIO_DISABLED', 'Room bills are not switched on yet.');
+
+async function assertEnabled(client, businessProfileId) {
+    if (!(await isEnabled(client, businessProfileId))) {
+        throw notSwitchedOn();
     }
 }
 
@@ -317,7 +333,7 @@ async function getGuestBill(prisma, { reservationId, userId }) {
     let tab = await prisma.dineInTab.findUnique({ where: { reservationId: stay.reservation.id } });
     const role = await guestRole(prisma, stay.reservation, tab, userId);
     if (!role) throw fail(404, 'RESERVATION_NOT_FOUND', 'Stay not found.');
-    const enabled = await isEnabled(prisma);
+    const enabled = await isEnabled(prisma, stay.reservation.businessProfileId);
     if (!tab && enabled && stay.reservation.status === 'CHECKED_IN') {
         tab = await prisma.$transaction((tx) => ensureRoomBill(tx, stay));
     }
@@ -343,7 +359,7 @@ async function getGuestBill(prisma, { reservationId, userId }) {
  * then order on it, see it and pay their part.
  */
 async function addCompanion(prisma, { reservationId, hostId, companionId }) {
-    await assertEnabled(prisma);
+    if (!(await isEnabledForStay(prisma, reservationId))) throw notSwitchedOn();
     const friendId = Number(companionId);
     if (!Number.isInteger(friendId) || friendId <= 0) throw fail(400, 'INVALID_INPUT', 'Say who is staying with you.');
     if (friendId === hostId) throw fail(400, 'INVALID_INPUT', 'You are already on this bill.');
@@ -392,7 +408,7 @@ async function staffStay(client, { reservationId, businessProfileId }) {
 async function getStaffBill(prisma, { reservationId, businessProfileId }) {
     const stay = await staffStay(prisma, { reservationId, businessProfileId });
     const tab = await prisma.dineInTab.findUnique({ where: { reservationId: stay.reservation.id } });
-    return { ...(await billView(prisma, { ...stay, tab })), enabled: await isEnabled(prisma) };
+    return { ...(await billView(prisma, { ...stay, tab })), enabled: await isEnabled(prisma, businessProfileId) };
 }
 
 /**
@@ -403,7 +419,7 @@ async function getStaffBill(prisma, { reservationId, businessProfileId }) {
  * from the menu goes to the kitchen; what the hotel posts does not.
  */
 async function postCharge(prisma, { reservationId, businessProfileId, actorId, productId = null, name = null, priceGhs = null, quantity = 1 }) {
-    await assertEnabled(prisma);
+    await assertEnabled(prisma, businessProfileId);
     const qty = Number(quantity);
     if (!Number.isInteger(qty) || qty < 1 || qty > 99) throw fail(400, 'INVALID_INPUT', 'Quantity must be a whole number from 1 to 99.');
     return prisma.$transaction(async (tx) => {
@@ -456,7 +472,7 @@ async function postCharge(prisma, { reservationId, businessProfileId, actorId, p
  * at this business.
  */
 async function chargeTableToRoom(prisma, { reservationId, businessProfileId, actorId, tabId }) {
-    await assertEnabled(prisma);
+    await assertEnabled(prisma, businessProfileId);
     return prisma.$transaction(async (tx) => {
         const stay = await staffStay(tx, { reservationId, businessProfileId });
         const room = await ensureRoomBill(tx, { ...stay, actorId });
@@ -503,7 +519,7 @@ async function staffRoomBill(client, { reservationId, businessProfileId }) {
  * the guests then pay it in the app, together or split (the shared bill).
  */
 async function finalizeRoomBill(prisma, { reservationId, businessProfileId, actorId, io }) {
-    await assertEnabled(prisma);
+    await assertEnabled(prisma, businessProfileId);
     const { tab } = await staffRoomBill(prisma, { reservationId, businessProfileId });
     if (tab.status !== 'OPEN') throw fail(409, 'BILL_CLOSED', 'This room bill has already been brought or settled.');
     await assertNightsNotBeingChecked(prisma, reservationId);
@@ -524,7 +540,7 @@ async function finalizeRoomBill(prisma, { reservationId, businessProfileId, acto
  * brought for payment in the app (OPEN), and it ends PAID.
  */
 async function settleRoomBillCash(prisma, { reservationId, businessProfileId, actorId, cashReceived, tipAmount, idempotencyKey }) {
-    await assertEnabled(prisma);
+    await assertEnabled(prisma, businessProfileId);
     const { tab } = await staffRoomBill(prisma, { reservationId, businessProfileId });
     if (tab.status === 'OPEN') await assertNightsNotBeingChecked(prisma, reservationId);
     const { DineInCashCloseService } = require('./businessOS/dineInCashCloseService');
@@ -560,24 +576,20 @@ async function announceBillChange(prisma, io, { tabId, item = null }) {
 
 /**
  * Inside the checkout transaction: refuse while the room bill is open. A
- * room bill with nothing on it is closed here (there is nothing to pay), and
- * a testing business's is cancelled: it can never be paid, and must not read
- * as if it had been.
+ * room bill with nothing on it is closed here (there is nothing to pay). A
+ * testing hotel is no different: its bill is settled at the desk or by the
+ * guest, and written down as a test.
  */
 async function assertSettledForCheckout(tx, reservationId) {
     if (!tx?.dineInTab || typeof tx.dineInTab.findUnique !== 'function') return;
     const tab = await tx.dineInTab.findUnique({
         where: { reservationId },
-        select: { id: true, status: true, businessProfile: { select: { isTesting: true } } },
+        select: { id: true, status: true },
     });
     if (!tab || !OPEN_STATES.includes(tab.status)) return;
     const count = await tx.dineInTabItem.count({ where: { dineInTabId: tab.id } });
     if (count === 0) {
         await tx.dineInTab.update({ where: { id: tab.id }, data: { status: 'CLOSED', closedAt: new Date() } });
-        return;
-    }
-    if (isTesting(tab.businessProfile)) {
-        await tx.dineInTab.update({ where: { id: tab.id }, data: { status: 'CANCELLED' } });
         return;
     }
     throw fail(409, 'ROOM_BILL_OPEN', 'The room bill is not settled yet. Bring the bill, or settle it at the desk, before checking out.', {
@@ -588,7 +600,7 @@ async function assertSettledForCheckout(tx, reservationId) {
 
 module.exports = {
     OPEN_STATES,
-    isEnabled,
+    isEnabled, isEnabledForStay,
     assertEnabled,
     loadStay,
     ensureRoomBill,
