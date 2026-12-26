@@ -13,6 +13,7 @@ const { hideReported, putBack, withHidden, historyOf } = require('../services/co
 const StoryService = require('../services/storyService');
 const { listReviews } = require('../services/businessReviewService');
 const { updateProduct } = require('../services/businessProductService');
+const { rowView, photoView, WITH } = require('../services/productWorkView');
 const highlights = require('../services/storyHighlightService');
 
 const run = process.env.TEST_DATABASE_URL ? describe : describe.skip;
@@ -148,11 +149,15 @@ run('hiding what was reported (real PostgreSQL)', () => {
         const { hideId } = await act(await report('PRODUCT', product.id));
         const shows = (isActive) => updateProduct(db, { productId: product.id, businessProfileId: shop.id, updates: { isActive } });
         expect(await code(shows(true))).toBe('HIDDEN_BY_AZAMAN');
+        // The shop's own pages are told whose doing it is, so they do not offer a switch that is refused.
+        const seen = async () => { const row = await db.businessProduct.findUnique({ where: { id: product.id }, include: WITH }); return [rowView(row), photoView(row)]; };
+        for (const view of await seen()) expect(view).toMatchObject({ hidden: true, hiddenByAzaman: true });
         await updateProduct(db, { productId: product.id, businessProfileId: shop.id, updates: { name: 'Shoe' } });
         // Whichever page tries it, the database refuses too.
         await expect(db.businessProduct.update({ where: { id: product.id }, data: { isActive: true } })).rejects.toThrow(/ck_businessproduct_hidden_is_off/);
         await back(hideId);
         expect(await db.businessProduct.findUnique({ where: { id: product.id } })).toMatchObject({ isActive: true, hiddenAt: null, name: 'Shoe' });
+        for (const view of await seen()) expect(view).toMatchObject({ hidden: false, hiddenByAzaman: false });
     });
 
     it('a person loses the picture and words, not what they write afterwards', async () => {
