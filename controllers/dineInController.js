@@ -78,6 +78,8 @@ exports.addItem = async (req, res) => {
             selection: req.body.selection ?? req.body.variants,
             note: req.body.note ?? req.body.notes,
             quantity: req.body.quantity,
+            // The counter's one tap: on the tab, and to the kitchen.
+            send: req.body.send === true,
         }));
         res.json(result);
     } catch (err) {
