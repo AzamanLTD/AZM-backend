@@ -55,6 +55,7 @@ and `businessOrder { id, orderRef, status, customer { id, username } }`.
 | `dine_in_item_added` | `{ tabId, item }` | the customer's `user_<id>` (as before), and now the tab and table rooms | a line was added |
 | `waiter_pass_ready` | `{ tabId, tableLabel, guestLabel, orderId, ticketNumber, status, lines: [{ itemId, tabItemId, name, quantity, status }], text }` | the table's waiter's `user_<id>` (`DineInTab.waiterUserId`) | a ticket of their table reached READY ("Table 4: Jollof x2 ready"); also a push notification. Once per ticket |
 | `waiter_confirm_needed` | same as `waiter_pass_ready` | the table's waiter's `user_<id>` | a new PENDING ticket waits for their confirmation (routing CONFIRM); also a push notification |
+| `waiter_bill_asked` | `tabId`, `tableLabel`, `text` | the table's waiter's `user_<id>`; everybody on duty who may wait on it when nobody looks after it | the table asked for its bill; also a push notification |
 | `floor_tab_updated` | `{ businessProfileId, locationId, tabId, waiter: { id, username } \| null }` | kitchen | a table was taken, given back or given to another waiter |
 | `table_booking_updated` | `{ businessProfileId, bookingId?, waitlistEntryId?, status?, startsAt?, what }` | kitchen | a table booking was made, cancelled, seated or missed, or a guest joined the waitlist from the app |
 | `trip_updated` | `{ tripId, status, departureAt, arrivalAt }` | `transit_trip_<id>` | the operator changed the trip |
