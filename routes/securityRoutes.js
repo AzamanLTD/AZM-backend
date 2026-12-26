@@ -68,6 +68,13 @@ router.get('/data-export/file', protect, strictLimiter, dataExportController.dow
 // ── WebAuthn / Passkey Routes (Phase 2: Scalability & Security) ──────────────
 const webauthnController = require('../controllers/webauthnController');
 
+// Not open: no app or portal offers a passkey yet, and a way to sign in that
+// nobody uses is only a way in. Before opening it, bring the controller to the
+// library's present answers and refuse a locked account as the sign-in does.
+router.use('/webauthn', (req, res, next) => (process.env.PASSKEYS_OPEN === 'true'
+    ? next()
+    : res.status(404).json({ success: false, code: 'PASSKEYS_NOT_OPEN', message: 'Signing in with a passkey is not available yet.' })));
+
 // Registration (requires existing auth — user must be logged in to add a passkey)
 router.post('/webauthn/register/begin', protect, webauthnController.beginRegistration);
 router.post('/webauthn/register/finish', protect, webauthnController.finishRegistration);

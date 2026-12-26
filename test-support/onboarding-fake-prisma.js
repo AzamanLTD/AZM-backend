@@ -39,7 +39,7 @@ function matches(row, where = {}) {
     });
 }
 
-function makeFakePrisma({ users = [], settings = null } = {}) {
+function makeFakePrisma({ users = [], settings = null, pastNames = [] } = {}) {
     const writes = [];
     const db = { users: users.map((u, i) => ({ id: u.id ?? i + 1, referredByCode: null, referredByUserId: null, ...u })), holds: [] };
     let nextId = 1000;
@@ -89,6 +89,11 @@ function makeFakePrisma({ users = [], settings = null } = {}) {
                 db.holds.push(row);
                 return pick(row, select);
             },
+        },
+        // Usernames somebody left lately.
+        pastUsername: {
+            findUnique: async ({ where }) => pastNames.find((n) => n.nameKey === where.nameKey) || null,
+            findMany: async ({ where }) => pastNames.filter((n) => matches(n, where)),
         },
         globalSettings: {
             findUnique: async () => (settings ? { ...settings } : null),

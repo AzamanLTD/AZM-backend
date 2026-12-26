@@ -20,6 +20,10 @@ const { EMPLOYEE_ROLE_TEMPLATES, normalizePermissions, ASSIGNABLE_EMPLOYEE_ROLES
 const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT, employeeOmit, holdsPayRight, answerOmit } = require('./employeeFields');
 const { personName } = require('../names/personName');
 
+// Who somebody is to the business they work for: their name and their Azaman
+// number. Never their email or phone: anybody can be added by name alone.
+const PERSON = { id: true, username: true, displayName: true, azamanId: true };
+
 // r26/P0-2 — OWNER is never assignable through the employee service. The
 // business owner's authority derives from BusinessProfile ownership
 // (bp.userId), not from an employee row; the OWNER template's own contract
@@ -197,8 +201,10 @@ class EmployeeService {
         let resolvedUserId = userId;
         if (typeof userId !== 'number') {
             const handle = String(azmId ?? userId ?? '').trim().replace(/^@/, '');
-            if (!handle) throw new Error('User not found. Provide the employee\'s Azaman username, email, or user ID.');
-            let user = await this.prisma.user.findUnique({ where: { username: handle } });
+            if (!handle) throw new Error('User not found. Provide the employee\'s Azaman username, number or email.');
+            let user = /^AZM-\d{9}$/i.test(handle)
+                ? await this.prisma.user.findUnique({ where: { azamanId: handle.toUpperCase() } })
+                : await this.prisma.user.findUnique({ where: { username: handle } });
             if (!user && handle.includes('@')) {
                 user = await this.prisma.user.findUnique({ where: { email: handle } });
             }
@@ -276,7 +282,7 @@ class EmployeeService {
             },
             omit: employeeOmit(actor.permissions),
             include: {
-                user: { select: { id: true, username: true, displayName: true, email: true } },
+                user: { select: PERSON },
             },
         });
 
@@ -294,7 +300,7 @@ class EmployeeService {
             where: { id: employeeId, businessProfileId },
             omit: employeeOmit(viewerPermissions),
             include: {
-                user: { select: { id: true, username: true, displayName: true, email: true } },
+                user: { select: PERSON },
                 shifts: { orderBy: { shiftDate: 'desc' }, take: 10 },
                 ...(holdsPayRight(viewerPermissions)
                     ? { payrollRecords: { orderBy: { period: 'desc' }, take: 5 } }
@@ -323,7 +329,7 @@ class EmployeeService {
             where,
             omit: employeeOmit(viewerPermissions),
             include: {
-                user: { select: { id: true, username: true, displayName: true, email: true, profilePictureUrl: true } },
+                user: { select: { ...PERSON, profilePictureUrl: true } },
                 // Clocked in and not out: they are at work now.
                 shifts: { where: OPEN_SHIFT, select: { id: true }, take: 1 },
             },
@@ -442,7 +448,7 @@ class EmployeeService {
             data,
             omit: answerOmit(actor),
             include: {
-                user: { select: { id: true, username: true, displayName: true, email: true } },
+                user: { select: PERSON },
             },
         });
     }
@@ -523,7 +529,7 @@ class EmployeeService {
             where: { id: existing.id },
             data: { status: 'ACTIVE', terminationDate: null, role, permissions: granted, pinCode: null },
             omit: employeeOmit(actor.permissions),
-            include: { user: { select: { id: true, username: true, displayName: true, email: true } } },
+            include: { user: { select: PERSON } },
         });
     }
 
@@ -584,7 +590,7 @@ class EmployeeService {
             data: { role, permissions: resultingPermissions },
             omit: employeeOmit(actor.permissions),
             include: {
-                user: { select: { id: true, username: true, displayName: true, email: true } },
+                user: { select: PERSON },
             },
         });
     }
@@ -676,7 +682,7 @@ class EmployeeService {
             data: { permissions: normalized },
             omit: employeeOmit(actor.permissions),
             include: {
-                user: { select: { id: true, username: true, displayName: true, email: true } },
+                user: { select: PERSON },
             },
         });
     }
@@ -701,7 +707,7 @@ class EmployeeService {
             where: { id: existing.id },
             data: { status },
             omit: answerOmit(actor),
-            include: { user: { select: { id: true, username: true, displayName: true, email: true } } },
+            include: { user: { select: PERSON } },
         });
     }
 
@@ -719,7 +725,7 @@ class EmployeeService {
             where: { businessProfileId, role, status: 'ACTIVE' },
             omit: employeeOmit(viewerPermissions),
             include: {
-                user: { select: { id: true, username: true, displayName: true, email: true } },
+                user: { select: PERSON },
             },
         });
     }
@@ -862,7 +868,7 @@ class EmployeeService {
             include: {
                 employee: {
                     include: {
-                        user: { select: { username: true, displayName: true, email: true } },
+                        user: { select: { username: true, displayName: true } },
                     },
                 },
             },
@@ -880,7 +886,7 @@ class EmployeeService {
             include: {
                 employee: {
                     include: {
-                        user: { select: { username: true, displayName: true, email: true } },
+                        user: { select: { username: true, displayName: true } },
                     },
                 },
             },

@@ -243,7 +243,9 @@ async function businessDetail(req, res) {
     }
 
     // The switches themselves are the hotel's business; what they mean is sent.
-    const { weekendPriceOn, dayStayOn, dayStayFrom, dayStayUntil, ...shown } = business;
+    // The rooms go out as a customer may read them, never as they are stored.
+    const { weekendPriceOn, dayStayOn, dayStayFrom, dayStayUntil, hotelRooms: storedRooms, ...shown } = business;
+    const hotelRooms = isHotel ? await publicRooms(prisma, business, storedRooms, req.query) : [];
     return res.json({
         success: true,
         data: {
@@ -260,9 +262,10 @@ async function businessDetail(req, res) {
                 averageRating: Number(business.averageRating),
                 products,
                 locations: business.locations,
+                hotelRooms,
             },
             products,
-            hotelRooms: isHotel ? await publicRooms(prisma, business, business.hotelRooms, req.query) : [],
+            hotelRooms,
         },
     });
 }

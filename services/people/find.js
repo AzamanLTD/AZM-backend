@@ -13,6 +13,7 @@
 
 const { numberOf } = require('../support/rules');
 const { normalizeAzamanId } = require('../transitBoardingService');
+const { keptFor } = require('../onboarding/pastUsernames');
 
 const MOST = 12;
 const PERSON = {
@@ -78,7 +79,7 @@ async function findPeople(prisma, q, { contacts = false } = {}) {
     const contains = { contains: text, mode: 'insensitive' };
     const same = { equals: text, mode: 'insensitive' };
 
-    const [exact, numbers, near] = await Promise.all([
+    const [exact, numbers, near, before] = await Promise.all([
         prisma.user.findMany({
             where: {
                 OR: [
@@ -99,7 +100,9 @@ async function findPeople(prisma, q, { contacts = false } = {}) {
             },
             orderBy: [{ lastSeenAt: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }], take: MOST, select: PERSON,
         }),
+        keptFor(prisma, text),
     ]);
+    if (before) numbers.push({ userId: before, what: 'OLD_USERNAME', reference: `@${text.toLowerCase()}` });
     const behind = numbers.length === 0 ? [] : await prisma.user.findMany({ where: { id: { in: numbers.map((n) => n.userId) } }, select: PERSON });
 
     const people = new Map();

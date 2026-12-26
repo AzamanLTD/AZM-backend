@@ -94,6 +94,15 @@ describe('email register: handles', () => {
         expect(prisma._db.holds).toHaveLength(0);
     });
 
+    test('a name somebody left lately is still theirs', async () => {
+        const lately = makeFakePrisma({ pastNames: [{ nameKey: 'kofi_99', userId: 9, leftAt: new Date(Date.now() - 86400000) }] });
+        const res = await register(goodBody(), lately);
+        expect(res.statusCode).toBe(400);
+        expect(res.body.message).toBe('Username already taken');
+        const longAgo = makeFakePrisma({ pastNames: [{ nameKey: 'kofi_99', userId: 9, leftAt: new Date(Date.now() - 200 * 86400000) }] });
+        expect((await register(goodBody(), longAgo)).statusCode).toBe(201);
+    });
+
     test('a reserved name is refused', async () => {
         const res = await register(goodBody({ username: 'support' }), makeFakePrisma());
         expect(res.statusCode).toBe(400);

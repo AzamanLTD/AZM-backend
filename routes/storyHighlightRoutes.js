@@ -3,6 +3,7 @@
 
 const express = require('express');
 const router = express.Router();
+require('../middleware/wholeNumberParams').wholeNumberParams(router, 'id', 'itemId', 'friendId', 'storyId', 'userId');
 const { protect } = require('../middleware/authMiddleware');
 const ctrl = require('../controllers/storyHighlightController');
 
