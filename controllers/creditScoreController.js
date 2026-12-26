@@ -363,7 +363,9 @@ async function getCreditFactors(req, res) {
 
 async function getUserCreditScore(req, res) {
   try {
-    const result = await calculateCreditScore(parseInt(req.params.userId, 10));
+    const userId = Number(req.params.userId);
+    if (!Number.isInteger(userId) || userId < 1) return res.status(404).json({ success: false, message: 'Not found.' });
+    const result = await calculateCreditScore(userId);
     return res.json({ success: true, ...result });
   } catch (err) {
     logger.error({ err: err }, '[creditScore] admin error');

@@ -421,7 +421,7 @@ exports.listTickets = async (req, res) => {
                 return res.status(404).json({ success: false, message: 'Business not found.' });
             }
             where = { businessProfileId };
-            if (bizProfile.userId !== userId) {
+            if (bizProfile.userId !== userId && !(await require('../services/businessActor').testingOwnerId(prisma, req, businessProfileId))) {
                 const own = { businessProfileId, OR: [{ creatorId: userId }, { counterpartyId: userId }] };
                 const participantTicket = await prisma.ticket.findFirst({ where: own, select: { id: true } });
                 if (!participantTicket) {

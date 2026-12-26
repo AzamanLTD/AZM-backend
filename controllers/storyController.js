@@ -1,6 +1,6 @@
 const logger = require('../src/config/logger');
 const { uploadToCloudinary } = require('../services/cloudinaryService');
-const { resolveBusinessActor } = require('../services/businessActor');
+const { resolveBusinessActor, testingOwnerId } = require('../services/businessActor');
 const { BUSINESS_HEADER } = require('../services/businessSelection');
 const { storyMediaFrom } = require('../services/storyMedia');
 const { StoryError } = require('../services/storyError');
@@ -40,6 +40,9 @@ const answerPosted = async (req, res, story) => {
 const mayPublishFor = async (req, businessProfileId) => {
     if (typeof businessProfileId !== 'string') return false;
     const prisma = prismaOf(req);
+    // One of Azaman's testing businesses: the story carries the account that
+    // owns it (authorFor), never the administrator's.
+    if (await testingOwnerId(prisma, req, businessProfileId)) return true;
     const actor = await resolveBusinessActor(prisma, {
         user: req.user,
         method: req.method,
@@ -47,6 +50,8 @@ const mayPublishFor = async (req, businessProfileId) => {
     }, { anyOf: STORY_WORK });
     return Boolean(actor && actor.businessProfileId === businessProfileId);
 };
+
+const authorFor = async (req, businessProfileId) => (businessProfileId && await testingOwnerId(prismaOf(req), req, businessProfileId)) || req.user.id;
 
 exports.createStory = async (req, res) => {
     const storyService = req.app.get('storyService');
@@ -96,7 +101,7 @@ exports.createStory = async (req, res) => {
                 throw new StoryError(400, 'OFFER_HAS_NO_PICTURE', 'What you chose has no picture. Add a photo to the story.');
             }
             return await answerPosted(req, res, await storyService.create({
-                authorId: req.user.id, mediaUrl: chosen.picture, mediaType: 'IMAGE',
+                authorId: await authorFor(req, linkedBizId), mediaUrl: chosen.picture, mediaType: 'IMAGE',
                 caption: req.body.caption, linkedBizId, offers,
             }));
         }
@@ -112,7 +117,7 @@ exports.createStory = async (req, res) => {
         uploaded = mediaUrl;
 
         const story = await storyService.create({
-            authorId: req.user.id, mediaUrl, mediaType,
+            authorId: await authorFor(req, linkedBizId), mediaUrl, mediaType,
             caption: req.body.caption, linkedBizId,
             durationSeconds: parseInt(req.body.durationSeconds, 10) || undefined, offers, ...(audience ? { audience } : {}),
         });
@@ -198,7 +203,7 @@ const answerError = (res, err, where, message) => {
 exports.deleteStory = async (req, res) => {
     const storyService = req.app.get('storyService');
     try {
-        const { alreadyGone } = await storyService.remove(req.params.id, req.user.id);
+        const { alreadyGone } = await storyService.remove(req.params.id, (await testingOwnerId(prismaOf(req), req)) || req.user.id);
         res.json({ success: true, alreadyGone });
     } catch (err) { answerError(res, err, 'deleteStory', 'The story was not deleted. Try again.'); }
 };

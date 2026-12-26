@@ -32,6 +32,9 @@ router.use(/^\/hotel\/rooms\/[^/]+\/problem$/, protect, protectActive);
 const getPrisma = (req) => req.app.get('prisma');
 const getIo = (req) => (req.app && typeof req.app.get === 'function' ? (req.app.get('socketio') || req.app.get('io')) : undefined);
 
+const { testingOwnerId } = require('../services/businessActor');
+const asOwner = async (req, prisma, bpId) => Boolean(await testingOwnerId(prisma, req, bpId));
+
 const handle = (fn) => async (req, res) => {
     try {
         if (!req.businessProfileId) {
@@ -47,18 +50,18 @@ const handle = (fn) => async (req, res) => {
 };
 
 router.get('/hotel/housekeeping/mine', requirePermission('hotel.housekeeping.manage'), handle(async (req, res, prisma, bpId) => {
-    const data = await staff.myRooms(prisma, { userId: req.user.id, businessProfileId: bpId });
+    const data = await staff.myRooms(prisma, { userId: req.user.id, businessProfileId: bpId, asOwner: await asOwner(req, prisma, bpId) });
     return res.json({ success: true, data });
 }));
 
 router.post('/hotel/housekeeping/:id/take', requirePermission('hotel.housekeeping.manage'), handle(async (req, res, prisma, bpId) => {
-    const task = await staff.takeTask(prisma, { taskId: req.params.id, userId: req.user.id, businessProfileId: bpId });
+    const task = await staff.takeTask(prisma, { taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, asOwner: await asOwner(req, prisma, bpId) });
     return res.json({ success: true, data: task });
 }));
 
 router.post('/hotel/housekeeping/:id/done', requirePermission('hotel.housekeeping.manage'), handle(async (req, res, prisma, bpId) => {
     const task = await staff.finishTask(prisma, {
-        taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, note: req.body?.note, photoUrl: req.body?.photoUrl, app: req.app,
+        taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, asOwner: await asOwner(req, prisma, bpId), note: req.body?.note, photoUrl: req.body?.photoUrl, app: req.app,
     });
     return res.json({ success: true, data: task });
 }));

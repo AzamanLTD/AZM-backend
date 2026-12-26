@@ -176,9 +176,25 @@ function emitBusinessOrder(businessProfileId, customerId, event, payload) {
 const deny = (code) => ({ ok: false, code });
 const isId = (value) => typeof value === 'string' && value.length > 0 && value.length <= 64;
 
-async function staffContext(prisma, userId, requestedBusinessId = null) {
+// An administrator works in Azaman's own testing businesses as their owner
+// would, so the live rooms open to them there and in no other business. The
+// one rule decides (middleware/requirePermission).
+async function testingAdminContext(prisma, userId, businessProfileId) {
+    const business = await prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { isTesting: true } });
+    if (!business?.isTesting) return null;
+    const { authorizeAdminImpersonation } = require('../../middleware/requirePermission');
+    const decision = await authorizeAdminImpersonation(prisma, { id: userId }, 'POST', { isTestingBusiness: true });
+    return decision.ok ? { businessProfileId, permissions: ['*'], isOwner: true } : null;
+}
+
+// `about` is the business whose room is asked for, when that is known.
+async function staffContext(prisma, userId, requestedBusinessId = null, about = requestedBusinessId) {
     const { resolveBusinessContext, resolvePermissions } = require('../../middleware/requirePermission');
     const context = await resolveBusinessContext(prisma, { id: userId }, { requestedBusinessId });
+    if (about && context?.businessProfileId !== about) {
+        const testing = await testingAdminContext(prisma, userId, about);
+        if (testing) return testing;
+    }
     if (!context) return null;
     const permissions = await resolvePermissions(prisma, userId, context.businessProfileId);
     return { businessProfileId: context.businessProfileId, permissions, isOwner: context.isBusinessOwner };
@@ -214,7 +230,7 @@ async function authorizeTab(prisma, userId, { tabId } = {}) {
     // free of a load-order cycle with the services.
     const { isActiveGuest } = require('../../services/sharedBillService');
     if (await isActiveGuest(prisma, tab.id, userId)) return { ok: true, rooms: [ROOMS.tab(tab.id)] };
-    const staff = await staffContext(prisma, userId);
+    const staff = await staffContext(prisma, userId, null, tab.businessProfileId);
     if (staff && staff.businessProfileId === tab.businessProfileId && holdsAny(staff.permissions, TAB_RIGHTS)) {
         return { ok: true, rooms: [ROOMS.tab(tab.id)] };
     }
@@ -228,7 +244,7 @@ async function authorizeTable(prisma, userId, { tableId } = {}) {
         select: { id: true, location: { select: { businessProfileId: true } } },
     });
     if (!table) return deny('NOT_FOUND');
-    const staff = await staffContext(prisma, userId);
+    const staff = await staffContext(prisma, userId, null, table.location?.businessProfileId);
     if (staff && staff.businessProfileId === table.location?.businessProfileId && holdsAny(staff.permissions, TABLE_RIGHTS)) {
         return { ok: true, rooms: [ROOMS.table(table.id)] };
     }
@@ -244,7 +260,7 @@ async function authorizeTrip(prisma, userId, { tripId } = {}) {
         select: { id: true },
     });
     if (booking) return { ok: true, rooms: [ROOMS.trip(trip.id)] };
-    const staff = await staffContext(prisma, userId);
+    const staff = await staffContext(prisma, userId, null, trip.businessProfileId);
     if (staff && staff.businessProfileId === trip.businessProfileId && holdsAny(staff.permissions, TRIP_RIGHTS)) {
         return { ok: true, rooms: [ROOMS.trip(trip.id)] };
     }

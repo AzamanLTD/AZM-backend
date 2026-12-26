@@ -20,6 +20,7 @@ const PROJECT = 'azaman-app';
 
 function prismaStub({ existingUser = null, influencers = ['KOFI10'] } = {}) {
     return {
+        pastUsername: { findUnique: jest.fn(async () => null) },
         user: {
             findUnique: jest.fn(async () => existingUser),
             findFirst: jest.fn(async ({ where }) => {

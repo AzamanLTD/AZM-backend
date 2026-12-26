@@ -71,21 +71,21 @@ const webauthnController = require('../controllers/webauthnController');
 // Not open: no app or portal offers a passkey yet, and a way to sign in that
 // nobody uses is only a way in. Before opening it, bring the controller to the
 // library's present answers and refuse a locked account as the sign-in does.
-router.use('/webauthn', (req, res, next) => (process.env.PASSKEYS_OPEN === 'true'
+const passkeys = (req, res, next) => (process.env.PASSKEYS_OPEN === 'true'
     ? next()
-    : res.status(404).json({ success: false, code: 'PASSKEYS_NOT_OPEN', message: 'Signing in with a passkey is not available yet.' })));
+    : res.status(404).json({ success: false, code: 'PASSKEYS_NOT_OPEN', message: 'Signing in with a passkey is not available yet.' }));
 
 // Registration (requires existing auth — user must be logged in to add a passkey)
-router.post('/webauthn/register/begin', protect, webauthnController.beginRegistration);
-router.post('/webauthn/register/finish', protect, webauthnController.finishRegistration);
+router.post('/webauthn/register/begin', protect, passkeys, webauthnController.beginRegistration);
+router.post('/webauthn/register/finish', protect, passkeys, webauthnController.finishRegistration);
 
 // Login (no auth required — passwordless login via passkey)
-router.post('/webauthn/login/begin', webauthnController.beginLogin);
-router.post('/webauthn/login/finish', webauthnController.finishLogin);
+router.post('/webauthn/login/begin', passkeys, webauthnController.beginLogin);
+router.post('/webauthn/login/finish', passkeys, webauthnController.finishLogin);
 
 // Credential management (requires auth)
-router.get('/webauthn/credentials', protect, webauthnController.listCredentials);
-router.delete('/webauthn/credentials/:id', protect, webauthnController.deleteCredential);
+router.get('/webauthn/credentials', protect, passkeys, webauthnController.listCredentials);
+router.delete('/webauthn/credentials/:id', protect, passkeys, webauthnController.deleteCredential);
 
 // =============================================================================
 // MEMBER APP UNLOCK (server-managed factors)
