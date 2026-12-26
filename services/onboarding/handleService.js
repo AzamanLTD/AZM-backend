@@ -11,6 +11,7 @@
 // =============================================================================
 const crypto = require('crypto');
 const { validateHandle, refuseNewHandle, suggestionCandidates } = require('./handlePolicy');
+const { isAutomaticHandle } = require('../accountNames');
 
 const HOLD_MINUTES = 10;
 const HOLD_MS = HOLD_MINUTES * 60 * 1000;
@@ -131,7 +132,51 @@ async function releaseHold(prisma, raw) {
     await prisma.handleHold.deleteMany({ where: { handleKey: v.key } });
 }
 
+const REASONS = Object.freeze({
+    HANDLE_REQUIRED: 'Type a username.',
+    TOO_SHORT: 'Use at least 3 characters.',
+    TOO_LONG: 'Use 30 characters or fewer.',
+    BAD_CHARACTERS: 'Use letters, numbers and _ only.',
+});
+
+/**
+ * A member picks the username they were never asked for, once: an account made
+ * with Google or Apple starts with one nobody chose. After that people know
+ * them by it, so it stays.
+ * @returns {Promise<{ok: true, handle} | {ok: false, status, code, message, suggestions?}>}
+ */
+async function chooseHandle(prisma, userId, raw) {
+    const { username } = await prisma.user.findUnique({ where: { id: userId }, select: { username: true } });
+    if (!isAutomaticHandle(username)) {
+        // The answer to a choice that was made and whose reply was lost.
+        if (typeof raw === 'string' && raw.trim() === username) return { ok: true, handle: username };
+        return { ok: false, status: 409, code: 'HANDLE_ALREADY_CHOSEN', message: 'You have chosen your username already.' };
+    }
+    // Nobody may take a name that reads as one nobody chose.
+    const check = isAutomaticHandle(String(raw ?? '').trim().toLowerCase())
+        ? { status: 'INVALID', reason: 'RESERVED', handle: raw }
+        : await checkHandle(prisma, raw);
+    if (check.status === 'INVALID') {
+        const refusal = check.refusal || { code: 'HANDLE_INVALID', message: REASONS[check.reason] || 'That username is not available. Choose a different one.' };
+        return { ok: false, status: 400, ...refusal };
+    }
+    const taken = async () => ({
+        ok: false, status: 409, code: 'HANDLE_TAKEN', message: 'Somebody has that username. Choose a different one.',
+        suggestions: await suggestFree(prisma, check.handle),
+    });
+    if (check.status === 'TAKEN') return taken();
+    try {
+        const { count } = await prisma.user.updateMany({ where: { id: userId, username }, data: { username: check.handle } });
+        // Chosen on another phone in the same moment: say what it is now.
+        return count === 1 ? { ok: true, handle: check.handle } : chooseHandle(prisma, userId, raw);
+    } catch (err) {
+        if (err && err.code === 'P2002') return taken();
+        throw err;
+    }
+}
+
 module.exports = {
+    chooseHandle,
     HOLD_MINUTES, HOLD_MS, DEVICE_ID_RE,
     accountHasHandle, checkHandle, suggestFree, holdHandle, holdBlocksHandle, releaseHold,
 };

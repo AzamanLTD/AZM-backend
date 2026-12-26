@@ -45,7 +45,7 @@ describe('kitchenStateSince', () => {
 });
 
 describe('shared-bill read', () => {
-    const person = (id) => ({ id, username: `u${id}`, profilePictureUrl: null });
+    const person = (id) => ({ id, username: `u${id}`, displayName: null, profilePictureUrl: null });
     const bill = {
         id: 'bill', subjectType: 'DINE_IN_TAB', subjectId: 'tab', splitMode: 'BY_ITEM', status: 'OPEN', ownerId: 1,
         subtotalGhs: '30.00', taxTotalGhs: '0.00', totalGhs: '30.00', paidGhs: '10.00', paidAt: null,

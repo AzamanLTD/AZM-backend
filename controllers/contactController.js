@@ -19,7 +19,7 @@ exports.syncContacts = async (req, res) => {
         const visible = await new IdentityService(prisma).findVisibleByHashes(req.user.id, [...new Set(hashedPhones.map(String))]);
         const badges = await teamBadgesFor(prisma, visible.map(({ user }) => user.id));
         const matches = visible.map(({ user }) => ({
-            id: user.id, azamanId: user.azamanId, username: user.username, profilePictureUrl: user.profilePictureUrl,
+            id: user.id, azamanId: user.azamanId, username: user.username, displayName: user.displayName, profilePictureUrl: user.profilePictureUrl,
             teamBadge: badges.get(user.id) || null,
         }));
         res.json({ success: true, matches });
@@ -41,15 +41,15 @@ exports.getRecent = async (req, res) => {
             orderBy: { updatedAt: 'desc' },
             take: 12,
             include: {
-                requester: { select: { id: true, username: true, profilePictureUrl: true } },
-                addressee: { select: { id: true, username: true, profilePictureUrl: true } },
+                requester: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
+                addressee: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
             },
         });
         const otherOf = f => (f.requesterId === userId ? f.addressee : f.requester);
         const badges = await teamBadgesFor(prisma, friendships.map(f => otherOf(f).id));
         const recent = friendships.map(f => {
             const other = otherOf(f);
-            return { friendshipId: f.id, userId: other.id, username: other.username, profilePictureUrl: other.profilePictureUrl, teamBadge: badges.get(other.id) || null, updatedAt: f.updatedAt };
+            return { friendshipId: f.id, userId: other.id, username: other.username, displayName: other.displayName, profilePictureUrl: other.profilePictureUrl, teamBadge: badges.get(other.id) || null, updatedAt: f.updatedAt };
         });
         res.json({ success: true, recent });
     } catch (err) {
@@ -61,10 +61,12 @@ exports.getRecent = async (req, res) => {
 exports.getInviteLink = async (req, res) => {
     try {
         const person = await req.app.get('prisma').user.findUnique({
-            where: { id: req.user.id }, select: { influencerCode: true, username: true },
+            where: { id: req.user.id }, select: { influencerCode: true, username: true, azamanId: true },
         });
         const code = person ? inviteCodeOf(person) : null;
-        const link = code ? shareLink('/invite/' + code) : '';
+        // Somebody who has not picked a handle has no invite code yet, but
+        // everybody has an Azaman number.
+        const link = code ? shareLink('/invite/' + code) : person?.azamanId ? shareLink('/id/' + person.azamanId) : '';
         res.json({ success: true, link });
     } catch (err) {
         res.status(500).json({ success: false, message: 'Failed to build invite link' });

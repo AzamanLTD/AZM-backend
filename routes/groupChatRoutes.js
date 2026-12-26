@@ -4,6 +4,7 @@ const express = require('express');
 const router = express.Router();
 const ctrl = require('../controllers/groupChatController');
 const chatPreferenceController = require('../controllers/chatPreferenceController');
+const chatTimerController = require('../controllers/chatTimerController');
 const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 
@@ -22,6 +23,8 @@ router.get('/:id/messages',               protect,       ctrl.listMessages);
 router.post('/:id/messages',              protectActive, ctrl.sendMessage);
 // Mute / archive this group chat for the caller only (2026-12-08).
 router.put('/:id/chat-preferences',       protect,       chatPreferenceController.setGroupChatPreferences);
+// How long new messages stay in this group, for every member.
+router.put('/:id/disappearing',           protectActive, chatTimerController.setGroupTimer);
 
 // PHASE 5 / Workstream D — group-chat-first Susu initiation
 router.post('/:id/susu/initiate',         protectActive, ctrl.initiateSusu);

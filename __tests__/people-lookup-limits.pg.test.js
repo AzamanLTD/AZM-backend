@@ -71,7 +71,7 @@ run('looking people up (real PostgreSQL)', () => {
         const res = await profile(other.id);
         expect(res.status).toBe(200);
         expect(res.body.profile).toEqual({
-            id: other.id, username: other.username, profilePictureUrl: null, teamBadge: null, tradesCompleted: 0,
+            id: other.id, username: other.username, displayName: null, profilePictureUrl: null, bio: null, teamBadge: null, tradesCompleted: 0,
             completionRate: expect.anything(), isVerified: false, ...SHORT,
         });
     });
@@ -95,6 +95,19 @@ run('looking people up (real PostgreSQL)', () => {
         const other = await person();
         await tie(other);
         expect((await profile(other.id)).body.profile).toMatchObject(SHORT);
+    });
+
+    it('says what stands between the two, and shows the words they wrote about themselves', async () => {
+        const [none, friend, asked, asking] = [await person({ bio: 'Tailor in Kumasi' }), await person(), await person(), await person()];
+        const accepted = await befriend(friend, me);
+        const mine = await befriend(me, asked, 'PENDING');
+        const theirs = await befriend(asking, me, 'PENDING');
+        const between = async (o) => (await profile(o.id)).body.friendship;
+        expect((await profile(none.id)).body).toMatchObject({ friendship: null, profile: { bio: 'Tailor in Kumasi' } });
+        expect(await between(friend)).toEqual({ id: accepted.id, status: 'ACCEPTED', sentByMe: false });
+        expect(await between(asked)).toEqual({ id: mine.id, status: 'PENDING', sentByMe: true });
+        expect(await between(asking)).toEqual({ id: theirs.id, status: 'PENDING', sentByMe: false });
+        expect(await between(me)).toBeNull();
     });
 
     it('a block in either direction reads as nobody', async () => {

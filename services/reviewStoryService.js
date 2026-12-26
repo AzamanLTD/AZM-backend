@@ -25,7 +25,7 @@ const promoteReviewToStory = async (prisma, { reviewId, userId }) => {
         where: { id: reviewId },
         include: {
             businessProfile: { select: { id: true, businessName: true, isTesting: true, logoUrl: true } },
-            reviewer: { select: { id: true, username: true } },
+            reviewer: { select: { id: true, username: true, displayName: true } },
         }
     });
     if (!review || review.hiddenAt) throw new Error('Review not found.');

@@ -33,11 +33,12 @@ describe('dineInController.searchGuests', () => {
                 customer: {
                     OR: [
                         { username: { contains: 'ali', mode: 'insensitive' } },
+                        { displayName: { contains: 'ali', mode: 'insensitive' } },
                         { azamanId: { contains: 'ali', mode: 'insensitive' } },
                     ],
                 },
             },
-            select: { customer: { select: { id: true, username: true, azamanId: true } } },
+            select: { customer: { select: { id: true, username: true, displayName: true, azamanId: true } } },
             distinct: ['customerId'],
             take: 10,
         });

@@ -18,6 +18,7 @@ const { earningsOf, payrollRows } = require('./cediPay');
 const { OPEN_SHIFT } = require('./shiftService');
 const { EMPLOYEE_ROLE_TEMPLATES, normalizePermissions, ASSIGNABLE_EMPLOYEE_ROLES, ALL_PERMISSION_KEYS } = require('../../config/permissionTemplates');
 const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT, employeeOmit, holdsPayRight, answerOmit } = require('./employeeFields');
+const { personName } = require('../names/personName');
 
 // r26/P0-2 — OWNER is never assignable through the employee service. The
 // business owner's authority derives from BusinessProfile ownership
@@ -275,7 +276,7 @@ class EmployeeService {
             },
             omit: employeeOmit(actor.permissions),
             include: {
-                user: { select: { id: true, username: true, email: true } },
+                user: { select: { id: true, username: true, displayName: true, email: true } },
             },
         });
 
@@ -293,7 +294,7 @@ class EmployeeService {
             where: { id: employeeId, businessProfileId },
             omit: employeeOmit(viewerPermissions),
             include: {
-                user: { select: { id: true, username: true, email: true } },
+                user: { select: { id: true, username: true, displayName: true, email: true } },
                 shifts: { orderBy: { shiftDate: 'desc' }, take: 10 },
                 ...(holdsPayRight(viewerPermissions)
                     ? { payrollRecords: { orderBy: { period: 'desc' }, take: 5 } }
@@ -441,7 +442,7 @@ class EmployeeService {
             data,
             omit: answerOmit(actor),
             include: {
-                user: { select: { id: true, username: true, email: true } },
+                user: { select: { id: true, username: true, displayName: true, email: true } },
             },
         });
     }
@@ -522,7 +523,7 @@ class EmployeeService {
             where: { id: existing.id },
             data: { status: 'ACTIVE', terminationDate: null, role, permissions: granted, pinCode: null },
             omit: employeeOmit(actor.permissions),
-            include: { user: { select: { id: true, username: true, email: true } } },
+            include: { user: { select: { id: true, username: true, displayName: true, email: true } } },
         });
     }
 
@@ -583,7 +584,7 @@ class EmployeeService {
             data: { role, permissions: resultingPermissions },
             omit: employeeOmit(actor.permissions),
             include: {
-                user: { select: { id: true, username: true, email: true } },
+                user: { select: { id: true, username: true, displayName: true, email: true } },
             },
         });
     }
@@ -675,7 +676,7 @@ class EmployeeService {
             data: { permissions: normalized },
             omit: employeeOmit(actor.permissions),
             include: {
-                user: { select: { id: true, username: true, email: true } },
+                user: { select: { id: true, username: true, displayName: true, email: true } },
             },
         });
     }
@@ -700,7 +701,7 @@ class EmployeeService {
             where: { id: existing.id },
             data: { status },
             omit: answerOmit(actor),
-            include: { user: { select: { id: true, username: true, email: true } } },
+            include: { user: { select: { id: true, username: true, displayName: true, email: true } } },
         });
     }
 
@@ -718,7 +719,7 @@ class EmployeeService {
             where: { businessProfileId, role, status: 'ACTIVE' },
             omit: employeeOmit(viewerPermissions),
             include: {
-                user: { select: { id: true, username: true, email: true } },
+                user: { select: { id: true, username: true, displayName: true, email: true } },
             },
         });
     }
@@ -861,7 +862,7 @@ class EmployeeService {
             include: {
                 employee: {
                     include: {
-                        user: { select: { username: true, email: true } },
+                        user: { select: { username: true, displayName: true, email: true } },
                     },
                 },
             },
@@ -879,7 +880,7 @@ class EmployeeService {
             include: {
                 employee: {
                     include: {
-                        user: { select: { username: true, email: true } },
+                        user: { select: { username: true, displayName: true, email: true } },
                     },
                 },
             },
@@ -914,12 +915,12 @@ class EmployeeService {
             nextShift,
             currentShift,
             teamOnDuty: teamOnDuty.map(s => ({
-                                name: s.employee.user.username,
+                                name: personName(s.employee.user),
                 role: s.employee.role,
                 shiftLabel: s.shiftLabel,
             })),
             upcomingTeam: upcomingTeam ? {
-                name: upcomingTeam.employee.user.username,
+                name: personName(upcomingTeam.employee.user),
                 role: upcomingTeam?.employee?.role,
                 startTime: upcomingTeam.startTime,
             } : null,

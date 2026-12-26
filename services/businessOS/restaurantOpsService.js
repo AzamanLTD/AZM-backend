@@ -8,6 +8,7 @@
 const { Prisma } = require('@prisma/client');
 const logger = require('../../src/config/logger');
 const { notOver, shownStatus } = require('../tableState');
+const { personName } = require('../names/personName');
 
 // Serializable-conflict retry policy (shared with the feedback aggregate
 // recompute pattern): concurrent KDS item mutations must converge on ONE
@@ -24,13 +25,13 @@ const KDS_ORDER_SELECT = {
     id: true,
     orderRef: true,
     status: true,
-    customer: { select: { id: true, username: true } },
+    customer: { select: { id: true, username: true, displayName: true } },
 };
 // The "order ready" SMS needs the customer's phone. It is read for that and
 // removed before the ticket is returned.
 const KDS_ORDER_SELECT_WITH_PHONE = {
     ...KDS_ORDER_SELECT,
-    customer: { select: { id: true, username: true, phoneNumber: true } },
+    customer: { select: { id: true, username: true, displayName: true, phoneNumber: true } },
 };
 const withoutCustomerPhone = (ticket) => {
     if (!ticket?.businessOrder?.customer) return ticket;
@@ -48,7 +49,7 @@ const KDS_TAB_SELECT = {
     id: true,
     status: true,
     guestLabel: true,
-    customer: { select: { id: true, username: true } },
+    customer: { select: { id: true, username: true, displayName: true } },
     table: { select: { id: true, label: true } },
 };
 
@@ -839,7 +840,7 @@ class RestaurantOpsService {
             include: {
                 dineInTabs: {
                     where: { status: notOver() },
-                    include: { items: true, customer: { select: { username: true } } },
+                    include: { items: true, customer: { select: { username: true, displayName: true } } },
                     orderBy: { openedAt: 'desc' },
                 },
             },
@@ -864,7 +865,7 @@ class RestaurantOpsService {
                 currentTab: activeTab ? {
                     id: activeTab.id,
                     status: activeTab.status,
-                    customerName: activeTab.customer?.username || activeTab.guestLabel || 'Walk-in',
+                    customerName: personName(activeTab.customer) || activeTab.guestLabel || 'Walk-in',
                     walkIn: activeTab.customerId == null,
                     itemCount: activeTab.items.length,
                     // In the tab's own currency: a cedi tab's lines are in the

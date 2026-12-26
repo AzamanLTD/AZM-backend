@@ -78,7 +78,7 @@ function fakePrisma() {
             findMany: jest.fn(async () => []),
         },
         groupMessage: { create: jest.fn(async ({ data }) => { created.groupMessage.push(data); return { ...data, id: 'gm1', createdAt: new Date(), sender: { id: data.senderId, username: 'u' } }; }) },
-        groupChat: { update: jest.fn(async () => ({})) },
+        groupChat: { findUnique: jest.fn(async () => ({ disappearAfterSeconds: null })), update: jest.fn(async () => ({})) },
         friendship: {
             findUnique: jest.fn(async ({ where }) => (where.id === 'f1'
                 ? { id: 'f1', requesterId: BUYER, addresseeId: VENDOR, status: 'ACCEPTED', requester: { id: BUYER }, addressee: { id: VENDOR } }

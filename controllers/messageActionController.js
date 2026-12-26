@@ -20,6 +20,7 @@ const { STICKER_REFUSAL, knownSticker } = require('../services/ordinaryChatMessa
 const userBlocks = require('../services/userBlockService');
 const { teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
 const { StarsUnavailable, toggleStar, withOwnStars, listStarred } = require('../services/messageStarService');
+const { expiryOf, groupExpiry } = require('../services/chat/disappearing');
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -479,7 +480,7 @@ function forwardableCopy(msg) {
     return { type, content, media: pickSet(msg, MEDIA_COLUMNS), sticker: pickSet(msg, STICKER_COLUMNS) };
 }
 
-const FORWARD_SENDER = { sender: { select: { id: true, username: true, profilePictureUrl: true } } };
+const FORWARD_SENDER = { sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } };
 
 // Runs after the copy is stored. A failure here must not answer 500: the
 // sender would forward again and the chat would get the message twice.
@@ -577,6 +578,7 @@ exports.forwardMessage = async (req, res) => {
                     forwardedFromId: messageId,
                     forwardedFromUser: senderName,
                     status: 'sent',
+                    ...expiryOf(friendship),
                 },
                 include: FORWARD_SENDER,
             });
@@ -614,6 +616,7 @@ exports.forwardMessage = async (req, res) => {
                     ...copy.sticker,
                     metadata: { forwarded: true, forwardedFromId: messageId, forwardedFromUser: senderName },
                     status: 'sent',
+                    ...await groupExpiry(prisma, toConversationId),
                 },
                 include: FORWARD_SENDER,
             });

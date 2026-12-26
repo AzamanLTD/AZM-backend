@@ -263,13 +263,14 @@ async function billView(client, { reservation, room, tab }) {
     const users = people.length || items.length
         ? await client.user.findMany({
             where: { id: { in: [...new Set([...people, ...items.map((i) => i.addedBy)])] } },
-            select: { id: true, username: true, profilePictureUrl: true },
+            select: { id: true, username: true, displayName: true, profilePictureUrl: true },
         })
         : [];
     const byId = new Map(users.map((u) => [u.id, u]));
     const person = (id) => (id == null ? null : {
         id,
         username: byId.get(id)?.username || null,
+        displayName: byId.get(id)?.displayName || null,
         profilePictureUrl: byId.get(id)?.profilePictureUrl || null,
     });
     const peopleSet = new Set(people);

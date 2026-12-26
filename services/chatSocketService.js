@@ -11,6 +11,7 @@ const { carriesSticker, checkOrdinaryMessage, STICKER_REFUSAL } = require('./ord
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 const { teamBadgesFor, addTeamBadges } = require('./teamBadgeService');
 const { pushToUser } = require('./notificationChoices');
+const messageActs = require('./chat/messageActs');
 
 // The message mirror: copies of trade and personal chat messages. Only an
 // admin holding messages.view joins it (src/sockets/connectionHandler.js).
@@ -210,7 +211,7 @@ class ChatSocketService {
 
         const once = {
           scope: { conversationId: conversation.id, senderId: parseInt(senderId) }, localId: key.localId,
-          include: { sender: { select: { id: true, username: true } } }
+          include: { sender: { select: { id: true, username: true, displayName: true } } }
         };
         const sent = await findSent(this.prisma.message, once);
         if (sent) return await answerRepeat(sent);
@@ -336,186 +337,32 @@ class ChatSocketService {
       } catch (e) { logger.error({ err: e }, 'mark_messages_read'); }
     });
 
-    // ── REACT TO MESSAGE ────────────────────────────────────────────────
-    // emit: react_to_message { messageId, emoji, userId, context }
-    // context: 'friend' | 'trade' | 'group' | 'ticket'
-    socket.on('react_to_message', async (data) => {
+    // ── REACT TO, EDIT AND DELETE A MESSAGE ─────────────────────────────
+    // emit: react_to_message { messageId, emoji, context }
+    //       edit_message     { messageId, newContent, context }
+    //       delete_message   { messageId, context }        (for everyone)
+    // Each answers its ack with { ok } or { ok: false, reason }. Installed
+    // apps that send no ack still get the older error events.
+    const act = (event, run) => socket.on(event, async (data, ack) => {
+      const answer = (result) => { if (typeof ack === 'function') ack(result); };
       try {
-        const { messageId, emoji, context, contextId } = data;
-        const userId = authedId;
-        if (!messageId || !emoji || !userId) return;
-        const ALLOWED_EMOJIS = ['👍','❤️','😂','😮','😢','🙏','🔥','✅'];
-        if (!ALLOWED_EMOJIS.includes(emoji)) return;
-        const numUserId = parseInt(userId);
-
-        // Determine model based on context
-        let updatedReactions;
-        if (context === 'friend') {
-          const msg = await this.prisma.directMessage.findUnique({ where: { id: messageId } });
-          // Only the two people in the chat react, and the update goes to
-          // the message's own chat room, never one the client names.
-          if (!msg || (msg.senderId !== numUserId && msg.receiverId !== numUserId)) return;
-          if (await userBlocks.isBlockedBetween(this.prisma, msg.senderId, msg.receiverId)) {
-            return socket.emit('message_error', userBlocks.socketRefusal({ messageId }));
-          }
-          const reactions = msg.reactions || {};
-          const list = reactions[emoji] || [];
-          // Toggle: add if absent, remove if present
-          if (list.includes(numUserId)) {
-            reactions[emoji] = list.filter(id => id !== numUserId);
-            if (reactions[emoji].length === 0) delete reactions[emoji];
-          } else {
-            reactions[emoji] = [...list, numUserId];
-          }
-          await this.prisma.directMessage.update({
-            where: { id: messageId }, data: { reactions }
-          });
-          updatedReactions = reactions;
-          this.io.to(`friend_chat_${msg.friendshipId}`).emit('reaction_updated', {
-            messageId, reactions: updatedReactions, context
-          });
-        } else if (context === 'group') {
-          const msg = await this.prisma.groupMessage.findUnique({ where: { id: messageId } });
-          if (!msg || msg.deletedAt) return;
-          const member = await this.prisma.groupMember.findFirst({
-            where: { groupId: msg.groupId, userId: numUserId, removedAt: null }
-          });
-          if (!member) return;
-          const reactions = msg.reactions || {};
-          const list = reactions[emoji] || [];
-          if (list.includes(numUserId)) {
-            reactions[emoji] = list.filter(id => id !== numUserId);
-            if (reactions[emoji].length === 0) delete reactions[emoji];
-          } else {
-            reactions[emoji] = [...list, numUserId];
-          }
-          await this.prisma.groupMessage.update({
-            where: { id: messageId }, data: { reactions }
-          });
-          updatedReactions = reactions;
-          this.io.to(`group_${msg.groupId}`).emit('reaction_updated', {
-            messageId, reactions: updatedReactions, context
-          });
-        } else if (context === 'trade') {
-          const msg = await this.prisma.message.findUnique({ where: { id: messageId } });
-          if (!msg) return;
-          const conv = await this.prisma.conversation.findUnique({
-            where: { id: msg.conversationId }, include: { participants: { select: { id: true } } }
-          });
-          if (!conv || !conv.participants.some(p => p.id === numUserId)) return;
-          const reactions = msg.reactions || {};
-          const list = reactions[emoji] || [];
-          if (list.includes(numUserId)) {
-            reactions[emoji] = list.filter(id => id !== numUserId);
-            if (reactions[emoji].length === 0) delete reactions[emoji];
-          } else {
-            reactions[emoji] = [...list, numUserId];
-          }
-          await this.prisma.message.update({
-            where: { id: messageId }, data: { reactions }
-          });
-          updatedReactions = reactions;
-          this.io.to(`trade_${msg.tradeId || conv.tradeId}`).emit('reaction_updated', {
-            messageId, reactions: updatedReactions, context
+        const { event: errorEvent, ...result } = await run(this, authedId, data || {});
+        if (errorEvent) {
+          const { reason } = result;
+          const blocked = userBlocks.socketRefusal();
+          socket.emit(errorEvent, {
+            ...(reason === blocked.reason ? blocked : { reason }), messageId: data.messageId,
           });
         }
-      } catch (e) { logger.error({ err: e }, 'react_to_message'); }
+        answer(result);
+      } catch (e) {
+        logger.error({ err: e }, event);
+        answer({ ok: false, reason: 'failed' });
+      }
     });
-
-    // ── EDIT MESSAGE ────────────────────────────────────────────────────
-    // emit: edit_message { messageId, newContent, userId, context, contextId }
-    socket.on('edit_message', async (data) => {
-      try {
-        const { messageId, newContent, context, contextId } = data;
-        const userId = authedId;
-        if (!messageId || !newContent || !userId) return;
-        if (typeof newContent !== 'string' || !newContent.trim()) return;
-
-        if (context === 'friend') {
-          const msg = await this.prisma.directMessage.findUnique({ where: { id: messageId } });
-          if (!msg || msg.senderId !== parseInt(userId)) return;
-          // Only allow editing within 15 minutes
-          const age = Date.now() - new Date(msg.createdAt).getTime();
-          if (age > 15 * 60 * 1000) {
-            return socket.emit('edit_error', { reason: 'too_old', messageId });
-          }
-          if (await userBlocks.isBlockedBetween(this.prisma, msg.senderId, msg.receiverId)) {
-            return socket.emit('edit_error', userBlocks.socketRefusal({ messageId }));
-          }
-          await this.prisma.directMessage.update({
-            where: { id: messageId },
-            data: { content: newContent.trim(), editedAt: new Date(), editedContent: msg.content }
-          });
-          this.io.to(`friend_chat_${msg.friendshipId}`).emit('message_edited', {
-            messageId, newContent: newContent.trim(), editedAt: new Date(), context
-          });
-        } else if (context === 'group') {
-          const msg = await this.prisma.groupMessage.findUnique({ where: { id: messageId } });
-          if (!msg || msg.deletedAt || msg.senderId !== parseInt(userId)) return;
-          // Someone who left or was removed no longer writes in the group,
-          // through an old message either.
-          const member = await this.prisma.groupMember.findFirst({
-            where: { groupId: msg.groupId, userId: parseInt(userId), removedAt: null }
-          });
-          if (!member) return socket.emit('edit_error', { reason: 'not_member', messageId });
-          const age = Date.now() - new Date(msg.createdAt).getTime();
-          if (age > 15 * 60 * 1000) {
-            return socket.emit('edit_error', { reason: 'too_old', messageId });
-          }
-          await this.prisma.groupMessage.update({
-            where: { id: messageId },
-            data: { content: newContent.trim(), editedAt: new Date(), editedContent: msg.content }
-          });
-          this.io.to(`group_${msg.groupId}`).emit('message_edited', {
-            messageId, newContent: newContent.trim(), editedAt: new Date(), context
-          });
-        }
-      } catch (e) { logger.error({ err: e }, 'edit_message'); }
-    });
-
-    // ── DELETE MESSAGE (soft) ───────────────────────────────────────────
-    // emit: delete_message { messageId, userId, context, contextId }
-    // Soft delete: sets deletedAt, content becomes 'This message was deleted'
-    socket.on('delete_message', async (data) => {
-      try {
-        const { messageId, context, contextId } = data;
-        const userId = authedId;
-        if (!messageId || !userId) return;
-        const now = new Date();
-
-        if (context === 'friend') {
-          const msg = await this.prisma.directMessage.findUnique({ where: { id: messageId } });
-          if (!msg || msg.senderId !== parseInt(userId)) return;
-          await this.prisma.directMessage.update({
-            where: { id: messageId }, data: { deletedAt: now }
-          });
-          this.io.to(`friend_chat_${msg.friendshipId}`).emit('message_deleted', {
-            messageId, deletedAt: now, context
-          });
-        } else if (context === 'group') {
-          const msg = await this.prisma.groupMessage.findUnique({ where: { id: messageId } });
-          if (!msg) return;
-          // Group admins can delete any message; members only their own.
-          // Admin rights are checked in the message's own group: they were
-          // checked in the group the client named (contextId), so an admin
-          // of any group could delete messages in every other group.
-          const member = await this.prisma.groupMember.findFirst({
-            where: { groupId: msg.groupId, userId: parseInt(userId), removedAt: null }
-          });
-          const canDelete = member && (msg.senderId === parseInt(userId) || member.role === 'ADMIN');
-          if (!canDelete) return;
-          await this.prisma.groupMessage.update({
-            where: { id: messageId }, data: { deletedAt: now }
-          });
-          this.io.to(`group_${msg.groupId}`).emit('message_deleted', {
-            messageId, deletedAt: now, context
-          });
-        } else if (context === 'trade') {
-          // Only admin can delete trade messages (no self-delete in escrow chats)
-          return socket.emit('delete_error', { reason: 'not_allowed_in_trade', messageId });
-        }
-      } catch (e) { logger.error({ err: e }, 'delete_message'); }
-    });
+    act('react_to_message', messageActs.react);
+    act('edit_message', messageActs.edit);
+    act('delete_message', messageActs.remove);
 
     // ── TYPING INDICATORS (debounced) ───────────────────────────────────
     socket.on('typing', async (data) => {

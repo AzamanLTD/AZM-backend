@@ -43,7 +43,7 @@ const _generateOrderRef = (prisma) => newBillNumber(
 );
 
 const ORDER_INCLUDE = {
-    customer: { select: { id: true, username: true, profilePictureUrl: true, azamanId: true } },
+    customer: { select: { id: true, username: true, displayName: true, profilePictureUrl: true, azamanId: true } },
     product: { select: { id: true, name: true, slug: true, imageUrls: true } },
     // A cedi escrow (currency 'GHS') holds its money and Azaman's fee in
     // amountGhs / feeGhs, with the USDC pair NULL. Without them the portal

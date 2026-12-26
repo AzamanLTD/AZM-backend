@@ -17,6 +17,11 @@ const { takeAllowance } = require('../services/dailyAllowance');
 const { isKnownTo } = require('../services/identity/knownPerson');
 const { closeFriendRoom } = require('../src/sockets/groupRoom');
 const { teamBadgeOf, teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
+const { personName } = require('../services/names/personName');
+
+// The names two friends gave each other are private to each: never in a row that
+// goes out whole.
+const NICKNAMES = { localNicknames: true };
 
 // A block counts from the moment it is made, so it is read from the primary.
 const primary = (req) => req.app.get('prisma') || getReadPrisma(req.app);
@@ -66,6 +71,7 @@ exports.searchUsers = async (req, res) => {
                 select: {
                     id: true,
                     username: true,
+                    displayName: true,
                     profilePictureUrl: true,
                     tradesCompleted: true,
                     completionRate: true,
@@ -91,12 +97,21 @@ exports.searchUsers = async (req, res) => {
                             contains: query,
                             mode: 'insensitive'
                         }
+                    },
+                    // A handle nobody chose is not something to browse: "me"
+                    // would list strangers. A whole one still finds its owner.
+                    {
+                        OR: [
+                            { username: { not: { startsWith: 'member_' } } },
+                            { username: query.toLowerCase() }
+                        ]
                     }
                 ]
             },
             select: {
                 id: true,
                 username: true,
+                displayName: true,
                 profilePictureUrl: true,
                 tradesCompleted: true,
                 completionRate: true,
@@ -114,6 +129,7 @@ exports.searchUsers = async (req, res) => {
                 userMap.set(u.id, {
                     id: u.id,
                     username: u.username,
+                    displayName: u.displayName,
                     profilePictureUrl: u.profilePictureUrl,
                     tradesCompleted: u.tradesCompleted,
                     completionRate: u.completionRate,
@@ -261,8 +277,9 @@ exports.sendFriendRequest = async (req, res) => {
                         status: 'PENDING',
                         message: message || null
                     },
+                    omit: NICKNAMES,
                     include: {
-                        requester: { select: { id: true, username: true, profilePictureUrl: true } }
+                        requester: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } }
                     }
                 });
 
@@ -272,7 +289,7 @@ exports.sendFriendRequest = async (req, res) => {
                 await getNotificationService(req).sendNotification({
                     userId: targetId,
                     title: 'New Friend Request',
-                    body: `${req.user.username || 'Someone'} wants to be your friend${message ? `: "${message}"` : '.'}`,
+                    body: `${personName(updated.requester, 'Someone')} wants to be your friend${message ? `: "${message}"` : '.'}`,
                     category: 'SOCIAL',
                     actionPayload: {
                         route: '/friends/requests',
@@ -303,7 +320,7 @@ exports.sendFriendRequest = async (req, res) => {
         // Create new friendship
         const requesterUser = await prisma.user.findUnique({
             where: { id: requesterId },
-            select: { id: true, username: true, profilePictureUrl: true }
+            select: { id: true, username: true, displayName: true, profilePictureUrl: true }
         });
 
         const friendship = await prisma.friendship.create({
@@ -314,8 +331,8 @@ exports.sendFriendRequest = async (req, res) => {
                 status: 'PENDING'
             },
             include: {
-                requester: { select: { id: true, username: true, profilePictureUrl: true } },
-                addressee: { select: { id: true, username: true, profilePictureUrl: true } }
+                requester: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
+                addressee: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } }
             }
         });
 
@@ -325,7 +342,7 @@ exports.sendFriendRequest = async (req, res) => {
         await getNotificationService(req).sendNotification({
             userId: targetId,
             title: 'New Friend Request',
-            body: `${requesterUser.username} wants to be your friend${message ? `: "${message}"` : '.'}`,
+            body: `${personName(requesterUser)} wants to be your friend${message ? `: "${message}"` : '.'}`,
             category: 'SOCIAL',
             actionPayload: {
                 route: '/friends/requests',
@@ -384,11 +401,13 @@ exports.getPendingRequests = async (req, res) => {
         const [requests, total] = await Promise.all([
             prisma.friendship.findMany({
                 where: waiting,
+                omit: NICKNAMES,
                 include: {
                     requester: {
                         select: {
                             id: true,
                             username: true,
+                            displayName: true,
                             profilePictureUrl: true,
                             tradesCompleted: true,
                             completionRate: true,
@@ -445,11 +464,13 @@ exports.getSentRequests = async (req, res) => {
                 requesterId: userId,
                 status: 'PENDING'
             },
+            omit: NICKNAMES,
             include: {
                 addressee: {
                     select: {
                         id: true,
                         username: true,
+                        displayName: true,
                         profilePictureUrl: true,
                         tradesCompleted: true,
                         completionRate: true,
@@ -488,8 +509,8 @@ exports.acceptFriendRequest = async (req, res) => {
         const friendship = await prisma.friendship.findUnique({
             where: { id },
             include: {
-                requester: { select: { id: true, username: true, profilePictureUrl: true } },
-                addressee: { select: { id: true, username: true, profilePictureUrl: true } }
+                requester: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
+                addressee: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } }
             }
         });
 
@@ -512,9 +533,10 @@ exports.acceptFriendRequest = async (req, res) => {
         const updated = await prisma.friendship.update({
             where: { id },
             data: { status: 'ACCEPTED' },
+            omit: NICKNAMES,
             include: {
-                requester: { select: { id: true, username: true, profilePictureUrl: true } },
-                addressee: { select: { id: true, username: true, profilePictureUrl: true } }
+                requester: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
+                addressee: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } }
             }
         });
 
@@ -524,7 +546,7 @@ exports.acceptFriendRequest = async (req, res) => {
         await getNotificationService(req).sendNotification({
             userId: friendship.requesterId,
             title: 'Friend Request Accepted',
-            body: `${friendship.addressee.username} accepted your friend request! You can now chat and transfer funds.`,
+            body: `${personName(friendship.addressee)} accepted your friend request! You can now chat.`,
             category: 'SOCIAL',
             actionPayload: {
                 route: `/friends/chat/${friendship.id}`,
@@ -582,7 +604,8 @@ exports.rejectFriendRequest = async (req, res) => {
 
         const updated = await prisma.friendship.update({
             where: { id },
-            data: { status: 'REJECTED' }
+            data: { status: 'REJECTED' },
+            omit: NICKNAMES
         });
 
         return res.status(200).json({
@@ -637,6 +660,7 @@ exports.getFriends = async (req, res) => {
                     select: {
                         id: true,
                         username: true,
+                        displayName: true,
                         profilePictureUrl: true,
                         tradesCompleted: true,
                         completionRate: true,
@@ -650,6 +674,7 @@ exports.getFriends = async (req, res) => {
                     select: {
                         id: true,
                         username: true,
+                        displayName: true,
                         profilePictureUrl: true,
                         tradesCompleted: true,
                         completionRate: true,
@@ -814,6 +839,7 @@ exports.getFriends = async (req, res) => {
                     friend: {
                         id: friend.id,
                         username: friend.username,
+                        displayName: friend.displayName,
                         profilePictureUrl: friend.profilePictureUrl,
                         teamBadge: badges.get(friend.id) || null,
                         tradesCompleted: friend.tradesCompleted,
@@ -831,7 +857,7 @@ exports.getFriends = async (req, res) => {
                         isVerifiedVendor
                     },
                     latestMessage: latest ? {
-                        content: latest.messageType === 'TEXT'
+                        content: ['TEXT', 'SYSTEM'].includes(latest.messageType)
                             ? latest.content
                             : `[${latest.messageType.replace(/_/g, ' ')}]`,
                         createdAt: latest.createdAt,
@@ -841,6 +867,8 @@ exports.getFriends = async (req, res) => {
                         messageType: latest.messageType,
                     } : null,
                     unreadCount: unreadByFriendship.get(f.id) || 0,
+                    // The name the caller gave this friend, seen by nobody else.
+                    nickname: f.localNicknames?.[String(userId)] || null,
                     // The caller's own choices for this chat (2026-12-08).
                     muted: (preferences.get(f.id) || chatPreferenceService.NONE).muted,
                     archived: (preferences.get(f.id) || chatPreferenceService.NONE).archived,
@@ -927,7 +955,9 @@ exports.getFriendProfile = async (req, res) => {
             select: {
                 id: true,
                 username: true,
+                displayName: true,
                 profilePictureUrl: true,
+                bio: true,
                 tradesCompleted: true,
                 completionRate: true,
                 positiveReviews: true,
@@ -950,12 +980,27 @@ exports.getFriendProfile = async (req, res) => {
             return res.status(429).json({ success: false, code: 'TOO_MANY_PROFILES', message: 'You have opened many profiles today. Try again tomorrow.' });
         }
 
+        // What stands between the two, so the page offers the one right thing:
+        // write to them, answer their request, or ask.
+        const tie = targetId === req.user.id ? null : await primary(req).friendship.findFirst({
+            where: { OR: [
+                { requesterId: req.user.id, addresseeId: targetId },
+                { requesterId: targetId, addresseeId: req.user.id },
+            ] },
+            select: { id: true, status: true, requesterId: true },
+        });
+
         return res.status(200).json({
             success: true,
+            friendship: tie && ['ACCEPTED', 'PENDING'].includes(tie.status)
+                ? { id: tie.id, status: tie.status, sentByMe: tie.requesterId === req.user.id }
+                : null,
             profile: {
                 id: user.id,
                 username: user.username,
+                displayName: user.displayName,
                 profilePictureUrl: user.profilePictureUrl,
+                bio: user.bio,
                 teamBadge: await teamBadgeOf(prisma, user.id),
                 tradesCompleted: user.tradesCompleted,
                 completionRate: user.completionRate,

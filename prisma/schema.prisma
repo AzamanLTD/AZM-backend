@@ -2404,6 +2404,9 @@ model Friendship {
   // stored in the same map keyed by the OBSERVER's userId.
   localNicknames Json @default("{}")
 
+  // How long new messages stay, for both friends. null: they stay.
+  disappearAfterSeconds Int?
+
   requester User @relation("FriendshipRequester", fields: [requesterId], references: [id], onDelete: Cascade)
   addressee User @relation("FriendshipAddressee", fields: [addresseeId], references: [id], onDelete: Cascade)
 
@@ -4935,6 +4938,9 @@ model GroupChat {
   avatarUrl   String?
   createdById Int
   status      GroupChatStatus @default(ACTIVE)
+
+  // How long new messages stay, for every member. null: they stay.
+  disappearAfterSeconds Int?
 
   // 1:0..1 binding to SusuGroup. Set when admin starts a susu inside the group.
   susuGroupId String? @unique

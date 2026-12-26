@@ -151,7 +151,7 @@ exports.getUserStatus = async (req, res) => {
     try {
         const user = await prisma.user.findUnique({
             where:  { id: parseInt(req.params.id, 10) },
-            select: { isOnline: true, lastSeenAt: true, username: true },
+            select: { isOnline: true, lastSeenAt: true }, // no name: numbers are not a way to look people up
         });
         if (!user) return res.status(404).json({ success: false, message: 'User not found' });
         // Neither person in a block sees when the other is or was here, and nor

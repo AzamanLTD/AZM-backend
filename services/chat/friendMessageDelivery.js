@@ -10,8 +10,9 @@
 const logger = require('../../src/config/logger');
 const { pushToUser } = require('../notificationChoices');
 const { mutedUserIds } = require('../chatPreferenceService');
+const { personName } = require('../names/personName');
 
-const WITH_SENDER = Object.freeze({ sender: { select: { id: true, username: true, profilePictureUrl: true } } });
+const WITH_SENDER = Object.freeze({ sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } });
 
 /** A stored message as it is sent to the two people in the chat. */
 const friendMessagePayload = (stored) => ({
@@ -38,6 +39,8 @@ const friendMessagePayload = (stored) => ({
     stickerAssetPath: stored.stickerAssetPath,
     stickerIsAnimated: stored.stickerIsAnimated,
     isRead: stored.isRead === true,
+    disappearAfterSeconds: stored.disappearAfterSeconds ?? null,
+    expiresAt: stored.expiresAt ?? null,
     createdAt: stored.createdAt,
 });
 
@@ -67,7 +70,7 @@ async function deliverFriendMessage({ prisma, io, message, preview }) {
             if (receiverSockets.size === 0
                 && !(await mutedUserIds(prisma, { friendshipId }, [receiverId])).has(receiverId)) {
                 await pushToUser(prisma, receiverId, {
-                    title: `Message from ${message.sender.username}`,
+                    title: `Message from ${personName(message.sender, 'a friend')}`,
                     body: preview,
                     data: {
                         type: 'FRIEND_CHAT',

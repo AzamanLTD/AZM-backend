@@ -207,7 +207,7 @@ describe('forwarding', () => {
         });
         prisma.friendship = { findFirst: async () => ({ id: 'f2', requesterId: ME, addresseeId: PEER }), update: async () => ({}) };
         prisma.groupMember = { findFirst: async () => ({ id: 'gm' }) };
-        prisma.groupChat = { update: async () => ({}) };
+        prisma.groupChat = { update: async () => ({}), findUnique: async () => ({ disappearAfterSeconds: null }) };
         const out = {};
         const res = { status(c) { out.status = c; return this; }, json(b) { out.body = b; return this; } };
         await forwardMessage({

@@ -288,7 +288,7 @@ exports.sendFunds = async (req, res) => {
                     }
                 },
                 include: {
-                    sender: { select: { id: true, username: true, profilePictureUrl: true } }
+                    sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } }
                 }
             });
 
@@ -507,7 +507,7 @@ exports.requestFunds = async (req, res) => {
                 }
             },
             include: {
-                sender: { select: { id: true, username: true, profilePictureUrl: true } }
+                sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } }
             }
         });
 
@@ -732,7 +732,7 @@ exports.fulfillTransferRequest = async (req, res) => {
                     }
                 },
                 include: {
-                    sender: { select: { id: true, username: true, profilePictureUrl: true } }
+                    sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } }
                 }
             });
 
@@ -951,7 +951,7 @@ exports.declineTransferRequest = async (req, res) => {
                 }
             },
             include: {
-                sender: { select: { id: true, username: true, profilePictureUrl: true } }
+                sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } }
             }
         });
 
@@ -1017,10 +1017,10 @@ exports.getTransferDetails = async (req, res) => {
             where: { id },
             include: {
                 sender: {
-                    select: { id: true, username: true, profilePictureUrl: true, availableBalance: true }
+                    select: { id: true, username: true, displayName: true, profilePictureUrl: true, availableBalance: true }
                 },
                 receiver: {
-                    select: { id: true, username: true, profilePictureUrl: true }
+                    select: { id: true, username: true, displayName: true, profilePictureUrl: true }
                 }
             }
         });
@@ -1107,8 +1107,8 @@ exports.getTransferHistory = async (req, res) => {
             prisma.peerTransfer.findMany({
                 where: { friendshipId },
                 include: {
-                    sender: { select: { id: true, username: true, profilePictureUrl: true } },
-                    receiver: { select: { id: true, username: true, profilePictureUrl: true } }
+                    sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
+                    receiver: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } }
                 },
                 orderBy: { createdAt: 'desc' },
                 skip,
@@ -1151,7 +1151,7 @@ exports.getPendingTransferRequests = async (req, res) => {
                 status: 'PENDING'
             },
             include: {
-                receiver: { select: { id: true, username: true, profilePictureUrl: true } },
+                receiver: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
                 friendship: { select: { id: true } }
             },
             orderBy: { createdAt: 'desc' }

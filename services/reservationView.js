@@ -7,6 +7,7 @@
 'use strict';
 
 const { Prisma } = require('@prisma/client');
+const { personName } = require('./names/personName');
 
 const _obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
 const DAY_MS = 86400000;
@@ -51,7 +52,7 @@ function guestOf(r) {
         return { name: r.guestName || null, phone: r.guestPhone || null, hasAzaman: false, profilePictureUrl: null };
     }
     return {
-        name: r.customer?.username || null,
+        name: personName(r.customer),
         phone: r.customer?.phoneNumber || null,
         hasAzaman: true,
         profilePictureUrl: r.customer?.profilePictureUrl || null,

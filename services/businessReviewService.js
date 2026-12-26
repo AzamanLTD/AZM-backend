@@ -174,7 +174,7 @@ const listReviews = async (prisma, { businessProfileId, limit, cursor }) => {
     take: take + 1,
     orderBy: { createdAt: 'desc' },
     include: {
-      reviewer: { select: { id: true, username: true, profilePictureUrl: true } },
+      reviewer: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
       location: { select: { label: true } },
     },
     ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),

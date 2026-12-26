@@ -351,7 +351,7 @@ run('walk-in dine-in tab (real PostgreSQL)', () => {
         asUser(r.owner);
         const guests = await request(app).get('/api/dine-in/guests');
         expect(guests.status).toBe(200);
-        expect(guests.body.guests).toEqual([{ id: customer.id, username: customer.username, azamanId: customer.azamanId }]);
+        expect(guests.body.guests).toEqual([{ id: customer.id, username: customer.username, displayName: null, azamanId: customer.azamanId }]);
     });
 
     // ── how a walk-in tab is opened ──────────────────────────────────────────

@@ -106,7 +106,7 @@ describe('who can be found', () => {
             friendshipStatus: null, isFriendRequestSender: false, teamBadge: null,
         }]);
         expect(await sync(app)).toEqual([
-            { id: 2, azamanId: 'AZM-000000002', username: 'ama', profilePictureUrl: null, teamBadge: null },
+            { id: 2, azamanId: 'AZM-000000002', username: 'ama', displayName: 'Ama', profilePictureUrl: null, teamBadge: null },
         ]);
     });
 
@@ -182,4 +182,10 @@ test.each([['Ama12', 'https://azaman.tech/invite/Ama12'], [null, 'https://azaman
     const { app } = setup({ users: [member(), member({ id: ME, influencerCode, username: 'Kojo_7' })] });
     const result = await request(app).get('/api/contacts/invite').expect(200);
     expect(result.body).toEqual({ success: true, link });
+});
+
+test('somebody without a handle of their own invites with their Azaman number', async () => {
+    const { app } = setup({ users: [member(), member({ id: ME, influencerCode: null, username: 'member_0123456789ab', azamanId: 'AZM-000012345' })] });
+    const result = await request(app).get('/api/contacts/invite').expect(200);
+    expect(result.body).toEqual({ success: true, link: 'https://azaman.tech/id/AZM-000012345' });
 });

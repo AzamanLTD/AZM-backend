@@ -19,6 +19,9 @@ const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../serv
 const { WITH_SENDER, friendMessagePayload, deliverFriendMessage } = require('../services/chat/friendMessageDelivery');
 const { withStoryPictures } = require('../services/chat/storyReplies');
 const { previewFor } = require('../services/messagePreview');
+const { editRefusal, friendRooms } = require('../services/chat/messageActs');
+const { expiryOf } = require('../services/chat/disappearing');
+const { personName } = require('../services/names/personName');
 
 // Phase UI-3 helper: render a one-line preview body for FCM pushes when the
 // message is a media artifact (no text content).
@@ -45,14 +48,14 @@ exports.getMessages = async (req, res) => {
     try {
         const { friendshipId } = req.params;
         const userId = req.user.id;
-        const page = parseInt(req.query.page, 10) || 1;
-        const limit = parseInt(req.query.limit, 10) || 50;
+        const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+        const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
         const skip = (page - 1) * limit;
 
         // Verify the user is part of this friendship
         const friendship = await prisma.friendship.findUnique({
             where: { id: friendshipId },
-            select: { requesterId: true, addresseeId: true, status: true }
+            select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true }
         });
 
         if (!friendship) {
@@ -75,7 +78,7 @@ exports.getMessages = async (req, res) => {
                 where: { friendshipId },
                 include: {
                     sender: {
-                        select: { id: true, username: true, profilePictureUrl: true }
+                        select: { id: true, username: true, displayName: true, profilePictureUrl: true }
                     }
                 },
                 orderBy: { createdAt: 'desc' },
@@ -107,6 +110,7 @@ exports.getMessages = async (req, res) => {
             success: true,
             messages: chronological,
             friend: friend || null,
+            disappearAfterSeconds: friendship.disappearAfterSeconds ?? null,
             total,
             page,
             limit,
@@ -191,7 +195,7 @@ exports.sendMessage = async (req, res) => {
         // Verify friendship exists and user is a participant
         const friendship = await prisma.friendship.findUnique({
             where: { id: friendshipId },
-            select: { requesterId: true, addresseeId: true, status: true }
+            select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true }
         });
 
         if (!friendship) {
@@ -251,7 +255,8 @@ exports.sendMessage = async (req, res) => {
                 replyToText: replyToText || null,
                 replyToSenderName: replyToSenderName || null,
                 stickerAssetPath: stickerAssetPath || null,
-                stickerIsAnimated: stickerIsAnimated === true ? true : null
+                stickerIsAnimated: stickerIsAnimated === true ? true : null,
+                ...expiryOf(friendship)
             }
         });
         if (repeated) return await answerRepeat(message);
@@ -389,6 +394,7 @@ exports.getConversationInfo = async (req, res) => {
                     select: {
                         id: true,
                         username: true,
+                        displayName: true,
                         profilePictureUrl: true,
                         tradesCompleted: true,
                         completionRate: true,
@@ -400,6 +406,7 @@ exports.getConversationInfo = async (req, res) => {
                     select: {
                         id: true,
                         username: true,
+                        displayName: true,
                         profilePictureUrl: true,
                         tradesCompleted: true,
                         completionRate: true,
@@ -474,6 +481,7 @@ exports.editMessage = async (req, res) => {
         // 15 minute limit
         const age = Date.now() - new Date(msg.createdAt).getTime();
         if (age > 15 * 60 * 1000) return res.status(400).json({ error: 'Time limit exceeded' });
+        if (editRefusal(msg, msg.messageType, newContent.trim())) return res.status(409).json({ error: 'This message cannot be edited.' });
         // An edit puts new words in front of the other person.
         if (await userBlocks.isBlockedBetween(prisma, userId, msg.receiverId)) return userBlocks.refuse(res);
 
@@ -484,7 +492,7 @@ exports.editMessage = async (req, res) => {
             data: { content: newContent.trim(), editedAt: new Date(), editedContent: msg.content }
         });
         try {
-            req.app.get('socketio')?.to('friend_chat_' + msg.friendshipId).emit('message_edited', {
+            req.app.get('socketio')?.to(friendRooms(msg)).emit('message_edited', {
                 messageId: id, newContent: updated.content, editedAt: updated.editedAt, context: 'friend'
             });
         } catch (error) {
@@ -513,6 +521,13 @@ exports.deleteMessage = async (req, res) => {
             where: { id },
             data: { deletedAt: new Date() }
         });
+        try {
+            req.app.get('socketio')?.to(friendRooms(msg)).emit('message_deleted', {
+                messageId: id, deletedAt: updated.deletedAt, context: 'friend'
+            });
+        } catch (error) {
+            logger.warn({ err: error }, 'Could not announce message delete');
+        }
         const [message] = await privacy.withReadMarks(prisma, userId, msg.receiverId, [{ ...updated, isStarred }]);
         res.json({ success: true, message: visibleMessage(message) });
     } catch (error) { res.status(500).json({ error: 'Server error' }); }
@@ -577,8 +592,8 @@ exports.getConversations = async (req, res) => {
                 addresseeId: true,
                 updatedAt: true,
                 localNicknames: true,
-                requester: { select: { id: true, username: true, profilePictureUrl: true } },
-                addressee: { select: { id: true, username: true, profilePictureUrl: true } }
+                requester: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
+                addressee: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } }
             },
             orderBy: { updatedAt: 'desc' }
         });
@@ -627,7 +642,7 @@ exports.getConversations = async (req, res) => {
                     id: f.id,
                     contactId: String(otherUser.id),
                     contactAzamanId: otherUser.username,
-                    contactName: nickname || otherUser.username,
+                    contactName: nickname || personName(otherUser),
                     contactAvatar: otherUser.profilePictureUrl,
                     teamBadge: badges.get(otherUser.id) || null,
                     lastMessage: lastMsg ? lastMsg.content : null,
@@ -666,7 +681,7 @@ exports.startConversation = async (req, res) => {
         // Find the target user by username
         const targetUser = await prisma.user.findUnique({
             where: { username: trimmedId },
-            select: { id: true, username: true, profilePictureUrl: true }
+            select: { id: true, username: true, displayName: true, profilePictureUrl: true }
         });
 
         if (!targetUser) {
@@ -711,7 +726,7 @@ exports.startConversation = async (req, res) => {
             success: true,
             chatId: friendship.id,
             contactId: String(targetUser.id),
-            contactName: nickname || targetUser.username,
+            contactName: nickname || personName(targetUser),
             contactAzamanId: targetUser.username,
             teamBadge: await teamBadgeOf(prisma, targetUser.id)
         });

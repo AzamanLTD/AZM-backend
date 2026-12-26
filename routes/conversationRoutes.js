@@ -23,6 +23,7 @@
 // =============================================================================
 
 const express = require('express');
+const { personName } = require('../services/names/personName');
 const router = express.Router();
 const crypto = require('crypto');
 const logger = require('../src/config/logger');
@@ -69,7 +70,7 @@ const _personalRoomHash = (uid1, uid2) => {
 async function _verifyParticipant(prisma, conversationId, userId) {
     const conv = await prisma.conversation.findUnique({
         where: { id: conversationId },
-        include: { participants: { select: { id: true, username: true } } }
+        include: { participants: { select: { id: true, username: true, displayName: true } } }
     });
     if (!conv) return { ok: false, status: 404, message: 'Conversation not found.' };
     const isParticipant = conv.participants.some(p => p.id === userId);
@@ -86,7 +87,7 @@ function _formatMessage(msg, ticket) {
         localId: msg.localId || null,
         conversationId: msg.conversationId,
         senderId: msg.sender?.id || msg.senderId,
-        senderName: msg.sender?.username || 'Unknown',
+        senderName: personName(msg.sender, 'Unknown'),
         senderTeamBadge: msg.sender?.teamBadge || null,
         text: msg.content,
         type: msg.messageType,
@@ -143,7 +144,7 @@ router.get('/:conversationId/messages', protect, async (req, res) => {
                 orderBy: { createdAt: 'desc' },
                 skip,
                 take: limit,
-                include: { sender: { select: { id: true, username: true } } }
+                include: { sender: { select: { id: true, username: true, displayName: true } } }
             }),
             prisma.message.count({ where: { conversationId } })
         ]);
@@ -193,7 +194,7 @@ router.post('/:conversationId/messages', protectActive, moneySendGate, async (re
         if (isMessage && !key.ok) return res.status(400).json({ success: false, ...LOCAL_ID_REFUSAL });
         const once = {
             scope: { conversationId, senderId: userId }, localId: key.localId,
-            include: { sender: { select: { id: true, username: true } } }
+            include: { sender: { select: { id: true, username: true, displayName: true } } }
         };
         const sent = isMessage ? await findSent(prisma.message, once) : null;
         if (sent) await _addSenderBadges(prisma, conv, [sent]);

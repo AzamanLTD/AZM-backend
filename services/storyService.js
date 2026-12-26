@@ -46,7 +46,7 @@ class StoryService {
                 expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
                 ...(offers ? { offers: { create: offerRows(offers) } } : {}),
             },
-            include: { user: { select: { id: true, username: true, profilePictureUrl: true } } },
+            include: { user: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
         });
         // A shop sells from only so many stories a day.
         const story = offers ? await withPlace(this.prisma, linkedBizId, write) : await write(this.prisma);
@@ -195,7 +195,7 @@ class StoryService {
             where: whereClause,
             orderBy: { createdAt: 'desc' },
             include: {
-                user: { select: { id: true, username: true, profilePictureUrl: true } },
+                user: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
                 businessProfile: { select: { id: true, businessName: true, isTesting: true, logoUrl: true } },
                 views: { where: { viewerId }, select: { id: true } },
             },

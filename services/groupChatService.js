@@ -30,6 +30,7 @@ const { THING, assertName } = require('./names/nameGuard');
 const { assertMayAddToGroup } = require('./privacyChoices');
 const { isOurMedia, REFUSED: OUTSIDE } = require('./ourMedia');
 const { previewFor } = require('./messagePreview');
+const { groupExpiry, timerOfGroup } = require('./chat/disappearing');
 
 const MAX_GROUP_MEMBERS = 256;
 const MAX_GROUP_ADMINS = 2; // the brief: "1 or 2 Admins"
@@ -117,7 +118,7 @@ class GroupChatService {
                 },
             },
             include: {
-                members: { include: { user: { select: { id: true, username: true, profilePictureUrl: true } } } },
+                members: { include: { user: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } } },
             },
         });
 
@@ -142,7 +143,7 @@ class GroupChatService {
             include: {
                 members: {
                     where: ACTIVE,
-                    include: { user: { select: { id: true, username: true, profilePictureUrl: true } } },
+                    include: { user: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
                 },
                 susuGroup: true,
                 _count: { select: { messages: true } },
@@ -166,7 +167,7 @@ class GroupChatService {
             include: {
                 members: {
                     where: ACTIVE,
-                    include: { user: { select: { id: true, username: true, profilePictureUrl: true } } },
+                    include: { user: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
                 },
                 susuGroup: {
                     include: {
@@ -183,7 +184,7 @@ class GroupChatService {
         // longer members, and nothing about them but the name.
         const former = await this.prisma.groupMember.findMany({
             where: { groupId, removedAt: { not: null }, user: { isDeleted: false } },
-            select: { userId: true, user: { select: { id: true, username: true } } },
+            select: { userId: true, user: { select: { id: true, username: true, displayName: true } } },
         });
         return { ...group, formerMembers: former };
     }
@@ -423,7 +424,7 @@ class GroupChatService {
 
         const once = {
             scope: { groupId, senderId }, localId,
-            include: { sender: { select: { id: true, username: true, profilePictureUrl: true } } },
+            include: { sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
         };
         const sent = await findSent(this.prisma.groupMessage, once);
         if (sent) {
@@ -459,6 +460,8 @@ class GroupChatService {
             data.stickerAssetPath = stickerAssetPath;
             data.stickerIsAnimated = stickerIsAnimated === true ? true : null;
         }
+
+        Object.assign(data, await groupExpiry(this.prisma, groupId));
 
         const { message: msg, repeated } = await createOnce(this.prisma.groupMessage, { ...once, data });
         await addTeamBadges(this.prisma, [msg.sender]);
@@ -498,12 +501,13 @@ class GroupChatService {
             take,
             orderBy: { createdAt: 'desc' },
             include: {
-                sender: { select: { id: true, username: true, profilePictureUrl: true } },
+                sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
             },
         });
         await addTeamBadges(this.prisma, messages.map((m) => m.sender));
         const own = await withOwnStars(this.prisma, 'group', userId, messages);
         return {
+            disappearAfterSeconds: await timerOfGroup(this.prisma, groupId),
             messages: await withCurrentQuotes(this.prisma.groupMessage, { groupId }, own.map(visibleMessage)),
             nextCursor: messages.length === take ? messages[messages.length - 1].id : null,
         };

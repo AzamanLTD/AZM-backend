@@ -9,19 +9,32 @@ const { countStoryReplies } = require('./chat/storyReplies');
 const { THING, assertName } = require('./names/nameGuard');
 const { maySeeStories } = require('./privacyChoices');
 const { storyMediaType } = require('./storyMedia');
+const { areFriends } = require('./identity/knownPerson');
+
+/** A refusal in words for the person, told apart from a fault of ours. */
+const refusal = (message, status = 400) => Object.assign(new Error(message), { status });
+
+/**
+ * Highlights are kept stories, so they are for the people the stories are for:
+ * the author's friends, less anyone a block or the author's choice keeps out.
+ */
+const mayOpen = async (prisma, requesterId, authorId) => requesterId === authorId
+  || (await areFriends(prisma, requesterId, authorId)
+    && !(await isBlockedBetween(prisma, requesterId, authorId))
+    && await maySeeStories(prisma, requesterId, authorId));
 
 /** The person's own story, as a highlight keeps it. */
 const copyOf = async (db, { storyId, userId }) => {
   const story = await db.story.findFirst({
     where: { id: Number(storyId), userId, hiddenAt: null }, select: { id: true, mediaUrl: true, caption: true },
   });
-  if (!story) throw new Error('Story not found');
+  if (!story) throw refusal('Story not found', 404);
   return { storyId: story.id, mediaUrl: story.mediaUrl, mediaType: storyMediaType(story.mediaUrl), caption: story.caption };
 };
 
 const createHighlight = async (prisma, { userId, title, coverUrl, storyIds }) => {
-  if (!title?.trim()) throw new Error('Title is required');
-  if (title.length > 50) throw new Error('Title must be 50 characters or less');
+  if (!title?.trim()) throw refusal('Title is required');
+  if (title.length > 50) throw refusal('Title must be 50 characters or less');
   await assertName(prisma, { name: title.trim(), kind: THING, userId });
 
   return prisma.$transaction(async (tx) => {
@@ -39,12 +52,17 @@ const createHighlight = async (prisma, { userId, title, coverUrl, storyIds }) =>
   });
 };
 
-const listHighlights = async (prisma, { userId }) => {
-  return prisma.storyHighlight.findMany({
-    where: { userId },
-    include: { items: { orderBy: { addedAt: 'asc' }, take: 1 } },
+/** Somebody's highlights, newest first, each with its first picture and how many it keeps. */
+const listHighlights = async (prisma, { userId, requesterId = userId }) => {
+  // Somebody who may not see them is told there are none, as with stories.
+  if (!(await mayOpen(prisma, requesterId, userId))) return [];
+  const rows = await prisma.storyHighlight.findMany({
+    // An empty one is a plan of its owner's, not something to show.
+    where: { userId, ...(requesterId === userId ? {} : { items: { some: {} } }) },
+    include: { items: { orderBy: { addedAt: 'asc' }, take: 1 }, _count: { select: { items: true } } },
     orderBy: { createdAt: 'desc' },
   });
+  return rows.map(({ _count, ...row }) => ({ ...row, itemCount: _count.items }));
 };
 
 const getHighlight = async (prisma, { highlightId, requesterId }) => {
@@ -52,33 +70,31 @@ const getHighlight = async (prisma, { highlightId, requesterId }) => {
     where: { id: highlightId },
     include: { items: { orderBy: { addedAt: 'asc' } } },
   });
-  // Highlights are kept stories: neither side of a block sees the other's, and
-  // nor does anyone the author keeps their stories from.
-  if (!hl || await isBlockedBetween(prisma, requesterId, hl.userId)
-    || !(await maySeeStories(prisma, requesterId, hl.userId))) throw new Error('Highlight not found');
+  if (!hl || !(await mayOpen(prisma, requesterId, hl.userId))) throw refusal('Highlight not found', 404);
   return hl;
 };
 
 const deleteHighlight = async (prisma, { highlightId, userId }) => {
   const hl = await prisma.storyHighlight.findUnique({ where: { id: highlightId } });
-  if (!hl || hl.userId !== userId) throw new Error('Highlight not found');
+  if (!hl || hl.userId !== userId) throw refusal('Highlight not found', 404);
   return prisma.storyHighlight.delete({ where: { id: highlightId } });
 };
 
 const addItemToHighlight = async (prisma, { highlightId, userId, storyId }) => {
   const hl = await prisma.storyHighlight.findUnique({ where: { id: highlightId } });
-  if (!hl || hl.userId !== userId) throw new Error('Highlight not found');
+  if (!hl || hl.userId !== userId) throw refusal('Highlight not found', 404);
 
-  return prisma.storyHighlightItem.create({
-    data: { highlightId, ...await copyOf(prisma, { storyId, userId }) },
-  });
+  const copy = await copyOf(prisma, { storyId, userId });
+  // Keeping the same story twice keeps it once.
+  const kept = await prisma.storyHighlightItem.findFirst({ where: { highlightId, storyId: copy.storyId } });
+  return kept || prisma.storyHighlightItem.create({ data: { highlightId, ...copy } });
 };
 
 const removeItemFromHighlight = async (prisma, { highlightId, itemId, userId }) => {
   const hl = await prisma.storyHighlight.findUnique({ where: { id: highlightId } });
-  if (!hl || hl.userId !== userId) throw new Error('Highlight not found');
+  if (!hl || hl.userId !== userId) throw refusal('Highlight not found', 404);
   const { count } = await prisma.storyHighlightItem.deleteMany({ where: { id: Number(itemId), highlightId } });
-  if (count !== 1) throw new Error('Story not found');
+  if (count !== 1) throw refusal('Story not found', 404);
   return { id: Number(itemId) };
 };
 
@@ -87,7 +103,7 @@ const removeItemFromHighlight = async (prisma, { highlightId, itemId, userId }) 
 const listCloseFriends = async (prisma, { userId }) => {
   const entries = await prisma.storyCloseFriend.findMany({
     where: { userId },
-    include: { friend: { select: { id: true, username: true, profilePictureUrl: true } } },
+    include: { friend: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
     orderBy: { addedAt: 'desc' },
   });
   return entries.map(e => e.friend);
@@ -137,12 +153,12 @@ const getStoryAnalytics = async (prisma, { storyId, userId }) => {
 
   const viewers = await prisma.storyView.findMany({
     where: { storyId },
-    include: { viewer: { select: { id: true, username: true, profilePictureUrl: true } } },
+    include: { viewer: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
     orderBy: { viewedAt: 'desc' },
     take: 50,
   });
 
-  return { ...analytics, viewers: viewers.map(v => ({ id: v.viewer.id, username: v.viewer.username, avatar: v.viewer.profilePictureUrl, viewedAt: v.viewedAt })) };
+  return { ...analytics, viewers: viewers.map(v => ({ id: v.viewer.id, username: v.viewer.username, displayName: v.viewer.displayName, avatar: v.viewer.profilePictureUrl, viewedAt: v.viewedAt })) };
 };
 
 const getBusinessStoryAnalytics = async (prisma, { businessProfileId, userId, dateFrom, dateTo }) => {

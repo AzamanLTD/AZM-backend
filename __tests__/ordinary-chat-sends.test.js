@@ -60,7 +60,7 @@ function fakePrisma() {
             update: async () => ({}),
         },
         groupMember: { findUnique: async () => ({ removedAt: null }), findFirst: async () => ({ id: 'gm' }), findMany: async () => [] },
-        groupChat: { update: async () => ({}) },
+        groupChat: { findUnique: async () => ({ disappearAfterSeconds: null }), update: async () => ({}) },
     };
 }
 
