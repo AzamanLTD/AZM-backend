@@ -32,6 +32,7 @@ const { audit } = require('../utils/audit');
 const { isCategoryAvailable, unavailableMessage } = require('./businessCategoryAvailability');
 const { rememberPicture } = require('./pictureInfo');
 const { TestingBusinessError } = require('./testingBusiness');
+const { findOwnedBusiness } = require('./ownedBusiness');
 const { ROUTE, TRIP_DAYS, FARE_GHS, needsOf } = require('./testingBusinessUpkeep');
 
 
@@ -200,7 +201,7 @@ async function houseAccountId(tx, vertical, turn = 1) {
         const ours = found.username === account.username && found.email === account.email
             && found.password === account.password && found.role === 'USER';
         if (!ours) throw new TestingBusinessError('The account that owns the testing businesses was changed, so nothing was made.', 409, 'TESTING_ACCOUNT_CHANGED');
-        const has = await tx.businessProfile.findFirst({ where: { userId: found.id }, select: { id: true } });
+        const has = await findOwnedBusiness(tx, found.id, { select: { id: true } });
         return has ? houseAccountId(tx, vertical, turn + 1) : found.id;
     }
     const { IdentityService } = require('./identity/identity.service');
