@@ -957,6 +957,7 @@ exports.getFriendProfile = async (req, res) => {
                 username: true,
                 displayName: true,
                 profilePictureUrl: true,
+                bio: true,
                 tradesCompleted: true,
                 completionRate: true,
                 positiveReviews: true,
@@ -979,13 +980,27 @@ exports.getFriendProfile = async (req, res) => {
             return res.status(429).json({ success: false, code: 'TOO_MANY_PROFILES', message: 'You have opened many profiles today. Try again tomorrow.' });
         }
 
+        // What stands between the two, so the page offers the one right thing:
+        // write to them, answer their request, or ask.
+        const tie = targetId === req.user.id ? null : await primary(req).friendship.findFirst({
+            where: { OR: [
+                { requesterId: req.user.id, addresseeId: targetId },
+                { requesterId: targetId, addresseeId: req.user.id },
+            ] },
+            select: { id: true, status: true, requesterId: true },
+        });
+
         return res.status(200).json({
             success: true,
+            friendship: tie && ['ACCEPTED', 'PENDING'].includes(tie.status)
+                ? { id: tie.id, status: tie.status, sentByMe: tie.requesterId === req.user.id }
+                : null,
             profile: {
                 id: user.id,
                 username: user.username,
                 displayName: user.displayName,
                 profilePictureUrl: user.profilePictureUrl,
+                bio: user.bio,
                 teamBadge: await teamBadgeOf(prisma, user.id),
                 tradesCompleted: user.tradesCompleted,
                 completionRate: user.completionRate,

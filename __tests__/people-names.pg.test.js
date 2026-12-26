@@ -34,6 +34,7 @@ run('the names of people (PostgreSQL)', () => {
         app.set('groupChatService', new GroupChatService(db, null, null));
         app.use('/api/friends', require('../routes/friendRoutes'));
         app.use('/api/group-chats', require('../routes/groupChatRoutes'));
+        app.use('/api/users', require('../routes/userRoutes'));
     });
     const clear = () => db.$executeRawUnsafe('TRUNCATE TABLE "User" RESTART IDENTITY CASCADE');
     beforeEach(async () => {
@@ -50,6 +51,23 @@ run('the names of people (PostgreSQL)', () => {
     };
     const told = async (user) => (await db.notification.findMany({ where: { userId: user.id } })).map((n) => n.body);
     const friends = (over = {}) => db.friendship.create({ data: { requesterId: me.id, addresseeId: ama.id, status: 'ACCEPTED', ...over } });
+
+    test('a username nobody chose is chosen once', async () => {
+        const choose = (user, handle) => as(user, 'put', '/api/users/handle', { handle });
+        const refused = async (handle) => { const r = await choose(ama, handle); return [r.status, r.body.code]; };
+        expect(await refused('am')).toEqual([400, 'HANDLE_INVALID']);
+        expect(await refused('ama owusu')).toEqual([400, 'HANDLE_INVALID']);
+        expect(await refused('support')).toEqual([400, 'NAME_RESERVED']);
+        expect(await refused('member_000000000000')).toEqual([400, 'HANDLE_INVALID']);
+        const taken = await choose(ama, 'KOJO');
+        expect(taken.body).toMatchObject({ success: false, code: 'HANDLE_TAKEN', suggestions: expect.arrayContaining(['KOJO_gh']) });
+
+        expect((await choose(ama, ' ama_owusu ')).body).toEqual({ success: true, username: 'ama_owusu' });
+        expect((await choose(ama, 'ama_owusu')).body.success).toBe(true); // the answer was lost
+        expect(await refused('another')).toEqual([409, 'HANDLE_ALREADY_CHOSEN']);
+        expect((await db.user.findUnique({ where: { id: ama.id } })).username).toBe('ama_owusu');
+        expect((await choose(me, 'kojo2')).body.code).toBe('HANDLE_ALREADY_CHOSEN');
+    });
 
     test('a friend is listed with the chosen name, and a nickname only for whoever gave it', async () => {
         const f = await friends({ localNicknames: { [me.id]: 'Sis' } });

@@ -18,7 +18,7 @@ const notificationChoices = require('../services/notificationChoices');
 const privacyController = require('../controllers/privacyController');
 const authMiddleware = require('../middleware/authMiddleware.js');
 const avatarUpload = require('../middleware/avatarUploadMiddleware.js');
-const { discoverLimiter } = require('../middleware/rateLimitMiddleware');
+const { discoverLimiter, handleCheckLimiter } = require('../middleware/rateLimitMiddleware');
 
 const protect = authMiddleware.protect;
 
@@ -33,6 +33,8 @@ router.put('/discoverable', protect, identityController.setDiscoverable);
 // ─── PROFILE ─────────────────────────────────────────────────────────────────
 router.get('/profile', protect, profileController.getProfile);
 router.put('/profile', protect, profileController.updateProfile);
+// The username of an account that started with one nobody chose; once.
+router.put('/handle', protect, handleCheckLimiter, profileController.chooseHandle);
 // Phase K — dedicated avatar upload endpoint. Stores under /uploads/avatars/
 // (was de-facto /uploads/proofs/ via the trade-proof multer config — KYC
 // docs and avatars must not share storage).

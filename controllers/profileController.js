@@ -1,6 +1,7 @@
 const logger = require('../src/config/logger');
 const { buildBalanceValuation } = require('../src/services/balanceValuationService');
 const { inviteCodeOf } = require('../services/onboarding/referralService');
+const { chooseHandle } = require('../services/onboarding/handleService');
 const { currentHandle } = require('../services/sessionHandle');
 const { NO_PHONE, TOKEN_MAX, savePushToken } = require('../services/pushTokens');
 const { PERSON, checkName } = require('../services/names/nameGuard');
@@ -156,6 +157,18 @@ exports.getProfile = async (req, res) => {
     }
 };
 
+
+// PUT /api/users/handle  { handle }
+exports.chooseHandle = async (req, res) => {
+    try {
+        const { ok, status, handle, ...refusal } = await chooseHandle(req.app.get('prisma'), req.user.id, req.body?.handle);
+        if (!ok) return res.status(status).json({ success: false, ...refusal });
+        return res.json({ success: true, username: handle });
+    } catch (err) {
+        logger.error({ err }, '[profile] a username was not saved');
+        return res.status(500).json({ success: false, message: 'Something went wrong. Try again.' });
+    }
+};
 
 // =============================================================================
 // 2. UPDATE PROFILE
