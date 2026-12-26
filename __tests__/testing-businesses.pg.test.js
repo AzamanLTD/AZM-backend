@@ -68,7 +68,10 @@ describeDb('testing businesses (real PostgreSQL)', () => {
         app.use('/api/admin', require('../routes/adminRoutes'));
         app.use('/api/business', require('../routes/businessRoutes'));
         app.use('/api/business-os', require('../routes/businessOSTeamChatRoutes'));
+        app.use('/api/business-os', require('../routes/businessOSHotelStaffRoutes'));
         app.use('/api/business-os', require('../routes/businessOSRoutes'));
+        app.use('/api/tickets', require('../routes/ticketRoutes'));
+        app.use('/api/stories', require('../routes/storyRoutes'));
         app.use('/api/storefront', require('../routes/storefrontRoutes'));
         app.use('/api/marketplace-seat-map', require('../routes/marketplaceSeatMapRoutes'));
         app.use('/api/marketplace', require('../routes/marketplaceRoutes'));
@@ -252,6 +255,26 @@ describeDb('testing businesses (real PostgreSQL)', () => {
         expect([team.status, team.body.canChat]).toEqual([200, true]);
         const shut = await as(who.other, 'get', '/api/business-os/employees/team', { scope: real.id });
         expect([shut.status, shut.body.code]).toEqual([403, 'TEAM_CHAT_PRIVATE']);
+    });
+
+    test('its live rooms, notices, tickets, papers, stories and rooms to clean open to the admin too', async () => {
+        const { authorizeBusinessOrders, authorizeTrip } = require('../src/sockets/liveChannels')._internal;
+        const { id } = made.SHOP.body.business;
+        expect(await authorizeBusinessOrders(prisma, who.other.id, { businessProfileId: id })).toMatchObject({ ok: true, businessProfileId: id });
+        expect(await authorizeBusinessOrders(prisma, who.other.id, { businessProfileId: real.id })).toMatchObject({ ok: false });
+        expect(await authorizeBusinessOrders(prisma, who.customer.id, { businessProfileId: id })).toMatchObject({ ok: false });
+        const trip = await prisma.transitTrip.findFirst({ where: { businessProfileId: made.RIDE.body.business.id } });
+        expect(await authorizeTrip(prisma, who.other.id, { tripId: trip.id })).toMatchObject({ ok: true });
+
+        const hotel = made.STAY.body.business.id;
+        for (const [url, scope] of [
+            ['/api/business/notifications', id], ['/api/business/notifications/unread-count', id], ['/api/business/kyb/status', id],
+            [`/api/tickets?businessProfileId=${id}`, id], [`/api/stories/selling?businessProfileId=${id}`, id],
+            ['/api/business-os/hotel/housekeeping/mine', hotel],
+        ]) {
+            const answer = await as(who.other, 'get', url, { scope });
+            expect([url, answer.status, answer.body.message]).toEqual([url, 200, undefined]);
+        }
     });
 
     test('in any other business the same admin only looks', async () => {

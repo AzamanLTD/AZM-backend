@@ -1,7 +1,7 @@
 const logger = require('../src/config/logger');
 const { buildBalanceValuation } = require('../src/services/balanceValuationService');
 const { inviteCodeOf } = require('../services/onboarding/referralService');
-const { chooseHandle } = require('../services/onboarding/handleService');
+const { chooseHandle, handleOf } = require('../services/onboarding/handleService');
 const { currentHandle } = require('../services/sessionHandle');
 const { NO_PHONE, TOKEN_MAX, savePushToken } = require('../services/pushTokens');
 const { PERSON, checkName } = require('../services/names/nameGuard');
@@ -157,6 +157,17 @@ exports.getProfile = async (req, res) => {
     }
 };
 
+
+// GET /api/users/handle   whether the username was chosen, and from when it may
+// be changed (null: now)
+exports.myHandle = async (req, res) => {
+    try {
+        return res.json({ success: true, ...await handleOf(req.app.get('prisma'), req.user.id) });
+    } catch (err) {
+        logger.error({ err }, '[profile] a username was not read');
+        return res.status(500).json({ success: false, message: 'Something went wrong. Try again.' });
+    }
+};
 
 // PUT /api/users/handle  { handle }
 exports.chooseHandle = async (req, res) => {

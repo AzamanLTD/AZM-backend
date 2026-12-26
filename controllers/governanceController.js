@@ -191,7 +191,7 @@ async function castVote(req, res) {
 // ── Finalize proposal (check if passed/rejected) ────────────────────────────
 async function finalizeProposal(req, res) {
   try {
-    const { proposalId } = req.params;
+    const proposalId = req.params.id;
     const proposal = await prisma.governanceProposal.findUnique({
       where: { id: parseInt(proposalId) },
     });
@@ -261,7 +261,7 @@ async function finalizeProposal(req, res) {
 // ── Execute passed proposal ──────────────────────────────────────────────────
 async function executeProposal(req, res) {
   try {
-    const { proposalId } = req.params;
+    const proposalId = req.params.id;
     const proposal = await prisma.governanceProposal.findUnique({
       where: { id: parseInt(proposalId) },
     });

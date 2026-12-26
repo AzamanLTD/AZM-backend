@@ -96,9 +96,9 @@ async function setDefaultWallet(req, res) {
   try {
     const { currency } = req.body;
     const userId = req.user.id;
-    const curr = currency?.toUpperCase();
+    const curr = typeof currency === 'string' ? currency.toUpperCase() : null;
 
-    const wallet = await prisma.currencyWallet.findUnique({
+    const wallet = curr && await prisma.currencyWallet.findUnique({
       where: { userId_currency: { userId, currency: curr } },
     });
 

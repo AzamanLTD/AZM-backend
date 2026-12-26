@@ -39,6 +39,7 @@
 
 const { isAutomaticHandle } = require('../accountNames');
 const { validateHandle } = require('./handlePolicy');
+const { keptFor } = require('./pastUsernames');
 
 const DEFAULT_WINDOW_DAYS = 7;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -63,10 +64,13 @@ async function findCodeOwner(prisma, code) {
         if (owner && owner.influencerCode) return owner.isDeleted ? null : { ...owner, code: owner.influencerCode };
     }
     if (!validateHandle(code).ok || isAutomaticHandle(code)) return null;
-    const member = await prisma.user.findFirst({
+    let member = await prisma.user.findFirst({
         where: { username: { equals: code, mode: 'insensitive' } },
         select: OWNER_SELECT,
     });
+    // An invitation sent before the person changed their username.
+    const before = member ? null : await keptFor(prisma, code);
+    if (before) member = await prisma.user.findUnique({ where: { id: before }, select: OWNER_SELECT });
     if (!member || !member.username || member.isDeleted) return null;
     return { ...member, code: member.influencerCode || member.username };
 }

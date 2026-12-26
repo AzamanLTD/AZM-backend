@@ -7,7 +7,9 @@
 // of COUNT/SUM queries against the primary DB.
 //
 //   GET /api/public/stats   — headline platform numbers for the website
-//                             StatsSection (W-01).
+//                             StatsSection (W-01). No page shows them today,
+//                             so they are not given out unless
+//                             PUBLIC_STATS_OPEN=true.
 // =============================================================================
 
 const logger = require('../src/config/logger');
@@ -51,6 +53,9 @@ async function computeStats(prisma) {
 
 // GET /api/public/stats
 router.get('/stats', async (req, res) => {
+    if (process.env.PUBLIC_STATS_OPEN !== 'true') {
+        return res.status(404).json({ success: false, code: 'NOT_FOUND', message: 'Not found.' });
+    }
     try {
         const prisma = req.app.get('prisma');
         const now = Date.now();

@@ -1174,7 +1174,8 @@ exports.submitReview = async (req, res) => {
         const { tradeId, isPositive, comment } = req.body;
         const reviewerId = req.user.id;
 
-        const trade = await prisma.trade.findUnique({ where: { id: parseInt(tradeId, 10) } });
+        const number = parseInt(tradeId, 10);
+        const trade = Number.isInteger(number) ? await prisma.trade.findUnique({ where: { id: number } }) : null;
         if (!trade) return res.status(404).json({ success: false, message: 'Trade not found.' });
         if (trade.status !== 'COMPLETED')
             return res.status(400).json({ success: false, message: 'Can only review completed trades.' });

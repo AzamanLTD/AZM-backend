@@ -95,6 +95,10 @@ function noticeFilter(stored) {
  * { employeeId, readAt, filter }. An administrator looking in reads none.
  */
 async function readerOf(prisma, req) {
+    // An administrator in one of Azaman's testing businesses reads as its owner.
+    if (await require('./businessActor').testingOwnerId(prisma, req)) {
+        return { businessProfileId: req.adminBusinessScope.businessProfileId, staff: null };
+    }
     const { resolveBusinessContext } = require('../middleware/requirePermission');
     const context = await resolveBusinessContext(prisma, req.user, { requestedBusinessId: requestedBusinessIdOf(req) });
     if (!context) return null;

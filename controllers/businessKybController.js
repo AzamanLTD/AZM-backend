@@ -38,10 +38,12 @@ const TESTING_REFUSAL = Object.freeze({
     message: 'This is a testing business. It works without verification and can never be verified.',
 });
 
+const OWNED = { id: true, businessName: true, kybStatus: true, isTesting: true };
+
 /** Load the BusinessProfile owned by the calling user (null if none). */
 async function _ownedProfile(prisma, userId) {
     return require('../services/ownedBusiness').findOwnedBusiness(prisma, userId, {
-        select: { id: true, businessName: true, kybStatus: true, isTesting: true },
+        select: OWNED,
     });
 }
 
@@ -156,8 +158,10 @@ exports.submitKybDocuments = async (req, res) => {
 exports.getKybStatus = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const userId = req.user.id;
-        const profile = await _ownedProfile(prisma, userId);
+        const testing = await require('../services/businessActor').testingOwnerId(prisma, req);
+        const profile = testing
+            ? await prisma.businessProfile.findUnique({ where: { id: req.adminBusinessScope.businessProfileId }, select: OWNED })
+            : await _ownedProfile(prisma, req.user.id);
         if (!profile) {
             return res.status(403).json({ success: false, message: 'You do not own a business profile.' });
         }

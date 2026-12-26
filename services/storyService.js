@@ -196,7 +196,7 @@ class StoryService {
 
         const found = await this.prisma.story.findMany({
             where: whereClause,
-            orderBy: { createdAt: 'desc' },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
             include: {
                 user: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
                 businessProfile: { select: { id: true, businessName: true, isTesting: true, logoUrl: true } },
@@ -260,15 +260,16 @@ class StoryService {
  
     async markViewed(storyId, viewerId) {
         const story = await this.prisma.story.findUnique({ where: { id: parseInt(storyId) }, select: { userId: true, businessProfileId: true, audience: true } });
-        // A story opened just before it was hidden: the view is neither kept nor told.
-        if (story && !story.businessProfileId && (await userBlocks.isBlockedBetween(this.prisma, viewerId, story.userId)
+        // A story opened just before it went or was hidden: the view is neither kept nor told.
+        if (!story) return;
+        if (!story.businessProfileId && (await userBlocks.isBlockedBetween(this.prisma, viewerId, story.userId)
             || !(await maySeeStory(this.prisma, viewerId, story)))) return;
         await this.prisma.storyView.upsert({
             where: { storyId_viewerId: { storyId: parseInt(storyId), viewerId } },
             update: {},
             create: { storyId: parseInt(storyId), viewerId },
         });
-        if (story) this.io?.to(`user_${story.userId}`).emit('story_viewed', { storyId, viewerId });
+        this.io?.to(`user_${story.userId}`).emit('story_viewed', { storyId, viewerId });
     }
  
     // Boost re-uses the EXISTING AZM ledger -- never invent a second balance.

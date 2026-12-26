@@ -835,7 +835,7 @@ class EwaService {
                 accruedWages: true,
                 withdrawnEarly: true,
                 payrollType: true, salaryAmountGhs: true, hourlyRateGhs: true,
-                user: { select: { username: true } },
+                user: { select: { username: true, displayName: true } },
             },
         });
         // Earned this month in cedis, where the pay is agreed in cedis.
@@ -859,6 +859,7 @@ class EwaService {
                 return {
                     id: e.id,
                     username: e.user.username,
+                    displayName: e.user.displayName ?? null,
                     accrued: Number(accrued),
                     withdrawn: Number(withdrawn),
                     available: inCedis.has(e.id) ? 0 : Number(Prisma.Decimal.max(ZERO, accrued.mul(EWA_CAP_RATE).minus(withdrawn))),

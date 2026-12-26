@@ -122,7 +122,7 @@ describe('the orders room', () => {
         await expect(authorizeBusinessOrders({}, 7, {}))
             .resolves.toEqual({ ok: true, rooms: ['biz_bp1_orders'], businessProfileId: 'bp1' });
         // A named store is never answered with another one.
-        await expect(authorizeBusinessOrders({}, 7, { businessProfileId: 'someone-else' }))
+        await expect(authorizeBusinessOrders({ businessProfile: { findUnique: async () => ({ isTesting: false }) } }, 7, { businessProfileId: 'someone-else' }))
             .resolves.toEqual({ ok: false, code: 'FORBIDDEN' });
         staffOf('bp1', ['*']);
         await expect(authorizeBusinessOrders({}, 7)).resolves.toMatchObject({ ok: true });

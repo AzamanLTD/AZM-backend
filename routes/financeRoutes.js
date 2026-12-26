@@ -90,7 +90,13 @@ router.post('/webhook/tatum', depositController.tatumCryptoWebhook);
 
 // Public read-only — frontend uses this to render the "limited fiat" tag
 // before the user opens the withdraw flow. Returns HEALTHY|LIMITED|CRITICAL.
-router.get('/fiat-pool-status', financeController.getFiatPoolStatus);
+// How things stand and the words for it. The figures behind it are Azaman's own.
+const WITHOUT_FIGURES = ['status', 'bannerText', 'lastUpdate'];
+router.get('/fiat-pool-status', (req, res, next) => {
+    const send = res.json.bind(res);
+    res.json = (body) => send(body?.data ? { ...body, data: Object.fromEntries(WITHOUT_FIGURES.map((k) => [k, body.data[k]])) } : body);
+    next();
+}, financeController.getFiatPoolStatus);
 
 // B-9: Transaction history — authenticated user's own ledger with filters.
 router.get('/transactions', protect, financeController.getTransactionHistory);

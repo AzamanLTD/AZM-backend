@@ -490,7 +490,7 @@ class HotelOpsService {
         const targetDate = startOfUtcDay(date || new Date());
         if (!targetDate) throw refusal(400, 'DATES_INVALID', 'Send the day as a date.');
         const nextDay = addUtcDays(targetDate, 1);
-        const include = { customer: { select: { username: true, displayName: true, email: true, phoneNumber: true } } };
+        const include = { customer: { select: { username: true, displayName: true, phoneNumber: true } } };
 
         const [arrivals, late, departures, inHouse, available] = await Promise.all([
             // Arrivals: reservations starting today (status CONFIRMED or PENDING)

@@ -12,6 +12,7 @@
 const logger = require('../src/config/logger');
 const express              = require('express');
 const router               = express.Router();
+require('../middleware/wholeNumberParams').wholeNumberParams(router, 'id');
 const adController         = require('../controllers/adController');
 const adInteraction        = require('../controllers/adInteractionController');
 const { protect }          = require('../middleware/authMiddleware');

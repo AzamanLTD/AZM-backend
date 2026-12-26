@@ -1,6 +1,8 @@
 const logger = require('../src/config/logger');
 const express = require('express');
 const router = express.Router();
+require('../middleware/wholeNumberParams').wholeNumberParams(router, 'userId');
+require('../middleware/wholeNumberParams').wholeNumberParams(router, 'id', { status: 400, code: 'INVALID_STORY', message: 'This story does not exist.' });
 const multer = require('multer');
 const { protect } = require('../middleware/authMiddleware');
 const storyController = require('../controllers/storyController');

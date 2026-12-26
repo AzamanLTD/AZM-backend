@@ -308,8 +308,11 @@ mountRoutes(app, {
 
 
 // ── OpenAPI Spec Endpoint ─────────────────────────────────────────────────────
-const { serveSpec } = require('./src/config/openapiGenerator');
-app.get('/api/docs/openapi.json', serveSpec(app));
+// For whoever works on the server, on their own machine. Not on the live one.
+if (!IS_PRODUCTION) {
+    const { serveSpec } = require('./src/config/openapiGenerator');
+    app.get('/api/docs/openapi.json', serveSpec(app));
+}
 // ══════════════════════════════════════════════════════════════════════════════
 // REAL-TIME CONNECTIONS (Authenticated — CRITICAL-4)
 // ══════════════════════════════════════════════════════════════════════════════

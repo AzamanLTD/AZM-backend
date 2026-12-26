@@ -30,15 +30,16 @@ const ROOM_SELECT = Object.freeze({ id: true, roomNumber: true, floor: true, sta
 /**
  * Who is working: a member of this hotel's team ({ id: their employee id }),
  * or the hotel's owner, who has no employee row ({ id: null }; the owner's
- * tasks are the ones they took, held by their user id). Anyone else: a 403.
+ * tasks are the ones they took, held by their user id). `asOwner`: an
+ * administrator working in one of Azaman's testing hotels. Anyone else: a 403.
  */
-async function myEmployee(prisma, { userId, businessProfileId }) {
+async function myEmployee(prisma, { userId, businessProfileId, asOwner = false }) {
     const employee = await prisma.businessEmployee.findFirst({
         where: { userId, businessProfileId, status: 'ACTIVE' },
         select: { id: true, role: true, userId: true },
     });
     if (employee) return employee;
-    const owned = await prisma.businessProfile.findFirst({ where: { id: businessProfileId, userId }, select: { id: true } });
+    const owned = asOwner || await prisma.businessProfile.findFirst({ where: { id: businessProfileId, userId }, select: { id: true } });
     if (owned) return { id: null, role: 'OWNER', userId };
     throw fail(403, 'NOT_ON_THE_TEAM', 'Only a member of this hotel\'s team has rooms to look after.');
 }
@@ -99,8 +100,8 @@ const claimable = [{ status: 'PENDING' }, { status: 'IN_PROGRESS', inspectionPas
  * finished today. Most urgent first; in mine, cleans sent back by an
  * inspector come before the rest (needsRework, inspectionReason).
  */
-async function myRooms(prisma, { userId, businessProfileId, now = new Date() }) {
-    const me = await myEmployee(prisma, { userId, businessProfileId });
+async function myRooms(prisma, { userId, businessProfileId, asOwner, now = new Date() }) {
+    const me = await myEmployee(prisma, { userId, businessProfileId, asOwner });
     const include = { room: { select: ROOM_SELECT } };
     const order = [{ priority: 'asc' }, { createdAt: 'asc' }];
     const [mine, open, done] = await Promise.all([
@@ -124,8 +125,8 @@ async function myRooms(prisma, { userId, businessProfileId, now = new Date() }) 
  * task nobody has, and starts it. Two taking it at once: one wins, the other
  * is told it is taken.
  */
-async function takeTask(prisma, { taskId, userId, businessProfileId, now = new Date() }) {
-    const me = await myEmployee(prisma, { userId, businessProfileId });
+async function takeTask(prisma, { taskId, userId, businessProfileId, asOwner, now = new Date() }) {
+    const me = await myEmployee(prisma, { userId, businessProfileId, asOwner });
     const taken = await prisma.hotelHousekeepingTask.updateMany({
         where: { id: String(taskId), businessProfileId, OR: [{ employeeId: null, userId: null, OR: claimable }, { status: 'PENDING', ...mineWhere(me) }] },
         data: { employeeId: me.id, userId: me.userId, status: 'IN_PROGRESS', assignedAt: now, startedAt: now },
@@ -144,8 +145,8 @@ async function takeTask(prisma, { taskId, userId, businessProfileId, now = new D
  * finished my task. Only a task of mine that is under way; the note is added
  * to what the task already says, never in its place.
  */
-async function finishTask(prisma, { taskId, userId, businessProfileId, note, photoUrl, app = null, now = new Date() }) {
-    const me = await myEmployee(prisma, { userId, businessProfileId });
+async function finishTask(prisma, { taskId, userId, businessProfileId, asOwner, note, photoUrl, app = null, now = new Date() }) {
+    const me = await myEmployee(prisma, { userId, businessProfileId, asOwner });
     const id = await finishMine(prisma, me, { taskId, businessProfileId, note, photoUrl, app, now });
     const fresh = await prisma.hotelHousekeepingTask.findFirst({ where: { id, businessProfileId }, include: { room: { select: ROOM_SELECT } } });
     return taskView(fresh, me);
@@ -161,8 +162,8 @@ async function finishTask(prisma, { taskId, userId, businessProfileId, note, pho
  * as being cleaned. That writes nothing to the task; it only repeats the room
  * step, so anyone on the team with the housekeeping right may do it.
  */
-async function completeTask(prisma, { taskId, userId, businessProfileId, notes, photoProofUrl, app = null, now = new Date() }) {
-    const me = await myEmployee(prisma, { userId, businessProfileId });
+async function completeTask(prisma, { taskId, userId, businessProfileId, asOwner, notes, photoProofUrl, app = null, now = new Date() }) {
+    const me = await myEmployee(prisma, { userId, businessProfileId, asOwner });
     const where = { id: String(taskId), businessProfileId };
     const nothingToAdd = !String(notes ?? '').trim() && (photoProofUrl == null || photoProofUrl === '');
     const task = await prisma.hotelHousekeepingTask.findFirst({ where });

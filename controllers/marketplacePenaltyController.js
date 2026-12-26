@@ -8,7 +8,7 @@ exports.getPolicy = async (req, res) => {
         if (!business) return res.status(404).json({ success: false, message: 'No business profile.' });
 
         const svc = new PenaltyPolicyService(prisma);
-        const policy = await svc.getOrCreateDefault(business.id);
+        const policy = await svc.getOrCreatePolicy(business.id);
         res.json({ success: true, policy });
     } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 };
@@ -20,7 +20,7 @@ exports.updatePolicy = async (req, res) => {
         if (!business) return res.status(404).json({ success: false, message: 'No business profile.' });
 
         const svc = new PenaltyPolicyService(prisma);
-        const policy = await svc.update(business.id, req.body);
+        const policy = await svc.updatePolicy(business.id, req.body || {});
         res.json({ success: true, policy });
     } catch (err) { res.status(400).json({ success: false, message: err.message }); }
 };

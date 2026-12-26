@@ -154,9 +154,10 @@ exports.register = async (req, res) => {
             });
         }
 
-        // Another person's unexpired hold on this name is a reason to refuse; the
-        // person's own hold (handleHoldId) is not.
-        const heldByOther = await handleService.holdBlocksHandle(
+        // Another person's unexpired hold on this name is a reason to refuse, and
+        // so is a name somebody left lately; the person's own hold
+        // (handleHoldId) is not.
+        const heldByOther = await handleService.accountHasHandle(prisma, trimmedUsername) || await handleService.holdBlocksHandle(
             prisma,
             trimmedUsername,
             typeof handleHoldId === 'string' ? handleHoldId : null

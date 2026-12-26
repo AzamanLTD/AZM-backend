@@ -83,6 +83,17 @@ run('rooms tell the truth (real PostgreSQL)', () => {
         expect(booked.status).toBe(201);
     });
 
+    test('what the hotel writes about a room for itself is not on its page', async () => {
+        const h = await w.hotel();
+        const room = await h.room('102');
+        await w.db.hotelRoom.update({ where: { id: room.id }, data: { notes: 'the lock sticks' } });
+        w.as(await w.person('esi'));
+        const res = await request(w.app).get(`/api/marketplace/business/${h.profile.bizId}`);
+        expect(res.body.data.business.hotelRooms).toEqual(res.body.data.hotelRooms);
+        expect(res.body.data.hotelRooms.map((r) => r.roomNumber)).toEqual(['102']);
+        expect(res.text).not.toContain('the lock sticks');
+    });
+
     test('B2 and B3: towels asked, guest leaves, one clean, next guest checks in', async () => {
         const h = await w.hotel();
         const room = await h.room('101');

@@ -18,7 +18,7 @@
 //  • Protection = deployment/network topology: the URL must be reachable by
 //    the KMS daemon (internal network / VPN). An optional source-IP allowlist
 //    (TATUM_KMS_VALIDATOR_ALLOWED_IPS, comma-separated) is enforced when set;
-//    unset = allow all (for testnet/dev topologies).
+//    unset = allow all on a test network, and nobody in production.
 //  • The endpoint is READ-ONLY: no financial mutation, no state transition,
 //    no secrets in responses. It cannot approve anything — it only reports
 //    whether a durably APPROVED, exact-matching execution exists; approval
@@ -32,9 +32,8 @@ const router = express.Router();
 
 function allowedByIpAllowlist(req) {
     const raw = process.env.TATUM_KMS_VALIDATOR_ALLOWED_IPS;
-    if (!raw) return true; // unset = open (topology-protected)
+    if (!raw) return process.env.NODE_ENV !== 'production';
     const allowed = String(raw).split(',').map((s) => s.trim()).filter(Boolean);
-    if (allowed.length === 0) return true;
     return allowed.includes(req.ip);
 }
 
