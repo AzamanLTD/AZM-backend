@@ -224,13 +224,18 @@ async function authorsHidingStories(prisma, viewerId, authorIds) {
 
 const maySeeStories = async (prisma, viewerId, authorId) => !(await authorsHidingStories(prisma, viewerId, [authorId])).has(authorId);
 
+/** The people on this person's close friends list, as user ids. */
+async function closeFriendIds(prisma, userId) {
+    const rows = await prisma.storyCloseFriend.findMany({ where: { userId }, select: { friendId: true } });
+    return new Set(rows.map((r) => r.friendId));
+}
+
 /** Which of an author's friends may be told about a new personal story. */
-async function storyAudience(prisma, authorId, friendIds) {
+async function storyAudience(prisma, authorId, friendIds, { closeOnly = false } = {}) {
     const { stories } = await choicesOf(prisma, authorId);
-    if (stories === 'FRIENDS') return friendIds;
     if (stories === 'NOBODY') return [];
-    const close = await prisma.storyCloseFriend.findMany({ where: { userId: authorId }, select: { friendId: true } });
-    const listed = new Set(close.map((c) => c.friendId));
+    if (stories === 'FRIENDS' && !closeOnly) return friendIds;
+    const listed = await closeFriendIds(prisma, authorId);
     return friendIds.filter((id) => listed.has(id));
 }
 
@@ -240,5 +245,5 @@ module.exports = {
     maySeeLastSeen, announcePresence,
     hidingReadMarks, readMarksShown, withReadMarks,
     assertMayRequestFriend, assertMayAddToGroup,
-    authorsHidingStories, maySeeStories, storyAudience,
+    authorsHidingStories, maySeeStories, closeFriendIds, storyAudience,
 };

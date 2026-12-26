@@ -18,6 +18,7 @@ const logger = require('../../src/config/logger');
 const userBlocks = require('../userBlockService');
 const privacy = require('../privacyChoices');
 const { storyMediaType } = require('../storyMedia');
+const { meantFor } = require('../storyAudience');
 
 /** What a message answers, or null: { storyId, ownerId, reaction }. */
 function storyReplyOf(message) {
@@ -52,13 +53,13 @@ async function withStoryPictures(prisma, viewerId, messages, now = new Date()) {
         const [stories, hidden] = await Promise.all([
             prisma.story.findMany({
                 where: { id: { in: ids }, expiresAt: { gt: now }, hiddenAt: null },
-                select: { id: true, userId: true, mediaUrl: true, expiresAt: true },
+                select: { id: true, userId: true, businessProfileId: true, audience: true, mediaUrl: true, expiresAt: true },
             }),
             userBlocks.hiddenUserIds(prisma, viewerId),
         ]);
         const authors = [...new Set(stories.map((s) => s.userId))];
         for (const id of await privacy.authorsHidingStories(prisma, viewerId, authors)) hidden.add(id);
-        live = new Map(stories.filter((s) => !hidden.has(s.userId)).map((s) => [s.id, s]));
+        live = new Map((await meantFor(prisma, viewerId, stories.filter((s) => !hidden.has(s.userId)))).map((s) => [s.id, s]));
     } catch (err) {
         logger.error({ err }, '[storyReplies] story lookup failed; no picture is shown');
     }

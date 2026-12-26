@@ -922,7 +922,15 @@ exports.removeFriend = async (req, res) => {
             return res.status(403).json({ success: false, message: 'This friendship cannot be removed.' });
         }
 
-        await prisma.friendship.delete({ where: { id } });
+        // Becoming friends again later must not bring back a place on a close
+        // friends list that nobody chose again.
+        const { requesterId, addresseeId } = friendship;
+        await prisma.$transaction([
+            prisma.friendship.delete({ where: { id } }),
+            prisma.storyCloseFriend.deleteMany({
+                where: { OR: [{ userId: requesterId, friendId: addresseeId }, { userId: addresseeId, friendId: requesterId }] },
+            }),
+        ]);
         closeFriendRoom(req.app.get('socketio'), id);
 
         return res.status(200).json({

@@ -5007,6 +5007,8 @@ model ChatPreference {
   groupId      String?
   mutedAt      DateTime?
   archivedAt   DateTime?
+  // This friend's stories, not the chat (services/storyAudience.js).
+  storiesMutedAt DateTime?
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
 
@@ -6075,6 +6077,8 @@ model Story {
   createdAt     DateTime @default(now())
   // Azaman hid it after a report (services/contentHideService.js): nobody sees it.
   hiddenAt      DateTime?
+  // CLOSE_FRIENDS, or null for all friends (services/storyAudience.js).
+  audience      String?
 
   views          StoryView[]
   reactions      StoryReaction[]
@@ -8842,6 +8846,7 @@ model StoryHighlightItem {
   mediaUrl    String // snapshot of the story media (story may expire)
   mediaType   String         @default("IMAGE")
   caption     String?
+  audience    String? // the story's own, kept with the copy
   addedAt     DateTime       @default(now())
 }
 

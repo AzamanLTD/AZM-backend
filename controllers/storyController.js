@@ -8,6 +8,7 @@ const { answerRefused } = require('../services/uploadCleaner');
 const { MAX_ITEMS, parseOffers, checkOffers, withOffers } = require('../services/marketplace/storyItems');
 const { sellingToday, requireRoom } = require('../services/storyDailyLimit');
 const { isCannotContact, refuse } = require('../services/userBlockService');
+const { readAudience, requireAudience, setMuted } = require('../services/storyAudience');
 
 // Publishing a story in a business's name is publishing its marketing.
 const STORY_WORK = ['marketing.publish'];
@@ -51,6 +52,11 @@ exports.createStory = async (req, res) => {
     const storyService = req.app.get('storyService');
     let uploaded = null;
     try {
+        // Before the upload, so a refused story leaves no file behind.
+        const audience = readAudience(req.body?.audience);
+        await requireAudience(prismaOf(req), {
+            authorId: req.user.id, audience, businessProfileId: req.body?.linkedBizId || null,
+        });
         // Share a public marketplace product to the author's own story: no
         // media upload, the product's public photo becomes the story media.
         // Public-product validation lives in the service; a bad/private
@@ -61,6 +67,7 @@ exports.createStory = async (req, res) => {
                     authorId: req.user.id,
                     productId: req.body.productId,
                     caption: req.body.caption,
+                    ...(audience ? { audience } : {}),
                 });
                 return res.status(201).json({ success: true, story });
             } catch (err) {
@@ -107,7 +114,7 @@ exports.createStory = async (req, res) => {
         const story = await storyService.create({
             authorId: req.user.id, mediaUrl, mediaType,
             caption: req.body.caption, linkedBizId,
-            durationSeconds: parseInt(req.body.durationSeconds, 10) || undefined, offers,
+            durationSeconds: parseInt(req.body.durationSeconds, 10) || undefined, offers, ...(audience ? { audience } : {}),
         });
         await answerPosted(req, res, story);
     } catch (err) {
@@ -157,6 +164,16 @@ exports.markViewed = async (req, res) => {
     } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 };
  
+// The viewer's own choice about one friend's stories; the friend is not told.
+exports.muteAuthor = async (req, res) => {
+    try {
+        const { muted } = await setMuted(prismaOf(req), {
+            viewerId: req.user.id, authorId: Number(req.params.userId), muted: req.body?.muted,
+        });
+        res.json({ success: true, muted });
+    } catch (err) { answerError(res, err, 'muteAuthor', 'This was not saved. Try again.'); }
+};
+
 exports.boostStory = async (req, res) => {
     const storyService = req.app.get('storyService');
     try {

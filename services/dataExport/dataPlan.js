@@ -136,11 +136,11 @@ const SECTIONS = Object.freeze([
     list('groupJoinRequests', 'GroupJoinRequest', either('proposerId', 'targetUserId'), 'status decidedAt createdAt', {
         with: { group: NAMED, proposer: PERSON, target: PERSON },
     }),
-    list('chatSettings', 'ChatPreference', mine('userId'), 'mutedAt archivedAt createdAt', { with: { group: NAMED } }),
+    list('chatSettings', 'ChatPreference', mine('userId'), 'mutedAt archivedAt storiesMutedAt createdAt', { with: { group: NAMED } }),
     list('calls', 'CallLog', either('callerId', 'calleeId'), 'type status startedAt endedAt durationSec createdAt', { with: { caller: PERSON, callee: PERSON } }),
 
     // ── Stories ──────────────────────────────────────────────────────────────
-    list('stories', 'Story', mine('userId'), 'mediaUrl caption createdAt expiresAt'),
+    list('stories', 'Story', mine('userId'), 'mediaUrl caption audience createdAt expiresAt'),
     list('storyHighlights', 'StoryHighlight', mine('userId'), 'title coverUrl createdAt'),
     list('storiesYouViewed', 'StoryView', mine('viewerId'), 'viewedAt', { with: { story: { select: { user: PERSON } } } }),
     list('storyReactions', 'StoryReaction', mine('userId'), 'emoji createdAt', { with: { story: { select: { user: PERSON } } } }),

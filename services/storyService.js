@@ -8,6 +8,7 @@ const { addTeamBadges } = require('./teamBadgeService');
 const { StoryError, storyIdOf } = require('./storyError');
 const { offersForStories, offerFields, offerRows } = require('./marketplace/storyItems');
 const { withPlace } = require('./storyDailyLimit');
+const { CLOSE_FRIENDS, meantFor, maySeeStory, mutedAuthors } = require('./storyAudience');
 
 const MAX_VIEWERS = 200;
 const EXPIRE_BATCH = 200;
@@ -36,7 +37,7 @@ class StoryService {
         this.uploadStorage = uploadStorage;
     }
  
-    async create({ authorId, mediaUrl, mediaType, thumbnailUrl, caption, linkedBizId, durationSeconds, offers }) {
+    async create({ authorId, mediaUrl, mediaType, thumbnailUrl, caption, linkedBizId, durationSeconds, offers, audience = null }) {
         const write = (db) => db.story.create({
             data: {
                 userId: authorId, mediaUrl, 
@@ -44,6 +45,7 @@ class StoryService {
                 caption: caption || null,
                 businessProfileId: linkedBizId || null,
                 expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+                ...(audience ? { audience } : {}),
                 ...(offers ? { offers: { create: offerRows(offers) } } : {}),
             },
             include: { user: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
@@ -55,7 +57,7 @@ class StoryService {
         // A business's story is public; a personal one is hidden in a block and
         // told only to the friends the author shows it to.
         const friendIds = await this._getFriendIds(authorId);
-        for (const fid of linkedBizId ? friendIds : await this._mayBeTold(authorId, friendIds)) {
+        for (const fid of linkedBizId ? friendIds : await this._mayBeTold(authorId, friendIds, audience)) {
             this.io?.to(`user_${fid}`).emit('new_story', {
                 storyId: story.id, authorId: linkedBizId ? null : authorId, createdAt: story.createdAt,
             });
@@ -78,7 +80,7 @@ class StoryService {
     //   - the product is active and available,
     //   - it is not a tracked item at zero stock the owner set to HIDE,
     //   - it has at least one public https photo (stories are visual).
-    async createFromProduct({ authorId, productId, caption }) {
+    async createFromProduct({ authorId, productId, caption, audience = null }) {
         if (!productId || typeof productId !== 'string') {
             throw new ProductStoryError('A product is required to share.');
         }
@@ -132,15 +134,16 @@ class StoryService {
             mediaType: 'IMAGE',
             caption: composedCaption,
             linkedBizId: null, // personal story: never attribute it to the shop
+            audience,
         });
     }
 
     // The story is already stored when this runs, so a failed lookup must not
     // fail it: nobody is told live, and the feed asks the same again.
-    async _mayBeTold(authorId, friendIds) {
+    async _mayBeTold(authorId, friendIds, audience) {
         try {
             const hidden = await userBlocks.hiddenUserIds(this.prisma, authorId);
-            return (await privacy.storyAudience(this.prisma, authorId, friendIds)).filter((id) => !hidden.has(id));
+            return (await privacy.storyAudience(this.prisma, authorId, friendIds, { closeOnly: audience === CLOSE_FRIENDS })).filter((id) => !hidden.has(id));
         } catch (err) {
             logger.error({ err }, '[storyService] audience lookup failed; new_story is not announced');
             return [];
@@ -191,7 +194,7 @@ class StoryService {
             ],
         };
 
-        const stories = await this.prisma.story.findMany({
+        const found = await this.prisma.story.findMany({
             where: whereClause,
             orderBy: { createdAt: 'desc' },
             include: {
@@ -201,6 +204,7 @@ class StoryService {
             },
         });
  
+        const [stories, muted] = await Promise.all([meantFor(this.prisma, viewerId, found), mutedAuthors(this.prisma, viewerId)]);
         const selling = await offersForStories(this.prisma, stories);
 
         // A story posted for a business is that business's, whoever posted it:
@@ -225,6 +229,8 @@ class StoryService {
                 business: items[0].businessProfile,
                 hasUnseen: items.some(i => i.views.length === 0),
                 isBoosted: items.some(i => i.boostAzmSpent > 0),
+                // The viewer's own choice, about a friend only.
+                muted: !isBusiness && muted.has(authorId),
             latestAt: items[0].createdAt,
             stories: items.map(i => ({
                 id: i.id, mediaUrl: i.mediaUrl, mediaType: storyMediaType(i.mediaUrl), caption: i.caption,
@@ -233,6 +239,7 @@ class StoryService {
                 // Said by the server, so an app shows a reply field only where
                 // POST /api/stories/:id/reply exists and would take one.
                 canReply: i.userId !== viewerId && !i.businessProfileId,
+                audience: i.audience ?? null,
                 // What the story sells, as it is now, and who sells it.
                 ...offerFields(selling, i.id),
             })),
@@ -242,6 +249,7 @@ class StoryService {
         groups.sort((a, b) => {
             if (a.authorId === viewerId) return -1; // your own story ring always first
             if (b.authorId === viewerId) return 1;
+            if (a.muted !== b.muted) return a.muted ? 1 : -1;
             if (a.hasUnseen !== b.hasUnseen) return a.hasUnseen ? -1 : 1;
             if (a.isBoosted !== b.isBoosted) return a.isBoosted ? -1 : 1;
             return new Date(b.latestAt) - new Date(a.latestAt);
@@ -251,10 +259,10 @@ class StoryService {
     }
  
     async markViewed(storyId, viewerId) {
-        const story = await this.prisma.story.findUnique({ where: { id: parseInt(storyId) }, select: { userId: true, businessProfileId: true } });
+        const story = await this.prisma.story.findUnique({ where: { id: parseInt(storyId) }, select: { userId: true, businessProfileId: true, audience: true } });
         // A story opened just before it was hidden: the view is neither kept nor told.
         if (story && !story.businessProfileId && (await userBlocks.isBlockedBetween(this.prisma, viewerId, story.userId)
-            || !(await privacy.maySeeStories(this.prisma, viewerId, story.userId)))) return;
+            || !(await maySeeStory(this.prisma, viewerId, story)))) return;
         await this.prisma.storyView.upsert({
             where: { storyId_viewerId: { storyId: parseInt(storyId), viewerId } },
             update: {},

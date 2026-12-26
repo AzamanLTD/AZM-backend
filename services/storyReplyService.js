@@ -19,6 +19,7 @@ const logger = require('../src/config/logger');
 const userBlocks = require('./userBlockService');
 const privacy = require('./privacyChoices');
 const { StoryError, storyIdOf } = require('./storyError');
+const { maySeeStory } = require('./storyAudience');
 const { addTeamBadges } = require('./teamBadgeService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 const { WITH_SENDER, friendMessagePayload, deliverFriendMessage } = require('./chat/friendMessageDelivery');
@@ -48,7 +49,7 @@ function readReply({ text, reaction }) {
 async function openStory(prisma, id, senderId) {
     const story = await prisma.story.findUnique({
         where: { id },
-        select: { id: true, userId: true, businessProfileId: true, mediaUrl: true, expiresAt: true, hiddenAt: true },
+        select: { id: true, userId: true, businessProfileId: true, mediaUrl: true, expiresAt: true, hiddenAt: true, audience: true },
     });
     if (!story || story.hiddenAt || new Date(story.expiresAt) <= new Date()) {
         throw new StoryError(410, 'STORY_GONE', 'This story is no longer available.');
@@ -70,7 +71,7 @@ async function openStory(prisma, id, senderId) {
     await userBlocks.assertCanContact(prisma, senderId, story.userId);
     // An author may keep their stories from a friend, who is told no more than
     // that it is not there.
-    if (!(await privacy.maySeeStories(prisma, senderId, story.userId))) {
+    if (!(await maySeeStory(prisma, senderId, story))) {
         throw new StoryError(410, 'STORY_GONE', 'This story is no longer available.');
     }
     return { story, friendshipId: friendship.id, expiry: expiryOf(friendship) };
