@@ -65,10 +65,9 @@ exports.ssoLogin = async (req, res) => {
         try {
             // firebase-admin v14: the legacy namespaced API is removed —
             // use the modular entry points (app + auth subpaths). Requiring
-            // them does not initialize anything; the readiness check is
-            // getApps().length (the previous namespaced apps-length guard
-            // crashed on v14 reading `.length` of undefined).
-            const { getApps } = require('firebase-admin/app');
+            // them does not initialize anything: initializeFirebase() does,
+            // when nothing on this server asked for Firebase before.
+            const { initializeFirebase } = require('../utils/firebaseApp');
             const { getAuth } = require('firebase-admin/auth');
             // Firebase Admin is the ONLY authority for SSO identity. There is
             // deliberately no fallback: if it is not initialised this route
@@ -76,7 +75,7 @@ exports.ssoLogin = async (req, res) => {
             // unsigned token is an authentication bypass, not a dev
             // convenience. Local development without credentials gets the
             // same fail-closed answer.
-            if (getApps().length === 0) {
+            if (!initializeFirebase()) {
                 logger.error('[SSO] refused: Firebase Admin is not initialised.');
                 return res.status(503).json({
                     success: false,

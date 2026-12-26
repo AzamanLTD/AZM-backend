@@ -31,7 +31,7 @@ const WITH_PIN = { ...ACCOUNT, pinHash: true };
 /** Firebase Admin is what checks a Google or Apple sign-in. */
 function providersWork() {
     try {
-        return require('firebase-admin/app').getApps().length > 0;
+        return require('../../utils/firebaseApp').initializeFirebase();
     } catch (_err) {
         return false;
     }

@@ -24,11 +24,11 @@ async function verifyProviderSignIn({ provider, idToken, user, nowSeconds }) {
 
     let decoded;
     try {
-        const { getApps } = require('firebase-admin/app');
+        const { initializeFirebase } = require('../utils/firebaseApp');
         const { getAuth } = require('firebase-admin/auth');
         // Firebase Admin is the only authority for a provider sign-in. If it is
         // not running, the answer is "cannot confirm", never "confirmed".
-        if (getApps().length === 0) return { ok: false, status: 503, code: 'REAUTH_UNAVAILABLE', message: 'Sign-in confirmation is unavailable. Nothing was changed.' };
+        if (!initializeFirebase()) return { ok: false, status: 503, code: 'REAUTH_UNAVAILABLE', message: 'Sign-in confirmation is unavailable. Nothing was changed.' };
         decoded = await getAuth().verifyIdToken(idToken, true);
     } catch (err) {
         logger.warn({ err: err && err.code }, '[provider-reauth] provider token refused');

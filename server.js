@@ -97,6 +97,9 @@ const {
     tatumService, emailService, smsService,
 } = require('./src/config/baseServices');
 
+// Signing in with Google or Apple needs it from the first request.
+require('./utils/firebaseApp').initializeFirebase();
+
 // ── Upload Config (extracted to src/config/upload.js) ────────────────────────
 const { upload } = require('./src/config/upload');
 
