@@ -35,7 +35,7 @@ const BY_ITSELF = new RegExp(`^[A-Z]+ /api/(?:${[
 ].join('|')})$`);
 // An ordinary step of signing in or proving who one is, not a refusal.
 const ORDINARY_CODES = new Set(['TOKEN_EXPIRED', 'TOKEN_STALE', 'REFRESH_INVALID', 'SSO_TOTP_REQUIRED', 'ADMIN_PROOF_REQUIRED', 'STEP_UP_REQUIRED', 'TOTP_REQUIRED']);
-const REFUSALS = new Set([401, 403, 404, 429]);
+const REFUSALS = new Set([401, 403, 404, 423, 429]);
 const SIGN_OUT = /\/auth\/(?:(admin|business)-session\/)?logout$/;
 const COOKIES = { admin: 'azm_admin_refresh', business: 'azm_business_refresh' };
 
