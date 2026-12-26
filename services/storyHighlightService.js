@@ -8,6 +8,16 @@ const { isBlockedBetween } = require('./userBlockService');
 const { countStoryReplies } = require('./chat/storyReplies');
 const { THING, assertName } = require('./names/nameGuard');
 const { maySeeStories } = require('./privacyChoices');
+const { storyMediaType } = require('./storyMedia');
+
+/** The person's own story, as a highlight keeps it. */
+const copyOf = async (db, { storyId, userId }) => {
+  const story = await db.story.findFirst({
+    where: { id: Number(storyId), userId, hiddenAt: null }, select: { id: true, mediaUrl: true, caption: true },
+  });
+  if (!story) throw new Error('Story not found');
+  return { storyId: story.id, mediaUrl: story.mediaUrl, mediaType: storyMediaType(story.mediaUrl), caption: story.caption };
+};
 
 const createHighlight = async (prisma, { userId, title, coverUrl, storyIds }) => {
   if (!title?.trim()) throw new Error('Title is required');
@@ -15,22 +25,13 @@ const createHighlight = async (prisma, { userId, title, coverUrl, storyIds }) =>
   await assertName(prisma, { name: title.trim(), kind: THING, userId });
 
   return prisma.$transaction(async (tx) => {
+    const items = await Promise.all([...new Set(storyIds || [])].map((id) => copyOf(tx, { storyId: id, userId })));
     const highlight = await tx.storyHighlight.create({
       data: {
         userId,
         title: title.trim(),
         coverUrl: coverUrl || null,
-        items: storyIds?.length ? {
-          create: await Promise.all(storyIds.map(async (sid) => {
-            const story = await tx.story.findUnique({ where: { id: sid }, select: { mediaUrl: true, mediaType: true, caption: true } });
-            return {
-              storyId: sid,
-              mediaUrl: story?.mediaUrl || '',
-              mediaType: story?.mediaType || 'IMAGE',
-              caption: story?.caption || null,
-            };
-          })),
-        } : undefined,
+        items: items.length ? { create: items } : undefined,
       },
       include: { items: true },
     });
@@ -68,18 +69,17 @@ const addItemToHighlight = async (prisma, { highlightId, userId, storyId }) => {
   const hl = await prisma.storyHighlight.findUnique({ where: { id: highlightId } });
   if (!hl || hl.userId !== userId) throw new Error('Highlight not found');
 
-  const story = await prisma.story.findUnique({ where: { id: storyId }, select: { mediaUrl: true, mediaType: true, caption: true } });
-  if (!story) throw new Error('Story not found');
-
   return prisma.storyHighlightItem.create({
-    data: { highlightId, storyId, mediaUrl: story.mediaUrl, mediaType: story.mediaType, caption: story.caption },
+    data: { highlightId, ...await copyOf(prisma, { storyId, userId }) },
   });
 };
 
 const removeItemFromHighlight = async (prisma, { highlightId, itemId, userId }) => {
   const hl = await prisma.storyHighlight.findUnique({ where: { id: highlightId } });
   if (!hl || hl.userId !== userId) throw new Error('Highlight not found');
-  return prisma.storyHighlightItem.delete({ where: { id: itemId } });
+  const { count } = await prisma.storyHighlightItem.deleteMany({ where: { id: Number(itemId), highlightId } });
+  if (count !== 1) throw new Error('Story not found');
+  return { id: Number(itemId) };
 };
 
 // ── Close Friends ──────────────────────────────────────────────────────────────

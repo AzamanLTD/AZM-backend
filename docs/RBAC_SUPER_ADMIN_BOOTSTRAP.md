@@ -58,12 +58,18 @@ Manage roles through the existing `/api/admin/rbac` surface
 | Operation | Endpoint |
 | --- | --- |
 | List admins + effective roles | `GET /api/admin/rbac/admins` |
-| Assign / change a role | `POST /api/admin/rbac/admins/:id/role` (body: `{ "role": "FINANCE_ADMIN" }`) |
-| Fully deprovision an admin | `POST /api/admin/rbac/admins/:id/deprovision` |
+| Add somebody with one job | `POST /api/admin/rbac/admins` (body: `{ "userId": 12, "role": "SUPPORT_ADMIN", "reason": "…" }`) |
+| Assign / change a role | `POST /api/admin/rbac/admins/:id/role` (body: `{ "role": "FINANCE_ADMIN", "reason": "…" }`) |
+| Fully deprovision an admin | `POST /api/admin/rbac/admins/:id/deprovision` (body: `{ "reason": "…" }`) |
+
+The last three also need the acting person's `totpToken`, or their `password`
+when two-step sign-in is off. Once a Super Admin exists,
+`POST /api/admin/users/:id/role` no longer makes or removes administrators
+(`409 USE_AZAMAN_TEAM`).
 
 Valid role names are exactly the server-side catalog:
 `SUPER_ADMIN`, `FINANCE_ADMIN`, `SUPPORT_ADMIN`, `COMPLIANCE_ADMIN`,
-`READ_ONLY_ADMIN`.
+`DEVELOPER_ADMIN`, `READ_ONLY_ADMIN`.
 
 ## Revocation semantics (important)
 

@@ -25,6 +25,7 @@ const { isAdmin } = require('../middleware/adminMiddleware');
 const DECIDES_INSIDE = new Set([
     'adminRbacRoutes.js GET /roles',
     'adminRbacRoutes.js GET /admins',
+    'adminRbacRoutes.js POST /admins',
     'adminRbacRoutes.js POST /admins/:id/role',
     'adminRbacRoutes.js POST /admins/:id/deprovision',
     'adminRbacRoutes.js POST /approvals',
@@ -95,15 +96,16 @@ describe('a read-only administrator', () => {
     const ADMIN = { id: 9, role: 'ADMIN', email: 'a@azaman.test', accountStatus: 'ACTIVE', banStatus: 'ACTIVE', isDeleted: false, tokenVersion: 0 };
     let role;
     const touched = [];
-    const table = (name) => new Proxy({}, {
+    const table = (name) => (name === '$transaction' ? async (work) => work(db) : new Proxy({}, {
         get: (_t, method) => async (args) => {
             if (name === 'user') return args && args.where && args.where.id === ADMIN.id ? ADMIN : null;
             if (name === 'adminRoleAssignment') return { userId: ADMIN.id, role, isActive: true };
             touched.push(`${name}.${String(method)}`);
-            return null;
+            return name === 'businessProfile' ? { bizId: 'BIZ-1' } : null;
         },
-    });
-    app.set('prisma', new Proxy({}, { get: (_t, name) => (name === 'then' ? undefined : table(name)) }));
+    }));
+    const db = new Proxy({}, { get: (_t, name) => (name === 'then' ? undefined : table(name)) });
+    app.set('prisma', db);
     app.use('/susu', require('../routes/adminSusuRoutes'));
     app.use('/shop', require('../routes/adminStorefrontRoutes'));
     app.use('/qr', require('../routes/qrRoutes'));

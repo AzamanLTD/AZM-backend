@@ -11,6 +11,7 @@
 const logger = require('../src/config/logger');
 const { dropEndedPhone } = require('../services/pushTokens');
 const papers = require('../services/privatePapers');
+const { auditAct, reasonOf } = require('../utils/audit');
 
 /**
  * POST /api/vendor/apply
@@ -331,6 +332,10 @@ exports.reviewApplication = async (req, res) => {
         });
       }
 
+      await auditAct(tx, req, {
+        action: decision === 'APPROVED' ? 'APPROVE_SELLER' : 'REFUSE_SELLER', targetType: 'USER', targetId: application.userId,
+        metadata: { applicationId: id, username: application.user.username, reason: reasonOf(reason) },
+      });
       return app;
     });
 

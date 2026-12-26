@@ -298,7 +298,7 @@ router.get('/reviews/stats', protect, forReviews, async (req, res) => {
         const bpId = req.businessProfileId;
 
         const reviews = await prisma.businessReview.findMany({
-            where: { businessProfileId: bpId },
+            where: { businessProfileId: bpId, hiddenAt: null },
             select: { rating: true },
         });
 
@@ -320,7 +320,7 @@ router.get('/marketplace/stats', protect, forOrders, async (req, res) => {
         const [orders, products, reviews, revenue, revenueGhs] = await Promise.all([
             prisma.businessOrder.count({ where: { businessProfileId: bpId } }),
             prisma.businessProduct.count({ where: { businessProfileId: bpId } }),
-            prisma.businessReview.count({ where: { businessProfileId: bpId } }),
+            prisma.businessReview.count({ where: { businessProfileId: bpId, hiddenAt: null } }),
             prisma.businessOrder.aggregate({ where: { businessProfileId: bpId, status: 'COMPLETED' }, _sum: { amountUsdc: true } }),
             prisma.businessOrder.aggregate({ where: { businessProfileId: bpId, status: 'COMPLETED', currency: 'GHS' }, _sum: { amountGhs: true } }),
         ]);

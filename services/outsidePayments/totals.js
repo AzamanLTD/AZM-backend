@@ -16,6 +16,8 @@
 //                day they sent it. Said beside `confirmed`, never taken off it.
 //                What the customer says did not arrive does not count.
 //   refundsOwed  money that has to go back and is not with the customer yet.
+//   problems     payments the shop says did not come, or came short
+//                (outsidePayments/problems lists them).
 //
 // Testing businesses and test payments are left out. Days are Ghana's, which are
 // UTC days. Cedis only, as exact strings.
@@ -25,6 +27,7 @@
 // =============================================================================
 
 const { Prisma } = require('@prisma/client');
+const { OPEN_PROBLEMS } = require('./problems');
 
 const SOURCE = 'OUTSIDE';
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -92,6 +95,7 @@ async function confirmedTotals(prisma, { from, to, now = Date.now() } = {}) {
                 GROUP BY b.id ORDER BY SUM(p.amount) DESC,b.id LIMIT ${MOST_BUSINESSES}::int`;
         const [waiting] = await tx.$queryRaw`SELECT COUNT(*)::int AS payments,COALESCE(SUM(p.amount-p.received),0)::numeric(20,2)::text AS "amountGhs" FROM "OutsidePayment" p
                 JOIN "BusinessProfile" b ON b.id=p.business AND NOT b."isTesting" WHERE p.status='WAITING' AND NOT p.test`;
+        const [problems] = await tx.$queryRaw`SELECT COUNT(*)::int AS payments,COALESCE(SUM(p.amount-p.received),0)::numeric(20,2)::text AS "amountGhs" ${OPEN_PROBLEMS}`;
         const [back] = await tx.$queryRaw`SELECT COUNT(DISTINCT p.id)::int AS payments,COALESCE(SUM(r.amount),0)::numeric(20,2)::text AS "amountGhs" FROM "OutsidePaymentRefund" r
                 JOIN "OutsidePayment" p ON p.id=r."paymentId" AND p.status='CONFIRMED' AND NOT p.test JOIN "BusinessProfile" b ON b.id=p.business AND NOT b."isTesting"
                 WHERE r.state<>'MISSING' AND r."sentAt">=${period.first} AND r."sentAt"<${period.end}`;
@@ -110,7 +114,7 @@ async function confirmedTotals(prisma, { from, to, now = Date.now() } = {}) {
             byBusiness: businesses,
             givenBack: back,
             // As they stand now, whatever the days asked for.
-            unconfirmed: waiting, refundsOwed: owed,
+            unconfirmed: waiting, refundsOwed: owed, problems,
             generatedAt: new Date(now).toISOString(),
         };
     }, { isolationLevel: 'RepeatableRead', maxWait: 15000, timeout: 30000 });

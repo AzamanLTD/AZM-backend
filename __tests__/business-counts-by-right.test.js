@@ -82,8 +82,10 @@ function buildPrisma({ rights = null, employment = 'ACTIVE', adminAccountRole = 
         booked('biz-B', 'CHECKED_IN', { checkedInAt: ago(1) }), booked('biz-B', 'CHECKED_IN', { checkedInAt: ago(1) }),
     ];
     const reviews = [
-        ...[5, 5, 4, 2, 1].map((rating) => ({ businessProfileId: 'biz-A', rating })),
-        ...[1, 1].map((rating) => ({ businessProfileId: 'biz-B', rating })),
+        ...[5, 5, 4, 2, 1].map((rating) => ({ businessProfileId: 'biz-A', rating, hiddenAt: null })),
+        ...[1, 1].map((rating) => ({ businessProfileId: 'biz-B', rating, hiddenAt: null })),
+        // One Azaman has hidden: the shop's figures leave it out.
+        { businessProfileId: 'biz-A', rating: 1, hiddenAt: ago(1) },
     ];
     const orders = [
         { businessProfileId: 'biz-A', status: 'COMPLETED', amountUsdc: 30 },

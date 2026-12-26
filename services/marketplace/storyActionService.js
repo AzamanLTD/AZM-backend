@@ -102,14 +102,14 @@ async function storyAction(prisma, { storyId, viewerId, now = new Date() }) {
     const story = await prisma.story.findUnique({
         where: { id },
         select: {
-            caption: true, expiresAt: true,
+            caption: true, expiresAt: true, hiddenAt: true,
             businessProfile: {
                 select: { ...PROFILE_SELECT, ...SHOP_SELECT, userId: true, isSuspended: true },
             },
         },
     });
     const business = story?.businessProfile;
-    if (!story || new Date(story.expiresAt) <= now || business?.isSuspended) {
+    if (!story || story.hiddenAt || new Date(story.expiresAt) <= now || business?.isSuspended) {
         throw new StoryError(410, 'STORY_GONE', 'This story is no longer available.');
     }
     if (!business) throw new StoryError(409, 'NOT_A_BUSINESS_STORY', 'This story is not from a business.');

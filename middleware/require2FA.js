@@ -68,6 +68,14 @@ function require2FA() {
                         message: 'Password required to confirm this operation.',
                     });
                 }
+                // Somebody who signs in with Google or Apple has none to compare with.
+                if (!user.password) {
+                    return res.status(409).json({
+                        success: false,
+                        code: 'PASSWORD_NOT_SET',
+                        message: 'Set a password or turn on two-step sign-in first, in your security settings.',
+                    });
+                }
                 const match = await bcrypt.compare(password, user.password);
                 if (!match) {
                     return res.status(401).json({ success: false, message: 'Invalid password.' });

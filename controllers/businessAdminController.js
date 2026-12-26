@@ -19,7 +19,7 @@ const logger = require('../src/config/logger');
 // internal uuid.
 // =============================================================================
 
-const { audit } = require('../utils/audit');
+const { audit, actorOf, auditAct, reasonOf } = require('../utils/audit');
 
 // The owner's account as an admin business list or page may show it. Every
 // verified admin role may list businesses and look in on one (the business
@@ -36,6 +36,23 @@ const ownerView = (req) => {
     };
 };
 exports.ownerView = ownerView;
+
+// What is typed can be the business or whoever owns it: a name, an Azaman ID,
+// and for a role that may see contacts, an email or a phone number written
+// with or without its 0 or 233.
+function searchFor(q, { contactsHidden }) {
+    const text = typeof q === 'string' ? q.trim().slice(0, 100) : '';
+    if (!text) return null;
+    const contains = { contains: text, mode: 'insensitive' };
+    const digits = text.replace(/\D/g, '');
+    const phone = /^\+?[\d\s()-]+$/.test(text) && digits.length >= 6 ? digits.replace(/^(00)?233|^0/, '') : null;
+    const owner = [
+        { username: contains }, { displayName: contains }, { azamanId: contains },
+        ...(contactsHidden ? [] : [{ email: contains }, ...(phone ? [{ phoneNumber: { contains: phone } }] : [])]),
+    ];
+    return [{ businessName: contains }, { bizId: contains }, { user: { is: { OR: owner } } }];
+}
+exports.searchFor = searchFor;
 
 // The public store page is cached: a business taken down, brought back, marked
 // or renamed must show it at once.
@@ -64,14 +81,11 @@ exports.getBusinesses = async (req, res) => {
         if (req.query.testing != null) {
             where.isTesting = String(req.query.testing) === 'true';
         }
-        if (req.query.q) {
-            where.OR = [
-                { businessName: { contains: String(req.query.q), mode: 'insensitive' } },
-                { bizId: { contains: String(req.query.q), mode: 'insensitive' } },
-            ];
-        }
-
+        if (req.query.category) where.category = String(req.query.category).toUpperCase();
         const owner = ownerView(req);
+        const words = searchFor(req.query.q, owner);
+        if (words) where.OR = words;
+
         const [rows, total] = await Promise.all([
             prisma.businessProfile.findMany({
                 where,
@@ -314,7 +328,13 @@ exports.deleteBusiness = async (req, res) => {
         }
 
         // Hard delete — all cascade relations handle child records automatically
-        await prisma.businessProfile.delete({ where: { id: biz.id } });
+        await prisma.$transaction(async (tx) => {
+            await auditAct(tx, req, {
+                action: 'DELETE_BUSINESS', targetType: 'BUSINESS', targetId: bizId,
+                metadata: { businessName: biz.businessName, ownerId: biz.userId, reason: reasonOf(req.body?.reason) },
+            });
+            await tx.businessProfile.delete({ where: { id: biz.id } });
+        });
 
         if (io) io.to(`user_${biz.userId}`).emit('business_deleted', { bizId });
 
@@ -350,6 +370,10 @@ exports.deleteAdPost = async (req, res) => {
 
         const AdPostService = require('../services/marketplace/adPostService');
         await new AdPostService(prisma).deleteAdPost(id, post.businessProfileId);
+        await audit(prisma, {
+            ...actorOf(req), action: 'DELETE_AD', targetType: 'AD_POST', targetId: id,
+            metadata: { title: post.title, businessProfileId: post.businessProfileId, reason: reasonOf(req.body?.reason) },
+        });
 
         return res.status(200).json({
             success: true,

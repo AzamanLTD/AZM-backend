@@ -240,6 +240,7 @@ async function saveProduct(prisma, { business, actor, permissions, productId = n
 
         const { stockQty: wanted, ...data } = { ...wordsAndOptions(sent, storedPictureUrls(before)), ...stockCostAndCodes(sent) };
         if (sent.isActive !== undefined) data.isActive = sent.isActive;
+        products.assertMayShow(before, data);
         await checkOwn(tx, businessProfileId, data);
         await products.settleSubcategory(tx, { data, wanted: sent.subcategory, product: before, businessCategory: business.category });
         products.assertNoUsdcDeltas(before?.priceUsdc ?? null, data.variants, data.modifierGroups);

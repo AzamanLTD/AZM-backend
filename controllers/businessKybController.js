@@ -13,6 +13,7 @@
 
 const logger = require('../src/config/logger');
 const bizNotificationService = require('../services/bizNotificationService');
+const { auditAct, reasonOf } = require('../utils/audit');
 
 const VALID_KYB_DOC_TYPES = new Set([
     'BUSINESS_REGISTRATION_CERT',
@@ -222,21 +223,29 @@ exports.reviewKybDocument = async (req, res) => {
 
         const existing = await prisma.businessVerificationDocument.findUnique({
             where: { id: documentId },
-            select: { id: true, businessProfile: { select: { isTesting: true } } }
+            select: { id: true, status: true, documentType: true, businessProfile: { select: { bizId: true, isTesting: true } } }
         });
         if (!existing) {
             return res.status(404).json({ success: false, message: 'Document not found.' });
         }
         if (isTesting(existing.businessProfile)) return res.status(409).json(TESTING_REFUSAL);
 
-        const document = await prisma.businessVerificationDocument.update({
-            where: { id: documentId },
-            data: {
-                status,
-                reviewedById: req.user.id,
-                reviewNotes: reviewNotes ? String(reviewNotes).slice(0, 500) : null,
-                reviewedAt: new Date()
-            }
+        const document = await prisma.$transaction(async (tx) => {
+            const saved = await tx.businessVerificationDocument.update({
+                where: { id: documentId },
+                data: {
+                    status,
+                    reviewedById: req.user.id,
+                    reviewNotes: reviewNotes ? String(reviewNotes).slice(0, 500) : null,
+                    reviewedAt: new Date()
+                }
+            });
+            await auditAct(tx, req, {
+                action: status === 'APPROVED' ? 'APPROVE_BUSINESS_PAPER' : 'REFUSE_BUSINESS_PAPER',
+                targetType: 'BUSINESS', targetId: existing.businessProfile.bizId,
+                metadata: { documentId, documentType: existing.documentType, from: existing.status, to: status, reason: reasonOf(reviewNotes) },
+            });
+            return saved;
         });
 
         return res.status(200).json({ success: true, document: papers.dressDocument(req, document) });
@@ -274,10 +283,27 @@ exports.approveBusinessKyb = async (req, res) => {
             });
         }
 
-        const updated = await prisma.businessProfile.update({
-            // Not one marked as testing while this was being reviewed.
-            where: { id: profile.id, isTesting: false },
-            data: { kybStatus: 'VERIFIED', isVerified: true, verifiedAt: new Date() }
+        // A business that sent no papers can pass only with a written reason,
+        // which stays in the audit log beside the name of whoever decided it.
+        const reason = reasonOf(req.body?.reason);
+        if (profile.verificationDocuments.length === 0 && (reason?.length ?? 0) < 10) {
+            return res.status(400).json({
+                success: false, code: 'REASON_NEEDED',
+                message: 'This business sent no papers. Write why it can be verified without them.',
+            });
+        }
+
+        const updated = await prisma.$transaction(async (tx) => {
+            const saved = await tx.businessProfile.update({
+                // Not one marked as testing while this was being reviewed.
+                where: { id: profile.id, isTesting: false },
+                data: { kybStatus: 'VERIFIED', isVerified: true, verifiedAt: new Date() }
+            });
+            await auditAct(tx, req, {
+                action: 'VERIFY_BUSINESS', targetType: 'BUSINESS', targetId: bizId,
+                metadata: { businessName: profile.businessName, from: profile.kybStatus, to: 'VERIFIED', papers: profile.verificationDocuments.length, reason },
+            });
+            return saved;
         });
 
         const notificationService = req.app.get('notificationService');
@@ -313,7 +339,9 @@ exports.approveBusinessKyb = async (req, res) => {
 };
 
 // =============================================================================
-// 6. POST /api/admin/business-kyb/:bizId/reject — reject the business.
+// 6. POST /api/admin/business-kyb/:bizId/reject — refuse the business, or take
+//    back the verification of one that has it. Either way it is not verified
+//    afterwards, and the owner is told why.
 // =============================================================================
 exports.rejectBusinessKyb = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -327,29 +355,36 @@ exports.rejectBusinessKyb = async (req, res) => {
 
         const profile = await prisma.businessProfile.findFirst({
             where: { bizId },
-            select: { id: true, userId: true }
+            select: { id: true, userId: true, businessName: true, kybStatus: true, isVerified: true, isTesting: true }
         });
         if (!profile) {
             return res.status(404).json({ success: false, message: 'Business not found.' });
         }
+        if (isTesting(profile)) return res.status(409).json(TESTING_REFUSAL);
 
-        await prisma.$transaction([
-            prisma.businessProfile.update({
+        const takenBack = profile.isVerified;
+        await prisma.$transaction(async (tx) => {
+            await tx.businessProfile.update({
                 where: { id: profile.id },
-                data: { kybStatus: 'REJECTED' }
-            }),
-            prisma.businessVerificationDocument.updateMany({
+                data: { kybStatus: 'REJECTED', isVerified: false, verifiedAt: null }
+            });
+            await tx.businessVerificationDocument.updateMany({
                 where: { businessProfileId: profile.id, status: 'PENDING' },
                 data: { status: 'REJECTED' }
-            })
-        ]);
+            });
+            await auditAct(tx, req, {
+                action: takenBack ? 'TAKE_BACK_VERIFICATION' : 'REFUSE_BUSINESS', targetType: 'BUSINESS', targetId: bizId,
+                metadata: { businessName: profile.businessName, from: profile.kybStatus, to: 'REJECTED', reason: reasonOf(reason) },
+            });
+        });
+        const title = takenBack ? 'Your business is no longer verified' : 'Your business papers were not accepted';
 
         const notificationService = req.app.get('notificationService');
         if (notificationService) {
             setImmediate(() => {
                 notificationService.sendNotification({
                     userId: profile.userId,
-                    title: 'KYB Documents Rejected',
+                    title,
                     body: String(reason).slice(0, 100),
                     category: 'GENERAL',
                     actionPayload: { action: 'BUSINESS_KYB_RESULT', decision: 'REJECTED' }
@@ -362,7 +397,7 @@ exports.rejectBusinessKyb = async (req, res) => {
             bizNotificationService.createNotification(prisma, {
                 businessProfileId: profile.id,
                 type: 'KYB_STATUS_CHANGED',
-                title: 'KYB Documents Rejected',
+                title,
                 body: String(reason).slice(0, 480),
                 metadata: { decision: 'REJECTED', kybStatus: 'REJECTED' }
             });
@@ -370,7 +405,7 @@ exports.rejectBusinessKyb = async (req, res) => {
         const io = req.app.get('socketio');
         if (io) io.to(`user_${profile.userId}`).emit('biz_notification', { type: 'KYB_STATUS_CHANGED' });
 
-        return res.status(200).json({ success: true });
+        return res.status(200).json({ success: true, takenBack });
     } catch (err) {
         return res.status(400).json({ success: false, message: err.message });
     }

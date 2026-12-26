@@ -18,7 +18,7 @@ module.exports = async function localStoryMedia(req, res, next) {
     const db = req.app.get('prisma');
     try {
         const live = await db.story.findFirst({
-            where: { mediaUrl, expiresAt: { gt: new Date() } }, select: { id: true },
+            where: { mediaUrl, expiresAt: { gt: new Date() }, hiddenAt: null }, select: { id: true },
         });
         if (!live && !await db.storyHighlightItem.findFirst({ where: { mediaUrl }, select: { id: true } })) {
             return res.sendStatus(404);

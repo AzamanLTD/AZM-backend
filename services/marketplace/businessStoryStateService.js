@@ -40,7 +40,7 @@ async function attachStoryState(prisma, businessRows, viewerId) {
     // Query 1: all ACTIVE stories on this page, newest per business.
     const now = new Date();
     const activeStories = await prisma.story.findMany({
-        where: { businessProfileId: { in: bizIds }, expiresAt: { gt: now } },
+        where: { businessProfileId: { in: bizIds }, expiresAt: { gt: now }, hiddenAt: null },
         select: { id: true, businessProfileId: true, createdAt: true },
     });
 

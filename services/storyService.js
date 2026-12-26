@@ -183,6 +183,7 @@ class StoryService {
 
         const whereClause = {
             expiresAt: { gt: new Date() },
+            hiddenAt: null,
             OR: [
                 { userId: { in: friendIds } },
                 ...(hiddenFriendIds.length > 0 ? [{ userId: { in: hiddenFriendIds }, businessProfileId: { not: null } }] : []),
@@ -313,13 +314,13 @@ class StoryService {
             return tx.story.deleteMany({ where: { id } });
         });
         // The story is gone whatever happens below.
-        await this._announceRemoval(story);
+        await this.announceRemoval(story);
         void this._deleteStoryFile(story); // the answer does not wait for storage
         return { alreadyGone: removed.count === 0 };
     }
 
     // Everyone who could be looking at it drops it from their feed.
-    async _announceRemoval(story) {
+    async announceRemoval(story) {
         if (!this.io) return;
         try {
             const followers = story.businessProfileId

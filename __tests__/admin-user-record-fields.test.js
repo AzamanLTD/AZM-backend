@@ -24,11 +24,14 @@ test('the record loads, with the user\'s trades, payouts, disputes and ads', asy
         disputeResolution: { findMany: async () => [{ id: 'd1', status: 'EXECUTED', reason: 'paid', tradeId: 70, createdAt: new Date() }] },
         ad: { findMany: async () => [] },
     });
+    // The person's part of both audit logs is one raw read (services/auditSearch).
+    prisma.$queryRaw = async () => [{ id: 'a1', log: 'ACTS', action: 'BAN_USER', actorName: 'ama', details: { reason: 'Insults' }, createdAt: new Date() }];
     let status = 200; let body;
     await handler({ params: { id: '5' }, app: { get: (k) => (k === 'prisma' ? prisma : null) } },
         { status(c) { status = c; return this; }, json(b) { body = b; return this; } });
     expect(status).toBe(200);
     expect(body.data.recentTrades).toHaveLength(1);
+    expect(body.data.recentActions).toEqual([expect.objectContaining({ action: 'BAN_USER', adminName: 'ama', changes: { reason: 'Insults' } })]);
     expect(body.data.recentDisputes[0].tradeId).toBe(70);
     const trades = prisma.calls.find((c) => c.model === 'trade').args.where;
     expect(trades).toEqual({ OR: [{ userId: 5 }, { vendorId: 5 }] });

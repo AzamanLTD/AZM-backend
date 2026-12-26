@@ -59,9 +59,20 @@ describe('POST /marketing/reviews/:id/flag', () => {
     });
 
     test('the business\'s own review is reported', async () => {
-        const prisma = schemaCheckedPrisma({ businessReview: { findFirst: async ({ where }) => (where.businessProfileId === 'bp-1' ? { id: 'rev-1' } : null) } });
+        const review = { id: 'rev-1', businessProfileId: 'bp-1', reviewerId: 7, rating: 1, comment: 'Not true', hiddenAt: null };
+        const prisma = schemaCheckedPrisma({
+            businessReview: {
+                findFirst: async ({ where }) => (where.businessProfileId === 'bp-1' ? { id: 'rev-1' } : null),
+                findUnique: async () => review,
+            },
+            businessProfile: { findFirst: async () => ({ id: 'bp-1', userId: 1, businessName: 'Shop', isSuspended: false }) },
+            contentReport: { create: async () => ({ id: 'rep-1', status: 'OPEN' }) },
+        });
         const out = await call('post', '/marketing/reviews/:id/flag', prisma, { params: { id: 'rev-1' }, body: { reason: 'spam' } });
         expect(out.status).toBe(200);
         expect(prisma.calls.find((c) => c.model === 'auditLog').args.data).toEqual(expect.objectContaining({ action: 'REVIEW_FLAGGED', targetId: 'rev-1' }));
+        // It joins the reports Azaman staff answer.
+        expect(prisma.calls.find((c) => c.model === 'contentReport' && c.method === 'create').args.data)
+            .toEqual(expect.objectContaining({ targetType: 'REVIEW', targetId: 'rev-1', reporterId: 1, targetUserId: 7 }));
     });
 });

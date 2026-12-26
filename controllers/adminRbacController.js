@@ -33,11 +33,17 @@ const { Prisma } = require('@prisma/client');
 const ADMIN_ROLES = {
   SUPER_ADMIN: {
     name: 'Super Admin',
+    job: 'Everything',
+    can: ['Do everything in this portal', 'Add and remove people of the Azaman team'],
+    cannot: [],
     permissions: ['*'],
     description: 'Full platform access, can manage other admins',
   },
   FINANCE_ADMIN: {
     name: 'Finance Admin',
+    job: 'Money',
+    can: ['See what was paid and what is owed back', 'Change fees and money limits', 'Approve money going out', 'Look after Susu'],
+    cannot: ['Ban people', 'Verify people or businesses', 'Change how the app works'],
     permissions: [
       'reconciliation.view',
       'withdrawals.approve', 'withdrawals.review', 'withdrawals.export',
@@ -54,6 +60,9 @@ const ADMIN_ROLES = {
   },
   SUPPORT_ADMIN: {
     name: 'Support Admin',
+    job: 'Support',
+    can: ['Answer people who write to Azaman', 'Act on reports and ban people', 'Decide disputes', 'Check identity papers'],
+    cannot: ['Change fees', 'Approve money going out', 'Change how the app works'],
     permissions: [
       'users.view', 'users.ban', 'users.unban', 'users.kyc_approve', 'users.kyc_reject',
       'disputes.view', 'disputes.resolve', 'disputes.escalate',
@@ -66,6 +75,9 @@ const ADMIN_ROLES = {
   },
   COMPLIANCE_ADMIN: {
     name: 'Compliance Admin',
+    job: 'Business checks',
+    can: ['Verify people and businesses', 'Take a verification back', 'Approve money going out', 'Read and save the audit log'],
+    cannot: ['Ban people', 'Change fees', 'Change how the app works'],
     permissions: [
       'reconciliation.view',
       'withdrawals.approve', 'withdrawals.review', 'withdrawals.export',
@@ -76,8 +88,21 @@ const ADMIN_ROLES = {
     ],
     description: 'Compliance and regulatory oversight',
   },
+  // Keeps the servers running and answers people. No money figures, no
+  // personal papers, no account can be changed.
+  DEVELOPER_ADMIN: {
+    name: 'Developer Admin',
+    job: 'Developer',
+    can: ['See how the servers are doing, their errors and slow parts', 'Answer people who write to Azaman', 'Read the audit log'],
+    cannot: ['See money figures', 'See identity papers', 'Ban people or change accounts', 'Change how the app works'],
+    permissions: ['system.view', 'support.desk', 'audit.view'],
+    description: 'Servers and technical support',
+  },
   READ_ONLY_ADMIN: {
     name: 'Read-Only Admin',
+    job: 'Read only',
+    can: ['See people, trades, disputes, reports and money settings', 'Read the audit log'],
+    cannot: ['Change anything'],
     permissions: [
       'users.view', 'trades.view', 'withdrawals.review',
       'susu.health', 'vaults.view', 'disputes.view',

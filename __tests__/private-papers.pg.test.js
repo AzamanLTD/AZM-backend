@@ -301,7 +301,11 @@ run('private papers (real PostgreSQL)', () => {
         const ctrl = require('../controllers/susu/adminSusuMonitorController');
         const Monitor = require('../services/susu/adminSusuMonitor.service');
         const res = { status() { return this; }, json(b) { this.body = b; return this; } };
-        await ctrl.getMemberDetail({ params: { userId: people.applicant.id }, user: people.money, app: { get: () => new Monitor(db) } }, res);
+        await ctrl.getMemberDetail({ params: { userId: people.applicant.id }, user: people.money, app: { get: (name) => (name === 'prisma' ? db : new Monitor(db)) } }, res);
+        // The page shows the whole ID number, so opening it is kept.
+        const kept = { action: 'READ_ID_NUMBER', targetId: String(people.applicant.id), actorId: people.money.id };
+        expect(await db.auditLog.count({ where: kept })).toBe(1);
+        await db.auditLog.deleteMany({ where: kept });
         expect(res.body.data.user.idImageFront).toMatch(/\/api\/papers\/open\//);
     });
 

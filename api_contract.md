@@ -1080,7 +1080,7 @@ What each one does:
 Body: `{ targetType, targetId, reason, details? }`.
 
 - `targetType`: `USER`, `DIRECT_MESSAGE`, `GROUP_MESSAGE`, `GROUP`, `STORY`,
-  `BUSINESS_STORY`, `BUSINESS` (its id or `BIZ-` number), `REVIEW`.
+  `BUSINESS_STORY`, `BUSINESS` (its id or `BIZ-` number), `REVIEW`, `PRODUCT`.
 - `reason`: `SPAM`, `SCAM`, `HARASSMENT`, `HATE`, `NUDITY`, `VIOLENCE`,
   `CHILD_SAFETY`, `IMPERSONATION`, `OTHER`.
 - `details`: optional, at most 500 characters.
@@ -1894,8 +1894,74 @@ written to the audit log.
 Body: `{ status, note? }`, note at most 1000 characters; leave it out to keep
 the one there. The change and its audit row are saved together. `409
 REPORT_CHANGED` when someone else changed it first, or when reopening a report
-whose reporter has a newer unfinished one. It only records the decision:
-restricting the person or removing the content uses the existing actions.
+whose reporter has a newer unfinished one. It only records the decision; use
+`/act` below to hide the thing. Each report in the list also has `hidden`: `null`,
+or `{ id, reason, hiddenAt, hiddenBy }` while the thing is hidden.
+
+### `GET /admin/reports/:id` (admin, `messages.view`)
+`{ success, report, history: { sameThing, aboutPerson, actedOn, hides } }`: how
+often this thing and this person were reported, how many of those led to
+something, and the last ten hidings. Opening one is written to the audit log.
+
+### `POST /admin/reports/:id/act` (admin, `users.ban`; a business also `business.manage`)
+Body: `{ action, reason, ban? }`. `action` is `HIDE`, `HIDE_AND_WARN` or
+`HIDE_AND_BAN` (then `ban`: `BAN_24H`, `BAN_1W` or `BAN_INDEF`). `reason` is
+required, at most 500 characters, and **the person reads it**. Hides the thing
+everywhere, finishes every unfinished report of it, and tells the person how to
+answer. Nothing is deleted. `{ success, hideId, finished, banStatus?, banUntil? }`.
+A product cannot be put back on sale by its shop (`409 HIDDEN_BY_AZAMAN`), a
+hidden review does not count in the rating, a hidden business is suspended, and a
+person or a group loses its picture and words. `409`: `CONTENT_GONE`,
+`ALREADY_HIDDEN`, `NOTHING_TO_HIDE`, `NOBODY_TO_BAN`, `CANNOT_BAN_ADMIN`,
+`REPORT_CHANGED`.
+
+### `POST /admin/hidden/:hideId/put-back` (admin, `users.ban`; a business also `business.manage`)
+Body: `{ reason }`. Undoes the hiding and tells the person. `{ success, hideId,
+back }`. `409 CONTENT_GONE` when there is nothing left to put back (the story's
+day is over, the writer deleted the message), `409 ALREADY_BACK`. A ban given
+with it stays.
+
+### `/admin/rbac`: administrators, each with one job
+`GET /roles` gives `{ roles: { <ROLE>: { name, job, can: [], cannot: [], permissions, description } } }`;
+`job`, `can` and `cannot` are the words to show. `GET /admins` (Super Admin) lists
+`{ id, azamanId, username, displayName, email, profilePictureUrl, twoStepOn, banStatus, effectiveRole,
+legacyFullAdmin, assignment: { role, assignedBy, assignedByName, assignedAt } | null }`; its `403` carries
+`teamHasLeader`. `legacyFullAdmin` means every right and no job.
+
+Three changes, each by a Super Admin, each with `totpToken` or `password` and a
+`reason`, each kept in the audit log. Joining and leaving end the person's
+sessions:
+- `POST /admins` `{ userId, role, reason }` makes somebody an administrator with
+  exactly that job: `201 { admin: { id, username, effectiveRole, job } }`.
+  `409 ALREADY_ADMIN`, `400 REASON_NEEDED`, `409 PASSWORD_NOT_SET` for somebody
+  who signs in with Google and has neither a password nor two-step sign-in.
+- `POST /admins/:id/role` `{ role, reason }`; `POST /admins/:id/deprovision` `{ reason }`.
+
+`POST /admin/users/:id/role` answers `409 USE_AZAMAN_TEAM` for making or removing
+an administrator once there is a Super Admin.
+
+### `GET /admin/audit-log/search?q=&from=&to=&by=&about=&page=` (admin, `audit.view`)
+Both audit logs as one, newest first, 50 a page:
+`{ rows: [{ id, log, action, actorId, actorName, targetType, targetId, details, createdAt }], more }`.
+`log` is `ACTS` or `SETTINGS`. Every word of `q` must be somewhere in the row;
+`from` and `to` are days, both included; `by` and `about` are account numbers.
+
+### `GET /admin/outside-payments/problems?page=` (admin, `disputes.view`)
+Payments a customer says they made and the business says did not come or came
+short, the longest wait first: `{ problems: [{ kind, billId, reference, settled,
+amountGhs, receivedGhs, method, proofs, proofHasPicture, sentAt, answer: { reason,
+note, at }, openForHours, business, customer }], more }`. `settled` is true when the
+bill was paid another way or closed since. `GET /admin/outside-payments/totals`
+counts them under `problems`.
+
+### `POST /admin/business-kyb/:bizId/approve` and `/reject`
+Approving a business that sent no papers needs a `reason` of at least ten
+characters (`400 REASON_NEEDED`). `reject` `{ reason }` also takes a verification
+back: the business is no longer verified, and `takenBack` is true.
+
+### `GET /admin/businesses?q=&category=`
+`q` also finds the owner by name or Azaman ID, and by email or phone number for a
+role that may see contacts.
 
 ### `GET /admin/team` (admin, `users.role_change`)
 The Azaman team: `{ success, members: [{ user, teamBadge, roles: [{ role, givenAt, givenBy }] }], admins: [{ user, teamBadge }] }`.
