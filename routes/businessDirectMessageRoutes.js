@@ -40,6 +40,16 @@ router.get('/my-inbox', protect, protectActive, wrap(async (req, res) => {
     res.json({ success: true, ...result });
 }));
 
+// How many messages of businesses the signed-in customer has not opened.
+router.get('/my-unread', protect, protectActive, wrap(async (req, res) => {
+    res.json({ success: true, ...(await getService(req).customerUnread({ user: req.user })) });
+}));
+
+// The signed-in customer has the chat with this business open.
+router.post('/my-thread/read', protect, protectActive, wrap(async (req, res) => {
+    res.json({ success: true, ...(await getService(req).customerRead({ user: req.user, businessId: req.body?.businessId })) });
+}));
+
 router.post('/my-thread', protect, protectActive, refuseStickers, wrap(async (req, res) => {
     const { businessId, text } = req.body;
     const result = await getService(req).customerReply({ user: req.user, businessId, text });

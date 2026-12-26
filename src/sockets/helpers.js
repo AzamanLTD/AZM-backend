@@ -6,11 +6,11 @@
 
 const logger = require('../config/logger');
 const { pushToUser } = require('../../services/notificationChoices');
+const { isAppOnScreen } = require('../../services/onScreen');
 
 /**
- * Sends an FCM push notification to a user only if they have no active
- * socket connections (i.e. they're offline). Prevents double-notification
- * when the user is already viewing the app in real-time.
+ * Sends a push to a person unless the app is in front of them, where it shows
+ * its own banner (services/onScreen.js).
  *
  * @param {import('socket.io').Server} io
  * @param {object} prisma
@@ -20,9 +20,7 @@ function createPushIfOffline(io, prisma) {
     return async (userId, title, body, extra = {}) => {
         try {
             if (!userId) return;
-            const room = `user_${userId}`;
-            const sockets = await io.in(room).allSockets();
-            if (sockets && sockets.size > 0) return;
+            if (await isAppOnScreen(io, userId)) return;
 
             await pushToUser(prisma, userId, { title, body, data: extra });
         } catch (err) {

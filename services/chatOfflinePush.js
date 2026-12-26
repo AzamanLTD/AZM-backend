@@ -8,7 +8,7 @@
 //   group         "Osu Runners"           "Ama Mensah: See you at six"
 //   named in it   "Osu Runners"           "Ama Mensah named you: @kofi hello"
 //
-// Nobody who is online is told, nobody who muted the chat, and never the
+// Nobody who has the app in front of them is told (services/onScreen.js), nobody who muted the chat, and never the
 // sender. Somebody named with @ in a muted group is told all the same: that
 // message is meant for them. The person's own choices, and whether the words
 // may be shown on a locked screen, are asked by services/notificationChoices.js.
@@ -22,6 +22,7 @@ const logger = require('../src/config/logger');
 const { mutedUserIds } = require('./chatPreferenceService');
 const { PUSH_FIELDS, pushTo } = require('./notificationChoices');
 const { personName } = require('./names/personName');
+const { isAppOnScreen } = require('./onScreen');
 
 const LINE_LENGTH = 100;
 
@@ -55,23 +56,12 @@ function names(text, username) {
     return new RegExp(`(^|[^A-Za-z0-9_])@${name}(?![A-Za-z0-9_]|\\.[A-Za-z0-9])`, 'i').test(text);
 }
 
-async function isOnline(io, userId) {
-    try {
-        return (await io.in(`user_${userId}`).allSockets()).size > 0;
-    } catch (err) {
-        // As notificationService does: when presence cannot be read, an extra
-        // alert is better than a missed message.
-        logger.warn({ err }, '[chatOfflinePush] presence lookup failed; treating as offline');
-        return false;
-    }
-}
-
 // `recipients` is [{ userId, user, named }], the user read with PUSH_FIELDS.
 // `noticeFor` writes one person's notice.
 async function tellThoseAway({ prisma, io, conversation, recipients, noticeFor }) {
     const reachable = recipients.filter((r) => r.user?.fcmToken);
-    const online = await Promise.all(reachable.map((r) => isOnline(io, r.userId)));
-    const away = reachable.filter((_, i) => !online[i]);
+    const looking = await Promise.all(reachable.map((r) => isAppOnScreen(io, r.userId)));
+    const away = reachable.filter((_, i) => !looking[i]);
     if (away.length === 0) return;
 
     const muted = await mutedUserIds(prisma, conversation, away.map((r) => r.userId));

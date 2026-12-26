@@ -30,6 +30,9 @@ initializeFirebase();
 // What the push service answers for an address no phone uses any more.
 const GONE = new Set(['messaging/registration-token-not-registered', 'messaging/invalid-registration-token']);
 
+// The same name stands in the app.
+const ALERTS_CHANNEL = 'azaman_alerts';
+
 /**
  * Send a Push Notification to a specific device
  * @param {string} fcmToken - The user's device token from Flutter
@@ -51,6 +54,11 @@ const sendPushNotification = async (fcmToken, title, body, data = {}) => {
             title: title,
             body: body,
         },
+        // Rings and shows on top at once, also on a phone that sleeps. The app
+        // makes the channel (push_notification_service.dart); one that has not
+        // yet falls back to the phone's ordinary one.
+        android: { priority: 'high', notification: { channelId: ALERTS_CHANNEL, defaultSound: true } },
+        apns: { payload: { aps: { sound: 'default' } } },
         // 'data' must only contain strings. We ensure everything is a string here.
         data: Object.keys(data).reduce((acc, key) => {
             acc[key] = String(data[key]);

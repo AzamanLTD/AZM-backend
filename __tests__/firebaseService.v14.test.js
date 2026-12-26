@@ -244,6 +244,9 @@ describe('sendPushNotification through the modular messaging API', () => {
         expect(message.data.amount).toBe('45.5');
         // …and the Flutter click_action default is preserved.
         expect(message.data.click_action).toBe('FLUTTER_NOTIFICATION_CLICK');
+        // It rings: high priority and the app's own loud channel, and a sound on an iPhone.
+        expect(message.android).toEqual({ priority: 'high', notification: { channelId: 'azaman_alerts', defaultSound: true } });
+        expect(message.apns.payload.aps.sound).toBe('default');
     });
 
     test('missing token: warns and never touches messaging', async () => {

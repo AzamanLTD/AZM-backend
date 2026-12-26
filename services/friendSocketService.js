@@ -381,9 +381,9 @@ class FriendSocketService {
                     this.io.to(`user_${senderId}`).emit('message_delivered', {
                         id: message.id, context: 'friend', status: 'delivered',
                     });
-                } else {
-                    await pushDirectMessage({ prisma: this.prisma, io: this.io, message });
                 }
+                // Its own check decides whether the phone rings.
+                await pushDirectMessage({ prisma: this.prisma, io: this.io, message });
             } catch (e) {
                 logger.error("SOCKET ERROR:", e); socket.emit('message_error', { reason: 'server_error', localId: data.localId });
             }

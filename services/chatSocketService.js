@@ -11,6 +11,7 @@ const { carriesSticker, checkOrdinaryMessage, STICKER_REFUSAL } = require('./ord
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 const { teamBadgesFor, addTeamBadges } = require('./teamBadgeService');
 const { pushToUser } = require('./notificationChoices');
+const { isAppOnScreen } = require('./onScreen');
 const messageActs = require('./chat/messageActs');
 
 // The message mirror: copies of trade and personal chat messages. Only an
@@ -255,8 +256,9 @@ class ChatSocketService {
           if (recipientSockets.size > 0) {
             // Recipient is online — emit delivered immediately
             await this._emitDelivery(parseInt(senderId), message.id, 'trade');
-          } else {
-            // Offline — FCM push
+          }
+          // Its own alert, unless the app is in front of them.
+          if (!(await isAppOnScreen(this.io, recipientId))) {
             await this._sendFcmIfOffline(recipientId, {
               title: `Trade #${cleanId}`,
               body: (content && content.trim()) ? content.substring(0, 100) : 'Sent an attachment',
