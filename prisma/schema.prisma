@@ -1065,6 +1065,7 @@ model User {
 
   @@index([phoneHash])
   @@index([fcmToken])
+  @@index([profilePictureUrl], type: Hash)
 }
 
 // =============================================================================
@@ -1439,6 +1440,7 @@ model Message {
   @@unique([conversationId, senderId, sendOnceId])
   @@index([localId])
   @@index([expiresAt])
+  @@index([mediaUrl], type: Hash)
 }
 
 model Contact {
@@ -2504,6 +2506,8 @@ model DirectMessage {
   @@unique([friendshipId, senderId, sendOnceId])
   @@index([localId])
   @@index([expiresAt])
+  @@index([mediaUrl], type: Hash)
+  @@index([deletedAt])
 }
 
 model PeerTransfer {
@@ -5106,6 +5110,8 @@ model GroupMessage {
   @@unique([groupId, senderId, sendOnceId])
   @@index([localId])
   @@index([expiresAt])
+  @@index([mediaUrl], type: Hash)
+  @@index([deletedAt])
 }
 
 // How far one member has read one group chat. Written only through
@@ -10507,4 +10513,15 @@ model OrderExpirySetting {
 
   @@unique([windowKey, scopeKey])
   @@index([scopeKey])
+}
+
+// Files that nothing may show any more, waiting to leave the picture store.
+// Written by the database itself when a row stops showing one
+// (migration 20270102090000_file_leftovers, services/storedFiles.js).
+model FileLeftover {
+  address String   @id
+  since   DateTime @default(now())
+  tries   Int      @default(0)
+
+  @@index([since])
 }

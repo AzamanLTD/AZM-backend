@@ -123,6 +123,7 @@ async function startWorkers(app, {
     const custodyRecoveryWorker = new CustodyRecoveryWorker(prisma, io);
     await register('custody-recovery', String(60 * 1000), () => custodyRecoveryWorker._tick());
     await register('disappearing-msg', String(60 * 1000), () => disappearingMessageWorker._tick());
+    await register('stored-files', String(10 * 60 * 1000), () => require('../../services/storedFiles').cleanUp(prisma));
 
     const proofOfReservesWorker = require('../../workers/proofOfReservesWorker');
     await register('proof-of-reserves', String(60 * 60 * 1000), () => proofOfReservesWorker.run());
