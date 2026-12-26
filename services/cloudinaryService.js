@@ -224,7 +224,38 @@ async function removeFromStore({ publicId, resourceType }) {
     if (result !== 'ok' && result !== 'not found') throw new Error(`the picture store answered "${result}"`);
 }
 
+let lastUsage = null;
+
+/**
+ * Asks the store how it stands, without sending or changing anything.
+ * Resolves with { bytes, usedPct }: what is kept, and how much of the month's
+ * allowance is used (null when the store does not say).
+ */
+async function storeUsage() {
+    if (isMock()) return null;
+    const answer = await providerActivity.observe('storage', () => cloudinary.api.usage());
+    const bytes = Number(answer?.storage?.usage);
+    const pct = Number(answer?.credits?.used_percent);
+    lastUsage = { bytes: Number.isFinite(bytes) ? bytes : null, usedPct: Number.isFinite(pct) ? pct : null, at: Date.now() };
+    return lastUsage;
+}
+/** What the store said last; null before it was asked. */
+const lastStoreUsage = () => lastUsage;
+
+/** One page of the public files under `prefix`: { files: [{ resourceType, publicId, address, madeAt }], next }. */
+async function listStored({ prefix, resourceType, after = null }) {
+    if (isMock()) throw new Error('the picture store is not set up');
+    const answer = await cloudinary.api.resources({
+        type: 'upload', resource_type: resourceType, prefix, max_results: 200, ...(after ? { next_cursor: after } : {}),
+    });
+    return {
+        files: (answer.resources || []).map((r) => ({ resourceType, publicId: r.public_id, address: r.secure_url, madeAt: new Date(r.created_at) })),
+        next: answer.next_cursor || null,
+    };
+}
+
 module.exports = {
+    storeUsage, lastStoreUsage, listStored,
     uploadToCloudinary, deleteFromCloudinary, removeFromStore, IS_CONFIGURED,
     canKeepPrivately, storePrivately, privateLink, throughOurStore,
 };

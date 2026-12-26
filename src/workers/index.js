@@ -124,6 +124,7 @@ async function startWorkers(app, {
     await register('custody-recovery', String(60 * 1000), () => custodyRecoveryWorker._tick());
     await register('disappearing-msg', String(60 * 1000), () => disappearingMessageWorker._tick());
     await register('stored-files', String(10 * 60 * 1000), () => require('../../services/storedFiles').cleanUp(prisma));
+    await register('forgotten-files', '20 3 * * *', () => require('../../services/storedFiles').sweep(prisma));
 
     const proofOfReservesWorker = require('../../workers/proofOfReservesWorker');
     await register('proof-of-reserves', String(60 * 60 * 1000), () => proofOfReservesWorker.run());

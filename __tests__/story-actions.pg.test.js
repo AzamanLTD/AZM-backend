@@ -13,6 +13,7 @@
  *   • one friend's stories can be muted, for the viewer alone;
  *   • each vertical's action can be read from the real tables.
  */
+process.env.STORY_HIGHLIGHTS = 'on'; // the rules of what was kept before still hold
 const request = require('supertest');
 const express = require('express');
 
