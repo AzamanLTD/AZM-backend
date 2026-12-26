@@ -47,13 +47,24 @@ exports.create = async (req, res) => {
     }
 };
 
+// DELETE /api/ad-posts/:id. Who may post an ad may take it down: only the owner
+// could, so staff who posted a mistake had to leave it up for a day.
 exports.remove = async (req, res) => {
     try {
-        const result = await removeAdPost(req.prisma, {
-            adPostId: req.params.id, userId: req.user.id
-        });
-        res.json(result);
-    } catch (err) { res.status(400).json({ success: false, message: err.message }); }
+        const prisma = req.prisma || req.app.get('prisma');
+        const { resolveBusinessActor } = require('../services/businessActor');
+        const actor = await resolveBusinessActor(prisma, req, { anyOf: AD_WORK });
+        if (!actor) {
+            return res.status(403).json({ success: false, message: 'You do not have permission to remove ads for a business.' });
+        }
+        res.json(await removeAdPost(prisma, { adPostId: req.params.id, businessProfileId: actor.businessProfileId }));
+    } catch (err) {
+        if (err instanceof AdPostError) {
+            return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+        }
+        logger.error({ err }, 'Ad post removal failed');
+        res.status(500).json({ success: false, code: 'AD_POST_FAILED', message: 'The ad could not be removed. It is still up.' });
+    }
 };
 
 exports.active = async (req, res) => {
@@ -63,7 +74,10 @@ exports.active = async (req, res) => {
             limit: req.query.limit
         });
         res.json({ success: true, ads });
-    } catch (err) { res.status(500).json({ success: false, message: err.message }); }
+    } catch (err) {
+        logger.error({ err }, 'Active ads could not be read');
+        res.status(500).json({ success: false, message: 'The ads could not be read. Try again.' });
+    }
 };
 
 exports.feed = async (req, res) => {
@@ -74,5 +88,8 @@ exports.feed = async (req, res) => {
             offset: req.query.offset
         });
         res.json({ success: true, ...result });
-    } catch (err) { res.status(500).json({ success: false, message: err.message }); }
+    } catch (err) {
+        logger.error({ err }, 'The ad feed could not be read');
+        res.status(500).json({ success: false, message: 'The ads could not be read. Try again.' });
+    }
 };

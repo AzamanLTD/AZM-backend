@@ -63,6 +63,10 @@ class AdPostService {
      * anything is written. A supplied mediaUrl that is not a public https
      * address is refused (AD_POST_IMAGE_INVALID) rather than replaced.
      *
+     * The same words with the same picture, while they are still up, are the
+     * ad that is up: a phone that lost the answer may ask again and followers
+     * see one story, not two.
+     *
      * Follower alerts are sent only after the transaction commits, and a
      * failure there is logged, never thrown: the promotion is already saved.
      */
@@ -95,6 +99,16 @@ class AdPostService {
                 throw new AdPostError('AD_POST_IMAGE_REQUIRED', 'Add a picture to the ad, or add a business logo first.');
             }
         }
+
+        const running = await this.prisma.businessAdPost.findFirst({
+            where: {
+                businessProfileId, title: cleanTitle, bodyText: cleanBody, mediaUrl: picture,
+                ctaLabel: ctaLabel || null, ctaTarget: ctaTarget || null,
+                storyId: { not: null }, expiresAt: { gt: new Date() },
+            },
+            orderBy: { createdAt: 'desc' },
+        });
+        if (running) return running;
 
         // One expiry for both rows, so the ad and its story leave together.
         const expiresAt = new Date(Date.now() + STORY_DURATION_HOURS * 60 * 60 * 1000);
@@ -193,7 +207,7 @@ class AdPostService {
     }
 
     /**
-     * Delete an ad post (business owner only), together with the story it
+     * Delete an ad post of this business, together with the story it
      * appears as, so a removed promotion also leaves followers' feeds.
      *
      * The read, the ownership check and both deletes run in one transaction:
@@ -209,9 +223,9 @@ class AdPostService {
             const post = await tx.businessAdPost.findUnique({
                 where: { id: adPostId },
             });
-            if (!post) throw new Error('Ad post not found.');
+            if (!post) throw new AdPostError('AD_POST_NOT_FOUND', 'Ad post not found.', 404);
             if (post.businessProfileId !== businessProfileId) {
-                throw new Error('Not authorized to delete this ad post.');
+                throw new AdPostError('AD_POST_NOT_YOURS', 'Not authorized to delete this ad post.', 403);
             }
             await tx.businessAdPost.delete({ where: { id: adPostId } });
             if (post.storyId !== null && post.storyId !== undefined) {

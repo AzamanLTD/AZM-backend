@@ -38,6 +38,8 @@ function app({ staffPermissions = ['marketing.publish'], victim = {} } = {}) {
     const find = (where = {}) => businesses.find((b) => Object.entries(where).every(([k, v]) => b[k] === v));
     const recorder = (model) => new Proxy({}, {
         get: (_, method) => async (args = {}) => {
+            if (method === 'findUnique') return created.find((c) => c.model === model && c.id === args.where.id) || null;
+            if (method === 'delete') return created.splice(created.findIndex((c) => c.id === args.where.id), 1)[0];
             if (method === 'create') { const row = { id: `${model}-${created.length + 1}`, ...args.data }; created.push({ model, ...row }); return row; }
             if (method === 'findMany') return [];
             if (method === 'count') return 0;
@@ -151,5 +153,34 @@ describe('POST /api/ad-posts', () => {
         expect((await post(a, VICTIM, {})).body.code).toBe('KYB_REQUIRED');
         expect((await post(a, STAFF, {})).body.code).toBe('KYB_REQUIRED');
         expect(created).toEqual([]);
+    });
+});
+
+describe('DELETE /api/ad-posts/:id', () => {
+    const remove = (a, id, ad) => request(a).delete(`/api/ad-posts/${ad}`).set('Authorization', token(id));
+
+    test('staff who may post an ad may take it down again', async () => {
+        const { a, created } = app();
+        const { body } = await post(a, STAFF, {});
+        expect((await remove(a, STAFF, body.id)).status).toBe(200);
+        expect(adsFor(created)).toEqual([]);
+    });
+
+    test('staff without marketing.publish, and somebody of another business, take nothing down', async () => {
+        const { a, created } = app({ staffPermissions: ['shifts.view'] });
+        const { body } = await post(a, VICTIM, {});
+        expect((await remove(a, STAFF, body.id)).status).toBe(403);
+        expect((await remove(a, NOBODY, body.id)).status).toBe(403);
+        const other = await remove(a, ATTACKER, body.id);
+        expect(other.status).toBe(403);
+        expect(other.body.code).toBe('AD_POST_NOT_YOURS');
+        expect(adsFor(created)).toEqual([VICTIMS_BIZ]);
+    });
+
+    test('an ad that is gone is a 404', async () => {
+        const { a } = app();
+        const res = await remove(a, VICTIM, 'ad-missing');
+        expect(res.status).toBe(404);
+        expect(res.body.code).toBe('AD_POST_NOT_FOUND');
     });
 });

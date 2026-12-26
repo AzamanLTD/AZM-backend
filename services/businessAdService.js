@@ -34,11 +34,13 @@ exports.createAdPost = async (prisma, { businessProfileId, userId, templateType,
     return svc.createAdPost({ businessProfileId, type: templateType, title, body: bodyText, mediaUrl, ctaLabel, ctaTarget });
 };
 
-exports.removeAdPost = async (prisma, { adPostId, userId }) => {
-    const business = await require('./ownedBusiness').findOwnedBusiness(prisma, userId, { select: { id: true } });
-    if (!business) throw new Error('Business profile not found.');
+// For the business the caller acts for, or without one the caller's own.
+exports.removeAdPost = async (prisma, { adPostId, userId, businessProfileId }) => {
+    const id = businessProfileId
+        || (await require('./ownedBusiness').findOwnedBusiness(prisma, userId, { select: { id: true } }))?.id;
+    if (!id) throw new Error('Business profile not found.');
     const svc = new AdPostService(prisma);
-    return svc.deleteAdPost(adPostId, business.id);
+    return svc.deleteAdPost(adPostId, id);
 };
 
 exports.getActiveAds = async (prisma, { businessProfileId }) => {

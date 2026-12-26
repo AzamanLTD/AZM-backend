@@ -74,6 +74,11 @@ function fakePrisma({ logoUrl = LOGO, isSuspended = false, failStory = false, fa
                 const row = store.businessAdPost.find((r) => rowMatches(r, where));
                 return row ? { ...row } : null;
             }),
+            findFirst: jest.fn(async ({ where: { storyId, expiresAt, ...same } }) => {
+                const row = store.businessAdPost.find((r) => rowMatches(r, same)
+                    && r.storyId != storyId.not && r.expiresAt > expiresAt.gt);
+                return row ? { ...row } : null;
+            }),
             delete: jest.fn(async ({ where }) => {
                 const i = store.businessAdPost.findIndex((r) => rowMatches(r, where));
                 if (i < 0) throw new Error('Record to delete does not exist.');
@@ -141,6 +146,22 @@ describe('AdPostService.createAdPost', () => {
         expect(ad.ctaLabel).toBe('Order now');
         expect(ad.ctaTarget).toBe('/menu');
         expect(ad.templateType).toBe('PROMOTION');
+    });
+
+    test('the same ad asked for twice while it is up is the one that is up', async () => {
+        const prisma = fakePrisma();
+        const service = new AdPostService(prisma);
+        const first = await service.createAdPost(input({ mediaUrl: PHOTO }));
+        const again = await service.createAdPost(input({ mediaUrl: PHOTO }));
+        expect(again.id).toBe(first.id);
+        expect(prisma.db.story).toHaveLength(1);
+        // Other words, another button, or the same after the day is over: a new one.
+        await service.createAdPost(input({ mediaUrl: PHOTO, title: 'Half price waakye' }));
+        await service.createAdPost(input({ mediaUrl: PHOTO, ctaLabel: 'See the menu' }));
+        prisma.db.businessAdPost[0].expiresAt = new Date(Date.now() - 1000);
+        await service.createAdPost(input({ mediaUrl: PHOTO }));
+        expect(prisma.db.businessAdPost).toHaveLength(4);
+        expect(prisma.db.story).toHaveLength(4);
     });
 
     test('without a supplied picture, the business logo is used', async () => {
@@ -422,7 +443,7 @@ describe('DELETE /api/ad-posts/:id', () => {
     test('a caller with no business removes nothing', async () => {
         const { a, prisma } = app(seeded());
         const res = await request(a).delete('/api/ad-posts/ad-linked').set('Authorization', bearer(999));
-        expect(res.status).toBe(400);
+        expect(res.status).toBe(403);
         expect(adIds(prisma)).toEqual(['ad-linked', 'ad-old', 'ad-other']);
         expect(storyIds(prisma)).toEqual([1, 2, 3, 4]);
     });
