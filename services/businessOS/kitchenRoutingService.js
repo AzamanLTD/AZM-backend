@@ -362,13 +362,15 @@ async function tableLabel(tx, tableId) {
 
 // Called inside the transaction that added `item` to `tab` (the tab row is
 // locked). Creates the line's ticket: PENDING (CONFIRM), HELD (AUTO, kitchen on
-// hold) or NEW (AUTO). It carries what was chosen and the note of the line.
+// hold) or NEW (AUTO). `confirmedBy` is the member of staff who added the dish
+// and sent it with the same tap: they are the one CONFIRM waits for, so nobody
+// is asked again. It carries what was chosen and the note of the line.
 // Returns the ticket id.
-async function ticketForTabLine(tx, { tab, item }) {
+async function ticketForTabLine(tx, { tab, item, confirmedBy = null }) {
     const rows = await controlRows(tx, tab.businessProfileId, tab.locationId, 'FOR SHARE');
     const controls = effectiveControls(rows, tab.locationId);
     let status;
-    if (controls.kitchenRouting === ROUTING.CONFIRM) status = 'PENDING';
+    if (controls.kitchenRouting === ROUTING.CONFIRM && confirmedBy === null) status = 'PENDING';
     else status = controls.holdActive ? 'HELD' : 'NEW';
     const { dish, station } = await dishFor(tx, item.productId);
     const ticket = await tx.kitchenOrder.create({
@@ -380,6 +382,7 @@ async function ticketForTabLine(tx, { tab, item }) {
             tableNumber: (await tableLabel(tx, tab.tableId)) ?? (await roomLabelFor(tx, tab)),
             station,
             status,
+            ...(confirmedBy !== null ? { confirmedAt: new Date(), confirmedById: confirmedBy } : {}),
             allergyAlerts: [],
             specialInstructions: item.note || null,
             items: {

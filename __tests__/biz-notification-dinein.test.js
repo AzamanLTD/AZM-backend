@@ -41,6 +41,22 @@ describe('business dine-in realtime notifications', () => {
         expect(io.to).toHaveBeenCalledWith('user_7');
     });
 
+    test.each([
+        [{ table: { label: 'Test table 1' }, customer: { displayName: 'Ama', username: 'ama' } }, 'Test table 1: a tab is open for Ama.'],
+        [{ table: { label: '4' }, customer: { displayName: null, username: 'kofi' } }, 'Table 4: a tab is open for @kofi.'],
+        [{ table: null, guestLabel: 'Esi', customer: null }, 'Esi: a tab is open.'],
+        [null, 'Tab 12345678: a tab is open.'],
+    ])('a tab is called by its table and its guest, never by an id when there is a name (%#)', async (tab, body) => {
+        const create = jest.fn().mockResolvedValue({ id: 'n', businessProfileId: 'biz-1' });
+        const prisma = {
+            dineInTab: { findUnique: jest.fn().mockResolvedValue(tab) },
+            businessProfile: { findUnique: jest.fn().mockResolvedValue({ id: 'biz-1', userId: 1 }) },
+            businessNotification: { create },
+        };
+        await notifyDineInEvent(prisma, { businessProfileId: 'biz-1', tabId: 'tab-12345678', type: 'DINE_IN_TAB_OPENED' });
+        expect(create.mock.calls[0][0].data).toMatchObject({ title: 'A tab is open', body });
+    });
+
     test('notification failure is non-fatal', async () => {
         const prisma = { businessProfile: { findUnique: jest.fn().mockRejectedValue(new Error('db unavailable')) } };
         const result = await notifyDineInEvent(prisma, { businessProfileId: 'biz-1', tabId: 'tab-1', type: 'DINE_IN_TAB_PAID' });

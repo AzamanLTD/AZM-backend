@@ -259,6 +259,31 @@ run('kitchen routing, hold and pass (real PostgreSQL)', () => {
         expect(await statesOf(tabId)).toEqual({ Suya: 'SENT' });
     });
 
+    test('CONFIRM: a dish staff add and send with one tap is in the kitchen at once, in their name; on hold it queues', async () => {
+        const r = await seedRestaurant();
+        const tabId = await customerTab(r);
+        asUser(r.cashier);
+        expect((await api.staffAdd(tabId, { productId: r.jollof.id, quantity: 1, send: true })).status).toBe(200);
+        const [sent] = await ticketsOf(tabId);
+        expect(sent).toMatchObject({ status: 'NEW', confirmedById: r.cashier.id });
+        expect(sent.confirmedAt).toBeInstanceOf(Date);
+        expect(sent.items[0].status).toBe('NEW');
+        expect(await statesOf(tabId)).toEqual({ Jollof: 'SENT' });
+
+        // Only the yes itself counts, and a guest cannot send their own.
+        asUser(r.cashier);
+        await api.staffAdd(tabId, { productId: r.jollof.id, quantity: 1, send: 'false' });
+        asUser(r.customer);
+        await api.customerAdd(tabId, { productId: r.suya.id, quantity: 1, send: true });
+        expect((await ticketsOf(tabId)).slice(1).map((t) => t.status)).toEqual(['PENDING', 'PENDING']);
+
+        asUser(r.owner);
+        expect((await api.hold({ on: true })).status).toBe(200);
+        asUser(r.cashier);
+        await api.staffAdd(tabId, { productId: r.suya.id, quantity: 1, send: true });
+        expect((await ticketsOf(tabId)).at(-1)).toMatchObject({ status: 'HELD', confirmedById: r.cashier.id });
+    });
+
     test('"send to the kitchen" from the counter replaces the waiting tickets; confirm-tab confirms them all', async () => {
         const r = await seedRestaurant();
         const tabId = await customerTab(r);

@@ -48,10 +48,10 @@ const emitToCustomer = (io, tab, event, payload) => {
 
 // Inside the add transaction: the line's kitchen ticket. After commit: tell
 // the kitchen and everyone watching the tab.
-const withKitchenTicket = async (tx, tab, item) => ({
+const withKitchenTicket = async (tx, tab, item, confirmedBy = null) => ({
     tab,
     item,
-    ticketId: await kitchenRouting.ticketForTabLine(tx, { tab, item }),
+    ticketId: await kitchenRouting.ticketForTabLine(tx, { tab, item, ...(confirmedBy !== null ? { confirmedBy } : {}) }),
 });
 const announceNewLine = async (prisma, { tab, item, ticketId }) => {
     live.emitTab({ id: tab.id, tableId: tab.tableId }, live.EVENTS.DINE_IN_ITEM_ADDED, { tabId: tab.id, item });
@@ -155,7 +155,7 @@ function ghsLineData(unitPesewas, quantity) {
     };
 }
 
-const addItem = async (prisma, { tabId, businessProfileId, productId, name, price, priceGhs, selection, note, quantity, addedBy, io }) => {
+const addItem = async (prisma, { tabId, businessProfileId, productId, name, price, priceGhs, selection, note, quantity, addedBy, send = false, io }) => {
     const words = noteOf(note);
     const added = await prisma.$transaction(async (tx) => {
         const tab = await lockOpenTab(tx, tabId);
@@ -194,7 +194,7 @@ const addItem = async (prisma, { tabId, businessProfileId, productId, name, pric
             },
         });
         emitToCustomer(io, tab, 'dine_in_item_added', { tabId, item });
-        return withKitchenTicket(tx, tab, item);
+        return withKitchenTicket(tx, tab, item, send && Number.isInteger(addedBy) ? addedBy : null);
     });
     return announceNewLine(prisma, added);
 };

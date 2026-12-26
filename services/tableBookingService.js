@@ -323,7 +323,12 @@ async function book(prisma, { businessProfileId, bizId, startsAt, partySize, not
     return view;
 }
 
-const whenText = (startsAt) => new Date(startsAt).toISOString().slice(0, 16).replace('T', ' ');
+/** "Mon 28 Dec, 12:00": Ghana's clock is UTC. */
+const whenText = (startsAt) => {
+    const at = new Date(startsAt);
+    const part = (options) => at.toLocaleDateString('en-GB', { timeZone: 'UTC', ...options });
+    return `${part({ weekday: 'short' })} ${part({ day: 'numeric', month: 'short' })}, ${at.toISOString().slice(11, 16)}`;
+};
 // Who runs the bookings, besides the owner.
 const BOOKING_RIGHTS = Object.freeze(['reservations.manage', 'restaurant.tables.manage']);
 const tellRestaurant = (app, booking, title, body) => tellBusiness(app, {

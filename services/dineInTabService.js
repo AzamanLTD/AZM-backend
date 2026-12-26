@@ -87,6 +87,7 @@ exports.addItem = async (prisma, opts) => addItemAtomically(prisma, {
     selection: opts.selection,
     note: opts.note ?? opts.notes,
     addedBy: opts.addedBy ?? opts.userId,
+    send: opts.send === true,
     io: opts.io,
 });
 
