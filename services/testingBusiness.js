@@ -15,8 +15,9 @@
 //   • Moves no real money: middleware/testingBusinessMoney refuses every
 //     request that would charge, pay out or settle.
 //   • May ring up cash sales while the till is closed to everybody else
-//     (services/businessOS/posOrderService). They are records marked as tests, and a
-//     business that has any stays a testing one.
+//     (services/businessOS/posOrderService), and run a room bill while those are
+//     off (services/stayFolioService). What it writes down as paid is a record
+//     marked as a test, and a business that has any stays a testing one.
 //   • Left out of platform totals (REAL_BUSINESS, below).
 //   • An admin holding business.manage may act in it as its owner would; any
 //     other business is look-only (middleware/requirePermission
@@ -98,6 +99,15 @@ const MARK_SELECT = Object.freeze({
 // returned before the business can stop moving money.
 const OPEN_ESCROW = ['FUNDED', 'IN_PROGRESS', 'PENDING_SETTLEMENT', 'DISPUTED', 'ADMIN_REVIEW'];
 
+/** Anything written down as paid while the business was a testing one. */
+async function hasTestSales(tx, businessProfileId) {
+    const marked = { path: ['testing'], equals: true };
+    const where = { businessProfileId, metadata: marked };
+    return Boolean(await tx.businessLedgerEntry.findFirst({ where, select: { id: true } })
+        || await tx.transitBooking.findFirst({ where, select: { id: true } })
+        || await tx.outsidePayment.findFirst({ where: { business: businessProfileId, test: true }, select: { id: true } }));
+}
+
 /**
  * Set or clear the mark, with its audit row in the same transaction: if the
  * audit row cannot be written, nothing changes. Marking also takes the
@@ -123,8 +133,8 @@ async function setTestingMark(prisma, { bizId, testing, actor, ipAddress = null 
             if (held > 0) {
                 throw new TestingBusinessError('Customers\' money is still held for this business. Settle or return it before marking it as testing.', 409, 'BUSINESS_HOLDS_MONEY');
             }
-        } else if (await tx.businessLedgerEntry.findFirst({ where: { businessProfileId: before.id, metadata: { path: ['testing'], equals: true } }, select: { id: true } })) {
-            // Its till sales were tests. Without the mark they would read as real takings.
+        } else if (await hasTestSales(tx, before.id)) {
+            // Its sales were tests. Without the mark they would read as real takings.
             throw new TestingBusinessError('This business has test sales in its books, so it stays a testing business. Register the real one on its own.', 409, 'BUSINESS_HAS_TEST_SALES');
         }
 

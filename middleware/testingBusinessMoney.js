@@ -14,8 +14,10 @@
 //   • the business side: the business the caller acts for, resolved exactly
 //     as the route itself resolves it (resolveBusinessContext).
 //
-// Ordering, booking and chatting carry no payment and pass, and so does a cash sale
-// rung up at the till, which is a record and nothing more. Anything that is
+// Ordering, booking and chatting carry no payment and pass, and so does what the
+// staff write down: cash at the till, for a table, for a room or at the coach
+// counter, and a fare paid to the operator. These are records of a test
+// (services/testingBusiness) and move nothing (CASH_RECORDS). Anything that is
 // not a testing business passes untouched. Without a valid sign-in nothing is
 // read: the route itself refuses. When the business cannot be read the request
 // is refused: it would move money.
@@ -60,7 +62,14 @@ const paysFromWallet = (req) => req.body != null && req.body.payWith != null;
 const notADirectCediOrder = (req) => !req.body || req.body.currency !== 'GHS' || (req.body.paymentMode ?? 'DIRECT') !== 'DIRECT';
 // Cash at a testing till is only written down, and marked as a test (posOrderService).
 const notCash = (req) => String((req.body && req.body.paymentMethod) || 'CASH').toUpperCase() !== 'CASH';
-const recordsPayment = (req) => !req.body || req.body.paid !== false;
+
+/** What staff only write down. Open here on purpose; everything else that touches money is refused below. */
+const CASH_RECORDS = Object.freeze([
+    '/business-os/pos/cash-close-tab', '/business-os/hotel/stays/:reservationId/settle-cash',
+    '/business-os/transit/counter/sales', '/business-os/transit/reservations/:id/confirm',
+    // Gives back what is held, and a testing business holds nothing.
+    '/business-os/transit/trips/:id/cancel',
+]);
 
 /** [method, path, whose business, only when]. Paths are under /api. */
 const REFUSED = Object.freeze([
@@ -87,14 +96,11 @@ const REFUSED = Object.freeze([
     ['post', '/admin/shop-accounts/:id/:revision/approve', OF_STORE],
     // The business side: taking, returning, paying out and settling.
     ...[
-        '/pos/cash-sale', '/pos/cash-close-tab',
-        '/hotel/stays/:reservationId/settle-cash',
-        '/transit/counter/sales', '/transit/counter/wallet-holds', '/transit/trips/:id/settle', '/transit/trips/:id/cancel',
+        '/pos/cash-sale', '/transit/counter/wallet-holds', '/transit/trips/:id/settle',
         '/payroll/disburse', '/ewa/withdraw', '/employees/my-ewa-request',
         '/orders/:id/refund', '/finance/payout',
     ].map((path) => ['post', `/business-os${path}`, OF_ACTOR]),
     ['post', '/business-os/pos/order', OF_ACTOR, notCash],
-    ['post', '/business-os/transit/reservations/:id/confirm', OF_ACTOR, recordsPayment],
 ]);
 
 const pass = (req, res, next) => next();
@@ -129,4 +135,4 @@ function testingBusinessMoney({ limitersOf = () => [pass] } = {}) {
     return router;
 }
 
-module.exports = { testingBusinessMoney, REFUSED };
+module.exports = { testingBusinessMoney, REFUSED, CASH_RECORDS };

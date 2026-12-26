@@ -115,33 +115,41 @@ describeDb('testing businesses (real PostgreSQL)', () => {
         expect({ EAT: row.products.length, SHOP: row.products.length, FUEL: row.products.length, STAY: row.hotelRooms.length, RIDE: row.transitTrips.length }[vertical]).toBeGreaterThan(0);
     });
 
-    test('all five belong to one house account, not to the admin, and nobody can sign in to it', async () => {
-        const { HOUSE_ACCOUNT } = require('../services/testingBusinessStarter');
-        const owners = await prisma.businessProfile.findMany({ where: { id: { in: VERTICALS.map((v) => made[v].body.business.id) } }, select: { userId: true }, distinct: ['userId'] });
-        expect(owners).toHaveLength(1);
-        const house = await prisma.user.findUnique({ where: { id: owners[0].userId } });
-        expect(house).toMatchObject({ username: HOUSE_ACCOUNT.username, role: 'USER', phoneNumber: null });
+    // The live database allows one business for each account (a unique index on
+    // BusinessProfile.userId), so five on one account could never be made there.
+    test('each belongs to a house account of its own, not to the admin, and nobody can sign in to one', async () => {
         const bcrypt = require('bcryptjs');
-        for (const guess of [HOUSE_ACCOUNT.password, '', 'password']) expect(await bcrypt.compare(guess, house.password)).toBe(false);
+        const owners = new Set();
+        for (const vertical of VERTICALS) {
+            const { userId } = await prisma.businessProfile.findUnique({ where: { id: made[vertical].body.business.id }, select: { userId: true } });
+            expect(await prisma.businessProfile.count({ where: { userId } })).toBe(1);
+            const house = await prisma.user.findUnique({ where: { id: userId } });
+            expect(house).toMatchObject({ role: 'USER', phoneNumber: null });
+            expect(house.username).toMatch(new RegExp(`^azaman\\.testing\\.${vertical.toLowerCase()}\\d*$`));
+            for (const guess of [house.password, '', 'password']) expect(await bcrypt.compare(guess, house.password)).toBe(false);
+            owners.add(userId);
+        }
+        expect(owners.size).toBe(5);
         // The answer never carries the account.
         expect(JSON.stringify(made.EAT.body)).not.toContain('azaman.invalid');
     });
 
     test('a changed house account is never given a business', async () => {
-        const { HOUSE_ACCOUNT, createTestingBusiness } = require('../services/testingBusinessStarter');
-        await prisma.user.update({ where: { username: HOUSE_ACCOUNT.username }, data: { password: '$2a$04$somebodyelse' } });
+        const { houseAccount, createTestingBusiness } = require('../services/testingBusinessStarter');
+        const { userId } = await prisma.businessProfile.findUnique({ where: { id: made.FUEL.body.business.id }, select: { userId: true } });
+        await prisma.user.update({ where: { id: userId }, data: { password: '$2a$04$somebodyelse' } });
         await prisma.businessProfile.update({ where: { id: made.FUEL.body.business.id }, data: { isSuspended: true } });
         try {
             await expect(createTestingBusiness(prisma, { body: { vertical: 'FUEL' }, actor: who.admin })).rejects.toMatchObject({ code: 'TESTING_ACCOUNT_CHANGED', status: 409 });
         } finally {
-            await prisma.user.update({ where: { username: HOUSE_ACCOUNT.username }, data: { password: HOUSE_ACCOUNT.password } });
+            await prisma.user.update({ where: { id: userId }, data: { password: houseAccount('FUEL').password } });
             await prisma.businessProfile.update({ where: { id: made.FUEL.body.business.id }, data: { isSuspended: false } });
         }
     });
 
     test('the admin who made them can order and book as a customer, without paying', async () => {
         const shop = made.SHOP.body.business;
-        const product = await prisma.businessProduct.findFirst({ where: { businessProfileId: shop.id } });
+        const product = await prisma.businessProduct.findFirst({ where: { businessProfileId: shop.id, name: 'Test mug' } });
         const order = await as(who.admin, 'post', `/api/storefront/${shop.id}/checkout`, { body: { currency: 'GHS', paymentMode: 'DIRECT', items: [{ productId: product.id, quantity: 1 }] } });
         expect([order.status, order.body.message, order.body.code]).toEqual([201, undefined, undefined]);
         const paid = await as(who.admin, 'post', `/api/storefront/${shop.id}/checkout`, { body: { currency: 'GHS', paymentMode: 'ESCROW', items: [{ productId: product.id, quantity: 1 }] } });
@@ -210,7 +218,7 @@ describeDb('testing businesses (real PostgreSQL)', () => {
         const { search } = require('../services/transitSearchService');
         const day = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10);
         const { departures } = await search(prisma, { from: 'Accra', to: 'Kumasi', date: day, businessProfileId: made.RIDE.body.business.id });
-        expect(departures).toHaveLength(2);
+        expect(departures).toHaveLength(4);
         expect(departures[0]).toMatchObject({ operator: { isTesting: true }, bookable: true, fare: { currency: 'GHS' } });
     });
 

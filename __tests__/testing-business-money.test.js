@@ -8,7 +8,7 @@ jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), err
 const express = require('express');
 const request = require('supertest');
 const jwt = require('jsonwebtoken');
-const { testingBusinessMoney, REFUSED } = require('../middleware/testingBusinessMoney');
+const { testingBusinessMoney, REFUSED, CASH_RECORDS } = require('../middleware/testingBusinessMoney');
 const { STOPPED_POSTS } = require('../middleware/phaseOnePayments');
 const registry = require('../src/routes/index');
 
@@ -57,6 +57,7 @@ describe('a testing business', () => {
             ['/storefront/x1/checkout', { currency: 'GHS', paymentMode: 'DIRECT' }], ['/storefront/x1/order', { currency: 'GHS' }],
             ['/marketplace/business/x1/reservations', {}], ['/marketplace/transit/trips/x1/book', {}],
             ['/business-os/transit/reservations/x1/confirm', { paid: false }],
+            ...CASH_RECORDS.map((path) => [path.replace(/:\w+/g, 'x1'), { paid: true }]),
             // Cash at the till is a record, marked as a test, and moves nothing.
             ['/business-os/pos/order', { paymentMethod: 'CASH' }], ['/business-os/pos/order', {}],
         ];
@@ -87,6 +88,8 @@ test('every business payment the server knows of is on the list', () => {
     // Handing an order over releases money only when some is held for it, and
     // a testing business never holds any.
     const HANDOVER = ['/business-os/shop/orders/handover', '/business-os/shop/orders/:orderId/handover'];
+    // Cash the staff write down: a record marked as a test (testing-journeys.pg.test.js).
+    const open = [...HANDOVER, ...CASH_RECORDS];
     const known = [
         ...STOPPED_POSTS.filter((path) => !PERSONAL.test(path)),
         ...registry.BUSINESS_OS_MONEY_ROUTES.map(([, path]) => `/business-os${path}`),
@@ -95,5 +98,5 @@ test('every business payment the server knows of is on the list', () => {
         ...registry.SHARED_BILL_MONEY_ROUTES.map(([, path]) => `/shared-bills${path}`),
     ];
     expect(known.length).toBeGreaterThan(20);
-    expect(known.filter((path) => !covered.has(path) && !HANDOVER.includes(path))).toEqual([]);
+    expect(known.filter((path) => !covered.has(path) && !open.includes(path))).toEqual([]);
 });

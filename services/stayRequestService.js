@@ -357,7 +357,7 @@ async function assertCanCharge(client, reservation) {
     if (reservation.status !== 'CHECKED_IN') {
         throw fail(409, 'STAY_NOT_CHECKED_IN', 'This can be added once you have checked in.');
     }
-    if (!(await folio.isEnabled(client))) {
+    if (!(await folio.isEnabled(client, reservation.businessProfileId))) {
         throw fail(403, 'STAY_FOLIO_DISABLED', 'The hotel cannot charge this in the app yet. Ask the front desk.');
     }
 }
@@ -476,7 +476,7 @@ async function stayExtras(prisma, { reservationId, userId }) {
     const { reservation, room, role, business } = await guestStay(prisma, { reservationId, userId });
     const offers = reservation.dayStay ? {} : hotelExtras(business);
     const meta = _obj(reservation.metadata);
-    const charging = await folio.isEnabled(prisma);
+    const charging = await folio.isEnabled(prisma, reservation.businessProfileId);
     const host = role === 'HOST';
     const late = offers.lateCheckout;
     const early = offers.earlyCheckIn;
@@ -561,7 +561,7 @@ async function takeLateCheckout(prisma, { reservationId, userId, priceGhs, io = 
 async function askEarlyCheckIn(prisma, { reservationId, userId, priceGhs, io = null }) {
     const seen = typeof priceGhs === 'string' && GHS.test(priceGhs.trim()) ? money(priceGhs.trim()) : null;
     if (!seen) throw fail(400, 'PRICE_REQUIRED', 'Send the price you were shown (priceGhs), as a string.');
-    if (!(await folio.isEnabled(prisma))) {
+    if (!(await folio.isEnabledForStay(prisma, reservationId))) {
         throw fail(403, 'STAY_FOLIO_DISABLED', 'The hotel cannot charge this in the app yet. Ask the front desk.');
     }
     const done = await prisma.$transaction(async (tx) => {

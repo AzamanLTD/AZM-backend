@@ -39,6 +39,7 @@ const saleTax = require('./saleTax');
 const sharedBills = require('../sharedBillService');
 const { refuseSecondPayment } = require('../outsidePayments/record');
 const { tableLeft } = require('../tableState');
+const { isTestingBusiness } = require('../testingBusiness');
 
 const SERIALIZABLE_RETRY_LIMIT = 3;
 const SERIALIZABLE_BACKOFF_MS = 10;
@@ -336,6 +337,8 @@ class DineInCashCloseService {
                         });
                     }
 
+                    // Written down in one of Azaman's testing businesses: a test, and marked as one.
+                    const testing = typeof tx.businessProfile?.findUnique === 'function' && await isTestingBusiness(tx, businessProfileId);
                     // The financial record commits WITH the closure or not at all.
                     await tx.businessLedgerEntry.create({
                         data: {
@@ -361,6 +364,7 @@ class DineInCashCloseService {
                                 taxLines: saleTax.appliedLinesForLedger(taxResult.lines),
                                 ...(taxResult.lines.some((l) => !l.applied) ? { taxLinesNotApplied: saleTax.notAppliedLinesForLedger(taxResult.lines) } : {}),
                                 paymentMethod: 'CASH',
+                                ...(testing ? { testing: true } : {}),
                                 ...(cash != null ? { cashReceived: cash.toFixed(8), cashChange: changeDec.toFixed(8) } : {}),
                                 ...(fingerprint ? { dineInCashCloseFingerprint: fingerprint } : {}),
                             },

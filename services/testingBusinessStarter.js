@@ -7,10 +7,11 @@
 // in the same transaction that names the admin who made it. It then gets a
 // little starter content so every page of its vertical has something to show.
 //
-// All of them belong to one house account (HOUSE_ACCOUNT), not to the admin.
+// Each belongs to a house account of its own (houseAccount), not to the admin:
+// one account owns one business, and the database holds to that.
 // An owner cannot order from, book with or write to their own business, so an
 // admin who owned them could not try them as a customer. Nobody can sign in to
-// the house account: its password is not a hash, so no password matches it, and
+// a house account: its password is not a hash, so no password matches it, and
 // its address cannot receive mail. An admin works in the businesses through the
 // business portal (middleware/requirePermission authorizeAdminImpersonation).
 //
@@ -31,9 +32,9 @@ const { audit } = require('../utils/audit');
 const { isCategoryAvailable, unavailableMessage } = require('./businessCategoryAvailability');
 const { rememberPicture } = require('./pictureInfo');
 const { TestingBusinessError } = require('./testingBusiness');
+const { findOwnedBusiness } = require('./ownedBusiness');
+const { ROUTE, TRIP_DAYS, FARE_GHS, needsOf } = require('./testingBusinessUpkeep');
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-const TRIP_DAYS = 14;
 
 const VERTICALS = Object.freeze({
     EAT: Object.freeze({ category: 'FOOD_BEVERAGE', name: 'Azaman Eats' }),
@@ -43,12 +44,16 @@ const VERTICALS = Object.freeze({
     FUEL: Object.freeze({ category: 'FUEL', name: 'Azaman Fuel' }),
 });
 
-const HOUSE_ACCOUNT = Object.freeze({
-    username: 'azaman.testing',
-    email: 'testing-businesses@azaman.invalid',
-    displayName: 'Azaman testing',
-    password: '!no-sign-in:azaman-testing-businesses',
-});
+/** The account a testing business belongs to. `turn` counts up when an earlier one still has a business that was taken down. */
+const houseAccount = (vertical, turn = 1) => {
+    const name = `${vertical.toLowerCase()}${turn > 1 ? turn : ''}`;
+    return {
+        username: `azaman.testing.${name}`,
+        email: `testing-businesses-${name}@azaman.invalid`,
+        displayName: `${VERTICALS[vertical].name} testing`,
+        password: '!no-sign-in:azaman-testing-businesses',
+    };
+};
 
 const ABOUT = 'A testing business run by Azaman to try the app. Nothing here is for sale and no money is taken.';
 const ITEM_NOTE = 'A test item. Nothing is prepared, sold or delivered.';
@@ -108,6 +113,13 @@ const MENUS = Object.freeze({
             { name: 'Test lamp', priceGhs: '150.00', picture: 'lamp', subcategory: 'HOME_FURNITURE' },
             { name: 'Test candle', priceGhs: '25.00', picture: 'candle', subcategory: 'HOME_FURNITURE' },
             { name: 'Test headphones', priceGhs: '220.00', picture: 'headphones', subcategory: 'ELECTRONICS' },
+        ] },
+    ],
+    STAY: [
+        { section: 'Test room service', station: 'HOT', items: [
+            { name: 'Test breakfast rice', priceGhs: '45.00', preparationMins: 15, picture: 'jollof', category: 'FOOD_BEVERAGE' },
+            { name: 'Test club burger', priceGhs: '60.00', preparationMins: 15, picture: 'burger', category: 'FOOD_BEVERAGE' },
+            { name: 'Test cold sobolo', priceGhs: '15.00', preparationMins: 2, picture: 'sobolo', category: 'FOOD_BEVERAGE' },
         ] },
     ],
     FUEL: [
@@ -174,25 +186,27 @@ function readRequest(body) {
 }
 
 /**
- * The account every testing business belongs to, made the first time one is
- * created. A row with the name that is not the house account (its password
- * would let someone sign in) is never given a business.
+ * The account this testing business belongs to, made with it. A row with the
+ * name that is not the house account (its password would let someone sign in)
+ * is never given a business, and one that has a business is never given another.
  */
-async function houseAccountId(tx) {
+async function houseAccountId(tx, vertical, turn = 1) {
+    const account = houseAccount(vertical, turn);
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('testing-business:house-account'))`;
     const found = await tx.user.findFirst({
-        where: { OR: [{ username: HOUSE_ACCOUNT.username }, { email: HOUSE_ACCOUNT.email }] },
+        where: { OR: [{ username: account.username }, { email: account.email }] },
         select: { id: true, username: true, email: true, password: true, role: true },
     });
     if (found) {
-        const ours = found.username === HOUSE_ACCOUNT.username && found.email === HOUSE_ACCOUNT.email
-            && found.password === HOUSE_ACCOUNT.password && found.role === 'USER';
+        const ours = found.username === account.username && found.email === account.email
+            && found.password === account.password && found.role === 'USER';
         if (!ours) throw new TestingBusinessError('The account that owns the testing businesses was changed, so nothing was made.', 409, 'TESTING_ACCOUNT_CHANGED');
-        return found.id;
+        const has = await findOwnedBusiness(tx, found.id, { select: { id: true } });
+        return has ? houseAccountId(tx, vertical, turn + 1) : found.id;
     }
     const { IdentityService } = require('./identity/identity.service');
     const made = await tx.user.create({
-        data: { ...HOUSE_ACCOUNT, azamanId: await new IdentityService(tx).generateUniqueAzamanId(tx) },
+        data: { ...account, azamanId: await new IdentityService(tx).generateUniqueAzamanId(tx) },
         select: { id: true },
     });
     return made.id;
@@ -214,7 +228,7 @@ async function createProfile(prisma, { vertical, category, businessName, actor, 
 
         const business = await tx.businessProfile.create({
             data: {
-                userId: await houseAccountId(tx),
+                userId: await houseAccountId(tx, vertical),
                 bizId,
                 businessName,
                 category,
@@ -245,9 +259,9 @@ async function createProfile(prisma, { vertical, category, businessName, actor, 
 async function addCatalogue(prisma, business, vertical, priceActor) {
     const { createProduct } = require('./businessProductService');
     let order = 0;
-    for (const { section, items } of MENUS[vertical]) {
+    for (const { section, station = null, items } of MENUS[vertical]) {
         const row = await prisma.catalogSection.create({
-            data: { businessProfileId: business.id, name: section, displayOrder: order++ },
+            data: { businessProfileId: business.id, name: section, displayOrder: order++, ...(station ? { station } : {}) },
             select: { id: true },
         });
         for (const { picture, ...item } of items) {
@@ -257,6 +271,13 @@ async function addCatalogue(prisma, business, vertical, priceActor) {
             await createProduct(prisma, { ...item, imageUrls, description: ITEM_NOTE, businessProfileId: business.id, catalogSectionId: row.id, priceActor });
         }
     }
+}
+
+/** For one made before its kind had a menu: only when it sells nothing yet. */
+async function addMenuOnce(prisma, business, vertical) {
+    if (await prisma.businessProduct.count({ where: { businessProfileId: business.id } })) return 0;
+    await addCatalogue(prisma, business, vertical, { type: 'BUSINESS', id: String(business.userId) });
+    return MENUS[vertical].reduce((sum, { items }) => sum + items.length, 0);
 }
 
 async function addRooms(prisma, business, location) {
@@ -273,34 +294,20 @@ async function addRooms(prisma, business, location) {
     });
 }
 
-async function addTrips(prisma, business, now) {
+/** The van and its route. Its trips come with the upkeep, which keeps adding them. */
+async function addVan(prisma, business) {
     const { saveVehicleSeatMap } = require('./transitSeatLayout');
     const vehicle = await prisma.transitVehicle.create({
         data: { businessProfileId: business.id, type: 'VAN', capacity: 16, licensePlate: 'TEST 01', driverName: 'Test driver' },
         select: { id: true },
     });
-    const seats = seatLayout();
-    await saveVehicleSeatMap(prisma, { vehicleId: vehicle.id, ...seats });
-    const route = { routeName: 'Test route', origin: 'Accra (test)', destination: 'Kumasi (test)' };
+    await saveVehicleSeatMap(prisma, { vehicleId: vehicle.id, ...seatLayout() });
     await prisma.transitRouteTemplate.create({
         data: {
-            businessProfileId: business.id, vehicleId: vehicle.id, name: route.routeName, origin: route.origin,
-            destination: route.destination, typicalFareGhs: '120.00', typicalDurationMins: 300, defaultDepartureTimes: ['08:00', '15:00'],
+            businessProfileId: business.id, vehicleId: vehicle.id, name: ROUTE.routeName, origin: ROUTE.origin,
+            destination: ROUTE.destination, typicalFareGhs: FARE_GHS, typicalDurationMins: 90, defaultDepartureTimes: ['08:00', '16:00'],
         },
     });
-    const midnight = Math.floor(now.getTime() / DAY_MS) * DAY_MS;
-    const trips = [];
-    for (let day = 1; day <= TRIP_DAYS; day++) {
-        for (const hour of [8, 15]) {
-            const departureAt = new Date(midnight + day * DAY_MS + hour * 60 * 60 * 1000);
-            trips.push({
-                businessProfileId: business.id, vehicleId: vehicle.id, ...route,
-                departureAt, arrivalAt: new Date(departureAt.getTime() + 5 * 60 * 60 * 1000),
-                fareUsdc: 0, fareGhs: '120.00', availableSeats: seats.layout.length,
-            });
-        }
-    }
-    await prisma.transitTrip.createMany({ data: trips });
 }
 
 async function publishStorefront(prisma, business) {
@@ -351,10 +358,11 @@ async function createTestingBusiness(prisma, { body, actor, ipAddress = null, no
     }
     if (MENUS[vertical]) await step('products', () => addCatalogue(prisma, business, vertical, { type: 'ADMIN', id: String(actor.id) }));
     if (vertical === 'STAY') await step('rooms', () => addRooms(prisma, business, location));
-    if (vertical === 'RIDE') await step('trips', () => addTrips(prisma, business, now));
+    if (vertical === 'RIDE') await step('van', () => addVan(prisma, business));
+    for (const [name, run] of needsOf(prisma, business, now)) await step(name, run);
     await step('storefront', () => publishStorefront(prisma, business));
 
     return { business, starter: { made, missing } };
 }
 
-module.exports = { VERTICALS, PICTURES, PICTURES_AT, TRIP_DAYS, HOUSE_ACCOUNT, listVerticals, createTestingBusiness, readRequest, seatLayout };
+module.exports = { VERTICALS, PICTURES, PICTURES_AT, TRIP_DAYS, houseAccount, addMenuOnce, listVerticals, createTestingBusiness, readRequest, seatLayout };

@@ -297,6 +297,7 @@ const sellForCash = async (prisma, {
 
     const code = _ticketCode();
     const bookingRef = await _genRef(prisma);
+    const testing = await require('./testingBusiness').isTestingBusiness(prisma, trip.businessProfileId).catch(() => false);
     let out;
     try {
         out = await prisma.$transaction(async (tx) => {
@@ -348,6 +349,7 @@ const sellForCash = async (prisma, {
                         paidBy: PAID_BY.CASH,
                         soldBy: sellerUserId,
                         soldAt: at.toISOString(),
+                        ...(testing ? { testing: true } : {}),
                         buyer: { name, phone },
                         ticket: { code },
                     },

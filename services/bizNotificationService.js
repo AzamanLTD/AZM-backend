@@ -9,11 +9,17 @@ const { cediTextFor, partsOf } = require('./merchantCediText');
 let _socketIo = null;
 const setSocketIO = (io) => { _socketIo = io || null; };
 
+// Every kind the database knows (enum BizNotifType). A kind left out here is
+// a notice nobody at the business ever sees: business-notice-kinds.test.js.
 const VALID_TYPES = new Set([
     'NEW_ORDER', 'ORDER_FUNDED', 'ORDER_SATISFIED', 'ORDER_DISPUTED',
     'ORDER_SETTLED', 'ORDER_CANCELLED', 'ORDER_REFUNDED', 'KYB_STATUS_CHANGED',
-    'DINE_IN_TAB_OPENED', 'DINE_IN_TAB_FINALIZED', 'DINE_IN_TAB_PAID',
-    'DINE_IN_BILL_REQUESTED', 'TRANSIT_BOOKING_NEW', 'PAYMENT_TO_CHECK', 'BUSINESS_UPDATE',
+    'INVOICE_PAID', 'INVOICE_SENT',
+    'RESERVATION_NEW', 'RESERVATION_CONFIRMED', 'RESERVATION_CHECKED_IN', 'RESERVATION_NO_SHOW', 'COUNTER_PROPOSAL',
+    'TRANSIT_BOOKING_NEW', 'TRANSIT_NO_SHOW', 'TRANSIT_REMINDER',
+    'DINE_IN_TAB_OPENED', 'DINE_IN_TAB_FINALIZED', 'DINE_IN_TAB_PAID', 'DINE_IN_BILL_REQUESTED',
+    'FOLLOWED_BUSINESS', 'AD_POST_CREATED', 'PENALTY_CHARGED', 'PENALTY_REFUNDED', 'TRUST_LEVEL_CHANGED',
+    'PAYMENT_TO_CHECK', 'BUSINESS_UPDATE',
 ]);
 
 const DINE_IN_TYPES = new Set([
