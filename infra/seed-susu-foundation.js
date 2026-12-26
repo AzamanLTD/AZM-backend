@@ -3,7 +3,7 @@
  * Idempotent seed for the private-susu-ecosystem feature foundation.
  *
  * Inserts (if missing):
- *   1. The `azaman-treasury` User row (role=ADMIN, kycStatus=VERIFIED) —
+ *   1. The `azaman-treasury` User row (an ordinary account nobody signs in to, kycStatus=VERIFIED) —
  *      this row's `availableBalance` is the canonical Admin_Dispute_Escrow
  *      wallet referenced by Req 10.8 and Req 11.3.
  *   2. The v1.0 LiabilityContractVersion seeded from
@@ -30,6 +30,18 @@ const { PrismaClient } = require('@prisma/client');
 // This runs early in the release, before the steps that add new columns. A read
 // or a create without `select` asks for every column the new schema knows, so a
 // release that adds one to these tables would stop here.
+/** The common pot of Susu is an account nobody signs in to. It runs nothing, so it is no administrator, and nobody finds it. */
+const TREASURY = Object.freeze({ role: 'USER', discoverable: false });
+
+/** An older release made the account an administrator. Returns how many rows were put right (0 or 1). */
+async function settleTreasuryAccount(prisma) {
+  const { count } = await prisma.user.updateMany({
+    where: { username: 'azaman-treasury', OR: [{ role: { not: TREASURY.role } }, { discoverable: true }] },
+    data: TREASURY,
+  });
+  return count;
+}
+
 async function ensureTreasuryWallet(prisma) {
   const existing = await prisma.user.findUnique({
     where: { username: 'azaman-treasury' },
@@ -48,7 +60,7 @@ async function ensureTreasuryWallet(prisma) {
       username: 'azaman-treasury',
       email: 'treasury@azaman.internal',
       password: SENTINEL,
-      role: 'ADMIN',
+      ...TREASURY,
       kycStatus: 'VERIFIED',
       proofOfResidencyStatus: 'VERIFIED',
       proofOfResidencyVerifiedAt: new Date(),
@@ -114,7 +126,7 @@ async function seedSusuFoundation(client) {
   }
 }
 
-module.exports = { seedSusuFoundation };
+module.exports = { seedSusuFoundation, ensureTreasuryWallet, settleTreasuryAccount };
 
 // CLI entrypoint: `node infra/seed-susu-foundation.js`
 if (require.main === module) {
