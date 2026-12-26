@@ -32,6 +32,7 @@ const summary = (message, sender = message.sender) => ({
     createdAt: message.createdAt,
     senderId: message.senderId ?? null,
     senderUsername: sender?.username ?? null,
+    senderDisplayName: sender?.displayName ?? null,
 });
 
 /** The newest message of one group, or null when nobody has written in it. */
@@ -41,7 +42,7 @@ async function latestOf(prisma, groupId, now) {
         orderBy: { createdAt: 'desc' },
         select: {
             id: true, type: true, content: true, createdAt: true, senderId: true,
-            sender: { select: { username: true } },
+            sender: { select: { username: true, displayName: true } },
         },
     });
 }

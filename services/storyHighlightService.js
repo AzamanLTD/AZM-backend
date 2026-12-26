@@ -87,7 +87,7 @@ const removeItemFromHighlight = async (prisma, { highlightId, itemId, userId }) 
 const listCloseFriends = async (prisma, { userId }) => {
   const entries = await prisma.storyCloseFriend.findMany({
     where: { userId },
-    include: { friend: { select: { id: true, username: true, profilePictureUrl: true } } },
+    include: { friend: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
     orderBy: { addedAt: 'desc' },
   });
   return entries.map(e => e.friend);
@@ -137,12 +137,12 @@ const getStoryAnalytics = async (prisma, { storyId, userId }) => {
 
   const viewers = await prisma.storyView.findMany({
     where: { storyId },
-    include: { viewer: { select: { id: true, username: true, profilePictureUrl: true } } },
+    include: { viewer: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
     orderBy: { viewedAt: 'desc' },
     take: 50,
   });
 
-  return { ...analytics, viewers: viewers.map(v => ({ id: v.viewer.id, username: v.viewer.username, avatar: v.viewer.profilePictureUrl, viewedAt: v.viewedAt })) };
+  return { ...analytics, viewers: viewers.map(v => ({ id: v.viewer.id, username: v.viewer.username, displayName: v.viewer.displayName, avatar: v.viewer.profilePictureUrl, viewedAt: v.viewedAt })) };
 };
 
 const getBusinessStoryAnalytics = async (prisma, { businessProfileId, userId, dateFrom, dateTo }) => {

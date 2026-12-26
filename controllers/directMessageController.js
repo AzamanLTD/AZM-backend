@@ -19,6 +19,7 @@ const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../serv
 const { WITH_SENDER, friendMessagePayload, deliverFriendMessage } = require('../services/chat/friendMessageDelivery');
 const { withStoryPictures } = require('../services/chat/storyReplies');
 const { previewFor } = require('../services/messagePreview');
+const { editRefusal, friendRooms } = require('../services/chat/messageActs');
 const { personName } = require('../services/names/personName');
 
 // Phase UI-3 helper: render a one-line preview body for FCM pushes when the
@@ -477,6 +478,7 @@ exports.editMessage = async (req, res) => {
         // 15 minute limit
         const age = Date.now() - new Date(msg.createdAt).getTime();
         if (age > 15 * 60 * 1000) return res.status(400).json({ error: 'Time limit exceeded' });
+        if (editRefusal(msg, msg.messageType, newContent.trim())) return res.status(409).json({ error: 'This message cannot be edited.' });
         // An edit puts new words in front of the other person.
         if (await userBlocks.isBlockedBetween(prisma, userId, msg.receiverId)) return userBlocks.refuse(res);
 
@@ -487,7 +489,7 @@ exports.editMessage = async (req, res) => {
             data: { content: newContent.trim(), editedAt: new Date(), editedContent: msg.content }
         });
         try {
-            req.app.get('socketio')?.to('friend_chat_' + msg.friendshipId).emit('message_edited', {
+            req.app.get('socketio')?.to(friendRooms(msg)).emit('message_edited', {
                 messageId: id, newContent: updated.content, editedAt: updated.editedAt, context: 'friend'
             });
         } catch (error) {
@@ -516,6 +518,13 @@ exports.deleteMessage = async (req, res) => {
             where: { id },
             data: { deletedAt: new Date() }
         });
+        try {
+            req.app.get('socketio')?.to(friendRooms(msg)).emit('message_deleted', {
+                messageId: id, deletedAt: updated.deletedAt, context: 'friend'
+            });
+        } catch (error) {
+            logger.warn({ err: error }, 'Could not announce message delete');
+        }
         const [message] = await privacy.withReadMarks(prisma, userId, msg.receiverId, [{ ...updated, isStarred }]);
         res.json({ success: true, message: visibleMessage(message) });
     } catch (error) { res.status(500).json({ error: 'Server error' }); }

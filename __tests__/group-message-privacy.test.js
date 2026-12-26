@@ -45,7 +45,10 @@ beforeEach(() => {
         return members[userId] ? { userId, role: members[userId], removedAt: null } : null;
     };
     db = schemaCheckedPrisma({
-        groupMember: { findUnique: seat, findFirst: seat },
+        groupMember: {
+            findUnique: seat, findFirst: seat,
+            findMany: async () => Object.keys(members).map((id) => ({ userId: Number(id) })),
+        },
         groupMessage: {
             findMany: async (args) => {
                 reads.push(args);
@@ -100,9 +103,11 @@ describe('acting on a group message', () => {
             on: (name, fn) => { handlers[name] = fn; }, emit: (name, payload) => told.push([name, payload]),
         };
         const announced = [];
-        new ChatSocketService({ to: () => ({ emit: (name) => announced.push(name) }) }, db).registerHandlers(socket);
-        await handlers[event]({ context: 'group', contextId: G, ...data });
-        return { told, announced };
+        const rooms = [];
+        new ChatSocketService({ to: (to) => { rooms.push(to); return { emit: (name) => announced.push(name) }; } }, db).registerHandlers(socket);
+        let answer;
+        await handlers[event]({ context: 'group', contextId: G, ...data }, (reply) => { answer = reply; });
+        return { told, announced, answer, rooms };
     };
 
     test('someone who is no longer in the group cannot edit or delete what they wrote', async () => {
@@ -125,5 +130,32 @@ describe('acting on a group message', () => {
         expect((await act(AMA, 'edit_message', { messageId: 'deleted', newContent: 'back' })).announced).toEqual([]);
         expect((await act(KOJO, 'react_to_message', { messageId: 'deleted', emoji: '👍' })).announced).toEqual([]);
         expect((await act(KOJO, 'react_to_message', { messageId: 'plain', emoji: '👍' })).announced).toEqual(['reaction_updated']);
+    });
+
+    test('every act is answered, so a refusal is never mistaken for a change', async () => {
+        const answer = async (...args) => (await act(...args)).answer;
+        expect(await answer(KOJO, 'delete_message', { messageId: 'plain' })).toEqual({ ok: false, reason: 'not_allowed' });
+        expect(await answer(KOJO, 'edit_message', { messageId: 'plain', newContent: 'mine now' })).toEqual({ ok: false, reason: 'gone' });
+        expect(await answer(AMA, 'react_to_message', { messageId: 'deleted', emoji: '👍' })).toEqual({ ok: false, reason: 'gone' });
+        expect(await answer(AMA, 'react_to_message', { messageId: 'plain', emoji: 'x' })).toEqual({ ok: false, reason: 'invalid' });
+        rows.find((m) => m.id === 'plain').createdAt = new Date(Date.now() - 16 * 60 * 1000);
+        expect(await answer(AMA, 'edit_message', { messageId: 'plain', newContent: 'late' })).toEqual({ ok: false, reason: 'too_old' });
+        expect(await answer(AMA, 'delete_message', { messageId: 'plain' })).toEqual({ ok: true });
+        // Asked twice, as after a lost answer: it is deleted, and says so.
+        expect(await answer(AMA, 'delete_message', { messageId: 'plain' })).toEqual({ ok: true });
+        rows = null; // the read itself fails
+        expect(await answer(AMA, 'delete_message', { messageId: 'edited' })).toEqual({ ok: false, reason: 'failed' });
+    });
+
+    test('a card the server wrote is not rewritten by an edit', async () => {
+        rows.push(row('card', { type: 'SUSU_EVENT' }));
+        const { answer, told } = await act(AMA, 'edit_message', { messageId: 'card', newContent: 'GHS 9,000 sent' });
+        expect(answer).toEqual({ ok: false, reason: 'not_allowed' });
+        expect(told).toEqual([['edit_error', { reason: 'not_allowed', messageId: 'card' }]]);
+        expect(rows.find((m) => m.id === 'card').content).toBe('text of card');
+    });
+
+    test('members whose chat is closed hear it too, in one emit', async () => {
+        expect((await act(AMA, 'delete_message', { messageId: 'plain' })).rooms).toEqual([[`group_${G}`, `user_${AMA}`, `user_${KOJO}`]]);
     });
 });
