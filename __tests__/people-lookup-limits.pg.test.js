@@ -71,7 +71,7 @@ run('looking people up (real PostgreSQL)', () => {
         const res = await profile(other.id);
         expect(res.status).toBe(200);
         expect(res.body.profile).toEqual({
-            id: other.id, username: other.username, profilePictureUrl: null, teamBadge: null, tradesCompleted: 0,
+            id: other.id, username: other.username, displayName: null, profilePictureUrl: null, teamBadge: null, tradesCompleted: 0,
             completionRate: expect.anything(), isVerified: false, ...SHORT,
         });
     });

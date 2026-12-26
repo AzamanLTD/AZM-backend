@@ -70,7 +70,7 @@ describe('kitchen display: the order on a ticket', () => {
         const prisma = prismaStub();
         const board = await new RestaurantOpsService(prisma).getKDSBoard('biz');
         const args = prisma.kitchenOrder.findMany.mock.calls[0][0];
-        expect(args.include.businessOrder).toEqual({ select: { id: true, orderRef: true, status: true, customer: { select: { id: true, username: true } } } });
+        expect(args.include.businessOrder).toEqual({ select: { id: true, orderRef: true, status: true, customer: { select: { id: true, username: true, displayName: true } } } });
         expect(board.allOrders[0].businessOrder.customer).toEqual({ id: 40, username: 'ama' });
         assertNoSecrets(board);
     });

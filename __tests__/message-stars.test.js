@@ -76,6 +76,7 @@ function store() {
         message: delegate('Message'),
         groupMember: delegate('GroupMember'),
         friendship: { findUnique: async () => ({ requesterId: AMA, addresseeId: KOJO, status: 'ACCEPTED' }) },
+        groupChat: { findUnique: async () => ({ disappearAfterSeconds: null }) },
         trade: { findUnique: async () => trade },
         conversation: { findUnique: async () => ({ id: 'c', participants, messages: t.Message.map((m) => ({ ...m })) }) },
         messageStar: {
