@@ -4531,9 +4531,24 @@ model BusinessNotification {
   // Owner response to review
   businessResponse   String?         @db.VarChar(1000)
   businessResponseAt DateTime?
+  // Staff who read this one (the owner's mark is isRead)
+  reads              BusinessNoticeRead[]
 
   @@index([businessProfileId, isRead])
   @@index([businessProfileId, createdAt(sort: Desc)])
+}
+
+// A notice one member of staff has read, newer than their noticesReadAt.
+model BusinessNoticeRead {
+  employeeId     String
+  notificationId String
+  createdAt      DateTime @default(now())
+
+  employee     BusinessEmployee     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  notification BusinessNotification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+
+  @@id([employeeId, notificationId])
+  @@index([notificationId])
 }
 
 // =============================================================================
@@ -6863,6 +6878,10 @@ model BusinessEmployee {
   kitchenOrders     KitchenOrder[]          @relation("KitchenChefEmployee")
   driverAssignments DriverAssignment[]
   roleAssignments   EmployeeRoleAssignment[]
+
+  // Notices of the business up to here are read by this person
+  noticesReadAt DateTime             @default(now())
+  noticesRead   BusinessNoticeRead[]
 
   createdAt DateTime @default(now())
 

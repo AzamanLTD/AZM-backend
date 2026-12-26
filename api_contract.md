@@ -712,6 +712,30 @@ Returns `{ unreadCount }`.
 
 ---
 
+## Notices of a business — `/business/notifications`
+
+Read by the owner (all of them) and by active staff who hold
+`notifications.view` (only those of the work they hold a right for: orders with
+`orders.*`, bookings with `reservations.*`, tables with `restaurant.dinein.manage`
+or `restaurant.floor.serve`, and so on; the list is
+`services/businessNoticeReaders.js`). `403` when none of them is theirs. Notices
+about the business itself (papers, penalties, trust) stay with the owner.
+"Read" belongs to the person: a member of staff reading one leaves it unread for
+the owner and for everybody else.
+
+### `GET /business/notifications?limit=&cursor=&unreadOnly=` (auth)
+`{ notifications, hasMore, nextCursor, unreadCount }`, newest first.
+### `GET /business/notifications/unread-count` (auth)
+`{ count }`.
+### `POST /business/notifications/read/:id` and `POST /business/notifications/read-all` (auth)
+
+A table that asks for its bill (`POST /dine-in/tabs/:tabId/request-bill`) also
+sends `waiter_bill_asked { tabId, tableLabel, text }` and a push of type
+`WAITER_BILL_ASKED` to the waiter of that table; to everybody on duty who may wait
+on it when nobody looks after it yet; and a push to the owner when nobody is on duty.
+
+---
+
 ## Message actions — `/messages`
 
 Search, pins, stars and forwarding for direct, group and trade messages.

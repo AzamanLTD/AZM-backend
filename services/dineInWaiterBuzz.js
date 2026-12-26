@@ -3,13 +3,17 @@
 // The waiter's buzz (2026-12-08). When a dish of a table reaches the pass, the
 // waiter looking after that table (DineInTab.waiterUserId) hears it on their
 // phone: "Table 4: Jollof x2 ready". When a new dish waits for a waiter's
-// confirmation (kitchen routing CONFIRM), that waiter hears it too.
+// confirmation (kitchen routing CONFIRM), that waiter hears it too. So does the
+// waiter of a table that asks for its bill; a table nobody looks after yet is
+// heard by everybody on duty who may wait on it, and with nobody on duty by the
+// owner.
 //
 // Called by kitchenRoutingService.announce() after every committed ticket
 // change, with the tickets it just loaded. Sends:
 //   • a live event to the waiter's own room (user_<id>):
 //       waiter_pass_ready     { tabId, tableLabel, orderId, ticketNumber, lines, text }
 //       waiter_confirm_needed { tabId, tableLabel, orderId, ticketNumber, lines, text }
+//       waiter_bill_asked     { tabId, tableLabel, text }
 //   • a push notification to the waiter's phone (FCM), when it has a token and
 //     they have not turned work notices off. Quiet hours never hold it back.
 //
@@ -107,4 +111,29 @@ async function buzzWaiters(db, tickets, { created = new Set() } = {}) {
     }
 }
 
-module.exports = { buzzWaiters, _internal: { sent, lineText, tableName } };
+// A table asked for its bill. `tab`: { id, businessProfileId, locationId,
+// waiterUserId, table }. Never throws; answers how many people were told.
+async function buzzBill(db, { tab, text }) {
+    try {
+        const onDuty = (await staffOnDuty(db, tab.businessProfileId, new Date()))
+            .filter((s) => s.can.some((allows) => allows(tab.locationId)));
+        const own = onDuty.filter((s) => s.userId === tab.waiterUserId);
+        const people = own.length ? own : onDuty;
+        for (const { userId } of people) {
+            live.emitUser(userId, live.EVENTS.WAITER_BILL_ASKED, { tabId: tab.id, tableLabel: tab.table?.label || null, text });
+            await push(db, userId, 'The bill, please', text, { type: 'WAITER_BILL_ASKED', tabId: tab.id });
+        }
+        if (people.length) return people.length;
+        const business = await db.businessProfile.findUnique({ where: { id: tab.businessProfileId }, select: { userId: true } });
+        if (!business) return 0;
+        await push(db, business.userId, 'The bill, please', text, {
+            type: 'BUSINESS_UPDATE', action: 'VIEW_BUSINESS_ORDER', route: '/business/notifications', businessId: tab.businessProfileId, tabId: tab.id,
+        });
+        return 1;
+    } catch (err) {
+        logger.warn({ err }, '[waiterBuzz] bill not announced');
+        return 0;
+    }
+}
+
+module.exports = { buzzWaiters, buzzBill, _internal: { sent, lineText, tableName } };

@@ -3,7 +3,8 @@
 // "Request bill" at a restaurant table.
 //
 // The customer at an OPEN tab asks for the bill from the app. The business
-// gets a DINE_IN_BILL_REQUESTED notification (owner's bell, realtime), and
+// gets a DINE_IN_BILL_REQUESTED notification (the bell of the owner and of the
+// staff who serve tables, realtime), the waiter's phone buzzes, and
 // every tab list shows when the table asked (billRequestedAt), so the waiter's
 // screen shows the table waiting. Nothing about the tab or its money changes:
 // the waiter still finalizes the bill as before.
@@ -39,7 +40,7 @@ async function requestBill(prisma, { tabId, customerId, io = null, now = new Dat
     const tab = await prisma.dineInTab.findUnique({
         where: { id: tabId },
         select: {
-            id: true, status: true, customerId: true, businessProfileId: true, openedAt: true,
+            id: true, status: true, customerId: true, businessProfileId: true, openedAt: true, locationId: true, waiterUserId: true,
             table: { select: { id: true, label: true } },
         },
     });
@@ -55,7 +56,9 @@ async function requestBill(prisma, { tabId, customerId, io = null, now = new Dat
     });
     if (recent) return { success: true, requestedAt: recent.createdAt, alreadyRequested: true };
 
-    const table = tab.table && tab.table.label ? `Table ${tab.table.label}` : 'A table';
+    // A table may be called "4" or "Table 4".
+    const label = tab.table && tab.table.label ? String(tab.table.label).trim() : '';
+    const table = !label ? 'A table' : /^\d+[a-z]?$/i.test(label) ? `Table ${label}` : label;
     const notification = await notifyDineInEvent(prisma, {
         businessProfileId: tab.businessProfileId,
         tabId,
@@ -70,6 +73,7 @@ async function requestBill(prisma, { tabId, customerId, io = null, now = new Dat
         logger.error({ tabId }, '[dineInBillRequest] notification not written');
         throw fail(503, 'BILL_REQUEST_UNAVAILABLE', 'We could not reach the restaurant just now. Please ask your waiter.');
     }
+    await require('./dineInWaiterBuzz').buzzBill(prisma, { tab, text: `${table} would like the bill` });
     return { success: true, requestedAt: notification.createdAt, alreadyRequested: false };
 }
 

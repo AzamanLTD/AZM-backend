@@ -96,6 +96,23 @@ const _emitNotificationSignal = (notification, recipient, ioOverride) => {
     catch (err) { logger.warn({ err, notificationId: notification.id }, '[bizNotificationService] realtime emit failed'); }
 };
 
+/** The same signal for the staff whose work it is (services/businessNoticeReaders). Best effort. */
+const _signalStaff = async (prisma, notification, recipient, ioOverride) => {
+    if (!notification || !(ioOverride || _socketIo) || !prisma.businessEmployee) return;
+    try {
+        const { staffWhoSee } = require('./businessNoticeReaders');
+        for (const userId of await staffWhoSee(prisma, notification)) {
+            if (userId !== recipient?.userId) _emitNotificationSignal(notification, { ...recipient, userId }, ioOverride);
+        }
+    } catch (err) {
+        logger.warn({ err, notificationId: notification.id }, '[bizNotificationService] staff not signalled');
+    }
+};
+const _signalAll = async (prisma, notification, recipient, ioOverride) => {
+    _emitNotificationSignal(notification, recipient, ioOverride);
+    await _signalStaff(prisma, notification, recipient, ioOverride);
+};
+
 const notifyOrderEvent = async (prisma, { escrowId, type, title, body, extraMetadata }) => {
     try {
         if (!escrowId) return null;
@@ -117,7 +134,7 @@ const notifyOrderEvent = async (prisma, { escrowId, type, title, body, extraMeta
             type, title: title || copy.title, body: body || copy.body,
             metadata: { orderId: order.id, orderRef: order.orderRef, ticketId: order.ticketId, escrowId, productId: order.productId, amount: Number(order.amountUsdc), ...(extraMetadata || {}) }
         });
-        if (notification) _emitNotificationSignal(notification, { userId: order.businessProfile.userId, orderId: order.id, orderRef: order.orderRef, ticketId: order.ticketId });
+        if (notification) await _signalAll(prisma, notification, { userId: order.businessProfile.userId, orderId: order.id, orderRef: order.orderRef, ticketId: order.ticketId });
         return { notification, order };
     } catch (err) {
         logger.error({ err: err }, '[bizNotificationService.notifyOrderEvent]');
@@ -157,7 +174,7 @@ const notifyDineInEvent = async (prisma, {
             businessProfileId: business.id, type, title: title || copy.title, body: body || copy.body,
             metadata: { tabId, ...(totalAmount != null ? { totalAmount: Number(totalAmount) } : {}), ...(extraMetadata || {}) }
         });
-        if (notification) _emitNotificationSignal(notification, { userId: business.userId }, io);
+        if (notification) await _signalAll(prisma, notification, { userId: business.userId }, io);
         return notification;
     } catch (err) {
         logger.error({ err: err }, '[bizNotificationService.notifyDineInEvent]');
@@ -170,7 +187,7 @@ const notifyTransitReservation = async (prisma, { businessProfileId, ownerUserId
     const notification = await createNotification(prisma, {
         businessProfileId, type: 'TRANSIT_BOOKING_NEW', title, body, metadata,
     });
-    if (notification) _emitNotificationSignal(notification, { userId: ownerUserId }, io);
+    if (notification) await _signalAll(prisma, notification, { userId: ownerUserId }, io);
     return notification;
 };
 
@@ -193,42 +210,70 @@ const _decodeCursor = (cursor) => {
     return { id: cursor };
 };
 
-const getNotifications = async (prisma, businessProfileId, { limit, cursor, unreadOnly } = {}) => {
+// `staff` below is a member of staff ({ employeeId, readAt, filter }, from
+// services/businessNoticeReaders) or null for the owner. Staff see only the
+// notices of their work and have their own "read" marks.
+const _seenBy = (businessProfileId, staff) => ({ businessProfileId, ...(staff ? staff.filter : {}) });
+const _unreadBy = (staff) => (staff
+    ? { createdAt: { gt: staff.readAt }, reads: { none: { employeeId: staff.employeeId } } }
+    : { isRead: false });
+const _asReadBy = (staff) => ({ reads, ...row }) => ({ ...row, isRead: row.createdAt <= staff.readAt || (reads || []).length > 0 });
+
+const getNotifications = async (prisma, businessProfileId, { limit, cursor, unreadOnly } = {}, staff = null) => {
     if (!businessProfileId) throw new Error('businessProfileId is required.');
     const take = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
-    const where = { businessProfileId };
-    if (unreadOnly === true || unreadOnly === 'true') where.isRead = false;
+    const where = _seenBy(businessProfileId, staff);
+    if (unreadOnly === true || unreadOnly === 'true') Object.assign(where, _unreadBy(staff));
     let cursorFilter = {};
     if (cursor) {
         const decoded = _decodeCursor(cursor);
-        const anchor = await prisma.businessNotification.findFirst({ where: { id: decoded.id, businessProfileId }, select: { id: true, createdAt: true } });
+        const anchor = await prisma.businessNotification.findFirst({ where: { id: decoded.id, ..._seenBy(businessProfileId, staff) }, select: { id: true, createdAt: true } });
         if (!anchor) throw new Error('Notification cursor must reference an existing notification.');
         cursorFilter = { OR: [{ createdAt: { lt: anchor.createdAt } }, { createdAt: anchor.createdAt, id: { lt: anchor.id } }] };
     }
     const pageWhere = cursor ? { AND: [where, cursorFilter] } : where;
     const [rows, unreadCount] = await Promise.all([
-        prisma.businessNotification.findMany({ where: pageWhere, take: take + 1, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] }),
-        prisma.businessNotification.count({ where: { businessProfileId, isRead: false } })
+        prisma.businessNotification.findMany({ where: pageWhere, take: take + 1, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], ...(staff ? { include: { reads: { where: { employeeId: staff.employeeId }, select: { employeeId: true } } } } : {}) }),
+        prisma.businessNotification.count({ where: { ..._seenBy(businessProfileId, staff), ..._unreadBy(staff) } })
     ]);
     const hasMore = rows.length > take;
-    const notifications = hasMore ? rows.slice(0, take) : rows;
+    const page = hasMore ? rows.slice(0, take) : rows;
+    const notifications = staff ? page.map(_asReadBy(staff)) : page;
     const last = notifications[notifications.length - 1];
     return { notifications, hasMore, nextCursor: hasMore && last ? _encodeCursor(last) : null, unreadCount };
 };
 
-const getUnreadCount = async (prisma, businessProfileId) => {
+const getUnreadCount = async (prisma, businessProfileId, staff = null) => {
     if (!businessProfileId) throw new Error('businessProfileId is required.');
-    return prisma.businessNotification.count({ where: { businessProfileId, isRead: false } });
+    return prisma.businessNotification.count({ where: { ..._seenBy(businessProfileId, staff), ..._unreadBy(staff) } });
 };
-const markAsRead = async (prisma, notificationId, businessProfileId) => {
+const markAsRead = async (prisma, notificationId, businessProfileId, staff = null) => {
     if (!notificationId) throw new Error('notificationId is required.');
     if (!businessProfileId) throw new Error('businessProfileId is required.');
+    if (staff) {
+        const row = await prisma.businessNotification.findFirst({ where: { id: notificationId, ..._seenBy(businessProfileId, staff) } });
+        if (!row) throw new Error('Notification not found.');
+        if (row.createdAt > staff.readAt) {
+            await prisma.businessNoticeRead.createMany({ data: [{ employeeId: staff.employeeId, notificationId }], skipDuplicates: true });
+        }
+        return { ...row, isRead: true };
+    }
     const result = await prisma.businessNotification.updateMany({ where: { id: notificationId, businessProfileId }, data: { isRead: true } });
     if (result.count === 0) throw new Error('Notification not found.');
     return prisma.businessNotification.findUnique({ where: { id: notificationId } });
 };
-const markAllAsRead = async (prisma, businessProfileId) => {
+const markAllAsRead = async (prisma, businessProfileId, staff = null) => {
     if (!businessProfileId) throw new Error('businessProfileId is required.');
+    if (staff) {
+        const updated = await getUnreadCount(prisma, businessProfileId, staff);
+        // One moment for both: a notice that arrives meanwhile stays unread.
+        const readAt = new Date();
+        await prisma.$transaction([
+            prisma.businessEmployee.update({ where: { id: staff.employeeId }, data: { noticesReadAt: readAt } }),
+            prisma.businessNoticeRead.deleteMany({ where: { employeeId: staff.employeeId, notification: { createdAt: { lte: readAt } } } }),
+        ]);
+        return { updated };
+    }
     const result = await prisma.businessNotification.updateMany({ where: { businessProfileId, isRead: false }, data: { isRead: true } });
     return { updated: result.count };
 };
