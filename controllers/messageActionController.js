@@ -89,6 +89,14 @@ async function withSenderBadges(prisma, rows) {
     return rows.map((r) => ({ ...r, senderTeamBadge: badges.get(r.senderId) || null }));
 }
 
+// What people wrote. Money cards, tickets and lines the server writes have
+// their own pages, and would push the words somebody is looking for off the list.
+const WRITTEN = ['TEXT', 'LINK', 'IMAGE', 'VIDEO', 'AUDIO', 'DOCUMENT'];
+
+// Not taken back, and not past its time: a disappearing message is gone when
+// its time is up, before the sweeper has come round to it.
+const stillThere = () => ({ deletedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] });
+
 // ── SEARCH ───────────────────────────────────────────────────────────────
 
 /**
@@ -106,7 +114,7 @@ exports.searchMessages = async (req, res) => {
         const { query, context = 'all', conversationId } = req.body;
         const userId = req.user.id;
 
-        if (!query || query.trim().length < 1) {
+        if (typeof query !== 'string' || query.trim().length < 1) {
             return res.json({ success: true, data: [] });
         }
 
@@ -137,7 +145,8 @@ exports.searchMessages = async (req, res) => {
                 AND: [
                     { OR: [{ senderId: userId }, { receiverId: userId }] },
                     { content: { contains: searchQuery, mode: 'insensitive' } },
-                    { deletedAt: null },
+                    { messageType: { in: WRITTEN } },
+                    stillThere(),
                 ],
             };
             if (conversationId && context === 'direct') {
@@ -180,10 +189,9 @@ exports.searchMessages = async (req, res) => {
                     where: {
                         AND: [
                             { groupId: { in: groupIds } },
-                            { OR: [
-                                { content: { contains: searchQuery, mode: 'insensitive' } },
-                            ]},
-                            { deletedAt: null },
+                            { content: { contains: searchQuery, mode: 'insensitive' } },
+                            { type: { in: WRITTEN } },
+                            stillThere(),
                         ],
                     },
                     include: {
@@ -319,7 +327,7 @@ exports.getStarredMessages = async (req, res) => {
             where: {
                 AND: [
                     { OR: [{ senderId: userId }, { receiverId: userId }] },
-                    { deletedAt: null },
+                    stillThere(),
                 ],
             },
             include: {
@@ -356,7 +364,7 @@ exports.getStarredMessages = async (req, res) => {
                 where: {
                     AND: [
                         { groupId: { in: groupIds } },
-                        { deletedAt: null },
+                        stillThere(),
                     ],
                 },
                 include: {
@@ -596,7 +604,7 @@ exports.forwardMessage = async (req, res) => {
                 });
             });
             // Not awaited: the answer does not wait for the push service.
-            pushDirectMessage({ prisma, io, friendshipId: toConversationId, receiverId });
+            pushDirectMessage({ prisma, io, message: forwardedMessage });
         } else if (toContext === 'group') {
             // Verify membership
             const membership = await prisma.groupMember.findFirst({
@@ -629,7 +637,7 @@ exports.forwardMessage = async (req, res) => {
                 });
             });
             announceGroupActivity({ prisma, io, groupId: toConversationId, message: forwardedMessage });
-            pushGroupMessage({ prisma, io, groupId: toConversationId, senderId: userId });
+            pushGroupMessage({ prisma, io, message: forwardedMessage });
         } else if (toContext === 'trade') {
             // r36 — EVERY destination requires participation. The legacy code
             // only checked trade participation when the conversation had a

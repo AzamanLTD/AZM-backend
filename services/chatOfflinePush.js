@@ -1,24 +1,59 @@
 // services/chatOfflinePush.js
 // =============================================================================
-// Offline alerts for forwarded messages (messageActionController) and group
-// messages (groupChatService over REST, groupChatSocketService over the socket).
+// THE ONE WRITER OF CHAT NOTICES. Every chat message that is stored, over the
+// socket, over HTTP, as a forward or as a reply to a story, tells the people
+// who are away through here, in the same words.
 //
-// The rules are the ones the socket senders use: nobody who is online, nobody
-// who muted the conversation, never the sender. The person's own notification
-// choices are asked by services/notificationChoices.js.
+//   friend chat   "Ama Mensah"            "See you at six"
+//   group         "Osu Runners"           "Ama Mensah: See you at six"
+//   named in it   "Osu Runners"           "Ama Mensah named you: @kofi hello"
 //
-// The alert of a forward or a REST send says only that a message arrived. It
-// never carries the text, the sender or the group's name, because it is shown
-// on a locked screen.
+// Nobody who is online is told, nobody who muted the chat, and never the
+// sender. Somebody named with @ in a muted group is told all the same: that
+// message is meant for them. The person's own choices, and whether the words
+// may be shown on a locked screen, are asked by services/notificationChoices.js.
 //
 // Call these after the message is stored, without waiting for them. They never
-// throw: a failed alert must not turn a stored message into a failed send.
+// throw: a failed notice must not turn a stored message into a failed send.
 // =============================================================================
 'use strict';
 
 const logger = require('../src/config/logger');
 const { mutedUserIds } = require('./chatPreferenceService');
 const { PUSH_FIELDS, pushTo } = require('./notificationChoices');
+const { personName } = require('./names/personName');
+
+const LINE_LENGTH = 100;
+
+// The sign of each kind, and what it is called when it carries no words.
+const MEDIA = Object.freeze({
+    IMAGE: ['📷', 'Photo'],
+    VIDEO: ['🎥', 'Video'],
+    AUDIO: ['🎙️', 'Voice note'],
+    DOCUMENT: ['📄', 'Document'],
+    LINK: ['🔗', 'Link'],
+    TICKET_LINK: ['🎟️', 'Ticket'],
+});
+
+/** What a message says in one line. */
+function lineOf(message) {
+    const type = String(message.messageType || message.type || '').toUpperCase();
+    if (type === 'STICKER' || message.stickerAssetPath) return 'Sticker';
+    // The name of a document travels as its words.
+    const words = String(message.content || '').trim().replace(/\s+/g, ' ');
+    const [sign, kind] = MEDIA[type] || (message.mediaUrl ? ['📎', 'Attachment'] : ['', 'New message']);
+    const line = `${sign} ${words || kind}`.trim();
+    // By whole characters: half an emoji shows as a broken box.
+    const letters = [...line];
+    return letters.length > LINE_LENGTH ? `${letters.slice(0, LINE_LENGTH - 1).join('')}…` : line;
+}
+
+/** Whether `text` names this person with @. */
+function names(text, username) {
+    if (!username || !String(text || '').includes('@')) return false;
+    const name = String(username).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(^|[^A-Za-z0-9_])@${name}(?![A-Za-z0-9_]|\\.[A-Za-z0-9])`, 'i').test(text);
+}
 
 async function isOnline(io, userId) {
     try {
@@ -31,63 +66,75 @@ async function isOnline(io, userId) {
     }
 }
 
-// `recipients` is [{ userId, user }], the user read with PUSH_FIELDS.
-async function pushToOffline({ prisma, io, conversation, recipients, title, body, data }) {
+// `recipients` is [{ userId, user, named }], the user read with PUSH_FIELDS.
+// `noticeFor` writes one person's notice.
+async function tellThoseAway({ prisma, io, conversation, recipients, noticeFor }) {
     const reachable = recipients.filter((r) => r.user?.fcmToken);
     const online = await Promise.all(reachable.map((r) => isOnline(io, r.userId)));
-    const offline = reachable.filter((_, i) => !online[i]);
-    if (offline.length === 0) return;
+    const away = reachable.filter((_, i) => !online[i]);
+    if (away.length === 0) return;
 
-    const muted = await mutedUserIds(prisma, conversation, offline.map((r) => r.userId));
-    const targets = offline.filter((r) => !muted.has(r.userId));
-    if (targets.length === 0) return;
+    const muted = await mutedUserIds(prisma, conversation, away.map((r) => r.userId));
+    const targets = away.filter((r) => r.named || !muted.has(r.userId));
 
-    const sent = await Promise.allSettled(targets.map((r) => pushTo(r.user, { title, body, data })));
+    const sent = await Promise.allSettled(targets.map((r) => pushTo(r.user, noticeFor(r))));
     for (const result of sent) {
         if (result.status === 'rejected') logger.error({ err: result.reason }, '[chatOfflinePush] push failed (non-fatal)');
     }
 }
 
-async function pushDirectMessage({ prisma, io, friendshipId, receiverId }) {
+/**
+ * Tells the other person in a one-to-one chat. `message` is the stored row with
+ * its sender; `line` replaces what it says, as for a reply to a story.
+ */
+async function pushDirectMessage({ prisma, io, message, line }) {
     try {
         if (!io) return;
+        const { friendshipId, senderId, receiverId } = message;
         const user = await prisma.user.findUnique({ where: { id: receiverId }, select: PUSH_FIELDS });
-        await pushToOffline({
+        await tellThoseAway({
             prisma, io,
             conversation: { friendshipId },
             recipients: [{ userId: receiverId, user }],
-            title: 'New message',
-            body: 'You have a new message.',
-            data: { type: 'FRIEND_CHAT', friendshipId, route: `/friends/chat/${friendshipId}` },
+            noticeFor: () => ({
+                title: personName(message.sender, 'A friend'),
+                body: line || lineOf(message),
+                withoutWords: 'Sent you a message',
+                data: { type: 'FRIEND_CHAT', friendshipId, senderId: String(senderId), route: `/friends/chat/${friendshipId}` },
+            }),
         });
     } catch (err) {
         logger.error({ err }, '[chatOfflinePush] direct alert failed (non-fatal)');
     }
 }
 
-// The socket sender names the group and quotes the message, as the socket
-// sender of a friend chat does. Without a title and body the alert is neutral.
-async function pushGroupMessage({
-    prisma, io, groupId, senderId,
-    title = 'New group message', body = 'You have a new group message.',
-}) {
+/** Tells the members of a group. `message` is the stored row with its sender. */
+async function pushGroupMessage({ prisma, io, message }) {
     try {
         if (!io) return;
-        const recipients = await prisma.groupMember.findMany({
+        const { groupId, senderId } = message;
+        const members = await prisma.groupMember.findMany({
             where: { groupId, removedAt: null, userId: { not: senderId }, user: { fcmToken: { not: null } } },
-            select: { userId: true, user: { select: PUSH_FIELDS } },
+            select: { userId: true, user: { select: { ...PUSH_FIELDS, username: true } } },
         });
-        await pushToOffline({
+        if (members.length === 0) return;
+        const group = await prisma.groupChat.findUnique({ where: { id: groupId }, select: { name: true } });
+        const who = personName(message.sender, 'Someone');
+        const line = lineOf(message);
+        await tellThoseAway({
             prisma, io,
             conversation: { groupId },
-            recipients,
-            title,
-            body,
-            data: { type: 'GROUP_CHAT', groupId, route: `/group/${groupId}` },
+            recipients: members.map((m) => ({ ...m, named: names(message.content, m.user?.username) })),
+            noticeFor: ({ named }) => ({
+                title: group?.name || 'Group message',
+                body: named ? `${who} named you: ${line}` : `${who}: ${line}`,
+                withoutWords: named ? `${who} named you` : `${who} sent a message`,
+                data: { type: 'GROUP_CHAT', groupId, route: `/group/${groupId}` },
+            }),
         });
     } catch (err) {
         logger.error({ err }, '[chatOfflinePush] group alert failed (non-fatal)');
     }
 }
 
-module.exports = { pushDirectMessage, pushGroupMessage };
+module.exports = { lineOf, names, pushDirectMessage, pushGroupMessage };

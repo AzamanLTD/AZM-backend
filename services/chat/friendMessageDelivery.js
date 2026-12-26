@@ -7,10 +7,7 @@
 // =============================================================================
 'use strict';
 
-const logger = require('../../src/config/logger');
-const { pushToUser } = require('../notificationChoices');
-const { mutedUserIds } = require('../chatPreferenceService');
-const { personName } = require('../names/personName');
+const { pushDirectMessage } = require('../chatOfflinePush');
 
 const WITH_SENDER = Object.freeze({ sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } });
 
@@ -44,9 +41,12 @@ const friendMessagePayload = (stored) => ({
     createdAt: stored.createdAt,
 });
 
-/** Delivers a stored message once. Returns the payload the sender is answered with. */
-async function deliverFriendMessage({ prisma, io, message, preview }) {
-    const { friendshipId, senderId, receiverId } = message;
+/**
+ * Delivers a stored message once. Returns the payload the sender is answered
+ * with. `line` is what the notice says, where the message's own words are not it.
+ */
+async function deliverFriendMessage({ prisma, io, message, line }) {
+    const { friendshipId, receiverId } = message;
 
     // Update friendship's updatedAt to bubble this chat to top
     await prisma.friendship.update({
@@ -62,28 +62,7 @@ async function deliverFriendMessage({ prisma, io, message, preview }) {
         io.to([`user_${receiverId}`, `friend_chat_${friendshipId}`]).emit('friend_message', payload);
     }
 
-    // FCM push if receiver is offline
-    try {
-        if (io) {
-            const receiverSockets = await io.in(`user_${receiverId}`).allSockets();
-            // No push to a receiver who muted this chat (2026-12-08).
-            if (receiverSockets.size === 0
-                && !(await mutedUserIds(prisma, { friendshipId }, [receiverId])).has(receiverId)) {
-                await pushToUser(prisma, receiverId, {
-                    title: `Message from ${personName(message.sender, 'a friend')}`,
-                    body: preview,
-                    data: {
-                        type: 'FRIEND_CHAT',
-                        friendshipId,
-                        senderId: String(senderId),
-                        route: `/friends/chat/${friendshipId}`
-                    }
-                });
-            }
-        }
-    } catch (pushErr) {
-        logger.error({ err: pushErr }, '[friendMessage] FCM push error (non-fatal)');
-    }
+    await pushDirectMessage({ prisma, io, message, line });
     return payload;
 }
 

@@ -15,8 +15,7 @@
 
 const { readMediaDimensions, withMediaDimensions } = require('./chat/mediaDimensions');
 const logger = require('../src/config/logger');
-const { pushTo, pushToUser } = require('./notificationChoices');
-const { mutedUserIds } = require('./chatPreferenceService');
+const { pushDirectMessage } = require('./chatOfflinePush');
 const userBlocks = require('./userBlockService');
 const privacy = require('./privacyChoices');
 const { addTeamBadges } = require('./teamBadgeService');
@@ -24,7 +23,6 @@ const { ordinaryType, checkOrdinaryMessage } = require('./ordinaryChatMessage');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 const { previewFor } = require('./messagePreview');
 const crypto = require('crypto');
-const { personName } = require('./names/personName');
 const { expiryOf } = require('./chat/disappearing');
 
 const WITH_SENDER = { sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } };
@@ -150,7 +148,7 @@ class FriendSocketService {
                 // Verify friendship
                 const friendship = await this.prisma.friendship.findUnique({
                     where: { id: friendshipId },
-                    select: { requesterId: true, addresseeId: true, status: true }
+                    select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true }
                 });
 
                 if (!friendship || friendship.status !== 'ACCEPTED') {
@@ -239,26 +237,7 @@ class FriendSocketService {
                 acknowledge(message);
 
 
-                // FCM push if offline
-                try {
-                    const receiverSockets = await this.io.in(`user_${receiverId}`).allSockets();
-                    // No push to a receiver who muted this chat (2026-12-08).
-                    if (receiverSockets.size === 0
-                        && !(await mutedUserIds(this.prisma, { friendshipId }, [receiverId])).has(receiverId)) {
-                        await pushToUser(this.prisma, receiverId, {
-                            title: `Message from ${personName(message.sender)}`,
-                            body: content.substring(0, 100),
-                            data: {
-                                type: 'FRIEND_CHAT',
-                                friendshipId,
-                                senderId: String(parsedSenderId),
-                                route: `/friends/chat/${friendshipId}`
-                            }
-                        });
-                    }
-                } catch (pushErr) {
-                    logger.error({ err: pushErr }, '[FriendSocket] FCM push error');
-                }
+                await pushDirectMessage({ prisma: this.prisma, io: this.io, message });
 
             } catch (err) {
                 logger.error({ err: err }, 'send_friend_message error');
@@ -297,7 +276,7 @@ class FriendSocketService {
 
                 const friendship = await this.prisma.friendship.findUnique({
                     where: { id: friendshipId },
-                    include: { requester: true, addressee: true }
+                    select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true }
                 });
                 if (!friendship) return socket.emit('friend_error', { reason: 'not_found', localId });
                 if (friendship.status !== 'ACCEPTED') {
@@ -403,17 +382,7 @@ class FriendSocketService {
                         id: message.id, context: 'friend', status: 'delivered',
                     });
                 } else {
-                    const receiver = friendship.requesterId === receiverId
-                        ? friendship.requester : friendship.addressee;
-                    // No push to a receiver who muted this chat (2026-12-08).
-                    if (receiver?.fcmToken
-                        && !(await mutedUserIds(this.prisma, { friendshipId }, [receiverId])).has(receiverId)) {
-                        await pushTo(receiver, {
-                            title: `New message from ${personName(message.sender, 'a friend')}`,
-                            body: (content || '📎 Media').substring(0, 100),
-                            data: { type: 'FRIEND_CHAT', friendshipId, route: `/friends/${friendshipId}` }
-                        }).catch(() => {});
-                    }
+                    await pushDirectMessage({ prisma: this.prisma, io: this.io, message });
                 }
             } catch (e) {
                 logger.error("SOCKET ERROR:", e); socket.emit('message_error', { reason: 'server_error', localId: data.localId });

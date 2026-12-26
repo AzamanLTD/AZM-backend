@@ -20,6 +20,8 @@
 //   - A choice holds back the PUSH only. The stored notice, and the live event
 //     to an open app, are never affected.
 //   - Security is never held back, by a switch or by quiet hours.
+//   - Whether a chat notice may show the message itself (messageText) is asked
+//     here too. Off, it still says who wrote. On until somebody turns it off.
 //   - Quiet hours are read in the person's own time zone. They never hold back
 //     an order or a ride that is on its way, or a call to a waiter at work.
 //
@@ -79,6 +81,7 @@ function choicesOf(user) {
         const allow = objectOf(prefs.quietAllow);
         return {
             pushEnabled: prefs.pushEnabled !== false,
+            messageText: prefs.messageText !== false,
             kinds: each((k) => prefs.kinds[k] !== false),
             quietHours: { ...quiet, allow: each((k) => allow[k] === true) },
         };
@@ -89,6 +92,7 @@ function choicesOf(user) {
     if (settings.chatNotifications === false) kinds.messages = false;
     return {
         pushEnabled: prefs.pushEnabled !== false && settings.pushNotifications !== false,
+        messageText: prefs.messageText !== false,
         kinds,
         quietHours: { ...quiet, allow: each((k) => bypass[oldKeyOf(k)] === true) },
     };
@@ -153,6 +157,10 @@ function readChange(body) {
         if (typeof body.pushEnabled !== 'boolean') throw new NotificationChoiceError('pushEnabled must be true or false.');
         change.pushEnabled = body.pushEnabled;
     }
+    if (body.messageText !== undefined) {
+        if (typeof body.messageText !== 'boolean') throw new NotificationChoiceError('messageText must be true or false.');
+        change.messageText = body.messageText;
+    }
     if (quiet.enabled !== undefined) {
         if (typeof quiet.enabled !== 'boolean') throw new NotificationChoiceError('quietHours.enabled must be true or false.');
         change.quietHours.enabled = quiet.enabled;
@@ -167,9 +175,9 @@ function readChange(body) {
         change.quietHours.timeZone = quiet.timeZone;
     }
     const allow = readSwitches(quiet.allow, 'quietHours.allow');
-    const nothing = change.pushEnabled === undefined && !Object.keys(change.kinds).length
+    const nothing = change.pushEnabled === undefined && change.messageText === undefined && !Object.keys(change.kinds).length
         && !Object.keys(change.quietHours).length && !Object.keys(allow).length;
-    if (nothing) throw new NotificationChoiceError('Send pushEnabled, kinds or quietHours.', 'NOTHING_TO_UPDATE');
+    if (nothing) throw new NotificationChoiceError('Send pushEnabled, messageText, kinds or quietHours.', 'NOTHING_TO_UPDATE');
     change.quietHours.allow = allow;
     return change;
 }
@@ -216,6 +224,7 @@ function columnsAfter(user, change, settings = objectOf(user?.settingsPreference
             ...objectOf(user?.notificationPrefs),
             ...change.kept,
             pushEnabled,
+            messageText: change.messageText ?? now.messageText,
             kinds,
             quietHoursEnabled: quiet.enabled,
             quietStart: quiet.start,
@@ -351,14 +360,16 @@ function mayPush(user, { kind, urgent = false, now = new Date() }) {
 /**
  * Pushes to a person whose row was read with PUSH_FIELDS, when they want it.
  * `category` is the stored notice's, when there is one; `data` is its payload.
+ * `withoutWords` is the body for somebody who keeps messages off the lock screen.
  * Resolves true when it was handed to the push service. A failure to send
  * rejects, as the push service does: each caller already treats it as non-fatal.
  */
-async function pushTo(user, { title, body, data = {}, category = null }) {
+async function pushTo(user, { title, body, withoutWords = null, data = {}, category = null }) {
     if (!user?.fcmToken) return false;
     if (!mayPush(user, { kind: kindOf(category, data), urgent: cannotWait(data) })) return false;
     const { sendPushNotification } = require('../utils/firebaseService');
-    await sendPushNotification(user.fcmToken, title, body, data);
+    const said = withoutWords && !choicesOf(user).messageText ? withoutWords : body;
+    await sendPushNotification(user.fcmToken, title, said, data);
     return true;
 }
 
@@ -371,8 +382,8 @@ async function pushToUser(prisma, userId, message) {
 // ── HTTP ────────────────────────────────────────────────────────────────────
 
 const answer = (row) => {
-    const { pushEnabled, kinds, quietHours } = choicesOf(row);
-    return { pushEnabled, kinds, alwaysOn: [SECURITY], quietHours };
+    const { pushEnabled, messageText, kinds, quietHours } = choicesOf(row);
+    return { pushEnabled, messageText, kinds, alwaysOn: [SECURITY], quietHours };
 };
 
 const handler = (what, run) => async (req, res) => {

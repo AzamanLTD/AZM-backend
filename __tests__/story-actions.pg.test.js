@@ -8,6 +8,9 @@
  *   • the figures find replies by the story they answer;
  *   • deleting a story takes its views, reactions, figures and highlight copies
  *     with it, and leaves the reply with its words and without the picture;
+ *   • a story for close friends reaches them only: in the feed, the live event,
+ *     a reply and a highlight;
+ *   • one friend's stories can be muted, for the viewer alone;
  *   • each vertical's action can be read from the real tables.
  */
 const request = require('supertest');
@@ -15,13 +18,14 @@ const express = require('express');
 
 jest.mock('../middleware/authMiddleware', () => ({ protect: (req, _res, next) => { req.user = global.__SA_USER__; next(); } }));
 jest.mock('../utils/firebaseService', () => ({ sendPushNotification: jest.fn(async () => true) }));
-jest.mock('../services/cloudinaryService', () => ({ uploadToCloudinary: jest.fn(), deleteFromCloudinary: jest.fn(async () => {}) }));
+jest.mock('../services/cloudinaryService', () => ({ uploadToCloudinary: jest.fn(async () => ({ url: `https://cdn.example/${Math.random()}.jpg` })), deleteFromCloudinary: jest.fn(async () => {}) }));
 
 const { PrismaClient } = require('@prisma/client');
 
 const url = process.env.TEST_DATABASE_URL;
 if (!url) console.warn('[story-actions] TEST_DATABASE_URL not set — skipping.');
 const run = url ? describe : describe.skip;
+const PHOTO = Buffer.concat([Buffer.from('ffd8ffe000104a46', 'hex'), Buffer.alloc(24)]);
 
 run('stories (real PostgreSQL)', () => {
     const StoryService = require('../services/storyService');
@@ -40,7 +44,7 @@ run('stories (real PostgreSQL)', () => {
 
     beforeAll(() => {
         db = new PrismaClient({ datasources: { db: { url } } });
-        const io = { to: () => ({ emit: (event, payload) => emitted.push({ event, payload }) }), in: () => ({ allSockets: async () => new Set() }) };
+        const io = { to: (room) => ({ emit: (event, payload) => emitted.push({ room, event, payload }) }), in: () => ({ allSockets: async () => new Set() }) };
         app = express();
         app.use(express.json());
         app.set('prisma', db);
@@ -123,6 +127,86 @@ run('stories (real PostgreSQL)', () => {
         expect(await list(yaw, ama)).toEqual([]);
         expect((await as(kojo).get(at)).body.data.items).toHaveLength(2);
         expect((await as(yaw).get(at)).status).toBe(404);
+    });
+
+    const befriend = (a, b) => db.friendship.create({ data: { requesterId: a.id, addresseeId: b.id, status: 'ACCEPTED' } });
+    const feedOf = async (who) => (await as(who).get('/api/stories/feed')).body.groups;
+
+    test('a story for close friends reaches them only', async () => {
+        const [ama, kojo, yaw, esi] = [await person('ama'), await person('kojo'), await person('yaw'), await person('esi')];
+        await befriend(ama, kojo);
+        await befriend(yaw, ama);
+        const post = (body) => as(ama).post('/api/stories').field(body).attach('file', PHOTO, 'a.jpg');
+        const add = (who) => as(ama).post('/api/stories/close-friends').send({ friendId: who.id });
+
+        expect((await post({ audience: 'CLOSE_FRIENDS' })).body).toMatchObject({ code: 'NO_CLOSE_FRIENDS' });
+        expect((await post({ audience: 'EVERYBODY' })).body).toMatchObject({ code: 'INVALID_AUDIENCE' });
+        expect((await add(esi)).status).toBe(400);
+        for (let i = 0; i < 2; i += 1) expect((await add(kojo)).status).toBe(201);
+        expect((await as(ama).get('/api/stories/close-friends')).body).toMatchObject({ forStories: true, data: [{ id: kojo.id }] });
+
+        emitted = [];
+        const posted = await post({ audience: 'CLOSE_FRIENDS', caption: 'us' });
+        expect(posted.status).toBe(201);
+        const close = posted.body.story;
+        expect(emitted.filter((e) => e.event === 'new_story').map((e) => e.room)).toEqual([`user_${kojo.id}`]);
+        const open = (await post({ caption: 'all', audience: 'FRIENDS' })).body.story;
+
+        const seen = async (who) => (await feedOf(who)).flatMap((g) => g.stories.map((s) => [s.caption, s.audience]));
+        expect(await seen(ama)).toEqual([['all', null], ['us', 'CLOSE_FRIENDS']]);
+        expect(await seen(kojo)).toEqual([['all', null], ['us', 'CLOSE_FRIENDS']]);
+        expect(await seen(yaw)).toEqual([['all', null]]);
+
+        await as(yaw).post(`/api/stories/${close.id}/view`);
+        expect(await db.storyView.count({ where: { storyId: close.id } })).toBe(0);
+        const reply = (who, key) => as(who).post(`/api/stories/${close.id}/reply`).send({ text: 'Lovely', localId: key });
+        expect((await reply(yaw, 'y1')).body.code).toBe('STORY_GONE');
+        expect((await reply(kojo, 'k1')).status).toBe(201);
+
+        const made = (await as(ama).post('/api/stories/highlights').send({ title: 'Mixed', storyIds: [close.id, open.id], coverUrl: close.mediaUrl })).body.data;
+        expect(made.coverUrl).toBeNull();
+        const only = (await as(ama).post('/api/stories/highlights').send({ title: 'Ours', storyIds: [close.id] })).body.data;
+        const kept = async (who) => (await as(who).get(`/api/stories/highlights?userId=${ama.id}`)).body.data
+            .map((h) => [h.title, h.itemCount, h.items[0].caption]);
+        expect((await kept(kojo)).map((h) => h.slice(0, 2))).toEqual([['Ours', 1], ['Mixed', 2]]);
+        expect(await kept(yaw)).toEqual([['Mixed', 1, 'all']]);
+        const inside = async (who, id) => {
+            const res = await as(who).get(`/api/stories/highlights/${id}`);
+            return res.status === 200 ? res.body.data.items.map((i) => i.caption).sort() : res.status;
+        };
+        expect([await inside(kojo, made.id), await inside(yaw, made.id)]).toEqual([['all', 'us'], ['all']]);
+        expect([await inside(kojo, only.id), await inside(yaw, only.id)]).toEqual([['us'], 404]);
+
+        // Taken off the list, the friend no longer sees it, nor its picture in the chat.
+        expect((await as(ama).delete(`/api/stories/close-friends/${kojo.id}`)).status).toBe(200);
+        expect(await seen(kojo)).toEqual([['all', null]]);
+        const chat = await db.friendship.findFirst({ where: { requesterId: ama.id, addresseeId: kojo.id } });
+        const [answer] = (await as(kojo).get(`/chat/${chat.id}`)).body.messages;
+        expect([answer.content, answer.metadata.storyReply.picture]).toEqual(['Lovely', null]);
+    });
+
+    test('one friend\'s stories can be muted: they come last, and the friend is not told', async () => {
+        const [ama, kojo, yaw] = [await person('ama'), await person('kojo'), await person('yaw')];
+        await befriend(ama, kojo);
+        await befriend(yaw, ama);
+        await story(yaw.id);
+        await story(kojo.id);
+        const mute = (who, of, muted) => as(who).put(`/api/stories/from/${of}/mute`).send({ muted });
+        const order = async (who) => (await feedOf(who)).map((g) => [g.authorId, g.muted]);
+
+        expect(await order(ama)).toEqual([[kojo.id, false], [yaw.id, false]]);
+        emitted = [];
+        expect((await mute(ama, kojo.id, true)).body).toEqual({ success: true, muted: true });
+        expect(await order(ama)).toEqual([[yaw.id, false], [kojo.id, true]]);
+        expect(emitted).toEqual([]);
+        // The chat with them is not muted.
+        expect(await db.chatPreference.findFirst({ where: { userId: ama.id } })).toMatchObject({ mutedAt: null, archivedAt: null });
+        expect((await mute(ama, kojo.id, false)).body.muted).toBe(false);
+        expect(await order(ama)).toEqual([[kojo.id, false], [yaw.id, false]]);
+
+        expect((await mute(yaw, kojo.id, true)).status).toBe(404);
+        expect((await mute(ama, 'x', true)).status).toBe(404);
+        expect((await mute(ama, kojo.id, 'yes')).body.code).toBe('INVALID_MUTE');
     });
 
     test.each(['FOOD_BEVERAGE', 'RETAIL', 'HOSPITALITY', 'LOGISTICS'])('the action of a %s story reads the real tables', async (category) => {

@@ -12,7 +12,6 @@ const { markGroupRead } = require('./groupReadCursorService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 const { addTeamBadges } = require('./teamBadgeService');
 const { previewFor } = require('./messagePreview');
-const { personName } = require('./names/personName');
 const { groupExpiry } = require('./chat/disappearing');
 
 class GroupChatSocketService {
@@ -159,18 +158,11 @@ class GroupChatSocketService {
         await announceGroupActivity({ prisma: this.prisma, io: this.io, groupId, message });
 
         // Update GroupChat.updatedAt for hub sorting
-        const group = await this.prisma.groupChat.update({
+        await this.prisma.groupChat.update({
           where: { id: groupId }, data: { updatedAt: new Date() }
         });
 
-        // Push to members whose app is closed, unless they muted the group or
-        // turned push or chat alerts off.
-        const said = (content || (stickerAssetPath ? 'Sticker' : '\u{1F4CE} Media')).substring(0, 100);
-        await pushGroupMessage({
-          prisma: this.prisma, io: this.io, groupId, senderId: parseInt(senderId),
-          title: group?.name || 'Group message',
-          body: personName(message.sender) ? `${personName(message.sender)}: ${said}` : said,
-        });
+        await pushGroupMessage({ prisma: this.prisma, io: this.io, message });
       } catch (e) {
         logger.error("SOCKET ERROR:", e); socket.emit('message_error', { reason: 'server_error', localId: data.localId });
       }

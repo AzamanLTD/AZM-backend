@@ -68,7 +68,7 @@ const story = {
         const { count } = await tx.story.updateMany({ where: { id, hiddenAt: null, expiresAt: { gt: now } }, data: { hiddenAt: now } });
         if (count !== 1) notThere();
         const highlights = await tx.storyHighlightItem.findMany({
-            where: { storyId: id }, select: { highlightId: true, mediaUrl: true, mediaType: true, caption: true, addedAt: true },
+            where: { storyId: id }, select: { highlightId: true, mediaUrl: true, mediaType: true, caption: true, audience: true, addedAt: true },
         });
         await tx.storyHighlightItem.deleteMany({ where: { storyId: id } });
         return highlights.length ? { highlights } : {};

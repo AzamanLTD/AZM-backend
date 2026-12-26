@@ -19,6 +19,7 @@
 const { audit } = require('../utils/audit');
 const { encodeCursor, decodeCursor } = require('./paymentRequestService');
 const { blockedByMe } = require('./userBlockService');
+const { meantFor } = require('./storyAudience');
 
 const REASONS = ['SPAM', 'SCAM', 'HARASSMENT', 'HATE', 'NUDITY', 'VIOLENCE', 'CHILD_SAFETY', 'IMPERSONATION', 'OTHER'];
 const STATUSES = ['OPEN', 'REVIEWING', 'ACTIONED', 'DISMISSED'];
@@ -106,6 +107,7 @@ const TARGETS = {
                 select: { id: true },
             });
             if (!friends || (await blockedByMe(prisma, story.userId, [me])).size > 0) return null;
+            if ((await meantFor(prisma, me, [story])).length === 0) return null;
         }
         return { targetUserId: story.userId, snapshot: storyCopy(story) };
     },

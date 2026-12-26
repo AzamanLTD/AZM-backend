@@ -130,7 +130,10 @@ describe('a new message', () => {
             },
             groupMessage: { create: stored, findFirst: async () => null },
             directMessage: { findUnique: async () => ({ id: 'src', senderId: ME, receiverId: AMA, messageType: 'TEXT', content: 'hello' }) },
-            groupChat: { update: async () => ({ id: 'g', name: 'Class of 08' }) },
+            groupChat: {
+                update: async () => ({ id: 'g', name: 'Class of 08' }),
+                findUnique: async () => ({ name: 'Class of 08' }),
+            },
         });
         return { prisma, io, memberReads, activity: () => emitted.filter((e) => e.event === 'group_activity') };
     }

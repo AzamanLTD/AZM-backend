@@ -10,6 +10,7 @@ const { THING, assertName } = require('./names/nameGuard');
 const { maySeeStories } = require('./privacyChoices');
 const { storyMediaType } = require('./storyMedia');
 const { areFriends } = require('./identity/knownPerson');
+const { CLOSE_FRIENDS, meantFor } = require('./storyAudience');
 
 /** A refusal in words for the person, told apart from a fault of ours. */
 const refusal = (message, status = 400) => Object.assign(new Error(message), { status });
@@ -26,11 +27,15 @@ const mayOpen = async (prisma, requesterId, authorId) => requesterId === authorI
 /** The person's own story, as a highlight keeps it. */
 const copyOf = async (db, { storyId, userId }) => {
   const story = await db.story.findFirst({
-    where: { id: Number(storyId), userId, hiddenAt: null }, select: { id: true, mediaUrl: true, caption: true },
+    where: { id: Number(storyId), userId, hiddenAt: null }, select: { id: true, mediaUrl: true, caption: true, audience: true },
   });
   if (!story) throw refusal('Story not found', 404);
-  return { storyId: story.id, mediaUrl: story.mediaUrl, mediaType: storyMediaType(story.mediaUrl), caption: story.caption };
+  return { storyId: story.id, mediaUrl: story.mediaUrl, mediaType: storyMediaType(story.mediaUrl), caption: story.caption, audience: story.audience };
 };
+
+/** What somebody who may open the author's highlights sees of them. */
+const itemsFor = async (prisma, requesterId, authorId) => (
+  (await meantFor(prisma, requesterId, [{ userId: authorId, audience: CLOSE_FRIENDS }])).length ? {} : { audience: null });
 
 const createHighlight = async (prisma, { userId, title, coverUrl, storyIds }) => {
   if (!title?.trim()) throw refusal('Title is required');
@@ -43,7 +48,8 @@ const createHighlight = async (prisma, { userId, title, coverUrl, storyIds }) =>
       data: {
         userId,
         title: title.trim(),
-        coverUrl: coverUrl || null,
+        // A story for close friends must not be the picture everybody sees.
+        coverUrl: items.some((i) => i.audience) ? null : coverUrl || null,
         items: items.length ? { create: items } : undefined,
       },
       include: { items: true },
@@ -56,10 +62,11 @@ const createHighlight = async (prisma, { userId, title, coverUrl, storyIds }) =>
 const listHighlights = async (prisma, { userId, requesterId = userId }) => {
   // Somebody who may not see them is told there are none, as with stories.
   if (!(await mayOpen(prisma, requesterId, userId))) return [];
+  const where = await itemsFor(prisma, requesterId, userId);
   const rows = await prisma.storyHighlight.findMany({
     // An empty one is a plan of its owner's, not something to show.
-    where: { userId, ...(requesterId === userId ? {} : { items: { some: {} } }) },
-    include: { items: { orderBy: { addedAt: 'asc' }, take: 1 }, _count: { select: { items: true } } },
+    where: { userId, ...(requesterId === userId ? {} : { items: { some: where } }) },
+    include: { items: { where, orderBy: { addedAt: 'asc' }, take: 1 }, _count: { select: { items: { where } } } },
     orderBy: { createdAt: 'desc' },
   });
   return rows.map(({ _count, ...row }) => ({ ...row, itemCount: _count.items }));
@@ -71,7 +78,10 @@ const getHighlight = async (prisma, { highlightId, requesterId }) => {
     include: { items: { orderBy: { addedAt: 'asc' } } },
   });
   if (!hl || !(await mayOpen(prisma, requesterId, hl.userId))) throw refusal('Highlight not found', 404);
-  return hl;
+  const items = await meantFor(prisma, requesterId, hl.items.map((i) => ({ ...i, userId: hl.userId })));
+  // One that keeps nothing for this person reads as one that is not there.
+  if (items.length === 0 && hl.items.length > 0) throw refusal('Highlight not found', 404);
+  return { ...hl, items: items.map(({ userId: _author, ...item }) => item) };
 };
 
 const deleteHighlight = async (prisma, { highlightId, userId }) => {
@@ -102,7 +112,11 @@ const removeItemFromHighlight = async (prisma, { highlightId, itemId, userId }) 
 
 const listCloseFriends = async (prisma, { userId }) => {
   const entries = await prisma.storyCloseFriend.findMany({
-    where: { userId },
+    // Somebody who is no longer a friend sees no stories, so is not listed.
+    where: { userId, friend: { OR: [
+      { receivedFriendRequests: { some: { requesterId: userId, status: 'ACCEPTED' } } },
+      { sentFriendRequests: { some: { addresseeId: userId, status: 'ACCEPTED' } } },
+    ] } },
     include: { friend: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
     orderBy: { addedAt: 'desc' },
   });
@@ -110,12 +124,12 @@ const listCloseFriends = async (prisma, { userId }) => {
 };
 
 const addCloseFriend = async (prisma, { userId, friendId }) => {
-  if (userId === friendId) throw new Error('Cannot add yourself as a close friend');
-  const existing = await prisma.storyCloseFriend.findUnique({
-    where: { userId_friendId: { userId, friendId } },
-  });
-  if (existing) throw new Error('Already in close friends list');
-  return prisma.storyCloseFriend.create({ data: { userId, friendId } });
+  if (!Number.isInteger(friendId) || !(await areFriends(prisma, userId, friendId))) {
+    throw refusal('You can only add a friend.');
+  }
+  // Added twice is added once: a lost answer or a second tap is not an error.
+  const key = { userId, friendId };
+  return prisma.storyCloseFriend.upsert({ where: { userId_friendId: key }, update: {}, create: key });
 };
 
 const removeCloseFriend = async (prisma, { userId, friendId }) => {

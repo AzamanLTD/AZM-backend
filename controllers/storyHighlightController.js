@@ -77,22 +77,24 @@ exports.removeItem = async (req, res) => {
 exports.listCloseFriends = async (req, res) => {
   try {
     const friends = await svc.listCloseFriends(req.app.get('prisma'), { userId: req.user.id });
-    res.json({ success: true, data: friends });
-  } catch (e) { logger.error('listCloseFriends', e); res.status(400).json({ success: false, message: e.message }); }
+    // forStories: this server keeps a story for close friends when asked to. An
+    // app that does not read it here must not offer the choice.
+    res.json({ success: true, data: friends, forStories: true });
+  } catch (e) { refuse(res, e, 'listCloseFriends'); }
 };
 
 exports.addCloseFriend = async (req, res) => {
   try {
     await svc.addCloseFriend(req.app.get('prisma'), { userId: req.user.id, friendId: req.body.friendId });
     res.status(201).json({ success: true });
-  } catch (e) { logger.error('addCloseFriend', e); res.status(400).json({ success: false, message: e.message }); }
+  } catch (e) { refuse(res, e, 'addCloseFriend'); }
 };
 
 exports.removeCloseFriend = async (req, res) => {
   try {
     await svc.removeCloseFriend(req.app.get('prisma'), { userId: req.user.id, friendId: parseInt(req.params.friendId) });
     res.json({ success: true });
-  } catch (e) { logger.error('removeCloseFriend', e); res.status(400).json({ success: false, message: e.message }); }
+  } catch (e) { refuse(res, e, 'removeCloseFriend'); }
 };
 
 // ── Story Analytics ──────────────────────────────────────────────────────────────
