@@ -16,6 +16,8 @@
  *   DOORS_DATABASE_URL=postgresql://…/azm_doors RIVAL=RETAIL npx jest other-peoples-rows
  *
  * RIVAL is the category of the stranger's business; run it once for each.
+ * RIVAL=STAFF: the stranger works in that person's business, without one right.
+ * What an employee may see all the same is in helpers/shownToStaff.json.
  */
 jest.mock('../src/config/logger', () => {
     const quiet = { info() {}, warn() {}, error() {}, debug() {}, child: () => quiet };
@@ -34,7 +36,8 @@ suite('another person’s rows', () => {
         const { PrismaClient } = require('@prisma/client');
         const { openEveryDoor, fill } = require('./helpers/everyDoor');
         const { oneOfEverything } = require('./helpers/oneOfEverything');
-        const shown = new Set(require('./helpers/shownToOthers.json'));
+        const works = process.env.RIVAL === 'STAFF';
+        const shown = new Set([...require('./helpers/shownToOthers.json'), ...(works ? require('./helpers/shownToStaff.json') : [])]);
         process.env.JWT_SECRET ||= 'other-peoples-rows';
         const db = new PrismaClient({ datasources: { db: { url: process.env.DOORS_DATABASE_URL } } });
         expect((await db.$queryRaw`SELECT current_database() AS name`)[0].name).toMatch(/doors/);
@@ -43,7 +46,8 @@ suite('another person’s rows', () => {
         expect(failed).toEqual([]);
         const house = await openEveryDoor(db);
         const stranger = await db.user.create({ data: { username: 'doorstranger', email: 'door-stranger@example.com', password: 'x', kycStatus: 'VERIFIED' } });
-        await db.businessProfile.create({ data: { userId: stranger.id, bizId: 'BIZ-RIVAL', businessName: 'Rival', category: process.env.RIVAL || 'RETAIL', isVerified: true, kybStatus: 'VERIFIED' } });
+        if (works) await db.businessEmployee.create({ data: { businessProfileId: ID, userId: stranger.id, role: 'STAFF', status: 'ACTIVE', permissions: [] } });
+        else await db.businessProfile.create({ data: { userId: stranger.id, bizId: 'BIZ-RIVAL', businessName: 'Rival', category: process.env.RIVAL || 'RETAIL', isVerified: true, kybStatus: 'VERIFIED' } });
         const signIn = async () => {
             const { tokenVersion, role } = await db.user.findUniqueOrThrow({ where: { id: stranger.id } });
             return jwt.sign({ id: stranger.id, username: stranger.username, role, tokenVersion }, process.env.JWT_SECRET);
@@ -66,7 +70,7 @@ suite('another person’s rows', () => {
             if (ENDS_IT.test(door)) continue;
             for (const address of path.includes(':') ? [fill(path, ID), fill(path, String(NUMBER))] : [path]) {
                 const get = method === 'GET';
-                const send = () => house.knock(method, address + (get ? asked : ''), { token, body: get ? undefined : body });
+                const send = () => house.knock(method, address + (get ? asked : ''), { token, body: get ? undefined : body, headers: works ? { 'x-azaman-business': ID } : {} });
                 let answer = await send();
                 if (answer.status === 401) { token = await signIn(); answer = await send(); }
                 const seen = columnsIn(answer.body);

@@ -32,6 +32,19 @@ function toggled(before, emoji, userId) {
     return reactions;
 }
 
+const TABLES = Object.freeze({ directMessage: 'DirectMessage', groupMessage: 'GroupMessage', message: 'Message' });
+
+/** Read and written under one lock, so two people reacting in the same second both count. */
+function saveToggled(prisma, name, messageId, emoji, userId) {
+    return prisma.$transaction(async (tx) => {
+        if (typeof tx.$queryRawUnsafe === 'function') await tx.$queryRawUnsafe(`SELECT "id" FROM "${TABLES[name]}" WHERE "id" = $1 FOR UPDATE`, messageId);
+        const now = await tx[name].findUnique({ where: { id: messageId } });
+        const reactions = toggled(now?.reactions, emoji, userId);
+        await tx[name].update({ where: { id: messageId }, data: { reactions } });
+        return reactions;
+    });
+}
+
 const membership = (prisma, groupId, userId) =>
     prisma.groupMember.findFirst({ where: { groupId, userId, removedAt: null } });
 
@@ -44,7 +57,8 @@ async function groupRooms(prisma, groupId) {
     return [`group_${groupId}`, ...members.map((m) => `user_${m.userId}`)];
 }
 
-async function react({ prisma, io }, userId, { messageId, emoji, context } = {}) {
+/** `reacted(reactions)` is told what the message carries now. */
+async function react({ prisma, io, reacted }, userId, { messageId, emoji, context } = {}) {
     if (!messageId || !REACTIONS.has(emoji)) return no('invalid');
     let model;
     let room;
@@ -75,9 +89,10 @@ async function react({ prisma, io }, userId, { messageId, emoji, context } = {})
     } else {
         return no('invalid');
     }
-    const reactions = toggled(msg.reactions, emoji, userId);
-    await model.update({ where: { id: messageId }, data: { reactions } });
-    io.to(room).emit('reaction_updated', { messageId, reactions, context });
+    const name = { friend: 'directMessage', group: 'groupMessage', trade: 'message' }[context];
+    const reactions = await saveToggled(prisma, name, messageId, emoji, userId);
+    io?.to(room).emit('reaction_updated', { messageId, reactions, context });
+    if (reacted) reacted(reactions);
     return OK;
 }
 

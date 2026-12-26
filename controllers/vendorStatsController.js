@@ -395,7 +395,7 @@ exports.getLeaderboard = async (req, res) => {
 //    Also checks for new achievements related to reviews.
 // =============================================================================
 exports.awardXpForReview = async (req, res) => {
-    const prisma = getReadPrisma(req.app);
+    const prisma = req.app.get('prisma');
 
     try {
         const { vendorId, isPositive } = req.body;

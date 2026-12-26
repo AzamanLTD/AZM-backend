@@ -19,7 +19,7 @@ const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../serv
 const { WITH_SENDER, friendMessagePayload, deliverFriendMessage } = require('../services/chat/friendMessageDelivery');
 const { withStoryPictures } = require('../services/chat/storyReplies');
 const { previewFor } = require('../services/messagePreview');
-const { editRefusal, friendRooms } = require('../services/chat/messageActs');
+const messageActs = require('../services/chat/messageActs');
 const { expiryOf } = require('../services/chat/disappearing');
 const { personName } = require('../services/names/personName');
 
@@ -461,7 +461,7 @@ exports.editMessage = async (req, res) => {
         // 15 minute limit
         const age = Date.now() - new Date(msg.createdAt).getTime();
         if (age > 15 * 60 * 1000) return res.status(400).json({ error: 'Time limit exceeded' });
-        if (editRefusal(msg, msg.messageType, newContent.trim())) return res.status(409).json({ error: 'This message cannot be edited.' });
+        if (messageActs.editRefusal(msg, msg.messageType, newContent.trim())) return res.status(409).json({ error: 'This message cannot be edited.' });
         // An edit puts new words in front of the other person.
         if (await userBlocks.isBlockedBetween(prisma, userId, msg.receiverId)) return userBlocks.refuse(res);
 
@@ -472,7 +472,7 @@ exports.editMessage = async (req, res) => {
             data: { content: newContent.trim(), editedAt: new Date(), editedContent: msg.content }
         });
         try {
-            req.app.get('socketio')?.to(friendRooms(msg)).emit('message_edited', {
+            req.app.get('socketio')?.to(messageActs.friendRooms(msg)).emit('message_edited', {
                 messageId: id, newContent: updated.content, editedAt: updated.editedAt, context: 'friend'
             });
         } catch (error) {
@@ -502,7 +502,7 @@ exports.deleteMessage = async (req, res) => {
             data: { deletedAt: new Date() }
         });
         try {
-            req.app.get('socketio')?.to(friendRooms(msg)).emit('message_deleted', {
+            req.app.get('socketio')?.to(messageActs.friendRooms(msg)).emit('message_deleted', {
                 messageId: id, deletedAt: updated.deletedAt, context: 'friend'
             });
         } catch (error) {
@@ -520,31 +520,20 @@ exports.deleteMessage = async (req, res) => {
 exports.reactToMessage = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
-        const { id } = req.params;
-        const { emoji } = req.body;
-        const userId = req.user.id;
-
-        const msg = await prisma.directMessage.findUnique({ where: { id } });
-        // Only the two people in the chat react to its messages (the answer
-        // carries the reactions map); anyone else is answered as not found.
-        if (!msg || (msg.senderId !== userId && msg.receiverId !== userId)) return res.status(404).json({ error: 'Not found' });
-        if (await userBlocks.isBlockedBetween(prisma, msg.senderId, msg.receiverId)) return userBlocks.refuse(res);
-
-        const reactions = msg.reactions || {};
-        const list = reactions[emoji] || [];
-
-        if (list.includes(userId)) {
-            reactions[emoji] = list.filter(uid => uid !== userId);
-            if (reactions[emoji].length === 0) delete reactions[emoji];
-        } else {
-            reactions[emoji] = [...list, userId];
-        }
-
-        const updated = await prisma.directMessage.update({
-            where: { id }, data: { reactions }
-        });
-        res.json({ success: true, reactions: updated.reactions });
-    } catch (error) { res.status(500).json({ error: 'Server error' }); }
+        // The same act as from the live connection: the same eight signs, only
+        // the two people in the chat, never on a message that is gone.
+        let reactions;
+        const done = await messageActs.react(
+            { prisma, io: req.app.get('socketio'), reacted: (now) => { reactions = now; } }, req.user.id,
+            { messageId: req.params.id, emoji: req.body?.emoji, context: 'friend' });
+        if (done.ok) return res.json({ success: true, reactions });
+        if (done.reason === 'invalid') return res.status(400).json({ success: false, message: 'Choose one of the reactions.' });
+        if (done.reason === userBlocks.socketRefusal().reason) return userBlocks.refuse(res);
+        return res.status(404).json({ error: 'Not found' });
+    } catch (error) {
+        logger.error({ err: error }, '[reactToMessage] error');
+        return res.status(500).json({ error: 'Server error' });
+    }
 };
 
 // =============================================================================
