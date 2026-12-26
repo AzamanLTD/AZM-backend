@@ -25,6 +25,10 @@ const KEEP_DELETED_MS = 24 * HOUR;
 // A file may be on its way from one row to another (a story into a highlight).
 const SETTLE_MS = 10 * 60 * 1000;
 const MAX_TRIES = 10;
+// An upload may wait a while before it is sent.
+const KEEP_UNNAMED_MS = 48 * HOUR;
+const MOST_IN_A_SWEEP = 20000;
+let askedAt = 0;
 const BATCH = 200;
 const ORDINARY = ['TEXT', 'LINK', 'IMAGE', 'VIDEO', 'AUDIO', 'DOCUMENT', 'STICKER'];
 
@@ -148,8 +152,70 @@ async function removeLeftFiles(prisma, { now = new Date() } = {}) {
     return result;
 }
 
+/** Is this file named anywhere, however its address is written? For the sweep, which must never guess. */
+async function isNamedAnywhere(prisma, publicId) {
+    const asked = [
+        ...pairs(COLUMNS).map(([t, c]) => Prisma.sql`EXISTS (SELECT 1 FROM ${raw(t)} WHERE position(${publicId} IN ${raw(c)}) > 0)`),
+        ...pairs(LISTS).map(([t, c]) => Prisma.sql`EXISTS (SELECT 1 FROM ${raw(t)} WHERE position(${publicId} IN array_to_string(${raw(c)}, ' ')) > 0)`),
+        ...pairs(JSON_COLUMNS).map(([t, c]) => Prisma.sql`EXISTS (SELECT 1 FROM ${raw(t)} WHERE position(${publicId} IN ${raw(c)}::text) > 0)`),
+    ];
+    const [{ named }] = await prisma.$queryRaw`SELECT (${Prisma.join(asked, ' OR ')}) AS "named"`;
+    return named;
+}
+
+/**
+ * Finds what the list never knew: files from before the list existed, and
+ * uploads that were never sent. Only the folders of passing things, only files
+ * two days old, and only when nothing names them. Such a file is put on the
+ * list, so it leaves the same way as every other and is looked at once more.
+ *
+ * It trusts this database to know every file in the store, so it runs only on
+ * the live server: a copy of the server beside another database would take
+ * living files for forgotten ones.
+ */
+async function findForgottenFiles(prisma, { now = new Date(), live = process.env.NODE_ENV === 'production' && process.env.RENDER === 'true' } = {}) {
+    if (!live || !cloudinaryService.canKeepPrivately()) return { seen: 0, listed: 0 };
+    const result = { seen: 0, listed: 0 };
+    for (const folder of ['stories', 'chat', 'users/avatars', 'avatars']) {
+        for (const resourceType of ['image', 'video', 'raw']) {
+            let after = null;
+            do {
+                const page = await cloudinaryService.listStored({ prefix: `azaman/${folder}/`, resourceType, after });
+                for (const file of page.files) {
+                    result.seen += 1;
+                    const old = file.madeAt instanceof Date && now.getTime() - file.madeAt.getTime() > KEEP_UNNAMED_MS;
+                    if (!old || !LEAVES.test(file.publicId) || !inOurStore(file.address)) continue;
+                    if (await isNamedAnywhere(prisma, file.publicId)) continue;
+                    await prisma.fileLeftover.createMany({ data: [{ address: file.address, since: now }], skipDuplicates: true });
+                    result.listed += 1;
+                }
+                after = page.next;
+            } while (after && result.seen < MOST_IN_A_SWEEP);
+        }
+    }
+    return result;
+}
+
+/** Once a day: the forgotten files. */
+async function sweep(prisma) {
+    try {
+        const found = await findForgottenFiles(prisma);
+        logger.info(found, '[storedFiles] looked for forgotten files');
+        return found;
+    } catch (err) {
+        logger.error({ err }, '[storedFiles] the search for forgotten files failed');
+        return null;
+    }
+}
+
 /** The whole clean-up, every ten minutes. */
 async function cleanUp(prisma) {
+    // Once an hour the store is asked how it stands, so the admin portal shows
+    // whether it answers, and how full it is, before anybody uploads.
+    if (cloudinaryService.storeUsage && Date.now() - askedAt > HOUR) {
+        askedAt = Date.now();
+        await cloudinaryService.storeUsage().catch((err) => logger.warn({ err }, '[storedFiles] the picture store did not answer'));
+    }
     try {
         const blanked = await blankDeletedMessages(prisma);
         const files = await removeLeftFiles(prisma);
@@ -161,4 +227,4 @@ async function cleanUp(prisma) {
     }
 }
 
-module.exports = { cleanUp, blankDeletedMessages, removeLeftFiles, isStillShown, COLUMNS, LISTS, JSON_COLUMNS, ORDINARY };
+module.exports = { cleanUp, sweep, findForgottenFiles, blankDeletedMessages, removeLeftFiles, isStillShown, COLUMNS, LISTS, JSON_COLUMNS, ORDINARY };

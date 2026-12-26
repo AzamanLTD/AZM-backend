@@ -4,8 +4,9 @@
  */
 process.env.CLOUDINARY_CLOUD_NAME = 'azm-test';
 const mockRemove = jest.fn(async () => {});
+const mockList = jest.fn(async () => ({ files: [], next: null }));
 jest.mock('../services/cloudinaryService', () => ({
-    canKeepPrivately: jest.fn(() => true), removeFromStore: (...a) => mockRemove(...a),
+    listStored: (...a) => mockList(...a), canKeepPrivately: jest.fn(() => true), removeFromStore: (...a) => mockRemove(...a),
 }));
 
 const fs = require('node:fs');
@@ -169,6 +170,28 @@ run('what was deleted leaves (real PostgreSQL)', () => {
         expect(await files.removeLeftFiles(db, later())).toMatchObject({ removed: 0, kept: 1 });
         expect(mockRemove).not.toHaveBeenCalled();
         await db.contentReport.delete({ where: { id: report.id } });
+    });
+
+    describe('the daily search for forgotten files', () => {
+        const stored = (name, folder, hours) => ({ resourceType: 'image', publicId: id(name, folder), address: file(name, folder), madeAt: ago(hours) });
+        const holding = (...rows) => mockList.mockImplementation(async ({ prefix, resourceType }) => ({
+            files: resourceType === 'image' ? rows.filter((r) => r.publicId.startsWith(prefix)) : [], next: null,
+        }));
+        afterEach(() => mockList.mockReset().mockResolvedValue({ files: [], next: null }));
+
+        it('lists only what is old, passing and named nowhere', async () => {
+            await say({ mediaUrl: file('named').replace('/upload/v1/', '/upload/w_300/v7/'), messageType: 'IMAGE' });
+            holding(stored('lost', 'stories', 72), stored('unsent', 'chat/images', 50), stored('new', 'chat/images', 5), stored('named', 'chat/images', 90));
+            expect(await files.findForgottenFiles(db, { live: true })).toEqual({ seen: 4, listed: 2 });
+            await files.removeLeftFiles(db, later());
+            expect(taken()).toEqual([id('unsent'), id('lost', 'stories')].sort());
+        });
+
+        it('does nothing on a server that is not the live one', async () => {
+            holding(stored('lost', 'stories', 72));
+            expect(await files.findForgottenFiles(db)).toEqual({ seen: 0, listed: 0 });
+            expect(mockList).not.toHaveBeenCalled();
+        });
     });
 
     it('a story kept in a highlight keeps its picture until the highlight goes', async () => {

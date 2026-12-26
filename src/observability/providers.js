@@ -81,6 +81,15 @@ function errors() {
     return has('SENTRY_DSN') ? live('live', 'Sentry') : missing('Server errors are not being collected anywhere.', 'Sentry');
 }
 
+/** How full the picture store is, as it said itself. */
+function storeSays() {
+    const usage = require('../../services/cloudinaryService').lastStoreUsage?.();
+    if (!usage) return null;
+    const kept = usage.bytes === null ? null : usage.bytes >= 1e9 ? `${(usage.bytes / 1e9).toFixed(1)} GB kept.` : `${Math.ceil(usage.bytes / 1e6)} MB kept.`;
+    const month = usage.usedPct === null ? null : `${Math.round(usage.usedPct * 10) / 10}% of this month's allowance is used.`;
+    return [kept, month].filter(Boolean).join(' ') || null;
+}
+
 const UNUSED = 'Not used since the server started.';
 const UNTRACKED = 'The server does not record when this was last used.';
 
@@ -136,7 +145,7 @@ async function listProviders({ failover = null, smsService = null, record = acti
             lastSuccessAt: seen ? seen.lastSuccessAt : null,
             lastFailureAt: seen ? seen.lastFailureAt : null,
             lastError: seen ? seen.lastError : null,
-            reason: found.reason || (state === 'unused' ? (tracked ? UNUSED : UNTRACKED) : null),
+            reason: found.reason || (state === 'working' && key === 'storage' ? storeSays() : null) || (state === 'unused' ? (tracked ? UNUSED : UNTRACKED) : null),
         };
     }));
     return { since: record.since, items };
