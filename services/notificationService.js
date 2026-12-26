@@ -94,10 +94,11 @@ class NotificationService {
      * Tells the member about a notification that is already stored: live when
      * the app is open, by push when it is not. For callers that must write the
      * row inside their own transaction and speak only after it commits.
+     * `pushBody` is a shorter text for the push, when the stored one is long.
      */
-    async announce(record) {
+    async announce({ pushBody = null, ...record }) {
         this._emitSocketEvent(record.userId, record);
-        await this._triggerPushNotification(record.userId, record.title, record.body, record.actionPayload, record.category);
+        await this._triggerPushNotification(record.userId, record.title, pushBody || record.body, record.actionPayload, record.category);
     }
 
     // =========================================================================

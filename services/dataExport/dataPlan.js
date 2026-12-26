@@ -218,7 +218,7 @@ const SECTIONS = Object.freeze([
 
     // ── Businesses, as a customer, a colleague or the owner ──────────────────
     list('reviewsYouWrote', 'BusinessReview', mine('reviewerId'), 'rating comment photoUrls businessResponse businessResponseAt createdAt', { with: { businessProfile: BUSINESS } }),
-    list('businessesYouFollow', 'BusinessFollower', mine('customerId'), 'createdAt', { with: { businessProfile: BUSINESS } }),
+    list('businessesYouFollow', 'BusinessFollower', mine('customerId'), 'createdAt newsOff', { with: { businessProfile: BUSINESS } }),
     list('savedBusinesses', 'BusinessBookmark', mine('customerId'), 'createdAt', { with: { businessProfile: BUSINESS } }),
     list('savedProducts', 'SavedProduct', mine('userId'), 'createdAt', {
         noId: true, whenPresent: true, with: { product: { select: { name: true, businessProfile: BUSINESS } } },

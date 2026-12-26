@@ -184,11 +184,12 @@ run('business portal queries (PostgreSQL)', () => {
         const fan = await seedUser(prisma);
         await prisma.businessFollower.create({ data: { businessProfileId: biz.id, customerId: fan.id } });
         const sent = [];
-        const io = { to: (room) => ({ emit: (event) => sent.push({ room, event }) }) };
-        const send = await call('post', '/marketing/broadcast', owner, biz, { body: { title: 'Hi', message: 'Open late tonight' }, appGets: { socketio: io } });
+        const notificationService = { announce: async (notice) => { sent.push(notice.userId); } };
+        const send = await call('post', '/marketing/broadcast', owner, biz, { body: { title: 'Hi', message: 'Open late tonight' }, appGets: { notificationService } });
         expect(send.status).toBe(200);
         expect(send.json.sentTo).toBe(1);
-        expect(sent).toEqual([{ room: `user_${fan.id}`, event: 'business_broadcast' }]);
+        expect(sent).toEqual([fan.id]);
+        expect(await prisma.notification.count({ where: { userId: fan.id } })).toBe(1);
         const history = await call('get', '/marketing/broadcast/history', owner, biz);
         expect(history.json.total).toBe(1);
         expect(history.json.broadcasts[0]).toEqual(expect.objectContaining({ message: 'Open late tonight', recipientCount: 1 }));
@@ -196,8 +197,7 @@ run('business portal queries (PostgreSQL)', () => {
 
     test('followers broadcast: three a week holds when four are sent at once', async () => {
         const { owner, biz } = await seedBusiness(prisma);
-        const io = { to: () => ({ emit: () => {} }) };
-        const results = await Promise.all([1, 2, 3, 4].map((n) => call('post', '/marketing/broadcast', owner, biz, { body: { message: `news ${n}` }, appGets: { socketio: io } })));
+        const results = await Promise.all([1, 2, 3, 4].map((n) => call('post', '/marketing/broadcast', owner, biz, { body: { message: `news ${n}` } })));
         expect(results.map((r) => r.status).sort()).toEqual([200, 200, 200, 429]);
         const history = await call('get', '/marketing/broadcast/history', owner, biz);
         expect(history.json.total).toBe(3);
