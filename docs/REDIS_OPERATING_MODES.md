@@ -34,7 +34,7 @@ failed boot PING fell back to local scheduling, which stopped being true on
 slow PING left every job unscheduled until the next restart.)
 
 The current mode is logged as ONE authoritative line at boot
-(`[Scheduling] Mode: …`) and exposed via `GET /health` → `scheduler`.
+(`[Scheduling] Mode: …`) and exposed to administrators via `GET /api/admin/system-health/details` → `scheduler`.
 
 ## REDIS OFF — single-instance contract
 

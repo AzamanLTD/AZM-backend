@@ -78,3 +78,42 @@ describe('/healthz and /readyz', () => {
         expect(res.status).toBe(503);
     });
 });
+
+describe('/health tells a stranger little', () => {
+    test('whether it answers, its version and the welcome app versions, no more', async () => {
+        const { app, restore } = appWith({ dbUp: true });
+        const res = await call(app, '/health');
+        restore();
+        expect(res.status).toBe(200);
+        expect(Object.keys(res.body).sort()).toEqual(['database', 'status', 'timestamp', 'version', 'versionGate']);
+    });
+
+    test('with the database down it says so, no more', async () => {
+        const { app, restore } = appWith({ dbUp: false });
+        const res = await call(app, '/health');
+        restore();
+        expect(res.status).toBe(503);
+        expect(Object.keys(res.body).sort()).toEqual(['database', 'error', 'status', 'timestamp', 'version']);
+    });
+
+    test('how it runs inside asks who is there', async () => {
+        const { app, restore } = appWith({ dbUp: true });
+        const res = await call(app, '/api/admin/system-health/details');
+        restore();
+        expect(res.status).toBe(401);
+        expect(JSON.stringify(res.body)).not.toMatch(/workers|release/);
+    });
+
+    test('each administrator page here names its right', () => {
+        const layers = [];
+        mountHealthRoutes({
+            get: (path, ...chain) => layers.push([path, chain]),
+            post: (path, ...chain) => layers.push([path, chain]),
+        }, { prisma: {}, workerStatus: {}, redisStatusRef: () => '', APP_VERSION: '', IS_PRODUCTION: true });
+        const admin = layers.filter(([path]) => path.startsWith('/api/admin/'));
+        expect(admin.length).toBe(2);
+        for (const [path, chain] of admin) {
+            expect([path, chain.some((fn) => fn.adminRight)]).toEqual([path, true]);
+        }
+    });
+});
