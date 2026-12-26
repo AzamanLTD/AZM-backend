@@ -69,6 +69,7 @@ exports.getProfile = async (req, res) => {
             select: {
                 id: true,
                 username: true,
+                displayName: true,
                 profilePictureUrl: true,
                 kycStatus: true,
                 role: true,
@@ -448,8 +449,8 @@ exports.getReceipts = async (req, res) => {
             take: limit + 1,
             ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
             include: {
-                sender: { select: { id: true, username: true, profilePictureUrl: true } },
-                receiver: { select: { id: true, username: true, profilePictureUrl: true } }
+                sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
+                receiver: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } }
             }
         });
 

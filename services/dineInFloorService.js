@@ -28,6 +28,7 @@ const billRequests = require('./dineInBillRequestService');
 const saleTax = require('./businessOS/saleTax');
 const live = require('../src/sockets/liveChannels');
 const logger = require('../src/config/logger');
+const { personName } = require('./names/personName');
 
 const WAITER_RIGHTS = Object.freeze(['restaurant.floor.serve', 'restaurant.dinein.manage']);
 const ASSIGN_RIGHT = 'restaurant.floor.assign';
@@ -75,7 +76,7 @@ const TAB_SELECT = Object.freeze({
     waiterUserId: true,
     waiterAssignedAt: true,
     partySize: true,
-    customer: { select: { id: true, username: true } },
+    customer: { select: { id: true, username: true, displayName: true } },
     table: { select: { id: true, label: true } },
     items: {
         select: { id: true, name: true, quantity: true, productId: true, lineTotalGhs: true, addedAt: true, note: true, options: true },
@@ -94,8 +95,8 @@ const TAB_SELECT = Object.freeze({
 async function usernames(prisma, ids) {
     const list = [...new Set(ids.filter((id) => id != null))];
     if (!list.length) return new Map();
-    const rows = await prisma.user.findMany({ where: { id: { in: list } }, select: { id: true, username: true } });
-    return new Map(rows.map((u) => [u.id, u.username]));
+    const rows = await prisma.user.findMany({ where: { id: { in: list } }, select: { id: true, username: true, displayName: true } });
+    return new Map(rows.map((u) => [u.id, personName(u)]));
 }
 
 function tableView(tab, { userId, names }) {
@@ -131,7 +132,7 @@ function tableView(tab, { userId, names }) {
         table: tab.table ? { id: tab.table.id, label: tab.table.label } : null,
         guestLabel: tab.guestLabel,
         walkIn: tab.customer == null,
-        customer: tab.customer ? { id: tab.customer.id, username: tab.customer.username } : null,
+        customer: tab.customer ? { id: tab.customer.id, username: tab.customer.username, displayName: tab.customer.displayName ?? null } : null,
         guestCount: Number.isInteger(tab.partySize) && tab.partySize > 0
             ? tab.partySize
             : (tab.customer ? 1 : 0) + (tab._count?.guests || 0),
@@ -212,17 +213,17 @@ async function readFloor(prisma, { businessProfileId, userId, permissions, locat
 async function listWaiters(prisma, businessProfileId) {
     const { normalizePermissions } = require('../config/permissionTemplates');
     const [bp, staff] = await Promise.all([
-        prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { userId: true, user: { select: { id: true, username: true } } } }),
+        prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { userId: true, user: { select: { id: true, username: true, displayName: true } } } }),
         prisma.businessEmployee.findMany({
             where: { businessProfileId, status: 'ACTIVE' },
-            select: { userId: true, role: true, permissions: true, user: { select: { id: true, username: true } } },
+            select: { userId: true, role: true, permissions: true, user: { select: { id: true, username: true, displayName: true } } },
         }),
     ]);
     const out = [];
-    if (bp?.user) out.push({ id: bp.user.id, username: bp.user.username, role: 'OWNER' });
+    if (bp?.user) out.push({ id: bp.user.id, username: personName(bp.user), role: 'OWNER' });
     for (const e of staff) {
         if (!e.user || e.userId === bp?.userId) continue;
-        if (canServe(normalizePermissions(e.permissions || []))) out.push({ id: e.user.id, username: e.user.username, role: e.role });
+        if (canServe(normalizePermissions(e.permissions || []))) out.push({ id: e.user.id, username: personName(e.user), role: e.role });
     }
     return out;
 }

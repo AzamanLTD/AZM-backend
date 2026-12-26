@@ -24,8 +24,9 @@ const { ordinaryType, checkOrdinaryMessage } = require('./ordinaryChatMessage');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 const { previewFor } = require('./messagePreview');
 const crypto = require('crypto');
+const { personName } = require('./names/personName');
 
-const WITH_SENDER = { sender: { select: { id: true, username: true, profilePictureUrl: true } } };
+const WITH_SENDER = { sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } };
 
 class FriendSocketService {
     constructor(io, prisma) {
@@ -247,7 +248,7 @@ class FriendSocketService {
                     if (receiverSockets.size === 0
                         && !(await mutedUserIds(this.prisma, { friendshipId }, [receiverId])).has(receiverId)) {
                         await pushToUser(this.prisma, receiverId, {
-                            title: `Message from ${message.sender.username}`,
+                            title: `Message from ${personName(message.sender)}`,
                             body: content.substring(0, 100),
                             data: {
                                 type: 'FRIEND_CHAT',
@@ -318,6 +319,7 @@ class FriendSocketService {
                     id: stored.id, localId: stored.localId,
                     friendshipId, senderId: parseInt(senderId),
                     senderUsername: stored.sender?.username,
+                    senderDisplayName: stored.sender?.displayName ?? null,
                     senderAvatar: stored.sender?.profilePictureUrl,
                     senderTeamBadge: stored.sender?.teamBadge ?? null,
                     messageType: stored.messageType, content: stored.content,
@@ -411,7 +413,7 @@ class FriendSocketService {
                     if (receiver?.fcmToken
                         && !(await mutedUserIds(this.prisma, { friendshipId }, [receiverId])).has(receiverId)) {
                         await pushTo(receiver, {
-                            title: `New message from ${message.sender?.username}`,
+                            title: `New message from ${personName(message.sender, 'a friend')}`,
                             body: (content || '📎 Media').substring(0, 100),
                             data: { type: 'FRIEND_CHAT', friendshipId, route: `/friends/${friendshipId}` }
                         }).catch(() => {});

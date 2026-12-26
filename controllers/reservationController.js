@@ -334,7 +334,7 @@ exports.listBusinessReservations = async (req, res) => {
             orderBy: { startDatetime: 'asc' },
             include: {
                 businessProfile: { select: { category: true } },
-                customer: { select: { id: true, username: true, profilePictureUrl: true, phoneNumber: true } },
+                customer: { select: { id: true, username: true, displayName: true, profilePictureUrl: true, phoneNumber: true } },
             },
             ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
         });
@@ -722,7 +722,7 @@ exports.getReservation = async (req, res) => {
             where:   { id: reservationId },
             include: {
                 businessProfile: { select: { bizId: true, businessName: true, isTesting: true, logoUrl: true, category: true, businessMeta: true } },
-                customer:        { select: { id: true, username: true } },
+                customer:        { select: { id: true, username: true, displayName: true } },
             },
         });
         if (!r) return res.status(404).json({ success: false, message: 'Reservation not found.' });

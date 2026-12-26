@@ -35,6 +35,7 @@ const logger = require('../src/config/logger');
 const { testingTag } = require('./testingBusiness');
 const { notOver } = require('./tableState');
 const { tellBusiness, tellPerson } = require('./tellBusiness');
+const { personName } = require('./names/personName');
 
 const BOOKING_MINUTES = 90;      // how long a booking holds its table
 const DEFAULT_STEP = 30;         // minutes between slots when a rule says none
@@ -209,7 +210,7 @@ function bookingView(b, { tableLabel = null, customer = null } = {}) {
         businessProfileId: b.businessProfileId,
         locationId: b.locationId,
         table: b.tableId ? { id: b.tableId, label: tableLabel } : null,
-        customer: customer ? { id: customer.id, username: customer.username } : (b.customerId ? { id: b.customerId } : null),
+        customer: customer ? { id: customer.id, username: customer.username, displayName: customer.displayName ?? null } : (b.customerId ? { id: b.customerId } : null),
         guestName: b.guestName,
         phone: b.phone,
         partySize: b.partySize,
@@ -392,7 +393,7 @@ async function listForDay(prisma, { businessProfileId, date, locationId = null }
     });
     const labels = await labelsFor(prisma, rows);
     const ids = [...new Set(rows.map((r) => r.customerId).filter((v) => v != null))];
-    const users = ids.length ? await prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, username: true } }) : [];
+    const users = ids.length ? await prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, username: true, displayName: true } }) : [];
     const byUser = new Map(users.map((u) => [u.id, u]));
     return rows.map((r) => bookingView(r, { tableLabel: labels.get(r.tableId) || null, customer: byUser.get(r.customerId) || null }));
 }
@@ -625,7 +626,7 @@ async function joinWaitlist(prisma, { bizId, partySize, customerId, locationId =
     if (locationId && !(await prisma.businessLocation.findFirst({ where: { id: locationId, businessProfileId: biz.id, isActive: true }, select: { id: true } }))) {
         throw fail('BRANCH_NOT_FOUND', 'Branch not found.', 404);
     }
-    const user = await prisma.user.findUnique({ where: { id: customerId }, select: { username: true, phoneNumber: true } });
+    const user = await prisma.user.findUnique({ where: { id: customerId }, select: { username: true, displayName: true, phoneNumber: true } });
     const entry = await prisma.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`waitlist:${biz.id}:${customerId}`}))`;
         const existing = await tx.restaurantWaitlistEntry.findFirst({ where: { businessProfileId: biz.id, customerId, status: WAITING } });
@@ -634,7 +635,7 @@ async function joinWaitlist(prisma, { bizId, partySize, customerId, locationId =
             data: {
                 businessProfileId: biz.id,
                 customerId,
-                partyName: String(user?.username || 'Azaman guest').slice(0, 100),
+                partyName: personName(user, 'Azaman guest').slice(0, 100),
                 phone: user?.phoneNumber ? String(user.phoneNumber).slice(0, 20) : null,
                 partySize,
                 ...(locationId ? { locationId } : {}),

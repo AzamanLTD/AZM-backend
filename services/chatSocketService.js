@@ -210,7 +210,7 @@ class ChatSocketService {
 
         const once = {
           scope: { conversationId: conversation.id, senderId: parseInt(senderId) }, localId: key.localId,
-          include: { sender: { select: { id: true, username: true } } }
+          include: { sender: { select: { id: true, username: true, displayName: true } } }
         };
         const sent = await findSent(this.prisma.message, once);
         if (sent) return await answerRepeat(sent);

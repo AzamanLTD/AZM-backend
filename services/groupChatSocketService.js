@@ -12,6 +12,7 @@ const { markGroupRead } = require('./groupReadCursorService');
 const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/sendOnce');
 const { addTeamBadges } = require('./teamBadgeService');
 const { previewFor } = require('./messagePreview');
+const { personName } = require('./names/personName');
 
 class GroupChatSocketService {
   constructor(io, prisma) {
@@ -87,6 +88,7 @@ class GroupChatSocketService {
           id: stored.id, localId: stored.localId,
           groupId, senderId: parseInt(senderId),
           senderUsername: stored.sender?.username,
+          senderDisplayName: stored.sender?.displayName ?? null,
           senderAvatar: stored.sender?.profilePictureUrl,
           senderTeamBadge: stored.sender?.teamBadge ?? null,
           type: stored.type, content: stored.content,
@@ -116,7 +118,7 @@ class GroupChatSocketService {
 
         const once = {
           scope: { groupId, senderId: parseInt(senderId) }, localId: key.localId,
-          include: { sender: { select: { id: true, username: true, profilePictureUrl: true } } }
+          include: { sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } }
         };
         const sent = await findSent(this.prisma.groupMessage, once);
         if (sent) return await answerRepeat(sent);
@@ -169,7 +171,7 @@ class GroupChatSocketService {
         await pushGroupMessage({
           prisma: this.prisma, io: this.io, groupId, senderId: parseInt(senderId),
           title: group?.name || 'Group message',
-          body: message.sender?.username ? `${message.sender.username}: ${said}` : said,
+          body: personName(message.sender) ? `${personName(message.sender)}: ${said}` : said,
         });
       } catch (e) {
         logger.error("SOCKET ERROR:", e); socket.emit('message_error', { reason: 'server_error', localId: data.localId });

@@ -117,7 +117,7 @@ class GroupChatService {
                 },
             },
             include: {
-                members: { include: { user: { select: { id: true, username: true, profilePictureUrl: true } } } },
+                members: { include: { user: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } } },
             },
         });
 
@@ -142,7 +142,7 @@ class GroupChatService {
             include: {
                 members: {
                     where: ACTIVE,
-                    include: { user: { select: { id: true, username: true, profilePictureUrl: true } } },
+                    include: { user: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
                 },
                 susuGroup: true,
                 _count: { select: { messages: true } },
@@ -166,7 +166,7 @@ class GroupChatService {
             include: {
                 members: {
                     where: ACTIVE,
-                    include: { user: { select: { id: true, username: true, profilePictureUrl: true } } },
+                    include: { user: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
                 },
                 susuGroup: {
                     include: {
@@ -183,7 +183,7 @@ class GroupChatService {
         // longer members, and nothing about them but the name.
         const former = await this.prisma.groupMember.findMany({
             where: { groupId, removedAt: { not: null }, user: { isDeleted: false } },
-            select: { userId: true, user: { select: { id: true, username: true } } },
+            select: { userId: true, user: { select: { id: true, username: true, displayName: true } } },
         });
         return { ...group, formerMembers: former };
     }
@@ -423,7 +423,7 @@ class GroupChatService {
 
         const once = {
             scope: { groupId, senderId }, localId,
-            include: { sender: { select: { id: true, username: true, profilePictureUrl: true } } },
+            include: { sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
         };
         const sent = await findSent(this.prisma.groupMessage, once);
         if (sent) {
@@ -498,7 +498,7 @@ class GroupChatService {
             take,
             orderBy: { createdAt: 'desc' },
             include: {
-                sender: { select: { id: true, username: true, profilePictureUrl: true } },
+                sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
             },
         });
         await addTeamBadges(this.prisma, messages.map((m) => m.sender));

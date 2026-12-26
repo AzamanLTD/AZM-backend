@@ -94,7 +94,7 @@ class DineInService {
 
         let customer = null;
         if (!isWalkIn) {
-            customer = await this.prisma.user.findUnique({ where: { azamanId }, select: { id: true, username: true } });
+            customer = await this.prisma.user.findUnique({ where: { azamanId }, select: { id: true, username: true, displayName: true } });
             if (!customer) throw new Error(`No customer found with AZM-ID: ${azamanId}`);
         }
 
@@ -537,7 +537,7 @@ class DineInService {
             // and CANCELLED belong to history and must not remain in that queue.
             where.status = { in: ['OPEN', 'FINALIZED'] };
         }
-        return this.prisma.dineInTab.findMany({ where, include: { items: true, customer: { select: { id: true, username: true, azamanId: true } }, invoice: true }, orderBy: { openedAt: 'desc' } });
+        return this.prisma.dineInTab.findMany({ where, include: { items: true, customer: { select: { id: true, username: true, displayName: true, azamanId: true } }, invoice: true }, orderBy: { openedAt: 'desc' } });
     }
 
     async getTab(tabId) {
@@ -546,7 +546,7 @@ class DineInService {
             include: {
                 items: true,
                 invoice: true,
-                customer: { select: { id: true, username: true, azamanId: true } },
+                customer: { select: { id: true, username: true, displayName: true, azamanId: true } },
                 businessProfile: { select: { id: true, businessName: true, isTesting: true, logoUrl: true } },
                 // The tab's kitchen tickets, so the tab and the kitchen can be
                 // read side by side: which lines went, and how far each got.

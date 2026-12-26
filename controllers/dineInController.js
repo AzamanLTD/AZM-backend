@@ -331,7 +331,7 @@ exports.getGuests = async (req, res) => {
         // and is not a guest record.
         const guests = await prisma.dineInTab.findMany({
             where: { businessProfileId: businessId, customerId: { not: null } },
-            include: { customer: { select: { id: true, username: true, azamanId: true } } },
+            include: { customer: { select: { id: true, username: true, displayName: true, azamanId: true } } },
             distinct: ['customerId'],
             take: 50,
         });
@@ -354,11 +354,12 @@ exports.searchGuests = async (req, res) => {
                 customer: {
                     OR: [
                         { username: { contains: query, mode: 'insensitive' } },
+                        { displayName: { contains: query, mode: 'insensitive' } },
                         { azamanId: { contains: query, mode: 'insensitive' } },
                     ],
                 },
             },
-            select: { customer: { select: { id: true, username: true, azamanId: true } } },
+            select: { customer: { select: { id: true, username: true, displayName: true, azamanId: true } } },
             distinct: ['customerId'],
             take: 10,
         });

@@ -19,6 +19,7 @@ const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('../serv
 const { WITH_SENDER, friendMessagePayload, deliverFriendMessage } = require('../services/chat/friendMessageDelivery');
 const { withStoryPictures } = require('../services/chat/storyReplies');
 const { previewFor } = require('../services/messagePreview');
+const { personName } = require('../services/names/personName');
 
 // Phase UI-3 helper: render a one-line preview body for FCM pushes when the
 // message is a media artifact (no text content).
@@ -75,7 +76,7 @@ exports.getMessages = async (req, res) => {
                 where: { friendshipId },
                 include: {
                     sender: {
-                        select: { id: true, username: true, profilePictureUrl: true }
+                        select: { id: true, username: true, displayName: true, profilePictureUrl: true }
                     }
                 },
                 orderBy: { createdAt: 'desc' },
@@ -389,6 +390,7 @@ exports.getConversationInfo = async (req, res) => {
                     select: {
                         id: true,
                         username: true,
+                        displayName: true,
                         profilePictureUrl: true,
                         tradesCompleted: true,
                         completionRate: true,
@@ -400,6 +402,7 @@ exports.getConversationInfo = async (req, res) => {
                     select: {
                         id: true,
                         username: true,
+                        displayName: true,
                         profilePictureUrl: true,
                         tradesCompleted: true,
                         completionRate: true,
@@ -577,8 +580,8 @@ exports.getConversations = async (req, res) => {
                 addresseeId: true,
                 updatedAt: true,
                 localNicknames: true,
-                requester: { select: { id: true, username: true, profilePictureUrl: true } },
-                addressee: { select: { id: true, username: true, profilePictureUrl: true } }
+                requester: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } },
+                addressee: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } }
             },
             orderBy: { updatedAt: 'desc' }
         });
@@ -627,7 +630,7 @@ exports.getConversations = async (req, res) => {
                     id: f.id,
                     contactId: String(otherUser.id),
                     contactAzamanId: otherUser.username,
-                    contactName: nickname || otherUser.username,
+                    contactName: nickname || personName(otherUser),
                     contactAvatar: otherUser.profilePictureUrl,
                     teamBadge: badges.get(otherUser.id) || null,
                     lastMessage: lastMsg ? lastMsg.content : null,
@@ -666,7 +669,7 @@ exports.startConversation = async (req, res) => {
         // Find the target user by username
         const targetUser = await prisma.user.findUnique({
             where: { username: trimmedId },
-            select: { id: true, username: true, profilePictureUrl: true }
+            select: { id: true, username: true, displayName: true, profilePictureUrl: true }
         });
 
         if (!targetUser) {
@@ -711,7 +714,7 @@ exports.startConversation = async (req, res) => {
             success: true,
             chatId: friendship.id,
             contactId: String(targetUser.id),
-            contactName: nickname || targetUser.username,
+            contactName: nickname || personName(targetUser),
             contactAzamanId: targetUser.username,
             teamBadge: await teamBadgeOf(prisma, targetUser.id)
         });

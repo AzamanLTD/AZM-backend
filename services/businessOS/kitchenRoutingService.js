@@ -37,6 +37,7 @@
 const { randomUUID } = require('crypto');
 const logger = require('../../src/config/logger');
 const live = require('../../src/sockets/liveChannels');
+const { personName } = require('../names/personName');
 
 const ROUTING = Object.freeze({ AUTO: 'AUTO', CONFIRM: 'CONFIRM' });
 const DEFAULT_ROUTING = ROUTING.CONFIRM;
@@ -51,7 +52,7 @@ const fail = (code, message, statusCode = 400) => Object.assign(new Error(messag
 // customer detail beyond a name, the table and the tab).
 const TICKET_INCLUDE = Object.freeze({
     items: { orderBy: { createdAt: 'asc' } },
-    businessOrder: { select: { id: true, orderRef: true, status: true, customer: { select: { id: true, username: true } } } },
+    businessOrder: { select: { id: true, orderRef: true, status: true, customer: { select: { id: true, username: true, displayName: true } } } },
     dineInTab: {
         select: {
             id: true,
@@ -59,7 +60,7 @@ const TICKET_INCLUDE = Object.freeze({
             guestLabel: true,
             // The waiter looking after the table (services/dineInWaiterBuzz).
             waiterUserId: true,
-            customer: { select: { id: true, username: true } },
+            customer: { select: { id: true, username: true, displayName: true } },
             table: { select: { id: true, label: true } },
         },
     },
@@ -123,8 +124,8 @@ const isHeldFor = (holds, locationId) => holds.businessWide || (locationId != nu
 
 async function userName(db, userId) {
     if (userId == null) return null;
-    const user = await db.user.findUnique({ where: { id: userId }, select: { username: true } });
-    return user?.username || null;
+    const user = await db.user.findUnique({ where: { id: userId }, select: { username: true, displayName: true } });
+    return personName(user);
 }
 
 async function getSettings(db, businessProfileId, { locationId } = {}) {

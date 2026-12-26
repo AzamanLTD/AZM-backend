@@ -204,7 +204,7 @@ const generateCheckInToken = async (prisma, { reservationId, customerId, now = D
 
     const reservation = await prisma.reservation.findUnique({
         where: { id: reservationId },
-        include: { customer: { select: { id: true, azamanId: true, username: true } } }
+        include: { customer: { select: { id: true, azamanId: true, username: true, displayName: true } } }
     });
     if (!reservation) throw new Error('Reservation not found.');
     if (reservation.customerId !== customerId) throw new Error('Not authorized — this is not your reservation.');
@@ -340,7 +340,7 @@ const verifyAndCheckIn = async (prisma, { token, businessProfileId, now = Date.n
     const updated = await prisma.reservation.findUnique({
         where: { id: reservation.id },
         include: {
-            customer: { select: { id: true, username: true, azamanId: true, profilePictureUrl: true } },
+            customer: { select: { id: true, username: true, displayName: true, azamanId: true, profilePictureUrl: true } },
             businessProfile: { select: { id: true, businessName: true } }
         }
     });
@@ -360,7 +360,7 @@ const searchByAzamanId = async (prisma, { azamanId, businessProfileId }) => {
 
     const customer = await prisma.user.findFirst({
         where: { azamanId },
-        select: { id: true, username: true, azamanId: true, profilePictureUrl: true }
+        select: { id: true, username: true, displayName: true, azamanId: true, profilePictureUrl: true }
     });
     if (!customer) throw new Error(`No customer found with AZM-ID: ${azamanId}`);
 

@@ -59,6 +59,7 @@ const { lineKitchenStates } = require('./businessOS/kitchenRoutingService');
 const userBlocks = require('./userBlockService');
 const { addTeamBadges } = require('./teamBadgeService');
 const { testingTag } = require('./testingBusiness');
+const { personName } = require('./names/personName');
 
 const SUBJECT_DINE_IN_TAB = 'DINE_IN_TAB';
 const SPLIT_MODES = Object.freeze(['BY_ITEM', 'EVEN', 'CUSTOM']);
@@ -470,7 +471,7 @@ async function usersById(client, ids) {
     if (!unique.length) return new Map();
     const rows = await client.user.findMany({
         where: { id: { in: unique } },
-        select: { id: true, username: true, profilePictureUrl: true },
+        select: { id: true, username: true, displayName: true, profilePictureUrl: true },
     });
     return new Map(rows.map((u) => [u.id, u]));
 }
@@ -478,7 +479,7 @@ async function usersById(client, ids) {
 const personOf = (users, id) => {
     if (id == null) return null;
     const u = users.get(id);
-    return { id, username: u?.username || null, profilePictureUrl: u?.profilePictureUrl || null };
+    return { id, username: u?.username || null, displayName: u?.displayName || null, profilePictureUrl: u?.profilePictureUrl || null };
 };
 
 function billView(bill, users, { payments = [], requests = [] } = {}) {
@@ -1496,13 +1497,13 @@ async function askFriend(prisma, { tabId, requesterId, friendUserId, shareId = n
         // One card out per share: a new friend replaces the old card.
         const replaced = [...synced.cancelled, ...await endPendingRequests(tx, { shareIds: [share.id], status: 'CANCELLED' })];
 
-        const requester = await tx.user.findUnique({ where: { id: requesterId }, select: { id: true, username: true, profilePictureUrl: true } });
+        const requester = await tx.user.findUnique({ where: { id: requesterId }, select: { id: true, username: true, displayName: true, profilePictureUrl: true } });
         const table = tab.tableId ? await tx.businessTable.findUnique({ where: { id: tab.tableId }, select: { label: true } }) : null;
         const wholeBill = D(share.amountGhs).eq(D(bill.totalGhs)) && share.userId === bill.ownerId;
         const amountText = cedis(share.amountGhs);
         const content = wholeBill
-            ? `${requester.username} asked you to pay their bill at ${business.businessName} — ${amountText}`
-            : `${requester.username} asked you to pay their part of the bill at ${business.businessName} — ${amountText}`;
+            ? `${personName(requester)} asked you to pay their bill at ${business.businessName} — ${amountText}`
+            : `${personName(requester)} asked you to pay their part of the bill at ${business.businessName} — ${amountText}`;
         const requestId = crypto.randomUUID();
         const message = await tx.directMessage.create({
             data: {
@@ -1524,12 +1525,12 @@ async function askFriend(prisma, { tabId, requesterId, friendUserId, shareId = n
                     businessLogoUrl: business.logoUrl || null,
                     tableLabel: table?.label || null,
                     requesterId,
-                    requesterName: requester.username,
+                    requesterName: personName(requester),
                     wholeBill,
                     status: 'PENDING',
                 },
             },
-            include: { sender: { select: { id: true, username: true, profilePictureUrl: true } } },
+            include: { sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } },
         });
         const request = await tx.sharedBillPayRequest.create({
             data: {
@@ -1548,7 +1549,7 @@ async function askFriend(prisma, { tabId, requesterId, friendUserId, shareId = n
             request: requestView(request, await usersById(tx, [requesterId, friendId])),
             message,
             replaced,
-            notify: { friendId, requesterName: requester.username, businessName: business.businessName, amountText, friendshipId: friendship.id, wholeBill },
+            notify: { friendId, requesterName: personName(requester), businessName: business.businessName, amountText, friendshipId: friendship.id, wholeBill },
         };
     });
 }
@@ -1789,7 +1790,7 @@ async function announcePayment(prisma, io, notify) {
     const notifier = getNotifier(prisma, io);
     const payments = notify.payments || [];
     const users = await usersById(prisma, [notify.payerId, ...payments.map((p) => p.shareOwnerId)]);
-    const payerName = users.get(notify.payerId)?.username || 'A friend';
+    const payerName = personName(users.get(notify.payerId), 'A friend');
     for (const id of notify.participantIds) io?.to(`user_${id}`).emit('shared_bill_updated', { tabId: notify.tabId, paymentId: notify.paymentId, fullyPaid: notify.fullyPaid });
     for (const card of notify.cards || []) {
         for (const id of [card.requesterId, card.payerId]) {
@@ -1857,7 +1858,7 @@ async function announceSplitChanged(prisma, io, { changed, people, cancelled }) 
     const notifier = getNotifier(prisma, io);
     if (!notifier) return;
     const users = await usersById(prisma, [changed.actorId]);
-    const name = users.get(changed.actorId)?.username || 'The host';
+    const name = personName(users.get(changed.actorId), 'The host');
     for (const p of people) {
         if (p.userId === changed.actorId) continue;
         await notifySafely(() => notifier.sendNotification({
@@ -1913,7 +1914,7 @@ async function announceResponse(prisma, io, request) {
         await notifySafely(() => notifier.sendNotification({
             userId: request.requester.id,
             actorId: request.payer.id,
-            title: `${request.payer.username || 'Your friend'} declined your bill`,
+            title: `${personName(request.payer, 'Your friend')} declined your bill`,
             body: `They will not pay GH₵ ${request.amountGhs}. You can pay it yourself or ask someone else.`,
             category: 'MONEY',
             actionPayload: { route: `/friends/chat/${request.friendshipId}`, action: 'OPEN_SHARED_BILL_REQUEST', payRequestId: request.id },
@@ -1923,7 +1924,7 @@ async function announceResponse(prisma, io, request) {
 
 async function announceGuestJoined(prisma, io, { tabId, hostId, guestId }) {
     const users = await usersById(prisma, [guestId]);
-    const name = users.get(guestId)?.username || 'Someone';
+    const name = personName(users.get(guestId), 'Someone');
     io?.to(`user_${hostId}`).emit('dine_in_guest_joined', { tabId, guestId, username: name });
     const notifier = getNotifier(prisma, io);
     if (notifier) {
