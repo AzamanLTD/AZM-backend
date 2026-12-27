@@ -1,6 +1,6 @@
 const path = require('node:path');
 
-// Local storage only. Other uploads keep their existing serving rules.
+// Local storage only. Restrict the legacy image directory before the static handler.
 // A highlight deliberately keeps a snapshot even after its story expires.
 module.exports = async function localStoryMedia(req, res, next) {
     let file;
@@ -8,6 +8,14 @@ module.exports = async function localStoryMedia(req, res, next) {
         file = path.posix.normalize(decodeURIComponent(req.path).replace(/\\/g, '/'));
     } catch {
         return res.sendStatus(400);
+    }
+    res.set('X-Content-Type-Options', 'nosniff');
+    if (/^\/proofs(?:\/|$)/i.test(file)) {
+        // Older avatars also used this directory. Keep flat image links working.
+        res.set('Cache-Control', 'private, no-store');
+        res.set('Content-Security-Policy', "default-src 'none'; sandbox");
+        if (!/^\/proofs\/[a-z0-9_-]+\.(?:jpe?g|png|webp|gif|heic|heif)$/i.test(file)) return res.sendStatus(404);
+        return next();
     }
     if (!/^\/stories(?:\/|$)/i.test(file)) return next();
     res.set('Cache-Control', 'private, no-store');

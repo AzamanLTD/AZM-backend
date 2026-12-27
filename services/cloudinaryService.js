@@ -28,7 +28,7 @@ const providerActivity = require('../src/observability/providerActivity');
 const cloudinary = require('cloudinary').v2;
 const fs = require('fs');
 const path = require('path');
-const { cleanUpload, UploadRefused } = require('./uploadCleaner');
+const { cleanUpload, cleanPicture, UploadRefused } = require('./uploadCleaner');
 
 // Configure from env vars
 cloudinary.config({
@@ -254,7 +254,19 @@ async function listStored({ prefix, resourceType, after = null }) {
     };
 }
 
+// Trade evidence cannot fall back to the public static directory.
+async function uploadTradeProof(buffer) {
+    const image = await cleanPicture(buffer);
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(image.mimetype)) throw new UploadRefused();
+    if (isMock()) throw new Error('Proof storage unavailable');
+    const stored = await send(image.buffer, {
+        folder: 'azaman/proofs', resource_type: 'image', overwrite: false,
+    });
+    return { url: stored.secure_url, publicId: stored.public_id };
+}
+
 module.exports = {
+    uploadTradeProof,
     storeUsage, lastStoreUsage, listStored,
     uploadToCloudinary, deleteFromCloudinary, removeFromStore, IS_CONFIGURED,
     canKeepPrivately, storePrivately, privateLink, throughOurStore,
