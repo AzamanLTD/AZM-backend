@@ -336,10 +336,10 @@ const STATEMENTS = Object.freeze([
     del('rideSearchHistory', 'rideSearchHistory', byUser('ownerId')),
     del('externalReceivingMethod', 'externalReceivingMethod', byUser('ownerId')),
     ...['requesterId', 'addresseeId'].flatMap(side => {
-        const friendships = { model: 'friendship', where: byUser(side), pick: 'id' };
+        const records = { model: 'externalPayment', where: byUser(side), pick: 'id' };
         return [
-            updVia('externalPayment.' + side, 'externalPayment', friendships, 'friendshipId', () => ({ payload: null })),
-            updVia('externalPaymentEvent.' + side, 'externalPaymentEvent', friendships, 'friendshipId', () => ({ receipt: null })),
+            upd('externalPayment.' + side, 'externalPayment', byUser(side), () => ({ payload: null })),
+            updVia('externalPaymentEvent.' + side, 'externalPaymentEvent', records, 'recordId', () => ({ receipt: null })),
         ];
     }),
     del('notification', 'notification', byUser('userId')),

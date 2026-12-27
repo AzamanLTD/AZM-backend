@@ -63,7 +63,7 @@ async function saveMethod(db, user, method) {
     return read(row.details);
 }
 
-// Only callers on the accepted friendship may see a record. Re-check on
+// Only callers on the accepted friendship may open details. Re-check on
 // every read including the private receipt. Projection does not expose IDs
 // of stored assets or account details from an old method revision.
 async function load(db, user, id) {
@@ -104,15 +104,24 @@ async function detail(db, user, id) {
 }
 
 async function list(db, user, friendshipId, cursor) {
-    const rows = await db.$queryRaw`SELECT p.*, u.username FROM "ExternalPayment" p
-        JOIN "Friendship" f ON f.id=p."friendshipId"
-        JOIN "User" u ON u.id=CASE WHEN f."requesterId"=${user}::int THEN f."addresseeId" ELSE f."requesterId" END
-        WHERE p.payload IS NOT NULL AND f.status='ACCEPTED' AND ${user}::int IN (f."requesterId", f."addresseeId")
+    // The personal ledger also includes a minimal, read-only entry after a
+    // friendship ends. A chat filter must never reopen the former conversation.
+    const rows = await db.$queryRaw`SELECT p.*, u.username, f.id IS NULL AS archived FROM "ExternalPayment" p
+        LEFT JOIN "Friendship" f ON f.id=p."friendshipId" AND f.status='ACCEPTED'
+          AND f."requesterId"=p."requesterId" AND f."addresseeId"=p."addresseeId"
+        LEFT JOIN "User" u ON u.id=CASE WHEN f."requesterId"=${user}::int THEN f."addresseeId" ELSE f."requesterId" END
+        WHERE p.payload IS NOT NULL AND ${user}::int IN (p."requesterId", p."addresseeId")
         AND (${friendshipId}::text IS NULL OR f.id=${friendshipId}::text)
         AND p.sequence < ${cursor || '9223372036854775807'}::bigint
         ORDER BY p.sequence DESC LIMIT 31`;
     return {
-        records: rows.slice(0, 30).map(row => project(row, user)),
+        records: rows.slice(0, 30).map(row => {
+            const record = project(row, user);
+            if (!row.archived) return record;
+            const { id, version, role, kind, amount, status, createdAt, updatedAt } = record;
+            return { id, version, role, kind, amount, status, createdAt, updatedAt,
+                archived: true, description: 'Archived payment' };
+        }),
         nextCursor: rows.length > 30 ? String(rows[29].sequence) : null,
     };
 }

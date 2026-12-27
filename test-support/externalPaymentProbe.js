@@ -40,6 +40,8 @@ async function run(db) {
         INSERT INTO "Friendship" VALUES ('f',1,2,'ACCEPTED'),('g',1,3,'ACCEPTED');`);
     await db.exec(fs.readFileSync(path.join(__dirname,
         '../prisma/migrations/20261220230000_external_payment_records/migration.sql'), 'utf8'));
+    const participants = fs.readFileSync(path.join(__dirname,
+        '../prisma/migrations/20261227180000_payment_participants/migration.sql'), 'utf8');
     const app = express();
     const notices = [];
     app.set('notificationService', { sendNotification: async msg => notices.push(msg) });
@@ -54,6 +56,7 @@ async function run(db) {
     await as(2, 'put', '/method').send(method).expect(200);
     await as(1, 'get', '/method').expect(200, { success: true, method: null });
     const first = (await create(1).expect(200)).body.record;
+    await db.exec(participants);
     assert.equal(first.role, 'PAYER');
     assert.equal(first.otherName, 'Ato');
     assert.deepEqual(first.destination, method);
@@ -114,9 +117,33 @@ async function run(db) {
     assert.equal((await as(1, 'get', '/' + third.id).expect(200)).body.record.destination, null);
     await create(1, { ...pay, clientRequestId: 'record-0000004' }).expect(409);
     await as(2, 'get', url + '/proof').expect(200);
+    // Existing payments must survive both a block and actual removal.
+    const personalHistory = async actor => (await as(actor, 'get', '/').expect(200)).body.records;
     await db.exec("UPDATE \"Friendship\" SET status='BLOCKED' WHERE id='f'");
     await as(1, 'get', url + '/proof').expect(404);
     await as(2, 'get', next).expect(404);
+    assert.equal((await personalHistory(2)).filter(record => record.archived).length, 3);
+    await db.exec(`DELETE FROM "Friendship" WHERE id='f'`);
+    for (const actor of [1, 2]) {
+        const archived = await personalHistory(actor);
+        assert.equal(archived.length, 3);
+        const paid = archived.find(record => record.id === first.id);
+        assert.equal(paid.status, 'RECIPIENT_CONFIRMED');
+        assert.equal(paid.amount, '23.40');
+        assert.equal(paid.role, actor === 1 ? 'PAYER' : 'RECIPIENT');
+        assert.equal(paid.archived, true);
+        for (const field of ['proof', 'destination', 'otherName', 'friendshipId', 'dispute']) {
+            assert.equal(field in paid, false);
+        }
+        assert.equal((await as(actor,'get','/?friendshipId=f').expect(200)).body.records.length, 0);
+        await as(actor, 'get', url + '/proof').expect(404);
+    }
+    assert.equal((await personalHistory(3)).length, 0);
+    await create(1).expect(404);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM "ExternalPaymentEvent" WHERE receipt IS NOT NULL')).rows[0].n, 2);
+    await db.exec(`INSERT INTO "Friendship" VALUES ('new',1,2,'ACCEPTED')`);
+    await as(1, 'get', url).expect(404);
+    assert.equal((await personalHistory(1)).every(record => record.archived), true);
     await db.exec(`
       CREATE TABLE "BusinessProfile"(id text PRIMARY KEY,"userId" int,"businessName" text,"bizId" text,"isTesting" boolean NOT NULL DEFAULT false);
       CREATE TABLE "BusinessLocation"(id text PRIMARY KEY,"businessProfileId" text,"isActive" boolean,label text);
