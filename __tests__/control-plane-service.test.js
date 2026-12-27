@@ -1,8 +1,46 @@
 const { hasPermission } = require('../services/controlPlaneService');
 
+function adminDb(role, state = {}) {
+  return {
+    adminRoleAssignment: { findUnique: jest.fn().mockResolvedValue(role ? { role } : null) },
+    user: { findUnique: jest.fn().mockResolvedValue({ role: 'ADMIN', ...state }) },
+    $queryRawUnsafe: jest.fn(),
+  };
+}
+
 describe('controlPlaneService authorization', () => {
+  const actor = { id: 1, role: 'ADMIN' };
+  test.each(['UNKNOWN_ADMIN', 'READ_ONLY_ADMIN', 'FINANCE_ADMIN', 'COMPLIANCE_ADMIN', 'DEVELOPER_ADMIN', 'SUPPORT_ADMIN'])(
+    '%s cannot administer staff or change grants', async role => {
+      const db = adminDb(role);
+      for (const right of ['staff.manage', 'staff.permissions.manage', 'departments.manage']) {
+        await expect(hasPermission(db, actor, right)).resolves.toBe(false);
+      }
+      expect(db.$queryRawUnsafe).not.toHaveBeenCalled();
+    });
+
+  test('the current role governs dispute decisions on every request', async () => {
+    const db = adminDb('READ_ONLY_ADMIN');
+    db.adminRoleAssignment.findUnique.mockResolvedValueOnce({role: 'SUPPORT_ADMIN'});
+    await expect(hasPermission(db, actor, 'staff.dispute.resolve')).resolves.toBe(true);
+    await expect(hasPermission(db, actor, 'staff.dispute.resolve')).resolves.toBe(false);
+    await expect(hasPermission(db, actor, 'staff.dispute.view')).resolves.toBe(true);
+    await expect(hasPermission(db, actor, 'staff.dispute.assign')).resolves.toBe(false);
+  });
+
+  test.each([{role:'USER'}, {banStatus:'BANNED'}, {isDeleted:true}])(
+    'a stale token cannot restore an unavailable administrator %j', async state => {
+      await expect(hasPermission(adminDb('SUPER_ADMIN', state), actor, 'staff.manage')).resolves.toBe(false);
+    });
+
+  test('a current super administrator retains access only through the proper door', async () => {
+    const db = adminDb('SUPER_ADMIN');
+    await expect(hasPermission(db, actor, 'staff.manage')).resolves.toBe(true);
+    await expect(hasPermission(db, {...actor, adminDoorClosed:true}, 'staff.manage')).resolves.toBe(false);
+  });
+
   test('legacy ADMIN keeps full compatibility access', async () => {
-    const prisma = { $queryRawUnsafe: jest.fn() };
+    const prisma = adminDb(null);
     await expect(hasPermission(prisma, { id: 1, role: 'ADMIN' }, 'anything.manage')).resolves.toBe(true);
     expect(prisma.$queryRawUnsafe).not.toHaveBeenCalled();
   });
