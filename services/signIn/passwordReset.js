@@ -23,6 +23,7 @@
 
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
+const { closeAllConnections } = require('../sessionHandle');
 const logger = require('../../src/config/logger');
 const { resolveOrigin } = require('../../src/config/publicAppUrl');
 const { hashPhone } = require('../identity/phoneHash');
@@ -269,11 +270,7 @@ async function finishReset(app, given) {
     }, { maxWait: 15_000, timeout: 20_000 });
     if (!done) return INVALID;
     logger.warn({ userId: user.id, proof: channel, second }, '[password-reset] password reset, every session ended');
-    try {
-        app.get('socketio')?.in(`user_${user.id}`).disconnectSockets(true);
-    } catch (err) {
-        logger.warn({ userId: user.id, err: err.message }, '[password-reset] could not close live connections');
-    }
+    await closeAllConnections(app, user.id, logger);
     setImmediate(() => tellAboutReset(app, user));
     return { ok: true };
 }

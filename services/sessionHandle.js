@@ -48,14 +48,33 @@ async function closeConnections(app, userId, ends, logger) {
     try {
         const io = app.get('socketio');
         if (typeof io?.in === 'function') {
-            for (const socket of await io.in(`user_${userId}`).fetchSockets()) {
-                if (ends(socket.data?.sid ?? null)) socket.disconnect(true);
+            const room = io.in(`user_${userId}`);
+            if (ends === everyDevice) {
+                await room.disconnectSockets(true);
+            } else {
+                for (const socket of await room.fetchSockets()) {
+                    if (!ends(socket.data?.sid ?? null)) continue;
+                    try {
+                        socket.disconnect(true);
+                    } catch (err) {
+                        logger.warn({ err: err?.message, userId }, '[sessions] one socket could not be closed');
+                    }
+                }
             }
         }
-        app.get('wsBridge')?.closeUser?.(userId, ends);
     } catch (err) {
-        logger.warn({ err: err?.message, userId }, '[sessions] live connections could not be closed');
+        logger.warn({ err: err?.message, userId }, '[sessions] Socket.IO connections could not be closed');
+    }
+    try {
+        await app.get('wsBridge')?.closeUser?.(userId, ends);
+    } catch (err) {
+        logger.warn({ err: err?.message, userId }, '[sessions] raw connections could not be closed');
     }
 }
 
-module.exports = { sessionHandle, currentHandle, closeConnections };
+const everyDevice = () => true;
+function closeAllConnections(app, userId, logger) {
+    return closeConnections(app, userId, everyDevice, logger);
+}
+
+module.exports = { sessionHandle, currentHandle, closeConnections, closeAllConnections };

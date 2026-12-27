@@ -1,4 +1,5 @@
 // controllers/adminController.js
+const { closeAllConnections } = require('../services/sessionHandle');
 const logger = require('../src/config/logger');
 const { getReadPrisma } = require('../src/config/readReplica');
 const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
@@ -1156,44 +1157,32 @@ exports.banUser = async (req, res) => {
             data: { banStatus, banUntil }
         });
 
-        // Notify the user
-        await _getNotificationService(req).sendNotification({
-            userId,
-            title: action === 'UNBAN' ? 'Account Restored' : 'Account Restricted',
-            body: action === 'UNBAN'
-                ? 'Your account restrictions have been lifted. You can trade again.'
-                : `Your account has been restricted. ${reason || 'Contact support for details.'}`,
-            category: 'SECURITY_ACCOUNT',
-            actionPayload: { action: 'ACCOUNT_STATUS', banStatus, reason: reason || null }
-        });
-
-        // Real-time notification
-        io.to(`user_${userId}`).emit('account_restricted', {
-            banStatus,
-            banUntil,
-            reason: reason || null
-        });
-
-        // ---- Phase B2 (2026-05-25): force-disconnect any open sockets ----
-        // Without this, a banned user's open WebSocket connections keep
-        // receiving server pushes (and could keep emitting events the
-        // socket auth middleware admitted at connect time) until the
-        // client manually refreshes. Phase K's protect middleware closes
-        // the gap on every NEW HTTP/WS request; this closes the gap on
-        // EXISTING connections.
-        //
-        // Scope: only on actual ban actions, not UNBAN. We don't want to
-        // disturb a user we're un-banning.
-        if (action !== 'UNBAN') {
-            try {
-                io.in(`user_${userId}`).disconnectSockets();
-            } catch (sockErr) {
-                // Disconnect failure must not fail the ban — the DB row
-                // is already flipped, the next request will be rejected.
-                logger.error(`[banUser] socket disconnect non-fatal: ${sockErr.message}`);
-            }
+        try {
+            // Real-time notification
+            io.to(`user_${userId}`).emit('account_restricted', {
+                banStatus,
+                banUntil,
+                reason: reason || null
+            });
+        } catch (err) {
+            logger.warn({ err, userId }, 'The live account notice failed');
+        } finally {
+            if (action !== 'UNBAN') await closeAllConnections(req.app, userId, logger);
         }
-
+        try {
+            // Notify the user
+            await _getNotificationService(req).sendNotification({
+                userId,
+                title: action === 'UNBAN' ? 'Account Restored' : 'Account Restricted',
+                body: action === 'UNBAN'
+                    ? 'Your account restrictions have been lifted. You can trade again.'
+                    : `Your account has been restricted. ${reason || 'Contact support for details.'}`,
+                category: 'SECURITY_ACCOUNT',
+                actionPayload: { action: 'ACCOUNT_STATUS', banStatus, reason: reason || null }
+            });
+        } catch (err) {
+            logger.warn({ err, userId }, 'The account notice failed');
+        }
         // Append-only audit trail (fire-and-forget — never fails the request).
         await audit(prisma, {
             actorId: req.user.id, actorName: req.user.username,
@@ -1300,21 +1289,30 @@ exports.changeUserRole = async (req, res) => {
 
         // Notify user — only when role actually changed.
         if (isActualChange) {
-            await _getNotificationService(req).sendNotification({
-                userId,
-                title: 'Role Updated',
-                body: `Your account role has been changed to ${role}.`,
-                category: 'ADMIN_SYSTEM',
-                actionPayload: { action: 'ROLE_CHANGE', newRole: role }
-            });
-
-            io.to(`user_${userId}`).emit('role_update', { role });
-            // Tell the client to refresh its session — same socket event
-            // approveKyc emits, so the FE has a single handler.
-            io.to(`user_${userId}`).emit('session_refresh_required', {
-                reason: 'role_changed',
-                newRole: role,
-            });
+            try {
+                io.to(`user_${userId}`).emit('role_update', { role });
+                // Tell the client to refresh its session — same socket event
+                // approveKyc emits, so the FE has a single handler.
+                io.to(`user_${userId}`).emit('session_refresh_required', {
+                    reason: 'role_changed',
+                    newRole: role,
+                });
+            } catch (err) {
+                logger.warn({ err, userId }, 'The live account notice failed');
+            } finally {
+                await closeAllConnections(req.app, userId, logger);
+            }
+            try {
+                await _getNotificationService(req).sendNotification({
+                    userId,
+                    title: 'Role Updated',
+                    body: `Your account role has been changed to ${role}.`,
+                    category: 'ADMIN_SYSTEM',
+                    actionPayload: { action: 'ROLE_CHANGE', newRole: role }
+                });
+            } catch (err) {
+                logger.warn({ err, userId }, 'The account notice failed');
+            }
             // Their sessions ended above. After the notice, so that it still arrives.
             await dropEndedPhone(prisma, userId);
         }
