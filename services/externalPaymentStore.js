@@ -52,7 +52,7 @@ async function methodFor(db, user) {
 }
 
 async function removeMethod(db, user) {
-    await db.$executeRaw`DELETE FROM "ExternalReceivingMethod" WHERE "ownerId"=${user}::int`;
+    return db.$executeRaw`DELETE FROM "ExternalReceivingMethod" WHERE "ownerId"=${user}::int`;
 }
 
 async function saveMethod(db, user, method) {

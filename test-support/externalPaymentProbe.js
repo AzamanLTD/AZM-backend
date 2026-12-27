@@ -19,10 +19,13 @@ require.cache[guard] = { exports: { protectActive: (req, res, next) => {
 const routes = require('../routes/externalPaymentRoutes');
 
 const income = [];
+const password = randomBytes(16).toString('hex');
+const passwordHash = require('bcryptjs').hashSync(password, 4);
 function client(db) {
     const query = (parts, ...params) => db.query(
         parts.reduce((sql, part, i) => sql + (i ? '$' + i : '') + part, ''), params);
     return {
+        user: { findUnique: async () => ({ password: passwordHash }) },
         $transaction: fn => db.transaction(tx => fn(client(tx))),
         $queryRaw: async (...args) => (await query(...args)).rows,
         $executeRaw: async (...args) => (await query(...args)).affectedRows,
@@ -54,7 +57,16 @@ async function run(db) {
     const method = { channel: 'MOMO', provider: 'Provider', accountName: 'Ato', accountNumber: '0000000001' };
     await create(3).expect(404);
     await create(1).expect(409);
-    await as(2, 'put', '/method').send(method).expect(200);
+    await as(2, 'put', '/method').send(method).expect(401);
+    await as(2, 'put', '/method').send({ ...method, password: 'wrong' }).expect(401);
+    await as(2, 'get', '/method').expect(200, { success: true, method: null });
+    assert.equal(notices.length, 0);
+    await as(2, 'put', '/method').send({ ...method, password, totpToken: '' }).expect(200);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].userId, 2);
+    assert.equal(JSON.stringify(notices).includes(password), false);
+    assert.equal(JSON.stringify(notices).includes(method.accountNumber), false);
+    notices.length = 0;
     await as(1, 'get', '/method').expect(200, { success: true, method: null });
     const first = (await create(1).expect(200)).body.record;
     await db.exec(participants);
@@ -105,7 +117,7 @@ async function run(db) {
     const ask = (await create(2, { ...pay, kind: 'REQUEST' }).expect(200)).body.record;
     assert.equal(ask.role, 'RECIPIENT');
     const next = '/' + ask.id;
-    await as(2, 'put', '/method').send({ ...method, accountNumber: '0000000002' }).expect(200);
+    await as(2, 'put', '/method').send({ ...method, password, accountNumber: '0000000002' }).expect(200);
     assert.equal((await as(1, 'get', next).expect(200)).body.record.destination, null);
     // The payer might have paid the original instructions before rotation.
     await upload(1, next).expect(200);
@@ -114,7 +126,11 @@ async function run(db) {
     assert.equal(result.dispute.received, '20.00');
     assert.equal(result.status, 'DISPUTED');
     const third = (await create(1, { ...pay, clientRequestId: 'record-0000003' }).expect(200)).body.record;
-    await as(2, 'delete', '/method').expect(200);
+    await as(2, 'delete', '/method').expect(401);
+    assert.equal((await as(2, 'get', '/method').expect(200)).body.method.accountNumber, '0000000002');
+    await as(2, 'delete', '/method').send({ password }).expect(200);
+    assert.equal(notices.at(-1).userId, 2);
+    assert.match(notices.at(-1).body, /removed/);
     assert.equal((await as(1, 'get', '/' + third.id).expect(200)).body.record.destination, null);
     await create(1, { ...pay, clientRequestId: 'record-0000004' }).expect(409);
     await as(2, 'get', url + '/proof').expect(200);
