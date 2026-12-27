@@ -148,9 +148,9 @@ async function bringBack(tx, bill) {
 
 const readOrder = (tx, id, lock) => (lock
     ? tx.$queryRaw`SELECT id,"businessProfileId" AS business,"customerId" AS buyer,"orderRef",title,"amountGhs"::text AS amount,status::text AS status,
-        currency,"paymentMode","escrowId","productId","cancelReason","cancelledAt","heldUntil","createdAt" FROM "BusinessOrder" WHERE id=${id} FOR UPDATE`
+        currency,"paymentMode","escrowId","productId","cancelReason","cancelledAt","heldUntil","awaitingShop","createdAt" FROM "BusinessOrder" WHERE id=${id} FOR UPDATE`
     : tx.$queryRaw`SELECT id,"businessProfileId" AS business,"customerId" AS buyer,"orderRef",title,"amountGhs"::text AS amount,status::text AS status,
-        currency,"paymentMode","escrowId","productId","cancelReason","cancelledAt","heldUntil","createdAt" FROM "BusinessOrder" WHERE id=${id}`);
+        currency,"paymentMode","escrowId","productId","cancelReason","cancelledAt","heldUntil","awaitingShop","createdAt" FROM "BusinessOrder" WHERE id=${id}`);
 
 async function refusalOf(tx, row, amount) {
     if (row.escrowId || row.paymentMode !== 'DIRECT') return { code: 'PAID_IN_AZAMAN', message: 'This is paid in Azaman, not to the business directly.' };
@@ -159,7 +159,8 @@ async function refusalOf(tx, row, amount) {
     if (row.status !== 'AWAITING_PAYMENT') return null;
     const [offer] = await tx.$queryRaw`SELECT version FROM "ShopOrderQuote" WHERE "orderId"=${row.id} AND decision IS NULL AND "expiresAt">clock_timestamp()
         AND NOT EXISTS (SELECT 1 FROM "ShopReceipt" WHERE "orderId"=${row.id}) LIMIT 1`;
-    return offer ? { code: 'PRICE_OFFERED', message: 'The shop offered a new price. Answer it first.' } : null;
+    if (offer) return { code: 'PRICE_OFFERED', message: 'The shop offered a new price. Answer it first.' };
+    return row.awaitingShop ? { code: 'WAITING_FOR_SHOP', message: 'Wait for the shop to accept your order before paying.' } : null;
 }
 
 const ORDER = {
@@ -175,7 +176,7 @@ const ORDER = {
             closed: row.status === 'CANCELLED' ? {
                 reason: { [TAKEN_OVER]: 'TAKEN', UNPAID_TIMEOUT: 'NOT_PAID_IN_TIME' }[row.cancelReason] ?? 'CANCELLED', at: row.cancelledAt,
             } : null,
-            heldUntil: row.heldUntil,
+            heldUntil: row.awaitingShop ? null : row.heldUntil,
             issuedAt: row.createdAt,
             // Only the owner and those they named for the branch, as before.
             rights: [], support: { type: 'ORDER', id: row.id }, row,

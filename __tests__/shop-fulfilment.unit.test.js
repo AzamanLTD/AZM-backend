@@ -74,6 +74,41 @@ describe('pickup code', () => {
 describe('steps', () => {
     const order = (over) => ({ id: 'o', createdAt: new Date(0), shopStage: null, shopStageAt: null, fulfilment: 'PICKUP', ...over });
 
+    test('an outlet-free request must be accepted once before payment or packing', async () => {
+        const row = order({ awaitingShop: true, status: 'AWAITING_PAYMENT', paymentMode: 'DIRECT',
+            currency: 'GHS', amountGhs: 45, businessProfileId: 'biz', customerId: 2, businessProfile: { id: 'biz', businessName: 'Market' } });
+        const db = {
+            businessOrder: { findFirst: async () => ({ ...row }), updateMany: async ({ data }) => {
+                Object.assign(row, data);
+                return { count: 1 };
+            } },
+            businessLocation: { groupBy: async () => [] },
+            outsidePayment: { findMany: async () => [] },
+            shopReceipt: { findMany: async () => [] },
+            shopOrderStep: { create: jest.fn() },
+            orderExpirySetting: { findMany: async () => [] },
+            $transaction: fn => fn(db),
+            $queryRaw: jest.fn(async () => []),
+            $executeRaw: jest.fn(async () => {
+                row.awaitingShop = false;
+                row.shopAcceptedAt = new Date();
+                return 1;
+            }),
+        };
+        const kitchen = jest.spyOn(require('../services/businessOS/orderTicketService'), 'ticketForOrder').mockResolvedValue(null);
+        const args = { businessProfileId: 'biz', orderId: 'o' };
+        try {
+            expect(await service.customerOrder(db, { userId: 2, orderId: 'o' })).toMatchObject({ pickupCode: null, pickupQr: null });
+            expect(await service.staffOrder(db, args)).toMatchObject({ awaitingShop: true, canHandOver: false, nextStages: ['ACCEPTED'] });
+            await expect(service.moveStage(db, { ...args, stage: 'PACKED' })).rejects.toMatchObject({ code: 'STAGE_NOT_FORWARD' });
+            await expect(service.handOver(db, { ...args, code: '123456' })).rejects.toMatchObject({ code: 'WAITING_FOR_SHOP' });
+            expect(await service.moveStage(db, { ...args, stage: 'ACCEPTED' })).toMatchObject({ awaitingShop: false, canStepBack: false });
+            await expect(service.stepBack(db, { ...args, from: 'ACCEPTED' })).rejects.toMatchObject({ code: 'PAYMENT_OPEN' });
+            await expect(service.moveStage(db, { ...args, stage: 'ACCEPTED' })).rejects.toMatchObject({ code: 'STAGE_NOT_FORWARD' });
+            expect(db.$executeRaw).toHaveBeenCalledTimes(1);
+        } finally { kitchen.mockRestore(); }
+    });
+
     test('a pickup is ready; a delivery goes out', () => {
         expect(service.stepsFor(order()).map((s) => s.stage)).toEqual(['PLACED', 'ACCEPTED', 'PACKED', 'READY', 'HANDED_OVER']);
         expect(service.stepsFor(order({ fulfilment: 'DELIVERY' })).map((s) => s.stage))
@@ -82,6 +117,7 @@ describe('steps', () => {
     });
 
     test('only forward, and never straight to handed over', () => {
+        expect(service.nextStagesFor(order({ awaitingShop: true }))).toEqual(['ACCEPTED']);
         expect(service.nextStagesFor(order())).toEqual(['ACCEPTED', 'PACKED', 'READY']);
         expect(service.nextStagesFor(order({ shopStage: 'PACKED' }))).toEqual(['READY']);
         expect(service.nextStagesFor(order({ shopStage: 'OUT_FOR_DELIVERY', fulfilment: 'DELIVERY' }))).toEqual([]);

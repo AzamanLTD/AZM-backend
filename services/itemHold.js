@@ -48,11 +48,25 @@ async function holdUntil(prisma, products, now = Date.now()) {
     return new Date(now + await settings.resolveMinutes(prisma, SETTING) * 60 * 1000);
 }
 
+/** The order row is locked by the caller. One transition covers staff stages,
+ * legacy acceptance and accepted price offers, even for a shop without an outlet.
+ * The old expiry limits the time to answer. It is never the buyer's deadline. */
+async function acceptRequest(tx, orderId, businessId) {
+    const minutes = await settings.resolveMinutes(tx, 'shop.payAtPickupHoldMinutes', businessId);
+    const hold = await settings.resolveMinutes(tx, SETTING);
+    return tx.$executeRaw`UPDATE "BusinessOrder" SET "awaitingShop"=false,"shopAcceptedAt"=clock_timestamp(),
+        "expiresAt"=(clock_timestamp() AT TIME ZONE 'UTC')+make_interval(mins => ${minutes}::int),
+        "heldUntil"=CASE WHEN "heldUntil" IS NOT NULL THEN clock_timestamp()+make_interval(mins => ${hold}::int) END
+        WHERE id=${orderId} AND "businessProfileId"=${businessId} AND "awaitingShop" AND status='AWAITING_PAYMENT'`;
+}
+
 /** The shop answered the order just now, so the customer can pay only from here. */
 async function startAgain(tx, orderId) {
+    const [pending] = await tx.$queryRaw`SELECT "businessProfileId" FROM "BusinessOrder" WHERE id=${orderId} AND "awaitingShop" FOR UPDATE`;
+    if (pending) return acceptRequest(tx, orderId, pending.businessProfileId);
     const minutes = await settings.resolveMinutes(tx, SETTING);
     await tx.$executeRaw`UPDATE "BusinessOrder" SET "heldUntil"=clock_timestamp()+make_interval(mins => ${minutes}::int)
-        WHERE id=${orderId} AND "heldUntil" IS NOT NULL`;
+        WHERE id=${orderId} AND "shopAcceptedAt" IS NULL AND "heldUntil" IS NOT NULL`;
 }
 
 /** productId -> units in orders others may take. `buyer`: leave out their own. */
@@ -198,4 +212,4 @@ async function tellThoseWhoLost(app, taken) {
     }
 }
 
-module.exports = { SETTING, TAKEN_OVER, LINE_SIZE, holdUntil, startAgain, needsOf, takeableFor, takeableUnits, countTakeable, takeOver, withRetry, tellThoseWhoLost };
+module.exports = { SETTING, TAKEN_OVER, LINE_SIZE, holdUntil, startAgain, acceptRequest, needsOf, takeableFor, takeableUnits, countTakeable, takeOver, withRetry, tellThoseWhoLost };

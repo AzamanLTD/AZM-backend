@@ -55,22 +55,23 @@ async function deadlineOrNull(prisma, args) {
     }
 }
 
+const expiryReason = order => order.awaitingShop ? REASON_NOT_ACCEPTED : REASON_UNPAID;
 const customerCopy = (order) => ({
     title: 'Order cancelled',
-    body: order.paymentMode === 'DIRECT'
+    body: order.awaitingShop ? `The shop did not accept order ${order.orderRef} in time. There is nothing to pay.` : order.paymentMode === 'DIRECT'
         ? `Order ${order.orderRef} expired without payment proof. If you already sent money, contact the store with your reference.`
         : `Your order ${order.orderRef} was cancelled because it was not paid in time. You have not been charged.`,
 });
 const merchantCopy = (order) => ({
     title: order.paymentMode === 'DIRECT' ? 'Order expired' : 'Unpaid order cancelled',
-    body: order.paymentMode === 'DIRECT'
+    body: order.awaitingShop ? `Order ${order.orderRef} expired before the shop accepted it.` : order.paymentMode === 'DIRECT'
         ? `Order ${order.orderRef} expired without payment proof. Check your records if the customer reports a payment.`
         : `Order ${order.orderRef} was cancelled because the customer did not pay in time.`,
 });
 
 async function notifyBoth(notificationService, order, businessOwnerId, now) {
     if (!notificationService) return;
-    const payload = { type: 'ORDER_EXPIRED', orderId: order.id, orderRef: order.orderRef, reason: REASON_UNPAID, route: '/my-orders' };
+    const payload = { type: 'ORDER_EXPIRED', orderId: order.id, orderRef: order.orderRef, reason: expiryReason(order), route: '/my-orders' };
     try {
         await notificationService.sendNotification({
             userId: order.customerId, ...customerCopy(order), category: 'STOREFRONT', actionPayload: payload,
@@ -116,7 +117,7 @@ async function sweepUnpaidOrders(prisma, { notificationService = null, io = null
         orderBy: { createdAt: 'asc' },
         take: BATCH,
         select: {
-            id: true, orderRef: true, customerId: true, paymentMode: true, escrowId: true, ticketId: true, createdAt: true, expiresAt: true,
+            id: true, orderRef: true, customerId: true, paymentMode: true, escrowId: true, ticketId: true, awaitingShop: true, createdAt: true, expiresAt: true,
             businessProfileId: true,
             businessProfile: { select: { id: true, userId: true, category: true } },
         },
@@ -141,9 +142,12 @@ async function sweepUnpaidOrders(prisma, { notificationService = null, io = null
                 if (order.paymentMode === 'DIRECT' && !order.escrowId) {
                     // The proof writer locks this same order first. Use a separate
                     // read after the lock so a concurrent commit is visible.
-                    const locked = await tx.$queryRaw`SELECT id FROM "BusinessOrder"
+                    const locked = await tx.$queryRaw`SELECT id,"expiresAt","awaitingShop" FROM "BusinessOrder"
                         WHERE id=${order.id} AND status='AWAITING_PAYMENT' AND "paymentMode"='DIRECT' AND "escrowId" IS NULL FOR UPDATE`;
-                    if (!locked.length) throw new Skip('order changed');
+                    if (!locked.length || Boolean(locked[0].awaitingShop) !== Boolean(order.awaitingShop)
+                        || (locked[0].expiresAt && new Date(locked[0].expiresAt).getTime() + grace > now.getTime())) {
+                        throw new Skip('order or deadline changed');
+                    }
                     const receipt = await tx.shopReceipt.findUnique({
                         where: { orderId: order.id }, select: { version: true },
                     });
@@ -167,11 +171,11 @@ async function sweepUnpaidOrders(prisma, { notificationService = null, io = null
                 }
                 const claimed = await tx.businessOrder.updateMany({
                     where: { id: order.id, status: 'AWAITING_PAYMENT', paymentMode: order.paymentMode, escrowId: order.escrowId, OR: [{ paymentMethod: null }, { paymentMethod: 'AZAMAN_BALANCE' }] },
-                    data: { status: 'CANCELLED', cancelledAt: now, cancelReason: REASON_UNPAID },
+                    data: { status: 'CANCELLED', cancelledAt: now, cancelReason: expiryReason(order) },
                 });
                 if (claimed.count !== 1) throw new Skip('order no longer awaiting payment');
                 if (order.paymentMode === 'DIRECT' && !order.escrowId) {
-                    await released(tx, { kind: 'ORDER', id: order.id, business: order.businessProfileId, reason: REASON_UNPAID });
+                    await released(tx, { kind: 'ORDER', id: order.id, business: order.businessProfileId, reason: expiryReason(order) });
                 }
                 if (order.ticketId) {
                     await tx.ticket.updateMany({
@@ -185,7 +189,7 @@ async function sweepUnpaidOrders(prisma, { notificationService = null, io = null
             logger.info({ orderId: order.id, orderRef: order.orderRef }, '[orderExpiry] unpaid order cancelled');
             await notifyBoth(notificationService, order, order.businessProfile?.userId, now);
             if (io) {
-                io.to(`user_${order.customerId}`).emit('order_expired', { orderId: order.id, orderRef: order.orderRef, reason: REASON_UNPAID });
+                io.to(`user_${order.customerId}`).emit('order_expired', { orderId: order.id, orderRef: order.orderRef, reason: expiryReason(order) });
             }
         } catch (err) {
             if (err instanceof Skip) { result.skipped += 1; continue; }

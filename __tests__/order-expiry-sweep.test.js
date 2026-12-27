@@ -123,6 +123,22 @@ describe('unpaid order sweep', () => {
         expect(state.orders[0].status).toBe('CANCELLED');
     });
 
+    test('acceptance after the scan protects the new payment window', async () => {
+        const { db } = makeDb([order({ paymentMode: 'DIRECT', escrowId: null, awaitingShop: true })]);
+        db.$queryRaw.mockResolvedValue([{ id: 'o1', awaitingShop: false, expiresAt: new Date(now.getTime() + MIN * 60) }]);
+        expect((await sweep.sweepUnpaidOrders(db, { now })).skipped).toBe(1);
+        expect(db.businessOrder.updateMany).not.toHaveBeenCalled();
+    });
+
+    test('an unanswered request expires without blaming the buyer', async () => {
+        const { db, state } = makeDb([order({ paymentMode: 'DIRECT', escrowId: null, awaitingShop: true })]);
+        db.$queryRaw.mockResolvedValue([{ id: 'o1', awaitingShop: true }]);
+        const ns = { sendNotification: jest.fn(async () => ({})) };
+        expect((await sweep.sweepUnpaidOrders(db, { now, notificationService: ns })).cancelled).toBe(1);
+        expect(state.orders[0].cancelReason).toBe('NOT_ACCEPTED_TIMEOUT');
+        expect(ns.sendNotification.mock.calls[0][0].body).toContain('nothing to pay');
+    });
+
     test.each([2, 3])('proof reaching version %i during the scan stops expiry and notifications', async (version) => {
         const { db, state } = makeDb([order({ paymentMode: 'DIRECT', escrowId: null })]);
         db.shopReceipt.findUnique.mockResolvedValue({ version });

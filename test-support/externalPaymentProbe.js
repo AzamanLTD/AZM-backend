@@ -27,6 +27,7 @@ function client(db) {
         $queryRaw: async (...args) => (await query(...args)).rows,
         $executeRaw: async (...args) => (await query(...args)).affectedRows,
         // The shop's income book is written through Prisma; here it is only counted.
+        businessProfile: { findUnique: async ({where}) => (await db.query('SELECT * FROM "BusinessProfile" WHERE id=$1',[where.id])).rows[0] },
         orderExpirySetting: { findMany: async () => [] },
         businessLedgerEntry: { findFirst: async () => null, create: async ({ data }) => { income.push(data); } },
     };
@@ -165,6 +166,13 @@ async function run(db) {
     await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261225120000_payment_history/migration.sql'),'utf8'));
     await db.exec(`CREATE TYPE "BizNotifType" AS ENUM ('ORDER_PLACED')`);
     await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261225130000_payments_to_check/migration.sql'),'utf8'));
+    await db.exec('ALTER TABLE "BusinessOrder" ADD COLUMN "expiresAt" timestamp, ADD COLUMN "cancelReason" text, ADD COLUMN "cancelledAt" timestamp, ADD COLUMN "locationId" text; ALTER TABLE "BusinessLocation" ADD COLUMN "createdAt" timestamp;');
+    await db.exec(fs.readFileSync(path.join(__dirname,'../prisma/migrations/20261227210000_shop_acceptance/migration.sql'),'utf8'));
+    const {ORDER}=require('../services/outsidePayments/orders');
+    const bill=()=>ORDER.load(client(db),'one',{lock:false});
+    assert.equal((await bill()).blocked,null); // existing order
+    await db.query('UPDATE "BusinessOrder" SET "awaitingShop"=true,"heldUntil"=now(),"expiresAt"=now() WHERE id=$1',['one']);
+    assert.equal((await bill()).blocked?.code,'WAITING_FOR_SHOP');
     const shop=require('../services/shopReceipts');
     const base='/shop/business/biz';
     const order='/shop/orders/one';
@@ -172,12 +180,29 @@ async function run(db) {
     const grant={employee:'staff',outlet:'a',grant:true};
     await as(3,'put',base+'/method').send(method).expect(403);
     await as(2,'post',order+'/accept').send({...accept,amount:'21'}).expect(409);
+    assert.equal((await bill()).blocked?.code,'WAITING_FOR_SHOP');
     await as(2,'post',order+'/accept').send(accept).expect(200);
+    assert.equal((await bill()).blocked,null);
+    const windowOf=async()=> (await db.query('SELECT "expiresAt","heldUntil" FROM "BusinessOrder" WHERE id=$1',['one'])).rows[0];
+    const window=await windowOf();
+    assert.ok(window.expiresAt>Date.now()+23*3600000);
+    assert.ok(window.heldUntil>Date.now()+240000);
+    await as(2,'post',order+'/accept').send(accept).expect(409);
+    assert.deepEqual(await windowOf(),window);
+    // The current staff action works without a branch or a receipt. A later
+    // legacy action cannot give the same buyer another payment window.
+    await db.query('UPDATE "BusinessOrder" SET "awaitingShop"=true WHERE id=$1',['two']);
+    const hold=require('../services/itemHold');
+    assert.equal(await hold.acceptRequest(client(db),'two','other'),0);
+    assert.equal(await hold.acceptRequest(client(db),'two','biz'),1);
+    assert.equal(await hold.acceptRequest(client(db),'two','biz'),0);
+    assert.equal((await ORDER.load(client(db),'two',{lock:false})).blocked,null);
     assert.equal((await as(1,'get',order).expect(200)).body.waiting,true);
     const {revision}= (await as(2,'put',base+'/method').send(method).expect(200)).body;
     assert.equal((await as(1,'get',order)).body.waiting,true);
     await client(db).$transaction(tx=>shop.approve(tx,4,'biz',revision,true));
     assert.equal((await as(1,'get','/shop/orders/two')).body.waiting,true);
+    await as(2,'post','/shop/orders/two/quote').send({...accept,version:0,total:'21.00'}).expect(409);
     await as(2,'post','/shop/orders/two/accept').send({...accept,outlet:'b'}).expect(200);
     assert.deepEqual((await as(1,'get',order)).body.record.destination,method);
     await as(2,'put',base+'/grant').send(grant).expect(200);
@@ -228,6 +253,17 @@ async function run(db) {
     assert.equal(audit.orderId,'one');
     assert.ok(audit.created);
     assert.equal((await shop.queue(client(db))).accounts[0].method.channel,'MOMO');
+    const outside=require('../services/outsidePayments');
+    const requestOrder={ kind:'ORDER', id:'three' };
+    await db.query('UPDATE "BusinessOrder" SET "awaitingShop"=true WHERE id=$1',['three']);
+    const pending=(await outside.read(client(db),{user:1},requestOrder)).payment;
+    assert.equal(pending.details,null);
+    assert.equal(pending.payAtBusiness,false);
+    assert.equal(pending.blocked.code,'WAITING_FOR_SHOP');
+    assert.ok(!pending.next.includes('SEND_PROOF'));
+    await assert.rejects(outside.sendProof(client(db),{user:1},{
+        ...requestOrder, proof:'DETAILS', input:{version:0,revision,amount:'23.40',transactionId:'EARLY'}
+    }), e=>e.code==='WAITING_FOR_SHOP');
     const thirdShop='/shop/orders/three';
     await as(2,'post',thirdShop+'/accept').send(accept).expect(200);
     await as(1,'post',thirdShop+'/proof').field({revision,version:'1',sender:'Ama',amount:'24.00',
@@ -239,11 +275,13 @@ async function run(db) {
     assert.match(notices.at(-1).body,/reported an issue/);
     await as(1,'get',thirdShop+'/history').expect(403);
     await as(3,'put',base+'/method').send(method).expect(403);
+    await db.query('UPDATE "BusinessOrder" SET "awaitingShop"=true WHERE id=$1',['four']);
     const fourth='/shop/orders/four';
     const offer={...accept,version:0,total:'22.75'};
     await as(3,'post',fourth+'/quote').send(offer).expect(403);
     const sentQuote=await as(2,'post',fourth+'/quote').send(offer).expect(200);
     assert.equal(sentQuote.body.quoteRecipient,undefined);
+    assert.equal((await ORDER.load(client(db),'four',{lock:false})).blocked.code,'PRICE_OFFERED');
     assert.equal(notices.at(-1).userId,1);
     assert.deepEqual(notices.at(-1).actionPayload,{action:'VIEW_SHOP_QUOTE',route:'/my-orders'});
     assert.equal(JSON.stringify(notices.at(-1)).includes(offer.total),false);
@@ -259,6 +297,7 @@ async function run(db) {
     const reply=(version,decision)=>as(1,'post',fourth+'/quote/decision').send({version,decision});
     await reply(1,'ACCEPTED').expect(409);
     await reply(2,'DECLINED').expect(200);
+    assert.equal((await ORDER.load(client(db),'four',{lock:false})).blocked.code,'WAITING_FOR_SHOP');
     await reply(2,'ACCEPTED').expect(409);
     await as(2,'post',fourth+'/quote').send({...offer,version:2,total:'18.99'}).expect(200);
     // An outlet can close while the customer is looking at a quote. A
@@ -270,6 +309,7 @@ async function run(db) {
         ['four','QUOTE_ACCEPTED'])).rows.length,0);
     await db.query('UPDATE "BusinessLocation" SET "isActive"=true WHERE id=$1',['a']);
     await reply(3,'ACCEPTED').expect(200);
+    assert.equal((await ORDER.load(client(db),'four',{lock:false})).blocked,null);
     await reply(3,'ACCEPTED').expect(409);
     const agreed=(await as(1,'get',fourth).expect(200)).body.record;
     assert.equal(agreed.amount,'18.99');

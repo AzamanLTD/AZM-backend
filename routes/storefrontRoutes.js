@@ -925,6 +925,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         ...(fulfilmentFields.deliveryNotes !== undefined ? { deliveryNotes: fulfilmentFields.deliveryNotes } : {}),
         // How checkout said it is paid. Staff treat an unpaid order as
         // pay-at-the-store only when this says DIRECT (shopFulfilmentService).
+        awaitingShop: cedi && mode !== 'ESCROW' && business.category === 'RETAIL',
         paymentMode: mode === 'ESCROW' ? 'ESCROW' : 'DIRECT',
         ...(locationId ? { locationId } : {}),
         expiresAt: orderExpiresAt,
@@ -1236,6 +1237,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
           fulfilment: fulfilmentFields.fulfilment,
           ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
           ...(fulfilmentFields.deliveryNotes !== undefined ? { deliveryNotes: fulfilmentFields.deliveryNotes } : {}),
+          awaitingShop: requestedCurrency === 'GHS' && business.category === 'RETAIL',
           paymentMode: 'DIRECT',
           ...(locationId ? { locationId } : {}),
           expiresAt: orderExpiresAt,
