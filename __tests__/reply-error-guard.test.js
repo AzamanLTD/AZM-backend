@@ -129,11 +129,11 @@ describe('replies', () => {
         expect(logger.warn).toHaveBeenCalledTimes(1);
     });
 
-    test('the whole text goes to the log, with the route but not its query', async () => {
+    test('what was wrong and where goes to the log, with the route but not its query', async () => {
         const res = await reply(500, { success: false, message: MISSING_COLUMN });
         expect(res.headers['x-request-id']).toBe('req-12345678');
         expect(logger.error).toHaveBeenCalledWith(
-            { method: 'GET', path: '/api/thing', status: 500, internalText: [MISSING_COLUMN] },
+            { method: 'GET', path: '/api/thing', status: 500, internalText: ['Invalid `prisma.businessProfile.findMany()` invocation in /opt/render/project/src/services/businessService.js:287:51: The column `BusinessProfile.adAccentColor` does not exist in the current database.'] },
             'Internal error text kept out of a reply',
         );
     });

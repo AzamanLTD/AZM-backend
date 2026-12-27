@@ -64,3 +64,17 @@ test('a message from the USDC provider is not written down', async () => {
     expect(res.status).toHaveBeenCalledWith(503);
     expect(said.join()).not.toContain('0xSOMEBODY');
 });
+
+test('a failed database call is written with its name, reason and stack, never with the values it held', () => {
+    const out = run(`const l=require('./src/config/logger');
+        const { Prisma } = require('@prisma/client');
+        const text = '\\nInvalid \`prisma.user.update()\` invocation:\\n\\n{\\n  where: {\\n    id: 2,\\n    password: "$2a$12$hash-of-somebody",\\n    email: "efua.mensah@example.com",\\n+   googleId: String\\n  }\\n}\\n\\nArgument \`googleId\` must not be null.';
+        const err = new Prisma.PrismaClientValidationError(text, { clientVersion: 'x' });
+        l.error({ err }, 'one'); l.error({ error: err.message, why: err.message }, 'two'); l.error('three ' + err.message); l.error({ err: err.message }, 'four');
+        l.info({ note: 'Invalid code' }, 'five');`);
+    for (const word of ['one', 'two', 'three', 'four', 'five']) expect(out).toContain(word);
+    expect(out).not.toMatch(/hash-of-somebody|efua\.mensah|where:/);
+    expect(out.match(/Invalid `prisma\.user\.update\(\)` invocation: Argument `googleId` must not be null\./g).length).toBeGreaterThanOrEqual(5);
+    expect(out).toMatch(/\\n\s+at /);
+    expect(out).toContain('"note":"Invalid code"');
+});

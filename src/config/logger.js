@@ -19,6 +19,7 @@
 const pino = require('pino');
 const { getRequestId } = require('../../middleware/requestId');
 const plainAddress = require('../observability/plainAddress');
+const { withoutQueryValues } = require('../observability/queryText');
 
 // An error from an HTTP client carries the whole exchange: request headers
 // (provider keys), bodies (customer details) and live sockets. Written out it
@@ -26,8 +27,11 @@ const plainAddress = require('../observability/plainAddress');
 // what came back, and the stack.
 const HTTP_CLIENT_FIELDS = ['config', 'request', 'response'];
 function serializeError(err) {
+    if (typeof err === 'string') return withoutQueryValues(err);
     const out = pino.stdSerializers.err(err);
     if (!out || typeof out !== 'object' || out === err) return out;
+    out.message = withoutQueryValues(out.message);
+    out.stack = withoutQueryValues(out.stack);
     for (const field of HTTP_CLIENT_FIELDS) delete out[field];
     if (Array.isArray(err.aggregateErrors || err.errors)) {
         const inner = err.aggregateErrors || err.errors;
@@ -78,6 +82,19 @@ const logger = pino({
     transport: (!isProduction && !isTest)
         ? { target: 'pino-pretty', options: { colorize: true, translateTime: 'SYS:HH:MM:ss', ignore: 'pid,hostname' } }
         : undefined,
+    // The words of an entry, and texts it holds under any name.
+    hooks: {
+        logMethod(args, method) {
+            return method.apply(this, args.map(withoutQueryValues));
+        },
+    },
+    formatters: {
+        log(entry) {
+            const texts = Object.entries(entry).filter(([, value]) => typeof value === 'string');
+            const changed = texts.map(([key, value]) => [key, withoutQueryValues(value)]).filter(([key, value]) => value !== entry[key]);
+            return changed.length ? { ...entry, ...Object.fromEntries(changed) } : entry;
+        },
+    },
     mixin() {
         const requestId = getRequestId();
         return requestId ? { requestId } : {};

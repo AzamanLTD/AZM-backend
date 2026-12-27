@@ -31,11 +31,15 @@ router.post('/pin-reset', passwordResetLimiter, pinResetController.ask);
 router.post('/pin-reset/confirm', passwordResetLimiter, pinResetController.confirm);
 
 // Signing in with the PIN: at once on a known phone, with a link in the email
-// on a new one.
-router.post('/pin-signin', pinSignInLimiter, pinSignInController.knownPhone);
+// on a new one. Not open: the PIN belongs to money and important acts, no app
+// signs in with it, and a way in that nobody uses is only a way in.
+const pinSignIn = (req, res, next) => (process.env.PIN_SIGN_IN_OPEN === 'true'
+    ? next()
+    : res.status(404).json({ success: false, code: 'PIN_SIGN_IN_NOT_OPEN', message: 'Sign in with Google, Apple or your email.' }));
+router.post('/pin-signin', pinSignIn, pinSignInLimiter, pinSignInController.knownPhone);
 router.post('/pin-signin/forget', pinSignInController.forget);
-router.post('/new-phone', passwordResetLimiter, pinSignInController.askNewPhone);
-router.post('/new-phone/confirm', passwordResetLimiter, pinSignInController.confirmNewPhone);
+router.post('/new-phone', pinSignIn, passwordResetLimiter, pinSignInController.askNewPhone);
+router.post('/new-phone/confirm', pinSignIn, passwordResetLimiter, pinSignInController.confirmNewPhone);
 
 // Phase K: refresh-token rotation + logout.
 router.post('/refresh', refreshController.refresh);

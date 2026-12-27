@@ -17,6 +17,7 @@ let prisma;
 let app;
 beforeEach(() => {
     process.env.PUBLIC_APP_URL = 'https://app.test';
+    process.env.PIN_SIGN_IN_OPEN = 'true';
     mockEmail.provider = 'resend';
     prisma = { trustedDevice: { findUnique: jest.fn(async () => null) }, user: { findUnique: jest.fn(async () => null) } };
     app = express();
@@ -25,11 +26,22 @@ beforeEach(() => {
     app.use(express.json());
     app.use('/api/auth', require('../routes/authRoutes'));
 });
-afterAll(() => { if (saved === undefined) delete process.env.PUBLIC_APP_URL; else process.env.PUBLIC_APP_URL = saved; });
+afterAll(() => { delete process.env.PIN_SIGN_IN_OPEN; if (saved === undefined) delete process.env.PUBLIC_APP_URL; else process.env.PUBLIC_APP_URL = saved; });
 
 let last = 0;
 const address = () => { last += 1; return `203.0.113.${last}`; };
 const post = (path, body, from = address()) => request(app).post(path).set('X-Forwarded-For', from).send(body);
+
+test('nobody signs in with a PIN until that is opened, and a phone can always be forgotten', async () => {
+    delete process.env.PIN_SIGN_IN_OPEN;
+    for (const path of ['/api/auth/pin-signin', '/api/auth/new-phone', '/api/auth/new-phone/confirm']) {
+        const res = await post(path, { device: 'A'.repeat(43), pin: '2749', email: 'person@example.test' });
+        expect([res.status, res.body.code]).toEqual([404, 'PIN_SIGN_IN_NOT_OPEN']);
+    }
+    expect(prisma.trustedDevice.findUnique).not.toHaveBeenCalled();
+    expect(mockEmail.send).not.toHaveBeenCalled();
+    expect((await post('/api/auth/pin-signin/forget', {})).status).toBe(200);
+});
 
 test('what is not a PIN or an address is refused before anything is read', async () => {
     for (const pin of [undefined, 2749, '274', '27491', 'abcd']) {

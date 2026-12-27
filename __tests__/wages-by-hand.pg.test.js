@@ -70,6 +70,18 @@ run('wages paid by hand (real PostgreSQL)', () => {
         expect(await books(biz)).toHaveLength(2);
     });
 
+    test('somebody without agreed pay gets no payslip of 0.00, and the others get theirs', async () => {
+        const { owner, biz } = await w.business();
+        const ama = await hire(owner, 'ama', { payrollType: 'SALARY', salaryGhs: '2000.50' });
+        const helper = await hire(owner, 'helper', { payrollType: 'SALARY' });
+        // One written before this rule waits no longer.
+        await w.db.payrollRecord.create({ data: { businessProfileId: biz.id, employeeId: helper.row.id, userId: helper.user.id, period: PERIOD, payrollType: 'SALARY', grossAmount: 0, netAmount: 0, baseAmount: 0 } });
+        const { results } = (await w.call(owner, 'post', '/payroll/process', { period: PERIOD })).body;
+        expect(Object.fromEntries(results.map((r) => [r.employeeId, r.error || r.status]))).toEqual({ [ama.row.id]: 'success', [helper.row.id]: 'Their pay is not set yet.' });
+        const { summary } = (await w.call(owner, 'get', `/payroll/summary?period=${PERIOD}`)).body;
+        expect([summary.totalEmployees, summary.pending, summary.pay.net, summary.pay.approximate]).toEqual([1, 1, '2000.50', false]);
+    });
+
     test('said by mistake it is taken back in full, and can be marked again', async () => {
         const { owner, biz, ama, a, slipOf } = await month();
         await mark(owner, [{ id: a.id, net: '2000.50' }], 'MOMO');

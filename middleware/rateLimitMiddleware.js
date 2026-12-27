@@ -413,6 +413,22 @@ const pinSignInOpts = {
     skipSuccessfulRequests: true,
 };
 const pinSignInLimiter = _countOnce('pinSignIn', _failSafe('PIN sign-in', _tier('pinSignIn', rateLimit(pinSignInOpts)), pinSignInOpts));
+// New accounts: 40 for each address in an hour. Asked for only where an account
+// is about to be made, so signing in to one that exists is never held back.
+// Many phones share one address (a network, an event), hence not fewer.
+const newAccountOpts = _opts({
+    windowMs: 60 * 60_000,
+    max: 40,
+    prefix: 'rl:new-account:',
+    keyGenerator: _addressKey,
+    message: 'Many new accounts were made from this connection. Please try again in an hour, or use another connection.',
+});
+const newAccountLimiter = _countOnce('newAccount', _failSafe('New account', _tier('newAccount', rateLimit(newAccountOpts)), newAccountOpts));
+/** For a controller: true to go on, false once the person was told to wait. */
+const mayMakeAccount = (req, res) => new Promise((resolve) => {
+    res.once?.('finish', () => resolve(false));
+    newAccountLimiter(req, res, () => resolve(true));
+});
 // A referral code: 5 FAILED tries per person in 10 minutes (a try that is
 // accepted is not counted), so a code cannot be guessed.
 const referralAttemptOpts = {
@@ -576,6 +592,7 @@ module.exports = {
     currentPasswordLimiter,
     passwordResetLimiter,
     pinSignInLimiter,
+    mayMakeAccount,
     referralAttemptLimiter,
     webhookLimiter,
     strictLimiter,
