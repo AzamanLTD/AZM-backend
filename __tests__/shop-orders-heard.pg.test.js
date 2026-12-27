@@ -78,6 +78,10 @@ run('people hear about an order (PostgreSQL)', () => {
         const { order } = await world.buy(ama, shop.biz, [[bag, 1]], { fulfilment: 'DELIVERY', addressId: address.id });
         await world.until(() => toShop().length >= 2);
         expect(toShop()[0].body).toContain('For delivery');
+        await world.accept(shop.owner, order);
+        await world.until(() => toAma().length >= 1);
+        expect(toAma()[0].title).toBe('Order accepted');
+        world.forget();
         await world.call(shop.owner, 'post', `/business-os/shop/orders/${order.id}/stage`, { stage: 'OUT_FOR_DELIVERY' });
         await world.until(() => toAma().length >= 1);
         expect(toAma()[0]).toMatchObject({ title: 'On its way', actionPayload: { orderId: order.id, status: 'OUT_FOR_DELIVERY' } });

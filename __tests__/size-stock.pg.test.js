@@ -9,7 +9,8 @@ let mockUuid = 0;
 jest.mock('uuid', () => ({ v4: () => `size-${Date.now()}-${(mockUuid += 1)}` }));
 
 const { openShopApp, unique } = require('./helpers/shopApp');
-const { migrationSql } = require('../infra/install-app-schema-overlay');
+const fs = require('node:fs');
+const path = require('node:path');
 const ddl = require('../infra/lib/sizeStockDdl');
 
 const run = process.env.TEST_DATABASE_URL ? describe : describe.skip;
@@ -49,7 +50,7 @@ run('stock for each size (PostgreSQL)', () => {
 
     test('the migration and the statements every boot runs are the same', () => {
         const flat = (text) => text.replace(/\s+/g, ' ').trim();
-        const migration = flat(migrationSql('20261226102000_size_stock'));
+        const migration = flat(fs.readFileSync(path.join(__dirname, '../prisma/migrations/20261226102000_size_stock/migration.sql'), 'utf8'));
         expect(Object.keys(ddl)).toHaveLength(5);
         for (const statement of Object.values(ddl)) expect(migration).toContain(flat(statement));
     });
@@ -181,6 +182,7 @@ run('stock for each size (PostgreSQL)', () => {
     test('something that came back goes to its own size, and what is given instead names one', async () => {
         const tee = await sized({ S: 2, M: 1, L: 0 });
         const { order } = await buy(ama, tee, 'S');
+        await world.accept(shop.owner, order);
         await world.pay(ama, shop.owner, order, '45.00');
         await db.businessOrder.update({ where: { id: order.id }, data: { shopStage: 'HANDED_OVER', deliveredAt: new Date(), status: 'DELIVERED' } });
         const [item] = await db.businessOrderItem.findMany({ where: { orderId: order.id } });

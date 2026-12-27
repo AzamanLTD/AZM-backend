@@ -86,6 +86,12 @@ async function openShopApp(mount) {
     };
     const bill = (order) => `/external-payments/bills/ORDER/${order.id}`;
     world.payment = async (user, order) => (await world.call(user, 'get', bill(order))).body.payment;
+    /** Accept through the staff route before the customer sees payment details. */
+    world.accept = async (owner, order) => {
+        const res = await world.call(owner, 'post', `/business-os/shop/orders/${order.id}/stage`, { stage: 'ACCEPTED' });
+        expect(res.status).toBe(200);
+        expect(res.body.order.stage).toBe('ACCEPTED');
+    };
     /** The customer sends proof and the owner says the money arrived. */
     world.pay = async (user, owner, order, amount) => {
         const now = await world.payment(user, order);
