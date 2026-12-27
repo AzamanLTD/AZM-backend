@@ -144,6 +144,12 @@ class PayrollService {
 
         const shifts = await this.prisma.shift.findMany({ where: { employeeId, shiftDate: { gte: periodStart, lte: periodEnd }, status: 'CLOCKED_OUT' } });
         if (!ON_THE_TEAM.includes(employee.status) && shifts.length === 0) throw new Error('Employee is not active.');
+        // Nobody agreed a wage with this person: a payslip of 0.00 would say
+        // that they are owed nothing, and would wait to be paid for ever.
+        if (!isCediPay(employee) && !toDecimal(employee.payrollType === 'HOURLY' ? employee.hourlyRate : employee.salaryAmount).gt(0)) {
+            await this.prisma.payrollRecord.deleteMany({ where: { employeeId, period, status: 'PENDING', grossAmount: 0 } });
+            throw new Error('Their pay is not set yet.');
+        }
 
         // r39/P1 — exact-money computation via the shared Decimal-native
         // util (single implementation with _calculatePayrollBreakdown).

@@ -41,6 +41,7 @@ run('signing in with the PIN (real PostgreSQL)', () => {
 
     beforeAll(() => {
         process.env.PUBLIC_APP_URL = 'https://app.test';
+        process.env.PIN_SIGN_IN_OPEN = 'true';
         prisma = new PrismaClient({ datasources: { db: { url: DB_URL } } });
         sms = { isProduction: true, _codeStore: { prisma }, sendSMS: jest.fn(), unlockDeliverability: () => ({ available: true }) };
         app = express();
@@ -52,6 +53,7 @@ run('signing in with the PIN (real PostgreSQL)', () => {
     });
     beforeEach(() => { mockEmail.send.mockReset().mockResolvedValue({ success: true }); });
     afterAll(async () => {
+        delete process.env.PIN_SIGN_IN_OPEN;
         const where = { userId: { in: seeded } };
         for (const table of ['trustedDevice', 'passwordReset', 'totpStepClaim', 'notification', 'refreshToken', 'azamanTeamRole', 'supportAgent', 'businessProfile']) await prisma[table].deleteMany({ where });
         await prisma.auditLog.deleteMany({ where: { actorId: { in: seeded } } });

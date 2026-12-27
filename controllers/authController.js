@@ -17,6 +17,7 @@ const { currentHandle } = require('../services/sessionHandle');
 const { savePushToken, TOKEN_MAX } = require('../services/pushTokens');
 const { openSession } = require('../services/signIn/openSession');
 const { rememberPhone } = require('../services/signIn/trustedDevices');
+const { mayMakeAccount } = require('../middleware/rateLimitMiddleware');
 const { sendTotpUnavailable, TotpClaimStoreUnavailableError } = require('../src/services/totpStepClaimService');
 const { checkSignInCode } = require('../services/signIn/signInCode');
 const { automaticHandle, accountName } = require('../services/accountNames');
@@ -168,6 +169,8 @@ exports.register = async (req, res) => {
                 message: "Username already taken"
             });
         }
+
+        if (!await mayMakeAccount(req, res)) return undefined;
 
         const salt = await bcrypt.genSalt(12);
         const hashedPassword = await bcrypt.hash(password, salt);

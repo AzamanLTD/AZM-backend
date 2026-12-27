@@ -19,6 +19,7 @@
 // =============================================================================
 
 const logger = require('../config/logger');
+const { withoutQueryValues } = require('../observability/queryText');
 
 const PLAIN_MESSAGE = 'Something went wrong. Please try again.';
 
@@ -129,7 +130,7 @@ function _clean(value, status, found, depth = 0) {
 }
 
 // The user name and password in a connection address are not for the log either.
-const _forLog = (text) => text.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1***@');
+const _forLog = (text) => withoutQueryValues(text).replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1***@');
 
 function replyErrorGuard(req, res, next) {
     const sendJson = res.json.bind(res);

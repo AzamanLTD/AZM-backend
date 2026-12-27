@@ -15,6 +15,7 @@
 const logger = require('../src/config/logger');
 const { issueTokenPair } = require('../services/authTokenService');
 const { rememberPhone } = require('../services/signIn/trustedDevices');
+const { mayMakeAccount } = require('../middleware/rateLimitMiddleware');
 
 // Optional extra audience pin for multi-tenant deployments. Firebase Admin
 // already enforces that `aud` equals the initialised project id; this only
@@ -232,6 +233,7 @@ exports.ssoLogin = async (req, res) => {
 
         if (!user) {
             // Auto-register new user
+            if (!await mayMakeAccount(req, res)) return undefined;
             isNewUser = true;
             const { IdentityService } = require('../services/identity/identity.service');
             const azamanId = await new IdentityService(prisma).generateUniqueAzamanId();
