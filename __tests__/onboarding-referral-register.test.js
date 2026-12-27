@@ -58,6 +58,15 @@ describe('email register: referral code', () => {
         expect(res.body.referral).toEqual({ code: 'AMA10', applied: false, reason: 'CODE_NOT_USABLE' });
     });
 
+    test('a supplied number cannot claim pending invitations before verification', async () => {
+        const prisma = makeFakePrisma();
+        prisma.vouchRecord = { updateMany: jest.fn().mockResolvedValue({ count: 1 }) };
+        const res = await register(goodBody({ phoneNumber: '+233244000111' }), prisma);
+        expect(res.statusCode).toBe(201);
+        await new Promise(resolve => setImmediate(resolve));
+        expect(prisma.vouchRecord.updateMany).not.toHaveBeenCalled();
+    });
+
     test('a sign-up that sends a phone number works (it used to answer 500) and stores no phone hash', async () => {
         const prisma = makeFakePrisma();
         const res = await register(goodBody({ phoneNumber: '0244000111' }), prisma);
