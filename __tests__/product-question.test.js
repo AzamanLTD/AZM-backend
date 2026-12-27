@@ -47,6 +47,7 @@ beforeEach(() => {
     };
     prisma = {
         businessProfile: { findUnique: jest.fn(async () => state.business) },
+        businessEmployee: { findMany: jest.fn(async () => []) },
         businessProduct: { findFirst: jest.fn(async () => state.product) },
         businessConversation: {
             findFirst: findConversation,

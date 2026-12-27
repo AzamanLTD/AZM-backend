@@ -79,3 +79,12 @@ test('a colleague answering a product question sees the customer, not the owner 
         businessProfileId: 'bp-1', OR: [{ channel: 'CUSTOMER_SUPPORT' }, { channel: null }],
     });
 });
+
+test('older list, read and reply queries exclude support after a permission change', async () => {
+    employeeOf('bp-1');
+    const where = () => svc().participantFilter({ id: 31 }, 'bp-1');
+    resolvePermissions.mockResolvedValue(['customers.messages']);
+    expect(await where()).toEqual({ businessProfileId: 'bp-1', OR: [{ participantAId: 31 }, { participantBId: 31 }] });
+    resolvePermissions.mockResolvedValue([]);
+    expect((await where()).AND).toEqual([{ OR: [{ channel: null }, { channel: 'INTERNAL' }] }]);
+});

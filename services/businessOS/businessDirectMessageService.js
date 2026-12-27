@@ -357,7 +357,7 @@ class BusinessDirectMessageService {
         await assertRiderNotBlocked(this.prisma, { businessProfileId: bizId, riderId: targetUserId, staffId: user.id });
         // Staff path — serialize conversation creation per business.
         const conv = await this._ensureSupportThread(bizId, targetUserId, { openerId: user.id, createdById: user.id });
-        return this._appendMessage({ conv, senderId: user.id, content, localId, viewerIsStaff: true, notifyIds: [targetUserId] });
+        return this._appendMessage({ conv, senderId: user.id, content, localId, viewerIsStaff: true });
     }
 
     // The one support thread between a business and a customer, created if
@@ -664,7 +664,7 @@ class BusinessDirectMessageService {
     }
 
     // One transaction: the message AND the conversation preview commit together.
-    async _appendMessage({ conv, senderId, content, viewerIsStaff, localId = null, notifyIds = [], about = null }) {
+    async _appendMessage({ conv, senderId, content, viewerIsStaff, localId = null, about = null }) {
         const scope = { conversationId: conv.conversationId, senderId };
         const store = (db) => db.message.create({
             data: { ...scope, messageType: 'TEXT', content, ...(localId ? { localId, sendOnceId: localId } : {}) },
@@ -698,35 +698,51 @@ class BusinessDirectMessageService {
         };
         if (repeated) return answer;
 
-        // Real-time fan-out (preserved from the legacy envelope).
-        if (this.io) {
-            const msgPayload = { id: result.id, text: result.content, createdAt: result.createdAt, senderId: result.senderId, senderType: viewerIsStaff ? 'business' : 'user' };
-            for (const participantId of [conv.participantAId, conv.participantBId]) {
-                if (participantId !== senderId) {
-                    this.io.to(`user_${participantId}`).emit('new_message', { message: result });
-                    this.io.to(`user_${participantId}`).emit('biz_new_message', { conversationId: conv.conversationId, message: msgPayload });
-                }
-            }
-            for (const extra of notifyIds) {
-                if (extra !== senderId) this.io.to(`user_${extra}`).emit('new_message', { message: result });
-            }
-        }
+        await this.publishMessage(conv, result, viewerIsStaff);
         // And a notice, for an app that is closed. Not waited for.
         if (this.app) setImmediate(() => storeChatNotices.tellOtherSide(this.app, { conversation: conv, message: result, about }));
-        // Everybody who shares the inbox sees it move, a colleague's answer too.
-        if (this.io && this.app) setImmediate(() => this._moveInbox(conv, senderId));
-
         return answer;
     }
 
-    async _moveInbox(conv, exceptId) {
-        try {
-            const people = await whoCanAnswer(this.prisma, { businessProfileId: conv.businessProfileId, rights: [MESSAGES_RIGHT] });
-            for (const { userId } of people) {
-                if (userId !== exceptId) this.io.to(`user_${userId}`).emit('customer_chat_changed', { businessId: conv.businessProfileId, customerId: conv.participantBId });
+    // Older business routes still require participation. Opening a customer
+    // chat is not a permanent grant to read it after a change of duties.
+    async participantFilter(user, businessProfileId, adminScope) {
+        const where = { businessProfileId, OR: [{ participantAId: user.id }, { participantBId: user.id }] };
+        if (!businessProfileId) throw fail(403, 'FORBIDDEN', 'Business required.');
+        if (!(await this._isStaffOf(user, businessProfileId, adminScope))) {
+            where.AND = [{ OR: [{ channel: null }, { channel: 'INTERNAL' }] }];
+        }
+        return where;
+    }
+
+    async publishMessage(conv, message, viewerIsStaff, { legacy = false } = {}) {
+        if (!this.io) return;
+        const support = conv.channel === 'CUSTOMER_SUPPORT';
+        const recipients = new Set([conv.participantBId]);
+        if (!support) recipients.add(conv.participantAId);
+        else {
+            try {
+                const people = await whoCanAnswer(this.prisma, {
+                    businessProfileId: conv.businessProfileId, rights: [MESSAGES_RIGHT],
+                });
+                for (const person of people) recipients.add(person.userId);
+            } catch (err) {
+                logger.warn({ err: err.message }, '[businessChats] could not resolve current responders');
             }
-        } catch (err) {
-            logger.warn({ err: err && err.message }, '[businessChats] the inbox signal was not sent');
+        }
+        recipients.delete(message.senderId);
+        const payload = {
+            conversationId: conv.conversationId,
+            message: { id: message.id, text: message.content, createdAt: message.createdAt,
+                senderId: message.senderId, senderType: viewerIsStaff ? 'business' : 'user' },
+        };
+        for (const id of recipients) {
+            const room = this.io.to(`user_${id}`);
+            if (!legacy) room.emit('new_message', { message });
+            room.emit('biz_new_message', payload);
+            if (support && id !== conv.participantBId) {
+                room.emit('customer_chat_changed', { businessId: conv.businessProfileId, customerId: conv.participantBId });
+            }
         }
     }
 }
