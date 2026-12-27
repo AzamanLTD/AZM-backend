@@ -168,7 +168,7 @@ function registerServices(app, baseDeps) {
 
   // ── MOMO NAME LOOKUP ─────────────────────────────────────────────────────
   const { MomoNameLookupService } = require('../../services/momoNameLookupService');
-  const momoNameLookupService = new MomoNameLookupService(moolreCollectionService);
+  const momoNameLookupService = new MomoNameLookupService();
   app.set('momoNameLookupService', momoNameLookupService);
 
   // ── ADMIN ALERT SERVICE (B-11) ───────────────────────────────────────────
