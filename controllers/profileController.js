@@ -184,7 +184,7 @@ exports.chooseHandle = async (req, res) => {
 // =============================================================================
 // 2. UPDATE PROFILE
 //    PUT /api/users/profile
-//    Body: { displayName?, bio?, phoneNumber?, country?, profilePictureUrl? }
+//    Body: { displayName?, bio?, country?, profilePictureUrl? }
 // =============================================================================
 exports.updateProfile = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -222,19 +222,10 @@ exports.updateProfile = async (req, res) => {
         }
 
         if (phoneNumber !== undefined) {
-            if (phoneNumber !== null && (typeof phoneNumber !== 'string' || phoneNumber.length > 20)) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'phoneNumber must be a valid string of 20 characters or fewer.'
-                });
-            }
-            updateData.phoneNumber = phoneNumber ? phoneNumber.trim() : null;
-            // PHASE 6: changing the number here (outside the OTP flow) must
-            // drop verification + the discovery hash, so Contact_Discovery
-            // never matches an unverified/stale number. Re-verify via OTP to
-            // re-enable discoverability.
-            updateData.phoneVerified = false;
-            updateData.phoneHash = null;
+            return res.status(400).json({
+                success: false, code: 'PHONE_VERIFICATION_REQUIRED',
+                message: 'Use phone verification to change your number.'
+            });
         }
 
         if (country !== undefined) {

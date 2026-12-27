@@ -553,7 +553,10 @@ exports.sendPhoneOtp = async (req, res) => {
 
         return res.status(200).json({
             success: true,
-            message: 'OTP sent successfully. Check your phone.',
+            message: 'Code requested. Check your phone.',
+            // Only expose a suffix of our random dispatch ID for support.
+            ...(result.provider === 'moolre' && !result.mocked && /^[a-f0-9-]{36}$/i.test(result.messageId)
+                ? { supportRef: result.messageId.slice(-12) } : {}),
             expiresAt: result.expiresAt,
             // Only a genuine non-production mock surfaces the code, and the
             // client is told the message was mocked rather than delivered.
