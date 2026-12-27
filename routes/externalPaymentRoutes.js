@@ -160,7 +160,20 @@ router.delete('/method', ...confirmDestination, handle(async (db, user, req) => 
     return { method: null };
 }));
 router.put('/method', ...confirmDestination, handle(async (db, user, req) => {
-    const saved = await store.saveMethod(db, user, method.parse(req.body));
+    const given = method.parse(req.body);
+    if (given.channel === 'MOMO') {
+        const lookup = req.app.get('momoNameLookupService');
+        if (lookup?.mode !== 'LIVE') return fail(req.res, 503, 'LOOKUP_UNAVAILABLE', 'Mobile money lookup is unavailable.');
+        const found = await lookup.resolveName({ provider: given.provider, phoneNumber: given.accountNumber });
+        if (!found.ok || !found.name?.trim() || !found.msisdn || !found.provider ||
+            found.name.trim() !== given.accountName) {
+            return fail(req.res, 409, 'CHECK_MOMO', 'Check the registered name again before saving.');
+        }
+        given.provider = found.provider;
+        given.accountNumber = found.msisdn;
+        given.accountName = found.name.trim();
+    }
+    const saved = await store.saveMethod(db, user, given);
     await destinationNotice(req, user, saved);
     return { method: saved };
 }));

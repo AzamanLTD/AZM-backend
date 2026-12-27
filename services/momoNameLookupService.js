@@ -69,7 +69,7 @@ class MomoNameLookupService {
 
             return { ok: true, name, msisdn: normalisedPhone, provider: network };
         } catch (err) {
-            logger.error('[MomoNameLookupService] validateName error:', err.message, err.raw || '');
+            logger.warn('[MomoNameLookupService] Name lookup unavailable');
             // Return a user-friendly message — do not expose raw API internals to the client.
             const friendly = err.message?.includes('status 0')
                 ? 'Number not found on this network. Check the number and provider.'

@@ -53,11 +53,16 @@ async function run(db) {
     const as = (id, method, url) => request(app)[method](url).set('actor', String(id));
     const pay = { friendshipId: 'f', clientRequestId: 'record-0000001', amount: '23.40', description: 'Lunch', kind: 'SEND' };
     const create = (actor, data = pay) => as(actor, 'post', '/').send(data);
-    const method = { channel: 'MOMO', provider: 'Provider', accountName: 'Ato', accountNumber: '0000000001' };
+    const method = { channel: 'MOMO', provider: 'MTN', accountName: 'Ato', accountNumber: '0000000001' };
     await create(3).expect(404);
     await create(1).expect(409);
     await as(2, 'put', '/method').send(method).expect(401);
     await as(2, 'put', '/method').send({ ...method, password: 'wrong' }).expect(401);
+    await as(2, 'get', '/method').expect(200, { success: true, method: null });
+    await as(2, 'put', '/method').send({ ...method, password }).expect(503);
+    app.set('momoNameLookupService', { mode: 'LIVE', resolveName: async ({provider, phoneNumber}) =>
+        ({ok: true, name: 'Ato', msisdn: phoneNumber, provider}) });
+    await as(2, 'put', '/method').send({ ...method, password, accountName: 'Wrong' }).expect(409);
     await as(2, 'get', '/method').expect(200, { success: true, method: null });
     assert.equal(notices.length, 0);
     await as(2, 'put', '/method').send({ ...method, password, totpToken: '' }).expect(200);
