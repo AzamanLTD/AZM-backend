@@ -40,7 +40,11 @@ test('counts active staff, people on duty, pending time off and this month\'s pa
     const prisma = schemaCheckedPrisma(answers);
     const out = await call(prisma);
     expect(out.status).toBe(200);
-    expect(out.json).toEqual({ success: true, stats: { totalEmployees: 7, activeShifts: 2, pendingTimeOff: 3, monthlyPayroll: '1100.00' } });
+    expect(out.json).toEqual({ success: true, stats: {
+        totalEmployees: 7, activeShifts: 2, pendingTimeOff: 3, monthlyPayroll: '1100.00',
+        // Exact cedis are in wages-by-hand.pg; a row that names none is said to have none.
+        wagesPaid: { currency: 'GHS', gross: null, net: null, overtime: null, takenEarly: null, approximate: false, withoutFigure: 2 },
+    } });
     expect(prisma.calls.find((c) => c.model === 'businessEmployee' && c.method === 'count').args.where).toEqual({ businessProfileId: 'biz', status: 'ACTIVE' });
     const payroll = prisma.calls.find((c) => c.model === 'payrollRecord').args.where;
     expect(payroll.status).toBe('PROCESSED');

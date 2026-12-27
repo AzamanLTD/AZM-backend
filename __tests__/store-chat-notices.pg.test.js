@@ -98,6 +98,41 @@ run('messages between a customer and a shop', () => {
         expect(w.notices.map((x) => x.userId)).toEqual([s.customer.id]);
     });
 
+    test('the customer sees how many answers wait, until the chat was open', async () => {
+        const s = await shopWithPeople();
+        const unread = async (who = s.customer) => (await w.call(who, 'get', '/direct-messages/my-unread')).body.unreadCount;
+        const row = async () => (await w.call(s.customer, 'get', '/direct-messages/my-inbox')).body.conversations[0].unreadCount;
+        const answer = (text) => w.call(s.owner, 'post', '/direct-messages/send', { businessId: s.biz.id, userId: s.customer.id, text });
+        await ask(s);
+        expect(await unread()).toBe(0);
+        await answer('Yes');
+        await answer('In red too');
+        expect(await unread()).toBe(2);
+        expect(await row()).toBe(2);
+        // Reading the thread alone is no proof that somebody saw it.
+        await w.call(s.customer, 'get', `/direct-messages/my-thread?businessId=${s.biz.id}`);
+        expect(await unread()).toBe(2);
+        // Not the business's number, and nobody else can clear it.
+        expect(await unread(s.owner)).toBe(0);
+        await w.call(s.answers, 'post', '/direct-messages/my-thread/read', { businessId: s.biz.id });
+        expect(await unread()).toBe(2);
+
+        const seen = await w.call(s.customer, 'post', '/direct-messages/my-thread/read', { businessId: s.biz.id });
+        expect(seen.body).toEqual({ success: true, unreadCount: 0 });
+        expect(await row()).toBe(0);
+
+        // Seen and left: the next answer rings, however soon it comes.
+        await w.settle();
+        w.forget();
+        await answer('Shall I keep one for you?');
+        await w.until(() => w.notices.length >= 1);
+        expect(w.notices.map((n) => n.userId)).toEqual([s.customer.id]);
+        expect(await unread()).toBe(1);
+        // Answering is having read.
+        await w.call(s.customer, 'post', '/direct-messages/my-thread', { businessId: s.biz.id, text: 'Please' });
+        expect(await unread()).toBe(0);
+    });
+
     test('a refused message tells nobody', async () => {
         const s = await shopWithPeople();
         const other = await w.shop();

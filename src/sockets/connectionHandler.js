@@ -25,6 +25,7 @@ const { registerLiveChannelHandlers } = require('./liveChannels');
 const { joinGroupRoom } = require('./groupRoom');
 const privacy = require('../../services/privacyChoices');
 const { adminDoorClosed } = require('../../services/signIn/door');
+const { followScreen } = require('../../services/onScreen');
 
 function setupSocketHandlers(io, deps) {
     const {
@@ -46,6 +47,9 @@ function setupSocketHandlers(io, deps) {
 
         // Attach BEFORE any event handlers below run so it guards every one.
         socketRateLimiter.attach(socket);
+
+        // Whether this is an app that is in front of the person (phone alerts).
+        followScreen(socket);
 
         // Auto-join user's own rooms (safe — verified by JWT)
         socket.join(`user_${userId}`);

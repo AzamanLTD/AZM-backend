@@ -10,14 +10,14 @@ every mutation route (POST/PUT/PATCH/DELETE) in `routes/*.js` whose path
 matches a money term, plus an explicit list of value-moving routes whose paths
 carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 
-**Measured population: 169 in-scope routes.**
+**Measured population: 171 in-scope routes.**
 
 | class | count | meaning |
 |---|---|---|
 | GATED | 8 | carries `whenStepUpEnforced(requireActionStepUp(...))` |
 | CUSTOMER_GAP | 33 | moves customer value, no gate — recorded gap, may only shrink |
 | CUSTOMER_EXEMPT | 3 | moves value; step-up not required, economic reason recorded |
-| BUSINESS | 15 | KYB-scoped business operator on their own business |
+| BUSINESS | 17 | KYB-scoped business operator on their own business |
 | OPERATOR | 21 | admin/operator action — separate operator authorisation, never customer step-up |
 | NON_VALUE | 85 | matches a money term, moves no value |
 | WEBHOOK | 4 | provider callback; never customer-gated |
@@ -94,7 +94,7 @@ economic reason it is still open.
 | `azm POST /spend/card-skin/purchase` | spends non-redeemable internal AZM reward points; no fiat/USDC exit rail exists |
 | `azm POST /spend/fee-discount` | spends non-redeemable internal AZM reward points; no fiat/USDC exit rail exists, so the economic loss is bounded to the reward balance |
 
-## 4. Business-operator routes (15)
+## 4. Business-operator routes (17)
 
 KYB-scoped business operators acting on their own business; membership and KYB
 are the boundary, not customer step-up.
@@ -106,7 +106,9 @@ are the boundary, not customer step-up.
 | `businessOSInventory POST /restaurant/inventory/restock-intents/:id/ack` | KYB-scoped business operator acting on their own business; membership + KYB gated |
 | `businessOSInventory POST /restaurant/inventory/restock-intents/:id/cancel` | KYB-scoped business operator acting on their own business; membership + KYB gated |
 | `businessOSPos POST /pos/order` | KYB-scoped business operator acting on their own business; membership + KYB gated |
+| `businessOS POST /payroll/:id/not-paid` | takes back wages marked as paid by mistake; moves nothing (payroll.disburse permission) |
 | `businessOS POST /payroll/disburse` | disburses the operator's own business payroll (payroll.disburse permission) |
+| `businessOS POST /payroll/paid-by-hand` | writes down wages the business paid itself; moves nothing (payroll.disburse permission) |
 | `businessOS POST /payroll/process` | runs a payroll batch for the operator's own business (payroll.process permission) |
 | `businessOS POST /pos/cash-close-tab` | KYB-scoped business operator acting on their own business; membership + KYB gated |
 | `businessOS POST /pos/cash-sale` | KYB-scoped business operator acting on their own business; membership + KYB gated |

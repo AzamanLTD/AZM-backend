@@ -170,7 +170,8 @@ class PayrollService {
         };
 
         return this.prisma.payrollRecord.upsert({
-            where: { employeeId_period: { employeeId, period } },
+            // Marked as paid a moment ago: its figures stay (the insert then meets the unique month).
+            where: { employeeId_period: { employeeId, period }, status: { not: 'PROCESSED' } },
             create: {
                 businessProfileId, employeeId, userId: employee.userId, period, payrollType: employee.payrollType,
                 grossAmount, netAmount, baseAmount, overtimeAmount, ewaDeduction, taxAmount, deductionAmount,

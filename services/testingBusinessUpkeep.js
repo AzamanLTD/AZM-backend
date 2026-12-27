@@ -9,6 +9,8 @@
 //   Stay   a small menu, so that room service has something to bring
 //   Ride   a van that goes back and forth every two hours, two weeks ahead
 //   Fuel   a price board, said again before it grows old
+//   All    Azaman's administrators are managers there, so they can open each
+//          one from their own phone and hear when a customer writes
 //
 // It runs when one is made (services/testingBusinessStarter) and every hour
 // after that (src/workers), for the ones that were made earlier too. It only
@@ -143,6 +145,30 @@ async function keepBoard(prisma, business, now) {
     return 0;
 }
 
+// The staff row this file gives an administrator, known again by its title.
+const TEAM_TITLE = 'Azaman team';
+
+/**
+ * Azaman's administrators work in it as managers, by an ordinary staff row: the
+ * app carries no administrator power, and needs none for this. A row somebody
+ * paused, ended or changed stays as they left it. Whoever is no longer an
+ * administrator leaves the team.
+ */
+async function addTeam(prisma, business, now) {
+    const admins = (await prisma.user.findMany({ where: { role: 'ADMIN' }, select: { id: true } })).map(({ id }) => id);
+    await prisma.businessEmployee.updateMany({
+        where: { businessProfileId: business.id, title: TEAM_TITLE, status: { not: 'TERMINATED' }, userId: { notIn: admins } },
+        data: { status: 'TERMINATED', terminationDate: now },
+    });
+    const { count } = await prisma.businessEmployee.createMany({
+        data: admins.filter((id) => id !== business.userId).map((userId) => ({
+            businessProfileId: business.id, userId, role: 'MANAGER', title: TEAM_TITLE, permissions: ['*'], hireDate: now,
+        })),
+        skipDuplicates: true,
+    });
+    return count;
+}
+
 const NEEDS = Object.freeze({
     FOOD_BEVERAGE: [['stations', setStations]],
     RETAIL: [['stock', countGoods]],
@@ -162,7 +188,7 @@ async function keepTestingBusinessesReady(prisma, now = new Date()) {
     });
     const added = {};
     for (const business of businesses) {
-        for (const [name, run] of needsOf(prisma, business, now)) {
+        for (const [name, run] of [...needsOf(prisma, business, now), ['team', () => addTeam(prisma, business, now)]]) {
             try {
                 const count = await run();
                 if (count) added[`${business.bizId} ${name}`] = count;

@@ -16,6 +16,7 @@
 
 const logger = require('../src/config/logger');
 const { pushToUser } = require('./notificationChoices');
+const { isAppOnScreen } = require('./onScreen');
 const { pushIsUnwanted } = require('./userBlockService');
 
 const NOTIFICATION_CATEGORIES = Object.freeze([
@@ -170,15 +171,8 @@ class NotificationService {
 
     async _triggerPushNotification(userId, title, body, actionPayload, category = null) {
         try {
-            // Only fire FCM when the user has no live socket connection
-            if (this.io && typeof this.io.in === 'function') {
-                try {
-                    const sockets = await this.io.in(`user_${userId}`).allSockets();
-                    if (sockets && sockets.size > 0) return; // user is online — skip FCM
-                } catch (_) {
-                    // socket adapter not available (e.g. test environment) — proceed to FCM
-                }
-            }
+            // The app shows its own banner while it is in front of the person.
+            if (await isAppOnScreen(this.io, userId)) return;
 
             // Convert actionPayload to flat string map for FCM data
             const data = {};

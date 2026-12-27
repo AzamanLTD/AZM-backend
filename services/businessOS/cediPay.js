@@ -71,6 +71,12 @@ function payOf(record, rate = null) {
     };
 }
 
+// What payOf reads of a payroll row, for a query that wants only the figures.
+const PAY_FIGURES = Object.freeze({
+    grossAmount: true, netAmount: true, baseAmount: true, overtimeAmount: true, ewaDeduction: true,
+    grossAmountGhs: true, netAmountGhs: true, baseAmountGhs: true, overtimeAmountGhs: true,
+});
+
 const withoutColumns = ({ grossAmountGhs: _g, netAmountGhs: _n, baseAmountGhs: _b, overtimeAmountGhs: _o, ...row }) => row;
 
 /** One payslip for the person it is about. Exact cedis stand in the usual names, with currency GHS. */
@@ -190,6 +196,7 @@ async function earningsOf(prisma, employee, now = new Date()) {
 }
 
 module.exports = {
+    PAY_FIGURES,
     earned, earningsOf,
     agreedCedis, isCediPay, payrollInCedis, payOf, payslip, payrollRows, payrollTotals, payslipsOf, periodRange, earnedThisMonth,
 };

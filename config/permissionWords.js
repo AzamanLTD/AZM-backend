@@ -70,7 +70,7 @@ const RIGHTS = Object.freeze({
     // Money
     'payroll.view': right('MONEY', 'See pay', 'See what each person earns and their payslips.'),
     'payroll.process': right('MONEY', 'Set and work out pay', "Set what people earn and work out each month's pay."),
-    'payroll.disburse': right('MONEY', 'Pay wages', 'Send worked-out pay to the team, once paying through Azaman is open.'),
+    'payroll.disburse': right('MONEY', 'Pay wages', 'Mark wages as paid, and send pay to the team once paying through Azaman is open.'),
     'ewa.manage': right('MONEY', 'Manage early pay', 'Decide who may take part of their pay early.'),
     'ewa.approve': right('MONEY', 'Answer early pay', 'Approve or refuse requests for early pay.'),
     'orders.refund': right('MONEY', 'Give refunds', 'Give a customer their money back.'),

@@ -11,7 +11,8 @@
 //                       businessName }; the route is the app's inbox.
 //
 // Several messages in a row are one ring: nobody is told again while the same
-// side is still writing (its last message is younger than STILL_WRITING_MS).
+// side is still writing (its last message is younger than STILL_WRITING_MS). A
+// customer who read that last one and left is told again.
 //
 // What was written is not in the notice: it shows on a locked phone, and people
 // write numbers and addresses in a chat. The thing it is about is named.
@@ -37,9 +38,9 @@ async function tellOtherSide(app, { conversation, message, about = null }) {
         const fromCustomer = message.senderId === customerId;
         const last = await prisma.message.findFirst({
             where: { conversationId: conversation.conversationId, id: { not: message.id } },
-            orderBy: { createdAt: 'desc' }, select: { senderId: true, createdAt: true },
+            orderBy: { createdAt: 'desc' }, select: { senderId: true, createdAt: true, status: true },
         });
-        if (last && (last.senderId === customerId) === fromCustomer
+        if (last && last.status !== 'read' && (last.senderId === customerId) === fromCustomer
             && new Date(message.createdAt) - new Date(last.createdAt) < STILL_WRITING_MS) return;
 
         if (fromCustomer) {

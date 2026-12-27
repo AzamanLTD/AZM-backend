@@ -124,6 +124,18 @@ async function timeOffAsked(app, { request, by }) {
     });
 }
 
+/** The business says it paid somebody itself. No amount: a locked phone shows this. */
+const wagesMarkedPaid = (app, { record, how, month, by }) => tell(app, {
+    userId: record.userId, by, businessProfileId: record.businessProfileId, opens: 'PERSON', ids: { employeeId: record.employeeId },
+    title: `Your ${month} wages`, body: (place) => `${place} says it paid you ${how}. If that is not right, tell them.`,
+});
+
+/** That was a mistake: the wages wait again. */
+const wagesNotPaid = (app, { record, month, by }) => tell(app, {
+    userId: record.userId, by, businessProfileId: record.businessProfileId, opens: 'PERSON', ids: { employeeId: record.employeeId },
+    title: `Your ${month} wages`, body: (place) => `${place} took back that it paid you. These wages are still waiting.`,
+});
+
 const timeOffAnswered = (app, { request, by }) => tell(app, {
     userId: request.userId, by, businessProfileId: request.businessProfileId, opens: 'TIME_OFF', ids: { requestId: request.id },
     title: request.status === 'APPROVED' ? 'Your time off is approved' : 'Your time off was not approved',
@@ -192,5 +204,5 @@ async function afterLeaving(app, { businessProfileId, offers = [], refusedCollea
 }
 
 module.exports = {
-    personNotice, shiftGiven, shiftsGiven, shiftChanged, shiftRemoved, timeOffAsked, timeOffAnswered, swapOffered, swapWithdrawn, swapAnswered, afterLeaving, when, days,
+    personNotice, wagesMarkedPaid, wagesNotPaid, shiftGiven, shiftsGiven, shiftChanged, shiftRemoved, timeOffAsked, timeOffAnswered, swapOffered, swapWithdrawn, swapAnswered, afterLeaving, when, days,
 };

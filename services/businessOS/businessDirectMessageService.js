@@ -563,16 +563,63 @@ class BusinessDirectMessageService {
                 lastMessagePreview: { not: null }, businessProfile: { userId: { not: user.id } },
             },
             select: {
-                lastMessageAt: true, lastMessagePreview: true,
+                conversationId: true, lastMessageAt: true, lastMessagePreview: true,
                 businessProfile: { select: { id: true, businessName: true, isTesting: true, logoUrl: true, isSuspended: true } },
             },
             orderBy: [{ lastMessageAt: 'desc' }, { id: 'desc' }],
             take: 50,
         });
-        return { conversations: rows.map(({ businessProfile: b, lastMessageAt, lastMessagePreview }) => ({
+        const unread = rows.length ? await this._unreadByCustomer(user.id) : new Map();
+        return { conversations: rows.map(({ businessProfile: b, conversationId, lastMessageAt, lastMessagePreview }) => ({
             businessId: b.id, businessName: b.businessName, logoUrl: b.logoUrl,
             canReply: !b.isSuspended, lastMessageAt, lastMessagePreview,
+            unreadCount: unread.get(conversationId) ?? 0,
         })) };
+    }
+
+    // What businesses wrote to this customer that the customer has not opened,
+    // per conversation. Answering counts as having read what stood before it.
+    async _unreadByCustomer(userId) {
+        const rows = await this.prisma.$queryRaw`
+            SELECT bc."conversationId" AS id, COUNT(m."id")::int AS n
+              FROM "BusinessConversation" bc
+              JOIN "BusinessProfile" b ON b."id" = bc."businessProfileId" AND b."userId" <> bc."participantBId"
+              JOIN "Message" m ON m."conversationId" = bc."conversationId"
+                              AND m."senderId" IS DISTINCT FROM bc."participantBId"
+                              AND m."status" <> 'read' AND m."deletedAt" IS NULL
+             WHERE bc."participantBId" = ${userId} AND bc."channel" = 'CUSTOMER_SUPPORT'
+               AND NOT EXISTS (
+                     SELECT 1 FROM "Message" a
+                      WHERE a."conversationId" = bc."conversationId" AND a."senderId" = bc."participantBId"
+                        AND a."createdAt" > m."createdAt")
+             GROUP BY 1`;
+        return new Map(rows.map((row) => [row.id, row.n]));
+    }
+
+    // GET /my-unread: the number on the Chats button and on the Marketplace tab.
+    async customerUnread({ user }) {
+        const counts = await this._unreadByCustomer(user.id);
+        return { unreadCount: [...counts.values()].reduce((sum, n) => sum + n, 0) };
+    }
+
+    // POST /my-thread/read: the caller has the chat with this business in front
+    // of them. The app says so itself: reading the thread in the background is
+    // not the same as the person seeing it.
+    async customerRead({ user, businessId }) {
+        const conv = await this.prisma.businessConversation.findFirst({
+            where: { businessProfileId: requireId(businessId, 'businessId'), channel: 'CUSTOMER_SUPPORT', participantBId: user.id },
+            orderBy: { createdAt: 'asc' }, select: { conversationId: true },
+        });
+        if (conv) {
+            await this.prisma.message.updateMany({
+                where: {
+                    conversationId: conv.conversationId, status: { not: 'read' },
+                    OR: [{ senderId: null }, { senderId: { not: user.id } }],
+                },
+                data: { status: 'read' },
+            });
+        }
+        return this.customerUnread({ user });
     }
 
     async customerReply({ user, businessId, text }) {

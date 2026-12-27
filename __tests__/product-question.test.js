@@ -60,6 +60,7 @@ beforeEach(() => {
             findMany: jest.fn(async () => state.messages),
         },
         $queryRawUnsafe: jest.fn(async () => [{ id: 'bp-1' }]),
+        $queryRaw: jest.fn(async () => [{ id: 'conv-1', n: 2 }]),
     };
     prisma.$transaction = jest.fn(async (fn) => fn(prisma));
     emit = jest.fn();
@@ -230,7 +231,7 @@ describe('Marketplace inbox', () => {
     test('only customer support with actual messages is listed for the signed-in customer', async () => {
         prisma.businessConversation.findMany = jest.fn(async () => [{
             businessProfile: { id: 'bp-1', businessName: 'Stay', logoUrl: null, isSuspended: true },
-            lastMessageAt: AT, lastMessagePreview: 'Welcome',
+            conversationId: 'conv-1', lastMessageAt: AT, lastMessagePreview: 'Welcome',
         }]);
         const result = await request(app()).get('/api/direct-messages/my-inbox?userId=9').set('x-test-user', String(CUSTOMER));
         expect(result.status).toBe(200);
@@ -238,7 +239,7 @@ describe('Marketplace inbox', () => {
             participantBId: CUSTOMER, channel: 'CUSTOMER_SUPPORT', lastMessagePreview: { not: null },
             businessProfile: { userId: { not: CUSTOMER } },
         });
-        expect(result.body.conversations).toEqual([{ businessId: 'bp-1', businessName: 'Stay', logoUrl: null, canReply: false, lastMessageAt: AT, lastMessagePreview: 'Welcome' }]);
+        expect(result.body.conversations).toEqual([{ businessId: 'bp-1', businessName: 'Stay', logoUrl: null, canReply: false, lastMessageAt: AT, lastMessagePreview: 'Welcome', unreadCount: 2 }]);
     });
     const reply = () => request(app()).post('/api/direct-messages/my-thread')
         .set('x-test-user', String(CUSTOMER)).send({ businessId: 'bp-1', userId: 9, text: 'Thanks' });

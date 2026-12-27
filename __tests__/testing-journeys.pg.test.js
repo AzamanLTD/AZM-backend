@@ -303,4 +303,55 @@ run('the five testing businesses, from order to done (PostgreSQL)', () => {
             await pay('ORDER', one.id);
         }, 60000);
     });
+
+    describe('from the administrator\'s own phone', () => {
+        // The app's session: no administrator proof, and the business named as a workplace.
+        const fromApp = async (who, method, path, { body, at = biz.id, expected = [200, 201] } = {}) => {
+            const res = await house.knock(method, `/api${path}`, {
+                token: jwt.sign({ id: who.id, role: 'USER', tokenVersion: 0 }, process.env.JWT_SECRET),
+                headers: at ? { 'x-azaman-business': at } : {}, body: method === 'GET' ? undefined : body || {},
+            });
+            if (![].concat(expected).includes(res.status)) throw new Error(`${method} ${path} -> ${res.status} ${res.body.slice(0, 300)}`);
+            return JSON.parse(res.body);
+        };
+        const jobs = async (who) => (await fromApp(who, 'GET', '/business-os/employees/my-workplaces', { at: null })).workplaces;
+
+        beforeAll(() => keepTestingBusinessesReady(db), 60000);
+
+        test('every testing business is a workplace to run, and nobody else\'s', async () => {
+            const mine = await jobs(admin);
+            expect(mine.map((w) => w.id)).toEqual(expect.arrayContaining(made));
+            expect(mine.find((w) => w.id === biz.id)).toMatchObject({ isTesting: true, highestRole: true, roleLabel: 'Azaman team' });
+            expect((await fromApp(admin, 'GET', '/business-os/employees/me')).employee.effectivePermissions).toEqual(['*']);
+            await fromApp(admin, 'GET', '/business-os/ledger');
+            expect(await jobs(ama)).toEqual([]);
+            await fromApp(ama, 'GET', '/business-os/ledger', { expected: [403, 404] });
+        }, 60000);
+
+        test('a customer\'s message is read and answered there; the same person can still write as a customer', async () => {
+            biz = await db.businessProfile.findFirstOrThrow({ where: { id: { in: made }, category: 'RETAIL' } });
+            const item = await thing('Test mug');
+            for (const who of [ama, admin]) await fromApp(who, 'POST', '/direct-messages/product-question', { at: null, body: { businessId: biz.id, productId: item.id, text: `Hello from ${who.id}` } });
+            const inbox = async () => (await fromApp(admin, 'GET', `/direct-messages/business-inbox?businessId=${biz.id}`)).conversations;
+            expect((await inbox()).map((c) => [c.user.id, c.lastMessagePreview]).sort()).toEqual([ama, admin].map(({ id }) => [id, `About Test mug: Hello from ${id}`]).sort());
+            await fromApp(admin, 'POST', '/direct-messages/send', { body: { businessId: biz.id, userId: ama.id, text: 'Yes, we are open' } });
+            const thread = (await fromApp(ama, 'GET', `/direct-messages/my-thread?businessId=${biz.id}`, { at: null })).messages;
+            expect(thread.map((m) => m.text)).toEqual([`About Test mug: Hello from ${ama.id}`, 'Yes, we are open']);
+        }, 60000);
+
+        test('a row somebody ended stays ended, and whoever is no longer an administrator leaves the team', async () => {
+            const row = (userId) => db.businessEmployee.findUnique({ where: { businessProfileId_userId: { businessProfileId: biz.id, userId } } });
+            await db.businessEmployee.update({ where: { id: (await row(admin.id)).id }, data: { status: 'SUSPENDED' } });
+            const helper = await person('helper', { role: 'ADMIN' });
+            await keepTestingBusinessesReady(db);
+            expect((await row(admin.id)).status).toBe('SUSPENDED');
+            expect((await row(helper.id)).status).toBe('ACTIVE');
+            await db.user.update({ where: { id: helper.id }, data: { role: 'USER' } });
+            await keepTestingBusinessesReady(db);
+            expect((await row(helper.id)).status).toBe('TERMINATED');
+            expect(await jobs(helper)).toEqual([]);
+            await db.businessEmployee.updateMany({ where: { businessProfileId: biz.id, userId: admin.id }, data: { status: 'ACTIVE' } });
+            await db.user.delete({ where: { id: helper.id } });
+        }, 60000);
+    });
 });

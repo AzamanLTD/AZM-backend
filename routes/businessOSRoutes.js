@@ -31,6 +31,7 @@ const { BUSINESS_HEADER, findActiveEmployment, findCurrentEmployment, requestedB
 const people = require('../services/businessOS/people');
 const workRequests = require('../services/businessOS/workRequests');
 const workNotices = require('../services/businessOS/workNotices');
+const wagesByHand = require('../services/businessOS/wagesByHand');
 const cediPay = require('../services/businessOS/cediPay');
 const { takeCedis, PAY_FIELDS, REPEAT_ENTRY_FIELDS } = require('../services/cediEntry');
 const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
@@ -886,6 +887,32 @@ router.post('/payroll/disburse', requirePermission('payroll.disburse'), wrap(asy
     }
     const { logBusinessAudit: _auditPay } = require('../utils/businessAudit');
     await _auditPay(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'PAYROLL_DISBURSED', targetType: 'Payroll', targetId: null, metadata: { payrollId, period }, ipAddress: req.ip });
+}));
+
+// Wages the business paid itself, written down (services/businessOS/wagesByHand.js). Moves no money.
+router.post('/payroll/paid-by-hand', requirePermission('payroll.disburse'), wrap(async (req, res) => {
+    const svc = getServices(req);
+    const bpId = await getBusinessProfileId(req);
+    const { records, how } = req.body || {};
+    const results = await wagesByHand.markPaidByHand(svc.prisma, { businessProfileId: bpId, records, how, by: req.user.id });
+    const paid = results.filter((r) => r.record).map((r) => r.record);
+    const { logBusinessAudit } = require('../utils/businessAudit');
+    for (const record of paid) {
+        await logBusinessAudit(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'WAGES_MARKED_PAID', targetType: 'Payroll', targetId: record.id, metadata: { period: record.period, employeeId: record.employeeId, how, amountGhs: String(record.netAmountGhs) }, ipAddress: req.ip });
+        await workNotices.wagesMarkedPaid(req.app, { record, how: wagesByHand.HOW[how], month: wagesByHand.monthName(record.period), by: req.user.id });
+    }
+    const rows = new Map((await cediPay.payrollRows(svc.prisma, paid)).map((row) => [row.id, row]));
+    res.json({ success: true, results: results.map((r) => (r.record ? { ...r, record: rows.get(r.id) } : r)) });
+}));
+
+router.post('/payroll/:id/not-paid', requirePermission('payroll.disburse'), wrap(async (req, res) => {
+    const svc = getServices(req);
+    const bpId = await getBusinessProfileId(req);
+    const record = await wagesByHand.takeBackPaid(svc.prisma, { businessProfileId: bpId, id: req.params.id });
+    const { logBusinessAudit } = require('../utils/businessAudit');
+    await logBusinessAudit(svc.prisma, { businessProfileId: bpId, actorId: req.user.id, actorName: req.user.username, action: 'WAGES_NOT_PAID', targetType: 'Payroll', targetId: record.id, metadata: { period: record.period, employeeId: record.employeeId }, ipAddress: req.ip });
+    await workNotices.wagesNotPaid(req.app, { record, month: wagesByHand.monthName(record.period), by: req.user.id });
+    res.json({ success: true, record: (await cediPay.payrollRows(svc.prisma, [record]))[0] });
 }));
 
 router.get('/payroll/summary', requirePermission('payroll.view'), wrap(async (req, res) => {
@@ -3794,7 +3821,7 @@ router.get('/dashboard/employee-stats', requirePermission('analytics.view'), wra
         // This month's payroll that has been paid (PROCESSED).
         prisma.payrollRecord.findMany({
             where: { businessProfileId: bpId, status: 'PROCESSED', period: thisPeriod },
-            select: { netAmount: true },
+            select: cediPay.PAY_FIGURES,
         }),
     ]).catch((err) => {
         throw Object.assign(new Error(`The staff figures could not be counted: ${err.message}`), { statusCode: 500 });
@@ -3814,6 +3841,8 @@ router.get('/dashboard/employee-stats', requirePermission('analytics.view'), wra
             activeShifts: activeShifts.length,
             pendingTimeOff,
             monthlyPayroll: monthlyPayroll.toFixed(2),
+            // The same in cedis, exact where the pay was agreed in cedis.
+            wagesPaid: await cediPay.payrollTotals(prisma, payrollRecords),
         },
     });
 }));
@@ -4578,7 +4607,7 @@ router.get('/finance/payroll-position', requirePermission('finance.view'), wrap(
     const [payrolls, employees] = await Promise.all([
         svc.prisma.payrollRecord.findMany({
             where: { businessProfileId: bpId, status: 'PENDING' },
-            select: { netAmount: true },
+            select: cediPay.PAY_FIGURES,
         }),
         svc.prisma.businessEmployee.findMany({
             where: { businessProfileId: bpId, withdrawnEarly: { gt: 0 } },
@@ -4592,7 +4621,9 @@ router.get('/finance/payroll-position', requirePermission('finance.view'), wrap(
     const ewaFloat = employees
         .reduce((s, e) => s.plus(new Prisma.Decimal(e.withdrawnEarly ?? 0)), new Prisma.Decimal(0));
     const totalLiability = pendingPayroll.plus(approvedPayroll);
-    res.json({ data: { pendingPayroll, approvedPayroll, ewaFloat, totalLiability } });
+    // `owed`: the same in cedis, exact where the pay was agreed in cedis.
+    const owed = await cediPay.payrollTotals(svc.prisma, payrolls);
+    res.json({ data: { pendingPayroll, approvedPayroll, ewaFloat, totalLiability, owed } });
 }));
 
 // ═══════════════════════════════════════════════════════════════════════════════

@@ -226,8 +226,11 @@ class BusinessLedgerService {
     async createReversalEntry({ businessProfileId, entryId, reason }) {
         if (!businessProfileId) throw this._fail(400, 'INVALID_INPUT', 'Business context required.');
         if (!entryId) throw this._fail(400, 'INVALID_INPUT', 'Entry ID required.');
+        return this.prisma.$transaction((tx) => this.reverseWithin(tx, { businessProfileId, entryId, reason }));
+    }
 
-        return this.prisma.$transaction(async (tx) => {
+    /** The same, inside a transaction that also changes what the entry was about. */
+    async reverseWithin(tx, { businessProfileId, entryId, reason }) {
             const original = await tx.businessLedgerEntry.findUnique({ where: { id: entryId } });
             if (!original || original.businessProfileId !== businessProfileId) {
                 throw this._fail(404, 'ENTRY_NOT_FOUND', 'Ledger entry not found.');
@@ -291,7 +294,6 @@ class BusinessLedgerService {
                 throw e;
             }
             return { reversal, original };
-        });
     }
 
     // ── Get Ledger Entries ─────────────────────────────────────────────────

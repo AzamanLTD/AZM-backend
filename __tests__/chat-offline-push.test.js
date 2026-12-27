@@ -2,7 +2,7 @@
 // Offline alerts for forwarded messages and group messages sent over REST.
 //
 // Both stored the message and announced it live, but someone with the app
-// closed was never told. They now get an alert under the same online and mute
+// closed was never told. They now get an alert under the same on-screen and mute
 // rules as the socket senders, and in the same words: who wrote, and what. A
 // person who keeps messages off the locked screen is told only who wrote.
 //
@@ -70,7 +70,7 @@ function world({ online = [], muted = [], people = {}, removed = [], handlers = 
     const channel = { to: () => channel, except: () => channel, emit: jest.fn() };
     const io = {
         ...channel,
-        in: (room) => ({ allSockets: presence || (async () => new Set(online.map((id) => `user_${id}`).filter((r) => r === room))) }),
+        in: (room) => ({ fetchSockets: presence || (async () => online.filter((id) => `user_${id}` === room).map(() => ({ handshake: { headers: {} }, data: {} }))) }),
     };
     return { prisma, io, lookups };
 }
@@ -137,7 +137,7 @@ describe.each(PATHS)('%s', (_name, send, { recipients, conversation, alert, with
         expect(JSON.stringify(theirs)).not.toContain('rent');
     });
 
-    test('someone online is not alerted', async () => {
+    test('someone who has the app in front of them is not alerted', async () => {
         await send({ online: [FRIEND] });
         expect(pushed()).toEqual(tokens(others));
     });
