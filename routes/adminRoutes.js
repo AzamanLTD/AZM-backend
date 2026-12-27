@@ -73,6 +73,10 @@ router.get('/me/permissions', async (req, res) => {
 router.get('/stats', requireEffectivePermission('reports.view'), adminController.getPlatformStats);
 // This one shows Azaman's own balances, so the servers' right is not enough.
 router.get('/system-health', requireEffectivePermission('reports.view'), adminController.getSystemHealth);
+const smsDelivery = require('../services/smsDelivery');
+router.get('/system-health/sms', requireEffectivePermission('system.view'), smsDelivery.recent);
+router.post('/system-health/sms/check', requireEffectivePermission('system.view'),
+    require('../middleware/rateLimitMiddleware').strictLimiter, smsDelivery.check);
 router.get('/system-health/operations', requireEffectivePermission('system.view', 'reports.view'), require('../src/observability/operations').getOperations);
 router.get('/system-health/traces', requireEffectivePermission('system.view', 'reports.view'), require('../src/observability/traceSummary').getSummary);
 // The admin System page (read-only). The overview is the whole system on one
