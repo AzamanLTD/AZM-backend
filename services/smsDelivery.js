@@ -44,11 +44,21 @@ async function recent(req, res) {
     res.set('Cache-Control', 'no-store');
     try {
         const rows = await req.app.get('prisma').auditLog.findMany({
-            where: { action, targetType }, orderBy: { createdAt: 'desc' }, take: 25,
-            select: { id: true, targetId: true, createdAt: true },
+            where: { action: { in: [action, 'SMS_STATUS_CHECKED'] }, targetType },
+            orderBy: { createdAt: 'desc' }, take: 50,
+            select: { id: true, action: true, targetId: true, createdAt: true, metadata: true },
         });
-        return res.json({ success: true, items: rows.filter(r => valid(r.targetId)).map(r =>
-            ({ id: r.id, supportRef: r.targetId.slice(-12), acceptedAt: r.createdAt })) });
+        const latest = new Map();
+        for (const row of rows) {
+            if (!valid(row.targetId) || latest.has(row.targetId)) continue;
+            const item = { id: row.id, supportRef: row.targetId.slice(-12), recordedAt: row.createdAt };
+            if (row.action === 'SMS_STATUS_CHECKED') {
+                const count = row.metadata?.delivered;
+                item.delivered = Number.isSafeInteger(count) && count >= 0 ? count : null;
+            }
+            latest.set(row.targetId, item);
+        }
+        return res.json({ success: true, items: [...latest.values()].slice(0, 25) });
     } catch {
         return res.status(503).json({ success: false, message: 'SMS history unavailable.' });
     }
@@ -62,7 +72,7 @@ async function check(req, res) {
     }
     try {
         const db = req.app.get('prisma');
-        const ref = id ? (await db.auditLog.findFirst({ where: { id, action, targetType }, select: { targetId: true } }))?.targetId : reference;
+        const ref = id ? (await db.auditLog.findFirst({ where: { id, action: { in: [action, 'SMS_STATUS_CHECKED'] }, targetType }, select: { targetId: true } }))?.targetId : reference;
         if (!valid(ref)) return res.status(404).json({ success: false, message: 'Dispatch unavailable.' });
         const [report] = await deliveryReport([ref], process.env, fetch);
         await db.auditLog.create({ data: { action: 'SMS_STATUS_CHECKED', actorId: Number(req.user.id),
