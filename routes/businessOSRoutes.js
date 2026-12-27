@@ -4260,16 +4260,16 @@ router.delete('/employees/:id/pin', protect, protectActive, requirePermission('e
 // BusinessConversation links a conversation to a business profile.
 
 // GET /api/business-os/messages/conversations — list conversations for this business
+function chatService(req) {
+    const { BusinessDirectMessageService } = require('../services/businessOS/businessDirectMessageService');
+    return new BusinessDirectMessageService(getPrisma(req), req.app.get('socketio'));
+}
+
 router.get('/messages/conversations', wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
-    const userId = req.user.id;
-
     const conversations = await prisma.businessConversation.findMany({
-        where: {
-            businessProfileId: bpId,
-            OR: [{ participantAId: userId }, { participantBId: userId }],
-        },
+        where: await chatService(req).participantFilter(req.user, bpId, req.adminBusinessScope),
         include: {
             participantA: { select: { id: true, username: true, profilePictureUrl: true } },
             participantB: { select: { id: true, username: true, profilePictureUrl: true } },
@@ -4353,9 +4353,7 @@ router.get('/messages/:conversationId', wrap(async (req, res) => {
 
     // Verify this conversation belongs to this business
     const bizConv = await prisma.businessConversation.findFirst({
-        where: { conversationId, businessProfileId: bpId,
-            OR: [{ participantAId: req.user.id }, { participantBId: req.user.id }],
-        },
+        where: { conversationId, ...await chatService(req).participantFilter(req.user, bpId, req.adminBusinessScope) },
     });
     if (!bizConv) return res.status(404).json({ success: false, message: 'Conversation not found' });
 
@@ -4380,9 +4378,7 @@ router.post('/messages/:conversationId/send', refuseStickers, wrap(async (req, r
 
     // Verify ownership
     const bizConv = await prisma.businessConversation.findFirst({
-        where: { conversationId, businessProfileId: bpId,
-            OR: [{ participantAId: req.user.id }, { participantBId: req.user.id }],
-        },
+        where: { conversationId, ...await chatService(req).participantFilter(req.user, bpId, req.adminBusinessScope) },
     });
     if (!bizConv) return res.status(404).json({ success: false, message: 'Conversation not found' });
 
@@ -4417,20 +4413,7 @@ router.post('/messages/:conversationId/send', refuseStickers, wrap(async (req, r
         },
     });
 
-    // Emit socket events to both participants for real-time updates
-    const io = req.app.get('socketio');
-    if (io) {
-        const msgPayload = {
-            conversationId,
-            message: { id: message.id, text: message.content, createdAt: message.createdAt, senderId: message.senderId, senderType: 'business' },
-        };
-        if (bizConv.participantAId !== req.user.id) {
-            io.to(`user_${bizConv.participantAId}`).emit('biz_new_message', msgPayload);
-        }
-        if (bizConv.participantBId !== req.user.id) {
-            io.to(`user_${bizConv.participantBId}`).emit('biz_new_message', msgPayload);
-        }
-    }
+    await chatService(req).publishMessage(bizConv, message, true, { legacy: true });
 
     // A customer hears of the answer also with the app closed.
     if (bizConv.channel === 'CUSTOMER_SUPPORT') {
