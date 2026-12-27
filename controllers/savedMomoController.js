@@ -37,7 +37,7 @@ const wrap = (fn) => async (req, res) => {
 exports.lookup = wrap(async function lookup(req, res) {
     const { provider, phoneNumber } = req.body;
     const svc = req.app.get('momoNameLookupService');
-    if (!svc) {
+    if (svc?.mode !== "LIVE") {
         return res.status(500).json({ success: false, message: 'Name lookup service not configured.' });
     }
     const result = await svc.resolveName({ provider, phoneNumber });
