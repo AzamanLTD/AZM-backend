@@ -33,10 +33,19 @@ test('only the dispatch identifier is stored and only the suffix is listed', asy
     expect(create).toHaveBeenCalledTimes(1);
     expect(create.mock.calls[0][0].data).toEqual({action:'SMS_CODE_ACCEPTED',targetType:'SMS_DISPATCH',targetId:a});
     const response = await recent({app:{get:()=>db}}, {set:jest.fn(),json:v=>v});
-    expect(response.items).toEqual([{id:b,supportRef:a.slice(-12),acceptedAt:'today'}]);
+    expect(response.items).toEqual([{id:b,supportRef:a.slice(-12),recordedAt:'today'}]);
 });
 test('a missing dispatch does not cause a provider call',async()=>{
     const res={set:jest.fn(),status:jest.fn().mockReturnThis(),json:jest.fn()};
     await check({app:{get:()=>({auditLog:{findFirst:async()=>null}})},body:{id:a}},res);
     expect(res.status).toHaveBeenCalledWith(404);
+});
+
+test('history retains the latest report without exposing the full reference or extra metadata',async()=>{
+    const rows = [
+        {id:a, targetId:b, action:'SMS_STATUS_CHECKED', metadata:{delivered:0, extra:'private'}, createdAt:'now'},
+        {id:b, targetId:b, action:'SMS_CODE_ACCEPTED', createdAt:'before'},
+    ];
+    const response = await recent({app:{get:()=>({auditLog:{findMany:async()=>rows}})}}, {set:jest.fn(),json:v=>v});
+    expect(response.items).toEqual([{id:a,supportRef:b.slice(-12),delivered:0,recordedAt:'now'}]);
 });
