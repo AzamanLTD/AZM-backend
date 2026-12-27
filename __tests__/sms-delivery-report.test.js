@@ -22,3 +22,21 @@ test('rejects partial references, missing keys and refused responses', async () 
     expect(request).not.toHaveBeenCalled();
     await expect(deliveryReport([a], env, request)).rejects.toThrow();
 });
+
+const { recordAccepted, recent, check } = require('../services/smsDelivery');
+test('only the dispatch identifier is stored and only the suffix is listed', async () => {
+    const create = jest.fn();
+    const db = { auditLog: { create, findMany: async () => [{id:b,targetId:a,createdAt:'today'}] } };
+    const result = { provider:'moolre', messageId:a, otp:'123456', phone:'0240000000' };
+    await recordAccepted(db,{...result,mocked:true});
+    await recordAccepted(db,result);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0][0].data).toEqual({action:'SMS_CODE_ACCEPTED',targetType:'SMS_DISPATCH',targetId:a});
+    const response = await recent({app:{get:()=>db}}, {set:jest.fn(),json:v=>v});
+    expect(response.items).toEqual([{id:b,supportRef:a.slice(-12),acceptedAt:'today'}]);
+});
+test('a missing dispatch does not cause a provider call',async()=>{
+    const res={set:jest.fn(),status:jest.fn().mockReturnThis(),json:jest.fn()};
+    await check({app:{get:()=>({auditLog:{findFirst:async()=>null}})},body:{id:a}},res);
+    expect(res.status).toHaveBeenCalledWith(404);
+});

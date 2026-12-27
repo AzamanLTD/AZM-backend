@@ -549,6 +549,9 @@ exports.sendPhoneOtp = async (req, res) => {
             });
         }
 
+        // A logging failure must never cause the member to request a duplicate SMS.
+        require('../services/smsDelivery').recordAccepted(prisma, result)
+            .catch(() => logger.warn('[sendPhoneOtp] Could not record dispatch'));
         return res.status(200).json({
             success: true,
             message: 'OTP sent successfully. Check your phone.',
