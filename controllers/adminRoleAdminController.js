@@ -44,6 +44,7 @@
 // =============================================================================
 
 const rbac = require('./adminRbacController');
+const { closeAllConnections } = require('../services/sessionHandle');
 const logger = require('../src/config/logger');
 const { reasonOf } = require('../utils/audit');
 const { dropEndedPhone } = require('../services/pushTokens');
@@ -271,6 +272,9 @@ async function assignAdminRole(req, res) {
       return { target, assignment, previousEffectiveRole, effectiveRoleAfter };
     });
 
+    if (result.previousEffectiveRole !== result.effectiveRoleAfter) {
+      await closeAllConnections(req.app, result.target.id, logger);
+    }
     return res.status(200).json({
       success: true,
       message: 'Role assignment updated.',
@@ -337,6 +341,7 @@ async function addAdmin(req, res) {
       return { id: target.id, username: target.username, effectiveRole: role, job: rbac.ADMIN_ROLES[role].job };
     });
 
+    await closeAllConnections(req.app, admin.id, logger);
     await tellPerson(req, admin.id, {
       title: 'You are now on the Azaman team',
       body: `Your job: ${admin.job}. Sign in to the admin portal again to start.`,
@@ -423,6 +428,7 @@ async function deprovisionAdmin(req, res) {
       return { target, updated, previousEffectiveRole };
     });
 
+    await closeAllConnections(req.app, result.target.id, logger);
     await dropEndedPhone(prisma, result.target.id);
     return res.status(200).json({
       success: true,
