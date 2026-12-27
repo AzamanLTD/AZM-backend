@@ -280,3 +280,20 @@ describe('previewErasure (the dry run)', () => {
         expect(steps).toHaveLength(STATEMENTS.length);
     });
 });
+
+test('erasure clears private payment material even after the friendship is gone', async () => {
+    const prisma = seeded({
+        friendship: [],
+        externalPayment: [
+            { id: 'first', requesterId: 10, addresseeId: 11, payload: 'a' },
+            { id: 'second', requesterId: 12, addresseeId: 10, payload: 'b' },
+            { id: 'other', requesterId: 12, addresseeId: 11, payload: 'c' },
+        ],
+        externalPaymentEvent: ['first', 'second', 'other'].map(recordId =>
+            ({ recordId, version: 2, receipt: 'image', figures: 'amount' })),
+    });
+    await eraseAccount({ prisma, request: prisma.tables.accountDeletionRequest[0], now: NOW });
+    expect(prisma.tables.externalPayment.map(p => p.payload)).toEqual([null, null, 'c']);
+    expect(prisma.tables.externalPaymentEvent.map(p => p.receipt)).toEqual([null, null, 'image']);
+    expect(prisma.tables.externalPaymentEvent.map(p => p.figures)).toEqual(['amount', 'amount', 'amount']);
+});
