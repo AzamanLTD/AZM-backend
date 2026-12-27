@@ -508,13 +508,15 @@ describe('uploading: who is let in before the file is read', () => {
         }
     });
 
-    test('a branch, an advert and the showcase each ask for the right of the page that saves them', async () => {
+    test('each gallery asks for the right of the page that saves it', async () => {
         const asStaff = (folder, permissions) => call({
             folder,
             prisma: fakePrisma({ businesses: [BIZ], employees: [staff(permissions)] }),
             user: { id: 'staff-1', role: 'USER' },
         });
         const kinds = {
+            rooms: ['hotel.rooms.manage'],
+            vehicles: ['transit.fleet.manage'],
             branches: ['locations.manage'],
             adverts: ['marketing.publish'],
             showcase: ['marketing.publish', 'showcase.manage', 'storefront.manage'],
@@ -528,6 +530,21 @@ describe('uploading: who is let in before the file is read', () => {
             expect(pictureFolder(folder)).toBe(`business/${folder}`);
         }
     });
+
+    test.each(['restaurant.menu.manage', 'retail.manage'])(
+        '%s can add product pictures without gaining other gallery rights', async (right) => {
+            const options = {
+                prisma: fakePrisma({ businesses: [BIZ], employees: [staff([right])] }),
+                user: { id: 'staff-1', role: 'USER' },
+            };
+            expect((await call({ ...options, folder: 'products' })).passed).toBe(true);
+            for (const folder of ['rooms', 'vehicles', 'branches']) {
+                const { r, passed } = await call({ ...options, folder });
+                expect(passed).toBe(false);
+                expect(r.statusCode).toBe(403);
+            }
+        },
+    );
 
     test('a folder nobody knows is kept with the products', () => {
         for (const name of [undefined, 'anything', '../kyb', 'constructor', ['kyb']]) {
