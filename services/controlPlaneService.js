@@ -12,6 +12,13 @@ const ADMIN_ROLES = new Set([
   'READ_ONLY_ADMIN',
 ]);
 
+// The control plane predates the portal role catalogue. Only equivalent
+// actions share a permission. Staff administration is a separate authority.
+const disputeRights = new Map([
+  ['staff.dispute.view', 'disputes.view'],
+  ['staff.dispute.resolve', 'disputes.resolve'],
+]);
+
 const LEGACY_ADMIN_PERMISSION = '*';
 
 function normalize(value) {
@@ -31,7 +38,14 @@ async function getStaffProfile(prisma, userId) {
 
 async function hasPermission(prisma, user, permission) {
   if (!user || adminDoorClosed(user)) return false;
-  if (normalize(user.role) === 'ADMIN') return true;
+  if (normalize(user.role) === 'ADMIN') {
+    const { resolveEffectiveAdminRole, checkAdminPermission } = require('../controllers/adminRbacController');
+    const role = await resolveEffectiveAdminRole(prisma, user.id);
+    if (!role) return false;
+    if (role === 'ADMIN' || role === 'SUPER_ADMIN') return true;
+    const right = disputeRights.get(permission);
+    return Boolean(right && checkAdminPermission({ role }, right));
+  }
 
   const staff = await getStaffProfile(prisma, user.id);
   if (!staff || staff.status !== 'ACTIVE') return false;
