@@ -1,3 +1,4 @@
+const { chatPreview } = require('../utils/chatPreview');
 const logger = require('../src/config/logger');
 const NotificationService = require('../services/notificationService');
 
@@ -75,7 +76,7 @@ class AdminChatController {
             this.io.to('admin_spy_room').emit('new_trade_message', { roomId: room, ...payload });
 
             // Phase N2: route through notificationService (DB + socket + FCM)
-            const notifBody = content.trim().substring(0, 200);
+            const notifBody = chatPreview(content.trim(), 200);
             const notifPayload = { action: 'OPEN_TRADE', tradeId: cleanId };
             await Promise.all([
                 this.notificationService.sendNotification({

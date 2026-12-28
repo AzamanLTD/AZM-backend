@@ -7,6 +7,7 @@
 // All routes are mounted under /api/business-os/ and require business auth.
 // =============================================================================
 
+const { chatPreview } = require('../utils/chatPreview');
 const logger = require('../src/config/logger');
 const { downloadInvoicePdf } = require('../controllers/invoiceController');
 const { Prisma } = require('@prisma/client'); // r39 exact-decimal aggregation
@@ -4429,7 +4430,7 @@ router.post('/messages/:conversationId/send', refuseStickers, wrap(async (req, r
         where: { id: bizConv.id },
         data: {
             lastMessageAt: new Date(),
-            lastMessagePreview: content.trim().substring(0, 200),
+            lastMessagePreview: chatPreview(content.trim(), 200),
         },
     });
 

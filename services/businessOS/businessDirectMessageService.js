@@ -26,6 +26,7 @@
 
 'use strict';
 
+const { chatPreview } = require('../../utils/chatPreview');
 const { Prisma } = require('@prisma/client');
 const { resolveBusinessContext, resolvePermissions } = require('../../middleware/requirePermission');
 const { PROFILE_SELECT, resolveExperience } = require('../marketplace/merchantExperience');
@@ -675,7 +676,7 @@ class BusinessDirectMessageService {
                 where: { id: conv.id },
                 data: {
                     lastMessageAt: new Date(),
-                    lastMessagePreview: content.substring(0, 200),
+                    lastMessagePreview: chatPreview(content, 200),
                 },
             });
             return message;
