@@ -67,6 +67,9 @@ exports.createStory = async (req, res) => {
         // Public-product validation lives in the service; a bad/private
         // product is a 400, never a server error.
         if (!req.file && req.body && req.body.productId && !req.body.offers) {
+            if (req.body.eventStartsAt !== undefined || req.body.eventEndsAt !== undefined) {
+                throw new StoryError(400, 'EVENT_FORMAT', 'A personal product share cannot schedule a hotel event.');
+            }
             try {
                 const story = await storyService.createFromProduct({
                     authorId: req.user.id,
@@ -94,6 +97,9 @@ exports.createStory = async (req, res) => {
         if (offers && !linkedBizId) {
             throw new StoryError(400, 'OFFERS_NEED_A_BUSINESS', 'Only a business can sell from a story.');
         }
+        const event = await require('../services/stayEventDates').forPost(prismaOf(req), req.body, {
+            linkedBizId, file: req.file, offers, audience,
+        });
         const chosen = offers && await checkOffers(prismaOf(req), linkedBizId, offers, { picture: req.body.picture });
         if (offers) await requireRoom(prismaOf(req), linkedBizId);
         if (!req.file) {
@@ -118,7 +124,7 @@ exports.createStory = async (req, res) => {
 
         const story = await storyService.create({
             authorId: await authorFor(req, linkedBizId), mediaUrl, mediaType,
-            caption: req.body.caption, linkedBizId,
+            caption: req.body.caption, linkedBizId, ...(event ? { event } : {}),
             durationSeconds: parseInt(req.body.durationSeconds, 10) || undefined, offers, ...(audience ? { audience } : {}),
         });
         await answerPosted(req, res, story);
