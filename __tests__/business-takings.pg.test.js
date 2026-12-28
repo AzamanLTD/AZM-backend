@@ -112,7 +112,9 @@ run('what a business took in (real PostgreSQL)', () => {
         const res = await w.call(owner, 'get', endpoint + '&days=7');
         expect(res.status).toBe(200);
         expect(res.body.takings).toMatchObject({ takenGhs: '70.25', testing: false,
-            receiptReview: [{ matched: 1, confirmed: { count: 1, amountGhs: '70.25' } }] });
+            receiptReview: [{ matched: 1, confirmed: { count: 1, amountGhs: '70.25' },
+                matchedMethods: [{ method: 'MOMO', count: 1, amountGhs: '70.25' }],
+                unmatchedBills: { count: 0, amountGhs: '0.00' } }] });
         expect(JSON.stringify(res.body)).not.toContain(billId);
         expect((await w.call(manager, 'get', endpoint)).status).toBe(403);
         expect((await w.call(other.owner, 'get', endpoint)).body.takings.receiptReview).toEqual([]);

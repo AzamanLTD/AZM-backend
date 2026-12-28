@@ -4,6 +4,7 @@
 // No receipt images, references, payer identities or receiving details leave
 // this read. Only the owner can request the per-outlet comparison.
 const { Prisma } = require('@prisma/client');
+const { methodOf } = require('./paymentChannel');
 const sources = new Map([
     ['INVOICE', 'INVOICE_OUTSIDE'], ['ORDER', 'ORDER_OUTSIDE'], ['TABLE', 'DINE_IN_OUTSIDE'],
     ['TABLE_SHARE', 'DINE_IN_SHARE_OUTSIDE'], ['STAY', 'STAY_OUTSIDE'],
@@ -26,7 +27,7 @@ function compare(receipts, postings) {
     for (const r of receipts) {
         const outlet = r.outlet ?? null;
         if (!outlets.has(outlet)) outlets.set(outlet, {
-            outlet, confirmed: empty(), waiting: empty(), problem: empty(),
+            outlet, channels: new Map(), exceptions: empty(), confirmed: empty(), waiting: empty(), problem: empty(),
             matched: 0, missing: 0, duplicate: 0, mismatch: 0, unsupported: 0,
         });
         const group = outlets.get(outlet);
@@ -35,15 +36,29 @@ function compare(receipts, postings) {
         bucket.amount = bucket.amount.plus(r.amount);
         if (r.status !== 'CONFIRMED') continue;
         const source = sources.get(r.kind);
-        if (!source) { group.unsupported++; continue; }
         const entries = active.get(key(source, r.billId)) || [];
-        if (!entries.length) group.missing++;
+        if (!source) group.unsupported++;
+        else if (!entries.length) group.missing++;
         else if (entries.length > 1) group.duplicate++;
         else if (entries[0].amountGhs == null || !new Prisma.Decimal(entries[0].amountGhs).equals(r.amount)) group.mismatch++;
-        else group.matched++;
+        else {
+            group.matched++;
+            const method = methodOf(entries[0]);
+            const total = group.channels.get(method) || empty();
+            total.count++;
+            total.amount = total.amount.plus(r.amount);
+            group.channels.set(method, total);
+            continue;
+        }
+        // Bill value needing review, not a cash shortfall or extra revenue.
+        group.exceptions.count++;
+        group.exceptions.amount = group.exceptions.amount.plus(r.amount);
     }
     const show = ({ count, amount }) => ({ count, amountGhs: amount.toFixed(2) });
-    return [...outlets.values()].map(({ confirmed, waiting, problem, ...rest }) => ({
+    return [...outlets.values()].map(({ confirmed, waiting, problem, channels, exceptions, ...rest }) => ({
+        matchedMethods: [...channels].sort(([a], [b]) => a.localeCompare(b))
+            .map(([method, total]) => ({ method, ...show(total) })),
+        unmatchedBills: show(exceptions),
         ...rest, confirmed: show(confirmed), waiting: show(waiting), problem: show(problem),
     }));
 }

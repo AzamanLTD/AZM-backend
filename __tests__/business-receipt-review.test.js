@@ -101,3 +101,27 @@ test('live invoice matching excludes test income and its unmarked corrections', 
     const result = await ownerTakings(db, input);
     expect(result).toMatchObject({ takenGhs: '50.00', payments: 1, receiptReview: [{ matched: 1, duplicate: 0 }] });
 });
+
+test('outlet channels count only uniquely matched sales and preserve unknown payment labels as OTHER', async () => {
+    const sale = (id, amount, paymentMethod) => posting(id, id, amount, { metadata: { paymentMethod } });
+    const db = fixture([
+        confirmed('a', '10.10'), confirmed('b', '20.21'), confirmed('c', '0.01'),
+        confirmed('d', '2.50', 'B'), confirmed('e', '3.98'), confirmed('f', '8.00'),
+        confirmed('g', '1.01', 'A', 'OTHER'), confirmed('h', '1.00'),
+        { ...confirmed('waiting', '9'), status: 'WAITING' },
+    ], [
+        sale('a', '10.10', 'MTN'), sale('b', '20.21', 'momo'), sale('c', '0.01', 'private note'),
+        sale('d', '2.50', 'bank transfer'), sale('e', '3.97', 'CARD'),
+        sale('h', '1.00', 'CASH'), posting('again', 'h', '1.00'),
+    ]);
+    const report = await ownerTakings(db, input);
+    expect(report.receiptReview).toMatchObject([
+        { outlet: 'A', matched: 3, confirmed: { amountGhs: '44.31' },
+            matchedMethods: [{ method: 'MOMO', count: 2, amountGhs: '30.31' },
+                { method: 'OTHER', count: 1, amountGhs: '0.01' }],
+            unmatchedBills: { count: 4, amountGhs: '13.99' } },
+        { outlet: 'B', matchedMethods: [{ method: 'BANK', count: 1, amountGhs: '2.50' }] },
+    ]);
+    expect(report.methods).toContainEqual({ method: 'OTHER', count: 2, amountGhs: '1.01' });
+    expect(JSON.stringify(report)).not.toContain('private note');
+});
