@@ -124,12 +124,15 @@ function publicSizes(product) {
 
 function publicStockFields(product, restockByProduct) {
     const state = stockState(product);
+    const stockBySize = publicSizes(product);
     const restock = state === 'SOLD_OUT' && restockByProduct ? restockByProduct.get(product.id) : null;
     return {
         soldOut: isSoldOut(product),
         stockState: state,
         stockLeft: state === 'LOW' ? Number(product.stockQty) : null,
-        stockBySize: publicSizes(product),
+        stockBySize,
+        // The same option name can occur in more than one variant group.
+        ...(stockBySize && { countedGroup: require('./sizeStock').sizesOf(product).group }),
         // null when the purchase-order read failed: unknown, not "no".
         restockExpected: state === 'SOLD_OUT' && restockByProduct ? Boolean(restock) : null,
         restockEta: restock && restock.eta ? restock.eta : null,
