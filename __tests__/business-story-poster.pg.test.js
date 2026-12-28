@@ -55,6 +55,29 @@ run('business stories (real PostgreSQL)', () => {
     });
     afterAll(async () => { await cleanup(); await db.$disconnect(); });
 
+    it('keeps a scheduled hotel event visible to followers through its end and respects moderation', async () => {
+        const { forPost } = require('../services/stayEventDates');
+        const linkedBizId = shops[0].id;
+        const input = { linkedBizId, file: {} };
+        const at = days => new Date(Date.now() + days * 86400000).toISOString();
+        const body = { caption: 'Jazz #event', eventStartsAt: at(7), eventEndsAt: at(8) };
+        expect(await forPost(db, {}, input)).toBeNull();
+        await expect(forPost(db, body, input)).rejects.toMatchObject({ code: 'EVENT_HOTEL' });
+        await db.businessProfile.update({ where: { id: linkedBizId }, data: { category: 'HOSPITALITY' } });
+        for (const patch of [{ eventEndsAt: at(6) }, { eventStartsAt: at(-1) }, { eventEndsAt: at(366) },
+            { eventStartsAt: '2027-02-30T12:00:00Z' }, { eventEndsAt: null }, { caption: '#events' }]) {
+            await expect(forPost(db, { ...body, ...patch }, input)).rejects.toMatchObject({ status: 400 });
+        }
+        await expect(forPost(db, body, { ...input, offers: [{}] })).rejects.toMatchObject({ code: 'EVENT_FORMAT' });
+        const event = await forPost(db, body, input);
+        const row = await svc.create({ authorId: worker.id, mediaUrl: FILE('event'), caption: body.caption, linkedBizId, event });
+        const load = () => getBusinessStories(db, { businessProfileId: linkedBizId, viewerId: friend.id });
+        expect(await load()).toEqual([expect.objectContaining({ ...event, expiresAt: event.eventEndsAt })]);
+        expect((await svc.getFeed(friend.id)).some(g => g.stories.some(s => s.id === row.id))).toBe(true);
+        await db.story.update({ where: { id: row.id }, data: { hiddenAt: new Date() } });
+        expect(await load()).toEqual([]);
+    });
+
     it('the feed shows each shop by itself and the friend\'s own story apart, and names no worker', async () => {
         const [a, b, own] = [await story({ businessProfileId: shops[0].id }), await story({ businessProfileId: shops[1].id }), await story()];
         const groups = await svc.getFeed(friend.id);

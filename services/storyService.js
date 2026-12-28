@@ -37,14 +37,15 @@ class StoryService {
         this.uploadStorage = uploadStorage;
     }
  
-    async create({ authorId, mediaUrl, mediaType, thumbnailUrl, caption, linkedBizId, durationSeconds, offers, audience = null }) {
+    async create({ authorId, mediaUrl, mediaType, thumbnailUrl, caption, linkedBizId, durationSeconds, offers, event, audience = null }) {
         const write = (db) => db.story.create({
             data: {
                 userId: authorId, mediaUrl, 
                 // Removed mediaType from schema, keeping it simple as we omitted it in Prisma
                 caption: caption || null,
                 businessProfileId: linkedBizId || null,
-                expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+                expiresAt: event?.eventEndsAt ?? new Date(Date.now() + 24 * 60 * 60 * 1000),
+                ...(event && { eventStartsAt: event.eventStartsAt, eventEndsAt: event.eventEndsAt }),
                 ...(audience ? { audience } : {}),
                 ...(offers ? { offers: { create: offerRows(offers) } } : {}),
             },

@@ -94,6 +94,9 @@ exports.createStory = async (req, res) => {
         if (offers && !linkedBizId) {
             throw new StoryError(400, 'OFFERS_NEED_A_BUSINESS', 'Only a business can sell from a story.');
         }
+        const event = await require('../services/stayEventDates').forPost(prismaOf(req), req.body, {
+            linkedBizId, file: req.file, offers, audience,
+        });
         const chosen = offers && await checkOffers(prismaOf(req), linkedBizId, offers, { picture: req.body.picture });
         if (offers) await requireRoom(prismaOf(req), linkedBizId);
         if (!req.file) {
@@ -102,7 +105,7 @@ exports.createStory = async (req, res) => {
             }
             return await answerPosted(req, res, await storyService.create({
                 authorId: await authorFor(req, linkedBizId), mediaUrl: chosen.picture, mediaType: 'IMAGE',
-                caption: req.body.caption, linkedBizId, offers,
+                caption: req.body.caption, linkedBizId, ...(event ? { event } : {}), offers,
             }));
         }
         const media = storyMediaFrom(req.file);

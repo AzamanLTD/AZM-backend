@@ -6085,6 +6085,8 @@ model Story {
   mediaUrl      String
   caption       String?
   expiresAt     DateTime
+  eventStartsAt DateTime?
+  eventEndsAt   DateTime?
   boostAzmSpent Decimal  @default(0.0) @db.Decimal(20, 8)
   createdAt     DateTime @default(now())
   // Azaman hid it after a report (services/contentHideService.js): nobody sees it.
