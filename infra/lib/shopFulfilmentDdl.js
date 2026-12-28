@@ -30,6 +30,7 @@ const ORDER_COLUMNS = [
     ['fulfilment', 'VARCHAR(10)'],
     ['shopStage', 'VARCHAR(24)'],
     ['shopStageAt', 'TIMESTAMP(3)'],
+    ['shopCourier', 'JSONB'],
     ['deliveryAddress', 'JSONB'],
     ['handedOverById', 'INTEGER'],
     ['paymentMode', 'VARCHAR(10)'],
