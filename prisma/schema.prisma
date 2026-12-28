@@ -7616,6 +7616,9 @@ enum CargoStatus {
 
 /// A request is not proof that the desk took custody. Only staff can issue a waybill.
 model ParcelRequest {
+  declinedAt        DateTime?
+  declineReason     String?
+  declinedById      Int?
   id                String   @id @default(uuid())
   userId            Int
   requestId         String
