@@ -20,6 +20,12 @@ function mountRoutes(app, {
     });
     app.use('/api', require('../../middleware/responseHelpers'));
 
+    // Retired trading namespaces stay unavailable across API versions and
+    // payment phases. Business ads and storefronts have separate routers.
+    app.use(['/api/vendor', '/api/p2p', '/api/ads', '/api/chat/vendor-docs'], (_req, res) => {
+        res.status(403).json({ success: false, code: 'FEATURE_RETIRED' });
+    });
+
     const prismaInjector = require('../../src/middleware/prismaInjector');
     app.use('/api', prismaInjector);
     // Azaman's testing businesses move no money, and say so in their own words.
@@ -50,7 +56,6 @@ function mountRoutes(app, {
     app.use('/api/admin', generalLimiter, require('../../routes/adminDineInRoutes'));
     mountAuth(app, { authLimiter, sessionLimiter, generalLimiter });
     app.use('/api/trades', financialLimiter, require('../../routes/tradeRoutes'));
-    app.use('/api/ads', generalLimiter, require('../../routes/adRoutes'));
     app.use('/api/chat', generalLimiter, require('../../routes/chatRoutes'));
     app.use('/api/chat-upload', generalLimiter, require('../../routes/chatUploadRoutes'));
     app.use('/api/direct-messages', generalLimiter, require('../../routes/businessDirectMessageRoutes'));
@@ -96,10 +101,8 @@ function mountRoutes(app, {
     app.use('/api/ai', generalLimiter, require('../../routes/aiRoutes'));
     app.use('/api/admin/ai', generalLimiter, require('../../routes/aiRoutes'));
     app.use('/api/finance', financialLimiter, require('../../routes/financeRoutes'));
-    app.use('/api/p2p', financialLimiter, require('../../routes/p2pRoutes'));
     app.use('/api/friends', generalLimiter, require('../../routes/friendRoutes'));
     app.use('/api/external-payments', generalLimiter, require('../../routes/externalPaymentRoutes'));
-    app.use('/api/vendor', generalLimiter, require('../../routes/vendorStatsRoutes'));
     app.use('/api/savings', financialLimiter, require('../../routes/savingsRoutes'));
     app.use('/api/oracle', generalLimiter, require('../../routes/oracleRoutes'));
     app.use('/api/azm', generalLimiter, require('../../routes/azmRoutes'));

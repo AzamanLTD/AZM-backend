@@ -65,7 +65,7 @@ describeOrSkip('E2E Smoke Tests — Core Flows', () => {
     // ════════════════════════════════════════════════════════════════════════
     describe('1. Auth Flow', () => {
         test('register customer', async () => {
-            const res = await request(app)
+            const res = await request(require('./helpers/legacyAccounts').registration(app))
                 .post('/api/auth/register')
                 .send(customerCreds);
             expect([200, 201]).toContain(res.statusCode);
@@ -73,7 +73,7 @@ describeOrSkip('E2E Smoke Tests — Core Flows', () => {
         });
 
         test('register business owner', async () => {
-            const res = await request(app)
+            const res = await request(require('./helpers/legacyAccounts').registration(app))
                 .post('/api/auth/register')
                 .send(businessCreds);
             expect([200, 201]).toContain(res.statusCode);

@@ -450,8 +450,14 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
                 .post(`/api/admin/users/${member.id}/role`)
                 .set(asProved(tokenFor(superAdmin, 'ADMIN')))
                 .send({ role: 'VENDOR' });
-            expect(res.status).toBe(200);
-            expect((await prisma.user.findUnique({ where: { id: member.id } })).role).toBe('VENDOR');
+            expect(res.status).toBe(400);
+            expect((await prisma.user.findUnique({ where: { id: member.id } })).role).toBe('USER');
+            const change = await request(app)
+                .post(`/api/admin/users/${member.id}/role`)
+                .set(asProved(tokenFor(superAdmin, 'ADMIN')))
+                .send({ role: 'ADMIN' });
+            expect(change.status).toBe(200);
+            expect((await prisma.user.findUnique({ where: { id: member.id } })).role).toBe('ADMIN');
         });
 
         it('an UNASSIGNED legacy ADMIN retains full access — explicit, tested fallback policy (no silent escalation, no lockout)', async () => {
@@ -468,7 +474,7 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
             expect(credit.status).toBe(200);
             expect(Number((await prisma.user.findUnique({ where: { id: member.id } })).availableBalance)).toBeCloseTo(110, 8);
 
-            const role = await request(app).post(`/api/admin/users/${member.id}/role`).set(tok).send({ role: 'VENDOR' });
+            const role = await request(app).post(`/api/admin/users/${member.id}/role`).set(tok).send({ role: 'ADMIN' });
             expect(role.status).toBe(200);
         });
     });

@@ -76,8 +76,6 @@ exports.getProfile = async (req, res) => {
                 negativeReviews: true,
 
                 // Vendor
-                vendorXp: true,
-                vendorLevel: true,
                 currentStreak: true,
                 longestStreak: true,
                 totalVolumeUsdc: true,
@@ -555,8 +553,6 @@ exports.getDashboard = async (req, res) => {
                     escrowLockedBalance: true,
                     azmBalance: true,
                     tradesCompleted: true,
-                    vendorLevel: true,
-                    vendorXp: true,
                     currentStreak: true,
                     loyaltyTier: true,
                     loginStreak: true,
@@ -641,8 +637,6 @@ exports.getDashboard = async (req, res) => {
                     displayName: user.displayName,
                     profilePictureUrl: user.profilePictureUrl,
                     role: user.role,
-                    vendorLevel: user.vendorLevel,
-                    vendorXp: user.vendorXp,
                     loyaltyTier: user.loyaltyTier,
                     loginStreak: user.loginStreak,
                     kycStatus: user.kycStatus,

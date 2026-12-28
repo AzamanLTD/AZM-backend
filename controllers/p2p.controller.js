@@ -482,12 +482,6 @@ exports.completeTrade = async (req, res) => {
                 message:      'Assets released successfully. Trade is complete.'
             });
 
-            // Phase I3: gamification socket emit moved into the deferred
-            // setImmediate block below. The previous in-line emit has been
-            // removed because `data.gamification` is always null in the
-            // immediate response now (the engine runs after this handler
-            // returns).
-
             // Push offline notifications
             await pushIfOffline(
                 trade.userId,
@@ -503,57 +497,8 @@ exports.completeTrade = async (req, res) => {
                 { type: 'TRADE_COMPLETE', tradeId: String(tradeId) }
             );
 
-            // ── Phase I3: deferred vendor gamification ───────────────────
-            // Run XP / streak / level / achievement processing AFTER the
-            // HTTP response goes out. setImmediate yields back to the event
-            // loop first, lets Express flush the response, then runs the
-            // gamification engine in its own transaction. The vendor sees
-            // an instant trade-complete confirmation; XP/level/achievements
-            // arrive a few ms later via the `gamification_update` socket
-            // event already wired into the FE's vendor-stats provider.
-            //
-            // Errors are caught and logged inside processPostCompletionGamification —
-            // they cannot fail the already-settled trade.
             setImmediate(async () => {
-                try {
-                    const gamInputs = data._gamificationInputs;
-                    if (!gamInputs) return;
-
-                    const gamResult = await p2pService.processPostCompletionGamification(
-                        prisma,
-                        {
-                            tradeId,
-                            vendorId:         gamInputs.vendorId,
-                            tradeVolumeUsdc:  gamInputs.tradeVolumeUsdc,
-                            vendorProfitUsdc: gamInputs.vendorProfitUsdc
-                        }
-                    );
-
-                    if (gamResult && io) {
-                        io.to(`user_${trade.vendorId}`).emit('gamification_update', {
-                            type:            'TRADE_COMPLETED',
-                            tradeId,
-                            xpAwarded:       gamResult.xpAwarded,
-                            totalXpGained:   gamResult.totalXpGained,
-                            newXpTotal:      gamResult.newXpTotal,
-                            level:           gamResult.level,
-                            leveledUp:       gamResult.leveledUp,
-                            previousLevel:   gamResult.previousLevel,
-                            streak:          gamResult.streak,
-                            newAchievements: gamResult.newAchievements || []
-                        });
-                    }
-                } catch (deferredErr) {
-                    // processPostCompletionGamification already logs internally,
-                    // but a setImmediate-level error (e.g. socket emit failure)
-                    // still needs a safety net so it doesn't propagate as an
-                    // unhandled rejection.
-                    logger.error(
-                        `[p2p.completeTrade] deferred gamification top-level error tradeId=${tradeId}: ${deferredErr.message}`
-                    );
-                }
-
-                // ── Phase E1: AZM earn mechanics (buyer + referral + milestones) ──
+                // ── Phase E1: AZM earn mechanics (buyer + referral) ──
                 try {
                     const azmSvc = req.app.get('azmRewardService');
                     if (!azmSvc) return;
@@ -584,24 +529,6 @@ exports.completeTrade = async (req, res) => {
                         }
                     }
 
-                    // 3. Volume milestones for the vendor
-                    const gamInputs = data._gamificationInputs;
-                    if (gamInputs) {
-                        const vendor = await prisma.user.findUnique({
-                            where: { id: gamInputs.vendorId },
-                            select: { totalVolumeUsdc: true }
-                        });
-                        if (vendor) {
-                            const vol = vendor.totalVolumeUsdc;
-                            const prevVol = vol - gamInputs.tradeVolumeUsdc;
-                            const milestones = [1000, 10000, 50000, 100000];
-                            for (const m of milestones) {
-                                if (vol >= m && prevVol < m) {
-                                    await azmSvc.rewardVolumeMilestone(gamInputs.vendorId, m, vol);
-                                }
-                            }
-                        }
-                    }
                 } catch (azmErr) {
                     logger.error(`[p2p.completeTrade] AZM reward error tradeId=${tradeId}: ${azmErr.message}`);
                 }
@@ -640,7 +567,7 @@ exports.completeTrade = async (req, res) => {
         // network), the conditional `updateMany` in p2pService.completeTrade
         // throws TRADE_ALREADY_FINALIZED. Return idempotent 200 so the FE
         // doesn't surface a scary error for a no-op double-tap. The
-        // canonical post-completion side effects (balances, gamification,
+        // canonical post-completion side effects (balances,
         // queue auto-process, notifications) all ran on the first call,
         // so the second caller just sees the trade as done.
         if (isStepUpRejection(error)) return respondStepUpRejected(res, error);

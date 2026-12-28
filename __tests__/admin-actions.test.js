@@ -71,7 +71,8 @@ describeOrSkip('Admin privileged actions', () => {
     expect(statuses).toEqual([200, 409]);
     const u = await prisma.user.findUnique({ where: { id: pending.id } });
     expect(u.kycStatus).toBe('VERIFIED');
-    expect(u.role).toBe('VENDOR');
+    expect(u.role).toBe(pending.role);
+    expect(u.tokenVersion).toBe(pending.tokenVersion + 1);
   });
 
   test('B: two concurrent rejectKyc → exactly one 200, one 409', async () => {

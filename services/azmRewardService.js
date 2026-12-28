@@ -14,8 +14,6 @@ const logger = require('../src/config/logger');
 //   TRADE_COMPLETE     → 5.0 AZM per completed trade (buyer receives)
 //   LOGIN_STREAK       → 1.0 AZM per consecutive day, 5.0 bonus at 7-day, 20.0 at 30-day
 //   REFERRAL_BONUS     → 10.0 AZM when your referred user completes their first trade
-//   ACHIEVEMENT_UNLOCK → 2.0–25.0 AZM depending on achievement tier
-//   MILESTONE          → 50.0 AZM for volume milestones ($1k, $10k, $50k, $100k)
 //
 // DESIGN DECISIONS:
 //   - AZM is NEVER decremented by this service (spend mechanics are Phase E2)
@@ -32,14 +30,6 @@ const AZM_RATES = {
     LOGIN_STREAK_30_DAY:      20.0,   // Bonus at 30-day streak
     LOGIN_STREAK_90_DAY:      50.0,   // Bonus at 90-day streak
     REFERRAL_FIRST_TRADE:     10.0,   // Referrer earns when referred user completes first trade
-    ACHIEVEMENT_COMMON:       2.0,    // Common tier achievement unlock
-    ACHIEVEMENT_RARE:         5.0,    // Rare tier
-    ACHIEVEMENT_EPIC:         10.0,   // Epic tier
-    ACHIEVEMENT_LEGENDARY:    25.0,   // Legendary tier
-    MILESTONE_VOLUME_1K:      50.0,   // First $1k volume
-    MILESTONE_VOLUME_10K:     100.0,  // $10k volume
-    MILESTONE_VOLUME_50K:     200.0,  // $50k volume
-    MILESTONE_VOLUME_100K:    500.0,  // $100k volume
 };
 
 // ── Source keys (machine-readable, stored in AzmRewardLog.source) ────────────
@@ -334,68 +324,6 @@ class AzmRewardService {
             reason: `Referral bonus — your invited user completed their first trade! (+${AZM_RATES.REFERRAL_FIRST_TRADE} AZM)`,
             metadata: { referredUserId, tradeId },
             dedupKey: `referral_first_trade_${referredUserId}`
-        });
-    }
-
-    // =========================================================================
-    // ACHIEVEMENT UNLOCK REWARD
-    // Called from vendorGamificationService when achievements are unlocked
-    // =========================================================================
-
-    /**
-     * Award AZM when an achievement is unlocked.
-     * @param {number} userId
-     * @param {string} achievementId
-     * @param {string} achievementName
-     * @param {string} tier - COMMON, RARE, EPIC, LEGENDARY
-     */
-    async rewardAchievementUnlock(userId, achievementId, achievementName, tier) {
-        const rateMap = {
-            COMMON:    AZM_RATES.ACHIEVEMENT_COMMON,
-            RARE:      AZM_RATES.ACHIEVEMENT_RARE,
-            EPIC:      AZM_RATES.ACHIEVEMENT_EPIC,
-            LEGENDARY: AZM_RATES.ACHIEVEMENT_LEGENDARY,
-        };
-        const amount = rateMap[tier] || AZM_RATES.ACHIEVEMENT_COMMON;
-
-        return this.creditAzm({
-            userId,
-            amount,
-            source: AZM_SOURCES.ACHIEVEMENT_UNLOCK,
-            reason: `Achievement unlocked: ${achievementName} (+${amount} AZM)`,
-            metadata: { achievementId, tier },
-            dedupKey: `achievement_${achievementId}_${userId}`
-        });
-    }
-
-    // =========================================================================
-    // VOLUME MILESTONE REWARD
-    // Called from vendorGamificationService when volume thresholds are crossed
-    // =========================================================================
-
-    /**
-     * Award AZM for reaching a volume milestone.
-     * @param {number} userId
-     * @param {number} milestoneUsdc - The threshold crossed (1000, 10000, 50000, 100000)
-     * @param {number} currentVolume - User's current total volume
-     */
-    async rewardVolumeMilestone(userId, milestoneUsdc, currentVolume) {
-        const rateMap = {
-            1000:   AZM_RATES.MILESTONE_VOLUME_1K,
-            10000:  AZM_RATES.MILESTONE_VOLUME_10K,
-            50000:  AZM_RATES.MILESTONE_VOLUME_50K,
-            100000: AZM_RATES.MILESTONE_VOLUME_100K,
-        };
-        const amount = rateMap[milestoneUsdc];
-        if (!amount) return { credited: false, newBalance: 0, logId: null };
-
-        return this.creditAzm({
-            userId,
-            amount,
-            source: AZM_SOURCES.MILESTONE,
-            reason: `Volume milestone reached: $${milestoneUsdc.toLocaleString()} traded (+${amount} AZM)`,
-            metadata: { milestoneUsdc, currentVolume },
-            dedupKey: `volume_milestone_${milestoneUsdc}_${userId}`
         });
     }
 
