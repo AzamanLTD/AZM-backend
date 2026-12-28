@@ -446,6 +446,7 @@ const updateOrderStatusFromEscrow = async (prisma, escrowId, escrowStatus) => {
     if (mapped === 'PAID' || mapped === 'COMPLETED') await _rewards().afterOrderPaid(prisma, order.id);
     else if (mapped === 'REFUNDED') await _rewards().afterOrderReversed(prisma, order.id);
     if (mapped === 'COMPLETED' && updated?.status === 'COMPLETED') {
+        await require('./ownerActivity').activity(prisma, 'businessOrder', order.id);
         emitWebhookEvent(order.businessProfileId, 'order.completed', {
             orderId: updated.id,
             orderRef: updated.orderRef || order.orderRef,
@@ -509,6 +510,7 @@ const _releaseDeliveredOrder = async (prisma, { orderId, now }) => {
         return { released: true, escrow: settled, order };
     });
     if (out.released) {
+        await require('./ownerActivity').activity(prisma, 'businessOrder', orderId);
         try {
             if (typeof escrowService._afterReleaseCommitted === 'function') {
                 escrowService._afterReleaseCommitted(prisma, out.escrow, escrowId, 'SETTLED');

@@ -69,4 +69,4 @@ const unbookRefund = (tx, { business, row }) => takeBackIncome(tx, {
     business, sourceType: REFUND_SOURCE, sourceId: row.id, reason: 'The customer says this money did not arrive.',
 });
 
-module.exports = { addIncome, takeBackIncome, bookRefund, unbookRefund };
+module.exports = { standingEntry, addIncome, takeBackIncome, bookRefund, unbookRefund };

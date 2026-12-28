@@ -406,7 +406,7 @@ const _ownBooking = async (prisma, bookingId, customerId) => {
 // =============================================================================
 const confirmIdCheckBoarding = async (prisma, { bookingId, customerId, now = Date.now() }) => {
     const pre = await _ownBooking(prisma, bookingId, customerId);
-    return prisma.$transaction(async (tx) => {
+    const committed = await prisma.$transaction(async (tx) => {
         if (pre.escrowId) {
             await tx.$executeRaw`SELECT id FROM "SmartEscrow" WHERE "id" = ${pre.escrowId} FOR UPDATE`;
         }
@@ -436,6 +436,8 @@ const confirmIdCheckBoarding = async (prisma, { bookingId, customerId, now = Dat
         }
         return { success: true, confirmedAt, release, booking: await tx.transitBooking.findUnique({ where: { id: bookingId } }) };
     });
+    if (committed.release) await require('./ownerActivity').activity(prisma, 'transitBooking', bookingId);
+    return committed;
 };
 
 // =============================================================================

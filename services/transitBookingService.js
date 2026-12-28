@@ -1012,7 +1012,7 @@ const completeTransitBooking = async (prisma, { bookingId, now = Date.now() } = 
         vehicle: { select: { id: true, type: true, make: true, model: true, licensePlate: true, driverName: true } },
         businessProfile: { select: { id: true, businessName: true, isTesting: true } },
     };
-    return prisma.$transaction(async (tx) => {
+    const committed = await prisma.$transaction(async (tx) => {
         const pre = await tx.transitBooking.findUnique({ where: { id: bookingId }, select: { escrowId: true } });
         if (!pre) throw new TransitCancellationError('NOT_FOUND', 'Booking not found.', 404);
         const escrowId = pre.escrowId ?? null;
@@ -1122,6 +1122,10 @@ const completeTransitBooking = async (prisma, { bookingId, now = Date.now() } = 
             booking: await tx.transitBooking.findUnique({ where: { id: bookingId }, include }),
         };
     });
+    if (!committed.alreadyCompleted && (committed.release || !committed.booking?.escrowId)) {
+        await require('./ownerActivity').activity(prisma, 'transitBooking', bookingId);
+    }
+    return committed;
 };
 
 // =============================================================================
@@ -1163,13 +1167,15 @@ const _releaseHeldPayoutTx = async (tx, { bookingId, escrowId, now = Date.now() 
 
 const releaseHeldTransitPayout = async (prisma, { bookingId, now = Date.now() } = {}) => {
     if (!bookingId) throw new TransitCancellationError('BAD_REQUEST', 'bookingId is required.', 400);
-    return prisma.$transaction(async (tx) => {
+    const committed = await prisma.$transaction(async (tx) => {
         const pre = await tx.transitBooking.findUnique({ where: { id: bookingId }, select: { escrowId: true } });
         if (!pre) throw new TransitCancellationError('NOT_FOUND', 'Booking not found.', 404);
         if (!pre.escrowId) return { released: false, reason: 'NO_ESCROW' };
         await tx.$executeRaw`SELECT id FROM "SmartEscrow" WHERE "id" = ${pre.escrowId} FOR UPDATE`;
         return _releaseHeldPayoutTx(tx, { bookingId, escrowId: pre.escrowId, now });
     });
+    if (committed.released) await require('./ownerActivity').activity(prisma, 'transitBooking', bookingId);
+    return committed;
 };
 
 // Hourly (no-show sweep): completed, paid bookings whose fare is still held

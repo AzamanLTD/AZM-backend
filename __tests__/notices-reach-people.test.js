@@ -119,7 +119,7 @@ test('a stored notice is announced live to its own member', async () => {
         id: 'n1', userId: 40, title: 'New review', body: '5★ review from a customer.', actionPayload: {},
     });
     expect(io.to).toHaveBeenCalledWith('user_40');
-    expect(emit).toHaveBeenCalledWith('new_notification', expect.objectContaining({ id: 'n1' }));
+    expect(emit).toHaveBeenCalledWith('new_notification', expect.objectContaining({ id: 'n1', userId: 40 }));
 });
 
 describe('the story numbers of a business', () => {

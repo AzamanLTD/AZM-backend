@@ -159,6 +159,8 @@ class NotificationService {
     _emitSocketEvent(userId, record) {
         if (!this.io) return;
         this.io.to(`user_${userId}`).emit('new_notification', {
+            // The receiving app can discard a delayed alert after an account switch.
+            userId,
             id:            record.id,
             title:         record.title,
             body:          record.body,

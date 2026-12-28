@@ -504,6 +504,9 @@ const checkOutReservation = async (prisma, { reservationId, businessProfileId })
             }
         }
         return checkedOut;
+    }).then(async result => {
+        await require('./ownerActivity').activity(prisma, 'reservation', reservationId);
+        return result;
     });
 
 module.exports = {

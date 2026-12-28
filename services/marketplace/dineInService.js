@@ -457,6 +457,7 @@ class DineInService {
             businessReceives: settlement.payment.businessReceives,
             fee: settlement.payment.fee,
         });
+        await require('../ownerActivity').activity(this.prisma, 'dineInTab', tabId);
         return { tab: settlement.closed, invoice: settlement.payment.invoice, payment: settlement.payment };
     }
 
