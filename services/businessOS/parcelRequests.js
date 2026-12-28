@@ -59,18 +59,42 @@ async function create(db, userId, body) {
         return view(await tx.parcelRequest.create({ data: { userId, requestId, senderName, senderPhone, ...fields }, include }));
     });
 }
-async function mine(db, userId) {
-    return (await db.parcelRequest.findMany({ where: { userId }, include, orderBy: { createdAt: 'desc' }, take: 100 })).map(view);
+// The boundary remains usable after a request is accepted or cancelled.
+// A cursor only narrows the already scoped query and never grants access.
+function boundary(cursor, direction) {
+    if (cursor === undefined) return {};
+    const match = typeof cursor === 'string' && cursor.length === 61 &&
+        /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)~([a-f0-9-]{36})$/.exec(cursor);
+    const createdAt = match && new Date(match[1]);
+    if (!match || !Number.isFinite(createdAt.getTime()) || createdAt.toISOString() !== match[1]) {
+        fail(400, 'INVALID_PARCEL_CURSOR', 'Refresh the parcel list and try again.');
+    }
+    const after = direction === 'asc' ? 'gt' : 'lt';
+    return { OR: [{ createdAt: { [after]: createdAt } }, { createdAt, id: { [after]: match[2] } }] };
 }
-async function waiting(db, businessProfileId, tripId) {
-    if (!businessProfileId) fail(403, 'BUSINESS_REQUIRED', 'Select a business.');
+async function page(db, where, direction, cursor) {
     const rows = await db.parcelRequest.findMany({
-        where: { ...(tripId != null && { transitTripId: text(tripId, 100) }), cancelledAt: null, acceptedAt: null,
-            transitTrip: { businessProfileId, departureAt: { gt: new Date() }, status: { in: OPEN_STATUSES },
-                vehicle: { isActive: true } } },
-        include, orderBy: { createdAt: 'asc' }, take: 100,
+        where: { ...where, ...boundary(cursor, direction) }, include,
+        orderBy: [{ createdAt: direction }, { id: direction }], take: 101,
     });
-    return rows.filter(r => open(r.transitTrip)).map(view);
+    const last = rows[99];
+    return {
+        requests: rows.slice(0, 100).map(view),
+        nextCursor: rows.length > 100 ? `${last.createdAt.toISOString()}~${last.id}` : null,
+    };
+}
+async function mine(db, userId, cursor) {
+    return page(db, { userId }, 'desc', cursor);
+}
+async function waiting(db, businessProfileId, tripId, cursor) {
+    if (!businessProfileId) fail(403, 'BUSINESS_REQUIRED', 'Select a business.');
+    return page(db, {
+        ...(tripId != null && { transitTripId: text(tripId, 100) }),
+        cancelledAt: null, acceptedAt: null,
+        transitTrip: { businessProfileId, departureAt: { gt: new Date() }, status: { in: OPEN_STATUSES },
+            businessProfile: { category: 'LOGISTICS', isVerified: true, isSuspended: false, isPausedByOwner: false },
+            vehicle: { isActive: true } },
+    }, 'asc', cursor);
 }
 async function cancel(db, userId, id) {
     return db.$transaction(async tx => {
