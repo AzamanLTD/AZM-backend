@@ -263,6 +263,7 @@ exports.ssoLogin = async (req, res) => {
             referral = invited.referral;
 
             user = await prisma.user.create({ data: createData });
+            await require('../services/ownerActivity').activity(prisma, 'signup', user.id, req.app);
         } else {
             // A referral code is for new accounts only.
             if (sentCode) referral = { code: sentCode, applied: false, reason: 'EXISTING_ACCOUNT' };

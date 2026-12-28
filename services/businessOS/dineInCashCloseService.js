@@ -384,6 +384,7 @@ class DineInCashCloseService {
                         taxLines: saleTax.taxLinesForResponse(taxResult.lines, saleCurrency),
                     };
                 }, { isolationLevel: 'Serializable' });
+                await require('../ownerActivity').activity(this.prisma, 'dineInTab', tabId);
                 // The guest's page is waiting to hear that it is paid.
                 if (!result.duplicate && io && result.tab?.customerId != null) {
                     io.to(`user_${result.tab.customerId}`).emit('dine_in_tab_paid', { tabId, invoiceId: result.tab.invoiceId || null, customerPays: null, recordedByShop: true });

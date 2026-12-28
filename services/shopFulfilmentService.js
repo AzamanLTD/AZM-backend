@@ -820,6 +820,7 @@ async function handOver(prisma, { businessProfileId, orderId, code, collected, a
         // Paid at the store and handed over: the order is now a paid one for
         // store rewards (an escrow order is counted when its payment is held).
         if (!order.isTestingStore) await require('./storeRewards/orderHooks').afterOrderPaid(prisma, order.id);
+        await require('./ownerActivity').activity(prisma, 'businessOrder', order.id);
     }
     // Gone with the customer: it leaves the kitchen's list too.
     const served = await require('./businessOS/orderTicketService').followOrder(prisma, order.id, 'HANDED_OVER');

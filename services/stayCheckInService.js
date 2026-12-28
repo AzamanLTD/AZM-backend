@@ -141,7 +141,7 @@ const _releaseHeldTx = async (tx, r, { now, guestConfirmedAt = null }) => {
 /** The guest: "That was me". Pays the hotel now. */
 const confirmStayCheckIn = async (prisma, { reservationId, customerId, now = Date.now() }) => {
     const pre = await _ownReservation(prisma, reservationId, customerId);
-    return prisma.$transaction(async (tx) => {
+    const committed = await prisma.$transaction(async (tx) => {
         if (pre.escrowId) await tx.$executeRaw`SELECT id FROM "SmartEscrow" WHERE "id" = ${pre.escrowId} FOR UPDATE`;
         const r = await tx.reservation.findUnique({ where: { id: reservationId } });
         const ci = _checkIn(r);
@@ -157,6 +157,8 @@ const confirmStayCheckIn = async (prisma, { reservationId, customerId, now = Dat
         }
         return { success: true, confirmedAt, released: out.released };
     });
+    if (committed.released) await require('./ownerActivity').activity(prisma, 'reservation', reservationId);
+    return committed;
 };
 
 /** The guest: "Not me". Opens a dispute on the stay's escrow; nothing is paid until review. */
@@ -214,7 +216,10 @@ const sweepHeldStayPayouts = async (prisma, { now = Date.now(), limit = 100 } = 
                 const fresh = await tx.reservation.findUnique({ where: { id: row.id } });
                 return _releaseHeldTx(tx, fresh, { now });
             });
-            if (r.released) out.released += 1;
+            if (r.released) {
+                out.released += 1;
+                await require('./ownerActivity').activity(prisma, 'reservation', row.id);
+            }
         } catch (err) {
             out.failed += 1;
             logger.error({ err: err.message, reservationId: row.id }, '[stayCheckIn] held payout release failed');

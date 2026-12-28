@@ -1820,6 +1820,7 @@ async function announcePayment(prisma, io, notify) {
         }));
     }
     if (notify.fullyPaid) {
+        await require('./ownerActivity').activity(prisma, 'dineInTab', notify.tabId);
         await notifySafely(async () => {
             const { notifyDineInEvent } = require('./bizNotificationService');
             await notifyDineInEvent(prisma, {
