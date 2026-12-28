@@ -82,10 +82,6 @@ async function startWorkers(app, {
     const vaultWorker = new VaultWorker(prisma, vaultService, notificationService);
     const SusuWorker = require('../../workers/susuWorker');
     const susuWorker = new SusuWorker(prisma, susuService);
-    const SmartRouteWorker = require('../../workers/smartRouteWorker');
-    const smartRouteWorker = new SmartRouteWorker(prisma, smartRouteService);
-    const AzmAuctionWorker = require('../../workers/azmAuctionWorker');
-    const azmAuctionWorker = new AzmAuctionWorker(prisma, azmAuctionService);
     const OnchainSweepWorker = require('../../workers/onchainSweepWorker');
     const onchainSweepWorker = new OnchainSweepWorker(prisma, null);
     const DisappearingMessageWorker = require('../../workers/disappearingMessageWorker');
@@ -96,7 +92,8 @@ async function startWorkers(app, {
     // back, never waits: escrow-expiry, transit-settlements, matured vaults.
     const { PHASE, phaseReached } = require('../../services/moneyPhase');
     const mayStart = () => phaseReached(prisma, PHASE.HOLDS);
-    const held = { register: (name, every, run) => register(name, every, async () => { if (await mayStart()) await run(); }) };
+    const held = require('./heldSchedules')(register, mayStart);
+    const heldStatus = IS_TEST_ENV ? 'disabled_in_test' : held.status;
 
     await register('leaderboard', '0 0 * * 0', () => leaderboardWorker.computeWeeklyLeaderboard());
     await register('analytics', '0 * * * *', () => analyticsWorker.aggregateDailySnapshot());
@@ -105,13 +102,21 @@ async function startWorkers(app, {
     // Settlement is a user-visible financial lifecycle. Keep the reconciliation
     // cadence short enough that a missed provider webhook is repaired quickly.
     await register('withdrawal-recon', String(30 * 1000), () => withdrawalReconciliationWorker._tick());
-    await held.register('payout-batch', String(2 * 60 * 1000), () => payoutBatchWorker._tick());
+    await held.register('payout-batch', String(2 * 60 * 1000), () => () => payoutBatchWorker._tick());
     await register('deposit-recon', String(60 * 1000), () => depositReconciliationWorker._tick());
     await register('escrow-expiry', String(30 * 60 * 1000), () => escrowExpiryWorker._tick());
     await register('vault', String(60 * 60 * 1000), () => vaultWorker._tick({ mayStart }));
     await register('susu', String(60 * 1000), () => susuWorker._tick({ mayStart }));
-    await held.register('smart-route', String(60 * 1000), () => smartRouteWorker._tick());
-    await held.register('azm-auction', String(5 * 60 * 1000), () => azmAuctionWorker._tick());
+    await held.register('smart-route', String(60 * 1000), () => {
+        const SmartRouteWorker = require('../../workers/smartRouteWorker');
+        const worker = new SmartRouteWorker(prisma, smartRouteService);
+        return () => worker._tick();
+    });
+    await held.register('azm-auction', String(5 * 60 * 1000), () => {
+        const AzmAuctionWorker = require('../../workers/azmAuctionWorker');
+        const worker = new AzmAuctionWorker(prisma, azmAuctionService);
+        return () => worker._tick();
+    });
     await register('onchain-sweep', String(60 * 60 * 1000), () => onchainSweepWorker._tick());
 
     // r22: dedicated custody recovery cadence. Customer withdrawals may not
@@ -302,11 +307,11 @@ async function startWorkers(app, {
         cfoWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         savingsWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         withdrawalReconciliationWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
-        payoutBatchWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
+        payoutBatchWorker: heldStatus,
         vaultWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         susuWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
-        smartRouteWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
-        azmAuctionWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
+        smartRouteWorker: heldStatus,
+        azmAuctionWorker: heldStatus,
         onchainSweepWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         disappearingMessageWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
         storeRewardsWorker: IS_TEST_ENV ? 'disabled_in_test' : 'running',
