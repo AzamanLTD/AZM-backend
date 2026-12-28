@@ -22,6 +22,13 @@ const isSerializableConflict = (error) => isTransactionConflict(error) || error?
 const ACTIVE_SHIFT_STATUSES = ['SCHEDULED', 'CLOCKED_IN', 'LATE'];
 const SWAP_REASON_MAX = 500; // ShiftSwap.reason VarChar(500)
 
+// Use the same lock as unscheduled clock-in. A revocation that wins the
+// race must prevent attendance and payroll changes on a stale phone.
+async function lockActiveWorker(tx, employeeId, businessProfileId, userId) {
+    const held = await tx.$queryRaw`SELECT id FROM "BusinessEmployee" WHERE id = ${employeeId} AND "businessProfileId" = ${businessProfileId} AND "userId" = ${userId} AND status = 'ACTIVE' FOR UPDATE`;
+    if (held.length !== 1) throw swapRefusal(403, 'NOT_STAFF_HERE', 'Only active staff can record a shift here.');
+}
+
 // Clocked in and not out: what "on shift" means everywhere.
 const OPEN_SHIFT = { status: { in: ['CLOCKED_IN', 'LATE'] }, clockInTime: { not: null }, clockOutTime: null };
 
@@ -333,7 +340,7 @@ class ShiftService {
     // ── Clock In ───────────────────────────────────────────────────────────
     // oneAtATime: refuse while the worker has another shift open here (a worker
     // clocking themselves in; the employee row is locked as in clockInUnplanned).
-    async clockIn(shiftId, { oneAtATime = false } = {}) {
+    async clockIn(shiftId, { oneAtATime = false, selfEmployeeId = null } = {}) {
         const context = this._getBusinessContext();
         const shift = await this.prisma.shift.findFirst({
             where: { id: shiftId, businessProfileId: context.businessProfileId },
@@ -348,7 +355,12 @@ class ShiftService {
         const now = new Date();
         return this.prisma.$transaction(async (tx) => {
             if (oneAtATime) {
-                await tx.$queryRaw`SELECT id FROM "BusinessEmployee" WHERE id = ${shift.employeeId} FOR UPDATE`;
+                if (selfEmployeeId) {
+                    if (shift.employeeId !== selfEmployeeId) throw new Error('Shift assignment changed.');
+                    await lockActiveWorker(tx, selfEmployeeId, context.businessProfileId, context.userId);
+                } else {
+                    await tx.$queryRaw`SELECT id FROM "BusinessEmployee" WHERE id = ${shift.employeeId} FOR UPDATE`;
+                }
                 const open = await tx.shift.findFirst({
                     where: { employeeId: shift.employeeId, businessProfileId: context.businessProfileId, ...OPEN_SHIFT },
                     select: { id: true },
@@ -377,8 +389,7 @@ class ShiftService {
     async clockInUnplanned({ employee, idempotencyKey = null, actorName = null, ipAddress = null, locationId = null, now = new Date() }) {
         const { id: employeeId, businessProfileId, userId } = employee;
         return this.prisma.$transaction(async (tx) => {
-            const held = await tx.$queryRaw`SELECT id FROM "BusinessEmployee" WHERE id = ${employeeId} AND "businessProfileId" = ${businessProfileId} AND "userId" = ${userId} AND status = 'ACTIVE' FOR UPDATE`;
-            if (held.length !== 1) throw swapRefusal(403, 'NOT_STAFF_HERE', 'Only active staff of this business can clock in here.');
+            await lockActiveWorker(tx, employeeId, businessProfileId, userId);
 
             const open = await tx.shift.findFirst({
                 where: { employeeId, businessProfileId, ...OPEN_SHIFT },
@@ -464,15 +475,19 @@ class ShiftService {
     // For oneself: now. For a colleague (forOthers, the route checked the right
     // to edit shifts): now, or the time they really left with the reason. Every
     // clock-out for somebody else is written down.
-    async clockOut(shiftId, { forOthers = false, at = null, reason = null, actorName = null, ipAddress = null } = {}) {
+    async clockOut(shiftId, { selfEmployeeId = null, forOthers = false, at = null, reason = null, actorName = null, ipAddress = null } = {}) {
         const context = this._getBusinessContext();
         const now = new Date();
         const end = at === null || at === undefined || at === '' ? now : new Date(at);
         if (Number.isNaN(end.getTime())) throw swapRefusal(400, 'INVALID_TIME', 'Choose the time they left.');
         const why = reasonText(reason);
         return this.prisma.$transaction(async (tx) => {
+            if (selfEmployeeId) await lockActiveWorker(tx, selfEmployeeId, context.businessProfileId, context.userId);
             const shift = await tx.shift.findFirst({
-                where: { id: shiftId, businessProfileId: context.businessProfileId },
+                where: {
+                    id: shiftId, businessProfileId: context.businessProfileId,
+                    ...(selfEmployeeId ? { employeeId: selfEmployeeId, userId: context.userId } : {}),
+                },
                 include: { employee: true },
             });
             if (!shift) throw new Error('Shift not found.');
