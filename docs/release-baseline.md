@@ -12,20 +12,29 @@ rather than assumed. It exists because two different questions get conflated:
 
 The chain runs against a database whose **base schema is already provisioned at
 the release commit** — i.e. every table Prisma declares in `prisma/schema.prisma`.
-Operationally that is one of:
+The owner must also have applied the payment participant migration
+(`20261227180000_payment_participants`) and the Shop acceptance migration
+(`20261227210000_shop_acceptance`). The release chain checks the payment
+participant migration and stops if it is incomplete. It cannot safely infer
+historical participants or remove an existing foreign key on its own.
 
-- an existing production database whose schema was applied by the historical
-  `prisma db push` path; or
-- a freshly provisioned database where `prisma db push` is run once as a
-  bootstrap step, after which the release chain is the only thing that applies
-  DDL.
+On an empty disposable test database, `pushTestSchema` creates the Prisma
+tables, columns and indexes and then installs the two checks and the payment
+insert trigger from those migrations. The fixture leaves every currency check
+and money-settings trigger to the release chain. Never use that test helper
+to upgrade an existing database.
 
-`prisma db push` is a **bootstrap and test path, not the production DDL authority**.
-It creates tables, columns and indexes, and it creates **no CHECK constraints and
-no triggers**. That gap is exactly what the overlay installers exist to close, and
-it is why "the Prisma model exists" is not an implementation of a money invariant.
+## Current disposable database verification
 
-## Measured evidence
+On 28 December 2026 the baseline test passed all five assertions on local
+PostgreSQL 16. Both release runs completed. The second reported zero additions
+and zero failures. The final order checks included `shop_acceptance_state`
+alongside all three currency checks. The test also verified the three
+money-settings triggers and the cedi columns. This exercise covers an empty
+fixture with the prerequisites installed. Historical data migration and
+production readiness require separate verification.
+
+## Historical evidence before the payment participant migration
 
 On a clean disposable database created empty and provisioned to the baseline with a
 single `prisma db push`, the complete `npm run release` chain was run twice:
