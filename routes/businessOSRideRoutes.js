@@ -147,6 +147,13 @@ module.exports = function register(router, requirePermission, getBusinessProfile
     // ── Parcels ──────────────────────────────────────────────────────────────
     const seeCargo = requirePermission('transit.cargo.view');
     const runCargo = requirePermission('transit.cargo.manage');
+    const limits = require('../services/businessOS/parcelLimits');
+    router.get('/transit/parcel-limits', runCargo, route(async (req, { prisma, businessProfileId }) => ({
+        parcelLimits: await limits.settings(prisma, businessProfileId),
+    })));
+    router.put('/transit/parcel-limits', runCargo, route(async (req, { prisma, businessProfileId }) => ({
+        parcelLimits: await limits.settings(prisma, businessProfileId, req.body || {}),
+    })));
     // What was saved, then the two people told, then the parcel as pages see it.
     const saved = async (req, { parcel, changed = true, ...more }, kind) => {
         if (changed && kind) await cargo.tellParcels(req.app.get('notificationService'), [parcel], kind);
