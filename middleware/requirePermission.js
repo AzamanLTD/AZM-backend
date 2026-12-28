@@ -234,9 +234,9 @@ async function recordAdminAct(prisma, req, { user, businessProfileId, effectiveR
 }
 
 // The outlet id a converted route names (see requirePermission options.outlet).
-async function outletIdFor(spec, req) {
+async function outletIdFor(spec, req, scope) {
     let value = null;
-    if (typeof spec === 'function') value = await spec(req);
+    if (typeof spec === 'function') value = await spec(req, scope);
     else if (spec === 'optional') value = (req.params && req.params.locationId) || (req.query && req.query.locationId) || (req.body && req.body.locationId) || null;
     else if (typeof spec === 'string' && /^(param|query|body):/.test(spec)) {
         const [where, name] = spec.split(':');
@@ -259,8 +259,10 @@ async function outletIdFor(spec, req) {
  * `options.outlet` names the outlet the route acts in (13 Dec 2026):
  *   'param:x' | 'query:x' | 'body:x'  the id is read from the request,
  *   'optional'                        locationId from param/query/body if any,
- *   (req) => id                       computed (may be async),
+ *   (req, scope) => id                computed (may be async),
  *   'business'                        the default: whole-business rights only.
+ * Set useAssignedRights on a converted route to use effective grants even
+ * when an unrelated role covers the whole business.
  * A route that names its outlet is "converted": the outlet must belong to the
  * business, and a person limited to some outlets must hold the right AT that
  * outlet. A route that names nothing is unconverted. With
@@ -381,7 +383,7 @@ function requirePermission(key, options = {}) {
                 }
                 let outletId = null;
                 if (options.outlet) {
-                    outletId = await outletIdFor(options.outlet, req);
+                    outletId = await outletIdFor(options.outlet, req, scope);
                     if (outletId) {
                         const outlet = await prisma.businessLocation.findFirst({
                             where: { id: outletId, businessProfileId },
@@ -395,7 +397,7 @@ function requirePermission(key, options = {}) {
                     if (scope.limited && outletId && !scope.outletIds.includes(outletId)) {
                         return res.status(403).json({ success: false, code: 'OUTLET_FORBIDDEN', message: 'You do not have access to that outlet. Nothing was changed.' });
                     }
-                    if (scope.limited) perms = scope.keysAt(outletId);
+                    if (scope.limited || options.useAssignedRights) perms = scope.keysAt(outletId);
                 }
                 req.access = {
                     outletId,
@@ -403,7 +405,7 @@ function requirePermission(key, options = {}) {
                     outletFilter: scope.outletFilter,
                     limits: scope.limits,
                 };
-                if (scope.limited) req.resolvedPermissions = perms;
+                req.resolvedPermissions = perms;
             }
 
             if (perms.includes('*')) {

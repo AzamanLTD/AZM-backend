@@ -230,7 +230,13 @@ router.get('/employees/me', wrap(async (req, res) => {
     //                              the portal's authorization state and the
     //                              backend's can never disagree).
     const { resolvePermissions } = require('../middleware/requirePermission');
-    const effectivePermissions = await resolvePermissions(prisma, req.user.id, employee.businessProfileId);
+    let effectivePermissions = await resolvePermissions(prisma, req.user.id, employee.businessProfileId);
+    if (employee.businessProfile?.category === 'FUEL') {
+        const { withFuelBoardAccess } = require('../services/access/fuelBoardAccess');
+        effectivePermissions = await withFuelBoardAccess(prisma, {
+            userId: req.user.id, businessProfileId: employee.businessProfileId, permissions: effectivePermissions,
+        });
+    }
     res.json({
         success: true,
         employee: {

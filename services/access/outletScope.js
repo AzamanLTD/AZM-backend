@@ -29,6 +29,7 @@ const hasKey = (keys, key) => keys.includes('*') || keys.includes(key);
  *   outletIds: string[]|null,
  *   keysAt: (outletId?: string|null) => string[],
  *   can: (key: string, outletId?: string|null) => boolean,
+ *   outletsFor: (key: string) => string[]|null,
  *   outletFilter: () => ({ in: string[] }|null),
  *   limits: object,
  * }>}
@@ -63,7 +64,7 @@ function scopeOf(rights) {
     if (!rights) {
         return {
             limited: false, outletIds: null, limits: {},
-            keysAt: () => ['*'], can: () => true, outletFilter: () => null,
+            keysAt: () => ['*'], can: () => true, outletsFor: () => null, outletFilter: () => null,
         };
     }
     const keysAt = (outletId) => {
@@ -81,6 +82,11 @@ function scopeOf(rights) {
             if (limited && !outletId) return false; // limited people hold nothing outside an outlet
             return hasKey(keysAt(outletId), key);
         },
+        // A whole-business assignment for one job does not make another
+        // job business-wide. Return null only for this specific right.
+        outletsFor: (key) => hasKey(keysAt(null), key)
+            ? null
+            : Object.keys(rights.expanded.outlets).filter(id => hasKey(keysAt(id), key)),
         outletFilter: () => (limited ? { in: [...rights.outletIds] } : null),
     };
 }

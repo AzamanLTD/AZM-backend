@@ -236,7 +236,7 @@ exports.getMyBusiness = async (req, res) => {
     const prisma = req.app.get('prisma');
     try {
         const { resolveBusinessActor } = require('../services/businessActor');
-        const actor = await resolveBusinessActor(prisma, req);
+        const actor = await resolveBusinessActor(prisma, req, { includeFuelBoard: true });
         if (!actor) {
             return res.status(404).json({ success: false, message: 'You have no business profile.' });
         }

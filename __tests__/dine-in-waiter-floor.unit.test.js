@@ -137,3 +137,34 @@ describe('waiter rights', () => {
         }
     });
 });
+
+describe('manager review of table responsibility', () => {
+    const controller = require('../controllers/dineInFloorController');
+    async function handoff(body) {
+        const prisma = {
+            dineInTab: {
+                updateMany: jest.fn(async () => ({ count: 0 })),
+                findFirst: jest.fn(async () => ({ status: 'OPEN', waiterUserId: 99 })),
+            },
+            user: { findMany: jest.fn(async () => [{ id: 99, username: 'efua' }]) },
+        };
+        const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+        await controller.assign({ prisma, businessProfileId: 'eat', params: { tabId: 't4' }, user: { id: 7 }, body }, res);
+        return { update: prisma.dineInTab.updateMany, res };
+    }
+
+    test.each([null, 42])('cannot clear a changed table after seeing waiter %s', async (expectedWaiterUserId) => {
+        const { update, res } = await handoff({ waiterUserId: null, expectedWaiterUserId });
+        expect(update).toHaveBeenCalledWith(expect.objectContaining({
+            where: expect.objectContaining({ businessProfileId: 'eat', id: 't4', waiterUserId: expectedWaiterUserId }),
+        }));
+        expect(res.status).toHaveBeenCalledWith(409);
+        expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'TABLE_ASSIGNMENT_CHANGED' }));
+    });
+
+    test.each([0, false, '42', { not: null }])('rejects malformed prior waiter %j before writing', async (expectedWaiterUserId) => {
+        const { update, res } = await handoff({ waiterUserId: null, expectedWaiterUserId });
+        expect(res.status).toHaveBeenCalledWith(400);
+        expect(update).not.toHaveBeenCalled();
+    });
+});
