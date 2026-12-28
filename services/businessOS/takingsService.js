@@ -49,15 +49,7 @@ function parsePeriod({ date, days }, now) {
 const KINDS = { SALES: 'TILL', DINE_IN: 'TABLE', SHOP_ORDER: 'ORDER', ROOM: 'ROOM', TRANSIT: 'TRIP', INVOICE: 'INVOICE' };
 const kindOf = (row) => KINDS[row.category] || 'OTHER';
 
-function methodOf(row) {
-    const how = String(row.metadata?.paymentMethod || '').toUpperCase();
-    if (how === 'CASH' || row.sourceType === 'DINE_IN_CASH') return 'CASH';
-    if (how === 'BANK') return 'BANK';
-    if (how === 'CARD') return 'CARD';
-    if (how.startsWith('AZAMAN')) return 'AZAMAN';
-    if (how === '') return 'OTHER';
-    return 'MOMO';
-}
+const { methodOf } = require('./paymentChannel');
 
 /** Adds up rows under a key; the biggest first. */
 function grouped(rows, keyOf, name) {
