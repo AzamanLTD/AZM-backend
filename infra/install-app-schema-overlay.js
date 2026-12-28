@@ -79,6 +79,7 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20261226140000_day_stay', created: ['HotelRoom', 'dayPriceGhs'] },
     { name: '20261227090000_till_on_phone', created: ['TillReceipt'] },
     { name: '20261227100000_push_session', created: ['User', 'fcmSession'] },
+    { name: '20261227210000_shop_acceptance', created: ['BusinessOrder', 'awaitingShop'] },
     { name: '20261228090000_expense_notes', created: ['BusinessExpenseNote'] },
     { name: '20261228120000_invoice_due_date', created: ['BusinessInvoice', 'dueDate'] },
     { name: '20261229090000_content_hide', created: ['ContentHide'] },
@@ -141,6 +142,7 @@ async function main() {
         // eslint-disable-next-line no-console
         const log = (line) => console.log(`[install-app-schema-overlay] ${line}`);
         const result = await installAppSchemaOverlay(client, log);
+        await require('./lib/verifyPaymentParticipants').verifyPaymentParticipants(client);
         log(`ok: ${result.applied.length} applied, ${result.alreadyThere} already there`);
     } finally {
         await client.end();

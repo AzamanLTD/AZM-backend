@@ -118,3 +118,23 @@ test('personal name checks work independently of collection and respect the look
     expect((await service.resolveName(input)).ok).toBe(false);
     expect(lookup.nameOn).toHaveBeenCalledTimes(1);
 });
+
+describe('saved MoMo lookup HTTP errors', () => {
+    const { lookup } = require('../controllers/savedMomoController');
+    const check = async (body) => {
+        const service = { mode: 'OFF', resolveName: jest.fn() };
+        const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+        await lookup({ body, app: { get: () => service } }, res);
+        expect(service.resolveName).not.toHaveBeenCalled();
+        expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: false }));
+        return res.status.mock.calls[0][0];
+    };
+
+    test('missing lookup details are a client error', async () => {
+        expect(await check({})).toBe(400);
+    });
+
+    test('an unavailable provider never returns a made-up account name', async () => {
+        expect(await check({ provider: 'MTN', phoneNumber: '0240000000' })).toBe(503);
+    });
+});

@@ -129,7 +129,12 @@ run('messages between a customer and a shop', () => {
         expect(w.notices.map((n) => n.userId)).toEqual([s.customer.id]);
         expect(await unread()).toBe(1);
         // Answering is having read.
-        await w.call(s.customer, 'post', '/direct-messages/my-thread', { businessId: s.biz.id, text: 'Please' });
+        w.forget();
+        expect((await w.call(s.customer, 'post', '/direct-messages/my-thread', { businessId: s.biz.id, text: 'Please' })).status).toBe(200);
+        // The reply rings both shop recipients asynchronously. Finish that
+        // delivery before the next case checks that a refusal rings nobody.
+        await w.until(() => w.notices.length >= 2);
+        expect(w.notices.map((n) => n.userId).sort()).toEqual([s.owner.id, s.answers.id].sort());
         expect(await unread()).toBe(0);
     });
 

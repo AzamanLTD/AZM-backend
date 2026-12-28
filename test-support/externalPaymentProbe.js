@@ -74,7 +74,13 @@ async function run(db) {
     notices.length = 0;
     await as(1, 'get', '/method').expect(200, { success: true, method: null });
     const first = (await create(1).expect(200)).body.record;
+    const { verifyPaymentParticipants } = require('../infra/lib/verifyPaymentParticipants');
+    await assert.rejects(verifyPaymentParticipants(db), /20261227180000_payment_participants/);
     await db.exec(participants);
+    await verifyPaymentParticipants(db);
+    await db.exec('ALTER TABLE "ExternalPayment" DISABLE TRIGGER payment_participants_on_insert');
+    await assert.rejects(verifyPaymentParticipants(db), /missing or incomplete/);
+    await db.exec('ALTER TABLE "ExternalPayment" ENABLE TRIGGER payment_participants_on_insert');
     assert.equal(first.role, 'PAYER');
     assert.equal(first.otherName, 'Ato');
     assert.deepEqual(first.destination, method);
