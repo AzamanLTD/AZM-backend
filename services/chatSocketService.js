@@ -2,6 +2,7 @@
 // AZAMAN PREMIUM CHAT — Telegram-Inspired Socket Service
 // Preserves all existing event names. Adds new premium events.
 
+const { chatPreview } = require('../utils/chatPreview');
 const logger = require('../src/config/logger');
 const crypto = require('crypto');
 const { markGroupRead } = require('./groupReadCursorService');
@@ -261,7 +262,7 @@ class ChatSocketService {
           if (!(await isAppOnScreen(this.io, recipientId))) {
             await this._sendFcmIfOffline(recipientId, {
               title: `Trade #${cleanId}`,
-              body: (content && content.trim()) ? content.substring(0, 100) : 'Sent an attachment',
+              body: (content && content.trim()) ? chatPreview(content, 100) : 'Sent an attachment',
               withoutWords: 'You have a new message',
               data: { type: 'TRADE_CHAT', tradeId: cleanId, route: `/trade/${cleanId}` }
             });

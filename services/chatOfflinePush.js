@@ -18,6 +18,7 @@
 // =============================================================================
 'use strict';
 
+const { chatPreview } = require('../utils/chatPreview');
 const logger = require('../src/config/logger');
 const { mutedUserIds } = require('./chatPreferenceService');
 const { PUSH_FIELDS, pushTo } = require('./notificationChoices');
@@ -44,9 +45,7 @@ function lineOf(message) {
     const words = String(message.content || '').trim().replace(/\s+/g, ' ');
     const [sign, kind] = MEDIA[type] || (message.mediaUrl ? ['📎', 'Attachment'] : ['', 'New message']);
     const line = `${sign} ${words || kind}`.trim();
-    // By whole characters: half an emoji shows as a broken box.
-    const letters = [...line];
-    return letters.length > LINE_LENGTH ? `${letters.slice(0, LINE_LENGTH - 1).join('')}…` : line;
+    return chatPreview(line, LINE_LENGTH, { codePoints: true, suffix: '…' });
 }
 
 /** Whether `text` names this person with @. */

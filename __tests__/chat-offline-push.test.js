@@ -241,6 +241,16 @@ describe('what a message says in one line', () => {
         [{}, 'New message'],
     ])('%j → %s', (message, line) => expect(lineOf(message)).toBe(line));
 
+    test.each(['❤️', '🇬🇭', '👍🏿', '👨‍👩‍👧‍👦', '1️⃣', 'e\u0301'])('keeps %s intact at a preview boundary', (emoji) => {
+        const prefix = 'a'.repeat(98);
+        const content = prefix + emoji + 'more';
+        expect(lineOf({ content })).toBe(prefix + '…');
+        const { chatPreview } = require('../utils/chatPreview');
+        expect(chatPreview(content, 99)).toBe(prefix);
+        expect(chatPreview(content, prefix.length + emoji.length)).toBe(prefix + emoji);
+        expect(lineOf({ content: prefix + '❤️' })).toBe(prefix + '❤️');
+    });
+
     test('a long one is cut after whole characters', () => {
         const line = lineOf({ messageType: 'TEXT', content: '😀'.repeat(300) });
         expect(line).toBe(`${'😀'.repeat(99)}…`);
