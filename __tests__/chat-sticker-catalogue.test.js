@@ -69,3 +69,50 @@ test('version one contains precisely the two approved packs, preserving gaps and
     expect(body.packs[0].stickers[4].name).toBe('Having a drink');
     expect(body.packs[1].stickers.at(-2).name).toBe("Let's go");
 });
+
+const { gzipSync } = require('node:zlib');
+const { validateTgs, packIntegrity } = require('../scripts/verify-chat-stickers');
+
+test('each immutable pack independently pins ordered names, paths and exact compressed bytes', async () => {
+    const { body } = await get().expect(200);
+    for (const p of body.packs) {
+        expect(packIntegrity(p)).toEqual({ bytes: p.bytes, manifestSha256: p.manifestSha256 });
+        expect(p.bytes).toBe(p.stickers.reduce((n, s) => n + s.bytes, 0));
+        for (const change of [
+            q => q.stickers.reverse(),
+            q => q.stickers[0].bytes++,
+            q => q.stickers[0].sha256 = '0'.repeat(64),
+            q => q.stickers[0].legacyPath = '../other.tgs',
+            q => q.stickers[0].name += ' changed',
+            q => q.version++,
+        ]) {
+            const modified = structuredClone(p);
+            change(modified);
+            expect(() => packIntegrity(modified)).toThrow(/Pack changed/);
+        }
+    }
+});
+
+const art = { tgs: 1, w: 512, h: 512, ddd: 0, fr: 60, ip: 30, op: 210, assets: [], layers: [{ ty: 4 }] };
+const encode = patch => gzipSync(JSON.stringify({ ...art, ...patch }));
+
+test('TGS verification checks compressed and expanded bounds, CRC, UTF-8 and JSON', () => {
+    const ok = encode({});
+    expect(() => validateTgs(ok)).not.toThrow();
+    const corrupt = Buffer.from(ok);
+    corrupt[corrupt.length - 8] ^= 1;
+    for (const bytes of [
+        Buffer.alloc(0), Buffer.alloc(65537), encode({ nm: 'x'.repeat(1024 * 1024) }),
+        ok.subarray(0, -1), corrupt, gzipSync(Buffer.from([0xff])), gzipSync('not JSON'),
+    ]) expect(() => validateTgs(bytes)).toThrow();
+});
+
+test.each([
+    { w: 513 }, { h: 0 }, { ddd: 1 }, { tgs: 0 }, { fr: 120 }, { ip: -1 },
+    { op: 30 }, { op: 211 }, { layers: [] }, { layers: [{ ty: 2 }] },
+    { assets: [{ id: 'image', p: 'file.png', layers: [] }] },
+    { assets: [{ id: 'nested', layers: [{ ty: 2 }] }] },
+    { layers: Array(257).fill({ ty: 4 }) },
+])('refuses unsupported TGS metadata %#', patch => {
+    expect(() => validateTgs(encode(patch))).toThrow();
+});
