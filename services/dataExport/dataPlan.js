@@ -252,6 +252,7 @@ const SECTIONS = Object.freeze([
     list('workFeedbackYouGave', 'EmployeeFeedback', mine('givenByUserId'), 'rating tags comment isAnonymous createdAt'),
     list('roomTasks', 'HotelHousekeepingTask', mine('userId'), 'taskType status assignedAt startedAt completedAt'),
     list('driving', 'DriverAssignment', mine('userId'), 'assignmentDate role shiftLabel status routeName departureTime checkedInAt startedAt completedAt'),
+    list('parcelRequests', 'ParcelRequest', mine('userId'), 'description size weightKg fragile createdAt cancelledAt acceptedAt'),
     list('parcels', 'CargoParcel', either('senderUserId', 'receiverUserId'), 'waybillNumber description status loadedAt deliveredAt createdAt', { with: { businessProfile: BUSINESS } }),
 
     // ── Money ────────────────────────────────────────────────────────────────

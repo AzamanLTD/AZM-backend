@@ -62,6 +62,7 @@ const DENY_ROUTES = Object.freeze([
     // orders, bookings, tabs, rides, stays
     'POST /api/storefront/:businessProfileId/checkout', 'POST /api/storefront/:businessProfileId/order',
     'POST /api/reservations', 'POST /api/reservations/:reservationId/accept-counter',
+    'POST /api/marketplace/transit/parcel-requests',
     'POST /api/transit/bookings', 'POST /api/marketplace/transit/trips/:id/holds', 'POST /api/marketplace/transit/trips/:id/book', 'POST /api/marketplace/business/:bizId/reservations',
     'POST /api/stays/:reservationId/extension', 'POST /api/stays/:reservationId/late-checkout', 'POST /api/stays/:reservationId/early-check-in',
     'POST /api/dine-in/tabs', 'POST /api/dine-in/tabs/:tabId/items', 'POST /api/dine-in/tabs/:tabId/customer-items', 'POST /api/dine-in/tabs/:tabId/pay',

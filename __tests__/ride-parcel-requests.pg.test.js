@@ -1,0 +1,97 @@
+'use strict';
+
+const { randomUUID } = require('node:crypto');
+const { rideWorld } = require('./helpers/ride');
+const { hashPhone } = require('../services/identity/phoneHash');
+
+const mine = '/api/marketplace/transit/parcel-requests';
+const desk = '/transit/parcel-requests';
+const run = process.env.TEST_DATABASE_URL ? describe : describe.skip;
+
+run('Ride parcel requests through intake (PostgreSQL)', () => {
+    const w = rideWorld();
+    let owner, biz, trip, sender, body;
+    beforeAll(w.start, 120000);
+    afterAll(w.stop, 120000);
+    beforeEach(async () => {
+        ({ owner, biz } = await w.company());
+        await w.db.businessProfile.update({ where: { id: biz.id }, data: { category: 'LOGISTICS' } });
+        trip = await w.trip(biz, await w.vehicle(biz));
+        sender = await w.person();
+        const phoneNumber = '024' + String(sender.id).padStart(7, '0');
+        await w.db.user.update({ where: { id: sender.id }, data: {
+            displayName: 'Akosua', phoneVerified: true, phoneNumber, phoneHash: hashPhone(phoneNumber),
+        } });
+        body = { requestId: randomUUID(), transitTripId: trip.id, description: 'Books', size: 'SMALL',
+            weightKg: 2, fragile: false, receiverName: 'Kojo', receiverPhone: '0501234567' };
+    });
+    const submit = async (fields = {}) => {
+        const result = await w.post(sender, mine, { ...body, ...fields });
+        expect(result.body).toMatchObject({ success: true, request: { senderName: 'Akosua', receiverPhone: '+233501234567' } });
+        return result.body.request;
+    };
+    const intake = (request, over = {}) => w.post(owner, '/transit/cargo', {
+        ...request, parcelRequestId: request.id, weightKg: 2.3, priceGhs: '10.50', ...over,
+    });
+
+    test('search offers parcel requests only for eligible departures even without a seat', async () => {
+        const { search } = require('../services/transitSearchService');
+        await w.db.transitTrip.update({ where: { id: trip.id }, data: { availableSeats: 0 } });
+        const read = async () => (await search(w.db, { date: trip.departureAt.toISOString().slice(0, 10),
+            businessProfileId: biz.id })).departures.find(d => d.id === trip.id);
+        expect(await read()).toMatchObject({ parcelRequestsOpen: true, bookable: false });
+        await w.db.businessProfile.update({ where: { id: biz.id }, data: { isPausedByOwner: true } });
+        expect((await read()).parcelRequestsOpen).toBe(false);
+        expect((await w.post(sender, mine, body)).body.code).toBe('TRIP_CLOSED');
+    });
+
+    test('retries create one request, no booking or waybill and no exposure to another operator', async () => {
+        const [a, b] = await Promise.all([submit({ senderName: 'Other' }), submit()]);
+        expect(a).toEqual(b);
+        expect(a).toMatchObject({ status: 'REQUESTED', origin: trip.origin, destination: trip.destination });
+        expect((await w.post(sender, mine, { ...body, weightKg: 3 })).body.code).toBe('REQUEST_ID_CONFLICT');
+        expect((await w.get(sender, mine)).body.requests).toEqual([a]);
+        expect((await w.get(owner, desk + '?tripId=' + trip.id)).body.requests).toEqual([a]);
+        const other = await w.company('Other');
+        expect((await w.get(other.owner, desk)).body.requests).toEqual([]);
+        expect((await w.get(other.owner, mine)).body.requests).toEqual([]);
+        expect((await w.get(await w.staff(biz, ['transit.counter.sell']), desk)).status).toBe(403);
+        expect(await w.db.cargoParcel.count({ where: { transitTripId: trip.id } })).toBe(0);
+        expect(await w.db.transitBooking.count({ where: { tripId: trip.id } })).toBe(0);
+    });
+
+    test('only the sender can cancel and the cancelled request cannot be taken in', async () => {
+        const request = await submit();
+        const url = mine + '/' + request.id;
+        expect((await w.delete(owner, url)).status).toBe(404);
+        expect((await w.delete(sender, url)).body.request.status).toBe('CANCELLED');
+        expect((await submit()).status).toBe('CANCELLED');
+        expect((await intake(request)).body.code).toBe('PARCEL_REQUEST_CLOSED');
+        expect((await w.get(owner, desk)).body.requests).toEqual([]);
+    });
+
+    test('the desk can weigh again but never substitute contacts or issue a second waybill', async () => {
+        const request = await submit();
+        expect((await intake(request, { receiverPhone: '0501122334' })).body.code).toBe('PARCEL_REQUEST_MISMATCH');
+        const both = await Promise.all([intake(request), intake(request)]);
+        expect(both.filter(r => r.body.success)).toHaveLength(1);
+        expect(both.find(r => !r.body.success).body.code).toBe('PARCEL_REQUEST_CLOSED');
+        const row = await w.db.parcelRequest.findUnique({ where: { id: request.id } });
+        expect(await w.db.cargoParcel.findUnique({ where: { id: row.parcelId } })).toMatchObject({
+            senderUserId: sender.id, status: 'PENDING', weightKg: 2.3,
+        });
+        expect((await w.get(sender, mine)).body.requests).toEqual([{ ...request, status: 'ACCEPTED' }]);
+        expect((await w.delete(sender, mine + '/' + request.id)).status).toBe(409);
+        expect((await w.get(owner, desk)).body.requests).toEqual([]);
+    });
+
+    test('unverified sender, invalid contact, and closed departures are refused', async () => {
+        expect((await w.post(await w.person(), mine, body)).status).toBe(403);
+        expect((await w.post(sender, mine, { ...body, receiverPhone: '123' })).status).toBe(400);
+        const request = await submit();
+        await w.db.transitTrip.update({ where: { id: trip.id }, data: { departureAt: new Date(0) } });
+        expect((await w.post(sender, mine, { ...body, requestId: randomUUID() })).body.code).toBe('TRIP_CLOSED');
+        expect((await intake(request)).body.code).toBe('PARCEL_REQUEST_CLOSED');
+        expect((await w.get(sender, mine)).body.requests[0].status).toBe('EXPIRED');
+    });
+});

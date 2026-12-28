@@ -723,6 +723,7 @@ model User {
   // cascade-revoked at the same moment so the new privileges propagate
   // exactly once per role change.
   tokenVersion  Int            @default(0)
+  parcelRequests ParcelRequest[]
   refreshTokens RefreshToken[]
 
   // --- IDENTITY & ROLE ---
@@ -6188,6 +6189,7 @@ model TransitTrip {
   seats             TransitBookingSeat[]
   seatHolds         TransitSeatHold[]
   seatHoldTallies   TransitSeatHoldTally[]
+  parcelRequests    ParcelRequest[]
   cargoParcels      CargoParcel[]
   driverAssignments DriverAssignment[]
   storyOffers       StoryOffer[]
@@ -7610,6 +7612,33 @@ enum CargoStatus {
   DELIVERED
   RETURNED
   LOST
+}
+
+/// A request is not proof that the desk took custody. Only staff can issue a waybill.
+model ParcelRequest {
+  id                String   @id @default(uuid())
+  userId            Int
+  requestId         String
+  transitTripId     String
+  senderName        String
+  senderPhone       String
+  receiverName      String
+  receiverPhone     String
+  description       String
+  size              String
+  weightKg          Float
+  fragile           Boolean
+  createdAt         DateTime @default(now())
+  cancelledAt       DateTime?
+  acceptedAt        DateTime?
+  parcelId          String? @unique
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  transitTrip TransitTrip @relation(fields: [transitTripId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, requestId])
+  @@index([userId, createdAt])
+  @@index([transitTripId, acceptedAt, cancelledAt])
 }
 
 model CargoParcel {
