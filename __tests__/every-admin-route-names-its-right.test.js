@@ -135,7 +135,6 @@ describe('a read-only administrator', () => {
         ['patch', '/qr/destination'],
         ['delete', '/qr/campaigns/c1'],
         ['post', '/home/4/review'],
-        ['post', '/vendor/applications/a1/review'],
         ['post', '/kyc/admin/override'],
         ['get', '/journal/user/4'],
         ['put', '/money/rates'],
@@ -143,6 +142,13 @@ describe('a read-only administrator', () => {
         role = 'READ_ONLY_ADMIN';
         const res = await ask(method, url, { url: 'https://x.example', approve: true });
         expect([url, res.status]).toEqual([url, 403]);
+        expect(touched).toEqual([]);
+    });
+
+    test.each(['READ_ONLY_ADMIN', 'SUPER_ADMIN'])('retired review handler is absent for %s', async adminRole => {
+        role = adminRole;
+        const res = await ask('post', '/vendor/applications/a1/review', { approve: true });
+        expect(res.status).toBe(404);
         expect(touched).toEqual([]);
     });
 

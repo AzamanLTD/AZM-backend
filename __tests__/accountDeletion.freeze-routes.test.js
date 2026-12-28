@@ -27,7 +27,7 @@ const OTHER_MOUNTS = {
     'proofOfResidencyRoutes.js': ['/api/users/proof-of-residency', '/api/admin/proof-of-residency'],
 };
 // Never mounted (see the note in src/routes/index.js): nothing can call these.
-const NOT_MOUNTED = new Set(['developerRoutes.js']);
+const NOT_MOUNTED = new Set(['developerRoutes.js', 'adRoutes.js', 'p2pRoutes.js', 'vendorStatsRoutes.js']);
 
 // Staff and admin surfaces: the person asking to delete is not acting as staff, and an admin account cannot delete itself.
 const STAFF_MOUNT = /^\/api\/(admin|internal|war-room)(\/|$)/;
@@ -48,6 +48,10 @@ for (const r of allMutatingRoutes()) {
 const fullPath = (prefix, route) => norm(`${prefix}/${route}`);
 
 describe('every mutating route has been classified for the freeze', () => {
+    test.each([...NOT_MOUNTED])('%s has no live router mount', file => {
+        expect(mounts[file]).toBeUndefined();
+    });
+
     test('every route file is mounted somewhere the test knows', () => {
         const unknown = [...new Set(rows.filter((r) => !r.prefixes).map((r) => r.file))];
         expect(unknown).toEqual([]);
@@ -102,7 +106,9 @@ describe('the decisions the owner named', () => {
         ['POST', '/api/external-payments/bills/INVOICE/i1/proof/details', ALLOW], ['POST', '/api/external-payments/bills/INVOICE/i1/review', ALLOW],
         ['POST', '/api/external-payments/bills/ORDER/o1/refund/sent', ALLOW], ['POST', '/api/external-payments/bills/ORDER/o1/refund/received', ALLOW],
         ['POST', '/api/external-payments/bills/ORDER/o1/refund/missing', ALLOW],
-        ['POST', '/api/trades/dispute', ALLOW], ['POST', '/api/p2p/complete', ALLOW], ['POST', '/api/escrow/satisfy', ALLOW],
+        ['POST', '/api/trades/dispute', ALLOW], ['POST', '/api/p2p/complete', DENY],
+        ['POST', '/api/p2p/underpayment', DENY], ['POST', '/api/p2p/overpayment', DENY],
+        ['POST', '/api/ads/create', DENY], ['POST', '/api/vendor/apply', DENY], ['POST', '/api/escrow/satisfy', ALLOW],
         ['PATCH', '/api/orders/5/status', ALLOW], ['POST', '/api/wallet/withdraw', ALLOW], ['POST', '/api/payment-requests/5/decline', ALLOW],
     ])('%s %s is %s', (method, p, expected) => {
         expect(classify(method, p).action).toBe(expected);

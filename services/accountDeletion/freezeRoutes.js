@@ -44,10 +44,10 @@ const MOUNT_DEFAULTS = Object.freeze({
     '/api/messages': ALLOW, '/api/friends': ALLOW, '/api/contacts': ALLOW, '/api/follows': ALLOW, '/api/bookmarks': ALLOW,
     '/api/blocks': ALLOW, '/api/reports': ALLOW, '/api/support': ALLOW, '/api/support-desk': ALLOW,
     '/api/stories': ALLOW, '/api/showcases': ALLOW, '/api/social-proof': ALLOW, '/api/recommendation-feedback': ALLOW, '/api/discovery': ALLOW,
-    '/api/ads': ALLOW, '/api/ad-posts': ALLOW, '/api/ai': ALLOW, '/api/oracle': ALLOW, '/api/credit-score': ALLOW, '/api/proof-of-reserves': ALLOW,
+    '/api/ads': DENY, '/api/ad-posts': ALLOW, '/api/ai': ALLOW, '/api/oracle': ALLOW, '/api/credit-score': ALLOW, '/api/proof-of-reserves': ALLOW,
     '/api/fraud': ALLOW, '/api/governance': ALLOW, '/api/journal': ALLOW, '/api/e2ee': ALLOW, '/api/calls': ALLOW, '/api/webhooks': ALLOW,
     '/api/changelog': ALLOW, '/api/receipts': ALLOW, '/api/tickets': ALLOW, '/api/devices': ALLOW, '/api/access': ALLOW, '/api/presence': ALLOW,
-    '/api/qr': ALLOW, '/api/war-room': ALLOW, '/api/vendor': ALLOW, '/api/trade-accounts': ALLOW, '/api/payout-destinations': ALLOW,
+    '/api/qr': ALLOW, '/api/war-room': ALLOW, '/api/vendor': DENY, '/api/trade-accounts': ALLOW, '/api/payout-destinations': ALLOW,
     '/api/bank-beneficiaries': ALLOW, '/api/saved-momo': ALLOW, '/api/bills': ALLOW, '/api/wallet-pass': ALLOW, '/api/quotes': ALLOW,
     '/api/orders': ALLOW, '/api/marketplace-penalty': ALLOW, '/api/marketplace-seat-map': ALLOW, '/api/marketplace-finance': ALLOW,
     '/api/wallet': ALLOW, '/api/withdraw': ALLOW, '/api/deposit': ALLOW, '/api/finance': ALLOW, '/api/azm-gifts': ALLOW, '/api/round-up': ALLOW,
@@ -70,7 +70,7 @@ const DENY_ROUTES = Object.freeze([
     // asking others for money, or taking a share of a bill
     'POST /api/friends/transfer/request', 'POST /api/conversations/:conversationId/messages/:messageId/accept-money', 'POST /api/conversations/:conversationId/messages/:messageId/fund-escrow',
     // groups, pots and queues
-    'POST /api/group-chats/:id/susu/initiate', 'POST /api/group-chats/:id/susu/vouch', 'POST /api/ai/queue/initiate', 'POST /api/ads/create',
+    'POST /api/group-chats/:id/susu/initiate', 'POST /api/group-chats/:id/susu/vouch', 'POST /api/ai/queue/initiate',
     // recurring and automatic money
     'POST /api/round-up/process', 'POST /api/smart-routes', 'POST /api/smart-routes/:id/run-now', 'POST /api/smart-routes/:id/resume',
     // paid extras
@@ -100,7 +100,6 @@ const ALLOW_ROUTES = Object.freeze([
     'POST /api/external-payments/bills/:kind/:id/refund/sent', 'POST /api/external-payments/bills/:kind/:id/refund/received',
     'POST /api/external-payments/bills/:kind/:id/refund/missing',
     'POST /api/trades/decline', 'POST /api/trades/extend', 'POST /api/trades/extend/respond', 'POST /api/trades/upload-proof', 'POST /api/trades/dispute', 'POST /api/trades/review',
-    'POST /api/p2p/complete', 'POST /api/p2p/underpayment', 'POST /api/p2p/overpayment',
     'POST /api/escrow/satisfy', 'POST /api/escrow/dispute', 'POST /api/escrow/cancel',
     'POST /api/payment-requests/:id/cancel', 'POST /api/payment-requests/:id/decline',
     'POST /api/shared-bills/requests/:requestId/decline', 'POST /api/shared-bills/requests/:requestId/cancel', 'DELETE /api/shared-bills/dine-in/:tabId/guests/:userId',
@@ -130,8 +129,8 @@ const ALLOW_ROUTES = Object.freeze([
     'POST /api/business-os/transit/counter/holds', 'POST /api/business-os/transit/counter/sales/:bookingId/ticket/sms',
     'POST /api/business/invoices', 'POST /api/business/invoices/:invoiceId/send', 'POST /api/business/invoices/:invoiceId/email', 'POST /api/business/invoices/:invoiceId/remind', 'POST /api/business/invoices/:invoiceId/void', 'POST /api/business/invoices/:invoiceId/mark-paid', 'POST /api/business/invoices/:invoiceId/undo-paid',
     'POST /api/dine-in/floor/tabs', 'POST /api/dine-in/tabs/:tabId/request-bill', 'PATCH /api/reservations/:reservationId/checkout',
-    // not money: a referral code, a vendor application, a storefront template, a wallet pass
-    'DELETE /api/store-rewards/me/grants/:grantId/apply', 'POST /api/stays/:reservationId/requests', 'POST /api/referrals/apply', 'POST /api/vendor/apply', 'POST /api/storefront/me/apply-template', 'POST /api/wallet-pass/vault/:vaultId',
+    // not money: a referral code, a storefront template, a wallet pass
+    'DELETE /api/store-rewards/me/grants/:grantId/apply', 'POST /api/stays/:reservationId/requests', 'POST /api/referrals/apply', 'POST /api/storefront/me/apply-template', 'POST /api/wallet-pass/vault/:vaultId',
 ]);
 
 const norm = (p) => String(p || '').split('?')[0].replace(/\/{2,}/g, '/').replace(/^\/api\/v\d+(?=\/|$)/, '/api').replace(/\/+$/, '') || '/';

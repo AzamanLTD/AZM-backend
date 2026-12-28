@@ -38,6 +38,8 @@ describe('the freeze', () => {
         ['POST', '/api/dine-in/tabs'], ['POST', '/api/dine-in/tables/abc/join'], ['POST', '/api/p2p/ping/accept'], ['POST', '/api/vaults/4/deposit'],
         ['POST', '/api/shared-vaults/4/deposit'], ['POST', '/api/azm-auction/bid'], ['POST', '/api/azm-convert'], ['POST', '/api/cross-border-susu'],
         ['POST', '/api/azm/spend/ad-boost'], ['POST', '/api/store-rewards/business/3/redeem'], ['POST', '/api/trades/accept'], ['POST', '/api/susu/groups'],
+        ['POST', '/api/p2p/complete'], ['POST', '/api/p2p/underpayment'], ['POST', '/api/p2p/overpayment'],
+        ['POST', '/api/vendor/apply'], ['POST', '/api/ads/create'],
         ['POST', '/api/v1/trades/initiate'], ['POST', '/api/wallet/deposit/initialize'],
     ])('%s %s is paused while a request is open', async (method, path) => {
         const { a } = app([openRequest('PENDING')]);
@@ -54,7 +56,7 @@ describe('the freeze', () => {
     test.each([
         ['GET', '/api/orders'], ['GET', '/api/wallet/balance'], ['POST', '/api/auth/logout'], ['POST', '/api/auth/refresh'],
         ['POST', '/api/chat/send'], ['POST', '/api/direct-messages/send'], ['POST', '/api/wallet/withdraw'], ['POST', '/api/withdraw/fiat'],
-        ['POST', '/api/trades/dispute'], ['POST', '/api/trades/decline'], ['POST', '/api/p2p/complete'], ['POST', '/api/escrow/satisfy'],
+        ['POST', '/api/trades/dispute'], ['POST', '/api/trades/decline'], ['POST', '/api/escrow/satisfy'],
         ['POST', '/api/reservations/5/cancel'], ['POST', '/api/business-os/orders/5/refund'], ['PATCH', '/api/orders/5/status'],
         ['POST', '/api/payment-requests/5/decline'], ['POST', '/api/vaults/5/break'], ['POST', '/api/azm-stake/unstake'], ['PUT', '/api/users/me/profile'], ['POST', '/api/users/me/deletion-request/cancel'], ['POST', '/api/users/me/deletion-request'],
     ])('%s %s is not paused: reading, chatting, signing out and cancelling always work', async (method, path) => {
