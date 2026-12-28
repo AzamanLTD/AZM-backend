@@ -2,6 +2,25 @@
 
 jest.mock('../src/config/logger', () => ({ warn: jest.fn(), error: jest.fn() }));
 const { cancel } = require('../services/businessOS/parcelRequests');
+const { tellParcels } = require('../services/businessOS/cargoService');
+
+test.each(['CREATED', 'IN_TRANSIT', 'ARRIVED', 'DELIVERED', 'RETURNED', 'LOST', 'MOVED', 'NEW_CODE'])(
+    '%s keeps shipment details out of customer notices', async kind => {
+        const sendNotification = jest.fn().mockResolvedValue(true);
+        const parcel = {
+            id: 'parcel-id', senderUserId: 3, receiverUserId: 4,
+            description: 'private contents', waybillNumber: 'private waybill', handoverCode: 'private code',
+            transitTrip: { origin: 'private origin', destination: 'private destination', departureAt: new Date() },
+        };
+        await tellParcels({ sendNotification }, [parcel], kind);
+        const sent = sendNotification.mock.calls.map(([notice]) => notice);
+        expect(sent.map(n => n.userId).sort()).toEqual(kind === 'NEW_CODE' ? [4] : [3, 4]);
+        for (const notice of sent) {
+            expect(notice.actionPayload).toMatchObject({ action: 'OPEN_PARCEL', parcelId: parcel.id });
+            expect(JSON.stringify(notice)).not.toContain('private');
+        }
+    },
+);
 
 function fixture() {
     const row = {

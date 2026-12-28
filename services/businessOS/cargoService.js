@@ -292,21 +292,23 @@ async function alongWithTrip(tx, { trip, event, at, actorUserId }) {
 
 // ── Sender and receiver ──────────────────────────────────────────────────────
 
+// Push previews may be visible on a locked phone. Only the signed-in parcel
+// view should show the contents, itinerary, waybill or collection code.
 const NOTICE = {
-    CREATED: (p) => ({
+    CREATED: {
         title: { SENDER: 'Your parcel is with the operator', RECEIVER: 'A parcel is coming to you' },
-        body: `${p.description}, ${p.transitTrip.origin} to ${p.transitTrip.destination}, ${saidTime(p.transitTrip.departureAt)}.`,
-    }),
-    IN_TRANSIT: (p) => ({ title: 'The parcel is on the way', body: `${p.description} left ${p.transitTrip.origin} for ${p.transitTrip.destination}.` }),
-    ARRIVED: (p) => ({
+        body: 'Open your parcels to check the journey.',
+    },
+    IN_TRANSIT: { title: 'The parcel is on the way', body: 'Open your parcels to track its progress.' },
+    ARRIVED: {
         title: { SENDER: 'The parcel has arrived', RECEIVER: 'Your parcel has arrived' },
-        body: { SENDER: `${p.description} is at ${p.transitTrip.destination}.`, RECEIVER: `${p.description} is at ${p.transitTrip.destination}. Say your code to collect it.` },
-    }),
-    DELIVERED: (p) => ({ title: 'The parcel was handed over', body: `${p.description} was collected in ${p.transitTrip.destination}.` }),
-    RETURNED: (p) => ({ title: 'The parcel was returned', body: `${p.description} goes back to the sender.` }),
-    LOST: (p) => ({ title: 'The operator is looking for the parcel', body: `${p.description} could not be found. Ask the operator.` }),
-    MOVED: (p) => ({ title: 'The parcel goes with another coach', body: `${p.description}, now ${saidTime(p.transitTrip.departureAt)}.` }),
-    NEW_CODE: (p) => ({ title: 'New code for your parcel', body: `Open ${p.description} to see the code.`, only: 'RECEIVER' }),
+        body: { SENDER: 'The parcel is ready for collection.', RECEIVER: 'Open your parcels for the collection code.' },
+    },
+    DELIVERED: { title: 'The parcel was handed over', body: 'Open your parcels for the handover details.' },
+    RETURNED: { title: 'The parcel was returned', body: 'Open your parcels for the return details.' },
+    LOST: { title: 'The operator is looking for the parcel', body: 'Contact the operator for an update.' },
+    MOVED: { title: 'The parcel goes with another coach', body: 'Open your parcels to check the new departure.' },
+    NEW_CODE: { title: 'New code for your parcel', body: 'Open your parcels to see the code.', only: 'RECEIVER' },
 };
 
 /** After the commit, to whoever of the two has an account. Never throws. `notify` is the app's notification service. */
@@ -315,7 +317,7 @@ async function tellParcels(notify, parcels, kind) {
     const app = { get: (key) => (key === 'notificationService' ? notify : undefined) };
     let told = 0;
     for (const parcel of parcels) {
-        const words = NOTICE[kind](parcel);
+        const words = NOTICE[kind];
         const people = [['RECEIVER', parcel.receiverUserId], ['SENDER', parcel.senderUserId]].filter(([who, id]) => id && (!words.only || words.only === who));
         const seen = new Set();
         for (const [who, userId] of people) {
@@ -324,7 +326,7 @@ async function tellParcels(notify, parcels, kind) {
             const say = (x) => (typeof x === 'string' ? x : x[who]);
             const sent = await tellPerson(app, {
                 userId, title: say(words.title), body: say(words.body),
-                payload: { route: '/marketplace/transit/my-trips', action: 'OPEN_PARCEL', type: 'PARCEL_UPDATE', parcelId: parcel.id, waybillNumber: parcel.waybillNumber },
+                payload: { route: '/marketplace/transit/my-trips', action: 'OPEN_PARCEL', type: 'PARCEL_UPDATE', parcelId: parcel.id },
             });
             if (sent) told += 1;
         }

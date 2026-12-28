@@ -76,7 +76,7 @@ run('Ride parcel requests through intake (PostgreSQL)', () => {
             const notices = w.notices.filter(n => n.title === title);
             expect(notices.map(n => n.userId).sort()).toEqual([owner.id, manager.id].sort());
             for (const notice of notices) {
-                expect(notice.actionPayload).toMatchObject({ businessId: biz.id, opens: 'TRIP', tripId: trip.id });
+                expect(notice.actionPayload).toMatchObject({ businessId: biz.id, opens: 'TRIP', tripId: trip.id, parcelQueue: '1' });
                 for (const field of ['senderName', 'receiverName', 'senderPhone', 'receiverPhone', 'description']) {
                     expect(JSON.stringify(notice)).not.toContain(request[field]);
                 }

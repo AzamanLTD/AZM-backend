@@ -37,7 +37,7 @@ async function afterCommit(app, userId, { row, changed }) {
         await tellBusiness(app, {
             businessProfileId: row.transitTrip.businessProfileId,
             rights: ['transit.cargo.manage'], except: userId,
-            opens: 'TRIP', ids: { tripId: row.transitTripId },
+            opens: 'TRIP', ids: { tripId: row.transitTripId, parcelQueue: '1' },
             title: row.cancelledAt ? 'Parcel request cancelled' : 'New parcel request',
             body: row.cancelledAt
                 ? 'The sender withdrew a request before inspection. Check the remaining requests in Cargo.'
