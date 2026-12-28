@@ -99,6 +99,11 @@ function classify(route) {
             ? { kind: 'GUARDED', valid: true }
             : { kind: 'GUARDED-BAD-KEY', valid: false, reason: `unknown catalog key ${bad.join(', ')}` };
     }
+    // shiftBrief checks active employment and the caller's own open shift
+    // at the requested workplace. Only this read is personal self-service.
+    if (route.method === 'GET' && route.path === '/employees/work/brief') {
+        return { kind: 'SELF_SERVICE', valid: true };
+    }
     if (SELF_SERVICE_PATH_PATTERNS.some((re) => re.test(route.path))) {
         return { kind: 'SELF_SERVICE', valid: true };
     }
@@ -114,6 +119,17 @@ describe('r26/P1 — route-coverage inventory (businessOSRoutes.js)', () => {
 
     test('the inventory actually found routes (guard against a parse regression)', () => {
         expect(inventory.length).toBeGreaterThan(150);
+    });
+
+    test('only the personal shift brief read is classified as self-service', () => {
+        const path = '/employees/work/brief';
+        const read = inventory.find((route) => route.method === 'GET' && route.path === path);
+        expect(read).toBeDefined();
+        expect(classify(read)).toEqual({ kind: 'SELF_SERVICE', valid: true });
+        for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+            expect(classify({ method, path }).valid).toBe(false);
+        }
+        expect(classify({ method: 'GET', path: path + '/team' }).valid).toBe(false);
     });
 
     test('every guarded route uses a known catalog key', () => {
