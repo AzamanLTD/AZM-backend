@@ -80,6 +80,25 @@ describeOrSkip('Business story state (Backend B)', () => {
         return { owner, biz };
     }
 
+    test('Following preview requires current membership and skips restricted stories', async () => {
+        const { biz } = await seedBizWithStories(2);
+        const { owner: viewer } = await seedBizWithStories(0);
+        const [visible, restricted] = await prisma.story.findMany({
+            where: { businessProfileId: biz.id }, orderBy: { id: 'asc' },
+        });
+        await prisma.story.update({ where: { id: restricted.id }, data: { audience: 'CLOSE_FRIENDS' } });
+        const follow = await prisma.businessFollower.create({
+            data: { customerId: viewer.id, businessProfileId: biz.id },
+        });
+        const rows = [{ id: biz.id }];
+        await attachStoryState(prisma, rows, viewer.id, { followingPreview: true });
+        expect(rows[0].storyState.latestMediaUrl).toBe(visible.mediaUrl);
+        await prisma.businessFollower.delete({ where: { id: follow.id } });
+        await attachStoryState(prisma, rows, viewer.id, { followingPreview: true });
+        expect(rows[0].storyState.hasActiveStory).toBe(false);
+        expect(rows[0].storyState).not.toHaveProperty('latestMediaUrl');
+    });
+
     test('no active stories -> all-negative block, null timestamp', async () => {
         const { biz } = await seedBizWithStories(0);
         const rows = [{ id: biz.id, businessName: 'x' }];
