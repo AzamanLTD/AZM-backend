@@ -169,11 +169,38 @@ async function stillRight(prisma, { businessProfileId, locationId, actor, now = 
 async function priceEverywhere(prisma, { businessProfileId, grade, body, actor, ipAddress, now = new Date() }) {
     const id = gradeOf(grade);
     const priceGhs = priceOf((body || {}).priceGhs);
-    await mustSellFuel(prisma, businessProfileId);
-    const { count } = await prisma.fuelBoardEntry.updateMany({
-        where: { grade: id, location: { businessProfileId, isActive: true } },
-        data: { priceGhs, pricedAt: now, pricedById: actor.id },
-    });
+    const expected = body.expectedStationIds;
+    if (expected !== undefined && (!Array.isArray(expected) || !expected.length
+        || expected.some((station) => typeof station !== 'string' || !station.trim() || station !== station.trim())
+        || new Set(expected).size !== expected.length)) {
+        throw refusal(400, 'STATION_SET_INVALID', 'Choose the stations again.');
+    }
+    const where = { grade: id, location: { businessProfileId, isActive: true } };
+    const data = { priceGhs, pricedAt: now, pricedById: actor.id };
+    const changed = () => refusal(409, 'STATION_SET_CHANGED', 'The stations changed. Reopen the board and check the stations before saving.');
+    const write = async (db) => {
+        await mustSellFuel(db, businessProfileId);
+        // Older clients request every current seller. New clients send the
+        // exact set shown when the editor opened, including out-of-stock rows.
+        if (expected === undefined) return db.fuelBoardEntry.updateMany({ where, data });
+        const rows = await db.fuelBoardEntry.findMany({ where, select: { locationId: true } });
+        const current = new Set(rows.map((row) => row.locationId));
+        if (current.size !== expected.length || expected.some((station) => !current.has(station))) throw changed();
+        const result = await db.fuelBoardEntry.updateMany({
+            where: { ...where, locationId: { in: expected } }, data,
+        });
+        if (result.count !== expected.length) throw changed();
+        return result;
+    };
+    let count;
+    try {
+        const result = expected === undefined ? await write(prisma)
+            : await prisma.$transaction(write, { isolationLevel: 'Serializable' });
+        count = result.count;
+    } catch (err) {
+        if (err.code === 'P2034') throw changed();
+        throw err;
+    }
     if (!count) throw refusal(409, 'NOBODY_SELLS_IT', 'None of your stations has said it sells this yet.');
     await logBusinessAudit(prisma, {
         businessProfileId, actorId: actor.id, actorName: actor.username, action: 'FUEL_PRICE_CHANGED_EVERYWHERE',
