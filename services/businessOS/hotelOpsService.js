@@ -365,7 +365,7 @@ class HotelOpsService {
      * inspected, once per clean, and failing it needs a reason for whoever
      * must do it again.
      */
-    async inspectCompletedTask(taskId, { passed, notes } = {}, businessProfileId) {
+    async inspectCompletedTask(taskId, { passed, notes, expectedCompletedAt } = {}, businessProfileId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         if (typeof passed !== 'boolean') throw refusal(400, 'INSPECTION_RESULT_REQUIRED', 'Say whether the task passed or failed.');
         if (notes != null && typeof notes !== 'string') throw refusal(400, 'INVALID_NOTE', 'The inspection note must be text.');
@@ -378,6 +378,12 @@ class HotelOpsService {
         if (!task) throw refusal(404, 'TASK_NOT_FOUND', 'Task not found.');
         const notReady = () => refusal(409, 'NOT_READY_TO_INSPECT', 'Only a finished task that has not been inspected yet can be inspected.');
         if (task.status !== 'COMPLETED') throw notReady();
+        // Older clients omit this. A review opened before rework must not
+        // decide a later clean, even if it has the same task ID.
+        if (expectedCompletedAt !== undefined &&
+            (!task.completedAt || task.completedAt.toISOString() !== expectedCompletedAt)) {
+            throw notReady();
+        }
         // completedAt too: this answer is about the clean that was read, not
         // one sent back and done again in the meantime.
         const written = await this.prisma.hotelHousekeepingTask.updateMany({

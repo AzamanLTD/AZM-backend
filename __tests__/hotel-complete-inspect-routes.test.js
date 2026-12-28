@@ -191,6 +191,20 @@ describe('POST /hotel/housekeeping/:id/complete', () => {
 describe('POST /hotel/housekeeping/:id/inspect', () => {
     const finished = { status: 'COMPLETED', completedAt: DONE_AT };
 
+    test.each([true, false])('a review of a previous clean cannot change a newer completion (%j)', async (passed) => {
+        const h = hotel(finished);
+        await refused(h, () => h.inspect(INSPECTOR, {
+            passed, notes: 'Old review', expectedCompletedAt: new Date(DONE_AT.getTime() - 1).toISOString(),
+        }), 409, 'NOT_READY_TO_INSPECT');
+    });
+
+    test('a review of the current clean can pass', async () => {
+        const h = hotel(finished);
+        const res = await h.inspect(INSPECTOR, { passed: true, expectedCompletedAt: DONE_AT.toISOString() });
+        expect(res.status).toBe(200);
+        expect(res.body.task.status).toBe('INSPECTED');
+    });
+
     test('passes finished work, with or without a note', async () => {
         const h = hotel(finished);
         const res = await h.inspect(INSPECTOR, { passed: true });
