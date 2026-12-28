@@ -55,10 +55,16 @@ exports.generateCheckInQR = async (req, res) => {
  * front-desk staff with only reservations.manage or
  * hotel.front_desk.manage see the reservations.
  */
-const _checkInActor = async (prisma, req) => {
+const _checkInActor = async (prisma, req, { passengerLookup = false } = {}) => {
     const { resolveBusinessActor, hasPermission } = require('../services/businessActor');
-    const actor = await resolveBusinessActor(prisma, req, { anyOf: ['reservations.manage', 'hotel.front_desk.manage'] });
+    const desk = ['reservations.manage', 'hotel.front_desk.manage'];
+    const anyOf = passengerLookup ? [...desk, 'transit.manifests.manage'] : desk;
+    const actor = await resolveBusinessActor(prisma, req, { anyOf });
     if (!actor) return null;
+    if (!hasPermission(actor.permissions, desk)) {
+        if (!passengerLookup || !hasPermission(actor.permissions, ['transit.manifests.manage'])) return null;
+        return { businessProfileId: actor.businessProfileId, transit: true, transitOnly: true };
+    }
     return {
         businessProfileId: actor.businessProfileId,
         transit: hasPermission(actor.permissions, ['transit.manifests.view', 'transit.manifests.manage']),
@@ -86,11 +92,20 @@ exports.businessCheckIn = async (req, res) => {
         if (!token && !azamanId && !reservationId) {
             return res.status(400).json({ success: false, message: 'Provide token, azamanId, or reservationId.' });
         }
-        // The owner, or front-desk staff (reservations.manage or
-        // hotel.front_desk.manage, as every way of checking in), for the
-        // business they act for.
-        const actor = await _checkInActor(prisma, req);
+        // A manifest manager can look up a booked passenger but cannot
+        // check in a guest or query the general customer directory.
+        const actor = await _checkInActor(prisma, req, {
+            passengerLookup: Boolean(azamanId && !token && !reservationId),
+        });
         if (!actor) return _notCheckingIn(res);
+        if (actor.transitOnly) {
+            const boarding = require('../services/transitBoardingService');
+            const result = await boarding.searchManifestByAzamanId(prisma, {
+                businessProfileId: actor.businessProfileId, azamanId,
+            });
+            if (!result) return res.status(404).json({ success: false, message: 'No matching passenger at this business.' });
+            return res.status(200).json({ success: true, ...result });
+        }
 
         if (token) {
             // QR scan path.
