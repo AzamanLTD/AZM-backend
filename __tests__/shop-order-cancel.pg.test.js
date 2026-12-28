@@ -59,6 +59,7 @@ run('cancelling an order (PostgreSQL)', () => {
 
     test('money the shop had confirmed is owed back, and its income line stays until it is sent', async () => {
         const { order } = await world.buy(ama, shop.biz, [[bag, 2]]);
+        await world.accept(shop.owner, order);
         await world.pay(ama, shop.owner, order, '90.00');
         await world.settle();
         world.forget();
@@ -78,6 +79,7 @@ run('cancelling an order (PostgreSQL)', () => {
 
     test('a proof nobody answered yet still waits, and can go back afterwards', async () => {
         const { order } = await world.buy(ama, shop.biz, [[bag, 1]]);
+        await world.accept(shop.owner, order);
         const now = await world.payment(ama, order);
         await world.call(ama, 'post', `/external-payments/bills/ORDER/${order.id}/proof/details`, {
             version: now.version, revision: now.details.revision, amount: '45.00', transactionId: '40019876543', readBy: 'TYPED',
@@ -93,6 +95,7 @@ run('cancelling an order (PostgreSQL)', () => {
 
     test('many at once: each on its own, and another shop’s order is as good as none', async () => {
         const [a, b] = [await world.buy(ama, shop.biz, [[bag, 1]]), await world.buy(ama, shop.biz, [[bag, 1]])];
+        await world.accept(shop.owner, b.order);
         await world.pay(ama, shop.owner, b.order, '45.00');
         const foreign = await world.buy(ama, other.biz, [[await world.product(other.biz, { stockQty: 5 }), 1]]);
         await world.db.businessOrder.update({ where: { id: b.order.id }, data: { shopStage: 'HANDED_OVER', status: 'COMPLETED' } });
@@ -109,6 +112,7 @@ run('cancelling an order (PostgreSQL)', () => {
 
     test('the older bulk route owes the money back too', async () => {
         const { order } = await world.buy(ama, shop.biz, [[bag, 1]]);
+        await world.accept(shop.owner, order);
         await world.pay(ama, shop.owner, order, '45.00');
         const res = await world.call(packer, 'post', '/business-os/orders/bulk-status', { orderIds: [order.id], status: 'CANCELLED' });
         expect(res.body).toMatchObject({ success: true, updated: 1, skipped: 0 });
@@ -143,6 +147,8 @@ run('cancelling an order (PostgreSQL)', () => {
             await world.call(packer, 'post', `/business-os/shop/orders/${order.id}/stage`, { stage: 'ACCEPTED' });
             expect((await drop(order)).body.code).toBe('ORDER_ACCEPTED');
             const paid = await world.buy(ama, shop.biz, [[bag, 1]]);
+            // Orders placed before shop acceptance was introduced can have proof but no stage.
+            await world.db.businessOrder.update({ where: { id: paid.order.id }, data: { awaitingShop: false } });
             await world.pay(ama, shop.owner, paid.order, '45.00');
             expect((await drop(paid.order)).body.code).toBe('PAYMENT_SENT');
             expect((await row(paid.order)).status).toBe('AWAITING_PAYMENT');

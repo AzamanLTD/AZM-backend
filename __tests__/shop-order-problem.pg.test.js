@@ -39,6 +39,7 @@ run('something is wrong with an order (PostgreSQL)', () => {
     /** Paid, with the request open on it. */
     const paidAndAsked = async (lines, body) => {
         const { order } = await world.buy(ama, shop.biz, lines);
+        await world.accept(shop.owner, order);
         await world.pay(ama, shop.owner, order, String(order.amountGhs));
         const res = await ask(order, body);
         expect(res.status).toBe(200);
@@ -48,6 +49,7 @@ run('something is wrong with an order (PostgreSQL)', () => {
     test('only once it is paid or handed over, only by its customer, and one at a time', async () => {
         const { order } = await world.buy(ama, shop.biz, [[bag, 2]]);
         expect((await ask(order)).body.code).toBe('NOT_YET');
+        await world.accept(shop.owner, order);
         await world.pay(ama, shop.owner, order, '90.00');
         expect((await ask(order, {}, await world.user())).status).toBe(404);
         expect((await ask(order, { what: 'NOPE' })).body.code).toBe('WHAT_REQUIRED');

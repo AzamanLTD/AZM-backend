@@ -35,10 +35,13 @@ const wrap = (fn) => async (req, res) => {
 // PUBLIC: name lookup (does NOT persist anything)
 // =============================================================================
 exports.lookup = wrap(async function lookup(req, res) {
-    const { provider, phoneNumber } = req.body;
+    const { provider, phoneNumber } = req.body || {};
+    if (typeof provider !== 'string' || !provider.trim() || typeof phoneNumber !== 'string' || !phoneNumber.trim()) {
+        return res.status(400).json({ success: false, message: 'Enter a phone number and mobile network.' });
+    }
     const svc = req.app.get('momoNameLookupService');
-    if (!svc) {
-        return res.status(500).json({ success: false, message: 'Name lookup service not configured.' });
+    if (svc?.mode !== "LIVE") {
+        return res.status(503).json({ success: false, message: 'Name lookup is unavailable. Please try again later.' });
     }
     const result = await svc.resolveName({ provider, phoneNumber });
     if (!result.ok) {

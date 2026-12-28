@@ -1,51 +1,22 @@
-// services/momoNameLookupService.js
-// =============================================================================
-// AZAMAN — MOMO NAME LOOKUP  (rewritten 2026-07-09)
-//
-// Resolves the registered name on a mobile-money number before the user
-// saves it as a deposit/withdrawal target (POST /api/saved-momo/lookup).
-//
-// Originally wired to a Kotani Pay V3 stub that was never implemented and
-// returned "Live name lookup not yet enabled." even in LIVE mode. Rewired
-// to delegate directly to MoolreCollectionService.validateName(), which is
-// already confirmed correct against docs.moolre.com/ai/validate-name.md and
-// shares the same MOOLRE_PROVIDER / MOOLRE_API_* env vars.
-//
-// Provider must be one of: MTN | TELECEL | AIRTELTIGO (VODAFONE accepted as legacy alias).
-// Phone format: GH local (0XXXXXXXXX) or E.164 (+233XXXXXXXXX).
-// =============================================================================
+'use strict';
 
 const logger = require('../src/config/logger');
-const MoolreCollectionService = require('./moolreCollectionService');
+const { MoolreNameLookup } = require('./moolreNameLookup');
 
-// Singleton — shares the same underlying instance as the deposit on-ramp
-// so we don't create a second authenticated client with its own token state.
-let _instance = null;
-
+// A name check moves no funds. Use the independent Shop lookup contract.
 class MomoNameLookupService {
-    /**
-     * @param {MoolreCollectionService} [sharedInstance]
-     *   If provided, reuses the already-initialised Moolre client instead of
-     *   creating a second one. server.js passes moolreCollectionService here.
-     *   Tests that call new MomoNameLookupService() with no argument get their
-     *   own MOCK-mode instance, which is fine.
-     */
-    constructor(sharedInstance) {
-        if (sharedInstance) {
-            _instance = sharedInstance;
-        } else if (!_instance) {
-            _instance = new MoolreCollectionService();
-        }
-        this._moolre = _instance;
-        this.mode = this._moolre.providerMode; // 'LIVE' or 'MOCK'
+    constructor(lookup = new MoolreNameLookup()) {
+        this.lookup = lookup;
     }
 
-    /**
-     * Returns:
-     *   { ok: true,  name: string, msisdn: string, provider: string }
-     *   { ok: false, message: string }
-     */
+    get mode() {
+        const production = process.env.NODE_ENV === 'production';
+        return this.lookup.isOn() && (!production || this.lookup.baseUrl === 'https://api.moolre.com')
+            ? 'LIVE' : 'OFF';
+    }
+
     async resolveName({ provider, phoneNumber }) {
+        if (this.mode !== 'LIVE') return { ok: false, message: 'Name lookup is unavailable.' };
         const normalisedPhone = this._normalize(phoneNumber);
         if (!normalisedPhone) {
             return { ok: false, message: 'Invalid phone number format.' };
@@ -58,9 +29,9 @@ class MomoNameLookupService {
         }
 
         try {
-            const name = await this._moolre.validateName({
-                payerPhone: normalisedPhone,
-                network,
+            const name = await this.lookup.nameOn({
+                receiver: normalisedPhone,
+                channel: network,
             });
 
             if (!name) {
@@ -69,7 +40,7 @@ class MomoNameLookupService {
 
             return { ok: true, name, msisdn: normalisedPhone, provider: network };
         } catch (err) {
-            logger.error('[MomoNameLookupService] validateName error:', err.message, err.raw || '');
+            logger.warn('[MomoNameLookupService] Name lookup unavailable');
             // Return a user-friendly message — do not expose raw API internals to the client.
             const friendly = err.message?.includes('status 0')
                 ? 'Number not found on this network. Check the number and provider.'
@@ -80,24 +51,16 @@ class MomoNameLookupService {
 
     // ── Helpers ──────────────────────────────────────────────────────────────
 
-    /** Normalise to E.164 (+233XXXXXXXXX) or return null. */
+    /** Normalise to local format (0XXXXXXXXX) or return null. */
     _normalize(input) {
-        // Return 0-prefixed local format (0XXXXXXXXX) — this matches what
-        // moolreCollectionService._sanitizeMsisdn expects, since that helper
-        // strips non-digits and then checks for '0' or '233' prefix.
-        // Previously returned E.164 (+233...) which caused _sanitizeMsisdn to
-        // strip the '+' and produce a 12-digit '2330XXXXXXXX' string that matched
-        // no branch, falling through as-is and confusing the Moolre API.
-        if (!input) return null;
-        const digits = String(input).replace(/\D/g, '');
-        if (digits.startsWith('233') && digits.length === 12) return '0' + digits.slice(3);
-        if (digits.startsWith('0')   && digits.length === 10) return digits;
-        return null;
+        if (typeof input !== 'string') return null;
+        const digits = input.replace(/[\s()+-]/g, '').replace(/^233(?=\d{9}$)/, '0');
+        return /^0[235]\d{8}$/.test(digits) ? digits : null;
     }
 
     /** Map any accepted provider variant to MoolreCollectionService's canonical key. */
     _canonicalNetwork(provider) {
-        if (!provider) return null;
+        if (typeof provider !== 'string') return null;
         const map = {
             MTN:       'MTN',
             TELECEL:   'TELECEL',     // Telecel Ghana (formerly Vodafone) → channel 6

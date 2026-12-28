@@ -50,6 +50,8 @@ The app's switch is not part of this step, and `work-handoffs.ps1` does not run 
 
 The real product, till and Business OS routes, token check, rights check and services run against the current schema in an in-memory database, with the stock reservation triggers and the cedi money checks applied from their SQL files. Along the way the steps check that a retried sale is one sale, that too little cash or too little stock records nothing, that an out-of-date count or correction is refused, and that a cashier and another shop's owner cannot change this shop's stock.
 
+The mobile till reads its shelf from GET /api/business-os/pos/products. The round trip compares its available quantity with the barcode lookup after a sale, at sell-out and after restocking.
+
 The cashier holds the default rights of the role; the stock keeper is also given the stock rights. The tests use each client's own service code, not its screens. The portal's sale posts the same fields as its till page, because the sender is inside the page.
 
 The fixture replaces sign-in: it signs a short-lived local token for the test user named in `x-lab-user`. It opens the cash till switch and adds one tax of 2.5 percent directly in the database. It serves only the routes in this round trip, without the server's rate limits, refuses connections outside this machine and refuses to load installers.
@@ -65,4 +67,4 @@ With the socket adapter below available through NODE_PATH, run from the backend 
 powershell.exe -NoProfile -File test-support/work-handoffs.ps1 -Portal ../release-businessPortal -App ../release-frontend -Rounds 2
 ~~~
 
-Use `-Cases shop` for Shop alone. The other cases are stay and mobility. The optional `-Trace` switch requires the local Jaeger setup in tools/trace-summary. The labs use test identities. Never share their ports with another test run.
+Use `-Cases shop` for Shop alone. The default run covers floor, shop, stay and mobility. Run `-Cases menu` separately to check the public menu after a dish sells out and returns. The optional `-Trace` switch requires the local Jaeger setup in tools/trace-summary. The labs use test identities. Never share their ports with another test run.

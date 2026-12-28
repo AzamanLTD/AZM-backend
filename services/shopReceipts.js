@@ -100,7 +100,7 @@ async function latestQuote(tx, orderId) {
 
 async function payment(tx, actor, orderId, op, input = {}, file) {
     const [order] = await tx.$queryRaw`SELECT "businessProfileId" AS business,"customerId" AS buyer,
-        "orderRef",title,"amountGhs"::text AS amount,status::text AS status,"productId" FROM "BusinessOrder"
+        "orderRef",title,"amountGhs"::text AS amount,status::text AS status,"productId","shopAcceptedAt" FROM "BusinessOrder"
         WHERE id=${orderId} AND currency='GHS' AND "paymentMode"='DIRECT' AND "escrowId" IS NULL
         AND "customerId" IS NOT NULL AND "amountGhs">0 FOR UPDATE`;
     requireThat(order,404);
@@ -122,6 +122,8 @@ async function payment(tx, actor, orderId, op, input = {}, file) {
         const deciding = op==='decision';
         requireThat(actor===(deciding ? buyer : owner));
         requireThat(open && !row,409);
+        // A customer may already be paying the accepted amount.
+        if (op==='quote') requireThat(!order.shopAcceptedAt,409);
         if (deciding) {
             requireThat(quote?.status==='SENT' && quote.version===input.version,409);
             requireThat(['ACCEPTED','DECLINED'].includes(input.decision),400);

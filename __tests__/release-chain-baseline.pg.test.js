@@ -6,18 +6,16 @@
  * dependency on a table an installer forgot to create, and with this branch's
  * constraints and triggers present exactly once afterwards.
  *
- * WHAT THE BASELINE IS: the base schema at the release commit, provisioned by a
- * single `prisma db push` (the historical production path; `db push` creates NO
- * CHECK constraints, which is why the overlays exist). The chain is additive on
- * top of that schema and is NOT a from-scratch bootstrapper — see
- * docs/release-baseline.md, which records the measured failure on an empty
- * database.
+ * The baseline includes the owner-managed payment invariants that the
+ * additive release chain verifies but cannot install from a Prisma schema.
+ * docs/release-baseline.md explains the separate owner migration.
  *
  * This is deliberately slower than a unit test: it runs the actual release
  * command. An installer that only works when the objects already exist is not an
  * installer, and only running the chain twice shows that.
  */
-const { execFileSync } = require('child_process');
+const { execSync } = require('child_process');
+const { pushTestSchema } = require('./helpers/disposableDatabase');
 const path = require('path');
 
 const BASE = process.env.TEST_DATABASE_URL;
@@ -55,7 +53,7 @@ run('the release chain on a clean disposable database at the documented baseline
         // the first installer (RELEASE_REFUSED_TARGET_POLICY_MISSING) — which is
         // the guard working, not a defect. The target is still a local host, and
         // the production identity would be refused here regardless.
-        const out = execFileSync('npm', ['run', 'release'], {
+        const out = execSync('npm run release', {
             cwd: ROOT,
             env: { ...process.env, DATABASE_URL: urlFor(DB), AZM_RELEASE_TARGET_POLICY: 'disposable-postgres' },
             stdio: 'pipe',
@@ -70,15 +68,9 @@ run('the release chain on a clean disposable database at the documented baseline
         await adminPg.$executeRawUnsafe(`CREATE DATABASE ${el(DB)}`);
         db = new PrismaClient({ datasources: { db: { url: urlFor(DB) } } });
 
-        // Baseline provisioning: the base schema, and nothing else.
-        execFileSync('npx', ['prisma', 'db', 'push', '--accept-data-loss', '--skip-generate'], {
-            cwd: ROOT,
-            env: { ...process.env, DATABASE_URL: urlFor(DB) },
-            stdio: 'pipe',
-            maxBuffer: 64 * 1024 * 1024,
-        });
+        await pushTestSchema(urlFor(DB));
 
-        // The gap the overlays exist to close: db push creates NO CHECK constraints.
+        // The fixture must leave the currency checks for the chain itself.
         const before = await db.$queryRawUnsafe(
             `SELECT count(*)::int AS n FROM pg_constraint WHERE conname LIKE 'ck_businessorder_%'`);
         expect(before[0].n).toBe(0);
@@ -114,6 +106,7 @@ run('the release chain on a clean disposable database at the documented baseline
             'ck_businessorder_amount_present',
             'ck_businessorder_currency_allowed',
             'ck_businessorder_currency_shape',
+            'shop_acceptance_state',
         ]);
     });
 

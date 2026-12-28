@@ -1,39 +1,24 @@
-const logger = require('../src/config/logger');
+'use strict';
+
 const multer = require('multer');
-const path = require('path');
-const fs = require('fs');
+const path = require('node:path');
 
-// Ensure the folder exists so the server doesn't crash
-const uploadDir = 'uploads/proofs';
-if (!fs.existsSync(uploadDir)) {
-    fs.mkdirSync(uploadDir, { recursive: true });
-}
+// A rejected trade must leave no original in the public uploads directory.
+// Flutter's multipart client can use octet-stream. Decode the actual bytes
+// after membership and order checks, before storing anything.
+const formats = new Map([
+    ['.jpg', 'image/jpeg'], ['.jpeg', 'image/jpeg'],
+    ['.png', 'image/png'], ['.webp', 'image/webp'],
+]);
 
-const storage = multer.diskStorage({
-    destination: (req, file, cb) => {
-        cb(null, uploadDir);
-    },
-    filename: (req, file, cb) => {
-        // Name format: proof-tradeID-timestamp.jpg
-        const tradeId = req.body.tradeId || 'unknown';
-        cb(null, `proof-${tradeId}-${Date.now()}${path.extname(file.originalname)}`);
-    }
-});
-
-const upload = multer({ 
-    storage: storage,
-    limits: { fileSize: 5 * 1024 * 1024 }, // 5MB limit
-    fileFilter: (req, file, cb) => {
-        // THE FIX: Check both the mimetype AND the file extension
-        const allowedExtensions = ['.png', '.jpg', '.jpeg', '.webp'];
-        const ext = path.extname(file.originalname).toLowerCase();
-        
-        if (file.mimetype.startsWith('image/') || allowedExtensions.includes(ext)) {
-            cb(null, true); // It's a valid image, let it in!
-        } else {
-            cb(new Error(`Only images are allowed! File was rejected.`), false);
+module.exports = multer({
+    storage: multer.memoryStorage(),
+    limits: { files: 1, fields: 1, fieldSize: 32, fileSize: 5 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+        const type = formats.get(path.extname(file.originalname).toLowerCase());
+        if (!type || (file.mimetype !== type && file.mimetype !== 'application/octet-stream')) {
+            return cb(new Error('Choose a JPEG, PNG or WebP image.'));
         }
-    }
+        cb(null, true);
+    },
 });
-
-module.exports = upload;

@@ -866,33 +866,37 @@ exports.getTradeDetails = async (req, res) => {
 //      - SYSTEM_URGENCY   : content = professional notice for both parties
 //    Trade transitions to PAID. Notifies vendor (in-app + offline push).
 // =============================================================================
+function checkPayingBuyer(trade, userId) {
+    if (!trade || trade.userId !== userId) {
+        throw Object.assign(new Error('Trade not found.'), { tradeStatus: 404 });
+    }
+    if (!['PENDING_PAYMENT', 'PENDING'].includes(trade.status)) {
+        throw Object.assign(new Error('This trade no longer accepts payment proof.'), { tradeStatus: 409 });
+    }
+}
+
 exports.markAsPaid = async (req, res) => {
-    const prisma        = req.app.get('prisma');
-    const io            = req.app.get('socketio');
-    const pushIfOffline = req.app.get('pushIfOffline');
+    const prisma = req.app.get('prisma');
+    const io = req.app.get('socketio');
+    const raw = req.body?.tradeId;
+    if (typeof raw !== 'string' || !/^[1-9][0-9]{0,9}$/.test(raw) || Number(raw) > 2147483647) {
+        return res.status(400).json({ success: false, message: 'Invalid trade id.' });
+    }
+    if (!req.file?.buffer?.length) return res.status(400).json({ success: false, message: 'No image file received.' });
 
+    const tradeIdInt = Number(raw);
+    const storage = require('../services/cloudinaryService');
+    let stored;
+    let committed = false;
     try {
-        const { tradeId } = req.body;
-        if (!req.file) return res.status(400).json({ success: false, message: 'No image file received.' });
-
-        const tradeIdInt = parseInt(tradeId, 10);
-        if (isNaN(tradeIdInt)) return res.status(400).json({ success: false, message: 'Invalid trade id.' });
-
-        // Upload proof to Cloudinary (falls back to local path if not configured)
-        const { uploadToCloudinary } = require('../services/cloudinaryService');
-        const { url: proofUrl } = await uploadToCloudinary(req.file, 'proofs');
-
+        checkPayingBuyer(await prisma.trade.findUnique({
+            where: { id: tradeIdInt }, select: { userId: true, status: true },
+        }), req.user.id);
+        stored = await storage.uploadTradeProof(req.file.buffer);
+        const proofUrl = stored.url;
         const result = await prisma.$transaction(async (tx) => {
             const trade = await tx.trade.findUnique({ where: { id: tradeIdInt } });
-            if (!trade) throw new Error('Trade not found.');
-
-            // Authorization: only the buyer (the party paying fiat) can mark as paid.
-            if (trade.userId !== req.user.id) {
-                throw new Error('Only the buyer of this trade can mark it as paid.');
-            }
-            if (!['PENDING_PAYMENT', 'PENDING'].includes(trade.status)) {
-                throw new Error(`Cannot mark as paid: trade status is ${trade.status}.`);
-            }
+            checkPayingBuyer(trade, req.user.id);
 
             // Phase H8 BUGFIX (2026-05-27): atomic conditional status flip.
             // Two concurrent markAsPaid calls (network retry, double-tap)
@@ -903,11 +907,11 @@ exports.markAsPaid = async (req, res) => {
             // The conditional updateMany rejects the duplicate cleanly so
             // we never write the second pair of messages.
             const claimed = await tx.trade.updateMany({
-                where: { id: tradeIdInt, status: { in: ['PENDING_PAYMENT', 'PENDING'] } },
+                where: { id: tradeIdInt, userId: req.user.id, status: { in: ['PENDING_PAYMENT', 'PENDING'] } },
                 data:  { status: 'PAID', proofUrl, paidAt: new Date() }
             });
             if (claimed.count === 0) {
-                throw new Error(`Cannot mark as paid: trade status changed concurrently.`);
+                throw Object.assign(new Error('The trade changed. Refresh before trying again.'), { tradeStatus: 409 });
             }
             // Re-read the canonical row for the response (updateMany only
             // returns a count).
@@ -942,6 +946,7 @@ exports.markAsPaid = async (req, res) => {
             return { updatedTrade, proofMessage, systemMessage };
         });
 
+        committed = true;
         // Side-effects (post-commit)
         const room = `trade_${tradeIdInt}`;
         io.to(room).emit('new_message', {
@@ -991,11 +996,20 @@ exports.markAsPaid = async (req, res) => {
         return res.status(200).json({ success: true, trade: result.updatedTrade });
     } catch (error) {
         if (require('../services/uploadCleaner').answerRefused(res, error)) return undefined;
+        if (stored && !committed) {
+            try {
+                // If the commit response was lost, the saved trade still owns the image.
+                const current = await prisma.trade.findUnique({ where: { id: tradeIdInt }, select: { proofUrl: true } });
+                if (current?.proofUrl !== stored.url) {
+                    await storage.removeFromStore({ publicId: stored.publicId, resourceType: 'image' });
+                }
+            } catch (cleanupError) {
+                logger.error({ err: cleanupError, tradeId: tradeIdInt }, 'Trade proof cleanup could not be verified');
+            }
+        }
+        if (error.tradeStatus) return res.status(error.tradeStatus).json({ success: false, message: error.message });
         logger.error({ err: error }, 'markAsPaid error');
-        const status = error.message.includes('not found') ? 404
-            : error.message.includes('Only') || error.message.includes('Cannot') ? 403
-            : 400;
-        return res.status(status).json({ success: false, message: error.message });
+        return res.status(503).json({ success: false, message: 'Check the trade status before trying again.' });
     }
 };
 

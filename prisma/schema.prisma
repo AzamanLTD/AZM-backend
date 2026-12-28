@@ -2396,7 +2396,6 @@ model OperationalExpense {
 // =============================================================================
 
 model Friendship {
-  externalPayments ExternalPayment[]
   id          String           @id @default(uuid())
   requesterId Int
   addresseeId Int
@@ -4252,6 +4251,9 @@ model BusinessOrder {
   // codes set pickupLockedAt; the customer's new code (version + 1) unlocks.
   // Installed by infra/lib/shopFulfilmentDdl.js.
   fulfilment             String?   @db.VarChar(10)
+  /// New direct Shop orders must be accepted before the customer can pay.
+  awaitingShop           Boolean @default(false)
+  shopAcceptedAt         DateTime? @db.Timestamptz(3)
   shopStage              String?   @db.VarChar(24)
   shopStageAt            DateTime?
   deliveryAddress        Json?
@@ -10268,7 +10270,8 @@ model ExternalPayment {
   id           String                 @id
   sequence     BigInt                 @unique @default(autoincrement())
   friendshipId String
-  friendship   Friendship             @relation(fields: [friendshipId], references: [id], onDelete: Cascade)
+  requesterId  Int
+  addresseeId  Int
   creatorId    Int
   requestId    String
   version      Int
@@ -10279,6 +10282,8 @@ model ExternalPayment {
 
   @@unique([creatorId, requestId])
   @@index([friendshipId, sequence])
+  @@index([requesterId, sequence])
+  @@index([addresseeId, sequence])
 }
 
 model ExternalPaymentEvent {

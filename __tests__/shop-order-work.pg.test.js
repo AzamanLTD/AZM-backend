@@ -50,6 +50,7 @@ run('working on an order (PostgreSQL)', () => {
             branch: { id: osu.id, label: 'Branch 1', address: 'Accra' }, branchNeeded: false, canStepBack: false,
             items: [{ quantity: 2, imageUrl: 'https://pics.test/tee.jpg', options: [{ name: 'Size', value: 'M' }, { name: 'Extras', value: 'Bag, Card' }] }],
         });
+        await world.accept(shop.owner, order);
         const now = await world.payment(ama, order);
         await world.call(ama, 'post', `/external-payments/bills/ORDER/${order.id}/proof/details`, { version: now.version, revision: now.details.revision, amount: '90.00', transactionId: '40012345678', readBy: 'TYPED' });
         expect((await see(order)).paymentState).toBe('PROOF_TO_CHECK');
@@ -60,8 +61,19 @@ run('working on an order (PostgreSQL)', () => {
         expect((await world.call(other.owner, 'get', `/business-os/shop/orders/${order.id}`)).status).toBe(404);
     });
 
+    test('accepting a new order opens payment and cannot be undone', async () => {
+        const order = await buy([[await world.product(shop.biz), 1]], { locationId: osu.id });
+        expect(await world.payment(ama, order)).toMatchObject({ details: null, blocked: { code: 'WAITING_FOR_SHOP' } });
+        await world.accept(shop.owner, order);
+        expect((await world.payment(ama, order)).details.revision).toBeTruthy();
+        expect((await back(order, 'ACCEPTED')).body.code).toBe('PAYMENT_OPEN');
+        expect(await see(order)).toMatchObject({ stage: 'ACCEPTED', canStepBack: false });
+    });
+
     test('every step says when and by whom; a wrong one is taken back, one at a time, until hand-over', async () => {
         const order = await buy([[await world.product(shop.biz), 1]], { locationId: osu.id });
+        // Older orders already had payment details before the shop started packing.
+        await db.businessOrder.update({ where: { id: order.id }, data: { awaitingShop: false } });
         expect((await back(order, 'READY')).body.code).toBe('NOTHING_TO_TAKE_BACK');
         await stage(order, 'ACCEPTED');
         await stage(order, 'READY');
@@ -130,6 +142,7 @@ run('working on an order (PostgreSQL)', () => {
             await world.settle();
             expect(toAma('Collect at Branch 2')).toHaveLength(1);
             // The payment goes to the people of that branch.
+            await world.accept(shop.owner, order);
             await world.pay(ama, shop.owner, order, '45.00');
             expect((await db.outsidePayment.findFirst({ where: { billId: order.id } })).outlet).toBe(tema.id);
         });

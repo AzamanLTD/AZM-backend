@@ -88,6 +88,10 @@ run('holding an item (PostgreSQL)', () => {
     };
     const at = (order) => `/external-payments/bills/ORDER/${order.id}`;
     const see = async (user, order) => (await call(user, 'get', at(order))).body.payment;
+    const accept = async order => {
+        const branch = await db.businessLocation.findFirst({ where: { businessProfileId: biz.id } });
+        await call(owner, 'post', `/external-payments/shop/orders/${order.id}/accept`).send({ outlet: branch.id, amount: '45.00' }).expect(200);
+    };
     const prove = async (user, order, more = {}) => {
         const now = await see(user, order);
         return call(user, 'post', `${at(order)}/proof/details`).send({
@@ -111,6 +115,9 @@ run('holding an item (PostgreSQL)', () => {
         const seconds = (new Date((await state(order)).heldUntil) - Date.now()) / 1000;
         expect(seconds).toBeGreaterThan(280);
         expect(seconds).toBeLessThanOrEqual(300);
+        expect(await see(ama, order)).toMatchObject({ details: null, hold: null, blocked: { code: 'WAITING_FOR_SHOP' } });
+        expect((await prove(ama, order, { revision: 'old' })).status).toBe(409);
+        await accept(order);
         expect((await see(ama, order)).hold).toMatchObject({ state: 'HELD' });
         expect(await buy(kofi)).toMatchObject({ status: 409, code: 'INSUFFICIENT_STOCK' });
 
@@ -120,6 +127,7 @@ run('holding an item (PostgreSQL)', () => {
         await settings.setWindow(db, { key: 'shop.itemHoldMinutes', minutes: 10 });
         const scarf = await product('Scarf', 1);
         const second = await buy(ama, [[scarf, 1]], 'order');
+        expect(second.order.awaitingShop).toBe(true);
         expect((new Date((await state(second.order)).heldUntil) - Date.now()) / 1000).toBeGreaterThan(580);
         // Nothing counted, nothing held.
         const beads = await product('Beads', null);
@@ -128,6 +136,7 @@ run('holding an item (PostgreSQL)', () => {
 
     test('at 4:59 nobody can take it; at 5:01 the next buyer does, and the first is told at once', async () => {
         const { order } = await buy(ama);
+        await accept(order);
         // To the second, by the database's own clock; the buying itself with room for a slow machine.
         const { takeableUnits } = require('../services/itemHold');
         await aged(order, 4 * MIN + 59 * 1000);
@@ -171,6 +180,7 @@ run('holding an item (PostgreSQL)', () => {
 
     test('proof stops the clock, also when it arrives together with the next buyer', async () => {
         const { order } = await buy(ama);
+        await accept(order);
         await aged(order, 6 * MIN);
         await prove(ama, order);
         expect((await see(ama, order)).hold).toEqual({ until: null, state: 'KEPT' });
@@ -181,6 +191,7 @@ run('holding an item (PostgreSQL)', () => {
         for (let i = 0; i < 5; i += 1) {
             const item = await product(`Race${i}`, 1);
             const { order: mine } = await buy(ama, [[item, 1]]);
+            await accept(mine);
             await aged(mine, 6 * MIN);
             const { revision } = (await see(ama, mine)).details;
             const [proof, taken] = await Promise.all([prove(ama, mine, { version: 0, revision, transactionId: `RACE.${i}` }), buy(kofi, [[item, 1]])]);
@@ -222,6 +233,7 @@ run('holding an item (PostgreSQL)', () => {
         expect(await listed()).toMatchObject({ soldOut: true, stockState: 'SOLD_OUT' });
         await aged(order, 6 * MIN);
         expect(await listed()).toMatchObject({ soldOut: false, stockState: 'LOW', stockLeft: 1 });
+        await accept(order);
         await prove(ama, order);
         expect(await listed()).toMatchObject({ soldOut: true });
     });
@@ -239,6 +251,7 @@ run('holding an item (PostgreSQL)', () => {
 
     const lost = async () => {
         const { order } = await buy(ama);
+        await accept(order);
         await aged(order, 6 * MIN);
         const next = await buy(kofi);
         return { order, next: next.order };
@@ -280,7 +293,7 @@ run('holding an item (PostgreSQL)', () => {
         expect(await see(ama, order)).toMatchObject({ state: 'REFUNDED', refund: { state: 'RECEIVED' }, next: [], askAzaman: null });
         expect(await queued(Date.now())).toBeUndefined();
         const { history } = (await call(owner, 'get', `${at(order)}/history`)).body;
-        expect(history.map((h) => h.action)).toEqual(['TAKEN_OVER', 'ISSUED', 'LATE_PROOF_SENT', 'REFUND_OWED', 'REFUND_SENT', 'REFUND_RECEIVED']);
+        expect(history.map((h) => h.action)).toEqual(['ACCEPTED', 'TAKEN_OVER', 'ISSUED', 'LATE_PROOF_SENT', 'REFUND_OWED', 'REFUND_SENT', 'REFUND_RECEIVED']);
     });
 
     test('the shop has another one: the order comes back, paid, with its item counted again', async () => {

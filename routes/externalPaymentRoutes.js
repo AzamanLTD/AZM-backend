@@ -1,6 +1,8 @@
 'use strict';
 
 const router = require('express').Router();
+const { requireDeletionReauth } = require('../middleware/requireDeletionReauth');
+const { currentPasswordLimiter } = require('../middleware/rateLimitMiddleware');
 const uploadReceipt = require('../middleware/receiptImage');
 const { z } = require('zod');
 const logger = require('../src/config/logger');
@@ -135,13 +137,46 @@ function handle(fn) {
 router.use('/bills', require('./outsidePaymentRoutes'));
 
 router.get('/method', handle(async (db, user) => ({ method: (await store.methodFor(db, user))?.method ?? null })));
-router.delete('/method', handle(async (db, user) => {
-    await store.removeMethod(db, user);
+// A receiving destination changes where other people send money. Require
+// the account credential even when the phone has recently unlocked.
+const confirmDestination = [currentPasswordLimiter, requireDeletionReauth()];
+async function destinationNotice(req, userId, method) {
+    try {
+        const tail = method?.accountNumber.replace(/[^0-9]/g, '').slice(-4);
+        await req.app.get('notificationService')?.sendNotification({
+            userId, category: 'SECURITY_ACCOUNT', title: 'Receiving details',
+            body: method
+                ? `Your receiving account changed${tail && tail.length === 4 ? ' to one ending in ' + tail : ''}.`
+                : 'Your receiving details were removed.',
+            actionPayload: { route: '/payment-requests' },
+        });
+    } catch {
+        logger.warn('Receiving details notification unavailable');
+    }
+}
+router.delete('/method', ...confirmDestination, handle(async (db, user, req) => {
+    const removed = await store.removeMethod(db, user);
+    if (removed) await destinationNotice(req, user, null);
     return { method: null };
 }));
-router.put('/method', handle(async (db, user, req) => ({
-    method: await store.saveMethod(db, user, method.parse(req.body)),
-})));
+router.put('/method', ...confirmDestination, handle(async (db, user, req) => {
+    const given = method.parse(req.body);
+    if (given.channel === 'MOMO') {
+        const lookup = req.app.get('momoNameLookupService');
+        if (lookup?.mode !== 'LIVE') return fail(req.res, 503, 'LOOKUP_UNAVAILABLE', 'Mobile money lookup is unavailable.');
+        const found = await lookup.resolveName({ provider: given.provider, phoneNumber: given.accountNumber });
+        if (!found.ok || !found.name?.trim() || !found.msisdn || !found.provider ||
+            found.name.trim() !== given.accountName) {
+            return fail(req.res, 409, 'CHECK_MOMO', 'Check the registered name again before saving.');
+        }
+        given.provider = found.provider;
+        given.accountNumber = found.msisdn;
+        given.accountName = found.name.trim();
+    }
+    const saved = await store.saveMethod(db, user, given);
+    await destinationNotice(req, user, saved);
+    return { method: saved };
+}));
 router.get('/', handle((db, user, req) => {
     const query = list.parse(req.query);
     return store.list(db, user, query.friendshipId ?? null, query.cursor);

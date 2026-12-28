@@ -203,11 +203,7 @@ exports.register = async (req, res) => {
                 availableBalance: 0.0,
                 azamanId,
                 phoneHash,
-                // Optional phone — used by the pre-registration vouch hook
-                // below to auto-link any pending VouchRecord rows that
-                // someone vouched for using this phone number while the
-                // user wasn't yet on the platform. phoneHash stays null until
-                // the number is OTP-verified (Contact_Discovery gate).
+                // Only verification can attach pending invitations to this account.
                 phoneNumber: trimmedPhone,
             }
         });
@@ -215,25 +211,6 @@ exports.register = async (req, res) => {
         // The name is the person's now: drop the hold on it (best effort).
         handleService.releaseHold(prisma, trimmedUsername)
             .catch((err) => logger.warn({ err: err }, '[auth.register] hold release error'));
-
-        // ── Master Sprint (2026-05-27): Pre-registration Vouch Hook ─────
-        // Scan VouchRecord for any rows that targeted this user via phone
-        // number while they were off-platform, then re-key them to the
-        // freshly minted userId. Fire-and-forget so a hook failure can't
-        // block registration.
-        if (newUser.phoneNumber) {
-            setImmediate(() => {
-                const { adminAlertService } = require('../services/adminAlertService');
-                const { SusuService } = require('../services/susuService');
-                SusuService.linkPreRegistrationVouches(prisma, newUser.id, newUser.phoneNumber)
-                    .then((linked) => {
-                        if (linked > 0) {
-                            logger.info(`[auth.register] Linked ${linked} pre-registration vouches for user ${newUser.id}`);
-                        }
-                    })
-                    .catch((err) => logger.error({ err: err }, '[auth.register] Vouch link error'));
-            });
-        }
 
         // Auto-generate tokens on registration so user doesn't need to login separately.
         // Phase K — issues access (15min) + refresh (30day) pair.

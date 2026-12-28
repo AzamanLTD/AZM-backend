@@ -131,6 +131,7 @@ function stageBefore(order) {
 
 /** The steps staff may move this order to next (never HANDED_OVER). */
 function nextStagesFor(order) {
+    if (order.awaitingShop) return ['ACCEPTED'];
     const third = fulfilmentOf(order) === 'DELIVERY' ? 'OUT_FOR_DELIVERY' : 'READY';
     const reached = order.shopStage ? STAGE_RANK[order.shopStage] || 0 : 0;
     return ['ACCEPTED', 'PACKED', third].filter((stage) => STAGE_RANK[stage] > reached);
@@ -180,6 +181,8 @@ const ORDER_SELECT = Object.freeze({
     paymentMode: true,
     pickupCodeVersion: true,
     pickupLockedAt: true,
+    awaitingShop: true,
+    shopAcceptedAt: true,
     shopStage: true,
     shopStageAt: true,
     deliveryAddress: true,
@@ -203,6 +206,7 @@ function staffView(order) {
         orderRef: order.orderRef,
         title: order.title,
         status: order.status,
+        awaitingShop: order.awaitingShop === true,
         payment: paymentOf(order),
         // NOT_PAID, PROOF_TO_CHECK or CONFIRMED (services/shopOrderWork).
         paymentState: work.paymentState(order),
@@ -214,14 +218,14 @@ function staffView(order) {
         steps: stepsFor(order),
         nextStages: workable(order) ? nextStagesFor(order) : [],
         // The step a wrong tap goes back to; canStepBack until it is handed over.
-        canStepBack: workable(order) && Boolean(order.shopStage),
+        canStepBack: workable(order) && Boolean(order.shopStage) && !(order.shopAcceptedAt && order.shopStage === 'ACCEPTED'),
         stageBefore: order.shopStage ? stageBefore(order) : null,
         history: work.historyOf(order),
         cancelled: work.cancelledOf(order),
         branch: work.branchOf(order),
         // The shop has several branches and nobody said which.
         branchNeeded: workable(order) && !order.location && order.branchCount > 1,
-        canHandOver: workable(order),
+        canHandOver: workable(order) && !order.awaitingShop,
         // Five wrong codes: the customer must ask for a new code first.
         pickupLocked: Boolean(order.pickupLockedAt),
         deliveryAddress: order.deliveryAddress || null,
@@ -270,7 +274,7 @@ function customerView(order) {
         lineTotalGhs: cedis ? cediText(i.lineTotalGhs) : null,
     }));
     const handedOver = order.shopStage === 'HANDED_OVER';
-    const open = !handedOver && ['PAID', 'AWAITING_PAYMENT'].includes(order.status);
+    const open = !order.awaitingShop && !handedOver && ['PAID', 'AWAITING_PAYMENT'].includes(order.status);
     const version = order.pickupCodeVersion || 0;
     return {
         ...view,
@@ -661,6 +665,13 @@ async function claimStage(prisma, order, { to, step, actorId, onMoved }) {
             data: { shopStage: to, shopStageAt: to ? now : null },
         });
         if (claimed.count === 0) fail(409, 'ORDER_CHANGED', 'This order just changed. Refresh and try again.');
+        if (order.awaitingShop && step !== 'TAKEN_BACK') {
+            // The row lock above also serializes the older price-offer flow.
+            const [offer] = await tx.$queryRaw`SELECT version FROM "ShopOrderQuote"
+                WHERE "orderId"=${order.id} AND decision IS NULL AND "expiresAt">clock_timestamp() LIMIT 1`;
+            if (offer) fail(409, 'PRICE_OFFERED', 'Wait for the customer to answer the price offer.');
+            await require('./itemHold').acceptRequest(tx, order.id, order.businessProfileId);
+        }
         await tx.shopOrderStep.create({ data: { orderId: order.id, step, backTo: step === 'TAKEN_BACK' ? to : null, byId: actorId, createdAt: now } });
         if (step === 'TAKEN_BACK') {
             const back = await tickets.takeBack(tx, order.id, to);
@@ -688,6 +699,9 @@ async function stepBack(prisma, { businessProfileId, orderId, from, actorId = nu
     const order = await loadOwnOrder(prisma, businessProfileId, orderId);
     assertWorkable(order);
     if (!order.shopStage) fail(409, 'NOTHING_TO_TAKE_BACK', 'Nothing was done on this order yet.');
+    if (order.shopAcceptedAt && order.shopStage === 'ACCEPTED') {
+        fail(409, 'PAYMENT_OPEN', 'The customer can already pay. Cancel the order instead.');
+    }
     if (from !== order.shopStage) fail(409, 'ORDER_CHANGED', 'This order just changed. Refresh and try again.');
     return staffView(await claimStage(prisma, order, { to: stageBefore(order), step: 'TAKEN_BACK', actorId, onMoved }));
 }
@@ -762,6 +776,7 @@ async function handOver(prisma, { businessProfileId, orderId, code, collected, a
     if (input.orderId && orderId && input.orderId !== orderId) fail(409, 'PICKUP_CODE_WRONG_ORDER', 'That code is for a different order.');
     const order = await loadOwnOrder(prisma, businessProfileId, id);
     assertWorkable(order);
+    if (order.awaitingShop) fail(409, 'WAITING_FOR_SHOP', 'Accept this order before handover.');
     if (order.pickupLockedAt) pickupLocked();
     if (!codeMatches(order, input.code)) await wrongCode(prisma, order, { businessProfileId, actorId });
 

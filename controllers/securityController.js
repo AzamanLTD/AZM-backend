@@ -9,7 +9,7 @@ const {
 const QRCode = require('qrcode');
 const { firstBackupCodes } = require('./backupCodesController');
 const { hashPhone, normalizeE164 } = require('../services/identity/phoneHash');
-const { currentHandle } = require('../services/sessionHandle');
+const { currentHandle, closeConnections } = require('../services/sessionHandle');
 const { doorToKeep } = require('../services/signIn/door');
 const pushTokens = require('../services/pushTokens');
 const { claimVerifiedPhone } = require('../services/identity/phoneOwnership');
@@ -331,6 +331,8 @@ exports.changePassword = async (req, res) => {
             }),
         ]);
 
+        const here = currentHandle(req);
+        await closeConnections(req.app, userId, sid => !here || sid !== here, logger);
         // Sign the access token AFTER the transaction commits — the JWT
         // is stateless so no rollback concern, but we want it to carry
         // the post-commit tokenVersion. signAccessToken throws if the
@@ -339,7 +341,7 @@ exports.changePassword = async (req, res) => {
         const accessToken = signAccessToken(updatedUser, { refreshTokenId: newRefreshTokenId, door: req.user.door });
         const refreshToken = newRefreshTokenId;
         // This phone goes on with its new session; any other gets no more notices.
-        await pushTokens.moveSession(prisma, userId, currentHandle(req), newRefreshTokenId);
+        await pushTokens.moveSession(prisma, userId, here, newRefreshTokenId);
         await pushTokens.dropEndedPhone(prisma, userId);
 
         // Best-effort audit trail entry. Wrapped in try/catch so a logging
@@ -549,9 +551,15 @@ exports.sendPhoneOtp = async (req, res) => {
             });
         }
 
+        // A logging failure must never cause the member to request a duplicate SMS.
+        require('../services/smsDelivery').recordAccepted(prisma, result)
+            .catch(() => logger.warn('[sendPhoneOtp] Could not record dispatch'));
         return res.status(200).json({
             success: true,
-            message: 'OTP sent successfully. Check your phone.',
+            message: 'Code requested. Check your phone.',
+            // Only expose a suffix of our random dispatch ID for support.
+            ...(result.provider === 'moolre' && !result.mocked && /^[a-f0-9-]{36}$/i.test(result.messageId)
+                ? { supportRef: result.messageId.slice(-12) } : {}),
             expiresAt: result.expiresAt,
             // Only a genuine non-production mock surfaces the code, and the
             // client is told the message was mocked rather than delivered.

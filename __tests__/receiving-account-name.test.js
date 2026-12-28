@@ -106,3 +106,35 @@ describe('the lookup', () => {
         await expect(answering(200, { data: [] }).lookup.banks()).rejects.toMatchObject({ reason: 'NO_BANKS' });
     });
 });
+
+test('personal name checks work independently of collection and respect the lookup switch', async () => {
+    const { MomoNameLookupService } = require('../services/momoNameLookupService');
+    const lookup = { isOn: () => true, nameOn: jest.fn().mockResolvedValue('AMA MENSAH'), baseUrl: 'https://api.moolre.com' };
+    const service = new MomoNameLookupService(lookup);
+    const input = { provider: 'AT', phoneNumber: '+233244123456' };
+    expect(await service.resolveName(input)).toEqual({ ok: true, name: 'AMA MENSAH', provider: 'AIRTELTIGO', msisdn: '0244123456' });
+    expect(lookup.nameOn).toHaveBeenCalledWith({ channel: 'AIRTELTIGO', receiver: '0244123456' });
+    lookup.isOn = () => false;
+    expect((await service.resolveName(input)).ok).toBe(false);
+    expect(lookup.nameOn).toHaveBeenCalledTimes(1);
+});
+
+describe('saved MoMo lookup HTTP errors', () => {
+    const { lookup } = require('../controllers/savedMomoController');
+    const check = async (body) => {
+        const service = { mode: 'OFF', resolveName: jest.fn() };
+        const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+        await lookup({ body, app: { get: () => service } }, res);
+        expect(service.resolveName).not.toHaveBeenCalled();
+        expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: false }));
+        return res.status.mock.calls[0][0];
+    };
+
+    test('missing lookup details are a client error', async () => {
+        expect(await check({})).toBe(400);
+    });
+
+    test('an unavailable provider never returns a made-up account name', async () => {
+        expect(await check({ provider: 'MTN', phoneNumber: '0240000000' })).toBe(503);
+    });
+});

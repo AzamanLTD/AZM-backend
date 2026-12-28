@@ -333,7 +333,7 @@ async function resolveEffectiveAdminRole(db, userId) {
   if (user.banStatus && user.banStatus !== 'ACTIVE') return null;
 
   const storedRole = String(user.role || '').trim().toUpperCase();
-  let assignedRole = assignment
+  const assignedRole = assignment
     ? String(assignment.role || '').trim().toUpperCase()
     : null;
 
@@ -362,13 +362,12 @@ async function resolveEffectiveAdminRole(db, userId) {
       },
       '[adminRbac] ignoring AdminRoleAssignment that predates the account (recycled id / orphan row)'
     );
-    assignedRole = null;
+    return storedRole === 'ADMIN' ? 'ADMIN' : null;
   }
 
-  if (assignedRole && SPECIALIZED_ADMIN_ROLES.has(assignedRole)) {
-    return storedRole === 'ADMIN' ? assignedRole : null;
-  }
-  return storedRole === 'ADMIN' ? 'ADMIN' : null;
+  if (storedRole !== 'ADMIN') return null;
+  if (!assignment) return 'ADMIN';
+  return SPECIALIZED_ADMIN_ROLES.has(assignedRole) ? assignedRole : null;
 }
 
 // ── Deterministic conflict mapping ─────────────────────────────────────────

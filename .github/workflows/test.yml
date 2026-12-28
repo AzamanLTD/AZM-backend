@@ -323,6 +323,9 @@ jobs:
         # Account deletion: the AccountDeletionRequest and AccountDeletionSetting tables.
         # Mirrors the release chain, after the overlays above.
         run: node infra/install-account-deletion-overlay.js
+      - name: Apply payment checks and trigger missing from Prisma db push
+        run: node test-support/ciPaymentGuards.js
+
       # The app migrations no other installer applies. After db push the tables
       # are already there, so every one is skipped.
       - name: Install app schema overlay

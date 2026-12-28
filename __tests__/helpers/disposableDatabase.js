@@ -61,6 +61,18 @@ function urlForDb(name) {
     return u.toString();
 }
 
+async function pushTestSchema(url) {
+    const target = new URL(url);
+    if (process.env.NODE_ENV !== 'test' || !/^\/azm_[a-z0-9_]+$/.test(target.pathname)) {
+        throw new Error('Expected a disposable Azaman test database');
+    }
+    execFileSync(process.execPath, [require.resolve('prisma/build/index.js'), 'db', 'push', '--skip-generate'], {
+        env: { ...process.env, DATABASE_URL: url },
+        stdio: 'pipe',
+    });
+    await require('../../test-support/ciPaymentGuards').applyPaymentGuards(target);
+}
+
 async function createDisposableDatabase(tag) {
     const parent = baseUrl();
     if (!parent) throw new Error('TEST_DATABASE_URL is required for a disposable database');
@@ -77,10 +89,7 @@ async function createDisposableDatabase(tag) {
     // not leave an orphaned database behind, because the failure is exactly when
     // nobody is looking for debris.
     try {
-        execFileSync('npx', ['prisma', 'db', 'push', '--skip-generate', '--accept-data-loss'], {
-            env: { ...process.env, DATABASE_URL: url },
-            stdio: 'ignore',
-        });
+        await pushTestSchema(url);
 
         // The release chain's overlay installers create tables that are NOT in
         // schema.prisma (they are migration-managed), so a pushed database is not
@@ -118,4 +127,4 @@ async function createDisposableDatabase(tag) {
     };
 }
 
-module.exports = { createDisposableDatabase, urlForDb, dropDatabase, disposableName, pendingDrops };
+module.exports = { pushTestSchema, createDisposableDatabase, urlForDb, dropDatabase, disposableName, pendingDrops };

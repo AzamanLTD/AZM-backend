@@ -27,15 +27,6 @@ run('payments to check (PostgreSQL)', () => {
         db = new PrismaClient();
         refunds = require('../services/outsidePayments/refunds');
         record = require('../services/outsidePayments/record');
-        app = express();
-        app.use(express.json());
-        app.set('prisma', db);
-        app.set('logger', { info() {}, warn() {}, error() {} });
-        app.set('notificationService', { sendNotification: async (n) => { notices.push(n); return { id: 'n' }; } });
-        app.use('/api', require('../middleware/phaseOnePayments'));
-        app.use('/api/external-payments', require('../routes/externalPaymentRoutes'));
-        app.use('/api/business-os', require('../routes/businessOSRoutes'));
-        app.use('/api/reservations', require('../routes/reservationRoutes'));
         const on = { sharedBillsEnabled: true, nativeGhsPurchaseEnabled: true };
         await db.globalSettings.upsert({ where: { id: 1 }, update: on, create: { id: 1, ...on } });
     }, 120000);
@@ -47,7 +38,19 @@ run('payments to check (PostgreSQL)', () => {
         if (key === undefined) delete process.env.ENCRYPTION_KEY;
     }, 120000);
     beforeEach(async () => {
-        notices = [];
+        // A notification can finish after its request. Keep each test's deliveries
+        // with the app that received the request, even after the next test starts.
+        const inbox = [];
+        notices = inbox;
+        app = express();
+        app.use(express.json());
+        app.set('prisma', db);
+        app.set('logger', { info() {}, warn() {}, error() {} });
+        app.set('notificationService', { sendNotification: async (n) => { inbox.push(n); return { id: 'n' }; } });
+        app.use('/api', require('../middleware/phaseOnePayments'));
+        app.use('/api/external-payments', require('../routes/externalPaymentRoutes'));
+        app.use('/api/business-os', require('../routes/businessOSRoutes'));
+        app.use('/api/reservations', require('../routes/reservationRoutes'));
         ({ owner, biz } = await seedBusiness(db, { owner: { availableBalance: 0 }, businessName: 'Makola Trading' }));
         [ama, kofi] = [await seedUser(db, { availableBalance: 0 }), await seedUser(db, { availableBalance: 0 })];
         await account();
@@ -336,7 +339,7 @@ run('payments to check (PostgreSQL)', () => {
         await paid('SEAT', theirs, kofi);
         await prove('SEAT', waiting);
         await until(() => notices.length >= 5);
-        notices = [];
+        notices.length = 0;
         const cancel = () => api(owner, 'post', `/business-os/transit/trips/${on.id}/cancel`).send({});
         const done = await cancel();
         expect(done.status).toBe(200);
@@ -369,7 +372,7 @@ run('payments to check (PostgreSQL)', () => {
         const [bill, asked, unpaid] = [await stay(), await stay(), await stay()];
         await paid('STAY', bill);
         await prove('STAY', asked);
-        notices = [];
+        notices.length = 0;
         for (const one of [bill, asked, unpaid]) expect((await api(owner, 'patch', `/reservations/${one.id}/decline`).send({ reason: 'Water damage' })).status).toBe(200);
         expect(await see(ama, 'STAY', bill)).toMatchObject({ state: 'REFUND', refund: { state: 'OWED', amount: '450.00' } });
         const said = notices.filter((x) => x.title === 'Your stay was cancelled').map((x) => x.body);
@@ -472,7 +475,7 @@ run('payments to check (PostgreSQL)', () => {
         expect(await rows()).toEqual([expect.objectContaining({
             type: 'PAYMENT_TO_CHECK', title: 'Payment to check', isRead: false, metadata: expect.objectContaining({ kind: 'STAY', billId: bill.id, reference: bill.reservationRef }),
         })]);
-        notices = [];
+        notices.length = 0;
         await answer('STAY', bill);
         await until(() => notices.length);
         expect(notices[0]).toMatchObject({ userId: ama.id, actionPayload: { side: 'PAYER', kind: 'STAY', billId: bill.id, state: 'PAID' } });

@@ -56,7 +56,7 @@ function setup({ env = {}, users = [{ id: 1 }], failSave = false, database = tru
     const smsService = new SMSService({ prisma: database ? prisma : null });
     const texts = [];
     if (env.NODE_ENV === 'production' && env.SMS_PROVIDER) {
-        smsService._sendSMS = async (to, body) => { texts.push({ to, body }); return { success: true, provider: 'arkesel', status: 'sent' }; };
+        smsService._sendSMS = async (to, body) => { texts.push({ to, body }); return { success: true, provider: 'moolre', messageId: 'abcdef12-3456-4789-9876-abcdef123456', status: 'sent' }; };
     }
     const app = express();
     app.use(express.json());
@@ -99,6 +99,7 @@ test('with a provider and no Redis the code is kept in PostgreSQL and texted', a
     const res = await send();
     expect(res.status).toBe(200);
     expect(res.body).not.toHaveProperty('testOtp');
+    expect(res.body.supportRef).toBe('abcdef123456');
     expect(sql.map((s) => s.match(/INTO "(\w+)"/)[1])).toEqual([
         'SmsCodeSendLimit', 'SmsCodeSendLimit', 'SmsCodeSendLimit', 'SmsCodeSendLimit', // the day's: account, number, address, platform
         'SmsCodeSendLimit', // the number's gap and hour
