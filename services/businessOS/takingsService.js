@@ -85,28 +85,29 @@ function figures(rows, { start, end }, joinedAt) {
     };
 }
 
-async function getTakings(prisma, { businessProfileId, joinedAt = null, date, days, now = new Date() }) {
+async function getTakings(prisma, { businessProfileId, joinedAt = null, excludeTest = false, date, days, now = new Date() }) {
     const period = parsePeriod({ date, days }, now);
     const back = 7 * DAY_MS;
     const upTo = period.inProgress ? now : period.end;
+    const current = { start: period.start, end: upTo };
     const before = { start: new Date(period.start.getTime() - back), end: new Date(upTo.getTime() - back) };
 
-    const [rows, notInCedis] = await Promise.all([
+    const [loaded, notInCedis] = await Promise.all([
         prisma.businessLedgerEntry.findMany({
             where: {
                 businessProfileId, currency: 'GHS', amountGhs: { not: null },
-                OR: [{ createdAt: { gte: before.start, lt: before.end } }, { createdAt: { gte: period.start, lt: period.end } }],
+                OR: [{ createdAt: { gte: before.start, lt: before.end } }, { createdAt: { gte: period.start, lt: upTo } }],
             },
             select: { id: true, type: true, category: true, amountGhs: true, sourceType: true, metadata: true, reversalOfId: true, createdAt: true },
         }),
         prisma.businessLedgerEntry.count({
-            where: { businessProfileId, type: 'INCOME', OR: [{ currency: null }, { currency: { not: 'GHS' } }], createdAt: { gte: period.start, lt: period.end } },
+            where: { businessProfileId, type: 'INCOME', OR: [{ currency: null }, { currency: { not: 'GHS' } }], createdAt: { gte: period.start, lt: upTo } },
         }),
     ]);
 
     // A row that takes another back is about what that one was for.
-    const known = new Map(rows.map((r) => [r.id, r]));
-    const missing = rows.filter((r) => r.reversalOfId && !known.has(r.reversalOfId)).map((r) => r.reversalOfId);
+    const known = new Map(loaded.map((r) => [r.id, r]));
+    const missing = loaded.filter((r) => r.reversalOfId && !known.has(r.reversalOfId)).map((r) => r.reversalOfId);
     if (missing.length) {
         const originals = await prisma.businessLedgerEntry.findMany({
             where: { businessProfileId, id: { in: missing } },
@@ -115,7 +116,10 @@ async function getTakings(prisma, { businessProfileId, joinedAt = null, date, da
         for (const one of originals) known.set(one.id, one);
     }
 
-    const mine = rows.filter((r) => r.createdAt >= period.start);
+    // Reversals inherit the test flag of the original sale.
+    const rows = excludeTest ? loaded.filter(r => String(r.metadata?.test) !== 'true'
+        && String(known.get(r.reversalOfId)?.metadata?.test) !== 'true') : loaded;
+    const mine = rows.filter((r) => r.createdAt >= period.start && r.createdAt < upTo);
     const income = mine.filter((r) => r.type === 'INCOME')
         .map((row) => ({ row, about: (row.reversalOfId && known.get(row.reversalOfId)) || row }));
     const sum = (list) => list.reduce((total, r) => total.plus(r.amountGhs), zero());
@@ -129,7 +133,7 @@ async function getTakings(prisma, { businessProfileId, joinedAt = null, date, da
         steps.push({ at: new Date(at).toISOString(), amountGhs: at > now.getTime() ? null : inStep.toFixed(2) });
     }
 
-    const taken = figures(rows, period, joinedAt);
+    const taken = figures(rows, current, joinedAt);
     const then = figures(rows, before, joinedAt);
     return {
         from: dayText(period.start),
@@ -151,4 +155,24 @@ async function getTakings(prisma, { businessProfileId, joinedAt = null, date, da
     };
 }
 
-module.exports = { getTakings };
+// The detailed comparison is opt-in. A worker's finance.view right does
+// not grant access to a list of other outlets or their proof decisions.
+async function ownerTakings(prisma, { businessProfileId, userId, date, days, now = new Date() }) {
+    const period = parsePeriod({ date, days }, now);
+    const denied = () => Object.assign(new Error('Only the owner can compare receipts.'), { statusCode: 403, code: 'OWNER_REQUIRED' });
+    if (!businessProfileId || !userId) throw denied();
+    return prisma.$transaction(async tx => {
+        const business = await tx.businessProfile.findFirst({
+            where: { id: businessProfileId, userId }, select: { createdAt: true, isTesting: true },
+        });
+        if (!business) throw denied();
+        const report = await getTakings(tx, { businessProfileId, joinedAt: business.createdAt, excludeTest: !business.isTesting, date, days, now });
+        report.receiptReview = await require('./receiptReview').receiptReview(tx, businessProfileId, business.isTesting, {
+            start: period.start, end: period.inProgress ? now : period.end,
+        });
+        report.testing = business.isTesting;
+        return report;
+    }, { isolationLevel: 'RepeatableRead' });
+}
+
+module.exports = { getTakings, ownerTakings };

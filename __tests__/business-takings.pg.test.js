@@ -81,7 +81,7 @@ run('what a business took in (real PostgreSQL)', () => {
         await bookRefund(w.db, { business: biz.id, bill: { title: 'Order', reference: 'AZM-1', kind: 'ORDER', id: 'o9' }, row: { id: 'r1', method: 'MTN' }, amount: '12.00' });
         await row(biz, '25T10:00', '-7.00', 'SUPPLIES', 'CASH', { type: 'EXPENSE', createdAt: new Date() });
 
-        const t = await read(biz, { now: new Date(), date: day });
+        const t = await read(biz, { now: new Date(Date.now() + 1), date: day });
         expect(t).toMatchObject({ takenGhs: '-50.00', correctedGhs: '-80.00', givenBackGhs: '12.00', spentGhs: '7.00' });
         // The way it was paid comes from the sale that was taken back.
         expect(t.methods).toEqual([{ method: 'MOMO', amountGhs: '-50.00', count: 0 }]);
@@ -95,6 +95,27 @@ run('what a business took in (real PostgreSQL)', () => {
         await expect(read(biz, { date: '2026-12-26' })).rejects.toMatchObject({ code: 'FUTURE_DATE', status: 400 });
         await expect(read(biz, { date: '2026-02-30' })).rejects.toMatchObject({ code: 'INVALID_DATE' });
         await expect(read(biz, { days: '30' })).rejects.toMatchObject({ code: 'INVALID_DAYS' });
+    });
+
+    test('only the owner can compare current receipts with the income book', async () => {
+        const { owner, biz } = await w.business();
+        const manager = await w.staff(biz, 'MANAGER');
+        const other = await w.business();
+        const endpoint = '/finance/takings?reconcile=1';
+        const now = new Date(Date.now() - 60000);
+        const billId = 'order-' + biz.id;
+        await w.db.outsidePayment.create({ data: {
+            kind: 'ORDER', billId, owner: owner.id, business: biz.id, payer: other.owner.id,
+            amount: '70.25', received: '70.25', status: 'CONFIRMED', confirmedAt: now,
+        } });
+        await row(biz, '25T10:00', '70.25', 'SHOP_ORDER', 'MTN', { sourceId: billId, sourceType: 'ORDER_OUTSIDE', createdAt: now });
+        const res = await w.call(owner, 'get', endpoint + '&days=7');
+        expect(res.status).toBe(200);
+        expect(res.body.takings).toMatchObject({ takenGhs: '70.25', testing: false,
+            receiptReview: [{ matched: 1, confirmed: { count: 1, amountGhs: '70.25' } }] });
+        expect(JSON.stringify(res.body)).not.toContain(billId);
+        expect((await w.call(manager, 'get', endpoint)).status).toBe(403);
+        expect((await w.call(other.owner, 'get', endpoint)).body.takings.receiptReview).toEqual([]);
     });
 
     test('read by the owner and whoever sees the money, for their own business only', async () => {
