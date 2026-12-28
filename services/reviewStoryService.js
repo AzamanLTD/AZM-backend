@@ -76,7 +76,10 @@ const getBusinessStories = async (prisma, { businessProfileId, viewerId = null }
 
     const stories = await prisma.story.findMany({
         where: {
-            businessProfileId,
+            // Store links carry the public code. Portal and discovery use the internal ID.
+            ...(businessProfileId.startsWith('BIZ-')
+                ? { businessProfile: { bizId: businessProfileId } }
+                : { businessProfileId }),
             expiresAt: { gt: new Date() },
             hiddenAt: null,
         },

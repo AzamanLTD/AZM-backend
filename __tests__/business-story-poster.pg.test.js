@@ -73,6 +73,9 @@ run('business stories (real PostgreSQL)', () => {
         const row = await svc.create({ authorId: worker.id, mediaUrl: FILE('event'), caption: body.caption, linkedBizId, event });
         const load = () => getBusinessStories(db, { businessProfileId: linkedBizId, viewerId: friend.id });
         expect(await load()).toEqual([expect.objectContaining({ ...event, expiresAt: event.eventEndsAt })]);
+        const byCode = code => getBusinessStories(db, { businessProfileId: code, viewerId: friend.id });
+        expect(await byCode(shops[0].bizId)).toEqual(await load());
+        expect(await byCode(shops[1].bizId)).toEqual([]);
         expect((await svc.getFeed(friend.id)).some(g => g.stories.some(s => s.id === row.id))).toBe(true);
         await db.story.update({ where: { id: row.id }, data: { hiddenAt: new Date() } });
         expect(await load()).toEqual([]);
