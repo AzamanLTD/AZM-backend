@@ -133,6 +133,35 @@ run('clock-in without a planned shift (real PostgreSQL)', () => {
         expect(res.body.shift.businessProfileId).toBe(b.biz.id);
     });
 
+    it('keeps scheduled attendance and pay with the named employment, including a worker who owns another shop', async () => {
+        const { owner: person } = await business();
+        const { biz } = await business();
+        const other = (await business()).biz;
+        const employee = await hire(biz, person);
+        const second = await hire(other, person);
+        const stranger = await user();
+        await hire(biz, stranger);
+        const planned = await db.shift.create({ data: {
+            businessProfileId: biz.id, employeeId: employee.id, userId: person.id, shiftDate: new Date(),
+            startTime: new Date(), endTime: new Date(Date.now() + HOUR),
+        } });
+        const path = '/shifts/' + planned.id + '/clock-';
+        for (const action of ['in', 'out']) {
+            const route = path + action;
+            expect((await post(person, route, biz.id, { header: other.id })).status).toBe(400);
+            expect((await post(person, route, biz.id, { body: { workplace: [] } })).status).toBe(400);
+            expect((await post(person, route, other.id)).status).toBe(404);
+            expect((await post(stranger, route, biz.id)).status).toBe(404);
+            await db.businessEmployee.update({ where: { id: employee.id }, data: { status: 'SUSPENDED' } });
+            expect((await post(person, route, biz.id)).status).toBe(403);
+            await db.businessEmployee.update({ where: { id: employee.id }, data: { status: 'ACTIVE' } });
+            expect((await post(person, route, biz.id)).status).toBe(200);
+        }
+        expect((await post(person, path + 'out', biz.id)).status).toBe(400);
+        expect((await db.businessEmployee.findUnique({ where: { id: employee.id } })).totalShifts).toBe(1);
+        expect(await shiftsOf(second)).toEqual([]);
+    });
+
     it('starts the shift planned for now instead of a second one', async () => {
         const { biz } = await business();
         const person = await user();

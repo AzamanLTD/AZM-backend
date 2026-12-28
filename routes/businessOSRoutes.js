@@ -413,46 +413,48 @@ function asEmployee(req, employee, fn) {
     }, fn);
 }
 
-// POST /api/business-os/employees/shifts/:shiftId/clock-in — worker clocks themselves in
-router.post('/employees/shifts/:shiftId/clock-in', wrap(async (req, res) => {
-    if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
-    const prisma = getPrisma(req);
-    // Verify the shift belongs to this user
-    const shift = await prisma.shift.findFirst({
-        where: { id: req.params.shiftId },
-        include: { employee: true },
-    });
-    if (!shift) throw new Error('Shift not found.');
-    if (shift.employee.userId !== req.user.id) throw new Error('This shift does not belong to you.');
-    const svc = getServices(req);
-    const updated = await svc.shiftService.clockIn(req.params.shiftId, { oneAtATime: true });
-    res.json({ success: true, shift: updated });
-}));
-
-// POST /api/business-os/employees/shifts/:shiftId/clock-out — worker clocks themselves out
-router.post('/employees/shifts/:shiftId/clock-out', wrap(async (req, res) => {
-    if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
-    const prisma = getPrisma(req);
-    const shift = await prisma.shift.findFirst({
-        where: { id: req.params.shiftId },
-        include: { employee: true },
-    });
-    if (!shift) throw new Error('Shift not found.');
-    if (shift.employee.userId !== req.user.id) throw new Error('This shift does not belong to you.');
-    const svc = getServices(req);
-    const updated = await svc.shiftService.clockOut(req.params.shiftId);
-    res.json({ success: true, shift: updated });
-}));
-
-// The workplace a clock-in or clock-out names, and the caller's own active job
-// there. The app sends it in the body and in x-azaman-business; the two must
-// agree, and it is never guessed: hours must not land on another employer.
-async function employmentToClock(req) {
-    const named = typeof req.body?.workplace === 'string' ? req.body.workplace.trim() : '';
+// Never silently ignore a malformed selector. Older clients may omit both
+// selectors only when a scheduled shift identifies the employment itself.
+function clockWorkplace(req) {
+    const value = req.body?.workplace;
+    const named = typeof value === 'string' ? value.trim() : '';
     const header = requestedBusinessIdOf(req);
-    const workplace = named || header;
-    if (!workplace || workplace.length > 64 || (named && header && named !== header)) {
-        throw Object.assign(new Error('Choose the workplace you are clocking in at.'), { statusCode: 400, code: 'WORKPLACE_REQUIRED' });
+    const scoped = req.adminBusinessScope?.businessProfileId;
+    if ((value !== undefined && (!named || named.length > 64)) ||
+        (req.headers[BUSINESS_HEADER] !== undefined && !header) ||
+        (named && header && named !== header) ||
+        (scoped && (named || header) && scoped !== (named || header))) {
+        throw Object.assign(new Error('Choose the same workplace for this shift.'), { statusCode: 400, code: 'WORKPLACE_REQUIRED' });
+    }
+    return named || header || scoped;
+}
+
+async function scheduledClock(req, res, starting) {
+    if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
+    const businessProfileId = clockWorkplace(req);
+    const shift = await getPrisma(req).shift.findFirst({
+        where: {
+            id: req.params.shiftId, userId: req.user.id,
+            ...(businessProfileId ? { businessProfileId } : {}),
+        },
+        select: { id: true, businessProfileId: true, employeeId: true },
+    });
+    if (!shift) return res.status(404).json({ success: false, message: 'Shift not found.' });
+    const { shiftService } = getServices(req);
+    const selfEmployeeId = shift.employeeId;
+    const updated = await asEmployee(req, shift, () => starting
+        ? shiftService.clockIn(shift.id, { oneAtATime: true, selfEmployeeId })
+        : shiftService.clockOut(shift.id, { selfEmployeeId }));
+    res.json({ success: true, shift: updated });
+}
+
+router.post('/employees/shifts/:shiftId/clock-in', wrap((req, res) => scheduledClock(req, res, true)));
+router.post('/employees/shifts/:shiftId/clock-out', wrap((req, res) => scheduledClock(req, res, false)));
+
+async function employmentToClock(req) {
+    const workplace = clockWorkplace(req);
+    if (!workplace) {
+        throw Object.assign(new Error('Choose the workplace for this shift.'), { statusCode: 400, code: 'WORKPLACE_REQUIRED' });
     }
     const employee = await findActiveEmployment(getPrisma(req), req.user.id, {
         requestedBusinessId: workplace,
@@ -487,7 +489,7 @@ router.post('/employees/clock-out', wrap(async (req, res) => {
     const { shiftService } = getServices(req);
     const open = await shiftService.openShiftOf(employee);
     if (!open) throw Object.assign(new Error('You are not clocked in here.'), { statusCode: 404, code: 'NO_OPEN_SHIFT' });
-    const updated = await asEmployee(req, employee, () => shiftService.clockOut(open.id));
+    const updated = await asEmployee(req, employee, () => shiftService.clockOut(open.id, { selfEmployeeId: employee.id }));
     res.json({ success: true, shift: updated, serverTime: updated.shift.clockOutTime });
 }));
 
