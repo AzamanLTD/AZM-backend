@@ -1,0 +1,1 @@
+ALTER TABLE "BusinessOrder" ADD COLUMN IF NOT EXISTS "shopCourier" JSONB;

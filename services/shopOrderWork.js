@@ -18,7 +18,7 @@
 
 const { isTesting } = require('./testingBusiness');
 
-const STEP_SELECT = Object.freeze({ step: true, backTo: true, byId: true, createdAt: true });
+const STEP_SELECT = Object.freeze({ courier: true, step: true, backTo: true, byId: true, createdAt: true });
 const BRANCH_SELECT = Object.freeze({ id: true, label: true, address: true, phoneNumber: true });
 const LINE_SELECT = Object.freeze({
     id: true, name: true, quantity: true, productId: true, unitPriceGhs: true, lineTotalGhs: true, variants: true, product: { select: { imageUrls: true } },
@@ -68,7 +68,10 @@ function standingSteps(order) {
 const personOf = (order, id) => (id == null ? null : order.people?.get(id) ?? null);
 
 /** Everything that happened, oldest first, with who did it. For staff. */
-const historyOf = (order) => (order.steps || []).map(({ step, backTo, byId, createdAt }) => ({ step, backTo: backTo ?? null, at: createdAt, by: personOf(order, byId) }));
+const historyOf = (order) => (order.steps || []).map(({ step, backTo, byId, createdAt, courier }) => ({
+    step, backTo: backTo ?? null, at: createdAt, by: personOf(order, byId),
+    ...(step === 'OUT_FOR_DELIVERY' && courier ? { courier } : {}),
+}));
 
 const branchOf = (order) => (order.location ? { id: order.location.id, label: order.location.label, address: order.location.address, phone: order.location.phoneNumber ?? null } : null);
 

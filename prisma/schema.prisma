@@ -4257,6 +4257,7 @@ model BusinessOrder {
   shopAcceptedAt         DateTime? @db.Timestamptz(3)
   shopStage              String?   @db.VarChar(24)
   shopStageAt            DateTime?
+  shopCourier            Json?
   deliveryAddress        Json?
   handedOverById         Int?
   paymentMode            String?   @db.VarChar(10)
@@ -4390,6 +4391,8 @@ model ProductSave {
 }
 
 model ShopOrderStep {
+  /// Manual service selected when this delivery left. Never a provider booking.
+  courier   Json?
   id        String   @id @default(uuid())
   orderId   String
   /// ACCEPTED, PACKED, READY, OUT_FOR_DELIVERY, HANDED_OVER, TAKEN_BACK or CANCELLED.
