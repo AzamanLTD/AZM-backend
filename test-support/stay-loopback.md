@@ -30,6 +30,8 @@ Then run these six steps in order.
 | 5. Pass the inspection | Portal | `$env:STAY_STEP = 'pass'; node node_modules/vitest/vitest.mjs run src/test/stay-loopback.test.js` |
 | 6. See it closed | App | `flutter test --no-pub --dart-define=STAY_LAB=true --dart-define=STAY_STEP=closed test/work/stay_loopback_test.dart` |
 
+To exercise mobile inspection instead of the portal at step 5, run `flutter test --no-pub --dart-define=STAY_LAB=true --dart-define=STAY_STEP=inspect test/work/stay_loopback_test.dart` in the app. This checks that the cleaner cannot approve the task, rejects a stale completion time, and confirms that the supervisor can approve the latest clean. Continue with step 6.
+
 The steps run once per server. To repeat them, stop the fixture with Ctrl+C and start it again. It also exits after twenty minutes. Close the test terminals to clear their environment settings.
 
 ## Switching between two jobs
